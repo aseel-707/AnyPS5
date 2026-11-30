@@ -9,6 +9,7 @@
 #include "ucol_swp.h"
 #include "udataswp.h"
 #include "uprops.h"
+#include "uresdata.h"
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -209,6 +210,36 @@ std::int32_t APS5_VABI utrie2_swap_nid_postfix(const UDataSwapper* swapper, cons
 std::int32_t APS5_VABI ucnv_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
     void* outData, std::int32_t* status) {
     return Run<ucnv_swap>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI ures_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<ures_swap>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI udata_swapDataHeader_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<udata_swapDataHeader>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI udata_swapInvStringBlock_nid_postfix(const UDataSwapper* swapper, const void* inData,
+    std::int32_t length, void* outData, std::int32_t* status) {
+    return Run<udata_swapInvStringBlock>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI uprv_ebcdicFromAscii_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<uprv_ebcdicFromAscii>(swapper, inData, length, outData, status);
+}
+
+std::int16_t APS5_VABI udata_readInt16_nid_postfix(const UDataSwapper* swapper, std::int16_t value) {
+    const Session session(swapper);
+    return udata_readInt16(session.Host(), value);
+}
+
+std::int32_t APS5_VABI udata_readInt32_nid_postfix(const UDataSwapper* swapper, std::int32_t value) {
+    const Session session(swapper);
+    return udata_readInt32(session.Host(), value);
 }
 
 }
