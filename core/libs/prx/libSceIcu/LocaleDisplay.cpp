@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
+#include "prx/libSceIcu/HostEnumeration.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/uloc.h"
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -112,6 +114,11 @@ std::int32_t Display(
     return length;
 }
 
+void APS5_VABI CloseOwnedHostEnumeration_nid_no_patch(UEnumeration* enumeration) {
+    uenum_close(Icu::HostEnumeration(enumeration));
+    delete enumeration;
+}
+
 }
 
 extern "C" {
@@ -141,6 +148,73 @@ std::int32_t APS5_VABI uloc_getDisplayVariant_nid_postfix(
     std::int32_t variantCapacity,
     std::int32_t* status) {
     return Display(locale, displayLocale, variant, variantCapacity, status, uloc_getDisplayVariant, __func__);
+}
+
+std::int32_t APS5_VABI uloc_getDisplayLanguage_nid_postfix(
+    const char* locale,
+    const char* displayLocale,
+    char16_t* language,
+    std::int32_t languageCapacity,
+    std::int32_t* status) {
+    return Display(locale, displayLocale, language, languageCapacity, status, uloc_getDisplayLanguage, __func__);
+}
+
+std::int32_t APS5_VABI uloc_getDisplayKeyword_nid_postfix(
+    const char* keyword,
+    const char* displayLocale,
+    char16_t* destination,
+    std::int32_t destinationCapacity,
+    std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return 0;
+    if (!keyword) {
+        WriteStatus(status, incoming, U_ILLEGAL_ARGUMENT_ERROR, __func__);
+        return 0;
+    }
+    return Display(keyword, displayLocale, destination, destinationCapacity, status, uloc_getDisplayKeyword, __func__);
+}
+
+std::int32_t APS5_VABI uloc_getDisplayName_nid_postfix(
+    const char* locale,
+    const char* displayLocale,
+    char16_t* result,
+    std::int32_t maxResultSize,
+    std::int32_t* status) {
+    return Display(locale, displayLocale, result, maxResultSize, status, uloc_getDisplayName, __func__);
+}
+
+std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId, std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return ULOC_LAYOUT_UNKNOWN;
+    const std::string localeText = localeId ? ReadText(localeId, __func__, "locale") : Icu::DefaultLocaleName();
+    auto local = static_cast<UErrorCode>(incoming);
+    const auto result = uloc_getLineOrientation(localeText.c_str(), &local);
+    WriteStatus(status, incoming, local, __func__);
+    return static_cast<std::int32_t>(result);
+}
+
+UEnumeration* APS5_VABI uloc_openKeywords_nid_postfix(const char* localeId, std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
+    const std::string localeText = localeId ? ReadText(localeId, __func__, "locale") : Icu::DefaultLocaleName();
+    auto local = static_cast<UErrorCode>(incoming);
+    UEnumeration* host = uloc_openKeywords(localeText.c_str(), &local);
+    WriteStatus(status, incoming, local, __func__);
+    if (!host) return nullptr;
+    auto* enumeration = new (std::nothrow) UEnumeration{
+        nullptr,
+        host,
+        CloseOwnedHostEnumeration_nid_no_patch,
+        Icu::CountHostEnumeration,
+        Icu::UnicodeNextHostEnumeration,
+        Icu::NextHostEnumeration,
+        Icu::ResetHostEnumeration};
+    if (!enumeration) {
+        uenum_close(host);
+        WriteStatus(status, incoming, U_MEMORY_ALLOCATION_ERROR, __func__);
+        return nullptr;
+    }
+    return enumeration;
 }
 
 }

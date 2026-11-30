@@ -217,10 +217,41 @@ void CheckLocaleBounds() {
     });
 }
 
+void CheckAdditionalLocaleExports() {
+    std::array<char16_t, 64> output{};
+    std::int32_t status = 0;
+    const std::int32_t langLen = uloc_getDisplayLanguage_nid_postfix("en_US", "en", output.data(), 64, &status);
+    Require(status <= 0 && langLen > 0);
+
+    status = 0;
+    const std::int32_t kwLen = uloc_getDisplayKeyword_nid_postfix("calendar", "en", output.data(), 64, &status);
+    Require(status <= 0 && kwLen > 0);
+
+    status = 0;
+    Require(uloc_getDisplayKeyword_nid_postfix(nullptr, "en", output.data(), 64, &status) == 0);
+    Require(status == U_ILLEGAL_ARGUMENT_ERROR);
+
+    status = 0;
+    const std::int32_t nameLen = uloc_getDisplayName_nid_postfix("en_US", "en", output.data(), 64, &status);
+    Require(status <= 0 && nameLen > 0);
+
+    status = 0;
+    const std::int32_t lineOrient = uloc_getLineOrientation_nid_postfix("en_US", &status);
+    Require((status <= 0 || status == U_MISSING_RESOURCE_ERROR) && lineOrient >= 0);
+
+    status = 0;
+    UEnumeration* keywords = uloc_openKeywords_nid_postfix("en_US@calendar=gregorian;currency=USD", &status);
+    Require(status <= 0 && keywords != nullptr);
+    status = 0;
+    Require(uenum_count_nid_postfix(keywords, &status) == 2 && status == 0);
+    uenum_close_nid_postfix(keywords);
+}
+
 }
 
 int main() {
     CheckBehavior();
     CheckGuestPointers();
     CheckLocaleBounds();
+    CheckAdditionalLocaleExports();
 }
