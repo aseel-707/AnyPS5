@@ -40,6 +40,7 @@
 #include "UVector.hpp"
 #include "ByteSink.hpp"
 #include "StringTries.hpp"
+#include "CharacterIterator.hpp"
 #include "Script.hpp"
 #include "SupplementalRegion.hpp"
 #include "ScriptCode.hpp"
