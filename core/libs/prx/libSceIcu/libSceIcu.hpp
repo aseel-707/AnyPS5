@@ -38,6 +38,8 @@
 #include "UObject.hpp"
 #include "UVector32.hpp"
 #include "UVector.hpp"
+#include "ByteSink.hpp"
+#include "StringTries.hpp"
 #include "Script.hpp"
 #include "SupplementalRegion.hpp"
 #include "ScriptCode.hpp"
