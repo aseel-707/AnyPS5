@@ -30,6 +30,8 @@
 #include "Unescape.hpp"
 #include "Properties.hpp"
 #include "CodePointTrie.hpp"
+#include "ByteSink.hpp"
+#include "StringTries.hpp"
 #include "Script.hpp"
 #include "SupplementalRegion.hpp"
 #include "ScriptCode.hpp"
