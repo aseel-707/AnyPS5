@@ -6,11 +6,34 @@
 
 struct png_struct_def;
 struct png_info_def;
+class FileStream;
 
 namespace Png {
 using ErrorFn = void (APS5_VABI*)(png_struct_def*, const char*);
 using RwFn = void (APS5_VABI*)(png_struct_def*, std::uint8_t*, std::size_t);
 using FlushFn = void (APS5_VABI*)(png_struct_def*);
+using LongjmpFn = void (APS5_VABI*)(void*, int);
+using ProgressiveInfoFn = void (APS5_VABI*)(png_struct_def*, png_info_def*);
+using ProgressiveRowFn = void (APS5_VABI*)(png_struct_def*, std::uint8_t*, std::uint32_t, int);
+
+struct UnknownChunk {
+    std::uint8_t name[5];
+    std::uint8_t* data;
+    std::size_t size;
+    std::uint8_t location;
+};
+
+struct RowInfo {
+    std::uint32_t width;
+    std::size_t rowbytes;
+    std::uint8_t colorType;
+    std::uint8_t bitDepth;
+    std::uint8_t channels;
+    std::uint8_t pixelDepth;
+};
+
+using UserChunkFn = int (APS5_VABI*)(png_struct_def*, UnknownChunk*);
+using UserTransformFn = void (APS5_VABI*)(png_struct_def*, RowInfo*, std::uint8_t*);
 
 struct Color {
     std::uint8_t red;
@@ -96,5 +119,17 @@ void APS5_VABI png_read_end_nid_postfix(png_struct_def* png, png_info_def* info)
 void APS5_VABI png_write_info_nid_postfix(png_struct_def* png, const png_info_def* info);
 void APS5_VABI png_write_image_nid_postfix(png_struct_def* png, std::uint8_t** image);
 void APS5_VABI png_write_end_nid_postfix(png_struct_def* png, png_info_def* info);
+
+[[noreturn]] void APS5_VABI png_error_nid_postfix(const png_struct_def* png, const char* message);
+void* APS5_VABI png_set_longjmp_fn_nid_postfix(png_struct_def* png, Png::LongjmpFn longjmpFn, std::size_t jmpBufSize);
+void APS5_VABI png_init_io_nid_postfix(png_struct_def* png, FileStream* stream);
+void APS5_VABI png_set_progressive_read_fn_nid_postfix(png_struct_def* png, void* progressivePtr, Png::ProgressiveInfoFn infoFn,
+                                                       Png::ProgressiveRowFn rowFn, Png::ProgressiveInfoFn endFn);
+void APS5_VABI png_process_data_nid_postfix(png_struct_def* png, png_info_def* info, std::uint8_t* buffer, std::size_t size);
+std::size_t APS5_VABI png_process_data_pause_nid_postfix(png_struct_def* png, int save);
+void APS5_VABI png_progressive_combine_row_nid_postfix(const png_struct_def* png, std::uint8_t* oldRow, const std::uint8_t* newRow);
+void APS5_VABI png_set_read_user_chunk_fn_nid_postfix(png_struct_def* png, void* userChunkPtr, Png::UserChunkFn readUserChunkFn);
+void APS5_VABI png_set_read_user_transform_fn_nid_postfix(png_struct_def* png, Png::UserTransformFn transformFn);
+void APS5_VABI png_set_write_user_transform_fn_nid_postfix(png_struct_def* png, Png::UserTransformFn transformFn);
 
 }
