@@ -1,4 +1,4 @@
-add_library(libcairo SHARED EXCLUDE_FROM_ALL Pattern.cpp Matrix.cpp Surface.cpp Png.cpp Context.cpp FontOptions.cpp Region.cpp Glyph.cpp FontFace.cpp)
+add_library(libcairo SHARED EXCLUDE_FROM_ALL Export.cpp Pattern.cpp Matrix.cpp Surface.cpp Png.cpp Context.cpp FontOptions.cpp Region.cpp Glyph.cpp FontFace.cpp)
 target_sources(libcairo PRIVATE ToyText.cpp FontPipeline.cpp Device.cpp)
 target_sources(libcairo PRIVATE Mesh.cpp)
 target_include_directories(libcairo PRIVATE ${LIBS_INCLUDE_DIR})
