@@ -1,6 +1,6 @@
 include(${CMAKE_SOURCE_DIR}/cmake/LibPng.cmake)
 
-add_library(libpng16 SHARED EXCLUDE_FROM_ALL Export.cpp IntegerReaders.cpp)
+add_library(libpng16 SHARED EXCLUDE_FROM_ALL Export.cpp IntegerReaders.cpp Core.cpp)
 target_include_directories(libpng16 PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(libpng16 PRIVATE png_backend)
 configure_windows_unwind(libpng16)
@@ -14,4 +14,10 @@ if(BUILD_TESTING)
     target_link_libraries(guest_libpng16_integers_tests PRIVATE libpng16)
     configure_windows_unwind(guest_libpng16_integers_tests)
     add_test(NAME guest_libpng16_integers COMMAND guest_libpng16_integers_tests)
+
+    add_test_executable(guest_libpng16_core_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibPng16Core.cpp)
+    target_include_directories(guest_libpng16_core_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libpng16_core_tests PRIVATE libpng16)
+    configure_windows_unwind(guest_libpng16_core_tests)
+    add_test(NAME guest_libpng16_core COMMAND guest_libpng16_core_tests)
 endif()
