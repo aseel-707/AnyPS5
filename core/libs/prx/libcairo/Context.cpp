@@ -391,6 +391,19 @@ int APS5_VABI cairo_in_stroke(CairoContext* context, double x, double y) {
     return aps5_cairo_in_stroke(Backend(context), x, y);
 }
 
+int APS5_VABI cairo_in_fill(CairoContext* context, double x, double y) {
+    if (!context) return 0;
+    return aps5_cairo_in_fill(Backend(context), x, y);
+}
+
+void APS5_VABI cairo_arc(CairoContext* context, double xc, double yc, double radius, double angle1, double angle2) {
+    aps5_cairo_arc(Backend(context), xc, yc, radius, angle1, angle2);
+}
+
+void APS5_VABI cairo_arc_negative(CairoContext* context, double xc, double yc, double radius, double angle1, double angle2) {
+    aps5_cairo_arc_negative(Backend(context), xc, yc, radius, angle1, angle2);
+}
+
 void APS5_VABI cairo_clip(CairoContext* context) {
     aps5_cairo_clip(Backend(context));
 }
