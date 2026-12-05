@@ -361,7 +361,7 @@ std::size_t FindText(const String& string, const char* needle, std::size_t posit
     const std::size_t length = string.text->length;
     if (!count) return position <= length ? position : missing;
     if (position >= length || count > length - position) return missing;
-    if (!needle) { NotImplemented_nid_no_patch(__func__); return missing; }
+    if (!needle) { GuestFault_nid_no_patch(__func__); return missing; }
     const char* begin = string.text->characters;
     const char* cursor = begin + position;
     while (cursor < begin + length) {
@@ -379,7 +379,7 @@ std::size_t ReverseFindText(const String& string, const char* needle, std::size_
     const std::size_t length = string.text->length;
     if (!count) return std::min(position, length);
     if (count > length) return missing;
-    if (!needle) { NotImplemented_nid_no_patch(__func__); return missing; }
+    if (!needle) { GuestFault_nid_no_patch(__func__); return missing; }
     std::size_t index = std::min(position, length - count);
     for (;;) {
         const char* candidate = string.text->characters + index;
@@ -1395,7 +1395,7 @@ void AssignPayload(Node& destination, const Node& source) {
     if (source.type == TypeReal) { AssignReal(destination, source.real); return; }
     if (source.type == TypeString) {
         const auto* string = source.string;
-        if (!string) NotImplemented_nid_no_patch(__func__);
+        if (!string) GuestFault_nid_no_patch(__func__);
         if (!string->text) return;
         SetType(destination, TypeString);
         if (destination.string && destination.string->text != string->text) AssignText(*destination.string, View(*string), true);
@@ -1403,7 +1403,7 @@ void AssignPayload(Node& destination, const Node& source) {
     }
     if (source.type == TypeArray) {
         const auto* array = source.array;
-        if (!array) NotImplemented_nid_no_patch(__func__);
+        if (!array) GuestFault_nid_no_patch(__func__);
         if (!array->items) return;
         SetType(destination, TypeArray);
         if (destination.array) AssignArray(*destination.array, *array);
@@ -1411,7 +1411,7 @@ void AssignPayload(Node& destination, const Node& source) {
     }
     if (source.type == TypeObject) {
         const auto* object = source.object;
-        if (!object) NotImplemented_nid_no_patch(__func__);
+        if (!object) GuestFault_nid_no_patch(__func__);
         if (!object->items) return;
         SetType(destination, TypeObject);
         if (destination.object) AssignObject(*destination.object, *object);
@@ -1762,7 +1762,7 @@ const Value& MissingElement(const Value* self, int error, const String* key, con
 
 const Value* LookupKey(const Value* self, const String* key) {
     static_cast<void>(LoadGuest<Value>(self, __func__));
-    if (!key) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!key) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const auto loadedKey = LoadGuestValueString(key, __func__);
     auto moduleFallback = [] {
         auto& state = State();
@@ -1777,7 +1777,7 @@ const Value* LookupKey(const Value* self, const String* key) {
     };
     if (self->type == TypeObject) {
         IteratorState found;
-        if (!self->object) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        if (!self->object) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
         auto* items = self->object->items;
         if (found.state) found.state->position = items ? items->Find(Characters(loadedKey)) : nullptr;
         if (items && !items->head) { Release(found.state); found.state = nullptr; }
@@ -2343,12 +2343,12 @@ public:
             return Emit();
         }
         if (value.type == TypeString) {
-            if (!value.string) { NotImplemented_nid_no_patch(__func__); return 0; }
+            if (!value.string) { GuestFault_nid_no_patch(__func__); return 0; }
             Escape(*value.string);
             return Emit();
         }
         if (value.type == TypeArray) {
-            if (!value.array) { NotImplemented_nid_no_patch(__func__); return 0; }
+            if (!value.array) { GuestFault_nid_no_patch(__func__); return 0; }
             auto position = [&value] {
                 if (value.type != TypeArray || !value.array) NotImplemented_nid_no_patch(__func__);
                 auto* items = value.array->items;
@@ -2360,7 +2360,7 @@ public:
                 [this, &value](ArrayLink* link) { return SerializeValue(link->value, &value); });
         }
         if (value.type == TypeObject) {
-            if (!value.object) { NotImplemented_nid_no_patch(__func__); return 0; }
+            if (!value.object) { GuestFault_nid_no_patch(__func__); return 0; }
             auto position = [&value] {
                 if (value.type != TypeObject || !value.object) NotImplemented_nid_no_patch(__func__);
                 auto* items = value.object->items;
