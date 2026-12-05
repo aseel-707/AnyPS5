@@ -21,10 +21,10 @@ bool WritableGuest(void* target, std::size_t bytes) {
 
 bool EnterStatus(std::int32_t* error, UErrorCode& status, std::int32_t& previous, const char* caller) {
     if (!error) APS5_INVALID_ARG_EX;
-    if (!GuestCopyIn_nid_no_patch(&previous, error, sizeof(previous))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&previous, error, sizeof(previous))) GuestFault_nid_no_patch(caller);
     status = static_cast<UErrorCode>(previous);
     if (U_FAILURE(status)) return false;
-    if (!WritableGuest(error, sizeof(*error))) NotImplemented_nid_no_patch(caller);
+    if (!WritableGuest(error, sizeof(*error))) GuestFault_nid_no_patch(caller);
     return true;
 }
 
@@ -82,7 +82,7 @@ const Icu::CharsetMatch** APS5_VABI ucsdet_detectAll_nid_postfix(Icu::CharsetDet
     std::int32_t hostFound = 0;
     if (!GuestCopyIn_nid_no_patch(&hostFound, found, sizeof(hostFound)) ||
         !WritableGuest(found, sizeof(*found))) {
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     }
     const auto** matches =
         reinterpret_cast<const Icu::CharsetMatch**>(ucsdet_detectAll(Native(detector), &hostFound, &status));

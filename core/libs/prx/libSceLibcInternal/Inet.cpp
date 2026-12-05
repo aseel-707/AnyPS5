@@ -66,7 +66,7 @@ std::string CopyGuestText(const char* text, const char* caller) {
         }
         if (!readOk) {
             errno = savedErrno;
-            NotImplemented_nid_no_patch(caller);
+            GuestFault_nid_no_patch(caller);
         }
         for (std::size_t i = 0; i < chunkSize; ++i) {
             if (chunk[i] == '\0') {

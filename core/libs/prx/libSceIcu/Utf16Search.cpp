@@ -102,7 +102,7 @@ void MoveGuestUnits(char16_t* destination, const char16_t* source, std::size_t c
         const auto offset = backward ? count - done - units : done;
         if (!GuestCopyIn_nid_no_patch(chunk, source + offset, units * sizeof(char16_t)) ||
             !GuestCopyOut_nid_no_patch(destination + offset, chunk, units * sizeof(char16_t)))
-            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+            GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
         done += units;
     }
 }
@@ -126,7 +126,7 @@ char16_t* APS5_VABI u_memset_nid_postfix(char16_t* destination, char16_t value, 
     std::fill_n(chunk, (std::min)(total, Icu::GuestChunkUnits), value);
     for (std::size_t done = 0; done < total;) {
         const auto units = (std::min)(total - done, Icu::GuestChunkUnits);
-        if (!GuestCopyOut_nid_no_patch(destination + done, chunk, units * sizeof(char16_t))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        if (!GuestCopyOut_nid_no_patch(destination + done, chunk, units * sizeof(char16_t))) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
         done += units;
     }
     return destination;

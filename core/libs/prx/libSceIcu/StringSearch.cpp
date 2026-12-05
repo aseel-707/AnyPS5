@@ -9,14 +9,14 @@ template <typename T>
 T CopyIn(const void* guest, const char* caller) {
     T value{};
     if (!GuestCopyIn_nid_no_patch(&value, guest, sizeof(value)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     return value;
 }
 
 template <typename T>
 void CopyOut(void* guest, const T& value, const char* caller) {
     if (!GuestCopyOut_nid_no_patch(guest, &value, sizeof(value)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
 }
 
 constexpr std::int32_t Done = -1;

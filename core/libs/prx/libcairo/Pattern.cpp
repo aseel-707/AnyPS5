@@ -18,7 +18,7 @@ CairoPattern* Guest(cairo_pattern_t* pattern) {
 CairoMatrix ReadGuestMatrix(const CairoMatrix* source, const char* function) {
     CairoMatrix value{};
     if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     return value;
 }
 

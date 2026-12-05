@@ -32,7 +32,7 @@ private:
         const auto* address = source + units.size();
         const auto offset = reinterpret_cast<std::uintptr_t>(address) % 0x1000;
         const std::size_t count = (std::max)(std::size_t{1}, (0x1000 - offset) / sizeof(char16_t));
-        if (!GuestCopyIn_nid_no_patch(chunk, address, count * sizeof(char16_t))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        if (!GuestCopyIn_nid_no_patch(chunk, address, count * sizeof(char16_t))) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
         const auto used = static_cast<std::size_t>(std::find(chunk, chunk + count, char16_t{0}) - chunk);
         units.append(chunk, (std::min)(count, used + 1));
     }
@@ -126,10 +126,10 @@ char16_t* APS5_VABI u_strtok_r_nid_postfix(char16_t* source, const char16_t* del
     char16_t* next = nullptr;
     if (guestText[skipped + length] != 0) {
         constexpr char16_t terminator = 0;
-        if (!GuestCopyOut_nid_no_patch(token + length, &terminator, sizeof(terminator))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        if (!GuestCopyOut_nid_no_patch(token + length, &terminator, sizeof(terminator))) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
         next = token + length + 1;
     }
-    if (!continuation.CopyOut(next)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!continuation.CopyOut(next)) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return token;
 }
 
@@ -146,7 +146,7 @@ char16_t* APS5_VABI u_memrchr32_nid_postfix(const char16_t* text, std::int32_t v
     const auto unit = [&](std::size_t index) {
         if (index < start) {
             start = index + 1 - (std::min)(index + 1, Icu::GuestChunkUnits);
-            if (!GuestCopyIn_nid_no_patch(chunk, text + start, (index + 1 - start) * sizeof(char16_t))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            if (!GuestCopyIn_nid_no_patch(chunk, text + start, (index + 1 - start) * sizeof(char16_t))) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
         }
         return chunk[index - start];
     };

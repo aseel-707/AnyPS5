@@ -330,10 +330,10 @@ char* APS5_VABI u_strToUTF8WithSub_nid_postfix(char* destination, std::int32_t c
 char16_t* APS5_VABI u_strFromUTF8Lenient_nid_postfix(char16_t* destination, std::int32_t capacity, std::int32_t* destinationLength,
     const char* source, std::int32_t sourceLength, std::int32_t* error) {
     std::int32_t status = 0;
-    if (!GuestCopyIn_nid_no_patch(&status, error, sizeof(status))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(&status, error, sizeof(status))) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
     if (status > 0) return nullptr;
     const auto writeStatus = [&](std::int32_t value) {
-        if (!GuestCopyOut_nid_no_patch(error, &value, sizeof(value))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        if (!GuestCopyOut_nid_no_patch(error, &value, sizeof(value))) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
     };
     const auto writeLength = [&](std::int32_t value) {
         if (destinationLength && !GuestCopyOut_nid_no_patch(destinationLength, &value, sizeof(value)))
@@ -368,7 +368,7 @@ char16_t* APS5_VABI u_strFromUTF8Lenient_nid_postfix(char16_t* destination, std:
         if (position < inputBase || position >= inputBase + inputCount) {
             const auto offset = reinterpret_cast<std::uintptr_t>(source + position) % input.size();
             const auto count = input.size() - offset;
-            if (!GuestCopyIn_nid_no_patch(input.data(), source + position, count)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            if (!GuestCopyIn_nid_no_patch(input.data(), source + position, count)) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
             inputBase = position;
             inputCount = static_cast<std::int64_t>(count);
         }
@@ -386,7 +386,7 @@ char16_t* APS5_VABI u_strFromUTF8Lenient_nid_postfix(char16_t* destination, std:
     std::int64_t written = 0;
     const auto flush = [&] {
         if (!GuestCopyOut_nid_no_patch(destination + written, output.data(), pending * sizeof(char16_t)))
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
         written += static_cast<std::int64_t>(pending);
         pending = 0;
     };
@@ -414,12 +414,12 @@ char16_t* APS5_VABI u_strFromUTF8Lenient_nid_postfix(char16_t* destination, std:
     }
     flush();
     writeLength(static_cast<std::int32_t>(count));
-    if (!GuestCopyIn_nid_no_patch(&status, error, sizeof(status))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(&status, error, sizeof(status))) GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
     if (status > 0) return destination;
     if (count < capacity) {
         const char16_t terminator = 0;
         if (!GuestCopyOut_nid_no_patch(destination + count, &terminator, sizeof(terminator)))
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            GuestFaultAt_nid_no_patch(__func__, __FILE__, __LINE__);
         if (status == NotTerminated) writeStatus(0);
     } else {
         writeStatus(count == capacity ? NotTerminated : BufferOverflow);

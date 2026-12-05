@@ -43,7 +43,7 @@ void APS5_VABI ufieldpositer_close_nid_postfix(UFieldPositionIterator* fpositer)
 
 UFieldPositionIterator* APS5_VABI ufieldpositer_open_nid_postfix(std::int32_t* status) {
     std::int32_t previous = 0;
-    if (!GuestCopyIn_nid_no_patch(&previous, status, sizeof(previous))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&previous, status, sizeof(previous))) GuestFault_nid_no_patch(__func__);
     if (previous > 0) return nullptr;
     auto error = static_cast<UErrorCode>(previous);
     std::unique_ptr<UFieldPositionIterator, decltype(&ufieldpositer_close)> iterator(ufieldpositer_open(&error),

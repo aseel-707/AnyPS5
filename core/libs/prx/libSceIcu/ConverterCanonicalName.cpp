@@ -22,7 +22,7 @@ std::string CopyText(const char* source, const char* function) {
         const std::size_t pageRemaining = 4096 - current % 4096;
         const std::size_t count = pageRemaining < 256 ? pageRemaining : 256;
         char buffer[256];
-        if (!GuestCopyIn_nid_no_patch(buffer, reinterpret_cast<const void*>(current), count)) NotImplemented_nid_no_patch(function);
+        if (!GuestCopyIn_nid_no_patch(buffer, reinterpret_cast<const void*>(current), count)) GuestFault_nid_no_patch(function);
         const auto* end = static_cast<const char*>(std::memchr(buffer, 0, count));
         result.append(buffer, end ? static_cast<std::size_t>(end - buffer) : count);
         if (end) return result;
@@ -37,7 +37,7 @@ std::string CopyText(const char* source, const char* function) {
 extern "C" const char* APS5_VABI ucnv_getCanonicalName(const char* alias, const char* standard, std::int32_t* status) {
     if (!status) NotImplemented_nid_no_patch(__func__);
     std::int32_t guestStatus = 0;
-    if (!GuestCopyIn_nid_no_patch(&guestStatus, status, sizeof(guestStatus))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&guestStatus, status, sizeof(guestStatus))) GuestFault_nid_no_patch(__func__);
     UErrorCode hostStatus = static_cast<UErrorCode>(guestStatus);
     const auto finish = [&](const char* result) {
         const auto finalStatus = static_cast<std::int32_t>(hostStatus);

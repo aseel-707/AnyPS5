@@ -28,7 +28,7 @@ std::string ReadEncodedText(const char* source, std::optional<std::size_t> count
         const auto address = base + input.size();
         const auto bytes = std::min(limit - input.size(), chunk.size() - address % chunk.size());
         if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(address), bytes))
-            NotImplemented_nid_no_patch(caller);
+            GuestFault_nid_no_patch(caller);
         const auto end = std::find(chunk.begin(), chunk.begin() + bytes, '\0');
         input.append(chunk.data(), static_cast<std::size_t>(end - chunk.begin()));
         if (end != chunk.begin() + bytes) return input;
@@ -67,7 +67,7 @@ std::u16string DecodeDefault(const std::string& input, std::optional<std::size_t
 char16_t* CopyDecodedText(char16_t* destination, const char* source, std::optional<std::size_t> count, const char* caller) {
     const auto output = DecodeDefault(ReadEncodedText(source, count, caller), count, caller);
     if (!GuestCopyOut_nid_no_patch(destination, output.data(), output.size() * sizeof(char16_t)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     return destination;
 }
 
@@ -126,7 +126,7 @@ char16_t* APS5_VABI u_uastrncpy_nid_postfix(char16_t* units, const char* chars, 
     if (length < 0) {
         if (!units) APS5_INVALID_ARG_EX;
         const char16_t terminator = 0;
-        if (!GuestCopyOut_nid_no_patch(units, &terminator, sizeof(terminator))) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(units, &terminator, sizeof(terminator))) GuestFault_nid_no_patch(__func__);
         return units;
     }
     if (length > 0 && (!units || !chars)) APS5_INVALID_ARG_EX;

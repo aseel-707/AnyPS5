@@ -40,13 +40,13 @@ cairo_scaled_font_t* Backend(CairoScaledFont* font, const char* function) {
 template<typename T>
 T Read(const T* source, const char* function) {
     T value{};
-    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) GuestFault_nid_no_patch(function);
     return value;
 }
 
 template<typename T>
 void Write(T* destination, const T& value, const char* function) {
-    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(function);
 }
 
 template<typename T>
@@ -168,7 +168,7 @@ int APS5_VABI cairo_scaled_font_text_to_glyphs(CairoScaledFont* scaledFont, doub
         if (CopyGuestString_nid_no_patch(utf8, 1024 * 1024, text)) NotImplemented_nid_no_patch(__func__);
     } else if (utf8 && utf8Length > 0) {
         text.resize(static_cast<std::size_t>(utf8Length));
-        if (!GuestCopyIn_nid_no_patch(text.data(), utf8, text.size())) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyIn_nid_no_patch(text.data(), utf8, text.size())) GuestFault_nid_no_patch(__func__);
     }
 
     cairo_glyph_t* nativeGlyphs = nullptr;
@@ -197,7 +197,7 @@ int APS5_VABI cairo_scaled_font_text_to_glyphs(CairoScaledFont* scaledFont, doub
         for (std::size_t i = 0; i < converted.size(); ++i) {
             converted[i] = {nativeGlyphs[i].index, nativeGlyphs[i].x, nativeGlyphs[i].y};
         }
-        if (!GuestCopyOut_nid_no_patch(outputGlyphs, converted.data(), bytes)) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(outputGlyphs, converted.data(), bytes)) GuestFault_nid_no_patch(__func__);
     }
     if (result == CAIRO_STATUS_SUCCESS && clusters && clusterCount > 0) {
         const auto bytes = static_cast<std::size_t>(clusterCount) * sizeof(CairoTextCluster);
@@ -206,7 +206,7 @@ int APS5_VABI cairo_scaled_font_text_to_glyphs(CairoScaledFont* scaledFont, doub
             if (!guestClusters) throw std::bad_alloc();
             outputClusters = guestClusters.get();
         }
-        if (!GuestCopyOut_nid_no_patch(outputClusters, nativeClusters, bytes)) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(outputClusters, nativeClusters, bytes)) GuestFault_nid_no_patch(__func__);
     }
     Write(glyphs, outputGlyphs, __func__);
     Write(numGlyphs, glyphCount, __func__);

@@ -36,7 +36,7 @@ GuestSet& Check(USet* set) {
 }
 
 void WriteError(std::int32_t* error, std::int32_t value, const char* caller) {
-    if (!GuestCopyOut_nid_no_patch(error, &value, sizeof(value))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyOut_nid_no_patch(error, &value, sizeof(value))) GuestFault_nid_no_patch(caller);
 }
 
 }
