@@ -429,7 +429,7 @@ void CheckGroup1ConstructionAndLifetime() {
     Require(putWideGuarded.base.vtable != nullptr && putWideGuarded.base.references == 4 && putWideGuarded.guard == expectedGuard, "wide time_put _Init preserves guarded storage");
     Require(Throws([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(nullptr, &info); }), "wide time_put _Init null self throws");
     Require(Throws([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(&putWideGuarded.base, nullptr); }), "wide time_put _Init null locinfo throws");
-    Require(NotImplementedCalls_nid_no_patch() > before, "error paths reported via NotImplemented");
+    Require(NotImplementedCalls_nid_no_patch() == before, "error paths reported as guest faults");
 }
 
 template<typename TChar>
@@ -639,7 +639,7 @@ void CheckGroup2GetInt() {
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(nullptr, &emptyFirst, &last, 0, 59, &val, &ctype.base); }), "_Getint null self throws");
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(&facet.base, nullptr, &last, 0, 59, &val, &ctype.base); }), "_Getint null first throws");
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(&facet.base, &emptyFirst, &last, 0, 59, &val, nullptr); }), "_Getint null ctype throws");
-    Require(NotImplementedCalls_nid_no_patch() > before, "_Getint error paths reported");
+    Require(NotImplementedCalls_nid_no_patch() == before, "_Getint error paths reported as guest faults");
 }
 
 template<typename TChar>
@@ -782,7 +782,7 @@ void CheckGroup3Fields() {
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&wideFacet.base, EndIter(), EndIter(), &ios, &state, nullptr); }), "wide do_get_time null tm throws");
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_yearES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "wide do_get_year null self throws");
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE16do_get_monthnameES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&wideFacet.base, EndIter(), EndIter(), &ios, nullptr, &tm); }), "wide do_get_monthname null state throws");
-    Require(NotImplementedCalls_nid_no_patch() > before, "Group 3 error paths reported");
+    Require(NotImplementedCalls_nid_no_patch() == before, "Group 3 error paths reported as guest faults");
 }
 
 struct DispatchEntry {
@@ -1287,7 +1287,7 @@ void CheckGroup5RemainingTimeGet(bool hasLibrary) {
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_dateES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "wide do_get_date null self throws");
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE14do_get_weekdayES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, nullptr, &tm); }), "wide do_get_weekday null state throws");
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmcc_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, &state, nullptr, 'H', '\0'); }), "wide do_get null tm throws");
-    Require(NotImplementedCalls_nid_no_patch() > before, "Group 5 error paths reported");
+    Require(NotImplementedCalls_nid_no_patch() == before, "Group 5 error paths reported as guest faults");
 }
 
 template<typename TCall>

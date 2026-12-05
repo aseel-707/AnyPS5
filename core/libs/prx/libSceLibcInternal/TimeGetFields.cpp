@@ -26,7 +26,7 @@ extern std::int32_t _ZNSt6locale2id7_Id_cntE_nid_postfix;
 namespace {
 
 void RequireArgument(bool condition, const char* caller) {
-    if (!condition) NotImplemented_nid_no_patch(caller);
+    if (!condition) GuestFault_nid_no_patch(caller);
 }
 
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller, const char* what) {
@@ -1125,7 +1125,8 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt8time_getIwSt19istreambuf_iteratorIwS
 }
 
 GuestLocale::InputIterator APS5_VABI _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKwSE__nid_postfix(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time, const std::uint16_t* fmtfirst, const std::uint16_t* fmtlast) {
-    RequireArgument(self != nullptr && state != nullptr && time != nullptr && (fmtfirst == nullptr) == (fmtlast == nullptr) && fmtlast >= fmtfirst, __func__);
+    RequireArgument(self != nullptr && state != nullptr && time != nullptr && (fmtfirst == nullptr) == (fmtlast == nullptr), __func__);
+    if (fmtlast < fmtfirst) NotImplemented_nid_no_patch(__func__);
     GuestLocale::GlobalLocaleHold hold;
     const GuestLocale::Facet* ctype = CtypeTraits<std::uint16_t>::FromStream(stream, hold);
     const auto* vtable = LoadTimeGetVtable(self, __func__);
