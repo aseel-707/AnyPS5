@@ -9,13 +9,16 @@
 #include <cstring>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceRtc/include/Rtc.hpp"
 #include "prx/libSceSysmodule/include/Api.hpp"
 #include <array>
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -457,6 +460,105 @@ int APS5_VABI libScePngParserUnknown_ji_plus_m7tJEFUk_nid_no_patch() {
 }
 APS5_EXPORT("ji+m7tJEFUk", libScePngParserUnknown_ji_plus_m7tJEFUk_nid_no_patch);
 
+}
+
+namespace {
+
+struct PngThumbnail {
+    std::uint32_t type;
+    std::uint32_t reserved04;
+    std::uint64_t mappingSize;
+    std::uint64_t size;
+    void* data;
+    std::uint32_t format;
+    std::uint32_t reserved24;
+    std::uint64_t width;
+    std::uint64_t height;
+};
+static_assert(sizeof(PngThumbnail) == 0x38);
+static_assert(offsetof(PngThumbnail, mappingSize) == 8 && offsetof(PngThumbnail, format) == 0x20);
+static_assert(offsetof(PngThumbnail, width) == 0x28);
+
+constexpr std::uint32_t kMaxExifChunkBytes = 4u * 1024u * 1024u;
+
+bool PreadExact(int fd, std::int64_t pos, std::int64_t fileSize, std::span<std::uint8_t> out) {
+    if (pos < 0 || pos > fileSize || out.size() > static_cast<std::uint64_t>(fileSize - pos)) return false;
+    while (!out.empty()) {
+        const auto n = sceKernelPread(fd, out.data(), out.size(), pos);
+        if (n <= 0) return false;
+        out = out.subspan(static_cast<std::size_t>(n));
+        pos += n;
+    }
+    return true;
+}
+
+std::uint32_t ReadEndian(std::span<const std::uint8_t> bytes, bool little) {
+    std::uint32_t value = 0;
+    for (std::size_t i = 0; i < bytes.size(); ++i)
+        value = (value << 8) | bytes[little ? bytes.size() - 1 - i : i];
+    return value;
+}
+
+bool RangeFits(std::span<const std::uint8_t> data, std::size_t offset, std::size_t size) {
+    return offset <= data.size() && size <= data.size() - offset;
+}
+
+std::span<const std::uint8_t> ExtractExifThumbnail(std::span<const std::uint8_t> tiff) {
+    if (tiff.size() >= 6 && std::memcmp(tiff.data(), "Exif\0\0", 6) == 0)
+        tiff = tiff.subspan(6);
+    if (tiff.size() < 8 || tiff[0] != tiff[1] || (tiff[0] != 'I' && tiff[0] != 'M')) return {};
+    const bool little = tiff[0] == 'I';
+    auto read = [&](std::size_t offset, std::size_t width) { return ReadEndian(tiff.subspan(offset, width), little); };
+    if (read(2, 2) != 42) return {};
+    const std::size_t ifd0 = read(4, 4);
+    if (!RangeFits(tiff, ifd0, 2)) return {};
+    const std::size_t nextIfdOffset = ifd0 + 2 + 12u * read(ifd0, 2);
+    if (!RangeFits(tiff, nextIfdOffset, 4)) return {};
+    const std::size_t ifd1 = read(nextIfdOffset, 4);
+    if (ifd1 == 0 || !RangeFits(tiff, ifd1, 2)) return {};
+    const std::uint32_t count = read(ifd1, 2);
+    if (!RangeFits(tiff, ifd1 + 2, 12u * count)) return {};
+    std::uint32_t start = 0;
+    std::uint32_t length = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::size_t entry = ifd1 + 2 + 12u * i;
+        if (read(entry + 2, 2) != 4 || read(entry + 4, 4) != 1) continue;
+        const std::uint32_t tag = read(entry, 2);
+        if (tag == 0x201u) start = read(entry + 8, 4);
+        if (tag == 0x202u) length = read(entry + 8, 4);
+    }
+    if (!start || !length || !RangeFits(tiff, start, length)) return {};
+    return tiff.subspan(start, length);
+}
+
+bool ParseJpegDimensions(std::span<const std::uint8_t> jpeg, std::uint64_t& width, std::uint64_t& height) {
+    if (jpeg.size() < 4 || jpeg[0] != 0xffu || jpeg[1] != 0xd8u) return false;
+    std::size_t pos = 2;
+    while (pos + 2 <= jpeg.size()) {
+        if (jpeg[pos] != 0xffu) return false;
+        while (pos < jpeg.size() && jpeg[pos] == 0xffu) ++pos;
+        if (pos >= jpeg.size()) return false;
+        const std::uint8_t marker = jpeg[pos++];
+        if (marker == 0xd9u || marker == 0xdau) break;
+        if (marker == 0x01u || (marker >= 0xd0u && marker <= 0xd7u)) continue;
+        if (pos + 2 > jpeg.size()) return false;
+        const std::size_t segLen = (static_cast<std::size_t>(jpeg[pos]) << 8) | jpeg[pos + 1];
+        if (segLen < 2 || segLen > jpeg.size() - pos) return false;
+        if (marker >= 0xc0u && marker <= 0xcfu && marker != 0xc4u && marker != 0xc8u && marker != 0xccu) {
+            if (segLen < 7) return false;
+            height = (static_cast<std::uint64_t>(jpeg[pos + 3]) << 8) | jpeg[pos + 4];
+            width = (static_cast<std::uint64_t>(jpeg[pos + 5]) << 8) | jpeg[pos + 6];
+            return width > 0 && height > 0;
+        }
+        pos += segLen;
+    }
+    return false;
+}
+
+}
+
+extern "C" {
+
 int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser25pngParserExtractThumbnailERKSsRNS_9ThumbnailE(const void* path, void* thumbnail) {
     if (path == nullptr || thumbnail == nullptr)
         return kResult809D4019;
@@ -469,17 +571,90 @@ int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser25pngParserExtractThumbnailE
         errno = savedErrno;
 
         if (statResult == kStatNotFound)
-            return kResult809D4019;
-        if (statResult != 0)
-            return kResult809D4019;
-
-        const std::string file = ReadWholeFile(pathText);
-        const std::optional<std::vector<PngChunk>> chunks = ReadChunks(file);
-
-        if (!chunks)
+            return kResult809D401E;
+        if (statResult != 0 || status.st_size < static_cast<std::int64_t>(kIhdrEnd))
             return kResult809D4019;
 
-        return kResult809D4019;
+        const int fd = sceKernelOpen(pathText.c_str(), 0, 0);
+        if (fd < 0)
+            return kResult809D401E;
+
+        struct FdCloser {
+            int handle;
+            ~FdCloser() { sceKernelClose(handle); }
+        } closer{fd};
+
+        std::array<std::uint8_t, 8> sig{};
+        if (!PreadExact(fd, 0, status.st_size, sig) ||
+            std::memcmp(sig.data(), kPngSignature.data(), 8) != 0)
+            return kResult809D4019;
+
+        std::int64_t pos = 8;
+        bool sawIhdr = false;
+        bool sawIend = false;
+        std::vector<std::uint8_t> exifData;
+
+        while (pos < status.st_size) {
+            std::array<std::uint8_t, 8> header{};
+            if (!PreadExact(fd, pos, status.st_size, header))
+                return kResult809D4019;
+            const std::uint32_t chunkLen = ReadEndian(std::span<const std::uint8_t>(header).subspan(0, 4), false);
+            if (chunkLen > 0x7fffffffu)
+                return kResult809D4019;
+            const std::int64_t dataPos = pos + 8;
+            const std::int64_t nextPos = dataPos + static_cast<std::int64_t>(chunkLen) + 4;
+            if (nextPos > status.st_size)
+                return kResult809D4019;
+
+            const char* type = reinterpret_cast<const char*>(header.data() + 4);
+            if (!sawIhdr) {
+                if (std::memcmp(type, "IHDR", 4) != 0 || chunkLen != 13)
+                    return kResult809D4019;
+                sawIhdr = true;
+            } else if (std::memcmp(type, "eXIf", 4) == 0 && exifData.empty() && chunkLen <= kMaxExifChunkBytes) {
+                exifData.resize(chunkLen);
+                if (!PreadExact(fd, dataPos, status.st_size, exifData))
+                    return kResult809D4019;
+            } else if (std::memcmp(type, "IEND", 4) == 0) {
+                sawIend = true;
+                break;
+            }
+            pos = nextPos;
+        }
+
+        if (!sawIhdr || !sawIend)
+            return kResult809D4019;
+
+        const auto jpegBytes = ExtractExifThumbnail(exifData);
+        std::uint64_t width = 0;
+        std::uint64_t height = 0;
+        if (jpegBytes.empty() || !ParseJpegDimensions(jpegBytes, width, height))
+            return kResult809D4038;
+
+        auto* output = static_cast<PngThumbnail*>(thumbnail);
+        const GuestArena::HostWrite outputWrite(output, sizeof(*output));
+        if (!outputWrite.Open() || !GuestWritable_nid_no_patch(output, sizeof(*output)))
+            return kResult809D4019;
+
+        PngThumbnail value{};
+        value.type = 1;
+        value.size = jpegBytes.size();
+        value.mappingSize = (jpegBytes.size() + 0x3fffu) & ~std::size_t{0x3fffu};
+        value.format = 0x20001u;
+        value.width = width;
+        value.height = height;
+
+        if (sceKernelMapNamedFlexibleMemory(&value.data, value.mappingSize, 3, 0, "SceMdrwFMem") != 0)
+            return kResult809D4054;
+
+        std::memcpy(value.data, jpegBytes.data(), jpegBytes.size());
+        if (!GuestCopyOut_nid_no_patch(&output->type, &value.type, sizeof(value.type)) ||
+            !GuestCopyOut_nid_no_patch(&output->mappingSize, &value.mappingSize, 0x1c) ||
+            !GuestCopyOut_nid_no_patch(&output->width, &value.width, 0x10)) {
+            sceKernelMunmap(reinterpret_cast<std::uintptr_t>(value.data), value.mappingSize);
+            return kResult809D4019;
+        }
+        return 0;
     } catch (...) {
         return kResult809D4019;
     }
