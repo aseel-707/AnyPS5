@@ -6,7 +6,11 @@
 #include <span>
 #include "prx/libSceLibreSsl/include/Api.hpp"
 
+struct LibreSsl3X509Pubkey;
+
 LibreSslX509Name* LibreSsl3DecodeX509Name_nid_no_patch(std::span<const unsigned char>& input);
+LibreSsl3X509Pubkey* LibreSsl3DecodeX509Pubkey_nid_no_patch(std::span<const unsigned char>& input);
+void LibreSsl3FreeX509Pubkey_nid_no_patch(LibreSsl3X509Pubkey* pubkey);
 
 struct LibreSsl3X509CertInfo {
     Asn1String* version;

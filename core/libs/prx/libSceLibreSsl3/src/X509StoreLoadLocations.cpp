@@ -1559,6 +1559,14 @@ void FreeName_nid_no_patch(LibreSslX509Name* name) {
     FreeName(name);
 }
 
+LibreSsl3X509Pubkey* LibreSsl3DecodeX509Pubkey_nid_no_patch(std::span<const unsigned char>& input) {
+    return DecodePubkey(input);
+}
+
+void LibreSsl3FreeX509Pubkey_nid_no_patch(LibreSsl3X509Pubkey* pubkey) {
+    FreePubkey(pubkey);
+}
+
 extern "C" {
 
 int APS5_VABI X509_STORE_load_locations_nid_postfix(LibreSslX509Store* store, const char* file, const char* directory) {
