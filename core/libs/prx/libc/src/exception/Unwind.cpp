@@ -1049,11 +1049,6 @@ bool LibcUnwindHasFrame_nid_no_patch(const std::uintptr_t* registers) {
 
 extern "C" {
 _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Exception* exception) {
-#if defined(__linux__)
-    if (exception && LibcException::Gnu(exception->exception_class)) {
-        if (const auto raise = LibcUnwind::HostRaiseException()) return raise(exception);
-    }
-#endif
     _Unwind_Context start;
     LibcCaptureRegisters(start.registers);
     if (!LibcUnwind::Step(start)) return _URC_FATAL_PHASE1_ERROR;
@@ -1081,13 +1076,6 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
 }
 
 [[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* exception) {
-#if defined(__linux__)
-    if (exception && LibcException::Gnu(exception->exception_class)) {
-        const auto resume = LibcUnwind::HostResume();
-        if (!resume) std::abort();
-        resume(exception);
-    }
-#endif
     _Unwind_Context context;
     LibcCaptureRegisters(context.registers);
     if (!LibcUnwind::Step(context)) std::abort();
@@ -1109,8 +1097,18 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
 
 _Unwind_Reason_Code APS5_VABI _Unwind_Resume_or_Rethrow_nid_postfix(_Unwind_Exception* exception) {
 #if defined(__linux__)
-    if (exception && LibcException::Gnu(exception->exception_class)) {
-        if (const auto rethrow = LibcUnwind::HostResumeOrRethrow()) return rethrow(exception);
+    if (exception && exception->private_1 && !LibcException::Native(exception->exception_class)) {
+        _Unwind_Context context;
+        LibcCaptureRegisters(context.registers);
+        if (!LibcUnwind::Step(context)) std::abort();
+        LibcUnwind::Frame frame; LibcUnwind::Rules rules;
+        auto probe = context;
+        const bool known = LibcUnwind::GetRules(probe, frame, rules) && frame.personality && LibcUnwind::KnownPersonality(frame.personality);
+        if (!known) {
+            if (const auto rethrow = LibcUnwind::HostResumeOrRethrow()) return rethrow(exception);
+        }
+        LibcUnwind::PhaseTwo(context, exception);
+        std::abort();
     }
 #endif
     if (exception->private_1) _Unwind_Resume_nid_postfix(exception);
