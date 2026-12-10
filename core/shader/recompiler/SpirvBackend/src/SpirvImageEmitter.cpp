@@ -3077,6 +3077,7 @@ struct BindlessAddress {
 };
 
 std::uint32_t BindlessPhysicalLoad(SpirvEmitterState& state, std::uint32_t base, std::uint32_t word);
+std::uint32_t BindlessHeaderWord(SpirvEmitterState& state, std::uint32_t index);
 
 BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& inst, const BindlessColumn& column, bool recording) {
     auto& state = ctx.state;
@@ -3139,11 +3140,13 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
         });
         const auto aligned = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u));
         read = Binary(state, spv::OpLogicalAnd, boolean, read, Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), aligned));
-        return EmitValueOrDefaultIfCondition(state, read, uvec2, zeroPair, [&] {
-            const auto value = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, uvec2, value, BindlessPhysicalLoad(state, physical, ConstantU32(state, 0u)), BindlessPhysicalLoad(state, physical, ConstantU32(state, 1u)));
-            return value;
-        });
+        const auto fallback = BindlessPair(state, BindlessHeaderWord(state, DeviceImageTableAbi::HeaderTableLow), BindlessHeaderWord(state, DeviceImageTableAbi::HeaderTableHigh));
+        const auto safePhysical = Select(state, u64, read, physical, fallback);
+        const auto selector = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 2u), selector, read, read);
+        const auto loaded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, uvec2, loaded, BindlessPhysicalLoad(state, safePhysical, ConstantU32(state, 0u)), BindlessPhysicalLoad(state, safePhysical, ConstantU32(state, 1u)));
+        return Select(state, uvec2, selector, loaded, zeroPair);
     };
     auto pair = readPointer(Binary(state, spv::OpIAdd, u64, base, aligned));
     const auto part = [&](std::uint32_t index) {
@@ -3579,8 +3582,12 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
             return found;
         });
         const auto usable = either(negate(present), both(binary(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), binary(spv::OpIEqual, boolean, binary(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u))));
+        const auto fallback = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderTableLow), BindlessHeaderWord(state, Table::HeaderTableHigh));
         for (std::uint32_t dword = 0; dword < dwords; ++dword) {
-            words[dword] = EmitValueOrZeroIfCondition(state, both(usable, binary(spv::OpULessThan, boolean, constant(dword), count)), [&] { return BindlessPhysicalLoad(state, physical, constant(dword)); });
+            const auto valid = both(usable, binary(spv::OpULessThan, boolean, constant(dword), count));
+            const auto safeBase = Select(state, u64, valid, physical, fallback);
+            const auto safeWord = Select(state, u32, valid, constant(dword), constant(0u));
+            words[dword] = Select(state, u32, valid, BindlessPhysicalLoad(state, safeBase, safeWord), constant(0u));
         }
         return usable;
     };
