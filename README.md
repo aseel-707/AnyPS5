@@ -14,26 +14,26 @@ Includes a [relinker](core/relinker) that converts executable to the target syst
 
 ## Status
 
-[![libraries](https://boykopovar.github.io/AnyPS5/badge-libraries.svg)](https://boykopovar.github.io/AnyPS5/progress.html) [![RDNA2 reference shader forms decoded](https://boykopovar.github.io/AnyPS5/badge-shaders.svg)](https://boykopovar.github.io/AnyPS5/progress.html) [![gfx1013 reference shader forms decoded](https://boykopovar.github.io/AnyPS5/badge-shaders-gfx1013.svg)](https://boykopovar.github.io/AnyPS5/progress.html) [![implemented in 7 days](https://boykopovar.github.io/AnyPS5/badge-week.svg)](https://boykopovar.github.io/AnyPS5/history.html)
-
-[![progress map](https://boykopovar.github.io/AnyPS5/progress.svg)](https://boykopovar.github.io/AnyPS5/progress.html)
-
-[Progress history](https://boykopovar.github.io/AnyPS5/history.html)
+| Fork ([`aseel-707/AnyPS5`](https://aseel-707.github.io/AnyPS5/progress.html)) | Upstream ([`boykopovar/AnyPS5`](https://boykopovar.github.io/AnyPS5/progress.html)) |
+| --- | --- |
+| [![fork libraries](https://aseel-707.github.io/AnyPS5/badge-libraries.svg)](https://aseel-707.github.io/AnyPS5/progress.html) [![fork RDNA2 reference shader forms decoded](https://aseel-707.github.io/AnyPS5/badge-shaders.svg)](https://aseel-707.github.io/AnyPS5/progress.html) [![fork gfx1013 reference shader forms decoded](https://aseel-707.github.io/AnyPS5/badge-shaders-gfx1013.svg)](https://aseel-707.github.io/AnyPS5/progress.html) [![fork implemented in 7 days](https://aseel-707.github.io/AnyPS5/badge-week.svg)](https://aseel-707.github.io/AnyPS5/history.html) | [![libraries](https://boykopovar.github.io/AnyPS5/badge-libraries.svg)](https://boykopovar.github.io/AnyPS5/progress.html) [![RDNA2 reference shader forms decoded](https://boykopovar.github.io/AnyPS5/badge-shaders.svg)](https://boykopovar.github.io/AnyPS5/progress.html) [![gfx1013 reference shader forms decoded](https://boykopovar.github.io/AnyPS5/badge-shaders-gfx1013.svg)](https://boykopovar.github.io/AnyPS5/progress.html) [![implemented in 7 days](https://boykopovar.github.io/AnyPS5/badge-week.svg)](https://boykopovar.github.io/AnyPS5/history.html) |
+| [![fork progress map](https://aseel-707.github.io/AnyPS5/progress.svg)](https://aseel-707.github.io/AnyPS5/progress.html) | [![progress map](https://boykopovar.github.io/AnyPS5/progress.svg)](https://boykopovar.github.io/AnyPS5/progress.html) |
+| [Fork dashboard](https://aseel-707.github.io/AnyPS5/progress.html) · [Fork progress history](https://aseel-707.github.io/AnyPS5/history.html) | [Upstream dashboard](https://boykopovar.github.io/AnyPS5/progress.html) · [Upstream progress history](https://boykopovar.github.io/AnyPS5/history.html) |
 
 <sub>* System libraries: percentage of the functions known to the project so far (declared in [core/libs/prx](core/libs/prx)), not of every PS5 system function. The total grows as more functions are declared.</sub>
 
 ### Progress breakdown (upstream vs. fork)
 
-The badges above track the upstream [`boykopovar/AnyPS5`](https://github.com/boykopovar/AnyPS5) Pages dashboard. The table below separates upstream progress at the latest upstream sync commit ([`c9a85725ef`](https://github.com/boykopovar/AnyPS5/commit/c9a85725efebe30d1c84a107f6f0c07886e1d55b), merged in `db08f435e7`) from the additional progress committed on [`aseel-707/AnyPS5:main`](https://github.com/aseel-707/AnyPS5), measured with [`tools/progress.py`](tools/progress.py) (`python3 -I tools/progress.py --json`):
+The badges above track the live Pages dashboards for both [`aseel-707/AnyPS5`](https://aseel-707.github.io/AnyPS5/progress.html) and upstream [`boykopovar/AnyPS5`](https://boykopovar.github.io/AnyPS5/progress.html). The table below separates upstream progress at the latest upstream sync commit ([`c9a85725ef`](https://github.com/boykopovar/AnyPS5/commit/c9a85725efebe30d1c84a107f6f0c07886e1d55b), merged in `db08f435e7`) from the additional progress committed on [`aseel-707/AnyPS5:main`](https://github.com/aseel-707/AnyPS5), measured with [`tools/progress.py`](tools/progress.py) (`python3 -I tools/progress.py --json`):
 
 | Metric | Upstream (`boykopovar/AnyPS5` @ `c9a85725ef`) | Fork delta (`aseel-707/AnyPS5`) | Combined total (`aseel-707/AnyPS5:main`) |
 | --- | ---: | ---: | ---: |
-| PRX libraries | 20,487 / 40,074 (51.12%) | +9 functions (+0.03%) | 20,496 / 40,074 (51.15%) |
+| PRX libraries | 20,487 / 40,074 (51.12%) | +10 functions (+0.03%) | 20,497 / 40,074 (51.15%) |
 | Shaders (RDNA2 opcodes) | 1,166 / 1,166 (100.00%) | +0 (+0.00%) | 1,166 / 1,166 (100.00%) |
-| Combined (PRX + shaders) | 21,653 / 41,240 (52.50%) | +9 functions (+0.03%) | 21,662 / 41,240 (52.53%) |
-| 100%-complete PRX modules | 92 / 349 non-empty (414 total) | +0 newly 100% | 92 / 349 non-empty (414 total) |
+| Combined (PRX + shaders) | 21,653 / 41,240 (52.50%) | +10 functions (+0.03%) | 21,663 / 41,240 (52.53%) |
+| 100%-complete PRX modules | 92 / 349 non-empty (414 total) | +1 newly 100% | 93 / 349 non-empty (414 total) |
 
-- **Fork function delta on `main`**: +9 implemented exports in [`libc`](core/libs/prx/libc) (2,048 / 2,060 [99.42%] → 2,057 / 2,060 [99.85%]).
+- **Fork function delta on `main`**: +9 implemented exports in [`libc`](core/libs/prx/libc) (2,048 / 2,060 [99.42%] → 2,057 / 2,060 [99.85%]) and +1 implemented export in [`libSceHidControl`](core/libs/prx/libSceHidControl) (81 / 82 [98.78%] → 82 / 82 [100.00%], now 100% complete).
 - **Shader ISA reference forms**: 1,460 / 1,460 (100.00%) AMD RDNA 2 reference forms decoded and translated; 1,484 / 1,560 (95.13%) LLVM `gfx1013` reference forms decoded and translated (unchanged from upstream `c9a85725ef`).
 - **Refreshing these numbers**:
 
