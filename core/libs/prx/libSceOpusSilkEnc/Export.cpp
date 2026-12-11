@@ -2,12 +2,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceAjmi/include/InventoryExports.hpp"
 #include "prx/libSceOpusCeltEnc/include/OpusEncoder.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 #include "prx/libc/include/General.hpp"
 
 namespace {
@@ -57,7 +59,8 @@ constexpr std::uint32_t requestErrorOffset = 0x07u;
 constexpr std::uint32_t priorityErrorOffset = 0x14u;
 constexpr std::uint32_t lowestPriority = 20u;
 constexpr std::uint32_t highestPriority = 100u;
-constexpr std::uint32_t infiniteTimeout = 0xFFFFFFFFu;
+constexpr int maxSilkFrameSize = 2880;
+constexpr int maxHostPacketBytes = 65536;
 constexpr std::uint32_t firstRequest = 4000u;
 constexpr std::uint32_t requestCount = 32u;
 constexpr std::array<int, 4> otherRequests{-2, -1, 11002, 11003};
@@ -124,6 +127,48 @@ int priorityEncodeFloatCheck(OpusSilkEncoder* state, const float* samples, int f
     return 0;
 }
 
+template <typename TSample>
+void copyGuestSamples(const TSample* samples, std::size_t sampleCount, std::vector<TSample>& destination) {
+    destination.resize(sampleCount);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination.data(), samples, sampleCount * sizeof(TSample));
+    errno = savedErrno;
+    if (!copied) throw std::runtime_error("OpusSilkEnc: unreadable samples");
+}
+
+void requireGuestDataWritable(std::uint8_t* data, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(data, bytes);
+    errno = savedErrno;
+    if (!writable) throw std::runtime_error("OpusSilkEnc: unwritable data");
+}
+
+void copyGuestDataOut(std::uint8_t* data, const std::uint8_t* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(data, source, bytes);
+    errno = savedErrno;
+    if (!copied) throw std::runtime_error("OpusSilkEnc: unwritable data");
+}
+
+template <typename TSample, typename TEncode>
+int encodeWithGuestBuffers(OpusSilkEncoder* state, const TSample* samples, int frameSize, std::uint8_t* data, int maxDataBytes, TEncode encode) {
+    if (frameSize <= 0 || frameSize > maxSilkFrameSize) return encode(state, samples, frameSize, data, maxDataBytes);
+    const std::uint32_t channels = guestStateWord(state, codes.stateChannelsOffset);
+    if (channels != 1u && channels != 2u) throw std::runtime_error("OpusSilkEnc: invalid channel count in state");
+    if (maxDataBytes > 0) requireGuestDataWritable(data, 1u);
+    std::vector<TSample> hostSamples;
+    copyGuestSamples(samples, static_cast<std::size_t>(frameSize) * static_cast<std::size_t>(channels), hostSamples);
+    if (maxDataBytes < 0) {
+        std::uint8_t dummy = 0;
+        return encode(state, hostSamples.data(), frameSize, &dummy, maxDataBytes);
+    }
+    const int hostCapacity = std::min(maxDataBytes, maxHostPacketBytes);
+    std::vector<std::uint8_t> hostPacket(static_cast<std::size_t>(hostCapacity));
+    const int bytes = encode(state, hostSamples.data(), frameSize, hostPacket.data(), hostCapacity);
+    if (bytes > 0) copyGuestDataOut(data, hostPacket.data(), static_cast<std::size_t>(bytes));
+    return bytes;
+}
+
 } // namespace
 
 extern "C" {
@@ -187,17 +232,21 @@ int APS5_VABI sceOpusSilkEncEncodeFloatWithPriority(OpusSilkEncoder* state, cons
 }
 
 int APS5_VABI sceOpusSilkEncEncodeWithPriorityAndTimeout(OpusSilkEncoder* state, const std::int16_t* samples, int frameSize, std::uint8_t* data, int maxDataBytes, std::uint32_t priority, std::uint32_t timeout, std::uint32_t* batchId) {
+    (void)timeout;
     (void)batchId;
     if (const int result = priorityEncodeError(state, samples, frameSize, data, maxDataBytes, priority); result != 0) return result;
-    if (timeout != infiniteTimeout) NotImplemented_nid_no_patch(__func__);
-    return library.Encode(state, samples, frameSize, data, maxDataBytes);
+    return encodeWithGuestBuffers(state, samples, frameSize, data, maxDataBytes, [](OpusSilkEncoder* encoder, const std::int16_t* pcm, int count, std::uint8_t* out, int outCapacity) {
+        return library.Encode(encoder, pcm, count, out, outCapacity);
+    });
 }
 
 int APS5_VABI sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(OpusSilkEncoder* state, const float* samples, int frameSize, std::uint8_t* data, int maxDataBytes, std::uint32_t priority, std::uint32_t timeout, std::uint32_t* batchId) {
+    (void)timeout;
     (void)batchId;
     if (const int result = priorityEncodeFloatCheck(state, samples, frameSize, data, maxDataBytes, priority); result != 0) return result;
-    if (timeout != infiniteTimeout) NotImplemented_nid_no_patch(__func__);
-    return library.EncodeFloat(state, samples, frameSize, data, maxDataBytes);
+    return encodeWithGuestBuffers(state, samples, frameSize, data, maxDataBytes, [](OpusSilkEncoder* encoder, const float* pcm, int count, std::uint8_t* out, int outCapacity) {
+        return library.EncodeFloat(encoder, pcm, count, out, outCapacity);
+    });
 }
 
 int APS5_VABI sceOpusSilkEncGetAjmContext(const OpusSilkEncoder* state, std::uint32_t* context) {
