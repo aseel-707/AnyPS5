@@ -1253,3 +1253,137 @@ extern "C" {
     LibcException::ThrowFilesystemError(LibcException::SceV2FilesystemError, message, path1, path2, code);
 }
 }
+
+namespace LibcException::Libcxx {
+struct FilesystemErrorStorage {
+    String path1;
+    String path2;
+    String what;
+};
+static_assert(sizeof(FilesystemErrorStorage) == 72);
+static_assert(offsetof(FilesystemErrorStorage, path1) == 0);
+static_assert(offsetof(FilesystemErrorStorage, path2) == 24);
+static_assert(offsetof(FilesystemErrorStorage, what) == 48);
+
+struct FilesystemErrorControl {
+    const void* const* vtable;
+    std::int64_t sharedOwners;
+    std::int64_t weakOwners;
+    FilesystemErrorStorage storage;
+};
+static_assert(offsetof(FilesystemErrorControl, sharedOwners) == 8);
+static_assert(offsetof(FilesystemErrorControl, weakOwners) == 16);
+
+struct FilesystemErrorObject {
+    LibcxxSystemErrorObject base;
+    FilesystemErrorStorage* storage;
+    FilesystemErrorControl* control;
+};
+static_assert(sizeof(FilesystemErrorObject) == 48);
+static_assert(offsetof(FilesystemErrorObject, storage) == 32);
+static_assert(offsetof(FilesystemErrorObject, control) == 40);
+
+static void APS5_VABI DestroyControl_nid_no_patch(FilesystemErrorControl*) noexcept {}
+static void APS5_VABI DeleteControl_nid_no_patch(FilesystemErrorControl* self) noexcept { delete self; }
+static void APS5_VABI ControlZeroShared_nid_no_patch(FilesystemErrorControl* self) noexcept {
+    if (!self) return;
+    ReleaseString(self->storage.what);
+    ReleaseString(self->storage.path2);
+    ReleaseString(self->storage.path1);
+    self->storage = {};
+}
+static const void* APS5_VABI ControlGetDeleter_nid_no_patch(const FilesystemErrorControl*, const void*) noexcept {
+    return nullptr;
+}
+static void APS5_VABI ControlZeroSharedWeak_nid_no_patch(FilesystemErrorControl* self) noexcept {
+    delete self;
+}
+
+const TypeRecord FilesystemErrorControlType {
+    SingleTypeVtable + 2, "NSt3__120__shared_ptr_emplaceINS_4__fs10filesystem16filesystem_error9__storageENS_9allocatorIS4_EEEE", nullptr
+};
+const void* const FilesystemErrorControlVtable[] {
+    nullptr, &FilesystemErrorControlType,
+    reinterpret_cast<const void*>(DestroyControl_nid_no_patch),
+    reinterpret_cast<const void*>(DeleteControl_nid_no_patch),
+    reinterpret_cast<const void*>(ControlZeroShared_nid_no_patch),
+    reinterpret_cast<const void*>(ControlGetDeleter_nid_no_patch),
+    reinterpret_cast<const void*>(ControlZeroSharedWeak_nid_no_patch),
+};
+
+static void ReleaseFilesystemErrorControl(FilesystemErrorControl* control) noexcept {
+    if (!control) return;
+    if (std::atomic_ref<std::int64_t>(control->sharedOwners).fetch_sub(1, std::memory_order_acq_rel) == 0) {
+        ControlZeroShared_nid_no_patch(control);
+        if (std::atomic_ref<std::int64_t>(control->weakOwners).fetch_sub(1, std::memory_order_acq_rel) == 0) {
+            ControlZeroSharedWeak_nid_no_patch(control);
+        }
+    }
+}
+
+static void DestroyLibcxxFilesystemError(ExceptionObject* object) noexcept {
+    auto* error = reinterpret_cast<FilesystemErrorObject*>(object);
+    ReleaseFilesystemErrorControl(error->control);
+    error->storage = nullptr;
+    error->control = nullptr;
+    DestroyMessage(object);
+}
+static void APS5_VABI GuestDestroyLibcxxFilesystemError_nid_no_patch(ExceptionObject* object) {
+    DestroyLibcxxFilesystemError(object);
+}
+static void APS5_VABI GuestDeleteLibcxxFilesystemError_nid_no_patch(ExceptionObject* object) {
+    DestroyLibcxxFilesystemError(object);
+    std::free(object);
+}
+static void APS5_VABI DestroyThrownLibcxxFilesystemError_nid_no_patch(void* object) {
+    DestroyLibcxxFilesystemError(static_cast<ExceptionObject*>(object));
+}
+
+const TypeRecord FilesystemErrorType {
+    SingleTypeVtable + 2, "NSt3__14__fs10filesystem16filesystem_errorE", &_ZTINSt3__112system_errorE_nid_postfix
+};
+const ExceptionVtable FilesystemErrorVtable {
+    0, &FilesystemErrorType, GuestDestroyLibcxxFilesystemError_nid_no_patch,
+    GuestDeleteLibcxxFilesystemError_nid_no_patch, GuestMessageWhat_nid_no_patch
+};
+}
+
+extern "C" [[noreturn]] void LibcExceptionThrowLibcxxFilesystemError_nid_no_patch(
+    const char* what, const char* path1, std::size_t path1Length, int errorNumber) {
+    const LibcException::LibcxxErrorCode code {errorNumber, 0, &LibcException::Libcxx::GenericCategory};
+    const std::string detail = what != nullptr ? std::string(what) : std::string();
+    const std::string pathText(path1 != nullptr ? path1 : "", path1 != nullptr ? path1Length : 0);
+    std::string formatted = "filesystem error: ";
+    formatted += detail;
+    formatted += ": ";
+    formatted += LibcException::Libcxx::CodeMessage(code);
+    if (!pathText.empty()) {
+        formatted += " [\"";
+        formatted += pathText;
+        formatted += "\"]";
+    }
+    auto* object = static_cast<LibcException::Libcxx::FilesystemErrorObject*>(
+        __cxa_allocate_exception_nid_postfix(sizeof(LibcException::Libcxx::FilesystemErrorObject)));
+    *object = {};
+    try {
+        auto* control = new LibcException::Libcxx::FilesystemErrorControl {
+            LibcException::Libcxx::FilesystemErrorControlVtable + 2, 0, 0, {}
+        };
+        object->storage = &control->storage;
+        object->control = control;
+        LibcException::Libcxx::FillString(&control->storage.path1, pathText);
+        LibcException::Libcxx::FillString(&control->storage.path2, std::string());
+        LibcException::Libcxx::FillString(&control->storage.what, formatted);
+        LibcException::Construct(&object->base.base, LibcException::Libcxx::FilesystemErrorVtable, formatted.c_str());
+        object->base.code = code;
+    } catch (...) {
+        LibcException::Libcxx::DestroyLibcxxFilesystemError(&object->base.base);
+        __cxa_free_exception_nid_postfix(object);
+        throw;
+    }
+    __cxa_throw_nid_postfix(
+        object,
+        reinterpret_cast<std::type_info*>(const_cast<LibcException::TypeRecord*>(&LibcException::Libcxx::FilesystemErrorType)),
+        reinterpret_cast<decltype(LibcException::Header::destructor)>(
+            LibcException::Libcxx::DestroyThrownLibcxxFilesystemError_nid_no_patch));
+}

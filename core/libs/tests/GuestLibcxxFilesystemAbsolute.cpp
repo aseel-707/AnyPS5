@@ -22,8 +22,6 @@
 namespace {
 
 constexpr auto Absolute = _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix;
-constexpr char NotImplementedMessage[] =
-    "_ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix not implemented";
 constexpr char FaultMessage[] =
     "_ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix called with an input the console module faults on";
 
@@ -88,15 +86,51 @@ void RequireLong(const Descriptor& result, const std::string& expected, std::uin
     _ZdlPv_nid_postfix(data);
 }
 
-void RequireNotImplemented(const Descriptor& path, ErrorCode* error, const char* failure) {
-    Descriptor result{};
-    try {
-        Absolute(&result, &path, error);
-    } catch (const std::runtime_error& thrown) {
-        Require(std::strcmp(thrown.what(), NotImplementedMessage) == 0, failure);
-        return;
+struct FilesystemErrorStorage {
+    Descriptor path1;
+    Descriptor path2;
+    Descriptor what;
+};
+
+struct FilesystemErrorObject {
+    const void* const* vtable;
+    const char* message;
+    ErrorCode code;
+    FilesystemErrorStorage* storage;
+    void* control;
+};
+
+std::string ReadDescriptor(const Descriptor& value) {
+    if ((value[0] & 1u) == 0u) {
+        return std::string(reinterpret_cast<const char*>(value.data() + 1), value[0] >> 1u);
     }
-    Require(false, failure);
+    std::uint64_t size = 0;
+    const char* data = nullptr;
+    std::memcpy(&size, value.data() + 8, sizeof(size));
+    std::memcpy(&data, value.data() + 16, sizeof(data));
+    Require(data != nullptr, "long descriptor had null data");
+    return std::string(data, size);
+}
+
+void RequireFilesystemError(const Descriptor& path, const std::string& expectedPath, int expectedErrno, const char* failure) {
+    Descriptor result{};
+    bool caught = false;
+    try {
+        Absolute(&result, &path, nullptr);
+    } catch (const std::exception& thrown) {
+        caught = true;
+        const auto* object = reinterpret_cast<const FilesystemErrorObject*>(&thrown);
+        const auto* type = static_cast<const LibcException::TypeRecord*>(object->vtable[-1]);
+        Require(std::strcmp(type->name, "NSt3__14__fs10filesystem16filesystem_errorE") == 0, failure);
+        Require(object->code.value == expectedErrno && object->code.category == _ZNSt3__116generic_categoryEv_nid_postfix(), failure);
+        Require(object->storage != nullptr && object->control != nullptr, failure);
+        Require(ReadDescriptor(object->storage->path1) == expectedPath, failure);
+        Require(ReadDescriptor(object->storage->path2).empty(), failure);
+        const std::string whatText = thrown.what();
+        Require(whatText.find("in absolute") != std::string::npos, failure);
+        if (!expectedPath.empty()) Require(whatText.find(expectedPath) != std::string::npos, failure);
+    }
+    Require(caught, failure);
 }
 
 Descriptor CallWithError(const Descriptor& path, ErrorCode& error) {
@@ -223,7 +257,10 @@ int main() {
             "a failing getcwd did not report ENOENT in generic_category");
     RequireShort(CallWithError(Short("/y"), code), "/y", "absolute path must not need the current directory with an error_code");
     RequireCleared(code, "absolute path after a failing getcwd did not clear the error_code");
-    RequireNotImplemented(Short("x"), nullptr, "a failing getcwd must throw");
+    RequireFilesystemError(Short("x"), "x", 2, "a failing getcwd without error_code must throw libc++ filesystem_error");
+    const std::string longRelative(40, 'r');
+    RequireFilesystemError(Long(storage, longRelative), longRelative, 2,
+                           "a failing getcwd with a long relative path must preserve path1 in filesystem_error");
     RequireShort(Call(Short("/x")), "/x", "absolute path must not need the current directory");
 
     ChangeDirectory("/");

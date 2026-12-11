@@ -1,5 +1,7 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 extern "C" {
@@ -134,13 +137,56 @@ void RequireBadCast(const GuestLibcxxLocale& locale, GuestLocale::LibcxxLocaleId
     REQUIRE(caught);
 }
 
-void RequireUnprovided(const GuestLibcxxLocale& locale, GuestLocale::LibcxxLocaleId& id) {
-    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
-    bool caught = false;
-    try { UseFacet(locale, id); }
-    catch (const std::runtime_error&) { caught = true; }
-    REQUIRE(caught);
-    REQUIRE(NotImplementedCalls_nid_no_patch() == before + 1);
+std::string ReadGuestString(const GuestLibcxxString& value, bool freeLong) {
+    if ((value.bytes[0] & 1u) == 0) {
+        const std::size_t size = value.bytes[0] >> 1u;
+        REQUIRE(size <= 22);
+        REQUIRE(value.bytes[1 + size] == 0);
+        return std::string(reinterpret_cast<const char*>(value.bytes.data() + 1), size);
+    }
+    std::uint64_t flags = 0;
+    std::uint64_t size = 0;
+    char* data = nullptr;
+    std::memcpy(&flags, value.bytes.data(), sizeof(flags));
+    std::memcpy(&size, value.bytes.data() + 8, sizeof(size));
+    std::memcpy(&data, value.bytes.data() + 16, sizeof(data));
+    REQUIRE(data != nullptr && data[size] == '\0');
+    std::string result(data, size);
+    if (freeLong) _ZdlPv_nid_postfix(data);
+    return result;
+}
+
+std::u16string ReadGuestWideString(const GuestLibcxxString& value, bool freeLong) {
+    std::uint16_t header = 0;
+    std::memcpy(&header, value.bytes.data(), sizeof(header));
+    if ((header & 1u) == 0) {
+        const std::size_t size = header >> 1u;
+        REQUIRE(size <= 10);
+        std::u16string result(size, u'\0');
+        std::memcpy(result.data(), value.bytes.data() + 2, size * sizeof(std::uint16_t));
+        std::uint16_t terminator = 1;
+        std::memcpy(&terminator, value.bytes.data() + 2 + size * sizeof(std::uint16_t), sizeof(terminator));
+        REQUIRE(terminator == 0);
+        return result;
+    }
+    std::uint64_t flags = 0;
+    std::uint64_t size = 0;
+    std::uint16_t* data = nullptr;
+    std::memcpy(&flags, value.bytes.data(), sizeof(flags));
+    std::memcpy(&size, value.bytes.data() + 8, sizeof(size));
+    std::memcpy(&data, value.bytes.data() + 16, sizeof(data));
+    REQUIRE(data != nullptr && data[size] == 0);
+    std::u16string result(reinterpret_cast<const char16_t*>(data), size);
+    if (freeLong) _ZdlPv_nid_postfix(data);
+    return result;
+}
+
+GuestLibcxxString MakeShortGuestString(std::string_view text) {
+    REQUIRE(text.size() <= 22);
+    GuestLibcxxString result{};
+    result.bytes[0] = static_cast<unsigned char>(text.size() << 1u);
+    std::memcpy(result.bytes.data() + 1, text.data(), text.size());
+    return result;
 }
 
 template<typename TCall>
@@ -176,13 +222,11 @@ void CheckClassic() {
     REQUIRE(Equal(classic, classic));
     for (GuestLocale::LibcxxLocaleId* id : classicIds) {
         REQUIRE(HasFacet(classic, *id));
+        const auto* const facet = UseFacet(classic, *id);
+        REQUIRE(facet != nullptr && facet->vtable != nullptr);
         if (id == &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix) {
-            const auto* const facet = UseFacet(classic, *id);
-            REQUIRE(facet != nullptr);
             const auto* const type = reinterpret_cast<const void* const*>(facet->vtable)[-1];
             REQUIRE(type == &_ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix);
-        } else {
-            RequireUnprovided(classic, *id);
         }
     }
     REQUIRE(!HasFacet(classic, guestFacetId));
@@ -328,7 +372,7 @@ void CheckStandardSlotReplacement() {
     GuestLibcxxLocale installed = Install(Classic(), &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(&ctypeId));
     REQUIRE(UseFacet(installed, ctypeId) == &facet);
     REQUIRE(UseFacet(Classic(), ctypeId) == classicFacet);
-    RequireUnprovided(installed, _ZNSt3__18numpunctIcE2idE_nid_postfix);
+    REQUIRE(UseFacet(installed, _ZNSt3__18numpunctIcE2idE_nid_postfix) == UseFacet(Classic(), _ZNSt3__18numpunctIcE2idE_nid_postfix));
     const int before = zeroSharedCalls;
     Destroy(installed);
     REQUIRE(zeroSharedCalls == before + 1 && zeroSharedFacet == &facet);
@@ -439,11 +483,205 @@ void CheckInvalid() {
     REQUIRE(facet.sharedOwners == -1);
 }
 
+struct GuestUtf32CodecvtVtable {
+    GuestLocale::LibcxxFacetVtable facet;
+    int (APS5_VABI *out)(const GuestLibcxxFacet*, void*, const char32_t*, const char32_t*, const char32_t**, char*, char*, char**);
+    int (APS5_VABI *in)(const GuestLibcxxFacet*, void*, const char*, const char*, const char**, char32_t*, char32_t*, char32_t**);
+    int (APS5_VABI *unshift)(const GuestLibcxxFacet*, void*, char*, char*, char**);
+    int (APS5_VABI *encoding)(const GuestLibcxxFacet*);
+    bool (APS5_VABI *alwaysNoconv)(const GuestLibcxxFacet*);
+    int (APS5_VABI *length)(const GuestLibcxxFacet*, void*, const char*, const char*, std::size_t);
+    int (APS5_VABI *maxLength)(const GuestLibcxxFacet*);
+};
+
+struct GuestCollateCharVtable {
+    GuestLocale::LibcxxFacetVtable facet;
+    int (APS5_VABI *compare)(const GuestLibcxxFacet*, const char*, const char*, const char*, const char*);
+    void* (APS5_VABI *transform)(void*, const GuestLibcxxFacet*, const char*, const char*);
+    std::int64_t (APS5_VABI *hash)(const GuestLibcxxFacet*, const char*, const char*);
+};
+
+struct GuestMessagesCharVtable {
+    GuestLocale::LibcxxFacetVtable facet;
+    std::int64_t (APS5_VABI *open)(const GuestLibcxxFacet*, const void*, const GuestLibcxxLocale*);
+    void* (APS5_VABI *get)(void*, const GuestLibcxxFacet*, std::int64_t, int, int, const void*);
+    void (APS5_VABI *close)(const GuestLibcxxFacet*, std::int64_t);
+};
+
+struct GuestNumpunctCharVtable {
+    GuestLocale::LibcxxFacetVtable facet;
+    char (APS5_VABI *decimalPoint)(const GuestLibcxxFacet*);
+    char (APS5_VABI *thousandsSep)(const GuestLibcxxFacet*);
+    void* (APS5_VABI *grouping)(void*, const GuestLibcxxFacet*);
+    void* (APS5_VABI *truename)(void*, const GuestLibcxxFacet*);
+    void* (APS5_VABI *falsename)(void*, const GuestLibcxxFacet*);
+};
+
+struct GuestNumpunctWideVtable {
+    GuestLocale::LibcxxFacetVtable facet;
+    std::uint16_t (APS5_VABI *decimalPoint)(const GuestLibcxxFacet*);
+    std::uint16_t (APS5_VABI *thousandsSep)(const GuestLibcxxFacet*);
+    void* (APS5_VABI *grouping)(void*, const GuestLibcxxFacet*);
+    void* (APS5_VABI *truename)(void*, const GuestLibcxxFacet*);
+    void* (APS5_VABI *falsename)(void*, const GuestLibcxxFacet*);
+};
+
+struct GuestTimePutCharVtable {
+    GuestLocale::LibcxxFacetVtable facet;
+    LibcxxStreambuf* (APS5_VABI *doPut)(const GuestLibcxxFacet*, LibcxxStreambuf*, void*, char, const GuestTm*, char, char);
+};
+
+void CheckClassicUtf32Codecvt() {
+    auto* facet = UseFacet(Classic(), _ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix);
+    REQUIRE(std::strcmp(TypeName(facet), "NSt3__17codecvtIDic11__mbstate_tEE") == 0);
+    GuestUtf32CodecvtVtable methods{};
+    std::memcpy(&methods, facet->vtable, sizeof(methods));
+    REQUIRE(methods.encoding(facet) == 0);
+    REQUIRE(!methods.alwaysNoconv(facet));
+    REQUIRE(methods.maxLength(facet) == 4);
+
+    std::uint64_t state = 0;
+    const std::array<char32_t, 4> codepoints{U'A', U'\u00E9', U'\u2603', U'\U0001F600'};
+    std::array<char, 16> utf8{};
+    const char32_t* fromNext = nullptr;
+    char* toNext = nullptr;
+    REQUIRE(methods.out(facet, &state, codepoints.data(), codepoints.data() + codepoints.size(), &fromNext,
+                        utf8.data(), utf8.data() + utf8.size(), &toNext) == 0);
+    REQUIRE(fromNext == codepoints.data() + codepoints.size());
+    const std::size_t utf8Len = static_cast<std::size_t>(toNext - utf8.data());
+    REQUIRE(utf8Len == 10);
+    REQUIRE(std::memcmp(utf8.data(), "A\xC3\xA9\xE2\x98\x83\xF0\x9F\x98\x80", 10) == 0);
+
+    std::array<char32_t, 4> decoded{};
+    const char* inNext = nullptr;
+    char32_t* outNext = nullptr;
+    REQUIRE(methods.in(facet, &state, utf8.data(), utf8.data() + utf8Len, &inNext,
+                       decoded.data(), decoded.data() + decoded.size(), &outNext) == 0);
+    REQUIRE(inNext == utf8.data() + utf8Len && outNext == decoded.data() + decoded.size());
+    REQUIRE(decoded == codepoints);
+
+    REQUIRE(methods.length(facet, &state, utf8.data(), utf8.data() + utf8Len, 2) == 3);
+    REQUIRE(methods.length(facet, &state, utf8.data(), utf8.data() + utf8Len, 10) == 10);
+
+    REQUIRE(methods.in(facet, &state, utf8.data(), utf8.data() + 9, &inNext,
+                       decoded.data(), decoded.data() + decoded.size(), &outNext) == 1);
+    REQUIRE(inNext == utf8.data() + 6 && outNext == decoded.data() + 3);
+
+    const std::array<char, 2> badUtf8{static_cast<char>(0xC0), static_cast<char>(0xAF)};
+    REQUIRE(methods.in(facet, &state, badUtf8.data(), badUtf8.data() + badUtf8.size(), &inNext,
+                       decoded.data(), decoded.data() + decoded.size(), &outNext) == 2);
+    REQUIRE(inNext == badUtf8.data() && outNext == decoded.data());
+
+    const std::array<char32_t, 1> surrogate{static_cast<char32_t>(0xD800u)};
+    REQUIRE(methods.out(facet, &state, surrogate.data(), surrogate.data() + 1, &fromNext,
+                        utf8.data(), utf8.data() + utf8.size(), &toNext) == 2);
+    REQUIRE(fromNext == surrogate.data() && toNext == utf8.data());
+
+    REQUIRE(methods.out(facet, &state, codepoints.data(), codepoints.data() + codepoints.size(), &fromNext,
+                        utf8.data(), utf8.data() + 2, &toNext) == 1);
+    REQUIRE(fromNext == codepoints.data() + 1 && toNext == utf8.data() + 1);
+
+    char* unshiftNext = nullptr;
+    REQUIRE(methods.unshift(facet, &state, utf8.data(), utf8.data() + utf8.size(), &unshiftNext) == 3);
+    REQUIRE(unshiftNext == utf8.data());
+}
+
+void CheckClassicCollateAndMessages() {
+    auto* collate = UseFacet(Classic(), _ZNSt3__17collateIcE2idE_nid_postfix);
+    REQUIRE(std::strcmp(TypeName(collate), "NSt3__17collateIcEE") == 0);
+    GuestCollateCharVtable collateMethods{};
+    std::memcpy(&collateMethods, collate->vtable, sizeof(collateMethods));
+    const char alpha[] = "alpha";
+    const char beta[] = "beta";
+    REQUIRE(collateMethods.compare(collate, alpha, alpha + 5, alpha, alpha + 5) == 0);
+    REQUIRE(collateMethods.compare(collate, alpha, alpha + 5, beta, beta + 4) < 0);
+    REQUIRE(collateMethods.compare(collate, beta, beta + 4, alpha, alpha + 5) > 0);
+    REQUIRE(collateMethods.compare(collate, alpha, alpha + 3, alpha, alpha + 5) < 0);
+
+    GuestLibcxxString transformed{};
+    REQUIRE(collateMethods.transform(&transformed, collate, alpha, alpha + 5) == &transformed);
+    REQUIRE(ReadGuestString(transformed, true) == "alpha");
+    const std::string longText(40, 'z');
+    REQUIRE(collateMethods.transform(&transformed, collate, longText.data(), longText.data() + longText.size()) == &transformed);
+    REQUIRE(ReadGuestString(transformed, true) == longText);
+    REQUIRE(collateMethods.hash(collate, alpha, alpha + 5) == collateMethods.hash(collate, alpha, alpha + 5));
+    REQUIRE(collateMethods.hash(collate, alpha, alpha + 5) != collateMethods.hash(collate, beta, beta + 4));
+
+    auto* messages = UseFacet(Classic(), _ZNSt3__18messagesIcE2idE_nid_postfix);
+    REQUIRE(std::strcmp(TypeName(messages), "NSt3__18messagesIcEE") == 0);
+    GuestMessagesCharVtable messagesMethods{};
+    std::memcpy(&messagesMethods, messages->vtable, sizeof(messagesMethods));
+    const GuestLibcxxString catalogName = MakeShortGuestString("default");
+    REQUIRE(messagesMethods.open(messages, &catalogName, &Classic()) == -1);
+    const GuestLibcxxString fallback = MakeShortGuestString("fallback");
+    GuestLibcxxString messageResult{};
+    REQUIRE(messagesMethods.get(&messageResult, messages, -1, 0, 1, &fallback) == &messageResult);
+    REQUIRE(ReadGuestString(messageResult, true) == "fallback");
+    messagesMethods.close(messages, -1);
+}
+
+void CheckClassicNumpunct() {
+    auto* narrow = UseFacet(Classic(), _ZNSt3__18numpunctIcE2idE_nid_postfix);
+    REQUIRE(std::strcmp(TypeName(narrow), "NSt3__18numpunctIcEE") == 0);
+    GuestNumpunctCharVtable narrowMethods{};
+    std::memcpy(&narrowMethods, narrow->vtable, sizeof(narrowMethods));
+    REQUIRE(narrowMethods.decimalPoint(narrow) == '.');
+    REQUIRE(narrowMethods.thousandsSep(narrow) == ',');
+    GuestLibcxxString text{};
+    REQUIRE(narrowMethods.grouping(&text, narrow) == &text && ReadGuestString(text, true).empty());
+    REQUIRE(narrowMethods.truename(&text, narrow) == &text && ReadGuestString(text, true) == "true");
+    REQUIRE(narrowMethods.falsename(&text, narrow) == &text && ReadGuestString(text, true) == "false");
+
+    auto* wide = UseFacet(Classic(), _ZNSt3__18numpunctIwE2idE_nid_postfix);
+    REQUIRE(std::strcmp(TypeName(wide), "NSt3__18numpunctIwEE") == 0);
+    GuestNumpunctWideVtable wideMethods{};
+    std::memcpy(&wideMethods, wide->vtable, sizeof(wideMethods));
+    REQUIRE(wideMethods.decimalPoint(wide) == u'.');
+    REQUIRE(wideMethods.thousandsSep(wide) == u',');
+    REQUIRE(wideMethods.grouping(&text, wide) == &text && ReadGuestString(text, true).empty());
+    REQUIRE(wideMethods.truename(&text, wide) == &text && ReadGuestWideString(text, true) == u"true");
+    REQUIRE(wideMethods.falsename(&text, wide) == &text && ReadGuestWideString(text, true) == u"false");
+}
+
+int APS5_VABI RejectOverflow(LibcxxStreambuf*, int) { return -1; }
+
+void CheckClassicTimePut() {
+    auto* timePut = UseFacet(Classic(), _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
+    REQUIRE(std::strcmp(TypeName(timePut), "NSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEEE") == 0);
+    GuestTimePutCharVtable methods{};
+    std::memcpy(&methods, timePut->vtable, sizeof(methods));
+
+    LibcxxStreambufVtable bufVtable{};
+    bufVtable.overflow = RejectOverflow;
+    std::array<char, 64> storage{};
+    LibcxxStreambuf stream{&bufVtable, nullptr, nullptr, nullptr, nullptr, storage.data(), storage.data(), storage.data() + storage.size()};
+    GuestTm tm{};
+    tm.tm_year = 126;
+    tm.tm_mon = 11;
+    tm.tm_mday = 11;
+    tm.tm_hour = 9;
+    tm.tm_min = 5;
+    tm.tm_sec = 7;
+    REQUIRE(methods.doPut(timePut, &stream, nullptr, ' ', &tm, 'Y', '\0') == &stream);
+    REQUIRE(std::string_view(storage.data(), static_cast<std::size_t>(stream.putCurrent - storage.data())) == "2026");
+
+    LibcxxStreambuf full{&bufVtable, nullptr, nullptr, nullptr, nullptr, storage.data(), storage.data() + 2, storage.data() + 2};
+    REQUIRE(methods.doPut(timePut, &full, nullptr, ' ', &tm, 'Y', '\0') == nullptr);
+    REQUIRE(methods.doPut(timePut, nullptr, nullptr, ' ', &tm, 'Y', '\0') == nullptr);
+    RequireInvalid([&] { methods.doPut(timePut, &stream, nullptr, ' ', nullptr, 'Y', '\0'); });
+}
+
 }
 
 int main() {
+    const std::array<void*, 10> heap{};
+    ApplicationHeapRegister_nid_no_patch(heap.data());
     CheckClassic();
     CheckClassicCtype();
+    CheckClassicUtf32Codecvt();
+    CheckClassicCollateAndMessages();
+    CheckClassicNumpunct();
+    CheckClassicTimePut();
     CheckDefaultCopyAssign();
     CheckInstalledFacet();
     CheckStandardSlotReplacement();
