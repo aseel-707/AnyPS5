@@ -652,6 +652,12 @@ public:
     }
 
     bool SwitchToReadingUnlocked() {
+        if (directory && pushedBack == 0) {
+            errno = EISDIR;
+            guestError = true;
+            SyncUnlockedStatus();
+            return false;
+        }
 #ifdef _WIN32
         constexpr long UcrtReading = 0x0001;
         constexpr long UcrtWriting = 0x0002;
