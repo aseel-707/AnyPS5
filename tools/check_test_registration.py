@@ -10,6 +10,13 @@ import symtable
 import sys
 from pathlib import Path
 
+for _candidate in (Path(__file__).resolve().parent, Path.cwd() / "tools", Path.cwd(), Path.cwd().parent):
+    if (_candidate / "cpp_lexer.py").is_file():
+        if str(_candidate) not in sys.path:
+            sys.path.insert(0, str(_candidate))
+        break
+from cpp_lexer import CPP_TOKEN, blank_span as _blank_span, scan_cpp
+
 TEST_OUTPUT = r"tests[\\/]"
 _TEST_EXEC_PATH = re.compile(rf"^{TEST_OUTPUT}(?:.*[\\/])?([^\\/]+)$")
 SCOPE_START = {"if", "foreach", "while", "function", "macro", "block"}
@@ -38,127 +45,8 @@ EXPORTED = re.compile(r"\bAPS5_VABI\s+[A-Za-z_]\w*\s*\([^;{}]*\)\s*(?:noexcept\s
 INCLUDED_SOURCE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+\.cpp)"', re.M)
 COMPILE_FLAG = re.compile(r"(?:^|\s)[-/]c(?:\s|$)")
 
-CPP_TOKEN = re.compile(
-    r'(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)'
-    r'|(?P<raw>(?:u8|u|U|L)?R"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)")'
-    r'|(?P<string>(?:u8|u|U|L)?"(?:\\[\s\S]|[^"\\])*")'
-    r"|(?P<char>(?:u8|u|U|L)?'(?:\\[\s\S]|[^'\\])*')"
-    r"|(?P<code>(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S)")
-_NON_CODE_TRIGGER = re.compile(r'//|/\*|"|\'')
-_RAW_BODY = re.compile(r'"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)"')
-_STRING_BODY = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
-_CHAR_BODY = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
-_CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
-_PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
-_STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
-_RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
-
-
-def _blank_span(span, fill=" "):
-    if "\n" not in span:
-        return fill * len(span)
-    return "\n".join(fill * len(line) for line in span.split("\n"))
-
-
-def _token_before(text, index, floor):
-    scan_start = index
-    while scan_start > floor and text[scan_start - 1] in _PRE_TOKEN_CHARS:
-        scan_start -= 1
-    if scan_start == index:
-        return None, None, index
-    last_start = index
-    last_token = None
-    for token in _CODE_TOKEN.finditer(text, scan_start):
-        if token.start() >= index:
-            break
-        if token.end() > index:
-            return token.start(), token.group(), token.end()
-        last_start = token.start()
-        last_token = token.group()
-        if token.end() == index:
-            return last_start, last_token, index
-    return None, None, index
-
-
 def cpp_source(text, keep_strings=False):
-    if "\\\n" in text:
-        text = text.replace("\\\n", "")
-    if "\\\r\n" in text:
-        text = text.replace("\\\r\n", "")
-    out = []
-    pos = 0
-    cursor = 0
-    floor = 0
-    no_block_close = False
-    length = len(text)
-    while cursor < length:
-        trigger = _NON_CODE_TRIGGER.search(text, cursor)
-        if trigger is None:
-            break
-        index = trigger.start()
-        token = trigger.group()
-        if token == "//":
-            end = text.find("\n", index + 2)
-            if end == -1:
-                end = length
-            out.append(text[pos:index])
-            out.append(" " * (end - index))
-            pos = cursor = floor = end
-        elif token == "/*":
-            if no_block_close:
-                cursor = floor = index + 2
-                continue
-            close = text.find("*/", index + 2)
-            if close == -1:
-                no_block_close = True
-                cursor = floor = index + 2
-                continue
-            end = close + 2
-            out.append(text[pos:index])
-            out.append(_blank_span(text[index:end]))
-            pos = cursor = floor = end
-        elif token == '"':
-            tok_start, tok_text, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            if tok_text in _RAW_PREFIXES:
-                raw_match = _RAW_BODY.match(text, index)
-                if raw_match is not None:
-                    end = raw_match.end()
-                    out.append(text[pos:tok_start])
-                    out.append(_blank_span(text[tok_start:end]))
-                    pos = cursor = floor = end
-                    continue
-            str_match = _STRING_BODY.match(text, index)
-            if str_match is not None:
-                start = tok_start if tok_text in _STRING_PREFIXES else index
-                end = str_match.end()
-                if not keep_strings:
-                    out.append(text[pos:start])
-                    out.append(_blank_span(text[start:end]))
-                    pos = end
-                cursor = floor = end
-            else:
-                cursor = floor = index + 1
-        else:
-            tok_start, tok_text, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            char_match = _CHAR_BODY.match(text, index)
-            if char_match is not None:
-                start = tok_start if tok_text in _STRING_PREFIXES else index
-                end = char_match.end()
-                out.append(text[pos:start])
-                out.append(_blank_span(text[start:end]))
-                pos = cursor = floor = end
-            else:
-                cursor = floor = index + 1
-    if not out:
-        return text
-    out.append(text[pos:])
-    return "".join(out)
+    return scan_cpp(text, blank_strings=not keep_strings, splice_continuations=True)
 
 
 def ninja(build):

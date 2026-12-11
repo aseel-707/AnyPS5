@@ -13,6 +13,10 @@ import re
 import sys
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from cpp_lexer import CODE_TOKEN, RAW_PREFIXES, STRING_PREFIXES, scan_cpp
 import import_audit
 import nid_names
 import progress
@@ -37,127 +41,12 @@ _SOURCE_SUFFIXES = frozenset((".cpp", ".c", ".cc", ".h", ".hpp", ".hh"))
 _TEST_DIRS = frozenset(("test", "tests"))
 _SPLICE_RE = re.compile(r"\\\r?\n")
 _NON_NEWLINE = re.compile(r"[^\n]")
-_NON_CODE_TRIGGER = re.compile(r'//|/\*|"|\'')
 _DIRECTIVE_TRIGGER = re.compile(r'^[ \t]*#|//|/\*|"|\'', re.M)
 _NON_DEFINE_TRIGGER = re.compile(r'^[ \t]*#(?![ \t]*define\b)|//|/\*|"|\'', re.M)
-_RAW_BODY = re.compile(r'"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)"')
-_STRING_BODY = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
-_CHAR_BODY = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
-_CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
-_PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
-_STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
-_RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
 _ASM_MACROS = tuple(sorted(nid_names.ASM_FUNCTION_MACROS))
 _DATA_NID_RE = re.compile(r"\b[A-Za-z_]\w*_nid_postfix\b")
 _WS_RE = re.compile(r"\s*")
 _DIRECT_INIT_WORDS = frozenset(("true", "false", "nullptr"))
-
-
-def _blank_span(span):
-    if "\n" not in span:
-        return " " * len(span)
-    return "\n".join(" " * len(line) for line in span.split("\n"))
-
-
-def _token_before(text, index, floor):
-    scan_start = index
-    while scan_start > floor and text[scan_start - 1] in _PRE_TOKEN_CHARS:
-        scan_start -= 1
-    if scan_start == index:
-        return None, None, index
-    last_start = index
-    last_token = None
-    for token in _CODE_TOKEN.finditer(text, scan_start):
-        if token.start() >= index:
-            break
-        if token.end() > index:
-            return token.start(), token.group(), token.end()
-        last_start = token.start()
-        last_token = token.group()
-        if token.end() == index:
-            return last_start, last_token, index
-    return None, None, index
-
-
-def _mask_fast(text, trigger_re):
-    out = []
-    pos = 0
-    cursor = 0
-    floor = 0
-    no_block_close = False
-    length = len(text)
-    while cursor < length:
-        trigger = trigger_re.search(text, cursor)
-        if trigger is None:
-            break
-        index = trigger.start()
-        token = trigger.group()
-        if token == "//":
-            end = text.find("\n", index + 2)
-            if end == -1:
-                end = length
-            out.append(text[pos:index])
-            out.append(" " * (end - index))
-            pos = cursor = floor = end
-        elif token == "/*":
-            if no_block_close:
-                cursor = floor = index + 2
-                continue
-            close = text.find("*/", index + 2)
-            if close == -1:
-                no_block_close = True
-                cursor = floor = index + 2
-                continue
-            end = close + 2
-            out.append(text[pos:index])
-            out.append(_blank_span(text[index:end]))
-            pos = cursor = floor = end
-        elif token == '"':
-            tok_start, tok_text, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            if tok_text in _RAW_PREFIXES:
-                raw_match = _RAW_BODY.match(text, index)
-                if raw_match is not None:
-                    end = raw_match.end()
-                    out.append(text[pos:tok_start])
-                    out.append(_blank_span(text[tok_start:end]))
-                    pos = cursor = floor = end
-                    continue
-            str_match = _STRING_BODY.match(text, index)
-            if str_match is not None:
-                start = tok_start if tok_text in _STRING_PREFIXES else index
-                end = str_match.end()
-                out.append(text[pos:start])
-                out.append(_blank_span(text[start:end]))
-                pos = cursor = floor = end
-            else:
-                cursor = floor = index + 1
-        elif token == "'":
-            tok_start, tok_text, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            char_match = _CHAR_BODY.match(text, index)
-            if char_match is not None:
-                start = tok_start if tok_text in _STRING_PREFIXES else index
-                end = char_match.end()
-                out.append(text[pos:start])
-                out.append(_blank_span(text[start:end]))
-                pos = cursor = floor = end
-            else:
-                cursor = floor = index + 1
-        else:
-            tail = DIRECTIVE_TAIL_RE.match(text, trigger.end())
-            end = tail.end() if tail is not None else trigger.end()
-            out.append(text[pos:index])
-            out.append(_blank_span(text[index:end]))
-            pos = cursor = floor = end
-    if not out:
-        return text
-    out.append(text[pos:])
-    return "".join(out)
 
 
 def is_mangled(name):
@@ -258,11 +147,11 @@ def parse_export_table(path):
 
 def mask_code(text, token=nid_names.CPP_TOKEN):
     if token is nid_names.CPP_TOKEN:
-        return _mask_fast(text, _NON_CODE_TRIGGER)
+        return scan_cpp(text)
     if token is DIRECTIVE_TOKEN:
-        return _mask_fast(text, _DIRECTIVE_TRIGGER)
+        return scan_cpp(text, trigger_re=_DIRECTIVE_TRIGGER, directive_tail_re=DIRECTIVE_TAIL_RE)
     if token is NON_DEFINE_DIRECTIVE_TOKEN:
-        return _mask_fast(text, _NON_DEFINE_TRIGGER)
+        return scan_cpp(text, trigger_re=_NON_DEFINE_TRIGGER, directive_tail_re=DIRECTIVE_TAIL_RE)
 
     def blank(match):
         if match.group("code") is not None:
@@ -345,7 +234,7 @@ def _macro_definitions_joined(joined_texts):
     for joined in joined_texts:
         if "#" not in joined or "define" not in joined or "APS5_VABI" not in joined:
             continue
-        masked = _mask_fast(joined, _NON_DEFINE_TRIGGER)
+        masked = scan_cpp(joined, trigger_re=_NON_DEFINE_TRIGGER, directive_tail_re=DIRECTIVE_TAIL_RE)
         for match in DEFINE.finditer(masked):
             macro, param, body = match.group(1), match.group(2), match.group(3)
             if "APS5_VABI" in body and any(definition.group(1) == param for definition in nid_names.DEFINITION.finditer(body)):
@@ -390,11 +279,11 @@ def _may_have_data_definition(joined):
         ch = joined[inner_pos]
         if ch in "+-!~(0123456789.\"'/#":
             return True
-        word_match = _CODE_TOKEN.match(joined, inner_pos)
+        word_match = CODE_TOKEN.match(joined, inner_pos)
         if word_match is None:
             return True
         word = word_match.group()
-        if word in _DIRECT_INIT_WORDS or (word in _RAW_PREFIXES or word in _STRING_PREFIXES):
+        if word in _DIRECT_INIT_WORDS or (word in RAW_PREFIXES or word in STRING_PREFIXES):
             return True
     return False
 
@@ -407,7 +296,7 @@ def collect_source_exports(texts):
     masked_cache = {}
     for index, ((_, text), joined) in enumerate(zip(texts, joined_texts)):
         if "APS5_VABI" in joined:
-            masked = mask_directives(_mask_fast(joined, _DIRECTIVE_TRIGGER))
+            masked = mask_directives(scan_cpp(joined, trigger_re=_DIRECTIVE_TRIGGER, directive_tail_re=DIRECTIVE_TAIL_RE))
             masked_cache[index] = masked
             for match in nid_names.DEFINITION.finditer(masked):
                 record_provided(provided, match.group(1))
@@ -428,7 +317,7 @@ def collect_source_exports(texts):
                 continue
             masked = masked_cache.get(index)
             if masked is None:
-                masked = mask_directives(_mask_fast(joined, _DIRECTIVE_TRIGGER))
+                masked = mask_directives(scan_cpp(joined, trigger_re=_DIRECTIVE_TRIGGER, directive_tail_re=DIRECTIVE_TAIL_RE))
                 masked_cache[index] = masked
             for match in call.finditer(masked):
                 symbol = match.group(1)
@@ -459,7 +348,7 @@ def _collect_provided_from_texts(module_dir, texts):
             joined = joined_lines(text)
             if "APS5_VABI" not in joined:
                 continue
-            for match in VABI.finditer(_mask_fast(joined, _NON_CODE_TRIGGER)):
+            for match in VABI.finditer(scan_cpp(joined)):
                 record_provided(declared, match.group(1))
         for owner in owners:
             shared = collect_source_exports(source_texts(module_dir.parent / owner))
@@ -487,7 +376,7 @@ def _find_self_calls_in_texts(texts, missing):
         joined = joined_lines(text)
         if any_name.search(joined) is None:
             continue
-        masked = _mask_fast(joined, _NON_CODE_TRIGGER)
+        masked = scan_cpp(joined)
         matches = list(call.finditer(masked))
         if not matches:
             continue
