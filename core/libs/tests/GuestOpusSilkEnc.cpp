@@ -13,6 +13,12 @@
 #include <source_location>
 #include <stdexcept>
 #include <opus.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -32,6 +38,47 @@ void RequireThrows(TFunction function) {
     try { function(); } catch (const std::runtime_error&) { return; }
     std::abort();
 }
+
+class GuardedPages {
+    std::uint8_t* allocation;
+    std::size_t pageSize;
+
+public:
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        allocation = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(allocation != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(allocation + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        allocation = static_cast<std::uint8_t*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(allocation != MAP_FAILED);
+        Require(mprotect(allocation + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+#ifdef _WIN32
+        Require(VirtualFree(allocation, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(allocation, pageSize * 2) == 0);
+#endif
+    }
+
+    GuardedPages(const GuardedPages&) = delete;
+    GuardedPages& operator=(const GuardedPages&) = delete;
+
+    std::uint8_t* TailBytes(std::size_t writableBytes) {
+        Require(writableBytes <= pageSize);
+        return allocation + pageSize - writableBytes;
+    }
+};
 
 template <std::size_t Size>
 OpusSilkEncoder* ToState(std::array<std::uint8_t, Size>& block) {
@@ -588,6 +635,24 @@ int main() {
     const int afterFaultExpected = opus_encode(floatReference, samples.data(), 960, floatExpected.data(), sizeof(floatExpected));
     Require(afterFaultBytes > 2 && afterFaultBytes == afterFaultExpected && std::equal(packet, packet + afterFaultBytes, floatExpected.begin()));
 
+    GuardedPages guardedOutput;
+    std::uint8_t* crossPageOutput = guardedOutput.TailBytes(1u);
+    *crossPageOutput = 0x5Au;
+    errno = 71;
+    RequireThrows([&] { sceOpusSilkEncEncodeWithPriorityAndTimeout(ToState(floatState), samples.data(), 960, crossPageOutput, static_cast<int>(sizeof(packet)), 40u, 250u, &timeoutBatchId); });
+    Require(errno == 71 && *crossPageOutput == 0x5Au);
+    errno = 71;
+    RequireThrows([&] { sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(ToState(floatState), floatSamples.data(), 960, crossPageOutput, static_cast<int>(sizeof(packet)), 40u, 0u, &timeoutBatchId); });
+    Require(errno == 71 && *crossPageOutput == 0x5Au);
+
+    const int afterCrossPageInt = sceOpusSilkEncEncodeWithPriorityAndTimeout(ToState(floatState), samples.data(), 960, packet, static_cast<int>(sizeof(packet)), 40u, 250u, &timeoutBatchId);
+    const int afterCrossPageIntExpected = opus_encode(floatReference, samples.data(), 960, floatExpected.data(), sizeof(floatExpected));
+    Require(afterCrossPageInt > 2 && afterCrossPageInt == afterCrossPageIntExpected && std::equal(packet, packet + afterCrossPageInt, floatExpected.begin()));
+
+    const int afterCrossPageFloat = sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(ToState(floatState), floatSamples.data(), 960, packet, static_cast<int>(sizeof(packet)), 40u, 0u, &timeoutBatchId);
+    const int afterCrossPageFloatExpected = opus_encode_float(floatReference, floatSamples.data(), 960, floatExpected.data(), sizeof(floatExpected));
+    Require(afterCrossPageFloat > 2 && afterCrossPageFloat == afterCrossPageFloatExpected && std::equal(packet, packet + afterCrossPageFloat, floatExpected.begin()));
+
     opus_encoder_destroy(floatReference);
     Require(sceOpusSilkEncDestroy(ToState(floatState)) == 0);
 
@@ -619,6 +684,30 @@ int main() {
         Require(stereoPcm.front() == 12345 && stereoPcm.back() == 12345);
         RequireTone(stereoPcm.data() + 1, frameSize, 2, 16000);
     }
+
+    SetWord(stereoTimeoutState.data(), 0x18u, 1u);
+    GuardedPages guardedSamples;
+    constexpr int mutatedFrameSize = 320;
+    auto* truncatedIntSamples = reinterpret_cast<std::int16_t*>(guardedSamples.TailBytes(mutatedFrameSize * sizeof(std::int16_t)));
+    std::memcpy(truncatedIntSamples, samples.data(), mutatedFrameSize * sizeof(std::int16_t));
+    errno = 71;
+    RequireThrows([&] { sceOpusSilkEncEncodeWithPriorityAndTimeout(ToState(stereoTimeoutState), truncatedIntSamples, mutatedFrameSize, packet, static_cast<int>(sizeof(packet)), 40u, 0u, &timeoutBatchId); });
+    Require(errno == 71);
+    auto* truncatedFloatSamples = reinterpret_cast<float*>(guardedSamples.TailBytes(mutatedFrameSize * sizeof(float)));
+    std::memcpy(truncatedFloatSamples, stereoFloatSamples.data(), mutatedFrameSize * sizeof(float));
+    errno = 71;
+    RequireThrows([&] { sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(ToState(stereoTimeoutState), truncatedFloatSamples, mutatedFrameSize, packet, static_cast<int>(sizeof(packet)), 40u, 1000u, &timeoutBatchId); });
+    Require(errno == 71);
+    FillSine(samples.data(), mutatedFrameSize, 2, 16000, 4 * mutatedFrameSize);
+    for (int index = 0; index < mutatedFrameSize * 2; ++index)
+        stereoFloatSamples[static_cast<std::size_t>(index)] = static_cast<float>(samples[static_cast<std::size_t>(index)]) / 32768.0f;
+    const int mutatedIntBytes = sceOpusSilkEncEncodeWithPriorityAndTimeout(ToState(stereoTimeoutState), samples.data(), mutatedFrameSize, packet, static_cast<int>(sizeof(packet)), 40u, 0u, &timeoutBatchId);
+    const int mutatedIntExpected = opus_encode(stereoReference, samples.data(), mutatedFrameSize, floatExpected.data(), sizeof(floatExpected));
+    Require(mutatedIntBytes > 2 && mutatedIntBytes == mutatedIntExpected && std::equal(packet, packet + mutatedIntBytes, floatExpected.begin()));
+    const int mutatedFloatBytes = sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(ToState(stereoTimeoutState), stereoFloatSamples.data(), mutatedFrameSize, packet, static_cast<int>(sizeof(packet)), 40u, 1000u, &timeoutBatchId);
+    const int mutatedFloatExpected = opus_encode_float(stereoReference, stereoFloatSamples.data(), mutatedFrameSize, floatExpected.data(), sizeof(floatExpected));
+    Require(mutatedFloatBytes > 2 && mutatedFloatBytes == mutatedFloatExpected && std::equal(packet, packet + mutatedFloatBytes, floatExpected.begin()));
+
     opus_decoder_destroy(stereoDecoder);
     opus_encoder_destroy(stereoReference);
     Require(sceOpusSilkEncDestroy(ToState(stereoTimeoutState)) == 0);
