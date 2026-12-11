@@ -5956,8 +5956,9 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         void* plain = GuestHeap::GuestHeapAllocate_nid_postfix(64);
         void* gpu = GuestHeap::GuestHeapAlignForGpu_nid_postfix(16, 64);
         const auto lookup = [](const void* pointer) {
-            GuestAllocations::Mutation mutation;
-            return mutation.Find(pointer);
+            const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), false);
+            Require(range != nullptr, "guest heap block is not covered by a registered range");
+            return *range;
         };
         Require(!lookup(plain).gpu && lookup(gpu).gpu, "a guest heap block's GPU access does not follow how it was allocated");
         gpu = GuestHeap::GuestHeapReallocate_nid_postfix(gpu, 128);

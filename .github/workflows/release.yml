@@ -44,6 +44,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           submodules: recursive
+          persist-credentials: false
       - name: Point the WinLibs CMake at the CA bundle of Git for Windows
         if: matrix.platform == 'windows'
         shell: bash
@@ -65,7 +66,7 @@ jobs:
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs
       - if: matrix.platform == 'windows'
-        run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
+        run: printf '%s\n' 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
       - uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: ${{ matrix.platform }}
@@ -75,7 +76,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libpipewire-0.3-dev libpulse-dev libasound2-dev libxrandr-dev libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev
       - name: Configure Linux
         if: matrix.platform == 'linux'
-        run: cmake -S . -B build $CONFIGURE
+        run: |
+          read -r -a configure <<< "$CONFIGURE"
+          cmake -S . -B build "${configure[@]}"
       - name: Configure Windows
         if: matrix.platform == 'windows'
         shell: cmd
@@ -121,6 +124,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Build web converter
         shell: bash
         run: |
