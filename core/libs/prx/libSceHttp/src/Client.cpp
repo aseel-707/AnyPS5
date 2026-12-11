@@ -42,6 +42,12 @@ public:
 };
 
 constexpr std::array<std::string_view, 12> HttpMonths{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+constexpr std::size_t MaxLineBytes = 65536;
+constexpr std::size_t MaxHeaderBytes = 65536;
+constexpr std::size_t MaxTrailerBytes = 65536;
+constexpr std::size_t MaxInformationalResponses = 8;
+constexpr std::size_t MaxRedirects = 10;
+constexpr std::uint64_t MaxFullBodyBytes = 64 * 1024 * 1024;
 
 std::string Lower(std::string text) {
     for (char& byte : text) if (byte >= 'A' && byte <= 'Z') byte += 'a' - 'A';
@@ -305,15 +311,18 @@ public:
         for (;;) {
             const auto end = pending.find("\r\n");
             if (end != std::string::npos) {
+                if (end > MaxLineBytes) throw HttpFailure("HTTP line exceeds limit");
                 auto line = pending.substr(0, end);
                 pending.erase(0, end + 2);
                 return line;
             }
+            if (pending.size() > MaxLineBytes + (pending.ends_with('\r') ? 1 : 0)) throw HttpFailure("HTTP line exceeds limit");
             if (!Receive()) throw HttpFailure("truncated HTTP headers");
         }
     }
 
-    void Append(std::vector<std::uint8_t>& body, std::uint64_t size) {
+    void Append(std::vector<std::uint8_t>& body, std::uint64_t size, std::uint64_t maxSize) {
+        if (body.size() > maxSize || size > maxSize - body.size()) throw HttpFailure("HTTP body exceeds limit");
         while (size != 0) {
             if (pending.empty() && !Receive()) throw HttpFailure("truncated HTTP body");
             const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(size, pending.size()));
@@ -323,8 +332,10 @@ public:
         }
     }
 
-    void UntilClosed(std::vector<std::uint8_t>& body) {
+    void UntilClosed(std::vector<std::uint8_t>& body, std::uint64_t maxSize) {
+        if (body.size() > maxSize) throw HttpFailure("HTTP body exceeds limit");
         do {
+            if (pending.size() > maxSize - body.size()) throw HttpFailure("HTTP body exceeds limit");
             body.insert(body.end(), pending.begin(), pending.end());
             pending.clear();
         } while (Receive());
@@ -427,6 +438,7 @@ struct HttpClientState : Aps5HttpClient {
         auto requestUrl = url;
         bool full = false;
         std::set<std::string> visited;
+        std::size_t redirects = 0;
         for (;;) {
             if (!visited.insert(requestUrl).second) throw HttpFailure("HTTP redirect loop");
             const auto parsed = Parse(requestUrl);
@@ -435,8 +447,11 @@ struct HttpClientState : Aps5HttpClient {
             connection.Send("GET " + parsed.target + " HTTP/1.1\r\nHost: " + parsed.authority + range + "\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
             std::map<std::string, std::string> headers;
             int status;
+            std::size_t informationalResponses = 0;
             for (;;) {
                 const auto line = connection.Line();
+                std::size_t headerBytes = line.size() + 2;
+                if (headerBytes > MaxHeaderBytes) throw HttpFailure("HTTP headers exceed limit");
                 if (line.size() < 12 || (!line.starts_with("HTTP/1.1 ") && !line.starts_with("HTTP/1.0 ")) ||
                     (line.size() > 12 && line[12] != ' ')) throw HttpFailure("invalid HTTP status line");
                 for (std::size_t index = 13; index < line.size(); ++index) {
@@ -448,6 +463,8 @@ struct HttpClientState : Aps5HttpClient {
                 headers.clear();
                 for (;;) {
                     const auto field = connection.Line();
+                    if (field.size() + 2 > MaxHeaderBytes - headerBytes) throw HttpFailure("HTTP headers exceed limit");
+                    headerBytes += field.size() + 2;
                     if (field.empty()) break;
                     auto [name, value] = Field(field);
                     if (name != "content-range" && name != "content-length" && name != "content-encoding" && name != "transfer-encoding" && name != "location" && name != "etag" && name != "last-modified" && name != "date") continue;
@@ -461,11 +478,14 @@ struct HttpClientState : Aps5HttpClient {
                 if (status == 101) throw HttpFailure("HTTP upgrade is not a media file");
                 if (line.starts_with("HTTP/1.0 ") || headers.contains("transfer-encoding") || headers.contains("content-length"))
                     throw HttpFailure("invalid HTTP informational response");
+                if (++informationalResponses > MaxInformationalResponses) throw HttpFailure("too many HTTP informational responses");
             }
             if (status == 203) status = 200;
             if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                 if (!headers.contains("location")) throw HttpFailure("HTTP redirect has no location");
                 if (initialized) throw HttpFailure("HTTP source redirected after opening");
+                if (redirects >= MaxRedirects) throw HttpFailure("HTTP redirect limit exceeded");
+                ++redirects;
                 requestUrl = Redirect(parsed, headers.at("location"));
                 continue;
             }
@@ -485,6 +505,7 @@ struct HttpClientState : Aps5HttpClient {
             }
             std::vector<std::uint8_t> body;
             std::optional<std::string> trailerEtag;
+            const std::uint64_t maxBodySize = status == 206 ? length : MaxFullBodyBytes;
             if (headers.contains("transfer-encoding")) {
                 if (headers.contains("content-length")) throw HttpFailure("conflicting HTTP message framing");
                 if (Lower(headers.at("transfer-encoding")) != "chunked") NotImplemented_nid_no_patch("HTTP client HTTP transfer coding");
@@ -494,8 +515,11 @@ struct HttpClientState : Aps5HttpClient {
                     if (!parsedSize) throw HttpFailure("invalid HTTP chunk size");
                     const auto count = *parsedSize;
                     if (count == 0) {
+                        std::size_t trailerBytes = 0;
                         for (;;) {
                             const auto field = connection.Line();
+                            if (field.size() + 2 > MaxTrailerBytes - trailerBytes) throw HttpFailure("HTTP trailers exceed limit");
+                            trailerBytes += field.size() + 2;
                             if (field.empty()) break;
                             auto [name, value] = Field(field);
                             if (name != "etag") continue;
@@ -504,11 +528,11 @@ struct HttpClientState : Aps5HttpClient {
                         }
                         break;
                     }
-                    connection.Append(body, count);
+                    connection.Append(body, count, maxBodySize);
                     if (!connection.Line().empty()) throw HttpFailure("invalid HTTP chunk terminator");
                 }
-            } else if (headers.contains("content-length")) connection.Append(body, ContentLength(headers.at("content-length")));
-            else connection.UntilClosed(body);
+            } else if (headers.contains("content-length")) connection.Append(body, ContentLength(headers.at("content-length")), maxBodySize);
+            else connection.UntilClosed(body, maxBodySize);
             if (empty) body.clear();
             auto responseEtag = std::move(trailerEtag);
             if (headers.contains("etag")) {
