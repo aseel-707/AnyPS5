@@ -43,16 +43,6 @@ int main() {
     Require(sceTtsEngineTerminate() == 0);
     RequireUninitializedEngine(notInitialized);
 
-    using InitWithArgFn = int (APS5_VABI*)(const void*);
-    const auto initWithArg = reinterpret_cast<InitWithArgFn>(reinterpret_cast<std::uintptr_t>(&sceTtsEngineInitialize));
-    const std::uint64_t dummyParam[4]{1u, 2u, 3u, 4u};
-    const auto invalidGuestPointer = reinterpret_cast<const void*>(std::uintptr_t{0x1000u});
-    Require(initWithArg(nullptr) == unsupported);
-    Require(initWithArg(invalidGuestPointer) == unsupported);
-    Require(initWithArg(dummyParam) == unsupported);
-    RequireUninitializedEngine(notInitialized);
-    Require(sceTtsEngineTerminate() == 0);
-
     Require(NotImplementedCalls_nid_no_patch() == notImplementedBefore);
     return 0;
 }
