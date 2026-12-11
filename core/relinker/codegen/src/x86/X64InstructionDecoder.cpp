@@ -7,7 +7,10 @@ namespace Codegen {
 
 using namespace X64OpcodeConstants;
 
-std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t available) const {
+namespace {
+
+template <bool CollectInfo>
+std::size_t DecodeImpl(const std::uint8_t* data, std::size_t available, DecodedInstructionInfo* outInfo) {
     constexpr std::size_t maxInstructionLength = 15;
     std::size_t pos = 0;
     bool rexPresent = false;
@@ -15,6 +18,7 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
     bool operandSizeOverride = false;
     bool addressSizeOverride = false;
     bool repnePrefix = false;
+    bool repPrefix = false;
 
     while (pos < available) {
         if (pos == maxInstructionLength) throw CodegenException("Instruction exceeds 15 bytes");
@@ -33,9 +37,17 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
             operandSizeOverride = true;
         } else if (b == PrefixAddressSize) {
             addressSizeOverride = true;
-        } else if (b != PrefixLock && b != PrefixRep &&
+        } else if (b == PrefixRep) {
+            if constexpr (CollectInfo) {
+                repPrefix = true;
+            }
+        } else if (b == PrefixSegFs || b == PrefixSegGs) {
+            if constexpr (CollectInfo) {
+                outInfo->SegmentPrefix = b;
+            }
+        } else if (b != PrefixLock &&
                    b != PrefixSegCs && b != PrefixSegSs && b != PrefixSegDs &&
-                   b != PrefixSegEs && b != PrefixSegFs && b != PrefixSegGs) {
+                   b != PrefixSegEs) {
             break;
         }
 
@@ -49,6 +61,12 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
 
     if (pos >= available) {
         throw CodegenException("Instruction truncated after prefixes");
+    }
+
+    if constexpr (CollectInfo) {
+        outInfo->RexPrefix = rex;
+        outInfo->AddressSize32 = addressSizeOverride;
+        outInfo->OpcodeOffset = pos;
     }
 
     std::uint8_t opcode = data[pos];
@@ -283,17 +301,86 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
     }
 
     if (!hasModRm) {
-        if (pos + immediateSize > maxInstructionLength) throw CodegenException("Instruction exceeds 15 bytes");
-        if (pos + immediateSize > available) {
+        const std::size_t immPos = pos;
+        const std::size_t length = pos + immediateSize;
+        if (length > maxInstructionLength) throw CodegenException("Instruction exceeds 15 bytes");
+        if (length > available) {
             throw CodegenException("Instruction truncated in immediate operand");
         }
-        return pos + immediateSize;
+        if constexpr (CollectInfo) {
+            outInfo->Length = length;
+            if (vexPresent || evexPresent || xopMap != 0) {
+                outInfo->FlowKind = ControlFlowKind::Sequential;
+                return length;
+            }
+            outInfo->Opcode = opcode;
+            outInfo->IsTwoByteOpcode = twoByteOpcode;
+            const bool relativeNearBranch = twoByteOpcode
+                ? opcode >= TwoByteJccRel32Min && opcode <= TwoByteJccRel32Max
+                : opcode == OneByteCallRel32 || opcode == OneByteJmpRel32 || opcode == OneByteJmpRel8 ||
+                  (opcode >= OneByteJccRel8Min && opcode <= OneByteJccRel8Max) ||
+                  opcode == OneByteJrcxz || (opcode >= OneByteLoop && opcode <= OneByteLoopMax);
+            if (relativeNearBranch) {
+                if (operandSizeOverride && !rexW) {
+                    outInfo->TruncatesBranchTarget = true;
+                    outInfo->FlowKind = twoByteOpcode || (opcode != OneByteCallRel32 && opcode != OneByteJmpRel32 && opcode != OneByteJmpRel8)
+                        ? ControlFlowKind::ConditionalBranch
+                        : opcode == OneByteCallRel32 ? ControlFlowKind::Call : ControlFlowKind::UnconditionalJump;
+                    return length;
+                }
+                outInfo->HasBranchTarget = true;
+                if (!twoByteOpcode) {
+                    if (opcode == OneByteCallRel32) {
+                        std::int32_t disp = 0;
+                        std::memcpy(&disp, data + immPos, 4);
+                        outInfo->FlowKind = ControlFlowKind::Call;
+                        outInfo->BranchDisp = disp;
+                    } else if (opcode == OneByteJmpRel32) {
+                        std::int32_t disp = 0;
+                        std::memcpy(&disp, data + immPos, 4);
+                        outInfo->FlowKind = ControlFlowKind::UnconditionalJump;
+                        outInfo->BranchDisp = disp;
+                    } else if (opcode == OneByteJmpRel8) {
+                        outInfo->FlowKind = ControlFlowKind::UnconditionalJump;
+                        outInfo->BranchDisp = static_cast<std::int8_t>(data[immPos]);
+                    } else {
+                        outInfo->FlowKind = ControlFlowKind::ConditionalBranch;
+                        outInfo->BranchDisp = static_cast<std::int8_t>(data[immPos]);
+                    }
+                } else {
+                    std::int32_t disp = 0;
+                    std::memcpy(&disp, data + immPos, 4);
+                    outInfo->FlowKind = ControlFlowKind::ConditionalBranch;
+                    outInfo->BranchDisp = disp;
+                }
+                return length;
+            }
+            if (!twoByteOpcode) {
+                if (opcode == 0xC3 || opcode == 0xCB || opcode == 0xC2 || opcode == 0xCA) {
+                    outInfo->FlowKind = ControlFlowKind::Return;
+                    return length;
+                }
+                if ((opcode >= 0x6c && opcode <= 0x6f) || (opcode >= 0xa0 && opcode <= 0xa7) ||
+                    (opcode >= 0xaa && opcode <= 0xaf) || opcode == 0xd7) {
+                    outInfo->HasMemoryOperand = true;
+                }
+                if (opcode == 0x6c || opcode == 0x6d || opcode == 0xaa || opcode == 0xab || opcode == 0xae || opcode == 0xaf) {
+                    outInfo->SegmentPrefix = 0;
+                }
+            } else if (opcode == 0x0B) {
+                outInfo->FlowKind = ControlFlowKind::Trap;
+                return length;
+            }
+            outInfo->FlowKind = ControlFlowKind::Sequential;
+        }
+        return length;
     }
 
     if (pos >= available) {
         throw CodegenException("Instruction truncated before ModRM byte");
     }
 
+    const std::size_t modrmPos = pos;
     const std::uint8_t modrm = data[pos];
     pos += 1;
 
@@ -323,11 +410,11 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
         }
     }
 
+    const bool isRipRel = mod == ModRmModIndirect && rm == ModRmRmRipRelative;
+
     if (mod == ModRmModDisp8) {
         pos += Disp8Size;
-    } else if (mod == ModRmModDisp32) {
-        pos += Disp32Size;
-    } else if (mod == ModRmModIndirect && rm == ModRmRmRipRelative) {
+    } else if (mod == ModRmModDisp32 || isRipRel) {
         pos += Disp32Size;
     }
 
@@ -338,299 +425,92 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
         throw CodegenException("Instruction truncated in displacement or immediate operand");
     }
 
+    if constexpr (CollectInfo) {
+        outInfo->Length = pos;
+        outInfo->HasModRm = true;
+        outInfo->ModRmByte = modrm;
+        outInfo->ModRmOffset = modrmPos;
+        outInfo->ModRmRegField = reg;
+        if (mod != ModRmModRegister) {
+            outInfo->HasMemoryOperand = true;
+        }
+        if (isRipRel) {
+            outInfo->HasRipRelativeDisp = true;
+            outInfo->RipRelativeDispOffset = modrmPos + 1;
+        }
+
+        if (vexPresent || evexPresent || xopMap != 0) {
+            if (vexPresent && vexMap == 1 && opcode == TwoByteMaskmov &&
+                ((modrm >> ModRmModShift) & ModRmModMask) == ModRmModRegister) {
+                outInfo->HasMemoryOperand = true;
+            }
+            outInfo->FlowKind = ControlFlowKind::Sequential;
+            return pos;
+        }
+
+        outInfo->Opcode = threeByteEscape ? threeByteMap : opcode;
+        outInfo->IsTwoByteOpcode = twoByteOpcode;
+
+        if (!twoByteOpcode) {
+            if (opcode == OneByteGrp5Rm) {
+                if (reg == 2) {
+                    outInfo->FlowKind = isRipRel ? ControlFlowKind::Call : ControlFlowKind::IndirectCall;
+                    return pos;
+                }
+                if (reg == 4) {
+                    if (isRipRel) {
+                        std::int32_t disp = 0;
+                        std::memcpy(&disp, data + modrmPos + 1, 4);
+                        outInfo->FlowKind = ControlFlowKind::UnconditionalJump;
+                        outInfo->HasBranchTarget = true;
+                        outInfo->BranchDisp = disp;
+                    } else {
+                        outInfo->FlowKind = ControlFlowKind::IndirectJump;
+                    }
+                    return pos;
+                }
+                if (reg == 3 || reg == 5) {
+                    outInfo->FlowKind = reg == 3 ? ControlFlowKind::IndirectCall : ControlFlowKind::IndirectJump;
+                    return pos;
+                }
+            }
+            if (opcode == OneByteLea) {
+                outInfo->HasMemoryOperand = false;
+            }
+        } else if (!threeByteEscape) {
+            if (opcode == TwoByteUd1 || opcode == TwoByteUd0) {
+                outInfo->FlowKind = ControlFlowKind::Trap;
+                return pos;
+            }
+            if (opcode == TwoByteMaskmov && mod == ModRmModRegister) {
+                outInfo->HasMemoryOperand = true;
+            } else if (opcode == TwoByteGrp7 && (modrm == 0xC8 || modrm == 0xFA || modrm == 0xFC)) {
+                outInfo->HasMemoryOperand = true;
+            } else if (opcode == TwoByteGrp15 && repPrefix && reg == 6 && mod == ModRmModRegister) {
+                outInfo->HasMemoryOperand = true;
+            } else if (opcode == TwoByteNopModRm) {
+                outInfo->HasMemoryOperand = false;
+            }
+        }
+
+        outInfo->FlowKind = ControlFlowKind::Sequential;
+    }
+
     return pos;
 }
 
 }
 
-namespace Codegen {
+std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t available) const {
+    return DecodeImpl<false>(data, available, nullptr);
+}
 
 DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(
     const std::uint8_t* data,
     std::size_t available
 ) const {
-    using namespace X64OpcodeConstants;
-
     DecodedInstructionInfo info{};
-    info.Length = Decode(data, available);
-
-    std::size_t pos = 0;
-    bool operandSizeOverride = false;
-    bool repPrefix = false;
-
-    while (pos < info.Length) {
-        std::uint8_t b = data[pos];
-        if (b >= RexMin && b <= RexMax) {
-            info.RexPrefix = b;
-            ++pos;
-            continue;
-        }
-        if (b == PrefixLock || b == PrefixRepne || b == PrefixRep ||
-            b == PrefixSegCs || b == PrefixSegSs || b == PrefixSegDs ||
-            b == PrefixSegEs || b == PrefixSegFs || b == PrefixSegGs ||
-            b == PrefixOperandSize || b == PrefixAddressSize) {
-            if (b >= PrefixSegFs && b <= PrefixSegGs)
-                info.SegmentPrefix = b;
-            if (b == PrefixAddressSize)
-                info.AddressSize32 = true;
-            if (b == PrefixOperandSize)
-                operandSizeOverride = true;
-            if (b == PrefixRep)
-                repPrefix = true;
-            info.RexPrefix = 0;
-            ++pos;
-            continue;
-        }
-        break;
-    }
-
-    info.OpcodeOffset = pos;
-
-    if (pos >= info.Length)
-        return info;
-
-    const auto readModRm = [&](const std::size_t modrmPos, const bool registerOnly) {
-        const std::uint8_t modrm = data[modrmPos];
-        info.HasModRm = true;
-        info.ModRmByte = modrm;
-        info.ModRmOffset = modrmPos;
-        info.ModRmRegField = (modrm >> ModRmRegShift) & ModRmRegMask;
-        const std::uint8_t mod = registerOnly ? ModRmModRegister : (modrm >> ModRmModShift) & ModRmModMask;
-        const std::uint8_t rm = modrm & ModRmRmMask;
-        if (mod != ModRmModRegister)
-            info.HasMemoryOperand = true;
-        if (mod == ModRmModIndirect && rm == ModRmRmRipRelative) {
-            info.HasRipRelativeDisp = true;
-            info.RipRelativeDispOffset = modrmPos + 1;
-        }
-    };
-
-    std::uint8_t op = data[pos++];
-    bool twoByteOpcode = false;
-
-    const bool xop = op == XopPrefix && pos < info.Length && (data[pos] & Vex3MapMask) >= XopMapMin;
-    if (op == OneByteVex2 || op == OneByteVex3 || op == EvexPrefix || xop) {
-        const bool vex = op == OneByteVex2 || op == OneByteVex3;
-        const std::size_t vectorOpcodeOffset = pos + (op == OneByteVex2 ? 1 : (op == OneByteVex3 || xop ? 2 : EvexPrefixLength - 1));
-        const std::uint8_t vexMap = op == OneByteVex2 ? 1 : (data[pos] & (op == EvexPrefix ? EvexMapMask : Vex3MapMask));
-        const std::uint8_t vectorOpcode = vectorOpcodeOffset < info.Length ? data[vectorOpcodeOffset] : 0;
-        pos = vectorOpcodeOffset + 1;
-        if (pos < info.Length) {
-            readModRm(pos, false);
-            if (vex && vexMap == 1 && vectorOpcode == TwoByteMaskmov &&
-                ((info.ModRmByte >> ModRmModShift) & ModRmModMask) == ModRmModRegister)
-                info.HasMemoryOperand = true;
-        }
-        info.FlowKind = ControlFlowKind::Sequential;
-        return info;
-    }
-    if (op == TwoByteOpcodeEscape && pos < info.Length) {
-        twoByteOpcode = true;
-        op = data[pos++];
-        if (op == ThreeByteEscape38 || op == ThreeByteEscape3A)
-            ++pos;
-    }
-
-    info.Opcode = op;
-    info.IsTwoByteOpcode = twoByteOpcode;
-
-    const bool relativeNearBranch = twoByteOpcode
-        ? op >= TwoByteJccRel32Min && op <= TwoByteJccRel32Max
-        : op == OneByteCallRel32 || op == OneByteJmpRel32 || op == OneByteJmpRel8 ||
-          (op >= OneByteJccRel8Min && op <= OneByteJccRel8Max) ||
-          op == OneByteJrcxz || (op >= OneByteLoop && op <= OneByteLoopMax);
-    if (relativeNearBranch && operandSizeOverride && (info.RexPrefix & RexWBit) == 0) {
-        info.TruncatesBranchTarget = true;
-        info.FlowKind = twoByteOpcode || (op != OneByteCallRel32 && op != OneByteJmpRel32 && op != OneByteJmpRel8)
-            ? ControlFlowKind::ConditionalBranch
-            : op == OneByteCallRel32 ? ControlFlowKind::Call : ControlFlowKind::UnconditionalJump;
-        return info;
-    }
-
-    if (!twoByteOpcode) {
-        if (op == OneByteCallRel32) {
-            std::int32_t disp = 0;
-            std::memcpy(&disp, data + pos, 4);
-            info.FlowKind = ControlFlowKind::Call;
-            info.HasBranchTarget = true;
-            info.BranchDisp = disp;
-            return info;
-        }
-        if (op == OneByteJmpRel32) {
-            std::int32_t disp = 0;
-            std::memcpy(&disp, data + pos, 4);
-            info.FlowKind = ControlFlowKind::UnconditionalJump;
-            info.HasBranchTarget = true;
-            info.BranchDisp = disp;
-            return info;
-        }
-        if (op == OneByteJmpRel8) {
-            info.FlowKind = ControlFlowKind::UnconditionalJump;
-            info.HasBranchTarget = true;
-            info.BranchDisp = static_cast<std::int8_t>(data[pos]);
-            return info;
-        }
-        if (op >= OneByteJccRel8Min && op <= OneByteJccRel8Max) {
-            info.FlowKind = ControlFlowKind::ConditionalBranch;
-            info.HasBranchTarget = true;
-            info.BranchDisp = static_cast<std::int8_t>(data[pos]);
-            return info;
-        }
-        if (op == OneByteJrcxz || (op >= OneByteLoop && op <= OneByteLoopMax)) {
-            info.FlowKind = ControlFlowKind::ConditionalBranch;
-            info.HasBranchTarget = true;
-            info.BranchDisp = static_cast<std::int8_t>(data[pos]);
-            return info;
-        }
-        if (op == 0xC3 || op == 0xCB || op == 0xC2 || op == 0xCA) {
-            info.FlowKind = ControlFlowKind::Return;
-            return info;
-        }
-        if (op == OneByteGrp5Rm && pos < info.Length) {
-            std::uint8_t modrm = data[pos];
-            info.HasModRm = true;
-            info.ModRmByte = modrm;
-            info.ModRmOffset = pos;
-            std::uint8_t reg = (modrm >> ModRmRegShift) & ModRmRegMask;
-            info.ModRmRegField = reg;
-            std::uint8_t mod = (modrm >> ModRmModShift) & ModRmModMask;
-            std::uint8_t rm = modrm & ModRmRmMask;
-            if (mod != ModRmModRegister)
-                info.HasMemoryOperand = true;
-            if (reg == 2) {
-                if (mod == ModRmModIndirect && rm == ModRmRmRipRelative) {
-                    info.FlowKind = ControlFlowKind::Call;
-                    info.HasRipRelativeDisp = true;
-                    info.RipRelativeDispOffset = pos + 1;
-                } else {
-                    info.FlowKind = ControlFlowKind::IndirectCall;
-                }
-                return info;
-            }
-            if (reg == 4) {
-                if (mod == ModRmModIndirect && rm == ModRmRmRipRelative) {
-                    std::int32_t disp = 0;
-                    std::memcpy(&disp, data + pos + 1, 4);
-                    info.FlowKind = ControlFlowKind::UnconditionalJump;
-                    info.HasRipRelativeDisp = true;
-                    info.RipRelativeDispOffset = pos + 1;
-                    info.HasBranchTarget = true;
-                    info.BranchDisp = disp;
-                } else {
-                    info.FlowKind = ControlFlowKind::IndirectJump;
-                }
-                return info;
-            }
-            if (reg == 3 || reg == 5) {
-                if (mod == ModRmModIndirect && rm == ModRmRmRipRelative) {
-                    info.HasRipRelativeDisp = true;
-                    info.RipRelativeDispOffset = pos + 1;
-                }
-                info.FlowKind = reg == 3 ? ControlFlowKind::IndirectCall : ControlFlowKind::IndirectJump;
-                return info;
-            }
-        }
-    } else {
-        if (op == 0x0B) {
-            info.FlowKind = ControlFlowKind::Trap;
-            return info;
-        }
-        if (op == TwoByteUd1 || op == TwoByteUd0) {
-            if (pos < info.Length)
-                readModRm(pos, false);
-            info.FlowKind = ControlFlowKind::Trap;
-            return info;
-        }
-        if (op >= TwoByteJccRel32Min && op <= TwoByteJccRel32Max) {
-            std::int32_t disp = 0;
-            std::memcpy(&disp, data + pos, 4);
-            info.FlowKind = ControlFlowKind::ConditionalBranch;
-            info.HasBranchTarget = true;
-            info.BranchDisp = disp;
-            return info;
-        }
-    }
-
-    bool hasModRm = false;
-    if (!twoByteOpcode) {
-        if ((op >= OneByteModRmRangeAMin && op <= OneByteModRmRangeAMax) ||
-            (op >= OneByteModRmRangeBMin && op <= OneByteModRmRangeBMax) ||
-            (op >= OneByteModRmRangeCMin && op <= OneByteModRmRangeCMax) ||
-            (op >= OneByteModRmRangeDMin && op <= OneByteModRmRangeDMax) ||
-            (op >= OneByteModRmRangeEMin && op <= OneByteModRmRangeEMax) ||
-            (op >= OneByteModRmRangeFMin && op <= OneByteModRmRangeFMax) ||
-            (op >= OneByteModRmRangeGMin && op <= OneByteModRmRangeGMax) ||
-            (op >= OneByteModRmRangeHMin && op <= OneByteModRmRangeHMax) ||
-            (op >= OneByteModRmRangeIMin && op <= OneByteModRmRangeIMax) ||
-            (op >= OneByteModRmRangeJMin && op <= OneByteModRmRangeJMax) ||
-            op == OneByteArpl || op == OneByteMovsxd ||
-            op == OneByteGrp2Rm8Imm8 || op == OneByteGrp2RmImm8 ||
-            op == OneByteMovImm8 || op == OneByteMovImm32 ||
-            op == OneByteImm32AluCmp || op == OneByteImm8Grp1 ||
-            op == OneByteImm8AluCmp ||
-            op == OneByteImulRm32Imm32 || op == OneByteImulRm32Imm8 ||
-            op == OneByteShiftRm8By1 || op == OneByteShiftRmBy1 ||
-            op == OneByteShiftRm8ByCl || op == OneByteShiftRmByCl ||
-            op == OneByteTestGrp3Rm8 || op == OneByteTestGrp3Rm ||
-            op == OneByteIncDecRm8 || op == OneByteGrp5Rm ||
-            (op >= OneByteX87Min && op <= OneByteX87Max))
-            hasModRm = true;
-    } else {
-        if ((op >= TwoByteCmovRangeMin && op <= TwoByteCmovRangeMax) ||
-            (op >= TwoByteModRmRangeAMin && op <= TwoByteModRmRangeAMax) ||
-            op == TwoByteBts ||
-            (op >= TwoByteModRmRangeBMin && op <= TwoByteModRmRangeBMax) ||
-            (op >= TwoByteModRmRangeCMin && op <= TwoByteModRmRangeCMax) ||
-            (op >= TwoByteModRmRangeDMin && op <= TwoByteModRmRangeDMax) ||
-            (op >= TwoByteModRmRangeEMin && op <= TwoByteModRmRangeEMax) ||
-            (op >= TwoByteModRmRangeGMin && op <= TwoByteModRmRangeGMax) ||
-            (op >= TwoByteModRmRangeHMin && op <= TwoByteModRmRangeHMax) ||
-            (op >= TwoByteModRmRangeIMin && op <= TwoByteModRmRangeIMax) ||
-            (op >= TwoBytePrefetchGrpMin && op <= TwoBytePrefetchGrpMax) ||
-            (op >= TwoByteSetccMin && op <= TwoByteSetccMax) ||
-            op == TwoByteImulRmModRm || op == TwoByteGrp7 ||
-            op == TwoByteGrp15 || op == TwoByteXadd ||
-            op == TwoByteGrp9 || op == TwoByteNopModRm ||
-            op == TwoByteEndbr || op == TwoByteMovImm8ModRm || op == TwoByte3DNow ||
-            op == ThreeByteEscape38 || op == ThreeByteEscape3A ||
-            (op >= TwoByteShiftImm8Min && op <= TwoByteShiftImm8Max) ||
-            op == TwoByteShldImm8 || op == TwoByteShrdImm8 ||
-            op == TwoByteShufpsImm8 || op == TwoByteShufpdImm8 ||
-            op == TwoBytePextrw || op == TwoBytePinsrw ||
-            op == TwoByteShldCl || op == TwoByteShrdCl ||
-            op == TwoBytePopcnt || op == TwoByteUd1 || op == TwoByteBtc ||
-            op == TwoBytePrefetchw || op == TwoByteXaddRm8 ||
-            op == TwoByteMovnti || op == TwoByteGrp6 ||
-            op == TwoByteLar || op == TwoByteLsl ||
-            (op >= TwoByteMovCrDrMin && op <= TwoByteMovCrDrMax))
-            hasModRm = true;
-    }
-
-    if (hasModRm && pos < info.Length)
-        readModRm(pos, twoByteOpcode && op >= TwoByteMovCrDrMin && op <= TwoByteMovCrDrMax);
-
-    if (info.HasModRm && twoByteOpcode) {
-        const std::uint8_t mod = (info.ModRmByte >> ModRmModShift) & ModRmModMask;
-        const std::uint8_t reg = (info.ModRmByte >> ModRmRegShift) & ModRmRegMask;
-        if (op == TwoByteMaskmov && mod == ModRmModRegister)
-            info.HasMemoryOperand = true;
-        else if (op == TwoByteGrp7 && (info.ModRmByte == 0xC8 || info.ModRmByte == 0xFA || info.ModRmByte == 0xFC))
-            info.HasMemoryOperand = true;
-        else if (op == TwoByteGrp15 && repPrefix && reg == 6 && mod == ModRmModRegister)
-            info.HasMemoryOperand = true;
-    }
-
-    if (!twoByteOpcode && ((op >= 0x6c && op <= 0x6f) || (op >= 0xa0 && op <= 0xa7) ||
-                           (op >= 0xaa && op <= 0xaf) || op == 0xd7))
-        info.HasMemoryOperand = true;
-
-    if ((!twoByteOpcode && op == OneByteLea) || (twoByteOpcode && op == TwoByteNopModRm))
-        info.HasMemoryOperand = false;
-
-    if (!twoByteOpcode && (op == 0x6c || op == 0x6d || op == 0xaa || op == 0xab || op == 0xae || op == 0xaf))
-        info.SegmentPrefix = 0;
-
-    info.FlowKind = ControlFlowKind::Sequential;
+    (void)DecodeImpl<true>(data, available, &info);
     return info;
 }
 
