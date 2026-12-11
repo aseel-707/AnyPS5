@@ -1635,16 +1635,14 @@ std::uint64_t hashKey(std::span<const std::byte> key) {
 
 struct PipelineStore {
     struct Entry {
-        VkDevice device;
-        // The device's buffer pool at insertion: it is made and reset with the device, so it tells
-        // the device instance apart from a later one the loader gave the same handle value.
-        std::weak_ptr<BufferPool> pool;
-        bool tracksPool;
         std::uint64_t hash;
         std::vector<std::byte> key;
         std::shared_ptr<Pipeline> pipeline;
     };
     AgcDriver::Mutex mutex;
+    VkDevice activeDevice = VK_NULL_HANDLE;
+    std::weak_ptr<BufferPool> activePool;
+    bool activeTracksPool = false;
     // Least recently used first.
     std::list<Entry> entries;
     std::unordered_map<std::uint64_t, std::list<Entry>::iterator> index;
@@ -1671,23 +1669,23 @@ PipelineStore& Pipelines() {
     return *store;
 }
 
-// Whether the entry's objects belong to the device the context names. A context without a buffer
-// pool (tests) is identified by the handle alone.
-bool alive(PipelineStore::Entry& entry, const Context& context) {
-    if (entry.device != context.device) return false;
-    if (!entry.tracksPool && context.bufferPool != nullptr) {
-        entry.pool = context.bufferPool;
-        entry.tracksPool = true;
+bool storeAlive(PipelineStore& store, const Context& context) {
+    if (store.activeDevice != context.device) return false;
+    if (!store.activeTracksPool && context.bufferPool != nullptr) {
+        store.activePool = context.bufferPool;
+        store.activeTracksPool = true;
     }
-    return context.bufferPool == nullptr || entry.pool.lock() == context.bufferPool;
+    if (context.bufferPool == nullptr) return true;
+    return !store.activePool.owner_before(context.bufferPool) && !context.bufferPool.owner_before(store.activePool);
 }
 
-// Drops an entry of a device that is gone: its objects went with the device, so they are forgotten,
-// not destroyed.
-std::list<PipelineStore::Entry>::iterator abandon(PipelineStore& store, std::list<PipelineStore::Entry>::iterator it) {
-    it->pipeline->Abandon();
-    store.index.erase(it->hash);
-    return store.entries.erase(it);
+void abandonAll(PipelineStore& store) {
+    for (auto& entry : store.entries) entry.pipeline->Abandon();
+    store.index.clear();
+    store.entries.clear();
+    store.activeDevice = VK_NULL_HANDLE;
+    store.activePool.reset();
+    store.activeTracksPool = false;
 }
 
 std::size_t storeBound(PipelineStore& store) {
@@ -1769,18 +1767,16 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         const auto found = store.index.find(hash);
         if (found == store.index.end()) return nullptr;
         const auto it = found->second;
+        if (!storeAlive(store, context)) {
+            abandonAll(store);
+            return nullptr;
+        }
         if (it->key.size() != key.size() || std::memcmp(it->key.data(), key.data(), key.size()) != 0) {
             collision = true;
             return nullptr;
         }
-        // The key names the device handle, which the loader may reuse for a device created after
-        // this one was destroyed without ClearCachedPipelines: such an entry is a miss.
-        if (alive(*it, context)) {
-            store.entries.splice(store.entries.end(), store.entries, it);
-            return it->pipeline;
-        }
-        abandon(store, it);
-        return nullptr;
+        store.entries.splice(store.entries.end(), store.entries, it);
+        return it->pipeline;
     };
     {
         std::lock_guard lock(store.mutex);
@@ -1824,10 +1820,11 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             ++store.totals.uncached;
             return pipeline;
         }
-        // Entries of another device belong to one the driver replaced (it does so under the GpuMutex
-        // before any draw reaches the new device), whose objects went with it: forget them.
-        for (auto it = store.entries.begin(); it != store.entries.end();) {
-            it = alive(*it, context) ? std::next(it) : abandon(store, it);
+        if (!store.entries.empty() && !storeAlive(store, context)) abandonAll(store);
+        if (store.entries.empty()) {
+            store.activeDevice = context.device;
+            store.activePool = context.bufferPool;
+            store.activeTracksPool = context.bufferPool != nullptr;
         }
         // A replayed pipeline enters at the least recently used end and never displaces a draw's:
         // the title's own pipelines evict it first, and a full store takes none.
@@ -1836,10 +1833,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             store.capacity = std::min(store.capacity * 2u, PipelineStore::MaximumEntries);
         }
         if (replaying) {
-            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
+            store.entries.push_front({hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
             store.index[hash] = store.entries.begin();
         } else {
-            store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
+            store.entries.push_back({hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
             store.index[hash] = std::prev(store.entries.end());
         }
         while (store.entries.size() > storeBound(store)) {
@@ -1866,7 +1863,7 @@ std::shared_ptr<Pipeline> TouchCachedPipeline(const Context& context, std::uint6
     const auto found = store.index.find(hash);
     if (found == store.index.end()) return nullptr;
     const auto it = found->second;
-    if (it->pipeline.owner_before(expected) || expected.owner_before(it->pipeline) || !alive(*it, context)) return nullptr;
+    if (it->pipeline.owner_before(expected) || expected.owner_before(it->pipeline) || !storeAlive(store, context)) return nullptr;
     store.entries.splice(store.entries.end(), store.entries, it);
     ++store.hits;
     ++store.totals.hits;
@@ -2000,7 +1997,7 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         auto& store = Pipelines();
         std::lock_guard lock(store.mutex);
         const auto found = store.index.find(hash);
-        synchronous = found != store.index.end() && (found->second->key.size() != key.size() || std::memcmp(found->second->key.data(), key.data(), key.size()) != 0 || alive(*found->second, context));
+        synchronous = found != store.index.end() && (found->second->key.size() != key.size() || std::memcmp(found->second->key.data(), key.data(), key.size()) != 0 || storeAlive(store, context));
     }
     auto& builds = deferredBuilds();
     if (!synchronous) {
@@ -2067,13 +2064,12 @@ void ClearCachedPipelines(VkDevice device) {
     awaitDeferredBuilds(device);
     auto& store = Pipelines();
     std::lock_guard lock(store.mutex);
-    for (auto it = store.entries.begin(); it != store.entries.end();) {
-        if (it->device != device) {
-            ++it;
-            continue;
-        }
-        store.index.erase(it->hash);
-        it = store.entries.erase(it);
+    if (store.activeDevice == device) {
+        store.index.clear();
+        store.entries.clear();
+        store.activeDevice = VK_NULL_HANDLE;
+        store.activePool.reset();
+        store.activeTracksPool = false;
     }
     if (store.entries.empty() && !store.fixedCapacity) {
         store.capacity = 0;
