@@ -52,6 +52,14 @@ isa_spec = importlib.util.spec_from_file_location("anyps5_isa_profiles", Path(__
 isa_profiles = importlib.util.module_from_spec(isa_spec)
 isa_spec.loader.exec_module(isa_profiles)
 
+try:
+    from json_helpers import unique_json_keys
+except ModuleNotFoundError:
+    json_helpers_spec = importlib.util.spec_from_file_location("anyps5_json_helpers", Path(__file__).with_name("json_helpers.py"))
+    json_helpers = importlib.util.module_from_spec(json_helpers_spec)
+    json_helpers_spec.loader.exec_module(json_helpers)
+    unique_json_keys = json_helpers.unique_json_keys
+
 ROOT = Path(__file__).resolve().parent.parent
 PRX = ROOT / "core" / "libs" / "prx"
 OPCODES = ROOT / "core" / "shader" / "recompiler" / "RdnaDecoder" / "include" / "RdnaDecoder" / "RdnaOpcode.hpp"
@@ -128,15 +136,6 @@ PANEL_WIDTH, GAP, MAP_HEIGHT, HEADER = 495, 10, 280, 30
 LIBRARY_TIERS = ("Large system libraries", "Medium system libraries", "Small system libraries")
 GRID_COLUMNS, GRID_ROW = 12, 28
 DONE_COLOR, TODO_COLOR, BORDER, TEXT = "#2ea043", "#6e7681", "#0d1117", "#ffffff"
-
-
-def unique_json_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
 
 
 def _blank_span(span):
