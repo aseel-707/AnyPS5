@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
@@ -275,23 +276,16 @@ void* NewInteger(std::span<const unsigned char> value) {
     return d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(value.size()));
 }
 
-void AppendLength(std::vector<unsigned char>& encoded, std::size_t length) {
-    if (length < 0x80) {
-        encoded.push_back(static_cast<unsigned char>(length));
-        return;
-    }
-    unsigned char bytes[sizeof(std::size_t)];
-    unsigned int count = 0;
-    for (std::size_t remaining = length; remaining != 0; remaining >>= 8) bytes[count++] = remaining & 0xff;
-    encoded.push_back(static_cast<unsigned char>(0x80 | count));
-    while (count != 0) encoded.push_back(bytes[--count]);
-}
+constexpr LibreSsl3::NewObjectOptions ExtD2iNewObjectOptions{
+    .checkLengthOverflow = false,
+    .reportDataAllocationError = false,
+};
 
 Asn1String* NewImplicitInteger(std::span<const unsigned char> content) {
     std::vector<unsigned char> encoded;
     encoded.reserve(content.size() + 5);
     encoded.push_back(static_cast<unsigned char>(IntegerTag));
-    AppendLength(encoded, content.size());
+    LibreSsl3::AppendLength(encoded, content.size());
     encoded.insert(encoded.end(), content.begin(), content.end());
     const unsigned char* cursor = encoded.data();
     return static_cast<Asn1String*>(
@@ -339,42 +333,6 @@ void* NewGeneralizedTime(std::span<const unsigned char> content) {
         return nullptr;
     }
     return NewString(GeneralizedTimeType, content);
-}
-
-bool IsObjectEncoding(std::span<const unsigned char> content) {
-    if (content.empty()) return false;
-    std::size_t index = 0;
-    while (index < content.size()) {
-        bool first = true;
-        for (;;) {
-            if (index == content.size()) return false;
-            const unsigned char byte = content[index++];
-            if (first && byte == 0x80) return false;
-            first = false;
-            if (!(byte & 0x80)) break;
-        }
-    }
-    return true;
-}
-
-void* NewObject(std::span<const unsigned char> content) {
-    if (!IsObjectEncoding(content)) {
-        PutError(InvalidObjectEncoding);
-        return nullptr;
-    }
-    auto* data = static_cast<unsigned char*>(malloc_nid_postfix(content.size()));
-    if (!data) return nullptr;
-    std::memcpy(data, content.data(), content.size());
-    auto* object = static_cast<Asn1Object_nid_no_patch*>(calloc_nid_postfix(1, sizeof(Asn1Object_nid_no_patch)));
-    if (!object) {
-        free_nid_postfix(data);
-        PutError(MallocFailure);
-        return nullptr;
-    }
-    object->length = static_cast<int>(content.size());
-    object->data = data;
-    object->flags = ObjectDynamic | ObjectDynamicData;
-    return object;
 }
 
 void* NewNull(std::span<const unsigned char> value) {
@@ -463,7 +421,8 @@ bool DecodeIssuerName(const Header& header, std::span<const unsigned char> conte
         PutHeaderError(TypeNotPrimitive);
         return false;
     }
-    name.value = header.tag == 8 ? NewObject(content) : NewString(header.tag == 7 ? OctetStringType : Ia5StringType, content);
+    name.value = header.tag == 8 ? static_cast<void*>(LibreSsl3::NewObject(content, ExtD2iNewObjectOptions))
+                                 : static_cast<void*>(NewString(header.tag == 7 ? OctetStringType : Ia5StringType, content));
     return name.value != nullptr;
 }
 
@@ -695,7 +654,7 @@ void* NewExtendedKeyUsage(std::span<const unsigned char> value) {
             PutHeaderError(TypeNotPrimitive);
             return nullptr;
         }
-        void* object = NewObject(body.first(header.length));
+        void* object = LibreSsl3::NewObject(body.first(header.length), ExtD2iNewObjectOptions);
         if (!object) {
             PutError(NestedAsn1Error);
             return nullptr;
@@ -800,7 +759,7 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     }
     case Decoder::Object: {
         const auto content = PrimitiveContent(value, ObjectTag);
-        return content ? NewObject(*content) : nullptr;
+        return content ? LibreSsl3::NewObject(*content, ExtD2iNewObjectOptions) : nullptr;
     }
     case Decoder::AuthorityKeyId:
         return NewAuthorityKeyId(value);

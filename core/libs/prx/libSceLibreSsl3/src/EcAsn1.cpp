@@ -193,6 +193,7 @@
  */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
@@ -318,16 +319,6 @@ bool ReadLength(std::span<const unsigned char>& input, Header& header) {
     return true;
 }
 
-bool ValidObjectEncoding(std::span<const unsigned char> content) {
-    if (content.empty()) return false;
-    bool arcStart = true;
-    for (const unsigned char byte : content) {
-        if (arcStart && byte == 0x80) return false;
-        arcStart = (byte & 0x80) == 0;
-    }
-    return arcStart;
-}
-
 std::optional<Parameters> DecodeParameters(std::span<const unsigned char> input) {
     std::span<const unsigned char> cursor = input;
     Header header;
@@ -367,7 +358,7 @@ std::optional<Parameters> DecodeParameters(std::span<const unsigned char> input)
         }
         return Parameters{false, content, consumed};
     }
-    if (!ValidObjectEncoding(content)) {
+    if (!LibreSsl3::IsObjectEncoding(content)) {
         PutAsn1Error(InvalidObjectEncoding, 2);
         return std::nullopt;
     }

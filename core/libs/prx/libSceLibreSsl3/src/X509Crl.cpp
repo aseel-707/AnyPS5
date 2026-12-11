@@ -1,5 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
+#include "prx/libSceLibreSsl3/include/Utf8.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -100,10 +102,17 @@ void PutError(int reason) {
     LibreSslPutError_nid_no_patch(Asn1Library, AnyFunction, reason);
 }
 
-struct Tlv {
-    unsigned char tag;
-    std::span<const unsigned char> content;
-    std::span<const unsigned char> encoded;
+using LibreSsl3::Tlv;
+
+constexpr LibreSsl3::TlvPolicy CrlTlvPolicy{
+    .reportErrors = true,
+    .strictDerLength = false,
+    .rejectReservedLengthCount = false,
+    .capLengthAtInt64Max = true,
+    .checkSequenceNotConstructed = true,
+    .maxLengthBytes = sizeof(std::uint64_t),
+    .headerErrorReason = HeaderTooLong,
+    .highTag = LibreSsl3::HighTagPolicy::Decode,
 };
 
 struct Header {
@@ -170,42 +179,12 @@ unsigned char PeekTag(std::span<const unsigned char> input) {
     return TagByte(header);
 }
 
-bool ReadTlv(std::span<const unsigned char>& input, Tlv& value) {
-    Header header;
-    if (const int reason = ReadHeader(input, header)) {
-        PutError(reason);
-        return false;
-    }
-    if (header.indefinite) {
-        PutError(BadObjectHeader);
-        return false;
-    }
-    value.tag = TagByte(header);
-    value.content = input.subspan(header.headerLength, header.length);
-    value.encoded = input.first(header.headerLength + header.length);
-    input = input.subspan(header.headerLength + header.length);
-    return true;
-}
-
 bool IsEndOfContents(std::span<const unsigned char> input) {
     return input.size() >= 2 && input[0] == 0 && input[1] == 0;
 }
 
 std::size_t Consumed(std::span<const unsigned char> input, std::span<const unsigned char> rest) {
     return static_cast<std::size_t>(rest.data() - input.data());
-}
-
-bool Next(std::span<const unsigned char>& input, unsigned char tag, Tlv& value) {
-    if (!ReadTlv(input, value)) return false;
-    if (value.tag != tag) {
-        if (tag == SequenceTag && (value.tag & 0x1f) == 0x10 && (value.tag & 0x20) == 0) {
-            PutError(SequenceNotConstructed);
-        } else {
-            PutError(WrongTag);
-        }
-        return false;
-    }
-    return true;
 }
 
 Asn1String* NewString(int type, std::span<const unsigned char> content, std::int64_t flags = 0) {
@@ -268,49 +247,6 @@ Asn1String* NewBitString(std::span<const unsigned char> content, std::int64_t fl
     }
     *value = {static_cast<std::int32_t>(length), BitStringType, data, flags | BitsLeftFlag | unusedBits};
     return value;
-}
-
-bool IsObjectEncoding(std::span<const unsigned char> content) {
-    if (content.empty()) return false;
-    std::size_t index = 0;
-    while (index < content.size()) {
-        bool first = true;
-        for (;;) {
-            if (index == content.size()) return false;
-            const unsigned char byte = content[index++];
-            if (first && byte == 0x80) return false;
-            first = false;
-            if (!(byte & 0x80)) break;
-        }
-    }
-    return true;
-}
-
-Asn1Object_nid_no_patch* NewObject(std::span<const unsigned char> content) {
-    if (!IsObjectEncoding(content)) {
-        PutError(InvalidObjectEncoding);
-        return nullptr;
-    }
-    if (content.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        PutError(TooLong);
-        return nullptr;
-    }
-    auto* data = static_cast<unsigned char*>(malloc_nid_postfix(content.size()));
-    if (!data) {
-        PutError(MallocFailure);
-        return nullptr;
-    }
-    std::memcpy(data, content.data(), content.size());
-    auto* object = static_cast<Asn1Object_nid_no_patch*>(calloc_nid_postfix(1, sizeof(Asn1Object_nid_no_patch)));
-    if (!object) {
-        free_nid_postfix(data);
-        PutError(MallocFailure);
-        return nullptr;
-    }
-    object->length = static_cast<int>(content.size());
-    object->data = data;
-    object->flags = ObjectDynamic | ObjectDynamicData;
-    return object;
 }
 
 void FreeString(Asn1String* value) {
@@ -639,90 +575,8 @@ bool IsCanonicalizedType(int type) {
            type == VisibleStringType || type == UniversalStringType || type == BmpStringType;
 }
 
-bool IsSurrogate(std::uint32_t value) {
-    return value >= 0xd800 && value <= 0xdfff;
-}
-
-std::size_t Utf8SequenceLength(std::span<const unsigned char> bytes) {
-    const unsigned char lead = bytes.front();
-    if (lead < 0x80) return 1;
-    std::size_t length = 0;
-    std::uint32_t minimum = 0;
-    std::uint32_t value = 0;
-    if (lead >= 0xc2 && lead <= 0xdf) {
-        length = 2;
-        minimum = 0x80;
-        value = lead & 0x1f;
-    } else if ((lead & 0xf0) == 0xe0) {
-        length = 3;
-        minimum = 0x800;
-        value = lead & 0x0f;
-    } else if (lead >= 0xf0 && lead <= 0xf4) {
-        length = 4;
-        minimum = 0x10000;
-        value = lead & 0x07;
-    } else {
-        return 0;
-    }
-    if (bytes.size() < length) return 0;
-    for (std::size_t index = 1; index < length; ++index) {
-        if ((bytes[index] & 0xc0) != 0x80) return 0;
-        value = (value << 6) | (bytes[index] & 0x3f);
-    }
-    if (value < minimum || value > UnicodeMax || IsSurrogate(value)) return 0;
-    return length;
-}
-
-void AppendUtf8(std::vector<unsigned char>& output, std::uint32_t code) {
-    if (code <= 0x7f) {
-        output.push_back(static_cast<unsigned char>(code));
-    } else if (code <= 0x7ff) {
-        output.push_back(static_cast<unsigned char>(0xc0 | (code >> 6)));
-        output.push_back(static_cast<unsigned char>(0x80 | (code & 0x3f)));
-    } else if (code <= 0xffff) {
-        output.push_back(static_cast<unsigned char>(0xe0 | (code >> 12)));
-        output.push_back(static_cast<unsigned char>(0x80 | ((code >> 6) & 0x3f)));
-        output.push_back(static_cast<unsigned char>(0x80 | (code & 0x3f)));
-    } else {
-        output.push_back(static_cast<unsigned char>(0xf0 | (code >> 18)));
-        output.push_back(static_cast<unsigned char>(0x80 | ((code >> 12) & 0x3f)));
-        output.push_back(static_cast<unsigned char>(0x80 | ((code >> 6) & 0x3f)));
-        output.push_back(static_cast<unsigned char>(0x80 | (code & 0x3f)));
-    }
-}
-
-std::optional<std::vector<unsigned char>> ToUtf8(std::span<const unsigned char> bytes, int type) {
-    if (type == Utf8StringType) {
-        for (std::size_t index = 0; index < bytes.size();) {
-            const std::size_t length = Utf8SequenceLength(bytes.subspan(index));
-            if (length == 0) {
-                PutError(InvalidUtf8String);
-                return std::nullopt;
-            }
-            index += length;
-        }
-        return std::vector<unsigned char>(bytes.begin(), bytes.end());
-    }
-    std::vector<unsigned char> converted;
-    if (type == BmpStringType || type == UniversalStringType) {
-        const std::size_t width = type == BmpStringType ? 2 : 4;
-        for (std::size_t index = 0; index + width <= bytes.size(); index += width) {
-            std::uint32_t code = 0;
-            for (std::size_t byte = 0; byte < width; ++byte) code = (code << 8) | bytes[index + byte];
-            if (code > UnicodeMax || IsSurrogate(code)) {
-                PutError(IllegalCharacters);
-                return std::nullopt;
-            }
-            AppendUtf8(converted, code);
-        }
-        return converted;
-    }
-    for (const unsigned char character : bytes) AppendUtf8(converted, character);
-    return converted;
-}
-
 std::optional<std::vector<unsigned char>> CanonicalText(std::span<const unsigned char> data, int type) {
-    auto converted = ToUtf8(data, type);
+    auto converted = LibreSsl3::ToUtf8(data, type, false);
     if (!converted) return std::nullopt;
     const std::vector<unsigned char>& bytes = *converted;
     std::size_t begin = 0;
@@ -880,7 +734,7 @@ LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
     } else if (value.tag == OctetStringTag) {
         decoded = NewString(OctetStringType, value.content);
     } else if (value.tag == ObjectTag) {
-        decoded = NewObject(value.content);
+        decoded = LibreSsl3::NewObject(value.content);
     } else if (value.tag == BmpStringType && value.content.size() % 2 != 0) {
         PutError(BmpStringWrongLength);
     } else if (value.tag == UniversalStringType && value.content.size() % 4 != 0) {
@@ -910,7 +764,7 @@ LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
 
 LibreSsl3X509Algor* DecodeAlgor(std::span<const unsigned char>& input) {
     Tlv sequence;
-    if (!Next(input, SequenceTag, sequence)) return nullptr;
+    if (!LibreSsl3::Next(input, SequenceTag, sequence, CrlTlvPolicy)) return nullptr;
     auto* algor = static_cast<LibreSsl3X509Algor*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Algor)));
     if (!algor) {
         PutError(MallocFailure);
@@ -918,11 +772,11 @@ LibreSsl3X509Algor* DecodeAlgor(std::span<const unsigned char>& input) {
     }
     std::span<const unsigned char> body = sequence.content;
     Tlv object;
-    if (!Next(body, ObjectTag, object)) {
+    if (!LibreSsl3::Next(body, ObjectTag, object, CrlTlvPolicy)) {
         free_nid_postfix(algor);
         return nullptr;
     }
-    algor->algorithm = NewObject(object.content);
+    algor->algorithm = LibreSsl3::NewObject(object.content);
     if (!algor->algorithm) {
         free_nid_postfix(algor);
         return nullptr;
@@ -934,7 +788,7 @@ LibreSsl3X509Algor* DecodeAlgor(std::span<const unsigned char>& input) {
             return nullptr;
         }
         Tlv parameter;
-        if (!ReadTlv(body, parameter)) {
+        if (!LibreSsl3::ReadTlv(body, parameter, CrlTlvPolicy)) {
             FreeAlgor(algor);
             return nullptr;
         }
@@ -990,7 +844,7 @@ bool ValidTime(std::span<const unsigned char> text, bool generalized) {
 
 Asn1String* DecodeTime(std::span<const unsigned char>& input) {
     Tlv value;
-    if (!ReadTlv(input, value)) return nullptr;
+    if (!LibreSsl3::ReadTlv(input, value, CrlTlvPolicy)) return nullptr;
     if (value.tag != UtcTimeTag && value.tag != GeneralizedTimeTag) {
         PutError(WrongTag);
         return nullptr;
@@ -1025,7 +879,7 @@ LibreSsl3Stack* DecodeExtensions(std::span<const unsigned char> content) {
 
 LibreSsl3X509Extension* DecodeExtension(std::span<const unsigned char>& input) {
     Tlv sequence;
-    if (!Next(input, SequenceTag, sequence)) return nullptr;
+    if (!LibreSsl3::Next(input, SequenceTag, sequence, CrlTlvPolicy)) return nullptr;
     auto* extension = static_cast<LibreSsl3X509Extension*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Extension)));
     if (!extension) {
         PutError(MallocFailure);
@@ -1033,18 +887,18 @@ LibreSsl3X509Extension* DecodeExtension(std::span<const unsigned char>& input) {
     }
     std::span<const unsigned char> body = sequence.content;
     Tlv object;
-    if (!Next(body, ObjectTag, object)) {
+    if (!LibreSsl3::Next(body, ObjectTag, object, CrlTlvPolicy)) {
         free_nid_postfix(extension);
         return nullptr;
     }
-    extension->object = reinterpret_cast<const LibreSslAsn1Object*>(NewObject(object.content));
+    extension->object = reinterpret_cast<const LibreSslAsn1Object*>(LibreSsl3::NewObject(object.content));
     if (!extension->object) {
         free_nid_postfix(extension);
         return nullptr;
     }
     if (!body.empty() && PeekTag(body) == BooleanTag) {
         Tlv critical;
-        if (!Next(body, BooleanTag, critical)) {
+        if (!LibreSsl3::Next(body, BooleanTag, critical, CrlTlvPolicy)) {
             FreeExtension(extension);
             return nullptr;
         }
@@ -1056,7 +910,7 @@ LibreSsl3X509Extension* DecodeExtension(std::span<const unsigned char>& input) {
         extension->critical = critical.content.front() ? 0xff : 0;
     }
     Tlv value;
-    if (!Next(body, OctetStringTag, value)) {
+    if (!LibreSsl3::Next(body, OctetStringTag, value, CrlTlvPolicy)) {
         FreeExtension(extension);
         return nullptr;
     }
@@ -1094,7 +948,7 @@ Asn1Object_nid_no_patch* DecodeNameObject(std::span<const unsigned char>& input)
         PutError(reason);
         return nullptr;
     }
-    Asn1Object_nid_no_patch* object = NewObject(content);
+    Asn1Object_nid_no_patch* object = LibreSsl3::NewObject(content);
     if (object) input = rest;
     return object;
 }
@@ -1276,7 +1130,7 @@ LibreSslX509Name* DecodeName(std::span<const unsigned char>& input) {
 
 LibreSsl3Revoked* DecodeRevoked(std::span<const unsigned char>& input) {
     Tlv sequence;
-    if (!Next(input, SequenceTag, sequence)) return nullptr;
+    if (!LibreSsl3::Next(input, SequenceTag, sequence, CrlTlvPolicy)) return nullptr;
     auto* revoked = static_cast<LibreSsl3Revoked*>(calloc_nid_postfix(1, sizeof(LibreSsl3Revoked)));
     if (!revoked) {
         PutError(MallocFailure);
@@ -1284,7 +1138,7 @@ LibreSsl3Revoked* DecodeRevoked(std::span<const unsigned char>& input) {
     }
     std::span<const unsigned char> body = sequence.content;
     Tlv serial;
-    if (!Next(body, IntegerTag, serial)) {
+    if (!LibreSsl3::Next(body, IntegerTag, serial, CrlTlvPolicy)) {
         free_nid_postfix(revoked);
         return nullptr;
     }
@@ -1300,7 +1154,7 @@ LibreSsl3Revoked* DecodeRevoked(std::span<const unsigned char>& input) {
     }
     if (!body.empty() && PeekTag(body) == SequenceTag) {
         Tlv extensions;
-        if (!Next(body, SequenceTag, extensions)) {
+        if (!LibreSsl3::Next(body, SequenceTag, extensions, CrlTlvPolicy)) {
             FreeRevoked(revoked);
             return nullptr;
         }
@@ -1340,7 +1194,7 @@ LibreSsl3Stack* DecodeRevokedList(std::span<const unsigned char> content) {
 bool DecodeCrlInfo(std::span<const unsigned char> body, LibreSsl3CrlInfo* info) {
     if (!body.empty() && PeekTag(body) == IntegerTag) {
         Tlv version;
-        if (!Next(body, IntegerTag, version)) return false;
+        if (!LibreSsl3::Next(body, IntegerTag, version, CrlTlvPolicy)) return false;
         info->version = NewInteger(version.encoded);
         if (!info->version) return false;
     }
@@ -1356,16 +1210,16 @@ bool DecodeCrlInfo(std::span<const unsigned char> body, LibreSsl3CrlInfo* info) 
     }
     if (!body.empty() && PeekTag(body) == SequenceTag) {
         Tlv revoked;
-        if (!Next(body, SequenceTag, revoked)) return false;
+        if (!LibreSsl3::Next(body, SequenceTag, revoked, CrlTlvPolicy)) return false;
         info->revoked = DecodeRevokedList(revoked.content);
         if (!info->revoked) return false;
     }
     if (!body.empty() && PeekTag(body) == CrlExtensionsTag) {
         Tlv extensions;
-        if (!Next(body, CrlExtensionsTag, extensions)) return false;
+        if (!LibreSsl3::Next(body, CrlExtensionsTag, extensions, CrlTlvPolicy)) return false;
         std::span<const unsigned char> content = extensions.content;
         Tlv list;
-        if (!Next(content, SequenceTag, list)) return false;
+        if (!LibreSsl3::Next(content, SequenceTag, list, CrlTlvPolicy)) return false;
         if (!content.empty()) {
             PutError(SequenceLengthMismatch);
             return false;
@@ -1382,7 +1236,7 @@ bool DecodeCrlInfo(std::span<const unsigned char> body, LibreSsl3CrlInfo* info) 
 
 LibreSsl3X509Crl* DecodeCrl(std::span<const unsigned char>& input) {
     Tlv outer;
-    if (!Next(input, SequenceTag, outer)) return nullptr;
+    if (!LibreSsl3::Next(input, SequenceTag, outer, CrlTlvPolicy)) return nullptr;
     auto* crl = static_cast<LibreSsl3X509Crl*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Crl)));
     if (!crl) {
         PutError(MallocFailure);
@@ -1396,7 +1250,7 @@ LibreSsl3X509Crl* DecodeCrl(std::span<const unsigned char>& input) {
     }
     std::span<const unsigned char> body = outer.content;
     Tlv tbs;
-    if (!Next(body, SequenceTag, tbs)) {
+    if (!LibreSsl3::Next(body, SequenceTag, tbs, CrlTlvPolicy)) {
         FreeCrl(crl);
         return nullptr;
     }
@@ -1410,7 +1264,7 @@ LibreSsl3X509Crl* DecodeCrl(std::span<const unsigned char>& input) {
         return nullptr;
     }
     Tlv signature;
-    if (!Next(body, BitStringTag, signature)) {
+    if (!LibreSsl3::Next(body, BitStringTag, signature, CrlTlvPolicy)) {
         FreeCrl(crl);
         return nullptr;
     }

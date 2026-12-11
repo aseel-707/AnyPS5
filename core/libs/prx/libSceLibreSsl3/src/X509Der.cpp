@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -68,21 +69,9 @@ void AppendGuestBytes(std::vector<unsigned char>& output, const unsigned char* s
     if (!ok) NotImplementedAt_nid_no_patch("i2d_X509", __FILE__, __LINE__);
 }
 
-void AppendLength(std::vector<unsigned char>& output, std::size_t length) {
-    if (length < 0x80) {
-        output.push_back(static_cast<unsigned char>(length));
-        return;
-    }
-    unsigned char bytes[sizeof(length)];
-    int count = 0;
-    for (std::size_t rest = length; rest != 0; rest >>= 8) bytes[count++] = static_cast<unsigned char>(rest);
-    output.push_back(static_cast<unsigned char>(0x80 | count));
-    while (count > 0) output.push_back(bytes[--count]);
-}
-
 void AppendElement(std::vector<unsigned char>& output, int tag, bool constructed, const std::vector<unsigned char>& content) {
     output.push_back(static_cast<unsigned char>(tag | (constructed ? Constructed : 0)));
-    AppendLength(output, content.size());
+    LibreSsl3::AppendLength(output, content.size());
     output.insert(output.end(), content.begin(), content.end());
 }
 

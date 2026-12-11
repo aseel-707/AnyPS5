@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
 #include "prx/libSceLibreSsl3/include/X509.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
@@ -73,56 +74,20 @@ void PutError(int reason) {
     LibreSslPutError_nid_no_patch(Asn1Library, AnyFunction, reason);
 }
 
-struct Tlv {
-    unsigned char tag;
-    std::span<const unsigned char> content;
-    std::span<const unsigned char> encoded;
+using LibreSsl3::Tlv;
+
+constexpr LibreSsl3::TlvPolicy Pkcs7TlvPolicy{
+    .reportErrors = true,
+    .strictDerLength = false,
+    .rejectReservedLengthCount = true,
+    .capLengthAtInt64Max = false,
+    .checkSequenceNotConstructed = false,
+    .maxLengthBytes = sizeof(std::size_t),
+    .headerErrorReason = BadObjectHeader,
+    .highTag = LibreSsl3::HighTagPolicy::ThrowNotImplemented,
+    .highTagNotImplemented = "d2i_PKCS7: high tag number",
+    .indefiniteLengthNotImplemented = "d2i_PKCS7: indefinite length",
 };
-
-bool ReadTlv(std::span<const unsigned char>& input, Tlv& value) {
-    if (input.size() < 2) {
-        PutError(BadObjectHeader);
-        return false;
-    }
-    if ((input[0] & TagNumberMask) == TagNumberMask)
-        NotImplemented_nid_no_patch("d2i_PKCS7: high tag number");
-    if (input[1] == 0x80)
-        NotImplemented_nid_no_patch("d2i_PKCS7: indefinite length");
-    std::size_t offset = 2;
-    std::size_t length = input[1];
-    if (length & 0x80) {
-        const std::size_t count = length & 0x7f;
-        if (count == 0x7f || input.size() < 2 + count) {
-            PutError(BadObjectHeader);
-            return false;
-        }
-        length = 0;
-        for (std::size_t index = 0; index < count; ++index) {
-            if (length > (std::numeric_limits<std::size_t>::max() >> 8)) {
-                PutError(BadObjectHeader);
-                return false;
-            }
-            length = (length << 8) | input[2 + index];
-        }
-        offset += count;
-    }
-    if (length > input.size() - offset) {
-        PutError(TooLong);
-        return false;
-    }
-    value.tag = input[0];
-    value.content = input.subspan(offset, length);
-    value.encoded = input.first(offset + length);
-    input = input.subspan(offset + length);
-    return true;
-}
-
-bool Next(std::span<const unsigned char>& input, unsigned char tag, Tlv& value) {
-    if (!ReadTlv(input, value)) return false;
-    if (value.tag == tag) return true;
-    PutError(WrongTag);
-    return false;
-}
 
 bool Peek(std::span<const unsigned char> input, unsigned char tag) {
     return !input.empty() && input[0] == tag;
@@ -178,43 +143,6 @@ Asn1String* NewBitString(std::span<const unsigned char> content) {
     if (value->length != 0) value->data[value->length - 1] &= static_cast<unsigned char>(0xffu << unusedBits);
     value->flags = BitsLeftFlag | unusedBits;
     return value;
-}
-
-bool IsObjectEncoding(std::span<const unsigned char> content) {
-    if (content.empty() || (content.back() & 0x80)) return false;
-    bool first = true;
-    for (const unsigned char byte : content) {
-        if (first && byte == 0x80) return false;
-        first = !(byte & 0x80);
-    }
-    return true;
-}
-
-Asn1Object_nid_no_patch* NewObject(std::span<const unsigned char> content) {
-    if (!IsObjectEncoding(content)) {
-        PutError(InvalidObjectEncoding);
-        return nullptr;
-    }
-    if (content.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        PutError(TooLong);
-        return nullptr;
-    }
-    auto* data = static_cast<unsigned char*>(malloc_nid_postfix(content.size()));
-    if (!data) {
-        PutError(MallocFailure);
-        return nullptr;
-    }
-    std::memcpy(data, content.data(), content.size());
-    auto* object = static_cast<Asn1Object_nid_no_patch*>(calloc_nid_postfix(1, sizeof(Asn1Object_nid_no_patch)));
-    if (!object) {
-        free_nid_postfix(data);
-        PutError(MallocFailure);
-        return nullptr;
-    }
-    object->length = static_cast<int>(content.size());
-    object->data = data;
-    object->flags = ObjectDynamic | ObjectDynamicData;
-    return object;
 }
 
 void FreeString(Asn1String* value) {
@@ -367,7 +295,7 @@ LibreSsl3Asn1Type* DecodeAny(const Tlv& value) {
             return nullptr;
         }
     } else if (type == ObjectType) {
-        decoded = NewObject(value.content);
+        decoded = LibreSsl3::NewObject(value.content);
     } else if (type == IntegerType) {
         decoded = NewInteger(value.encoded);
     } else if (type == EnumeratedType) {
@@ -422,7 +350,7 @@ LibreSsl3Stack* DecodeList(std::span<const unsigned char> content, Decode decode
 
 LibreSsl3X509Attribute* DecodeAttribute(std::span<const unsigned char>& input) {
     Tlv sequence;
-    if (!Next(input, SequenceTag, sequence)) return nullptr;
+    if (!LibreSsl3::Next(input, SequenceTag, sequence, Pkcs7TlvPolicy)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
     auto* attribute = static_cast<LibreSsl3X509Attribute*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Attribute)));
     if (!attribute) {
@@ -431,12 +359,12 @@ LibreSsl3X509Attribute* DecodeAttribute(std::span<const unsigned char>& input) {
     }
     Tlv object;
     Tlv values;
-    bool ok = Next(body, ObjectTag, object) && (attribute->object = NewObject(object.content)) != nullptr &&
-              Next(body, SetTag, values);
+    bool ok = LibreSsl3::Next(body, ObjectTag, object, Pkcs7TlvPolicy) && (attribute->object = LibreSsl3::NewObject(object.content)) != nullptr &&
+              LibreSsl3::Next(body, SetTag, values, Pkcs7TlvPolicy);
     if (ok) {
         attribute->set = DecodeList<LibreSsl3Asn1Type>(values.content, [](std::span<const unsigned char>& rest) {
             Tlv value;
-            return ReadTlv(rest, value) ? DecodeAny(value) : nullptr;
+            return LibreSsl3::ReadTlv(rest, value, Pkcs7TlvPolicy) ? DecodeAny(value) : nullptr;
         }, FreeType);
         ok = attribute->set != nullptr;
     }
@@ -455,7 +383,7 @@ LibreSsl3Stack* DecodeAttributes(std::span<const unsigned char> content) {
 
 LibreSsl3Pkcs7IssuerAndSerial* DecodeIssuerAndSerial(std::span<const unsigned char>& input) {
     Tlv sequence;
-    if (!Next(input, SequenceTag, sequence)) return nullptr;
+    if (!LibreSsl3::Next(input, SequenceTag, sequence, Pkcs7TlvPolicy)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
     auto* value = static_cast<LibreSsl3Pkcs7IssuerAndSerial*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7IssuerAndSerial)));
     if (!value) {
@@ -464,8 +392,8 @@ LibreSsl3Pkcs7IssuerAndSerial* DecodeIssuerAndSerial(std::span<const unsigned ch
     }
     Tlv issuer;
     Tlv serial;
-    bool ok = Next(body, SequenceTag, issuer) && (value->issuer = DecodeName_nid_no_patch(issuer.content)) != nullptr &&
-              Next(body, IntegerTag, serial) && (value->serial = NewInteger(serial.encoded)) != nullptr;
+    bool ok = LibreSsl3::Next(body, SequenceTag, issuer, Pkcs7TlvPolicy) && (value->issuer = DecodeName_nid_no_patch(issuer.content)) != nullptr &&
+              LibreSsl3::Next(body, IntegerTag, serial, Pkcs7TlvPolicy) && (value->serial = NewInteger(serial.encoded)) != nullptr;
     if (ok && !body.empty()) {
         PutError(SequenceLengthMismatch);
         ok = false;
@@ -479,7 +407,7 @@ LibreSsl3Pkcs7IssuerAndSerial* DecodeIssuerAndSerial(std::span<const unsigned ch
 
 LibreSsl3Pkcs7SignerInfo* DecodeSignerInfo(std::span<const unsigned char>& input) {
     Tlv sequence;
-    if (!Next(input, SequenceTag, sequence)) return nullptr;
+    if (!LibreSsl3::Next(input, SequenceTag, sequence, Pkcs7TlvPolicy)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
     auto* info = static_cast<LibreSsl3Pkcs7SignerInfo*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7SignerInfo)));
     if (!info) {
@@ -489,15 +417,15 @@ LibreSsl3Pkcs7SignerInfo* DecodeSignerInfo(std::span<const unsigned char>& input
     Tlv version;
     Tlv attributes;
     Tlv digest;
-    bool ok = Next(body, IntegerTag, version) && (info->version = NewInteger(version.encoded)) != nullptr &&
+    bool ok = LibreSsl3::Next(body, IntegerTag, version, Pkcs7TlvPolicy) && (info->version = NewInteger(version.encoded)) != nullptr &&
               (info->issuerAndSerial = DecodeIssuerAndSerial(body)) != nullptr &&
               (info->digestAlg = DecodeAlgor_nid_no_patch(body)) != nullptr;
     if (ok && Peek(body, ContextTag0))
-        ok = ReadTlv(body, attributes) && (info->authAttr = DecodeAttributes(attributes.content)) != nullptr;
-    ok = ok && (info->digestEncAlg = DecodeAlgor_nid_no_patch(body)) != nullptr && Next(body, OctetStringTag, digest) &&
+        ok = LibreSsl3::ReadTlv(body, attributes, Pkcs7TlvPolicy) && (info->authAttr = DecodeAttributes(attributes.content)) != nullptr;
+    ok = ok && (info->digestEncAlg = DecodeAlgor_nid_no_patch(body)) != nullptr && LibreSsl3::Next(body, OctetStringTag, digest, Pkcs7TlvPolicy) &&
          (info->encDigest = NewString(OctetStringType, digest.content)) != nullptr;
     if (ok && Peek(body, ContextTag1))
-        ok = ReadTlv(body, attributes) && (info->unauthAttr = DecodeAttributes(attributes.content)) != nullptr;
+        ok = LibreSsl3::ReadTlv(body, attributes, Pkcs7TlvPolicy) && (info->unauthAttr = DecodeAttributes(attributes.content)) != nullptr;
     if (ok && !body.empty()) {
         PutError(SequenceLengthMismatch);
         ok = false;
@@ -522,7 +450,7 @@ LibreSsl3Pkcs7Signed* DecodeSigned(std::span<const unsigned char>& input, int de
         return nullptr;
     }
     Tlv sequence;
-    if (!Next(input, SequenceTag, sequence)) return nullptr;
+    if (!LibreSsl3::Next(input, SequenceTag, sequence, Pkcs7TlvPolicy)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
     auto* data = static_cast<LibreSsl3Pkcs7Signed*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7Signed)));
     if (!data) {
@@ -531,16 +459,16 @@ LibreSsl3Pkcs7Signed* DecodeSigned(std::span<const unsigned char>& input, int de
     }
     Tlv version;
     Tlv list;
-    bool ok = Next(body, IntegerTag, version) && (data->version = NewInteger(version.encoded)) != nullptr &&
-              Next(body, SetTag, list) &&
+    bool ok = LibreSsl3::Next(body, IntegerTag, version, Pkcs7TlvPolicy) && (data->version = NewInteger(version.encoded)) != nullptr &&
+              LibreSsl3::Next(body, SetTag, list, Pkcs7TlvPolicy) &&
               (data->mdAlgs = DecodeList<LibreSsl3X509Algor>(list.content, DecodeAlgor_nid_no_patch, FreeAlgorElement)) != nullptr &&
               (data->contents = DecodePkcs7(body, depth + 1)) != nullptr;
     if (ok && Peek(body, ContextTag0))
-        ok = ReadTlv(body, list) &&
+        ok = LibreSsl3::ReadTlv(body, list, Pkcs7TlvPolicy) &&
              (data->cert = DecodeList<LibreSsl3Certificate>(list.content, DecodeCertificate_nid_no_patch, FreeCertificateElement)) != nullptr;
     if (ok && Peek(body, ContextTag1))
-        ok = ReadTlv(body, list) && (data->crl = DecodeList<LibreSsl3X509Crl>(list.content, DecodeCrl, FreeCrlElement)) != nullptr;
-    ok = ok && Next(body, SetTag, list) &&
+        ok = LibreSsl3::ReadTlv(body, list, Pkcs7TlvPolicy) && (data->crl = DecodeList<LibreSsl3X509Crl>(list.content, DecodeCrl, FreeCrlElement)) != nullptr;
+    ok = ok && LibreSsl3::Next(body, SetTag, list, Pkcs7TlvPolicy) &&
          (data->signerInfo = DecodeList<LibreSsl3Pkcs7SignerInfo>(list.content, DecodeSignerInfo, FreeSignerInfo)) != nullptr;
     if (ok && !body.empty()) {
         PutError(SequenceLengthMismatch);
@@ -562,7 +490,7 @@ void* DecodeContent(int type, std::span<const unsigned char> content, int depth)
         return data;
     }
     Tlv value;
-    if (!ReadTlv(content, value)) return nullptr;
+    if (!LibreSsl3::ReadTlv(content, value, Pkcs7TlvPolicy)) return nullptr;
     if (!content.empty()) {
         PutError(SequenceLengthMismatch);
         return nullptr;
@@ -583,7 +511,7 @@ LibreSsl3Pkcs7* DecodePkcs7(std::span<const unsigned char>& input, int depth) {
         return nullptr;
     }
     Tlv sequence;
-    if (!Next(input, SequenceTag, sequence)) return nullptr;
+    if (!LibreSsl3::Next(input, SequenceTag, sequence, Pkcs7TlvPolicy)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
     auto* pkcs7 = static_cast<LibreSsl3Pkcs7*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7)));
     if (!pkcs7) {
@@ -591,10 +519,10 @@ LibreSsl3Pkcs7* DecodePkcs7(std::span<const unsigned char>& input, int depth) {
         return nullptr;
     }
     Tlv object;
-    bool ok = Next(body, ObjectTag, object) && (pkcs7->type = NewObject(object.content)) != nullptr;
+    bool ok = LibreSsl3::Next(body, ObjectTag, object, Pkcs7TlvPolicy) && (pkcs7->type = LibreSsl3::NewObject(object.content)) != nullptr;
     if (ok && !body.empty()) {
         Tlv content;
-        ok = Next(body, ContextTag0, content) && (pkcs7->d = DecodeContent(ContentType(pkcs7->type), content.content, depth)) != nullptr;
+        ok = LibreSsl3::Next(body, ContextTag0, content, Pkcs7TlvPolicy) && (pkcs7->d = DecodeContent(ContentType(pkcs7->type), content.content, depth)) != nullptr;
     }
     if (ok && !body.empty()) {
         PutError(SequenceLengthMismatch);

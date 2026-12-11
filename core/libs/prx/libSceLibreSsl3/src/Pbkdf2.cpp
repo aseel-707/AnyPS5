@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/GuestCopy.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -16,19 +17,6 @@ constexpr int EvpLibrary = 6;
 constexpr int AnyFunction = 0xfff;
 constexpr int MessageDigestIsNull = 159;
 constexpr int MaxDigestSize = 64;
-
-template <typename T>
-bool CopyInChunks(std::vector<T>& host, const void* source, std::size_t bytes) {
-    constexpr std::size_t Chunk = 64 * 1024;
-    host.clear();
-    for (std::size_t done = 0; done < bytes;) {
-        const std::size_t size = std::min(Chunk, bytes - done);
-        host.resize(done + size);
-        if (!GuestCopyIn_nid_no_patch(host.data() + done, static_cast<const unsigned char*>(source) + done, size)) return false;
-        done += size;
-    }
-    return true;
-}
 
 bool PasswordLength(const char* password, int& length) {
     char chunk[4096];
@@ -89,7 +77,7 @@ extern "C" int APS5_VABI PKCS5_PBKDF2_HMAC_nid_postfix(const char* password, int
     }
     const std::size_t passwordBytes = passwordLength > 0 ? static_cast<std::size_t>(passwordLength) : 0;
     std::vector<char> passwordCopy;
-    if (!CopyInChunks(passwordCopy, password, passwordBytes)) throw std::invalid_argument("PKCS5_PBKDF2_HMAC: unreadable password");
+    if (!LibreSsl3::CopyInChunks(passwordCopy, password, passwordBytes, false)) throw std::invalid_argument("PKCS5_PBKDF2_HMAC: unreadable password");
     passwordCopy.push_back('\0');
     HmacKey key;
     if (!key.Init(password ? passwordCopy.data() : nullptr, passwordLength, digest)) return 0;
@@ -97,7 +85,7 @@ extern "C" int APS5_VABI PKCS5_PBKDF2_HMAC_nid_postfix(const char* password, int
     if (keyLength < 0 || !output) throw std::invalid_argument("PKCS5_PBKDF2_HMAC: invalid output");
     if (saltLength < 0 || (saltLength > 0 && !salt)) throw std::invalid_argument("PKCS5_PBKDF2_HMAC: invalid salt");
     std::vector<unsigned char> saltCopy;
-    if (!CopyInChunks(saltCopy, salt, static_cast<std::size_t>(saltLength))) throw std::invalid_argument("PKCS5_PBKDF2_HMAC: unreadable salt");
+    if (!LibreSsl3::CopyInChunks(saltCopy, salt, static_cast<std::size_t>(saltLength), false)) throw std::invalid_argument("PKCS5_PBKDF2_HMAC: unreadable salt");
     const auto size = static_cast<std::size_t>(digestLength);
     std::array<unsigned char, MaxDigestSize> block{};
     std::array<unsigned char, MaxDigestSize> derived{};

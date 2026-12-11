@@ -1,8 +1,6 @@
 #include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libSceLibreSsl3/include/GuestCopy.hpp"
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
-#include "prx/libc/include/General.hpp"
-#include <algorithm>
-#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -12,42 +10,6 @@
 namespace {
 
 constexpr unsigned char DefaultIv[8] = {0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6};
-
-bool CopyIn(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return copied;
-}
-
-bool CopyOut(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return copied;
-}
-
-bool CopyInChunks(std::vector<unsigned char>& host, const unsigned char* source, std::size_t bytes) {
-    constexpr std::size_t Chunk = 64 * 1024;
-    host.clear();
-    for (std::size_t done = 0; done < bytes;) {
-        const std::size_t size = std::min(Chunk, bytes - done);
-        host.resize(done + size);
-        if (!CopyIn(host.data() + done, source + done, size)) return false;
-        done += size;
-    }
-    return true;
-}
-
-bool CopyOutChunks(unsigned char* destination, const unsigned char* host, std::size_t bytes) {
-    constexpr std::size_t Chunk = 64 * 1024;
-    for (std::size_t done = 0; done < bytes;) {
-        const std::size_t size = std::min(Chunk, bytes - done);
-        if (!CopyOut(destination + done, host + done, size)) return false;
-        done += size;
-    }
-    return true;
-}
 
 }
 
@@ -60,7 +22,7 @@ int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, uns
     AesKey schedule;
     unsigned char a[8];
     std::vector<unsigned char> r;
-    if (!CopyIn(&schedule, key, sizeof(schedule)) || !CopyIn(a, iv ? iv : DefaultIv, sizeof(a)) || !CopyInChunks(r, in, inlen)) {
+    if (!LibreSsl3::CopyIn(&schedule, key, sizeof(schedule)) || !LibreSsl3::CopyIn(a, iv ? iv : DefaultIv, sizeof(a)) || !LibreSsl3::CopyInChunks(r, in, inlen)) {
         throw std::invalid_argument(std::string(__func__) + ": unreadable key, iv or input");
     }
     for (std::uint32_t round = 0; round < 6; ++round) {
@@ -78,7 +40,7 @@ int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, uns
             }
         }
     }
-    if (!CopyOut(out, a, sizeof(a)) || !CopyOutChunks(out + 8, r.data(), inlen)) throw std::invalid_argument(std::string(__func__) + ": unwritable output");
+    if (!LibreSsl3::CopyOut(out, a, sizeof(a)) || !LibreSsl3::CopyOutChunks(out + 8, r.data(), inlen)) throw std::invalid_argument(std::string(__func__) + ": unwritable output");
     return static_cast<int>(inlen + 8);
 }
 
