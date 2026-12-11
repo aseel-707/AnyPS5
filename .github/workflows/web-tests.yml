@@ -9,6 +9,8 @@ on:
       - core/libs/nid/**
       - demo/web/**
       - tools/build_web.py
+      - tools/package_headers.py
+      - tools/package_release.py
       - tools/test_web.py
   push:
     branches: [main]
@@ -19,6 +21,8 @@ on:
       - core/libs/nid/**
       - demo/web/**
       - tools/build_web.py
+      - tools/package_headers.py
+      - tools/package_release.py
       - tools/test_web.py
 
 permissions:
