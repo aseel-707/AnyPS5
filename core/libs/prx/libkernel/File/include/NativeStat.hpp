@@ -1,10 +1,18 @@
 #ifndef CORE_LIBS_PRX_LIBKERNEL_FILE_NATIVESTAT_HPP
 #define CORE_LIBS_PRX_LIBKERNEL_FILE_NATIVESTAT_HPP
 
+#include <cstdint>
 #include <filesystem>
 #include "SceTypes.hpp"
 
 namespace File {
+
+struct FileIdentity {
+    std::uint64_t device;
+    std::uint64_t file;
+    bool archived;
+    bool operator==(const FileIdentity&) const = default;
+};
 
 void FillFileStat(const std::filesystem::path& nativePath, FileStat* sb);
 bool TryFillFileStat(const std::filesystem::path& nativePath, FileStat* sb);
@@ -14,7 +22,10 @@ bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb);
 #ifndef _WIN32
 bool FillLinkStatAt(int dirFd, const char* name, FileStat* sb);
 #endif
+bool TryReadFileIdentity(const std::filesystem::path& nativePath, FileIdentity* identity);
 
 }
+
+extern "C" bool GuestPathIdentity_nid_no_patch(const char* path, File::FileIdentity* identity);
 
 #endif

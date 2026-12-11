@@ -3,6 +3,7 @@ name: Web release tools
 on:
   pull_request:
     paths:
+      - .github/workflows/release.yml
       - .github/workflows/web-release-tools.yml
       - demo/web/**
       - tools/build_web.py
@@ -12,6 +13,7 @@ on:
       - tools/package_release.py
       - tools/test_web.py
       - tools/tests/test_build_web.py
+      - tools/tests/test_release_workflow.py
       - tools/tests/test_web_release.py
       - core/relinker/relinker/tests/guest_import_fixtures.py
       - core/relinker/relinker/tests/test_guest_intel_trampolines.py
@@ -33,6 +35,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test the release workflow
+        run: python3 tools/tests/test_release_workflow.py
       - name: Test web library assets
         run: python3 tools/tests/test_build_web.py
       - name: Test web release packaging
