@@ -79,6 +79,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -280,6 +281,24 @@ struct ScopedStringRef {
     }
 };
 
+struct ScopedGuestAllocation {
+    void* ptr = nullptr;
+
+    ScopedGuestAllocation() = default;
+    explicit ScopedGuestAllocation(void* address) : ptr(address) {}
+    ScopedGuestAllocation(const ScopedGuestAllocation&) = delete;
+    ScopedGuestAllocation& operator=(const ScopedGuestAllocation&) = delete;
+    ~ScopedGuestAllocation() {
+        FreeGuest(ptr);
+    }
+
+    void* Release() {
+        void* released = ptr;
+        ptr = nullptr;
+        return released;
+    }
+};
+
 struct ScopedJsonValueRef {
     JsonValue* value = nullptr;
 
@@ -344,62 +363,39 @@ bool StringImplEqualsAscii(const StringImpl* implPtr, std::string_view expected,
     return true;
 }
 
-bool StringImplEquals(const StringImpl* aPtr, const StringImpl* bPtr, CallBudget& budget, const char* function) {
-    if (aPtr == bPtr) return true;
-    if (!aPtr || !bPtr) return false;
-    const StringImpl a = ReadGuest(aPtr, function, "StringImpl");
-    const StringImpl b = ReadGuest(bPtr, function, "StringImpl");
-    if (a.length != b.length) return false;
-    if (a.length == 0) return true;
-    if (!a.data || !b.data) throw std::invalid_argument(std::string(function) + ": null StringImpl data");
-    if (a.length > MaxStringLength) {
+std::u16string ReadStringImplUtf16(const StringImpl* implPtr, CallBudget& budget, const char* function) {
+    const StringImpl impl = ReadGuest(implPtr, function, "StringImpl");
+    if (impl.length == 0) return {};
+    if (!impl.data) throw std::invalid_argument(std::string(function) + ": null StringImpl data");
+    if (impl.length > MaxStringLength) {
         throw std::length_error(std::string(function) + ": StringImpl length exceeds per-call limit");
     }
-    const bool a8 = (a.hashAndFlags & StringImplFlag8Bit) != 0;
-    const bool b8 = (b.hashAndFlags & StringImplFlag8Bit) != 0;
-    const std::size_t bytesA = static_cast<std::size_t>(a.length) * (a8 ? 1u : sizeof(char16_t));
-    const std::size_t bytesB = static_cast<std::size_t>(b.length) * (b8 ? 1u : sizeof(char16_t));
-    RequireGuestReadable(a.data, bytesA, function, "StringImpl data");
-    RequireGuestReadable(b.data, bytesB, function, "StringImpl data");
-    budget.ConsumeHostBytes(bytesA, function);
-    budget.ConsumeHostBytes(bytesB, function);
-    const auto* baseA = static_cast<const std::uint8_t*>(a.data);
-    const auto* baseB = static_cast<const std::uint8_t*>(b.data);
-    for (unsigned offset = 0; offset < a.length;) {
-        const unsigned chunk = std::min(a.length - offset, StringCopyChunkUnits);
-        if (a8 && b8) {
-            std::uint8_t bufA[StringCopyChunkUnits];
-            std::uint8_t bufB[StringCopyChunkUnits];
-            if (!GuestBytes(baseA + offset).CopyIn(bufA, chunk) || !GuestBytes(baseB + offset).CopyIn(bufB, chunk)) {
+    const bool is8Bit = (impl.hashAndFlags & StringImplFlag8Bit) != 0;
+    const std::size_t guestBytes = static_cast<std::size_t>(impl.length) * (is8Bit ? 1u : sizeof(char16_t));
+    const std::size_t hostBytes = static_cast<std::size_t>(impl.length) * sizeof(char16_t);
+    RequireGuestReadable(impl.data, guestBytes, function, "StringImpl data");
+    budget.ConsumeHostBytes(hostBytes, function);
+    std::u16string result;
+    result.resize(impl.length);
+    const auto* base = static_cast<const std::uint8_t*>(impl.data);
+    for (unsigned offset = 0; offset < impl.length;) {
+        const unsigned chunk = std::min(impl.length - offset, StringCopyChunkUnits);
+        if (is8Bit) {
+            std::uint8_t buffer[StringCopyChunkUnits];
+            if (!GuestBytes(base + offset).CopyIn(buffer, chunk)) {
                 throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
             }
-            if (std::memcmp(bufA, bufB, chunk) != 0) return false;
+            for (unsigned i = 0; i < chunk; ++i) {
+                result[offset + i] = buffer[i];
+            }
         } else {
-            char16_t bufA[StringCopyChunkUnits];
-            char16_t bufB[StringCopyChunkUnits];
-            if (a8) {
-                std::uint8_t tmp[StringCopyChunkUnits];
-                if (!GuestBytes(baseA + offset).CopyIn(tmp, chunk)) {
-                    throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
-                }
-                for (unsigned i = 0; i < chunk; ++i) bufA[i] = tmp[i];
-            } else if (!GuestPtr<char16_t>(baseA + static_cast<std::size_t>(offset) * sizeof(char16_t)).CopyIn(bufA, chunk)) {
+            if (!GuestPtr<char16_t>(base + static_cast<std::size_t>(offset) * sizeof(char16_t)).CopyIn(result.data() + offset, chunk)) {
                 throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
             }
-            if (b8) {
-                std::uint8_t tmp[StringCopyChunkUnits];
-                if (!GuestBytes(baseB + offset).CopyIn(tmp, chunk)) {
-                    throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
-                }
-                for (unsigned i = 0; i < chunk; ++i) bufB[i] = tmp[i];
-            } else if (!GuestPtr<char16_t>(baseB + static_cast<std::size_t>(offset) * sizeof(char16_t)).CopyIn(bufB, chunk)) {
-                throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
-            }
-            if (std::memcmp(bufA, bufB, static_cast<std::size_t>(chunk) * sizeof(char16_t)) != 0) return false;
         }
         offset += chunk;
     }
-    return true;
+    return result;
 }
 
 StringImpl* DeletedKeySentinel() {
@@ -443,17 +439,35 @@ bool FindObjectProperty(
     return false;
 }
 
-bool FindBucketPropertyByString(
-    const std::vector<JsonKeyValuePair>& buckets, const StringImpl* keyPtr, JsonValue*& outValue, CallBudget& budget, const char* function) {
-    outValue = nullptr;
-    if (!keyPtr) return false;
+struct ObjectBucketIndex {
+    std::unordered_map<const StringImpl*, JsonValue*> byPointer;
+    std::unordered_map<std::u16string, JsonValue*> byContent;
+};
+
+ObjectBucketIndex BuildObjectBucketIndex(
+    const std::vector<JsonKeyValuePair>& buckets, CallBudget& budget, const char* function) {
+    ObjectBucketIndex index;
     for (const JsonKeyValuePair& bucket : buckets) {
         StringImpl* bucketKey = bucket.key.impl;
         if (!bucketKey || bucketKey == DeletedKeySentinel()) continue;
-        if (StringImplEquals(bucketKey, keyPtr, budget, function)) {
-            outValue = bucket.value;
-            return true;
-        }
+        index.byPointer.emplace(bucketKey, bucket.value);
+        index.byContent.emplace(ReadStringImplUtf16(bucketKey, budget, function), bucket.value);
+    }
+    return index;
+}
+
+bool LookupObjectProperty(
+    const ObjectBucketIndex& index, const StringImpl* keyPtr, JsonValue*& outValue, CallBudget& budget, const char* function) {
+    outValue = nullptr;
+    if (!keyPtr) return false;
+    if (const auto pointerIt = index.byPointer.find(keyPtr); pointerIt != index.byPointer.end()) {
+        outValue = pointerIt->second;
+        return true;
+    }
+    const std::u16string keyText = ReadStringImplUtf16(keyPtr, budget, function);
+    if (const auto contentIt = index.byContent.find(keyText); contentIt != index.byContent.end()) {
+        outValue = contentIt->second;
+        return true;
     }
     return false;
 }
@@ -486,22 +500,23 @@ void ReportProtocolErrorOwned(
             existing = ReadGuestArray<ProtocolErrorEntry>(
                 errors.buffer, errors.size, MaxProtocolErrors, budget, function, "BackendDispatcher protocolErrors");
         }
-        auto* newBuffer = static_cast<ProtocolErrorEntry*>(AllocateGuest(newCapacity * sizeof(ProtocolErrorEntry)));
+        ScopedGuestAllocation ownedBuffer(AllocateGuest(newCapacity * sizeof(ProtocolErrorEntry)));
+        auto* newBuffer = static_cast<ProtocolErrorEntry*>(ownedBuffer.ptr);
         if (!existing.empty() && !GuestPtr<ProtocolErrorEntry>(newBuffer).CopyOut(existing.data(), existing.size())) {
-            FreeGuest(newBuffer);
             throw std::invalid_argument(std::string(function) + ": failed to grow BackendDispatcher protocolErrors");
         }
         ProtocolErrorEntry* oldBuffer = errors.buffer;
         errors.buffer = newBuffer;
         errors.capacity = static_cast<unsigned>(newCapacity);
         WriteGuest(&backendPtr->protocolErrors, errors, function, "BackendDispatcher protocolErrors");
+        ownedBuffer.Release();
         if (oldBuffer) FreeGuest(oldBuffer);
     }
     ProtocolErrorEntry entry{errorCode, JsonString{ownedMessage.impl}};
     WriteGuest(errors.buffer + errors.size, entry, function, "BackendDispatcher protocolErrors entry");
-    ownedMessage.Release();
     errors.size += 1u;
     WriteGuest(&backendPtr->protocolErrors.size, errors.size, function, "BackendDispatcher protocolErrors size");
+    ownedMessage.Release();
 }
 
 void ReportProtocolErrorText(
@@ -711,12 +726,13 @@ void SerializeJsonValue(std::string& output, const JsonValue* valuePtr, int dept
             const std::vector<JsonString> keys = ReadGuestArray<JsonString>(
                 object.orderBuffer, object.orderSize, MaxObjectOrderSize, budget, function, "JSON::Object order keys");
             const std::vector<JsonKeyValuePair> buckets = ReadObjectBuckets(object, budget, function);
+            const ObjectBucketIndex bucketIndex = BuildObjectBucketIndex(buckets, budget, function);
             for (unsigned i = 0; i < object.orderSize; ++i) {
                 if (i) PushOutput(output, ',', budget, function);
                 AppendEscapedStringImpl(output, keys[i].impl, budget, function);
                 PushOutput(output, ':', budget, function);
                 JsonValue* propValue = nullptr;
-                if (!FindBucketPropertyByString(buckets, keys[i].impl, propValue, budget, function)) {
+                if (!LookupObjectProperty(bucketIndex, keys[i].impl, propValue, budget, function)) {
                     throw std::invalid_argument(std::string(function) + ": missing JSON::Object property for order key");
                 }
                 SerializeJsonValue(output, propValue, depth + 1, budget, function);

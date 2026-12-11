@@ -65,6 +65,16 @@ bool ThrowsInvalidArgument(TFunction function) {
 }
 
 template<typename TFunction>
+bool ThrowsLengthErrorContaining(TFunction function, const char* expectedSubstring) {
+    try {
+        function();
+    } catch (const std::length_error& err) {
+        return std::strstr(err.what(), expectedSubstring) != nullptr;
+    }
+    return false;
+}
+
+template<typename TFunction>
 bool ThrowsLengthError(TFunction function) {
     try {
         function();
@@ -939,9 +949,9 @@ void TestBudgetAndReadabilityPreflights() {
                 &fixture.dispatcher, 2010, &paramsRef);
         }));
 
-        Owned8BitString oneMegString(std::string(1u * 1024u * 1024u, 'a'));
-        JsonValue oneMegVal{&StaticJsonVtable, 2u, JsonValueType::String, {.string = &oneMegString.impl}};
-        std::vector<JsonValue*> hostBudgetElems(10u, &oneMegVal);
+        Owned16BitString oneMegUtf16String(std::u16string(1u * 1024u * 1024u, u'a'));
+        JsonValue oneMegVal{&StaticJsonVtable, 2u, JsonValueType::String, {.string = &oneMegUtf16String.impl}};
+        std::vector<JsonValue*> hostBudgetElems(5u, &oneMegVal);
         JsonArray hostBudgetArray{};
         hostBudgetArray.base.vptr = &StaticJsonVtable;
         hostBudgetArray.base.refCount = 2u;
@@ -950,10 +960,31 @@ void TestBudgetAndReadabilityPreflights() {
         hostBudgetArray.elementsCapacity = static_cast<unsigned>(hostBudgetElems.size());
         hostBudgetArray.elementsSize = static_cast<unsigned>(hostBudgetElems.size());
         fixture.handler.entriesToReturn = &hostBudgetArray;
-        Require(ThrowsLengthError([&] {
+        Require(ThrowsLengthErrorContaining([&] {
             _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
                 &fixture.dispatcher, 2011, &paramsRef);
-        }));
+        }, "host memory budget"));
+
+        Owned8BitString orderKey8("alpha");
+        Owned16BitString bucketKey16(u"alpha");
+        Owned8BitString distinctVal("ok");
+        JsonValue distinctJsonVal{&StaticJsonVtable, 2u, JsonValueType::String, {.string = &distinctVal.impl}};
+        TestJsonObjectBuilder distinctKeyObj({{&bucketKey16.impl, &distinctJsonVal}});
+        distinctKeyObj.order[0].impl = &orderKey8.impl;
+        JsonValue* distinctObjElems[1]{&distinctKeyObj.object.base};
+        JsonArray distinctObjArray{};
+        distinctObjArray.base.vptr = &StaticJsonVtable;
+        distinctObjArray.base.refCount = 2u;
+        distinctObjArray.base.valueType = JsonValueType::Array;
+        distinctObjArray.elementsBuffer = distinctObjElems;
+        distinctObjArray.elementsCapacity = 1u;
+        distinctObjArray.elementsSize = 1u;
+        fixture.handler.entriesToReturn = &distinctObjArray;
+        fixture.channel.messages.clear();
+        _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+            &fixture.dispatcher, 2016, &paramsRef);
+        Require(fixture.channel.messages.size() == 1u);
+        Require(fixture.channel.messages[0] == "{\"result\":{\"entries\":[{\"alpha\":\"ok\"}]},\"id\":2016}");
     }
 
     {
@@ -991,6 +1022,55 @@ void TestBudgetAndReadabilityPreflights() {
                 &fixture.dispatcher, 2015, &nullParams);
         }));
         fixture.backend.protocolErrors = {nullptr, 0u, 0u};
+    }
+
+    {
+        GuardedTrailingPage roPage;
+        auto* roBackend = static_cast<BackendDispatcher*>(roPage.base);
+        DispatcherFixture fixture;
+        JsonRefPtr<JsonObject> nullParams{nullptr};
+        *roBackend = fixture.backend;
+        roBackend->protocolErrors = {nullptr, 0u, 0u};
+        fixture.dispatcher.backendDispatcher = roBackend;
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(roPage.base, roPage.pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(roPage.base, roPage.pageSize, PROT_READ) == 0);
+#endif
+        customAllocCount.store(0, std::memory_order_relaxed);
+        customFreeCount.store(0, std::memory_order_relaxed);
+        RegisterPersistenceAllocator_nid_no_patch(&CustomAllocator);
+        Require(ThrowsInvalidArgument([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2017, &nullParams);
+        }));
+        RegisterPersistenceAllocator_nid_no_patch(nullptr);
+        Require(customAllocCount.load(std::memory_order_relaxed) == 2);
+        Require(customFreeCount.load(std::memory_order_relaxed) == 2);
+
+#ifdef _WIN32
+        Require(VirtualProtect(roPage.base, roPage.pageSize, PAGE_READWRITE, &oldProtect) != 0);
+#else
+        Require(mprotect(roPage.base, roPage.pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+        ProtocolErrorEntry writableSlots[4]{};
+        roBackend->protocolErrors = {writableSlots, 4u, 0u};
+#ifdef _WIN32
+        Require(VirtualProtect(roPage.base, roPage.pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(roPage.base, roPage.pageSize, PROT_READ) == 0);
+#endif
+        customAllocCount.store(0, std::memory_order_relaxed);
+        customFreeCount.store(0, std::memory_order_relaxed);
+        RegisterPersistenceAllocator_nid_no_patch(&CustomAllocator);
+        Require(ThrowsInvalidArgument([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2018, &nullParams);
+        }));
+        RegisterPersistenceAllocator_nid_no_patch(nullptr);
+        Require(customAllocCount.load(std::memory_order_relaxed) == 1);
+        Require(customFreeCount.load(std::memory_order_relaxed) == 1);
     }
 }
 
