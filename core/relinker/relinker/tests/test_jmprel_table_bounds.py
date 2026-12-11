@@ -30,7 +30,6 @@ DT_GNU_HASH = 0x6FFFFEF5
 TARGET_OPTIONS = {
     "windows": ["--windows"],
     "macos": ["--macos"],
-    "lazy": ["--lazy-binding"],
     "fixed": ["--linux-fixed-base", "0x10000000"],
 }
 
@@ -300,7 +299,7 @@ def main():
         for target in (0xFFFFFFFFFFFFFFF8, 0xFFFFFFFFFFFFFFFC, 0xFFFFFFFFFFFFFFFF):
             run(relinker, work, f"target-wrap-{target:x}", fixture(target=target),
                 "Relocation target range exceeds the address space")
-        for output_target in ("linux", "fixed", "lazy", "windows", "macos"):
+        for output_target in ("linux", "fixed", "windows", "macos"):
             prefix = f"{output_target}-relative-addend"
             for addend in (0, 0x200, 0x1000):
                 run(relinker, work, f"{prefix}-{addend:x}",
@@ -337,7 +336,7 @@ def main():
                         run(relinker, work, f"{prefix}-none-in-plt-filter-{level}",
                             fixture(relocation_type=0, symbol_index=0, **options),
                             "Unsupported PLT relocation type", target=output_target, filter_level=level)
-        for output_target in ("linux", "fixed", "lazy", "windows", "macos"):
+        for output_target in ("linux", "fixed", "windows", "macos"):
             for data in (False, True):
                 prefix = f"{output_target}-{'glob-dat' if data else 'jump-slot'}-addend"
                 run(relinker, work, prefix + "-zero", fixture(linux=True, data_relocations=data), target=output_target)

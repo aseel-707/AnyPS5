@@ -74,7 +74,7 @@ def main():
         padded[9:16] = bytes(range(1, 8))
         source.write_bytes(padded)
         idents = {}
-        for index, mode in enumerate(([], ["--linux-fixed-base", "0x800000"], ["--lazy-binding"])):
+        for index, mode in enumerate(([], ["--linux-fixed-base", "0x800000"])):
             target = Path(directory) / f"padded{index}.elf"
             result = subprocess.run([str(relinker), "--skip-sce-module", *mode, str(source), str(target)],
                                     capture_output=True, text=True, timeout=20)

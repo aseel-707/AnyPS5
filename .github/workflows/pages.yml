@@ -12,6 +12,7 @@ on:
       - tools/build_web.py
       - tools/input-mapper/**
       - tools/package_release.py
+      - tools/cpp_lexer.py
       - tools/nid_names.py
       - tools/progress.py
       - tools/progress_prs.py

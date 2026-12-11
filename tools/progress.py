@@ -14,6 +14,11 @@ from fractions import Fraction
 from html import escape
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from cpp_lexer import blank_span, scan_cpp
+
 tokenizer_spec = importlib.util.spec_from_file_location("anyps5_cpp_tokenizer", Path(__file__).with_name("nid_names.py"))
 tokenizer = importlib.util.module_from_spec(tokenizer_spec)
 tokenizer_spec.loader.exec_module(tokenizer)
@@ -22,14 +27,6 @@ LITERALS, _, CODE_TOKEN = CPP_TOKEN.pattern.rpartition("|(?P<code>")
 CODE_RUN = re.compile(LITERALS + "|(?P<code>(?:" + CODE_TOKEN[:-1] + r""")(?:(?![/"']|(?:u8|[uUL])?R?["'])(?:"""
                       + CODE_TOKEN[:-1] + r"|\s+))*)")
 BRACE = re.compile(r"[{}]")
-_NON_CODE_TRIGGER = re.compile(r'//|/\*|"|\'')
-_RAW_BODY = re.compile(r'"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)"')
-_STRING_BODY = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
-_CHAR_BODY = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
-_CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
-_PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
-_STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
-_RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
 _BLANK_LINE_RUNS = re.compile(r"\n(?:[ \t]*\n)+")
 _ANON_NAMESPACE = re.compile(r"\bnamespace\s*\{")
 _CLASS_SCOPE = re.compile(r"\b(?:class|struct|union)\b[^;{}()]*\{")
@@ -53,6 +50,14 @@ scan_spec.loader.exec_module(shader_scan)
 isa_spec = importlib.util.spec_from_file_location("anyps5_isa_profiles", Path(__file__).with_name("isa_profiles.py"))
 isa_profiles = importlib.util.module_from_spec(isa_spec)
 isa_spec.loader.exec_module(isa_profiles)
+
+try:
+    from json_helpers import unique_json_keys
+except ModuleNotFoundError:
+    json_helpers_spec = importlib.util.spec_from_file_location("anyps5_json_helpers", Path(__file__).with_name("json_helpers.py"))
+    json_helpers = importlib.util.module_from_spec(json_helpers_spec)
+    json_helpers_spec.loader.exec_module(json_helpers)
+    unique_json_keys = json_helpers.unique_json_keys
 
 ROOT = Path(__file__).resolve().parent.parent
 PRX = ROOT / "core" / "libs" / "prx"
@@ -132,125 +137,16 @@ GRID_COLUMNS, GRID_ROW = 12, 28
 DONE_COLOR, TODO_COLOR, BORDER, TEXT = "#2ea043", "#6e7681", "#0d1117", "#ffffff"
 
 
-def unique_json_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
-
-
-def _blank_span(span):
-    if "\n" not in span:
-        return " " * len(span)
-    return "\n".join(" " * len(line) for line in span.split("\n"))
-
-
-def _token_before(text, index, floor):
-    scan_start = index
-    while scan_start > floor and text[scan_start - 1] in _PRE_TOKEN_CHARS:
-        scan_start -= 1
-    if scan_start == index:
-        return None, None, index
-    last_start = index
-    last_token = None
-    for token in _CODE_TOKEN.finditer(text, scan_start):
-        if token.start() >= index:
-            break
-        if token.end() > index:
-            return token.start(), token.group(), token.end()
-        last_start = token.start()
-        last_token = token.group()
-        if token.end() == index:
-            return last_start, last_token, index
-    return None, None, index
-
-
 def blank(match):
     if match.group("code") is not None:
         return match.group()
     if match.group("comment") is None:
         return "LITERAL"
-    return _blank_span(match.group())
+    return blank_span(match.group())
 
 
 def code(text):
-    if "\\\n" in text:
-        text = text.replace("\\\n", "")
-    if "\\\r\n" in text:
-        text = text.replace("\\\r\n", "")
-    out = []
-    pos = 0
-    cursor = 0
-    floor = 0
-    no_block_close = False
-    length = len(text)
-    while cursor < length:
-        trigger = _NON_CODE_TRIGGER.search(text, cursor)
-        if trigger is None:
-            break
-        index = trigger.start()
-        token = trigger.group()
-        if token == "//":
-            end = text.find("\n", index + 2)
-            if end == -1:
-                end = length
-            out.append(text[pos:index])
-            out.append(" " * (end - index))
-            pos = cursor = floor = end
-        elif token == "/*":
-            if no_block_close:
-                cursor = floor = index + 2
-                continue
-            close = text.find("*/", index + 2)
-            if close == -1:
-                no_block_close = True
-                cursor = floor = index + 2
-                continue
-            end = close + 2
-            out.append(text[pos:index])
-            out.append(_blank_span(text[index:end]))
-            pos = cursor = floor = end
-        elif token == '"':
-            tok_start, tok_text, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            if tok_text in _RAW_PREFIXES:
-                raw_match = _RAW_BODY.match(text, index)
-                if raw_match is not None:
-                    end = raw_match.end()
-                    out.append(text[pos:tok_start])
-                    out.append("LITERAL")
-                    pos = cursor = floor = end
-                    continue
-            str_match = _STRING_BODY.match(text, index)
-            if str_match is not None:
-                start = tok_start if tok_text in _STRING_PREFIXES else index
-                end = str_match.end()
-                out.append(text[pos:start])
-                out.append("LITERAL")
-                pos = cursor = floor = end
-            else:
-                cursor = floor = index + 1
-        else:
-            tok_start, tok_text, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            char_match = _CHAR_BODY.match(text, index)
-            if char_match is not None:
-                start = tok_start if tok_text in _STRING_PREFIXES else index
-                end = char_match.end()
-                out.append(text[pos:start])
-                out.append("LITERAL")
-                pos = cursor = floor = end
-            else:
-                cursor = floor = index + 1
-    if out:
-        out.append(text[pos:])
-        text = "".join(out)
+    text = scan_cpp(text, splice_continuations=True, literal_mode="literal")
     return _BLANK_LINE_RUNS.sub("\n", text) if "\n" in text else text
 
 

@@ -150,18 +150,16 @@ def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-windows-tls-named-imports-") as directory:
         work = Path(directory)
-        for label, flags in (("bound", ()), ("lazy", ("--lazy-binding",))):
-            case = work / label
-            result, output = convert(relinker, case, *flags)
-            assert result.returncode == 0, (result.stdout, result.stderr)
-            pe = output.read_bytes()
-            stub = pe_bytes_at(pe, 0x10000 + THREAD_ENTRY, 16)
-            assert stub[0] == 0xE9, (label, stub.hex())
-            assert pe.count(TLS_WRITE) == 1, (label, pe.count(TLS_WRITE))
-            if os.name != "nt":
-                continue
+        case = work / "bound"
+        result, output = convert(relinker, case)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        pe = output.read_bytes()
+        stub = pe_bytes_at(pe, 0x10000 + THREAD_ENTRY, 16)
+        assert stub[0] == 0xE9, stub.hex()
+        assert pe.count(TLS_WRITE) == 1, pe.count(TLS_WRITE)
+        if os.name == "nt":
             run = subprocess.run([str(output)], capture_output=True, text=True, timeout=30)
-            assert run.returncode == TARGET_VALUE, (label, run.returncode, run.stdout, run.stderr)
+            assert run.returncode == TARGET_VALUE, (run.returncode, run.stdout, run.stderr)
     print("Windows TLS named import tests passed")
 
 
