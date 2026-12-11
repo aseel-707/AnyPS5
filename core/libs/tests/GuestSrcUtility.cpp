@@ -279,6 +279,8 @@ void CheckResampleAndFlush() {
 
     std::uint32_t sharedContext = 0;
     Require(sceSrcUtilityInitializeEx(&sharedContext) == 0 && sharedContext != 0, "initialize ex succeeds");
+    std::uint32_t liveContext = 0;
+    Require(sceSrcUtilityInitializeEx(&liveContext) == 0 && liveContext != 0 && liveContext != sharedContext, "second initialize ex succeeds");
     std::vector<std::uint8_t> handle(HANDLE_SIZE, 0xDD);
     Require(sceSrcUtilityCreateEx(&sharedContext, 2, 1, 48000, 44100, handle.data()) == 0, "create ex succeeds");
     std::uint32_t handleContext = 0;
@@ -298,9 +300,15 @@ void CheckResampleAndFlush() {
     Require(total >= 420 && total <= 465, "total downsampled frames near 441");
     Require(sceSrcUtilityDeleteEx(handle.data()) == 0, "delete ex succeeds");
     Require(sceSrcUtilityDeleteEx(handle.data()) == INVALID_HANDLE, "delete ex clears magic");
+    std::uint32_t savedContext = sharedContext;
     Require(sceSrcUtilityTerminateEx(&sharedContext) == 0 && sharedContext == 0, "terminate ex succeeds and clears context");
     Require(sceSrcUtilityTerminateEx(&sharedContext) == AJM_ERROR, "second terminate ex rejects cleared context");
-    Require(sceSrcUtilityCreateEx(&sharedContext, 2, 1, 48000, 44100, handle.data()) == AJM_ERROR, "create ex rejects terminated context");
+    Require(sceSrcUtilityCreateEx(&sharedContext, 2, 1, 48000, 44100, handle.data()) == AJM_ERROR, "create ex rejects cleared context");
+    Require(sceSrcUtilityCreateEx(&savedContext, 2, 1, 48000, 44100, handle.data()) == AJM_ERROR, "create ex rejects saved terminated context");
+    Require(sceSrcUtilityTerminateEx(&savedContext) == AJM_ERROR && savedContext != 0, "terminate ex rejects saved terminated context");
+    Require(sceSrcUtilityCreateEx(&liveContext, 2, 1, 48000, 44100, handle.data()) == 0, "create ex succeeds with live context");
+    Require(sceSrcUtilityDeleteEx(handle.data()) == 0, "delete ex succeeds for live context");
+    Require(sceSrcUtilityTerminateEx(&liveContext) == 0 && liveContext == 0, "terminate ex succeeds for live context");
 }
 
 }
