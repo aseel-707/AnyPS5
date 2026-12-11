@@ -480,12 +480,14 @@ void* APS5_VABI mmap_np(void* address, std::size_t length, int protection, int f
             *__error_nid_postfix() = PosixEinval;
             return reinterpret_cast<void*>(-1);
         }
-        NotImplemented_nid_no_patch(__func__);
     }
     std::string resolvedName;
     if (name != nullptr) {
         if (!ReadGuestCString(name, resolvedName)) {
             throw std::invalid_argument("mmap_np: unreadable name");
+        }
+        if ((flags & 0x1000) != 0 && descriptor < -1) {
+            descriptor = -1;
         }
     } else if ((flags & 1) != 0) {
         resolvedName = "SharedMemory";
@@ -502,12 +504,11 @@ void* APS5_VABI mmap_np(void* address, std::size_t length, int protection, int f
     void* mapped = mmap_nid_postfix(address ? address : reinterpret_cast<void*>(std::uintptr_t{0x1000000000ULL}),
                                     length, protection, flags, descriptor, offset);
     if (mapped == reinterpret_cast<void*>(-1)) {
-        if (*__error_nid_postfix() == PosixEnomem) {
-            NotImplemented_nid_no_patch(__func__);
-        }
         return mapped;
     }
-    SetVirtualRangeNamePrefixed(mapped, length, resolvedName);
+    constexpr std::size_t pageMask = std::size_t{16384} - 1;
+    const std::size_t namedLength = (length + pageMask) & ~pageMask;
+    SetVirtualRangeNamePrefixed(mapped, namedLength, resolvedName);
     return mapped;
 }
 

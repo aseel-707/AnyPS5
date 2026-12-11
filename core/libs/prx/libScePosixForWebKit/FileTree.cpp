@@ -25,6 +25,8 @@ constexpr int FtwSl = 5;
 constexpr int FtwSln = 6;
 constexpr int GuestEnoent = 2;
 constexpr int GuestEinval = 22;
+constexpr int GuestEloop = 62;
+constexpr int MaxWalkDepth = 512;
 constexpr std::size_t GuestPathMax = 1024;
 constexpr std::uint16_t TypeMask = 0170000;
 constexpr std::uint16_t TypeDirectory = 0040000;
@@ -100,8 +102,23 @@ int Visit(Walk& walk, const std::string& path, const std::string& access, const 
     void* handle = OpenDirectory_nid_no_patch(access.c_str());
     if (handle == nullptr) return Invoke(walk, path, status, FtwDnr, base, level);
     std::vector<std::string> names;
+    *__error_nid_postfix() = 0;
     while (GuestDirectoryEntry* entry = ReadDirectory_nid_no_patch(handle)) names.emplace_back(entry->name, entry->nameLength);
-    CloseDirectory_nid_no_patch(handle);
+    const int readError = *__error_nid_postfix();
+    const int closeResult = CloseDirectory_nid_no_patch(handle);
+    const int closeError = *__error_nid_postfix();
+    if (readError != 0) {
+        *__error_nid_postfix() = readError;
+        return -1;
+    }
+    if (closeResult != 0) {
+        *__error_nid_postfix() = closeError;
+        return -1;
+    }
+    if (level >= MaxWalkDepth) {
+        *__error_nid_postfix() = GuestEloop;
+        return -1;
+    }
     if (walk.changeDirectory && chdir_nid_postfix(access.c_str()) != 0) {
         const int refused = *__error_nid_postfix();
         for (const std::string& name : names) {
@@ -135,7 +152,10 @@ extern "C" int APS5_VABI nftw_nid_postfix(const char* path, int (APS5_VABI *fn)(
         *__error_nid_postfix() = GuestEinval;
         return -1;
     }
-    if (flags & ~(FtwPhys | FtwMount | FtwDepth | FtwChdir)) NotImplemented_nid_no_patch(__func__);
+    if ((flags & ~(FtwPhys | FtwMount | FtwDepth | FtwChdir)) != 0) {
+        *__error_nid_postfix() = GuestEinval;
+        return -1;
+    }
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) {
         *__error_nid_postfix() = error;

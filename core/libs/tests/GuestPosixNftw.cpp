@@ -143,13 +143,41 @@ void TestRejectsBadArguments() {
     Require(*__error_nid_postfix() == GuestEinval);
     Require(g_records.empty());
 
-    bool thrown = false;
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, -3, 0) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    Require(g_records.empty());
+
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwUnknown) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    Require(g_records.empty());
+
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwPhys | FtwUnknown) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    Require(g_records.empty());
+
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{0x10}), Recorder, 4, 0) == -1);
+    Require(*__error_nid_postfix() == 14);
+    Require(g_records.empty());
+
+    bool nullPathThrown = false;
     try {
-        nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwUnknown);
-    } catch (const std::exception&) {
-        thrown = true;
+        nftw_nid_postfix(nullptr, Recorder, 4, 0);
+    } catch (const std::invalid_argument&) {
+        nullPathThrown = true;
     }
-    Require(thrown);
+    Require(nullPathThrown);
+
+    bool nullFnThrown = false;
+    try {
+        nftw_nid_postfix("/anyps5-nftw-test", nullptr, 4, 0);
+    } catch (const std::invalid_argument&) {
+        nullFnThrown = true;
+    }
+    Require(nullFnThrown);
 }
 
 #ifndef _WIN32
