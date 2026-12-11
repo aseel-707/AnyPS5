@@ -123,6 +123,32 @@ static void Integration() {
     }
     const int nullResult = sceKernelClockGetres(0, nullptr) == 0 ? 1 : 0;
     Require(timespec_getres_nid_postfix(nullptr, 1) == nullResult);
+
+    RegisterClockGetres_nid_no_patch(nullptr);
+    Frame fallbackFrame{0x123456789ABCDEF0, {-1, -1}, 0xFEDCBA9876543210};
+    *__error_nid_postfix() = 83;
+    Require(timespec_getres_nid_postfix(&fallbackFrame.value, 1) == 1);
+    Require(*__error_nid_postfix() == 83);
+    Require(fallbackFrame.value.tv_sec >= 0 && fallbackFrame.value.tv_nsec >= 0 && fallbackFrame.value.tv_nsec < 1000000000);
+    Require(fallbackFrame.before == 0x123456789ABCDEF0 && fallbackFrame.after == 0xFEDCBA9876543210);
+    Require(timespec_getres_nid_postfix(nullptr, 1) == 1);
+    Require(*__error_nid_postfix() == 83);
+    Require(timespec_getres_nid_postfix(&fallbackFrame.value, 2) == 0);
+    Require(*__error_nid_postfix() == 83);
+#ifdef _WIN32
+    auto* guard = static_cast<KernelTimespec*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+    Require(guard != nullptr);
+#else
+    auto* guard = static_cast<KernelTimespec*>(mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(guard != MAP_FAILED);
+#endif
+    Require(timespec_getres_nid_postfix(guard, 1) == 0);
+    Require(*__error_nid_postfix() == 83);
+#ifdef _WIN32
+    VirtualFree(guard, 0, MEM_RELEASE);
+#else
+    munmap(guard, 4096);
+#endif
 }
 
 int main(int argc, char** argv) {
