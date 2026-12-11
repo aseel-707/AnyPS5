@@ -21,7 +21,6 @@
 #include <cstring>
 #include <mutex>
 #include <new>
-#include <stdexcept>
 #include <vector>
 
 namespace CurlSockets {
