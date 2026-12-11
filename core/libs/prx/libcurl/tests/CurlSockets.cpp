@@ -466,6 +466,21 @@ static void ErrorsAndExtraDescriptors() {
     Require(curl_multi_socket_all_nid_postfix(multi, &running) == CURLM_OK && running == 0);
     Require(curl_multi_socket_action_nid_postfix(nullptr, -1, 0, &running) == CURLM_BAD_HANDLE);
     Require(curl_multi_fdset_nid_postfix(nullptr, nullptr, nullptr, nullptr, nullptr) == CURLM_BAD_HANDLE);
+    auto throwsRuntime = [](auto&& call) {
+        try {
+            call();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    int validMax = 0;
+    auto* const unmappedMax = reinterpret_cast<int*>(std::uintptr_t{1});
+    auto* const unmappedSet = reinterpret_cast<guest_fd_set*>(std::uintptr_t{1});
+    Require(throwsRuntime([&] { curl_multi_fdset_nid_postfix(multi, nullptr, nullptr, nullptr, nullptr); }));
+    Require(throwsRuntime([&] { curl_multi_fdset_nid_postfix(multi, nullptr, nullptr, nullptr, unmappedMax); }));
+    Require(throwsRuntime([&] { curl_multi_fdset_nid_postfix(multi, unmappedSet, nullptr, nullptr, &validMax); }));
+    Require(throwsRuntime([&] { curl_multi_fdset_nid_postfix(multi, nullptr, unmappedSet, nullptr, &validMax); }));
     guest_fd_set boundSet{};
     Require(!CurlSockets::Add_nid_no_patch(&boundSet, -1));
     Require(!CurlSockets::Add_nid_no_patch(&boundSet, 1024));

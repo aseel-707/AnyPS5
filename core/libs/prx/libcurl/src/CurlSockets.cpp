@@ -21,6 +21,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <vector>
 
 namespace CurlSockets {
@@ -392,6 +393,8 @@ CURLMcode Assign_nid_no_patch(CURLM* multi, Multi* context, int descriptor, void
 }
 
 CURLMcode Fdset_nid_no_patch(CURLM* multi, Multi* context, guest_fd_set* read, guest_fd_set* write, guest_fd_set*, int* maximum) {
+    if (read && !GuestWritable_nid_no_patch(read, sizeof(*read))) throw std::runtime_error("curl_multi_fdset");
+    if (write && !GuestWritable_nid_no_patch(write, sizeof(*write))) throw std::runtime_error("curl_multi_fdset");
     GuestArena::HostWrite readAccess(read, read ? sizeof(*read) : 0);
     GuestArena::HostWrite writeAccess(write, write ? sizeof(*write) : 0);
     GuestArena::HostWrite maximumAccess(maximum, sizeof(*maximum));

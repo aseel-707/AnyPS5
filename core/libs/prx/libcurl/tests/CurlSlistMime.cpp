@@ -128,6 +128,8 @@ int main() {
         guest_curl_httppost* emptyLast = nullptr;
         Require(Throws([&] { curl_formadd_nid_postfix(unmappedSlot, &emptyLast, CURLFORM_COPYNAME, "x", CURLFORM_COPYCONTENTS, "y", CURLFORM_END); }));
         Require(emptyLast == nullptr);
+        Require(Throws([&] { curl_formadd_nid_postfix(nullptr, &emptyLast, CURLFORM_COPYNAME, "x", CURLFORM_COPYCONTENTS, "y", CURLFORM_END); }));
+        Require(Throws([&] { curl_formadd_nid_postfix(&form, nullptr, CURLFORM_COPYNAME, "x", CURLFORM_COPYCONTENTS, "y", CURLFORM_END); }));
         std::string serialized;
         Require(curl_formget_nid_postfix(form, &serialized, AppendForm) == CURLE_OK);
         Require(serialized.find("Content-Disposition: form-data; name=\"first\"\r\n\r\none\r\n") != std::string::npos);
