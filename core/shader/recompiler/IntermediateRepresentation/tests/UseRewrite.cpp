@@ -267,6 +267,86 @@ void CheckDifferentialPrograms() {
     }
 }
 
+void CheckNonTailAndHighFanOutRemoval() {
+    {
+        Graph graph(7);
+        auto* source = graph.Value(0);
+        auto* alt = graph.Value(1);
+        auto* first = graph.Value(2);
+        auto* second = graph.Value(3);
+        auto* third = graph.Value(4);
+        auto* multi = graph.Value(5);
+        auto* detached = graph.Value(6);
+
+        first->AddArgument(source);
+        second->AddArgument(source);
+        third->AddArgument(source);
+        multi->AddArgument(source);
+        multi->AddArgument(alt);
+        multi->AddArgument(source);
+        multi->AddArgument(source);
+        multi->AddArgument(source);
+
+        detached->SetDetachedOperands({source, source, source, source}, {});
+        Require(source->UseCount() == 7);
+        Require(detached->ArgumentCount() == 4);
+        detached->ReplaceArgument(0, nullptr);
+        detached->Invalidate();
+        Require(source->UseCount() == 7);
+
+        first->ReplaceArgument(0, nullptr);
+        Require(source->UseCount() == 6);
+        Require(source->OperandUses()[0] == IrUse({multi, 4}));
+
+        multi->ReplaceArgument(2, alt);
+        Require(source->UseCount() == 5);
+        Require(alt->UseCount() == 2);
+
+        third->ReplaceArgument(0, nullptr);
+        Require(source->UseCount() == 4);
+
+        for (const auto& use : source->OperandUses()) {
+            Require(use.user->Argument(use.operand) == source);
+        }
+
+        multi->Invalidate();
+        Require(source->UseCount() == 1);
+        Require(source->OperandUses() == IrUseList({{second, 0}}));
+        second->Invalidate();
+        Require(!source->HasUses());
+    }
+    {
+        constexpr std::size_t count = 32768;
+        Graph graph(count + 2);
+        auto* source = graph.Value(0);
+        auto* target = graph.Value(1);
+        for (std::size_t index = 2; index < count + 2; ++index) {
+            graph.Value(index)->AddArgument(source);
+        }
+        for (std::size_t index = 2; index < count + 2; ++index) {
+            graph.Value(index)->Invalidate();
+        }
+        Require(!source->HasUses());
+        for (std::size_t index = 2; index < count + 2; ++index) {
+            Require(graph.Value(index)->Argument(0) == nullptr);
+        }
+
+        Graph postRauw(count + 2);
+        auto* rauwSource = postRauw.Value(0);
+        auto* rauwTarget = postRauw.Value(1);
+        for (std::size_t index = 2; index < count + 2; ++index) {
+            postRauw.Value(index)->AddArgument(rauwSource);
+        }
+        rauwSource->ReplaceAllUsesWith(rauwTarget);
+        Require(!rauwSource->HasUses() && rauwTarget->UseCount() == count);
+        for (std::size_t index = count + 2; index > 2; --index) {
+            postRauw.Value(index - 1)->Invalidate();
+        }
+        Require(!rauwTarget->HasUses());
+        Require(target->UseCount() == 0);
+    }
+}
+
 int main() {
     const char* current = "setup";
     try {
@@ -280,13 +360,14 @@ int main() {
             {"allocation failure integrity", CheckAllocationFailure},
             {"geometric use-list growth", CheckGeometricGrowth},
             {"large fan-out", CheckLargeFanOut},
-            {"differential use graphs", CheckDifferentialPrograms}
+            {"differential use graphs", CheckDifferentialPrograms},
+            {"non-tail and high fan-out removal", CheckNonTailAndHighFanOutRemoval}
         };
         for (const auto& [name, test] : cases) {
             current = name;
             test();
         }
-        std::puts("10 IR rewrite suites passed; 2000 differential use graphs and 48000 mutation comparisons");
+        std::puts("11 IR rewrite suites passed; 2000 differential use graphs and 48000 mutation comparisons");
         return 0;
     } catch (const std::exception& error) {
         failureAfter = -1;

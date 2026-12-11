@@ -300,8 +300,184 @@ void TestPendingWriteBlocks() {
     Check(!verify || DrawFinisher::PendingBlockTotals().verified != 0u, "pending write blocks: the verify mode checked no answer");
 }
 
+void TestQueuedWriteBlocks() {
+    using namespace AgcDriver::DriverDetail;
+    using Range = DrawPipeline::Range;
+    auto& pipeline = DrawPipeline::Queue0();
+    pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    const bool off = std::getenv("APS5_NO_QUEUED_WRITE_BLOCKS") != nullptr;
+    const bool verify = std::getenv("APS5_VERIFY_QUEUED_WRITE_BLOCKS") != nullptr;
+    Check(DrawPipeline::QueuedWriteBlocks() == !off && DrawPipeline::VerifyQueuedWriteBlocks() == verify, "queued write blocks: the switches do not follow their environment variables");
+    constexpr std::uint64_t Base = 0x300000000ull;
+    const Range written{Base, Base + 0x1000};
+    const Range sameBlock{Base + 0x2000, Base + 0x3000};
+    const Range otherBlock{Base + 0x400000, Base + 0x401000};
+    const Range farBlock{Base + 0x800000, Base + 0x801000};
+    const Range wide{Base + 0x10000000, Base + 0x30000000};
+    std::atomic<int> step{0};
+    const auto waitFor = [](const std::atomic<int>& gate, int value) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (gate.load(std::memory_order_acquire) < value) {
+            if (std::chrono::steady_clock::now() > until) {
+                std::cerr << "queued write blocks: a step did not come within 5 s\n";
+                std::_Exit(1);
+            }
+            std::this_thread::yield();
+        }
+    };
+    const auto answered = [] { return DrawPipeline::QueuedBlockTotals().answered; };
+    const auto overlapsAny = [&](Range range) {
+        const std::array<Range, 1> ranges{range};
+        return pipeline.OverlapsAny(ranges);
+    };
+    {
+        step.store(0);
+        pipeline.Enqueue([&] { waitFor(step, 1); }, {written});
+        pipeline.Enqueue([] {}, {written});
+        Check(pipeline.Overlaps(written.first, 0x1000), "queued write blocks: an overlap with a queued write was not found");
+        Check(overlapsAny(written), "queued write blocks: OverlapsAny missed a queued write");
+        Check(!pipeline.Overlaps(written.first, 0), "queued write blocks: an empty range overlapped");
+        const auto sameBefore = answered();
+        Check(!pipeline.Overlaps(sameBlock.first, 0x1000), "queued write blocks: a range beside the written bytes overlapped");
+        Check(!overlapsAny(sameBlock), "queued write blocks: OverlapsAny reported a same-block non-overlap");
+        Check(answered() == sameBefore, "queued write blocks: a same-block query was answered by the blocks");
+        const auto before = answered();
+        Check(!pipeline.Overlaps(otherBlock.first, 0x1000), "queued write blocks: a range in another block overlapped");
+        Check(off ? answered() == before : answered() == before + 1u, "queued write blocks: Overlaps on an uncounted block was not answered by the blocks, or was with the blocks off");
+        const auto beforeAny = answered();
+        Check(!overlapsAny(otherBlock), "queued write blocks: OverlapsAny on another block overlapped");
+        Check(off ? answered() == beforeAny : answered() == beforeAny + 1u, "queued write blocks: OverlapsAny on an uncounted block was not answered by the blocks, or was with the blocks off");
+        step.store(1);
+        pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    }
+    {
+        step.store(0);
+        pipeline.Enqueue([] {}, {written});
+        pipeline.Drain(DrawPipeline::DrainReason::Submission);
+        pipeline.Enqueue([&] { waitFor(step, 1); }, {farBlock});
+        const auto before = answered();
+        Check(!pipeline.Overlaps(written.first, 0x1000), "queued write blocks: a committed write still overlapped");
+        Check(off || answered() == before + 1u, "queued write blocks: the block of a committed write stayed counted");
+        Check(pipeline.Overlaps(farBlock.first, 0x1000), "queued write blocks: the second queued write was not found");
+        step.store(1);
+        pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    }
+    {
+        step.store(0);
+        pipeline.Enqueue([&] { waitFor(step, 1); }, {wide});
+        const auto before = answered();
+        Check(pipeline.Overlaps(wide.first + 0x8000000, 0x1000), "queued write blocks: a range inside a wide queued write did not overlap");
+        Check(!pipeline.Overlaps(otherBlock.first, 0x1000), "queued write blocks: a range outside a wide queued write overlapped");
+        Check(answered() == before, "queued write blocks: a wide queued write was answered by the blocks");
+        step.store(1);
+        pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    }
+    {
+        step.store(0);
+        const std::uint64_t expectedValue = 0x1122334455667788ull;
+        std::vector<std::byte> bytes(sizeof(expectedValue));
+        std::memcpy(bytes.data(), &expectedValue, sizeof(expectedValue));
+        pipeline.EnqueueStore([&] { waitFor(step, 1); }, written.first, bytes);
+        const auto label = pipeline.PendingLabel(written.first, sizeof(expectedValue));
+        Check(label.has_value() && *label == expectedValue, "queued write blocks: PendingLabel did not return the queued store value");
+        const auto beforeLabel = answered();
+        Check(!pipeline.PendingLabel(otherBlock.first, sizeof(expectedValue)).has_value(), "queued write blocks: PendingLabel hit an uncounted block");
+        Check(off ? answered() == beforeLabel : answered() == beforeLabel + 1u, "queued write blocks: PendingLabel on an uncounted block was not answered by the blocks");
+        std::array<std::byte, sizeof(expectedValue)> stored{};
+        Check(pipeline.StoredBytes(written.first, stored.size(), stored) == DrawPipeline::QueuedWrite::Stored, "queued write blocks: StoredBytes did not find the queued store");
+        std::uint64_t decoded = 0;
+        std::memcpy(&decoded, stored.data(), sizeof(decoded));
+        Check(decoded == expectedValue, "queued write blocks: StoredBytes returned wrong bytes");
+        const auto beforeStored = answered();
+        Check(pipeline.StoredBytes(otherBlock.first, stored.size(), stored) == DrawPipeline::QueuedWrite::None, "queued write blocks: StoredBytes hit an uncounted block");
+        Check(off ? answered() == beforeStored : answered() == beforeStored + 1u, "queued write blocks: StoredBytes on an uncounted block was not answered by the blocks");
+        step.store(1);
+        pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    }
+    {
+        step.store(0);
+        const auto retiredBefore = pipeline.Retired();
+        pipeline.Enqueue([&] { waitFor(step, 1); }, {written});
+        pipeline.Enqueue([&] { waitFor(step, 2); }, {farBlock});
+        auto watchRetired = pipeline.WatchWrites();
+        auto watchActive = pipeline.WatchWrites();
+        auto watchDisjoint = pipeline.WatchWrites();
+        step.store(1);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (pipeline.Retired() < retiredBefore + 1u) {
+            Check(std::chrono::steady_clock::now() < until, "queued write blocks: retired item did not finish within 5 s");
+            std::this_thread::yield();
+        }
+        Check(pipeline.WrittenSince(watchRetired, {written}), "queued write blocks: WrittenSince missed a retired write");
+        Check(pipeline.WrittenSince(watchActive, {farBlock}), "queued write blocks: WrittenSince missed an active write");
+        const auto beforeWatch = answered();
+        Check(!pipeline.WrittenSince(watchDisjoint, {otherBlock}), "queued write blocks: WrittenSince reported an unrelated read as written");
+        Check(off ? answered() == beforeWatch : answered() == beforeWatch + 1u, "queued write blocks: WrittenSince active check on an uncounted block was not answered by the blocks");
+        step.store(2);
+        pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    }
+    {
+        step.store(0);
+        std::atomic<int> entered{0};
+        std::atomic<int> releasedReads{0};
+        bool committerSeesOwn = false;
+        bool committerIgnoresQueued = false;
+        pipeline.Enqueue([&] {
+            entered.store(1, std::memory_order_release);
+            waitFor(step, 1);
+            committerSeesOwn = DrawPipeline::HeldReads(written.first, 0x1000);
+            committerIgnoresQueued = !DrawPipeline::HeldReads(farBlock.first, 0x1000);
+            pipeline.ReleaseRunningReads();
+            releasedReads.store(1, std::memory_order_release);
+            waitFor(step, 2);
+        }, {}, 0, {}, {written}, true);
+        pipeline.Enqueue([] {}, {}, 0, {}, {farBlock}, true);
+        waitFor(entered, 1);
+        Check(DrawPipeline::HeldReads(written.first, 0x1000), "queued write blocks: HeldReads missed front item read");
+        Check(DrawPipeline::HeldReads(farBlock.first, 0x1000), "queued write blocks: HeldReads missed queued item read");
+        const auto beforeReads = answered();
+        Check(!DrawPipeline::HeldReads(otherBlock.first, 0x1000), "queued write blocks: HeldReads hit an uncounted block");
+        Check(off ? answered() == beforeReads : answered() == beforeReads + 1u, "queued write blocks: HeldReads on an uncounted block was not answered by the blocks");
+        step.store(1);
+        waitFor(releasedReads, 1);
+        Check(committerSeesOwn && committerIgnoresQueued, "queued write blocks: committer HeldReads did not stay limited to items.front()");
+        const auto beforeAfterRelease = answered();
+        Check(!DrawPipeline::HeldReads(written.first, 0x1000), "queued write blocks: ReleaseRunningReads did not clear front item reads");
+        Check(off ? answered() == beforeAfterRelease : answered() == beforeAfterRelease + 1u, "queued write blocks: HeldReads after ReleaseRunningReads did not use the block fast path");
+        Check(DrawPipeline::HeldReads(farBlock.first, 0x1000), "queued write blocks: ReleaseRunningReads cleared subsequent queued reads");
+        step.store(2);
+        pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    }
+    if (DrawPipeline::Depth() >= 128u) {
+        step.store(0);
+        constexpr std::size_t Depth = 128u;
+        pipeline.Enqueue([&] { waitFor(step, 1); }, {Range{Base + 0x200000ull, Base + 0x201000ull}});
+        for (std::size_t i = 1; i < Depth; ++i) {
+            const auto addr = Base + static_cast<std::uint64_t>(i + 1u) * 0x200000ull;
+            pipeline.Enqueue([] {}, {Range{addr, addr + 0x1000ull}});
+        }
+        Check(DrawPipeline::QueuedItems() == Depth, "queued write blocks: depth-128 regression did not fill 128 queued items");
+        constexpr std::uint64_t Queries = 256u;
+        const auto before = answered();
+        for (std::uint64_t q = 0; q < Queries; ++q) {
+            const auto queryAddr = Base + 0x40000000ull + q * 0x200000ull;
+            Check(!pipeline.Overlaps(queryAddr, 0x1000), "queued write blocks: disjoint depth-128 Overlaps reported overlap");
+            Check(!overlapsAny(Range{queryAddr, queryAddr + 0x1000ull}), "queued write blocks: disjoint depth-128 OverlapsAny reported overlap");
+        }
+        Check(off ? answered() == before : answered() == before + Queries * 2u, "queued write blocks: disjoint queries at depth 128 bypassed the block-index fast path");
+        step.store(1);
+        pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    }
+    Check(!verify || DrawPipeline::QueuedBlockTotals().verified != 0u, "queued write blocks: the verify mode checked no answer");
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--queued-write-blocks") == 0) {
+            TestQueuedWriteBlocks();
+            std::cout << "Queued write blocks passed\n";
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--pending-write-blocks") == 0) {
             TestPendingWriteBlocks();
             std::cout << "Pending write blocks passed\n";

@@ -14622,11 +14622,153 @@ void pipelineStoreLazyBufferPoolTests() {
     static_cast<void>(GetBufferPool(context));
     auto again = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
     Require(again == first && mock.pipelineCreateCount == created, "creating the buffer pool dropped a cached pipeline of the live device");
+    VertexInputLayout secondInput;
+    secondInput.bindings.push_back({0, 16u, VK_VERTEX_INPUT_RATE_VERTEX});
+    bool secondCreated = false;
+    auto second = CachedPipeline(context, State{}, secondInput, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &secondCreated);
+    Require(secondCreated && second != first, "a second configuration after lazy buffer pool creation was not built");
+    auto stillFirst = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    Require(stillFirst == first && PipelineStoreTotals().cached == 2, "a miss after lazy buffer pool creation abandoned the earlier pipeline");
     ClearCachedPipelines(context.device);
+    stillFirst.reset();
+    second.reset();
     again.reset();
     first.reset();
     context.bufferPool.reset();
     Require(mock.live == 0, "lazy buffer pool pipeline tests leaked Vulkan objects");
+}
+
+void pipelineStoreActiveDeviceTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    const auto layout = [](std::uint32_t configuration) {
+        VertexInputLayout input;
+        input.bindings.push_back({0, 4u * (configuration + 1u), VK_VERTEX_INPUT_RATE_VERTEX});
+        return input;
+    };
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 211;
+    fragment.variantId = 212;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{33}, fragmentKey{34};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    {
+        auto context = mockContext();
+        const auto reusedHandle = makeHandle<VkDevice>();
+        context.device = reusedHandle;
+        context.graphicsPipelineLibrary = true;
+        context.pipelineLinkTimeOptimization = false;
+        context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        static_cast<void>(GetBufferPool(context));
+        std::uint64_t hash0 = 0, hash1 = 0;
+        std::weak_ptr<Pipeline> weak0;
+        {
+            auto p0 = CachedPipeline(context, State{}, layout(0), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr, &hash0);
+            auto p1 = CachedPipeline(context, State{}, layout(1), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr, &hash1);
+            Require(hash0 != 0 && hash1 != 0 && PipelineStoreTotals().cached == 2, "handle reuse fixture did not cache both pipelines");
+            weak0 = p0;
+        }
+        context.bufferPool.reset();
+        auto reused = mockContext();
+        reused.device = reusedHandle;
+        reused.graphicsPipelineLibrary = true;
+        reused.pipelineLinkTimeOptimization = false;
+        reused.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        static_cast<void>(GetBufferPool(reused));
+        Require(TouchCachedPipeline(reused, hash0, weak0) == nullptr, "TouchCachedPipeline hit a stale pipeline after VkDevice handle reuse with a new BufferPool");
+        const auto liveBeforeAbandon = mock.live;
+        bool created = false;
+        auto rebuilt = CachedPipeline(reused, State{}, layout(0), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created);
+        Require(created && rebuilt != nullptr, "CachedPipeline did not rebuild after VkDevice handle reuse with a new BufferPool");
+        Require(weak0.expired() && PipelineStoreTotals().cached == 1, "handle reuse with a new BufferPool did not abandon all stale entries");
+        Require(mock.live > liveBeforeAbandon, "abandoned pipelines were destroyed instead of forgotten on VkDevice handle reuse");
+        ClearCachedPipelines(reused.device);
+        rebuilt.reset();
+        reused.bufferPool.reset();
+        Require(PipelineStoreTotals().cached == 0, "handle reuse cleanup left cached entries");
+    }
+    mock = MockVulkan{};
+    {
+        auto contextA = mockContext();
+        contextA.device = makeHandle<VkDevice>();
+        contextA.graphicsPipelineLibrary = true;
+        contextA.pipelineLinkTimeOptimization = false;
+        contextA.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        static_cast<void>(GetBufferPool(contextA));
+        std::uint64_t hashA = 0;
+        std::weak_ptr<Pipeline> weakA;
+        {
+            auto p0 = CachedPipeline(contextA, State{}, layout(10), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr, &hashA);
+            auto p1 = CachedPipeline(contextA, State{}, layout(11), resources, shaders);
+            Require(PipelineStoreTotals().cached == 2, "device replacement fixture did not cache both pipelines");
+            weakA = p0;
+        }
+        contextA.bufferPool.reset();
+        auto contextB = mockContext();
+        contextB.device = makeHandle<VkDevice>();
+        contextB.graphicsPipelineLibrary = true;
+        contextB.pipelineLinkTimeOptimization = false;
+        contextB.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        static_cast<void>(GetBufferPool(contextB));
+        Require(TouchCachedPipeline(contextB, hashA, weakA) == nullptr, "TouchCachedPipeline hit a pipeline from an uncleaned previous device");
+        bool createdB = false;
+        auto pipelineB = CachedPipeline(contextB, State{}, layout(20), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &createdB);
+        Require(createdB && weakA.expired() && PipelineStoreTotals().cached == 1, "uncleaned device replacement did not abandon all previous device entries");
+        ClearCachedPipelines(contextA.device);
+        Require(PipelineStoreTotals().cached == 1, "ClearCachedPipelines for a non-active device cleared the active device store");
+        bool hitCreated = true;
+        auto hitB = CachedPipeline(contextB, State{}, layout(20), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hitCreated);
+        Require(!hitCreated && hitB == pipelineB, "ClearCachedPipelines for a non-active device evicted the active device pipeline");
+        ClearCachedPipelines(contextB.device);
+        hitB.reset();
+        pipelineB.reset();
+        contextB.bufferPool.reset();
+        Require(PipelineStoreTotals().cached == 0, "device replacement cleanup left cached entries");
+    }
+}
+
+void pipelineStoreMissBurstTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    static_cast<void>(GetBufferPool(context));
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 221;
+    fragment.variantId = 222;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{35}, fragmentKey{36};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    constexpr std::uint32_t count = 4096;
+    const auto started = std::chrono::steady_clock::now();
+    for (std::uint32_t configuration = 0; configuration < count; ++configuration) {
+        VertexInputLayout input;
+        input.bindings.push_back({0, 4u * (configuration + 1u), VK_VERTEX_INPUT_RATE_VERTEX});
+        bool created = false;
+        static_cast<void>(CachedPipeline(context, State{}, input, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created));
+        Require(created, "miss burst configuration unexpectedly hit an existing entry");
+    }
+    const auto elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    const auto totals = PipelineStoreTotals();
+    Require(totals.cached == count, "miss burst did not retain all 4096 entries in the store");
+    for (std::uint32_t configuration = 0; configuration < count; ++configuration) {
+        VertexInputLayout input;
+        input.bindings.push_back({0, 4u * (configuration + 1u), VK_VERTEX_INPUT_RATE_VERTEX});
+        bool created = true;
+        static_cast<void>(CachedPipeline(context, State{}, input, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created));
+        Require(!created, "follow-up pass after 4096-miss burst rebuilt a cached pipeline");
+    }
+    ClearCachedPipelines(context.device);
+    context.bufferPool.reset();
+    Require(mock.live == 0, "pipeline store miss burst tests leaked Vulkan objects");
+    std::cout << "pipeline-store-miss-burst count=" << count << " elapsed_ms=" << elapsedMs << " us_per_miss=" << (elapsedMs * 1000.0 / count) << '\n';
 }
 
 void pipelineDeferredBuildCacheOffTests() {
@@ -16138,6 +16280,15 @@ int main(int argc, char** argv) {
             std::cout << "cached pipelines survive lazy buffer pool creation\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-active-device") {
+            pipelineStoreActiveDeviceTests();
+            std::cout << "pipeline store active device tracking handles reuse and replacement\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-miss-burst") {
+            pipelineStoreMissBurstTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--copy-input-failure-lifetime") {
             copyInputFailureLifetimeTests();
             return 0;
@@ -16453,6 +16604,7 @@ int main(int argc, char** argv) {
         stateTests();
         unitFlagsTests();
         pipelineStoreLazyBufferPoolTests();
+        pipelineStoreActiveDeviceTests();
         retainedPixelStageTests();
         pipelineLibrarySetTests();
         pipelineLibraryNarrowKeyTests();

@@ -559,3 +559,68 @@ test('invalid imports and canceled resets preserve edited settings', async t => 
     assert.equal(inputSetting(app, 'MouseDecayMs').value, '');
     assert.equal(app.get('preview').value, '');
 });
+
+test('settings button uses a path-only decorative SVG icon and keeps its localized aria-label', async t => {
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const button = /<button\b[^>]*\bid="settings"[^>]*>.*?<\/button>/u.exec(html)?.[0];
+    assert.ok(button);
+    assert.match(button, /\saria-label="Language"/u);
+    assert.match(button, /\sdata-i18n-label="language"/u);
+    assert.match(button, /<svg\b[^>]*aria-hidden="true"[^>]*focusable="false"/u);
+    assert.doesNotMatch(button, /<text\b/u);
+    assert.doesNotMatch(button, /<span>A<\/span>/u);
+
+    const app = await setup(t, 'settings-accessible-name');
+    assert.equal(app.get('settings').getAttribute('aria-label'), 'Language');
+    const select = app.get('language-control').querySelector('select');
+    select.value = 'ar-EG';
+    select.dispatchEvent(new Event('change'));
+    assert.equal(app.get('settings').getAttribute('aria-label'), 'اللغة');
+});
+
+test('category buttons derive their accessible name from visible labels and use path-only SVGs for letter icons', async t => {
+    const app = await setup(t, 'category-accessible-names');
+    const categories = app.get('categories').children;
+    assert.equal(categories.length, 6);
+    for (const category of categories) {
+        assert.equal(category.getAttribute('aria-label'), undefined);
+        const label = category.querySelector('.category-label');
+        assert.ok(label?.textContent);
+    }
+    for (const index of [1, 3, 4]) {
+        const icon = categories[index].querySelector('.category-icon');
+        assert.equal(icon.getAttribute('aria-hidden'), 'true');
+        const svg = icon.querySelector('svg');
+        assert.ok(svg);
+        assert.equal(svg.getAttribute('aria-hidden'), 'true');
+        assert.equal(svg.getAttribute('focusable'), 'false');
+        assert.ok(svg.querySelectorAll('path').length > 0);
+        assert.equal(svg.querySelectorAll('text').length, 0);
+        assert.equal(icon.children[0].textContent, '');
+    }
+});
+
+test('binding comboboxes expose both their label and live selected value via aria-labelledby', async t => {
+    const app = await setup(t, 'binding-combobox-aria-labelledby');
+    await app.importFile('input.ini', 'Cross = KEY:Space\n');
+    const action = app.get('mappings').querySelector('[data-action="Cross"]');
+    const triggers = action.querySelectorAll('.dropdown-trigger');
+    assert.equal(triggers.length, 2);
+    for (const trigger of triggers) {
+        assert.equal(trigger.getAttribute('aria-label'), undefined);
+        const ids = trigger.getAttribute('aria-labelledby').split(' ');
+        assert.equal(ids.length, 2);
+        const labelNode = trigger.parentElement.querySelector('.sr-only');
+        const valueNode = trigger.querySelector('.dropdown-value');
+        assert.equal(labelNode.id, ids[0]);
+        assert.equal(valueNode.id, ids[1]);
+        assert.ok(labelNode.textContent.length > 0);
+    }
+    assert.equal(triggers[0].querySelector('.dropdown-value').textContent, 'KEY');
+    assert.equal(triggers[1].querySelector('.dropdown-value').textContent, 'Space');
+
+    const valueSelect = action.querySelectorAll('select')[1];
+    valueSelect.value = 'Return';
+    valueSelect.dispatchEvent(new Event('change'));
+    assert.equal(triggers[1].querySelector('.dropdown-value').textContent, 'Return');
+});

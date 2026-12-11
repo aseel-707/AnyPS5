@@ -419,6 +419,9 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         const auto relative = canonicalDestination.lexically_relative(canonicalSource);
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
+    if (!sameFile || fs::is_symlink(sourceStatus) || fs::is_symlink(destinationStatus)) {
+        if (const int symlinkError = ValidateRenameSymlinks_nid_no_patch(source, destination)) return symlinkError;
+    }
 #ifdef _WIN32
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
@@ -943,6 +946,8 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
         NotImplemented_nid_no_patch("symlink: a parent-directory target the host would not follow to the guest path it names");
         return -1;
     }
+    if (const int containmentError = VerifyHostPathContained_nid_no_patch(native.parent_path(), native.parent_path() / contents))
+        return static_cast<int>(Fail(containmentError));
     const bool directory = std::filesystem::is_directory(native.parent_path() / contents, error);
 #ifdef _WIN32
     DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
