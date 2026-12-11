@@ -12,8 +12,13 @@
 
 ## change [sceDtsEncCreateEncoder]
 
-- [sceDtsEncCreateEncoder](../../../core/libs/prx/libSceDtsEnc/Export.cpp) (libSceDtsEnc) - `int32_t (int32_t* handle, const void* p, int32_t* status)` makes firmware 13.42's argument checks ([reading](https://github.com/boykopovar/AnyPS5/issues/21863#issuecomment-6940149738), disassembly only, not run on a console) and throws past them, since nothing here encodes: `0x80FA0002` for a null `handle` or `p`, then `0x80FA0003` unless the 32-bit `p+0x04` (channels) is 6, `0x80FA0004` unless `p+0x08` (rate) is 48000, `0x80FA0006` unless `p+0x0c` (mode) is 0 or 1, and `0x80FA0007` unless `p+0x10` is 0. The console's first check, `0x80FA0008` while an encoder exists, can't fire here; the AJM instance it creates after the checks is not implemented.
+- [sceDtsEncCreateEncoder](../../../core/libs/prx/libSceDtsEnc/Export.cpp) (libSceDtsEnc) - validates firmware 13.42's single-instance and argument checks ([reading](https://github.com/boykopovar/AnyPS5/issues/21863#issuecomment-6940149738), disassembly only, not run on a console): `0x80FA0008` while an encoder exists, `0x80FA0002` for a null `handle` or `p`, `0x80FA0003` unless `p+0x04` (channels) is 6, `0x80FA0004` unless `p+0x08` (rate) is 48000, `0x80FA0006` unless `p+0x0c` (mode) is 0 or 1, and `0x80FA0007` unless `p+0x10` is 0. Allocates a local encoder handle without an AJM backend because the DTS AJM codec ID and setup record remain unread; failed guest handle copies return `0x80FA0002` without activating state.
 
-## add Unknown function info
+## change [The answers without an encoder]
 
-- [sceDtsEncDeleteEncoder, sceDtsEncEncode, sceDtsEncEncodeAsync, sceDtsEncFlush, sceDtsEncIsEncoding and sceDtsEncWaitEncode](../../../core/libs/prx/libSceDtsEnc/Export.cpp) (libSceDtsEnc) - names and NIDs are present in the [PS5 3.20 export inventory](https://github.com/DNNDHH/PS5-3.20_Libs/blob/b2a77c09cd71c01f34c790cfbe98c751a13262ad/libSceDtsEnc.c), but no credible prototypes were found. The declarations have no parameters solely to resolve known imports; this is not an ABI claim and callers must not call them until signatures are verified
+- [DTS encode and delete](../../../core/libs/prx/libSceDtsEnc/Export.cpp) (libSceDtsEnc) - DeleteEncoder validates the active handle and clears encoder state. Encode, EncodeAsync and Flush reject an invalid handle with `0x80FA0001` and throw for a live handle; only their handle argument is known. WaitEncode returns `0x80FA0009` and IsEncoding returns 0 because no asynchronous encode is supported.
+
+## add Silent stubs
+
+- [sceDtsEncIsEncoding](../../../core/libs/prx/libSceDtsEnc/Export.cpp) (libSceDtsEnc) - returns 0 (not encoding) because asynchronous DTS encoding is not implemented.
+- [sceDtsEncWaitEncode](../../../core/libs/prx/libSceDtsEnc/Export.cpp) (libSceDtsEnc) - returns `0x80FA0009` (`SCE_DTSENC_ERROR_NOT_ENCODING`) because asynchronous DTS encoding is not implemented.
