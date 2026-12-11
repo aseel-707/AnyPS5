@@ -16,28 +16,33 @@ from pathlib import Path
 import progress
 
 LIBRARY_SERIES = ("libraries", "System library functions", "#2f81f7")
+LEGACY = "#d29922"
 SHADER_SERIES = (
     ("decoded", "RDNA2 reference shader forms", "#2ea043"),
     ("gfx1013", "gfx1013 reference shader forms", "#a371f7"),
-    ("legacy", "Legacy shader opcode names", "#d29922"),
+    ("legacy", "Legacy shader opcode names", LEGACY),
 )
 SHADER_METRICS = {"decoded", "legacy"}
 WIDTH, LEFT, RIGHT, TITLE, PANEL, GAP, AXIS = 900, 56, 190, 34, 150, 16, 32
 MAX_DOTS = 45
 BACKGROUND, GRID, TEXT, MUTED = "#0d1117", "#30363d", "#c9d1d9", "#8b949e"
 THEME = (
-    '.history-theme,svg[role="img"]{color-scheme:light dark;--history-background:#fff;--history-grid:#d0d7de;'
-    '--history-text:#1f2328;--history-muted:#59636e;--history-link:#0969da;--history-visited:#8250df;--history-hit:#000}'
-    '@media(prefers-color-scheme:dark){.history-theme,svg[role="img"]{--history-background:#0d1117;--history-grid:#30363d;'
-    '--history-text:#c9d1d9;--history-muted:#8b949e;--history-link:#58a6ff;--history-visited:#bc8cff;--history-hit:#fff}}'
+    '.history-theme,svg.history-chart{color-scheme:light dark;--history-background:#fff;--history-grid:#d0d7de;'
+    '--history-text:#1f2328;--history-muted:#59636e;--history-link:#0969da;--history-visited:#8250df;'
+    '--history-hit:#000;--history-legacy:#9a6700}'
+    '@media(prefers-color-scheme:dark){.history-theme,svg.history-chart{--history-background:#0d1117;--history-grid:#30363d;'
+    '--history-text:#c9d1d9;--history-muted:#8b949e;--history-link:#58a6ff;--history-visited:#bc8cff;'
+    '--history-hit:#fff;--history-legacy:#d29922}}'
 )
 SVG_STYLE = (
-    '<style>' + THEME + 'svg[role="img"]{fill:var(--history-text)}'
-    + ''.join(f'svg[role="img"] [fill="{color}"]{{fill:var(--history-{name})}}'
-              for name, color in (("background", BACKGROUND), ("text", TEXT), ("muted", MUTED)))
-    + ''.join(f'svg[role="img"] [stroke="{color}"]{{stroke:var(--history-{name})}}'
-              for name, color in (("grid", GRID), ("muted", MUTED)))
-    + 'svg[role="img"] .hit{fill:var(--history-hit)}</style>'
+    '<style>' + THEME + 'svg.history-chart{fill:var(--history-text)}'
+    + ''.join(f'svg.history-chart [fill="{color}"]{{fill:var(--history-{name})}}'
+              for name, color in (("background", BACKGROUND), ("text", TEXT), ("muted", MUTED), ("legacy", LEGACY)))
+    + ''.join(f'svg.history-chart [stroke="{color}"]{{stroke:var(--history-{name})}}'
+              for name, color in (("grid", GRID), ("muted", MUTED), ("legacy", LEGACY)))
+    + 'svg.history-chart .hit{fill:var(--history-hit)}'
+    + 'svg.history-chart .hit:focus-visible,svg.history-chart .bar:focus-visible'
+    '{outline:2px solid var(--history-link);outline-offset:-1px}</style>'
 )
 
 
@@ -274,10 +279,10 @@ def chart(points):
     panels = [(LIBRARY_SERIES[0], LIBRARY_SERIES[1], LIBRARY_SERIES[2], None)]
     panels += [("shaders", title, color, metric) for metric, title, color in SHADER_SERIES if metric in metrics]
     height = len(panels) * (TITLE + PANEL + GAP) - GAP + AXIS
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" role="img" '
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" class="history-chart" role="group" '
            'aria-label="Implemented and declared system library functions and shader metrics over time" '
            f'font-family="sans-serif" font-size="12" fill="{TEXT}">',
-           '<style>.hit{fill:#fff;fill-opacity:0}.hit:hover{fill-opacity:0.06}</style>',
+           '<style>.hit{fill:#fff;fill-opacity:0}.hit:hover,.hit:focus-visible{fill-opacity:0.06}</style>',
            f'<rect width="{WIDTH}" height="{height}" rx="6" fill="{BACKGROUND}"/>']
     for index, (name, title, color, metric) in enumerate(panels):
         top = index * (TITLE + PANEL + GAP) + TITLE
@@ -310,7 +315,10 @@ def chart(points):
             measured = counts(p)
             if measured is None:
                 continue
-            out.append(f'<rect class="hit" x="{left:.1f}" y="{top}" width="{right - left:.1f}" height="{PANEL}">'
+            detail = (f'{p["date"]} · {title}: Implemented {measured["done"]:,} of {measured["total"]:,} declared '
+                      f'({measured["percent"]}%)')
+            out.append(f'<rect class="hit" x="{left:.1f}" y="{top}" width="{right - left:.1f}" height="{PANEL}" '
+                       f'tabindex="0" role="img" aria-label="{escape(detail, quote=True)}">'
                        f'<title>{p["date"]} · {title}\nImplemented {measured["done"]:,} of {measured["total"]:,} declared '
                        f'({measured["percent"]}%)</title></rect>')
     axis = height - AXIS + 18
@@ -352,7 +360,7 @@ def daily(points):
     base = top + 150 * peak / (peak - lowest)
     py = lambda v: base - v / (peak - lowest) * 150
     slot = (WIDTH - LEFT - RIGHT) / len(bars)
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" role="img" '
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" class="history-chart" role="group" '
            'aria-label="System library functions implemented per day" '
            f'font-family="sans-serif" font-size="12" fill="{TEXT}">',
            f'<rect width="{WIDTH}" height="{height}" rx="6" fill="{BACKGROUND}"/>',
@@ -362,8 +370,10 @@ def daily(points):
                    f'<text x="{LEFT - 6}" y="{py(tick) + 4:.1f}" text-anchor="end" fill="{MUTED}">{tick:,}</text>')
     for index, (day, change) in enumerate(bars):
         x, y = LEFT + index * slot, py(max(change, 0))
+        detail = f"{day}: {change:+,} implemented"
         out.append(f'<rect x="{x + slot * 0.15:.1f}" y="{y:.1f}" width="{slot * 0.7:.1f}" height="{abs(py(change) - base):.1f}" '
-                   f'fill="{LIBRARY_SERIES[2]}"><title>{day}: {change:+,} implemented</title></rect>')
+                   f'class="bar" fill="{LIBRARY_SERIES[2]}" tabindex="0" role="img" aria-label="{escape(detail, quote=True)}">'
+                   f'<title>{escape(detail)}</title></rect>')
         label = labelled(date.fromisoformat(day), len(bars))
         if label:
             out.append(f'<text x="{x + slot / 2:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>')
@@ -383,7 +393,7 @@ def page(points, ref="HEAD"):
     labels = {metric: title for metric, title, _ in SHADER_SERIES}
     changes = ["n/a"] + [f'{p["libraries"]["done"] - q["libraries"]["done"]:+,}' for q, p in zip(points, points[1:])]
     rows = "\n".join(
-        f'<tr><td>{p["date"]}</td><td>{p["libraries"]["done"]}/{p["libraries"]["total"]}</td>'
+        f'<tr><th scope="row">{p["date"]}</th><td>{p["libraries"]["done"]}/{p["libraries"]["total"]}</td>'
         f'<td>{p["libraries"]["percent"]}%</td><td>{change}</td>'
         + "".join(f'<td>{counts["done"]}/{counts["total"]}</td><td>{counts["percent"]}%</td>'
                   if (counts := shader_counts(p, metric)) is not None else '<td>—</td><td>—</td>' for metric in metrics)
@@ -397,12 +407,18 @@ def page(points, ref="HEAD"):
         'body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px;'
         'background:var(--history-background);color:var(--history-text)}svg{max-width:100%;height:auto}'
         'a{color:var(--history-link)}a:visited{color:var(--history-visited)}'
-        'table{border-collapse:collapse}th,td{border:1px solid var(--history-grid);padding:2px 8px}'
-        'td+td,th+th{text-align:right}</style>',
+        '.chart-status{display:block;min-height:1.5em;margin:8px 0;padding:4px 10px;border:1px solid transparent;'
+        'border-radius:4px;font-size:0.875em;color:var(--history-text)}'
+        '.chart-status:not(:empty){border-color:var(--history-grid);width:fit-content}'
+        'table{border-collapse:collapse}caption{text-align:left;font-weight:bold;margin-bottom:6px}'
+        'th,td{border:1px solid var(--history-grid);padding:2px 8px}'
+        'th{text-align:left}tbody th{font-weight:normal}tbody td,thead th+th{text-align:right}</style>',
         '</head><body class="history-theme">',
+        '<main>',
         '<h1>Progress history</h1>',
         chart(points),
         daily(points),
+        '<output class="chart-status" aria-live="polite"></output>',
         f'<p>Each panel has its own scale: the solid line is what is implemented, the dashed line what is declared. Library '
         'functions are declared in the <code>prx</code> sources. Shader history keeps the metrics separate: '
         '"RDNA2 reference shader forms" counts the AMD RDNA 2 instruction forms decoded by the current scanner '
@@ -417,12 +433,22 @@ def page(points, ref="HEAD"):
         f'is measured with the current <a href="{progress.SOURCE}/tools/progress.py">tools/progress.py</a> and '
         f'<a href="{progress.SOURCE}/tools/shader_scan.py">tools/shader_scan.py</a> rules, '
         'so points within each series are comparable across days. The bars and the Functions implemented column show the net change '
-        'in implemented library functions from one point to the next; the first point is n/a. Hover a day for the exact numbers. <a href="history.json">history.json</a> records the '
+        'in implemented library functions from one point to the next; the first point is n/a. '
+        'Hover or focus a day for the exact numbers, or read the table below. <a href="history.json">history.json</a> records the '
         'shader metric for each point. <a href="progress.html">Back to the current progress</a>.</p>',
-        '<table><tr><th>Date</th><th>System library functions</th><th>%</th><th>Functions implemented</th>'
-        + "".join(f'<th>{escape(labels[metric])}</th><th>%</th>' for metric in metrics) + '</tr>',
+        '<table><caption>Daily progress history</caption>'
+        '<thead><tr><th scope="col">Date</th><th scope="col">System library functions</th>'
+        '<th scope="col">System library functions %</th><th scope="col">Functions implemented</th>'
+        + "".join(f'<th scope="col">{escape(labels[metric])}</th><th scope="col">{escape(labels[metric])} %</th>' for metric in metrics)
+        + '</tr></thead><tbody>',
         rows,
-        '</table>',
+        '</tbody></table>',
+        '</main>',
+        '<script>(()=>{const s=document.querySelector(".chart-status");if(!s)return;'
+        'const show=e=>{const l=e.target.getAttribute("aria-label");if(l)s.textContent=l;};'
+        'for(const t of document.querySelectorAll("svg.history-chart .hit,svg.history-chart .bar"))'
+        '{t.addEventListener("focus",show);t.addEventListener("mouseenter",show);}'
+        'document.addEventListener("keydown",e=>{if(e.key==="Escape")s.textContent="";});})();</script>',
         '</body></html>',
     ]) + "\n"
 
