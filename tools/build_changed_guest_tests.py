@@ -22,7 +22,7 @@ BROAD_CHANGES = {
 LIBRARY_LOAD_TEST = "patched_libraries_tests"
 PUBLIC_HEADER_TESTS = re.compile(r"^public_headers(_compile_\d+)?$")
 NID_TESTS = re.compile(r"^nid_")
-PUBLIC_HEADER_INPUTS = {"core/libs/tests/test_public_headers.py", "tools/nid_names.py"}
+PUBLIC_HEADER_INPUTS = {"core/libs/tests/test_public_headers.py", "tools/cpp_lexer.py", "tools/nid_names.py"}
 HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".inl")
 
 

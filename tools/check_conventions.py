@@ -14,7 +14,8 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nid_names import CPP_TOKEN, NID_POSTFIX, compute_nid, source_aliases
+from cpp_lexer import CPP_TOKEN, blank_span, scan_cpp
+from nid_names import NID_POSTFIX, compute_nid, source_aliases
 import base_ref
 import env_reference
 
@@ -99,16 +100,6 @@ KEY = re.compile(r"^( *)([A-Za-z0-9_-]+|'[^']*'|\"[^\"]*\"):(?:\s+(.*?))?\s*$")
 USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(.*?)\s*$")
 BLOCK_SCALAR = re.compile(r"^(\s*(?:-\s+)?)(?:[A-Za-z0-9_-]+|'[^']*'|\"[^\"]*\"):\s*[|>][+-]?\d*(?:\s+#.*)?$")
 PINNED_ACTION = re.compile(r"^[^/\s]+/[^/\s@]+(?:/[^@\s]+)*@[0-9a-f]{40}$")
-_NON_CODE_TRIGGER = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|["\']')
-_STRING_TAIL = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
-_CHAR_TAIL = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
-_RAW_HEAD = re.compile(r'"(?P<delim>[^\s()\\]{0,16})\(')
-_NUM_TAIL = re.compile(r"[A-Za-z0-9_.']*")
-_NUMERIC_START = re.compile(r"[0-9]|\.[0-9]")
-_ASCII_IDENT = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
-_NUM_PREFIX_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
-_QUOTE_PREFIX_ENDS = frozenset("uULR8")
-_NON_NEWLINE = re.compile(r"[^\n]+")
 
 
 
@@ -992,123 +983,15 @@ def cmake_comments(text):
     return lines
 
 
-def _blank_span(raw):
-    return _NON_NEWLINE.sub(lambda match: " " * (match.end() - match.start()), raw) if "\n" in raw else " " * len(raw)
-
-
-def _numeric_token_end(text, pos, floor):
-    if pos <= floor or text[pos - 1] not in _NUM_PREFIX_CHARS:
-        return None
-    newline = text.rfind("\n", floor, pos)
-    cursor = floor if newline < 0 else newline + 1
-    while cursor < pos:
-        ch = text[cursor]
-        if ch in _ASCII_IDENT and not ("0" <= ch <= "9"):
-            cursor += 1
-            while cursor < pos and text[cursor] in _ASCII_IDENT:
-                cursor += 1
-            continue
-        if _NUMERIC_START.match(text, cursor):
-            end = _NUM_TAIL.match(text, cursor + 1).end()
-            if end >= pos:
-                return end
-            cursor = end
-            continue
-        cursor += 1
-    return None
-
-
-def _prefix_start(text, quote_pos, floor, raw):
-    prefix_end = quote_pos - 1 if raw else quote_pos
-    if raw and (prefix_end < floor or text[prefix_end] != "R"):
-        return None
-    if prefix_end > floor and text[prefix_end - 1] in _ASCII_IDENT:
-        if prefix_end >= floor + 2 and text[prefix_end - 2:prefix_end] == "u8":
-            start = prefix_end - 2
-            if start == floor or text[start - 1] not in _ASCII_IDENT:
-                return start
-        elif text[prefix_end - 1] in ("u", "U", "L"):
-            start = prefix_end - 1
-            if start == floor or text[start - 1] not in _ASCII_IDENT:
-                return start
-        return None if raw else quote_pos
-    return prefix_end
-
-
 def cpp_mask(match, preserve_comments=False):
     if match.group("code") is not None or preserve_comments and match.group("comment") is not None:
         return match.group()
-    blank = _blank_span(match.group())
+    blank = blank_span(match.group())
     return blank if match.group("comment") is not None else '""' + blank[2:]
 
 
 def cpp_text(text, preserve_comments=False):
-    if "/" not in text and '"' not in text and "'" not in text:
-        return text
-    out = []
-    pos = 0
-    length = len(text)
-    search = _NON_CODE_TRIGGER.search
-    while pos < length:
-        match = search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        start = match.start()
-        ch = text[start]
-        if ch == "/":
-            end = match.end()
-            if preserve_comments:
-                out.append(text[pos:end])
-            else:
-                out.append(text[pos:start])
-                out.append(_blank_span(text[start:end]))
-            pos = end
-            continue
-        if ch == "'":
-            num_end = _numeric_token_end(text, start, pos)
-            if num_end is not None and num_end > start:
-                out.append(text[pos:num_end])
-                pos = num_end
-                continue
-            token_start = start if num_end == start else _prefix_start(text, start, pos, False)
-            if token_start is not None:
-                char_match = _CHAR_TAIL.match(text, start)
-                if char_match is not None:
-                    end = char_match.end()
-                    out.append(text[pos:token_start])
-                    out.append('""' + _blank_span(text[token_start:end])[2:])
-                    pos = end
-                    continue
-            out.append(text[pos:start + 1])
-            pos = start + 1
-            continue
-        num_end = _numeric_token_end(text, start, pos) if start > pos and text[start - 1] in _QUOTE_PREFIX_ENDS else None
-        if num_end != start:
-            raw_start = _prefix_start(text, start, pos, True)
-            if raw_start is not None:
-                raw_head = _RAW_HEAD.match(text, start)
-                if raw_head is not None:
-                    closing = ")" + raw_head.group("delim") + '"'
-                    close_pos = text.find(closing, raw_head.end())
-                    if close_pos != -1:
-                        end = close_pos + len(closing)
-                        out.append(text[pos:raw_start])
-                        out.append('""' + _blank_span(text[raw_start:end])[2:])
-                        pos = end
-                        continue
-        token_start = start if num_end == start else _prefix_start(text, start, pos, False)
-        if token_start is not None:
-            str_match = _STRING_TAIL.match(text, start)
-            if str_match is not None:
-                end = str_match.end()
-                out.append(text[pos:token_start])
-                out.append('""' + _blank_span(text[token_start:end])[2:])
-                pos = end
-                continue
-        out.append(text[pos:start + 1])
-        pos = start + 1
-    return "".join(out)
+    return scan_cpp(text, preserve_comments=preserve_comments, literal_mode="empty_string")
 
 
 def license_run(source, expanded, index):

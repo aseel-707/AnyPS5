@@ -5,9 +5,15 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import sys
 import tarfile
 import tempfile
 import zipfile
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from cpp_lexer import scan_cpp
 
 
 SYSTEM_HEADERS = frozenset("""algorithm any array atomic barrier bit bitset cassert ccomplex cctype cerrno cfenv cfloat charconv chrono
@@ -24,109 +30,12 @@ threads.h time.h uchar.h wchar.h wctype.h
 cxxabi.h dispatch/dispatch.h io.h link.h semaphore.h stdio_ext.h sys/uio.h unistd.h xmmintrin.h
 """.split())
 
-_NON_CODE_TRIGGER = re.compile(r'//|/\*|"|\'')
-_RAW_BODY = re.compile(r'"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)"')
-_STRING_BODY = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
-_CHAR_BODY = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
-_CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
-_PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
-_RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
 _INCLUDE_DIRECTIVE = re.compile(r"^[ \t]*(?:#|%:)[ \t]*(include(?:_next)?)\b([^\n]*)", re.M)
 _INCLUDE_TARGET = re.compile(r'\s*(?:"([^"\n]+)"|<([^>\n]+)>)\s*')
 
 
-def _token_before(text, index, floor):
-    scan_start = index
-    while scan_start > floor and text[scan_start - 1] in _PRE_TOKEN_CHARS:
-        scan_start -= 1
-    if scan_start == index:
-        return None, None, index
-    last_start = index
-    last_token = None
-    for token in _CODE_TOKEN.finditer(text, scan_start):
-        if token.start() >= index:
-            break
-        if token.end() > index:
-            return token.start(), token.group(), token.end()
-        last_start = token.start()
-        last_token = token.group()
-        if token.end() == index:
-            return last_start, last_token, index
-    return None, None, index
-
-
-def _blank_span(text, start, end):
-    span = text[start:end]
-    if "\n" not in span:
-        return " " * (end - start)
-    return "\n".join(" " * len(line) for line in span.split("\n"))
-
-
 def _strip_comments_and_raw(text):
-    out = []
-    pos = 0
-    cursor = 0
-    floor = 0
-    no_block_close = False
-    length = len(text)
-    while cursor < length:
-        trigger = _NON_CODE_TRIGGER.search(text, cursor)
-        if trigger is None:
-            break
-        index = trigger.start()
-        token = trigger.group()
-        if token == "//":
-            end = text.find("\n", index + 2)
-            if end == -1:
-                end = length
-            out.append(text[pos:index])
-            out.append(" " * (end - index))
-            pos = cursor = floor = end
-        elif token == "/*":
-            if no_block_close:
-                cursor = floor = index + 2
-                continue
-            close = text.find("*/", index + 2)
-            if close == -1:
-                no_block_close = True
-                cursor = floor = index + 2
-                continue
-            end = close + 2
-            out.append(text[pos:index])
-            out.append(_blank_span(text, index, end))
-            pos = cursor = floor = end
-        elif token == '"':
-            tok_start, tok_text, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            if tok_text in _RAW_PREFIXES:
-                raw_match = _RAW_BODY.match(text, index)
-                if raw_match is not None:
-                    end = raw_match.end()
-                    out.append(text[pos:tok_start])
-                    out.append(_blank_span(text, tok_start, end))
-                    pos = cursor = floor = end
-                    continue
-            str_match = _STRING_BODY.match(text, index)
-            if str_match is not None:
-                cursor = floor = str_match.end()
-            else:
-                cursor = floor = index + 1
-        else:
-            _, _, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            char_match = _CHAR_BODY.match(text, index)
-            if char_match is not None:
-                cursor = floor = char_match.end()
-            else:
-                cursor = floor = index + 1
-    if not out:
-        return text
-    out.append(text[pos:])
-    return "".join(out)
+    return scan_cpp(text, blank_strings=False, blank_raw=True, blank_chars=False)
 
 
 def resolved_path(path):

@@ -6,6 +6,7 @@ on:
       - .github/workflows/web-release-tools.yml
       - demo/web/**
       - tools/build_web.py
+      - tools/cpp_lexer.py
       - tools/nid_names.py
       - tools/package_headers.py
       - tools/package_release.py
