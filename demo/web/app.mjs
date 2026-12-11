@@ -46,7 +46,7 @@ function sum(values) {
 }
 
 function updateLocaleButton() {
-  $("locale").textContent = locale.toUpperCase();
+  $("locale-code").textContent = locale.toUpperCase();
 }
 
 function renderSelection() {

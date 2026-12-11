@@ -1103,3 +1103,19 @@ test("the live log and failure details keep the last 150 lines across worker mes
   const report = get("error").children[1].children[1].textContent;
   assert.ok(report.endsWith("Conversion log (last 150 lines):\n" + expected));
 });
+
+test("locale toggle keeps visible code and screen-reader label in separate spans without aria-label", async t => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const button = /<button\b[^>]*\bid="locale"[^>]*>.*?<\/button>/u.exec(html)?.[0];
+  assert.ok(button);
+  assert.doesNotMatch(button, /\saria-label=/u);
+  assert.doesNotMatch(button, /\sdata-i18n-attr=/u);
+  assert.match(button, /<span id="locale-code"><\/span>\s+<span class="sr-only" data-i18n="localeToggle">Switch language<\/span>/u);
+
+  const { get } = await setup(t, "locale-accessible-name");
+  assert.equal(get("locale-code").textContent, "EN");
+  assert.equal(get("locale").textContent, "");
+  get("locale").onclick();
+  assert.equal(get("locale-code").textContent, "DE");
+  assert.equal(get("locale").textContent, "");
+});
