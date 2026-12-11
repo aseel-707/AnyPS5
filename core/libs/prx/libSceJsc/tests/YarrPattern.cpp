@@ -159,6 +159,137 @@ void TestPatternConstructionAndMetadata() {
     }
 }
 
+struct NamedGroupHashEntry {
+    StringImpl* key;
+    std::uint32_t value;
+    std::uint32_t padding;
+};
+
+std::u16string ReadGuestString(const StringImpl* impl) {
+    Require(impl != nullptr);
+    std::u16string out;
+    out.reserve(impl->length);
+    if ((impl->hashAndFlags & StringImplFlag8Bit) != 0) {
+        const auto* bytes = static_cast<const std::uint8_t*>(impl->data);
+        for (unsigned i = 0; i < impl->length; ++i) out.push_back(bytes[i]);
+    } else {
+        const auto* units = static_cast<const char16_t*>(impl->data);
+        for (unsigned i = 0; i < impl->length; ++i) out.push_back(units[i]);
+    }
+    return out;
+}
+
+std::uint32_t LookupNamedGroup(const YarrPattern& pattern, const std::u16string& expectedName, const StringImpl*& foundKeyOut) {
+    Require(pattern.namedGroupToParenIndex.table != nullptr);
+    const auto* table = static_cast<const NamedGroupHashEntry*>(pattern.namedGroupToParenIndex.table);
+    const auto* metadata = reinterpret_cast<const std::uint32_t*>(table) - 4;
+    const std::uint32_t deletedCount = metadata[0];
+    const std::uint32_t keyCount = metadata[1];
+    const std::uint32_t sizeMask = metadata[2];
+    const std::uint32_t tableSize = metadata[3];
+    Require(deletedCount == 0);
+    Require(tableSize >= 8 && (tableSize & (tableSize - 1)) == 0);
+    Require(sizeMask == tableSize - 1);
+    Require(keyCount > 0 && keyCount * 2 < tableSize);
+
+    for (std::uint32_t i = 0; i < tableSize; ++i) {
+        if (table[i].key != nullptr && ReadGuestString(table[i].key) == expectedName) {
+            foundKeyOut = table[i].key;
+            return table[i].value;
+        }
+    }
+    Require(false);
+    return 0;
+}
+
+void TestNamedCaptureMetadata() {
+    {
+        ScopedPattern single("(?<word>a)");
+        Require(single.error == ErrorCode::NoError);
+        Require(single.value.numSubpatterns == 1);
+        Require(single.value.captureGroupNames.buffer != nullptr);
+        Require(single.value.captureGroupNames.size == 2);
+        Require(single.value.captureGroupNames.capacity >= 2);
+        const auto* const* names = static_cast<StringImpl* const*>(single.value.captureGroupNames.buffer);
+        Require(names[0] == nullptr);
+        Require(names[1] != nullptr);
+        Require(names[1]->refCount == 4);
+        Require((names[1]->hashAndFlags & StringImplFlag8Bit) != 0);
+        Require((names[1]->hashAndFlags >> 8) != 0);
+        Require(ReadGuestString(names[1]) == u"word");
+        const StringImpl* mapKey = nullptr;
+        Require(LookupNamedGroup(single.value, u"word", mapKey) == 1);
+        Require(mapKey == names[1]);
+    }
+    {
+        ScopedPattern mixed("(x)(?<first>y)(?:z)(?<second>w)(q)");
+        Require(mixed.error == ErrorCode::NoError);
+        Require(mixed.value.numSubpatterns == 4);
+        Require(mixed.value.captureGroupNames.buffer != nullptr);
+        Require(mixed.value.captureGroupNames.size == 4);
+        const auto* const* names = static_cast<StringImpl* const*>(mixed.value.captureGroupNames.buffer);
+        Require(names[0] == nullptr);
+        Require(names[1] == nullptr);
+        Require(names[2] != nullptr && ReadGuestString(names[2]) == u"first");
+        Require(names[3] != nullptr && ReadGuestString(names[3]) == u"second");
+        const auto* metadata = reinterpret_cast<const std::uint32_t*>(mixed.value.namedGroupToParenIndex.table) - 4;
+        Require(metadata[1] == 2);
+        const StringImpl* firstKey = nullptr;
+        const StringImpl* secondKey = nullptr;
+        Require(LookupNamedGroup(mixed.value, u"first", firstKey) == 2);
+        Require(LookupNamedGroup(mixed.value, u"second", secondKey) == 3);
+        Require(firstKey == names[2]);
+        Require(secondKey == names[3]);
+    }
+    {
+        const Text wideNamed(std::u16string(u"(?<\u03B1>x)"));
+        ScopedPattern unicodeName(wideNamed.reference, FlagBit(PatternFlags::Unicode));
+        Require(unicodeName.error == ErrorCode::NoError);
+        Require(unicodeName.value.captureGroupNames.size == 2);
+        const auto* const* names = static_cast<StringImpl* const*>(unicodeName.value.captureGroupNames.buffer);
+        Require(names[1] != nullptr);
+        Require((names[1]->hashAndFlags & StringImplFlag8Bit) == 0);
+        Require(ReadGuestString(names[1]) == u"\u03B1");
+        const StringImpl* mapKey = nullptr;
+        Require(LookupNamedGroup(unicodeName.value, u"\u03B1", mapKey) == 1);
+        Require(mapKey == names[1]);
+    }
+    {
+        ScopedPattern escaped("(?<a\\u0062>x)", FlagBit(PatternFlags::Unicode));
+        Require(escaped.error == ErrorCode::NoError);
+        const auto* const* names = static_cast<StringImpl* const*>(escaped.value.captureGroupNames.buffer);
+        Require(names[1] != nullptr && ReadGuestString(names[1]) == u"ab");
+        const StringImpl* mapKey = nullptr;
+        Require(LookupNamedGroup(escaped.value, u"ab", mapKey) == 1);
+        Require(mapKey == names[1]);
+    }
+    {
+        static std::set<void*> fastLive;
+        const Jsc::WtfAbi::PersistenceAllocator fastAllocator{
+            [](std::size_t size) -> void* {
+                void* p = std::malloc(size ? size : 1);
+                if (p) fastLive.insert(p);
+                return p;
+            },
+            [](void* p) {
+                if (!p) return;
+                Require(fastLive.erase(p) == 1);
+                std::free(p);
+            },
+        };
+        RegisterPersistenceAllocator_nid_no_patch(&fastAllocator);
+        {
+            ScopedPattern fastPattern("(?<fast>a)");
+            Require(fastPattern.error == ErrorCode::NoError);
+            Require(fastLive.size() == 3);
+            const StringImpl* mapKey = nullptr;
+            Require(LookupNamedGroup(fastPattern.value, u"fast", mapKey) == 1);
+        }
+        RegisterPersistenceAllocator_nid_no_patch(nullptr);
+        Require(fastLive.empty());
+    }
+}
+
 void TestPatternErrors() {
     {
         ScopedPattern p("(abc");
@@ -219,6 +350,45 @@ void TestPatternErrors() {
         ScopedBytecode compiled(invalid.value);
         Require(compiled.ptr.pointer == nullptr);
         Require(compiled.error == ErrorCode::MissingParentheses);
+    }
+    {
+        ScopedPattern p("\\u0041\\q", FlagBit(PatternFlags::Unicode));
+        Require(p.error == ErrorCode::InvalidIdentityEscape);
+    }
+    {
+        ScopedPattern p("\\u0041\\u12", FlagBit(PatternFlags::Unicode));
+        Require(p.error == ErrorCode::InvalidUnicodeEscape);
+    }
+    {
+        ScopedPattern p("\\u0041\\u{110000}", FlagBit(PatternFlags::Unicode));
+        Require(p.error == ErrorCode::InvalidUnicodeCodePointEscape);
+    }
+    {
+        ScopedPattern p("\\u0041\\c1", FlagBit(PatternFlags::Unicode));
+        Require(p.error == ErrorCode::InvalidControlLetterEscape);
+    }
+    {
+        std::string manyCaptures;
+        manyCaptures.reserve(255 * 3);
+        for (int i = 0; i < 255; ++i) manyCaptures += "(a)";
+        const Text text(manyCaptures);
+        YarrPattern target{};
+        ErrorCode err = ErrorCode::NoError;
+        Require(Throws<std::runtime_error>([&]() { ConstructC1(&target, &text.reference, MakeFlags(0), &err); }));
+    }
+    {
+        const std::string maxValid(1u << 20, 'a');
+        ScopedPattern atLimit(maxValid);
+        Require(atLimit.error == ErrorCode::NoError);
+        Require(atLimit.value.body == &atLimit.value);
+    }
+    {
+        auto* invalidPtr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1000));
+        StringImpl overLimitImpl{2, (1u << 20) + 1u, invalidPtr, StringImplFlag8Bit};
+        StringReference overLimitRef{&overLimitImpl};
+        ScopedPattern overLimit(overLimitRef);
+        Require(overLimit.error == ErrorCode::PatternTooLarge);
+        Require(overLimit.value.body == nullptr);
     }
 }
 
@@ -473,9 +643,14 @@ void TestUnicodeMatchPropertyValue() {
     Require(idOf(scInherited) == 136 && idOf(scZinh) == 136 && idOf(scQaai) == 136);
     Require(idOf(scxQaai) == 245);
 
-    const auto scUnknown = matchPV8("Script", "Unknown");
-    const auto scZzzz = matchPV8("sc", "Zzzz");
-    Require(idOf(scUnknown) == 95 && idOf(scZzzz) == 95);
+    Require(!matchPV8("Script", "Unknown").hasValue);
+    Require(!matchPV8("sc", "Unknown").hasValue);
+    Require(!matchPV8("Script", "Zzzz").hasValue);
+    Require(!matchPV8("sc", "Zzzz").hasValue);
+    Require(!matchPV8("Script_Extensions", "Unknown").hasValue);
+    Require(!matchPV8("scx", "Unknown").hasValue);
+    Require(!matchPV8("Script_Extensions", "Zzzz").hasValue);
+    Require(!matchPV8("scx", "Zzzz").hasValue);
 
     for (const char* icuOnly : {"Jpan", "Hans", "Hant", "Kore", "Hrkt"}) {
         Require(!matchPV8("Script", icuOnly).hasValue);
@@ -563,11 +738,21 @@ void TestInvalidPointersAndErrnoPreservation() {
     Require(Interpret(compiled.ptr.pointer, &oversizedRef, 0, output.data()) == OffsetNoMatch);
     Require(errno == EAGAIN);
 
-    StringImpl hugeUnreadableImpl{2, 0x40000000u, invalidPtr, StringImplFlag8Bit};
-    StringReference hugeUnreadableRef{&hugeUnreadableImpl};
-    Require(Throws<std::invalid_argument>([&]() { Interpret(compiled.ptr.pointer, &hugeUnreadableRef, 0, output.data()); }));
+    StringImpl overBudget8Impl{2, (64u * 1024u * 1024u) + 1u, invalidPtr, StringImplFlag8Bit};
+    StringReference overBudget8Ref{&overBudget8Impl};
+    Require(Throws<std::length_error>([&]() { Interpret(compiled.ptr.pointer, &overBudget8Ref, 0, output.data()); }));
     Require(errno == EAGAIN);
-    Require(Throws<std::invalid_argument>([&]() { ConstructC1(&pattern, &hugeUnreadableRef, MakeFlags(0), &error); }));
+
+    StringImpl overBudget16Impl{2, (32u * 1024u * 1024u) + 1u, invalidPtr, 0};
+    StringReference overBudget16Ref{&overBudget16Impl};
+    Require(Throws<std::length_error>([&]() { Interpret(compiled.ptr.pointer, &overBudget16Ref, 0, output.data()); }));
+    Require(errno == EAGAIN);
+
+    StringImpl smallUnreadableImpl{2, 1024u, invalidPtr, StringImplFlag8Bit};
+    StringReference smallUnreadableRef{&smallUnreadableImpl};
+    Require(Throws<std::invalid_argument>([&]() { Interpret(compiled.ptr.pointer, &smallUnreadableRef, 0, output.data()); }));
+    Require(errno == EAGAIN);
+    Require(Throws<std::invalid_argument>([&]() { ConstructC1(&pattern, &smallUnreadableRef, MakeFlags(0), &error); }));
     Require(errno == EAGAIN);
 
     Require(Throws<std::invalid_argument>([&]() { MatchProperty(nullptr); }));
@@ -627,6 +812,7 @@ int main() {
         reinterpret_cast<void*>(&TestPosixAlign), nullptr, nullptr, nullptr};
     ApplicationHeapRegister_nid_no_patch(api.data());
     TestPatternConstructionAndMetadata();
+    TestNamedCaptureMetadata();
     TestPatternErrors();
     TestByteCompileAndInterpret();
     TestFlagsAndUnicodeExecution();

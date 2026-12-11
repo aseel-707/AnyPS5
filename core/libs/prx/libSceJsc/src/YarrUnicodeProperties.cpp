@@ -174,10 +174,10 @@ constexpr PropertyEntry Scripts[] = {
     {"Tfng", 149}, {"Tglg", 133}, {"Thaa", 100}, {"Thaana", 100},
     {"Thai", 111}, {"Tibetan", 113}, {"Tibt", 113}, {"Tifinagh", 149},
     {"Tirh", 215}, {"Tirhuta", 215}, {"Ugar", 140}, {"Ugaritic", 140},
-    {"Unknown", 91}, {"Vai", 161}, {"Vaii", 161}, {"Wara", 216},
+    {"Vai", 161}, {"Vaii", 161}, {"Wara", 216},
     {"Warang_Citi", 216}, {"Xpeo", 151}, {"Xsux", 154}, {"Yi", 128},
     {"Yiii", 128}, {"Zanabazar_Square", 232}, {"Zanb", 232}, {"Zinh", 132},
-    {"Zyyy", 92}, {"Zzzz", 91},
+    {"Zyyy", 92},
 };
 
 constexpr PropertyEntry ScriptExtensions[] = {
@@ -251,10 +251,10 @@ constexpr PropertyEntry ScriptExtensions[] = {
     {"Tfng", 149}, {"Tglg", 284}, {"Thaa", 252}, {"Thaana", 252},
     {"Thai", 111}, {"Tibetan", 113}, {"Tibt", 113}, {"Tifinagh", 149},
     {"Tirh", 301}, {"Tirhuta", 301}, {"Ugar", 140}, {"Ugaritic", 140},
-    {"Unknown", 91}, {"Vai", 161}, {"Vaii", 161}, {"Wara", 216},
+    {"Vai", 161}, {"Vaii", 161}, {"Wara", 216},
     {"Warang_Citi", 216}, {"Xpeo", 151}, {"Xsux", 154}, {"Yi", 289},
     {"Yiii", 289}, {"Zanabazar_Square", 232}, {"Zanb", 232}, {"Zinh", 241},
-    {"Zyyy", 240}, {"Zzzz", 91},
+    {"Zyyy", 240},
 };
 
 void RequireGuestCopy(bool copied, int savedErrno, const char* message) {

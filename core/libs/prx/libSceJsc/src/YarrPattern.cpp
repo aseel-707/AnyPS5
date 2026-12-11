@@ -26,10 +26,12 @@
  */
 
 #include "prx/libSceJsc/include/YarrPatternExports.hpp"
+#include "prx/libSceJsc/src/WtfFastMalloc.hpp"
 #include "prx/libSceJsc/src/YarrRegExpEngine.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -44,6 +46,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 extern "C" {
@@ -74,6 +77,66 @@ constexpr std::uint8_t ValidPatternFlagMask =
     | static_cast<std::uint8_t>(PatternFlags::Unicode)
     | static_cast<std::uint8_t>(PatternFlags::DotAll);
 
+constexpr unsigned MaxPatternLength = 1u << 20;
+constexpr std::size_t MaxGuestStringCopyBytes = 64u * 1024u * 1024u;
+
+struct NamedGroupHashEntry {
+    StringImpl* key;
+    std::uint32_t value;
+    std::uint32_t padding;
+};
+
+static_assert(sizeof(NamedGroupHashEntry) == 16);
+static_assert(offsetof(NamedGroupHashEntry, key) == 0);
+static_assert(offsetof(NamedGroupHashEntry, value) == 8);
+
+struct GuestAllocator {
+    void* (*allocate)(std::size_t) = nullptr;
+    void (*deallocate)(void*) = nullptr;
+
+    void* Allocate(std::size_t size) const {
+        void* ptr = allocate ? allocate(size) : malloc_nid_postfix(size);
+        if (!ptr) throw std::bad_alloc();
+        return ptr;
+    }
+
+    void Deallocate(void* ptr) const {
+        if (!ptr) return;
+        if (deallocate) deallocate(ptr);
+        else free_nid_postfix(ptr);
+    }
+};
+
+GuestAllocator ResolveGuestAllocator() {
+    const auto* fast = Jsc::WtfAbi::RegisteredFastMalloc();
+    if (fast && fast->allocate && fast->deallocate) {
+        return GuestAllocator{fast->allocate, fast->deallocate};
+    }
+    return GuestAllocator{nullptr, nullptr};
+}
+
+struct NamedCaptureStorage {
+    GuestAllocator allocator;
+    std::vector<StringImpl*> strings;
+    StringImpl** vectorBuffer = nullptr;
+    void* hashTableRaw = nullptr;
+
+    void Release() {
+        if (hashTableRaw) {
+            allocator.Deallocate(hashTableRaw);
+            hashTableRaw = nullptr;
+        }
+        if (vectorBuffer) {
+            allocator.Deallocate(vectorBuffer);
+            vectorBuffer = nullptr;
+        }
+        for (StringImpl* str : strings) {
+            allocator.Deallocate(str);
+        }
+        strings.clear();
+    }
+};
+
 struct OwnedUnits {
     std::vector<std::uint8_t> bytes;
     std::vector<char16_t> wide;
@@ -99,9 +162,14 @@ struct CompiledBytecode {
     ErrorCode errorCode = ErrorCode::NoError;
 };
 
+struct PatternEntry {
+    std::shared_ptr<CompiledBytecode> compiled;
+    NamedCaptureStorage namedCaptures;
+};
+
 struct PatternRegistry {
     std::mutex mutex;
-    std::unordered_map<const YarrPattern*, std::shared_ptr<CompiledBytecode>> patterns;
+    std::unordered_map<const YarrPattern*, PatternEntry> patterns;
     std::unordered_map<const BytecodePattern*, std::shared_ptr<CompiledBytecode>> bytecodes;
 };
 
@@ -148,11 +216,11 @@ OwnedUnits CopyGuestStringUnits(const GuestStringHeader& header, const char* con
     result.is8Bit = header.is8Bit;
     result.isNull = header.isNull;
     if (header.length == 0) return result;
-    if (header.length > static_cast<unsigned>(INT_MAX)) {
-        throw std::invalid_argument(std::string(context) + ": string length exceeds limit");
+    const std::size_t byteLength = static_cast<std::size_t>(header.length) * (header.is8Bit ? 1u : sizeof(char16_t));
+    if (header.length > static_cast<unsigned>(INT_MAX) || byteLength > MaxGuestStringCopyBytes) {
+        throw std::length_error(std::string(context) + ": string exceeds host copy budget");
     }
     const int savedErrno = errno;
-    const std::size_t byteLength = static_cast<std::size_t>(header.length) * (header.is8Bit ? 1u : sizeof(char16_t));
     RequireGuestCopy(GuestReadable_nid_no_patch(header.data, byteLength), savedErrno,
         (std::string(context) + (header.is8Bit ? ": unreadable 8-bit string data" : ": unreadable 16-bit string data")).c_str());
     result.length = header.length;
@@ -203,30 +271,39 @@ bool ReadEscape(const OwnedUnits& pattern, unsigned& index, unsigned end, char32
     return true;
 }
 
-std::u32string GroupName(const OwnedUnits& pattern, unsigned begin, unsigned end) {
-    std::u32string name;
+std::u16string GroupName(const OwnedUnits& pattern, unsigned begin, unsigned end) {
+    std::u16string name;
     unsigned index = begin;
     while (index < end) {
         char32_t codePoint = 0;
         if (!ReadEscape(pattern, index, end, codePoint)) codePoint = pattern.At(index++);
-        if (codePoint >= 0xDC00 && codePoint <= 0xDFFF && !name.empty() && name.back() >= 0xD800 && name.back() <= 0xDBFF) {
-            name.back() = 0x10000 + ((name.back() - 0xD800) << 10) + (codePoint - 0xDC00);
-            continue;
+        if (codePoint > 0xFFFF) {
+            const char32_t adjusted = codePoint - 0x10000;
+            name.push_back(static_cast<char16_t>(0xD800 + (adjusted >> 10)));
+            name.push_back(static_cast<char16_t>(0xDC00 + (adjusted & 0x3FF)));
+        } else {
+            name.push_back(static_cast<char16_t>(codePoint));
         }
-        name.push_back(codePoint);
     }
     return name;
 }
+
+struct NamedCapture {
+    std::uint32_t parenIndex = 0;
+    std::u16string name;
+};
 
 struct PatternScanResult {
     ErrorCode error = ErrorCode::NoError;
     bool containsBOL = false;
     bool containsBackreferences = false;
+    std::vector<NamedCapture> namedCaptures;
 };
 
 PatternScanResult ScanPattern(const OwnedUnits& pattern) {
     PatternScanResult result;
-    std::vector<std::u32string> names;
+    std::unordered_set<std::u16string> seenNames;
+    std::uint32_t parenIndex = 0;
     bool inClass = false;
     for (unsigned index = 0; index < pattern.length; ++index) {
         const char16_t unit = pattern.At(index);
@@ -250,7 +327,12 @@ PatternScanResult ScanPattern(const OwnedUnits& pattern) {
             result.containsBOL = true;
             continue;
         }
-        if (unit != u'(' || index + 2 >= pattern.length || pattern.At(index + 1) != u'?') continue;
+        if (unit != u'(') continue;
+        if (index + 1 >= pattern.length || pattern.At(index + 1) != u'?') {
+            ++parenIndex;
+            continue;
+        }
+        if (index + 2 >= pattern.length) continue;
         const char16_t kind = pattern.At(index + 2);
         if (kind == u':' || kind == u'=' || kind == u'!') continue;
         if (kind != u'<') {
@@ -264,16 +346,127 @@ PatternScanResult ScanPattern(const OwnedUnits& pattern) {
         unsigned end = index + 3;
         while (end < pattern.length && pattern.At(end) != u'>') ++end;
         if (end == pattern.length) continue;
-        std::u32string name = GroupName(pattern, index + 3, end);
-        for (const std::u32string& seen : names) {
-            if (seen == name) {
-                result.error = ErrorCode::DuplicateGroupName;
-                return result;
-            }
+        ++parenIndex;
+        std::u16string name = GroupName(pattern, index + 3, end);
+        if (!seenNames.insert(name).second) {
+            result.error = ErrorCode::DuplicateGroupName;
+            return result;
         }
-        names.push_back(std::move(name));
+        result.namedCaptures.push_back(NamedCapture{parenIndex, std::move(name)});
+        index = end;
     }
     return result;
+}
+
+std::uint32_t ComputeStringHash(const std::u16string& units) {
+    std::uint32_t hash = 0x9e3779b9u;
+    std::size_t index = 0;
+    const std::size_t count = units.size();
+    while (index + 1 < count) {
+        hash += static_cast<std::uint32_t>(units[index]);
+        const std::uint32_t tmp = (static_cast<std::uint32_t>(units[index + 1]) << 11) ^ hash;
+        hash = (hash << 16) ^ tmp;
+        hash += hash >> 11;
+        index += 2;
+    }
+    if (index < count) {
+        hash += static_cast<std::uint32_t>(units[index]);
+        hash ^= hash << 11;
+        hash += hash >> 17;
+    }
+    hash ^= hash << 3;
+    hash += hash >> 5;
+    hash ^= hash << 2;
+    hash += hash >> 15;
+    hash ^= hash << 10;
+    hash &= 0x00FFFFFFu;
+    if (hash == 0) hash = 0x00800000u;
+    return hash;
+}
+
+std::uint32_t DoubleHash(std::uint32_t key) {
+    key = ~key + (key >> 23);
+    key ^= (key << 12);
+    key ^= (key >> 7);
+    key ^= (key << 2);
+    key ^= (key >> 20);
+    return key;
+}
+
+StringImpl* AllocateGuestStringImpl(const GuestAllocator& allocator, const std::u16string& units, std::uint32_t hash, std::uint32_t refCount) {
+    bool is8Bit = true;
+    for (const char16_t unit : units) {
+        if (unit > 0xFF) {
+            is8Bit = false;
+            break;
+        }
+    }
+    constexpr std::size_t charactersOffset = offsetof(StringImpl, hashAndFlags) + sizeof(StringImpl::hashAndFlags);
+    const std::size_t byteLength = units.size() * (is8Bit ? 1u : sizeof(char16_t));
+    void* storage = allocator.Allocate(std::max<std::size_t>(sizeof(StringImpl), charactersOffset + byteLength));
+    auto* characters = static_cast<std::uint8_t*>(storage) + charactersOffset;
+    const unsigned hashAndFlags = (hash << 8) | (is8Bit ? StringImplFlag8Bit : 0u);
+    auto* impl = new (storage) StringImpl{refCount, static_cast<unsigned>(units.size()), characters, hashAndFlags};
+    if (is8Bit) {
+        for (std::size_t i = 0; i < units.size(); ++i) characters[i] = static_cast<std::uint8_t>(units[i]);
+    } else if (byteLength != 0) {
+        std::memcpy(characters, units.data(), byteLength);
+    }
+    return impl;
+}
+
+void BuildNamedCaptureMetadata(const std::vector<NamedCapture>& namedCaptures, YarrPattern& localPattern, NamedCaptureStorage& storage) {
+    if (namedCaptures.empty()) return;
+    storage.allocator = ResolveGuestAllocator();
+    struct StorageGuard {
+        NamedCaptureStorage* storage = nullptr;
+        ~StorageGuard() {
+            if (storage) storage->Release();
+        }
+    } guard{&storage};
+
+    const std::uint32_t maxParenIndex = namedCaptures.back().parenIndex;
+    const std::uint32_t namesSize = maxParenIndex + 1;
+    const std::size_t vectorBytes = static_cast<std::size_t>(namesSize) * sizeof(StringImpl*);
+    storage.vectorBuffer = static_cast<StringImpl**>(storage.allocator.Allocate(vectorBytes));
+    std::memset(storage.vectorBuffer, 0, vectorBytes);
+
+    std::uint32_t tableSize = 8;
+    while (tableSize <= namedCaptures.size() * 2) tableSize <<= 1;
+    constexpr std::size_t metadataSize = 4 * sizeof(std::uint32_t);
+    const std::size_t tableBytes = metadataSize + static_cast<std::size_t>(tableSize) * sizeof(NamedGroupHashEntry);
+    storage.hashTableRaw = storage.allocator.Allocate(tableBytes);
+    std::memset(storage.hashTableRaw, 0, tableBytes);
+
+    auto* metadata = static_cast<std::uint32_t*>(storage.hashTableRaw);
+    metadata[0] = 0;
+    metadata[1] = static_cast<std::uint32_t>(namedCaptures.size());
+    metadata[2] = tableSize - 1;
+    metadata[3] = tableSize;
+    auto* table = reinterpret_cast<NamedGroupHashEntry*>(static_cast<std::uint8_t*>(storage.hashTableRaw) + metadataSize);
+
+    storage.strings.reserve(namedCaptures.size());
+    const std::uint32_t sizeMask = tableSize - 1;
+    for (const NamedCapture& entry : namedCaptures) {
+        const std::uint32_t hash = ComputeStringHash(entry.name);
+        StringImpl* impl = AllocateGuestStringImpl(storage.allocator, entry.name, hash, 4u);
+        storage.strings.push_back(impl);
+        storage.vectorBuffer[entry.parenIndex] = impl;
+        std::uint32_t slot = hash & sizeMask;
+        std::uint32_t step = 0;
+        while (table[slot].key != nullptr) {
+            if (step == 0) step = 1u | DoubleHash(hash);
+            slot = (slot + step) & sizeMask;
+        }
+        table[slot].key = impl;
+        table[slot].value = entry.parenIndex;
+    }
+
+    localPattern.captureGroupNames.buffer = storage.vectorBuffer;
+    localPattern.captureGroupNames.capacity = namesSize;
+    localPattern.captureGroupNames.size = namesSize;
+    localPattern.namedGroupToParenIndex.table = table;
+    guard.storage = nullptr;
 }
 
 void AppendUtf8(std::string& out, std::uint32_t codePoint) {
@@ -322,6 +515,84 @@ int ToLreFlags(OptionSetPatternFlags flags) {
     return lreFlags;
 }
 
+bool IsValidUnicodeSingleEscape(char16_t next, bool inClass) {
+    switch (next) {
+    case u'^': case u'$': case u'\\': case u'.': case u'*': case u'+': case u'?':
+    case u'(': case u')': case u'[': case u']': case u'{': case u'}': case u'|': case u'/':
+    case u'f': case u'n': case u'r': case u't': case u'v':
+    case u'd': case u'D': case u's': case u'S': case u'w': case u'W':
+    case u'b': case u'B': case u'k':
+    case u'0': case u'1': case u'2': case u'3': case u'4':
+    case u'5': case u'6': case u'7': case u'8': case u'9':
+        return true;
+    case u'-':
+        return inClass;
+    default:
+        return false;
+    }
+}
+
+ErrorCode ClassifyInvalidEscape(const OwnedUnits& pattern) {
+    bool inClass = false;
+    for (unsigned index = 0; index < pattern.length; ++index) {
+        const char16_t unit = pattern.At(index);
+        if (unit != u'\\') {
+            if (inClass) {
+                if (unit == u']') inClass = false;
+            } else if (unit == u'[') {
+                inClass = true;
+            }
+            continue;
+        }
+        if (index + 1 >= pattern.length) return ErrorCode::EscapeUnterminated;
+        const char16_t next = pattern.At(index + 1);
+        if (next == u'u') {
+            unsigned cursor = index;
+            char32_t codePoint = 0;
+            if (ReadEscape(pattern, cursor, pattern.length, codePoint)) {
+                index = cursor - 1;
+                continue;
+            }
+            if (index + 2 < pattern.length && pattern.At(index + 2) == u'{') return ErrorCode::InvalidUnicodeCodePointEscape;
+            return ErrorCode::InvalidUnicodeEscape;
+        }
+        if (next == u'c') {
+            if (index + 2 < pattern.length) {
+                const char16_t letter = pattern.At(index + 2);
+                if ((letter >= u'a' && letter <= u'z') || (letter >= u'A' && letter <= u'Z')) {
+                    index += 2;
+                    continue;
+                }
+            }
+            return ErrorCode::InvalidControlLetterEscape;
+        }
+        if (next == u'x') {
+            if (index + 3 < pattern.length && HexValue(pattern.At(index + 2)) >= 0 && HexValue(pattern.At(index + 3)) >= 0) {
+                index += 3;
+                continue;
+            }
+            return ErrorCode::InvalidIdentityEscape;
+        }
+        if (next == u'p' || next == u'P') {
+            if (index + 2 < pattern.length && pattern.At(index + 2) == u'{') {
+                unsigned end = index + 3;
+                while (end < pattern.length && pattern.At(end) != u'}') ++end;
+                if (end < pattern.length) {
+                    index = end;
+                    continue;
+                }
+            }
+            return ErrorCode::InvalidUnicodePropertyExpression;
+        }
+        if (IsValidUnicodeSingleEscape(next, inClass)) {
+            ++index;
+            continue;
+        }
+        return ErrorCode::InvalidIdentityEscape;
+    }
+    return ErrorCode::InvalidIdentityEscape;
+}
+
 ErrorCode MapLreError(std::string_view message, const OwnedUnits& pattern) {
     if (message == "expecting ')'") return ErrorCode::MissingParentheses;
     if (message == "expecting ']'") return ErrorCode::CharacterClassUnmatched;
@@ -348,22 +619,10 @@ ErrorCode MapLreError(std::string_view message, const OwnedUnits& pattern) {
         return ErrorCode::CharacterClassUnmatched;
     }
     if (message == "invalid escape sequence in regular expression") {
-        for (unsigned index = 0; index + 1 < pattern.length; ++index) {
-            if (pattern.At(index) != u'\\') continue;
-            const char16_t next = pattern.At(index + 1);
-            if (next == u'u') {
-                if (index + 2 < pattern.length && pattern.At(index + 2) == u'{') return ErrorCode::InvalidUnicodeCodePointEscape;
-                return ErrorCode::InvalidUnicodeEscape;
-            }
-            if (next == u'c') return ErrorCode::InvalidControlLetterEscape;
-            ++index;
-        }
-        return ErrorCode::InvalidIdentityEscape;
+        return ClassifyInvalidEscape(pattern);
     }
     if (message == "stack overflow") return ErrorCode::TooManyDisjunctions;
-    if (message == "too many captures"
-        || message == "too many named groups"
-        || message == "too many ranges"
+    if (message == "too many ranges"
         || message == "too many imbricated quantifiers") {
         return ErrorCode::PatternTooLarge;
     }
@@ -372,16 +631,24 @@ ErrorCode MapLreError(std::string_view message, const OwnedUnits& pattern) {
 
 struct PatternRegistryRollback {
     const YarrPattern* key = nullptr;
-    std::shared_ptr<CompiledBytecode> previous;
+    PatternEntry previous;
     bool hadPrevious = false;
     bool committed = false;
 
     ~PatternRegistryRollback() {
         if (committed || !key) return;
-        PatternRegistry& registry = Registry();
-        std::lock_guard<std::mutex> guard(registry.mutex);
-        if (hadPrevious) registry.patterns[key] = std::move(previous);
-        else registry.patterns.erase(key);
+        NamedCaptureStorage newStorage;
+        {
+            PatternRegistry& registry = Registry();
+            std::lock_guard<std::mutex> guard(registry.mutex);
+            const auto it = registry.patterns.find(key);
+            if (it != registry.patterns.end()) {
+                newStorage = std::move(it->second.namedCaptures);
+                if (hadPrevious) it->second = std::move(previous);
+                else registry.patterns.erase(it);
+            }
+        }
+        newStorage.Release();
     }
 };
 
@@ -417,11 +684,12 @@ void ConstructYarrPattern(YarrPattern* self, const StringReference* patternRef, 
 
     auto compiled = std::make_shared<CompiledBytecode>();
     compiled->flags = flags;
+    NamedCaptureStorage namedCaptureStorage;
 
     ErrorCode error = ErrorCode::NoError;
     if ((flags.storage & ~ValidPatternFlagMask) != 0) {
         error = ErrorCode::InvalidRegularExpressionFlags;
-    } else if (patternHeader.length > static_cast<unsigned>(INT_MAX)) {
+    } else if (patternHeader.length > MaxPatternLength) {
         error = ErrorCode::PatternTooLarge;
     } else {
         const OwnedUnits patternUnits = CopyGuestStringUnits(patternHeader, "JSC::Yarr::YarrPattern");
@@ -436,16 +704,23 @@ void ConstructYarrPattern(YarrPattern* self, const StringReference* patternRef, 
             EngineState state{static_cast<const char*>(__builtin_frame_address(0)), 0};
             char message[128] = "";
             int bytecodeLength = 0;
-            std::uint8_t* rawBytecode = lre_compile(&bytecodeLength, message, sizeof(message), encoded.c_str(), encoded.size(), ToLreFlags(flags), &state);
+            std::unique_ptr<std::uint8_t, decltype(&std::free)> rawBytecode(
+                lre_compile(&bytecodeLength, message, sizeof(message), encoded.c_str(), encoded.size(), ToLreFlags(flags), &state),
+                &std::free);
             if (!rawBytecode) {
-                if (std::string_view(message) == "out of memory") throw std::bad_alloc();
-                error = MapLreError(message, patternUnits);
+                const std::string_view messageView(message);
+                if (messageView == "out of memory") throw std::bad_alloc();
+                if (messageView == "too many captures" || messageView == "too many named groups") {
+                    errno = savedErrno;
+                    NotImplemented_nid_no_patch("JSC::Yarr::YarrPattern: QuickJS libregexp backend supports at most 254 capturing groups");
+                }
+                error = MapLreError(messageView, patternUnits);
             } else {
-                compiled->bytecode.assign(rawBytecode, rawBytecode + bytecodeLength);
-                compiled->numSubpatterns = static_cast<std::uint32_t>(lre_get_capture_count(rawBytecode) - 1);
-                std::free(rawBytecode);
+                compiled->bytecode.assign(rawBytecode.get(), rawBytecode.get() + bytecodeLength);
+                compiled->numSubpatterns = static_cast<std::uint32_t>(lre_get_capture_count(rawBytecode.get()) - 1);
                 localPattern.numSubpatterns = compiled->numSubpatterns;
                 localPattern.body = self;
+                BuildNamedCaptureMetadata(scan.namedCaptures, localPattern, namedCaptureStorage);
             }
         }
     }
@@ -458,11 +733,11 @@ void ConstructYarrPattern(YarrPattern* self, const StringReference* patternRef, 
         std::lock_guard<std::mutex> guard(registry.mutex);
         const auto existing = registry.patterns.find(self);
         if (existing != registry.patterns.end()) {
-            rollback.previous = existing->second;
+            rollback.previous = std::move(existing->second);
             rollback.hadPrevious = true;
-            existing->second = std::move(compiled);
+            existing->second = PatternEntry{std::move(compiled), std::move(namedCaptureStorage)};
         } else {
-            registry.patterns.emplace(self, std::move(compiled));
+            registry.patterns.emplace(self, PatternEntry{std::move(compiled), std::move(namedCaptureStorage)});
         }
         rollback.key = self;
     }
@@ -502,7 +777,7 @@ BytecodePatternPtr* APS5_VABI _ZN3JSC4Yarr11byteCompileERNS0_11YarrPatternEPN3WT
         PatternRegistry& registry = Registry();
         std::lock_guard<std::mutex> guard(registry.mutex);
         const auto it = registry.patterns.find(pattern);
-        if (it != registry.patterns.end()) compiled = it->second;
+        if (it != registry.patterns.end()) compiled = it->second.compiled;
     }
 
     if (!compiled) {
@@ -571,6 +846,12 @@ unsigned APS5_VABI _ZN3JSC4Yarr9interpretEPNS0_15BytecodePatternERKN3WTF6StringE
         return OffsetNoMatch;
     }
 
+    const std::size_t inputBytes = static_cast<std::size_t>(inputHeader.length) * (inputHeader.is8Bit ? 1u : sizeof(char16_t));
+    if (inputBytes > MaxGuestStringCopyBytes) {
+        errno = savedErrno;
+        throw std::length_error("JSC::Yarr::interpret: input exceeds host copy budget");
+    }
+
     if (!output) {
         errno = savedErrno;
         throw std::invalid_argument("JSC::Yarr::interpret: null output buffer");
@@ -623,9 +904,17 @@ unsigned APS5_VABI _ZN3JSC4Yarr9interpretEPNS0_15BytecodePatternERKN3WTF6StringE
 
 void APS5_VABI JscYarrPatternRelease_nid_no_patch(YarrPattern* pattern) {
     if (!pattern) return;
-    PatternRegistry& registry = Registry();
-    std::lock_guard<std::mutex> guard(registry.mutex);
-    registry.patterns.erase(pattern);
+    NamedCaptureStorage namedCaptures;
+    {
+        PatternRegistry& registry = Registry();
+        std::lock_guard<std::mutex> guard(registry.mutex);
+        const auto it = registry.patterns.find(pattern);
+        if (it != registry.patterns.end()) {
+            namedCaptures = std::move(it->second.namedCaptures);
+            registry.patterns.erase(it);
+        }
+    }
+    namedCaptures.Release();
 }
 
 void APS5_VABI JscYarrBytecodePatternRelease_nid_no_patch(BytecodePattern* bytecode) {
