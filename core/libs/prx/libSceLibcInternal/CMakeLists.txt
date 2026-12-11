@@ -1632,7 +1632,27 @@ if(BUILD_TESTING)
     add_test(NAME guest_libc_internal_printf_internals COMMAND guest_libc_internal_printf_internals_tests)
     set_tests_properties(guest_libc_internal_printf_internals PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_libc_internal_printf_internals PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibcInternal>")
+        if(CMAKE_VERSION VERSION_LESS 3.21)
+            add_custom_command(TARGET guest_libc_internal_printf_internals_tests POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:libSceLibcInternal>"
+                    "$<TARGET_FILE:libkernel>"
+                    "$<TARGET_FILE:libc>"
+                    "$<TARGET_FILE_DIR:guest_libc_internal_printf_internals_tests>"
+                VERBATIM)
+        endif()
+        if(CMAKE_VERSION VERSION_LESS 3.22)
+            string(REPLACE ";" "\\;" _printf_test_path "$ENV{PATH}")
+            if(_printf_test_path)
+                set_tests_properties(guest_libc_internal_printf_internals PROPERTIES ENVIRONMENT
+                    "PATH=$<TARGET_FILE_DIR:libSceLibcInternal>\\;${_printf_test_path}")
+            else()
+                set_tests_properties(guest_libc_internal_printf_internals PROPERTIES ENVIRONMENT
+                    "PATH=$<TARGET_FILE_DIR:libSceLibcInternal>")
+            endif()
+        else()
+            set_tests_properties(guest_libc_internal_printf_internals PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibcInternal>")
+        endif()
     endif()
 endif()
