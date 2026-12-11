@@ -506,10 +506,10 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
 
 int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std::uint16_t mode) {
     if (File::InvalidOpenFlags(flags)) return SCE_KERNEL_ERROR_EINVAL;
-    int error = 0;
-    const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
-    if (base == nullptr) return SceErrorFromErrno(error);
-    return OpenNative(std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path)), flags, mode);
+    std::filesystem::path native;
+    const bool module = (flags & (SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_CREAT)) == SCE_KERNEL_O_RDONLY;
+    if (const int error = ResolveDirectoryPathError_nid_no_patch(directory, path, native, module, true)) return SceKernelError(error);
+    return OpenNative(native, flags, mode);
 }
 
 int APS5_VABI sceKernelClose(int d) {
@@ -658,11 +658,10 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
 }
 
 int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, bool follow) {
-    int error = 0;
-    const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
-    if (base == nullptr) return SceErrorFromErrno(error);
-    const auto native = std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
-    if (follow) return StatNative(native, std::string_view(path).back() == '/', sb);
+    std::filesystem::path native;
+    if (const int error = ResolveDirectoryPathError_nid_no_patch(directory, path, native, follow, true)) return SceKernelError(error);
+    const std::string_view pathView(path);
+    if (follow) return StatNative(native, !pathView.empty() && pathView.back() == '/', sb);
     FileStat result{};
     if (!File::FillLinkStat(native, &result)) return SceErrorFromErrno(errno);
     if (!GuestCopyOut_nid_no_patch(sb, &result, sizeof(result))) return SceErrorFromErrno(GuestEfault);

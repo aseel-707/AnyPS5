@@ -2411,10 +2411,8 @@ int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTime
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     if (directory == -100 || *path == '/') return utimes_nid_postfix(path, times);
-    int error = 0;
-    const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
-    if (!base) return PosixFailure(error);
-    const auto native = std::filesystem::path(base) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    std::filesystem::path native;
+    if (const int error = ResolveDirectoryPathError_nid_no_patch(directory, path, native)) return PosixFailure(error);
     if (NativeUtimes(native, times) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
     return 0;
 }
