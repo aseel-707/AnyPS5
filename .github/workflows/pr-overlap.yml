@@ -20,11 +20,11 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/overlap-state.json
           key: pr-overlap-${{ github.run_id }}
@@ -32,6 +32,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
           out=$RUNNER_TEMP/overlap
           state=$RUNNER_TEMP/overlap-state.json
@@ -40,7 +41,7 @@ jobs:
           record() { jq --arg pr "$1" --arg h "$2" '.[$pr] = $h' "$state" > "$state.new" && mv "$state.new" "$state"; }
           shopt -s nullglob
           marker='<!-- pr-overlap -->'
-          unpinned() { sed -E 's#/blob/[0-9a-f]{40}/#/blob/main/#g'; }
+          unpinned() { sed -E 's#(\[L[0-9]+(-[0-9]+)?\]\(https://github\.com/[[:alnum:]_.-]+/[[:alnum:]_.-]+/blob/)[0-9a-f]{40}/#\1main/#g'; }
           retry() {
             local attempts=3 delay=1 n=1
             while :; do
@@ -60,7 +61,7 @@ jobs:
             [ "$(jq -r --arg pr "$pr" '.[$pr] // empty' "$state")" = "$hash" ] && continue
             prev=$pr
             comment=$(retry gh api "repos/$GH_REPO/issues/$pr/comments" --paginate \
-              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | [.id, .body] | @json" | head -n1)
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | [.id, .body] | @json" | awk 'NR==1')
             id=$(jq -r '.[0] // empty' <<< "${comment:-null}")
             if [ -s "$file" ]; then
               [ "$(jq -r '.[1]' <<< "${comment:-null}" | unpinned)" = "$(unpinned < "$file")" ] && continue
@@ -77,7 +78,7 @@ jobs:
           reports=$(for file in "$out"/*.md; do basename "$file" .md; done | jq -R . | jq -sc .)
           jq -c --argjson keep "$reports" 'with_entries(select(.key | IN($keep[])))' "$state" > "$state.new" && mv "$state.new" "$state"
       - if: always()
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/overlap-state.json
           key: pr-overlap-${{ github.run_id }}

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -17,7 +18,7 @@ struct NanSpeculationConfig;
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 98;
+inline constexpr std::uint32_t FormatVersion = 122;
 
 enum class LoadStatus {
     Loaded,
@@ -79,6 +80,7 @@ void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSiz
 [[nodiscard]] bool Load(std::span<const std::byte> key, CompiledVariant& variant);
 void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant);
 [[nodiscard]] std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant);
+void PersistAsync(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant, std::function<void(std::shared_ptr<const CompiledVariant>)> onMapped);
 [[nodiscard]] bool LoadPlan(std::span<const std::byte> key, IrResourcePlan& plan);
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> key, std::uint64_t shaderHash);
 void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan);
@@ -88,6 +90,7 @@ void Flush();
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();
 [[nodiscard]] unsigned Writers();
+[[nodiscard]] std::uint64_t MappedBytes();
 [[nodiscard]] Counters Totals();
 
 }

@@ -4,11 +4,35 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string_view>
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 struct FileStat;
 
 extern "C" const char* GetDirectoryDescriptorPath_nid_no_patch(int fd, int* error);
+
+inline bool HasWindowsRootPrefix_nid_no_patch(std::string_view path) {
+    if (path.size() >= 2 && (path[0] == '/' || path[0] == '\\') && (path[1] == '/' || path[1] == '\\')) return true;
+    if (path.size() >= 2 &&
+        ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+        path[1] == ':') {
+        return true;
+    }
+    return std::filesystem::path(path).has_root_name();
+}
+
+inline int ResolveDirectoryPathError_nid_no_patch(int directory, const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false) {
+    constexpr int GuestAtFdcwd = -100;
+    if (path == nullptr) return 14;
+    if (directory == GuestAtFdcwd || path[0] == '/') {
+        return ResolvePathInDirectoryError_nid_no_patch(nullptr, path, resolved, module, archived);
+    }
+    int error = 0;
+    const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
+    if (base == nullptr) return error;
+    return ResolvePathInDirectoryError_nid_no_patch(base, path, resolved, module, archived);
+}
 extern "C" std::uint64_t GetDirectoryDescriptorPosition_nid_no_patch(int fd);
 extern "C" int IsDirectoryDescriptor_nid_no_patch(int fd);
 extern "C" int ReadDirectoryDescriptor_nid_no_patch(int fd, char* buf, int nbytes);
