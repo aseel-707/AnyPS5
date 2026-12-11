@@ -10,11 +10,14 @@ IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memor
 }
 
 void IrValue::AddArgument(IrValue* argument) {
-    arguments.push_back(argument);
+    const std::size_t operandIndex = arguments.size();
+    arguments.push_back(argument, IrOperands::InvalidUseIndex);
     if (argument == nullptr) {
         return;
     }
-    argument->operandUses.push_back(IrUse{this, arguments.size() - 1});
+    const auto useIndex = static_cast<std::uint32_t>(argument->operandUses.size());
+    argument->operandUses.push_back(IrUse{this, operandIndex});
+    arguments.SetUseIndex(operandIndex, useIndex);
 }
 
 void IrValue::ReplaceArgument(std::size_t index, IrValue* argument) {
@@ -23,18 +26,23 @@ void IrValue::ReplaceArgument(std::size_t index, IrValue* argument) {
     }
     IrValue* previous = arguments[index];
     if (previous != nullptr) {
-        const auto operandIt = !previous->operandUses.empty() && previous->operandUses.back() == IrUse{this, index}
-            ? previous->operandUses.end() - 1
-            : std::find_if(previous->operandUses.begin(), previous->operandUses.end(), [this, index](const IrUse& use) {
-                return use.user == this && use.operand == index;
-            });
-        if (operandIt != previous->operandUses.end()) {
-            previous->operandUses.erase(operandIt);
+        const std::uint32_t useIndex = arguments.UseIndex(index);
+        if (useIndex != IrOperands::InvalidUseIndex && useIndex < previous->operandUses.size() && previous->operandUses[useIndex] == IrUse{this, index}) {
+            const std::size_t lastIndex = previous->operandUses.size() - 1;
+            if (useIndex != lastIndex) {
+                const IrUse moved = previous->operandUses[lastIndex];
+                previous->operandUses[useIndex] = moved;
+                moved.user->arguments.SetUseIndex(moved.operand, useIndex);
+            }
+            previous->operandUses.pop_back();
         }
     }
     arguments[index] = argument;
+    arguments.SetUseIndex(index, IrOperands::InvalidUseIndex);
     if (argument != nullptr) {
+        const auto useIndex = static_cast<std::uint32_t>(argument->operandUses.size());
         argument->operandUses.push_back(IrUse{this, index});
+        arguments.SetUseIndex(index, useIndex);
     }
 }
 
@@ -59,7 +67,11 @@ void IrValue::ReplaceAllUsesWith(IrValue* replacement) {
     for (auto use = operandUses.rbegin(); use != operandUses.rend(); ++use) {
         use->user->arguments[use->operand] = replacement;
         if (replacement != nullptr) {
+            const auto useIndex = static_cast<std::uint32_t>(replacement->operandUses.size());
             replacement->operandUses.push_back(*use);
+            use->user->arguments.SetUseIndex(use->operand, useIndex);
+        } else {
+            use->user->arguments.SetUseIndex(use->operand, IrOperands::InvalidUseIndex);
         }
     }
     operandUses.clear();
