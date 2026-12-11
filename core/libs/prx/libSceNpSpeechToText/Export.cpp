@@ -29,15 +29,27 @@ APS5_DUMMY_FUN
 extern "C" {
 
 int APS5_VABI sceNpSpeechToTextCreateContext() {
-    return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    {
+        std::lock_guard lock(stateMutex);
+        if (!initialized) return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceNpSpeechToTextDestroyContext() {
-    return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    {
+        std::lock_guard lock(stateMutex);
+        if (!initialized) return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceNpSpeechToTextGetEvent() {
-    return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    {
+        std::lock_guard lock(stateMutex);
+        if (!initialized) return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceNpSpeechToTextInitialize(const void* param) {
@@ -60,11 +72,19 @@ int APS5_VABI sceNpSpeechToTextInitialize(const void* param) {
 }
 
 int APS5_VABI sceNpSpeechToTextStart() {
-    return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    {
+        std::lock_guard lock(stateMutex);
+        if (!initialized) return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceNpSpeechToTextStop() {
-    return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    {
+        std::lock_guard lock(stateMutex);
+        if (!initialized) return SCE_NP_STT_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceNpSpeechToTextTerminate() {

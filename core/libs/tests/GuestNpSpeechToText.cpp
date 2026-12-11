@@ -1,10 +1,13 @@
 #include "prx/libSceNpSpeechToText/libSceNpSpeechToText.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 #if !defined(_WIN32)
 #include <sys/mman.h>
@@ -15,6 +18,27 @@ namespace {
 
 void Require(bool value) {
     if (!value) std::abort();
+}
+
+template <typename TCall>
+void RequireNotImplemented(TCall call, const char* name) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    try {
+        (void)call();
+    } catch (const std::runtime_error& error) {
+        Require(NotImplementedCalls_nid_no_patch() == before + 1);
+        Require(std::string(error.what()) == std::string(name) + " not implemented");
+        return;
+    }
+    Require(false);
+}
+
+void RequireAllUnimplementedThrow() {
+    RequireNotImplemented(sceNpSpeechToTextCreateContext, "sceNpSpeechToTextCreateContext");
+    RequireNotImplemented(sceNpSpeechToTextDestroyContext, "sceNpSpeechToTextDestroyContext");
+    RequireNotImplemented(sceNpSpeechToTextGetEvent, "sceNpSpeechToTextGetEvent");
+    RequireNotImplemented(sceNpSpeechToTextStart, "sceNpSpeechToTextStart");
+    RequireNotImplemented(sceNpSpeechToTextStop, "sceNpSpeechToTextStop");
 }
 
 } // namespace
@@ -96,11 +120,20 @@ int main() {
 
     Require(sceNpSpeechToTextInitialize(param) == alreadyInitialized);
 
+    RequireAllUnimplementedThrow();
+
     Require(sceNpSpeechToTextTerminate() == 0);
     Require(sceNpSpeechToTextTerminate() == notInitialized);
 
+    Require(sceNpSpeechToTextCreateContext() == notInitialized);
+    Require(sceNpSpeechToTextDestroyContext() == notInitialized);
+    Require(sceNpSpeechToTextGetEvent() == notInitialized);
+    Require(sceNpSpeechToTextStart() == notInitialized);
+    Require(sceNpSpeechToTextStop() == notInitialized);
+
     Require(sceNpSpeechToTextInitialize(param) == 0);
     Require(sceNpSpeechToTextInitialize(param) == alreadyInitialized);
+    RequireAllUnimplementedThrow();
     Require(sceNpSpeechToTextTerminate() == 0);
 
     for (int call = 0; call < 2; ++call) {
