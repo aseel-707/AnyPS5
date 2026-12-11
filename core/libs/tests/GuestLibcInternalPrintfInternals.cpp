@@ -11,7 +11,13 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -34,8 +40,20 @@ bool ThrowsPreservingErrno(TFunc&& fn) {
     errno = 73;
     try {
         fn();
-    } catch (const std::exception&) {
+    } catch (const std::invalid_argument&) {
         Require(errno == 73, "errno was not preserved on fault");
+        return true;
+    }
+    return false;
+}
+
+template <typename TException, typename TFunc>
+bool ThrowsTypePreservingErrno(TFunc&& fn) {
+    errno = 73;
+    try {
+        fn();
+    } catch (const TException&) {
+        Require(errno == 73, "errno was not preserved on exception");
         return true;
     }
     return false;
@@ -272,6 +290,17 @@ void TestGenld() {
         _Genld_nid_postfix(&st, 'G', buf.data(), 1, -5);
         Require(AssembleState(st, buf.data()) == "5E-05", "_Genld G threshold below -4 uses exponent");
     }
+    {
+        std::array<char, 64> buf{};
+        std::memcpy(buf.data(), "1", 1);
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = INT_MAX;
+        st.flags = FlagHash;
+        Require(ThrowsTypePreservingErrno<std::overflow_error>([&] {
+            _Genld_nid_postfix(&st, 'g', buf.data(), 1, -4);
+        }), "_Genld fixed %#.*g overflow throws std::overflow_error");
+    }
 }
 
 void TestLdtob() {
@@ -307,6 +336,7 @@ void TestLdtob() {
     Require(formatLd(std::numeric_limits<long double>::quiet_NaN(), 'F', -1) == "NAN", "_Ldtob NAN");
     Require(formatLd(std::numeric_limits<long double>::infinity(), 'e', -1) == "inf", "_Ldtob inf");
     Require(formatLd(std::numeric_limits<long double>::infinity(), 'E', -1, 0, 0, '-') == "-INF", "_Ldtob -INF");
+    Require(formatLd(0x1p-65L, 'f', 65) == "0.00000000000000000002710505431213761085018632002174854278564453125", "_Ldtob exact 0x1p-65 %.65f");
 }
 
 void TestPutfld() {
@@ -373,6 +403,56 @@ void TestPutfld() {
         CallPutfld(&st, 'p', buf.data(), reinterpret_cast<void*>(0x1234abcdULL));
         Require(AssembleState(st, buf.data()) == "1234abcd", "_Putfld %p");
     }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.prec = -1;
+        st.qual = 'l';
+        CallPutfld(&st, 'c', buf.data(), 0xd800u);
+        Require(AssembleState(st, buf.data()) == "\xEF\xBF\xBD", "_Putfld %lc lone surrogate becomes U+FFFD");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.prec = -1;
+        st.secure = 1;
+        const char* nullStr = nullptr;
+        Require(ThrowsPreservingErrno([&] { CallPutfld(&st, 's', buf.data(), nullStr); }), "_Putfld secure null %s");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.prec = -1;
+        st.qual = 'l';
+        st.secure = 1;
+        const char16_t* nullWstr = nullptr;
+        Require(ThrowsPreservingErrno([&] { CallPutfld(&st, 's', buf.data(), nullWstr); }), "_Putfld secure null %ls");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.prec = -1;
+        st.secure = 1;
+        const char16_t* nullWstr = nullptr;
+        Require(ThrowsPreservingErrno([&] { CallPutfld(&st, 'S', buf.data(), nullWstr); }), "_Putfld secure null %S");
+    }
+    {
+        std::array<char, 512> buf{};
+        std::vector<char16_t> longWide(600, u'x');
+        longWide.push_back(0);
+        DinkumPrintfState st{};
+        st.prec = -1;
+        st.qual = 'l';
+        Require(ThrowsPreservingErrno([&] { CallPutfld(&st, 's', buf.data(), longWide.data()); }), "_Putfld %ls rejects scratch overflow");
+    }
+    {
+        std::array<char, 512> buf{};
+        std::vector<char16_t> longWide(600, u'y');
+        longWide.push_back(0);
+        DinkumPrintfState st{};
+        st.prec = -1;
+        Require(ThrowsPreservingErrno([&] { CallPutfld(&st, 'S', buf.data(), longWide.data()); }), "_Putfld %S rejects scratch overflow");
+    }
 }
 
 void TestPutstr() {
@@ -437,6 +517,81 @@ void TestPutstr() {
         const char16_t wide[] = u"abc";
         Require(_Putstr_nid_postfix(&st, wide) == -1, "_Putstr callback failure");
     }
+    {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = -1;
+        const char16_t loneHigh[] = {0xD800, 0};
+        Require(_Putstr_nid_postfix(&st, loneHigh) == 0, "_Putstr lone high surrogate");
+        Require(sink.text == "\xEF\xBF\xBD", "_Putstr lone high surrogate replaced with U+FFFD");
+    }
+    {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = -1;
+        const char16_t loneLow[] = {0xDC00, u'A', 0};
+        Require(_Putstr_nid_postfix(&st, loneLow) == 0, "_Putstr lone low surrogate");
+        Require(sink.text == "\xEF\xBF\xBD" "A", "_Putstr lone low surrogate replaced with U+FFFD");
+    }
+    {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = -1;
+        const char16_t validPair[] = {0xD83D, 0xDE00, 0};
+        Require(_Putstr_nid_postfix(&st, validPair) == 0, "_Putstr valid surrogate pair");
+        Require(sink.text == "\xF0\x9F\x98\x80", "_Putstr valid surrogate pair decoded");
+    }
+    {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = 0;
+        st.width = 3;
+        Require(_Putstr_nid_postfix(&st, reinterpret_cast<const char16_t*>(0x10)) == 0, "_Putstr %.0ls does not read pointer");
+        Require(sink.text == "   " && st.nchar == 3, "_Putstr %.0ls width padding");
+    }
+    {
+        std::vector<char16_t> longWide(1024, u'Z');
+        longWide.push_back(0);
+        const std::string expected(1024, 'Z');
+        {
+            CaptureSink sink{};
+            DinkumPrintfState st{};
+            st.pfn = CaptureCallback;
+            st.arg = &sink;
+            st.prec = -1;
+            Require(_Putstr_nid_postfix(&st, longWide.data()) == 0, "_Putstr long unpadded");
+            Require(sink.text == expected && st.nchar == 1024, "_Putstr long unpadded output");
+        }
+        {
+            CaptureSink sink{};
+            DinkumPrintfState st{};
+            st.pfn = CaptureCallback;
+            st.arg = &sink;
+            st.prec = -1;
+            st.width = 1028;
+            Require(_Putstr_nid_postfix(&st, longWide.data()) == 0, "_Putstr long right pad");
+            Require(sink.text == "    " + expected && st.nchar == 1028, "_Putstr long right pad output");
+        }
+        {
+            CaptureSink sink{};
+            DinkumPrintfState st{};
+            st.pfn = CaptureCallback;
+            st.arg = &sink;
+            st.prec = -1;
+            st.width = 1028;
+            st.flags = FlagMinus;
+            Require(_Putstr_nid_postfix(&st, longWide.data()) == 0, "_Putstr long left pad");
+            Require(sink.text == expected + "    " && st.nchar == 1028, "_Putstr long left pad output");
+        }
+    }
 }
 
 void TestPuttxt() {
@@ -470,6 +625,46 @@ void TestPuttxt() {
         st.n0 = 1;
         st.n1 = 2;
         Require(_Puttxt_nid_postfix(&st, ac.data()) == -1, "_Puttxt callback failure");
+    }
+    {
+        CaptureSink sink{};
+        std::array<char, 16> ac{};
+        std::memcpy(ac.data(), "abcd", 4);
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.s = ac.data();
+        st.nchar = INT_MAX - 2;
+        st.n1 = 4;
+        Require(_Puttxt_nid_postfix(&st, ac.data()) == -1, "_Puttxt rejects overflow before callback");
+        Require(sink.calls == 0, "_Puttxt overflow did not invoke callback");
+    }
+    {
+        CaptureSink sink{};
+        std::array<char, 16> ac{};
+        std::memcpy(ac.data(), "0.", 2);
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.s = ac.data();
+        st.n1 = 2;
+        st.nz1 = INT_MAX;
+        Require(_Puttxt_nid_postfix(&st, ac.data()) == -1, "_Puttxt rejects total > INT_MAX before callback");
+        Require(sink.calls == 0, "_Puttxt total overflow did not invoke callback");
+    }
+    {
+        CaptureSink sink{};
+        std::array<char, 16> ac{};
+        std::memcpy(ac.data(), "x", 1);
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.s = ac.data();
+        st.nchar = INT_MAX - 2;
+        st.n1 = 1;
+        st.width = 5;
+        Require(_Puttxt_nid_postfix(&st, ac.data()) == -1, "_Puttxt rejects width overflow before callback");
+        Require(sink.calls == 0, "_Puttxt width overflow did not invoke callback");
     }
 }
 
@@ -506,6 +701,69 @@ void TestPrintf() {
         sink.failAfter = 0;
         Require(CallPrintf(&sink, 0, "hello") == -1, "_Printf callback failure");
     }
+    {
+        CaptureSink sink{};
+        const int rc = CallPrintf(&sink, 0, "%.65f", 0x1p-65);
+        Require(rc == 67, "_Printf 0x1p-65 %.65f length");
+        Require(sink.text == "0.00000000000000000002710505431213761085018632002174854278564453125", "_Printf 0x1p-65 %.65f exact");
+    }
+    {
+        CaptureSink sink{};
+        Require(CallPrintf(&sink, 0, "%+0.*f", INT_MAX, 0.0) == -1, "_Printf %+0.*f INT_MAX returns -1");
+        Require(sink.calls == 0, "_Printf %+0.*f INT_MAX did not invoke callback");
+    }
+    {
+        CaptureSink sink{};
+        Require(CallPrintf(&sink, 0, "%+0.*a", INT_MAX, 0.0) == -1, "_Printf %+0.*a INT_MAX returns -1");
+        Require(sink.calls == 0, "_Printf %+0.*a INT_MAX did not invoke callback");
+    }
+    {
+        CaptureSink sink{};
+        Require(CallPrintf(&sink, 0, "%#.*g", INT_MAX, 1e-4) == -1, "_Printf %#.*g INT_MAX returns -1");
+        Require(sink.calls == 0, "_Printf %#.*g INT_MAX did not invoke callback");
+    }
+#ifndef _WIN32
+    {
+        const long pageSizeLong = sysconf(_SC_PAGESIZE);
+        Require(pageSizeLong > 0, "valid page size");
+        const auto pageSize = static_cast<std::size_t>(pageSizeLong);
+        void* region = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(region != MAP_FAILED, "mmap guard region");
+        Require(mprotect(static_cast<char*>(region) + pageSize, pageSize, PROT_NONE) == 0, "mprotect guard page");
+
+        char* narrowEnd = static_cast<char*>(region) + pageSize - 4;
+        std::memcpy(narrowEnd, "abc", 4);
+        {
+            CaptureSink sink{};
+            const int rc = CallPrintf(&sink, 0, "%s", narrowEnd);
+            Require(rc == 3 && sink.text == "abc", "_Printf narrow %s at page boundary");
+        }
+        {
+            char* exactFmt = static_cast<char*>(region) + pageSize - 3;
+            std::memcpy(exactFmt, "hi", 3);
+            CaptureSink sink{};
+            const int rc = CallPrintf(&sink, 0, exactFmt);
+            Require(rc == 2 && sink.text == "hi", "_Printf format string at page boundary");
+        }
+        {
+            auto* wideExact = reinterpret_cast<char16_t*>(static_cast<char*>(region) + pageSize - 4);
+            wideExact[0] = u'A';
+            wideExact[1] = u'B';
+            CaptureSink sink{};
+            const int rc = CallPrintf(&sink, 0, "%.2ls", wideExact);
+            Require(rc == 2 && sink.text == "AB", "_Printf %.2ls at page boundary without NUL");
+        }
+        {
+            auto* wideExact = reinterpret_cast<char16_t*>(static_cast<char*>(region) + pageSize - 4);
+            wideExact[0] = u'A';
+            wideExact[1] = 0x00E9;
+            CaptureSink sink{};
+            const int rc = CallPrintf(&sink, 0, "%.3ls", wideExact);
+            Require(rc == 3 && sink.text == "A\xC3\xA9", "_Printf %.3ls multi-byte at page boundary without NUL");
+        }
+        Require(munmap(region, pageSize * 2) == 0, "munmap guard region");
+    }
+#endif
 }
 
 void TestFaultGuards() {
@@ -547,6 +805,7 @@ void TestFaultGuards() {
         DinkumPrintfState st{};
         st.pfn = CaptureCallback;
         st.arg = &sink;
+        st.prec = -1;
         _Putstr_nid_postfix(&st, static_cast<const char16_t*>(invalidPtr));
     }), "_Putstr invalid wide string");
 

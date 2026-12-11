@@ -2,10 +2,10 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLongDouble.hpp"
-#include "prx/libc/include/WindowsFormatting.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -15,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -26,7 +27,7 @@ constexpr unsigned short FlagZero = 0x10;
 
 constexpr std::size_t PadChunkSize = 32;
 constexpr std::size_t ScratchBufferSize = 512;
-constexpr int MaxGeneratedDigits = 64;
+constexpr int MaxGeneratedDigits = 256;
 
 bool CheckedCopyIn(void* destination, const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
@@ -42,6 +43,21 @@ bool CheckedCopyOut(void* destination, const void* source, std::size_t bytes) {
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
     return ok;
+}
+
+template <typename T>
+std::size_t ReadGuestBlock(T* destination, const T* source, std::size_t maxUnits) {
+    if (maxUnits == 0 || source == nullptr) return 0;
+    const auto addr = reinterpret_cast<std::uintptr_t>(source);
+    const std::size_t maxSafeUnits = (std::numeric_limits<std::uintptr_t>::max() - addr) / sizeof(T);
+    std::size_t attempt = std::min(maxUnits, maxSafeUnits);
+    while (attempt > 0) {
+        if (CheckedCopyIn(destination, source, attempt * sizeof(T))) {
+            return attempt;
+        }
+        attempt /= 2;
+    }
+    return 0;
 }
 
 DinkumPrintfState LoadState(const DinkumPrintfState* px, const char* caller) {
@@ -108,7 +124,7 @@ T FetchVaArg(VaList& args, const char* caller) {
 
 bool EmitBytes(DinkumPrintfState& state, const char* data, int count) {
     if (count <= 0) return true;
-    if (state.nchar > INT_MAX - count) return false;
+    if (state.nchar < 0 || state.nchar > INT_MAX - count) return false;
     state.arg = state.pfn(state.arg, data, static_cast<std::size_t>(count));
     if (state.arg == nullptr) return false;
     state.nchar += count;
@@ -149,54 +165,334 @@ bool EmitRepeated(DinkumPrintfState& state, char fill, int count) {
 }
 
 int ReadGuestStringLength(const char* guestStr, int maxLen, const char* caller) {
+    if (maxLen == 0) return 0;
+    std::array<char, 256> chunk{};
     int length = 0;
-    while (maxLen < 0 || length < maxLen) {
-        char ch = '\0';
-        if (!CheckedCopyIn(&ch, guestStr + length, 1)) {
+    while ((maxLen < 0 || length < maxLen) && length < INT_MAX) {
+        const int remaining = maxLen >= 0 ? (maxLen - length) : (INT_MAX - length);
+        const std::size_t want = static_cast<std::size_t>(std::min<int>(remaining, static_cast<int>(chunk.size())));
+        const std::size_t got = ReadGuestBlock(chunk.data(), guestStr + length, want);
+        if (got == 0) {
             throw std::invalid_argument(std::string(caller) + ": unreadable string argument");
         }
-        if (ch == '\0') break;
-        ++length;
-        if (length == INT_MAX) break;
+        if (const void* nul = std::memchr(chunk.data(), '\0', got)) {
+            length += static_cast<int>(static_cast<const char*>(nul) - chunk.data());
+            return length;
+        }
+        length += static_cast<int>(got);
     }
     return length;
 }
 
-std::string ReadGuestFormatString(const char* fmt, const char* caller) {
-    if (fmt == nullptr) {
-        throw std::invalid_argument(std::string(caller) + ": null format string");
-    }
-    std::string result;
-    std::size_t offset = 0;
-    for (;;) {
-        char ch = '\0';
-        if (!CheckedCopyIn(&ch, fmt + offset, 1)) {
-            throw std::invalid_argument(std::string(caller) + ": unreadable format string");
+class GuestCharReader {
+public:
+    GuestCharReader(const char* ptr, const char* caller) : cursor_(ptr), caller_(caller) {
+        if (ptr == nullptr) {
+            throw std::invalid_argument(std::string(caller_) + ": null format string");
         }
-        if (ch == '\0') break;
-        result.push_back(ch);
-        ++offset;
     }
-    return result;
+
+    char Peek() {
+        if (pos_ == len_ && !Refill()) {
+            throw std::invalid_argument(std::string(caller_) + ": unreadable format string");
+        }
+        return buf_[pos_];
+    }
+
+    char Next() {
+        const char ch = Peek();
+        ++pos_;
+        return ch;
+    }
+
+    bool EmitLiteralsUntilPercentOrEnd(DinkumPrintfState& state, bool& hitPercent) {
+        hitPercent = false;
+        for (;;) {
+            if (pos_ == len_ && !Refill()) {
+                throw std::invalid_argument(std::string(caller_) + ": unreadable format string");
+            }
+            const std::size_t start = pos_;
+            while (pos_ < len_ && buf_[pos_] != '\0' && buf_[pos_] != '%') {
+                ++pos_;
+            }
+            if (pos_ > start) {
+                if (!EmitBytes(state, buf_.data() + start, static_cast<int>(pos_ - start))) {
+                    return false;
+                }
+            }
+            if (pos_ < len_) {
+                if (buf_[pos_] == '%') {
+                    ++pos_;
+                    hitPercent = true;
+                }
+                return true;
+            }
+        }
+    }
+
+private:
+    bool Refill() {
+        const std::size_t got = ReadGuestBlock(buf_.data(), cursor_, buf_.size());
+        if (got == 0) return false;
+        cursor_ += got;
+        pos_ = 0;
+        len_ = got;
+        return true;
+    }
+
+    const char* cursor_;
+    const char* caller_;
+    std::array<char, 256> buf_{};
+    std::size_t pos_ = 0;
+    std::size_t len_ = 0;
+};
+
+class GuestWideReader {
+public:
+    GuestWideReader(const char16_t* ptr, const char* caller) : cursor_(ptr), caller_(caller) {}
+
+    char16_t Peek() {
+        if (pos_ == len_ && !Refill()) {
+            throw std::invalid_argument(std::string(caller_) + ": unreadable wide string");
+        }
+        return buf_[pos_];
+    }
+
+    char16_t Next() {
+        const char16_t unit = Peek();
+        ++pos_;
+        return unit;
+    }
+
+private:
+    bool Refill() {
+        const std::size_t got = ReadGuestBlock(buf_.data(), cursor_, buf_.size());
+        if (got == 0) return false;
+        cursor_ += got;
+        pos_ = 0;
+        len_ = got;
+        return true;
+    }
+
+    const char16_t* cursor_;
+    const char* caller_;
+    std::array<char16_t, 128> buf_{};
+    std::size_t pos_ = 0;
+    std::size_t len_ = 0;
+};
+
+int EncodeUtf8CodePoint(char (&out)[4], char32_t code) {
+    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) code = 0xfffd;
+    if (code < 0x80) {
+        out[0] = static_cast<char>(code);
+        return 1;
+    }
+    if (code < 0x800) {
+        out[0] = static_cast<char>(0xc0 | (code >> 6));
+        out[1] = static_cast<char>(0x80 | (code & 0x3f));
+        return 2;
+    }
+    if (code < 0x10000) {
+        out[0] = static_cast<char>(0xe0 | (code >> 12));
+        out[1] = static_cast<char>(0x80 | ((code >> 6) & 0x3f));
+        out[2] = static_cast<char>(0x80 | (code & 0x3f));
+        return 3;
+    }
+    out[0] = static_cast<char>(0xf0 | (code >> 18));
+    out[1] = static_cast<char>(0x80 | ((code >> 12) & 0x3f));
+    out[2] = static_cast<char>(0x80 | ((code >> 6) & 0x3f));
+    out[3] = static_cast<char>(0x80 | (code & 0x3f));
+    return 4;
 }
 
-void AppendUtf8CodePoint(std::string& out, char32_t code) {
-    if (code > 0x10ffff) code = 0xfffd;
-    if (code < 0x80) {
-        out.push_back(static_cast<char>(code));
-    } else if (code < 0x800) {
-        out.push_back(static_cast<char>(0xc0 | (code >> 6)));
-        out.push_back(static_cast<char>(0x80 | (code & 0x3f)));
-    } else if (code < 0x10000) {
-        out.push_back(static_cast<char>(0xe0 | (code >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | (code & 0x3f)));
-    } else {
-        out.push_back(static_cast<char>(0xf0 | (code >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | (code & 0x3f)));
+template <typename TCallback>
+bool ForEachWideUtf8(const char16_t* pwc, int limit, const char* caller, TCallback&& onBytes) {
+    if (limit == 0) return true;
+    GuestWideReader reader(pwc, caller);
+    long long total = 0;
+    for (;;) {
+        if (limit >= 0 && total >= limit) break;
+        const char16_t unit = reader.Next();
+        if (unit == 0) break;
+        char32_t codePoint = unit;
+        if (unit >= 0xd800 && unit <= 0xdbff) {
+            if (limit >= 0 && total + 3 > limit) break;
+            const char16_t trail = reader.Peek();
+            if (trail >= 0xdc00 && trail <= 0xdfff) {
+                reader.Next();
+                codePoint = 0x10000 + ((static_cast<char32_t>(unit - 0xd800) << 10) | static_cast<char32_t>(trail - 0xdc00));
+            }
+        }
+        char encoded[4];
+        const int encLen = EncodeUtf8CodePoint(encoded, codePoint);
+        if (limit >= 0 && total + encLen > limit) break;
+        total += encLen;
+        if (!onBytes(encoded, encLen)) return false;
     }
+    return true;
+}
+
+void ApplyZeroWidthPad(DinkumPrintfState& state) {
+    if ((state.flags & (FlagZero | FlagMinus)) != FlagZero) return;
+    const long long total = static_cast<long long>(state.n0) + state.nz0 + state.n1 + state.nz1 + state.n2 + state.nz2;
+    const long long pad = static_cast<long long>(state.width) - total;
+    if (pad > 0 && pad <= static_cast<long long>(INT_MAX) - state.nz0) {
+        state.nz0 += static_cast<int>(pad);
+    }
+}
+
+struct ExactDecimalResult {
+    std::string digits;
+    int exponent = 0;
+};
+
+std::string WordsToDecimal(std::vector<std::uint32_t> words) {
+    std::string text;
+    while (!words.empty()) {
+        std::uint64_t remainder = 0;
+        for (std::size_t index = words.size(); index-- > 0;) {
+            const std::uint64_t current = (remainder << 32) | words[index];
+            words[index] = static_cast<std::uint32_t>(current / 1000000000u);
+            remainder = current % 1000000000u;
+        }
+        while (!words.empty() && words.back() == 0) words.pop_back();
+        std::string chunk = std::to_string(remainder);
+        if (!words.empty()) chunk.insert(0, 9 - chunk.size(), '0');
+        text.insert(0, chunk);
+    }
+    return text;
+}
+
+ExactDecimalResult FormatExactDecimalDigits(long double value, char lower, int prec) {
+    int binExp = 0;
+    const long double norm = std::frexp(value, &binExp);
+    const auto mantissa = static_cast<std::uint64_t>(std::ldexp(norm, 64));
+    const int tz = std::countr_zero(mantissa);
+    const std::uint64_t sig = mantissa >> tz;
+    const int exp2 = binExp - 64 + tz;
+
+    if (lower == 'f' && binExp < 0) {
+        const long long approxDecExp = static_cast<long long>(binExp) * 30103 / 100000;
+        if (approxDecExp < -static_cast<long long>(prec) - 2) {
+            return {};
+        }
+    }
+
+    const int maxNeeded = std::min<int>(
+        MaxGeneratedDigits,
+        lower == 'e' ? (prec >= MaxGeneratedDigits ? MaxGeneratedDigits : prec + 1)
+                     : (lower == 'g' ? prec : MaxGeneratedDigits));
+
+    std::string digits;
+    int decExp = 0;
+
+    if (exp2 >= 0) {
+        const auto word = static_cast<std::size_t>(exp2) / 32;
+        const auto bit = static_cast<unsigned>(exp2) % 32;
+        std::vector<std::uint32_t> words(word + 3, 0);
+        for (std::size_t part = 0; part < 2; ++part) {
+            const std::uint64_t shifted = ((sig >> (32 * part)) & 0xffffffffu) << bit;
+            words[word + part] |= static_cast<std::uint32_t>(shifted);
+            words[word + part + 1] |= static_cast<std::uint32_t>(shifted >> 32);
+        }
+        while (!words.empty() && words.back() == 0) words.pop_back();
+        digits = WordsToDecimal(std::move(words));
+        if (digits.empty()) return {};
+        decExp = static_cast<int>(digits.size()) - 1;
+    } else {
+        const auto shift = static_cast<std::size_t>(-exp2);
+        const std::uint64_t whole = shift >= 64 ? 0 : (sig >> shift);
+        const std::string integer = whole != 0 ? std::to_string(whole) : std::string();
+        const std::uint64_t remainder = shift >= 64 ? sig : (sig & ((std::uint64_t{1} << shift) - 1));
+        std::vector<std::uint32_t> words(shift / 32 + 2, 0);
+        words[0] = static_cast<std::uint32_t>(remainder);
+        words[1] = static_cast<std::uint32_t>(remainder >> 32);
+        const std::size_t top = shift / 32;
+        const auto bit = static_cast<unsigned>(shift % 32);
+        std::string fraction;
+        bool remaining = remainder != 0;
+        std::size_t firstNonZero = std::string::npos;
+        const std::size_t targetSig = static_cast<std::size_t>(maxNeeded) + 2;
+        while (remaining) {
+            std::size_t sigSoFar = 0;
+            if (!integer.empty()) {
+                sigSoFar = integer.size() + fraction.size();
+            } else if (firstNonZero != std::string::npos) {
+                sigSoFar = fraction.size() - firstNonZero;
+            }
+            if (sigSoFar >= targetSig) break;
+            std::uint64_t carry = 0;
+            for (auto& word : words) {
+                const std::uint64_t product = static_cast<std::uint64_t>(word) * 1000000000u + carry;
+                word = static_cast<std::uint32_t>(product);
+                carry = product >> 32;
+            }
+            const std::uint64_t window = (static_cast<std::uint64_t>(words[top + 1]) << 32) | words[top];
+            const auto chunkVal = static_cast<std::uint32_t>(window >> bit);
+            words[top + 1] = 0;
+            words[top] &= bit == 0 ? 0 : (std::uint32_t{1} << bit) - 1;
+            const std::string chunk = std::to_string(chunkVal);
+            const std::size_t prevSize = fraction.size();
+            fraction.append(9 - chunk.size(), '0');
+            fraction.append(chunk);
+            if (integer.empty() && firstNonZero == std::string::npos && chunkVal != 0) {
+                firstNonZero = fraction.find_first_not_of('0', prevSize);
+            }
+            remaining = std::any_of(words.begin(), words.end(), [](std::uint32_t w) { return w != 0; });
+        }
+        if (!integer.empty()) {
+            decExp = static_cast<int>(integer.size()) - 1;
+            digits = integer + fraction;
+        } else if (firstNonZero != std::string::npos) {
+            decExp = -static_cast<int>(firstNonZero) - 1;
+            digits = fraction.substr(firstNonZero);
+        } else {
+            return {};
+        }
+    }
+
+    const long long want = lower == 'g'
+        ? static_cast<long long>(prec)
+        : (lower == 'e' ? static_cast<long long>(prec) + 1 : static_cast<long long>(decExp) + 1 + prec);
+
+    if (want < 0) {
+        return {};
+    }
+    if (want == 0) {
+        if (digits[0] >= '5') {
+            return {"1", decExp + 1};
+        }
+        return {};
+    }
+    if (want < static_cast<long long>(digits.size())) {
+        const auto cut = static_cast<std::size_t>(want);
+        const bool roundUp = digits[cut] >= '5';
+        digits.resize(cut);
+        if (roundUp) {
+            bool carry = true;
+            for (std::size_t index = digits.size(); index-- > 0;) {
+                if (digits[index] != '9') {
+                    ++digits[index];
+                    carry = false;
+                    break;
+                }
+                digits[index] = '0';
+            }
+            if (carry) {
+                digits.insert(digits.begin(), '1');
+                digits.pop_back();
+                ++decExp;
+            }
+        }
+    }
+
+    while (digits.size() > 1 && digits.back() == '0') {
+        digits.pop_back();
+    }
+    if (digits.size() > static_cast<std::size_t>(MaxGeneratedDigits)) {
+        digits.resize(static_cast<std::size_t>(MaxGeneratedDigits));
+    }
+    return {std::move(digits), decExp};
 }
 
 void FormatHexFloat(DinkumPrintfState& state, char code, long double value) {
@@ -275,10 +571,7 @@ void FormatHexFloat(DinkumPrintfState& state, char code, long double value) {
     state.nz1 = extraZeros;
     state.n2 = static_cast<int>(expText.size());
     state.nz2 = 0;
-    if ((state.flags & (FlagZero | FlagMinus)) == FlagZero) {
-        const int pad = state.width - (state.n0 + state.nz0 + state.n1 + state.nz1 + state.n2 + state.nz2);
-        if (pad > 0) state.nz0 += pad;
-    }
+    ApplyZeroWidthPad(state);
 }
 
 void ApplyGenld(DinkumPrintfState& state, char code, char* guestP, short nsig, short xexp) {
@@ -313,12 +606,16 @@ void ApplyGenld(DinkumPrintfState& state, char code, char* guestP, short nsig, s
     state.nz2 = 0;
 
     if (useFixed) {
-        int fracPrec = isG ? (prec - 1 - xexp) : prec;
+        long long fracPrecLong = isG ? (static_cast<long long>(prec) - 1 - xexp) : static_cast<long long>(prec);
         if (isG && !alternate) {
             while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
-            const int needed = static_cast<int>(digits.size()) - 1 - xexp;
-            fracPrec = std::max(0, std::min(fracPrec, needed));
+            const long long needed = static_cast<long long>(digits.size()) - 1 - xexp;
+            fracPrecLong = std::max(0LL, std::min(fracPrecLong, needed));
         }
+        if (fracPrecLong < 0 || fracPrecLong > INT_MAX) {
+            throw std::overflow_error("_Genld: precision exceeds int range");
+        }
+        const int fracPrec = static_cast<int>(fracPrecLong);
         const int sigCount = static_cast<int>(digits.size());
         if (xexp < 0) {
             if (fracPrec == 0 && !alternate) {
@@ -392,10 +689,7 @@ void ApplyGenld(DinkumPrintfState& state, char code, char* guestP, short nsig, s
         throw std::invalid_argument("_Genld: unwritable digit buffer");
     }
 
-    if ((state.flags & (FlagZero | FlagMinus)) == FlagZero) {
-        const int pad = state.width - (state.n0 + state.nz0 + state.n1 + state.nz1 + state.n2 + state.nz2);
-        if (pad > 0) state.nz0 += pad;
-    }
+    ApplyZeroWidthPad(state);
 }
 
 void FormatInteger(DinkumPrintfState& state, char code) {
@@ -429,8 +723,10 @@ void FormatInteger(DinkumPrintfState& state, char code) {
         state.nz0 = state.prec - state.n1;
     }
     if (state.prec < 0 && (state.flags & (FlagZero | FlagMinus)) == FlagZero) {
-        const int pad = state.width - state.n0 - state.nz0 - state.n1;
-        if (pad > 0) state.nz0 += pad;
+        const long long pad = static_cast<long long>(state.width) - state.n0 - state.nz0 - state.n1;
+        if (pad > 0 && pad <= static_cast<long long>(INT_MAX) - state.nz0) {
+            state.nz0 += static_cast<int>(pad);
+        }
     }
 }
 
@@ -487,7 +783,7 @@ void FormatFloat(DinkumPrintfState& state, char code) {
     }
 
     const char lower = static_cast<char>(code | 0x20);
-    const LibcDetail::DecimalDigits rounded = LibcDetail::RoundedDigits(std::fabs(ldval), lower, state.prec);
+    const ExactDecimalResult rounded = FormatExactDecimalDigits(std::fabs(ldval), lower, state.prec);
     if (rounded.digits.empty()) {
         const char zero = '0';
         if (!CheckedCopyOut(state.s + state.n0, &zero, 1)) {
@@ -505,56 +801,100 @@ void FormatFloat(DinkumPrintfState& state, char code) {
     ApplyGenld(state, code, state.s + state.n0, nsig, xexp);
 }
 
+void FormatWideFieldIntoScratch(DinkumPrintfState& state, const char16_t* wstr, char* ac) {
+    if (wstr == nullptr) {
+        if (state.secure != 0) {
+            throw std::invalid_argument("_Putfld: null wide string in secure mode");
+        }
+        static constexpr char NullText[] = "(null)";
+        const int len = state.prec >= 0 ? std::min<int>(state.prec, 6) : 6;
+        if (!CheckedCopyOut(ac, NullText, static_cast<std::size_t>(len))) {
+            throw std::invalid_argument("_Putfld: unwritable scratch buffer");
+        }
+        state.n1 = len;
+        return;
+    }
+    std::array<char, ScratchBufferSize> scratch{};
+    std::size_t length = 0;
+    const bool fit = ForEachWideUtf8(wstr, state.prec, "_Putfld", [&](const char* encoded, int encLen) {
+        if (length + static_cast<std::size_t>(encLen) > ScratchBufferSize) {
+            return false;
+        }
+        std::memcpy(scratch.data() + length, encoded, static_cast<std::size_t>(encLen));
+        length += static_cast<std::size_t>(encLen);
+        return true;
+    });
+    if (!fit) {
+        throw std::invalid_argument("_Putfld: wide string exceeds scratch buffer");
+    }
+    if (!CheckedCopyOut(ac, scratch.data(), length)) {
+        throw std::invalid_argument("_Putfld: unwritable scratch buffer");
+    }
+    state.n1 = static_cast<int>(length);
+}
+
 int PutWideStringImpl(DinkumPrintfState& state, const char16_t* pwc) {
     if (state.pfn == nullptr) {
         throw std::invalid_argument("_Putstr: null output callback");
     }
-    std::string utf8;
     const int limit = state.prec;
     if (pwc == nullptr) {
         if (state.secure != 0) return -1;
-        utf8 = "(null)";
-        if (limit >= 0 && static_cast<int>(utf8.size()) > limit) {
-            utf8.resize(static_cast<std::size_t>(limit));
+        static constexpr char NullText[] = "(null)";
+        const int len = limit >= 0 ? std::min<int>(limit, 6) : 6;
+        const long long fieldWidth = std::max<long long>(len, state.width);
+        if (state.nchar < 0 || fieldWidth > static_cast<long long>(INT_MAX) - state.nchar) return -1;
+        const int pad = state.width > len ? state.width - len : 0;
+        if ((state.flags & FlagMinus) == 0 && pad > 0) {
+            if (!EmitRepeated(state, ' ', pad)) return -1;
         }
-    } else {
-        std::size_t index = 0;
-        for (;;) {
-            char16_t unit = 0;
-            if (!CheckedCopyIn(&unit, pwc + index, sizeof(unit))) {
-                throw std::invalid_argument("_Putstr: unreadable wide string");
-            }
-            if (unit == 0) break;
-            ++index;
-            char32_t codePoint = unit;
-            if (unit >= 0xd800 && unit <= 0xdbff) {
-                char16_t trail = 0;
-                if (!CheckedCopyIn(&trail, pwc + index, sizeof(trail))) {
-                    throw std::invalid_argument("_Putstr: unreadable wide string");
-                }
-                if (trail >= 0xdc00 && trail <= 0xdfff) {
-                    codePoint = 0x10000 + ((static_cast<char32_t>(unit - 0xd800) << 10) | static_cast<char32_t>(trail - 0xdc00));
-                    ++index;
-                }
-            }
-            const std::size_t before = utf8.size();
-            AppendUtf8CodePoint(utf8, codePoint);
-            if (limit >= 0 && static_cast<int>(utf8.size()) > limit) {
-                utf8.resize(before);
-                break;
-            }
+        if (len > 0) {
+            if (!EmitBytes(state, NullText, len)) return -1;
+        }
+        if ((state.flags & FlagMinus) != 0 && pad > 0) {
+            if (!EmitRepeated(state, ' ', pad)) return -1;
+        }
+        return 0;
+    }
+
+    if ((state.flags & FlagMinus) == 0 && state.width > 0) {
+        int measured = 0;
+        ForEachWideUtf8(pwc, limit, "_Putstr", [&](const char*, int encLen) {
+            if (measured >= state.width) return false;
+            measured += encLen;
+            return measured < state.width;
+        });
+        if (measured < state.width) {
+            const int pad = state.width - measured;
+            if (state.nchar < 0 || state.width > INT_MAX - state.nchar) return -1;
+            if (!EmitRepeated(state, ' ', pad)) return -1;
         }
     }
 
-    const int len = static_cast<int>(utf8.size());
-    const int pad = state.width - len;
-    if ((state.flags & FlagMinus) == 0 && pad > 0) {
-        if (!EmitRepeated(state, ' ', pad)) return -1;
-    }
-    if (len > 0) {
-        if (!EmitBytes(state, utf8.data(), len)) return -1;
-    }
-    if ((state.flags & FlagMinus) != 0 && pad > 0) {
+    std::array<char, 256> outChunk{};
+    int chunkLen = 0;
+    long long emitted = 0;
+    const auto flush = [&]() -> bool {
+        if (chunkLen == 0) return true;
+        if (!EmitBytes(state, outChunk.data(), chunkLen)) return false;
+        chunkLen = 0;
+        return true;
+    };
+    const bool ok = ForEachWideUtf8(pwc, limit, "_Putstr", [&](const char* encoded, int encLen) {
+        if (state.nchar < 0 || encLen > INT_MAX - state.nchar - chunkLen) return false;
+        if (chunkLen + encLen > static_cast<int>(outChunk.size())) {
+            if (!flush()) return false;
+        }
+        std::memcpy(outChunk.data() + chunkLen, encoded, static_cast<std::size_t>(encLen));
+        chunkLen += encLen;
+        emitted += encLen;
+        return true;
+    });
+    if (!ok || !flush()) return -1;
+
+    if ((state.flags & FlagMinus) != 0 && emitted < state.width) {
+        const int pad = static_cast<int>(state.width - emitted);
+        if (state.nchar < 0 || pad > INT_MAX - state.nchar) return -1;
         if (!EmitRepeated(state, ' ', pad)) return -1;
     }
     return 0;
@@ -568,6 +908,10 @@ int PutTextImpl(DinkumPrintfState& state, const char* ac) {
         throw std::invalid_argument("_Puttxt: negative segment length");
     }
     const long long total = static_cast<long long>(state.n0) + state.nz0 + state.n1 + state.nz1 + state.n2 + state.nz2;
+    const long long fieldWidth = std::max<long long>(total, state.width);
+    if (state.nchar < 0 || fieldWidth > static_cast<long long>(INT_MAX) - state.nchar) {
+        return -1;
+    }
     const int pad = total < state.width ? static_cast<int>(state.width - total) : 0;
 
     if ((state.flags & FlagMinus) == 0 && pad > 0) {
@@ -663,12 +1007,12 @@ void APS5_VABI _Putfld_nid_postfix(DinkumPrintfState* px, VaList* pap, char code
     case 'c': {
         if (state.qual == 'l') {
             const unsigned int wc = FetchVaArg<unsigned int>(localArgs, "_Putfld");
-            std::string utf8;
-            AppendUtf8CodePoint(utf8, static_cast<char16_t>(wc));
-            if (!CheckedCopyOut(ac, utf8.data(), utf8.size())) {
+            char utf8[4];
+            const int len = EncodeUtf8CodePoint(utf8, static_cast<char16_t>(wc));
+            if (!CheckedCopyOut(ac, utf8, static_cast<std::size_t>(len))) {
                 throw std::invalid_argument("_Putfld: unwritable scratch buffer");
             }
-            state.n1 = static_cast<int>(utf8.size());
+            state.n1 = len;
         } else {
             const char ch = static_cast<char>(FetchVaArg<int>(localArgs, "_Putfld"));
             if (!CheckedCopyOut(ac, &ch, 1)) {
@@ -805,50 +1149,14 @@ void APS5_VABI _Putfld_nid_postfix(DinkumPrintfState* px, VaList* pap, char code
     case 's': {
         if (state.qual == 'l') {
             const auto* wstr = FetchVaArg<const char16_t*>(localArgs, "_Putfld");
-            if (wstr == nullptr) {
-                static constexpr char NullText[] = "(null)";
-                const int len = state.prec >= 0 ? std::min<int>(state.prec, 6) : 6;
-                if (!CheckedCopyOut(ac, NullText, static_cast<std::size_t>(len))) {
-                    throw std::invalid_argument("_Putfld: unwritable scratch buffer");
-                }
-                state.n1 = len;
-            } else {
-                std::string utf8;
-                std::size_t index = 0;
-                for (;;) {
-                    char16_t unit = 0;
-                    if (!CheckedCopyIn(&unit, wstr + index, sizeof(unit))) {
-                        throw std::invalid_argument("_Putfld: unreadable wide string");
-                    }
-                    if (unit == 0) break;
-                    ++index;
-                    char32_t codePoint = unit;
-                    if (unit >= 0xd800 && unit <= 0xdbff) {
-                        char16_t trail = 0;
-                        if (!CheckedCopyIn(&trail, wstr + index, sizeof(trail))) {
-                            throw std::invalid_argument("_Putfld: unreadable wide string");
-                        }
-                        if (trail >= 0xdc00 && trail <= 0xdfff) {
-                            codePoint = 0x10000 + ((static_cast<char32_t>(unit - 0xd800) << 10) | static_cast<char32_t>(trail - 0xdc00));
-                            ++index;
-                        }
-                    }
-                    const std::size_t before = utf8.size();
-                    AppendUtf8CodePoint(utf8, codePoint);
-                    if ((state.prec >= 0 && static_cast<int>(utf8.size()) > state.prec) || utf8.size() > ScratchBufferSize) {
-                        utf8.resize(before);
-                        break;
-                    }
-                }
-                if (!CheckedCopyOut(ac, utf8.data(), utf8.size())) {
-                    throw std::invalid_argument("_Putfld: unwritable scratch buffer");
-                }
-                state.n1 = static_cast<int>(utf8.size());
-            }
+            FormatWideFieldIntoScratch(state, wstr, ac);
             break;
         }
         const char* str = FetchVaArg<const char*>(localArgs, "_Putfld");
         if (str == nullptr) {
+            if (state.secure != 0) {
+                throw std::invalid_argument("_Putfld: null string in secure mode");
+            }
             static constexpr char NullText[] = "(null)";
             const int len = state.prec >= 0 ? std::min<int>(state.prec, 6) : 6;
             if (!CheckedCopyOut(ac, NullText, static_cast<std::size_t>(len))) {
@@ -863,46 +1171,7 @@ void APS5_VABI _Putfld_nid_postfix(DinkumPrintfState* px, VaList* pap, char code
     }
     case 'S': {
         const auto* wstr = FetchVaArg<const char16_t*>(localArgs, "_Putfld");
-        if (wstr == nullptr) {
-            static constexpr char NullText[] = "(null)";
-            const int len = state.prec >= 0 ? std::min<int>(state.prec, 6) : 6;
-            if (!CheckedCopyOut(ac, NullText, static_cast<std::size_t>(len))) {
-                throw std::invalid_argument("_Putfld: unwritable scratch buffer");
-            }
-            state.n1 = len;
-        } else {
-            std::string utf8;
-            std::size_t index = 0;
-            for (;;) {
-                char16_t unit = 0;
-                if (!CheckedCopyIn(&unit, wstr + index, sizeof(unit))) {
-                    throw std::invalid_argument("_Putfld: unreadable wide string");
-                }
-                if (unit == 0) break;
-                ++index;
-                char32_t codePoint = unit;
-                if (unit >= 0xd800 && unit <= 0xdbff) {
-                    char16_t trail = 0;
-                    if (!CheckedCopyIn(&trail, wstr + index, sizeof(trail))) {
-                        throw std::invalid_argument("_Putfld: unreadable wide string");
-                    }
-                    if (trail >= 0xdc00 && trail <= 0xdfff) {
-                        codePoint = 0x10000 + ((static_cast<char32_t>(unit - 0xd800) << 10) | static_cast<char32_t>(trail - 0xdc00));
-                        ++index;
-                    }
-                }
-                const std::size_t before = utf8.size();
-                AppendUtf8CodePoint(utf8, codePoint);
-                if ((state.prec >= 0 && static_cast<int>(utf8.size()) > state.prec) || utf8.size() > ScratchBufferSize) {
-                    utf8.resize(before);
-                    break;
-                }
-            }
-            if (!CheckedCopyOut(ac, utf8.data(), utf8.size())) {
-                throw std::invalid_argument("_Putfld: unwritable scratch buffer");
-            }
-            state.n1 = static_cast<int>(utf8.size());
-        }
+        FormatWideFieldIntoScratch(state, wstr, ac);
         break;
     }
     case '%': {
@@ -933,7 +1202,7 @@ int APS5_VABI _Printf_nid_postfix(DinkumPrintfProut pfn, void* arg, const char* 
     if (pfn == nullptr) {
         throw std::invalid_argument("_Printf: null output callback");
     }
-    const std::string format = ReadGuestFormatString(fmt, "_Printf");
+    GuestCharReader reader(fmt, "_Printf");
     VaList localArgs{};
     bool hasArgs = false;
     if (ap != nullptr) {
@@ -949,88 +1218,86 @@ int APS5_VABI _Printf_nid_postfix(DinkumPrintfProut pfn, void* arg, const char* 
     state.secure = secure != 0 ? 1 : 0;
 
     std::array<char, ScratchBufferSize> scratch{};
-    std::size_t cursor = 0;
 
-    while (cursor < format.size()) {
-        const std::size_t literalStart = cursor;
-        while (cursor < format.size() && format[cursor] != '%') ++cursor;
-        if (cursor > literalStart) {
-            if (!EmitBytes(state, format.data() + literalStart, static_cast<int>(cursor - literalStart))) {
-                return -1;
-            }
+    for (;;) {
+        bool hitPercent = false;
+        if (!reader.EmitLiteralsUntilPercentOrEnd(state, hitPercent)) {
+            return -1;
         }
-        if (cursor >= format.size()) break;
-        ++cursor;
-        if (cursor >= format.size()) {
+        if (!hitPercent) break;
+
+        if (reader.Peek() == '\0') {
             throw std::invalid_argument("_Printf: incomplete format conversion");
         }
 
         state.flags = 0;
-        for (; cursor < format.size(); ++cursor) {
-            const char ch = format[cursor];
+        for (;;) {
+            const char ch = reader.Peek();
             if (ch == ' ') state.flags |= FlagSpace;
             else if (ch == '+') state.flags |= FlagPlus;
             else if (ch == '-') state.flags |= FlagMinus;
             else if (ch == '#') state.flags |= FlagHash;
             else if (ch == '0') state.flags |= FlagZero;
             else break;
+            reader.Next();
         }
 
         state.width = 0;
-        if (cursor < format.size() && format[cursor] == '*') {
+        if (reader.Peek() == '*') {
             if (!hasArgs) throw std::invalid_argument("_Printf: null va_list for width");
-            ++cursor;
+            reader.Next();
             state.width = FetchVaArg<int>(localArgs, "_Printf");
             if (state.width < 0) {
                 state.flags |= FlagMinus;
                 state.width = state.width == INT_MIN ? INT_MAX : -state.width;
             }
         } else {
-            while (cursor < format.size() && format[cursor] >= '0' && format[cursor] <= '9') {
-                const int digit = format[cursor] - '0';
+            while (reader.Peek() >= '0' && reader.Peek() <= '9') {
+                const int digit = reader.Next() - '0';
                 if (state.width > (INT_MAX - digit) / 10) return -1;
                 state.width = state.width * 10 + digit;
-                ++cursor;
             }
         }
 
         state.prec = -1;
-        if (cursor < format.size() && format[cursor] == '.') {
-            ++cursor;
-            if (cursor < format.size() && format[cursor] == '*') {
+        if (reader.Peek() == '.') {
+            reader.Next();
+            if (reader.Peek() == '*') {
                 if (!hasArgs) throw std::invalid_argument("_Printf: null va_list for precision");
-                ++cursor;
+                reader.Next();
                 state.prec = FetchVaArg<int>(localArgs, "_Printf");
                 if (state.prec < 0) state.prec = -1;
             } else {
                 state.prec = 0;
-                while (cursor < format.size() && format[cursor] >= '0' && format[cursor] <= '9') {
-                    const int digit = format[cursor] - '0';
+                while (reader.Peek() >= '0' && reader.Peek() <= '9') {
+                    const int digit = reader.Next() - '0';
                     if (state.prec > (INT_MAX - digit) / 10) return -1;
                     state.prec = state.prec * 10 + digit;
-                    ++cursor;
                 }
             }
         }
 
         state.qual = '\0';
-        if (cursor < format.size() && std::strchr("hljztL", format[cursor]) != nullptr) {
-            const char first = format[cursor++];
-            if (first == 'h' && cursor < format.size() && format[cursor] == 'h') {
-                state.qual = 'b';
-                ++cursor;
-            } else if (first == 'l' && cursor < format.size() && format[cursor] == 'l') {
-                state.qual = 'q';
-                ++cursor;
-            } else {
-                state.qual = first;
+        {
+            const char first = reader.Peek();
+            if (first != '\0' && std::strchr("hljztL", first) != nullptr) {
+                reader.Next();
+                if (first == 'h' && reader.Peek() == 'h') {
+                    state.qual = 'b';
+                    reader.Next();
+                } else if (first == 'l' && reader.Peek() == 'l') {
+                    state.qual = 'q';
+                    reader.Next();
+                } else {
+                    state.qual = first;
+                }
             }
         }
 
-        if (cursor >= format.size()) {
+        if (reader.Peek() == '\0') {
             throw std::invalid_argument("_Printf: incomplete format conversion");
         }
-        const char code = format[cursor++];
+        const char code = reader.Next();
 
         if (code == 'n' && state.secure != 0) {
             return -1;
@@ -1050,7 +1317,11 @@ int APS5_VABI _Printf_nid_postfix(DinkumPrintfProut pfn, void* arg, const char* 
             throw std::invalid_argument("_Printf: null va_list for conversion");
         }
 
-        _Putfld_nid_postfix(&state, hasArgs ? &localArgs : nullptr, code, scratch.data());
+        try {
+            _Putfld_nid_postfix(&state, hasArgs ? &localArgs : nullptr, code, scratch.data());
+        } catch (const std::overflow_error&) {
+            return -1;
+        }
         if (PutTextImpl(state, scratch.data()) < 0) return -1;
     }
 
