@@ -4,7 +4,6 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cctype>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -82,47 +81,7 @@ bool ParseDigits(const char*& buf, int minDigits, int maxDigits, int minVal, int
     return true;
 }
 
-bool IsLeapYear(int year) {
-    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-}
-
-int CalculateDayOfYear(int year, int mon, int mday) {
-    constexpr int daysBeforeMonth[2][12] = {
-        {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334},
-        {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335},
-    };
-    const bool leap = IsLeapYear(year);
-    return daysBeforeMonth[leap ? 1 : 0][mon] + (mday - 1);
-}
-
-int CalculateDayOfWeek(int y, int m, int d) {
-    constexpr int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
-    if (m < 3) y -= 1;
-    const int w = (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
-    return w < 0 ? w + 7 : w;
-}
-
-void DayOfYearToMonthAndDay(int year, int yday, int& mon, int& mday) {
-    const int daysInMonth[12] = {31, IsLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    int remaining = yday;
-    for (int m = 0; m < 12; ++m) {
-        if (remaining < daysInMonth[m]) {
-            mon = m;
-            mday = remaining + 1;
-            return;
-        }
-        remaining -= daysInMonth[m];
-    }
-    mon = 11;
-    mday = 31;
-}
-
-int IsoWeeksInYear(int isoYear) {
-    const int jan1Wday = CalculateDayOfWeek(isoYear, 1, 1);
-    return (jan1Wday == 4 || (IsLeapYear(isoYear) && jan1Wday == 3)) ? 53 : 52;
-}
-
-bool ParseEpochSeconds(const char*& buf, std::int64_t& out) {
+bool ParseSignedInt64(const char*& buf, std::int64_t& out) {
     const char* p = buf;
     bool negative = false;
     if (*p == '-') {
@@ -134,29 +93,105 @@ bool ParseEpochSeconds(const char*& buf, std::int64_t& out) {
     if (*p < '0' || *p > '9') {
         return false;
     }
-    const std::uint64_t limit = negative
-        ? static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL
-        : static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-    std::uint64_t acc = 0;
+    constexpr auto maxPos = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    const std::uint64_t limit = negative ? maxPos + 1ULL : maxPos;
+    std::uint64_t value = 0;
     while (*p >= '0' && *p <= '9') {
-        const std::uint64_t digit = static_cast<std::uint64_t>(*p - '0');
-        if (acc > (limit - digit) / 10ULL) {
+        const auto digit = static_cast<std::uint64_t>(*p - '0');
+        if (value > (limit - digit) / 10ULL) {
             return false;
         }
-        acc = acc * 10ULL + digit;
+        value = value * 10ULL + digit;
         ++p;
     }
     buf = p;
     if (negative) {
-        if (acc == static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL) {
-            out = std::numeric_limits<std::int64_t>::min();
-        } else {
-            out = -static_cast<std::int64_t>(acc);
-        }
+        out = (value == limit ? std::numeric_limits<std::int64_t>::min() : -static_cast<std::int64_t>(value));
     } else {
-        out = static_cast<std::int64_t>(acc);
+        out = static_cast<std::int64_t>(value);
     }
     return true;
+}
+
+bool IsLeapYear(std::int64_t year) {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+int CalculateDayOfYear(std::int64_t year, int mon, int mday) {
+    constexpr int daysBeforeMonth[2][12] = {
+        {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334},
+        {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335},
+    };
+    const bool leap = IsLeapYear(year);
+    return daysBeforeMonth[leap ? 1 : 0][mon] + (mday - 1);
+}
+
+int CalculateDayOfWeek(std::int64_t y, int m, int d) {
+    constexpr int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    if (m < 3) y -= 1;
+    y = (y % 400 + 400) % 400;
+    return static_cast<int>((y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7);
+}
+
+int IsoWeeksInYear(std::int64_t isoYear) {
+    const int jan1IsoWday = (CalculateDayOfWeek(isoYear, 1, 1) + 6) % 7;
+    return (jan1IsoWday == 3 || (jan1IsoWday == 2 && IsLeapYear(isoYear))) ? 53 : 52;
+}
+
+std::int64_t IsoWeekYear(std::int64_t civilYear, int yday, int wday, int& isoWeekOut) {
+    const int isoWday = (wday + 6) % 7;
+    int thursdayYday = yday + (3 - isoWday);
+    std::int64_t isoYear = civilYear;
+    if (thursdayYday < 0) {
+        --isoYear;
+        thursdayYday += IsLeapYear(isoYear) ? 366 : 365;
+    } else {
+        const int daysInYear = IsLeapYear(isoYear) ? 366 : 365;
+        if (thursdayYday >= daysInYear) {
+            thursdayYday -= daysInYear;
+            ++isoYear;
+        }
+    }
+    isoWeekOut = thursdayYday / 7 + 1;
+    return isoYear;
+}
+
+std::int64_t DaysFromJan1(int year) {
+    const std::int64_t y = static_cast<std::int64_t>(year) - 1;
+    const std::int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const std::int64_t yoe = y - era * 400;
+    const std::int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + 306;
+    return era * 146097 + doe - 719468;
+}
+
+bool ApplyDaysOffset(int baseYear, int daysOffset, int wday, GuestTm& tm) {
+    const std::int64_t days = DaysFromJan1(baseYear) + daysOffset;
+    const std::int64_t shifted = days + 719468;
+    const std::int64_t era = (shifted >= 0 ? shifted : shifted - 146096) / 146097;
+    const std::int64_t doe = shifted - era * 146097;
+    const std::int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const std::int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const std::int64_t mp = (5 * doy + 2) / 153;
+    const int mday = static_cast<int>(doy - (153 * mp + 2) / 5 + 1);
+    const int month = static_cast<int>(mp < 10 ? mp + 3 : mp - 9);
+    const std::int64_t civilYear = yoe + era * 400 + (month <= 2 ? 1 : 0);
+    const std::int64_t tmYear = civilYear - 1900;
+    if (tmYear < std::numeric_limits<int>::min() || tmYear > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    tm.tm_year = static_cast<int>(tmYear);
+    tm.tm_mon = month - 1;
+    tm.tm_mday = mday;
+    tm.tm_yday = CalculateDayOfYear(civilYear, tm.tm_mon, mday);
+    tm.tm_wday = wday;
+    return true;
+}
+
+int ResolveTwoDigitYear(int twoDigit, int century) {
+    if (century >= 0) {
+        return century * 100 + twoDigit;
+    }
+    return (twoDigit >= 69 ? 1900 : 2000) + twoDigit;
 }
 
 struct ParseState {
@@ -166,8 +201,8 @@ struct ParseState {
     int isoYearTwoDigit = -1;
     int isoYearFull = -1;
     int isoWeek = -1;
-    int weekSunday = -1;
-    int weekMonday = -1;
+    int weekBase = -1;
+    int weekNumber = -1;
     int hour12 = -1;
     int hour24 = -1;
     int pmOffset = -1;
@@ -177,6 +212,7 @@ struct ParseState {
     bool hasMday = false;
     bool hasWday = false;
     bool hasYday = false;
+    bool hasEpoch = false;
 };
 
 const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, ParseState& state, int depth) {
@@ -371,12 +407,14 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 0, 99, val)) return nullptr;
                 state.yearTwoDigit = val;
+                state.hasYear = false;
                 break;
             }
             case 'Y': {
                 int val = 0;
                 if (!ParseDigits(b, 1, 4, 0, 9999, val)) return nullptr;
                 state.yearFull = val;
+                state.yearTwoDigit = -1;
                 state.hasYear = true;
                 break;
             }
@@ -410,25 +448,26 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 }
                 break;
             }
-            case 'U': {
-                int val = 0;
-                if (!ParseDigits(b, 1, 2, 0, 53, val)) return nullptr;
-                state.weekSunday = val;
-                break;
-            }
+            case 'U':
             case 'W': {
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 0, 53, val)) return nullptr;
-                state.weekMonday = val;
+                state.weekBase = (*f == 'U' ? 0 : 1);
+                state.weekNumber = val;
                 break;
             }
             case 's': {
-                std::int64_t epochSeconds = 0;
-                if (!ParseEpochSeconds(b, epochSeconds)) return nullptr;
-                GuestTm converted{};
-                if (localtime_r_nid_postfix(&epochSeconds, &converted) == nullptr) return nullptr;
-                tm = converted;
-                state = ParseState{};
+                std::int64_t epoch = 0;
+                if (!ParseSignedInt64(b, epoch)) return nullptr;
+                GuestTm epochTm{};
+                if (localtime_r_nid_postfix(&epoch, &epochTm) == nullptr) return nullptr;
+                if (epochTm.tm_year > std::numeric_limits<int>::max() - 1900 ||
+                    epochTm.tm_year < std::numeric_limits<int>::min() + 1900) {
+                    return nullptr;
+                }
+                tm = epochTm;
+                state = {};
+                state.hasEpoch = true;
                 break;
             }
             case 'G': {
@@ -487,102 +526,92 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
         if (state.hasYear) {
             tm.tm_year = state.yearFull - 1900;
         } else if (state.yearTwoDigit >= 0) {
-            if (state.century >= 0) {
-                tm.tm_year = (state.century * 100 + state.yearTwoDigit) - 1900;
-            } else {
-                tm.tm_year = (state.yearTwoDigit >= 69 ? state.yearTwoDigit : state.yearTwoDigit + 100);
-            }
+            tm.tm_year = ResolveTwoDigitYear(state.yearTwoDigit, state.century) - 1900;
             state.hasYear = true;
-        } else if (state.century >= 0) {
+        } else if (state.century >= 0 && !state.hasIsoYear && state.isoYearTwoDigit < 0) {
             const int existingYearInCentury = (tm.tm_year >= 0 ? tm.tm_year % 100 : (100 - ((-tm.tm_year) % 100)) % 100);
             tm.tm_year = (state.century * 100 + existingYearInCentury) - 1900;
             state.hasYear = true;
         }
 
-        const bool hasResolvedIsoYear = state.hasIsoYear || state.isoYearTwoDigit >= 0;
-        int isoYear = 0;
-        if (state.hasIsoYear) {
-            isoYear = state.isoYearFull;
-        } else if (state.isoYearTwoDigit >= 0) {
-            if (state.century >= 0) {
-                isoYear = state.century * 100 + state.isoYearTwoDigit;
-            } else {
-                isoYear = (state.isoYearTwoDigit >= 69 ? 1900 + state.isoYearTwoDigit : 2000 + state.isoYearTwoDigit);
-            }
-        }
-
-        if (hasResolvedIsoYear && state.isoWeek >= 1) {
-            if (state.isoWeek > IsoWeeksInYear(isoYear)) {
-                return nullptr;
-            }
-            if (!state.hasMon && !state.hasMday && !state.hasYday) {
-                const int wdayMonOffset = state.hasWday ? (tm.tm_wday + 6) % 7 : 0;
-                const int jan4Wday = CalculateDayOfWeek(isoYear, 1, 4);
-                const int jan4MonOffset = (jan4Wday + 6) % 7;
-                int dayOffset = (3 - jan4MonOffset) + (state.isoWeek - 1) * 7 + wdayMonOffset;
-                int calYear = isoYear;
-                if (dayOffset < 0) {
-                    --calYear;
-                    dayOffset += IsLeapYear(calYear) ? 366 : 365;
-                } else {
-                    const int daysInIsoYear = IsLeapYear(isoYear) ? 366 : 365;
-                    if (dayOffset >= daysInIsoYear) {
-                        ++calYear;
-                        dayOffset -= daysInIsoYear;
-                    }
-                }
-                tm.tm_year = calYear - 1900;
-                tm.tm_yday = dayOffset;
-                DayOfYearToMonthAndDay(calYear, dayOffset, tm.tm_mon, tm.tm_mday);
-                if (!state.hasWday) {
-                    tm.tm_wday = 1;
-                }
-                state.hasYear = true;
-                state.hasMon = true;
-                state.hasMday = true;
-                state.hasYday = true;
-                state.hasWday = true;
-            }
-        } else if (hasResolvedIsoYear && !state.hasYear) {
-            tm.tm_year = isoYear - 1900;
-            state.hasYear = true;
-        }
-
-        if (state.hasYear && !state.hasMon && !state.hasMday && !state.hasYday && state.hasWday) {
-            const int fullYear = tm.tm_year + 1900;
-            const int daysInYear = IsLeapYear(fullYear) ? 366 : 365;
-            if (state.weekSunday >= 0) {
-                const int jan1Wday = CalculateDayOfWeek(fullYear, 1, 1);
-                const int firstSundayYday = (7 - jan1Wday) % 7;
-                const int yday = firstSundayYday + (state.weekSunday - 1) * 7 + tm.tm_wday;
-                if (yday < 0 || yday >= daysInYear) return nullptr;
-                tm.tm_yday = yday;
-                DayOfYearToMonthAndDay(fullYear, yday, tm.tm_mon, tm.tm_mday);
-                state.hasMon = true;
-                state.hasMday = true;
-                state.hasYday = true;
-            } else if (state.weekMonday >= 0) {
-                const int jan1Wday = CalculateDayOfWeek(fullYear, 1, 1);
-                const int jan1MonOffset = (jan1Wday + 6) % 7;
-                const int firstMondayYday = (7 - jan1MonOffset) % 7;
-                const int wdayMonOffset = (tm.tm_wday + 6) % 7;
-                const int yday = firstMondayYday + (state.weekMonday - 1) * 7 + wdayMonOffset;
-                if (yday < 0 || yday >= daysInYear) return nullptr;
-                tm.tm_yday = yday;
-                DayOfYearToMonthAndDay(fullYear, yday, tm.tm_mon, tm.tm_mday);
-                state.hasMon = true;
-                state.hasMday = true;
-                state.hasYday = true;
-            }
-        }
-
-        if (state.hasYear && state.hasMon && state.hasMday) {
-            const int fullYear = tm.tm_year + 1900;
+        const bool hasEffectiveYear = state.hasYear || state.hasEpoch;
+        const bool hasUpdatedCalendar =
+            state.hasEpoch && (state.hasMon || state.hasMday || (state.hasYear && state.weekBase < 0 && state.isoWeek <= 0));
+        if ((state.hasYear && state.hasMon && state.hasMday) || hasUpdatedCalendar) {
+            const std::int64_t fullYear = static_cast<std::int64_t>(tm.tm_year) + 1900;
             if (!state.hasYday) {
                 tm.tm_yday = CalculateDayOfYear(fullYear, tm.tm_mon, tm.tm_mday);
             }
             if (!state.hasWday) {
                 tm.tm_wday = CalculateDayOfWeek(fullYear, tm.tm_mon + 1, tm.tm_mday);
+            }
+        } else if (state.hasYear && state.hasYday && !state.hasEpoch) {
+            std::int64_t fullYear = static_cast<std::int64_t>(tm.tm_year) + 1900;
+            if (!state.hasMon) {
+                const int daysInYear = IsLeapYear(fullYear) ? 366 : 365;
+                if (tm.tm_yday >= daysInYear) {
+                    if (tm.tm_year == std::numeric_limits<int>::max()) {
+                        return nullptr;
+                    }
+                    ++tm.tm_year;
+                    ++fullYear;
+                    tm.tm_yday -= daysInYear;
+                }
+                int month = 0;
+                while (month < 11 && CalculateDayOfYear(fullYear, month + 1, 1) <= tm.tm_yday) {
+                    ++month;
+                }
+                tm.tm_mon = month;
+            }
+            if (!state.hasMday) {
+                tm.tm_mday = tm.tm_yday - CalculateDayOfYear(fullYear, tm.tm_mon, 1) + 1;
+            }
+            if (!state.hasWday) {
+                tm.tm_wday = (CalculateDayOfWeek(fullYear, 1, 1) + tm.tm_yday) % 7;
+            }
+        } else if (hasEffectiveYear && !state.hasYday && !(state.hasMon && state.hasMday) && state.weekBase >= 0) {
+            const int fullYear = tm.tm_year + 1900;
+            const int fwo = CalculateDayOfWeek(fullYear, 1, 1);
+            if (state.weekNumber == 0 && fwo == state.weekBase) {
+                return nullptr;
+            }
+            int tmpwday = state.hasWday ? tm.tm_wday : state.weekBase;
+            int daysOffset = (7 - fwo + state.weekBase) % 7 + (state.weekNumber - 1) * 7 + (tmpwday - state.weekBase + 7) % 7;
+            if (daysOffset < 0) {
+                if (state.hasWday) {
+                    return nullptr;
+                }
+                daysOffset = 0;
+                tmpwday = fwo;
+            }
+            const int daysInYear = IsLeapYear(fullYear) ? 366 : 365;
+            if (daysOffset >= daysInYear || !ApplyDaysOffset(fullYear, daysOffset, tmpwday, tm)) {
+                return nullptr;
+            }
+            const int resolvedWeekDay = (state.weekBase == 0 ? tm.tm_wday : (tm.tm_wday + 6) % 7);
+            const int resolvedWeek = (tm.tm_yday + 7 - resolvedWeekDay) / 7;
+            if (tm.tm_year + 1900 != fullYear || resolvedWeek != state.weekNumber) {
+                return nullptr;
+            }
+        } else if (state.isoWeek > 0 && !state.hasYday && !(state.hasMon && state.hasMday) &&
+                   (state.hasIsoYear || state.isoYearTwoDigit >= 0 || hasEffectiveYear)) {
+            const int isoYear = state.hasIsoYear
+                ? state.isoYearFull
+                : (state.isoYearTwoDigit >= 0 ? ResolveTwoDigitYear(state.isoYearTwoDigit, state.century) : tm.tm_year + 1900);
+            if (state.isoWeek > IsoWeeksInYear(isoYear)) {
+                return nullptr;
+            }
+            const int jan4IsoWday = (CalculateDayOfWeek(isoYear, 1, 4) + 6) % 7;
+            const int isoWday = state.hasWday ? (tm.tm_wday + 6) % 7 : 0;
+            const int daysOffset = 3 - jan4IsoWday + (state.isoWeek - 1) * 7 + isoWday;
+            if (!ApplyDaysOffset(isoYear, daysOffset, (isoWday + 1) % 7, tm)) {
+                return nullptr;
+            }
+            int resolvedIsoWeek = 0;
+            const std::int64_t resolvedCivilYear = static_cast<std::int64_t>(tm.tm_year) + 1900;
+            if (IsoWeekYear(resolvedCivilYear, tm.tm_yday, tm.tm_wday, resolvedIsoWeek) != isoYear ||
+                resolvedIsoWeek != state.isoWeek) {
+                return nullptr;
             }
         }
     }
@@ -596,35 +625,28 @@ extern "C" char* APS5_VABI strptime_nid_postfix(const char* buf, const char* for
     if (buf == nullptr || format == nullptr || timeptr == nullptr) {
         return nullptr;
     }
-    const int savedErrno = errno;
     std::string input;
     if (CopyGuestString_nid_no_patch(buf, MaxInputLength, input) != 0) {
-        errno = savedErrno;
         return nullptr;
     }
     std::string fmt;
     if (CopyGuestString_nid_no_patch(format, MaxFormatLength, fmt) != 0) {
-        errno = savedErrno;
         return nullptr;
     }
     GuestTm tm{};
     if (!GuestCopyIn_nid_no_patch(&tm, timeptr, sizeof(tm))) {
-        errno = savedErrno;
         return nullptr;
     }
 
     ParseState state{};
     const char* const end = ParseInternal(input.c_str(), fmt.c_str(), tm, state, 0);
     if (end == nullptr) {
-        errno = savedErrno;
         return nullptr;
     }
 
     if (!GuestCopyOut_nid_no_patch(timeptr, &tm, sizeof(tm))) {
-        errno = savedErrno;
         return nullptr;
     }
-    errno = savedErrno;
     const std::size_t consumed = static_cast<std::size_t>(end - input.c_str());
     return const_cast<char*>(buf + consumed);
 }

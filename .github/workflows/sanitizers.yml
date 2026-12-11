@@ -43,9 +43,16 @@ jobs:
         run: |
           if [ -f "$RUNNER_TEMP/submodule-gitdirs.tar" ]; then tar -xf "$RUNNER_TEMP/submodule-gitdirs.tar"; fi
           git submodule update --init --recursive --depth 1 --jobs 8
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
-        run: tar -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
+      - id: submodule-snapshot
+        if: steps.submodule-cache.outputs.cache-hit != 'true'
+        run: |
+          if tar -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$RUNNER_TEMP/submodule-gitdirs.tar" || true
+            echo "::warning::Submodule cache snapshot was not saved"
+          fi
+      - if: steps.submodule-snapshot.outputs.ready == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
@@ -60,7 +67,7 @@ jobs:
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
         with:
           key: sanitizers
           max-size: 2G
