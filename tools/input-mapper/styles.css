@@ -35,9 +35,7 @@ header { max-width: 1640px; margin: auto; display: flex; align-items: center; ga
 .icon-button { display: grid; place-items: center; width: 38px; min-height: 38px; border: 0; border-radius: 50%; padding: 0; background: transparent; text-decoration: none; font-size: 26px; }
 .search-icon { width: 15px; height: 15px; border: 2px solid currentColor; border-radius: 50%; position: relative; }
 .search-icon::after { content: ''; position: absolute; height: 7px; width: 2px; background: currentColor; right: -4px; bottom: -5px; transform: rotate(-45deg); }
-.translation-icon { display: flex; align-items: center; gap: 2px; direction: ltr; font-size: 18px; line-height: 1; }
-.translation-icon span { display: grid; place-items: center; width: 21px; height: 23px; border: 1px solid #aab7cb70; border-radius: 4px; }
-.translation-icon span:last-child { margin-left: -7px; margin-top: 11px; background: #252a34; }
+.translation-icon { display: block; width: 36px; height: 36px; }
 #clock { font-size: 22px; font-weight: 300; min-width: 58px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 main { max-width: 1440px; min-height: calc(100vh - 210px); margin: auto; padding: 6px 5% 35px; }
 main:focus { outline: none; box-shadow: none; }
@@ -57,7 +55,7 @@ main:focus { outline: none; box-shadow: none; }
 .face-icon span:nth-child(2) { right: 0; top: 18px; }
 .face-icon span:nth-child(3) { bottom: 0; left: 18px; }
 .face-icon span:nth-child(4) { left: 0; top: 18px; }
-.shoulder-icon { border: 2px solid currentColor; border-radius: 6px 6px 13px 13px; padding: 7px 10px; font-size: 17px; }
+.shoulder-icon { display: grid; place-items: center; border: 2px solid currentColor; border-radius: 6px 6px 13px 13px; padding: 6px 8px; }
 .direction-icon { position: relative; width: 42px; height: 42px; background: currentColor; clip-path: polygon(34% 0,66% 0,66% 34%,100% 34%,100% 66%,66% 66%,66% 100%,34% 100%,34% 66%,0 66%,0 34%,34% 34%); }
 .stick-icon { display: grid; place-items: center; border: 2px solid currentColor; border-radius: 50%; width: 43px; height: 43px; font-size: 18px; box-shadow: 0 4px 0 1px #ffffff45; }
 .touch-icon { width: 50px; height: 33px; border: 2px solid currentColor; border-radius: 7px; background: radial-gradient(circle, #ffffff60 1px, transparent 1.5px) 0 0 / 7px 7px; }
