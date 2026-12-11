@@ -305,6 +305,7 @@ PatternScanResult ScanPattern(const OwnedUnits& pattern) {
     std::unordered_set<std::u16string> seenNames;
     std::uint32_t parenIndex = 0;
     bool inClass = false;
+    bool noClosingAngle = false;
     for (unsigned index = 0; index < pattern.length; ++index) {
         const char16_t unit = pattern.At(index);
         if (unit == u'\\') {
@@ -343,9 +344,13 @@ PatternScanResult ScanPattern(const OwnedUnits& pattern) {
             result.error = ErrorCode::ParenthesesTypeInvalid;
             return result;
         }
+        if (noClosingAngle) continue;
         unsigned end = index + 3;
         while (end < pattern.length && pattern.At(end) != u'>') ++end;
-        if (end == pattern.length) continue;
+        if (end == pattern.length) {
+            noClosingAngle = true;
+            continue;
+        }
         ++parenIndex;
         std::u16string name = GroupName(pattern, index + 3, end);
         if (!seenNames.insert(name).second) {
@@ -747,6 +752,7 @@ void ConstructYarrPattern(YarrPattern* self, const StringReference* patternRef, 
     const bool wroteError = GuestCopyOut_nid_no_patch(errorCodeOut, &error, sizeof(error));
     RequireGuestCopy(wroteError, savedErrno, "JSC::Yarr::YarrPattern: unwritable errorCode");
     rollback.committed = true;
+    if (rollback.hadPrevious) rollback.previous.namedCaptures.Release();
 }
 
 } // namespace

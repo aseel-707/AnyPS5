@@ -284,9 +284,37 @@ void TestNamedCaptureMetadata() {
             Require(fastLive.size() == 3);
             const StringImpl* mapKey = nullptr;
             Require(LookupNamedGroup(fastPattern.value, u"fast", mapKey) == 1);
+
+            const Text replacement("(?<next>b)(?<tail>c)");
+            ErrorCode replaceError = ErrorCode::NoError;
+            ConstructC2(&fastPattern.value, &replacement.reference, MakeFlags(0), &replaceError);
+            Require(replaceError == ErrorCode::NoError);
+            Require(fastLive.size() == 4);
+            Require(fastPattern.value.captureGroupNames.size == 3);
+            const StringImpl* nextKey = nullptr;
+            const StringImpl* tailKey = nullptr;
+            Require(LookupNamedGroup(fastPattern.value, u"next", nextKey) == 1);
+            Require(LookupNamedGroup(fastPattern.value, u"tail", tailKey) == 2);
+
+            const Text unnamed("abc");
+            ConstructC1(&fastPattern.value, &unnamed.reference, MakeFlags(0), &replaceError);
+            Require(replaceError == ErrorCode::NoError);
+            Require(fastLive.empty());
+            Require(fastPattern.value.captureGroupNames.buffer == nullptr);
+            Require(fastPattern.value.namedGroupToParenIndex.table == nullptr);
         }
         RegisterPersistenceAllocator_nid_no_patch(nullptr);
         Require(fastLive.empty());
+    }
+    {
+        ScopedPattern reused("(?<first>a)");
+        Require(reused.error == ErrorCode::NoError);
+        const Text second("(?<second>b)");
+        ErrorCode err = ErrorCode::NoError;
+        ConstructC2(&reused.value, &second.reference, MakeFlags(0), &err);
+        Require(err == ErrorCode::NoError);
+        const StringImpl* mapKey = nullptr;
+        Require(LookupNamedGroup(reused.value, u"second", mapKey) == 1);
     }
 }
 
@@ -389,6 +417,14 @@ void TestPatternErrors() {
         ScopedPattern overLimit(overLimitRef);
         Require(overLimit.error == ErrorCode::PatternTooLarge);
         Require(overLimit.value.body == nullptr);
+    }
+    {
+        std::string unterminated;
+        unterminated.reserve(300000);
+        for (int i = 0; i < 100000; ++i) unterminated += "(?<";
+        ScopedPattern p(unterminated);
+        Require(p.error != ErrorCode::NoError);
+        Require(p.value.body == nullptr);
     }
 }
 
