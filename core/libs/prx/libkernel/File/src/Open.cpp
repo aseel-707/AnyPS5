@@ -26,11 +26,13 @@
 
 #include <cerrno>
 #include <cstdarg>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -42,6 +44,8 @@
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #include "prx/libc/include/CreationMask.hpp"
+#include "prx/libkernel/System/include/FaultSignals.hpp"
+#include <utility>
 static HANDLE OpenNativeHandle(const std::filesystem::path& p, int nativeFlags, DWORD desired, SECURITY_ATTRIBUTES& security,
     DWORD attributes, bool& created) {
     constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -146,6 +150,13 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     } while (done < n);
     return static_cast<std::int64_t>(done);
 }
+static thread_local bool brokenPipeWrite = false;
+void File::NoteBrokenPipeWrite() {
+    brokenPipeWrite = true;
+}
+void File::RaiseBrokenPipeAfterWrite(bool failed) {
+    if (std::exchange(brokenPipeWrite, false) && failed) RaiseBrokenPipeSignal_nid_no_patch();
+}
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     const auto positioned = File::LockPositionedTransfer(fd);
     if (File::HasFixedSizeWrites(fd)) {
@@ -172,7 +183,10 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
         if (result < 0) {
             if (done != 0) break;
             if (errno == ENOSPC && _doserrno == 0 && ::GetFileType(handle) == FILE_TYPE_PIPE) errno = EAGAIN;
-            if ((_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(handle) == FILE_TYPE_PIPE) errno = EPIPE;
+            if ((_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(handle) == FILE_TYPE_PIPE) {
+                errno = EPIPE;
+                File::NoteBrokenPipeWrite();
+            }
             return -1;
         }
         done += static_cast<std::size_t>(result);
@@ -224,10 +238,8 @@ static int MapFlags(int sceFlags) {
 }
 #else
 #include <fcntl.h>
-#include <unistd.h>
-#ifdef __APPLE__
 #include <sys/stat.h>
-#endif
+#include <unistd.h>
 static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint16_t mode) {
     return ::open(p.c_str(), nativeFlags, static_cast<mode_t>(mode));
 }
@@ -269,12 +281,17 @@ static int MapFlags(int sceFlags) {
     else if (acc == SCE_KERNEL_O_RDWR) f |= O_RDWR;
     else throw std::invalid_argument("sceKernelOpen: invalid access mode");
     if (sceFlags & SCE_KERNEL_O_APPEND) f |= O_APPEND;
+    if (sceFlags & SCE_KERNEL_O_NONBLOCK) f |= O_NONBLOCK;
     if (sceFlags & SCE_KERNEL_O_CREAT) f |= O_CREAT;
     if (sceFlags & SCE_KERNEL_O_TRUNC) f |= O_TRUNC;
     if (sceFlags & SCE_KERNEL_O_EXCL) f |= O_EXCL;
     if (sceFlags & SCE_KERNEL_O_SYNC) f |= O_SYNC;
     if (sceFlags & SCE_KERNEL_O_DIRECTORY) f |= O_DIRECTORY;
     if (sceFlags & SCE_KERNEL_O_CLOEXEC) f |= O_CLOEXEC;
+#ifdef __APPLE__
+    if (sceFlags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK))
+        f |= (sceFlags & SCE_KERNEL_O_EXLOCK) ? O_EXLOCK : O_SHLOCK;
+#endif
     return f;
 }
 #endif
@@ -327,26 +344,29 @@ static int CreationThroughSeparatorError(const std::filesystem::path& native, in
 }
 #endif
 
-static int OpenNative(const std::filesystem::path& native, int flags, std::uint16_t mode) {
-    if ((flags & SCE_KERNEL_O_DIRECTORY) != 0) flags &= ~SCE_KERNEL_O_CREAT;
+static int OpenNative(const std::filesystem::path& native, int requestedFlags, std::uint16_t mode, bool* lockedAtOpen = nullptr) {
+    if ((requestedFlags & SCE_KERNEL_O_DIRECTORY) != 0) requestedFlags &= ~SCE_KERNEL_O_CREAT;
     if (AppArchiveHasDirectory_nid_no_patch(native)) {
         std::error_code error;
         const auto status = std::filesystem::status(native, error);
         const bool hostDirectory = !error && std::filesystem::is_directory(status);
         if (hostDirectory || AppArchiveOnly_nid_no_patch(native)) {
-            if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY ||
-                (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC)) != 0) return SceErrorFromErrno(EISDIR);
+            if ((requestedFlags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY ||
+                (requestedFlags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC)) != 0) return SceErrorFromErrno(EISDIR);
             const int fd = File::OpenDirectoryDescriptor(native);
             if (fd < 0) return SceErrorFromErrno(errno);
-            File::RememberDescriptor(fd, flags);
+            File::RememberDescriptor(fd, requestedFlags);
             return fd;
         }
     }
-    if (const auto archived = File::OpenArchivedFile(native, flags)) {
+    if (const auto archived = File::OpenArchivedFile(native, requestedFlags)) {
         if (*archived < 0) return SceErrorFromErrno(-*archived);
-        File::RememberDescriptor(*archived, flags);
+        File::RememberDescriptor(*archived, requestedFlags);
         return *archived;
     }
+    int flags = lockedAtOpen ? requestedFlags & ~SCE_KERNEL_O_TRUNC : requestedFlags;
+    if ((flags & SCE_KERNEL_O_CREAT) != 0)
+        if (const int error = AppArchiveCreateError_nid_no_patch(native)) return SceErrorFromErrno(error);
 #ifdef _WIN32
     std::error_code pathError;
     const auto metadataOpenPath = NativeMetadataPath(native, pathError);
@@ -382,9 +402,16 @@ static int OpenNative(const std::filesystem::path& native, int flags, std::uint1
     if (separatorError == 2) errno = ENOENT;
     else fd = NativeOpen(openNative, MapFlags(flags), mode);
 #else
+#ifdef __APPLE__
+    if (lockedAtOpen) {
+        flags = requestedFlags;
+        *lockedAtOpen = true;
+    }
+#endif
     int fd = NativeOpen(native, MapFlags(flags), mode);
 #endif
 #ifdef __APPLE__
+    if (fd < 0 && lockedAtOpen && errno == EWOULDBLOCK) return SCE_KERNEL_ERROR_EWOULDBLOCK;
     if (fd >= 0 && (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) == SCE_KERNEL_O_CREAT) {
         struct stat opened{};
         if (::fstat(fd, &opened) == 0 && S_ISDIR(opened.st_mode)) {
@@ -431,6 +458,37 @@ static int OpenNative(const std::filesystem::path& native, int flags, std::uint1
         RecordWrittenPath_nid_no_patch(native);
     File::RememberDescriptor(fd, flags);
     return fd;
+}
+
+static int OpenNativeLocked(const std::filesystem::path& native, int flags, std::uint16_t mode) {
+    if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) == 0) return OpenNative(native, flags, mode);
+    constexpr int GuestEisdir = 21;
+    const bool truncate = (flags & SCE_KERNEL_O_TRUNC) != 0;
+    bool lockedAtOpen = false;
+    const int fd = OpenNative(native, flags, mode, &lockedAtOpen);
+    if (fd < 0 || lockedAtOpen) return fd;
+    const int operation = ((flags & SCE_KERNEL_O_EXLOCK) != 0 ? 2 : 1) | ((flags & SCE_KERNEL_O_NONBLOCK) != 0 ? 4 : 0);
+    int error = 0;
+    try {
+        if (truncate && (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDONLY) {
+            FileStat opened{};
+            if (File::IsDirectoryDescriptor(fd) || (sceKernelFstat(fd, &opened) == 0 && (opened.st_mode & 0170000) == 0040000))
+                error = GuestEisdir;
+            else if (flock_nid_postfix(fd, operation) != 0)
+                error = *__error_nid_postfix();
+            else
+                NotImplemented_nid_no_patch("open with O_RDONLY, O_TRUNC and O_SHLOCK or O_EXLOCK");
+        } else {
+            if (File::IsVirtualDirectoryDescriptor(fd)) NotImplemented_nid_no_patch("open with O_SHLOCK or O_EXLOCK on a directory read from app0.zar");
+            if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) error = *__error_nid_postfix();
+        }
+    } catch (...) {
+        sceKernelClose(fd);
+        throw;
+    }
+    if (error == 0) return fd;
+    sceKernelClose(fd);
+    return SceKernelError(error);
 }
 
 void File::ForgetClosedDescriptor(int descriptor) {
@@ -482,8 +540,15 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     path = copy.c_str();
     if (copy.empty()) return File::KernelFileResult(savedErrno, SCE_KERNEL_ERROR_ENOENT);
     APS5_LOG_OUT("path=%s flags=0x%X nativeFlags=0x%X mode=0%o", path, flags, MapFlags(flags), mode);
+    if (std::string_view(path) == "/dev/null") {
+        const int fd = File::OpenNullDevice(flags);
+        if (fd < 0) return SceErrorFromErrno(errno);
+        File::RememberDescriptor(fd, flags);
+        return fd;
+    }
     if (path != nullptr && File::IsRandomDevicePath(path)) {
         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY) throw std::runtime_error(std::string(__func__) + ": writing to " + path + " is not implemented");
+        if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0) NotImplemented_nid_no_patch("sceKernelOpen with O_SHLOCK or O_EXLOCK on the random device");
         const int fd = File::OpenRandomDevice();
         if (fd < 0) return File::KernelFileResult(savedErrno, SceErrorFromErrno(errno));
         File::RememberDescriptor(fd, flags);
@@ -496,7 +561,7 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
         APS5_LOG_ERR("open failed path=%s resolveError=%d result=0x%08X", path != nullptr ? path : "<null>", error, static_cast<unsigned>(result));
         return File::KernelFileResult(savedErrno, result);
     }
-    const int result = OpenNative(native, flags, mode);
+    const int result = OpenNativeLocked(native, flags, mode);
     if (result < 0) {
         const auto resolved = native.u8string();
         APS5_LOG_ERR("open failed path=%s resolvedPath=%s result=0x%08X", path != nullptr ? path : "<null>", reinterpret_cast<const char*>(resolved.c_str()), static_cast<unsigned>(result));
@@ -504,12 +569,261 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     return File::KernelFileResult(savedErrno, result);
 }
 
+#ifndef _WIN32
+struct OwnedFd {
+    int fd = -1;
+    OwnedFd() = default;
+    explicit OwnedFd(int value) : fd(value) {}
+    ~OwnedFd() { if (fd >= 0) ::close(fd); }
+    OwnedFd(const OwnedFd&) = delete;
+    OwnedFd& operator=(const OwnedFd&) = delete;
+    void Reset(int value = -1) {
+        if (fd >= 0) ::close(fd);
+        fd = value;
+    }
+};
+
+static bool ReadLinkAt(int dirFd, const char* name, std::string& target, int& outErrno) {
+    std::size_t capacity = 256;
+    for (;;) {
+        std::string buffer(capacity, '\0');
+        const ssize_t length = ::readlinkat(dirFd, name, buffer.data(), buffer.size());
+        if (length < 0) {
+            outErrno = errno;
+            return false;
+        }
+        if (static_cast<std::size_t>(length) < buffer.size()) {
+            buffer.resize(static_cast<std::size_t>(length));
+            target = std::move(buffer);
+            return true;
+        }
+        if (capacity >= 65536) {
+            outErrno = ENAMETOOLONG;
+            return false;
+        }
+        capacity *= 2;
+    }
+}
+
+static void PrependPathComponents(std::string_view text, std::deque<std::string>& pending) {
+    std::vector<std::string> parts;
+    while (!text.empty()) {
+        const auto slash = text.find('/');
+        const auto piece = text.substr(0, slash);
+        if (!piece.empty() && piece != ".") parts.emplace_back(piece);
+        if (slash == std::string_view::npos) break;
+        text.remove_prefix(slash + 1);
+    }
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it) pending.push_front(std::move(*it));
+}
+
+static int OpenDirStep(int dirFd, const char* name) {
+#ifdef O_PATH
+    constexpr int stepFlags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#else
+    constexpr int stepFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#endif
+    return ::openat(dirFd, name, stepFlags);
+}
+
+static int OpenStartDir(int directory, const std::filesystem::path& basePath) {
+#ifdef O_PATH
+    constexpr int startFlags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+    constexpr int startFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+    if (File::IsNativeDirectoryDescriptor(directory)) {
+        const int fd = ::openat(directory, ".", startFlags);
+        if (fd >= 0) return fd;
+    }
+    return ::open(basePath.c_str(), startFlags);
+}
+
+static int StepConfinedEntry(
+    const std::filesystem::path& basePath,
+    OwnedFd& curFd,
+    std::filesystem::path& curPath,
+    std::deque<std::string>& pending,
+    bool& hasTrailingSlash,
+    bool followFinal,
+    bool& enteredAllowedRoot,
+    unsigned& hops,
+    std::string& leaf) {
+    constexpr unsigned MaxSymlinkHops = 40;
+    leaf.clear();
+    while (!pending.empty()) {
+        std::string part = std::move(pending.front());
+        pending.pop_front();
+        if (part.empty() || part == ".") continue;
+        if (part == "..") {
+            const std::filesystem::path nextPath = curPath.has_relative_path() ? curPath.parent_path() : curPath;
+            const bool insideNow = VerifyHostPathContained_nid_no_patch(basePath, nextPath, false) == 0;
+            if (insideNow) enteredAllowedRoot = true;
+            else if (enteredAllowedRoot) return SCE_KERNEL_ERROR_EACCES;
+            const int nextFd = OpenDirStep(curFd.fd, "..");
+            if (nextFd < 0) return SceErrorFromErrno(errno);
+            curFd.Reset(nextFd);
+            curPath = nextPath;
+            continue;
+        }
+        const auto nextPath = curPath / part;
+        const bool insideNow = VerifyHostPathContained_nid_no_patch(basePath, nextPath, false) == 0;
+        if (insideNow) enteredAllowedRoot = true;
+        else if (enteredAllowedRoot) return SCE_KERNEL_ERROR_EACCES;
+        if (pending.empty()) {
+            if (!insideNow) return SCE_KERNEL_ERROR_EACCES;
+            if (!followFinal && !hasTrailingSlash) {
+                leaf = std::move(part);
+                return 0;
+            }
+            std::string target;
+            int readErr = 0;
+            if (ReadLinkAt(curFd.fd, part.c_str(), target, readErr)) {
+                if (++hops > MaxSymlinkHops) return SCE_KERNEL_ERROR_ELOOP;
+                if (!target.empty() && target.front() == '/') {
+                    if (const int err = VerifyHostPathContained_nid_no_patch(basePath, std::filesystem::path(target), false)) return SceKernelError(err);
+                    const int rootFd = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                    if (rootFd < 0) return SceErrorFromErrno(errno);
+                    curFd.Reset(rootFd);
+                    curPath = "/";
+                    enteredAllowedRoot = VerifyHostPathContained_nid_no_patch(basePath, curPath, false) == 0;
+                }
+                PrependPathComponents(target, pending);
+                if (!target.empty() && target.back() == '/') hasTrailingSlash = true;
+                continue;
+            }
+            if (readErr == EINVAL || readErr == ENOENT) {
+                leaf = std::move(part);
+                return 0;
+            }
+            return SceErrorFromErrno(readErr);
+        }
+        const int nextFd = OpenDirStep(curFd.fd, part.c_str());
+        if (nextFd >= 0) {
+            curFd.Reset(nextFd);
+            curPath = nextPath;
+            continue;
+        }
+        const int openErr = errno;
+        if (openErr == ELOOP || openErr == ENOTDIR) {
+            std::string target;
+            int readErr = 0;
+            if (ReadLinkAt(curFd.fd, part.c_str(), target, readErr)) {
+                if (++hops > MaxSymlinkHops) return SCE_KERNEL_ERROR_ELOOP;
+                if (!target.empty() && target.front() == '/') {
+                    if (const int err = VerifyHostPathContained_nid_no_patch(basePath, std::filesystem::path(target), false)) return SceKernelError(err);
+                    const int rootFd = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                    if (rootFd < 0) return SceErrorFromErrno(errno);
+                    curFd.Reset(rootFd);
+                    curPath = "/";
+                    enteredAllowedRoot = VerifyHostPathContained_nid_no_patch(basePath, curPath, false) == 0;
+                }
+                PrependPathComponents(target, pending);
+                continue;
+            }
+            return SceErrorFromErrno(ENOTDIR);
+        }
+        return SceErrorFromErrno(openErr);
+    }
+    if (VerifyHostPathContained_nid_no_patch(basePath, curPath, false) != 0) return SCE_KERNEL_ERROR_EACCES;
+    leaf = ".";
+    return 0;
+}
+#endif
+
 int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std::uint16_t mode) {
     if (File::InvalidOpenFlags(flags)) return SCE_KERNEL_ERROR_EINVAL;
+    if (path == nullptr) return SceErrorFromErrno(14);
+    if (HasWindowsRootPrefix_nid_no_patch(path)) return SCE_KERNEL_ERROR_EINVAL;
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (base == nullptr) return SceErrorFromErrno(error);
-    return OpenNative(std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path)), flags, mode);
+    const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+    std::string normalizedPath(path);
+    for (auto& character : normalizedPath) if (character == '\\') character = '/';
+    const bool followFinal = (flags & SCE_KERNEL_O_NOFOLLOW) == 0 &&
+        (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) != (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL);
+#ifdef _WIN32
+    std::filesystem::path native;
+    if (followFinal) {
+        const bool module = (flags & (SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_CREAT)) == SCE_KERNEL_O_RDONLY;
+        if (const int resolveError = ResolveDirectoryPathError_nid_no_patch(directory, path, native, module, true)) return SceKernelError(resolveError);
+    } else {
+        native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(normalizedPath.c_str()));
+        if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native, false)) return SceKernelError(containmentError);
+    }
+    return OpenNativeLocked(native, flags, mode);
+#else
+    const auto native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(normalizedPath.c_str()));
+    if ((flags & SCE_KERNEL_O_DIRECTORY) != 0) flags &= ~SCE_KERNEL_O_CREAT;
+    if (AppArchiveHasDirectory_nid_no_patch(native)) {
+        if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native, followFinal)) return SceKernelError(containmentError);
+        return OpenNativeLocked(native, flags, mode);
+    }
+    if (const auto archived = File::OpenArchivedFile(native, flags)) {
+        if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native, followFinal)) {
+            if (*archived >= 0) ::close(*archived);
+            return SceKernelError(containmentError);
+        }
+        if (*archived < 0) return SceErrorFromErrno(-*archived);
+        File::RememberDescriptor(*archived, flags);
+        return *archived;
+    }
+    const std::string_view rawPath(normalizedPath);
+    if (rawPath.empty()) return SceErrorFromErrno(ENOENT);
+    const int startFd = OpenStartDir(directory, basePath);
+    if (startFd < 0) return SceErrorFromErrno(errno);
+    OwnedFd curFd(startFd);
+    std::error_code ec;
+    std::filesystem::path curPath = std::filesystem::weakly_canonical(basePath, ec);
+    if (ec) curPath = basePath.lexically_normal();
+    if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, curPath, false)) return SceKernelError(containmentError);
+    bool enteredAllowedRoot = true;
+    bool hasTrailingSlash = rawPath.back() == '/';
+    std::deque<std::string> pending;
+    PrependPathComponents(rawPath, pending);
+    unsigned hops = 0;
+    for (;;) {
+        std::string leaf;
+        if (const int stepError = StepConfinedEntry(basePath, curFd, curPath, pending, hasTrailingSlash, followFinal, enteredAllowedRoot, hops, leaf)) {
+            return stepError;
+        }
+        if (hasTrailingSlash && (flags & SCE_KERNEL_O_CREAT) != 0) {
+            struct stat st{};
+            if (::fstatat(curFd.fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return SceErrorFromErrno(errno);
+            if (S_ISLNK(st.st_mode)) {
+                pending.push_front(std::move(leaf));
+                continue;
+            }
+            return SceErrorFromErrno(S_ISDIR(st.st_mode) ? EISDIR : ENOTDIR);
+        }
+        int nativeFlags = MapFlags(flags) | O_NOFOLLOW;
+        if (hasTrailingSlash && leaf != ".") nativeFlags |= O_DIRECTORY;
+        int fd = ::openat(curFd.fd, leaf.c_str(), nativeFlags, static_cast<mode_t>(mode));
+        if (fd < 0) {
+            const int openErr = errno;
+            if (openErr == ELOOP || openErr == EMLINK) {
+                if ((flags & SCE_KERNEL_O_NOFOLLOW) != 0) return SceErrorFromErrno(31);
+                pending.push_front(std::move(leaf));
+                continue;
+            }
+            return SceErrorFromErrno(openErr);
+        }
+#ifdef __APPLE__
+        if ((flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) == SCE_KERNEL_O_CREAT) {
+            struct stat opened{};
+            if (::fstat(fd, &opened) == 0 && S_ISDIR(opened.st_mode)) {
+                ::close(fd);
+                return SceErrorFromErrno(EISDIR);
+            }
+        }
+#endif
+        if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY || (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC)))
+            RecordWrittenPath_nid_no_patch(curPath / leaf);
+        File::RememberDescriptor(fd, flags);
+        return fd;
+    }
+#endif
 }
 
 int APS5_VABI sceKernelClose(int d) {
@@ -591,11 +905,29 @@ static bool SeekOverflows(int d, std::int64_t offset, int whence) {
     return base > std::numeric_limits<std::int64_t>::max() - offset;
 }
 
+std::int64_t LseekDescriptorError_nid_no_patch(int d) {
+    if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
+    if (File::IsArchivedFile(d)) return 0;
+#ifdef _WIN32
+    if (File::DirectoryDescriptorPath(d)) return 0;
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(d);
+    if (handle == INVALID_HANDLE_VALUE) return SceIoErrorFromErrno(EBADF);
+    return GetFileType(handle) == FILE_TYPE_PIPE ? SCE_KERNEL_ERROR_ESPIPE : 0;
+#else
+    struct stat status{};
+    if (::fstat(d, &status) != 0) return SceIoErrorFromErrno(errno);
+    return S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) ? SCE_KERNEL_ERROR_ESPIPE : 0;
+#endif
+}
+
 std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
     return File::RunKernelFileCall([&]() -> std::int64_t {
         if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
         if (whence < 0 || whence > 2) {
-            throw std::invalid_argument(std::string("sceKernelLseek") + ": invalid whence=" + std::to_string(whence));
+            if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return error;
+            if ((whence == 3 || whence == 4) && (File::IsRandomDevice(d) || File::IsNullDevice(d))) return SCE_KERNEL_ERROR_ENOTTY;
+            if (whence == 3 || whence == 4) NotImplemented_nid_no_patch("sceKernelLseek: SEEK_DATA or SEEK_HOLE");
+            return SCE_KERNEL_ERROR_EINVAL;
         }
         if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;
         if (const auto directory = File::SeekDirectoryDescriptor(d, offset, whence)) {
@@ -613,6 +945,8 @@ std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
 }
 
 constexpr int GuestEfault = 14;
+constexpr int GuestEperm = 1;
+constexpr int GuestEinval = 22;
 
 static int StatNative(const std::filesystem::path& native, bool directory, FileStat* sb) {
     std::error_code error;
@@ -657,16 +991,88 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
     });
 }
 
+bool GuestPathIdentity_nid_no_patch(const char* path, File::FileIdentity* identity) {
+    std::string copy;
+    if (CopyGuestPath_nid_no_patch(path, copy) != 0 || copy.empty()) return false;
+    std::filesystem::path native;
+    if (ResolvePathError_nid_no_patch(copy.c_str(), native, true, true) != 0) return false;
+    if (AppArchiveOnly_nid_no_patch(native)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(native, &node)) throw std::logic_error("GuestPathIdentity: " + native.string() + " left app0.zar while reading its identity");
+        *identity = File::FileIdentity{0, node.Handle, true};
+        return true;
+    }
+#ifdef _WIN32
+    std::error_code error;
+    const auto metadataPath = NativeMetadataPath(native, error);
+    if (error) return false;
+    return File::TryReadFileIdentity(metadataPath, identity);
+#else
+    return File::TryReadFileIdentity(native, identity);
+#endif
+}
+
 int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, bool follow) {
+    if (path == nullptr) return SceErrorFromErrno(14);
+    if (HasWindowsRootPrefix_nid_no_patch(path)) return SCE_KERNEL_ERROR_EINVAL;
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (base == nullptr) return SceErrorFromErrno(error);
-    const auto native = std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
-    if (follow) return StatNative(native, std::string_view(path).back() == '/', sb);
+    const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+    std::string normalizedPath(path);
+    for (auto& character : normalizedPath) if (character == '\\') character = '/';
+#ifdef _WIN32
+    std::filesystem::path native;
+    if (follow) {
+        if (const int resolveError = ResolveDirectoryPathError_nid_no_patch(directory, path, native, true, true)) return SceKernelError(resolveError);
+        return StatNative(native, !normalizedPath.empty() && normalizedPath.back() == '/', sb);
+    }
+    native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(normalizedPath.c_str()));
+    if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native, false)) return SceKernelError(containmentError);
     FileStat result{};
     if (!File::FillLinkStat(native, &result)) return SceErrorFromErrno(errno);
     if (!GuestCopyOut_nid_no_patch(sb, &result, sizeof(result))) return SceErrorFromErrno(GuestEfault);
     return 0;
+#else
+    const auto native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(normalizedPath.c_str()));
+    FileStat archived{};
+    if (File::FillArchivedStat(native, &archived)) {
+        if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native, follow)) return SceKernelError(containmentError);
+        if (follow && !normalizedPath.empty() && normalizedPath.back() == '/' && (archived.st_mode & 0170000) != 0040000)
+            return SceErrorFromErrno(20);
+        if (sb == nullptr || !GuestCopyOut_nid_no_patch(sb, &archived, sizeof(archived))) return SceErrorFromErrno(GuestEfault);
+        return 0;
+    }
+    const std::string_view rawPath(normalizedPath);
+    if (rawPath.empty()) return SceErrorFromErrno(ENOENT);
+    const int startFd = OpenStartDir(directory, basePath);
+    if (startFd < 0) return SceErrorFromErrno(errno);
+    OwnedFd curFd(startFd);
+    std::error_code ec;
+    std::filesystem::path curPath = std::filesystem::weakly_canonical(basePath, ec);
+    if (ec) curPath = basePath.lexically_normal();
+    if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, curPath, false)) return SceKernelError(containmentError);
+    bool enteredAllowedRoot = true;
+    bool hasTrailingSlash = rawPath.back() == '/';
+    std::deque<std::string> pending;
+    PrependPathComponents(rawPath, pending);
+    unsigned hops = 0;
+    for (;;) {
+        std::string leaf;
+        if (const int stepError = StepConfinedEntry(basePath, curFd, curPath, pending, hasTrailingSlash, follow, enteredAllowedRoot, hops, leaf)) {
+            return stepError;
+        }
+        FileStat result{};
+        if (!File::FillLinkStatAt(curFd.fd, leaf.c_str(), &result)) return SceStatErrorFromErrno(errno);
+        if ((follow || hasTrailingSlash) && (result.st_mode & 0170000) == 0120000) {
+            pending.push_front(std::move(leaf));
+            continue;
+        }
+        if (hasTrailingSlash && (result.st_mode & 0170000) != 0040000) return SceErrorFromErrno(20);
+        if (sb == nullptr || !GuestCopyOut_nid_no_patch(sb, &result, sizeof(result))) return SceErrorFromErrno(GuestEfault);
+        return 0;
+    }
+#endif
 }
 
 static int KernelUnlink(const char* path) {
@@ -674,7 +1080,7 @@ static int KernelUnlink(const char* path) {
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
     path = copy.c_str();
     if (copy.empty()) return SceErrorFromErrno(2);
-    if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot);
+    if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot == GuestEinval ? GuestEperm : dot);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
 #ifdef _WIN32

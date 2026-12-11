@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include <algorithm>
@@ -138,7 +139,9 @@ void CheckResolved(std::uint32_t id, std::uint64_t bytes) {
     alignas(8) std::array<std::uint8_t, sizeof(command)> memory{};
     std::memcpy(memory.data(), &command, sizeof(command));
     Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
-    Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR could not read a resolved file");
+    std::uint32_t submitId = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &submitId) == 0 && submitId != 0, "APR could not read a resolved file");
+    Require(sceKernelAprWaitCommandBuffer(submitId) == 0, "APR read of a resolved file did not complete");
     Require(std::string(data.data(), bytes) == std::string(bytes, 'x'), "APR read wrong bytes from a resolved file");
 }
 
@@ -606,6 +609,7 @@ void TestNativeReads() {
     Require(sceKernelAprResolveFilepathsToIds(&path, 1, &fileId, &failed) == 0, "cannot resolve the native read fixture");
     std::array<std::uint8_t, 80> output;
     output.fill(0xCC);
+    alignas(8) std::uint64_t firstDone = 0;
     alignas(8) std::uint64_t release = 0;
     const auto firstAddress = reinterpret_cast<std::uintptr_t>(output.data() + 1);
     const auto wideAddress = reinterpret_cast<std::uintptr_t>(output.data() + 40);
@@ -618,6 +622,7 @@ void TestNativeReads() {
         0x00002428u, 4u, fileId, static_cast<std::uint32_t>(lastAddress), static_cast<std::uint32_t>(lastAddress >> 32u) | 0x40000u};
     std::vector<std::uint8_t> memory(1, 0xA5);
     Append(memory, first);
+    Append(memory, WriteValue(&firstDone, 1));
     Append(memory, WaitAtLeast(&release, 1));
     Append(memory, Apr::ReadFileCommand{{Apr::Opcode::ReadFileGather, sizeof(Apr::ReadFileCommand)}, 0, 0, 0, 5, 0x40004});
     Append(memory, Apr::ReadFileCommand{{Apr::Opcode::ReadFileScatter, sizeof(Apr::ReadFileCommand)}, 0, 0,
@@ -627,11 +632,17 @@ void TestNativeReads() {
     Append(memory, wide);
     Append(memory, last);
     const auto bytes = static_cast<std::uint32_t>(memory.size() - 1);
-    const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 7, bytes, memory.data() + 1};
+    const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 8, bytes, memory.data() + 1};
     std::uint32_t result = 0xFFFFFFFFu;
     std::uint32_t id = 0;
     Require(sceKernelAprSubmitCommandBufferAndGetResult(&buffer, 7, &result, &id) == 0 && result == 0 && id != 0,
         "native read stream submission failed");
+    for (int poll = 0; poll < 5000 && LoadValue(&firstDone) == 0; ++poll) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (LoadValue(&firstDone) == 0) {
+        std::atomic_ref<std::uint64_t>(release).store(1, std::memory_order_release);
+        sceKernelAprWaitCommandBuffer(id);
+        Require(false, "native short read did not complete before wait");
+    }
     for (std::size_t index = 0; index < 7; ++index) Require(output[index + 1] == FileByte(0x3fffd + index), "native short read returned incorrect bytes");
     Require(output[8] == 0xCC && output[20] == 0xCC, "native read stream ran past its wait");
     std::fill(memory.begin(), memory.end(), 0x19);
@@ -690,6 +701,28 @@ void TestNativeReads() {
     malformed[3] = 0;
     malformed[4] = 0xF000u;
     reject(malformed, 20);
+}
+
+void TestCompactWriteAddress() {
+    const DirectBuffer storage;
+    auto* target = reinterpret_cast<std::uint64_t*>(storage.Data() + 0x100);
+    const auto address = reinterpret_cast<std::uint64_t>(target);
+    if ((address >> 40u) != 0u) {
+        Require(GuestArena::GuestAddressOffset != 0, "APR compact write-address test needs a target below 2^40");
+        std::puts("APR compact write-address checks skipped: the ASan guest arena offset places guest memory above the 40-bit address field");
+        return;
+    }
+    for (const std::uint32_t value : {std::uint32_t{0}, std::uint32_t{4}, std::uint32_t{15}}) {
+        std::atomic_ref<std::uint64_t>(*target).store(0xCCCCCCCCCCCCCCCCull, std::memory_order_release);
+        const std::array<std::uint32_t, 3> record{
+            0x205u | (value << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u),
+            static_cast<std::uint32_t>(address), 0u};
+        alignas(8) std::array<std::uint8_t, sizeof(record)> memory{};
+        std::memcpy(memory.data(), record.data(), sizeof(record));
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
+        Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR rejected a compact write-address command buffer");
+        Require(LoadValue(target) == value, "APR compact write-address wrote the wrong value or none at all");
+    }
 }
 
 #ifdef _WIN32
@@ -799,6 +832,7 @@ int main(int argc, char** argv) {
         } else if (mode == "native") {
             TestNativeReadFailures(fixture);
             TestNativeReads();
+            TestCompactWriteAddress();
 #ifdef _WIN32
         } else if (mode == "fault") {
             const FaultBuffer storage;

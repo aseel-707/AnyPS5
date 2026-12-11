@@ -40,10 +40,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           submodules: recursive
+          persist-credentials: false
       - name: Point the WinLibs CMake at the CA bundle of Git for Windows
         if: matrix.platform == 'windows'
         shell: bash
@@ -55,7 +56,7 @@ jobs:
           echo "::error::No CA bundle found in Git for Windows"; exit 1
       - id: toolchain
         if: matrix.platform == 'windows'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: C:\winlibs
           key: ${{ env.WINLIBS_ZIP }}
@@ -65,8 +66,8 @@ jobs:
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs
       - if: matrix.platform == 'windows'
-        run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
-      - uses: hendrikmuhs/ccache-action@v1.2.24
+        run: printf '%s\n' 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
+      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
         with:
           key: ${{ matrix.platform }}
           save: false
@@ -75,7 +76,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libpipewire-0.3-dev libpulse-dev libasound2-dev libxrandr-dev libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev
       - name: Configure Linux
         if: matrix.platform == 'linux'
-        run: cmake -S . -B build $CONFIGURE
+        run: |
+          read -r -a configure <<< "$CONFIGURE"
+          cmake -S . -B build "${configure[@]}"
       - name: Configure Windows
         if: matrix.platform == 'windows'
         shell: cmd
@@ -106,27 +109,41 @@ jobs:
         run: cmake --build build --target libs
       - name: Package release files
         run: python tools/package_release.py --platform "${{ matrix.platform }}" --build build --output dist --version "$RELEASE_TAG"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
           compression-level: 0
+      - name: Check Linux release ABI
+        if: matrix.platform == 'linux'
+        run: python3 tools/check_linux_release_abi.py "dist/prx-linux-$RELEASE_TAG.tar.gz" "dist/prx-linux-unpatched-$RELEASE_TAG.tar.gz"
 
   web:
     name: Build and test web converter
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-      - name: Build web converter
+          persist-credentials: false
+      - name: Cache emsdk
+        id: emsdk-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/emsdk
+          key: emsdk-${{ runner.os }}-6.0.12
+      - name: Install emsdk
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           git clone --depth 1 --branch 6.0.12 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
           "$RUNNER_TEMP/emsdk/emsdk" install 6.0.12
           "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.12
+      - name: Build web converter
+        shell: bash
+        run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           emcmake cmake -S . -B build-wasm -DANYPS5_BUILD_WASM=ON -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
           cmake --build build-wasm --target relinker_web --parallel 2
@@ -135,7 +152,7 @@ jobs:
       - name: Package web converter
         shell: bash
         run: python3 tools/package_release.py --platform web --build build-wasm --output dist --version "$RELEASE_TAG" --revision "$(git rev-parse HEAD)"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-web
           path: dist/*
@@ -149,15 +166,17 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      attestations: write
+      id-token: write
     env:
       GH_REPO: ${{ github.repository }}
       RELEASE_MARKER: '<!-- anyps5-release-workflow:${{ github.sha }} -->'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           merge-multiple: true
@@ -165,10 +184,10 @@ jobs:
       - name: Check release files and collect documentation
         shell: bash
         run: |
-          for file in "prx-windows-$RELEASE_TAG.zip" "prx-windows-$RELEASE_TAG.tar.gz" "prx-linux-$RELEASE_TAG.zip" "prx-linux-$RELEASE_TAG.tar.gz" "prx-windows-unpatched-$RELEASE_TAG.zip" "prx-windows-unpatched-$RELEASE_TAG.tar.gz" "prx-linux-unpatched-$RELEASE_TAG.zip" "prx-linux-unpatched-$RELEASE_TAG.tar.gz" "relinker-$RELEASE_TAG.exe" "relinker-$RELEASE_TAG" "web-$RELEASE_TAG.zip"; do
+          for file in "prx-windows-$RELEASE_TAG.zip" "prx-windows-$RELEASE_TAG.tar.gz" "prx-linux-$RELEASE_TAG.zip" "prx-linux-$RELEASE_TAG.tar.gz" "prx-windows-unpatched-$RELEASE_TAG.zip" "prx-windows-unpatched-$RELEASE_TAG.tar.gz" "prx-linux-unpatched-$RELEASE_TAG.zip" "prx-linux-unpatched-$RELEASE_TAG.tar.gz" "relinker-$RELEASE_TAG.exe" "relinker-$RELEASE_TAG.exe.winpthreads-license.txt" "relinker-$RELEASE_TAG" "web-$RELEASE_TAG.zip"; do
             test -s "dist/$file"
           done
-          python tools/package_release.py --docs docs/user --output dist
+          python tools/package_release.py --docs docs/user --output dist --revision "$GITHUB_SHA"
           python tools/package_release.py --platform headers --version "$RELEASE_TAG" --output dist
           test -s "dist/prx-headers-$RELEASE_TAG.zip"
           test -s "dist/prx-headers-$RELEASE_TAG.tar.gz"
@@ -180,6 +199,11 @@ jobs:
         run: |
           gh api --method POST "repos/$GH_REPO/releases/generate-notes" -f tag_name="$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.json"
           python tools/prepare_release_notes.py --input "$RUNNER_TEMP/release-notes.json" --body "$RUNNER_TEMP/release-body.md" --full dist/release-notes.md --marker "$RELEASE_MARKER"
+      - name: Generate release checksums
+        shell: bash
+        run: |
+          python tools/package_release.py --checksums --output dist
+          test -s dist/SHA256SUMS
       - name: Create or refresh draft and upload files
         shell: bash
         env:
@@ -217,6 +241,10 @@ jobs:
             echo "::error::Draft release assets do not exactly match the packaged files"
             exit 1
           fi
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/*
       - name: Publish complete release
         env:
           GH_TOKEN: ${{ github.token }}
