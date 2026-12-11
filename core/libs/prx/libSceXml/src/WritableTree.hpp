@@ -44,11 +44,14 @@ public:
 
     DomNode* DocRoot() const;
     DomNode* Root() const;
+    DomNode* XmlMeta() const;
     DomNode* Resolve(const void* pointer) const;
 
     DomNode* CreateNode(std::uint32_t type);
     DomNode* CreateElement(std::string name, const std::vector<XmlDom::Attribute>* attributes, const std::string* text, int& status);
     DomNode* CreateText(std::string text);
+    DomNode* CloneSubtreeFromTree(const WritableTree& source, const DomNode* sourceNode);
+    DomNode* CloneSubtreeFromBuffers(const Buffers& buffers, std::uint64_t offset);
 
     bool IsElement(const DomNode* node) const;
     bool IsContainer(const DomNode* node) const;
@@ -108,6 +111,7 @@ private:
     };
 
     DomNode* docRoot = nullptr;
+    DomNode* xmlMeta = nullptr;
     FlatNodeOwnerTable owned;
 };
 

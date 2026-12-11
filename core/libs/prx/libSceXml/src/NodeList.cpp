@@ -336,11 +336,25 @@ XmlNodeId NodeListItem(const XmlHandle* self, std::uint32_t index) {
     return items[index];
 }
 
+XmlNodeId NodeListFindItem(const XmlHandle* self, XmlNodeId item) {
+    const NodeListState* state = RequireLiveState(self, "sce::Xml::Dom::NodeList::findItem");
+    if (state == nullptr) return NullNode();
+    for (const XmlNodeId& entry : state->items) {
+        if (SameNode(entry, item)) return entry;
+    }
+    return NullNode();
+}
+
 int NodeListReplace(XmlHandle* self, const std::vector<XmlNodeId>& items) {
     NodeListState* state = RequireLiveState(self, "sce::Xml::Dom::NodeList: filling a list");
     if (state == nullptr) return ListNotInitialized;
     state->items = items;
     return 0;
+}
+
+void NodeListCreateWithItems(XmlHandle* result, XmlMemAllocator* allocator, void* userData, const std::vector<XmlNodeId>& items, const char* function) {
+    RequireHandle(result, function);
+    Attach(result, allocator, userData, &items, function);
 }
 
 }

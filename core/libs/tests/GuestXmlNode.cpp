@@ -592,12 +592,115 @@ void TestWritableNodeMutations() {
     _ZN3sce3Xml3Dom8DocumentD1Ev(&doc);
 }
 
+void TestNodeListByValue() {
+    Fixture f;
+    Require(f.Parse("<root a=\"1\" b=\"two\"><first/><second>txt</second></root>") == 0, "parse for by-value lists");
+    XmlHandle doc{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&doc, &f.builder);
+    const XmlNodeId rootId = Root(&doc);
+
+    XmlNode root{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&root, rootId);
+
+    XmlHandle children{nullptr};
+    Require(_ZNK3sce3Xml3Dom4Node13getChildNodesEv(&children, &root) == &children, "Node::getChildNodes() returns result pointer");
+    Require(_ZNK3sce3Xml3Dom8NodeList11isAvailableEv(&children), "returned child list is available");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&children) == 2, "returned child list has two items");
+    XmlNode child0{};
+    XmlNode child1{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&child0, _ZNK3sce3Xml3Dom8NodeList4itemEj(&children, 0));
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&child1, _ZNK3sce3Xml3Dom8NodeList4itemEj(&children, 1));
+    Require(NodeName(&child0) == "first" && NodeName(&child1) == "second", "returned child list preserves document order");
+
+    XmlHandle attrs{nullptr};
+    Require(_ZNK3sce3Xml3Dom4Node13getAttributesEv(&attrs, &root) == &attrs, "Node::getAttributes() returns result pointer");
+    Require(_ZNK3sce3Xml3Dom8NodeList11isAvailableEv(&attrs), "returned attribute list is available");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&attrs) == 2, "returned attribute list has two items");
+    XmlNode attr0{};
+    XmlNode attr1{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&attr0, _ZNK3sce3Xml3Dom8NodeList4itemEj(&attrs, 0));
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&attr1, _ZNK3sce3Xml3Dom8NodeList4itemEj(&attrs, 1));
+    Require(NodeName(&attr0) == "a" && NodeValue(&attr0) == "1", "first attribute from by-value list");
+    Require(NodeName(&attr1) == "b" && NodeValue(&attr1) == "two", "second attribute from by-value list");
+
+    XmlHandle emptyChildren{nullptr};
+    _ZNK3sce3Xml3Dom4Node13getChildNodesEv(&emptyChildren, &child0);
+    Require(_ZNK3sce3Xml3Dom8NodeList11isAvailableEv(&emptyChildren) && _ZNK3sce3Xml3Dom8NodeList9getLengthEv(&emptyChildren) == 0, "empty element returns available empty child list");
+    XmlHandle emptyAttrs{nullptr};
+    _ZNK3sce3Xml3Dom4Node13getAttributesEv(&emptyAttrs, &child0);
+    Require(_ZNK3sce3Xml3Dom8NodeList11isAvailableEv(&emptyAttrs) && _ZNK3sce3Xml3Dom8NodeList9getLengthEv(&emptyAttrs) == 0, "attributeless element returns available empty attribute list");
+
+    XmlNode nullNode{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&nullNode, XmlNodeId{nullptr, nullptr, 0});
+    XmlHandle nullChildren{reinterpret_cast<void*>(0x1)};
+    _ZNK3sce3Xml3Dom4Node13getChildNodesEv(&nullChildren, &nullNode);
+    Require(nullChildren.impl == nullptr && !_ZNK3sce3Xml3Dom8NodeList11isAvailableEv(&nullChildren), "null node returns unavailable child list");
+    XmlHandle nullAttrs{reinterpret_cast<void*>(0x1)};
+    _ZNK3sce3Xml3Dom4Node13getAttributesEv(&nullAttrs, &nullNode);
+    Require(nullAttrs.impl == nullptr && !_ZNK3sce3Xml3Dom8NodeList11isAvailableEv(&nullAttrs), "null node returns unavailable attribute list");
+
+    bool threw = false;
+    try {
+        _ZNK3sce3Xml3Dom4Node13getChildNodesEv(nullptr, &root);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw, "getChildNodes() with null result throws");
+    threw = false;
+    try {
+        _ZNK3sce3Xml3Dom4Node13getAttributesEv(&attrs, nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw, "getAttributes() with null node throws");
+
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&emptyAttrs);
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&emptyChildren);
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&attrs);
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&children);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&nullNode);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&attr1);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&attr0);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&child1);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&child0);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&root);
+    _ZN3sce3Xml3Dom8Document9terminateEv(&doc);
+
+    XmlHandle wDoc{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&wDoc);
+    Require(_ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(&wDoc, &f.initializer) == 0, "init writable doc");
+    XmlNodeId wDocRoot{};
+    _ZNK3sce3Xml3Dom8Document10getDocRootEv(&wDocRoot, &wDoc);
+    const XmlString rn = MakeStr("wRoot");
+    const XmlString cn = MakeStr("wChild");
+    const XmlString ak = MakeStr("id");
+    const XmlString av = MakeStr("7");
+    XmlNodeId wRootId{};
+    _ZN3sce3Xml3Dom8Document15addElementChildENS1_6NodeIdEPKNS0_6StringEPKNS0_13AttributeListES6_(&wRootId, &wDoc, wDocRoot, &rn, nullptr, nullptr);
+    Require(_ZN3sce3Xml3Dom8Document12setAttributeENS1_6NodeIdEPKNS0_6StringES6_(&wDoc, wRootId, &ak, &av) == 0, "set writable attr");
+    XmlNodeId wChildId{};
+    _ZN3sce3Xml3Dom8Document15addElementChildENS1_6NodeIdEPKNS0_6StringEPKNS0_13AttributeListES6_(&wChildId, &wDoc, wRootId, &cn, nullptr, nullptr);
+    XmlNode wRoot{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&wRoot, wRootId);
+    XmlHandle wChildren{nullptr};
+    XmlHandle wAttrs{nullptr};
+    _ZNK3sce3Xml3Dom4Node13getChildNodesEv(&wChildren, &wRoot);
+    _ZNK3sce3Xml3Dom4Node13getAttributesEv(&wAttrs, &wRoot);
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&wChildren) == 1 && SameId(_ZNK3sce3Xml3Dom8NodeList4itemEj(&wChildren, 0), wChildId), "writable Node::getChildNodes()");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&wAttrs) == 1, "writable Node::getAttributes()");
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&wAttrs);
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&wChildren);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&wRoot);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&wDoc);
+}
+
 int main() {
     TestElement();
     TestUnavailable();
     TestNavigation();
     TestTraversalAndOwnerDocument();
     TestWritableNodeMutations();
+    TestNodeListByValue();
     std::puts("guest_xml_node: all checks passed");
     return 0;
 }

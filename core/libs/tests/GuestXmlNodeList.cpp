@@ -774,6 +774,54 @@ void TestAttachPostAllocateReadOnlyRollback() {
     ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList5clearEv(&rolledBack); }, "rolled-back block is unregistered from live blocks");
 }
 
+void TestFindByNodeId() {
+    Fixture f;
+    Require(f.Parse("<r><a/><b/><c/></r>") == 0, "parse for findItem(NodeId)");
+    XmlHandle doc{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&doc, &f.builder);
+    const XmlNodeId root = Root(&doc);
+    XmlNodeId a{};
+    XmlNodeId b{};
+    XmlNodeId c{};
+    _ZNK3sce3Xml3Dom8Document13getFirstChildENS1_6NodeIdE(&a, &doc, root);
+    _ZNK3sce3Xml3Dom8Document10getSiblingENS1_6NodeIdE(&b, &doc, a);
+    _ZNK3sce3Xml3Dom8Document10getSiblingENS1_6NodeIdE(&c, &doc, b);
+
+    XmlHandle uninit{nullptr};
+    _ZN3sce3Xml3Dom8NodeListC1Ev(&uninit);
+    Require(IsNull(_ZNK3sce3Xml3Dom8NodeList8findItemENS1_6NodeIdE(&uninit, a)), "findItem(NodeId) on uninitialized list returns null");
+
+    XmlHandle list{nullptr};
+    Require(Start(&list, &f.initializer) == 0, "list starts for findItem(NodeId)");
+    Require(IsNull(_ZNK3sce3Xml3Dom8NodeList8findItemENS1_6NodeIdE(&list, a)), "findItem(NodeId) on empty list returns null");
+    Require(_ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&list, a) == 0, "insert a");
+    Require(_ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&list, b) == 0, "insert b");
+    Require(_ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&list, a) == 0, "insert duplicate a");
+
+    errno = EINVAL;
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList8findItemENS1_6NodeIdE(&list, a), a), "findItem(NodeId) finds first item");
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList8findItemENS1_6NodeIdE(&list, b), b), "findItem(NodeId) finds second item");
+    Require(IsNull(_ZNK3sce3Xml3Dom8NodeList8findItemENS1_6NodeIdE(&list, c)), "findItem(NodeId) returns null when absent");
+    Require(IsNull(_ZNK3sce3Xml3Dom8NodeList8findItemENS1_6NodeIdE(&list, XmlNodeId{nullptr, nullptr, 0})), "findItem(NodeId) with null id returns null");
+    Require(IsNull(_ZNK3sce3Xml3Dom8NodeList8findItemENS1_6NodeIdE(&list, XmlNodeId{a.first, a.second, 1})), "findItem(NodeId) checks flag field");
+    Require(errno == EINVAL, "findItem(NodeId) preserves errno");
+
+    bool threwNull = false;
+    try {
+        _ZNK3sce3Xml3Dom8NodeList8findItemENS1_6NodeIdE(nullptr, a);
+    } catch (const std::invalid_argument&) {
+        threwNull = true;
+    }
+    Require(threwNull, "findItem(NodeId) on null handle throws invalid_argument");
+
+    alignas(void*) std::uint8_t fakeBlock[72]{};
+    XmlHandle fakeHandle{fakeBlock};
+    ExpectLogicError([&] { _ZNK3sce3Xml3Dom8NodeList8findItemENS1_6NodeIdE(&fakeHandle, a); }, "findItem(NodeId) rejects untrusted state pointer");
+
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&list);
+    _ZN3sce3Xml3Dom8Document9terminateEv(&doc);
+}
+
 }
 
 int main() {
@@ -787,5 +835,6 @@ int main() {
     TestInvalidStoredStatePointer();
     TestCopyOwnershipPreservesAliasedBlock();
     TestAttachPostAllocateReadOnlyRollback();
+    TestFindByNodeId();
     return 0;
 }

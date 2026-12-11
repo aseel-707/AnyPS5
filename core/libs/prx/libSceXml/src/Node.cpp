@@ -172,6 +172,36 @@ int NodeAttributes(const XmlNode* self, XmlHandle* list) {
     return FillNodeList(self, list, &GenerationAttributes);
 }
 
+XmlHandle* NodeGetChildNodesList(XmlHandle* result, const XmlNode* self) {
+    constexpr const char* fn = "sce::Xml::Dom::Node::getChildNodes";
+    if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
+    const XmlNode local = ReadGuestNode(self, fn);
+    Generation* generation = GenerationOf(&local);
+    if (generation == nullptr || generation->allocator == nullptr) {
+        const XmlHandle empty{nullptr};
+        if (!CopyOutGuest(result, empty)) throw std::logic_error(std::string(fn) + ": unwritable result");
+        return result;
+    }
+    const std::vector<XmlNodeId> items = CollectGenerationChildren(*generation, local.id);
+    NodeListCreateWithItems(result, generation->allocator, generation->userData, items, fn);
+    return result;
+}
+
+XmlHandle* NodeGetAttributesList(XmlHandle* result, const XmlNode* self) {
+    constexpr const char* fn = "sce::Xml::Dom::Node::getAttributes";
+    if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
+    const XmlNode local = ReadGuestNode(self, fn);
+    Generation* generation = GenerationOf(&local);
+    if (generation == nullptr || generation->allocator == nullptr) {
+        const XmlHandle empty{nullptr};
+        if (!CopyOutGuest(result, empty)) throw std::logic_error(std::string(fn) + ": unwritable result");
+        return result;
+    }
+    const std::vector<XmlNodeId> items = CollectGenerationAttributes(*generation, local.id);
+    NodeListCreateWithItems(result, generation->allocator, generation->userData, items, fn);
+    return result;
+}
+
 XmlNodeId* NodeAppendChild(XmlNodeId* result, XmlNode* self, XmlNodeId child) {
     constexpr const char* fn = "sce::Xml::Dom::Node::appendChild";
     if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
