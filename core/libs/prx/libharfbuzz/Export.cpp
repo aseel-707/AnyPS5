@@ -140,13 +140,20 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
 
     auto generic = guestFace.generic;
     if (!generic.data || generic.finalizer != FinalizeCachedFace) {
-        ForeignStreamInfo foreignStream{};
-        if (!isOwned && !ReadForeignStream(guestFace.stream, foreignStream)) GuestFault_nid_no_patch(__func__);
         const HostWriteGuard writeGuard(genericAddress, sizeof(generic));
         if (!writeGuard.writable) GuestFault_nid_no_patch(__func__);
         if (generic.finalizer) generic.finalizer(face);
-        hb_face_t* created = isOwned ? hb_ft_face_create(host, nullptr)
-                                     : CreateFaceFromForeignGuestFace(guestFace, foreignStream, face);
+        hb_face_t* created = nullptr;
+        if (isOwned) {
+            created = hb_ft_face_create(host, nullptr);
+        } else {
+            ForeignStreamInfo foreignStream{};
+            if (!GuestCopyInPreservingErrno(guestFace, face) ||
+                !ReadForeignStream(guestFace.stream, foreignStream)) {
+                GuestFault_nid_no_patch(__func__);
+            }
+            created = CreateFaceFromForeignGuestFace(guestFace, foreignStream, face);
+        }
         generic = {created, FinalizeCachedFace};
         if (!GuestCopyOutPreservingErrno(genericAddress, generic)) {
             hb_face_destroy(created);

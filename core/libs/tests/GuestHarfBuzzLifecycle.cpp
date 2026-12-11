@@ -433,6 +433,28 @@ static std::uint64_t APS5_VABI ReadNothing(FreeType::GuestStreamRec*, std::uint6
     return 0;
 }
 
+struct ForeignFinalizerMutation {
+    FreeType::GuestFaceRec* face;
+    FreeType::GuestStreamRec* stream;
+    std::uint8_t* replacementBase;
+    std::uint64_t replacementSize;
+    std::uint16_t replacementUpem;
+    std::int64_t replacementIndex;
+    unsigned calls = 0;
+};
+
+static void APS5_VABI MutateForeignFace(void* object) {
+    auto* face = static_cast<FreeType::GuestFaceRec*>(object);
+    auto& state = *static_cast<ForeignFinalizerMutation*>(face->generic.data);
+    Require(face == state.face && state.calls++ == 0);
+    state.stream->read = nullptr;
+    state.stream->base = state.replacementBase;
+    state.stream->size = state.replacementSize;
+    face->stream = state.stream;
+    face->units_per_EM = state.replacementUpem;
+    face->face_index = state.replacementIndex;
+}
+
 static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     constexpr auto tag = HB_TAG('T', 'E', 'S', 'T');
     const auto payload = FontFixture::Words({0, 0x1234, 0xFEFF});
@@ -524,6 +546,24 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     CheckData(foreignTable, reinterpret_cast<const char*>(payload.data()), payload.size());
     hb_blob_destroy(foreignTable);
     api.destroyFace(foreignFont);
+    foreign.generic.finalizer(&foreign);
+    foreign.generic = {};
+
+    stream.read = ReadNothing;
+    stream.base = unreadable;
+    stream.size = 0;
+    foreign.stream = nullptr;
+    foreign.units_per_EM = 1000;
+    foreign.face_index = 1;
+    ForeignFinalizerMutation mutation{&foreign, &stream, mutableBytes.data(), mutableBytes.size(), 2048, 0};
+    foreign.generic = {&mutation, MutateForeignFace};
+    auto* mutatedFont = api.cachedFace(&foreign);
+    Require(mutatedFont != nullptr && mutation.calls == 1 && foreign.generic.data == mutatedFont);
+    Require(hb_face_get_upem(mutatedFont) == 2048 && hb_face_get_index(mutatedFont) == 0 && hb_face_get_glyph_count(mutatedFont) == 3);
+    auto* mutatedTable = hb_face_reference_table(mutatedFont, tag);
+    CheckData(mutatedTable, reinterpret_cast<const char*>(payload.data()), payload.size());
+    hb_blob_destroy(mutatedTable);
+    api.destroyFace(mutatedFont);
     foreign.generic.finalizer(&foreign);
     foreign.generic = {};
 
