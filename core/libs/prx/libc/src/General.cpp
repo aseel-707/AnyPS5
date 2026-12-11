@@ -427,10 +427,6 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, bool mo
         break;
     }
     for (auto& character : text) if (character == '\\') character = '/';
-#ifdef _WIN32
-    // Preserve the existing ability to pass explicit native drive paths.
-    if (std::filesystem::path input(text); input.has_root_name()) return module ? PathOrRelinkedModule(input) : input;
-#endif
     if (text.empty() || text.front() != '/') text = state.current.lexically_relative(state.root).generic_string() + "/" + text;
     std::vector<std::string> names;
     bool trailing = true;
