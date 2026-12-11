@@ -1,10 +1,13 @@
 #include "prx/libSceLoginMgrServer/libSceLoginMgrServer.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 #ifdef _WIN32
@@ -136,6 +139,58 @@ void CheckUninitializedExports() {
     }
 }
 
+void RequireNotImplemented(int (APS5_VABI* fn)(), const char* expectedName) {
+    const std::uint64_t callsBefore = NotImplementedCalls_nid_no_patch();
+    bool threw = false;
+    try {
+        (void)fn();
+    } catch (const std::runtime_error& error) {
+        threw = true;
+        const std::string message = error.what();
+        Require(message.find(expectedName) != std::string::npos);
+        Require(message.find("not implemented") != std::string::npos);
+    }
+    Require(threw);
+    Require(NotImplementedCalls_nid_no_patch() == callsBefore + 1);
+}
+
+void CheckInitializedDeferredExports() {
+    RequireNotImplemented(sceLoginMgrServerCheckSafetyNoticeShown, "sceLoginMgrServerCheckSafetyNoticeShown");
+    RequireNotImplemented(sceLoginMgrServerClearMorpheusRequiredUserId, "sceLoginMgrServerClearMorpheusRequiredUserId");
+    RequireNotImplemented(sceLoginMgrServerConvertToUserId, "sceLoginMgrServerConvertToUserId");
+    RequireNotImplemented(sceLoginMgrServerCreateUser, "sceLoginMgrServerCreateUser");
+    RequireNotImplemented(sceLoginMgrServerDestroyUser, "sceLoginMgrServerDestroyUser");
+    RequireNotImplemented(sceLoginMgrServerDialogGetAppId, "sceLoginMgrServerDialogGetAppId");
+    RequireNotImplemented(sceLoginMgrServerDialogGetOpenParam, "sceLoginMgrServerDialogGetOpenParam");
+    RequireNotImplemented(sceLoginMgrServerDialogNotifyCloseFinished, "sceLoginMgrServerDialogNotifyCloseFinished");
+    RequireNotImplemented(sceLoginMgrServerDialogNotifyOpenFinished, "sceLoginMgrServerDialogNotifyOpenFinished");
+    RequireNotImplemented(sceLoginMgrServerDialogSetResult, "sceLoginMgrServerDialogSetResult");
+    RequireNotImplemented(sceLoginMgrServerGetLogoutInfo, "sceLoginMgrServerGetLogoutInfo");
+    RequireNotImplemented(sceLoginMgrServerGetMorpheusRequiredUserId, "sceLoginMgrServerGetMorpheusRequiredUserId");
+    RequireNotImplemented(sceLoginMgrServerGetSharePlayAllowPadOperation, "sceLoginMgrServerGetSharePlayAllowPadOperation");
+    RequireNotImplemented(sceLoginMgrServerInitializeSharePlayAllowPadOperation, "sceLoginMgrServerInitializeSharePlayAllowPadOperation");
+    RequireNotImplemented(sceLoginMgrServerLoginServiceGetRequestParam, "sceLoginMgrServerLoginServiceGetRequestParam");
+    RequireNotImplemented(sceLoginMgrServerLoginServiceNotifyRequestFinished, "sceLoginMgrServerLoginServiceNotifyRequestFinished");
+    RequireNotImplemented(sceLoginMgrServerNotifyEasySignInFinished, "sceLoginMgrServerNotifyEasySignInFinished");
+    RequireNotImplemented(sceLoginMgrServerNotifyEasySignInUserCode, "sceLoginMgrServerNotifyEasySignInUserCode");
+    RequireNotImplemented(sceLoginMgrServerNotifyHmdConnectInfo, "sceLoginMgrServerNotifyHmdConnectInfo");
+    RequireNotImplemented(sceLoginMgrServerNotifySafetyNoticeShown, "sceLoginMgrServerNotifySafetyNoticeShown");
+    RequireNotImplemented(sceLoginMgrServerNotifyShellUIState, "sceLoginMgrServerNotifyShellUIState");
+    RequireNotImplemented(sceLoginMgrServerSetLoginFlag, "sceLoginMgrServerSetLoginFlag");
+    RequireNotImplemented(sceLoginMgrServerSetMorpheusAssignEnabledFlag, "sceLoginMgrServerSetMorpheusAssignEnabledFlag");
+    RequireNotImplemented(sceLoginMgrServerSetMorpheusRequiredUserId, "sceLoginMgrServerSetMorpheusRequiredUserId");
+    RequireNotImplemented(sceLoginMgrServerSetSharePlayMode, "sceLoginMgrServerSetSharePlayMode");
+    RequireNotImplemented(sceLoginMgrServerSetUserStatus, "sceLoginMgrServerSetUserStatus");
+    RequireNotImplemented(sceLoginMgrServerUpdateUserIdRalatedToPadUniqueId, "sceLoginMgrServerUpdateUserIdRalatedToPadUniqueId");
+    RequireNotImplemented(sceLoginMgrServerNotifySafetyNoticeShownForGen2Vr, "sceLoginMgrServerNotifySafetyNoticeShownForGen2Vr");
+    RequireNotImplemented(sceLoginMgrServerCheckSafetyNoticeShownForGen2Vr, "sceLoginMgrServerCheckSafetyNoticeShownForGen2Vr");
+    RequireNotImplemented(libSceLoginMgrServerUnknown_GzbYqYyRTBg_nid_no_patch, "libSceLoginMgrServerUnknown_GzbYqYyRTBg_nid_no_patch");
+    RequireNotImplemented(libSceLoginMgrServerUnknown_M1h7vFE7Hm0_nid_no_patch, "libSceLoginMgrServerUnknown_M1h7vFE7Hm0_nid_no_patch");
+    RequireNotImplemented(libSceLoginMgrServerUnknown_NvO5e_minus_NOkXU_nid_no_patch, "libSceLoginMgrServerUnknown_NvO5e_minus_NOkXU_nid_no_patch");
+    RequireNotImplemented(libSceLoginMgrServerUnknown_T7HQTX_minus_ylss_nid_no_patch, "libSceLoginMgrServerUnknown_T7HQTX_minus_ylss_nid_no_patch");
+    RequireNotImplemented(libSceLoginMgrServerUnknown_uD_minus_Sde_plus_R4D8_nid_no_patch, "libSceLoginMgrServerUnknown_uD_minus_Sde_plus_R4D8_nid_no_patch");
+}
+
 void CheckConcurrentAccess() {
     std::atomic<bool> stop{false};
     std::thread reader([&] {
@@ -166,12 +221,15 @@ int main() {
     Require(sceLoginMgrServerInitialize() == 0);
     Require(sceLoginMgrServerInitialize() == kErrAlreadyInitialized);
     CheckIsRequestedCdlgClose(readOnlyPage);
+    CheckInitializedDeferredExports();
 
     Require(sceLoginMgrServerTerminate() == 0);
     Require(sceLoginMgrServerTerminate() == kErrNotInitialized);
     CheckIsRequestedCdlgClose(readOnlyPage);
+    CheckUninitializedExports();
 
     Require(sceLoginMgrServerInitialize() == 0);
+    CheckInitializedDeferredExports();
     Require(sceLoginMgrServerTerminate() == 0);
     CheckUninitializedExports();
 
