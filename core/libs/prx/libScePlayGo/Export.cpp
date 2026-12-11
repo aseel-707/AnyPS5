@@ -5,6 +5,7 @@
 #include <charconv>
 #include <mutex>
 #include "SceTypes.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -441,10 +442,11 @@ int APS5_VABI scePlayGoSnapshot(int handle, const char* filename) {
     if (copyError == 12) return SCE_PLAYGO_ERROR_NOMEM;
     if (copyError != 0 || guestPath.empty()) return SCE_PLAYGO_ERROR_INVALID_ARGUMENT;
     std::filesystem::path resolved;
-    const int resolveError = ResolvePathInDirectoryError_nid_no_patch(nullptr, guestPath.c_str(), resolved);
+    const int resolveError = ResolvePathInDirectoryError_nid_no_patch(nullptr, guestPath.c_str(), resolved, false, true);
     if (resolveError == 12) return SCE_PLAYGO_ERROR_NOMEM;
     if (resolveError == 14) return SCE_PLAYGO_ERROR_BAD_POINTER;
     if (resolveError != 0) return SCE_PLAYGO_ERROR_EIO;
+    if (AppArchiveOnly_nid_no_patch(resolved) || AppArchiveCreateError_nid_no_patch(resolved) != 0) return SCE_PLAYGO_ERROR_EIO;
     std::error_code statusError;
     if (std::filesystem::is_directory(resolved, statusError)) return SCE_PLAYGO_ERROR_INVALID_ARGUMENT;
     bool initialized = false;
@@ -459,6 +461,7 @@ int APS5_VABI scePlayGoSnapshot(int handle, const char* filename) {
     const auto& chunks = Chunks();
     std::ofstream output(resolved, std::ios::binary | std::ios::trunc);
     if (!output) return SCE_PLAYGO_ERROR_EIO;
+    RecordWrittenPath_nid_no_patch(resolved);
     output << "handle=" << handle << '\n'
            << "initialized=" << (initialized ? 1 : 0) << '\n'
            << "install_speed=" << installSpeed << '\n'
@@ -473,8 +476,8 @@ int APS5_VABI scePlayGoSnapshot(int handle, const char* filename) {
         output << "chunk=" << id << " locus=" << static_cast<int>(PLAYGO_LOCUS_LOCAL_FAST) << " progress=1/1\n";
     }
     output.flush();
+    output.close();
     if (!output.good()) return SCE_PLAYGO_ERROR_EIO;
-    RecordWrittenPath_nid_no_patch(resolved);
     return 0;
 }
 

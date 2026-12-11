@@ -1,8 +1,11 @@
 #include "prx/libScePlayGo/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/AppArchiveFixture.hpp"
 #include "tests/CommandLineArgument.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -377,6 +380,13 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     Require(scePlayGoSnapshot(handle, "/app0/snapshot.txt") == 0);
     Require(errno == 71);
     {
+        const auto written = WrittenPaths_nid_no_patch();
+        const auto expectedPath = std::filesystem::weakly_canonical(root / "app0" / "snapshot.txt");
+        Require(std::any_of(written.begin(), written.end(), [&](const std::filesystem::path& path) {
+            return std::filesystem::weakly_canonical(path) == expectedPath;
+        }));
+    }
+    {
         std::ifstream snapshotFile(root / "app0" / "snapshot.txt", std::ios::binary);
         Require(snapshotFile.good());
         const std::string content((std::istreambuf_iterator<char>(snapshotFile)), std::istreambuf_iterator<char>());
@@ -605,6 +615,31 @@ static int CheckChunkdefsRejected(const std::filesystem::path& root) {
     return 0;
 }
 
+static int CheckArchiveOnlySnapshot(const std::filesystem::path& root) {
+    constexpr int ioError = static_cast<int>(0x80B20011);
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {{"data.bin", {'a', 'b', 'c'}}, {"archived_dir/file.bin", {'x'}}});
+    std::filesystem::current_path(root);
+    PlayGoInitParams init{};
+    int handle = -1;
+    Require(scePlayGoInitialize(&init) == 0);
+    Require(scePlayGoOpen(&handle, nullptr) == 0);
+    errno = 71;
+    Require(scePlayGoSnapshot(handle, "/app0/data.bin") == ioError);
+    Require(errno == 71);
+    Require(!std::filesystem::exists(root / "app0" / "data.bin"));
+    errno = 71;
+    Require(scePlayGoSnapshot(handle, "/app0/archived_dir") == ioError);
+    Require(errno == 71);
+    errno = 71;
+    Require(scePlayGoSnapshot(handle, "/app0/archived_dir/snapshot.txt") == ioError);
+    Require(errno == 71);
+    Require(!std::filesystem::exists(root / "app0" / "archived_dir" / "snapshot.txt"));
+    Require(scePlayGoSnapshot(handle, "/app0/host_snapshot.txt") == 0);
+    Require(std::filesystem::exists(root / "app0" / "host_snapshot.txt"));
+    Require(scePlayGoClose(handle) == 0);
+    return 0;
+}
+
 static void RunLayout(const std::filesystem::path& self, const char* mode, std::initializer_list<std::pair<const char*, std::string>> files) {
     auto root = std::filesystem::temp_directory_path() / ("guest_playgo_" + std::to_string(std::random_device{}()));
     root += u8"_\u00e9\u6e2c";
@@ -654,6 +689,7 @@ int main(int argc, char** argv) {
         if (mode == "--invalid-chunk-table") return CheckRejectedLayout(ArgumentPath(argv, 2), "playgo-chunk.dat");
         if (mode == "--chunkdefs") return CheckChunkdefs(ArgumentPath(argv, 2));
         if (mode == "--chunkdefs-range" || mode == "--chunkdefs-overflow" || mode == "--chunkdefs-malformed") return CheckChunkdefsRejected(ArgumentPath(argv, 2));
+        if (mode == "--archive-only-snapshot") return CheckArchiveOnlySnapshot(ArgumentPath(argv, 2));
     }
     RunLayout(ArgumentPath(argv, 0), "--no-file", {});
     RunLayout(ArgumentPath(argv, 0), "--no-file-installed", {});
@@ -709,5 +745,6 @@ int main(int argc, char** argv) {
     RunLayout(ArgumentPath(argv, 0), "--chunkdefs-range", {{"playgo-chunkdefs.xml", "<chunkdefs><chunk id=\"65537\"/></chunkdefs>"}});
     RunLayout(ArgumentPath(argv, 0), "--chunkdefs-overflow", {{"playgo-chunkdefs.xml", "<chunkdefs><chunk id=\"4294967296\"/></chunkdefs>"}});
     RunLayout(ArgumentPath(argv, 0), "--chunkdefs-malformed", {{"playgo-chunkdefs.xml", "<chunkdefs><chunk id='1'></chunkdefs>"}});
+    RunLayout(ArgumentPath(argv, 0), "--archive-only-snapshot", {});
     return 0;
 }
