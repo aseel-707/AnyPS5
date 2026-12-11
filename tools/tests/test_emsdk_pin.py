@@ -3,7 +3,11 @@ import unittest
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-WORKFLOWS = (".github/workflows/release.yml", ".github/workflows/emscripten-libraries.yml")
+WORKFLOWS = (
+    ".github/workflows/release.yml",
+    ".github/workflows/emscripten-libraries.yml",
+    ".github/workflows/web-tests.yml",
+)
 CLONE = re.compile(r"git clone --depth 1 --branch (\S+) https://github.com/emscripten-core/emsdk\.git")
 INSTALL = re.compile(r'"\$RUNNER_TEMP/emsdk/emsdk" (?:install|activate) (\S+)')
 CACHE_KEY = re.compile(r"key:\s*emsdk-\$\{\{\s*runner\.os\s*\}\}-(\S+)")
