@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -43,7 +44,7 @@ namespace GuestAllocations {
 namespace {
 
 struct Registry {
-    std::mutex mutex;
+    std::shared_mutex mutex;
     std::map<std::uint64_t, std::shared_ptr<const Range>> ranges;
     bool mainImageRegistered = false;
     std::map<std::uintptr_t, std::uintptr_t> registeredImages;
@@ -163,7 +164,7 @@ void require(bool condition, const char* reason) {
 // invalidator once the generation has moved on, so a cache that observed the old state meanwhile
 // notices either way.
 struct MutationState {
-    std::unique_lock<std::mutex> lock;
+    std::unique_lock<std::shared_mutex> lock;
     std::vector<std::pair<std::uintptr_t, std::size_t>> changed;
     std::vector<std::pair<std::uintptr_t, std::size_t>> gpuMapped;
     std::vector<std::pair<std::uintptr_t, std::size_t>> unpinned;
@@ -230,7 +231,7 @@ bool backWritableImageAnonymously() {
 }
 
 void* GuestAllocationsBegin_nid_postfix() {
-    auto* state = new MutationState{std::unique_lock<std::mutex>(registry().mutex), {}};
+    auto* state = new MutationState{std::unique_lock<std::shared_mutex>(registry().mutex), {}};
     registry().readableLease.reset();
     registry().allLease.reset();
     return state;
@@ -751,7 +752,7 @@ Range GuestAllocationsFind_nid_postfix(void*, const void* pointer) {
 }
 
 std::size_t GuestAllocationsUsableSize_nid_no_patch(const void* pointer) {
-    std::lock_guard lock(registry().mutex);
+    std::shared_lock lock(registry().mutex);
     return GuestAllocationsFind_nid_postfix(nullptr, pointer).bytes;
 }
 
@@ -896,7 +897,11 @@ bool GuestAllocationsUnmapObservedForTest_nid_postfix() {
 }
 
 Lease GuestAllocationsAcquire_nid_postfix() {
-    std::lock_guard lock(registry().mutex);
+    {
+        std::shared_lock lock(registry().mutex);
+        if (auto shared = registry().readableLease) return Lease(std::move(shared));
+    }
+    std::unique_lock lock(registry().mutex);
     if (auto shared = registry().readableLease) return Lease(std::move(shared));
     auto ranges = std::make_shared<Lease::Ranges>();
     ranges->reserve(registry().ranges.size());
@@ -908,7 +913,7 @@ Lease GuestAllocationsAcquire_nid_postfix() {
 }
 
 Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
-    std::lock_guard lock(registry().mutex);
+    std::shared_lock lock(registry().mutex);
     auto& registered = registry().ranges;
     std::vector<decltype(registered.begin())> targets;
     targets.reserve(mapped.size());
@@ -944,7 +949,13 @@ Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
 }
 
 Lease GuestAllocationsAcquireRegistered_nid_postfix() {
-    std::lock_guard lock(registry().mutex);
+    {
+        std::shared_lock lock(registry().mutex);
+        if (registry().retiring.empty()) {
+            if (auto shared = registry().readableLease) return Lease(std::move(shared));
+        }
+    }
+    std::unique_lock lock(registry().mutex);
     if (registry().retiring.empty()) {
         if (auto shared = registry().readableLease) return Lease(std::move(shared));
     }
@@ -957,17 +968,21 @@ Lease GuestAllocationsAcquireRegistered_nid_postfix() {
 }
 
 void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std::size_t count, std::shared_ptr<const Range>* ranges) {
-    std::lock_guard lock(registry().mutex);
+    std::shared_lock lock(registry().mutex);
     for (std::size_t index = 0; index < count; ++index) ranges[index] = lookupLocked(addresses[index], false);
 }
 
 std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t address, bool next) {
-    std::lock_guard lock(registry().mutex);
+    std::shared_lock lock(registry().mutex);
     return lookupLocked(address, next);
 }
 
 Lease GuestAllocationsAcquireAll_nid_postfix() {
-    std::lock_guard lock(registry().mutex);
+    {
+        std::shared_lock lock(registry().mutex);
+        if (auto shared = registry().allLease) return Lease(std::move(shared));
+    }
+    std::unique_lock lock(registry().mutex);
     if (auto shared = registry().allLease) return Lease(std::move(shared));
     auto ranges = std::make_shared<Lease::Ranges>();
     ranges->reserve(registry().ranges.size());

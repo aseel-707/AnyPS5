@@ -76,32 +76,55 @@ public:
         if (total > MaximumSmallBytes) {
             blockBytes = alignUp(total, LargeGranuleBytes);
             if (void* cached = _large.Take(blockBytes)) return cached;
-            void* raw = arenaAllocate(blockBytes, PageBytes);
-            commit(raw, blockBytes);
-            grow(usage().system, usage().maxSystem, blockBytes);
-            return raw;
+            return allocateSpan(blockBytes);
         }
         auto& sizeClass = _classes[classIndex(total)];
         blockBytes = sizeClass.bytes;
-        std::lock_guard lock(sizeClass.lock);
+        std::unique_lock lock(sizeClass.lock);
         if (sizeClass.freeList) {
             void* block = sizeClass.freeList;
             sizeClass.freeList = *static_cast<void**>(block);
             return block;
         }
         if (sizeClass.bump == nullptr || sizeClass.bytes > static_cast<std::size_t>(sizeClass.bumpEnd - sizeClass.bump)) {
-            auto* span = static_cast<std::uint8_t*>(arenaAllocate(SpanBytes, PageBytes));
-            commit(span, SpanBytes);
-            grow(usage().system, usage().maxSystem, SpanBytes);
-            sizeClass.bump = span;
-            sizeClass.bumpEnd = span + SpanBytes;
+            lock.unlock();
+            auto* span = static_cast<std::uint8_t*>(allocateSpan(SpanBytes));
+            lock.lock();
+            if (sizeClass.bump == nullptr || sizeClass.bytes > static_cast<std::size_t>(sizeClass.bumpEnd - sizeClass.bump)) {
+                sizeClass.bump = span;
+                sizeClass.bumpEnd = span + SpanBytes;
+            } else {
+                void* block = span;
+                for (std::uint8_t* cursor = span + sizeClass.bytes; cursor + sizeClass.bytes <= span + SpanBytes; cursor += sizeClass.bytes) {
+                    *reinterpret_cast<void**>(cursor) = sizeClass.freeList;
+                    sizeClass.freeList = cursor;
+                }
+                return block;
+            }
         }
         void* block = sizeClass.bump;
         sizeClass.bump += sizeClass.bytes;
         return block;
     }
 
-    std::size_t BlockBytesFor(std::size_t total) const {
+    void* AllocateDirect(std::size_t total, std::size_t& blockBytes) {
+        if (total > std::numeric_limits<std::size_t>::max() - (PageBytes - 1))
+            throw std::length_error("guest heap allocation overflow");
+        blockBytes = alignUp(total, PageBytes);
+        void* raw = arenaAllocate(blockBytes, PageBytes);
+        commit(raw, blockBytes);
+        grow(usage().system, usage().maxSystem, blockBytes);
+        return raw;
+    }
+
+    void FreeDirect(void* raw, std::size_t blockBytes) {
+        GuestArena::GuestArenaReset_nid_postfix(raw, blockBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(raw, blockBytes);
+        shrink(usage().system, blockBytes);
+    }
+
+    std::size_t BlockBytesFor(std::size_t total, bool direct) const {
+        if (direct) return alignUp(total, PageBytes);
         if (total > MaximumSmallBytes) return alignUp(total, LargeGranuleBytes);
         return _classes[classIndex(total)].bytes;
     }
@@ -118,7 +141,7 @@ public:
     }
 
 private:
-    struct SizeClass {
+    struct alignas(64) SizeClass {
         std::mutex lock;
         std::size_t bytes = 0;
         void* freeList = nullptr;
@@ -163,6 +186,20 @@ private:
         }
     }
 
+    static void* allocateSpan(std::size_t bytes) {
+        void* raw = arenaAllocate(bytes, PageBytes);
+        commit(raw, bytes);
+        try {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(raw, bytes, true, true, false);
+        } catch (...) {
+            abandon(raw, bytes);
+            throw;
+        }
+        grow(usage().system, usage().maxSystem, bytes);
+        return raw;
+    }
+
     static void abandon(void* pointer, std::size_t bytes) {
         GuestArena::GuestArenaReset_nid_postfix(pointer, bytes);
         GuestArena::GuestArenaRelease_nid_postfix(pointer, bytes);
@@ -180,12 +217,6 @@ private:
 #endif
     }
 
-    // Freed large blocks stay committed and are handed out again for the same block size: the game
-    // frees and re-allocates hundreds of MB of temporary buffers every frame, and decommitting each
-    // one made every re-touch a demand-zero page fault plus a TLB shootdown across every thread
-    // (over 100K faults per second, a third of the main thread's time in the kernel). The cache is
-    // bounded (APS5_HEAP_CACHE_MIB, default 4096); past the budget the oldest blocks are decommitted
-    // and released, which is also the only time the GPU driver's page cache needs invalidating.
     class LargeCache {
     public:
         void* Take(std::size_t bytes) {
@@ -197,28 +228,39 @@ private:
             void* raw = entry->raw;
             _cachedBytes -= entry->bytes;
             _order.erase(entry);
+            if (found->second.empty()) _bySize.erase(found);
             return raw;
         }
 
         void Put(void* raw, std::size_t bytes) {
-            std::lock_guard lock(_lock);
-            _order.push_back({raw, bytes});
-            _bySize[bytes].push_back(std::prev(_order.end()));
-            _cachedBytes += bytes;
-            while (_cachedBytes > budget() && !_order.empty()) {
-                const auto oldest = _order.front();
-                auto& same = _bySize[oldest.bytes];
-                same.erase(std::find(same.begin(), same.end(), _order.begin()));
-                _order.pop_front();
-                _cachedBytes -= oldest.bytes;
-                release(oldest.raw, oldest.bytes);
+            std::vector<std::pair<void*, std::size_t>> evicted;
+            {
+                std::lock_guard lock(_lock);
+                auto& same = _bySize[bytes];
+                _order.push_back({raw, bytes, same.size()});
+                same.push_back(std::prev(_order.end()));
+                _cachedBytes += bytes;
+                while (_cachedBytes > budget() && !_order.empty()) {
+                    const auto oldest = _order.front();
+                    auto& bucket = _bySize[oldest.bytes];
+                    const auto last = bucket.back();
+                    bucket[oldest.slot] = last;
+                    last->slot = oldest.slot;
+                    bucket.pop_back();
+                    if (bucket.empty()) _bySize.erase(oldest.bytes);
+                    _order.pop_front();
+                    _cachedBytes -= oldest.bytes;
+                    evicted.emplace_back(oldest.raw, oldest.bytes);
+                }
             }
+            for (const auto& [evictedRaw, evictedBytes] : evicted) release(evictedRaw, evictedBytes);
         }
 
     private:
         struct Entry {
             void* raw;
             std::size_t bytes;
+            std::size_t slot;
         };
 
         static std::size_t budget() {
@@ -230,8 +272,12 @@ private:
         }
 
         static void release(void* raw, std::size_t bytes) {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.RequireUnpinned(raw, bytes);
+                mutation.Remove(raw);
+            }
             GuestArena::GuestArenaReset_nid_postfix(raw, bytes);
-            GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(raw), bytes);
             GuestArena::GuestArenaRelease_nid_postfix(raw, bytes);
             shrink(usage().system, bytes);
         }
@@ -246,8 +292,10 @@ private:
     LargeCache _large;
 };
 
-void* rawAllocate(std::size_t total, std::size_t& blockBytes) {
-    if (GuestArena::GuestArenaAvailable_nid_postfix()) return ArenaHeap::Get().Allocate(total, blockBytes);
+void* rawAllocate(std::size_t total, std::size_t& blockBytes, bool direct, bool arenaBacked) {
+    if (arenaBacked) {
+        return direct ? ArenaHeap::Get().AllocateDirect(total, blockBytes) : ArenaHeap::Get().Allocate(total, blockBytes);
+    }
     blockBytes = total;
     void* raw = std::malloc(total);
     if (raw == nullptr) throw std::bad_alloc();
@@ -255,9 +303,10 @@ void* rawAllocate(std::size_t total, std::size_t& blockBytes) {
     return raw;
 }
 
-void rawFree(void* raw, std::size_t blockBytes) {
-    if (GuestArena::GuestArenaAvailable_nid_postfix()) {
-        ArenaHeap::Get().Free(raw, blockBytes);
+void rawFree(void* raw, std::size_t blockBytes, bool direct, bool arenaBacked) {
+    if (arenaBacked) {
+        if (direct) ArenaHeap::Get().FreeDirect(raw, blockBytes);
+        else ArenaHeap::Get().Free(raw, blockBytes);
     } else {
         std::free(raw);
         shrink(usage().system, blockBytes);
@@ -266,61 +315,99 @@ void rawFree(void* raw, std::size_t blockBytes) {
 
 struct Block {
     void* raw;
-    std::size_t bytes;
+    std::size_t blockBytes;
+    std::size_t requestedBytes;
+    bool gpu;
+    bool directRegistered;
+    bool arenaBacked;
 };
 
-std::unordered_map<const void*, Block>& blocks() {
-    static auto* value = new std::unordered_map<const void*, Block>;
-    return *value;
-}
+class BlockTable {
+public:
+    static constexpr std::size_t ShardCount = 64;
 
-Block validatedBlock(const void* pointer, std::size_t bytes) {
-    const auto found = blocks().find(pointer);
-    if (found == blocks().end()) throw std::runtime_error("guest heap allocation metadata is missing");
+    struct alignas(64) Shard {
+        std::mutex lock;
+        std::unordered_map<const void*, Block> entries;
+    };
+
+    static BlockTable& Get() {
+        static auto* value = new BlockTable;
+        return *value;
+    }
+
+    Shard& ShardFor(const void* pointer) {
+        return _shards[shardIndex(pointer)];
+    }
+
+private:
+    static std::size_t shardIndex(const void* pointer) noexcept {
+        auto value = reinterpret_cast<std::uintptr_t>(pointer);
+        value >>= 5;
+        value ^= value >> 16;
+        value *= 0x45d9f3bu;
+        value ^= value >> 16;
+        return static_cast<std::size_t>(value) & (ShardCount - 1);
+    }
+
+    std::array<Shard, ShardCount> _shards;
+};
+
+Block validatedBlockLocked(const BlockTable::Shard& shard, const void* pointer) {
+    const auto found = shard.entries.find(pointer);
+    if (found == shard.entries.end()) throw std::runtime_error("guest heap allocation metadata is missing");
     const auto block = found->second;
-    if (reinterpret_cast<void* const*>(pointer)[-2] != block.raw || reinterpret_cast<const std::size_t*>(pointer)[-1] != block.bytes)
+    if (reinterpret_cast<void* const*>(pointer)[-2] != block.raw || reinterpret_cast<const std::size_t*>(pointer)[-1] != block.blockBytes)
         throw std::runtime_error("guest heap block header differs from allocation metadata");
     const auto offset = reinterpret_cast<std::uintptr_t>(pointer) - reinterpret_cast<std::uintptr_t>(block.raw);
-    if (offset > block.bytes || bytes > block.bytes - offset)
+    if (offset > block.blockBytes || block.requestedBytes > block.blockBytes - offset)
         throw std::runtime_error("guest heap allocation exceeds its block");
     return block;
 }
 
-void* allocate(GuestAllocations::Mutation& mutation, std::size_t alignment, std::size_t bytes, bool gpu) {
+void* allocate(GuestAllocations::Mutation* activeMutation, std::size_t alignment, std::size_t bytes, bool gpu) {
     if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest heap alignment");
     alignment = std::max(alignment, MinimumAlignment);
     const std::size_t padding = alignment > RawAlignment ? alignment : 0;
     if (bytes > std::numeric_limits<std::size_t>::max() - HeaderBytes - padding) throw std::length_error("guest heap allocation overflow");
+    const bool arenaBacked = GuestArena::GuestArenaAvailable_nid_postfix();
+    const bool directRegistered = gpu || !arenaBacked;
     std::size_t blockBytes = 0;
-    void* raw = rawAllocate(bytes + HeaderBytes + padding, blockBytes);
+    void* raw = rawAllocate(bytes + HeaderBytes + padding, blockBytes, directRegistered, arenaBacked);
     const auto address = alignUp(reinterpret_cast<std::uintptr_t>(raw) + HeaderBytes, alignment);
     auto* pointer = reinterpret_cast<void*>(address);
     reinterpret_cast<void**>(pointer)[-2] = raw;
     reinterpret_cast<std::size_t*>(pointer)[-1] = blockBytes;
+    auto& shard = BlockTable::Get().ShardFor(pointer);
     try {
-        blocks().emplace(pointer, Block{raw, blockBytes});
-        try {
-            mutation.Add(pointer, bytes, true, true, gpu);
-        } catch (...) {
-            blocks().erase(pointer);
-            throw;
+        {
+            std::lock_guard lock(shard.lock);
+            shard.entries.emplace(pointer, Block{raw, blockBytes, bytes, gpu, directRegistered, arenaBacked});
+        }
+        if (directRegistered) {
+            try {
+                if (activeMutation != nullptr) {
+                    activeMutation->Add(pointer, bytes, true, true, gpu);
+                } else {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Add(pointer, bytes, true, true, gpu);
+                }
+            } catch (...) {
+                std::lock_guard lock(shard.lock);
+                shard.entries.erase(pointer);
+                throw;
+            }
         }
     } catch (...) {
-        rawFree(raw, blockBytes);
+        rawFree(raw, blockBytes, directRegistered, arenaBacked);
         throw;
     }
     grow(usage().inUse, usage().maxInUse, blockBytes);
     return pointer;
 }
 
-void* emptyInPlace(GuestAllocations::Mutation& mutation, void* pointer, bool gpu) {
-    mutation.Remove(pointer);
-    mutation.Add(pointer, 0, true, true, gpu);
-    return pointer;
-}
-
 std::size_t ownedBytes(const void* pointer, const Block& block) {
-    return reinterpret_cast<std::uintptr_t>(block.raw) + block.bytes - reinterpret_cast<std::uintptr_t>(pointer);
+    return reinterpret_cast<std::uintptr_t>(block.raw) + block.blockBytes - reinterpret_cast<std::uintptr_t>(pointer);
 }
 
 bool keepsBlockSize(const Block& block, const void* pointer, std::size_t alignment, std::size_t bytes) {
@@ -329,94 +416,206 @@ bool keepsBlockSize(const Block& block, const void* pointer, std::size_t alignme
     const std::size_t padding = alignment > RawAlignment ? alignment : 0;
     if (bytes > std::numeric_limits<std::size_t>::max() - HeaderBytes - padding - LargeGranuleBytes) return false;
     const auto total = bytes + HeaderBytes + padding;
-    const auto freshBlockBytes = GuestArena::GuestArenaAvailable_nid_postfix() ? ArenaHeap::Get().BlockBytesFor(total) : total;
-    return freshBlockBytes == block.bytes && bytes <= ownedBytes(pointer, block);
+    const auto freshBlockBytes = block.arenaBacked ? ArenaHeap::Get().BlockBytesFor(total, block.directRegistered) : total;
+    return freshBlockBytes == block.blockBytes && bytes <= ownedBytes(pointer, block);
 }
 
-void* resizeInPlace(GuestAllocations::Mutation& mutation, void* pointer, std::size_t bytes, bool gpu) {
+void* resizeDirectInPlace(GuestAllocations::Mutation& mutation, void* pointer, std::size_t bytes, bool gpu) {
     mutation.Remove(pointer);
     mutation.Add(pointer, bytes, true, true, gpu);
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    std::lock_guard lock(shard.lock);
+    shard.entries.at(pointer).requestedBytes = bytes;
     return pointer;
 }
 
-void free(GuestAllocations::Mutation& mutation, void* pointer, std::size_t bytes) {
-    const auto block = validatedBlock(pointer, bytes);
+Block eraseDirectBlock(GuestAllocations::Mutation& mutation, void* pointer) {
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    Block block{};
+    {
+        std::lock_guard lock(shard.lock);
+        block = validatedBlockLocked(shard, pointer);
+    }
     mutation.Remove(pointer);
-    blocks().erase(pointer);
-    shrink(usage().inUse, block.bytes);
-    rawFree(block.raw, block.bytes);
+    {
+        std::lock_guard lock(shard.lock);
+        shard.entries.erase(pointer);
+    }
+    shrink(usage().inUse, block.blockBytes);
+    return block;
 }
 
 }
 
 void* GuestHeapAllocate_nid_postfix(std::size_t bytes) {
-    GuestAllocations::Mutation mutation;
-    return allocate(mutation, MinimumAlignment, bytes, false);
+    return allocate(nullptr, MinimumAlignment, bytes, false);
 }
 
 void GuestHeapFree_nid_postfix(void* pointer) {
     if (pointer == nullptr) return;
-    GuestAllocations::Mutation mutation;
-    const auto range = mutation.Find(pointer);
-    mutation.RequireUnpinned(pointer, range.bytes);
-    free(mutation, pointer, range.bytes);
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    Block block{};
+    {
+        std::lock_guard lock(shard.lock);
+        block = validatedBlockLocked(shard, pointer);
+        if (!block.directRegistered) shard.entries.erase(pointer);
+    }
+    if (!block.directRegistered) {
+        shrink(usage().inUse, block.blockBytes);
+        rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
+        return;
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        const auto range = mutation.Find(pointer);
+        mutation.RequireUnpinned(pointer, range.bytes);
+        block = eraseDirectBlock(mutation, pointer);
+    }
+    rawFree(block.raw, block.blockBytes, true, block.arenaBacked);
 }
 
 void GuestHeapFillAndFree_nid_no_patch(void* pointer, int fill) {
     if (pointer == nullptr) return;
-    GuestAllocations::Mutation mutation;
-    const auto range = mutation.Find(pointer);
-    mutation.RequireUnpinned(pointer, range.bytes);
-    std::memset(pointer, fill, range.bytes);
-    free(mutation, pointer, range.bytes);
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    Block block{};
+    {
+        std::lock_guard lock(shard.lock);
+        block = validatedBlockLocked(shard, pointer);
+        if (!block.directRegistered) shard.entries.erase(pointer);
+    }
+    if (!block.directRegistered) {
+        std::memset(pointer, fill, block.requestedBytes);
+        shrink(usage().inUse, block.blockBytes);
+        rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
+        return;
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        const auto range = mutation.Find(pointer);
+        mutation.RequireUnpinned(pointer, range.bytes);
+        std::memset(pointer, fill, range.bytes);
+        block = eraseDirectBlock(mutation, pointer);
+    }
+    rawFree(block.raw, block.blockBytes, true, block.arenaBacked);
 }
 
 void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
     if (pointer == nullptr) return GuestHeapAllocate_nid_postfix(bytes);
-    GuestAllocations::Mutation mutation;
-    const auto range = mutation.Find(pointer);
-    mutation.RequireUnpinned(pointer, range.bytes);
-    const auto block = validatedBlock(pointer, range.bytes);
-    if (bytes == 0) return emptyInPlace(mutation, pointer, range.gpu);
-    if (keepsBlockSize(block, pointer, MinimumAlignment, bytes)) return resizeInPlace(mutation, pointer, bytes, range.gpu);
-    void* result = allocate(mutation, MinimumAlignment, bytes, range.gpu);
-    std::memcpy(result, pointer, std::min(bytes, range.bytes));
-    free(mutation, pointer, range.bytes);
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    Block block{};
+    {
+        std::lock_guard lock(shard.lock);
+        block = validatedBlockLocked(shard, pointer);
+        if (!block.directRegistered) {
+            if (bytes == 0 || keepsBlockSize(block, pointer, MinimumAlignment, bytes)) {
+                shard.entries.at(pointer).requestedBytes = bytes;
+                return pointer;
+            }
+        }
+    }
+    if (!block.directRegistered) {
+        void* result = allocate(nullptr, MinimumAlignment, bytes, false);
+        std::memcpy(result, pointer, std::min(bytes, block.requestedBytes));
+        {
+            std::lock_guard lock(shard.lock);
+            shard.entries.erase(pointer);
+        }
+        shrink(usage().inUse, block.blockBytes);
+        rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
+        return result;
+    }
+    void* result = nullptr;
+    Block oldBlock{};
+    {
+        GuestAllocations::Mutation mutation;
+        const auto range = mutation.Find(pointer);
+        mutation.RequireUnpinned(pointer, range.bytes);
+        {
+            std::lock_guard lock(shard.lock);
+            block = validatedBlockLocked(shard, pointer);
+        }
+        if (bytes == 0 || keepsBlockSize(block, pointer, MinimumAlignment, bytes))
+            return resizeDirectInPlace(mutation, pointer, bytes, range.gpu);
+        result = allocate(&mutation, MinimumAlignment, bytes, range.gpu);
+        std::memcpy(result, pointer, std::min(bytes, range.bytes));
+        oldBlock = eraseDirectBlock(mutation, pointer);
+    }
+    rawFree(oldBlock.raw, oldBlock.blockBytes, true, oldBlock.arenaBacked);
     return result;
 }
 
 void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t alignment) {
     if (pointer == nullptr) return GuestHeapAlign_nid_postfix(alignment, bytes);
-    GuestAllocations::Mutation mutation;
-    const auto range = mutation.Find(pointer);
-    mutation.RequireUnpinned(pointer, range.bytes);
-    const auto block = validatedBlock(pointer, range.bytes);
-    if (bytes == 0) {
-        if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest heap alignment");
-        if (reinterpret_cast<std::uintptr_t>(pointer) % alignment != 0) return allocate(mutation, alignment, 0, range.gpu);
-        return emptyInPlace(mutation, pointer, range.gpu);
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    Block block{};
+    {
+        std::lock_guard lock(shard.lock);
+        block = validatedBlockLocked(shard, pointer);
+        if (!block.directRegistered) {
+            if (bytes == 0) {
+                if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest heap alignment");
+                if (reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0) {
+                    shard.entries.at(pointer).requestedBytes = 0;
+                    return pointer;
+                }
+            } else if (alignment != 0 && (alignment & (alignment - 1)) == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && keepsBlockSize(block, pointer, alignment, bytes)) {
+                shard.entries.at(pointer).requestedBytes = bytes;
+                return pointer;
+            }
+        }
     }
-    if (alignment != 0 && (alignment & (alignment - 1)) == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && keepsBlockSize(block, pointer, alignment, bytes))
-        return resizeInPlace(mutation, pointer, bytes, range.gpu);
-    void* result = allocate(mutation, alignment, bytes, range.gpu);
-    std::memcpy(result, pointer, std::min(bytes, range.bytes));
-    free(mutation, pointer, range.bytes);
+    if (!block.directRegistered) {
+        if (bytes == 0) return allocate(nullptr, alignment, 0, false);
+        void* result = allocate(nullptr, alignment, bytes, false);
+        std::memcpy(result, pointer, std::min(bytes, block.requestedBytes));
+        {
+            std::lock_guard lock(shard.lock);
+            shard.entries.erase(pointer);
+        }
+        shrink(usage().inUse, block.blockBytes);
+        rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
+        return result;
+    }
+    void* result = nullptr;
+    Block oldBlock{};
+    {
+        GuestAllocations::Mutation mutation;
+        const auto range = mutation.Find(pointer);
+        mutation.RequireUnpinned(pointer, range.bytes);
+        {
+            std::lock_guard lock(shard.lock);
+            block = validatedBlockLocked(shard, pointer);
+        }
+        if (bytes == 0) {
+            if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest heap alignment");
+            if (reinterpret_cast<std::uintptr_t>(pointer) % alignment != 0) return allocate(&mutation, alignment, 0, range.gpu);
+            return resizeDirectInPlace(mutation, pointer, 0, range.gpu);
+        }
+        if (alignment != 0 && (alignment & (alignment - 1)) == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && keepsBlockSize(block, pointer, alignment, bytes))
+            return resizeDirectInPlace(mutation, pointer, bytes, range.gpu);
+        result = allocate(&mutation, alignment, bytes, range.gpu);
+        std::memcpy(result, pointer, std::min(bytes, range.bytes));
+        oldBlock = eraseDirectBlock(mutation, pointer);
+    }
+    rawFree(oldBlock.raw, oldBlock.blockBytes, true, oldBlock.arenaBacked);
     return result;
 }
 
 std::size_t GuestHeapUsableSize_nid_postfix(const void* pointer) {
     if (pointer == nullptr) return 0;
-    return GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(pointer);
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    std::lock_guard lock(shard.lock);
+    const auto found = shard.entries.find(pointer);
+    if (found == shard.entries.end()) throw std::runtime_error("guest heap allocation metadata is missing");
+    return found->second.requestedBytes;
 }
 
 void* GuestHeapAlign_nid_postfix(std::size_t alignment, std::size_t bytes) {
-    GuestAllocations::Mutation mutation;
-    return allocate(mutation, alignment, bytes, false);
+    return allocate(nullptr, alignment, bytes, false);
 }
 
 void* GuestHeapAlignForGpu_nid_postfix(std::size_t alignment, std::size_t bytes) {
-    GuestAllocations::Mutation mutation;
-    return allocate(mutation, alignment, bytes, true);
+    return allocate(nullptr, alignment, bytes, true);
 }
 
 int GuestHeapStatsFast_nid_postfix(void* stats) {
