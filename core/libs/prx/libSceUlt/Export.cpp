@@ -217,7 +217,44 @@ private:
     std::vector<std::size_t> activeSlots_;
 };
 
+enum class UltThreadFactoryKind : std::uint8_t {
+    Kernel,
+    Ulthread,
+};
+
+struct UltThreadFactoryState {
+    UltThreadFactoryKind _kind = UltThreadFactoryKind::Kernel;
+    void* _object = nullptr;
+    char _name[32]{};
+    std::uint32_t _numMaxThreads = 0;
+    std::uint32_t _numWorkerThread = 0;
+    std::uint64_t _stackSize = 0;
+    std::uint64_t _sizeContext = 0;
+    void* _workArea = nullptr;
+    void* _internalRuntime = nullptr;
+    std::uint32_t _activeThreads = 0;
+    std::vector<bool> _slotUsed;
+    bool _alive = true;
+};
+
+struct UltFactoryThreadState {
+    UltThreadFactoryKind _kind = UltThreadFactoryKind::Kernel;
+    void* _factory = nullptr;
+    void* _ulthreadObject = nullptr;
+    Pthread _pthread = nullptr;
+    UltUlthreadEntry _entry = nullptr;
+    std::uint64_t _arg = 0;
+    std::uint32_t _slotIndex = 0;
+    bool _joining = false;
+};
+
+constexpr std::uint64_t kUltFactoryObjectSize = 256;
+constexpr std::uint64_t kUltRuntimeObjectSize = 4096;
+constexpr std::uint64_t kUltUlthreadObjectSize = 512;
+constexpr std::uint64_t kUltMinKernelStackSize = 16384;
+
 std::mutex gMutex;
+std::uint32_t gModuleInitCount = 0;
 FlatPtrMap<std::shared_ptr<UltMutexState>> gMutexes;
 FlatPtrMap<std::shared_ptr<UltConditionState>> gConditions;
 FlatPtrMap<std::shared_ptr<UltSemaphoreState>> gSemaphores;
@@ -226,6 +263,8 @@ FlatPtrMap<std::shared_ptr<UltQueueDataPoolState>> gQueueDataPools;
 FlatPtrMap<std::shared_ptr<UltQueueState>> gQueues;
 FlatPtrMap<UltRuntimeState> gRuntimes;
 FlatPtrMap<std::shared_ptr<UltUlthreadState>> gUlthreads;
+FlatPtrMap<std::shared_ptr<UltThreadFactoryState>> gThreadFactories;
+FlatPtrMap<std::shared_ptr<UltFactoryThreadState>> gFactoryThreads;
 
 int validateCommonOptParam(const void* optParam) {
     if (optParam == nullptr) return ULT_OK;
@@ -407,6 +446,117 @@ int joinUlthread(void* ulthread, std::int32_t* status, bool blocking) {
     return copied ? ULT_OK : ULT_ERROR_NULL;
 }
 
+void* APS5_VABI kernelFactoryThreadRunner(void* arg) {
+    auto* state = static_cast<UltFactoryThreadState*>(arg);
+    const std::int32_t result = state->_entry(state->_arg);
+    return reinterpret_cast<void*>(static_cast<std::intptr_t>(result));
+}
+
+void APS5_VABI releaseFactoryThreadJoin(void* argument) {
+    auto& state = *static_cast<std::shared_ptr<UltFactoryThreadState>*>(argument);
+    if (!state) return;
+    {
+        std::lock_guard lock(gMutex);
+        state->_joining = false;
+    }
+    state.reset();
+}
+
+bool computeUlthreadFactoryWorkAreaSize(std::uint32_t maxNumUlthread, std::uint32_t numWorkerThread, std::uint64_t sizeContext, std::uint64_t& outSize) {
+    if (sizeContext > std::numeric_limits<std::uint64_t>::max() - 7ull) return false;
+    const std::uint64_t alignedContext = (sizeContext + 7ull) & ~7ull;
+    if (alignedContext > std::numeric_limits<std::uint64_t>::max() - kUltUlthreadObjectSize) return false;
+    const std::uint64_t perSlot = kUltUlthreadObjectSize + alignedContext;
+    if (maxNumUlthread != 0 && perSlot > std::numeric_limits<std::uint64_t>::max() / maxNumUlthread) return false;
+    const std::uint64_t threadsArea = static_cast<std::uint64_t>(maxNumUlthread) * perSlot;
+    const std::uint64_t runtimeArea = sceUltUlthreadRuntimeGetWorkAreaSize(maxNumUlthread, numWorkerThread);
+    if (runtimeArea > std::numeric_limits<std::uint64_t>::max() - kUltRuntimeObjectSize) return false;
+    const std::uint64_t runtimeTotal = kUltRuntimeObjectSize + runtimeArea;
+    if (threadsArea > std::numeric_limits<std::uint64_t>::max() - runtimeTotal) return false;
+    outSize = runtimeTotal + threadsArea;
+    return true;
+}
+
+int finalizeUlt(bool requireModuleInit) {
+    std::vector<std::shared_ptr<UltSemaphoreState>> semaphores;
+    std::vector<std::shared_ptr<UltMutexState>> mutexes;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        if (requireModuleInit) {
+            if (gModuleInitCount == 0) return ULT_ERROR_STATE;
+            if (gModuleInitCount > 1) {
+                --gModuleInitCount;
+                return ULT_OK;
+            }
+        }
+        if (!gUlthreads.empty() || !gFactoryThreads.empty()) {
+            return ULT_ERROR_BUSY;
+        }
+        semaphores.reserve(gSemaphores.size());
+        mutexes.reserve(gMutexes.size());
+        for (auto& entry : gSemaphores) {
+            auto& state = entry.second;
+            std::lock_guard<std::mutex> stateLock(state->_mutex);
+            state->_alive = false;
+            semaphores.push_back(state);
+        }
+        gSemaphores.clear();
+        for (auto& entry : gMutexes) {
+            auto& state = entry.second;
+            std::lock_guard<std::mutex> stateLock(state->_mutex);
+            state->_alive = false;
+            mutexes.push_back(state);
+        }
+        for (const auto& [object, condition] : gConditions) {
+            std::lock_guard stateLock(condition->_mutex->_mutex);
+            condition->_alive = false;
+            --condition->_mutex->_conditions;
+            for (auto* waiter : condition->_queue) waiter->_available.notify_one();
+        }
+        gConditions.clear();
+        gMutexes.clear();
+        UltFinalizeReaderWriterLocks();
+        gResourcePools.clear();
+        for (auto& entry : gQueues) {
+            auto& state = *entry.second;
+            std::lock_guard stateLock(state._pool->_mutex);
+            ReleaseQueue(state);
+            state._dataAvailable.notify_all();
+            state._pool->_spaceAvailable.notify_all();
+        }
+        gQueues.clear();
+        gQueueDataPools.clear();
+        for (auto& entry : gThreadFactories) {
+            entry.second->_alive = false;
+        }
+        gThreadFactories.clear();
+        gRuntimes.clear();
+        gModuleInitCount = 0;
+    }
+    for (const auto& state : semaphores) {
+        state->_available.notify_all();
+    }
+    for (const auto& state : mutexes) {
+        state->_available.notify_all();
+    }
+    return ULT_OK;
+}
+
+int getFactoryPointerForKind(void* factory, void** factoryPointer, UltThreadFactoryKind expectedKind) {
+    const UltRestoreErrno restore;
+    if (factory == nullptr || factoryPointer == nullptr) return ULT_ERROR_NULL;
+    if ((reinterpret_cast<std::uintptr_t>(factory) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
+    {
+        std::lock_guard lock(gMutex);
+        const auto it = gThreadFactories.find(factory);
+        if (it == gThreadFactories.end() || !it->second->_alive || it->second->_kind != expectedKind) {
+            return ULT_ERROR_STATE;
+        }
+    }
+    if (!GuestCopyOut_nid_no_patch(factoryPointer, &factory, sizeof(factory))) return ULT_ERROR_NULL;
+    return ULT_OK;
+}
+
 }
 
 UltThreadIdentity UltCurrentThreadIdentity_nid_no_patch() {
@@ -473,56 +623,7 @@ int APS5_VABI sceUltInitialize() {
 }
 
 int APS5_VABI sceUltFinalize() {
-    std::vector<std::shared_ptr<UltSemaphoreState>> semaphores;
-    std::vector<std::shared_ptr<UltMutexState>> mutexes;
-    {
-        std::lock_guard<std::mutex> lock(gMutex);
-        if (!gUlthreads.empty()) {
-            return ULT_ERROR_BUSY;
-        }
-        semaphores.reserve(gSemaphores.size());
-        mutexes.reserve(gMutexes.size());
-        for (auto& entry : gSemaphores) {
-            auto& state = entry.second;
-            std::lock_guard<std::mutex> stateLock(state->_mutex);
-            state->_alive = false;
-            semaphores.push_back(state);
-        }
-        gSemaphores.clear();
-        for (auto& entry : gMutexes) {
-            auto& state = entry.second;
-            std::lock_guard<std::mutex> stateLock(state->_mutex);
-            state->_alive = false;
-            mutexes.push_back(state);
-        }
-        for (const auto& [object, condition] : gConditions) {
-            std::lock_guard stateLock(condition->_mutex->_mutex);
-            condition->_alive = false;
-            --condition->_mutex->_conditions;
-            for (auto* waiter : condition->_queue) waiter->_available.notify_one();
-        }
-        gConditions.clear();
-        gMutexes.clear();
-        UltFinalizeReaderWriterLocks();
-        gResourcePools.clear();
-        for (auto& entry : gQueues) {
-            auto& state = *entry.second;
-            std::lock_guard stateLock(state._pool->_mutex);
-            ReleaseQueue(state);
-            state._dataAvailable.notify_all();
-            state._pool->_spaceAvailable.notify_all();
-        }
-        gQueues.clear();
-        gQueueDataPools.clear();
-        gRuntimes.clear();
-    }
-    for (const auto& state : semaphores) {
-        state->_available.notify_all();
-    }
-    for (const auto& state : mutexes) {
-        state->_available.notify_all();
-    }
-    return ULT_OK;
+    return finalizeUlt(false);
 }
 
 int APS5_VABI sceUltMutexOptParamInitialize(UltMutexOptParam* optParam, std::uint32_t buildVersion) {
@@ -1583,64 +1684,325 @@ int APS5_VABI sceUltGetWaitingQueueResourcePoolInfo(void* object, UltWaitingQueu
     return ULT_OK;
 }
 
-int APS5_VABI sceUltAbstractThreadFactoryCreateThread() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUltAbstractThreadFactoryCreateThread(void* factory, void** thread, const char* name, UltUlthreadEntry entry, std::uint64_t arg) {
+    const UltRestoreErrno restore;
+    if (factory == nullptr || thread == nullptr || entry == nullptr) return ULT_ERROR_NULL;
+    if ((reinterpret_cast<std::uintptr_t>(factory) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
+    char threadName[32]{};
+    if (!CopyUltName(threadName, name)) return ULT_ERROR_NULL;
+    std::lock_guard lock(gMutex);
+    const auto factoryIt = gThreadFactories.find(factory);
+    if (factoryIt == gThreadFactories.end() || !factoryIt->second->_alive) return ULT_ERROR_STATE;
+    auto& factoryState = *factoryIt->second;
+    if (factoryState._activeThreads >= factoryState._numMaxThreads) return ULT_ERROR_BUSY;
+    std::uint32_t slotIndex = factoryState._numMaxThreads;
+    for (std::uint32_t i = 0; i < factoryState._numMaxThreads; ++i) {
+        if (!factoryState._slotUsed[i]) {
+            slotIndex = i;
+            break;
+        }
+    }
+    if (slotIndex >= factoryState._numMaxThreads) return ULT_ERROR_BUSY;
+    void* previousThread = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&previousThread, thread, sizeof(previousThread))) return ULT_ERROR_NULL;
+    auto threadState = std::make_shared<UltFactoryThreadState>();
+    threadState->_kind = factoryState._kind;
+    threadState->_factory = factory;
+    threadState->_entry = entry;
+    threadState->_arg = arg;
+    threadState->_slotIndex = slotIndex;
+    if (factoryState._kind == UltThreadFactoryKind::Kernel) {
+        void* handle = threadState.get();
+        if (!GuestCopyOut_nid_no_patch(thread, &handle, sizeof(handle))) return ULT_ERROR_NULL;
+        PthreadAttr attr = nullptr;
+        bool hasAttr = false;
+        if (factoryState._stackSize != 0) {
+            if (scePthreadAttrInit(&attr) != 0) {
+                GuestCopyOut_nid_no_patch(thread, &previousThread, sizeof(previousThread));
+                return ULT_ERROR_AGAIN;
+            }
+            hasAttr = true;
+            if (scePthreadAttrSetstacksize(&attr, static_cast<std::size_t>(factoryState._stackSize)) != 0) {
+                scePthreadAttrDestroy(&attr);
+                GuestCopyOut_nid_no_patch(thread, &previousThread, sizeof(previousThread));
+                return ULT_ERROR_RANGE;
+            }
+        }
+        factoryState._slotUsed[slotIndex] = true;
+        ++factoryState._activeThreads;
+        gFactoryThreads.emplace(handle, threadState);
+        int created = 0;
+        try {
+            created = scePthreadCreate(&threadState->_pthread, hasAttr ? &attr : nullptr, kernelFactoryThreadRunner, threadState.get(), threadName);
+        } catch (...) {
+            if (hasAttr) scePthreadAttrDestroy(&attr);
+            if (threadState->_pthread == nullptr) {
+                gFactoryThreads.erase(handle);
+                factoryState._slotUsed[slotIndex] = false;
+                --factoryState._activeThreads;
+                GuestCopyOut_nid_no_patch(thread, &previousThread, sizeof(previousThread));
+            }
+            throw;
+        }
+        if (hasAttr) scePthreadAttrDestroy(&attr);
+        if (created != 0) {
+            gFactoryThreads.erase(handle);
+            factoryState._slotUsed[slotIndex] = false;
+            --factoryState._activeThreads;
+            GuestCopyOut_nid_no_patch(thread, &previousThread, sizeof(previousThread));
+            return ULT_ERROR_AGAIN;
+        }
+        return ULT_OK;
+    }
+    const std::uint64_t runtimeWorkAreaSize = sceUltUlthreadRuntimeGetWorkAreaSize(factoryState._numMaxThreads, factoryState._numWorkerThread);
+    const std::uint64_t alignedContext = (factoryState._sizeContext + 7ull) & ~7ull;
+    const std::uint64_t slotStride = kUltUlthreadObjectSize + alignedContext;
+    auto* slotBase = static_cast<std::uint8_t*>(factoryState._workArea) + kUltRuntimeObjectSize + runtimeWorkAreaSize + static_cast<std::uint64_t>(slotIndex) * slotStride;
+    void* ulthreadObj = slotBase;
+    if (!gRuntimes.contains(factoryState._internalRuntime) || gUlthreads.contains(ulthreadObj)) return ULT_ERROR_STATE;
+    if (!GuestCopyOut_nid_no_patch(thread, &ulthreadObj, sizeof(ulthreadObj))) return ULT_ERROR_NULL;
+    if (!ClearUltObject(ulthreadObj, kUltUlthreadObjectSize)) {
+        GuestCopyOut_nid_no_patch(thread, &previousThread, sizeof(previousThread));
+        return ULT_ERROR_NULL;
+    }
+    auto ulthreadState = std::make_shared<UltUlthreadState>();
+    ulthreadState->_entry = entry;
+    ulthreadState->_arg = arg;
+    ulthreadState->_object = ulthreadObj;
+    ulthreadState->_runtime = factoryState._internalRuntime;
+    std::memcpy(ulthreadState->_name, threadName, sizeof(ulthreadState->_name));
+    threadState->_ulthreadObject = ulthreadObj;
+    gUlthreads.emplace(ulthreadObj, ulthreadState);
+    gFactoryThreads.emplace(ulthreadObj, threadState);
+    factoryState._slotUsed[slotIndex] = true;
+    ++factoryState._activeThreads;
+    int created = 0;
+    try {
+        created = scePthreadCreate(&ulthreadState->_thread, nullptr, ulthreadRunner, ulthreadState.get(), threadName);
+    } catch (...) {
+        if (ulthreadState->_thread == nullptr) {
+            gFactoryThreads.erase(ulthreadObj);
+            gUlthreads.erase(ulthreadObj);
+            factoryState._slotUsed[slotIndex] = false;
+            --factoryState._activeThreads;
+            GuestCopyOut_nid_no_patch(thread, &previousThread, sizeof(previousThread));
+        }
+        throw;
+    }
+    if (created != 0) {
+        gFactoryThreads.erase(ulthreadObj);
+        gUlthreads.erase(ulthreadObj);
+        factoryState._slotUsed[slotIndex] = false;
+        --factoryState._activeThreads;
+        GuestCopyOut_nid_no_patch(thread, &previousThread, sizeof(previousThread));
+        return ULT_ERROR_AGAIN;
+    }
+    return ULT_OK;
 }
 
-int APS5_VABI sceUltAbstractThreadFactoryGetNumMaxThreads() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUltAbstractThreadFactoryGetNumMaxThreads(void* factory, std::uint32_t* numMaxThreads) {
+    const UltRestoreErrno restore;
+    if (factory == nullptr || numMaxThreads == nullptr) return ULT_ERROR_NULL;
+    if ((reinterpret_cast<std::uintptr_t>(factory) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
+    std::uint32_t maxThreads = 0;
+    {
+        std::lock_guard lock(gMutex);
+        const auto it = gThreadFactories.find(factory);
+        if (it == gThreadFactories.end() || !it->second->_alive) return ULT_ERROR_STATE;
+        maxThreads = it->second->_numMaxThreads;
+    }
+    if (!GuestCopyOut_nid_no_patch(numMaxThreads, &maxThreads, sizeof(maxThreads))) return ULT_ERROR_NULL;
+    return ULT_OK;
 }
 
-int APS5_VABI sceUltAbstractThreadFactoryJoinThread() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUltAbstractThreadFactoryJoinThread(void* factory, void* thread, std::int32_t* status) {
+    const UltRestoreErrno restore;
+    if (factory == nullptr || thread == nullptr) return ULT_ERROR_NULL;
+    if ((reinterpret_cast<std::uintptr_t>(factory) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
+    std::shared_ptr<UltThreadFactoryState> factoryState;
+    std::shared_ptr<UltFactoryThreadState> threadState;
+    {
+        std::lock_guard lock(gMutex);
+        const auto factoryIt = gThreadFactories.find(factory);
+        if (factoryIt == gThreadFactories.end() || !factoryIt->second->_alive) return ULT_ERROR_STATE;
+        const auto threadIt = gFactoryThreads.find(thread);
+        if (threadIt == gFactoryThreads.end() || threadIt->second->_factory != factory) return ULT_ERROR_STATE;
+        factoryState = factoryIt->second;
+        threadState = threadIt->second;
+        if (threadState->_joining) return ULT_ERROR_STATE;
+        if (threadState->_kind == UltThreadFactoryKind::Ulthread) {
+            if (gCurrentUlthread != nullptr && gCurrentUlthread->_object == threadState->_ulthreadObject) return ULT_ERROR_STATE;
+        } else {
+            if (scePthreadEqual(scePthreadSelf(), threadState->_pthread) != 0) return ULT_ERROR_STATE;
+        }
+        threadState->_joining = true;
+    }
+    std::int32_t exitStatus = 0;
+    if (threadState->_kind == UltThreadFactoryKind::Ulthread) {
+        int joined = ULT_OK;
+        try {
+            joined = joinUlthread(threadState->_ulthreadObject, &exitStatus, true);
+        } catch (...) {
+            std::lock_guard lock(gMutex);
+            threadState->_joining = false;
+            throw;
+        }
+        if (joined != ULT_OK) {
+            std::lock_guard lock(gMutex);
+            threadState->_joining = false;
+            return joined;
+        }
+    } else {
+        CleanupHandler cleanup{};
+        bool cleanupRegistered = false;
+        void* result = nullptr;
+        int joined = 0;
+        try {
+            __pthread_cleanup_push_imp_nid_postfix(releaseFactoryThreadJoin, &threadState, &cleanup);
+            cleanupRegistered = true;
+            joined = scePthreadJoin(threadState->_pthread, &result);
+        } catch (...) {
+            if (threadState) {
+                if (cleanupRegistered) __pthread_cleanup_pop_imp_nid_postfix(1);
+                else releaseFactoryThreadJoin(&threadState);
+            }
+            throw;
+        }
+        __pthread_cleanup_pop_imp_nid_postfix(0);
+        if (joined != 0) {
+            releaseFactoryThreadJoin(&threadState);
+            return ULT_ERROR_STATE;
+        }
+        exitStatus = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(result));
+    }
+    {
+        std::lock_guard lock(gMutex);
+        const auto it = gFactoryThreads.find(thread);
+        if (it != gFactoryThreads.end() && it->second == threadState) {
+            gFactoryThreads.erase(it);
+        }
+        if (threadState->_slotIndex < factoryState->_slotUsed.size() && factoryState->_slotUsed[threadState->_slotIndex]) {
+            factoryState->_slotUsed[threadState->_slotIndex] = false;
+            if (factoryState->_activeThreads > 0) --factoryState->_activeThreads;
+        }
+    }
+    if (status == nullptr) return ULT_OK;
+    if (!GuestCopyOut_nid_no_patch(status, &exitStatus, sizeof(exitStatus))) return ULT_ERROR_NULL;
+    return ULT_OK;
 }
 
-int APS5_VABI sceUltKernelThreadFactoryFinalize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUltKernelThreadFactoryFinalize(void* factory) {
+    const UltRestoreErrno restore;
+    if (factory == nullptr) return ULT_ERROR_NULL;
+    if ((reinterpret_cast<std::uintptr_t>(factory) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
+    std::lock_guard lock(gMutex);
+    const auto it = gThreadFactories.find(factory);
+    if (it == gThreadFactories.end() || !it->second->_alive || it->second->_kind != UltThreadFactoryKind::Kernel) {
+        return ULT_ERROR_STATE;
+    }
+    if (it->second->_activeThreads != 0) return ULT_ERROR_BUSY;
+    it->second->_alive = false;
+    gThreadFactories.erase(it);
+    return ULT_OK;
 }
 
-int APS5_VABI sceUltKernelThreadFactoryGetFactoryPointer() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUltKernelThreadFactoryGetFactoryPointer(void* factory, void** factoryPointer) {
+    return getFactoryPointerForKind(factory, factoryPointer, UltThreadFactoryKind::Kernel);
 }
 
-int APS5_VABI sceUltKernelThreadFactoryInitialize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUltKernelThreadFactoryInitialize(void* factory, const char* name, std::uint32_t numMaxThreads, std::uint64_t stackSize, const void* optParam) {
+    const UltRestoreErrno restore;
+    if (factory == nullptr) return ULT_ERROR_NULL;
+    if ((reinterpret_cast<std::uintptr_t>(factory) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
+    if (const int result = validateCommonOptParam(optParam); result != ULT_OK) return result;
+    if (numMaxThreads == 0) return ULT_ERROR_RANGE;
+    if (stackSize != 0 && (stackSize < kUltMinKernelStackSize || stackSize > std::numeric_limits<std::size_t>::max())) {
+        return ULT_ERROR_RANGE;
+    }
+    auto state = std::make_shared<UltThreadFactoryState>();
+    state->_kind = UltThreadFactoryKind::Kernel;
+    state->_object = factory;
+    state->_numMaxThreads = numMaxThreads;
+    state->_stackSize = stackSize;
+    state->_slotUsed.assign(numMaxThreads, false);
+    if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
+    std::lock_guard lock(gMutex);
+    if (gThreadFactories.contains(factory)) return ULT_ERROR_STATE;
+    if (!ClearUltObject(factory, kUltFactoryObjectSize)) return ULT_ERROR_NULL;
+    gThreadFactories.emplace(factory, std::move(state));
+    return ULT_OK;
 }
 
 int APS5_VABI sceUltModuleFinalize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return finalizeUlt(true);
 }
 
 int APS5_VABI sceUltModuleInitialize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard lock(gMutex);
+    if (gModuleInitCount == std::numeric_limits<std::uint32_t>::max()) return ULT_ERROR_STATE;
+    ++gModuleInitCount;
+    return ULT_OK;
 }
 
-int APS5_VABI sceUltUlthreadFactoryFinalize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUltUlthreadFactoryFinalize(void* factory) {
+    const UltRestoreErrno restore;
+    if (factory == nullptr) return ULT_ERROR_NULL;
+    if ((reinterpret_cast<std::uintptr_t>(factory) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
+    std::lock_guard lock(gMutex);
+    const auto it = gThreadFactories.find(factory);
+    if (it == gThreadFactories.end() || !it->second->_alive || it->second->_kind != UltThreadFactoryKind::Ulthread) {
+        return ULT_ERROR_STATE;
+    }
+    auto& state = *it->second;
+    if (state._activeThreads != 0) return ULT_ERROR_BUSY;
+    for (const auto& entry : gUlthreads) {
+        if (entry.second->_runtime == state._internalRuntime) return ULT_ERROR_BUSY;
+    }
+    gRuntimes.erase(state._internalRuntime);
+    state._alive = false;
+    gThreadFactories.erase(it);
+    return ULT_OK;
 }
 
-int APS5_VABI sceUltUlthreadFactoryGetFactoryPointer() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUltUlthreadFactoryGetFactoryPointer(void* factory, void** factoryPointer) {
+    return getFactoryPointerForKind(factory, factoryPointer, UltThreadFactoryKind::Ulthread);
 }
 
-int APS5_VABI sceUltUlthreadFactoryGetWorkAreaSize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uint64_t APS5_VABI sceUltUlthreadFactoryGetWorkAreaSize(std::uint32_t maxNumUlthread, std::uint32_t numWorkerThread, std::uint64_t sizeContext) {
+    std::uint64_t size = 0;
+    if (!computeUlthreadFactoryWorkAreaSize(maxNumUlthread, numWorkerThread, sizeContext, size)) {
+        throw std::out_of_range("ULT ulthread factory work area size overflow");
+    }
+    return size;
 }
 
-int APS5_VABI sceUltUlthreadFactoryInitialize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUltUlthreadFactoryInitialize(void* factory, const char* name, std::uint32_t maxNumUlthread, std::uint32_t numWorkerThread, std::uint64_t sizeContext, void* workArea, const void* optParam) {
+    const UltRestoreErrno restore;
+    if (factory == nullptr || workArea == nullptr) return ULT_ERROR_NULL;
+    if (((reinterpret_cast<std::uintptr_t>(factory) | reinterpret_cast<std::uintptr_t>(workArea)) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
+    if (const int result = validateCommonOptParam(optParam); result != ULT_OK) return result;
+    if (maxNumUlthread == 0 || numWorkerThread == 0) return ULT_ERROR_RANGE;
+    std::uint64_t totalWorkArea = 0;
+    if (!computeUlthreadFactoryWorkAreaSize(maxNumUlthread, numWorkerThread, sizeContext, totalWorkArea)) return ULT_ERROR_RANGE;
+    auto state = std::make_shared<UltThreadFactoryState>();
+    state->_kind = UltThreadFactoryKind::Ulthread;
+    state->_object = factory;
+    state->_numMaxThreads = maxNumUlthread;
+    state->_numWorkerThread = numWorkerThread;
+    state->_sizeContext = sizeContext;
+    state->_workArea = workArea;
+    state->_internalRuntime = workArea;
+    state->_slotUsed.assign(maxNumUlthread, false);
+    if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
+    UltRuntimeState runtimeState{maxNumUlthread, numWorkerThread, static_cast<std::uint8_t*>(workArea) + kUltRuntimeObjectSize};
+    std::memcpy(runtimeState._name, state->_name, sizeof(runtimeState._name));
+    std::lock_guard lock(gMutex);
+    if (gThreadFactories.contains(factory) || gRuntimes.contains(state->_internalRuntime)) return ULT_ERROR_STATE;
+    if (!ClearUltObject(factory, kUltFactoryObjectSize)) return ULT_ERROR_NULL;
+    if (!ClearUltObject(state->_internalRuntime, kUltRuntimeObjectSize)) return ULT_ERROR_NULL;
+    gRuntimes[state->_internalRuntime] = runtimeState;
+    gThreadFactories.emplace(factory, std::move(state));
+    return ULT_OK;
 }
 
 }
