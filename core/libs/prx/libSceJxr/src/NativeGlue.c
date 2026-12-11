@@ -288,16 +288,6 @@ int64_t JxrConvertNative_nid_no_patch(void* converter, const void* rectangle, ui
     }
 }
 
-
-int64_t JxrFormatConverterEnumConversions_nid_no_patch(const void* sourceFormat, uint32_t index, void* targetFormat) {
-    PKPixelFormatGUID source;
-    const PKPixelFormatGUID* target = NULL;
-    memcpy(&source, sourceFormat, sizeof(source));
-    const ERR result = PKFormatConverter_EnumConversions(&source, index, &target);
-    if (target != NULL) memcpy(targetFormat, target, sizeof(PKPixelFormatGUID));
-    return result;
-}
-
 int64_t JxrFormatConverterInitialize_nid_no_patch(void* converter, void* decoder, const void* sourceFormat,
                                                    const char* extension, const void* targetFormat,
                                                    int32_t* callbackId) {
@@ -506,4 +496,8 @@ int64_t JxrDecodeRelease_nid_no_patch(void** decoder) {
     PKImageDecode* pID = (PKImageDecode*)*decoder;
     if (pID->fStreamOwner) ((JxrGuestClose)pID->pStream->Close)(&pID->pStream);
     return PKFree(decoder);
+}
+
+int64_t JxrFormatConverterEnumConversions_nid_no_patch(const void* sourcePF, uint32_t index, const void** targetPF) {
+    return PKFormatConverter_EnumConversions((const PKPixelFormatGUID*)sourcePF, index, (const PKPixelFormatGUID**)targetPF);
 }

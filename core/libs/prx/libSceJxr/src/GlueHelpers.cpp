@@ -26,8 +26,6 @@ std::int64_t JxrConvertNative_nid_no_patch(void* converter, const void* rectangl
 std::int64_t JxrFormatConverterInitialize_nid_no_patch(void* converter, void* decoder, const void* sourceFormat,
                                                         const char* extension, const void* targetFormat,
                                                         std::int32_t* callbackId);
-std::int64_t JxrFormatConverterEnumConversions_nid_no_patch(const void* sourceFormat, std::uint32_t index,
-                                                            void* targetFormat);
 std::int32_t JxrAllocateTileInfo_nid_no_patch(void* codec);
 std::int32_t JxrFreeTileInfo_nid_no_patch(void* codec);
 std::int32_t JxrAllocateBitIOInfo_nid_no_patch(void* codec);
@@ -62,99 +60,6 @@ void JxrGuestFree_nid_no_patch(void* memory) {
 namespace {
 
 constexpr std::uint32_t ImageUnsupported = 100;
-
-const JxrGuestGuid* FindExportedPixelFormatGuid(const JxrGuestGuid& value) {
-    static const JxrGuestGuid* const exportedGuids[] = {
-        &GUID_PKPixelFormatDontCare_nid_no_patch,
-        &GUID_PKPixelFormatBlackWhite_nid_no_patch,
-        &GUID_PKPixelFormat8bppGray_nid_no_patch,
-        &GUID_PKPixelFormat16bppRGB555_nid_no_patch,
-        &GUID_PKPixelFormat16bppRGB565_nid_no_patch,
-        &GUID_PKPixelFormat16bppGray_nid_no_patch,
-        &GUID_PKPixelFormat24bppBGR_nid_no_patch,
-        &GUID_PKPixelFormat24bppRGB_nid_no_patch,
-        &GUID_PKPixelFormat32bppBGR_nid_no_patch,
-        &GUID_PKPixelFormat32bppBGRA_nid_no_patch,
-        &GUID_PKPixelFormat32bppPBGRA_nid_no_patch,
-        &GUID_PKPixelFormat32bppGrayFloat_nid_no_patch,
-        &GUID_PKPixelFormat32bppRGB_nid_no_patch,
-        &GUID_PKPixelFormat32bppRGBA_nid_no_patch,
-        &GUID_PKPixelFormat32bppPRGBA_nid_no_patch,
-        &GUID_PKPixelFormat48bppRGBFixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat16bppGrayFixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat32bppRGB101010_nid_no_patch,
-        &GUID_PKPixelFormat48bppRGB_nid_no_patch,
-        &GUID_PKPixelFormat64bppRGBA_nid_no_patch,
-        &GUID_PKPixelFormat64bppPRGBA_nid_no_patch,
-        &GUID_PKPixelFormat96bppRGBFixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat96bppRGBFloat_nid_no_patch,
-        &GUID_PKPixelFormat128bppRGBAFloat_nid_no_patch,
-        &GUID_PKPixelFormat128bppPRGBAFloat_nid_no_patch,
-        &GUID_PKPixelFormat128bppRGBFloat_nid_no_patch,
-        &GUID_PKPixelFormat32bppCMYK_nid_no_patch,
-        &GUID_PKPixelFormat64bppRGBAFixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat64bppRGBFixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat128bppRGBAFixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat128bppRGBFixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat64bppRGBAHalf_nid_no_patch,
-        &GUID_PKPixelFormat64bppRGBHalf_nid_no_patch,
-        &GUID_PKPixelFormat48bppRGBHalf_nid_no_patch,
-        &GUID_PKPixelFormat32bppRGBE_nid_no_patch,
-        &GUID_PKPixelFormat16bppGrayHalf_nid_no_patch,
-        &GUID_PKPixelFormat32bppGrayFixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat64bppCMYK_nid_no_patch,
-        &GUID_PKPixelFormat24bpp3Channels_nid_no_patch,
-        &GUID_PKPixelFormat32bpp4Channels_nid_no_patch,
-        &GUID_PKPixelFormat40bpp5Channels_nid_no_patch,
-        &GUID_PKPixelFormat48bpp6Channels_nid_no_patch,
-        &GUID_PKPixelFormat56bpp7Channels_nid_no_patch,
-        &GUID_PKPixelFormat64bpp8Channels_nid_no_patch,
-        &GUID_PKPixelFormat48bpp3Channels_nid_no_patch,
-        &GUID_PKPixelFormat64bpp4Channels_nid_no_patch,
-        &GUID_PKPixelFormat80bpp5Channels_nid_no_patch,
-        &GUID_PKPixelFormat96bpp6Channels_nid_no_patch,
-        &GUID_PKPixelFormat112bpp7Channels_nid_no_patch,
-        &GUID_PKPixelFormat128bpp8Channels_nid_no_patch,
-        &GUID_PKPixelFormat40bppCMYKAlpha_nid_no_patch,
-        &GUID_PKPixelFormat80bppCMYKAlpha_nid_no_patch,
-        &GUID_PKPixelFormat32bpp3ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat40bpp4ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat48bpp5ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat56bpp6ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat64bpp7ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat72bpp8ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat64bpp3ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat80bpp4ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat96bpp5ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat112bpp6ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat128bpp7ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat144bpp8ChannelsAlpha_nid_no_patch,
-        &GUID_PKPixelFormat12bppYCC420_nid_no_patch,
-        &GUID_PKPixelFormat16bppYCC422_nid_no_patch,
-        &GUID_PKPixelFormat20bppYCC422_nid_no_patch,
-        &GUID_PKPixelFormat32bppYCC422_nid_no_patch,
-        &GUID_PKPixelFormat24bppYCC444_nid_no_patch,
-        &GUID_PKPixelFormat30bppYCC444_nid_no_patch,
-        &GUID_PKPixelFormat48bppYCC444_nid_no_patch,
-        &GUID_PKPixelFormat16bpp48bppYCC444FixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat20bppYCC420Alpha_nid_no_patch,
-        &GUID_PKPixelFormat24bppYCC422Alpha_nid_no_patch,
-        &GUID_PKPixelFormat30bppYCC422Alpha_nid_no_patch,
-        &GUID_PKPixelFormat48bppYCC422Alpha_nid_no_patch,
-        &GUID_PKPixelFormat32bppYCC444Alpha_nid_no_patch,
-        &GUID_PKPixelFormat40bppYCC444Alpha_nid_no_patch,
-        &GUID_PKPixelFormat64bppYCC444Alpha_nid_no_patch,
-        &GUID_PKPixelFormat64bppYCC444AlphaFixedPoint_nid_no_patch,
-        &GUID_PKPixelFormat32bppCMYKDIRECT_nid_no_patch,
-        &GUID_PKPixelFormat64bppCMYKDIRECT_nid_no_patch,
-        &GUID_PKPixelFormat40bppCMYKDIRECTAlpha_nid_no_patch,
-        &GUID_PKPixelFormat80bppCMYKDIRECTAlpha_nid_no_patch,
-    };
-    for (const auto* candidate : exportedGuids) {
-        if (std::memcmp(candidate, &value, sizeof(JxrGuestGuid)) == 0) return candidate;
-    }
-    return nullptr;
-}
 
 #define JXR_DEFINE_CONVERTER_TRAMPOLINE(name) \
     std::int64_t APS5_VABI Convert_##name(JxrGuestFormatConverter* converter, const void* rectangle, \
@@ -291,28 +196,6 @@ std::int64_t APS5_VABI GetImageDecodeIID_nid_postfix(const char* extension, cons
 std::int64_t APS5_VABI PKFormatConverter_Initialize_nid_postfix(JxrGuestFormatConverter* converter, void* decoder,
                                                                  char* extension, JxrGuestGuid targetFormat) {
     return InitializeConverter(converter, decoder, extension, targetFormat);
-}
-
-std::int64_t APS5_VABI PKFormatConverter_EnumConversions_nid_postfix(const JxrGuestGuid* sourceFormat,
-                                                                     std::uint32_t index,
-                                                                     const JxrGuestGuid** targetFormat) {
-    if (!sourceFormat || !targetFormat) APS5_INVALID_ARG_EX;
-    JxrGuestGuid localSource{};
-    const int readErrno = errno;
-    const bool readOk = GuestCopyIn_nid_no_patch(&localSource, sourceFormat, sizeof(localSource));
-    errno = readErrno;
-    if (!readOk) APS5_INVALID_ARG_EX;
-
-    JxrGuestGuid localTarget{};
-    const auto result = JxrFormatConverterEnumConversions_nid_no_patch(&localSource, index, &localTarget);
-    const JxrGuestGuid* exportedTarget = FindExportedPixelFormatGuid(localTarget);
-    if (!exportedTarget) throw std::logic_error("PKFormatConverter_EnumConversions returned an unexported pixel format GUID");
-
-    const int writeErrno = errno;
-    const bool writeOk = GuestCopyOut_nid_no_patch(targetFormat, &exportedTarget, sizeof(exportedTarget));
-    errno = writeErrno;
-    if (!writeOk) APS5_INVALID_ARG_EX;
-    return result;
 }
 
 std::int64_t APS5_VABI PKAllocAligned_nid_postfix(void** memory, std::size_t size, std::size_t alignment) {
