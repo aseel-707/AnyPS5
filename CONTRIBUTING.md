@@ -61,6 +61,12 @@ The Conventions check runs automatically for every contributor, including first-
 python3 tools/check_conventions.py
 ```
 
+To run commit-message and convention checks automatically on `git commit` and `git push`, enable the versioned Git hooks once per clone:
+
+```
+git config core.hooksPath .githooks
+```
+
 ## Branches and pull requests
 
 The [pull request template](.github/pull_request_template.md) is the checklist for these rules.

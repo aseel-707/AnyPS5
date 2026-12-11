@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+
+saw_ref=0
+has_updates=0
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [ -n "$local_ref" ]; do
+    [ -z "$local_ref" ] && continue
+    saw_ref=1
+    if [ "$local_ref" = "(delete)" ]; then
+        continue
+    fi
+    case "$local_sha" in
+        ""|*[!0]*)
+            has_updates=1
+            ;;
+    esac
+done
+
+if [ "$saw_ref" -eq 1 ] && [ "$has_updates" -eq 0 ]; then
+    exit 0
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "pre-push: python3 is required to run tools/check_conventions.py. Install Python 3 and ensure python3 is on PATH." >&2
+    exit 1
+fi
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+exec python3 -I tools/check_conventions.py
