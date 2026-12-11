@@ -19,7 +19,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/area-state.json
           key: area-labels-${{ github.run_id }}
@@ -31,18 +31,21 @@ jobs:
           state=$RUNNER_TEMP/area-state.json
           [ -s "$state" ] || echo '{}' > "$state"
           config=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/labeler.yml" --jq .sha)
+          query=$(cat <<'EOF'
+            query($owner: String!, $name: String!, $base: String!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(states: OPEN, baseRefName: $base, first: 100, after: $endCursor,
+                  orderBy: {field: CREATED_AT, direction: DESC}) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { number headRefOid }
+                }
+              }
+            }
+          EOF
+          )
           gh api graphql --paginate --slurp \
             -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" \
-            -f base="${{ github.event.repository.default_branch }}" -f query='
-              query($owner: String!, $name: String!, $base: String!, $endCursor: String) {
-                repository(owner: $owner, name: $name) {
-                  pullRequests(states: OPEN, baseRefName: $base, first: 100, after: $endCursor,
-                    orderBy: {field: CREATED_AT, direction: DESC}) {
-                    pageInfo { hasNextPage endCursor }
-                    nodes { number headRefOid }
-                  }
-                }
-              }' | jq -c --arg config "$config" \
+            -f base="${{ github.event.repository.default_branch }}" -f query="$query" | jq -c --arg config "$config" \
               '[.[].data.repository.pullRequests.nodes[]
                 | {key: (.number | tostring), value: (.headRefOid + "-" + $config)}] | from_entries' \
               > "$RUNNER_TEMP/area-open.json"
@@ -55,11 +58,11 @@ jobs:
             echo EOF
           } >> "$GITHUB_OUTPUT"
       - if: steps.prs.outputs.numbers != ''
-        uses: actions/labeler@v7
+        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
         with:
           pr-number: ${{ steps.prs.outputs.numbers }}
       - run: mv "$RUNNER_TEMP/area-next.json" "$RUNNER_TEMP/area-state.json"
-      - uses: actions/cache/save@v6
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/area-state.json
           key: area-labels-${{ github.run_id }}

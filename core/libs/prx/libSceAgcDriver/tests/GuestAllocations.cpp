@@ -7,11 +7,13 @@
 #include <cstring>
 #include <atomic>
 #include <exception>
+#include <stdexcept>
 #include <memory>
 #include <thread>
 #include <array>
 #include <span>
 #include <algorithm>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 #if defined(__linux__)
@@ -48,9 +50,13 @@ void heapHeaderTests() {
         reject([&] { GuestHeap::GuestHeapRealign_nid_postfix(pointer, 0, alignment); });
         {
             const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-            Require(lease.size() == (bytes == 0 ? 0u : 2u), "rejected heap operation changed the registered allocations");
-            const auto found = std::find_if(lease.begin(), lease.end(), [&](const auto& range) { return range->address == reinterpret_cast<std::uintptr_t>(pointer); });
-            Require(bytes == 0 || (found != lease.end() && (*found)->bytes == bytes), "rejected free lost the original registered range");
+            const auto covers = [&](const void* target) {
+                const auto address = reinterpret_cast<std::uintptr_t>(target);
+                return std::any_of(lease.begin(), lease.end(), [&](const auto& range) {
+                    return !range->gpu && range->address <= address && address + bytes <= range->address + range->bytes;
+                });
+            };
+            Require(bytes == 0 || (covers(pointer) && covers(neighbor)), "rejected heap operation lost span coverage");
         }
         Require(GuestHeap::GuestHeapUsableSize_nid_postfix(pointer) == bytes && GuestHeap::GuestHeapUsableSize_nid_postfix(neighbor) == bytes, "rejected free lost a registered allocation");
         void* next = GuestHeap::GuestHeapAlign_nid_postfix(alignment, bytes);
@@ -72,7 +78,8 @@ void heapHeaderTests() {
         raw = savedRaw;
         GuestHeap::GuestHeapFree_nid_postfix(pointer);
         GuestHeap::GuestHeapFree_nid_postfix(neighbor);
-        Require(GuestAllocations::GuestAllocationsAcquire_nid_postfix().empty(), "restored heap allocations remain registered");
+        reject([&] { GuestHeap::GuestHeapUsableSize_nid_postfix(pointer); });
+        reject([&] { GuestHeap::GuestHeapUsableSize_nid_postfix(neighbor); });
     }
     alignas(32) std::array<std::byte, 128> mapping{};
     void* pointer = mapping.data() + 32;
@@ -107,15 +114,16 @@ void leaseSnapshotTests() {
             mutation.Add(memory.data() + 64, 64, true, true, true);
         }
         const auto third = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-        Require(&third[0] != &first[0] && std::any_of(third.begin(), third.end(), [&](const auto& range) { return range->address == address + 64; }), "a lease taken after a registry change still shares the old snapshot");
+        Require(third.Snapshot() != first.Snapshot() && std::any_of(third.begin(), third.end(), [&](const auto& range) { return range->address == address + 64; }), "a lease taken after a registry change still shares the old snapshot");
     }
     const auto* kept = &GuestAllocations::GuestAllocationsAcquire_nid_postfix()[0];
     Require(&GuestAllocations::GuestAllocationsAcquire_nid_postfix()[0] == kept, "a lease taken after the others ended, without a registry change, rebuilt the snapshot");
     Require(held.use_count() == 2, "the kept snapshot does not hold the range once");
     {
         GuestAllocations::Mutation mutation;
+        mutation.RequireUnpinned(memory.data(), 64);
+        Require(held.use_count() == 1, "a kept snapshot holds a range that has to be unpinned");
     }
-    Require(held.use_count() == 1, "a snapshot outlived a registry change");
     std::weak_ptr<const GuestAllocations::Range> readable;
     {
         const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
@@ -158,6 +166,111 @@ void leaseSnapshotTests() {
     mutation.Remove(memory.data() + 64);
 }
 
+void requireListMatches(const char* reason) {
+    std::vector<const GuestAllocations::Range*> expected;
+    for (const auto& range : GuestAllocations::GuestAllocationsAcquireAll_nid_postfix()) {
+        if (range->HostReadable()) expected.push_back(range.get());
+    }
+    const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    Require(lease.size() == expected.size(), reason);
+    std::size_t index = 0;
+    for (const auto& range : lease) {
+        Require(range.get() == expected[index] && lease[index].get() == expected[index], reason);
+        ++index;
+    }
+    Require(index == expected.size(), reason);
+    for (auto back = lease.end(); index != 0;) {
+        --back;
+        --index;
+        Require(back->get() == expected[index], reason);
+    }
+    for (std::size_t at = 0; at < expected.size(); at += 37) {
+        const auto forward = lease.begin() + static_cast<std::ptrdiff_t>(at);
+        Require(forward->get() == expected[at] && static_cast<std::size_t>(forward - lease.begin()) == at && static_cast<std::size_t>(lease.end() - forward) == expected.size() - at, reason);
+        const auto after = std::upper_bound(lease.begin(), lease.end(), expected[at]->address, [](std::uint64_t value, const auto& range) { return value < range->address; });
+        Require(after != lease.begin() && std::prev(after)->get() == expected[at], reason);
+    }
+}
+
+void listedRangeTests() {
+    constexpr std::size_t Pieces = 600;
+    constexpr std::size_t Bytes = 64;
+    std::vector<std::byte> memory(Pieces * Bytes);
+    const auto at = [&](std::size_t piece) { return memory.data() + piece * Bytes; };
+    std::vector<bool> present(Pieces, false);
+    {
+        GuestAllocations::Mutation mutation;
+        for (std::size_t piece = 0; piece + 1 < Pieces; piece += 2) {
+            mutation.Add(at(piece), Bytes, true, true, true);
+            present[piece] = true;
+        }
+    }
+    requireListMatches("a list of many ranges differs from the registry");
+    {
+        const auto before = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(at(Pieces - 1), Bytes, true, true, true);
+            present[Pieces - 1] = true;
+        }
+        const auto after = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        Require(after.size() == before.size() + 1, "a lease taken after an addition misses it");
+        if (std::getenv("APS5_NO_LEASE_BLOCKS") == nullptr) Require(&after[0] == &before[0], "an addition at the end of the registry rebuilt the first block of the list");
+    }
+    {
+        const auto held = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        GuestAllocations::Mutation mutation;
+        reject([&] { mutation.Remove(at(0)); });
+    }
+    requireListMatches("a refused removal changed the list");
+    GuestAllocations::Mutation().Remove(at(0));
+    present[0] = false;
+    requireListMatches("a removed range stayed in the list");
+    std::uint32_t state = 0x2545f491u;
+    const auto roll = [&](std::uint32_t limit) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return state % limit;
+    };
+    for (int round = 0; round < 1500; ++round) {
+        const auto piece = static_cast<std::size_t>(roll(Pieces));
+        {
+            GuestAllocations::Mutation mutation;
+            if (!present[piece]) {
+                mutation.Add(at(piece), Bytes, true, true, true);
+                present[piece] = true;
+            } else {
+                switch (roll(5)) {
+                case 0:
+                    mutation.Remove(at(piece));
+                    present[piece] = false;
+                    break;
+                case 1:
+                    mutation.Protect(at(piece), Bytes, false, false, false, [] {});
+                    break;
+                case 2:
+                    mutation.Protect(at(piece), Bytes, true, true, true, [] {});
+                    break;
+                case 3:
+                    mutation.Protect(at(piece), Bytes / 2, true, false, true, [] {});
+                    break;
+                default:
+                    if (piece + 1 < Pieces && present[piece + 1]) mutation.Protect(at(piece), 2 * Bytes, true, true, true, [] {});
+                    break;
+                }
+            }
+        }
+        if (round % 3 == 0) requireListMatches("the list differs from the registry after a change");
+    }
+    for (std::size_t piece = 0; piece < Pieces; ++piece) {
+        if (!present[piece]) continue;
+        GuestAllocations::Mutation().Remove(at(piece));
+        if (piece % 17 == 0) requireListMatches("the list differs from the registry while it empties");
+    }
+    Require(GuestAllocations::GuestAllocationsAcquire_nid_postfix().empty(), "removed ranges remain listed");
+}
+
 }
 
 void RunGuestLeaseWaitTests() {
@@ -189,8 +302,10 @@ void RunGuestLeaseWaitTests() {
     });
     mutationEntered.wait(false);
     GuestAllocations::Lease::Ranges other;
+    bool excluded = true;
     for (const auto& range : GuestAllocations::GuestAllocationsAcquire_nid_postfix()) {
         if (range->address == address + 64) other.push_back(range);
+        if (range->address == address) excluded = false;
     }
     const bool found = other.size() == 1 && other.front()->address == address + 64;
     lookupFinished.store(true);
@@ -203,20 +318,24 @@ void RunGuestLeaseWaitTests() {
         mutation.Remove(memory.data() + 64);
     }
     Require(found, "a lease holder could not query another allocation during an unmap wait");
+    Require(excluded, "a lease taken during an unmap wait listed the range being unmapped");
     if (failure) std::rethrow_exception(failure);
     Require(unmapped, "waiting unmap did not resume after the lease was released");
 }
 
 void RunGuestAllocationTests() {
     leaseSnapshotTests();
+    listedRangeTests();
     void* pointer = GuestHeap::GuestHeapAllocate_nid_postfix(32);
     Require(reinterpret_cast<std::uintptr_t>(pointer) % alignof(std::max_align_t) == 0, "guest malloc is not suitably aligned");
     std::memset(pointer, 0x55, 32);
     {
         auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-        Require(lease.size() == 1 && lease.front()->address == reinterpret_cast<std::uintptr_t>(pointer), "guest heap registration is missing");
-        reject([&] { GuestHeap::GuestHeapFree_nid_postfix(pointer); });
-        reject([&] { GuestHeap::GuestHeapReallocate_nid_postfix(pointer, 64); });
+        const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+        const auto covering = std::find_if(lease.begin(), lease.end(), [&](const auto& range) {
+            return !range->gpu && range->address <= address && address + 32 <= range->address + range->bytes;
+        });
+        Require(covering != lease.end(), "guest heap span registration is missing");
         GuestAllocations::Mutation mutation;
         bool applied = false;
         reject([&] { mutation.Protect(pointer, 32, true, false, true, [&] { applied = true; }); });
@@ -234,9 +353,11 @@ void RunGuestAllocationTests() {
     pointer = GuestHeap::GuestHeapReallocate_nid_postfix(pointer, 64);
     Require(static_cast<unsigned char*>(pointer)[31] == 0x66, "aligned guest realloc lost data");
     GuestHeap::GuestHeapFree_nid_postfix(pointer);
-    Require(GuestAllocations::GuestAllocationsAcquire_nid_postfix().empty(), "freed guest allocations remain registered");
+    reject([&] { GuestHeap::GuestHeapUsableSize_nid_postfix(pointer); });
     heapHeaderTests();
     std::array<std::byte, 128> mapping{};
+    const auto mappingStart = reinterpret_cast<std::uintptr_t>(mapping.data());
+    const auto mappingEnd = mappingStart + mapping.size();
     {
         GuestAllocations::Mutation mutation;
         mutation.Add(mapping.data(), mapping.size(), true, true, true);
@@ -245,7 +366,11 @@ void RunGuestAllocationTests() {
     }
     {
         const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-        Require(lease.size() == 3 && lease[0]->bytes == 32 && !lease[1]->writable && lease[2]->bytes == 64, "partial protection did not split the mapping");
+        GuestAllocations::Lease::Ranges pieces;
+        for (const auto& range : lease) {
+            if (range->address >= mappingStart && range->address < mappingEnd) pieces.push_back(range);
+        }
+        Require(pieces.size() == 3 && pieces[0]->bytes == 32 && !pieces[1]->writable && pieces[2]->bytes == 64, "partial protection did not split the mapping");
         GuestAllocations::Mutation mutation;
         reject([&] { mutation.Unmap(mapping.data() + 32, 32, [](const void*, std::size_t, const void*, bool) {}); });
     }
@@ -265,7 +390,12 @@ void RunGuestAllocationTests() {
             Require(allocation == mapping.data() && last, "last fragment did not release the original allocation");
         });
     }
-    Require(GuestAllocations::GuestAllocationsAcquire_nid_postfix().empty(), "unmapped fragments remain registered");
+    {
+        const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        Require(std::none_of(lease.begin(), lease.end(), [&](const auto& range) {
+            return range->address < mappingEnd && mappingStart < range->address + range->bytes;
+        }), "unmapped fragments remain registered");
+    }
 #ifdef _WIN32
     static std::byte imageProbe{};
     {
@@ -335,6 +465,32 @@ void RunUnmappedGapTests() {
     Require(GuestMemory::CompareMapped(reinterpret_cast<std::uint64_t>(hostBytes.data()), hostCopy) == GuestMemory::Compare::Equal, "equal host bytes longer than one piece do not compare equal");
     hostCopy[30000] = std::byte{0x34};
     Require(GuestMemory::CompareMapped(reinterpret_cast<std::uint64_t>(hostBytes.data()), hostCopy) == GuestMemory::Compare::Differs, "a difference in a later piece of host bytes is not reported");
+    const std::array<std::byte, 4> element{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+    std::vector<std::byte> repeated(256 * 160, std::byte{0x77});
+    for (std::size_t at = 0; at < repeated.size(); at += 256) std::copy(element.begin(), element.end(), repeated.begin() + static_cast<std::ptrdiff_t>(at));
+    const auto repeatedAddress = reinterpret_cast<std::uint64_t>(repeated.data());
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 160, element), "an element repeated at every stride is not reported");
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 0, element), "an empty repeat is not reported equal");
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 0, 3, element), "a zero stride does not compare the element once");
+    repeated[1] = std::byte{9};
+    Require(!GuestMemory::RepeatsCommitted(repeatedAddress, 0, 3, element), "a zero stride ignores a difference in the element");
+    repeated[1] = std::byte{2};
+    bool rejected = false;
+    try {
+        static_cast<void>(GuestMemory::RepeatsCommitted(repeatedAddress, std::uint64_t{1} << 63, 3, element));
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    Require(rejected, "a repeated range whose extent overflows is not rejected");
+    repeated[256 * 159 + 3] = std::byte{9};
+    Require(!GuestMemory::RepeatsCommitted(repeatedAddress, 256, 160, element), "a difference in the last repeated element is not reported");
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 159, element), "bytes after the last compared element changed the result");
+    repeated[256 * 159 + 3] = std::byte{4};
+    repeated[256 * 7 + 4] = std::byte{9};
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 160, element), "bytes between the repeated elements changed the result");
+    const std::array<std::byte, 1> filled{std::byte{0x5a}};
+    Require(GuestMemory::RepeatsCommitted(base, 256, page / 256, filled), "a repeat within mapped host pages is not reported");
+    Require(!GuestMemory::RepeatsCommitted(base, 256, 3 * page / 256, filled), "a repeat across an unmapped gap did not read the gap as zero");
     munmap(block, page);
     munmap(block + 2 * page, page);
     alignas(4096) static std::array<std::byte, 4096> imagePage{};

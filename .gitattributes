@@ -1,2 +1,3 @@
 docs/run-report-fixtures/*.json text eol=lf
 docs/dev/debt/*.md merge=union
+.githooks/* text eol=lf
