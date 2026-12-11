@@ -438,14 +438,8 @@ std::filesystem::path ResolveFromBase(WorkingDirectory& state, std::optional<std
     }
     const std::string original = text;
     for (auto& character : text) if (character == '\\') character = '/';
-    if (guestBase) {
-        if (HasWindowsRootPrefix(original, text)) {
-            throw std::filesystem::filesystem_error("Relative guest path cannot contain a root name", std::make_error_code(std::errc::invalid_argument));
-        }
-    } else {
-#ifdef _WIN32
-        if (std::filesystem::path input(text); input.has_root_name()) return module ? PathOrRelinkedModule(input) : input;
-#endif
+    if (guestBase && HasWindowsRootPrefix(original, text)) {
+        throw std::filesystem::filesystem_error("Relative guest path cannot contain a root name", std::make_error_code(std::errc::invalid_argument));
     }
     if (text.empty() || text.front() != '/') {
         const std::string prefix = guestBase ? std::string(*guestBase) : state.current.lexically_relative(state.root).generic_string();
