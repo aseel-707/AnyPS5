@@ -306,6 +306,40 @@ void TestGetInt() {
     }
 }
 
+std::string FormatPowerOfFiveMultiple(std::uint32_t multiplier, int power) {
+    constexpr std::uint64_t kBase = 1000000000ULL;
+    constexpr std::uint64_t kFivePow13 = 1220703125ULL;
+    std::vector<std::uint32_t> limbs{multiplier};
+    auto multiplyBy = [&](std::uint64_t factor) {
+        std::uint64_t carry = 0;
+        for (std::uint32_t& limb : limbs) {
+            const std::uint64_t prod = static_cast<std::uint64_t>(limb) * factor + carry;
+            limb = static_cast<std::uint32_t>(prod % kBase);
+            carry = prod / kBase;
+        }
+        while (carry > 0) {
+            limbs.push_back(static_cast<std::uint32_t>(carry % kBase));
+            carry /= kBase;
+        }
+    };
+    int remaining = power;
+    while (remaining >= 13) {
+        multiplyBy(kFivePow13);
+        remaining -= 13;
+    }
+    while (remaining > 0) {
+        multiplyBy(5ULL);
+        --remaining;
+    }
+    std::string out = std::to_string(limbs.back());
+    char buf[16];
+    for (std::size_t i = limbs.size() - 1; i > 0; --i) {
+        std::snprintf(buf, sizeof(buf), "%09u", limbs[i - 1]);
+        out.append(buf);
+    }
+    return out;
+}
+
 void TestGetFloat() {
     {
         const char input[] = "3.25 -1.5e2 0x1.8p+1";
@@ -382,6 +416,32 @@ void TestGetFloat() {
     }
 
     {
+        std::string longFraction = "0.";
+        longFraction.append(1000000, '0');
+        longFraction.append("1e1000000");
+        StringSource src{longFraction.c_str(), longFraction.size(), 0, 0, 0};
+        double out = 0.0;
+        FakeVaStorage va;
+        va.Init({PtrArg(&out)});
+        DinkumScanfState st = MakeState(src, va, "lf");
+        Require(_Getfld_nid_postfix(&st) == 1 && out == 0.1, "1000000 fractional zeros + 1e1000000 parses as 0.1");
+    }
+
+    {
+        for (const std::uint32_t mult : {3U, 5U}) {
+            std::string midpoint = FormatPowerOfFiveMultiple(mult, 16446);
+            midpoint.append("e-16446");
+            const long double expected = strtold_nid_postfix(midpoint.c_str(), nullptr);
+            StringSource src{midpoint.c_str(), midpoint.size(), 0, 0, 0};
+            long double out = -1.0L;
+            FakeVaStorage va;
+            va.Init({PtrArg(&out)});
+            DinkumScanfState st = MakeState(src, va, "Lf");
+            Require(_Getfld_nid_postfix(&st) == 1 && out == expected, "exact long double decimal midpoint matches strtold");
+        }
+    }
+
+    {
         const char input[] = "";
         StringSource src{input, 0, 0, 0, 0};
         float out = 1.0f;
@@ -407,11 +467,12 @@ void TestGetStr() {
     {
         const char input[] = "ab";
         StringSource src{input, 2, 0, 0, 0};
-        char buf[4] = {};
+        char buf[4] = {'X', 'X', 'X', 'X'};
         FakeVaStorage va;
         va.Init({PtrArg(buf)});
         DinkumScanfState st = MakeState(src, va, "4c");
-        Require(_Getfld_nid_postfix(&st) == 0 && st.stored == 0, "%4c short EOF is matching failure");
+        Require(_Getfld_nid_postfix(&st) == 1 && st.stored == 1, "%4c short EOF stores read chars");
+        Require(buf[0] == 'a' && buf[1] == 'b' && buf[2] == 'X' && buf[3] == 'X', "%4c short EOF preserves unwritten tail");
     }
 
     {
@@ -510,6 +571,20 @@ void TestGetFldProtocol() {
         va.Init({PtrArg(&out)});
         DinkumScanfState st = MakeState(src, va, "999999999999999999999d");
         Require(_Getfld_nid_postfix(&st) == 1 && out == 42 && st.width == std::numeric_limits<int>::max(), "huge width clamps safely");
+    }
+
+    {
+        const char input[] = "7";
+        StringSource src{input, 1, 0, 0, 0};
+        std::int32_t vInt = 0;
+        std::int32_t vN = 0;
+        FakeVaStorage va;
+        va.Init({PtrArg(&vInt), PtrArg(&vN)});
+        DinkumScanfState st = MakeState(src, va, "d");
+        st.nchar = std::numeric_limits<int>::max() - 1;
+        Require(_Getfld_nid_postfix(&st) == 1 && vInt == 7 && st.nchar == std::numeric_limits<int>::max(), "nchar INT_MAX-1 + digit + EOF saturates cleanly");
+        st.s = "n";
+        Require(_Getfld_nid_postfix(&st) == 1 && vN == std::numeric_limits<int>::max(), "%n after INT_MAX saturation stores INT_MAX");
     }
 
     {

@@ -14,9 +14,25 @@ namespace {
 
 constexpr int kWidthExhausted = -2;
 constexpr int kGuestErange = 34;
-constexpr std::size_t kMaxFloatSigDigits = 2048;
+constexpr std::size_t kMaxFloatSigDigits = 16500;
 constexpr std::size_t kMaxNanPayloadChars = 64;
 constexpr std::int64_t kMaxExpClamp = 1000000;
+constexpr std::int64_t kMaxParsedExp = 1000000000000LL;
+
+struct ScanContext {
+    DinkumScanfState& state;
+    std::int64_t nchar;
+};
+
+int ClampInt(std::int64_t value) {
+    if (value > std::numeric_limits<int>::max()) {
+        return std::numeric_limits<int>::max();
+    }
+    if (value < std::numeric_limits<int>::min()) {
+        return std::numeric_limits<int>::min();
+    }
+    return static_cast<int>(value);
+}
 
 template <typename TValue>
 TValue ReadGuest(const void* source, const char* func) {
@@ -153,43 +169,43 @@ std::int64_t ClampExp(std::int64_t value) {
     return value;
 }
 
-int GetChar(DinkumScanfState& state, const char* func) {
-    if (state.pfn == nullptr) {
+int GetChar(ScanContext& ctx, const char* func) {
+    if (ctx.state.pfn == nullptr) {
         throw std::invalid_argument(std::string(func) + ": null callback");
     }
-    if (state.nchar < std::numeric_limits<int>::max()) {
-        ++state.nchar;
+    if (ctx.nchar < std::numeric_limits<std::int64_t>::max()) {
+        ++ctx.nchar;
     }
-    return state.pfn(state.arg, 0, 1);
+    return ctx.state.pfn(ctx.state.arg, 0, 1);
 }
 
-void UngetChar(DinkumScanfState& state, int ch, const char* func) {
-    if (state.pfn == nullptr) {
+void UngetChar(ScanContext& ctx, int ch, const char* func) {
+    if (ctx.state.pfn == nullptr) {
         throw std::invalid_argument(std::string(func) + ": null callback");
     }
-    if (state.nchar > std::numeric_limits<int>::min()) {
-        --state.nchar;
+    if (ctx.nchar > std::numeric_limits<std::int64_t>::min()) {
+        --ctx.nchar;
     }
-    state.pfn(state.arg, ch, 0);
+    ctx.state.pfn(ctx.state.arg, ch, 0);
 }
 
-int GetNChar(DinkumScanfState& state, const char* func) {
-    if (state.nget > 0) {
-        --state.nget;
-        return GetChar(state, func);
+int GetNChar(ScanContext& ctx, const char* func) {
+    if (ctx.state.nget > 0) {
+        --ctx.state.nget;
+        return GetChar(ctx, func);
     }
-    if (state.nget > std::numeric_limits<int>::min()) {
-        --state.nget;
+    if (ctx.state.nget > std::numeric_limits<int>::min()) {
+        --ctx.state.nget;
     }
     return kWidthExhausted;
 }
 
-void UngetNChar(DinkumScanfState& state, int ch, const char* func) {
+void UngetNChar(ScanContext& ctx, int ch, const char* func) {
     if (ch != kWidthExhausted) {
-        UngetChar(state, ch, func);
+        UngetChar(ctx, ch, func);
     }
-    if (state.nget < std::numeric_limits<int>::max()) {
-        ++state.nget;
+    if (ctx.state.nget < std::numeric_limits<int>::max()) {
+        ++ctx.state.nget;
     }
 }
 
@@ -255,7 +271,8 @@ int StoreFloatFromToken(DinkumScanfState& state, const std::string& token, const
     return 1;
 }
 
-int GetIntImpl(DinkumScanfState& state, const char* func) {
+int GetIntImpl(ScanContext& ctx, const char* func) {
+    DinkumScanfState& state = ctx.state;
     const char conv = ReadGuestChar(state.s, func);
     int base = -1;
     switch (conv) {
@@ -281,9 +298,9 @@ int GetIntImpl(DinkumScanfState& state, const char* func) {
     const bool isSigned = (conv == 'd' || conv == 'i');
     const bool isPointer = (conv == 'p');
 
-    int ch = GetNChar(state, func);
+    int ch = GetNChar(ctx, func);
     if (ch < 0) {
-        UngetNChar(state, ch, func);
+        UngetNChar(ctx, ch, func);
         return (ch == EOF) ? EOF : 0;
     }
 
@@ -292,7 +309,7 @@ int GetIntImpl(DinkumScanfState& state, const char* func) {
     if (ch == '+' || ch == '-') {
         negative = (ch == '-');
         consumedAny = true;
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
     }
 
     bool seen = false;
@@ -302,11 +319,11 @@ int GetIntImpl(DinkumScanfState& state, const char* func) {
     if (ch == '0') {
         seen = true;
         consumedAny = true;
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         if ((ch == 'x' || ch == 'X') && (base == 0 || base == 16)) {
             base = 16;
             seen = false;
-            ch = GetNChar(state, func);
+            ch = GetNChar(ctx, func);
         } else if (base == 0) {
             base = 8;
         }
@@ -332,10 +349,10 @@ int GetIntImpl(DinkumScanfState& state, const char* func) {
                 value = value * ubase + udigit;
             }
         }
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
     }
 
-    UngetNChar(state, ch, func);
+    UngetNChar(ctx, ch, func);
     if (!seen) {
         return (ch == EOF && !consumedAny) ? EOF : 0;
     }
@@ -380,10 +397,11 @@ int GetIntImpl(DinkumScanfState& state, const char* func) {
     return 1;
 }
 
-int GetFloatImpl(DinkumScanfState& state, const char* func) {
-    int ch = GetNChar(state, func);
+int GetFloatImpl(ScanContext& ctx, const char* func) {
+    DinkumScanfState& state = ctx.state;
+    int ch = GetNChar(ctx, func);
     if (ch < 0) {
-        UngetNChar(state, ch, func);
+        UngetNChar(ctx, ch, func);
         return (ch == EOF) ? EOF : 0;
     }
 
@@ -392,67 +410,67 @@ int GetFloatImpl(DinkumScanfState& state, const char* func) {
     if (ch == '+' || ch == '-') {
         negative = (ch == '-');
         consumedAny = true;
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
     }
 
     if (ToLowerAscii(ch) == 'i') {
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         if (ToLowerAscii(ch) != 'n') {
-            UngetNChar(state, ch, func);
+            UngetNChar(ctx, ch, func);
             return 0;
         }
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         if (ToLowerAscii(ch) != 'f') {
-            UngetNChar(state, ch, func);
+            UngetNChar(ctx, ch, func);
             return 0;
         }
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         if (ToLowerAscii(ch) == 'i') {
             const char tail[] = "nity";
             for (int i = 0; i < 4; ++i) {
-                ch = GetNChar(state, func);
+                ch = GetNChar(ctx, func);
                 if (ToLowerAscii(ch) != tail[i]) {
-                    UngetNChar(state, ch, func);
+                    UngetNChar(ctx, ch, func);
                     return 0;
                 }
             }
         } else {
-            UngetNChar(state, ch, func);
+            UngetNChar(ctx, ch, func);
         }
         return StoreFloatFromToken(state, negative ? "-inf" : "inf", func);
     }
 
     if (ToLowerAscii(ch) == 'n') {
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         if (ToLowerAscii(ch) != 'a') {
-            UngetNChar(state, ch, func);
+            UngetNChar(ctx, ch, func);
             return 0;
         }
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         if (ToLowerAscii(ch) != 'n') {
-            UngetNChar(state, ch, func);
+            UngetNChar(ctx, ch, func);
             return 0;
         }
         std::string token = negative ? "-nan" : "nan";
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         if (ch == '(') {
             token.push_back('(');
             std::size_t payloadStored = 0;
-            ch = GetNChar(state, func);
+            ch = GetNChar(ctx, func);
             while (ch >= 0 && (IsAsciiAlnum(ch) || ch == '_')) {
                 if (payloadStored < kMaxNanPayloadChars) {
                     token.push_back(static_cast<char>(ch));
                     ++payloadStored;
                 }
-                ch = GetNChar(state, func);
+                ch = GetNChar(ctx, func);
             }
             if (ch != ')') {
-                UngetNChar(state, ch, func);
+                UngetNChar(ctx, ch, func);
                 return 0;
             }
             token.push_back(')');
         } else {
-            UngetNChar(state, ch, func);
+            UngetNChar(ctx, ch, func);
         }
         return StoreFloatFromToken(state, token, func);
     }
@@ -467,11 +485,11 @@ int GetFloatImpl(DinkumScanfState& state, const char* func) {
     if (ch == '0') {
         seenDigit = true;
         consumedAny = true;
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         if (ch == 'x' || ch == 'X') {
             isHex = true;
             seenDigit = false;
-            ch = GetNChar(state, func);
+            ch = GetNChar(ctx, func);
         }
     }
 
@@ -492,14 +510,14 @@ int GetFloatImpl(DinkumScanfState& state, const char* func) {
             if (ch != '0') {
                 stickyNonZero = true;
             }
-            extraExp = ClampExp(extraExp + expPerDigit);
+            extraExp += expPerDigit;
         }
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
     }
 
     if (ch == '.') {
         consumedAny = true;
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         while (ch >= 0 && IsDigitInBase(ch, base)) {
             seenDigit = true;
             if (!seenNonZero) {
@@ -507,50 +525,50 @@ int GetFloatImpl(DinkumScanfState& state, const char* func) {
                     seenNonZero = true;
                     digits.push_back(static_cast<char>(ch));
                 }
-                extraExp = ClampExp(extraExp - expPerDigit);
+                extraExp -= expPerDigit;
             } else if (digits.size() < kMaxFloatSigDigits) {
                 digits.push_back(static_cast<char>(ch));
-                extraExp = ClampExp(extraExp - expPerDigit);
+                extraExp -= expPerDigit;
             } else if (ch != '0') {
                 stickyNonZero = true;
             }
-            ch = GetNChar(state, func);
+            ch = GetNChar(ctx, func);
         }
     }
 
     if (!seenDigit) {
-        UngetNChar(state, ch, func);
+        UngetNChar(ctx, ch, func);
         return (ch == EOF && !consumedAny) ? EOF : 0;
     }
 
     std::int64_t parsedExp = 0;
     if ((isHex && (ch == 'p' || ch == 'P')) || (!isHex && (ch == 'e' || ch == 'E'))) {
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         bool expNeg = false;
         if (ch == '+' || ch == '-') {
             expNeg = (ch == '-');
-            ch = GetNChar(state, func);
+            ch = GetNChar(ctx, func);
         }
         bool seenExpDigit = false;
         std::int64_t expMag = 0;
         while (ch >= 0 && ch >= '0' && ch <= '9') {
             seenExpDigit = true;
-            if (expMag < kMaxExpClamp) {
+            if (expMag < kMaxParsedExp) {
                 expMag = expMag * 10 + (ch - '0');
-                if (expMag > kMaxExpClamp) {
-                    expMag = kMaxExpClamp;
+                if (expMag > kMaxParsedExp) {
+                    expMag = kMaxParsedExp;
                 }
             }
-            ch = GetNChar(state, func);
+            ch = GetNChar(ctx, func);
         }
         if (!seenExpDigit) {
-            UngetNChar(state, ch, func);
+            UngetNChar(ctx, ch, func);
             return 0;
         }
         parsedExp = expNeg ? -expMag : expMag;
     }
 
-    UngetNChar(state, ch, func);
+    UngetNChar(ctx, ch, func);
 
     std::string token;
     if (negative) {
@@ -561,7 +579,7 @@ int GetFloatImpl(DinkumScanfState& state, const char* func) {
     } else {
         if (stickyNonZero) {
             digits.push_back('1');
-            extraExp = ClampExp(extraExp - expPerDigit);
+            extraExp -= expPerDigit;
         }
         const std::int64_t totalExp = ClampExp(parsedExp + extraExp);
         if (isHex) {
@@ -625,7 +643,8 @@ bool BuildScanset(DinkumScanfState& state, std::array<bool, 256>& table, bool& n
     return true;
 }
 
-int GetStrImpl(DinkumScanfState& state, int mode, const char* func) {
+int GetStrImpl(ScanContext& ctx, int mode, const char* func) {
+    DinkumScanfState& state = ctx.state;
     std::array<bool, 256> scanset{};
     bool negated = false;
     if (mode < 0) {
@@ -655,7 +674,7 @@ int GetStrImpl(DinkumScanfState& state, int mode, const char* func) {
     int ch = 0;
 
     for (;;) {
-        ch = GetNChar(state, func);
+        ch = GetNChar(ctx, func);
         if (ch < 0) {
             break;
         }
@@ -686,7 +705,7 @@ int GetStrImpl(DinkumScanfState& state, int mode, const char* func) {
         ++count;
     }
 
-    UngetNChar(state, ch, func);
+    UngetNChar(ctx, ch, func);
 
     if (overflowCapacity) {
         if (!suppress && capacity > 0 && mode != 0) {
@@ -699,34 +718,27 @@ int GetStrImpl(DinkumScanfState& state, int mode, const char* func) {
         return 0;
     }
 
-    if (mode == 0) {
-        if (ch != kWidthExhausted || count == 0) {
-            return (count == 0 && ch == EOF) ? EOF : 0;
-        }
-        if (!suppress) {
-            state.stored = 1;
-        }
-        return 1;
-    }
-
     if (count == 0) {
         return (ch == EOF) ? EOF : 0;
     }
 
     if (!suppress) {
-        if (wide) {
-            auto* termPtr = AdvanceGuestWritable(static_cast<std::uint16_t*>(destBase), count, func);
-            WriteGuest(termPtr, std::uint16_t{0}, func);
-        } else {
-            auto* termPtr = AdvanceGuestWritable(static_cast<char*>(destBase), count, func);
-            WriteGuest(termPtr, '\0', func);
+        if (mode != 0) {
+            if (wide) {
+                auto* termPtr = AdvanceGuestWritable(static_cast<std::uint16_t*>(destBase), count, func);
+                WriteGuest(termPtr, std::uint16_t{0}, func);
+            } else {
+                auto* termPtr = AdvanceGuestWritable(static_cast<char*>(destBase), count, func);
+                WriteGuest(termPtr, '\0', func);
+            }
         }
         state.stored = 1;
     }
     return 1;
 }
 
-int GetFldImpl(DinkumScanfState& state, const char* func) {
+int GetFldImpl(ScanContext& ctx, const char* func) {
+    DinkumScanfState& state = ctx.state;
     char ch = ReadGuestChar(state.s, func);
     if (ch == '*') {
         state.noconv = '*';
@@ -767,22 +779,22 @@ int GetFldImpl(DinkumScanfState& state, const char* func) {
     }
 
     if (ch != '\0' && ch != 'c' && ch != 'n' && ch != '[') {
-        int inputCh = GetChar(state, func);
+        int inputCh = GetChar(ctx, func);
         while (inputCh >= 0 && IsAsciiSpace(inputCh)) {
-            inputCh = GetChar(state, func);
+            inputCh = GetChar(ctx, func);
         }
-        UngetChar(state, inputCh, func);
+        UngetChar(ctx, inputCh, func);
     }
 
     state.stored = 0;
 
     switch (ch) {
     case 'c':
-        return GetStrImpl(state, 0, func);
+        return GetStrImpl(ctx, 0, func);
     case 's':
-        return GetStrImpl(state, 1, func);
+        return GetStrImpl(ctx, 1, func);
     case '[':
-        return GetStrImpl(state, -1, func);
+        return GetStrImpl(ctx, -1, func);
     case 'd':
     case 'i':
     case 'o':
@@ -790,7 +802,7 @@ int GetFldImpl(DinkumScanfState& state, const char* func) {
     case 'x':
     case 'X':
     case 'p':
-        return GetIntImpl(state, func);
+        return GetIntImpl(ctx, func);
     case 'a':
     case 'A':
     case 'e':
@@ -799,18 +811,18 @@ int GetFldImpl(DinkumScanfState& state, const char* func) {
     case 'F':
     case 'g':
     case 'G':
-        return GetFloatImpl(state, func);
+        return GetFloatImpl(ctx, func);
     case 'n':
         if (state.noconv == '\0') {
-            WriteSignedByQual(state.va, state.qual, static_cast<std::int64_t>(state.nchar), func);
+            WriteSignedByQual(state.va, state.qual, static_cast<std::int64_t>(ClampInt(ctx.nchar)), func);
         }
         return 1;
     case '%': {
-        const int inputCh = GetChar(state, func);
+        const int inputCh = GetChar(ctx, func);
         if (inputCh == '%') {
             return 1;
         }
-        UngetChar(state, inputCh, func);
+        UngetChar(ctx, inputCh, func);
         return (inputCh < 0) ? EOF : 0;
     }
     default:
@@ -822,7 +834,9 @@ template <typename TBody>
 int RunWithGuestState(DinkumScanfState* guestState, const char* func, TBody&& body) {
     DinkumScanfState localState = ReadGuest<DinkumScanfState>(guestState, func);
     RequireWritableGuest(guestState, sizeof(DinkumScanfState), func);
-    const int result = body(localState);
+    ScanContext ctx{localState, static_cast<std::int64_t>(localState.nchar)};
+    const int result = body(ctx);
+    localState.nchar = ClampInt(ctx.nchar);
     WriteGuest(guestState, localState, func);
     return result;
 }
@@ -832,26 +846,26 @@ int RunWithGuestState(DinkumScanfState* guestState, const char* func, TBody&& bo
 extern "C" {
 
 int APS5_VABI _Getfld_nid_postfix(DinkumScanfState* state) {
-    return RunWithGuestState(state, "_Getfld", [](DinkumScanfState& localState) {
-        return GetFldImpl(localState, "_Getfld");
+    return RunWithGuestState(state, "_Getfld", [](ScanContext& ctx) {
+        return GetFldImpl(ctx, "_Getfld");
     });
 }
 
 int APS5_VABI _Getfloat_nid_postfix(DinkumScanfState* state) {
-    return RunWithGuestState(state, "_Getfloat", [](DinkumScanfState& localState) {
-        return GetFloatImpl(localState, "_Getfloat");
+    return RunWithGuestState(state, "_Getfloat", [](ScanContext& ctx) {
+        return GetFloatImpl(ctx, "_Getfloat");
     });
 }
 
 int APS5_VABI _Getint_nid_postfix(DinkumScanfState* state) {
-    return RunWithGuestState(state, "_Getint", [](DinkumScanfState& localState) {
-        return GetIntImpl(localState, "_Getint");
+    return RunWithGuestState(state, "_Getint", [](ScanContext& ctx) {
+        return GetIntImpl(ctx, "_Getint");
     });
 }
 
 int APS5_VABI _Getstr_nid_postfix(DinkumScanfState* state, int mode) {
-    return RunWithGuestState(state, "_Getstr", [mode](DinkumScanfState& localState) {
-        return GetStrImpl(localState, mode, "_Getstr");
+    return RunWithGuestState(state, "_Getstr", [mode](ScanContext& ctx) {
+        return GetStrImpl(ctx, mode, "_Getstr");
     });
 }
 
