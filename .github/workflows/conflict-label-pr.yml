@@ -22,7 +22,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
         run: |
-          for attempt in $(seq 1 20); do
+          for _ in $(seq 1 20); do
             state=$(gh api "repos/$GH_REPO/pulls/$PR" --jq '"\(.mergeable) \(any(.labels[]; .name == "needs rebase"))"')
             read -r mergeable labeled <<< "$state"
             [ "$mergeable" != null ] && break
