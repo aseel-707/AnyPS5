@@ -55,27 +55,58 @@ struct HostWriteGuard {
     HostWriteGuard& operator=(const HostWriteGuard&) = delete;
 };
 
-bool CreatingFromStreamFaults(const void* stream) {
-    if (!stream) return true;
+struct ForeignStreamInfo {
+    FreeType::GuestStreamIoFunc read{nullptr};
+    std::uint8_t* base{nullptr};
+    std::uint64_t size{0};
+};
+
+bool ReadForeignStream(const void* stream, ForeignStreamInfo& out) {
+    if (!stream) return false;
     const auto* record = static_cast<const unsigned char*>(stream);
-    FreeType::GuestStreamIoFunc read = nullptr;
-    if (!GuestCopyInPreservingErrno(read, record + offsetof(FreeType::GuestStreamRec, read))) return true;
-    if (read) return false;
-    std::uint8_t* base = nullptr;
-    std::uint64_t size = 0;
-    if (!GuestCopyInPreservingErrno(base, record + offsetof(FreeType::GuestStreamRec, base)) ||
-        !GuestCopyInPreservingErrno(size, record + offsetof(FreeType::GuestStreamRec, size))) {
-        return true;
+    if (!GuestCopyInPreservingErrno(out.read, record + offsetof(FreeType::GuestStreamRec, read))) return false;
+    if (out.read) return true;
+    if (!GuestCopyInPreservingErrno(out.base, record + offsetof(FreeType::GuestStreamRec, base)) ||
+        !GuestCopyInPreservingErrno(out.size, record + offsetof(FreeType::GuestStreamRec, size))) {
+        return false;
     }
     std::array<std::uint8_t, 4> tag{};
-    const auto length = static_cast<std::uint32_t>(size);
-    if (!base || length < tag.size() || length >= (1u << 31)) return false;
-    if (!GuestCopyInPreservingErrno(tag, base)) return true;
+    const auto length = static_cast<std::uint32_t>(out.size);
+    if (!out.base || length < tag.size() || length >= (1u << 31)) return true;
+    if (!GuestCopyInPreservingErrno(tag, out.base)) return false;
     constexpr std::array<std::array<std::uint8_t, 4>, 4> SingleFontTags{{{0, 1, 0, 0}, {'O', 'T', 'T', 'O'}, {'t', 'r', 'u', 'e'}, {'t', 'y', 'p', '1'}}};
     constexpr std::uint32_t OffsetTableBytes = 12;
     std::uint16_t tableCount = 0;
-    return length >= OffsetTableBytes && std::ranges::find(SingleFontTags, tag) != SingleFontTags.end() &&
-           !GuestCopyInPreservingErrno(tableCount, base + tag.size());
+    return !(length >= OffsetTableBytes && std::ranges::find(SingleFontTags, tag) != SingleFontTags.end() &&
+             !GuestCopyInPreservingErrno(tableCount, out.base + tag.size()));
+}
+
+hb_blob_t* ForeignEmptyReferenceTable(hb_face_t*, hb_tag_t, void*) {
+    return nullptr;
+}
+
+unsigned ForeignEmptyTableTags(const hb_face_t*, unsigned int, unsigned int* tableCount, hb_tag_t*, void*) {
+    if (tableCount) *tableCount = 0;
+    return 0;
+}
+
+hb_face_t* CreateFaceFromForeignGuestFace(const FreeType::GuestFaceRec& guestFace, const ForeignStreamInfo& stream, FreeType::GuestFaceRec* face) {
+    hb_face_t* created = nullptr;
+    const auto index = static_cast<unsigned int>(guestFace.face_index);
+    if (!stream.read) {
+        hb_blob_t* blob = hb_blob_create(reinterpret_cast<const char*>(stream.base),
+                                         static_cast<unsigned int>(stream.size),
+                                         HB_MEMORY_MODE_READONLY,
+                                         face, nullptr);
+        created = hb_face_create(blob, index);
+        hb_blob_destroy(blob);
+    } else {
+        created = hb_face_create_for_tables(ForeignEmptyReferenceTable, face, nullptr);
+        hb_face_set_get_table_tags_func(created, ForeignEmptyTableTags, face, nullptr);
+    }
+    hb_face_set_index(created, index);
+    hb_face_set_upem(created, guestFace.units_per_EM);
+    return created;
 }
 
 void APS5_VABI FinalizeCachedFace(void* object) {
@@ -96,28 +127,29 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
     if (!GuestCopyInPreservingErrno(guestFace, face)) GuestFault_nid_no_patch(__func__);
     auto* const genericAddress = reinterpret_cast<unsigned char*>(face) + offsetof(FreeType::GuestFaceRec, generic);
     const auto* owner = static_cast<const FreeType::GuestFace*>(guestFace.internal);
-    if (!owner || &owner->rec != face) {
-        if (!guestFace.generic.data || guestFace.generic.finalizer != FinalizeCachedFace) {
-            if (CreatingFromStreamFaults(guestFace.stream) || !HostWriteGuard(genericAddress, sizeof(guestFace.generic)).writable) GuestFault_nid_no_patch(__func__);
-        }
-        NotImplemented_nid_no_patch(__func__);
-    }
+    const bool isOwned = owner && &owner->rec == face;
     FT_Face host = nullptr;
-    bool finalized = true;
-    if (!GuestCopyInPreservingErrno(host, &owner->host) ||
-        !GuestCopyInPreservingErrno(finalized, &owner->finalized) ||
-        !host || finalized) {
-        GuestFault_nid_no_patch(__func__);
+    if (isOwned) {
+        bool finalized = true;
+        if (!GuestCopyInPreservingErrno(host, &owner->host) ||
+            !GuestCopyInPreservingErrno(finalized, &owner->finalized) ||
+            !host || finalized) {
+            GuestFault_nid_no_patch(__func__);
+        }
     }
 
     auto generic = guestFace.generic;
     if (!generic.data || generic.finalizer != FinalizeCachedFace) {
+        ForeignStreamInfo foreignStream{};
+        if (!isOwned && !ReadForeignStream(guestFace.stream, foreignStream)) GuestFault_nid_no_patch(__func__);
         const HostWriteGuard writeGuard(genericAddress, sizeof(generic));
         if (!writeGuard.writable) GuestFault_nid_no_patch(__func__);
         if (generic.finalizer) generic.finalizer(face);
-        generic = {hb_ft_face_create(host, nullptr), FinalizeCachedFace};
+        hb_face_t* created = isOwned ? hb_ft_face_create(host, nullptr)
+                                     : CreateFaceFromForeignGuestFace(guestFace, foreignStream, face);
+        generic = {created, FinalizeCachedFace};
         if (!GuestCopyOutPreservingErrno(genericAddress, generic)) {
-            hb_face_destroy(static_cast<hb_face_t*>(generic.data));
+            hb_face_destroy(created);
             GuestFault_nid_no_patch(__func__);
         }
     }
