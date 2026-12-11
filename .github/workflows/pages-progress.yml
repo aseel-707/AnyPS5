@@ -6,6 +6,7 @@ on:
     paths:
       - core/libs/prx/**
       - core/shader/recompiler/**
+      - tools/cpp_lexer.py
       - tools/progress.py
       - tools/shader_scan.py
       - tools/isa_profiles.py

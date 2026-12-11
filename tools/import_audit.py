@@ -10,10 +10,11 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 import nid_names
 import progress
+from json_helpers import unique_json_keys
 
 ROOT = Path(__file__).resolve().parent.parent
 PRX = ROOT / "core" / "libs" / "prx"
@@ -1091,15 +1092,6 @@ def source_stub_classes(source):
             stubs.pop(key, None)
             partial.discard(key)
     return stubs, partial
-
-
-def unique_json_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
 
 
 def read_registry(path):
