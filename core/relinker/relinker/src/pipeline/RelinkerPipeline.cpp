@@ -46,7 +46,7 @@ const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs)
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, std::optional<std::vector<CodeRange>> dataTables)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -56,7 +56,6 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , unusedFilterLevel(unusedFilterLevel)
     , progress(progress)
     , functionSymbolRoots(functionSymbolRoots)
-    , lazyBinding(lazyBinding)
     , knownDataTables(std::move(dataTables))
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
@@ -1000,8 +999,6 @@ RelinkResult RelinkerPipeline::Relink() {
             if (ref.RelocationTypeValue == R_X86_64_JUMP_SLOT) ++remainingPltCount;
         if (remainingPltCount == 0) {
             pltCount = 0;
-        } else if (lazyBinding) {
-            throw RelinkerException("Cannot mix local, hidden or internal JUMP_SLOT relocations with imported JUMP_SLOT relocations under --lazy-binding");
         } else {
             std::uint32_t slotIndex = 0;
             for (auto& ref : dynamicRefs) {

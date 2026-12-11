@@ -11,9 +11,8 @@ from test_optional_plt import fixture as executable_fixture
 from test_optional_rela import fixture as sce_fixture
 
 
-TARGETS = (((), b"\x7fELF"), (("--lazy-binding",), b"\x7fELF"),
-           (("--windows",), b"MZ"), (("--macos",), b"\xcf\xfa\xed\xfe"))
-GUEST_TARGETS = (TARGETS[0], TARGETS[2], TARGETS[3])
+TARGETS = (((), b"\x7fELF"), (("--windows",), b"MZ"), (("--macos",), b"\xcf\xfa\xed\xfe"))
+GUEST_TARGETS = TARGETS
 
 
 def module(address, first):
