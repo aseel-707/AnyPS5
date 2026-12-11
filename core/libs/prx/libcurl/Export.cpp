@@ -1263,10 +1263,11 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         return CURL_FORMADD_MEMORY;
     }
     FreeHostFormNodes(hostHead);
-    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest))) {
+    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest))) {
         FreeGuestFormNodes(guest);
         throw std::runtime_error(__func__);
     }
+    if (!GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest))) throw std::runtime_error(__func__);
     return result;
 }
 
