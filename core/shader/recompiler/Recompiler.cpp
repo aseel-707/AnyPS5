@@ -1883,6 +1883,47 @@ auto CountedCompile(Compile&& compile) {
     }
 }
 
+void swapMappedVariant(const std::weak_ptr<SourceEntry>& weakSource, std::uint64_t variantId, std::shared_ptr<const CompiledVariant> mapped) {
+    if (mapped == nullptr) return;
+    const auto source = weakSource.lock();
+    if (source == nullptr) return;
+    std::lock_guard lock(source->mutex);
+    const std::uint32_t* previousSpirvData = nullptr;
+    std::size_t previousSpirvSize = 0;
+    for (auto& candidate : source->variants) {
+        if (candidate != nullptr && candidate->artifact.variantId == variantId) {
+            previousSpirvData = candidate->artifact.spirv.data();
+            previousSpirvSize = candidate->artifact.spirv.size();
+            candidate = mapped;
+            break;
+        }
+    }
+    if (previousSpirvData == nullptr) return;
+    std::vector<std::pair<const RecompileResult*, std::shared_ptr<const RecompileResult>>> replaced;
+    for (auto* table : {source->memo.get(), source->maskedMemo.get()}) {
+        if (table == nullptr) continue;
+        for (auto& entry : *table) {
+            if (entry.result == nullptr || entry.variantId != variantId || entry.result->specializationId != 0 || entry.result->spirv.Mapped()) continue;
+            if (entry.result->spirv.data() != previousSpirvData || entry.result->spirv.size() != previousSpirvSize) continue;
+            const auto* previous = entry.result.get();
+            std::shared_ptr<const RecompileResult> updated;
+            for (const auto& [oldResult, newResult] : replaced) {
+                if (oldResult == previous) {
+                    updated = newResult;
+                    break;
+                }
+            }
+            if (updated == nullptr) {
+                auto copy = std::make_shared<RecompileResult>(*entry.result);
+                copy->spirv = mapped->artifact.spirv;
+                updated = std::move(copy);
+                replaced.emplace_back(previous, updated);
+            }
+            entry.result = std::move(updated);
+        }
+    }
+}
+
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
     for (const auto& candidate : source.variants) {
@@ -1915,6 +1956,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
             }
         }
     }
+    bool persistCompiled = false;
     if (variant == nullptr) {
         static const bool layoutPair = std::getenv("APS5_NO_PERF_LAYOUT_PAIR") == nullptr;
         std::exception_ptr emissionFailure;
@@ -1932,13 +1974,17 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
             throw;
         }
         if (NanSpeculationApplied(request.shader.codeAddress)) source.nanSpeculated = true;
-        if (disk) {
-            if (auto persisted = ShaderDiskCache::Persist(diskKey, *variant)) variant = std::move(persisted);
-            else ShaderDiskCache::Store(std::move(diskKey), variant);
-        }
+        persistCompiled = disk;
     }
     source.program.reset();
     source.variants.push_back(variant);
+    if (persistCompiled) {
+        const auto weakSource = source.weak_from_this();
+        const auto variantId = variant->artifact.variantId;
+        ShaderDiskCache::PersistAsync(std::move(diskKey), variant, [weakSource, variantId](std::shared_ptr<const CompiledVariant> mapped) {
+            swapMappedVariant(weakSource, variantId, std::move(mapped));
+        });
+    }
     return variant;
 }
 

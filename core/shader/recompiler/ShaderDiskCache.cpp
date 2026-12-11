@@ -111,7 +111,7 @@ static_assert(sizeof(BindingAllocationResult) == 184, "BindingAllocationResult c
 static_assert(sizeof(CompiledBindingLayout) == 88, "CompiledBindingLayout changed: update the allocation encoder");
 static_assert(sizeof(BindingLayout) == 16, "BindingLayout changed: update BuildKey");
 static_assert(sizeof(IrResourcePlan) == 728, "IrResourcePlan changed: update EncodePlan and DecodePlan");
-static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
+static_assert(sizeof(IrValue) == 160, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
 static_assert(sizeof(MemoryInfo) == 80, "MemoryInfo changed: update the plan encoder");
 static_assert(sizeof(DescriptorSource) == 224, "DescriptorSource changed: update the plan encoder");
@@ -1581,11 +1581,12 @@ public:
     }
 
     void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant) {
-        enqueue({std::move(key), std::move(variant), nullptr});
+        const auto variantBytes = queuedSpirvBytes(variant);
+        enqueue({std::move(key), std::move(variant), nullptr, {}, {}, variantBytes});
     }
 
     void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan) {
-        enqueue({std::move(key), nullptr, std::move(plan)});
+        enqueue({std::move(key), nullptr, std::move(plan), {}, {}, 0});
     }
 
     bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
@@ -1601,7 +1602,7 @@ public:
     }
 
     void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
-        enqueue({std::move(key), nullptr, nullptr, std::move(words)});
+        enqueue({std::move(key), nullptr, nullptr, std::move(words), {}, 0});
     }
 
     std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {
@@ -1610,16 +1611,12 @@ public:
         if (!WriteFileAtomically(path, file)) return nullptr;
         writes.fetch_add(1, std::memory_order_relaxed);
         bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
-        auto mapped = MapFile(path);
-        if (mapped == nullptr) return nullptr;
-        auto persisted = std::make_shared<CompiledVariant>();
-        const auto bytes = mapped->Bytes();
-        if (DecodeEntry(bytes, key, *persisted, std::move(mapped)) != LoadStatus::Loaded) return nullptr;
-        ReleaseMapped(persisted->artifact.spirv);
-        persisted->layout = variant.layout;
-        persisted->artifact.variantId = variant.artifact.variantId;
-        persisted->substitutes = variant.substitutes;
-        return persisted;
+        return mapPersistedVariant(key, variant, file, path);
+    }
+
+    void PersistAsync(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant, std::function<void(std::shared_ptr<const CompiledVariant>)> onMapped) {
+        const auto variantBytes = queuedSpirvBytes(variant);
+        enqueue({std::move(key), std::move(variant), nullptr, {}, std::move(onMapped), variantBytes});
     }
 
     void Flush() {
@@ -1710,12 +1707,42 @@ private:
         if (!packs.empty() || !looseDirectories.empty()) std::fprintf(stderr, "[shader-prebuilt] mapped %zu packs, %zu entries, %zu loose folders in %.3f ms; exact source/ABI/request keys required\n", packs.size(), entries, looseDirectories.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
     }
 
+    static constexpr std::size_t MaxQueuedVariantBytes = 64u << 20u;
+
     struct Job {
         std::vector<std::byte> key;
         std::shared_ptr<const CompiledVariant> variant;
         std::shared_ptr<const IrResourcePlan> plan;
         std::vector<std::uint32_t> words;
+        std::function<void(std::shared_ptr<const CompiledVariant>)> onMapped;
+        std::size_t variantBytes = 0;
     };
+
+    static std::size_t queuedSpirvBytes(const std::shared_ptr<const CompiledVariant>& variant) {
+        if (variant == nullptr || variant->artifact.spirv.Mapped()) return 0;
+        return variant->artifact.spirv.Words().size_bytes();
+    }
+
+    static std::shared_ptr<const CompiledVariant> mapPersistedVariant(std::span<const std::byte> key, const CompiledVariant& variant, std::span<const std::byte> file, const std::filesystem::path& path) {
+        auto mapped = MapFile(path);
+        if (mapped == nullptr) return nullptr;
+        const auto bytes = mapped->Bytes();
+        if (bytes.size() != file.size() || bytes.size() < sizeof(FileHeader) || std::memcmp(bytes.data(), file.data(), sizeof(FileHeader)) != 0) return nullptr;
+        const auto expectedWords = variant.artifact.spirv.Words();
+        const auto countOffset = PayloadOffset(key.size()) + sizeof(std::uint32_t);
+        const auto spirvOffset = countOffset + sizeof(std::uint64_t);
+        if (spirvOffset > bytes.size() || expectedWords.size_bytes() > bytes.size() - spirvOffset) return nullptr;
+        std::uint64_t storedCount = 0;
+        std::memcpy(&storedCount, bytes.data() + countOffset, sizeof(storedCount));
+        if (storedCount != expectedWords.size()) return nullptr;
+        const auto* first = bytes.data() + spirvOffset;
+        if (reinterpret_cast<std::uintptr_t>(first) % alignof(std::uint32_t) != 0) return nullptr;
+        SharedSpirv mappedSpirv(std::move(mapped), std::span(reinterpret_cast<const std::uint32_t*>(first), expectedWords.size()));
+        ReleaseMapped(mappedSpirv);
+        auto swapped = std::make_shared<CompiledVariant>(variant);
+        swapped->artifact.spirv = std::move(mappedSpirv);
+        return swapped;
+    }
 
     bool loadPrebuilt(std::span<const std::byte> key, CompiledVariant& variant) {
         if (packs.empty() && looseDirectories.empty()) return false;
@@ -1811,10 +1838,13 @@ private:
         {
             std::unique_lock lock(mutex);
             if (stopping) {
+                job.onMapped = nullptr;
                 lock.unlock();
                 write(job);
                 return;
             }
+            if (job.variantBytes != 0 && queuedVariantBytes != 0 && queuedVariantBytes + job.variantBytes > MaxQueuedVariantBytes) return;
+            queuedVariantBytes += job.variantBytes;
             jobs.push_back(std::move(job));
         }
         wake.notify_one();
@@ -1829,6 +1859,7 @@ private:
             while (!jobs.empty()) {
                 auto job = std::move(jobs.front());
                 jobs.pop_front();
+                queuedVariantBytes -= job.variantBytes;
                 writing = true;
                 lock.unlock();
                 write(job);
@@ -1846,13 +1877,17 @@ private:
     }
 
     void write(const Job& job) {
+        const auto path = directory / EntryName(job.key);
         const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : !job.words.empty() ? wrapEntry(job.key, std::as_bytes(std::span(job.words))) : EncodeEntry(job.key, *job.variant);
-        if (!file.empty() && WriteFileAtomically(directory / EntryName(job.key), file)) {
+        if (!file.empty() && WriteFileAtomically(path, file)) {
             (job.plan != nullptr ? planWrites : !job.words.empty() ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
             bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
+            if (job.variant != nullptr && job.onMapped != nullptr) {
+                if (auto swapped = mapPersistedVariant(job.key, *job.variant, file, path)) job.onMapped(std::move(swapped));
+            }
         } else {
             const auto failures = writeFailures.fetch_add(1, std::memory_order_relaxed);
-            if (failures < 4) std::fprintf(stderr, "[shader-disk-cache] cannot write %s\n", (directory / EntryName(job.key)).string().c_str());
+            if (failures < 4) std::fprintf(stderr, "[shader-disk-cache] cannot write %s\n", path.string().c_str());
         }
     }
 
@@ -1964,6 +1999,7 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Job> jobs;
+    std::size_t queuedVariantBytes = 0;
     bool writing = false;
     bool stopping = false;
     std::thread writer;
@@ -2188,6 +2224,11 @@ void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> wor
 std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {
     auto& instance = store();
     return instance.Enabled() ? instance.Persist(key, variant) : nullptr;
+}
+
+void PersistAsync(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant, std::function<void(std::shared_ptr<const CompiledVariant>)> onMapped) {
+    auto& instance = store();
+    if (instance.Enabled() && variant != nullptr) instance.PersistAsync(std::move(key), std::move(variant), std::move(onMapped));
 }
 
 void Flush() {
