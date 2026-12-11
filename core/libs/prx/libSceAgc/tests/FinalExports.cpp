@@ -3,13 +3,16 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -123,8 +126,34 @@ void testAcbInitializeDefaultHardwareStateErrorsAndGrowth() {
 }
 
 void testSetSubmitMode() {
+    alignas(4096) std::array<std::uint8_t, 4096> gpuPage{};
+    {
+        GuestAllocations::Mutation registration;
+        registration.Add(gpuPage.data(), gpuPage.size(), true, true, true);
+    }
+    std::atomic<bool> mappingStarted{false};
+    std::atomic<bool> stopMapping{false};
+    std::thread mapper([&] {
+        while (!stopMapping.load(std::memory_order_acquire)) {
+            GuestAllocations::Mutation mutation;
+            mutation.NoteGpuMapping(gpuPage.data(), gpuPage.size());
+            mappingStarted.store(true, std::memory_order_release);
+        }
+    });
+    while (!mappingStarted.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
     constexpr std::uint32_t SubmitModeFlag = 0x20000u;
-    check(sceAgcSetSubmitMode(0u) == 0, "sceAgcSetSubmitMode(0) failed");
+    const int initialResult = sceAgcSetSubmitMode(0u);
+    stopMapping.store(true, std::memory_order_release);
+    mapper.join();
+    {
+        GuestAllocations::Mutation cleanup;
+        cleanup.Remove(gpuPage.data());
+    }
+
+    check(initialResult == 0, "sceAgcSetSubmitMode(0) failed");
     check((AgcDriverGetSubmitFlags_nid_postfix() & SubmitModeFlag) == 0u, "mode 0 did not clear submit flag");
 
     check(sceAgcSetSubmitMode(1u) == 0, "sceAgcSetSubmitMode(1) failed");
