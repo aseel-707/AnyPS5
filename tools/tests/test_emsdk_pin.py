@@ -6,6 +6,7 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 WORKFLOWS = (".github/workflows/release.yml", ".github/workflows/emscripten-libraries.yml")
 CLONE = re.compile(r"git clone --depth 1 --branch (\S+) https://github.com/emscripten-core/emsdk\.git")
 INSTALL = re.compile(r'"\$RUNNER_TEMP/emsdk/emsdk" (?:install|activate) (\S+)')
+CACHE_KEY = re.compile(r"key:\s*emsdk-\$\{\{\s*runner\.os\s*\}\}-(\S+)")
 
 
 class EmsdkPinTests(unittest.TestCase):
@@ -29,6 +30,14 @@ class EmsdkPinTests(unittest.TestCase):
             versions = INSTALL.findall(text)
             with self.subTest(workflow=name):
                 self.assertEqual(versions, [clone, clone])
+
+    def test_each_job_caches_the_version_it_clones(self):
+        for name in WORKFLOWS:
+            text = self.workflow(name)
+            clone = self.clone_version(text)
+            keys = CACHE_KEY.findall(text)
+            with self.subTest(workflow=name):
+                self.assertEqual(keys, [clone])
 
     def test_the_release_and_the_portability_job_use_the_same_version(self):
         clones = {name: self.clone_version(self.workflow(name)) for name in WORKFLOWS}
