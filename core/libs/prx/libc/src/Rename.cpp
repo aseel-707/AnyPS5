@@ -170,6 +170,9 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
         }
     }
 #endif
+    if (!sameFile || fs::is_symlink(sourceStatus) || IsWindowsLink(actualSource) || fs::is_symlink(destinationStatus) || IsWindowsLink(checkedDest)) {
+        if (const int symlinkError = ValidateRenameSymlinks_nid_no_patch(actualSource, checkedDest)) return symlinkError;
+    }
     error = RenameNative_nid_no_patch(actualSource, checkedDest, destinationExists && (!sourceIsDirectory || !sameFile));
     return error ? FilesystemError(error) : 0;
 }

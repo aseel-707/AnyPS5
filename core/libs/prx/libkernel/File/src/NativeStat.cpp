@@ -166,6 +166,7 @@ static int DoLstat(const std::filesystem::path& p, NativeStat* st) {
     return StatAt(p, st, AT_SYMLINK_NOFOLLOW);
 }
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
 using NativeStat = struct stat;
 static int DoStat(const std::filesystem::path& p, NativeStat* st) {
@@ -292,5 +293,14 @@ bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb) {
     CopyNativeStat(st, sb);
     return true;
 }
+
+#ifndef _WIN32
+bool FillLinkStatAt(int dirFd, const char* name, FileStat* sb) {
+    NativeStat st{};
+    if (::fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return false;
+    CopyNativeStat(st, sb);
+    return true;
+}
+#endif
 
 }

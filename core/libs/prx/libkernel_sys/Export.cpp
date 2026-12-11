@@ -419,6 +419,9 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         const auto relative = canonicalDestination.lexically_relative(canonicalSource);
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
+    if (!sameFile || fs::is_symlink(sourceStatus) || fs::is_symlink(destinationStatus)) {
+        if (const int symlinkError = ValidateRenameSymlinks_nid_no_patch(source, destination)) return symlinkError;
+    }
 #ifdef _WIN32
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
@@ -801,7 +804,9 @@ static int ResolveAtPath(int fd, const char* path, std::filesystem::path& native
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(fd, &error);
     if (base == nullptr) return error;
-    native = std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+    native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native)) return containmentError;
     return 0;
 }
 
@@ -944,7 +949,10 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
         int error = 0;
         const char* base = GetDirectoryDescriptorPath_nid_no_patch(dirfd, &error);
         if (!base) return static_cast<int>(Fail(error));
-        native = std::filesystem::path(base) / std::filesystem::path(reinterpret_cast<const char8_t*>(created));
+        const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+        native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(created));
+        if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native))
+            return static_cast<int>(Fail(containmentError));
     }
     std::error_code error;
 #ifdef _WIN32
@@ -958,6 +966,8 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
         NotImplemented_nid_no_patch("symlink: a parent-directory target the host would not follow to the guest path it names");
         return -1;
     }
+    if (const int containmentError = VerifyHostPathContained_nid_no_patch(native.parent_path(), native.parent_path() / contents))
+        return static_cast<int>(Fail(containmentError));
     const bool directory = std::filesystem::is_directory(native.parent_path() / contents, error);
 #ifdef _WIN32
     DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
@@ -1294,8 +1304,10 @@ int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const
         int error = 0;
         const char* base = GetDirectoryDescriptorPath_nid_no_patch(oldfd, &error);
         if (base == nullptr) return static_cast<int>(Fail(error));
-        source = std::filesystem::path(reinterpret_cast<const char8_t*>(base)) /
-                 std::filesystem::path(reinterpret_cast<const char8_t*>(fromCopy.c_str()));
+        const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+        source = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(fromCopy.c_str()));
+        if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, source))
+            return static_cast<int>(Fail(containmentError));
     }
     const std::string_view fromView(fromCopy);
     const bool oldTrailingSlash = !fromView.empty() && fromView.back() == '/';
@@ -1320,8 +1332,10 @@ int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const
         int error = 0;
         const char* base = GetDirectoryDescriptorPath_nid_no_patch(newfd, &error);
         if (base == nullptr) return static_cast<int>(Fail(error));
-        destination = std::filesystem::path(reinterpret_cast<const char8_t*>(base)) /
-                      std::filesystem::path(reinterpret_cast<const char8_t*>(toCopy.c_str()));
+        const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+        destination = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(toCopy.c_str()));
+        if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, destination))
+            return static_cast<int>(Fail(containmentError));
     }
 
     const std::string_view toView(toCopy);
