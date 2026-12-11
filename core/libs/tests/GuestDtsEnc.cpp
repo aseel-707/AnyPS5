@@ -1,4 +1,5 @@
 #include "prx/libSceDtsEnc/libSceDtsEnc.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
 #include <cerrno>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -47,18 +49,23 @@ int CreateExpectUnchanged(const EncoderParam& param) {
 }
 
 void CheckIdle(std::int32_t handle) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
     Require(sceDtsEncDeleteEncoder(handle) == InvalidHandle);
     Require(sceDtsEncEncode(handle) == InvalidHandle);
     Require(sceDtsEncEncodeAsync(handle) == InvalidHandle);
     Require(sceDtsEncFlush(handle) == InvalidHandle);
     Require(sceDtsEncWaitEncode() == NotEncoding);
     Require(sceDtsEncIsEncoding() == 0);
+    Require(NotImplementedCalls_nid_no_patch() == before);
 }
 
-void CheckUnsupported(int (APS5_VABI *operation)(std::int32_t), std::int32_t handle) {
+void CheckUnsupported(int (APS5_VABI *operation)(std::int32_t), std::int32_t handle, const char* expectedName) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
     try {
         operation(handle);
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
+        Require(NotImplementedCalls_nid_no_patch() == before + 1);
+        Require(std::string_view(error.what()).find(expectedName) != std::string_view::npos);
         return;
     }
     Require(false);
@@ -74,9 +81,9 @@ std::int32_t CheckLifecycle(const EncoderParam& param, std::int32_t* status) {
     Require(sceDtsEncCreateEncoder(nullptr, nullptr, nullptr) == AlreadyCreated);
     CheckIdle(-1);
     CheckIdle(handle ^ 1);
-    CheckUnsupported(sceDtsEncEncode, handle);
-    CheckUnsupported(sceDtsEncEncodeAsync, handle);
-    CheckUnsupported(sceDtsEncFlush, handle);
+    CheckUnsupported(sceDtsEncEncode, handle, "sceDtsEncEncode");
+    CheckUnsupported(sceDtsEncEncodeAsync, handle, "sceDtsEncEncodeAsync");
+    CheckUnsupported(sceDtsEncFlush, handle, "sceDtsEncFlush");
     Require(sceDtsEncDeleteEncoder(handle) == 0);
     CheckIdle(handle);
     return handle;

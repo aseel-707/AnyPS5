@@ -20,5 +20,6 @@
 
 ## add Silent stubs
 
+- [sceDtsEncCreateEncoder](../../../core/libs/prx/libSceDtsEnc/Export.cpp) (libSceDtsEnc) - returns 0 with a local-only handle after validating arguments without creating a DTS encoder backend because the DTS AJM codec ID and setup record remain unread.
 - [sceDtsEncIsEncoding](../../../core/libs/prx/libSceDtsEnc/Export.cpp) (libSceDtsEnc) - returns 0 (not encoding) because asynchronous DTS encoding is not implemented.
 - [sceDtsEncWaitEncode](../../../core/libs/prx/libSceDtsEnc/Export.cpp) (libSceDtsEnc) - returns `0x80FA0009` (`SCE_DTSENC_ERROR_NOT_ENCODING`) because asynchronous DTS encoding is not implemented.

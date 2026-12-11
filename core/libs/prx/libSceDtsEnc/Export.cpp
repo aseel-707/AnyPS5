@@ -55,10 +55,10 @@ std::int32_t AdvanceHandle(std::int32_t current) {
     return current == std::numeric_limits<std::int32_t>::max() ? 1 : current + 1;
 }
 
-int UnsupportedWithHandle(std::int32_t handle, const char* message) {
+int UnsupportedWithHandle(std::int32_t handle, const char* function) {
     std::lock_guard lock(g_mutex);
     if (!IsActiveHandle(handle)) return SCE_DTSENC_ERROR_INVALID_HANDLE;
-    throw std::runtime_error(message);
+    NotImplemented_nid_no_patch(function);
 }
 
 }
@@ -106,15 +106,15 @@ int APS5_VABI sceDtsEncDeleteEncoder(std::int32_t handle) {
 }
 
 int APS5_VABI sceDtsEncEncode(std::int32_t handle) {
-    return UnsupportedWithHandle(handle, "sceDtsEncEncode: DTS encoding is not implemented");
+    return UnsupportedWithHandle(handle, __func__);
 }
 
 int APS5_VABI sceDtsEncEncodeAsync(std::int32_t handle) {
-    return UnsupportedWithHandle(handle, "sceDtsEncEncodeAsync: asynchronous DTS encoding is not implemented");
+    return UnsupportedWithHandle(handle, __func__);
 }
 
 int APS5_VABI sceDtsEncFlush(std::int32_t handle) {
-    return UnsupportedWithHandle(handle, "sceDtsEncFlush: DTS flushing is not implemented");
+    return UnsupportedWithHandle(handle, __func__);
 }
 
 int APS5_VABI sceDtsEncIsEncoding() {
