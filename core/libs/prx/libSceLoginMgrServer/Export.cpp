@@ -1,16 +1,24 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceLoginMgrServer/include/InventoryExports.hpp"
 #include "prx/libSceLoginMgrServer/include/Api.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
+#include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
 namespace {
 
-constexpr int SCE_LOGIN_MGR_SERVER_ERROR_NOT_INITIALIZED = static_cast<int>(0x813E0001);
+constexpr int SCE_LOGIN_MGR_SERVER_ERROR_NOT_INITIALIZED = static_cast<int>(0x813E0001u);
+constexpr int SCE_LOGIN_MGR_SERVER_ERROR_ALREADY_INITIALIZED = static_cast<int>(0x813E0002u);
+constexpr int SCE_LOGIN_MGR_SERVER_ERROR_INVALID_ARGUMENT = static_cast<int>(0x813E0003u);
 
-}
+std::mutex g_mutex;
+std::uint32_t g_initCount = 0;
+bool g_cdlgCloseRequested = false;
+
+} // namespace
 
 extern "C" {
 
@@ -67,7 +75,12 @@ int APS5_VABI sceLoginMgrServerGetSharePlayAllowPadOperation() {
 }
 
 int APS5_VABI sceLoginMgrServerInitialize() {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_initCount != 0) {
+        return SCE_LOGIN_MGR_SERVER_ERROR_ALREADY_INITIALIZED;
+    }
+    g_initCount = 1;
+    g_cdlgCloseRequested = false;
     return 0;
 }
 
@@ -75,8 +88,21 @@ int APS5_VABI sceLoginMgrServerInitializeSharePlayAllowPadOperation() {
     return SCE_LOGIN_MGR_SERVER_ERROR_NOT_INITIALIZED;
 }
 
-int APS5_VABI sceLoginMgrServerIsRequestedCdlgClose() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceLoginMgrServerIsRequestedCdlgClose(bool* isRequested) {
+    if (isRequested == nullptr) {
+        return SCE_LOGIN_MGR_SERVER_ERROR_INVALID_ARGUMENT;
+    }
+    bool requested = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        requested = g_cdlgCloseRequested;
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(isRequested, &requested, sizeof(requested));
+    errno = savedErrno;
+    if (!copied) {
+        return SCE_LOGIN_MGR_SERVER_ERROR_INVALID_ARGUMENT;
+    }
     return 0;
 }
 
@@ -129,7 +155,13 @@ int APS5_VABI sceLoginMgrServerSetUserStatus() {
 }
 
 int APS5_VABI sceLoginMgrServerTerminate() {
-    return SCE_LOGIN_MGR_SERVER_ERROR_NOT_INITIALIZED;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_initCount == 0) {
+        return SCE_LOGIN_MGR_SERVER_ERROR_NOT_INITIALIZED;
+    }
+    g_initCount = 0;
+    g_cdlgCloseRequested = false;
+    return 0;
 }
 
 int APS5_VABI sceLoginMgrServerUpdateUserIdRalatedToPadUniqueId() {
