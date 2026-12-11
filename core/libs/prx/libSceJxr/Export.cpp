@@ -229,8 +229,106 @@ std::int64_t APS5_VABI PKCodecFactory_CreateCodec_nid_postfix(const std::uint32_
     return WmpErrUnsupportedFormat;
 }
 
-int APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const char* filename, void** decoder) {
+    if (!filename || !decoder) APS5_INVALID_ARG_EX;
+    {
+        const int probeErrno = errno;
+        const bool writable = GuestWritable_nid_no_patch(decoder, sizeof(void*));
+        errno = probeErrno;
+        if (!writable) APS5_INVALID_ARG_EX;
+    }
+
+    std::string localFilename;
+    const int copyErrno = errno;
+    const int pathError = CopyGuestPath_nid_no_patch(filename, localFilename);
+    errno = copyErrno;
+    if (pathError == 14) APS5_INVALID_ARG_EX;
+    if (pathError == 12) return WmpErrOutOfMemory;
+    if (pathError != 0) return WmpErrFileIo;
+
+    const auto dot = localFilename.rfind('.');
+    if (dot == std::string::npos) return WmpErrUnsupportedFormat;
+    const char* extension = localFilename.c_str() + dot;
+
+    const std::uint32_t* iid = nullptr;
+    auto result = GetImageDecodeIID_nid_postfix(extension, &iid);
+    if (result < 0) return result;
+
+    Jxr::Stream* stream = nullptr;
+    result = CreateStreamFromFilename_nid_no_patch(&stream, localFilename.c_str(), "rb");
+    if (result < 0) {
+        if (stream != nullptr) stream->close(&stream);
+        return result;
+    }
+
+    void* createdDecoder = nullptr;
+    result = PKCodecFactory_CreateCodec_nid_postfix(iid, &createdDecoder);
+    if (result < 0) {
+        if (stream != nullptr) stream->close(&stream);
+        if (createdDecoder != nullptr) PKFree_nid_postfix(&createdDecoder);
+        const int writeErrno = errno;
+        const bool writeOk = GuestCopyOut_nid_no_patch(decoder, &createdDecoder, sizeof(createdDecoder));
+        errno = writeErrno;
+        if (!writeOk) APS5_INVALID_ARG_EX;
+        return result;
+    }
+
+    using DecoderInitialize = std::int64_t (APS5_VABI*)(void*, Jxr::Stream*);
+    using DecoderRelease = std::int64_t (APS5_VABI*)(void**);
+    static_assert(sizeof(DecoderInitialize) == sizeof(void*));
+    static_assert(sizeof(DecoderRelease) == sizeof(void*));
+
+    const auto releaseCreated = [&]() {
+        DecoderRelease release = nullptr;
+        const auto releaseAddress = GuestFieldAddress(createdDecoder, 10 * sizeof(void*), sizeof(release));
+        const int relReadErrno = errno;
+        const bool relReadOk = GuestCopyIn_nid_no_patch(&release, reinterpret_cast<const void*>(releaseAddress), sizeof(release));
+        errno = relReadErrno;
+        if (relReadOk && release) {
+            release(&createdDecoder);
+        } else {
+            PKFree_nid_postfix(&createdDecoder);
+        }
+    };
+
+    DecoderInitialize initialize = nullptr;
+    const auto initializeAddress = GuestFieldAddress(createdDecoder, 0, sizeof(initialize));
+    const int initReadErrno = errno;
+    const bool initReadOk = GuestCopyIn_nid_no_patch(&initialize, reinterpret_cast<const void*>(initializeAddress), sizeof(initialize));
+    errno = initReadErrno;
+    if (!initReadOk || !initialize) {
+        if (stream != nullptr) stream->close(&stream);
+        releaseCreated();
+        APS5_INVALID_ARG_EX;
+    }
+
+    result = initialize(createdDecoder, stream);
+    if (result < 0) {
+        if (stream != nullptr) stream->close(&stream);
+        releaseCreated();
+        return result;
+    }
+
+    constexpr std::uintptr_t streamOwnerOffset = 96;
+    const std::int32_t ownsStream = 1;
+    const auto streamOwnerAddress = GuestFieldAddress(createdDecoder, streamOwnerOffset, sizeof(ownsStream));
+    const int ownerErrno = errno;
+    const bool ownerOk = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(streamOwnerAddress), &ownsStream, sizeof(ownsStream));
+    errno = ownerErrno;
+    if (!ownerOk) {
+        if (stream != nullptr) stream->close(&stream);
+        releaseCreated();
+        APS5_INVALID_ARG_EX;
+    }
+
+    const int writeErrno = errno;
+    const bool writeOk = GuestCopyOut_nid_no_patch(decoder, &createdDecoder, sizeof(createdDecoder));
+    errno = writeErrno;
+    if (!writeOk) {
+        releaseCreated();
+        APS5_INVALID_ARG_EX;
+    }
+    return WmpErrSuccess;
 }
 
 std::int64_t APS5_VABI PKCodecFactory_CreateFormatConverter_nid_postfix(void** converter) {
@@ -260,7 +358,7 @@ std::int64_t APS5_VABI PKCreateCodecFactory_nid_postfix(void** factory, std::uin
     if (result != WmpErrSuccess) return result;
     auto* value = static_cast<Jxr::CodecFactory*>(*factory);
     value->createCodec = &PKCodecFactory_CreateCodec_nid_postfix;
-    value->createDecoderFromFile = Slot<decltype(value->createDecoderFromFile)>(&PKCodecFactory_CreateDecoderFromFile_nid_postfix);
+    value->createDecoderFromFile = &PKCodecFactory_CreateDecoderFromFile_nid_postfix;
     value->createFormatConverter = &PKCodecFactory_CreateFormatConverter_nid_postfix;
     value->release = Slot<decltype(value->release)>(&PKCreateCodecFactory_Release_nid_postfix);
     return WmpErrSuccess;
@@ -322,10 +420,6 @@ std::int64_t APS5_VABI PKFormatConverter_Copy_nid_postfix(JxrGuestFormatConverte
 
     result = converterConvert(converter, rectangle, buffer, stride);
     return result;
-}
-
-int APS5_VABI PKFormatConverter_EnumConversions_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
 }
 
 std::int64_t APS5_VABI PKFormatConverter_GetPixelFormat_nid_postfix(JxrGuestFormatConverter* converter, JxrGuestGuid* pixelFormat) {
