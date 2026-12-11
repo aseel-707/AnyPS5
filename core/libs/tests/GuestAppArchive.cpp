@@ -97,16 +97,41 @@ void Present(const std::filesystem::path& root) {
     Require(fopen_nid_postfix("/app0/Readme.TXT", "w") == nullptr && errno == 30, "fopen for writing an archived file did not report EROFS");
     errno = 0;
     Require(fopen_nid_postfix("/app0/Readme.TXT", "wx") == nullptr && errno == 17, "exclusive fopen of an archived file did not report EEXIST");
-    bool refused = false;
-    try { (void)fopen_nid_postfix("/app0/Data", "r"); } catch (const std::runtime_error& error) { refused = std::strstr(error.what(), "not implemented") != nullptr; }
-    Require(refused, "fopen of an archived directory did not throw");
+    FileStream* dirStream = fopen_nid_postfix("/app0/Data", "r");
+    Require(dirStream != nullptr, "fopen of an archived directory failed");
+    errno = 0;
+    Require(fread_nid_postfix(streamed.data(), 1, 1, dirStream) == 0 && errno == 21 && ferror_nid_postfix(dirStream) != 0 && feof_nid_postfix(dirStream) == 0, "fread of an archived directory did not fail with EISDIR");
+    clearerr_nid_postfix(dirStream);
+    errno = 0;
+    Require(fgetc_nid_postfix(dirStream) == -1 && errno == 21 && ferror_nid_postfix(dirStream) != 0, "fgetc of an archived directory did not fail with EISDIR");
+    Require(fflush_nid_postfix(dirStream) == 0, "fflush of an archived directory failed");
+    Require(fclose_nid_postfix(dirStream) == 0, "fclose of an archived directory failed");
+    FileStream* dirStreamS = nullptr;
+    Require(fopen_s_nid_postfix(&dirStreamS, "/app0/Data", "rb") == 0 && dirStreamS != nullptr, "fopen_s of an archived directory failed");
+    errno = 0;
+    Require(fread_nid_postfix(streamed.data(), 1, 1, dirStreamS) == 0 && errno == 21 && ferror_nid_postfix(dirStreamS) != 0, "fread of fopen_s archived directory did not fail with EISDIR");
+    Require(fclose_nid_postfix(dirStreamS) == 0, "fclose of fopen_s archived directory failed");
+    FileStream* dirStreamFiopen = _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix("/app0/Data", 0x01, 0x1b6);
+    Require(dirStreamFiopen != nullptr, "_Fiopen of an archived directory failed");
+    errno = 0;
+    Require(fread_nid_postfix(streamed.data(), 1, 1, dirStreamFiopen) == 0 && errno == 21 && ferror_nid_postfix(dirStreamFiopen) != 0, "fread of _Fiopen archived directory did not fail with EISDIR");
+    Require(fclose_nid_postfix(dirStreamFiopen) == 0, "fclose of _Fiopen archived directory failed");
+    errno = 0;
+    Require(fopen_nid_postfix("/app0/Data", "w") == nullptr && errno == 30, "fopen for writing an archived directory did not report EROFS");
+    errno = 0;
+    Require(fopen_nid_postfix("/app0/Data", "wx") == nullptr && errno == 17, "exclusive fopen of an archived directory did not report EEXIST");
     Require(access_nid_postfix("/app0/Data/Big.bin", 0) == 0 && access_nid_postfix("/app0/Data/Big.bin", 4) == 0, "access did not find an archived file");
     Require(access_nid_postfix("/app0/Data", 5) == 0, "access did not search an archived directory");
     errno = 0;
     Require(access_nid_postfix("/app0/Data/Big.bin", 1) == -1 && errno == 13, "access granted execution of an archived file");
-    refused = false;
-    try { (void)access_nid_postfix("/app0/Data/Big.bin", 2); } catch (const std::runtime_error& error) { refused = std::strstr(error.what(), "not implemented") != nullptr; }
-    Require(refused, "access for writing to an archived file did not throw");
+    errno = 0;
+    Require(access_nid_postfix("/app0/Data/Big.bin", 2) == -1 && errno == 30, "access for writing to an archived file did not report EROFS");
+    errno = 0;
+    Require(access_nid_postfix("/app0/Data/Big.bin", 6) == -1 && errno == 30, "access for read/write to an archived file did not report EROFS");
+    errno = 0;
+    Require(access_nid_postfix("/app0/Data", 2) == -1 && errno == 30, "access for writing to an archived directory did not report EROFS");
+    errno = 0;
+    Require(access_nid_postfix("/app0/Data", 7) == -1 && errno == 30, "access for rwx to an archived directory did not report EROFS");
     errno = 0;
     Require(access_nid_postfix("/app0/Data/Missing.bin", 0) == -1 && errno == 2, "access found a path missing everywhere");
 

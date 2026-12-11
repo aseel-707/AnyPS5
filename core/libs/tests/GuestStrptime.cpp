@@ -274,18 +274,101 @@ static void TestCompactDate() {
     Require(tm.tm_mday == 24);
 }
 
-static void TestUnimplementedSpecifiers() {
+static void TestExtendedSpecifiers() {
     GuestTm tm{};
-    const char* const formats[] = {"%U", "%W", "%s", "%G", "%g", "%V", "%k", "%l"};
-    for (const char* fmt : formats) {
-        bool threw = false;
-        try {
-            strptime_nid_postfix("123", fmt, &tm);
-        } catch (const std::exception&) {
-            threw = true;
-        }
-        Require(threw);
+    const char* rem = strptime_nid_postfix(" 5:30", "%k:%M", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 5 && tm.tm_min == 30);
+
+    rem = strptime_nid_postfix("0:05", "%k:%M", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 0 && tm.tm_min == 5);
+
+    rem = strptime_nid_postfix("23:59", "%k:%M", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 23 && tm.tm_min == 59);
+    Require(strptime_nid_postfix("24:00", "%k:%M", &tm) == nullptr);
+
+    tm = {};
+    rem = strptime_nid_postfix(" 1:15 PM", "%l:%M %p", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 13 && tm.tm_min == 15);
+
+    tm = {};
+    rem = strptime_nid_postfix("12:00 AM", "%l:%M %p", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 0 && tm.tm_min == 0);
+    Require(strptime_nid_postfix(" 0:00 AM", "%l:%M %p", &tm) == nullptr);
+    Require(strptime_nid_postfix("13:00 PM", "%l:%M %p", &tm) == nullptr);
+
+    tm = {};
+    rem = strptime_nid_postfix("2026 00 4", "%Y %U %w", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_year == 126 && tm.tm_mon == 0 && tm.tm_mday == 1 && tm.tm_yday == 0 && tm.tm_wday == 4);
+
+    tm = {};
+    rem = strptime_nid_postfix("2026 01 0", "%Y %U %w", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_year == 126 && tm.tm_mon == 0 && tm.tm_mday == 4 && tm.tm_yday == 3 && tm.tm_wday == 0);
+    Require(strptime_nid_postfix("2026 00 1", "%Y %U %w", &tm) == nullptr);
+    Require(strptime_nid_postfix("2026 54 0", "%Y %U %w", &tm) == nullptr);
+
+    tm = {};
+    rem = strptime_nid_postfix("2026 00 4", "%Y %W %w", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_year == 126 && tm.tm_mon == 0 && tm.tm_mday == 1 && tm.tm_yday == 0);
+
+    tm = {};
+    rem = strptime_nid_postfix("2026 01 1", "%Y %W %w", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_year == 126 && tm.tm_mon == 0 && tm.tm_mday == 5 && tm.tm_yday == 4);
+    Require(strptime_nid_postfix("2026 54 1", "%Y %W %w", &tm) == nullptr);
+
+    tm = {};
+    rem = strptime_nid_postfix("2020-W53-5", "%G-W%V-%u", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_year == 121 && tm.tm_mon == 0 && tm.tm_mday == 1 && tm.tm_yday == 0 && tm.tm_wday == 5);
+
+    tm = {};
+    rem = strptime_nid_postfix("2026-W01-1", "%G-W%V-%u", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_year == 125 && tm.tm_mon == 11 && tm.tm_mday == 29 && tm.tm_yday == 362 && tm.tm_wday == 1);
+
+    tm = {};
+    rem = strptime_nid_postfix("26-W01-4", "%g-W%V-%u", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_year == 126 && tm.tm_mon == 0 && tm.tm_mday == 1 && tm.tm_yday == 0 && tm.tm_wday == 4);
+
+    Require(strptime_nid_postfix("2021-W53-1", "%G-W%V-%u", &tm) == nullptr);
+    Require(strptime_nid_postfix("2026-W00-1", "%G-W%V-%u", &tm) == nullptr);
+    Require(strptime_nid_postfix("2026-W54-1", "%G-W%V-%u", &tm) == nullptr);
+
+    const std::int64_t samples[] = {0, 1700000000, -86400};
+    for (const std::int64_t sample : samples) {
+        GuestTm expected{};
+        Require(localtime_r_nid_postfix(&sample, &expected) != nullptr);
+        char text[64]{};
+        std::snprintf(text, sizeof(text), "%lld", static_cast<long long>(sample));
+        GuestTm parsed{};
+        rem = strptime_nid_postfix(text, "%s", &parsed);
+        Require(rem != nullptr && *rem == '\0');
+        Require(parsed.tm_year == expected.tm_year);
+        Require(parsed.tm_mon == expected.tm_mon);
+        Require(parsed.tm_mday == expected.tm_mday);
+        Require(parsed.tm_hour == expected.tm_hour);
+        Require(parsed.tm_min == expected.tm_min);
+        Require(parsed.tm_sec == expected.tm_sec);
+        Require(parsed.tm_wday == expected.tm_wday);
+        Require(parsed.tm_yday == expected.tm_yday);
     }
+    Require(strptime_nid_postfix("99999999999999999999999999", "%s", &tm) == nullptr);
+    Require(strptime_nid_postfix("abc", "%s", &tm) == nullptr);
+
+    *__error_nid_postfix() = 61;
+    Require(strptime_nid_postfix("2026-11-23", "%Y-%m-%d", &tm) != nullptr);
+    Require(*__error_nid_postfix() == 61);
+    Require(strptime_nid_postfix("bad", "%Y-%m-%d", &tm) == nullptr);
+    Require(*__error_nid_postfix() == 61);
 }
 
 int main() {
@@ -298,7 +381,7 @@ int main() {
     TestWhitespaceAndRemainder();
     TestModifiersAndEscapes();
     TestCompactDate();
-    TestUnimplementedSpecifiers();
+    TestExtendedSpecifiers();
     TestInvalidAndNullInputs();
     return 0;
 }

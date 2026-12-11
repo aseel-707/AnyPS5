@@ -641,10 +641,29 @@ void RegisterClockGetres_nid_no_patch(ClockGetresFn_nid_no_patch fn) {
 }
 
 int APS5_VABI timespec_getres_nid_postfix(KernelTimespec* result, int base) {
-    if (base != 1) return 0;
+    if (base != TIME_UTC) return 0;
     const auto clockGetres = registeredClockGetres.load(std::memory_order_acquire);
-    if (clockGetres == nullptr) NotImplemented_nid_no_patch(__func__);
-    return clockGetres(0, result) == 0 ? 1 : 0;
+    if (clockGetres != nullptr) return clockGetres(0, result) == 0 ? TIME_UTC : 0;
+    const int savedErrno = errno;
+    KernelTimespec resolution{};
+#ifdef _WIN32
+    resolution.tv_sec = 0;
+    resolution.tv_nsec = 100;
+#else
+    timespec host{};
+    if (clock_getres(CLOCK_REALTIME, &host) != 0) {
+        errno = savedErrno;
+        return 0;
+    }
+    resolution.tv_sec = static_cast<std::int64_t>(host.tv_sec);
+    resolution.tv_nsec = static_cast<std::int64_t>(host.tv_nsec);
+#endif
+    if (result != nullptr && !GuestCopyOut_nid_no_patch(result, &resolution, sizeof(resolution))) {
+        errno = savedErrno;
+        return 0;
+    }
+    errno = savedErrno;
+    return TIME_UTC;
 }
 
 int64_t APS5_VABI libc_time_nid_postfix(int64_t* timer) {
