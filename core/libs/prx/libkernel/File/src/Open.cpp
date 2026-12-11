@@ -509,7 +509,10 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (base == nullptr) return SceErrorFromErrno(error);
-    return OpenNative(std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path)), flags, mode);
+    const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+    const auto native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native)) return SceKernelError(containmentError);
+    return OpenNative(native, flags, mode);
 }
 
 int APS5_VABI sceKernelClose(int d) {
@@ -661,7 +664,9 @@ int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, 
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (base == nullptr) return SceErrorFromErrno(error);
-    const auto native = std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+    const auto native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native)) return SceKernelError(containmentError);
     if (follow) return StatNative(native, std::string_view(path).back() == '/', sb);
     FileStat result{};
     if (!File::FillLinkStat(native, &result)) return SceErrorFromErrno(errno);
