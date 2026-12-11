@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
 #include "prx/libSceLibreSsl3/include/X509.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
@@ -246,7 +247,6 @@ bool Next(std::span<const unsigned char>& input, unsigned char tag, Tlv& value) 
     }
     return false;
 }
-
 bool Peek(std::span<const unsigned char> input, unsigned char tag) {
     return !input.empty() && input[0] == tag;
 }
@@ -433,43 +433,6 @@ Asn1String* NewBitString(std::span<const unsigned char> content) {
     if (value->length != 0) value->data[value->length - 1] &= static_cast<unsigned char>(0xffu << unusedBits);
     value->flags = BitsLeftFlag | unusedBits;
     return value;
-}
-
-bool IsObjectEncoding(std::span<const unsigned char> content) {
-    if (content.empty() || (content.back() & 0x80)) return false;
-    bool first = true;
-    for (const unsigned char byte : content) {
-        if (first && byte == 0x80) return false;
-        first = !(byte & 0x80);
-    }
-    return true;
-}
-
-Asn1Object_nid_no_patch* NewObject(std::span<const unsigned char> content) {
-    if (!IsObjectEncoding(content)) {
-        PutError(InvalidObjectEncoding);
-        return nullptr;
-    }
-    if (content.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        PutError(TooLong);
-        return nullptr;
-    }
-    std::unique_ptr<unsigned char, decltype(&FreeMemory)> data(
-        static_cast<unsigned char*>(malloc_nid_postfix(content.size())), FreeMemory);
-    if (!data) {
-        PutError(MallocFailure);
-        return nullptr;
-    }
-    std::memcpy(data.get(), content.data(), content.size());
-    auto* object = static_cast<Asn1Object_nid_no_patch*>(calloc_nid_postfix(1, sizeof(Asn1Object_nid_no_patch)));
-    if (!object) {
-        PutError(MallocFailure);
-        return nullptr;
-    }
-    object->length = static_cast<int>(content.size());
-    object->data = data.release();
-    object->flags = ObjectDynamic | ObjectDynamicData;
-    return object;
 }
 
 void FreeString(Asn1String* value) {
@@ -802,7 +765,7 @@ LibreSsl3Asn1Type* DecodeAny(std::span<const unsigned char>& input, bool enclose
         }
         return NewType(type, nullptr, 0);
     }
-    if (type == ObjectType) return NewType(type, NewObject(value.content), 0);
+    if (type == ObjectType) return NewType(type, LibreSsl3::NewObject(value.content), 0);
     if (type == IntegerType) return NewType(type, NewInteger(value.encoded), 0);
     if (type == EnumeratedType) return NewType(type, NewEnumerated(value.encoded), 0);
     if (type == SequenceType || type == SetType || type == OtherType) return NewType(type, NewString(type, value.encoded), 0);
@@ -845,7 +808,7 @@ LibreSsl3X509Attribute* DecodeAttribute(std::span<const unsigned char>& input) {
     }
     Tlv object;
     Tlv values;
-    if (!Next(body, ObjectTag, object) || (attribute->object = NewObject(object.content)) == nullptr ||
+    if (!Next(body, ObjectTag, object) || (attribute->object = LibreSsl3::NewObject(object.content)) == nullptr ||
         !NextSet(body, SetTag, values))
         return nullptr;
     attribute->set = DecodeList<LibreSsl3Asn1Type>(values.content, [&values](std::span<const unsigned char>& rest) {
@@ -922,7 +885,7 @@ LibreSsl3Pkcs7EncContent* DecodeEncContent(std::span<const unsigned char>& input
         return nullptr;
     }
     Tlv object;
-    if (!Next(body, ObjectTag, object) || (data->contentType = NewObject(object.content)) == nullptr ||
+    if (!Next(body, ObjectTag, object) || (data->contentType = LibreSsl3::NewObject(object.content)) == nullptr ||
         (data->algorithm = DecodeAlgor(body)) == nullptr)
         return nullptr;
     if (Peek(body, EncDataTag) || Peek(body, ContextTag0)) {
@@ -1227,7 +1190,7 @@ LibreSsl3Pkcs7* DecodePkcs7(std::span<const unsigned char>& input, int depth) {
         return nullptr;
     }
     Tlv object;
-    if (!Next(body, ObjectTag, object) || (pkcs7->type = NewObject(object.content)) == nullptr) return nullptr;
+    if (!Next(body, ObjectTag, object) || (pkcs7->type = LibreSsl3::NewObject(object.content)) == nullptr) return nullptr;
     if (!body.empty()) {
         Tlv content;
         if (!Next(body, ContextTag0, content) ||

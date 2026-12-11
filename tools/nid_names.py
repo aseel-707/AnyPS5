@@ -14,6 +14,13 @@ import urllib.request
 from base64 import b64encode
 from pathlib import Path
 
+for _candidate in (Path(__file__).resolve().parent, Path.cwd() / "tools", Path.cwd(), Path.cwd().parent):
+    if (_candidate / "cpp_lexer.py").is_file():
+        if str(_candidate) not in sys.path:
+            sys.path.insert(0, str(_candidate))
+        break
+from cpp_lexer import CPP_TOKEN, consume_quote, scan_cpp
+
 ROOT = Path(__file__).resolve().parent.parent
 PRX = ROOT / "core" / "libs" / "prx"
 DB_URL = ("https://raw.githubusercontent.com/zecoxao/sce_symbols"
@@ -22,12 +29,6 @@ DEFAULT_CACHE = Path(tempfile.gettempdir()) / "anyps5-nid-db" / "aerolib.csv"
 
 SUFFIX = bytes([0x51, 0x8D, 0x64, 0xA6, 0x35, 0xDE, 0xD8, 0xC1,
                 0xE6, 0xB0, 0x39, 0xB1, 0xC3, 0xE5, 0x52, 0x30])
-CPP_TOKEN = re.compile(
-    r'(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)'
-    r'|(?P<raw>(?:u8|u|U|L)?R"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)")'
-    r'|(?P<string>(?:u8|u|U|L)?"(?:\\[\s\S]|[^"\\])*")'
-    r"|(?P<char>(?:u8|u|U|L)?'(?:\\[\s\S]|[^'\\])*')"
-    r"|(?P<code>(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S)")
 DEFINITION = re.compile(r"\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?(?:->\s*[^;{]+)?(?:try\s*)?\{")
 NID_POSTFIX = "_nid_postfix"
 ASM_FUNCTION_MACROS = {"APS5_ASM_FUNCTION", "APS5_SIGNAL_ASM_FUNCTION"}
@@ -40,18 +41,9 @@ _IDENT_OR_GT = re.compile(r"[A-Za-z_]\w*|>")
 _POSTFIX_IDENT = re.compile(r"[A-Za-z_]\w*_nid_postfix")
 _DIRECT_INIT_ARG = re.compile(r"[0-9.]|(?:u8|u|U|L)?R?[\"']")
 _IDENT_LITERAL = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"')
-_NON_NEWLINE = re.compile(r"[^\n]+")
-_NON_CODE_TRIGGER = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|["\']')
 _SKIP_SCOPE_TRIGGER = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|[{}#"\']')
 _ALIAS_TRIGGER = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|["\']|\bAPS5_EXPORT\b')
 _ASM_TRIGGER = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|["\']|\b(?:APS5_ASM_FUNCTION|APS5_SIGNAL_ASM_FUNCTION)\b')
-_STRING_TAIL = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
-_CHAR_TAIL = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
-_RAW_HEAD = re.compile(r'"(?P<delim>[^\s()\\]{0,16})\(')
-_NUM_TAIL = re.compile(r"[A-Za-z0-9_.']*")
-_NUMERIC_START = re.compile(r"[0-9]|\.[0-9]")
-_ASCII_IDENT = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
-_NUM_PREFIX_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
 
 
 def _join_continuations(text):
@@ -62,110 +54,8 @@ def _join_continuations(text):
     return text
 
 
-def _numeric_token_end(text, pos, floor):
-    if pos <= floor or text[pos - 1] not in _NUM_PREFIX_CHARS:
-        return None
-    newline = text.rfind("\n", floor, pos)
-    scan_start = newline + 1 if newline >= 0 else floor
-    for match in CPP_TOKEN.finditer(text, scan_start, pos + 1):
-        if match.start() < pos < match.end():
-            if match.lastgroup == "code" and _NUMERIC_START.match(text, match.start()) is not None:
-                return _NUM_TAIL.match(text, pos).end()
-            return None
-        if match.start() >= pos:
-            break
-    return None
-
-
-def _is_standalone_prefix(text, prefix_pos, floor):
-    if prefix_pos < floor:
-        return False
-    if prefix_pos == floor:
-        return True
-    prev = text[prefix_pos - 1]
-    if prev in _ASCII_IDENT:
-        return False
-    if prev in ".'" and _numeric_token_end(text, prefix_pos, floor) is not None:
-        return False
-    return True
-
-
-def _literal_prefix_start(text, quote_pos, floor):
-    if quote_pos >= 2 and text[quote_pos - 2:quote_pos] == "u8":
-        if _is_standalone_prefix(text, quote_pos - 2, floor):
-            return quote_pos - 2
-    if quote_pos >= 1 and text[quote_pos - 1] in "uUL":
-        if _is_standalone_prefix(text, quote_pos - 1, floor):
-            return quote_pos - 1
-    return quote_pos
-
-
-def _raw_prefix_start(text, quote_pos, floor):
-    if quote_pos >= 1 and text[quote_pos - 1] == "R":
-        start = _literal_prefix_start(text, quote_pos - 1, floor)
-        if start < quote_pos - 1 or _is_standalone_prefix(text, quote_pos - 1, floor):
-            return start
-    return None
-
-
-def _consume_quote(text, start, floor):
-    if text[start] == '"':
-        raw_start = _raw_prefix_start(text, start, floor)
-        if raw_start is not None:
-            head = _RAW_HEAD.match(text, start)
-            if head is not None:
-                closing = ")" + head.group("delim") + '"'
-                close_pos = text.find(closing, head.end())
-                if close_pos >= 0:
-                    return raw_start, close_pos + len(closing), True
-        string_match = _STRING_TAIL.match(text, start)
-        if string_match is not None:
-            return _literal_prefix_start(text, start, floor), string_match.end(), True
-        return start, start + 1, False
-    num_end = _numeric_token_end(text, start, floor)
-    if num_end is not None:
-        return start, num_end, False
-    char_match = _CHAR_TAIL.match(text, start)
-    if char_match is not None:
-        return _literal_prefix_start(text, start, floor), char_match.end(), True
-    return start, start + 1, False
-
-
-def _blank_span(token):
-    if "\n" not in token:
-        return " " * len(token)
-    return _NON_NEWLINE.sub(lambda part: " " * len(part.group()), token)
-
-
 def _blank_non_code(text):
-    if "/" not in text and '"' not in text and "'" not in text:
-        return text
-    out = []
-    pos = 0
-    last = 0
-    length = len(text)
-    search = _NON_CODE_TRIGGER.search
-    while pos < length:
-        match = search(text, pos)
-        if match is None:
-            break
-        start, end = match.start(), match.end()
-        if text[start] == "/":
-            out.append(text[last:start])
-            out.append(_blank_span(text[start:end]))
-            pos = last = end
-        else:
-            lit_start, lit_end, is_literal = _consume_quote(text, start, last)
-            if is_literal:
-                out.append(text[last:lit_start])
-                out.append(_blank_span(text[lit_start:lit_end]))
-                pos = last = lit_end
-            else:
-                pos = lit_end
-    if last == 0:
-        return text
-    out.append(text[last:])
-    return "".join(out)
+    return scan_cpp(text)
 
 
 def _skip_ignored_scope(text, pos):
@@ -194,7 +84,7 @@ def _skip_ignored_scope(text, pos):
             else:
                 pos = end
         else:
-            _, lit_end, is_literal = _consume_quote(text, start, floor)
+            _, lit_end, is_literal = consume_quote(text, start, floor)
             pos = lit_end
             if is_literal:
                 floor = lit_end
@@ -280,7 +170,7 @@ def _source_aliases_joined(text):
             pos = floor = end
             continue
         if ch in "\"'":
-            _, lit_end, is_literal = _consume_quote(text, start, floor)
+            _, lit_end, is_literal = consume_quote(text, start, floor)
             pos = lit_end
             if is_literal:
                 floor = lit_end
@@ -335,7 +225,7 @@ def _source_assembly_definitions_joined(text):
             pos = floor = end
             continue
         if ch in "\"'":
-            _, lit_end, is_literal = _consume_quote(text, start, floor)
+            _, lit_end, is_literal = consume_quote(text, start, floor)
             pos = lit_end
             if is_literal:
                 floor = lit_end

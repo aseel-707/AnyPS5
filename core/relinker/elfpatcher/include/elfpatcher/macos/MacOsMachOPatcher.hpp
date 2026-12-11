@@ -22,7 +22,6 @@ public:
         const Domain::SysVDynamicSection& dynamicSection,
         std::uint64_t originalPltGotVaddr,
         const std::string& runPath,
-        bool lazyBinding,
         bool dependencyDiagnostics,
         const std::vector<Codegen::TrampolineSite>& trampolines
     ) override;

@@ -10,6 +10,11 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -96,6 +101,8 @@ void CheckBeforeInit() {
     Require(sceHidControlGetVersionInfo(0, nullptr) == ErrorNotInitialized, "GetVersionInfo before init");
     Require(sceHidControlGetPswDeviceInfo(0, nullptr) == ErrorNotInitialized, "GetPswDeviceInfo before init");
     Require(libSceHidControlUnknown_AjBZjowWaFI_nid_no_patch(0, nullptr) == ErrorNotInitialized, "AjBZjowWaFI before init");
+    Require(sceHidControlSetRevokeList(0, 0, nullptr) == ErrorNotInitialized, "SetRevokeList empty before init");
+    Require(sceHidControlSetRevokeList(1, 4, output.data()) == ErrorNotInitialized, "SetRevokeList data before init");
     Require(sceHidControlSetRevokeList2(0, 0, nullptr) == ErrorNotInitialized, "SetRevokeList2 before init");
     Require(sceHidControlIsForceUpdateNeeded(0, 1, &flag) == ErrorNotInitialized && flag == 0x5a, "IsForceUpdateNeeded before init");
     Require(sceHidControlSetRemoteMergeProcess(0, 0) == ErrorNotInitialized, "SetRemoteMergeProcess before init");
@@ -181,6 +188,11 @@ void CheckArguments() {
     Require(sceHidControlGetVersionInfo(0, nullptr) == ErrorInvalidArgument, "GetVersionInfo null output");
     Require(sceHidControlGetPswDeviceInfo(0, nullptr) == ErrorInvalidArgument, "GetPswDeviceInfo null output");
     Require(libSceHidControlUnknown_AjBZjowWaFI_nid_no_patch(0, nullptr) == ErrorInvalidArgument, "AjBZjowWaFI null output");
+    Require(sceHidControlSetRevokeList(0, 0, nullptr) == 0, "SetRevokeList empty list");
+    Require(sceHidControlSetRevokeList(0, 0, reinterpret_cast<const void*>(0x10)) == 0, "SetRevokeList empty list ignores pointer");
+    Require(sceHidControlSetRevokeList(0, 1, nullptr) == ErrorInvalidArgument, "SetRevokeList null list");
+    Require(sceHidControlSetRevokeList(0, 0x10001u, buffer.data()) == ErrorInvalidArgument, "SetRevokeList oversized list");
+    Require(sceHidControlSetRevokeList(0, 0xffffffffu, buffer.data()) == ErrorInvalidArgument, "SetRevokeList max uint32 count");
     Require(sceHidControlSetRevokeList2(0, 0, nullptr) == 0, "SetRevokeList2 empty list");
     Require(sceHidControlSetRevokeList2(0, 1, nullptr) == ErrorInvalidArgument, "SetRevokeList2 null list");
     Require(sceHidControlIsForceUpdateNeeded(0, 0, &flag) == ErrorInvalidArgument && flag == 0x5a, "IsForceUpdateNeeded zero value");
@@ -245,6 +257,56 @@ void CheckGuestPointerFaults() {
     Require(sceHidControlPswUpdateIsUpdateNeededForMultiDevice(0, unmappedVersion, &first, &second) == ErrorInvalidArgument && errno == 71,
             "PswUpdateIsUpdateNeededForMultiDevice unmapped version");
     Require(first == 0 && second == 0, "multi-device zeroes the outputs before the version read fails");
+    errno = 71;
+    Require(sceHidControlSetRevokeList(3, 16, reinterpret_cast<const void*>(0x10)) == ErrorInvalidArgument && errno == 71,
+            "SetRevokeList unmapped list");
+#ifndef _WIN32
+    const long pageSizeRaw = sysconf(_SC_PAGESIZE);
+    if (pageSizeRaw > 0) {
+        const auto pageSize = static_cast<std::size_t>(pageSizeRaw);
+        void* mapping = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED, "mmap guard region for SetRevokeList");
+        auto* bytes = static_cast<std::uint8_t*>(mapping);
+        std::memset(bytes + pageSize - 8, 0x3c, 8);
+        Require(mprotect(bytes + pageSize, pageSize, PROT_NONE) == 0, "protect guard page for SetRevokeList");
+        Require(sceHidControlSetRevokeList(9, 8, bytes + pageSize - 8) == 0, "SetRevokeList readable up to page end");
+        errno = 71;
+        Require(sceHidControlSetRevokeList(9, 16, bytes + pageSize - 8) == ErrorInvalidArgument && errno == 71,
+                "SetRevokeList rejects buffer crossing guard page");
+        Require(sceHidControlSetRevokeList(9, 0, nullptr) == 0, "SetRevokeList clear guard test key");
+        Require(munmap(mapping, pageSize * 2) == 0, "munmap guard region for SetRevokeList");
+    }
+#endif
+}
+
+void CheckRevokeList() {
+    std::array<std::uint8_t, 16> sample{};
+    for (std::size_t index = 0; index < sample.size(); ++index) {
+        sample[index] = static_cast<std::uint8_t>(index + 1);
+    }
+    Require(sceHidControlSetRevokeList(1, 1, sample.data()) == 0, "SetRevokeList stores single byte");
+    Require(sceHidControlSetRevokeList(1, static_cast<std::uint32_t>(sample.size()), sample.data()) == 0,
+            "SetRevokeList overwrites existing key");
+    std::vector<std::uint8_t> maxPayload(0x10000, 0xa5);
+    Require(sceHidControlSetRevokeList(1, static_cast<std::uint32_t>(maxPayload.size()), maxPayload.data()) == 0,
+            "SetRevokeList accepts maximum size payload");
+    Require(sceHidControlSetRevokeList(1, 0, nullptr) == 0, "SetRevokeList clears stored key");
+    Require(sceHidControlSetRevokeList(1, 0, nullptr) == 0, "SetRevokeList clearing absent key succeeds");
+
+    for (std::uint32_t key = 100; key < 164; ++key) {
+        Require(sceHidControlSetRevokeList(key, 4, sample.data()) == 0, "SetRevokeList stores up to key limit");
+    }
+    Require(sceHidControlSetRevokeList(164, 4, sample.data()) == ErrorInvalidArgument,
+            "SetRevokeList rejects key beyond limit");
+    Require(sceHidControlSetRevokeList(100, 8, sample.data()) == 0,
+            "SetRevokeList updates existing key at limit");
+    Require(sceHidControlSetRevokeList(100, 0, nullptr) == 0,
+            "SetRevokeList frees slot when cleared");
+    Require(sceHidControlSetRevokeList(164, 4, sample.data()) == 0,
+            "SetRevokeList accepts new key after slot freed");
+    for (std::uint32_t key = 100; key <= 164; ++key) {
+        Require(sceHidControlSetRevokeList(key, 0, nullptr) == 0, "SetRevokeList cleanup key");
+    }
 }
 
 }
@@ -267,6 +329,7 @@ int main() {
     Require(sceHidControlInit() == 0, "Init again returns 0");
     CheckArguments();
     CheckGuestPointerFaults();
+    CheckRevokeList();
     std::filesystem::current_path(original);
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);

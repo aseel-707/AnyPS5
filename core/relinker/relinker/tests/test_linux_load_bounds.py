@@ -99,26 +99,20 @@ def main():
     with tempfile.TemporaryDirectory(prefix="anyps5-linux-load-bounds-") as directory:
         work = Path(directory)
         for name, image, error in cases:
-            for options in ([], ["--lazy-binding"]):
-                relink(relinker, work, name, image, options, error)
-        for options, base in (([], FIXED_BASE), (["--lazy-binding"], 0)):
-            elf = relink(relinker, work, "entry-in-flagless-load", with_load_flags(fixture(linux=True), 0), options, None)
-            flags = load_flags_at(elf, base + ENTRY)
-            assert flags == [PF_R | PF_W | PF_X], ("entry-in-flagless-load", options, flags)
+            relink(relinker, work, name, image, [], error)
+        elf = relink(relinker, work, "entry-in-flagless-load", with_load_flags(fixture(linux=True), 0), [], None)
+        flags = load_flags_at(elf, FIXED_BASE + ENTRY)
+        assert flags == [PF_R | PF_W | PF_X], ("entry-in-flagless-load", flags)
         pltgot_cases = [
-            ("pltgot-outside", OUTSIDE, "DT_PLTGOT 0x2000 (8 bytes) does not fit inside a PT_LOAD segment",
-             "DT_PLTGOT 0x2000 (24 bytes) does not fit inside a writable PT_LOAD segment"),
-            ("pltgot-load-tail", 0xFF0, None, "DT_PLTGOT 0xff0 (24 bytes) does not fit inside a writable PT_LOAD segment"),
-            ("pltgot-lazy-fits", 0xFE8, None, None),
+            ("pltgot-outside", OUTSIDE, "DT_PLTGOT 0x2000 (8 bytes) does not fit inside a PT_LOAD segment"),
+            ("pltgot-load-tail", 0xFF0, None),
+            ("pltgot-fits", 0xFE8, None),
         ]
-        for name, pltgot, eager_error, lazy_error in pltgot_cases:
+        for name, pltgot, error in pltgot_cases:
             image = with_pltgot(fixture(linux=True), pltgot)
-            relink(relinker, work, name, image, [], eager_error)
-            relink(relinker, work, name, image, ["--lazy-binding"], lazy_error)
+            relink(relinker, work, name, image, [], error)
         image = with_pltgot(with_load_flags(with_bss(fixture(linux=True, target=0x1FF8)), PF_R | PF_X), 0x300)
         relink(relinker, work, "pltgot-in-code", image, [], None)
-        relink(relinker, work, "pltgot-in-code", image, ["--lazy-binding"],
-               "DT_PLTGOT 0x300 (24 bytes) does not fit inside a writable PT_LOAD segment")
         writable_cases = [
             ("relative-in-code", with_load_flags(fixture(linux=True, data_relocations=True, relocation_type=8), PF_R | PF_X),
              "RELA r_offset 0x300 (8 bytes) does not fit inside a writable PT_LOAD segment"),
@@ -132,7 +126,7 @@ def main():
             ("relative-in-flagless", with_load_flags(fixture(linux=True, data_relocations=True, relocation_type=8), 0), None),
         ]
         for name, image, error in writable_cases:
-            for options in ([], ["--linux-fixed-base", "0x800000"], ["--lazy-binding"]):
+            for options in ([], ["--linux-fixed-base", "0x800000"]):
                 relink(relinker, work, name, image, options, error)
     print("Linux load bounds tests passed")
 
