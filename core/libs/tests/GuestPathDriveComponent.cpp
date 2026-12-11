@@ -45,6 +45,15 @@ int main() {
     Require(ResolvePath_nid_no_patch(("/" + name + "/" + drive + "/x").c_str()).string() == Under(directory, drive + "/x"));
     Require(ResolvePath_nid_no_patch(("/" + name + "/Secret.txt").c_str()) == directory / "Secret.txt");
     Require(ResolvePath_nid_no_patch("/drive-mount/Nested").string() == Under(mounted, "Nested"));
+    Require(ResolvePath_nid_no_patch("C:/Windows/win.ini").string() == Under(host, "C:/Windows/win.ini"));
+    Require(ResolvePath_nid_no_patch(R"(C:\Windows\win.ini)").string() == Under(host, "C:/Windows/win.ini"));
+    Require(ResolvePathOrRelinkedModule_nid_no_patch("C:/Windows/win.ini").string() == Under(host, "C:/Windows/win.ini"));
+    Require(ResolvePath_nid_no_patch((drive + outside + "/Secret.txt").c_str()).string() ==
+            Under(host, drive + outside + "/Secret.txt"));
+    Require(ResolvePath_nid_no_patch("//host/share/file").string() == Under(host, "host/share/file"));
+    Require(ResolvePath_nid_no_patch(R"(\\host\share\file)").string() == Under(host, "host/share/file"));
+    Require(ResolvePath_nid_no_patch("//?/C:/Windows/win.ini").string() == Under(host, "?/C:/Windows/win.ini"));
+    Require(ResolvePath_nid_no_patch(R"(\\?\C:\Windows\win.ini)").string() == Under(host, "?/C:/Windows/win.ini"));
 
     RemovePathAlias_nid_no_patch("/drive-mount");
     std::filesystem::remove_all(directory);

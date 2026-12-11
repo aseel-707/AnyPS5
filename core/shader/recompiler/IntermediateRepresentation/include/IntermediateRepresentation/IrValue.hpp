@@ -73,19 +73,32 @@ struct IrUse {
 
 class IrOperands {
 public:
+    static constexpr std::size_t InlineCapacity = 3;
+    static constexpr std::uint32_t InvalidUseIndex = ~std::uint32_t{0};
+
     IrOperands() = default;
     IrOperands(const IrOperands&) = delete;
     IrOperands& operator=(const IrOperands&) = delete;
     ~IrOperands() {
-        if (allocated > InlineCapacity) delete[] heap;
+        if (allocated > InlineCapacity) {
+            delete[] heap;
+            delete[] heapUseIndices;
+        }
     }
 
     IrOperands& operator=(std::vector<IrValue*>&& values) {
-        if (allocated > InlineCapacity) delete[] heap;
+        if (allocated > InlineCapacity) {
+            delete[] heap;
+            delete[] heapUseIndices;
+        }
         allocated = InlineCapacity;
         count = 0;
         reserve(values.size());
-        for (IrValue* value : values) data()[count++] = value;
+        for (IrValue* value : values) {
+            const auto index = count++;
+            data()[index] = value;
+            useIndexData()[index] = InvalidUseIndex;
+        }
         values.clear();
         return *this;
     }
@@ -93,15 +106,15 @@ public:
     void reserve(std::size_t size) {
         if (size > allocated) grow(size);
     }
-    void push_back(IrValue* value) {
+    void push_back(IrValue* value, std::uint32_t useIndex = InvalidUseIndex) {
         if (count == allocated) grow(static_cast<std::size_t>(allocated) * 2u);
-        data()[count++] = value;
+        const auto index = count++;
+        data()[index] = value;
+        useIndexData()[index] = useIndex;
     }
     void clear() {
         count = 0;
     }
-
-    static constexpr std::size_t InlineCapacity = 3;
 
     [[nodiscard]] std::size_t size() const { return count; }
     [[nodiscard]] std::size_t capacity() const { return allocated; }
@@ -110,6 +123,8 @@ public:
     [[nodiscard]] IrValue* const* end() const { return data() + count; }
     [[nodiscard]] IrValue* const& operator[](std::size_t index) const { return data()[index]; }
     [[nodiscard]] IrValue*& operator[](std::size_t index) { return data()[index]; }
+    [[nodiscard]] std::uint32_t UseIndex(std::size_t index) const { return useIndexData()[index]; }
+    void SetUseIndex(std::size_t index, std::uint32_t useIndex) { useIndexData()[index] = useIndex; }
     [[nodiscard]] IrValue* at(std::size_t index) const {
         if (index >= count) throw std::out_of_range("IrOperands::at index is out of range");
         return data()[index];
@@ -120,11 +135,21 @@ public:
 private:
     [[nodiscard]] IrValue* const* data() const { return allocated > InlineCapacity ? heap : local; }
     [[nodiscard]] IrValue** data() { return allocated > InlineCapacity ? heap : local; }
+    [[nodiscard]] const std::uint32_t* useIndexData() const { return allocated > InlineCapacity ? heapUseIndices : localUseIndices; }
+    [[nodiscard]] std::uint32_t* useIndexData() { return allocated > InlineCapacity ? heapUseIndices : localUseIndices; }
     void grow(std::size_t size) {
-        auto* grown = new IrValue*[size];
-        for (std::uint32_t index = 0; index < count; ++index) grown[index] = data()[index];
-        if (allocated > InlineCapacity) delete[] heap;
-        heap = grown;
+        std::unique_ptr<IrValue*[]> grownValues(new IrValue*[size]);
+        std::unique_ptr<std::uint32_t[]> grownUseIndices(new std::uint32_t[size]);
+        for (std::uint32_t index = 0; index < count; ++index) {
+            grownValues[index] = data()[index];
+            grownUseIndices[index] = useIndexData()[index];
+        }
+        if (allocated > InlineCapacity) {
+            delete[] heap;
+            delete[] heapUseIndices;
+        }
+        heap = grownValues.release();
+        heapUseIndices = grownUseIndices.release();
         allocated = static_cast<std::uint32_t>(size);
     }
 
@@ -133,6 +158,10 @@ private:
     union {
         IrValue* local[InlineCapacity];
         IrValue** heap;
+    };
+    union {
+        std::uint32_t localUseIndices[InlineCapacity];
+        std::uint32_t* heapUseIndices;
     };
 };
 

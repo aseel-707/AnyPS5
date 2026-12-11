@@ -184,21 +184,15 @@ static void TestParentTraversal() {
             Require(open_nid_postfix(name, SCE_KERNEL_O_WRONLY | create, 0600) == -1 && *__error_nid_postfix() == 2);
         }
     }
-    Require(!std::filesystem::exists(root / "missing-create"));
-#ifdef _WIN32
-    const auto nativeRoot = std::filesystem::absolute(root).generic_string();
-    const auto nativeMissing = nativeRoot + "/missing-create/";
-    const auto nativePresent = nativeRoot + "/present.txt/";
-    const auto nativeBelowFile = nativeRoot + "/present.txt/child/";
-    for (const int create : creates) {
-        Require(sceKernelOpen(nativeMissing.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == SCE_KERNEL_ERROR_ENOENT);
-        Require(open_nid_postfix(nativeMissing.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == -1 && *__error_nid_postfix() == 2);
-        Require(sceKernelOpen(nativePresent.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == SCE_KERNEL_ERROR_ENOTDIR);
-        Require(open_nid_postfix(nativePresent.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == -1 && *__error_nid_postfix() == 20);
-        Require(sceKernelOpen(nativeBelowFile.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == SCE_KERNEL_ERROR_ENOTDIR);
+    const auto presentCreate = root.generic_string() + "/present.txt/";
+    const auto belowFileCreate = root.generic_string() + "/present.txt/child/";
+    for (const char* name : {"/parent-test-mount/present.txt/", presentCreate.c_str(), "/parent-test-mount/present.txt/child/", belowFileCreate.c_str()}) {
+        for (const int create : creates) {
+            Require(sceKernelOpen(name, SCE_KERNEL_O_WRONLY | create, 0600) == SCE_KERNEL_ERROR_ENOTDIR);
+            Require(open_nid_postfix(name, SCE_KERNEL_O_WRONLY | create, 0600) == -1 && *__error_nid_postfix() == 20);
+        }
     }
     Require(!std::filesystem::exists(root / "missing-create") && std::filesystem::file_size(root / "present.txt") == 9);
-#endif
     checkInvalid("/PARENT-TEST-MOUNT/missing/..", 2);
     checkInvalid("/parent-test-mount/present.txt/..", 20);
     FileStat status{};
