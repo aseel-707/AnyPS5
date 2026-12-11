@@ -646,6 +646,7 @@ std::int64_t APS5_VABI readlinkat_nid_postfix(int fd, const char* path, char* bu
     if (size > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) return Fail(GuestEinval);
     std::string copy;
     if (const int error = CopyPath(path, copy)) return Fail(error);
+    if (HasWindowsRootPrefix_nid_no_patch(copy)) return Fail(GuestEinval);
     if (fd == GuestAtFdcwd || copy[0] == '/') return readlink_nid_postfix(copy.c_str(), buffer, size);
     std::filesystem::path native;
     if (const int error = ResolveDirectoryPathError_nid_no_patch(fd, copy.c_str(), native)) return Fail(error);
@@ -990,6 +991,7 @@ int APS5_VABI openat_nid_postfix(int fd, const char* path, int flags, ...) {
     if (File::InvalidOpenFlags(flags)) return static_cast<int>(Fail(GuestEinval));
     std::string copy;
     if (const int error = CopyPath(path, copy)) return static_cast<int>(Fail(error));
+    if (HasWindowsRootPrefix_nid_no_patch(copy)) return static_cast<int>(Fail(GuestEinval));
     if (fd == GuestAtFdcwd || copy[0] == '/') return open_nid_postfix(copy.c_str(), flags, mode);
     const int result = OpenInDirectory_nid_no_patch(fd, copy.c_str(), flags, static_cast<std::uint16_t>(mode));
     if (result < 0) return static_cast<int>(Fail(result & 0xffff));
@@ -1018,6 +1020,7 @@ int APS5_VABI _openat_nid_postfix(int fd, const char* path, int flags, ...) {
 int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode) {
     std::string copy;
     if (const int error = CopyPath(path, copy)) return static_cast<int>(Fail(error));
+    if (HasWindowsRootPrefix_nid_no_patch(copy)) return static_cast<int>(Fail(GuestEinval));
     if (fd == GuestAtFdcwd || copy[0] == '/') return mkdir_nid_postfix(copy.c_str(), mode);
     std::filesystem::path native;
     if (const int error = ResolveAtPath(fd, copy.c_str(), native)) return static_cast<int>(Fail(error));
@@ -1138,6 +1141,7 @@ int APS5_VABI fstatat_nid_postfix(int fd, const char* path, FileStat* sb, int fl
     if (flag & ~GuestAtSymlinkNofollow) return static_cast<int>(Fail(GuestEinval));
     std::string copy;
     if (const int error = CopyPath(path, copy)) return static_cast<int>(Fail(error));
+    if (HasWindowsRootPrefix_nid_no_patch(copy)) return static_cast<int>(Fail(GuestEinval));
     if (fd == GuestAtFdcwd || copy[0] == '/') return flag ? lstat_nid_postfix(copy.c_str(), sb) : stat_nid_postfix(copy.c_str(), sb);
     const int result = StatInDirectory_nid_no_patch(fd, copy.c_str(), sb, flag == 0);
     if (result < 0) return static_cast<int>(Fail(result & 0xffff));
@@ -1154,6 +1158,7 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
     if (flag & ~GuestAtRemovedir) return static_cast<int>(Fail(GuestEinval));
     std::string copy;
     if (const int error = CopyPath(path, copy)) return static_cast<int>(Fail(error));
+    if (HasWindowsRootPrefix_nid_no_patch(copy)) return static_cast<int>(Fail(GuestEinval));
     if (fd == GuestAtFdcwd || copy[0] == '/') return (flag & GuestAtRemovedir) ? rmdir_nid_postfix(copy.c_str()) : unlink_nid_postfix(copy.c_str());
     std::filesystem::path native;
     if (const int error = ResolveAtPath(fd, copy.c_str(), native)) return static_cast<int>(Fail(error));
@@ -1250,8 +1255,12 @@ int APS5_VABI scePthreadCondattrGetclock(const PthreadCondattr* attr, KernelCloc
 int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const char* to) {
     std::string fromCopy, toCopy;
     if (const int error = CopyPath(from, fromCopy)) return static_cast<int>(Fail(error));
-    if ((oldfd == GuestAtFdcwd || fromCopy[0] == '/') && newfd == GuestAtFdcwd)
-        return RenameGuestPath_nid_no_patch(fromCopy.c_str(), to);
+    if (HasWindowsRootPrefix_nid_no_patch(fromCopy)) return static_cast<int>(Fail(GuestEinval));
+    if ((oldfd == GuestAtFdcwd || fromCopy[0] == '/') && newfd == GuestAtFdcwd) {
+        if (const int error = CopyPath(to, toCopy)) return static_cast<int>(Fail(error));
+        if (HasWindowsRootPrefix_nid_no_patch(toCopy)) return static_cast<int>(Fail(GuestEinval));
+        return RenameGuestPath_nid_no_patch(fromCopy.c_str(), toCopy.c_str());
+    }
     if (fromCopy.size() >= GuestPathMax || HasLongComponent(fromCopy.c_str()))
         return static_cast<int>(Fail(GuestEnametoolong));
     if (IsDotOrDotDot(fromCopy.c_str())) return static_cast<int>(Fail(GuestEinval));

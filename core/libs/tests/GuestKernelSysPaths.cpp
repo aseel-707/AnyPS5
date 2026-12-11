@@ -192,12 +192,63 @@ int main(int argc, char** argv) {
         const KernelTimeval times[2]{{1000000000, 0}, {1000000001, 0}};
         Require(futimesAt(dirfd, "../anyps5-traversal-secret.txt", times) == -1 && *error() == 2);
 
-        for (const char* badPath : {"C:\\Windows\\win.ini", "C:/Windows/win.ini", "\\\\server\\share\\file"}) {
+        for (const char* badPath : {"C:\\Windows\\win.ini", "C:/Windows/win.ini", "\\\\server\\share\\file", "\\/server/share/file", "/\\server/share/file", "//server/share/file", "//?/C:/Windows/win.ini"}) {
             Require(openAt(dirfd, badPath, SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 22);
             Require(fstatAt(dirfd, badPath, &info, 0) == -1 && *error() == 22);
             Require(mkdirAt(dirfd, badPath, 0755) == -1 && *error() == 22);
             Require(unlinkAt(dirfd, badPath, 0) == -1 && *error() == 22);
+            Require(openAt(-100, badPath, SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 22);
+            Require(fstatAt(-100, badPath, &info, 0) == -1 && *error() == 22);
+            Require(mkdirAt(-100, badPath, 0755) == -1 && *error() == 22);
+            Require(unlinkAt(-100, badPath, 0) == -1 && *error() == 22);
+            Require(futimesAt(-100, badPath, times) == -1 && *error() == 22);
+            Require(readlinkAt(-100, badPath, linkBuf.data(), linkBuf.size()) == -1 && *error() == 22);
+            Require(renameAt(-100, badPath, -100, "x") == -1 && *error() == 22);
+            Require(renameAt(-100, "x", -100, badPath) == -1 && *error() == 22);
         }
+
+        const auto app0Dir = sandboxDir / "app0";
+        Require(std::filesystem::create_directories(app0Dir));
+        { std::ofstream s(sandboxDir / "root-sibling.txt"); s << "sibling"; Require(s.good()); }
+        const auto app0HostUtf8 = app0Dir.u8string();
+        addAlias("/mnt/sandbox/TEST00000_000/app0", reinterpret_cast<const char*>(app0HostUtf8.c_str()));
+        const int app0Fd = open("/app0", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(app0Fd >= 0);
+        Require(fstatAt(app0Fd, "../root-sibling.txt", &info, 0) == 0);
+        const int siblingFd = openAt(app0Fd, "../root-sibling.txt", SCE_KERNEL_O_RDONLY, 0);
+        Require(siblingFd >= 0);
+        Require(close(siblingFd) == 0);
+        Require(openAt(app0Fd, "../../anyps5-traversal-secret.txt", SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 2);
+        Require(close(app0Fd) == 0);
+        removeAlias("/mnt/sandbox/TEST00000_000/app0");
+
+        const auto physicalSave = sandboxDir / "physical_save";
+        const auto mountedSave = parentDir / "mounted_save";
+        Require(std::filesystem::create_directories(physicalSave / "sub"));
+        Require(std::filesystem::create_directories(mountedSave));
+        { std::ofstream s(physicalSave / "victim.txt"); s << "physical"; Require(s.good()); }
+        { std::ofstream s(mountedSave / "victim.txt"); s << "mounted"; Require(s.good()); }
+        const int oldPhysicalFd = open("/physical_save", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(oldPhysicalFd >= 0);
+        const auto mountedSaveUtf8 = mountedSave.u8string();
+        addAlias("/physical_save", reinterpret_cast<const char*>(mountedSaveUtf8.c_str()));
+        const int truncFd = openAt(oldPhysicalFd, "victim.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_TRUNC, 0);
+        Require(truncFd >= 0);
+        Require(close(truncFd) == 0);
+        Require(std::filesystem::file_size(physicalSave / "victim.txt") == 0);
+        {
+            std::ifstream checkMounted(mountedSave / "victim.txt");
+            std::string mountedContent;
+            checkMounted >> mountedContent;
+            Require(mountedContent == "mounted");
+        }
+        const int dotdotChildFd = openAt(oldPhysicalFd, "sub/../kept-in-physical.txt", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0644);
+        Require(dotdotChildFd >= 0);
+        Require(close(dotdotChildFd) == 0);
+        Require(std::filesystem::exists(physicalSave / "kept-in-physical.txt"));
+        Require(!std::filesystem::exists(mountedSave / "kept-in-physical.txt"));
+        Require(close(oldPhysicalFd) == 0);
+        removeAlias("/physical_save");
 
         const auto aliasHostUtf8 = aliasRoot.u8string();
         addAlias("/savedata0", reinterpret_cast<const char*>(aliasHostUtf8.c_str()));
