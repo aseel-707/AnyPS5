@@ -1,6 +1,8 @@
 #include "prx/libSceFlexContent/libSceFlexContent.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -17,11 +19,13 @@ void Require(bool value) {
 }
 
 template <typename TCall>
-void RequireServiceUnavailable(TCall call, const std::string& expectedPrefix) {
+void RequireNotImplemented(TCall call, const std::string& expectedFunction) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
     try {
         call();
     } catch (const std::runtime_error& error) {
-        Require(std::string(error.what()) == expectedPrefix + ": IPMI service unavailable");
+        Require(std::string(error.what()) == expectedFunction + " not implemented");
+        Require(NotImplementedCalls_nid_no_patch() == before + 1);
         return;
     }
     std::abort();
@@ -47,16 +51,16 @@ void CheckLifecycle() {
     Require(sceFlexContentInitialize() == 0);
     Require(sceFlexContentInitialize() == ErrorAlreadyInitialized);
 
-    RequireServiceUnavailable([] { return sceFlexContentUnknown00(); }, "7n4PI+iTKws");
-    RequireServiceUnavailable([] { return sceFlexContentUnknown01(); }, "bgXJD9PYROo");
-    RequireServiceUnavailable([] { return sceFlexContentMount(); }, "sceFlexContentMount");
-    RequireServiceUnavailable([] { return sceFlexContentUnknown02(); }, "EP5ByjgbB2Y");
-    RequireServiceUnavailable([] { return sceFlexContentGetDownloadProgress(); }, "sceFlexContentGetDownloadProgress");
-    RequireServiceUnavailable([] { return sceFlexContentDelete(); }, "sceFlexContentDelete");
-    RequireServiceUnavailable([] { return sceFlexContentGetLatestVersion(); }, "sceFlexContentGetLatestVersion");
-    RequireServiceUnavailable([] { return sceFlexContentGetInstalledVersion(); }, "sceFlexContentGetInstalledVersion");
-    RequireServiceUnavailable([] { return sceFlexContentUnknown03(); }, "TNwR02XaltA");
-    RequireServiceUnavailable([] { return sceFlexContentUnknown04(); }, "EQWWghng4OI");
+    RequireNotImplemented([] { return sceFlexContentUnknown00(); }, "sceFlexContentUnknown00");
+    RequireNotImplemented([] { return sceFlexContentUnknown01(); }, "sceFlexContentUnknown01");
+    RequireNotImplemented([] { return sceFlexContentMount(); }, "sceFlexContentMount");
+    RequireNotImplemented([] { return sceFlexContentUnknown02(); }, "sceFlexContentUnknown02");
+    RequireNotImplemented([] { return sceFlexContentGetDownloadProgress(); }, "sceFlexContentGetDownloadProgress");
+    RequireNotImplemented([] { return sceFlexContentDelete(); }, "sceFlexContentDelete");
+    RequireNotImplemented([] { return sceFlexContentGetLatestVersion(); }, "sceFlexContentGetLatestVersion");
+    RequireNotImplemented([] { return sceFlexContentGetInstalledVersion(); }, "sceFlexContentGetInstalledVersion");
+    RequireNotImplemented([] { return sceFlexContentUnknown03(); }, "sceFlexContentUnknown03");
+    RequireNotImplemented([] { return sceFlexContentUnknown04(); }, "sceFlexContentUnknown04");
 
     Require(sceFlexContentTerminate() == 0);
     Require(sceFlexContentTerminate() == ErrorNotInitialized);
