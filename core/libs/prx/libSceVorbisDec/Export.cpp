@@ -4,6 +4,8 @@
 
 #include <vorbis/vorbisfile.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -32,17 +34,36 @@ static_assert(SEEK_SET == 0 && SEEK_CUR == 1 && SEEK_END == 2);
 
 namespace {
 
+constexpr int MinDecodePriority = 20;
+constexpr int DefaultDecodePriority = 40;
+constexpr int MaxDecodePriority = 100;
+
 struct Handle {
     OggVorbis_File file{};
     void* datasource = nullptr;
     GuestCallbacks callbacks{};
     std::vector<GuestInfo> infos;
+    std::atomic<int> decodePriority{DefaultDecodePriority};
+    std::atomic<int> lastDecodeError{0};
 
     ~Handle() {
         file.datasource = nullptr;
         ov_clear(&file);
     }
 };
+
+bool CopyOutPreserveErrno(void* dst, const void* src, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(dst, src, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
+template <typename TResult>
+TResult RecordDecodeResult(Handle& handle, TResult result) {
+    handle.lastDecodeError.store(result < 0 ? static_cast<int>(result) : 0, std::memory_order_relaxed);
+    return result;
+}
 
 struct Table {
     std::mutex mutex;
@@ -194,23 +215,35 @@ int APS5_VABI sceVorbisDecCrossLap(void* first, void* second) {
     OggVorbis_File* fromFile = from ? &from->file : &closedFrom.file;
     OggVorbis_File* toFile = second == first ? fromFile : to ? &to->file : &closedTo.file;
     const int result = ov_crosslap(fromFile, toFile);
-    if (from) SyncInfos(*from);
-    if (to) SyncInfos(*to);
+    if (from) {
+        RecordDecodeResult(*from, result);
+        SyncInfos(*from);
+    }
+    if (to && to != from) {
+        RecordDecodeResult(*to, result);
+        SyncInfos(*to);
+    }
     return result;
 }
 
-int APS5_VABI sceVorbisDecGetDecodePriority(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceVorbisDecGetDecodePriority(void* vf, int* priority) {
+    if (!vf || !priority) return OV_EINVAL;
+    Handle* handle = Find(vf);
+    if (!handle) return OV_EINVAL;
+    const int value = handle->decodePriority.load(std::memory_order_relaxed);
+    if (!CopyOutPreserveErrno(priority, &value, sizeof(value))) return OV_EFAULT;
     return 0;
 }
 
-int APS5_VABI sceVorbisDecGetLastDecodeError(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceVorbisDecGetLastDecodeError(void* vf) {
+    if (!vf) return OV_EINVAL;
+    Handle* handle = Find(vf);
+    if (!handle) return OV_EINVAL;
+    return handle->lastDecodeError.load(std::memory_order_relaxed);
 }
 
 int APS5_VABI sceVorbisDecHalfrate(void* vf, int flag) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_halfrate(&handle.file, flag); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_halfrate(&handle.file, flag)); });
 }
 
 int APS5_VABI sceVorbisDecHalfrateP(void* vf) {
@@ -225,19 +258,19 @@ GuestInfo* APS5_VABI sceVorbisDecInfo(void* vf, int link) {
 }
 
 int APS5_VABI sceVorbisDecPcmSeek(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_pcm_seek(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_pcm_seek(&handle.file, position)); });
 }
 
 int APS5_VABI sceVorbisDecPcmSeekLap(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_pcm_seek_lap(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_pcm_seek_lap(&handle.file, position)); });
 }
 
 int APS5_VABI sceVorbisDecPcmSeekPage(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_pcm_seek_page(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_pcm_seek_page(&handle.file, position)); });
 }
 
 int APS5_VABI sceVorbisDecPcmSeekPageLap(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_pcm_seek_page_lap(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_pcm_seek_page_lap(&handle.file, position)); });
 }
 
 std::int64_t APS5_VABI sceVorbisDecPcmTell(void* vf) {
@@ -249,11 +282,11 @@ std::int64_t APS5_VABI sceVorbisDecPcmTotal(void* vf, int link) {
 }
 
 int APS5_VABI sceVorbisDecRawSeek(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_raw_seek(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_raw_seek(&handle.file, position)); });
 }
 
 int APS5_VABI sceVorbisDecRawSeekLap(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_raw_seek_lap(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_raw_seek_lap(&handle.file, position)); });
 }
 
 std::int64_t APS5_VABI sceVorbisDecRawTell(void* vf) {
@@ -266,19 +299,21 @@ std::int64_t APS5_VABI sceVorbisDecRawTotal(void* vf, int link) {
 
 std::int64_t APS5_VABI sceVorbisDecRead(void* vf, char* buffer, int length, int bigEndian, int word, int isSigned, int* bitstream) {
     return WithHandle(vf, __func__, [&](Handle& handle) -> std::int64_t {
-        return ov_read(&handle.file, buffer, length, bigEndian, word, isSigned, bitstream);
+        return RecordDecodeResult<std::int64_t>(handle, ov_read(&handle.file, buffer, length, bigEndian, word, isSigned, bitstream));
     });
 }
 
 std::int64_t APS5_VABI sceVorbisDecReadFilter(void* vf, char* buffer, int length, int bigEndian, int word, int isSigned, int* bitstream, GuestFilter filter, void* filterParam) {
     FilterContext context{filter, filterParam};
     return WithHandle(vf, __func__, [&](Handle& handle) -> std::int64_t {
-        return ov_read_filter(&handle.file, buffer, length, bigEndian, word, isSigned, bitstream, filter ? RunFilter : nullptr, &context);
+        return RecordDecodeResult<std::int64_t>(handle, ov_read_filter(&handle.file, buffer, length, bigEndian, word, isSigned, bitstream, filter ? RunFilter : nullptr, &context));
     });
 }
 
 std::int64_t APS5_VABI sceVorbisDecReadFloat(void* vf, float*** pcmChannels, int samples, int* bitstream) {
-    return WithHandle(vf, __func__, [&](Handle& handle) -> std::int64_t { return ov_read_float(&handle.file, pcmChannels, samples, bitstream); });
+    return WithHandle(vf, __func__, [&](Handle& handle) -> std::int64_t {
+        return RecordDecodeResult<std::int64_t>(handle, ov_read_float(&handle.file, pcmChannels, samples, bitstream));
+    });
 }
 
 std::int64_t APS5_VABI sceVorbisDecSeekable(void* vf) {
@@ -289,8 +324,11 @@ std::int64_t APS5_VABI sceVorbisDecSerialNumber(void* vf, int link) {
     return WithHandle(vf, __func__, [&](Handle& handle) -> std::int64_t { return ov_serialnumber(&handle.file, link); });
 }
 
-int APS5_VABI sceVorbisDecSetDecodePriority(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceVorbisDecSetDecodePriority(void* vf, int priority) {
+    if (!vf || priority < MinDecodePriority || priority > MaxDecodePriority) return OV_EINVAL;
+    Handle* handle = Find(vf);
+    if (!handle) return OV_EINVAL;
+    handle->decodePriority.store(priority, std::memory_order_relaxed);
     return 0;
 }
 
@@ -299,19 +337,19 @@ std::int64_t APS5_VABI sceVorbisDecStreams(void* vf) {
 }
 
 int APS5_VABI sceVorbisDecTimeSeek(void* vf, double position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_time_seek(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_time_seek(&handle.file, position)); });
 }
 
 int APS5_VABI sceVorbisDecTimeSeekLap(void* vf, double position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_time_seek_lap(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_time_seek_lap(&handle.file, position)); });
 }
 
 int APS5_VABI sceVorbisDecTimeSeekPage(void* vf, double position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_time_seek_page(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_time_seek_page(&handle.file, position)); });
 }
 
 int APS5_VABI sceVorbisDecTimeSeekPageLap(void* vf, double position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_time_seek_page_lap(&handle.file, position); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_time_seek_page_lap(&handle.file, position)); });
 }
 
 double APS5_VABI sceVorbisDecTimeTell(void* vf) {

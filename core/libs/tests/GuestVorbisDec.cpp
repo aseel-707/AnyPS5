@@ -7,14 +7,23 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace VorbisDec;
 
@@ -719,6 +728,196 @@ void TestBitrateHalfTies() {
     Require(tested[0] && tested[1]);
 }
 
+struct GuardedPages {
+    std::size_t pageSize = 4096;
+    unsigned char* base = nullptr;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &previous) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    int* ReadOnlyInt() const { return reinterpret_cast<int*>(base + pageSize); }
+    int* NoAccessInt() const { return reinterpret_cast<int*>(base + pageSize * 2); }
+    int* StraddlingInt() const { return reinterpret_cast<int*>(base + pageSize - sizeof(int) / 2); }
+};
+
+void TestDecodePriority(const std::vector<unsigned char>& stream) {
+    GuestFile first;
+    GuestFile second;
+    GuestFile unopened;
+    int priority = -1;
+
+    Require(sceVorbisDecGetDecodePriority(nullptr, &priority) == OV_EINVAL && priority == -1);
+    Require(sceVorbisDecGetDecodePriority(unopened.Get(), &priority) == OV_EINVAL && priority == -1);
+    Require(sceVorbisDecGetDecodePriority(unopened.Get(), nullptr) == OV_EINVAL);
+    Require(sceVorbisDecSetDecodePriority(nullptr, 40) == OV_EINVAL);
+    Require(sceVorbisDecSetDecodePriority(unopened.Get(), 40) == OV_EINVAL);
+
+    Source firstSource{&stream};
+    Source secondSource{&stream};
+    Require(sceVorbisDecOpenCallbacks(&firstSource, first.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecOpenCallbacks(&secondSource, second.Get(), nullptr, 0, SeekableCallbacks) == 0);
+
+    Require(sceVorbisDecGetDecodePriority(first.Get(), nullptr) == OV_EINVAL);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 40);
+    Require(sceVorbisDecGetDecodePriority(second.Get(), &priority) == 0 && priority == 40);
+
+    Require(sceVorbisDecSetDecodePriority(first.Get(), 20) == 0);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 20);
+    Require(sceVorbisDecGetDecodePriority(second.Get(), &priority) == 0 && priority == 40);
+
+    Require(sceVorbisDecSetDecodePriority(first.Get(), 100) == 0);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 100);
+
+    Require(sceVorbisDecSetDecodePriority(second.Get(), 65) == 0);
+    Require(sceVorbisDecGetDecodePriority(second.Get(), &priority) == 0 && priority == 65);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 100);
+
+    for (const int invalid : {19, 101, 0, -1, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()}) {
+        Require(sceVorbisDecSetDecodePriority(first.Get(), invalid) == OV_EINVAL);
+        Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 100);
+    }
+
+    GuardedPages pages;
+    errno = ENOENT;
+    Require(sceVorbisDecGetDecodePriority(first.Get(), pages.ReadOnlyInt()) == OV_EFAULT);
+    Require(errno == ENOENT);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), pages.NoAccessInt()) == OV_EFAULT);
+    Require(errno == ENOENT);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), pages.StraddlingInt()) == OV_EFAULT);
+    Require(errno == ENOENT);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 100);
+
+    Source reopenedSource{&stream};
+    Require(sceVorbisDecOpenCallbacks(&reopenedSource, first.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 40);
+
+    Require(sceVorbisDecClear(first.Get()) == 0);
+    Require(sceVorbisDecClear(second.Get()) == 0);
+    priority = 77;
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == OV_EINVAL && priority == 77);
+    Require(sceVorbisDecSetDecodePriority(first.Get(), 40) == OV_EINVAL);
+    Require(first.Untouched() && second.Untouched() && unopened.Untouched());
+}
+
+void TestLastDecodeError(const std::vector<unsigned char>& stream) {
+    GuestFile first;
+    GuestFile second;
+    GuestFile streaming;
+    GuestFile unopened;
+
+    Require(sceVorbisDecGetLastDecodeError(nullptr) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(unopened.Get()) == OV_EINVAL);
+
+    Source firstSource{&stream};
+    Source secondSource{&stream};
+    Source streamSource{&stream};
+    Require(sceVorbisDecOpenCallbacks(&firstSource, first.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecOpenCallbacks(&secondSource, second.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecOpenCallbacks(&streamSource, streaming.Get(), nullptr, 0, StreamingCallbacks) == 0);
+
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(second.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(streaming.Get()) == 0);
+
+    std::array<char, 4096> buffer{};
+    int bitstream = -1;
+    Require(sceVorbisDecRead(first.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream) > 0);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == 0);
+
+    Require(sceVorbisDecPcmSeek(first.Get(), -1) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(second.Get()) == 0);
+
+    Require(sceVorbisDecPcmTell(first.Get()) >= 0);
+    Require(sceVorbisDecInfo(first.Get(), -1) != nullptr);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+
+    Require(sceVorbisDecSetDecodePriority(first.Get(), 10) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+
+    Require(sceVorbisDecRead(first.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream) > 0);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == 0);
+
+    Require(sceVorbisDecPcmSeek(streaming.Get(), 0) == OV_ENOSEEK);
+    Require(sceVorbisDecGetLastDecodeError(streaming.Get()) == OV_ENOSEEK);
+    Require(sceVorbisDecRead(streaming.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream) > 0);
+    Require(sceVorbisDecGetLastDecodeError(streaming.Get()) == 0);
+
+    Require(sceVorbisDecCrossLap(first.Get(), unopened.Get()) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+    Require(sceVorbisDecCrossLap(first.Get(), second.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(second.Get()) == 0);
+
+    std::vector<unsigned char> corrupted = stream;
+    std::size_t holeOffset = 0;
+    for (std::size_t index = 4096; index + 4 <= corrupted.size(); ++index) {
+        if (std::memcmp(corrupted.data() + index, "OggS", 4) == 0) {
+            holeOffset = index;
+            break;
+        }
+    }
+    Require(holeOffset != 0);
+    corrupted[holeOffset] = 'X';
+    corrupted[holeOffset + 1] = 'Y';
+
+    GuestFile holeFile;
+    Source holeSource{&corrupted};
+    Require(sceVorbisDecOpenCallbacks(&holeSource, holeFile.Get(), nullptr, 0, StreamingCallbacks) == 0);
+    Require(sceVorbisDecGetLastDecodeError(holeFile.Get()) == 0);
+    bool sawHole = false;
+    for (int step = 0; step < 512; ++step) {
+        const std::int64_t got = sceVorbisDecRead(holeFile.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        if (got == OV_HOLE) {
+            sawHole = true;
+            Require(sceVorbisDecGetLastDecodeError(holeFile.Get()) == OV_HOLE);
+            break;
+        }
+        Require(got > 0);
+        Require(sceVorbisDecGetLastDecodeError(holeFile.Get()) == 0);
+    }
+    Require(sawHole);
+
+    Source reopenedSource{&stream};
+    Require(sceVorbisDecOpenCallbacks(&reopenedSource, holeFile.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecGetLastDecodeError(holeFile.Get()) == 0);
+
+    Require(sceVorbisDecClear(first.Get()) == 0);
+    Require(sceVorbisDecClear(second.Get()) == 0);
+    Require(sceVorbisDecClear(streaming.Get()) == 0);
+    Require(sceVorbisDecClear(holeFile.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+    Require(first.Untouched() && second.Untouched() && streaming.Untouched() && holeFile.Untouched() && unopened.Untouched());
+}
+
 }
 
 int main() {
@@ -738,10 +937,8 @@ int main() {
     TestThrowingCallbacks(stream);
     TestStreamingBitrates();
     TestBitrateHalfTies();
-
-    Require(Throws<std::runtime_error>([] { sceVorbisDecGetDecodePriority(); }));
-    Require(Throws<std::runtime_error>([] { sceVorbisDecSetDecodePriority(); }));
-    Require(Throws<std::runtime_error>([] { sceVorbisDecGetLastDecodeError(); }));
+    TestDecodePriority(stream);
+    TestLastDecodeError(stream);
 
     std::puts("All VorbisDec guest tests passed");
     return 0;
