@@ -4,6 +4,8 @@
 #include <atomic>
 #include <array>
 #include <cstdio>
+#include <deque>
+#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -14,6 +16,7 @@
 #include <limits>
 #include <optional>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -28,11 +31,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <winioctl.h>
 #include <io.h>
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
 #include <ctime>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #ifdef __linux__
 #include <sys/uio.h>
@@ -54,6 +59,7 @@
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -116,7 +122,9 @@ bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bo
     return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(source), bytes,
                reinterpret_cast<mach_vm_address_t>(destination), &copied) == KERN_SUCCESS && copied == bytes;
 #else
-    throw std::runtime_error("checked guest path copies are not implemented on this host");
+    if (destination == nullptr || source == nullptr) return false;
+    std::memcpy(destination, source, bytes);
+    return true;
 #endif
 }
 
@@ -214,19 +222,19 @@ std::error_code MatchNames(const std::filesystem::path& directory, std::span<Nam
     if (!stem && CaseInsensitiveDirectoryWindows(directory)) return MatchNamesWindows(directory, names);
 #endif
     std::error_code error;
-    std::filesystem::directory_iterator entry(directory, error), end;
+    std::filesystem::directory_iterator entry(directory.empty() ? std::filesystem::path(".") : directory, error), end;
     for (; !error && entry != end; entry.increment(error)) {
         const auto filename = entry->path().filename().string();
         for (auto& name : names) {
             if (name.stem) {
                 std::error_code status;
                 if (!SameRelinkedStem(filename, name.name) || !entry->is_regular_file(status) || status) continue;
-                if (!name.path || filename.size() < name.path->filename().string().size()) name.path = entry->path();
+                if (!name.path || filename.size() < name.path->filename().string().size()) name.path = directory / entry->path().filename();
                 continue;
             }
             if (!SameName(filename, name.name)) continue;
             name.ambiguous = name.ambiguous || name.path.has_value();
-            name.path = entry->path();
+            name.path = directory / entry->path().filename();
         }
     }
     return error;
@@ -238,10 +246,37 @@ std::filesystem::path MatchedModuleOrPath(const std::filesystem::path& path, con
     return match.path && std::filesystem::is_regular_file(*match.path, error) ? *match.path : path;
 }
 
-std::filesystem::path PathOrRelinkedModule(const std::filesystem::path& path) {
+bool IsUnconvertedModule(const std::filesystem::path& path) {
     std::error_code error;
-    if (std::filesystem::exists(std::filesystem::symlink_status(path, error))) return path;
-    return RelinkedModulePath_nid_no_patch(path);
+    if (!std::filesystem::is_regular_file(path, error)) return false;
+    std::array<unsigned char, 18> header{};
+    std::ifstream file(path, std::ios::binary);
+    file.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    const auto size = file.gcount();
+    if (size < 4) return false;
+    const std::array<unsigned char, 4> magic{header[0], header[1], header[2], header[3]};
+    if (magic == std::array<unsigned char, 4>{0x4f, 0x15, 0x3d, 0x1d} ||
+        magic == std::array<unsigned char, 4>{0x54, 0x14, 0xf5, 0xee}) return true;
+    return size == static_cast<std::streamsize>(header.size()) &&
+        magic == std::array<unsigned char, 4>{0x7f, 'E', 'L', 'F'} &&
+        header[4] == 2 && header[5] == 1 && header[16] == 0x18 && header[17] == 0xfe;
+}
+
+enum class ModuleLookup { None, Fallback, PreferRelinked };
+
+std::filesystem::path PathOrRelinkedModule(const std::filesystem::path& path, ModuleLookup mode) {
+    if (mode == ModuleLookup::None) return path;
+    std::error_code error;
+    if (!std::filesystem::exists(std::filesystem::symlink_status(path, error))) return RelinkedModulePath_nid_no_patch(path);
+    if (mode == ModuleLookup::PreferRelinked && IsUnconvertedModule(path)) {
+        const auto relinked = RelinkedModuleName(path);
+        if (std::filesystem::is_regular_file(relinked, error)) return relinked;
+        NameMatch names[] = {{relinked.filename().string()}};
+        const auto parent = relinked.parent_path().empty() ? std::filesystem::path(".") : relinked.parent_path();
+        MatchNames(parent, names);
+        return MatchedModuleOrPath(path, relinked, names[0]);
+    }
+    return path;
 }
 
 std::vector<std::string> SplitNames(std::string_view text) {
@@ -271,16 +306,236 @@ std::filesystem::path Child(std::filesystem::path parent, const std::string& nam
     return parent;
 }
 
-std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vector<std::string>& relative, bool module = false) {
+std::filesystem::path StripTrailingSeparators(std::filesystem::path path) {
+    while (!path.has_filename() && path.has_relative_path()) path = path.parent_path();
+    return path;
+}
+
+std::filesystem::path StripVerbatimPrefix(std::filesystem::path path) {
+#ifdef _WIN32
+    auto native = path.native();
+    if (native.starts_with(LR"(\\?\UNC\)")) {
+        native.replace(0, 8, LR"(\\)");
+        return std::filesystem::path(std::move(native));
+    }
+    if (native.starts_with(LR"(\\?\)")) {
+        native.erase(0, 4);
+        return std::filesystem::path(std::move(native));
+    }
+#endif
+    return path;
+}
+
+std::filesystem::path NormalizeRoot(const std::filesystem::path& root) {
+    const RestoreErrno restore;
+    const auto stripped = StripVerbatimPrefix(root);
+    std::error_code error;
+    auto canonical = std::filesystem::weakly_canonical(stripped, error);
+    if (error) {
+        error.clear();
+        canonical = std::filesystem::absolute(stripped, error).lexically_normal();
+    }
+    return StripTrailingSeparators(StripVerbatimPrefix(std::move(canonical)));
+}
+
+bool IsWithinNormalizedRoot(const std::filesystem::path& candidate, const std::filesystem::path& normalizedRoot) {
+    const auto target = StripTrailingSeparators(StripVerbatimPrefix(candidate));
+    const auto relative = target.lexically_relative(normalizedRoot);
+    if (!relative.empty() && *relative.begin() != "..") return true;
+#ifdef _WIN32
+    auto rootIt = normalizedRoot.begin();
+    auto targetIt = target.begin();
+    for (; rootIt != normalizedRoot.end(); ++rootIt, ++targetIt) {
+        if (targetIt == target.end()) return false;
+        if (!SameName(rootIt->string(), targetIt->string())) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool IsWithinAnyRoot(const std::filesystem::path& candidate, const std::vector<std::filesystem::path>& roots) {
+    for (const auto& root : roots) {
+        if (IsWithinNormalizedRoot(candidate, root)) return true;
+    }
+    return false;
+}
+
+bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& target, bool& isSymlink) {
+    const RestoreErrno restore;
+    isSymlink = false;
+    std::error_code error;
+#ifdef _WIN32
+    std::error_code verbatimError;
+    const auto verbatim = NativeVerbatimPath_nid_no_patch(path, verbatimError);
+    const auto& queryPath = verbatimError ? path : verbatim;
+    const DWORD attributes = GetFileAttributesW(queryPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return true;
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return true;
+    const auto read = std::filesystem::read_symlink(queryPath, error);
+    if (!error) {
+        target = StripVerbatimPrefix(read);
+        isSymlink = true;
+        return true;
+    }
+    const HANDLE handle = CreateFileW(queryPath.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    FILE_ATTRIBUTE_TAG_INFO tagInfo{};
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo))) {
+        CloseHandle(handle);
+        return false;
+    }
+    if ((tagInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || !IsReparseTagNameSurrogate(tagInfo.ReparseTag)) {
+        CloseHandle(handle);
+        return true;
+    }
+    if (tagInfo.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+        std::array<std::byte, MAXIMUM_REPARSE_DATA_BUFFER_SIZE> data{};
+        DWORD size = 0;
+        const BOOL ok = DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0, data.data(), static_cast<DWORD>(data.size()), &size, nullptr);
+        CloseHandle(handle);
+        if (!ok) return false;
+        struct MountPointHeader {
+            ULONG tag;
+            USHORT dataLength;
+            USHORT reserved;
+            USHORT substituteNameOffset;
+            USHORT substituteNameLength;
+            USHORT printNameOffset;
+            USHORT printNameLength;
+        } header{};
+        if (size < sizeof(header)) return false;
+        std::memcpy(&header, data.data(), sizeof(header));
+        if (header.tag != IO_REPARSE_TAG_MOUNT_POINT) return false;
+        const auto extractName = [&](USHORT offset, USHORT length, std::wstring& out) {
+            const std::size_t begin = sizeof(header) + offset;
+            if (length == 0 || length % sizeof(wchar_t) != 0 || begin + length > size) return false;
+            out.resize(length / sizeof(wchar_t));
+            std::memcpy(out.data(), data.data() + begin, length);
+            if (out.starts_with(LR"(\??\)") || out.starts_with(LR"(\\?\)")) out.erase(0, 4);
+            return !out.empty();
+        };
+        std::wstring junctionTarget;
+        if (!extractName(header.printNameOffset, header.printNameLength, junctionTarget) &&
+            !extractName(header.substituteNameOffset, header.substituteNameLength, junctionTarget)) {
+            return false;
+        }
+        target = StripVerbatimPrefix(std::filesystem::path(std::move(junctionTarget)));
+        isSymlink = true;
+        return true;
+    }
+    CloseHandle(handle);
+    return false;
+#else
+    const auto status = std::filesystem::symlink_status(path, error);
+    if (error) return true;
+    if (!std::filesystem::is_symlink(status)) return true;
+    const auto read = std::filesystem::read_symlink(path, error);
+    if (error) return false;
+    target = read;
+    isSymlink = true;
+    return true;
+#endif
+}
+
+std::error_code CheckContainedUnderRoots(
+    const std::filesystem::path& rawBase,
+    const std::filesystem::path& candidate,
+    const std::vector<std::filesystem::path>& allowedRoots,
+    const std::optional<std::pair<std::filesystem::path, std::filesystem::path>>& remappedPrefix = std::nullopt,
+    bool followFinal = true) {
+    const RestoreErrno restore;
+    constexpr unsigned MaxSymlinkHops = 40;
+    const auto strippedCandidate = StripVerbatimPrefix(candidate);
+    const bool hasTrailingSeparator = !strippedCandidate.has_filename() && strippedCandidate.has_relative_path();
+    const auto cleanCandidate = StripTrailingSeparators(strippedCandidate);
+    std::filesystem::path current;
+    std::deque<std::filesystem::path> pending;
+    bool enteredAllowedRoot = false;
+    const auto strippedBase = StripTrailingSeparators(StripVerbatimPrefix(rawBase));
+    const auto relativeToBase = strippedBase.empty() ? std::filesystem::path() : cleanCandidate.lexically_relative(strippedBase);
+    if (!strippedBase.empty() && !relativeToBase.empty()) {
+        current = NormalizeRoot(strippedBase);
+        enteredAllowedRoot = IsWithinAnyRoot(current, allowedRoots);
+        for (const auto& part : relativeToBase) {
+            if (!part.empty() && part != ".") pending.push_back(part);
+        }
+    } else {
+        std::error_code absError;
+        const auto absolute = cleanCandidate.is_absolute() ? cleanCandidate : std::filesystem::absolute(cleanCandidate, absError);
+        current = absolute.root_path();
+        for (const auto& part : absolute.relative_path()) {
+            if (!part.empty() && part != ".") pending.push_back(part);
+        }
+        enteredAllowedRoot = IsWithinAnyRoot(current, allowedRoots);
+    }
+    unsigned hops = 0;
+    while (!pending.empty()) {
+        const auto part = std::move(pending.front());
+        pending.pop_front();
+        if (part.empty() || part == ".") continue;
+        if (part == "..") {
+            if (current.has_relative_path()) current = current.parent_path();
+            if (IsWithinAnyRoot(current, allowedRoots)) enteredAllowedRoot = true;
+            else if (enteredAllowedRoot) return std::make_error_code(std::errc::permission_denied);
+            continue;
+        }
+        current /= part;
+        const bool insideNow = IsWithinAnyRoot(current, allowedRoots);
+        if (insideNow) enteredAllowedRoot = true;
+        std::filesystem::path probePath = current;
+        if (remappedPrefix) {
+            const auto rel = current.lexically_relative(remappedPrefix->first);
+            if (!rel.empty() && *rel.begin() != "..") {
+                probePath = rel == "." ? remappedPrefix->second : remappedPrefix->second / rel;
+            }
+        }
+        std::filesystem::path target;
+        bool isSymlink = false;
+        if (!ReadSymlinkEntry(probePath, target, isSymlink)) return std::make_error_code(std::errc::permission_denied);
+        if (!isSymlink) continue;
+        if (enteredAllowedRoot && !insideNow) return std::make_error_code(std::errc::permission_denied);
+        if (!followFinal && pending.empty() && !hasTrailingSeparator) break;
+        if (++hops > MaxSymlinkHops) {
+            if (enteredAllowedRoot && insideNow) {
+                if (pending.empty() && !hasTrailingSeparator) return {};
+                return std::make_error_code(std::errc::too_many_symbolic_link_levels);
+            }
+            return std::make_error_code(std::errc::permission_denied);
+        }
+        if (target.is_absolute() || target.has_root_name() || target.has_root_directory()) {
+            current = target.root_path();
+            std::vector<std::filesystem::path> parts;
+            for (const auto& item : target.relative_path()) {
+                if (!item.empty() && item != ".") parts.push_back(item);
+            }
+            for (auto it = parts.rbegin(); it != parts.rend(); ++it) pending.push_front(std::move(*it));
+        } else {
+            current = current.parent_path();
+            std::vector<std::filesystem::path> parts;
+            for (const auto& item : target) {
+                if (!item.empty() && item != ".") parts.push_back(item);
+            }
+            for (auto it = parts.rbegin(); it != parts.rend(); ++it) pending.push_front(std::move(*it));
+        }
+    }
+    if (!IsWithinAnyRoot(current, allowedRoots)) return std::make_error_code(std::errc::permission_denied);
+    return {};
+}
+
+std::filesystem::path ResolveHostPathCandidate(std::filesystem::path root, const std::vector<std::string>& relative, ModuleLookup module = ModuleLookup::None) {
     const auto direct = Child(root, JoinNames(relative));
     std::error_code error;
     auto first = relative.begin();
 #ifdef _WIN32
     const auto attributes = GetFileAttributesW(direct.c_str());
-    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return direct;
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return module == ModuleLookup::PreferRelinked ? PathOrRelinkedModule(direct, module) : direct;
     const auto failure = GetLastError();
     const bool missing = attributes == INVALID_FILE_ATTRIBUTES && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND);
-    if (!missing && std::filesystem::exists(direct, error)) return direct;
+    if (!missing && std::filesystem::exists(direct, error)) return module == ModuleLookup::PreferRelinked ? PathOrRelinkedModule(direct, module) : direct;
     for (auto last = relative.end(); last != relative.begin();) {
         const auto parent = Child(root, JoinNames(std::vector<std::string>(relative.begin(), std::prev(last))));
         const auto parentAttributes = GetFileAttributesW(parent.c_str());
@@ -291,7 +546,7 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
         break;
     }
 #else
-    if (std::filesystem::exists(direct, error)) return direct;
+    if (std::filesystem::exists(direct, error)) return module == ModuleLookup::PreferRelinked ? PathOrRelinkedModule(direct, module) : direct;
 #endif
     for (auto part = first; part != relative.end(); ++part) {
         const auto candidate = Child(root, *part);
@@ -300,7 +555,7 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
             root = candidate;
             continue;
         }
-        const bool last = module && std::next(part) == relative.end();
+        const bool last = module != ModuleLookup::None && std::next(part) == relative.end();
         const auto relinked = RelinkedModuleName(candidate);
         NameMatch names[] = {{*part}, {relinked.filename().string()}};
         error = MatchNames(root, std::span(names, last ? 2 : 1));
@@ -311,10 +566,21 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
         if (std::filesystem::is_regular_file(relinked, error)) return relinked;
         return MatchedModuleOrPath(candidate, relinked, names[1]);
     }
-    return module ? PathOrRelinkedModule(root) : root;
+    return PathOrRelinkedModule(root, module);
 }
 
-std::optional<std::filesystem::path> ResolveAlias(const std::string& guestPath, bool module) {
+std::filesystem::path ResolveHostPath(const std::filesystem::path& root, const std::vector<std::string>& relative,
+    const std::vector<std::filesystem::path>& allowedRoots, ModuleLookup module = ModuleLookup::None) {
+    const auto resolved = ResolveHostPathCandidate(root, relative, module);
+    const auto checkRoot = root.empty() ? std::filesystem::current_path() : root;
+    const auto checkTarget = root.empty() ? (checkRoot / resolved) : resolved;
+    if (const auto containmentError = CheckContainedUnderRoots(checkRoot, checkTarget, allowedRoots)) {
+        throw std::filesystem::filesystem_error("Guest path escapes root", resolved, containmentError);
+    }
+    return resolved;
+}
+
+std::optional<std::filesystem::path> ResolveAlias(const std::filesystem::path& sandboxRoot, const std::string& guestPath, ModuleLookup module) {
     const auto relative = TrimSlashes(guestPath.c_str());
     auto& aliases = Aliases();
     std::lock_guard lock(aliases.mutex);
@@ -324,16 +590,25 @@ std::optional<std::filesystem::path> ResolveAlias(const std::string& guestPath, 
     }
     for (const auto& [prefix, host] : aliases.entries) {
         if (!HasPrefix(relative, prefix)) continue;
+        const std::vector<std::filesystem::path> allowedRoots{NormalizeRoot(host), sandboxRoot};
         if (relative.size() == prefix.size()) {
             const auto result = std::filesystem::path(host).make_preferred();
-            return module ? PathOrRelinkedModule(result) : result;
+            const auto resolved = PathOrRelinkedModule(result, module);
+            if (const auto containmentError = CheckContainedUnderRoots(host, resolved, allowedRoots)) {
+                throw std::filesystem::filesystem_error("Guest path escapes root", resolved, containmentError);
+            }
+            return resolved;
         }
         if (guestPath.back() == '/') {
-            auto result = ResolveHostPath(host, SplitNames(std::string_view(relative).substr(prefix.size() + 1))).make_preferred();
+            auto result = ResolveHostPath(host, SplitNames(std::string_view(relative).substr(prefix.size() + 1)), allowedRoots).make_preferred();
             result /= "";
-            return module ? PathOrRelinkedModule(result) : result;
+            const auto resolved = PathOrRelinkedModule(result, module);
+            if (const auto containmentError = CheckContainedUnderRoots(host, resolved, allowedRoots)) {
+                throw std::filesystem::filesystem_error("Guest path escapes root", resolved, containmentError);
+            }
+            return resolved;
         }
-        return ResolveHostPath(host, SplitNames(std::string_view(relative).substr(prefix.size() + 1)), module).make_preferred();
+        return ResolveHostPath(host, SplitNames(std::string_view(relative).substr(prefix.size() + 1)), allowedRoots, module).make_preferred();
     }
     return std::nullopt;
 }
@@ -347,6 +622,20 @@ WorkingDirectory& Directories() {
     static auto* state = new WorkingDirectory;
     return *state;
 }
+std::vector<std::filesystem::path> AllowedRootsForHostPath(const std::filesystem::path& base) {
+    std::vector<std::filesystem::path> roots;
+    roots.push_back(Directories().root);
+    const auto normalizedBase = NormalizeRoot(base);
+    auto& aliases = Aliases();
+    std::lock_guard lock(aliases.mutex);
+    for (const auto& [prefix, host] : aliases.entries) {
+        const auto normalizedAlias = NormalizeRoot(host);
+        if (IsWithinNormalizedRoot(normalizedBase, normalizedAlias)) {
+            roots.push_back(normalizedAlias);
+        }
+    }
+    return roots;
+}
 std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state, const std::vector<std::string>& names) {
     const auto relative = TrimSlashes(JoinNames(names).c_str());
     PathProvider provide = nullptr;
@@ -358,20 +647,32 @@ std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state,
         }
     }
     if (provide == nullptr) return std::nullopt;
-    const auto supplied = ResolveHostPath(state.root, names);
+    const auto supplied = ResolveHostPath(state.root, names, {state.root});
     std::error_code error;
     if (std::filesystem::exists(supplied, error) || error) return supplied;
     auto provided = provide(state.root);
     if (provided.empty()) return std::nullopt;
     return provided.make_preferred();
 }
-std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::string>& names, bool module = false) {
-    if (auto aliased = ResolveAlias(JoinNames(names), module)) return *aliased;
-    if (auto provided = ProvidedPath(state, names)) return *provided;
-    return ResolveHostPath(state.root, names, module).make_preferred();
+bool FitsHostPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    return true;
+#else
+    return path.native().size() < PATH_MAX;
+#endif
 }
-void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names) {
-    const auto host = HostPath(state, names);
+std::filesystem::path ShortHostPath(const WorkingDirectory& state, const std::filesystem::path& path) {
+    if (FitsHostPath(path)) return path;
+    const auto relative = path.lexically_relative(state.root);
+    return relative.empty() || *relative.begin() == ".." ? path : relative;
+}
+std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::string>& names, ModuleLookup module = ModuleLookup::None) {
+    if (auto aliased = ResolveAlias(state.root, JoinNames(names), module)) return *aliased;
+    if (auto provided = ProvidedPath(state, names)) return *provided;
+    if (!FitsHostPath(Child(state.root, JoinNames(names)))) return ResolveHostPath({}, names, {state.root}, module);
+    return ResolveHostPath(state.root, names, {state.root}, module).make_preferred();
+}
+void RequireDirectoryAt(const std::filesystem::path& host) {
     std::error_code error;
 #ifdef _WIN32
     const auto hostStatus = [](const std::filesystem::path& path, std::error_code& failure) {
@@ -398,6 +699,9 @@ void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string
 #endif
     throw std::filesystem::filesystem_error("Guest path component is not a directory", host, error);
 }
+void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names) {
+    RequireDirectoryAt(HostPath(state, names));
+}
 void RejectNonDirectory(const std::filesystem::path& host) {
     auto target = host;
     while (!target.has_filename() && target.has_relative_path()) target = target.parent_path();
@@ -410,7 +714,26 @@ std::vector<std::string> WithTrailingSeparator(std::vector<std::string> names, b
     if (trailing && !names.empty()) names.emplace_back();
     return names;
 }
-std::filesystem::path Resolve(WorkingDirectory& state, const char* path, bool module = false, bool archived = false) {
+std::string PathToUtf8(const std::filesystem::path& path) {
+    const auto text = path.generic_u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+struct DirectoryBase {
+    std::filesystem::path host;
+    std::string guest;
+};
+bool HasWindowsRootPrefix(std::string_view original, std::string_view normalized) {
+    if (original.size() >= 2 && original[0] == '\\' && original[1] == '\\') return true;
+    if (normalized.size() >= 2 && normalized[0] == '/' && normalized[1] == '/') return true;
+    if (normalized.size() >= 2 &&
+        ((normalized[0] >= 'A' && normalized[0] <= 'Z') || (normalized[0] >= 'a' && normalized[0] <= 'z')) &&
+        normalized[1] == ':') {
+        return true;
+    }
+    return std::filesystem::path(normalized).has_root_name();
+}
+
+std::filesystem::path ResolveFromBase(WorkingDirectory& state, const std::optional<DirectoryBase>& base, const char* path, ModuleLookup module = ModuleLookup::None, bool archived = false, bool rejectWindowsRoot = false) {
     std::string text(path);
     constexpr std::size_t MaxPath = 1024;
     constexpr std::size_t MaxName = 255;
@@ -421,37 +744,110 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, bool mo
         if (name <= MaxName) continue;
         const std::size_t end = index + 1 - name;
         std::error_code status;
-        if (end == 0 || std::filesystem::is_directory(Resolve(state, text.substr(0, end).c_str()), status)) {
+        if (end == 0 || std::filesystem::is_directory(ResolveFromBase(state, base, text.substr(0, end).c_str(), ModuleLookup::None, false, rejectWindowsRoot), status)) {
             throw std::filesystem::filesystem_error("Guest path name is too long", std::make_error_code(std::errc::filename_too_long));
         }
         break;
     }
+    const std::string original = text;
     for (auto& character : text) if (character == '\\') character = '/';
-#ifdef _WIN32
-    // Preserve the existing ability to pass explicit native drive paths.
-    if (std::filesystem::path input(text); input.has_root_name()) return module ? PathOrRelinkedModule(input) : input;
-#endif
-    if (text.empty() || text.front() != '/') text = state.current.lexically_relative(state.root).generic_string() + "/" + text;
+    if (rejectWindowsRoot && HasWindowsRootPrefix(original, text)) {
+        throw std::filesystem::filesystem_error("Guest path cannot contain a root name", std::make_error_code(std::errc::invalid_argument));
+    }
+    if (base && (text.empty() || text.front() != '/')) {
+        const auto baseAllowedRoots = AllowedRootsForHostPath(base->host);
+        std::vector<std::string> relNames;
+        std::vector<std::string> guestNames;
+        bool stayedWithinBase = true;
+        bool trailing = true;
+        bool endsWithDot = false;
+        const auto parts = SplitNames(text);
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const auto& part = parts[i];
+            if (part.empty() && i + 1 != parts.size()) continue;
+            if (!part.empty()) endsWithDot = part == ".";
+            if (part == "..") {
+                if (stayedWithinBase) {
+                    if (!relNames.empty()) {
+                        if (!(archived && AppArchiveHasDirectory_nid_no_patch(ResolveHostPath(base->host, relNames, baseAllowedRoots)))) {
+                            RequireDirectoryAt(ResolveHostPath(base->host, WithTrailingSeparator(relNames, trailing), baseAllowedRoots));
+                        }
+                        relNames.pop_back();
+                    } else {
+                        if (!(archived && AppArchiveHasDirectory_nid_no_patch(base->host))) {
+                            RequireDirectoryAt(base->host);
+                        }
+                        stayedWithinBase = false;
+                        const auto trimmed = TrimSlashes(base->guest.c_str());
+                        if (!trimmed.empty()) guestNames = SplitNames(trimmed);
+                        if (guestNames.empty()) {
+                            throw std::filesystem::filesystem_error("Guest path escapes root", std::make_error_code(std::errc::permission_denied));
+                        }
+                        guestNames.pop_back();
+                    }
+                } else {
+                    if (guestNames.empty()) {
+                        throw std::filesystem::filesystem_error("Guest path escapes root", std::make_error_code(std::errc::permission_denied));
+                    }
+                    if (!(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, guestNames)))) {
+                        RequireHostDirectory(state, WithTrailingSeparator(guestNames, trailing));
+                    }
+                    guestNames.pop_back();
+                }
+            }
+            trailing = part.empty() || part == "." || part == "..";
+            if (!trailing) {
+                if (stayedWithinBase) relNames.push_back(part);
+                else guestNames.push_back(part);
+            }
+        }
+        if (stayedWithinBase) {
+            if (endsWithDot) {
+                const auto dotHost = relNames.empty() ? base->host : ResolveHostPath(base->host, relNames, baseAllowedRoots);
+                if (!(archived && AppArchiveHasDirectory_nid_no_patch(dotHost))) RequireDirectoryAt(dotHost);
+            }
+            const bool directory = trailing && !relNames.empty();
+            auto resolved = relNames.empty()
+                ? std::filesystem::path(base->host).make_preferred()
+                : ResolveHostPath(base->host, WithTrailingSeparator(std::move(relNames), trailing), baseAllowedRoots, module).make_preferred();
+            if (directory) RejectNonDirectory(resolved);
+            return resolved;
+        }
+        if (endsWithDot && !guestNames.empty() && !(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, guestNames)))) {
+            RequireHostDirectory(state, guestNames);
+        }
+        const bool directory = trailing && !guestNames.empty();
+        auto resolved = HostPath(state, WithTrailingSeparator(std::move(guestNames), trailing), module);
+        if (directory) RejectNonDirectory(resolved);
+        return resolved;
+    }
+    if (text.empty() || text.front() != '/') {
+        const std::string prefix = PathToUtf8(state.current.lexically_relative(state.root));
+        text = prefix + "/" + text;
+    }
     std::vector<std::string> names;
     bool trailing = true;
     bool endsWithDot = false;
     const auto parts = SplitNames(text);
     for (std::size_t i = 0; i < parts.size(); ++i) {
-        const auto& name = parts[i];
-        if (name.empty() && i + 1 != parts.size()) continue;
-        if (!name.empty()) endsWithDot = name == ".";
-        if (name == ".." && !names.empty()) {
+        const auto& part = parts[i];
+        if (part.empty() && i + 1 != parts.size()) continue;
+        if (!part.empty()) endsWithDot = part == ".";
+        if (part == ".." && !names.empty()) {
             if (!(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, WithTrailingSeparator(names, trailing));
             names.pop_back();
         }
-        trailing = name.empty() || name == "." || name == "..";
-        if (!trailing) names.push_back(name);
+        trailing = part.empty() || part == "." || part == "..";
+        if (!trailing) names.push_back(part);
     }
     if (endsWithDot && !names.empty() && !(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, names);
     const bool directory = trailing && !names.empty();
     auto resolved = HostPath(state, WithTrailingSeparator(std::move(names), trailing), module);
     if (directory) RejectNonDirectory(resolved);
     return resolved;
+}
+std::filesystem::path Resolve(WorkingDirectory& state, const char* path, ModuleLookup module = ModuleLookup::None, bool archived = false) {
+    return ResolveFromBase(state, std::nullopt, path, module, archived, false);
 }
 #ifdef _WIN32
 using WriteMark = FILETIME;
@@ -598,15 +994,39 @@ int SetLongWorkingDirectory(WorkingDirectory& state, const std::filesystem::path
 }
 #endif
 
+#ifndef _WIN32
+std::filesystem::path CanonicalHostPath(const WorkingDirectory& state, std::filesystem::path resolved, std::error_code& error) {
+    if (resolved.is_absolute()) return std::filesystem::canonical(resolved, error);
+    while (!resolved.has_filename() && resolved.has_relative_path()) resolved = resolved.parent_path();
+    auto prefix = resolved;
+    std::vector<std::filesystem::path> tail;
+    while (!FitsHostPath(state.root / prefix) && prefix.has_parent_path()) {
+        tail.push_back(prefix.filename());
+        prefix = prefix.parent_path();
+    }
+    auto canonical = std::filesystem::canonical(state.root / prefix, error);
+    for (auto name = tail.rbegin(); !error && name != tail.rend(); ++name) {
+        prefix /= *name;
+        const auto status = std::filesystem::symlink_status(prefix, error);
+        if (!error && !std::filesystem::exists(status)) error = std::make_error_code(std::errc::no_such_file_or_directory);
+        if (!error && std::filesystem::is_symlink(status)) error = std::make_error_code(std::errc::filename_too_long);
+        canonical /= *name;
+    }
+    return canonical;
+}
+#endif
+
 int SetWorkingDirectory(WorkingDirectory& state, const std::filesystem::path& resolved) {
     std::error_code error;
-    const auto canonical = std::filesystem::canonical(resolved, error);
 #ifdef _WIN32
+    const auto canonical = std::filesystem::canonical(resolved, error);
     if (error) return SetLongWorkingDirectory(state, resolved, error);
-#else
-    if (error) return DirectoryFailure(error);
-#endif
     if (!std::filesystem::is_directory(canonical, error)) return error ? DirectoryFailure(error) : 20;
+#else
+    const auto canonical = CanonicalHostPath(state, resolved, error);
+    if (error) return DirectoryFailure(error);
+    if (!std::filesystem::is_directory(ShortHostPath(state, canonical), error)) return error ? DirectoryFailure(error) : 20;
+#endif
     auto relative = canonical.lexically_relative(state.root);
 #ifdef _WIN32
     if (relative.empty() || *relative.begin() == "..") {
@@ -633,6 +1053,83 @@ int SetWorkingDirectory(WorkingDirectory& state, const std::filesystem::path& re
     state.current = canonical;
 #endif
     return 0;
+}
+
+std::optional<std::filesystem::path> RelativeWithinRoot(const std::filesystem::path& target, const std::filesystem::path& root) {
+    auto relative = target.lexically_relative(root);
+#ifdef _WIN32
+    if (relative.empty() || *relative.begin() == "..") {
+        bool notDirectory = false;
+        const auto finalTarget = FinalDirectoryPath(target, notDirectory);
+        const auto finalRoot = FinalDirectoryPath(root, notDirectory);
+        if (finalTarget && finalRoot) relative = finalTarget->lexically_relative(*finalRoot);
+    }
+    if (relative.empty() || *relative.begin() == "..") {
+        std::error_code error;
+        auto ancestor = target;
+        while (!std::filesystem::equivalent(ancestor, root, error)) {
+            if (error) return std::nullopt;
+            const auto parent = ancestor.parent_path();
+            if (parent == ancestor) return std::nullopt;
+            ancestor = parent;
+        }
+        relative = target.lexically_relative(ancestor);
+    }
+#endif
+    if (relative.empty() || *relative.begin() == "..") return std::nullopt;
+    return relative;
+}
+
+std::optional<std::filesystem::path> CanonicalHostDirectory(const std::filesystem::path& path) {
+    if (path.empty()) return std::nullopt;
+    std::error_code error;
+    const auto canonical = std::filesystem::weakly_canonical(path, error);
+    if (!error && !canonical.empty()) return canonical;
+#ifdef _WIN32
+    bool notDirectory = false;
+    if (const auto final = FinalDirectoryPath(path, notDirectory)) return final;
+    std::error_code verbatimError;
+    const auto verbatim = NativeVerbatimPath_nid_no_patch(path, verbatimError);
+    if (!verbatimError && !verbatim.empty()) {
+        error.clear();
+        const auto canonicalVerbatim = std::filesystem::weakly_canonical(verbatim, error);
+        if (!error && !canonicalVerbatim.empty()) {
+            std::wstring text = canonicalVerbatim.native();
+            if (text.starts_with(LR"(\\?\UNC\)")) text.replace(0, 8, LR"(\\)");
+            else if (text.starts_with(LR"(\\?\)")) text.erase(0, 4);
+            return std::filesystem::path(std::move(text));
+        }
+    }
+#endif
+    return std::nullopt;
+}
+
+std::optional<DirectoryBase> GuestDirectoryForHostBase(const WorkingDirectory& state, const std::filesystem::path& base) {
+    const auto normalizedBase = CanonicalHostDirectory(base);
+    if (!normalizedBase) return std::nullopt;
+    if (const auto relative = RelativeWithinRoot(*normalizedBase, state.root)) {
+        const std::string guest = *relative == "." ? std::string("/") : "/" + PathToUtf8(*relative);
+        return DirectoryBase{*normalizedBase, guest};
+    }
+    std::optional<std::string> bestAliasGuest;
+    std::size_t bestAliasHostLength = 0;
+    {
+        auto& aliases = Aliases();
+        std::lock_guard lock(aliases.mutex);
+        for (const auto& [prefix, host] : aliases.entries) {
+            const auto aliasRoot = CanonicalHostDirectory(std::filesystem::path(reinterpret_cast<const char8_t*>(host.c_str())));
+            if (!aliasRoot) continue;
+            const auto relative = RelativeWithinRoot(*normalizedBase, *aliasRoot);
+            if (!relative) continue;
+            const auto hostLength = PathToUtf8(*aliasRoot).size();
+            if (bestAliasGuest && hostLength <= bestAliasHostLength) continue;
+            bestAliasHostLength = hostLength;
+            if (*relative == ".") bestAliasGuest = "/" + prefix;
+            else bestAliasGuest = "/" + prefix + "/" + PathToUtf8(*relative);
+        }
+    }
+    if (bestAliasGuest) return DirectoryBase{*normalizedBase, *bestAliasGuest};
+    return std::nullopt;
 }
 }
 
@@ -907,7 +1404,7 @@ extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
     aliases.blocked.push_back(prefix);
 }
 
-static std::filesystem::path ResolveLocked(const char* path, bool module, bool archived) {
+static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived) {
     if (!path) { APS5_INVALID_ARG_EX; }
     if (archived) AppArchiveReady_nid_no_patch();
     auto& state = Directories();
@@ -916,11 +1413,65 @@ static std::filesystem::path ResolveLocked(const char* path, bool module, bool a
 }
 
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) {
-    return ResolveLocked(path, false, false);
+    const RestoreErrno restore;
+    return ResolveLocked(path, ModuleLookup::None, false);
+}
+
+extern "C" int VerifyHostPathContained_nid_no_patch(const std::filesystem::path& base, const std::filesystem::path& candidate, bool followFinal) {
+    const auto allowedRoots = AllowedRootsForHostPath(base);
+    const auto error = CheckContainedUnderRoots(base, candidate, allowedRoots, std::nullopt, followFinal);
+    return error ? FilesystemError(error) : 0;
+}
+
+extern "C" int ValidateRenameSymlinks_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    const RestoreErrno restore;
+    const auto cleanSource = StripTrailingSeparators(StripVerbatimPrefix(source));
+    const auto cleanDest = StripTrailingSeparators(StripVerbatimPrefix(destination));
+    const auto sourceParent = cleanSource.parent_path().empty() ? std::filesystem::path(".") : cleanSource.parent_path();
+    const auto destParent = cleanDest.parent_path().empty() ? std::filesystem::path(".") : cleanDest.parent_path();
+    const auto allowedRoots = AllowedRootsForHostPath(destParent);
+    const auto normalizedSourceParent = NormalizeRoot(sourceParent);
+    const auto normalizedDestParent = NormalizeRoot(destParent);
+    const auto normalizedSource = cleanSource.has_filename() ? normalizedSourceParent / cleanSource.filename() : normalizedSourceParent;
+    const auto normalizedDest = cleanDest.has_filename() ? normalizedDestParent / cleanDest.filename() : normalizedDestParent;
+    std::filesystem::path target;
+    bool isSymlink = false;
+    if (!ReadSymlinkEntry(source, target, isSymlink)) return 13;
+    if (isSymlink) {
+        const auto futureTarget = (target.is_absolute() || target.has_root_name() || target.has_root_directory())
+            ? target
+            : normalizedDestParent / target;
+        const auto checkError = CheckContainedUnderRoots(normalizedDestParent, futureTarget, allowedRoots);
+        return checkError ? FilesystemError(checkError) : 0;
+    }
+    std::error_code statusError;
+    const auto status = std::filesystem::symlink_status(source, statusError);
+    if (statusError || !std::filesystem::is_directory(status)) return 0;
+    const std::pair<std::filesystem::path, std::filesystem::path> remap{normalizedDest, normalizedSource};
+    std::error_code iterError;
+    std::filesystem::recursive_directory_iterator it(source, std::filesystem::directory_options::none, iterError), end;
+    for (; !iterError && it != end; it.increment(iterError)) {
+        std::filesystem::path entryTarget;
+        bool entryIsSymlink = false;
+        if (!ReadSymlinkEntry(it->path(), entryTarget, entryIsSymlink)) return 13;
+        if (!entryIsSymlink) continue;
+        const auto rel = StripVerbatimPrefix(it->path()).lexically_relative(cleanSource);
+        if (rel.empty() || *rel.begin() == "..") return 13;
+        const auto futureLink = normalizedDest / rel;
+        const auto futureParent = futureLink.parent_path();
+        const auto futureTarget = (entryTarget.is_absolute() || entryTarget.has_root_name() || entryTarget.has_root_directory())
+            ? entryTarget
+            : futureParent / entryTarget;
+        const auto checkError = CheckContainedUnderRoots(futureParent, futureTarget, allowedRoots, remap);
+        if (checkError) return FilesystemError(checkError);
+    }
+    if (iterError) return FilesystemError(iterError);
+    return 0;
 }
 
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module) {
-    return ResolveLocked(path, module, true);
+    const RestoreErrno restore;
+    return ResolveLocked(path, module ? ModuleLookup::Fallback : ModuleLookup::None, true);
 }
 
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes) {
@@ -957,38 +1508,97 @@ extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes
     return true;
 }
 
+static bool WatchedWritable(std::uintptr_t address, std::uintptr_t* end) {
+#ifdef __APPLE__
+    const int protection = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(address, *end, end);
+    return protection >= 0 && (protection & PROT_WRITE) != 0;
+#else
+#ifdef _WIN32
+    constexpr std::uintptr_t page = 0x4000;
+    std::uint32_t protection = 0;
+    if (GuestArena::GuestArenaProtection_nid_postfix(address, &protection)) {
+        *end = std::min(*end, (address & ~(page - 1)) + page);
+        return (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+    }
+#endif
+    std::uintptr_t trapped = 0;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(address, 1,
+        [](void* context, std::uintptr_t, std::uintptr_t runEnd) { *static_cast<std::uintptr_t*>(context) = runEnd; }, &trapped);
+    *end = std::min(*end, trapped);
+    return trapped != 0;
+#endif
+}
+
+static bool WritableRun(std::uintptr_t address, std::uintptr_t* end) {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
+        (memory.Protect & PAGE_GUARD) != 0) return false;
+    *end = std::min(*end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+    return (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 || WatchedWritable(address, end);
+#elif defined(__linux__)
+    const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
+    if (!mapping) return false;
+    *end = std::min(*end, static_cast<std::uintptr_t>(mapping->end));
+    return mapping->writable || WatchedWritable(address, end);
+#elif defined(__APPLE__)
+    mach_vm_address_t region = address;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    const auto result = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+        reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (result != KERN_SUCCESS || region > address) return false;
+    *end = std::min(*end, static_cast<std::uintptr_t>(region + size));
+    return (info.protection & VM_PROT_WRITE) != 0 || WatchedWritable(address, end);
+#else
+    throw std::runtime_error("GuestWritable: no checked write is available on this host");
+#endif
+}
+
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes) {
     const RestoreErrno restore;
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(destination);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
     for (auto address = start; address < start + bytes;) {
-#ifdef _WIN32
-        MEMORY_BASIC_INFORMATION memory{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
-            (memory.Protect & PAGE_GUARD) != 0 ||
-            (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
-        address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
-#elif defined(__linux__)
-        const auto mapping = HostMapping::Find(address, "GuestWritable");
-        if (!mapping || !mapping->writable) return false;
-        address = mapping->end;
-#elif defined(__APPLE__)
-        mach_vm_address_t region = address;
-        mach_vm_size_t size = 0;
-        vm_region_basic_info_data_64_t info{};
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t object = MACH_PORT_NULL;
-        const auto result = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-            reinterpret_cast<vm_region_info_t>(&info), &count, &object);
-        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
-        if (result != KERN_SUCCESS || region > address || (info.protection & VM_PROT_WRITE) == 0) return false;
-        address = region + size;
-#else
-        throw std::runtime_error("GuestWritable: no checked write is available on this host");
-#endif
+        auto end = start + bytes;
+        if (!WritableRun(address, &end)) {
+            end = start + bytes;
+            if (!WritableRun(address, &end)) return false;
+        }
+        address = end;
     }
     return true;
+}
+
+extern "C" bool GuestExecutableAddress_nid_no_patch(std::uintptr_t address) {
+    const RestoreErrno restore;
+    if (address == 0) return false;
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION memory{};
+    constexpr DWORD Executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) == sizeof(memory) &&
+        memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) == 0 && (memory.Protect & Executable) != 0;
+#elif defined(__linux__)
+    const auto mapping = HostMapping::Find(address, "GuestExecutableAddress");
+    return mapping && mapping->executable;
+#elif defined(__APPLE__)
+    mach_vm_address_t region = address;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    const auto result = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+        reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    return result == KERN_SUCCESS && region <= address && address - region < size &&
+        (info.protection & VM_PROT_EXECUTE) != 0;
+#else
+    return false;
+#endif
 }
 
 extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source, std::size_t bytes) {
@@ -1000,14 +1610,19 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     if (!guard.Open()) return false;
 #ifdef _WIN32
     if (GuestArena::GuestArenaStoreOwned_nid_no_patch(start, source, bytes)) return true;
+    auto* target = static_cast<std::uint8_t*>(destination);
+    const auto* from = static_cast<const std::uint8_t*>(source);
     for (auto address = start; address < start + bytes;) {
         MEMORY_BASIC_INFORMATION memory{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
-            (memory.Protect & PAGE_GUARD) != 0 ||
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory)) return false;
+        const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        if (regionEnd <= address) return false;
+        const auto chunkEnd = std::min<std::uintptr_t>(regionEnd, start + bytes);
+        if (memory.State != MEM_COMMIT || (memory.Protect & PAGE_GUARD) != 0 ||
             (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
-        address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        std::memcpy(target + (address - start), from + (address - start), chunkEnd - address);
+        address = chunkEnd;
     }
-    std::memcpy(destination, source, bytes);
     return true;
 #elif defined(__linux__)
 #if defined(__x86_64__)
@@ -1029,7 +1644,9 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     return ::mach_vm_write(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(destination),
         reinterpret_cast<vm_offset_t>(source), static_cast<mach_msg_type_number_t>(bytes)) == KERN_SUCCESS;
 #else
-    throw std::runtime_error("GuestCopyOut: no checked write is available on this host");
+    if (destination == nullptr || source == nullptr) return false;
+    std::memcpy(destination, source, bytes);
+    return true;
 #endif
 }
 
@@ -1115,13 +1732,51 @@ extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, 
 }
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path) {
-    auto resolved = ResolveLocked(path, false, true);
+    const RestoreErrno restore;
+    auto resolved = ResolveLocked(path, ModuleLookup::None, true);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
 }
 
+extern "C" int ResolvePathInDirectoryError_nid_no_patch(const char* baseDirectory, const char* path, std::filesystem::path& resolved, bool module, bool archived) {
+    if (path == nullptr) return 14;
+    const RestoreErrno restore;
+    try {
+        AppArchiveReady_nid_no_patch();
+        std::filesystem::path candidate;
+        {
+            auto& state = Directories();
+            std::lock_guard lock(state.mutex);
+            const ModuleLookup lookup = module ? ModuleLookup::Fallback : ModuleLookup::None;
+            if (baseDirectory == nullptr || *baseDirectory == '\0' || path[0] == '/') {
+                candidate = ResolveFromBase(state, std::nullopt, path, lookup, true, true);
+            } else {
+                const auto guestBase = GuestDirectoryForHostBase(state, std::filesystem::path(reinterpret_cast<const char8_t*>(baseDirectory)));
+                if (!guestBase) return 13;
+                candidate = ResolveFromBase(state, guestBase, path, lookup, true, true);
+            }
+        }
+        if (!archived) AppArchiveRefuseOnly_nid_no_patch(candidate, path, "reading");
+        resolved = std::move(candidate);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return 12;
+    } catch (const std::filesystem::filesystem_error& error) {
+        if (error.code() == std::errc::illegal_byte_sequence) return 2;
+        return FilesystemError(error.code());
+    }
+}
+
 extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const char* path) {
-    auto resolved = ResolveLocked(path, true, true);
+    const RestoreErrno restore;
+    auto resolved = ResolveLocked(path, ModuleLookup::Fallback, true);
+    AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
+    return resolved;
+}
+
+extern "C" std::filesystem::path ResolvePreferredModulePath_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
+    auto resolved = ResolveLocked(path, ModuleLookup::PreferRelinked, true);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
 }
@@ -1172,7 +1827,7 @@ extern "C" int APS5_VABI chdir_nid_postfix(const char* path) {
         AppArchiveReady_nid_no_patch();
         auto& state = Directories();
         std::lock_guard lock(state.mutex);
-        const auto resolved = Resolve(state, copy.c_str(), false, true);
+        const auto resolved = Resolve(state, copy.c_str(), ModuleLookup::None, true);
         AppArchiveRefuseOnly_nid_no_patch(resolved, copy.c_str(), "changing the working directory to");
         const int error = SetWorkingDirectory(state, resolved);
         if (error) { errno = error == 2 ? NotFoundError_nid_no_patch(resolved) : error; return -1; }
@@ -1188,17 +1843,25 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
         auto& state = Directories();
         std::lock_guard lock(state.mutex);
         std::error_code error;
+#ifdef _WIN32
         if (!IsDirectory(state.current, error)) {
+#else
+        if (!std::filesystem::is_directory(ShortHostPath(state, state.current), error)) {
+#endif
             errno = error ? DirectoryFailure(error) : 2; return nullptr;
         }
         const auto relative = state.current.lexically_relative(state.root);
         const auto path = relative == "." ? std::string("/") : "/" + relative.generic_string();
         const auto required = path.size() + 1;
-        if (buffer && size < required) { errno = 34; return nullptr; }
-        if (!buffer) buffer = static_cast<char*>(ApplicationHeapAllocate_nid_no_patch(required));
-        if (!buffer) { errno = 12; return nullptr; }
-        std::memcpy(buffer, path.c_str(), required);
-        return buffer;
+        if (buffer) {
+            if (size < required) { errno = 34; return nullptr; }
+            if (!GuestCopyOut_nid_no_patch(buffer, path.c_str(), required)) { errno = 14; return nullptr; }
+            return buffer;
+        }
+        auto* const allocated = static_cast<char*>(ApplicationHeapAllocate_nid_no_patch(required));
+        if (!allocated) { errno = 12; return nullptr; }
+        std::memcpy(allocated, path.c_str(), required);
+        return allocated;
     } catch (const std::bad_alloc&) { errno = 12; return nullptr; }
       catch (const std::filesystem::filesystem_error& error) { errno = DirectoryFailure(error.code()); return nullptr; }
 }
@@ -1282,6 +1945,16 @@ extern "C" [[noreturn]] void NotImplementedAt_nid_no_patch(const char* funcName,
     notImplementedCalls.fetch_add(1, std::memory_order_relaxed);
     LibcRunReportMissingFunction_nid_no_patch(funcName, file, line);
     throw std::runtime_error(std::string(funcName) + " not implemented");
+}
+
+extern "C" [[noreturn]] void (GuestFault_nid_no_patch)(const char* funcName) {
+    GuestFaultAt_nid_no_patch(funcName, "", 0);
+}
+
+extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line) {
+    std::string message = std::string(funcName) + " called with an input the console module faults on";
+    if (file != nullptr && *file != '\0') message += std::string(" at ") + file + ":" + std::to_string(line);
+    throw std::runtime_error(message);
 }
 
 extern "C" std::uint64_t NotImplementedCalls_nid_no_patch() {

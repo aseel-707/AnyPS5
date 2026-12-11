@@ -15,6 +15,8 @@ from datetime import date
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
+from json_helpers import unique_json_keys
+
 
 SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
 VERIFY_SUMMARY = re.compile(r"^Verified (\d+) patches: (\d+) ok, (\d+) not-checked, (\d+) mismatch$", re.MULTILINE)
@@ -90,16 +92,6 @@ def conversion_arguments(args, patch):
 
 def conversion_options(args, patch):
     return command_line(conversion_arguments(args, patch))
-
-
-def unique_json_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
-
 
 
 def finite_json_number(value):

@@ -11,9 +11,16 @@ let settings = [];
 let controllerRemaps = [];
 const configurationText = () => serialize(entries, settings, controllerRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
-const snapshot = () => JSON.stringify([
-    entries, settingDefinitions.map(({name}) => settingValue(name)), controllerRemaps
+const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
+const mappingSnapshot = () => JSON.stringify([
+    actions.flatMap(action => entries.filter(entry => entry.action === action)),
+    settingDefinitions.map(({name}) => settingValue(name)),
+    sdlControllerButtons.map(controllerRemapValue)
 ]);
+const snapshot = () => ({
+    mapping: mappingSnapshot(),
+    titleId: byId('profile-title-id').value
+});
 let savedConfiguration = snapshot();
 let replacementRequest = 0;
 let captureTarget;
@@ -124,12 +131,13 @@ function element(tag, text, className) {
     return node;
 }
 
-function isDirty() {
-    return snapshot() !== savedConfiguration;
+function isDirty(includeTitleId = true) {
+    return mappingSnapshot() !== savedConfiguration.mapping ||
+        (includeTitleId && byId('profile-title-id').value !== savedConfiguration.titleId);
 }
 
-async function confirmReplacement() {
-    if (!isDirty()) return true;
+async function confirmReplacement(dirty) {
+    if (!dirty) return true;
     const confirmation = byId('replace-dialog');
     confirmation.returnValue = 'cancel';
     return new Promise(resolve => {
@@ -158,16 +166,41 @@ function selectControl(label, choices, value) {
 function button(text, label, click) {
     const control = element('button', text);
     control.type = 'button';
-    control.setAttribute('aria-label', label);
+    if (label) control.setAttribute('aria-label', label);
     control.addEventListener('click', click);
     return control;
 }
 
+function svgIcon(viewBox, width, height, paths, strokeWidth = '1.8') {
+    const create = tag => document.createElementNS ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
+    const svg = create('svg');
+    for (const [name, value] of [['viewBox', viewBox], ['width', String(width)], ['height', String(height)], ['aria-hidden', 'true'], ['focusable', 'false'], ['fill', 'none']]) {
+        svg.setAttribute(name, value);
+    }
+    for (const d of paths) {
+        const path = create('path');
+        for (const [name, value] of [['d', d], ['stroke', 'currentColor'], ['stroke-width', strokeWidth], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) {
+            path.setAttribute(name, value);
+        }
+        svg.append(path);
+    }
+    return svg;
+}
+
 function renderCategories() {
     const icons = ['face-icon', 'shoulder-icon', 'direction-icon', 'stick-icon', 'stick-icon', 'touch-icon'];
-    const symbols = ['△ ○ × □', 'L2 R2', '', 'L', 'R', ''];
+    const svgSpecs = {
+        1: ['0 0 46 16', 42, 15, [
+            'M2.5 3v10h5.5',
+            'M11 5.2c0-1.4 1.1-2.2 2.5-2.2s2.5.8 2.5 2.1c0 1.2-.7 2-2.1 3.2L11 11.2V13h5.2',
+            'M25.5 13V3h3.2c1.6 0 2.5.9 2.5 2.3 0 1.3-.9 2.2-2.2 2.4L31.4 13M25.5 7.8h3.2',
+            'M35 5.2c0-1.4 1.1-2.2 2.5-2.2s2.5.8 2.5 2.1c0 1.2-.7 2-2.1 3.2L35 11.2V13h5.2'
+        ], '1.6'],
+        3: ['0 0 16 16', 16, 16, ['M5 2.5v11h6.5'], '1.8'],
+        4: ['0 0 16 16', 16, 16, ['M4.5 13.5v-11h4c1.9 0 3.1 1 3.1 2.7 0 1.5-1 2.5-2.7 2.8l3.1 5.5M4.5 8h4'], '1.8']
+    };
     groups.forEach((group, index) => {
-        const category = button('', groupLabel(group.name), () => {
+        const category = button('', undefined, () => {
             selectedGroup = group.name;
             byId('search').value = '';
             filterActions();
@@ -178,8 +211,10 @@ function renderCategories() {
         icon.setAttribute('aria-hidden', 'true');
         const mark = element('span', undefined, icons[index]);
         if (index === 0) {
-            for (const symbol of symbols[index].split(' ')) mark.append(element('span', symbol));
-        } else mark.textContent = symbols[index];
+            for (const symbol of ['△', '○', '×', '□']) mark.append(element('span', symbol));
+        } else if (svgSpecs[index]) {
+            mark.append(svgIcon(...svgSpecs[index]));
+        }
         icon.append(mark);
         category.append(icon, element('span', t(`group${index}`), 'category-label'));
         category.addEventListener('keydown', event => {
@@ -246,7 +281,11 @@ function renderBindingValue(entry, label) {
 function renderBinding(entry, position) {
     const row = element('div', undefined, 'binding');
     const label = t('bindingLabel', {action: entry.action, number: position + 1});
-    const type = selectControl(t('typeLabel', {binding: label}), typesForAction(entry.action), entry.type);
+    const types = typesForAction(entry.action);
+    const typeChoices = entry.mode === 'TURBO'
+        ? types.filter(type => type !== 'WHEEL').map(type => ({value: type, label: `TURBO ${type}`}))
+        : types;
+    const type = selectControl(t('typeLabel', {binding: label}), typeChoices, entry.type);
     const valueLabel = t('valueLabel', {binding: label});
     let value = renderBindingValue(entry, valueLabel);
     type.element.dir = 'ltr';
@@ -290,7 +329,7 @@ function renderControllerRemaps() {
             option.value = destination;
             select.append(option);
         }
-        select.value = controllerRemaps.find(remap => remap.button === button)?.destination || '';
+        select.value = controllerRemapValue(button);
         select.addEventListener('change', () => {
             const destination = select.value;
             const remap = controllerRemaps.find(item => item.button === button);
@@ -305,6 +344,10 @@ function renderControllerRemaps() {
 }
 
 function renderInputSettings() {
+    const numbers = new Intl.NumberFormat(locale, {useGrouping: false});
+    const decimalSeparator = numbers.formatToParts(1.5).find(part => part.type === 'decimal').value;
+    const localizedDigits = Array.from({length: 10}, (_, digit) => [numbers.format(digit), String(digit)])
+        .filter(([localized, ascii]) => localized !== ascii);
     settingControls.clear();
     byId('input-setting-values').replaceChildren(...settingDefinitions.map(({name, kind, minimum, minimumExclusive, maximum, builtin}) => {
         const choices = kind === 'stickTarget' ? mouseStickTargets : undefined;
@@ -338,7 +381,11 @@ function renderInputSettings() {
             control.value = value;
         }
         control.addEventListener(choices ? 'change' : 'input', () => {
-            const next = asciiTrim(control.value);
+            const text = asciiTrim(control.value);
+            let next = kind === undefined ? text.replaceAll(decimalSeparator, '.') : text;
+            if (!choices && kind !== 'padButtons') {
+                for (const [localized, ascii] of localizedDigits) next = next.replaceAll(localized, ascii);
+            }
             const current = settings.findIndex(setting => setting.name === name);
             if (current === -1) {
                 if (next) settings.push({name, value: next});
@@ -496,19 +543,26 @@ window.addEventListener('keydown', event => {
     setStatus('captured', {value: result.value, action: target.action});
 }, true);
 
+byId('skip-content').addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    const content = byId('content');
+    content.focus({preventScroll: true});
+    content.scrollIntoView();
+});
 byId('search').addEventListener('input', filterActions);
 byId('profile-title-id').addEventListener('input', updateOutput);
 byId('reset').addEventListener('click', async () => {
     const request = ++replacementRequest;
-    if (!await confirmReplacement() || request !== replacementRequest) return;
+    if (!await confirmReplacement(isDirty()) || request !== replacementRequest) return;
     entries = [];
     settings = [];
     controllerRemaps = [];
+    byId('profile-title-id').value = '';
     savedConfiguration = snapshot();
     importReport = undefined;
     saveRequest++;
     byId('import-report').hidden = true;
-    byId('profile-title-id').value = '';
     renderControllerRemaps();
     renderInputSettings();
     render();
@@ -530,26 +584,32 @@ byId('file').addEventListener('change', async event => {
         if (result.errors.length) {
             importReport = result;
             saveRequest++;
+            currentStatus = undefined;
+            byId('status').textContent = '';
             renderImportReport();
             report.focus();
             return;
         }
-        if (!await confirmReplacement() || request !== replacementRequest) return;
+        const titleId = inputTitleId(file.name);
+        const replacesTitleId = titleId !== undefined && titleId !== byId('profile-title-id').value;
+        if (!await confirmReplacement(isDirty(replacesTitleId)) || request !== replacementRequest) return;
         importReport = result;
         saveRequest++;
         renderImportReport();
-        const titleId = inputTitleId(file.name);
         if (titleId !== undefined) byId('profile-title-id').value = titleId;
         entries = result.entries;
         settings = result.settings;
         controllerRemaps = result.controllerRemaps;
-        savedConfiguration = snapshot();
+        savedConfiguration.mapping = mappingSnapshot();
+        if (titleId !== undefined) savedConfiguration.titleId = titleId;
         renderControllerRemaps();
         renderInputSettings();
         render();
         setStatus('imported', {name: file.name});
     } catch (error) {
         if (request !== replacementRequest) return;
+        importReport = undefined;
+        byId('import-report').hidden = true;
         saveRequest++;
         setStatus('importFailed', {message: error instanceof TypeError ? t('invalidUtf8') : diagnostic(locale, error.message)});
     }
@@ -577,10 +637,10 @@ byId('copy').addEventListener('click', async () => {
     const request = ++saveRequest;
     try {
         const content = configurationText();
-        const copiedConfiguration = snapshot();
+        const copiedMapping = mappingSnapshot();
         await navigator.clipboard.writeText(content);
         if (request !== saveRequest) return;
-        savedConfiguration = copiedConfiguration;
+        savedConfiguration.mapping = copiedMapping;
         setStatus('copied');
     } catch {
         if (request !== saveRequest) return;
@@ -600,6 +660,7 @@ byId('focus-search').addEventListener('click', () => {
 });
 for (const link of document.querySelectorAll('[data-view]')) {
     link.addEventListener('click', event => {
+        if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault();
         showView(link.dataset.view);
     });

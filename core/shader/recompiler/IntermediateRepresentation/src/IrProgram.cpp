@@ -22,6 +22,8 @@ namespace {
 template<typename TNode>
 class IdIndex {
 public:
+    static constexpr std::size_t notFound = std::numeric_limits<std::size_t>::max();
+
     bool emplace(const TNode* node, std::size_t index) {
         const auto id = static_cast<std::size_t>(node->Id());
         if (id >= nodes.size()) {
@@ -47,6 +49,15 @@ public:
         return owns(node) ? indices[node->Id()] : others.at(node);
     }
 
+    [[nodiscard]] std::size_t find(const TNode* node) const {
+        const auto id = static_cast<std::size_t>(node->Id());
+        if (id < nodes.size() && nodes[id] == node) {
+            return indices[id];
+        }
+        const auto found = others.find(node);
+        return found == others.end() ? notFound : found->second;
+    }
+
 private:
     [[nodiscard]] bool owns(const TNode* node) const {
         const auto id = static_cast<std::size_t>(node->Id());
@@ -56,6 +67,29 @@ private:
     std::vector<const TNode*> nodes;
     std::vector<std::size_t> indices;
     std::unordered_map<const TNode*, std::size_t> others;
+};
+
+template<typename TNode>
+class IdSet {
+public:
+    bool insert(const TNode* node) {
+        const auto id = static_cast<std::size_t>(node->Id());
+        if (id >= nodes.size()) {
+            nodes.resize(id + 1u, nullptr);
+        }
+        if (nodes[id] == nullptr) {
+            nodes[id] = node;
+            return true;
+        }
+        if (nodes[id] == node) {
+            return false;
+        }
+        return others.insert(node).second;
+    }
+
+private:
+    std::vector<const TNode*> nodes;
+    std::unordered_set<const TNode*> others;
 };
 
 bool isRegisterStatePseudo(IrOpcode opcode) {
@@ -468,7 +502,9 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
     }
     IdIndex<IrBlock> blockIndices;
     std::unordered_map<std::uint32_t, const IrBlock*> blocksById;
-    IdIndex<IrValue> instructionPositions;
+    IdIndex<IrValue> instructionIndices;
+    std::vector<std::size_t> operandOffsets;
+    std::size_t totalOperands = 0;
     for (std::size_t blockIndex = 0; blockIndex < blockOrder.size(); blockIndex++) {
         const auto* block = blockOrder[blockIndex];
         if (block == nullptr || blockStorage[blockIndex] == nullptr || block != blockStorage[blockIndex].get()) {
@@ -483,16 +519,22 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
         if (!blocksById.emplace(blockInfo[blockIndex].id, block).second) {
             fail("value IR block id is duplicated");
         }
-        std::size_t position = 0;
         for (const auto* inst : block->Instructions()) {
-            if (!instructionPositions.emplace(inst, position++)) {
+            const auto instIndex = operandOffsets.size();
+            if (!instructionIndices.emplace(inst, instIndex)) {
                 fail("value IR instruction is duplicated");
             }
+            operandOffsets.push_back(totalOperands);
+            totalOperands += inst->ArgumentCount();
         }
     }
     if (!blockOrder.empty() && !blockOrder.front()->Predecessors().empty()) {
         fail("value IR entry block has a predecessor");
     }
+
+    std::vector<std::uint8_t> useMatched(totalOperands, 0u);
+    IdSet<IrValue> visitedArgs;
+    std::size_t currentInstIndex = 0;
 
     for (std::size_t blockIndex = 0; blockIndex < blockOrder.size(); blockIndex++) {
         const auto* block = blockOrder[blockIndex];
@@ -536,7 +578,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
             if (value == nullptr || value->Type() != type) {
                 return false;
             }
-            return value->Parent() == nullptr || instructionPositions.contains(value);
+            return value->Parent() == nullptr || instructionIndices.contains(value);
         };
         switch (terminator.kind) {
             case TerminatorKind::Branch:
@@ -589,6 +631,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
 
         bool sawNonPhi = false;
         for (const auto* inst : block->Instructions()) {
+            const auto operandBase = operandOffsets[currentInstIndex++];
             if (inst->Parent() != block) {
                 fail("value IR instruction has the wrong parent block");
             }
@@ -736,14 +779,25 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
                 if (fixedSignature && arg->Type() != IrOpcodeArgumentType(inst->Opcode(), argIndex)) {
                     fail(std::string(IrOpcodeName(inst->Opcode())) + " argument " + std::to_string(argIndex) + " has type " + TypeToString(arg->Type()) + ", expected " + TypeToString(IrOpcodeArgumentType(inst->Opcode(), argIndex)));
                 }
-                if (arg->Parent() != nullptr && !instructionPositions.contains(arg)) {
+                if (arg->Parent() != nullptr && !instructionIndices.contains(arg)) {
                     fail("value IR argument has a foreign definition");
                 }
-                const auto& uses = arg->OperandUses();
-                const auto use = std::find_if(uses.begin(), uses.end(), [&](const IrUse& candidate) {
-                    return candidate.user == inst && candidate.operand == argIndex;
-                });
-                if (use == uses.end()) {
+                if (visitedArgs.insert(arg)) {
+                    for (const IrUse& use : arg->OperandUses()) {
+                        if (use.user == nullptr) {
+                            continue;
+                        }
+                        const auto userIndex = instructionIndices.find(use.user);
+                        if (userIndex == IdIndex<IrValue>::notFound) {
+                            continue;
+                        }
+                        if (use.operand >= use.user->ArgumentCount() || use.user->Argument(use.operand) != arg) {
+                            continue;
+                        }
+                        useMatched[operandOffsets[userIndex] + use.operand] = 1u;
+                    }
+                }
+                if (useMatched[operandBase + argIndex] == 0u) {
                     fail(std::string(IrOpcodeName(inst->Opcode())) + " argument " + std::to_string(argIndex) + " is absent from " + std::string(IrOpcodeName(arg->Opcode())) + " reverse uses");
                 }
             }
@@ -875,7 +929,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
                         fail("value IR Phi incoming definition does not dominate its edge");
                     }
                 } else if (definition->Parent() == block) {
-                    if (instructionPositions.at(definition) >= instructionPositions.at(inst)) {
+                    if (instructionIndices.at(definition) >= instructionIndices.at(inst)) {
                         fail("value IR instruction uses a same-block definition before it");
                     }
                 } else if (!dominates(definition->Parent(), block)) {
@@ -1043,7 +1097,7 @@ DescriptorBindingKind DescriptorBindingForImage(const ImageResource& image) {
             if (image.numericClass != IrTextureNumericClass::Uint) {
                 fail("DescriptorBindingForImage atomic image must be uint");
             }
-            base = image.atomic64 ? atomic64UintBinding : atomicUintBinding;
+            base = image.atomic64 ? atomic64UintBinding : NarrowImageAtomicBits(image) != 0u ? storageUintBinding : atomicUintBinding;
         } else {
             switch (image.numericClass) {
                 case IrTextureNumericClass::Float:

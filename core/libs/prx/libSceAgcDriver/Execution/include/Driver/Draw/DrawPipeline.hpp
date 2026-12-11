@@ -22,6 +22,7 @@
 namespace AgcDriver::DriverDetail {
 
 class DrawPipeline {
+    friend struct DrawPipelineReportProbe;
 public:
     using Commit = std::function<void()>;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -47,7 +48,12 @@ public:
     static std::size_t Depth();
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();
-    static bool& Active();
+    class ActiveFlag {
+    public:
+        operator bool() const;
+        ActiveFlag& operator=(bool active);
+    };
+    static ActiveFlag Active() { return {}; }
     static std::atomic<std::uint64_t>& EpochToken();
     static void FollowEpoch(std::uint64_t token);
     static void NoteEpochSince(std::uint64_t token, std::uint64_t since);
@@ -64,6 +70,12 @@ public:
     static std::uint64_t DrainRequestsByReason(DrainReason reason);
     bool Busy() const;
     std::size_t Outstanding() const { return outstanding.load(std::memory_order_acquire); }
+    struct QueuedBlockCounts {
+        std::uint64_t answered = 0, verified = 0;
+    };
+    static bool QueuedWriteBlocks();
+    static bool VerifyQueuedWriteBlocks();
+    static QueuedBlockCounts QueuedBlockTotals();
     bool Overlaps(std::uint64_t address, std::size_t bytes);
     bool OverlapsAny(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool CountedWatch();
@@ -99,12 +111,23 @@ private:
         bool store = false;
         CommitKind kind = CommitKind::Other;
     };
+    struct RangeHash {
+        std::size_t operator()(const Range& range) const noexcept {
+            const std::size_t h1 = std::hash<std::uint64_t>{}(range.first);
+            const std::size_t h2 = std::hash<std::uint64_t>{}(range.second);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6u) + (h1 >> 2u));
+        }
+    };
     DrawPipeline() = default;
     void enqueue(Item item);
     void run();
     void rethrowFailure();
+    void reportIfDue(std::chrono::steady_clock::time_point now);
     void report(std::chrono::steady_clock::time_point now);
     void countWrites(const std::vector<Range>& writes, bool added);
+    void countReads(const std::vector<Range>& reads, bool added);
+    bool queuedWriteBlocksClear(std::span<const Range> ranges) const;
+    bool queuedReadBlocksClear(std::uint64_t address, std::uint64_t end) const;
     void releaseWatch(Watch& watch);
     void unpinWatch(Watch& watch);
 
@@ -112,7 +135,11 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Item> items;
-    std::vector<std::pair<Range, std::uint32_t>> queuedWrites;
+    std::unordered_map<Range, std::uint32_t, RangeHash> queuedWrites;
+    std::unordered_map<std::uint64_t, std::uint32_t> queuedWriteBlocks;
+    std::size_t queuedWideRanges = 0;
+    std::unordered_map<std::uint64_t, std::uint32_t> queuedReadBlocks;
+    std::size_t queuedWideReadRanges = 0;
     std::vector<Item> retired;
     std::uint64_t reclaimedItems = 0;
     std::size_t watchers = 0;
@@ -177,7 +204,7 @@ public:
     LabelLookup PendingLabel(std::uint64_t address, std::size_t bytes, std::uint64_t& value);
     bool PendingOverlapsAny(std::span<const Range> ranges);
     bool PendingKey(std::uint64_t key, std::uint64_t shape);
-    enum class DrainSite : std::uint32_t { Lookup, Reads, Packet, Kept, Count };
+    enum class DrainSite : std::uint32_t { Lookup, Reads, Packet, Kept, Commit, Count };
     static void NoteDrain(DrainSite site, bool drained);
     static std::string DrainText();
     static void NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits);
