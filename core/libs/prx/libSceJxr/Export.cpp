@@ -37,6 +37,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include "Stream.hpp"
 #include "Factory.hpp"
 #include "prx/libSceJxr/include/GuidExports.hpp"
@@ -142,6 +143,28 @@ std::int64_t APS5_VABI CreateStreamFromFilename_nid_no_patch(Jxr::Stream** strea
 std::int64_t APS5_VABI CloseWS_Memory_nid_no_patch(Jxr::Stream** stream) {
     return WMPFree_nid_postfix(reinterpret_cast<void**>(stream));
 }
+
+template<typename TCleanup>
+struct ScopeExit {
+    TCleanup cleanup;
+    bool active = true;
+
+    explicit ScopeExit(TCleanup action) : cleanup(std::move(action)) {}
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+
+    ~ScopeExit() noexcept {
+        if (!active) return;
+        try {
+            cleanup();
+        } catch (...) {
+        }
+    }
+
+    void Dismiss() noexcept {
+        active = false;
+    }
+};
 }
 
 extern "C" {
@@ -332,16 +355,15 @@ std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const ch
     if (result < 0) return result;
 
     Jxr::Stream* stream = nullptr;
+    ScopeExit streamGuard{[&]() {
+        if (stream != nullptr && stream->close != nullptr) stream->close(&stream);
+    }};
     result = CreateStreamFromFilename_nid_no_patch(&stream, localFilename.c_str(), "rb");
-    if (result < 0) {
-        if (stream != nullptr) stream->close(&stream);
-        return result;
-    }
+    if (result < 0) return result;
 
     void* createdDecoder = nullptr;
     result = PKCodecFactory_CreateCodec_nid_postfix(iid, &createdDecoder);
     if (result < 0) {
-        if (stream != nullptr) stream->close(&stream);
         if (createdDecoder != nullptr) PKFree_nid_postfix(&createdDecoder);
         const int writeErrno = errno;
         const bool writeOk = GuestCopyOut_nid_no_patch(decoder, &createdDecoder, sizeof(createdDecoder));
@@ -355,7 +377,8 @@ std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const ch
     static_assert(sizeof(DecoderInitialize) == sizeof(void*));
     static_assert(sizeof(DecoderRelease) == sizeof(void*));
 
-    const auto releaseCreated = [&]() {
+    ScopeExit decoderGuard{[&]() {
+        if (createdDecoder == nullptr) return;
         DecoderRelease release = nullptr;
         const auto releaseAddress = GuestFieldAddress(createdDecoder, 10 * sizeof(void*), sizeof(release));
         const int relReadErrno = errno;
@@ -366,25 +389,17 @@ std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const ch
         } else {
             PKFree_nid_postfix(&createdDecoder);
         }
-    };
+    }};
 
     DecoderInitialize initialize = nullptr;
     const auto initializeAddress = GuestFieldAddress(createdDecoder, 0, sizeof(initialize));
     const int initReadErrno = errno;
     const bool initReadOk = GuestCopyIn_nid_no_patch(&initialize, reinterpret_cast<const void*>(initializeAddress), sizeof(initialize));
     errno = initReadErrno;
-    if (!initReadOk || !initialize) {
-        if (stream != nullptr) stream->close(&stream);
-        releaseCreated();
-        APS5_INVALID_ARG_EX;
-    }
+    if (!initReadOk || !initialize) APS5_INVALID_ARG_EX;
 
     result = initialize(createdDecoder, stream);
-    if (result < 0) {
-        releaseCreated();
-        if (stream != nullptr) stream->close(&stream);
-        return result;
-    }
+    if (result < 0) return result;
 
     constexpr std::uintptr_t streamOwnerOffset = 96;
     const std::int32_t ownsStream = 1;
@@ -392,19 +407,14 @@ std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const ch
     const int ownerErrno = errno;
     const bool ownerOk = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(streamOwnerAddress), &ownsStream, sizeof(ownsStream));
     errno = ownerErrno;
-    if (!ownerOk) {
-        releaseCreated();
-        if (stream != nullptr) stream->close(&stream);
-        APS5_INVALID_ARG_EX;
-    }
+    if (!ownerOk) APS5_INVALID_ARG_EX;
+    streamGuard.Dismiss();
 
     const int writeErrno = errno;
     const bool writeOk = GuestCopyOut_nid_no_patch(decoder, &createdDecoder, sizeof(createdDecoder));
     errno = writeErrno;
-    if (!writeOk) {
-        releaseCreated();
-        APS5_INVALID_ARG_EX;
-    }
+    if (!writeOk) APS5_INVALID_ARG_EX;
+    decoderGuard.Dismiss();
     return WmpErrSuccess;
 }
 

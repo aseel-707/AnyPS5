@@ -32,6 +32,7 @@ constexpr const char* FilePath = "guest_jxr_factory_file.bin";
 constexpr const char* MissingPath = "guest_jxr_factory_missing.bin";
 
 bool failAllocation = false;
+int failAfterCallocs = -1;
 int liveBlocks = 0;
 
 void Require(bool value, const char* message) {
@@ -60,6 +61,8 @@ void APS5_VABI Free(void* pointer) {
 }
 void* APS5_VABI Calloc(std::size_t count, std::size_t size) {
     if (failAllocation) return nullptr;
+    if (failAfterCallocs == 0) return nullptr;
+    if (failAfterCallocs > 0) --failAfterCallocs;
     ++liveBlocks;
     return std::calloc(count, size);
 }
@@ -389,6 +392,17 @@ void CreateDecoderFromFileTests() {
             "OOM during stream allocation returns OutOfMemory");
     failAllocation = false;
     Require(liveBlocks == blocksBefore, "OOM leaks blocks");
+
+    {
+        WriteSampleJxrFile(factory, sampleJxr, width, height, sourcePixels);
+        failAfterCallocs = 1;
+        void* codecOomDecoder = sentinel;
+        Require(codecFactory->createDecoderFromFile(sampleJxr, &codecOomDecoder) == OutOfMemory && !codecOomDecoder,
+                "OOM during decoder allocation returns OutOfMemory");
+        failAfterCallocs = -1;
+        Require(liveBlocks == blocksBefore, "OOM during decoder allocation leaks stream");
+        Require(std::remove(sampleJxr) == 0, "cleanup OOM sample file");
+    }
 
     RequireInvalidArgument([&] { codecFactory->createDecoderFromFile(nullptr, &sentinel); },
                            "null filename is accepted");
