@@ -399,7 +399,7 @@ int APS5_VABI sceVideodecMapMemory(Ctrl* ctrl, const void* memory) {
         if (flags != 0) return VideodecErrorApiFail;
     }
     std::array<std::uint8_t, 0x48> localMemory{};
-    if (!GuestCopyIn_nid_no_patch(localMemory.data(), memory, static_cast<std::size_t>(memorySize))) return VideodecErrorArgumentPointer;
+    if (!GuestCopyIn_nid_no_patch(localMemory.data(), memory, static_cast<std::size_t>(memorySize))) GuestFault_nid_no_patch(__func__);
     auto decoder = FindDecoder(localCtrl.handle);
     if (!decoder) return VideodecErrorHandle;
     std::lock_guard decoderLock(decoder->mutex);

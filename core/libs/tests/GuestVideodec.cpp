@@ -50,6 +50,17 @@ void check(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+template <typename Function>
+void checkGuestFault(Function&& function, const std::string& message) {
+    bool faulted = false;
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    check(faulted, message);
+}
+
 class PageTail {
     void* memory = nullptr;
     std::size_t page = 0;
@@ -831,20 +842,20 @@ void testMapMemory() {
 
         setSize(0x20);
         PageTail partialMemory20(memory, 0x18);
-        check(sceVideodecMapMemory(&session.ctrl, partialMemory20.As<const void>()) == ErrorArgumentPointer,
-              "map memory accepted a truncated 0x20 memory block");
+        checkGuestFault([&] { sceVideodecMapMemory(&session.ctrl, partialMemory20.As<const void>()); },
+                        "map memory did not fault on a truncated 0x20 memory block");
 
         setSize(0x28);
         setFlags(0);
         PageTail partialMemory28(memory, 0x24);
-        check(sceVideodecMapMemory(&session.ctrl, partialMemory28.As<const void>()) == ErrorArgumentPointer,
-              "map memory accepted a truncated 0x28 memory block");
+        checkGuestFault([&] { sceVideodecMapMemory(&session.ctrl, partialMemory28.As<const void>()); },
+                        "map memory did not fault on a truncated 0x28 memory block");
 
         setSize(0x48);
         setFlags(0);
         PageTail partialMemory48(memory, 0x28);
-        check(sceVideodecMapMemory(&session.ctrl, partialMemory48.As<const void>()) == ErrorArgumentPointer,
-              "map memory accepted a truncated 0x48 memory block");
+        checkGuestFault([&] { sceVideodecMapMemory(&session.ctrl, partialMemory48.As<const void>()); },
+                        "map memory did not fault on a truncated 0x48 memory block");
 
         errno = EINVAL;
         check(sceVideodecMapMemory(badCtrl, memory) == ErrorArgumentPointer, "map memory accepted an unreadable control block during errno check");
