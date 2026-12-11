@@ -30,7 +30,7 @@ def check_executable(relinker, work, native):
     for alignment in (0, 1, 16):
         source = work / f"executable-{alignment}.elf"
         source.write_bytes(tls_executable(alignment))
-        for name, options, base in (("default", [], DEFAULT_BASE), ("fixed", ["--linux-fixed-base", hex(BASE)], BASE), ("lazy", ["--lazy-binding"], 0)):
+        for name, options, base in (("default", [], DEFAULT_BASE), ("fixed", ["--linux-fixed-base", hex(BASE)], BASE)):
             output = work / f"executable-{alignment}-{name}.out"
             result = subprocess.run([str(relinker), "--skip-sce-module", *options, str(source), str(output)],
                                     capture_output=True, text=True, timeout=20)
@@ -38,7 +38,7 @@ def check_executable(relinker, work, native):
             expected = [(PT_TLS, 4, 0x5800, base + 0x4800, base + 0x4800, 8, 0x10, max(alignment, 1))]
             found = tls_headers(output.read_bytes())
             assert found == expected, (name, alignment, found, expected)
-            if native and name != "lazy":
+            if native:
                 output.chmod(output.stat().st_mode | 0o111)
                 execution = run_without_core_dump([str(output)], capture_output=True, text=True, timeout=20)
                 assert execution.returncode == -signal.SIGTRAP, (name, alignment, execution.returncode, execution.stdout, execution.stderr)

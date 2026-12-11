@@ -55,7 +55,6 @@ struct PeImport {
     std::string Library;
     bool Weak = false;
     bool Function = false;
-    bool Lazy = false;
     bool LegacyQualified = false;
     std::optional<std::uint32_t> TlsOffset;
 };

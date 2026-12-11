@@ -19,7 +19,7 @@ void require(const bool condition, const std::string& message) {
 void checkNormalAllocation(const Elfpatcher::Windows::WindowsImports& imports, const std::uint32_t dataRva) {
     WindowsEntryStubAllocation::largest = 0;
     const auto stub = Elfpatcher::Windows::WindowsEntryStubBuilder().Build(
-        dataRva, 0x1000, imports, {}, {}, ".", false, false);
+        dataRva, 0x1000, imports, {}, {}, ".", false);
     require(!stub.Data.Data.empty(), "Normal entry-stub allocation was empty");
     require(WindowsEntryStubAllocation::largest > 4096, "The allocation tracker missed the startup buffers");
 }
@@ -30,7 +30,7 @@ void checkBoundaryBeforeAllocation(const Elfpatcher::Windows::WindowsImports& im
     WindowsEntryStubAllocation::largest = 0;
     try {
         Elfpatcher::Windows::WindowsEntryStubBuilder().Build(
-            limit - remaining, 0x1000, imports, {}, {}, ".", false, false);
+            limit - remaining, 0x1000, imports, {}, {}, ".", false);
     } catch (const Domain::RelinkerException& error) {
         const auto largest = WindowsEntryStubAllocation::largest;
         require(std::string(error.what()) == "PE image exceeds the supported 2 GiB address range",

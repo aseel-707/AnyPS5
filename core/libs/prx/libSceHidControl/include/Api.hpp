@@ -64,7 +64,7 @@ int APS5_VABI sceHidControlSetPswResetSettings(std::uint32_t device);
 int APS5_VABI sceHidControlSetPswSidetoneLevel(std::uint32_t device, std::uint8_t level);
 int APS5_VABI sceHidControlSetPswSpeakerVolume(std::uint32_t device, std::uint8_t volume);
 int APS5_VABI sceHidControlSetRemoteMergeProcess(std::uint32_t first, std::uint32_t second);
-int APS5_VABI sceHidControlSetRevokeList(std::uint32_t param_1, std::int32_t param_2, std::int64_t param_3);
+int APS5_VABI sceHidControlSetRevokeList(std::uint32_t first, std::uint32_t count, const void* list);
 int APS5_VABI sceHidControlSetRevokeList2(std::uint32_t first, std::uint32_t count, const void* list);
 int APS5_VABI sceHidControlSetUserColor(std::uint32_t device, std::uint32_t color);
 int APS5_VABI sceHidControlSetVibrationTriggerEffectWeakForce(std::uint32_t device, std::uint8_t value);
