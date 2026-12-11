@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import progress
+from json_helpers import unique_json_keys
 
 
 def comparison_owners(groups):
@@ -45,15 +46,6 @@ def compare(base, head):
         result[section] = {"baseline_percent": base[section]["percent"], "candidate_percent": head[section]["percent"],
                            "change_percentage_points": round(head[section]["percent"] - base[section]["percent"], 2),
                            "groups": list(groups.values())}
-    return result
-
-
-def unique_json_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        result[key] = value
     return result
 
 
