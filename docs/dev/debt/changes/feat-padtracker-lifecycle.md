@@ -7,3 +7,7 @@
 ## add Unknown function info
 
 - [scePadTrackerReadState and scePadTrackerUpdate](../../../core/libs/prx/libScePadTracker/Export.cpp) (libScePadTracker) - `ReadState(int32_t handle, void* state)` returns `0x80c40001` before `Init`, `0x80c40003` for a null or unwritable `0x18`-byte `state`, and `0x80c40004` when `handle` is not in the active handle table (including `handle <= 0`). `Update(const void* data)` returns `0x80c40001` before `Init`, `0x80c40003` for a null or unreadable `0x40`-byte record, else copies the record and returns 0 without camera-based pad tracking. Closes when: camera tracker fields and console behaviour for unwritable buffers are verified on a PS5
+
+## add Silent stubs
+
+- [scePadTrackerUpdate](../../../core/libs/prx/libScePadTracker/Export.cpp) (libScePadTracker) - after checking initialization and copying the `0x40`-byte input record into local state, returns 0 without a live camera/controller tracking backend, so `trackedHandles` is never populated and `scePadTrackerReadState` continues to return `0x80c40004` (`HANDLE_NOT_FOUND`). Closes when: camera-based pad tracking populates tracked handle state
