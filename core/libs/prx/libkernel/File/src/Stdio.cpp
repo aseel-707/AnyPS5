@@ -634,6 +634,7 @@ static constexpr int GUEST_EFAULT = 14;
 static constexpr int GUEST_EEXIST = 17;
 static constexpr int GUEST_EINVAL = 22;
 static constexpr int GUEST_ESPIPE = 29;
+static constexpr int GUEST_EROFS = 30;
 static constexpr int GUEST_ENAMETOOLONG = 63;
 static constexpr int GUEST_ENOTDIR = 20;
 static constexpr int GUEST_EISDIR = 21;
@@ -2409,12 +2410,12 @@ int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTime
     if (InvalidTimes(times)) return PosixFailure(GUEST_EINVAL);
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
+    if (HasWindowsRootPrefix_nid_no_patch(copy)) return PosixFailure(GUEST_EINVAL);
     path = copy.c_str();
     if (directory == -100 || *path == '/') return utimes_nid_postfix(path, times);
-    int error = 0;
-    const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
-    if (!base) return PosixFailure(error);
-    const auto native = std::filesystem::path(base) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    std::filesystem::path native;
+    if (const int error = ResolveDirectoryPathError_nid_no_patch(directory, path, native, false, true)) return PosixFailure(error);
+    if (AppArchiveOnly_nid_no_patch(native)) return PosixFailure(GUEST_EROFS);
     if (NativeUtimes(native, times) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
     return 0;
 }
