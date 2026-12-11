@@ -9,7 +9,7 @@ AnyPS5 relinks PS5 executables into native Linux or Windows programs that run ag
 - Known gaps go in `docs/dev/debt/<library>.md`, added, changed or removed through a fragment in `docs/dev/debt/changes/` ([format](docs/dev/TechnicalDebt.md#fragments)); validate fragments with `python3 tools/debt_fold.py --check`. Notes, reports and logs go in the pull request. Add no other files.
 - Commit subjects and PR titles are Conventional Commits.
 - PR body: copy [the template](.github/pull_request_template.md), keep every line, tick every box, and fill `What`, `Tested`, `Depends on` (#N or none), `Fixes` (Fixes #N or none), `Unblocks` (title ID and discussion, or none), `GPUs tested` (AGC, shader recompiler, VideoOut; otherwise n/a) and `AI-assisted` (yes or no).
-- Before starting a function run `python3 tools/pr_overlap.py --names <function>`; before pushing run `python3 tools/check_conventions.py`, which compares with `upstream/main` before `origin/main`; before opening run `python3 tools/pr_overlap.py --branch <branch>`.
+- Before starting a function run `python3 tools/pr_overlap.py --names <function>`; before pushing run `python3 tools/check_conventions.py`, which compares with `upstream/main` before `origin/main` (and `actionlint` and `shellcheck tools/*.sh` when editing workflows or shell scripts); before opening run `python3 tools/pr_overlap.py --branch <branch>`.
 - Build and test: [BUILD](docs/dev/BUILD.md); a relinker-only change builds with `-DANYPS5_RELINKER_ONLY=ON`.
 - Scoped local CI checks (run when matching paths change):
   - CMake and C++ tests: `python3 tools/check_test_registration.py build` and `python3 tools/check_skips.py build/ctest.xml` (from `ctest --test-dir build --output-junit ctest.xml`).
