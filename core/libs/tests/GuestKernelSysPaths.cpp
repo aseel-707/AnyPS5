@@ -113,6 +113,166 @@ int main(int argc, char** argv) {
     const auto open = LoadFunction<int (APS5_VABI*)(const char*, int, int)>(kernel, "open", patched);
     const auto close = LoadFunction<int (APS5_VABI*)(int)>(kernel, "close", patched);
     const auto stat = LoadFunction<std::int64_t (APS5_VABI*)(const char*, FileStat*)>(kernel, "stat", patched);
+    if (test == "at_confinement") {
+        const auto openAt = LoadFunction<int (APS5_VABI*)(int, const char*, int, int)>(sys, "openat", patched);
+        const auto mkdirAt = LoadFunction<int (APS5_VABI*)(int, const char*, std::uint16_t)>(sys, "mkdirat", patched);
+        const auto unlinkAt = LoadFunction<int (APS5_VABI*)(int, const char*, int)>(sys, "unlinkat", patched);
+        const auto fstatAt = LoadFunction<int (APS5_VABI*)(int, const char*, FileStat*, int)>(sys, "fstatat", patched);
+        const auto fchmodAt = LoadFunction<int (APS5_VABI*)(int, const char*, int, int)>(sys, "fchmodat", patched);
+        const auto fchownAt = LoadFunction<int (APS5_VABI*)(int, const char*, std::uint32_t, std::uint32_t, int)>(sys, "fchownat", patched);
+        const auto renameAt = LoadFunction<int (APS5_VABI*)(int, const char*, int, const char*)>(sys, "renameat", patched);
+        const auto linkAt = LoadFunction<int (APS5_VABI*)(int, const char*, int, const char*, int)>(sys, "linkat", patched);
+        const auto symlinkAt = LoadFunction<int (APS5_VABI*)(const char*, int, const char*)>(sys, "symlinkat", patched);
+        const auto readlinkAt = LoadFunction<std::int64_t (APS5_VABI*)(int, const char*, char*, std::size_t)>(sys, "readlinkat", patched);
+        const auto futimesAt = LoadFunction<int (APS5_VABI*)(int, const char*, const KernelTimeval*)>(sys, "futimesat", patched);
+        const auto addAlias = LoadFunction<void (*)(const char*, const char*)>(libc, "AddPathAlias_nid_no_patch", false, "AddPathAlias_nid_no_patch");
+        const auto removeAlias = LoadFunction<void (*)(const char*)>(libc, "RemovePathAlias_nid_no_patch", false, "RemovePathAlias_nid_no_patch");
+        const auto resolveInDir = LoadFunction<int (*)(const char*, const char*, std::filesystem::path&, bool, bool)>(
+            libc, "ResolvePathInDirectoryError_nid_no_patch", false, "ResolvePathInDirectoryError_nid_no_patch");
+
+        const auto originalCwd = std::filesystem::current_path();
+        const auto unique = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto parentDir = std::filesystem::temp_directory_path() / ("anyps5-at-confinement-" + unique);
+        const auto sandboxDir = parentDir / "sandbox";
+        const auto aliasParent = parentDir / "alias_parent";
+        const auto aliasRoot = aliasParent / "save_root";
+        Require(std::filesystem::create_directories(sandboxDir / "sub"));
+        Require(std::filesystem::create_directories(aliasRoot));
+        { std::ofstream s(parentDir / "anyps5-traversal-unlink.txt"); s << "keep"; Require(s.good()); }
+        { std::ofstream s(parentDir / "anyps5-traversal-secret.txt"); s << "secret"; Require(s.good()); }
+        { std::ofstream s(aliasParent / "alias-parent-secret.txt"); s << "alias-secret"; Require(s.good()); }
+        (void)MakeLink("anyps5-traversal-secret.txt", parentDir / "anyps5-traversal-link", false);
+
+        std::filesystem::current_path(sandboxDir);
+        const int dirfd = open("/", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(dirfd >= 0);
+
+        Require(openAt(dirfd, "../anyps5-traversal-canary.txt", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0644) == -1 && *error() == 13);
+        Require(!std::filesystem::exists(parentDir / "anyps5-traversal-canary.txt"));
+        Require(!std::filesystem::exists(sandboxDir / "anyps5-traversal-canary.txt"));
+
+        Require(openAt(dirfd, "..\\..\\anyps5-traversal-backslash.txt", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0644) == -1 && *error() == 13);
+        Require(!std::filesystem::exists(parentDir / "anyps5-traversal-backslash.txt"));
+        Require(!std::filesystem::exists(sandboxDir / "anyps5-traversal-backslash.txt"));
+
+        Require(mkdirAt(dirfd, "../anyps5-traversal-dir", 0755) == -1 && *error() == 13);
+        Require(!std::filesystem::exists(parentDir / "anyps5-traversal-dir"));
+        Require(!std::filesystem::exists(sandboxDir / "anyps5-traversal-dir"));
+
+        Require(unlinkAt(dirfd, "../anyps5-traversal-unlink.txt", 0) == -1 && *error() == 13);
+        Require(std::filesystem::exists(parentDir / "anyps5-traversal-unlink.txt"));
+
+        FileStat info{};
+        Require(fstatAt(dirfd, "../anyps5-traversal-secret.txt", &info, 0) == -1 && *error() == 13);
+        Require(fchmodAt(dirfd, "../anyps5-traversal-secret.txt", 0600, 0) == -1 && *error() == 13);
+        Require(fchownAt(dirfd, "../anyps5-traversal-secret.txt", 0, 0, 0) == -1 && *error() == 13);
+        Require(renameAt(dirfd, "../anyps5-traversal-secret.txt", dirfd, "stolen.txt") == -1 && *error() == 13);
+        Require(std::filesystem::exists(parentDir / "anyps5-traversal-secret.txt"));
+
+        { std::ofstream s(sandboxDir / "inside-file.txt"); s << "inside"; Require(s.good()); }
+        Require(renameAt(dirfd, "inside-file.txt", dirfd, "../escaped-rename.txt") == -1 && *error() == 13);
+        Require(!std::filesystem::exists(parentDir / "escaped-rename.txt"));
+        Require(!std::filesystem::exists(sandboxDir / "escaped-rename.txt"));
+
+        Require(linkAt(dirfd, "../anyps5-traversal-secret.txt", dirfd, "linked.txt", 0) == -1 && *error() == 13);
+        Require(linkAt(dirfd, "inside-file.txt", dirfd, "../escaped-link.txt", 0) == -1 && *error() == 13);
+        Require(!std::filesystem::exists(parentDir / "escaped-link.txt"));
+        Require(!std::filesystem::exists(sandboxDir / "escaped-link.txt"));
+
+        Require(symlinkAt("inside-file.txt", dirfd, "../escaped-symlink") == -1 && *error() == 13);
+        Require(!std::filesystem::exists(parentDir / "escaped-symlink"));
+        Require(!std::filesystem::exists(sandboxDir / "escaped-symlink"));
+
+        std::array<char, 64> linkBuf{};
+        Require(readlinkAt(dirfd, "../anyps5-traversal-link", linkBuf.data(), linkBuf.size()) == -1 && *error() == 13);
+
+        const KernelTimeval times[2]{{1000000000, 0}, {1000000001, 0}};
+        Require(futimesAt(dirfd, "../anyps5-traversal-secret.txt", times) == -1 && *error() == 13);
+
+        for (const char* badPath : {"C:\\Windows\\win.ini", "C:/Windows/win.ini", "\\\\server\\share\\file", "\\/server/share/file", "/\\server/share/file", "//server/share/file", "//?/C:/Windows/win.ini"}) {
+            Require(openAt(dirfd, badPath, SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 22);
+            Require(fstatAt(dirfd, badPath, &info, 0) == -1 && *error() == 22);
+            Require(mkdirAt(dirfd, badPath, 0755) == -1 && *error() == 22);
+            Require(unlinkAt(dirfd, badPath, 0) == -1 && *error() == 22);
+            Require(openAt(-100, badPath, SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 22);
+            Require(fstatAt(-100, badPath, &info, 0) == -1 && *error() == 22);
+            Require(mkdirAt(-100, badPath, 0755) == -1 && *error() == 22);
+            Require(unlinkAt(-100, badPath, 0) == -1 && *error() == 22);
+            Require(futimesAt(-100, badPath, times) == -1 && *error() == 22);
+            Require(readlinkAt(-100, badPath, linkBuf.data(), linkBuf.size()) == -1 && *error() == 22);
+            Require(renameAt(-100, badPath, -100, "x") == -1 && *error() == 22);
+            Require(renameAt(-100, "x", -100, badPath) == -1 && *error() == 22);
+        }
+
+        const auto app0Dir = sandboxDir / "app0";
+        Require(std::filesystem::create_directories(app0Dir));
+        { std::ofstream s(sandboxDir / "root-sibling.txt"); s << "sibling"; Require(s.good()); }
+        const auto app0HostUtf8 = app0Dir.u8string();
+        addAlias("/mnt/sandbox/TEST00000_000/app0", reinterpret_cast<const char*>(app0HostUtf8.c_str()));
+        const int app0Fd = open("/app0", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(app0Fd >= 0);
+        Require(fstatAt(app0Fd, "../root-sibling.txt", &info, 0) == 0);
+        const int siblingFd = openAt(app0Fd, "../root-sibling.txt", SCE_KERNEL_O_RDONLY, 0);
+        Require(siblingFd >= 0);
+        Require(close(siblingFd) == 0);
+        Require(openAt(app0Fd, "../../anyps5-traversal-secret.txt", SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 13);
+        Require(close(app0Fd) == 0);
+        removeAlias("/mnt/sandbox/TEST00000_000/app0");
+
+        const auto physicalSave = sandboxDir / "physical_save";
+        const auto mountedSave = parentDir / "mounted_save";
+        Require(std::filesystem::create_directories(physicalSave / "sub"));
+        Require(std::filesystem::create_directories(mountedSave));
+        { std::ofstream s(physicalSave / "victim.txt"); s << "physical"; Require(s.good()); }
+        { std::ofstream s(mountedSave / "victim.txt"); s << "mounted"; Require(s.good()); }
+        const int oldPhysicalFd = open("/physical_save", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(oldPhysicalFd >= 0);
+        const auto mountedSaveUtf8 = mountedSave.u8string();
+        addAlias("/physical_save", reinterpret_cast<const char*>(mountedSaveUtf8.c_str()));
+        const int truncFd = openAt(oldPhysicalFd, "victim.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_TRUNC, 0);
+        Require(truncFd >= 0);
+        Require(close(truncFd) == 0);
+        Require(std::filesystem::file_size(physicalSave / "victim.txt") == 0);
+        {
+            std::ifstream checkMounted(mountedSave / "victim.txt");
+            std::string mountedContent;
+            checkMounted >> mountedContent;
+            Require(mountedContent == "mounted");
+        }
+        const int dotdotChildFd = openAt(oldPhysicalFd, "sub/../kept-in-physical.txt", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0644);
+        Require(dotdotChildFd >= 0);
+        Require(close(dotdotChildFd) == 0);
+        Require(std::filesystem::exists(physicalSave / "kept-in-physical.txt"));
+        Require(!std::filesystem::exists(mountedSave / "kept-in-physical.txt"));
+        Require(close(oldPhysicalFd) == 0);
+        removeAlias("/physical_save");
+
+        const auto aliasHostUtf8 = aliasRoot.u8string();
+        addAlias("/savedata0", reinterpret_cast<const char*>(aliasHostUtf8.c_str()));
+        const int aliasFd = open("/savedata0", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(aliasFd >= 0);
+        const int saveFd = openAt(aliasFd, "save.bin", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0644);
+        Require(saveFd >= 0);
+        Require(close(saveFd) == 0);
+        Require(std::filesystem::exists(aliasRoot / "save.bin"));
+        Require(openAt(aliasFd, "../alias-parent-secret.txt", SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 13);
+        Require(openAt(aliasFd, "../alias-escape.txt", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0644) == -1 && *error() == 13);
+        Require(!std::filesystem::exists(aliasParent / "alias-escape.txt"));
+        Require(close(aliasFd) == 0);
+        removeAlias("/savedata0");
+
+        std::filesystem::path outsideResolved;
+        const auto outsideUtf8 = parentDir.u8string();
+        Require(resolveInDir(reinterpret_cast<const char*>(outsideUtf8.c_str()), "anyps5-traversal-secret.txt", outsideResolved, false, false) == 13);
+
+        Require(close(dirfd) == 0);
+        std::filesystem::current_path(originalCwd);
+#ifdef _WIN32
+        RemoveLinks(parentDir);
+#endif
+        std::filesystem::remove_all(parentDir);
+        return 0;
+    }
     const auto root = std::filesystem::path("anyps5-kernel-sys-paths-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root));
     const auto path = (root / "data").string();

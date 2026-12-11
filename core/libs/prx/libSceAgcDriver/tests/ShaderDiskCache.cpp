@@ -1465,6 +1465,95 @@ void verifyAcrossProcesses(const std::filesystem::path& self) {
     require(RunSelf(self, "--load") == 0, "the loading process failed");
 }
 
+void verifyAsyncPersistSwap() {
+    ShaderDiskCache::Flush();
+    SampleRequest blockerSample;
+    blockerSample.request.shader.codeAddress = 0x99000u;
+    const auto blockerVariant = std::make_shared<const CompiledVariant>(sampleVariant());
+    std::promise<void> writerBlocked;
+    std::promise<void> releaseWriter;
+    auto releaseFuture = releaseWriter.get_future();
+    bool released = false;
+    const auto release = [&] {
+        if (released) return;
+        released = true;
+        releaseWriter.set_value();
+    };
+    struct ReleaseGuard {
+        const std::function<void()>& fn;
+        ~ReleaseGuard() { fn(); }
+    } guard{release};
+    ShaderDiskCache::PersistAsync(blockerSample.Key(), blockerVariant, [&](std::shared_ptr<const CompiledVariant>) {
+        writerBlocked.set_value();
+        releaseFuture.wait();
+    });
+    writerBlocked.get_future().wait();
+
+    ComputeRequest fresh(true);
+    fresh.code = {0xbf800007u, 0xbf810000u};
+    fresh.request.shader.code = fresh.code;
+    fresh.request.shader.codeAddress = 0x77000u;
+    std::vector<std::byte> freshKey;
+    ShaderDiskCache::BuildKey(fresh.request, fresh.request.target.subgroupSize, freshKey);
+    const auto freshPath = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(freshKey);
+
+    ComputeRequest specialized(true);
+    specialized.code.insert(specialized.code.begin(), 0xbf800008u);
+    specialized.request.shader.code = specialized.code;
+    specialized.request.shader.codeAddress = 0x78000u;
+
+    const auto before = ShaderDiskCache::Totals();
+    RequestMemoryView memory(fresh.request.context.memory);
+    const auto runtime = memory.MakeRuntime(fresh.request.context.userData, fresh.request.shader.codeAddress);
+    const auto capture = CaptureResources(fresh.request, runtime);
+    auto first = Recompile(fresh.request, *capture);
+    require(first != nullptr && !first->spirv.empty(), "async persist: cold compile returned empty SPIR-V");
+    require(first->specializationId == 0, "async persist: minimal shader unexpectedly specialized");
+    require(!first->spirv.Mapped(), "async persist: cold compile waited for mapped SPIR-V instead of returning heap SPIR-V immediately");
+    const auto whileQueued = ShaderDiskCache::Totals();
+    require(whileQueued.misses == before.misses + 1, "async persist: cold compile did not miss the disk cache");
+    require(whileQueued.writes == before.writes, "async persist: variant was written synchronously while background writer was blocked");
+    require(!std::filesystem::exists(freshPath), "async persist: cache file appeared on disk before background writer unblocked");
+
+    const auto expectedWords = first->spirv.Copy();
+    const auto weakHeap = first->spirv.Weaken();
+    bool preFlushMemoHit = false;
+    auto second = Recompile(fresh.request, *capture, &preFlushMemoHit);
+    require(preFlushMemoHit && second != nullptr && !second->spirv.Mapped(), "async persist: memo hit while queued did not return the heap-backed SPIR-V");
+
+    const auto specializedRuntime = memory.MakeRuntime(specialized.request.context.userData, specialized.request.shader.codeAddress);
+    const auto specializedCapture = CaptureResources(specialized.request, specializedRuntime);
+    const auto specializedFirst = Recompile(specialized.request, *specializedCapture);
+    require(specializedFirst != nullptr && !specializedFirst->spirv.empty(), "async persist: specialized cold compile returned empty SPIR-V");
+    const auto expectedSpecializedWords = specializedFirst->spirv.Copy();
+
+    release();
+    ShaderDiskCache::Flush();
+    first.reset();
+    second.reset();
+
+    const auto afterFlush = ShaderDiskCache::Totals();
+    require(afterFlush.writes == before.writes + 2, "async persist: queued variants were not written during Flush");
+    require(std::filesystem::exists(freshPath), "async persist: cache file was not published on disk");
+    require(weakHeap.Expired(), "async persist: heap SPIR-V holder was not released after mapped swap");
+
+    bool postFlushMemoHit = false;
+    const auto fromMemo = Recompile(fresh.request, *capture, &postFlushMemoHit);
+    require(postFlushMemoHit && fromMemo != nullptr && fromMemo->spirv.Mapped(), "async persist: memo entry was not swapped to mapped SPIR-V");
+    require(std::ranges::equal(fromMemo->spirv.Words(), expectedWords), "async persist: swapped memo SPIR-V words differ from compiled SPIR-V");
+
+    const auto fromVariants = Recompile(fresh.request);
+    require(fromVariants.spirv.Mapped(), "async persist: source.variants entry was not swapped to mapped SPIR-V");
+    require(std::ranges::equal(fromVariants.spirv.Words(), expectedWords), "async persist: swapped variant SPIR-V words differ from compiled SPIR-V");
+
+    bool specializedMemoHit = false;
+    const auto specializedFromMemo = Recompile(specialized.request, *specializedCapture, &specializedMemoHit);
+    require(specializedMemoHit && specializedFromMemo != nullptr, "async persist: specialized memo hit failed after Flush");
+    require(std::ranges::equal(specializedFromMemo->spirv.Words(), expectedSpecializedWords), "async persist: swap corrupted specialized memo SPIR-V");
+
+    require(ShaderDiskCache::Totals().hits == afterFlush.hits, "async persist: post-flush lookups hit disk instead of swapped in-memory entries");
+}
+
 struct ClockRequest {
     std::vector<std::uint32_t> code{0xf4900100u, 0x00000000u, 0xbf8cc07fu, 0x7e020204u, 0xe0700000u, 0x80000100u, 0xf800180fu, 0x01010101u, 0xbf810000u};
     std::array<std::uint32_t, 4> userData{0x10000000u, 0x00000000u, 0x40u, 0x00027facu};
@@ -3184,6 +3273,7 @@ int main(int argc, char** argv) {
         verifySpecializedStore();
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
+        verifyAsyncPersistSwap();
         verifyReleaseMapped();
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);

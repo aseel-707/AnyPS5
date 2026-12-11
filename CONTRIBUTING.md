@@ -49,7 +49,7 @@ When a pull request targeting `main` is opened, updated or reopened, a change to
 
 The file-gated register context tests run on macOS Intel in Release only and the write watch tests on macOS arm64 only on pull requests. Both also run under Rosetta on arm64 when selected on manual runs and pushes to `main`.
 
-Automatic build and test jobs for pull requests use a file filter. Use `paths` or `paths-ignore` on the `pull_request` trigger, or `needs: eligibility` with an `if` on the relevant eligibility output in `build.yml`. The Conventions check fails a workflow change that adds a job without one. All build jobs check out the current `main` and merge the head of each selected pull request into it with `git merge --no-ff`, so a pull request that no longer merges cleanly must be rebased first. New commits require another manual run for full builds.
+Automatic build and test jobs for pull requests use a file filter. Use `paths` or `paths-ignore` on the `pull_request` trigger, or `needs: eligibility` with an `if` on the relevant eligibility output in `build.yml`. The Conventions check fails a workflow change that adds a job without one. External GitHub Actions in `.github/workflows/` must be pinned to a 40-character lowercase hexadecimal commit SHA with a trailing version comment (`owner/repo@<sha> # vX.Y.Z`); local `./` actions are exempt, and the Conventions check reports unpinned external references as `action-pin`. All build jobs check out the current `main` and merge the head of each selected pull request into it with `git merge --no-ff`, so a pull request that no longer merges cleanly must be rebased first. New commits require another manual run for full builds.
 
 With `--field full=false`, the manual run skips the full builds. The relinker-only matrix then includes Linux and Windows when selected, and other file-gated jobs can still run.
 
@@ -59,6 +59,12 @@ The Conventions check runs automatically for every contributor, including first-
 
 ```
 python3 tools/check_conventions.py
+```
+
+To run commit-message and convention checks automatically on `git commit` and `git push`, enable the versioned Git hooks once per clone:
+
+```
+git config core.hooksPath .githooks
 ```
 
 ## Branches and pull requests

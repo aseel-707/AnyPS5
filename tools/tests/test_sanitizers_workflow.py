@@ -39,7 +39,7 @@ class SanitizersWorkflowTests(unittest.TestCase):
         steps = job_steps()
         build_index = next(index for index, step in enumerate(steps) if "id: build\n" in step)
         libs_index = next(index for index, step in enumerate(steps) if "id: build-libs\n" in step)
-        upload_index = next(index for index, step in enumerate(steps) if "uses: actions/upload-artifact@v7" in step)
+        upload_index = next(index for index, step in enumerate(steps) if "uses: actions/upload-artifact@" in step)
         verify_indices = [
             index for index, step in enumerate(steps)
             if "steps.build.outcome != 'success'" in step and "steps.build-libs.outcome != 'success'" in step
