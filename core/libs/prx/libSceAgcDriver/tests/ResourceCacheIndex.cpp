@@ -233,6 +233,119 @@ void testRebindTexturesInPlace() {
     check(evicted.size() == 1u && evicted[0] == eRebindRelease, "new Texture ID release must evict rebound entry");
 }
 
+void testBulkRebindTextures() {
+    ResourceCache cache;
+    auto sKeepDirect = StorageTexture::CreateForTest(true);
+    auto sDropAll = StorageTexture::CreateForTest(true);
+    auto sDropOneOfTwo = StorageTexture::CreateForTest(true);
+    auto sSwapA = StorageTexture::CreateForTest(true);
+    auto sSwapB = StorageTexture::CreateForTest(true);
+    auto sFresh = StorageTexture::CreateForTest(true);
+
+    auto tKeepDirect = Texture::CreateForTest(sKeepDirect);
+    auto tDropAll = Texture::CreateForTest(sDropAll);
+    auto tDropOneOfTwo = Texture::CreateForTest(sDropOneOfTwo);
+    auto tSwapA = Texture::CreateForTest(sSwapA);
+    auto tSwapB = Texture::CreateForTest(sSwapB);
+    auto tFresh = Texture::CreateForTest(sFresh);
+    auto tPlain = Texture::CreateForTest(nullptr);
+
+    std::vector<std::shared_ptr<Texture>> initialTextures = {
+        tKeepDirect,
+        tDropAll,
+        tDropAll,
+        tDropOneOfTwo,
+        tDropOneOfTwo,
+        tSwapA,
+        tSwapB,
+    };
+    auto entry = ShaderResources::CreateForTest(256u, initialTextures, {sKeepDirect});
+    cache.Insert(makeKey(35u, 0u), entry);
+
+    const std::array<ResourceCache::TextureRebind, 6> rebinds{{
+        {tSwapB->Id(), sSwapB.get(), tSwapA->Id(), sSwapA.get()},
+        {tDropAll->Id(), sDropAll.get(), tPlain->Id(), nullptr},
+        {tKeepDirect->Id(), sKeepDirect.get(), tFresh->Id(), sFresh.get()},
+        {tDropOneOfTwo->Id(), sDropOneOfTwo.get(), tPlain->Id(), nullptr},
+        {tDropAll->Id(), sDropAll.get(), tFresh->Id(), sFresh.get()},
+        {tSwapA->Id(), sSwapA.get(), tSwapB->Id(), sSwapB.get()},
+    }};
+    cache.RebindTextures(entry.get(), rebinds);
+
+    std::vector<std::shared_ptr<ShaderResources>> evicted;
+    cache.RemoveImage(sDropAll.get(), &evicted);
+    check(evicted.empty() && cache.Find(makeKey(35u, 0u)) == entry, "fully replaced StorageSource must not evict entry");
+
+    tDropAll->MarkReleased();
+    ResourceCache::NoteReleasedTexture(tDropAll->Id());
+    cache.Insert(makeKey(35u, 1u), ShaderResources::CreateForTest(0u), &evicted);
+    check(evicted.empty() && cache.Find(makeKey(35u, 0u)) == entry, "fully replaced Texture ID must not evict entry");
+
+    tKeepDirect->MarkReleased();
+    ResourceCache::NoteReleasedTexture(tKeepDirect->Id());
+    cache.Insert(makeKey(35u, 2u), ShaderResources::CreateForTest(0u), &evicted);
+    check(evicted.empty() && cache.Find(makeKey(35u, 0u)) == entry, "replaced tKeepDirect ID must not evict entry");
+
+    cache.RemoveImage(sSwapA.get(), &evicted);
+    check(evicted.size() == 1u && evicted[0] == entry, "net-zero swapped StorageSource must stay indexed");
+
+    evicted.clear();
+    auto tKeepDirect2 = Texture::CreateForTest(sKeepDirect);
+    auto entryDirect = ShaderResources::CreateForTest(128u, {tKeepDirect2}, {sKeepDirect});
+    cache.Insert(makeKey(35u, 3u), entryDirect);
+    const std::array<ResourceCache::TextureRebind, 1> rebindDirect{{
+        {tKeepDirect2->Id(), sKeepDirect.get(), tPlain->Id(), nullptr},
+    }};
+    cache.RebindTextures(entryDirect.get(), rebindDirect);
+    cache.RemoveImage(sKeepDirect.get(), &evicted);
+    check(evicted.size() == 1u && evicted[0] == entryDirect, "direct storageTextures reference must survive bulk rebind");
+
+    evicted.clear();
+    auto entryPartial = ShaderResources::CreateForTest(128u, {tDropOneOfTwo, tDropOneOfTwo}, {});
+    cache.Insert(makeKey(35u, 4u), entryPartial);
+    const std::array<ResourceCache::TextureRebind, 1> rebindPartial{{
+        {tDropOneOfTwo->Id(), sDropOneOfTwo.get(), tFresh->Id(), sFresh.get()},
+    }};
+    cache.RebindTextures(entryPartial.get(), rebindPartial);
+    cache.RemoveImage(sDropOneOfTwo.get(), &evicted);
+    check(evicted.size() == 1u && evicted[0] == entryPartial, "remaining duplicate StorageSource must stay indexed after bulk rebind");
+
+    evicted.clear();
+    auto entryFresh = ShaderResources::CreateForTest(128u, {tPlain}, {});
+    cache.Insert(makeKey(35u, 5u), entryFresh);
+    const std::array<ResourceCache::TextureRebind, 1> rebindFresh{{
+        {tPlain->Id(), nullptr, tFresh->Id(), sFresh.get()},
+    }};
+    cache.RebindTextures(entryFresh.get(), rebindFresh);
+    cache.RemoveImage(sFresh.get(), &evicted);
+    check(evicted.size() == 1u && evicted[0] == entryFresh, "newly added StorageSource in bulk rebind must evict entry");
+}
+
+void testReleaseQueueFullScanFallback() {
+    static_assert(noexcept(ResourceCache::NoteReleasedTexture(0u)), "NoteReleasedTexture must be noexcept");
+    ResourceCache cache;
+    auto tVictim = Texture::CreateForTest(nullptr);
+    auto tSurvivor = Texture::CreateForTest(nullptr);
+
+    auto eVictim = ShaderResources::CreateForTest(64u, {tVictim}, {});
+    auto eSurvivor = ShaderResources::CreateForTest(32u, {tSurvivor}, {});
+    cache.Insert(makeKey(36u, 0u), eVictim);
+    cache.Insert(makeKey(36u, 1u), eSurvivor);
+
+    tVictim->MarkReleased();
+    ResourceCache::NoteReleasedTexture(tVictim->Id());
+    for (std::uint64_t i = 0; i < 65600u; ++i) {
+        ResourceCache::NoteReleasedTexture(0x8000000000000000ull + i);
+    }
+
+    std::vector<std::shared_ptr<ShaderResources>> evicted;
+    auto eNew = ShaderResources::CreateForTest(16u, {tSurvivor}, {});
+    cache.Insert(makeKey(36u, 2u), eNew, &evicted);
+    check(evicted.size() == 1u && evicted[0] == eVictim, "full-scan fallback must evict released texture entry");
+    check(cache.Find(makeKey(36u, 1u)) == eSurvivor && cache.Find(makeKey(36u, 2u)) == eNew, "full-scan fallback must keep surviving entries");
+    check(cache.TableElements() == 48u, "table elements must reflect full-scan eviction");
+}
+
 void testConcurrentReleaseAndAccess() {
     ResourceCache cache;
     std::atomic<bool> stop{false};
@@ -321,6 +434,8 @@ int main() {
     testStorageImageReverseIndexAndBatch();
     testReleasedTexturesQueueAndDrain();
     testRebindTexturesInPlace();
+    testBulkRebindTextures();
+    testReleaseQueueFullScanFallback();
     testConcurrentReleaseAndAccess();
     testSublinearScaling();
     std::puts("resource cache index tests passed");

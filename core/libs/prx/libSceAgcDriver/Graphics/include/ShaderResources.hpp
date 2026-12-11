@@ -915,7 +915,7 @@ public:
         const StorageTexture* newStorageSource = nullptr;
     };
     void RebindTextures(const ShaderResources* object, std::span<const TextureRebind> rebinds);
-    static void NoteReleasedTexture(std::uint64_t textureId);
+    static void NoteReleasedTexture(std::uint64_t textureId) noexcept;
     // Moves the entry to the front of the LRU (a recipe hit uses its template without Find, and a
     // hot template must not age out under the recipes that depend on it); false when no entry.
     bool Touch(const Key& key);

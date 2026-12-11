@@ -4805,7 +4805,11 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         textures[i] = std::move(texture);
         depthCopyTextures.erase(std::remove(depthCopyTextures.begin(), depthCopyTextures.end(), i), depthCopyTextures.end());
         if (textures[i]->IsDepthCopy() || textures[i]->HasReuseLookup()) depthCopyTextures.insert(std::lower_bound(depthCopyTextures.begin(), depthCopyTextures.end(), i), i);
-        const auto first = std::lower_bound(indexImagePositions.begin(), indexImagePositions.end(), i, [](const ImagePosition& entry, std::size_t texture) { return entry.texture < texture; });
+    }
+    if (!rebinds.empty()) SharedResourceCache().RebindTextures(this, rebinds);
+    for (const auto& [i, texture] : replaced) {
+        static_cast<void>(texture);
+        const auto first = std::lower_bound(indexImagePositions.begin(), indexImagePositions.end(), i, [](const ImagePosition& entry, std::size_t target) { return entry.texture < target; });
         for (auto entry = first; entry != indexImagePositions.end() && entry->texture == i; ++entry) {
             const auto& current = textures[i];
             const auto view = entry->table ? (textureFirstLayer[i] ? current->FirstLayerView() : current->View()) : textureSrgb[i] ? current->SrgbView(textureFirstLayer[i], textureBaseLevel[i]) : textureBaseLevel[i] ? current->BaseLevelView() : textureFirstLayer[i] ? current->FirstLayerView() : current->View();
@@ -4814,7 +4818,6 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         rebound = true;
         countIndex(IndexRebound);
     }
-    if (!rebinds.empty()) SharedResourceCache().RebindTextures(this, rebinds);
     const auto& log = lookupLog();
     for (const auto i : elements) {
         const auto found = std::find_if(log.rbegin(), log.rend(), [&](const LookupRecord& record) { return record.object == textures[i].get(); });
@@ -5656,7 +5659,33 @@ void ResourceCache::noteMiss(const Key& key) {
     }
 }
 
-void ResourceCache::NoteReleasedTexture(std::uint64_t textureId) {
+namespace {
+
+void reserveEvicted(std::vector<std::shared_ptr<ShaderResources>>* evicted, std::size_t extra) {
+    if (evicted == nullptr || extra == 0u) return;
+    if (evicted->capacity() - evicted->size() >= extra) return;
+    const auto needed = evicted->size() + extra;
+    const auto grown = evicted->capacity() > (std::numeric_limits<std::size_t>::max() / 2u) ? needed : std::max<std::size_t>(2u * evicted->capacity(), 16u);
+    evicted->reserve(std::max(needed, grown));
+}
+
+template <typename T>
+std::vector<std::pair<T, std::int64_t>> compactDeltas(std::vector<std::pair<T, std::int64_t>>& raw) {
+    std::vector<std::pair<T, std::int64_t>> result;
+    if (raw.empty()) return result;
+    std::sort(raw.begin(), raw.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+    result.reserve(raw.size());
+    for (const auto& [key, delta] : raw) {
+        if (!result.empty() && result.back().first == key) result.back().second += delta;
+        else result.emplace_back(key, delta);
+    }
+    result.erase(std::remove_if(result.begin(), result.end(), [](const auto& item) { return item.second == 0; }), result.end());
+    return result;
+}
+
+}
+
+void ResourceCache::NoteReleasedTexture(std::uint64_t textureId) noexcept {
     if (textureId == 0u) return;
     auto& queue = ReleasedTextures();
     std::lock_guard lock(queue.mutex);
@@ -5665,7 +5694,12 @@ void ResourceCache::NoteReleasedTexture(std::uint64_t textureId) {
             queue.ids.clear();
             queue.fullScan = true;
         } else {
-            queue.ids.push_back(textureId);
+            try {
+                queue.ids.push_back(textureId);
+            } catch (...) {
+                queue.ids.clear();
+                queue.fullScan = true;
+            }
         }
     }
     queue.any.store(true, std::memory_order_release);
@@ -5719,6 +5753,7 @@ void ResourceCache::indexEntry(Entry& entry) {
 }
 
 void ResourceCache::evictEntry(std::list<Entry>::iterator it, std::vector<std::shared_ptr<ShaderResources>>* evicted) {
+    reserveEvicted(evicted, 1u);
     Entry& entry = *it;
     totalTableElements -= entry.tableElements;
     if (entry.inBindless) {
@@ -5757,8 +5792,13 @@ void ResourceCache::Insert(const Key& key, std::shared_ptr<ShaderResources> reso
     entries.emplace_front(Entry{key, std::move(resources)});
     const auto inserted = entries.begin();
     inserted->self = inserted;
-    index.emplace(key, inserted);
-    indexEntry(*inserted);
+    try {
+        index.emplace(key, inserted);
+        indexEntry(*inserted);
+    } catch (...) {
+        evictEntry(inserted, nullptr);
+        throw;
+    }
     if (capacity == 0) {
         const char* value = std::getenv("APS5_RESOURCE_CACHE_ENTRIES");
         const auto parsed = value ? std::strtoull(value, nullptr, 10) : 0ull;
@@ -5806,6 +5846,7 @@ void ResourceCache::removeImage(const StorageTexture* image, std::vector<std::sh
     if (image == nullptr) return;
     const auto found = byStorageImage.find(image);
     if (found == byStorageImage.end()) return;
+    reserveEvicted(evicted, found->second.size());
     auto bucket = std::move(found->second);
     byStorageImage.erase(found);
     for (Entry* entry : bucket) evictEntry(entry->self, evicted);
@@ -5822,20 +5863,29 @@ void ResourceCache::dropReleasedTextures(std::vector<std::shared_ptr<ShaderResou
         fullScan = std::exchange(queue.fullScan, false);
         queue.any.store(false, std::memory_order_release);
     }
-    if (fullScan) {
-        for (auto it = entries.begin(); it != entries.end();) {
-            const auto next = std::next(it);
-            if (it->resources->HoldsReleasedTexture()) evictEntry(it, evicted);
-            it = next;
+    try {
+        if (fullScan) {
+            for (auto it = entries.begin(); it != entries.end();) {
+                const auto next = std::next(it);
+                if (it->resources->HoldsReleasedTexture()) evictEntry(it, evicted);
+                it = next;
+            }
+            return;
         }
-        return;
-    }
-    for (const auto id : released) {
-        const auto found = byTextureId.find(id);
-        if (found == byTextureId.end()) continue;
-        auto bucket = std::move(found->second);
-        byTextureId.erase(found);
-        for (Entry* entry : bucket) evictEntry(entry->self, evicted);
+        for (const auto id : released) {
+            const auto found = byTextureId.find(id);
+            if (found == byTextureId.end()) continue;
+            reserveEvicted(evicted, found->second.size());
+            auto bucket = std::move(found->second);
+            byTextureId.erase(found);
+            for (Entry* entry : bucket) evictEntry(entry->self, evicted);
+        }
+    } catch (...) {
+        std::lock_guard lock(queue.mutex);
+        queue.ids.clear();
+        queue.fullScan = true;
+        queue.any.store(true, std::memory_order_release);
+        throw;
     }
 }
 
@@ -5844,36 +5894,95 @@ void ResourceCache::RebindTextures(const ShaderResources* object, std::span<cons
     std::lock_guard lock(mutex);
     const auto found = byObject.find(object);
     if (found == byObject.end()) return;
-    const auto removeRef = [](auto& refs, auto& reverseMap, auto key, Entry* entry) {
-        const auto it = std::lower_bound(refs.begin(), refs.end(), key, [](const auto& item, const auto& target) { return item.first < target; });
-        if (it == refs.end() || it->first != key) return;
-        if (--it->second != 0u) return;
-        refs.erase(it);
-        if (const auto bucket = reverseMap.find(key); bucket != reverseMap.end()) {
-            bucket->second.erase(entry);
-            if (bucket->second.empty()) reverseMap.erase(bucket);
+    std::vector<std::pair<std::uint64_t, std::int64_t>> rawTextureDeltas;
+    std::vector<std::pair<const StorageTexture*, std::int64_t>> rawStorageDeltas;
+    rawTextureDeltas.reserve(rebinds.size() * 2u);
+    rawStorageDeltas.reserve(rebinds.size() * 2u);
+    for (const auto& rebind : rebinds) {
+        if (rebind.oldTextureId != rebind.newTextureId) {
+            if (rebind.oldTextureId != 0u) rawTextureDeltas.emplace_back(rebind.oldTextureId, -1);
+            if (rebind.newTextureId != 0u) rawTextureDeltas.emplace_back(rebind.newTextureId, 1);
         }
-    };
-    const auto addRef = [](auto& refs, auto& reverseMap, auto key, Entry* entry) {
-        const auto it = std::lower_bound(refs.begin(), refs.end(), key, [](const auto& item, const auto& target) { return item.first < target; });
-        if (it != refs.end() && it->first == key) {
-            ++it->second;
-            return;
+        if (rebind.oldStorageSource != rebind.newStorageSource) {
+            if (rebind.oldStorageSource != nullptr) rawStorageDeltas.emplace_back(rebind.oldStorageSource, -1);
+            if (rebind.newStorageSource != nullptr) rawStorageDeltas.emplace_back(rebind.newStorageSource, 1);
         }
-        refs.insert(it, {key, 1u});
-        reverseMap[key].insert(entry);
+    }
+    const auto textureDeltas = compactDeltas(rawTextureDeltas);
+    const auto storageDeltas = compactDeltas(rawStorageDeltas);
+    if (textureDeltas.empty() && storageDeltas.empty()) return;
+    const auto applyDeltas = [](auto& refs, const auto& deltas, auto& reverseMap, Entry* entry) {
+        if (deltas.empty()) return;
+        using KeyType = typename std::decay_t<decltype(refs)>::value_type::first_type;
+        std::vector<std::pair<KeyType, std::uint32_t>> merged;
+        merged.reserve(refs.size() + deltas.size());
+        std::vector<KeyType> added;
+        std::vector<KeyType> removed;
+        std::size_t refIndex = 0u;
+        std::size_t deltaIndex = 0u;
+        while (refIndex < refs.size() && deltaIndex < deltas.size()) {
+            const auto& [refKey, refCount] = refs[refIndex];
+            const auto& [deltaKey, delta] = deltas[deltaIndex];
+            if (refKey < deltaKey) {
+                merged.emplace_back(refKey, refCount);
+                ++refIndex;
+            } else if (deltaKey < refKey) {
+                if (delta > 0) {
+                    merged.emplace_back(deltaKey, static_cast<std::uint32_t>(delta));
+                    added.push_back(deltaKey);
+                }
+                ++deltaIndex;
+            } else {
+                const std::int64_t nextCount = static_cast<std::int64_t>(refCount) + delta;
+                if (nextCount > 0) {
+                    merged.emplace_back(refKey, static_cast<std::uint32_t>(nextCount));
+                } else {
+                    removed.push_back(refKey);
+                }
+                ++refIndex;
+                ++deltaIndex;
+            }
+        }
+        while (refIndex < refs.size()) {
+            merged.push_back(refs[refIndex++]);
+        }
+        while (deltaIndex < deltas.size()) {
+            const auto& [deltaKey, delta] = deltas[deltaIndex++];
+            if (delta > 0) {
+                merged.emplace_back(deltaKey, static_cast<std::uint32_t>(delta));
+                added.push_back(deltaKey);
+            }
+        }
+        std::size_t inserted = 0u;
+        try {
+            for (; inserted < added.size(); ++inserted) {
+                reverseMap[added[inserted]].insert(entry);
+            }
+        } catch (...) {
+            for (std::size_t i = 0u; i < inserted; ++i) {
+                if (const auto bucket = reverseMap.find(added[i]); bucket != reverseMap.end()) {
+                    bucket->second.erase(entry);
+                    if (bucket->second.empty()) reverseMap.erase(bucket);
+                }
+            }
+            if (inserted < added.size()) {
+                if (const auto bucket = reverseMap.find(added[inserted]); bucket != reverseMap.end() && bucket->second.empty()) {
+                    reverseMap.erase(bucket);
+                }
+            }
+            throw;
+        }
+        refs.swap(merged);
+        for (const auto& key : removed) {
+            if (const auto bucket = reverseMap.find(key); bucket != reverseMap.end()) {
+                bucket->second.erase(entry);
+                if (bucket->second.empty()) reverseMap.erase(bucket);
+            }
+        }
     };
     for (Entry* entry : found->second) {
-        for (const auto& rebind : rebinds) {
-            if (rebind.oldTextureId != rebind.newTextureId) {
-                if (rebind.oldTextureId != 0u) removeRef(entry->textureIds, byTextureId, rebind.oldTextureId, entry);
-                if (rebind.newTextureId != 0u) addRef(entry->textureIds, byTextureId, rebind.newTextureId, entry);
-            }
-            if (rebind.oldStorageSource != rebind.newStorageSource) {
-                if (rebind.oldStorageSource != nullptr) removeRef(entry->storageImages, byStorageImage, rebind.oldStorageSource, entry);
-                if (rebind.newStorageSource != nullptr) addRef(entry->storageImages, byStorageImage, rebind.newStorageSource, entry);
-            }
-        }
+        applyDeltas(entry->textureIds, textureDeltas, byTextureId, entry);
+        applyDeltas(entry->storageImages, storageDeltas, byStorageImage, entry);
     }
 }
 
