@@ -81,11 +81,13 @@ jobs:
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Check that every test executable is registered with ctest
         run: python3 tools/check_test_registration.py build
-      - name: Build, keeping on after a target fails so its tests report as not run
+      - id: build
+        name: Build, keeping on after a target fails so its tests report as not run
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         continue-on-error: true
         run: cmake --build build -- -k 0
-      - if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+      - id: build-libs
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         continue-on-error: true
         run: cmake --build build --target libs -- -k 0
       - name: Run every test under ASan and UBSan
@@ -110,3 +112,16 @@ jobs:
             build/ctest.log
             build/ctest.xml
           if-no-files-found: ignore
+      - name: Fail if a sanitizer build step failed
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' && (steps.build.outcome != 'success' || steps.build-libs.outcome != 'success') }}
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          BUILD_LIBS_OUTCOME: ${{ steps.build-libs.outcome }}
+        run: |
+          if [ "$BUILD_OUTCOME" != "success" ]; then
+            echo "Default build step did not succeed (outcome: $BUILD_OUTCOME)" >&2
+          fi
+          if [ "$BUILD_LIBS_OUTCOME" != "success" ]; then
+            echo "Libs build step did not succeed (outcome: $BUILD_LIBS_OUTCOME)" >&2
+          fi
+          exit 1
