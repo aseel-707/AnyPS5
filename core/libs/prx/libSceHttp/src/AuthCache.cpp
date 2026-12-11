@@ -180,6 +180,10 @@ int ImportHttpAuthCache(int contextId, const void* buffer, std::size_t size) {
     }
     std::lock_guard lock(g_authCacheMutex);
     if (!IsHttpContext(contextId)) return ERROR_INVALID_ID;
-    g_authCaches[contextId].entries = std::move(entries);
+    try {
+        g_authCaches[contextId].entries = std::move(entries);
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUT_OF_MEMORY;
+    }
     return 0;
 }

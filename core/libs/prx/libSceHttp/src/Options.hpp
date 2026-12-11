@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +19,15 @@ enum class HttpObjectKind {
     Template,
     Connection,
     Request,
+};
+
+using HttpRequestHeaderStorage = std::vector<std::pair<std::string, std::string>>;
+
+struct HttpRequestHeadersSnapshot {
+    std::shared_ptr<const HttpRequestHeaderStorage> storage;
+    std::vector<HttpRequestHeader> headers;
+    std::uint32_t headerCount = 0;
+    std::uint64_t contentLength = 0;
 };
 
 struct HttpOptions {
@@ -37,6 +47,7 @@ struct HttpOptions {
     std::string proxyHost;
     std::uint64_t contentLength = 0;
     std::deque<std::pair<std::string, std::string>> requestHeaders;
+    std::shared_ptr<const HttpRequestHeaderStorage> exportedHeaders;
 };
 
 void AddHttpContext(int contextId);
@@ -60,6 +71,6 @@ bool SetHttpEpollBinding(int id, HttpEpollHandle epoll, void* argument);
 bool AddHttpRequestHeaderEntry(int id, std::string name, std::string value, bool append);
 bool RemoveHttpRequestHeaderEntry(int id, std::string_view name);
 bool SetHttpRequestContentLengthValue(int id, std::uint64_t contentLength);
-bool GetHttpRequestHeadersSnapshot(int requestId, std::vector<HttpRequestHeader>& headers, std::uint64_t& contentLength);
+bool GetHttpRequestHeadersSnapshot(int requestId, bool includeHeaders, std::uint32_t headerCapacity, bool checkContentLength, std::size_t contentLengthCapacity, HttpRequestHeadersSnapshot& snapshot);
 
 #endif

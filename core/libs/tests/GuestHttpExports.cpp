@@ -131,15 +131,20 @@ void CheckRawHeadersAndGetAll() {
     Require(std::strcmp(headers[4].name, "X-Pair") == 0 && std::strcmp(headers[4].value, "pair-val") == 0, "pair header");
 
     Require(sceHttpRemoveRequestHeader(req, "x-pair") == 0, "remove header case-insensitive");
+    Require(sceHttpAddRequestHeaderRaw(req, "x-custom: after-snapshot", 0) == 0, "overwrite header after snapshot");
     Require(sceHttpSetRequestContentLength(req, 9999999) == 0, "update content length");
     Require(sceHttpRequestGetAllHeaders(req, nullptr, &headerCount, nullptr, &clSize) == 0, "requery after remove");
-    Require(headerCount == 4 && clSize == 8, "updated count and cl size");
+    Require(headerCount == 3 && clSize == 8, "updated count and cl size");
+    Require(std::strcmp(headers[2].name, "x-custom") == 0 && std::strcmp(headers[2].value, "replaced") == 0, "previous snapshot pointer stays valid after overwrite");
+    Require(std::strcmp(headers[4].name, "X-Pair") == 0 && std::strcmp(headers[4].value, "pair-val") == 0, "previous snapshot pointer stays valid after removal");
 
     std::uint32_t smallCap = 2;
-    Require(sceHttpRequestGetAllHeaders(req, headers.data(), &smallCap, nullptr, nullptr) == OutOfSize && smallCap == 4, "short header buffer");
+    Require(sceHttpRequestGetAllHeaders(req, headers.data(), &smallCap, nullptr, nullptr) == OutOfSize && smallCap == 3, "short header buffer");
+    Require(std::strcmp(headers[4].value, "pair-val") == 0, "short buffer error preserves previous snapshot");
     std::size_t smallClCap = 3;
-    cap = 4;
+    cap = 3;
     Require(sceHttpRequestGetAllHeaders(req, headers.data(), &cap, clBuf, &smallClCap) == OutOfSize && smallClCap == 8, "short content length buffer");
+    Require(std::strcmp(headers[4].value, "pair-val") == 0, "short content length error preserves previous snapshot");
 
     Require(sceHttpAddRequestHeaderRaw(req, nullptr, 0) == InvalidValue, "null raw header");
     Require(sceHttpAddRequestHeaderRaw(req, "NoColon", 0) == InvalidValue, "missing colon");

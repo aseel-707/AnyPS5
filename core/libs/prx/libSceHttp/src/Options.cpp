@@ -74,6 +74,7 @@ void AddHttpConnection(int id, int parentId) {
     HttpOptions options = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
     options.kind = HttpObjectKind::Connection;
     options.contentLength = 0;
+    options.exportedHeaders.reset();
     g_objectOptions[id] = std::move(options);
 }
 
@@ -83,6 +84,7 @@ void AddHttpRequest(int id, int parentId, std::uint64_t contentLength) {
     HttpOptions options = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
     options.kind = HttpObjectKind::Request;
     options.contentLength = contentLength;
+    options.exportedHeaders.reset();
     g_objectOptions[id] = std::move(options);
 }
 
@@ -199,16 +201,23 @@ bool SetHttpRequestContentLengthValue(int id, std::uint64_t contentLength) {
     return true;
 }
 
-bool GetHttpRequestHeadersSnapshot(int requestId, std::vector<HttpRequestHeader>& headers, std::uint64_t& contentLength) {
+bool GetHttpRequestHeadersSnapshot(int requestId, bool includeHeaders, std::uint32_t headerCapacity, bool checkContentLength, std::size_t contentLengthCapacity, HttpRequestHeadersSnapshot& snapshot) {
     std::lock_guard lock(g_optionsMutex);
     const auto found = g_objectOptions.find(requestId);
     if (found == g_objectOptions.end() || found->second.kind != HttpObjectKind::Request) return false;
-    headers.clear();
-    headers.reserve(found->second.requestHeaders.size());
-    for (const auto& entry : found->second.requestHeaders) {
-        headers.push_back(HttpRequestHeader{entry.first.c_str(), entry.second.c_str()});
+    snapshot.storage.reset();
+    snapshot.headers.clear();
+    snapshot.headerCount = static_cast<std::uint32_t>(found->second.requestHeaders.size());
+    snapshot.contentLength = found->second.contentLength;
+    if (!includeHeaders || headerCapacity < snapshot.headerCount || snapshot.headerCount == 0) return true;
+    if (checkContentLength && contentLengthCapacity < std::to_string(snapshot.contentLength).size() + 1) return true;
+    auto storage = std::make_shared<HttpRequestHeaderStorage>(found->second.requestHeaders.begin(), found->second.requestHeaders.end());
+    snapshot.headers.reserve(storage->size());
+    for (const auto& entry : *storage) {
+        snapshot.headers.push_back(HttpRequestHeader{entry.first.c_str(), entry.second.c_str()});
     }
-    contentLength = found->second.contentLength;
+    found->second.exportedHeaders = storage;
+    snapshot.storage = std::move(storage);
     return true;
 }
 

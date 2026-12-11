@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -878,9 +879,7 @@ int APS5_VABI sceHttpSetPolicyOption(int id, int policy) {
 }
 
 int APS5_VABI sceHttpRequestGetAllHeaders(int requestId, HttpRequestHeader* headers, std::uint32_t* headerCount, char* contentLength, std::size_t* contentLengthSize) {
-    std::vector<HttpRequestHeader> snapshot;
-    std::uint64_t storedContentLength = 0;
-    if (!GetHttpRequestHeadersSnapshot(requestId, snapshot, storedContentLength)) return ERROR_INVALID_ID;
+    if (!IsHttpRequest(requestId)) return ERROR_INVALID_ID;
     if (!headerCount) return ERROR_INVALID_VALUE;
     if (contentLength && !contentLengthSize) return ERROR_INVALID_VALUE;
 
@@ -889,17 +888,25 @@ int APS5_VABI sceHttpRequestGetAllHeaders(int requestId, HttpRequestHeader* head
     std::size_t contentLengthCapacity = 0;
     if (contentLength && !HttpGuest::Load(contentLengthSize, contentLengthCapacity)) return ERROR_INVALID_VALUE;
 
-    const auto actualCount = static_cast<std::uint32_t>(snapshot.size());
-    const std::string contentLengthText = std::to_string(storedContentLength);
+    HttpRequestHeadersSnapshot snapshot;
+    try {
+        if (!GetHttpRequestHeadersSnapshot(requestId, headers != nullptr, headerCapacity, contentLength != nullptr, contentLengthCapacity, snapshot)) {
+            return ERROR_INVALID_ID;
+        }
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUT_OF_MEMORY;
+    }
+
+    const std::string contentLengthText = std::to_string(snapshot.contentLength);
     const std::size_t contentLengthRequired = contentLengthText.size() + 1;
 
-    if (!HttpGuest::Store(headerCount, actualCount)) return ERROR_INVALID_VALUE;
+    if (!HttpGuest::Store(headerCount, snapshot.headerCount)) return ERROR_INVALID_VALUE;
     if (contentLengthSize && !HttpGuest::Store(contentLengthSize, contentLengthRequired)) return ERROR_INVALID_VALUE;
 
-    if (headers && headerCapacity < actualCount) return ERROR_OUT_OF_SIZE;
+    if (headers && headerCapacity < snapshot.headerCount) return ERROR_OUT_OF_SIZE;
     if (contentLength && contentLengthCapacity < contentLengthRequired) return ERROR_OUT_OF_SIZE;
 
-    if (headers && !snapshot.empty() && !HttpGuest::CopyOut(headers, snapshot.data(), snapshot.size() * sizeof(HttpRequestHeader))) {
+    if (headers && !snapshot.headers.empty() && !HttpGuest::CopyOut(headers, snapshot.headers.data(), snapshot.headers.size() * sizeof(HttpRequestHeader))) {
         return ERROR_INVALID_VALUE;
     }
     if (contentLength && !HttpGuest::CopyOut(contentLength, contentLengthText.c_str(), contentLengthRequired)) {
