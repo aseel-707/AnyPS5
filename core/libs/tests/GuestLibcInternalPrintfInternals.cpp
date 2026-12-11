@@ -1,0 +1,587 @@
+#include "prx/libSceLibcInternal/include/RuntimeInternals.hpp"
+#include "prx/libc/include/GuestLongDouble.hpp"
+#include <array>
+#include <cerrno>
+#include <climits>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <string>
+
+namespace {
+
+constexpr unsigned short FlagSpace = 0x01;
+constexpr unsigned short FlagPlus = 0x02;
+constexpr unsigned short FlagMinus = 0x04;
+constexpr unsigned short FlagHash = 0x08;
+constexpr unsigned short FlagZero = 0x10;
+
+void Check(bool condition, const char* message, int line) {
+    if (condition) return;
+    std::fprintf(stderr, "printf internals test failed at line %d: %s\n", line, message);
+    std::abort();
+}
+
+#define Require(cond, msg) Check((cond), (msg), __LINE__)
+
+template <typename TFunc>
+bool ThrowsPreservingErrno(TFunc&& fn) {
+    errno = 73;
+    try {
+        fn();
+    } catch (const std::exception&) {
+        Require(errno == 73, "errno was not preserved on fault");
+        return true;
+    }
+    return false;
+}
+
+struct CaptureSink {
+    std::string text;
+    int failAfter = -1;
+    int calls = 0;
+};
+
+void* APS5_VABI CaptureCallback(void* arg, const char* data, std::size_t count) {
+    auto* sink = static_cast<CaptureSink*>(arg);
+    ++sink->calls;
+    if (sink->failAfter >= 0 && sink->calls > sink->failAfter) {
+        return nullptr;
+    }
+    sink->text.append(data, count);
+    return sink;
+}
+
+std::string AssembleState(const DinkumPrintfState& state, const char* ac) {
+    CaptureSink sink{};
+    DinkumPrintfState copy = state;
+    copy.pfn = CaptureCallback;
+    copy.arg = &sink;
+    copy.nchar = 0;
+    const int rc = _Puttxt_nid_postfix(&copy, ac);
+    Require(rc == 0, "AssembleState _Puttxt failed");
+    Require(copy.nchar == static_cast<int>(sink.text.size()), "AssembleState nchar mismatch");
+    return sink.text;
+}
+
+int APS5_VABI CallPrintf(CaptureSink* sink, int secure, const char* fmt, ...) {
+#ifdef _WIN32
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, fmt);
+#else
+    std::va_list args;
+    va_start(args, fmt);
+#endif
+    const int result = _Printf_nid_postfix(CaptureCallback, sink, fmt, reinterpret_cast<VaList*>(args), secure);
+#ifdef _WIN32
+    __builtin_sysv_va_end(args);
+#else
+    va_end(args);
+#endif
+    return result;
+}
+
+void APS5_VABI CallPutfld(DinkumPrintfState* state, char code, char* ac, ...) {
+#ifdef _WIN32
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, ac);
+#else
+    std::va_list args;
+    va_start(args, ac);
+#endif
+    _Putfld_nid_postfix(state, reinterpret_cast<VaList*>(args), code, ac);
+#ifdef _WIN32
+    __builtin_sysv_va_end(args);
+#else
+    va_end(args);
+#endif
+}
+
+void TestLitob() {
+    {
+        std::array<char, 64> buf{};
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.v.li = 123456;
+        st.prec = -1;
+        _Litob_nid_postfix(&st, 'd');
+        Require(st.n1 == 6 && std::string(buf.data(), 6) == "123456", "_Litob decimal positive");
+        Require(st.nz0 == 0, "_Litob decimal nz0");
+    }
+    {
+        std::array<char, 64> buf{};
+        buf[0] = '-';
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.n0 = 1;
+        st.v.li = LLONG_MIN;
+        st.prec = -1;
+        _Litob_nid_postfix(&st, 'd');
+        Require(std::string(buf.data(), static_cast<std::size_t>(st.n0 + st.n1)) == "-9223372036854775808", "_Litob LLONG_MIN");
+    }
+    {
+        std::array<char, 64> buf{};
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.v.li = static_cast<long long>(0xdeadbeefULL);
+        st.prec = -1;
+        _Litob_nid_postfix(&st, 'x');
+        Require(std::string(buf.data(), static_cast<std::size_t>(st.n1)) == "deadbeef", "_Litob lower hex");
+    }
+    {
+        std::array<char, 64> buf{};
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.v.li = static_cast<long long>(0xCAFEBABEULL);
+        st.prec = -1;
+        _Litob_nid_postfix(&st, 'X');
+        Require(std::string(buf.data(), static_cast<std::size_t>(st.n1)) == "CAFEBABE", "_Litob upper hex");
+    }
+    {
+        std::array<char, 64> buf{};
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.v.li = 0755;
+        st.prec = -1;
+        _Litob_nid_postfix(&st, 'o');
+        Require(std::string(buf.data(), static_cast<std::size_t>(st.n1)) == "755", "_Litob octal");
+    }
+    {
+        std::array<char, 64> buf{};
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.v.li = 0;
+        st.prec = 0;
+        _Litob_nid_postfix(&st, 'd');
+        Require(st.n1 == 0 && st.nz0 == 0, "_Litob zero with precision 0");
+    }
+    {
+        std::array<char, 64> buf{};
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.v.li = 42;
+        st.prec = 5;
+        _Litob_nid_postfix(&st, 'u');
+        Require(st.n1 == 2 && st.nz0 == 3, "_Litob precision zero padding");
+        Require(AssembleState(st, buf.data()) == "00042", "_Litob precision assembled");
+    }
+    {
+        std::array<char, 64> buf{};
+        buf[0] = '+';
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.n0 = 1;
+        st.v.li = 42;
+        st.prec = -1;
+        st.width = 6;
+        st.flags = FlagZero;
+        _Litob_nid_postfix(&st, 'd');
+        Require(st.nz0 == 3, "_Litob width zero padding");
+        Require(AssembleState(st, buf.data()) == "+00042", "_Litob width zero assembled");
+    }
+    {
+        std::array<char, 64> buf{};
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.v.li = 42;
+        st.prec = -1;
+        st.width = 6;
+        st.flags = FlagZero | FlagMinus;
+        _Litob_nid_postfix(&st, 'd');
+        Require(st.nz0 == 0, "_Litob left align suppresses zero padding");
+        Require(AssembleState(st, buf.data()) == "42    ", "_Litob left align assembled");
+    }
+}
+
+void TestGenld() {
+    {
+        std::array<char, 64> buf{};
+        std::memcpy(buf.data(), "12345", 5);
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = 4;
+        _Genld_nid_postfix(&st, 'f', buf.data(), 5, 1);
+        Require(AssembleState(st, buf.data()) == "12.3450", "_Genld fixed interior point");
+    }
+    {
+        std::array<char, 64> buf{};
+        std::memcpy(buf.data(), "123", 3);
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = 5;
+        _Genld_nid_postfix(&st, 'f', buf.data(), 3, -3);
+        Require(AssembleState(st, buf.data()) == "0.00123", "_Genld fixed negative exponent");
+    }
+    {
+        std::array<char, 64> buf{};
+        std::memcpy(buf.data(), "123", 3);
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = 2;
+        _Genld_nid_postfix(&st, 'f', buf.data(), 3, 4);
+        Require(AssembleState(st, buf.data()) == "12300.00", "_Genld fixed large positive exponent");
+    }
+    {
+        std::array<char, 64> buf{};
+        std::memcpy(buf.data(), "1234", 4);
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = 5;
+        _Genld_nid_postfix(&st, 'e', buf.data(), 4, 5);
+        Require(AssembleState(st, buf.data()) == "1.23400e+05", "_Genld scientific lowercase");
+    }
+    {
+        std::array<char, 64> buf{};
+        std::memcpy(buf.data(), "1234", 4);
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = 3;
+        _Genld_nid_postfix(&st, 'E', buf.data(), 4, -12);
+        Require(AssembleState(st, buf.data()) == "1.234E-12", "_Genld scientific uppercase negative exp");
+    }
+    {
+        std::array<char, 64> buf{};
+        std::memcpy(buf.data(), "12000", 5);
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = 5;
+        _Genld_nid_postfix(&st, 'g', buf.data(), 5, 1);
+        Require(AssembleState(st, buf.data()) == "12", "_Genld g strips trailing zeros");
+    }
+    {
+        std::array<char, 64> buf{};
+        std::memcpy(buf.data(), "12000", 5);
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = 5;
+        st.flags = FlagHash;
+        _Genld_nid_postfix(&st, 'g', buf.data(), 5, 1);
+        Require(AssembleState(st, buf.data()) == "12.000", "_Genld #g preserves trailing zeros");
+    }
+    {
+        std::array<char, 64> buf{};
+        std::memcpy(buf.data(), "5", 1);
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = 4;
+        _Genld_nid_postfix(&st, 'G', buf.data(), 1, -5);
+        Require(AssembleState(st, buf.data()) == "5E-05", "_Genld G threshold below -4 uses exponent");
+    }
+}
+
+void TestLdtob() {
+    const auto formatLd = [](long double val, char code, int prec, unsigned short flags = 0, int width = 0, char sign = '\0') {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.s = buf.data();
+        st.prec = prec;
+        st.flags = flags;
+        st.width = width;
+        if (sign != '\0') {
+            buf[0] = sign;
+            st.n0 = 1;
+        }
+        LibcDetail::GuestLongDoubleStore(st.v.ld, val);
+        _Ldtob_nid_postfix(&st, code);
+        return AssembleState(st, buf.data());
+    };
+
+    Require(formatLd(0.0L, 'f', 2) == "0.00", "_Ldtob 0.00");
+    Require(formatLd(0.0L, 'f', 2, 0, 0, '-') == "-0.00", "_Ldtob -0.00");
+    Require(formatLd(3.14159265L, 'f', 4) == "3.1416", "_Ldtob rounding f");
+    Require(formatLd(9.999L, 'f', 2) == "10.00", "_Ldtob carry-out rounding");
+    Require(formatLd(1234.5L, 'e', 3) == "1.235e+03", "_Ldtob e format");
+    Require(formatLd(1234.5L, 'E', 2) == "1.23E+03", "_Ldtob E format");
+    Require(formatLd(0.000123L, 'g', 4) == "0.000123", "_Ldtob g fixed");
+    Require(formatLd(0.0000123L, 'g', 4) == "1.23e-05", "_Ldtob g scientific");
+    Require(formatLd(1.5L, 'a', -1) == "0x1.8p+0", "_Ldtob hex float 1.5");
+    Require(formatLd(1.5L, 'A', 3) == "0X1.800P+0", "_Ldtob hex float uppercase precision");
+    Require(formatLd(0.0L, 'a', -1) == "0x0p+0", "_Ldtob hex float 0");
+    Require(formatLd(1.75L, 'a', 0) == "0x1p+1", "_Ldtob hex float round carry");
+    Require(formatLd(std::numeric_limits<long double>::quiet_NaN(), 'f', -1) == "nan", "_Ldtob nan");
+    Require(formatLd(std::numeric_limits<long double>::quiet_NaN(), 'F', -1) == "NAN", "_Ldtob NAN");
+    Require(formatLd(std::numeric_limits<long double>::infinity(), 'e', -1) == "inf", "_Ldtob inf");
+    Require(formatLd(std::numeric_limits<long double>::infinity(), 'E', -1, 0, 0, '-') == "-INF", "_Ldtob -INF");
+}
+
+void TestPutfld() {
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.flags = FlagPlus;
+        st.prec = -1;
+        CallPutfld(&st, 'd', buf.data(), 42);
+        Require(AssembleState(st, buf.data()) == "+42", "_Putfld %+d");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.flags = FlagHash;
+        st.prec = -1;
+        CallPutfld(&st, 'x', buf.data(), 0x2au);
+        Require(AssembleState(st, buf.data()) == "0x2a", "_Putfld %#x");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.flags = FlagHash;
+        st.prec = 0;
+        CallPutfld(&st, 'o', buf.data(), 0u);
+        Require(AssembleState(st, buf.data()) == "0", "_Putfld %#.0o with 0");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.flags = FlagHash;
+        st.prec = 4;
+        CallPutfld(&st, 'o', buf.data(), 7u);
+        Require(AssembleState(st, buf.data()) == "0007", "_Putfld %#.4o with 7");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.flags = FlagHash;
+        st.prec = -1;
+        CallPutfld(&st, 'o', buf.data(), 7u);
+        Require(AssembleState(st, buf.data()) == "07", "_Putfld %#o with 7");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.prec = 3;
+        CallPutfld(&st, 's', buf.data(), "abcdef");
+        Require(AssembleState(st, buf.data()) == "abc", "_Putfld %.3s");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.prec = -1;
+        st.nchar = 17;
+        int written = 0;
+        CallPutfld(&st, 'n', buf.data(), &written);
+        Require(written == 17, "_Putfld %n");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.prec = -1;
+        CallPutfld(&st, 'p', buf.data(), reinterpret_cast<void*>(0x1234abcdULL));
+        Require(AssembleState(st, buf.data()) == "1234abcd", "_Putfld %p");
+    }
+}
+
+void TestPutstr() {
+    {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = -1;
+        st.width = 8;
+        const char16_t wide[] = u"hi";
+        Require(_Putstr_nid_postfix(&st, wide) == 0, "_Putstr right pad");
+        Require(sink.text == "      hi" && st.nchar == 8, "_Putstr right pad output");
+    }
+    {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = -1;
+        st.width = 6;
+        st.flags = FlagMinus;
+        const char16_t wide[] = u"ok";
+        Require(_Putstr_nid_postfix(&st, wide) == 0, "_Putstr left pad");
+        Require(sink.text == "ok    " && st.nchar == 6, "_Putstr left pad output");
+    }
+    {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = 4;
+        const char16_t wide[] = {u'A', 0x00E9, 0xD83D, 0xDE00, 0};
+        Require(_Putstr_nid_postfix(&st, wide) == 0, "_Putstr UTF-8 boundary");
+        Require(sink.text == "A\xC3\xA9" && st.nchar == 3, "_Putstr does not split 4-byte surrogate");
+    }
+    {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = -1;
+        Require(_Putstr_nid_postfix(&st, nullptr) == 0, "_Putstr null non-secure");
+        Require(sink.text == "(null)", "_Putstr null text");
+    }
+    {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = -1;
+        st.secure = 1;
+        Require(_Putstr_nid_postfix(&st, nullptr) == -1, "_Putstr null secure fails");
+    }
+    {
+        CaptureSink sink{};
+        sink.failAfter = 0;
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.prec = -1;
+        const char16_t wide[] = u"abc";
+        Require(_Putstr_nid_postfix(&st, wide) == -1, "_Putstr callback failure");
+    }
+}
+
+void TestPuttxt() {
+    {
+        CaptureSink sink{};
+        std::array<char, 32> ac{};
+        std::memcpy(ac.data(), "-1.2e+03", 8);
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.s = ac.data();
+        st.n0 = 1;
+        st.nz0 = 2;
+        st.n1 = 3;
+        st.nz1 = 1;
+        st.n2 = 4;
+        st.nz2 = 0;
+        st.width = 13;
+        Require(_Puttxt_nid_postfix(&st, ac.data()) == 0, "_Puttxt all segments");
+        Require(sink.text == "  -001.20e+03" && st.nchar == 13, "_Puttxt all segments output");
+    }
+    {
+        CaptureSink sink{};
+        sink.failAfter = 1;
+        std::array<char, 16> ac{};
+        std::memcpy(ac.data(), "+99", 3);
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.s = ac.data();
+        st.n0 = 1;
+        st.n1 = 2;
+        Require(_Puttxt_nid_postfix(&st, ac.data()) == -1, "_Puttxt callback failure");
+    }
+}
+
+void TestPrintf() {
+    {
+        CaptureSink sink{};
+        int countAt = 0;
+        const char16_t wide[] = u"W";
+        const int rc = CallPrintf(&sink, 0, "A=%+05d B=%#x C=%.2f D=%*.*s E=%ls F=%% %nG=%lld",
+            7, 0x1au, 2.5, -5, 2, "hello", wide, &countAt, -9000000000LL);
+        Require(rc == static_cast<int>(sink.text.size()), "_Printf return count");
+        Require(sink.text == "A=+0007 B=0x1a C=2.50 D=he    E=W F=% G=-9000000000", "_Printf full format output");
+        Require(countAt == 38, "_Printf %n count");
+    }
+    {
+        CaptureSink sink{};
+        const int rc = CallPrintf(&sink, 0, "a=%a g=%.3g ld=%.2Lf hh=%hhd h=%hu",
+            1.5, 12345.0, 3.25L, static_cast<int>(0x1ff), static_cast<unsigned int>(0x10005u));
+        Require(rc == static_cast<int>(sink.text.size()), "_Printf float and short qualifiers return count");
+        Require(sink.text == "a=0x1.8p+0 g=1.23e+04 ld=3.25 hh=-1 h=5", "_Printf float and short qualifiers output");
+    }
+    {
+        CaptureSink sink{};
+        int dummy = 0;
+        Require(CallPrintf(&sink, 1, "x%n", &dummy) == -1, "_Printf secure rejects %n");
+    }
+    {
+        CaptureSink sink{};
+        const char* nullStr = nullptr;
+        Require(CallPrintf(&sink, 1, "%s", nullStr) == -1, "_Printf secure rejects null %s");
+    }
+    {
+        CaptureSink sink{};
+        sink.failAfter = 0;
+        Require(CallPrintf(&sink, 0, "hello") == -1, "_Printf callback failure");
+    }
+}
+
+void TestFaultGuards() {
+    auto* invalidPtr = reinterpret_cast<void*>(0x10);
+
+    Require(ThrowsPreservingErrno([&] { _Litob_nid_postfix(nullptr, 'd'); }), "_Litob null state");
+    Require(ThrowsPreservingErrno([&] { _Litob_nid_postfix(static_cast<DinkumPrintfState*>(invalidPtr), 'd'); }), "_Litob invalid state");
+    Require(ThrowsPreservingErrno([&] {
+        DinkumPrintfState st{};
+        st.s = static_cast<char*>(invalidPtr);
+        st.v.li = 5;
+        st.prec = -1;
+        _Litob_nid_postfix(&st, 'd');
+    }), "_Litob invalid output buffer");
+
+    Require(ThrowsPreservingErrno([&] { _Genld_nid_postfix(nullptr, 'f', nullptr, 1, 0); }), "_Genld null state");
+    Require(ThrowsPreservingErrno([&] {
+        DinkumPrintfState st{};
+        _Genld_nid_postfix(&st, 'f', static_cast<char*>(invalidPtr), 1, 0);
+    }), "_Genld invalid digit buffer");
+
+    Require(ThrowsPreservingErrno([&] { _Ldtob_nid_postfix(nullptr, 'f'); }), "_Ldtob null state");
+    Require(ThrowsPreservingErrno([&] {
+        DinkumPrintfState st{};
+        st.s = static_cast<char*>(invalidPtr);
+        _Ldtob_nid_postfix(&st, 'f');
+    }), "_Ldtob invalid output buffer");
+
+    Require(ThrowsPreservingErrno([&] { _Putfld_nid_postfix(nullptr, nullptr, 'd', nullptr); }), "_Putfld null state");
+    Require(ThrowsPreservingErrno([&] {
+        DinkumPrintfState st{};
+        std::array<char, 32> ac{};
+        _Putfld_nid_postfix(&st, static_cast<VaList*>(invalidPtr), 'd', ac.data());
+    }), "_Putfld invalid va_list");
+
+    Require(ThrowsPreservingErrno([&] { _Putstr_nid_postfix(nullptr, u"x"); }), "_Putstr null state");
+    Require(ThrowsPreservingErrno([&] {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        _Putstr_nid_postfix(&st, static_cast<const char16_t*>(invalidPtr));
+    }), "_Putstr invalid wide string");
+
+    Require(ThrowsPreservingErrno([&] { _Puttxt_nid_postfix(nullptr, nullptr); }), "_Puttxt null state");
+    Require(ThrowsPreservingErrno([&] {
+        CaptureSink sink{};
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.n1 = 4;
+        st.s = static_cast<char*>(invalidPtr);
+        _Puttxt_nid_postfix(&st, static_cast<const char*>(invalidPtr));
+    }), "_Puttxt invalid segment pointer");
+
+    Require(ThrowsPreservingErrno([&] { _Printf_nid_postfix(nullptr, nullptr, "hi", nullptr, 0); }), "_Printf null callback");
+    Require(ThrowsPreservingErrno([&] {
+        CaptureSink sink{};
+        _Printf_nid_postfix(CaptureCallback, &sink, nullptr, nullptr, 0);
+    }), "_Printf null format");
+    Require(ThrowsPreservingErrno([&] {
+        CaptureSink sink{};
+        _Printf_nid_postfix(CaptureCallback, &sink, static_cast<const char*>(invalidPtr), nullptr, 0);
+    }), "_Printf invalid format");
+}
+
+}
+
+int main() {
+    TestLitob();
+    TestGenld();
+    TestLdtob();
+    TestPutfld();
+    TestPutstr();
+    TestPuttxt();
+    TestPrintf();
+    TestFaultGuards();
+    return 0;
+}
