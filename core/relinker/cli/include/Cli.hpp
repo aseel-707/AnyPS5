@@ -18,6 +18,7 @@ struct Args {
     bool skipSceModule = false;
     bool toIntel = false;
     bool toRosetta = false;
+    bool toRosettaReportHostFeatures = false;
     bool toAvx = false;
     bool frameRedZone = false;
     bool writeRegistry = false;
@@ -43,6 +44,7 @@ struct Args {
     bool verifyOutput = false;
     std::string runPath = "$ORIGIN/libs";
     std::set<std::string> excludedSceModules;
+    std::set<std::string> executableModules;
     std::vector<std::string> moduleDirectories;
     std::vector<std::string> executables;
 };

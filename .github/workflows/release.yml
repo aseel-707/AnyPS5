@@ -67,7 +67,7 @@ jobs:
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs
       - if: matrix.platform == 'windows'
         run: printf '%s\n' 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
-      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
         with:
           key: ${{ matrix.platform }}
           save: false
@@ -115,6 +115,9 @@ jobs:
           path: dist/*
           if-no-files-found: error
           compression-level: 0
+      - name: Check Linux release ABI
+        if: matrix.platform == 'linux'
+        run: python3 tools/check_linux_release_abi.py "dist/prx-linux-$RELEASE_TAG.tar.gz" "dist/prx-linux-unpatched-$RELEASE_TAG.tar.gz"
 
   web:
     name: Build and test web converter
@@ -127,7 +130,7 @@ jobs:
           persist-credentials: false
       - name: Cache emsdk
         id: emsdk-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/emsdk
           key: emsdk-${{ runner.os }}-6.0.12
@@ -181,10 +184,10 @@ jobs:
       - name: Check release files and collect documentation
         shell: bash
         run: |
-          for file in "prx-windows-$RELEASE_TAG.zip" "prx-windows-$RELEASE_TAG.tar.gz" "prx-linux-$RELEASE_TAG.zip" "prx-linux-$RELEASE_TAG.tar.gz" "prx-windows-unpatched-$RELEASE_TAG.zip" "prx-windows-unpatched-$RELEASE_TAG.tar.gz" "prx-linux-unpatched-$RELEASE_TAG.zip" "prx-linux-unpatched-$RELEASE_TAG.tar.gz" "relinker-$RELEASE_TAG.exe" "relinker-$RELEASE_TAG" "web-$RELEASE_TAG.zip"; do
+          for file in "prx-windows-$RELEASE_TAG.zip" "prx-windows-$RELEASE_TAG.tar.gz" "prx-linux-$RELEASE_TAG.zip" "prx-linux-$RELEASE_TAG.tar.gz" "prx-windows-unpatched-$RELEASE_TAG.zip" "prx-windows-unpatched-$RELEASE_TAG.tar.gz" "prx-linux-unpatched-$RELEASE_TAG.zip" "prx-linux-unpatched-$RELEASE_TAG.tar.gz" "relinker-$RELEASE_TAG.exe" "relinker-$RELEASE_TAG.exe.winpthreads-license.txt" "relinker-$RELEASE_TAG" "web-$RELEASE_TAG.zip"; do
             test -s "dist/$file"
           done
-          python tools/package_release.py --docs docs/user --output dist
+          python tools/package_release.py --docs docs/user --output dist --revision "$GITHUB_SHA"
           python tools/package_release.py --platform headers --version "$RELEASE_TAG" --output dist
           test -s "dist/prx-headers-$RELEASE_TAG.zip"
           test -s "dist/prx-headers-$RELEASE_TAG.tar.gz"
