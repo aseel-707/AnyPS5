@@ -12,18 +12,9 @@ import tokenize
 from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nid_names import CPP_TOKEN
+from cpp_lexer import CPP_TOKEN, NON_EOL as NON_NEWLINE, scan_cpp
 from sanitizer_report import cell
 
-NON_NEWLINE = re.compile(r"[^\r\n]")
-_CPP_TRIGGER = re.compile(r'//|/\*|"|\'')
-_RAW_BODY = re.compile(r'"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)"')
-_STRING_BODY = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
-_CHAR_BODY = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
-_CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
-_PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
-_STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
-_RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
 _NEWLINE_RE = re.compile(r"\n")
 READER_TOKENS = {
     "getenv": ("getenv",),
@@ -234,114 +225,10 @@ def source_files(root):
     yield from paths
 
 
-def _blank_preserve_eol(span):
-    if "\n" not in span and "\r" not in span:
-        return " " * len(span)
-    return NON_NEWLINE.sub(" ", span)
-
-
-def _token_before(text, index, floor):
-    scan_start = index
-    while scan_start > floor and text[scan_start - 1] in _PRE_TOKEN_CHARS:
-        scan_start -= 1
-    if scan_start == index:
-        return None, None, index
-    for token in _CODE_TOKEN.finditer(text, scan_start):
-        if token.start() >= index:
-            break
-        if token.end() > index:
-            return token.start(), token.group(), token.end()
-        if token.end() == index:
-            return token.start(), token.group(), index
-    return None, None, index
-
-
-def _scan_cpp(text, blank_raw_char, blank_string, preserve_eol):
-    out = []
-    pos = 0
-    cursor = 0
-    floor = 0
-    no_block_close = False
-    length = len(text)
-    while cursor < length:
-        trigger = _CPP_TRIGGER.search(text, cursor)
-        if trigger is None:
-            break
-        index = trigger.start()
-        token = trigger.group()
-        if token == "//":
-            end = text.find("\n", index + 2)
-            if end == -1:
-                end = length
-            out.append(text[pos:index])
-            span = text[index:end]
-            out.append(_blank_preserve_eol(span) if preserve_eol else " " * (end - index))
-            pos = cursor = floor = end
-        elif token == "/*":
-            if no_block_close:
-                cursor = floor = index + 2
-                continue
-            close = text.find("*/", index + 2)
-            if close == -1:
-                no_block_close = True
-                cursor = floor = index + 2
-                continue
-            end = close + 2
-            out.append(text[pos:index])
-            out.append(_blank_preserve_eol(text[index:end]) if preserve_eol else " " * (end - index))
-            pos = cursor = floor = end
-        elif token == '"':
-            tok_start, tok_text, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            if tok_text in _RAW_PREFIXES:
-                raw_match = _RAW_BODY.match(text, index)
-                if raw_match is not None:
-                    end = raw_match.end()
-                    if blank_raw_char:
-                        out.append(text[pos:tok_start])
-                        out.append(_blank_preserve_eol(text[tok_start:end]) if preserve_eol else " " * (end - tok_start))
-                        pos = end
-                    cursor = floor = end
-                    continue
-            str_match = _STRING_BODY.match(text, index)
-            if str_match is not None:
-                start = tok_start if tok_text in _STRING_PREFIXES else index
-                end = str_match.end()
-                if blank_string:
-                    out.append(text[pos:start])
-                    out.append(_blank_preserve_eol(text[start:end]) if preserve_eol else " " * (end - start))
-                    pos = end
-                cursor = floor = end
-            else:
-                cursor = floor = index + 1
-        else:
-            tok_start, tok_text, tok_end = _token_before(text, index, floor)
-            if tok_end > index:
-                cursor = floor = tok_end
-                continue
-            char_match = _CHAR_BODY.match(text, index)
-            if char_match is not None:
-                start = tok_start if tok_text in _STRING_PREFIXES else index
-                end = char_match.end()
-                if blank_raw_char:
-                    out.append(text[pos:start])
-                    out.append(_blank_preserve_eol(text[start:end]) if preserve_eol else " " * (end - start))
-                    pos = end
-                cursor = floor = end
-            else:
-                cursor = floor = index + 1
-    if not out:
-        return text
-    out.append(text[pos:])
-    return "".join(out)
-
-
 def cpp_reads(text):
     if "//" not in text and "/*" not in text and 'R"' not in text and "'" not in text:
         return text
-    return _scan_cpp(text, blank_raw_char=True, blank_string=False, preserve_eol=True)
+    return scan_cpp(text, blank_strings=False, blank_raw=True, blank_chars=True, preserve_eol=True)
 
 
 def python_reads(text):
@@ -358,7 +245,7 @@ def python_reads(text):
 def _blank_non_code(text):
     if '"' not in text and "'" not in text and "//" not in text and "/*" not in text:
         return text
-    return _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=False)
+    return scan_cpp(text, blank_strings=True, blank_raw=True, blank_chars=True, keep_newlines=False)
 
 
 class _NamedRead:
@@ -511,7 +398,7 @@ def computed_reads(text, prefixes=PREFIXES):
     readers = list(reader.finditer(text))
     if not readers:
         return []
-    code = _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=True)
+    code = scan_cpp(text, preserve_eol=True)
     loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"), _statement_end(code, match.end()))
              for match in loop.finditer(text)]
     names, wildcards = {}, {}
@@ -550,7 +437,7 @@ def literal_start(prefixes=PREFIXES):
 def uncommented(text):
     if "//" not in text and "/*" not in text:
         return text
-    return _scan_cpp(text, blank_raw_char=False, blank_string=False, preserve_eol=False)
+    return scan_cpp(text, blank_strings=False, blank_raw=False, blank_chars=False, keep_newlines=False)
 
 
 @functools.lru_cache(maxsize=None)
