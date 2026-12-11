@@ -1,5 +1,6 @@
 #include "prx/libfreetype/include/Gzip.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_GZIP_H
@@ -122,7 +123,10 @@ std::int32_t APS5_VABI FT_Gzip_Uncompress_nid_postfix(FreeType::GuestMemoryRec* 
     if (!GuestCopyIn_nid_no_patch(&requestedLength, outputLength, sizeof(requestedLength))) GuestFault_nid_no_patch(__func__);
     if (requestedLength > std::numeric_limits<FT_ULong>::max() || inputLength > std::numeric_limits<FT_ULong>::max()) return FT_Err_Invalid_Argument;
     if (!ReadCallback(memory, &FreeType::GuestMemoryRec::alloc)) GuestFault_nid_no_patch(__func__);
-    if (input && requestedLength > 0 && !GuestWritable_nid_no_patch(output, static_cast<std::size_t>(requestedLength))) GuestFault_nid_no_patch(__func__);
+    if (input && requestedLength > 0) {
+        const GuestArena::HostWrite outputWrite(output, static_cast<std::size_t>(requestedLength));
+        if (!outputWrite.Open() || !GuestWritable_nid_no_patch(output, static_cast<std::size_t>(requestedLength))) GuestFault_nid_no_patch(__func__);
+    }
     std::vector<std::uint8_t> hostInput;
     std::vector<std::uint8_t> hostOutput;
     try {
