@@ -75,7 +75,7 @@ std::u16string toUtf16(const std::string& text) {
 
 }
 
-WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports, const std::set<std::string>& executableModules, const WindowsTlsLayout& tlsLayout) const {
+WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports, const std::set<std::string>& executableModules, const WindowsTlsLayout& tlsLayout) const {
     if (!imports.empty() && libraries.empty())
         throw Domain::RelinkerException("ELF imports have no DT_NEEDED libraries");
     const auto path = normalizeRunPath(runPath);
@@ -757,7 +757,6 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
 
     std::vector<std::size_t> unresolvedBranches;
     bool anyUnresolvable = false;
-    std::vector<std::size_t> lazyUnresolvedImports;
     std::vector<std::size_t> tlsResolverAddresses;
     for (std::size_t index = 0; index < imports.size(); ++index) {
         if (!guestModules.empty() && platformTlsResolvers[index] && imports[index].Name == "vNe1w4diLCs") {
@@ -811,19 +810,6 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
             }
             code.Rip({0xe9}, writeWeak);
             code.PatchBranch(weakDone, code.GetRva());
-            continue;
-        }
-        if (lazyBinding && imports[index].Lazy && !imports[index].TlsOffset) {
-            lazyUnresolvedImports.push_back(index);
-            const auto skipGotWrite = code.Branch({0xe9});
-            patchResolved();
-            if (imports[index].Addend != 0) {
-                code.Emit({0x48, 0xba});
-                code.U64(imports[index].Addend);
-                code.Emit({0x48, 0x01, 0xd0});
-            }
-            writeImport(imports[index]);
-            code.PatchBranch(skipGotWrite, code.GetRva());
             continue;
         }
         captureLastError();
@@ -967,14 +953,6 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     code.Emit({0xc3});
     const auto tlsResolver = guestStartup.EmitTlsResolver(code);
     for (const auto offset : tlsResolverAddresses) code.PatchBranch(offset, tlsResolver);
-
-    for (const auto index : lazyUnresolvedImports) {
-        const auto stubRva = code.GetRva();
-        code.Emit({0x48, 0x83, 0xe4, 0xf0, 0x48, 0x83, 0xec, 0x40});
-        writeString(errorRvas.at(3 + index), true);
-        raise(0xc0000139u);
-        result.LazyStubs.push_back({imports[index].TargetRva, stubRva});
-    }
 
     Io::WriteU32(data, functionTable - dataRva, result.Code.Rva);
     Io::WriteU32(data, functionTable - dataRva + 4, guestEntryStart.value_or(functionEnd));

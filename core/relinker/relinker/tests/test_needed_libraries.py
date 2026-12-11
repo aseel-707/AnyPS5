@@ -47,7 +47,7 @@ def dependency_names(relinker, work):
     for index, name in enumerate(names):
         source = work / f"dependency-{index}.elf"
         source.write_bytes(executable_needing(name))
-        for target, flags in enumerate(([], ["--lazy-binding"], ["--windows"], ["--macos"])):
+        for target, flags in enumerate(([], ["--windows"], ["--macos"])):
             output = work / f"dependency-{index}-{target}.out"
             result = subprocess.run([str(relinker), "--skip-sce-module", *flags, str(source), str(output)],
                                     capture_output=True, timeout=20)
@@ -63,7 +63,7 @@ def dependency_names(relinker, work):
 def string_table_without_leading_nul(relinker, work):
     source = work / "leading-name.elf"
     source.write_bytes(executable_needing("Party.prx", b""))
-    for target, flags in enumerate(([], ["--lazy-binding"], ["--windows"], ["--macos"])):
+    for target, flags in enumerate(([], ["--windows"], ["--macos"])):
         output = work / f"leading-name-{target}.out"
         result = subprocess.run([str(relinker), "--skip-sce-module", *flags, str(source), str(output)],
                                 capture_output=True, timeout=20)
@@ -88,7 +88,7 @@ def slash_dependency(relinker, work):
 
 
 def unprovided_slash_dependency(relinker, work):
-    targets = (([], "Unsupported dependency path"), (["--lazy-binding"], "Unsupported dependency path"),
+    targets = (([], "Unsupported dependency path"),
                (["--linux-fixed-base", "0x10000000"], "Unsupported dependency path"),
                (["--windows"], "Invalid DT_NEEDED library"), (["--macos"], "Unsupported dependency path"))
     for index, name in enumerate(("dir/Party.prx", "../Party.prx", "/tmp/Party.prx")):

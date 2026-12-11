@@ -2001,7 +2001,7 @@ void linuxPlacement() {
     const auto converted = Codegen::MakeAmd64OnlyConverter()->Convert(source, {headers[0]});
     require(converted.Trampolines.size() == 1 && converted.Bytes == source, "Linux fixture conversion produced unexpected results");
     auto patcher = linuxPatcher();
-    const auto output = patcher.Patch(converted.Bytes, headers, {}, 0, "$ORIGIN/libs", true, false, converted.Trampolines);
+    const auto output = patcher.Patch(converted.Bytes, headers, {}, 0, "$ORIGIN/libs", false, converted.Trampolines);
     require(output[0x202] == 0xE9 && output[0x207] == 0x90, "Linux site was not replaced by a jump");
     const auto target = 0x1002 + 5 + static_cast<std::int64_t>(read<std::int32_t>(output, 0x203));
     require(target % 16 == 0 && target > 0x2100, "Linux stub is misaligned or inside the original image");
@@ -2012,7 +2012,7 @@ void linuxPlacement() {
     require(actualBody == expectedBody, "Linux stub body or return branch is wrong");
     auto altered = converted.Bytes;
     altered[0x205] = 0xDC;
-    requireFailure([&] { (void)patcher.Patch(altered, headers, {}, 0, "$ORIGIN/libs", true, false, converted.Trampolines); }, "Changed Linux site bytes were accepted");
+    requireFailure([&] { (void)patcher.Patch(altered, headers, {}, 0, "$ORIGIN/libs", false, converted.Trampolines); }, "Changed Linux site bytes were accepted");
 }
 
 void linuxRipRelativePlacement() {
@@ -2023,7 +2023,7 @@ void linuxRipRelativePlacement() {
     const auto converted = Codegen::MakeAmd64OnlyConverter()->Convert(source, {headers[0]});
     require(converted.Trampolines.size() == 1 && converted.Trampolines[0].Relocations.size() == 1, "RIP-relative Linux fixture was not lowered with a relocation");
     auto patcher = linuxPatcher();
-    const auto output = patcher.Patch(converted.Bytes, headers, {}, 0, "$ORIGIN/libs", true, false, converted.Trampolines);
+    const auto output = patcher.Patch(converted.Bytes, headers, {}, 0, "$ORIGIN/libs", false, converted.Trampolines);
     require(output[0x200] == 0xE9, "RIP-relative Linux site was not replaced by a jump");
     const auto stub = 0x1000 + 5 + static_cast<std::int64_t>(read<std::int32_t>(output, 0x201));
     const auto& relocation = converted.Trampolines[0].Relocations[0];
@@ -2052,7 +2052,7 @@ void linuxStackSynthesis() {
         auto elf = elfFixture({0xC3});
         write<std::uint16_t>(elf, 56, slots);
         auto patcher = linuxPatcher();
-        return patcher.Patch(std::move(elf), std::move(headers), {}, 0, "$ORIGIN/libs", true, false, {});
+        return patcher.Patch(std::move(elf), std::move(headers), {}, 0, "$ORIGIN/libs", false, {});
     };
     const Domain::ProgramHeader inputStack{Elfpatcher::PT_GNU_STACK, 6, 0, 0, 0, 0, 0x20000, 16};
     const std::vector<std::array<std::uint64_t, 8>> synthetic = {{Elfpatcher::PT_GNU_STACK, 6, 0, 0, 0, 0, 0, 16}};
