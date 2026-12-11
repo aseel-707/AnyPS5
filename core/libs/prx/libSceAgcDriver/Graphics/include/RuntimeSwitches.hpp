@@ -37,6 +37,8 @@ enum class RuntimeSwitch : std::size_t {
     PassStaging,
     NoPendingWriteBlocks,
     VerifyPendingWriteBlocks,
+    NoQueuedWriteBlocks,
+    VerifyQueuedWriteBlocks,
     NoSnapshotDigest,
     Count,
 };
