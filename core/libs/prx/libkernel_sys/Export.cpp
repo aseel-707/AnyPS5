@@ -419,6 +419,9 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         const auto relative = canonicalDestination.lexically_relative(canonicalSource);
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
+    if (!sameFile || fs::is_symlink(sourceStatus) || fs::is_symlink(destinationStatus)) {
+        if (const int symlinkError = ValidateRenameSymlinks_nid_no_patch(source, destination)) return symlinkError;
+    }
 #ifdef _WIN32
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
@@ -431,10 +434,6 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         if (!fs::remove(destination, error)) return error ? FilesystemError(error) : GuestEio;
     }
 #endif
-
-    if (!sameFile) {
-        if (const int symlinkError = ValidateRenameSymlinks_nid_no_patch(source, destination)) return symlinkError;
-    }
 
     error.clear();
     fs::rename(source, destination, error);

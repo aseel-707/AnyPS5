@@ -29,6 +29,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <winioctl.h>
 #include <io.h>
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
@@ -340,10 +341,61 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
     if (attributes == INVALID_FILE_ATTRIBUTES) return true;
     if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return true;
     const auto read = std::filesystem::read_symlink(queryPath, error);
-    if (error) return true;
-    target = StripVerbatimPrefix(read);
-    isSymlink = true;
-    return true;
+    if (!error) {
+        target = StripVerbatimPrefix(read);
+        isSymlink = true;
+        return true;
+    }
+    const HANDLE handle = CreateFileW(queryPath.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    FILE_ATTRIBUTE_TAG_INFO tagInfo{};
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo))) {
+        CloseHandle(handle);
+        return false;
+    }
+    if ((tagInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || !IsReparseTagNameSurrogate(tagInfo.ReparseTag)) {
+        CloseHandle(handle);
+        return true;
+    }
+    if (tagInfo.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+        std::array<std::byte, MAXIMUM_REPARSE_DATA_BUFFER_SIZE> data{};
+        DWORD size = 0;
+        const BOOL ok = DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0, data.data(), static_cast<DWORD>(data.size()), &size, nullptr);
+        CloseHandle(handle);
+        if (!ok) return false;
+        struct MountPointHeader {
+            ULONG tag;
+            USHORT dataLength;
+            USHORT reserved;
+            USHORT substituteNameOffset;
+            USHORT substituteNameLength;
+            USHORT printNameOffset;
+            USHORT printNameLength;
+        } header{};
+        if (size < sizeof(header)) return false;
+        std::memcpy(&header, data.data(), sizeof(header));
+        if (header.tag != IO_REPARSE_TAG_MOUNT_POINT) return false;
+        const auto extractName = [&](USHORT offset, USHORT length, std::wstring& out) {
+            const std::size_t begin = sizeof(header) + offset;
+            if (length == 0 || length % sizeof(wchar_t) != 0 || begin + length > size) return false;
+            out.resize(length / sizeof(wchar_t));
+            std::memcpy(out.data(), data.data() + begin, length);
+            if (out.starts_with(LR"(\??\)") || out.starts_with(LR"(\\?\)")) out.erase(0, 4);
+            return !out.empty();
+        };
+        std::wstring junctionTarget;
+        if (!extractName(header.printNameOffset, header.printNameLength, junctionTarget) &&
+            !extractName(header.substituteNameOffset, header.substituteNameLength, junctionTarget)) {
+            return false;
+        }
+        target = StripVerbatimPrefix(std::filesystem::path(std::move(junctionTarget)));
+        isSymlink = true;
+        return true;
+    }
+    CloseHandle(handle);
+    return false;
 #else
     const auto status = std::filesystem::symlink_status(path, error);
     if (error) return true;
@@ -360,7 +412,8 @@ std::error_code CheckContainedUnderRoots(
     const std::filesystem::path& rawBase,
     const std::filesystem::path& candidate,
     const std::vector<std::filesystem::path>& allowedRoots,
-    const std::optional<std::pair<std::filesystem::path, std::filesystem::path>>& remappedPrefix = std::nullopt) {
+    const std::optional<std::pair<std::filesystem::path, std::filesystem::path>>& remappedPrefix = std::nullopt,
+    bool followFinal = true) {
     const RestoreErrno restore;
     constexpr unsigned MaxSymlinkHops = 40;
     const auto strippedCandidate = StripVerbatimPrefix(candidate);
@@ -394,6 +447,7 @@ std::error_code CheckContainedUnderRoots(
         if (part == "..") {
             if (current.has_relative_path()) current = current.parent_path();
             if (IsWithinAnyRoot(current, allowedRoots)) enteredAllowedRoot = true;
+            else if (enteredAllowedRoot) return std::make_error_code(std::errc::permission_denied);
             continue;
         }
         current /= part;
@@ -411,6 +465,7 @@ std::error_code CheckContainedUnderRoots(
         if (!ReadSymlinkEntry(probePath, target, isSymlink)) return std::make_error_code(std::errc::permission_denied);
         if (!isSymlink) continue;
         if (enteredAllowedRoot && !insideNow) return std::make_error_code(std::errc::permission_denied);
+        if (!followFinal && pending.empty() && !hasTrailingSeparator) break;
         if (++hops > MaxSymlinkHops) {
             if (enteredAllowedRoot && insideNow) {
                 if (pending.empty() && !hasTrailingSeparator) return {};
@@ -1118,9 +1173,9 @@ extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) 
     return ResolveLocked(path, false, false);
 }
 
-extern "C" int VerifyHostPathContained_nid_no_patch(const std::filesystem::path& base, const std::filesystem::path& candidate) {
+extern "C" int VerifyHostPathContained_nid_no_patch(const std::filesystem::path& base, const std::filesystem::path& candidate, bool followFinal) {
     const auto allowedRoots = AllowedRootsForHostPath(base);
-    const auto error = CheckContainedUnderRoots(base, candidate, allowedRoots);
+    const auto error = CheckContainedUnderRoots(base, candidate, allowedRoots, std::nullopt, followFinal);
     return error ? FilesystemError(error) : 0;
 }
 
@@ -1150,7 +1205,7 @@ extern "C" int ValidateRenameSymlinks_nid_no_patch(const std::filesystem::path& 
     if (statusError || !std::filesystem::is_directory(status)) return 0;
     const std::pair<std::filesystem::path, std::filesystem::path> remap{normalizedDest, normalizedSource};
     std::error_code iterError;
-    std::filesystem::recursive_directory_iterator it(source, std::filesystem::directory_options::skip_permission_denied, iterError), end;
+    std::filesystem::recursive_directory_iterator it(source, std::filesystem::directory_options::none, iterError), end;
     for (; !iterError && it != end; it.increment(iterError)) {
         std::filesystem::path entryTarget;
         bool entryIsSymlink = false;
@@ -1166,6 +1221,7 @@ extern "C" int ValidateRenameSymlinks_nid_no_patch(const std::filesystem::path& 
         const auto checkError = CheckContainedUnderRoots(futureParent, futureTarget, allowedRoots, remap);
         if (checkError) return FilesystemError(checkError);
     }
+    if (iterError) return FilesystemError(iterError);
     return 0;
 }
 

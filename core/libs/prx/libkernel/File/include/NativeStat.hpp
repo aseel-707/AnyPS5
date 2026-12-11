@@ -11,6 +11,9 @@ bool TryFillFileStat(const std::filesystem::path& nativePath, FileStat* sb);
 void FillFileStat(int nativeDescriptor, FileStat* sb);
 bool FillFileStatFromDescriptor(int fd, FileStat* sb);
 bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb);
+#ifndef _WIN32
+bool FillLinkStatAt(int dirFd, const char* name, FileStat* sb);
+#endif
 
 }
 

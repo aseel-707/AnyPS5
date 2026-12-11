@@ -3,6 +3,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel_sys/libkernel_sys.hpp"
+#include "SceTypes.hpp"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,9 @@
 #include <string>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 extern "C" int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode);
@@ -23,6 +27,7 @@ extern "C" int APS5_VABI symlinkat_nid_postfix(const char* target, int directory
 extern "C" int APS5_VABI rename_nid_postfix(const char* from, const char* to);
 extern "C" int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const char* to);
 extern "C" int APS5_VABI openat_nid_postfix(int fd, const char* path, int flags, ...);
+extern "C" int APS5_VABI fstatat_nid_postfix(int fd, const char* path, FileStat* sb, int flag);
 
 static int Error() {
     return *__error_nid_postfix();
@@ -122,7 +127,45 @@ int main() {
     Require(openat_nid_postfix(rootFd, "host_escape/canary_openat.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
     Require(!std::filesystem::exists(work / "canary_open.txt"));
     Require(!std::filesystem::exists(work / "canary_openat.txt"));
+    constexpr int GuestAtSymlinkNofollow = 0x0200;
+    FileStat linkStat{};
+    Require(fstatat_nid_postfix(rootFd, "host_escape", &linkStat, GuestAtSymlinkNofollow) == 0);
+    Require((linkStat.st_mode & 0170000) == 0120000);
+    Require(fstatat_nid_postfix(rootFd, "host_escape", &linkStat, 0) == -1 && Error() == 13);
+    Require(fstatat_nid_postfix(rootFd, "host_escape/child", &linkStat, GuestAtSymlinkNofollow) == -1 && Error() == 13);
     RemoveSymlink(sandbox / "host_escape");
+
+    std::filesystem::create_directories(work / "level1" / "other");
+    Require(VerifyHostPathContained_nid_no_patch(sandbox, sandbox / ".." / "other" / ".." / "sandbox" / "ok" / "dir" / "file.txt") == 13);
+    Require(openat_nid_postfix(rootFd, "../other/../sandbox/ok/dir/file.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    Require(fstatat_nid_postfix(rootFd, "../other/../sandbox/ok/dir/file.txt", &linkStat, 0) == -1 && Error() == 13);
+
+    std::filesystem::create_directories(sandbox / "eq" / "sub");
+    {
+        std::ofstream file(sandbox / "eq" / "target.txt");
+        file << "eq";
+    }
+    Require(symlink_nid_postfix("../../eq/target.txt", "/eq/sub/src_link") == 0);
+    Require(symlink_nid_postfix("eq/target.txt", "/dst_link") == 0);
+    Require(std::filesystem::equivalent(sandbox / "eq" / "sub" / "src_link", sandbox / "dst_link"));
+    Require(rename_nid_postfix("/eq/sub/src_link", "/dst_link") == -1 && Error() == 13);
+    Require(renameat_nid_postfix(rootFd, "eq/sub/src_link", rootFd, "dst_link") == -1 && Error() == 13);
+    Require(std::filesystem::is_symlink(sandbox / "eq" / "sub" / "src_link"));
+    RemoveSymlink(sandbox / "eq" / "sub" / "src_link");
+    RemoveSymlink(sandbox / "dst_link");
+
+#ifndef _WIN32
+    if (::geteuid() != 0) {
+        std::filesystem::create_directories(sandbox / "locked" / "deep" / "hidden");
+        Require(symlink_nid_postfix("../../..", "/locked/deep/hidden/esc") == 0);
+        Require(::chmod((sandbox / "locked" / "deep" / "hidden").c_str(), 0) == 0);
+        Require(rename_nid_postfix("/locked/deep", "/deep_moved") == -1 && Error() == 13);
+        Require(renameat_nid_postfix(rootFd, "locked/deep", rootFd, "deep_moved") == -1 && Error() == 13);
+        Require(!std::filesystem::exists(sandbox / "deep_moved"));
+        Require(::chmod((sandbox / "locked" / "deep" / "hidden").c_str(), 0700) == 0);
+        RemoveSymlink(sandbox / "locked" / "deep" / "hidden" / "esc");
+    }
+#endif
 
     AddPathAlias_nid_no_patch("/savedata0", aliasRoot.string().c_str());
     Require(symlink_nid_postfix("../inside.txt", "/savedata0/sub/ok") == 0);
