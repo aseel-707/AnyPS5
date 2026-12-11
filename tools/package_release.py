@@ -1,5 +1,6 @@
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -321,6 +322,50 @@ def package_web(build, output, version, revision):
         asset.replace(destination)
 
 
+def write_checksums(output):
+    if not output.is_dir():
+        raise RuntimeError(f"Release output is not a directory: {output}")
+    destination = output / "SHA256SUMS"
+    if os.path.lexists(destination):
+        info = destination.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise RuntimeError(f"Release checksum destination is a symbolic link: {destination}")
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError(f"Release checksum destination is not a file: {destination}")
+        if os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+            raise RuntimeError(f"Release checksum destination is read-only: {destination}")
+    files = []
+    for entry in output.iterdir():
+        if entry.name == "SHA256SUMS" or entry.name.startswith("."):
+            continue
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise RuntimeError(f"Release output contains symbolic link: {entry}")
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if info.st_size == 0:
+            raise RuntimeError(f"Empty release file: {entry}")
+        if "\n" in entry.name or "\r" in entry.name:
+            raise RuntimeError(f"Unsupported release filename: {entry.name!r}")
+        files.append(entry)
+    if not files:
+        raise RuntimeError(f"No release files found in {output}")
+    files.sort(key=lambda entry: entry.name.encode("utf-8"))
+    lines = []
+    for entry in files:
+        digest = hashlib.sha256()
+        with entry.open("rb") as content:
+            while chunk := content.read(65536):
+                digest.update(chunk)
+        lines.append(f"{digest.hexdigest()}  {entry.name}\n")
+    manifest = "".join(lines).encode("utf-8")
+    with tempfile.TemporaryDirectory(prefix=".checksums-", dir=output) as temporary:
+        staged = Path(temporary) / "SHA256SUMS"
+        with staged.open("wb") as handle:
+            handle.write(manifest)
+        staged.replace(destination)
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -332,11 +377,16 @@ def main(argv=None):
     parser.add_argument("--version")
     parser.add_argument("--revision")
     parser.add_argument("--docs", type=Path)
+    parser.add_argument("--checksums", action="store_true")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
         output = resolve_release_path(args.output)
-        if args.docs is not None:
+        if args.checksums:
+            if args.docs is not None or args.platform is not None or args.build is not None or args.version is not None or args.revision is not None:
+                parser.error("--checksums cannot be combined with --docs, --platform, --build, --version or --revision")
+            write_checksums(output)
+        elif args.docs is not None:
             if args.platform is not None or args.build is not None or args.version is not None or args.revision is not None:
                 parser.error("--docs cannot be combined with --platform, --build, --version or --revision")
             collect_docs(resolve_release_path(args.docs), output)
@@ -346,7 +396,7 @@ def main(argv=None):
             package_headers.package(ROOT, output, args.version)
         else:
             if args.platform is None or args.build is None or args.version is None:
-                parser.error("--platform, --build and --version are required when --docs is not specified")
+                parser.error("--platform, --build and --version are required when neither --docs nor --checksums is specified")
             build = resolve_release_path(args.build)
             if args.platform == "web":
                 if args.revision is None:

@@ -2629,5 +2629,133 @@ class NativeAuxiliaryRuntimesTests(unittest.TestCase):
             self.runtimes("plan9")
 
 
+class ReleaseChecksumsTests(unittest.TestCase):
+    def test_checksums_format_and_posix_byte_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            files = {
+                "b_1.bin": b"underscore",
+                "a.bin": b"alpha",
+                "B.bin": b"upper",
+                "b.bin": b"dot",
+                "b-1.bin": b"hyphen",
+            }
+            for name, data in files.items():
+                (output / name).write_bytes(data)
+            package_release.write_checksums(output)
+            raw = (output / "SHA256SUMS").read_bytes()
+            self.assertNotIn(b"\r", raw)
+            expected_order = ["B.bin", "a.bin", "b-1.bin", "b.bin", "b_1.bin"]
+            expected_lines = [f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in expected_order]
+            self.assertEqual(raw, "".join(expected_lines).encode("utf-8"))
+            sha256sum = shutil.which("sha256sum")
+            if sha256sum:
+                verified = subprocess.run([sha256sum, "-c", "SHA256SUMS"], cwd=output, capture_output=True, text=True)
+                self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
+    def test_checksums_excludes_existing_manifest_and_hidden_entries_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "relinker-v1").write_bytes(b"binary")
+            (output / "prx-linux-v1.tar.gz").write_bytes(b"archive")
+            (output / ".hidden-temp").write_bytes(b"ignored")
+            hidden_dir = output / ".release-staging"
+            hidden_dir.mkdir()
+            (hidden_dir / "nested").write_bytes(b"ignored nested")
+            (output / "SHA256SUMS").write_bytes(b"stale manifest\n")
+            package_release.write_checksums(output)
+            first = (output / "SHA256SUMS").read_bytes()
+            text = first.decode("utf-8")
+            self.assertNotIn("SHA256SUMS", text)
+            self.assertNotIn(".hidden-temp", text)
+            self.assertNotIn(".release-staging", text)
+            self.assertEqual(len(text.splitlines()), 2)
+            package_release.write_checksums(output)
+            self.assertEqual((output / "SHA256SUMS").read_bytes(), first)
+
+    def test_checksums_atomic_promotion_preserves_previous_manifest_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "asset.bin").write_bytes(b"payload")
+            manifest = output / "SHA256SUMS"
+            manifest.write_bytes(b"previous manifest\n")
+            real_replace = Path.replace
+
+            def failing_replace(source, target):
+                if target == manifest:
+                    raise OSError("injected rename failure")
+                return real_replace(source, target)
+
+            with patch.object(Path, "replace", failing_replace), self.assertRaisesRegex(OSError, "injected rename failure"):
+                package_release.write_checksums(output)
+            self.assertEqual(manifest.read_bytes(), b"previous manifest\n")
+            self.assertEqual(list(output.glob(".checksums-*")), [])
+
+    def test_checksums_rejects_symlinks_empty_files_and_invalid_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "not a directory"):
+                package_release.write_checksums(root / "missing")
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            (empty_dir / ".hidden").write_bytes(b"ignored")
+            with self.assertRaisesRegex(RuntimeError, "No release files"):
+                package_release.write_checksums(empty_dir)
+
+            with_empty = root / "with-empty"
+            with_empty.mkdir()
+            (with_empty / "ok.bin").write_bytes(b"data")
+            (with_empty / "zero.bin").write_bytes(b"")
+            (with_empty / "SHA256SUMS").write_bytes(b"keep\n")
+            with self.assertRaisesRegex(RuntimeError, "Empty release file"):
+                package_release.write_checksums(with_empty)
+            self.assertEqual((with_empty / "SHA256SUMS").read_bytes(), b"keep\n")
+
+            dir_dest = root / "dir-dest"
+            dir_dest.mkdir()
+            (dir_dest / "ok.bin").write_bytes(b"data")
+            (dir_dest / "SHA256SUMS").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "not a file"):
+                package_release.write_checksums(dir_dest)
+
+            with_link = root / "with-link"
+            with_link.mkdir()
+            target = with_link / "ok.bin"
+            target.write_bytes(b"data")
+            link = with_link / "alias.bin"
+            try:
+                link.symlink_to(target.name)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(str(error))
+            with self.assertRaisesRegex(RuntimeError, "symbolic link"):
+                package_release.write_checksums(with_link)
+            link.unlink()
+            (with_link / "SHA256SUMS").symlink_to(target.name)
+            with self.assertRaisesRegex(RuntimeError, "symbolic link"):
+                package_release.write_checksums(with_link)
+
+    def test_main_checksums_cli_and_flag_conflicts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "relinker-v1").write_bytes(b"relinker")
+            self.assertEqual(package_release.main(["--checksums", "--output", str(output)]), 0)
+            self.assertEqual(
+                (output / "SHA256SUMS").read_text(encoding="utf-8"),
+                f"{hashlib.sha256(b'relinker').hexdigest()}  relinker-v1\n",
+            )
+            for extra in (
+                ["--docs", str(output)],
+                ["--platform", "linux"],
+                ["--build", str(output)],
+                ["--version", "v1"],
+                ["--revision", "a" * 40],
+            ):
+                with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as caught:
+                    package_release.main(["--checksums", "--output", str(output), *extra])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("--checksums cannot be combined", errors.getvalue())
+                self.assertNotIn("Traceback", errors.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
