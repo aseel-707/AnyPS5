@@ -31,6 +31,7 @@ namespace AgcDriver::GuestMemory { struct WriteSubscription; }
 namespace AgcDriver::Graphics {
 
 class Recorder;
+class ResourceCache;
 
 void FlushCachedTextures(VkDevice device);
 void ClearCachedTextures(VkDevice device);
@@ -467,9 +468,14 @@ public:
     // compiled shader's bindings itself when stage A has not run), and on a completed object from
     // the resource cache (its Revalidate repeats the same lookups), without the device lock.
     std::vector<PresyncSurface> PresyncSurfaces() const;
+    static std::shared_ptr<ShaderResources> CreateForTest(std::uint32_t tableElements, std::vector<std::shared_ptr<Texture>> textures = {}, std::vector<std::shared_ptr<StorageTexture>> storageTextures = {});
+    void ReplaceTextureForTest(std::size_t index, std::shared_ptr<Texture> replacement, ResourceCache* cache = nullptr);
 
 private:
+    friend class ResourceCache;
     friend class AgcDriver::VulkanDevice;
+    struct TestTag {};
+    ShaderResources(std::uint32_t tableElements, std::vector<std::shared_ptr<Texture>> textures, std::vector<std::shared_ptr<StorageTexture>> storageTextures, TestTag);
     bool refreshData(VkCommandBuffer commands, const CompiledShader& shader, Recorder* recorder);
     std::optional<std::size_t> shaderDataAllocation(const CompiledShader& shader) const;
     VkBuffer shaderDataBuffer(const CompiledShader& shader) const;
@@ -900,7 +906,16 @@ public:
     // meanwhile by another worker stays).
     void Remove(const Key& key, const ShaderResources* object = nullptr);
     void RemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
+    void RemoveImages(std::span<const StorageTexture* const> images, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryRemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
+    struct TextureRebind {
+        std::uint64_t oldTextureId = 0;
+        const StorageTexture* oldStorageSource = nullptr;
+        std::uint64_t newTextureId = 0;
+        const StorageTexture* newStorageSource = nullptr;
+    };
+    void RebindTextures(const ShaderResources* object, std::span<const TextureRebind> rebinds);
+    static void NoteReleasedTexture(std::uint64_t textureId);
     // Moves the entry to the front of the LRU (a recipe hit uses its template without Find, and a
     // hot template must not age out under the recipes that depend on it); false when no entry.
     bool Touch(const Key& key);
@@ -917,6 +932,18 @@ public:
     static constexpr std::size_t MaximumEntries = 16384;
 
 private:
+    struct Entry {
+        Key key;
+        std::shared_ptr<ShaderResources> resources;
+        std::uint64_t tableElements = 0;
+        std::list<Entry>::iterator self{};
+        std::list<Entry*>::iterator bindlessIt{};
+        bool inBindless = false;
+        std::vector<std::pair<const StorageTexture*, std::uint32_t>> storageImages;
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> textureIds;
+    };
+    void indexEntry(Entry& entry);
+    void evictEntry(std::list<Entry>::iterator it, std::vector<std::shared_ptr<ShaderResources>>* evicted);
     void erase(const Key& key);
     void noteMiss(const Key& key);
     void dropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted);
@@ -949,8 +976,13 @@ private:
         }
     };
     mutable AgcDriver::Mutex mutex;
-    std::list<std::pair<Key, std::shared_ptr<ShaderResources>>> entries;
-    std::unordered_map<Key, decltype(entries)::iterator, KeyHash> index;
+    std::list<Entry> entries;
+    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> index;
+    std::uint64_t totalTableElements = 0;
+    std::list<Entry*> bindlessEntries;
+    std::unordered_map<const StorageTexture*, std::unordered_set<Entry*>> byStorageImage;
+    std::unordered_map<std::uint64_t, std::unordered_set<Entry*>> byTextureId;
+    std::unordered_map<const ShaderResources*, std::vector<Entry*>> byObject;
     std::size_t capacity = 0;
     bool fixedCapacity = false;
     std::list<std::size_t> evictedOrder;

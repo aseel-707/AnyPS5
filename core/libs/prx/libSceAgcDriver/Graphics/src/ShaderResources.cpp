@@ -274,9 +274,17 @@ void noteUncached(const std::shared_ptr<StorageTexture>& image) {
     uncached.any.store(true, std::memory_order_release);
 }
 
-std::atomic<bool>& TexturesReleased() {
-    static std::atomic<bool> released{false};
-    return released;
+struct ReleasedTextureQueue {
+    static constexpr std::size_t MaxQueuedIds = 65536u;
+    AgcDriver::Mutex mutex;
+    std::vector<std::uint64_t> ids;
+    bool fullScan = false;
+    std::atomic<bool> any{false};
+};
+
+ReleasedTextureQueue& ReleasedTextures() {
+    static ReleasedTextureQueue queue;
+    return queue;
 }
 
 enum IndexCount : std::size_t { IndexAccepted, IndexPartial, IndexFallback, IndexBumped, IndexLookedUp, IndexRebound, IndexCompared, IndexBuilds, IndexCountCount };
@@ -292,7 +300,7 @@ void countIndex(IndexCount which, std::uint64_t amount = 1) {
 
 void noteReleased(const std::shared_ptr<Texture>& texture, std::uint64_t address) {
     texture->MarkReleased();
-    TexturesReleased().store(true, std::memory_order_release);
+    ResourceCache::NoteReleasedTexture(texture->Id());
     GuestMemory::NoteTextureReleased(address);
 }
 
@@ -1946,11 +1954,16 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
     }
-    for (const auto& image : evicted) {
+    if (!evicted.empty()) {
+        std::vector<const StorageTexture*> images;
+        images.reserve(evicted.size());
+        for (const auto& image : evicted) images.push_back(image.get());
         std::vector<std::shared_ptr<ShaderResources>> resources;
-        SharedResourceCache().RemoveImage(image.get(), &resources);
+        SharedResourceCache().RemoveImages(images, &resources);
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
-            if (image.use_count() > 1) recorder->KeepBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+            for (const auto& image : evicted) {
+                if (image.use_count() > 1) recorder->KeepBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+            }
             for (auto& resource : resources) {
                 resource->KeepStorageImageBytes(*recorder);
                 recorder->Keep(std::move(resource));
@@ -2124,9 +2137,12 @@ void ClearCachedTextures(VkDevice device) {
             it = storage.entries.erase(it);
         }
     }
-    for (const auto& image : cleared) {
+    if (!cleared.empty()) {
+        std::vector<const StorageTexture*> images;
+        images.reserve(cleared.size());
+        for (const auto& image : cleared) images.push_back(image.get());
         std::vector<std::shared_ptr<ShaderResources>> resources;
-        SharedResourceCache().RemoveImage(image.get(), &resources);
+        SharedResourceCache().RemoveImages(images, &resources);
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
             for (auto& resource : resources) {
                 resource->KeepStorageImageBytes(*recorder);
@@ -4776,8 +4792,15 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         lookupLog().clear();
         return false;
     }
+    std::vector<ResourceCache::TextureRebind> rebinds;
+    rebinds.reserve(replaced.size());
     for (auto& [i, texture] : replaced) {
         replacedElements.push_back(i);
+        const auto oldId = textures[i] != nullptr ? textures[i]->Id() : 0u;
+        const auto* oldSource = textures[i] != nullptr ? textures[i]->StorageSource() : nullptr;
+        const auto newId = texture != nullptr ? texture->Id() : 0u;
+        const auto* newSource = texture != nullptr ? texture->StorageSource() : nullptr;
+        rebinds.push_back({oldId, oldSource, newId, newSource});
         recorder->Keep(textures[i]);
         textures[i] = std::move(texture);
         depthCopyTextures.erase(std::remove(depthCopyTextures.begin(), depthCopyTextures.end(), i), depthCopyTextures.end());
@@ -4791,6 +4814,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         rebound = true;
         countIndex(IndexRebound);
     }
+    if (!rebinds.empty()) SharedResourceCache().RebindTextures(this, rebinds);
     const auto& log = lookupLog();
     for (const auto i : elements) {
         const auto found = std::find_if(log.rbegin(), log.rend(), [&](const LookupRecord& record) { return record.object == textures[i].get(); });
@@ -5451,8 +5475,9 @@ std::shared_ptr<ShaderResources> ResourceCache::Find(const Key& key) {
         return nullptr;
     }
     entries.splice(entries.begin(), entries, found->second);
+    if (found->second->inBindless) bindlessEntries.splice(bindlessEntries.begin(), bindlessEntries, found->second->bindlessIt);
     noteUse(key);
-    return found->second->second;
+    return found->second->resources;
 }
 
 void ResourceCache::noteEvicted(const Key& key) {
@@ -5631,17 +5656,109 @@ void ResourceCache::noteMiss(const Key& key) {
     }
 }
 
+void ResourceCache::NoteReleasedTexture(std::uint64_t textureId) {
+    if (textureId == 0u) return;
+    auto& queue = ReleasedTextures();
+    std::lock_guard lock(queue.mutex);
+    if (!queue.fullScan) {
+        if (queue.ids.size() >= ReleasedTextureQueue::MaxQueuedIds) {
+            queue.ids.clear();
+            queue.fullScan = true;
+        } else {
+            queue.ids.push_back(textureId);
+        }
+    }
+    queue.any.store(true, std::memory_order_release);
+}
+
+void ResourceCache::indexEntry(Entry& entry) {
+    entry.tableElements = entry.resources->TableElements();
+    totalTableElements += entry.tableElements;
+    if (entry.tableElements != 0u) {
+        bindlessEntries.push_front(&entry);
+        entry.bindlessIt = bindlessEntries.begin();
+        entry.inBindless = true;
+    }
+    std::vector<const StorageTexture*> rawStorage;
+    rawStorage.reserve(entry.resources->storageTextures.size() + entry.resources->textures.size());
+    for (const auto& storage : entry.resources->storageTextures) {
+        if (storage != nullptr) rawStorage.push_back(storage.get());
+    }
+    std::vector<std::uint64_t> rawTextureIds;
+    rawTextureIds.reserve(entry.resources->textures.size());
+    for (const auto& texture : entry.resources->textures) {
+        if (texture == nullptr) continue;
+        if (const auto id = texture->Id(); id != 0u) rawTextureIds.push_back(id);
+        if (const auto* source = texture->StorageSource(); source != nullptr) rawStorage.push_back(source);
+    }
+    if (!rawStorage.empty()) {
+        std::sort(rawStorage.begin(), rawStorage.end());
+        entry.storageImages.reserve(rawStorage.size());
+        for (const auto* image : rawStorage) {
+            if (!entry.storageImages.empty() && entry.storageImages.back().first == image) ++entry.storageImages.back().second;
+            else entry.storageImages.emplace_back(image, 1u);
+        }
+        for (const auto& [image, count] : entry.storageImages) {
+            static_cast<void>(count);
+            byStorageImage[image].insert(&entry);
+        }
+    }
+    if (!rawTextureIds.empty()) {
+        std::sort(rawTextureIds.begin(), rawTextureIds.end());
+        entry.textureIds.reserve(rawTextureIds.size());
+        for (const auto id : rawTextureIds) {
+            if (!entry.textureIds.empty() && entry.textureIds.back().first == id) ++entry.textureIds.back().second;
+            else entry.textureIds.emplace_back(id, 1u);
+        }
+        for (const auto& [id, count] : entry.textureIds) {
+            static_cast<void>(count);
+            byTextureId[id].insert(&entry);
+        }
+    }
+    byObject[entry.resources.get()].push_back(&entry);
+}
+
+void ResourceCache::evictEntry(std::list<Entry>::iterator it, std::vector<std::shared_ptr<ShaderResources>>* evicted) {
+    Entry& entry = *it;
+    totalTableElements -= entry.tableElements;
+    if (entry.inBindless) {
+        bindlessEntries.erase(entry.bindlessIt);
+        entry.inBindless = false;
+    }
+    for (const auto& [image, count] : entry.storageImages) {
+        static_cast<void>(count);
+        if (const auto found = byStorageImage.find(image); found != byStorageImage.end()) {
+            found->second.erase(&entry);
+            if (found->second.empty()) byStorageImage.erase(found);
+        }
+    }
+    for (const auto& [id, count] : entry.textureIds) {
+        static_cast<void>(count);
+        if (const auto found = byTextureId.find(id); found != byTextureId.end()) {
+            found->second.erase(&entry);
+            if (found->second.empty()) byTextureId.erase(found);
+        }
+    }
+    if (const auto found = byObject.find(entry.resources.get()); found != byObject.end()) {
+        auto& list = found->second;
+        list.erase(std::remove(list.begin(), list.end(), &entry), list.end());
+        if (list.empty()) byObject.erase(found);
+    }
+    index.erase(entry.key);
+    if (evicted != nullptr) evicted->push_back(std::move(entry.resources));
+    entries.erase(it);
+}
+
 void ResourceCache::Insert(const Key& key, std::shared_ptr<ShaderResources> resources, std::vector<std::shared_ptr<ShaderResources>>* evicted) {
     std::lock_guard lock(mutex);
     dropReleasedTextures(evicted);
     if (!resources->HasCachedStorageImages() || resources->HoldsReleasedTexture()) return;
-    if (const auto found = index.find(key); found != index.end()) {
-        if (evicted != nullptr) evicted->push_back(std::move(found->second->second));
-        entries.erase(found->second);
-        index.erase(found);
-    }
-    entries.emplace_front(key, std::move(resources));
-    index.emplace(key, entries.begin());
+    if (const auto found = index.find(key); found != index.end()) evictEntry(found->second, evicted);
+    entries.emplace_front(Entry{key, std::move(resources)});
+    const auto inserted = entries.begin();
+    inserted->self = inserted;
+    index.emplace(key, inserted);
+    indexEntry(*inserted);
     if (capacity == 0) {
         const char* value = std::getenv("APS5_RESOURCE_CACHE_ENTRIES");
         const auto parsed = value ? std::strtoull(value, nullptr, 10) : 0ull;
@@ -5650,39 +5767,32 @@ void ResourceCache::Insert(const Key& key, std::shared_ptr<ShaderResources> reso
     }
     noteUse(key);
     while (entries.size() > capacity) {
-        noteEvicted(entries.back().first);
-        if (evicted != nullptr) evicted->push_back(std::move(entries.back().second));
-        index.erase(entries.back().first);
-        entries.pop_back();
+        const auto tail = std::prev(entries.end());
+        noteEvicted(tail->key);
+        evictEntry(tail, evicted);
     }
-    if (entries.front().second->TableElements() == 0) return;
-    std::uint64_t tables = 0;
-    for (const auto& entry : entries) tables += entry.second->TableElements();
-    for (auto it = std::prev(entries.end()); tables > TableElementBudget() && it != entries.begin();) {
-        const auto elements = it->second->TableElements();
-        if (elements == 0) {
-            --it;
-            continue;
-        }
-        tables -= elements;
-        if (evicted != nullptr) evicted->push_back(std::move(it->second));
-        index.erase(it->first);
-        it = std::prev(entries.erase(it));
-    }
+    if (entries.front().tableElements == 0u) return;
+    const auto budget = TableElementBudget();
+    while (totalTableElements > budget && bindlessEntries.size() > 1u) evictEntry(bindlessEntries.back()->self, evicted);
 }
 
 void ResourceCache::Remove(const Key& key, const ShaderResources* object) {
     std::lock_guard lock(mutex);
-    if (object != nullptr) {
-        const auto found = index.find(key);
-        if (found == index.end() || found->second->second.get() != object) return;
-    }
-    erase(key);
+    const auto found = index.find(key);
+    if (found == index.end()) return;
+    if (object != nullptr && found->second->resources.get() != object) return;
+    evictEntry(found->second, nullptr);
 }
 
 void ResourceCache::RemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted) {
     std::lock_guard lock(mutex);
     removeImage(image, evicted);
+}
+
+void ResourceCache::RemoveImages(std::span<const StorageTexture* const> images, std::vector<std::shared_ptr<ShaderResources>>* evicted) {
+    if (images.empty()) return;
+    std::lock_guard lock(mutex);
+    for (const auto* image : images) removeImage(image, evicted);
 }
 
 bool ResourceCache::TryRemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted) {
@@ -5693,27 +5803,77 @@ bool ResourceCache::TryRemoveImage(const StorageTexture* image, std::vector<std:
 }
 
 void ResourceCache::removeImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted) {
-    for (auto it = entries.begin(); it != entries.end();) {
-        if (!it->second->ReadsImage(image)) {
-            ++it;
-            continue;
-        }
-        if (evicted != nullptr) evicted->push_back(std::move(it->second));
-        index.erase(it->first);
-        it = entries.erase(it);
-    }
+    if (image == nullptr) return;
+    const auto found = byStorageImage.find(image);
+    if (found == byStorageImage.end()) return;
+    auto bucket = std::move(found->second);
+    byStorageImage.erase(found);
+    for (Entry* entry : bucket) evictEntry(entry->self, evicted);
 }
 
 void ResourceCache::dropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted) {
-    if (!TexturesReleased().exchange(false, std::memory_order_acq_rel)) return;
-    for (auto it = entries.begin(); it != entries.end();) {
-        if (!it->second->HoldsReleasedTexture()) {
-            ++it;
-            continue;
+    auto& queue = ReleasedTextures();
+    if (!queue.any.load(std::memory_order_acquire)) return;
+    std::vector<std::uint64_t> released;
+    bool fullScan = false;
+    {
+        std::lock_guard lock(queue.mutex);
+        released.swap(queue.ids);
+        fullScan = std::exchange(queue.fullScan, false);
+        queue.any.store(false, std::memory_order_release);
+    }
+    if (fullScan) {
+        for (auto it = entries.begin(); it != entries.end();) {
+            const auto next = std::next(it);
+            if (it->resources->HoldsReleasedTexture()) evictEntry(it, evicted);
+            it = next;
         }
-        if (evicted != nullptr) evicted->push_back(std::move(it->second));
-        index.erase(it->first);
-        it = entries.erase(it);
+        return;
+    }
+    for (const auto id : released) {
+        const auto found = byTextureId.find(id);
+        if (found == byTextureId.end()) continue;
+        auto bucket = std::move(found->second);
+        byTextureId.erase(found);
+        for (Entry* entry : bucket) evictEntry(entry->self, evicted);
+    }
+}
+
+void ResourceCache::RebindTextures(const ShaderResources* object, std::span<const TextureRebind> rebinds) {
+    if (object == nullptr || rebinds.empty()) return;
+    std::lock_guard lock(mutex);
+    const auto found = byObject.find(object);
+    if (found == byObject.end()) return;
+    const auto removeRef = [](auto& refs, auto& reverseMap, auto key, Entry* entry) {
+        const auto it = std::lower_bound(refs.begin(), refs.end(), key, [](const auto& item, const auto& target) { return item.first < target; });
+        if (it == refs.end() || it->first != key) return;
+        if (--it->second != 0u) return;
+        refs.erase(it);
+        if (const auto bucket = reverseMap.find(key); bucket != reverseMap.end()) {
+            bucket->second.erase(entry);
+            if (bucket->second.empty()) reverseMap.erase(bucket);
+        }
+    };
+    const auto addRef = [](auto& refs, auto& reverseMap, auto key, Entry* entry) {
+        const auto it = std::lower_bound(refs.begin(), refs.end(), key, [](const auto& item, const auto& target) { return item.first < target; });
+        if (it != refs.end() && it->first == key) {
+            ++it->second;
+            return;
+        }
+        refs.insert(it, {key, 1u});
+        reverseMap[key].insert(entry);
+    };
+    for (Entry* entry : found->second) {
+        for (const auto& rebind : rebinds) {
+            if (rebind.oldTextureId != rebind.newTextureId) {
+                if (rebind.oldTextureId != 0u) removeRef(entry->textureIds, byTextureId, rebind.oldTextureId, entry);
+                if (rebind.newTextureId != 0u) addRef(entry->textureIds, byTextureId, rebind.newTextureId, entry);
+            }
+            if (rebind.oldStorageSource != rebind.newStorageSource) {
+                if (rebind.oldStorageSource != nullptr) removeRef(entry->storageImages, byStorageImage, rebind.oldStorageSource, entry);
+                if (rebind.newStorageSource != nullptr) addRef(entry->storageImages, byStorageImage, rebind.newStorageSource, entry);
+            }
+        }
     }
 }
 
@@ -5723,6 +5883,7 @@ bool ResourceCache::Touch(const Key& key) {
     const auto found = index.find(key);
     if (found == index.end()) return false;
     entries.splice(entries.begin(), entries, found->second);
+    if (found->second->inBindless) bindlessEntries.splice(bindlessEntries.begin(), bindlessEntries, found->second->bindlessIt);
     noteUse(key);
     return true;
 }
@@ -5738,7 +5899,12 @@ std::uint64_t ResourceCache::Touches() {
 void ResourceCache::Clear() {
     std::lock_guard lock(mutex);
     index.clear();
+    bindlessEntries.clear();
+    byStorageImage.clear();
+    byTextureId.clear();
+    byObject.clear();
     entries.clear();
+    totalTableElements = 0;
     evictedKeys.clear();
     evictedOrder.clear();
     evictionsSinceCheck = 0;
@@ -5777,16 +5943,13 @@ std::uint64_t ResourceCache::TableElementBudget() {
 
 std::uint64_t ResourceCache::TableElements() const {
     std::lock_guard lock(mutex);
-    std::uint64_t tables = 0;
-    for (const auto& entry : entries) tables += entry.second->TableElements();
-    return tables;
+    return totalTableElements;
 }
 
 void ResourceCache::erase(const Key& key) {
     const auto found = index.find(key);
     if (found == index.end()) return;
-    entries.erase(found->second);
-    index.erase(found);
+    evictEntry(found->second, nullptr);
 }
 
 ResourceCache& SharedResourceCache() {
@@ -7542,6 +7705,28 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
         }
     }
     return surfaces;
+}
+
+ShaderResources::ShaderResources(std::uint32_t tableElementsCount, std::vector<std::shared_ptr<Texture>> sampledTextures, std::vector<std::shared_ptr<StorageTexture>> storageTextureList, TestTag) : guestMemory(context), textures(std::move(sampledTextures)), storageTextures(std::move(storageTextureList)) {
+    tableElements[0] = tableElementsCount;
+    completed = true;
+}
+
+std::shared_ptr<ShaderResources> ShaderResources::CreateForTest(std::uint32_t tableElementsCount, std::vector<std::shared_ptr<Texture>> sampledTextures, std::vector<std::shared_ptr<StorageTexture>> storageTextureList) {
+    return std::shared_ptr<ShaderResources>(new ShaderResources(tableElementsCount, std::move(sampledTextures), std::move(storageTextureList), TestTag{}));
+}
+
+void ShaderResources::ReplaceTextureForTest(std::size_t index, std::shared_ptr<Texture> replacement, ResourceCache* cache) {
+    Require(index < textures.size(), "replace texture for test: index out of range");
+    const ResourceCache::TextureRebind rebind{
+        textures[index] != nullptr ? textures[index]->Id() : 0u,
+        textures[index] != nullptr ? textures[index]->StorageSource() : nullptr,
+        replacement != nullptr ? replacement->Id() : 0u,
+        replacement != nullptr ? replacement->StorageSource() : nullptr,
+    };
+    textures[index] = std::move(replacement);
+    auto& target = cache != nullptr ? *cache : SharedResourceCache();
+    target.RebindTextures(this, std::span<const ResourceCache::TextureRebind>(&rebind, 1u));
 }
 
 ShaderResources::~ShaderResources() {
