@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel_sys/libkernel_sys.hpp"
 #include "SceTypes.hpp"
@@ -18,16 +19,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
-
-extern "C" int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode);
-extern "C" std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes);
-extern "C" int APS5_VABI sceKernelClose(int d);
-extern "C" int APS5_VABI symlink_nid_postfix(const char* target, const char* created);
-extern "C" int APS5_VABI symlinkat_nid_postfix(const char* target, int directory, const char* created);
-extern "C" int APS5_VABI rename_nid_postfix(const char* from, const char* to);
-extern "C" int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const char* to);
-extern "C" int APS5_VABI openat_nid_postfix(int fd, const char* path, int flags, ...);
-extern "C" int APS5_VABI fstatat_nid_postfix(int fd, const char* path, FileStat* sb, int flag);
 
 static int Error() {
     return *__error_nid_postfix();
