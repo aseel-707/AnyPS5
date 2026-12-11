@@ -133,7 +133,7 @@ void TestPatternConstructionAndMetadata() {
         ScopedPattern simple("^(foo)(bar)?\\1", FlagBit(PatternFlags::IgnoreCase) | FlagBit(PatternFlags::Multiline), useC2);
         Require(simple.error == ErrorCode::NoError);
         Require(simple.value.numSubpatterns == 2);
-        Require(simple.value.body != nullptr);
+        Require(simple.value.body == &simple.value);
         Require(simple.value.flags.storage == (FlagBit(PatternFlags::IgnoreCase) | FlagBit(PatternFlags::Multiline)));
         Require((simple.value.bitfields & YarrPatternBitContainsBOL) != 0);
         Require((simple.value.bitfields & YarrPatternBitContainsBackreferences) != 0);
@@ -230,6 +230,7 @@ void TestByteCompileAndInterpret() {
     ScopedBytecode compiled(pattern.value, &dummyAllocator, &dummyLock);
     Require(compiled.error == ErrorCode::NoError);
     Require(compiled.ptr.pointer != nullptr);
+    Require(compiled.ptr.pointer->body == compiled.ptr.pointer);
     Require(compiled.ptr.pointer->allocator == &dummyAllocator);
     Require(compiled.ptr.pointer->lock == &dummyLock);
     Require(compiled.ptr.pointer->flags.storage == FlagBit(PatternFlags::IgnoreCase));
@@ -339,11 +340,14 @@ void TestUnicodeMatchProperty() {
         return MatchProperty(&text.reference);
     };
 
+    const auto idOf = [](const OptionalBuiltInCharacterClassID& entry) -> std::uint32_t {
+        Require(entry.hasValue);
+        return static_cast<std::uint32_t>(entry.value);
+    };
+
     const auto alpha = match8("Alphabetic");
     const auto alphaAlias = match16("Alpha");
-    Require(alpha.hasValue && alphaAlias.hasValue);
-    Require(alpha.value == alphaAlias.value);
-    Require(static_cast<std::uint32_t>(alpha.value) >= static_cast<std::uint32_t>(BuiltInCharacterClassID::BaseUnicodePropertyID));
+    Require(idOf(alpha) == 47 && idOf(alphaAlias) == 47);
 
     const auto ws1 = match8("White_Space");
     const auto ws2 = match8("WSpace");
@@ -355,12 +359,21 @@ void TestUnicodeMatchProperty() {
     const auto ascii = match8("ASCII");
     const auto any = match8("Any");
     const auto assigned = match8("Assigned");
+    const auto bidiMirrored = match8("Bidi_Mirrored");
     const auto emoji = match8("Emoji");
     const auto extPict = match8("Extended_Pictographic");
     const auto extPictAlias = match8("ExtPict");
-    Require(ascii.hasValue && any.hasValue && assigned.hasValue && emoji.hasValue);
-    Require(extPict.hasValue && extPictAlias.hasValue && extPict.value == extPictAlias.value);
-    Require(ascii.value != any.value && any.value != assigned.value);
+    Require(idOf(any) == 4);
+    Require(idOf(ascii) == 5);
+    Require(idOf(assigned) == 6);
+    Require(idOf(bidiMirrored) == 45);
+    Require(emoji.hasValue);
+    Require(idOf(extPict) == 94 && idOf(extPictAlias) == 94);
+
+    Require(idOf(match8("Other")) == 7 && idOf(match8("C")) == 7);
+    Require(idOf(match8("Unassigned")) == 8 && idOf(match8("Cn")) == 8);
+    Require(idOf(match8("Letter")) == 9 && idOf(match8("L")) == 9);
+    Require(idOf(match8("Cased_Letter")) == 10 && idOf(match8("LC")) == 10);
 
     const auto lu = match8("Lu");
     const auto upperLetter = match16("Uppercase_Letter");
@@ -375,8 +388,7 @@ void TestUnicodeMatchProperty() {
     const auto cc = match8("Cc");
     const auto ctrl = match8("Control");
     const auto cntrl = match8("cntrl");
-    Require(cc.hasValue && ctrl.hasValue && cntrl.hasValue);
-    Require(cc.value == ctrl.value && ctrl.value == cntrl.value);
+    Require(idOf(cc) == 11 && idOf(ctrl) == 11 && idOf(cntrl) == 11);
 
     const auto mark = match8("M");
     const auto markLong = match8("Mark");
@@ -422,33 +434,55 @@ void TestUnicodeMatchPropertyValue() {
     Require(!matchPV8("gc", "Emoji").hasValue);
     Require(!matchPV8("general_category", "Lu").hasValue);
 
+    const auto idOf = [](const OptionalBuiltInCharacterClassID& entry) -> std::uint32_t {
+        Require(entry.hasValue);
+        return static_cast<std::uint32_t>(entry.value);
+    };
+
     const auto scLatin = matchPV8("Script", "Latin");
     const auto scLatn = matchPV16("sc", "Latn");
-    Require(scLatin.hasValue && scLatn.hasValue && scLatin.value == scLatn.value);
+    Require(idOf(scLatin) == 97 && idOf(scLatn) == 97);
 
     const auto scxLatin = matchPV8("Script_Extensions", "Latin");
     const auto scxLatn = matchPV16("scx", "Latn");
-    Require(scxLatin.hasValue && scxLatn.hasValue && scxLatin.value == scxLatn.value);
+    Require(idOf(scxLatin) == 251 && idOf(scxLatn) == 251);
     Require(scLatin.value != scxLatin.value);
 
     const auto scGreek = matchPV8("Script", "Greek");
     const auto scGrek = matchPV8("sc", "Grek");
-    Require(scGreek.hasValue && scGrek.hasValue && scGreek.value == scGrek.value);
+    Require(idOf(scGreek) == 98 && idOf(scGrek) == 98);
     Require(scGreek.value != scLatin.value);
+
+    const auto scHan = matchPV8("Script", "Han");
+    const auto scHani = matchPV8("sc", "Hani");
+    const auto scxHan = matchPV8("Script_Extensions", "Han");
+    const auto scxHani = matchPV8("scx", "Hani");
+    Require(idOf(scHan) == 131 && idOf(scHani) == 131);
+    Require(idOf(scxHan) == 250 && idOf(scxHani) == 250);
 
     const auto scCommon = matchPV8("Script", "Common");
     const auto scZyyy = matchPV8("sc", "Zyyy");
-    Require(scCommon.hasValue && scZyyy.hasValue && scCommon.value == scZyyy.value);
+    const auto scxCommon = matchPV8("scx", "Common");
+    Require(idOf(scCommon) == 96 && idOf(scZyyy) == 96);
+    Require(idOf(scxCommon) == 244);
 
     const auto scInherited = matchPV8("Script", "Inherited");
     const auto scZinh = matchPV8("sc", "Zinh");
     const auto scQaai = matchPV8("sc", "Qaai");
-    Require(scInherited.hasValue && scZinh.hasValue && scQaai.hasValue);
-    Require(scInherited.value == scZinh.value && scZinh.value == scQaai.value);
+    const auto scxQaai = matchPV8("scx", "Qaai");
+    Require(idOf(scInherited) == 136 && idOf(scZinh) == 136 && idOf(scQaai) == 136);
+    Require(idOf(scxQaai) == 245);
 
     const auto scUnknown = matchPV8("Script", "Unknown");
     const auto scZzzz = matchPV8("sc", "Zzzz");
-    Require(scUnknown.hasValue && scZzzz.hasValue && scUnknown.value == scZzzz.value);
+    Require(idOf(scUnknown) == 95 && idOf(scZzzz) == 95);
+
+    for (const char* icuOnly : {"Jpan", "Hans", "Hant", "Kore", "Hrkt"}) {
+        Require(!matchPV8("Script", icuOnly).hasValue);
+        Require(!matchPV8("sc", icuOnly).hasValue);
+        Require(!matchPV8("Script_Extensions", icuOnly).hasValue);
+        Require(!matchPV8("scx", icuOnly).hasValue);
+    }
 
     Require(!matchPV8("Script", "latin").hasValue);
     Require(!matchPV8("Script", "latn").hasValue);
@@ -517,6 +551,23 @@ void TestInvalidPointersAndErrnoPreservation() {
     Require(errno == EAGAIN);
 
     Require(Throws<std::invalid_argument>([&]() { Interpret(compiled.ptr.pointer, &validPattern.reference, 0, static_cast<unsigned*>(invalidPtr)); }));
+    Require(errno == EAGAIN);
+
+    StringImpl outOfRangeImpl{2, 4, invalidPtr, StringImplFlag8Bit};
+    StringReference outOfRangeRef{&outOfRangeImpl};
+    Require(Interpret(compiled.ptr.pointer, &outOfRangeRef, 5, output.data()) == OffsetNoMatch);
+    Require(errno == EAGAIN);
+
+    StringImpl oversizedImpl{2, 0x80000001u, invalidPtr, StringImplFlag8Bit};
+    StringReference oversizedRef{&oversizedImpl};
+    Require(Interpret(compiled.ptr.pointer, &oversizedRef, 0, output.data()) == OffsetNoMatch);
+    Require(errno == EAGAIN);
+
+    StringImpl hugeUnreadableImpl{2, 0x40000000u, invalidPtr, StringImplFlag8Bit};
+    StringReference hugeUnreadableRef{&hugeUnreadableImpl};
+    Require(Throws<std::invalid_argument>([&]() { Interpret(compiled.ptr.pointer, &hugeUnreadableRef, 0, output.data()); }));
+    Require(errno == EAGAIN);
+    Require(Throws<std::invalid_argument>([&]() { ConstructC1(&pattern, &hugeUnreadableRef, MakeFlags(0), &error); }));
     Require(errno == EAGAIN);
 
     Require(Throws<std::invalid_argument>([&]() { MatchProperty(nullptr); }));

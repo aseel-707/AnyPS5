@@ -115,39 +115,54 @@ void RequireGuestCopy(bool copied, int savedErrno, const char* message) {
     if (!copied) throw std::invalid_argument(message);
 }
 
-OwnedUnits CopyGuestString(const StringReference* reference, const char* context) {
+struct GuestStringHeader {
+    const void* data = nullptr;
+    unsigned length = 0;
+    bool is8Bit = true;
+    bool isNull = false;
+};
+
+GuestStringHeader ReadGuestStringHeader(const StringReference* reference, const char* context) {
     if (!reference) throw std::invalid_argument(std::string(context) + ": null string reference");
     const int savedErrno = errno;
     StringReference localReference{};
     RequireGuestCopy(GuestCopyIn_nid_no_patch(&localReference, reference, sizeof(localReference)), savedErrno,
         (std::string(context) + ": unreadable string reference").c_str());
-    OwnedUnits result;
     if (!localReference.impl) {
-        result.isNull = true;
         errno = savedErrno;
-        return result;
+        return GuestStringHeader{nullptr, 0, true, true};
     }
     StringImpl impl{};
     RequireGuestCopy(GuestCopyIn_nid_no_patch(&impl, localReference.impl, sizeof(impl)), savedErrno,
         (std::string(context) + ": unreadable StringImpl").c_str());
-    if (impl.length == 0) {
-        result.is8Bit = (impl.hashAndFlags & StringImplFlag8Bit) != 0;
-        errno = savedErrno;
-        return result;
-    }
-    if (!impl.data) {
+    if (impl.length != 0 && !impl.data) {
         errno = savedErrno;
         throw std::invalid_argument(std::string(context) + ": string with null characters and a nonzero length");
     }
-    result.length = impl.length;
-    result.is8Bit = (impl.hashAndFlags & StringImplFlag8Bit) != 0;
+    errno = savedErrno;
+    return GuestStringHeader{impl.data, impl.length, (impl.hashAndFlags & StringImplFlag8Bit) != 0, false};
+}
+
+OwnedUnits CopyGuestStringUnits(const GuestStringHeader& header, const char* context) {
+    OwnedUnits result;
+    result.is8Bit = header.is8Bit;
+    result.isNull = header.isNull;
+    if (header.length == 0) return result;
+    if (header.length > static_cast<unsigned>(INT_MAX)) {
+        throw std::invalid_argument(std::string(context) + ": string length exceeds limit");
+    }
+    const int savedErrno = errno;
+    const std::size_t byteLength = static_cast<std::size_t>(header.length) * (header.is8Bit ? 1u : sizeof(char16_t));
+    RequireGuestCopy(GuestReadable_nid_no_patch(header.data, byteLength), savedErrno,
+        (std::string(context) + (header.is8Bit ? ": unreadable 8-bit string data" : ": unreadable 16-bit string data")).c_str());
+    result.length = header.length;
     if (result.is8Bit) {
-        result.bytes.resize(impl.length);
-        RequireGuestCopy(GuestCopyIn_nid_no_patch(result.bytes.data(), impl.data, impl.length), savedErrno,
+        result.bytes.resize(header.length);
+        RequireGuestCopy(GuestCopyIn_nid_no_patch(result.bytes.data(), header.data, byteLength), savedErrno,
             (std::string(context) + ": unreadable 8-bit string data").c_str());
     } else {
-        result.wide.resize(impl.length);
-        RequireGuestCopy(GuestCopyIn_nid_no_patch(result.wide.data(), impl.data, static_cast<std::size_t>(impl.length) * sizeof(char16_t)), savedErrno,
+        result.wide.resize(header.length);
+        RequireGuestCopy(GuestCopyIn_nid_no_patch(result.wide.data(), header.data, byteLength), savedErrno,
             (std::string(context) + ": unreadable 16-bit string data").c_str());
     }
     errno = savedErrno;
@@ -355,6 +370,37 @@ ErrorCode MapLreError(std::string_view message, const OwnedUnits& pattern) {
     return ErrorCode::ParenthesesTypeInvalid;
 }
 
+struct PatternRegistryRollback {
+    const YarrPattern* key = nullptr;
+    std::shared_ptr<CompiledBytecode> previous;
+    bool hadPrevious = false;
+    bool committed = false;
+
+    ~PatternRegistryRollback() {
+        if (committed || !key) return;
+        PatternRegistry& registry = Registry();
+        std::lock_guard<std::mutex> guard(registry.mutex);
+        if (hadPrevious) registry.patterns[key] = std::move(previous);
+        else registry.patterns.erase(key);
+    }
+};
+
+struct BytecodeRegistryRollback {
+    BytecodePattern* pointer = nullptr;
+    bool registered = false;
+    bool committed = false;
+
+    ~BytecodeRegistryRollback() {
+        if (committed || !pointer) return;
+        if (registered) {
+            PatternRegistry& registry = Registry();
+            std::lock_guard<std::mutex> guard(registry.mutex);
+            registry.bytecodes.erase(pointer);
+        }
+        free_nid_postfix(pointer);
+    }
+};
+
 void ConstructYarrPattern(YarrPattern* self, const StringReference* patternRef, OptionSetPatternFlags flags, ErrorCode* errorCodeOut) {
     if (!self) throw std::invalid_argument("JSC::Yarr::YarrPattern: null this");
     if (!errorCodeOut) throw std::invalid_argument("JSC::Yarr::YarrPattern: null errorCode reference");
@@ -362,7 +408,7 @@ void ConstructYarrPattern(YarrPattern* self, const StringReference* patternRef, 
     RequireGuestCopy(GuestWritable_nid_no_patch(self, sizeof(*self)), savedErrno, "JSC::Yarr::YarrPattern: unwritable this");
     RequireGuestCopy(GuestWritable_nid_no_patch(errorCodeOut, sizeof(*errorCodeOut)), savedErrno, "JSC::Yarr::YarrPattern: unwritable errorCode");
 
-    const OwnedUnits patternUnits = CopyGuestString(patternRef, "JSC::Yarr::YarrPattern");
+    const GuestStringHeader patternHeader = ReadGuestStringHeader(patternRef, "JSC::Yarr::YarrPattern");
 
     YarrPattern localPattern{};
     localPattern.flags = flags;
@@ -375,7 +421,10 @@ void ConstructYarrPattern(YarrPattern* self, const StringReference* patternRef, 
     ErrorCode error = ErrorCode::NoError;
     if ((flags.storage & ~ValidPatternFlagMask) != 0) {
         error = ErrorCode::InvalidRegularExpressionFlags;
+    } else if (patternHeader.length > static_cast<unsigned>(INT_MAX)) {
+        error = ErrorCode::PatternTooLarge;
     } else {
+        const OwnedUnits patternUnits = CopyGuestStringUnits(patternHeader, "JSC::Yarr::YarrPattern");
         const PatternScanResult scan = ScanPattern(patternUnits);
         if (scan.containsBackreferences) localPattern.bitfields |= YarrPatternBitContainsBackreferences;
         if (scan.containsBOL) localPattern.bitfields |= YarrPatternBitContainsBOL;
@@ -396,21 +445,33 @@ void ConstructYarrPattern(YarrPattern* self, const StringReference* patternRef, 
                 compiled->numSubpatterns = static_cast<std::uint32_t>(lre_get_capture_count(rawBytecode) - 1);
                 std::free(rawBytecode);
                 localPattern.numSubpatterns = compiled->numSubpatterns;
-                localPattern.body = compiled.get();
+                localPattern.body = self;
             }
         }
     }
 
     compiled->errorCode = error;
 
+    PatternRegistryRollback rollback;
+    {
+        PatternRegistry& registry = Registry();
+        std::lock_guard<std::mutex> guard(registry.mutex);
+        const auto existing = registry.patterns.find(self);
+        if (existing != registry.patterns.end()) {
+            rollback.previous = existing->second;
+            rollback.hadPrevious = true;
+            existing->second = std::move(compiled);
+        } else {
+            registry.patterns.emplace(self, std::move(compiled));
+        }
+        rollback.key = self;
+    }
+
     const bool wrotePattern = GuestCopyOut_nid_no_patch(self, &localPattern, sizeof(localPattern));
     RequireGuestCopy(wrotePattern, savedErrno, "JSC::Yarr::YarrPattern: unwritable this");
     const bool wroteError = GuestCopyOut_nid_no_patch(errorCodeOut, &error, sizeof(error));
     RequireGuestCopy(wroteError, savedErrno, "JSC::Yarr::YarrPattern: unwritable errorCode");
-
-    PatternRegistry& registry = Registry();
-    std::lock_guard<std::mutex> guard(registry.mutex);
-    registry.patterns[self] = std::move(compiled);
+    rollback.committed = true;
 }
 
 } // namespace
@@ -462,26 +523,26 @@ BytecodePatternPtr* APS5_VABI _ZN3JSC4Yarr11byteCompileERNS0_11YarrPatternEPN3WT
         errno = savedErrno;
         throw std::bad_alloc();
     }
+    BytecodeRegistryRollback rollback{bytecodePattern, false, false};
     std::memset(bytecodePattern, 0, sizeof(*bytecodePattern));
-    bytecodePattern->body = compiled.get();
+    bytecodePattern->body = bytecodePattern;
     bytecodePattern->flags = localPattern.flags;
     bytecodePattern->allocator = allocator;
     bytecodePattern->lock = lock;
-
-    const ErrorCode ok = ErrorCode::NoError;
-    const BytecodePatternPtr outPtr{bytecodePattern};
-    const bool wroteError = GuestCopyOut_nid_no_patch(errorCode, &ok, sizeof(ok));
-    const bool wroteResult = wroteError && GuestCopyOut_nid_no_patch(result, &outPtr, sizeof(outPtr));
-    if (!wroteResult) {
-        free_nid_postfix(bytecodePattern);
-        RequireGuestCopy(false, savedErrno, "JSC::Yarr::byteCompile: unwritable output");
-    }
 
     {
         PatternRegistry& registry = Registry();
         std::lock_guard<std::mutex> guard(registry.mutex);
         registry.bytecodes[bytecodePattern] = std::move(compiled);
+        rollback.registered = true;
     }
+
+    const ErrorCode ok = ErrorCode::NoError;
+    const BytecodePatternPtr outPtr{bytecodePattern};
+    const bool wroteError = GuestCopyOut_nid_no_patch(errorCode, &ok, sizeof(ok));
+    const bool wroteResult = wroteError && GuestCopyOut_nid_no_patch(result, &outPtr, sizeof(outPtr));
+    RequireGuestCopy(wroteResult, savedErrno, "JSC::Yarr::byteCompile: unwritable output");
+    rollback.committed = true;
 
     errno = savedErrno;
     return result;
@@ -504,8 +565,8 @@ unsigned APS5_VABI _ZN3JSC4Yarr9interpretEPNS0_15BytecodePatternERKN3WTF6StringE
         throw std::invalid_argument("JSC::Yarr::interpret: invalid BytecodePattern");
     }
 
-    const OwnedUnits input = CopyGuestString(inputRef, "JSC::Yarr::interpret");
-    if (start > input.length) {
+    const GuestStringHeader inputHeader = ReadGuestStringHeader(inputRef, "JSC::Yarr::interpret");
+    if (start > inputHeader.length || inputHeader.length > static_cast<unsigned>(INT_MAX)) {
         errno = savedErrno;
         return OffsetNoMatch;
     }
@@ -521,10 +582,12 @@ unsigned APS5_VABI _ZN3JSC4Yarr9interpretEPNS0_15BytecodePatternERKN3WTF6StringE
     RequireGuestCopy(GuestCopyIn_nid_no_patch(localOutput.data(), output, outputBytes), savedErrno, "JSC::Yarr::interpret: unreadable output buffer");
     for (std::uint32_t i = 0; i <= compiled->numSubpatterns; ++i) localOutput[static_cast<std::size_t>(i) * 2] = OffsetNoMatch;
 
+    const OwnedUnits input = CopyGuestStringUnits(inputHeader, "JSC::Yarr::interpret");
+
     bool matched = false;
     std::uint8_t* captures[2 * 255] = {};
     const std::uint8_t* buffer = input.RawData();
-    if (input.length <= static_cast<unsigned>(INT_MAX)) {
+    {
         EngineState state{static_cast<const char*>(__builtin_frame_address(0)), 0};
         const int type = input.is8Bit ? 0 : 1;
         const int execResult = lre_exec(captures, compiled->bytecode.data(), buffer, static_cast<int>(start), static_cast<int>(input.length), type, &state);
