@@ -303,6 +303,9 @@ int APS5_VABI sceVrHandGetResult(const void* param, void* result) {
             localResult.hands[hand].joints[joint].orientation[3] = 1.0f;
         }
     }
+    if (!WritablePreservingErrno(result, sizeof(localResult))) {
+        return ErrorInvalidArgument;
+    }
     if (!CopyOutPreservingErrno(result, &localResult, sizeof(localResult))) {
         return ErrorInvalidArgument;
     }

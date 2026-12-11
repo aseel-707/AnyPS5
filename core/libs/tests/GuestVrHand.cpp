@@ -362,9 +362,13 @@ void CheckResultErrors(GuardedRegion& region) {
     Require(errno == 71);
 
     auto* const spanningResult = region.memory + region.pageSize - 0x40;
+    std::memset(spanningResult, kFill, 0x40);
     errno = 71;
     Require(sceVrHandGetResult(&resultParam, spanningResult) == kErrInvalidArg);
     Require(errno == 71);
+    for (std::size_t index = 0; index < 0x40; ++index) {
+        Require(spanningResult[index] == kFill);
+    }
 
     TestGetResultParam badParam{};
     badParam.size = 0x10;
