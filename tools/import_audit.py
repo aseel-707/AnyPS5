@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 import nid_names
 import progress

@@ -4,13 +4,11 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <codecvt>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <locale>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -28,28 +26,35 @@ static void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 static void Unicode() {
-    std::u32string scalars;
+    std::string utf8;
+    std::u16string utf16;
+    utf8.reserve(4 * 0x110000);
+    utf16.reserve(2 * 0x110000);
     for (char32_t codepoint = 1; codepoint <= 0x10FFFF; ++codepoint) {
-        if (codepoint < 0xD800 || codepoint > 0xDFFF) scalars.push_back(codepoint);
+        if (codepoint >= 0xD800 && codepoint <= 0xDFFF) continue;
+        if (codepoint <= 0x7F) {
+            utf8.push_back(static_cast<char>(codepoint));
+        } else if (codepoint <= 0x7FF) {
+            utf8.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+            utf8.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        } else if (codepoint <= 0xFFFF) {
+            utf8.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
+            utf8.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+            utf8.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        } else {
+            utf8.push_back(static_cast<char>(0xF0 | (codepoint >> 18)));
+            utf8.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F)));
+            utf8.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+            utf8.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        }
+        if (codepoint <= 0xFFFF) {
+            utf16.push_back(static_cast<char16_t>(codepoint));
+        } else {
+            const char32_t offset = codepoint - 0x10000;
+            utf16.push_back(static_cast<char16_t>(0xD800 | (offset >> 10)));
+            utf16.push_back(static_cast<char16_t>(0xDC00 | (offset & 0x3FF)));
+        }
     }
-    std::codecvt_utf8<char32_t> encode;
-    std::codecvt_utf8_utf16<char16_t> decode;
-    std::mbstate_t state{};
-    const char32_t* readScalars = nullptr;
-    std::string utf8(scalars.size() * 4, '\0');
-    char* writtenBytes = nullptr;
-    Require(encode.out(state, scalars.data(), scalars.data() + scalars.size(), readScalars,
-        utf8.data(), utf8.data() + utf8.size(), writtenBytes) == std::codecvt_base::ok);
-    Require(readScalars == scalars.data() + scalars.size());
-    utf8.resize(writtenBytes - utf8.data());
-    state = {};
-    const char* readBytes = nullptr;
-    std::u16string utf16(utf8.size(), 0);
-    char16_t* writtenUnits = nullptr;
-    Require(decode.in(state, utf8.data(), utf8.data() + utf8.size(), readBytes,
-        utf16.data(), utf16.data() + utf16.size(), writtenUnits) == std::codecvt_base::ok);
-    Require(readBytes == utf8.data() + utf8.size());
-    utf16.resize(writtenUnits - utf16.data());
     auto* string = JSStringCreateWithUTF8CString_nid_postfix(utf8.c_str());
     Require(JSStringGetLength_nid_postfix(string) == utf16.size());
     const auto* characters = JSStringGetCharactersPtr_nid_postfix(string);
