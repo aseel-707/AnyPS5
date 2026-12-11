@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl/include/ObjectTable.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
@@ -117,24 +118,7 @@ bool ParseHex(std::string_view text, std::vector<unsigned char>& bytes) {
     return true;
 }
 
-void AppendLength(std::vector<unsigned char>& output, std::size_t length) {
-    if (length < 0x80) {
-        output.push_back(static_cast<unsigned char>(length));
-        return;
-    }
-    std::array<unsigned char, sizeof(std::size_t)> encoded{};
-    std::size_t count = 0;
-    for (std::size_t remaining = length; remaining != 0; remaining >>= 8)
-        encoded[count++] = static_cast<unsigned char>(remaining & 0xff);
-    output.push_back(static_cast<unsigned char>(0x80 | count));
-    while (count != 0) output.push_back(encoded[--count]);
-}
-
-void AppendTlv(std::vector<unsigned char>& output, unsigned char tag, std::span<const unsigned char> content) {
-    output.push_back(tag);
-    AppendLength(output, content.size());
-    output.insert(output.end(), content.begin(), content.end());
-}
+using LibreSsl3::AppendTlv;
 
 bool IsZeroDecimal(std::string_view digits) {
     for (const char digit : digits) {

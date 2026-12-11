@@ -69,7 +69,7 @@ void generateProbe(const Fs::path& file, const std::string& libraries, const std
     PeSection entry{".guest", LoadRva, SectionRead | SectionExecute | 0x20u, compareCode(pairs)};
     PeSection got{".got", GotRva, SectionRead | SectionWrite | 0x40u, std::vector<std::uint8_t>(8 * 8)};
     const auto imports = WindowsImportBuilder().Build(LoadRva + 0x2000);
-    const auto startup = WindowsEntryStubBuilder().Build(LoadRva + 0x3000, entry.Rva, imports, loaded, peImports, libraries, false, false);
+    const auto startup = WindowsEntryStubBuilder().Build(LoadRva + 0x3000, entry.Rva, imports, loaded, peImports, libraries, false);
     std::array<PeDirectory, 16> directories{};
     directories[1] = imports.Directory;
     directories[3] = startup.ExceptionDirectory;

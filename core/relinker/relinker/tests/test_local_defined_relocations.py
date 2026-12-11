@@ -20,7 +20,6 @@ SHN_ABS = 0xFFF1
 SHN_COMMON = 0xFFF2
 TARGETS = (
     ("linux", [], b"\x7fELF"),
-    ("pie", ["--lazy-binding"], b"\x7fELF"),
     ("windows", ["--windows"], b"MZ"),
     ("macos", ["--macos"], b"\xcf\xfa\xed\xfe"),
 )
@@ -190,10 +189,6 @@ def main():
                     rela, jmprel = linux_relocations(data)
                     assert (DEFAULT_BASE + SLOT, 8, 0, DEFAULT_BASE + resolved) in rela, (label, rela)
                     assert jmprel == [], (label, jmprel)
-                elif target == "pie":
-                    rela, jmprel = linux_relocations(data)
-                    assert (SLOT, 8, 0, resolved) in rela, (label, rela)
-                    assert jmprel == [], (label, jmprel)
                 elif target == "windows":
                     assert pe_read_u64(data, SLOT) == WINDOWS_BASE + WINDOWS_LOAD_RVA + resolved, (label,)
                     assert (WINDOWS_LOAD_RVA + SLOT) in pe_base_relocations(data), (label,)
@@ -214,11 +209,6 @@ def main():
                     assert all(entry[0] != DEFAULT_BASE + SLOT for entry in rela), (label, rela)
                     assert jmprel == [], (label, jmprel)
                     assert linux_read_u64(data, DEFAULT_BASE + SLOT) == expected, (label,)
-                elif target == "pie":
-                    rela, jmprel = linux_relocations(data)
-                    assert all(entry[0] != SLOT for entry in rela), (label, rela)
-                    assert jmprel == [], (label, jmprel)
-                    assert linux_read_u64(data, SLOT) == expected, (label,)
                 elif target == "windows":
                     assert pe_read_u64(data, SLOT) == expected, (label,)
                     assert (WINDOWS_LOAD_RVA + SLOT) not in pe_base_relocations(data), (label,)
@@ -226,10 +216,6 @@ def main():
         mixed_plt = build_image(7, 1, 2, sym_type=2, section=1, value=0x200, addend=0,
                                 extra_relocations=((SECOND_SLOT, (2 << 32) | 7, 0),))
         for target, options, magic in TARGETS:
-            if target == "pie":
-                run_case("mixed-plt-pie", mixed_plt, options,
-                         expected_error="Cannot mix local, hidden or internal JUMP_SLOT relocations")
-                continue
             data, registry = run_case(f"mixed-plt-{target}", mixed_plt, options)
             assert data.startswith(magic), target
             assert len(registry) == 1 and registry[0]["nid"] == "ext", (target, registry)
@@ -386,10 +372,6 @@ def main():
                         assert linux_read_u64(data, DEFAULT_BASE + 0x2100) == 0x1020
                         assert any(entry[0] == DEFAULT_BASE + 0x2108 and entry[1] == 6 for entry in rela), rela
                         assert all(entry[0] != DEFAULT_BASE + 0x2110 for entry in rela), rela
-                    elif target == "pie":
-                        rela, _ = linux_relocations(data)
-                        assert all(entry[0] != 0x2100 for entry in rela), rela
-                        assert linux_read_u64(data, 0x2100) == 0x1020
                     elif target == "windows":
                         assert pe_read_u64(data, 0x2100, load_base=0x1000) == 0x1020
                         assert (WINDOWS_LOAD_RVA + 0x1100) not in pe_base_relocations(data)

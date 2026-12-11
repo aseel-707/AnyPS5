@@ -5,15 +5,7 @@ import tomllib
 from pathlib import Path
 
 import suggest_patches
-
-
-def unique_json_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
+from json_helpers import unique_json_keys
 
 
 def validate(directory, json_output=False):
