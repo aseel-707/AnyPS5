@@ -15,11 +15,13 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -819,7 +821,9 @@ void TestZeroFilledBuffer() {
     Require(sceAmprAprCommandBufferReadFile(&buffer, &gatherState, &scatterState, fileId, data.data(), data.size(), 64) == 0);
     Require(sceAmprCommandBufferWriteAddressOnCompletion(&buffer, &done, 0x1234567) == 0);
     Require(sceAmprCommandBufferWriteKernelEventQueue_04_00(&buffer, static_cast<std::uint64_t>(eq), 0, 0, 0) == 0);
-    Require(sceKernelAprSubmitCommandBuffer(&buffer, 1) == 0);
+    std::uint32_t submitId = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 1, &submitId) == 0 && submitId != 0);
+    Require(sceKernelAprWaitCommandBuffer(submitId) == 0);
     Require(MatchesFile(data.data(), 64, data.size()) && done == 0x1234567);
 
     KernelEvent event{};
@@ -868,7 +872,9 @@ void TestReadPastEndOfFileZeroFills() {
     Require(sceAmprAprCommandBufferReadFileGather(&recorder.buffer, &recorder.gatherState, &recorder.scatterState, 8, 0) == 0);
     Require(sceAmprAprCommandBufferReadFile(&recorder.buffer, &recorder.gatherState, &recorder.scatterState, fileId, atEnd.data(), atEnd.size(), size - 1) == 0);
     Require(sceAmprAprCommandBufferReadFile(&recorder.buffer, &recorder.gatherState, &recorder.scatterState, fileId, pastEnd.data(), pastEnd.size(), 4096) == 0);
-    Require(sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0) == 0);
+    std::uint32_t submitId = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&recorder.buffer, 0, &submitId) == 0 && submitId != 0);
+    Require(sceKernelAprWaitCommandBuffer(submitId) == 0);
     Require(MatchesFile(whole.data(), 1, size - 1) && whole[size - 1] == 0);
     for (std::size_t index = 0; index < 16; ++index) Require(continued[index] == 0);
     Require(MatchesFile(continued.data() + 16, 1, 8));
@@ -1092,15 +1098,29 @@ void TestMalformedCommandSizes() {
     const Apr::CommandHeader overflowing{Apr::Opcode::PopMarker, std::numeric_limits<std::uint32_t>::max()};
     std::memcpy(memory.data(), &first, sizeof(first));
     std::memcpy(memory.data() + sizeof(first), &overflowing, sizeof(overflowing));
-    Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 2, sizeof(memory), memory.data()};
-    bool rejected = false;
-    try {
-        sceKernelAprSubmitCommandBuffer(&buffer, 0);
+    const auto rejection = [](std::uint8_t* base, std::uint32_t bytes, std::uint32_t commands) {
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, commands, bytes, base};
+        try {
+            sceKernelAprSubmitCommandBuffer(&buffer, 0);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    const auto at = [](const void* base, const char* format) {
+        char text[192];
+        std::snprintf(text, sizeof(text), format, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(base)));
+        return std::string(text);
+    };
+    Require(rejection(memory.data(), sizeof(memory), 2) == at(memory.data(), "APR: malformed command at offset 0x8 of the 0x10-byte command buffer at 0x%llx: 0x0000000b 0xffffffff"));
 
-    } catch (const std::runtime_error& error) {
-        rejected = std::string(error.what()).starts_with("APR: malformed command");
-    }
-    Require(rejected);
+    std::array<std::uint32_t, 2> partial{Apr::NopHeader(0), Apr::NopHeader(0)};
+    auto* const partialBase = reinterpret_cast<std::uint8_t*>(partial.data());
+    Require(rejection(partialBase, 7u, 2) == at(partialBase, "APR: truncated command buffer at offset 0x4 of the 0x7-byte command buffer at 0x%llx: 0x0f 0x00 0x52"));
+
+    std::array<std::uint32_t, 6> unknown{Apr::NopHeader(0), 0x2fu, 0x14u, 0x11223344u, 0x55667788u, 0x99aabbccu};
+    auto* const unknownBase = reinterpret_cast<std::uint8_t*>(unknown.data());
+    Require(rejection(unknownBase, sizeof(unknown), 2) == at(unknownBase, "APR: unknown opcode 47 at offset 0x4 of the 0x18-byte command buffer at 0x%llx: 0x0000002f 0x00000014 0x11223344 0x55667788"));
 }
 
 void TestResolveSymbolicLink() {
@@ -1144,7 +1164,9 @@ void TestGatherScatter() {
     Require(sceAmprAprCommandBufferReadFileGather(&compact.buffer, &compact.gatherState, &compact.scatterState, 8, 108) == 0);
     Require(sceAmprAprCommandBufferReadFileGather(&compact.buffer, &compact.gatherState, &compact.scatterState, 8, 116) == 0);
     Require(compact.Offset() == 44);
-    Require(sceKernelAprSubmitCommandBuffer(&compact.buffer, 0) == 0);
+    std::uint32_t compactId = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&compact.buffer, 0, &compactId) == 0 && compactId != 0);
+    Require(sceKernelAprWaitCommandBuffer(compactId) == 0);
     Require(MatchesFile(compactData.data(), 100, compactData.size()));
 
     Recorder recorder;
@@ -1182,7 +1204,9 @@ void TestGatherScatter() {
     Require(sceAmprAprCommandBufferReadFile(buffer, map, state, fileId, second.data() + 48, 4, 3000) == 0);
     Require(sceAmprAprCommandBufferReadFileScatter(buffer, map, state, second.data() + 56, 4) == 0);
     Require(recorder.Commands() == 9);
-    SubmitWithin10Seconds(recorder);
+    std::uint32_t gatherScatterId = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&recorder.buffer, 0, &gatherScatterId) == 0 && gatherScatterId != 0);
+    Require(sceKernelAprWaitCommandBuffer(gatherScatterId) == 0);
 
     Require(MatchesFile(first.data(), 100, 16) && MatchesFile(first.data() + 16, 500, 8));
     Require(MatchesFile(second.data(), 508, 8));
@@ -1238,7 +1262,7 @@ void TestAmmRangesAboveHintedMaps() {
     std::uintptr_t arenaBase = 0;
     std::size_t arenaBytes = 0;
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
-    Require(start >= arenaBase && multimapEnd <= arenaBase + arenaBytes && heap + 4 * step <= start);
+    Require(start >= arenaBase + arenaBytes && heap + 4 * step <= start);
 
     for (std::uint64_t hint = heap + step; hint < heap + 4 * step; hint += step) {
         void* mapped = reinterpret_cast<void*>(hint);
@@ -2285,7 +2309,269 @@ static void TestGuestPointerAndErrnoPreservation() {
     Require(sceAmprCommandBufferDestructor(&buffer) == 0);
 }
 
-int main() {
+void TestAsyncReadDispatchAndConcurrency() {
+    const std::filesystem::path directory = "ampr_async_dispatch";
+    std::filesystem::remove_all(directory);
+    Require(std::filesystem::create_directory(directory));
+    const auto filePathObj = directory / "stream.bin";
+    {
+        std::ofstream file(filePathObj, std::ios::binary);
+        for (std::size_t offset = 0; offset < 4096; ++offset) file.put(static_cast<char>(FileByte(offset)));
+    }
+    const std::string filePath = filePathObj.generic_string();
+    const char* path = filePath.c_str();
+    std::uint32_t fileId = 0;
+    std::uint32_t failed = 0;
+    Require(sceKernelAprResolveFilepathsToIds(&path, 1, &fileId, &failed) == 0);
+
+    constexpr std::uint32_t priority = 2;
+    constexpr std::uint32_t orderCounter = 90;
+    Recorder resetCounter;
+    Require(sceAmprCommandBufferWriteCounter_04_00(&resetCounter.buffer, orderCounter, 1, 0, 0, 0) == 0);
+    Require(sceKernelAprSubmitCommandBuffer(&resetCounter.buffer, priority) == 0);
+
+    alignas(8) std::uint64_t gate = 0;
+    alignas(8) std::uint64_t gatedDone = 0;
+    std::array<std::uint8_t, 64> gatedData{};
+    gatedData.fill(0xA5);
+    Recorder gated;
+    Require(sceAmprCommandBufferWaitOnAddress(&gated.buffer, &gate, 1, 0, 0) == 0);
+    Require(sceAmprAprCommandBufferReadFile(&gated.buffer, &gated.gatherState, &gated.scatterState, fileId, gatedData.data(), gatedData.size(), 128) == 0);
+    Require(sceAmprCommandBufferWriteAddressOnCompletion(&gated.buffer, &gatedDone, 1) == 0);
+
+    std::uint32_t gatedId = 0;
+    auto gatedSubmit = std::async(std::launch::async, [&] {
+        return sceKernelAprSubmitCommandBufferAndGetId(&gated.buffer, priority, &gatedId);
+    });
+    const bool gatedReturned = gatedSubmit.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    if (!gatedReturned) std::atomic_ref<std::uint64_t>(gate).store(1, std::memory_order_release);
+    Require(gatedReturned);
+    Require(gatedSubmit.get() == 0 && gatedId != 0);
+    Require(std::atomic_ref<std::uint64_t>(gatedDone).load(std::memory_order_acquire) == 0);
+
+    constexpr std::size_t submitters = 4;
+    std::array<std::array<std::uint8_t, 64>, submitters> destinations{};
+    alignas(8) std::array<std::uint64_t, submitters> orderSlots{};
+    std::array<std::uint32_t, submitters> ids{};
+    std::atomic<std::size_t> submittedCount{0};
+    std::array<std::thread, submitters> threads;
+
+    for (std::size_t index = 0; index < submitters; ++index) {
+        destinations[index].fill(0x5A);
+        threads[index] = std::thread([&, index] {
+            Recorder local;
+            const std::uint64_t readOffset = 256u + index * 64u;
+            Require(sceAmprAprCommandBufferReadFile(&local.buffer, &local.gatherState, &local.scatterState, fileId, destinations[index].data(), destinations[index].size(), readOffset) == 0);
+            Require(sceAmprCommandBufferWriteCounter_04_00(&local.buffer, orderCounter, 1, 1, 4, 0) == 0);
+            Require(sceAmprCommandBufferWriteAddressFromCounterOnCompletion(&local.buffer, &orderSlots[index], orderCounter) == 0);
+            std::uint32_t id = 0;
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&local.buffer, priority, &id) == 0 && id != 0);
+            ids[index] = id;
+            submittedCount.fetch_add(1, std::memory_order_release);
+        });
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (submittedCount.load(std::memory_order_acquire) < submitters && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool allSubmittedBeforeRelease = submittedCount.load(std::memory_order_acquire) == submitters;
+    if (!allSubmittedBeforeRelease) std::atomic_ref<std::uint64_t>(gate).store(1, std::memory_order_release);
+    for (auto& thread : threads) thread.join();
+    Require(allSubmittedBeforeRelease);
+    Require(std::atomic_ref<std::uint64_t>(gatedDone).load(std::memory_order_acquire) == 0);
+    for (std::size_t index = 0; index < submitters; ++index) {
+        Require(std::atomic_ref<std::uint64_t>(orderSlots[index]).load(std::memory_order_acquire) == 0);
+    }
+
+    std::atomic_ref<std::uint64_t>(gate).store(1, std::memory_order_release);
+    Require(sceKernelAprWaitCommandBuffer(gatedId) == 0);
+    for (std::size_t index = 0; index < submitters; ++index) {
+        Require(sceKernelAprWaitCommandBuffer(ids[index]) == 0);
+    }
+
+    Require(gatedDone == 1 && MatchesFile(gatedData.data(), 128, gatedData.size()));
+    std::array<std::pair<std::uint32_t, std::uint64_t>, submitters> ordered{};
+    for (std::size_t index = 0; index < submitters; ++index) {
+        Require(MatchesFile(destinations[index].data(), 256u + index * 64u, destinations[index].size()));
+        ordered[index] = {ids[index], orderSlots[index]};
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (std::size_t index = 0; index < submitters; ++index) {
+        Require(ordered[index].second == index + 1);
+    }
+
+    std::filesystem::remove_all(directory);
+}
+
+void TestPooledHandleReadsAndCleanup() {
+    const std::filesystem::path directory = "ampr_pooled_handles";
+    std::filesystem::remove_all(directory);
+    Require(std::filesystem::create_directory(directory));
+    const auto filePathObj = directory / "asset.bin";
+    {
+        std::ofstream file(filePathObj, std::ios::binary);
+        for (std::size_t offset = 0; offset < 8192; ++offset) file.put(static_cast<char>(FileByte(offset)));
+    }
+    const std::string filePath = filePathObj.generic_string();
+    const char* path = filePath.c_str();
+    std::uint32_t fileId = 0;
+    std::uint32_t failed = 0;
+    Require(sceKernelAprResolveFilepathsToIds(&path, 1, &fileId, &failed) == 0);
+
+    std::array<std::uint8_t, 512> gathered{};
+    std::array<std::uint8_t, 256> scattered{};
+    gathered.fill(0xCC);
+    scattered.fill(0xCC);
+    Recorder batch;
+    Require(sceAmprAprCommandBufferReadFile(&batch.buffer, &batch.gatherState, &batch.scatterState, fileId, gathered.data(), 64, 0) == 0);
+    for (std::size_t step = 1; step < 8; ++step) {
+        Require(sceAmprAprCommandBufferReadFileGather(&batch.buffer, &batch.gatherState, &batch.scatterState, 64, step * 512u) == 0);
+    }
+    Require(sceAmprAprCommandBufferReadFileScatter(&batch.buffer, &batch.gatherState, &batch.scatterState, scattered.data(), 128) == 0);
+    Require(sceAmprAprCommandBufferReadFileGatherScatter(&batch.buffer, &batch.gatherState, &batch.scatterState, scattered.data() + 128, 128, 4096) == 0);
+    std::uint32_t batchId = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&batch.buffer, 0, &batchId) == 0 && batchId != 0);
+    Require(sceKernelAprWaitCommandBuffer(batchId) == 0);
+    for (std::size_t step = 0; step < 8; ++step) {
+        Require(MatchesFile(gathered.data() + step * 64u, step * 512u, 64));
+    }
+    Require(MatchesFile(scattered.data(), 7u * 512u + 64u, 128));
+    Require(MatchesFile(scattered.data() + 128, 4096, 128));
+
+    {
+        std::ofstream truncated(filePathObj, std::ios::binary | std::ios::trunc);
+        for (std::size_t offset = 0; offset < 100; ++offset) truncated.put(static_cast<char>(FileByte(offset + 5)));
+    }
+    std::array<std::uint8_t, 160> truncData{};
+    truncData.fill(0xA5);
+    Recorder truncRecorder;
+    Require(sceAmprAprCommandBufferReadFile(&truncRecorder.buffer, &truncRecorder.gatherState, &truncRecorder.scatterState, fileId, truncData.data(), truncData.size(), 0) == 0);
+    std::uint32_t truncId = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&truncRecorder.buffer, 0, &truncId) == 0 && truncId != 0);
+    Require(sceKernelAprWaitCommandBuffer(truncId) == 0);
+    Require(MatchesFile(truncData.data(), 5, 100));
+    for (std::size_t index = 100; index < truncData.size(); ++index) Require(truncData[index] == 0);
+
+    std::array<std::uint8_t, 8> badOffsetData{};
+    badOffsetData.fill(0x5A);
+    const Apr::ReadFileCommand badOffsetCmd{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fileId, 0, reinterpret_cast<std::uint64_t>(badOffsetData.data()), badOffsetData.size(), std::uint64_t{1} << 63u};
+    alignas(8) std::array<std::uint8_t, sizeof(badOffsetCmd)> badOffsetMem{};
+    std::memcpy(badOffsetMem.data(), &badOffsetCmd, sizeof(badOffsetCmd));
+    Apr::CommandBufferObject badOffsetBuf{Apr::BufferType::Generic, 0, sizeof(badOffsetMem), 1, sizeof(badOffsetMem), badOffsetMem.data()};
+    std::uint32_t badOffsetId = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&badOffsetBuf, 0, &badOffsetId) == 0 && badOffsetId != 0);
+    Require(sceKernelAprWaitCommandBuffer(badOffsetId) == static_cast<int>(0x80020005u));
+    for (const auto byte : badOffsetData) Require(byte == 0x5A);
+
+    const Apr::CommandHeader malformedRead{Apr::Opcode::ReadFile, sizeof(Apr::CommandHeader)};
+    alignas(8) std::array<std::uint8_t, sizeof(malformedRead)> malformedMem{};
+    std::memcpy(malformedMem.data(), &malformedRead, sizeof(malformedRead));
+    Apr::CommandBufferObject malformedBuf{Apr::BufferType::Generic, 0, sizeof(malformedMem), 1, sizeof(malformedMem), malformedMem.data()};
+    bool threw = false;
+    try {
+        sceKernelAprSubmitCommandBuffer(&malformedBuf, 0);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw);
+
+    std::error_code removeError;
+    const auto removed = std::filesystem::remove_all(directory, removeError);
+    Require(!removeError && removed > 0);
+}
+
+template <typename TCall>
+bool ThrowsRuntimeError(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void SubmitAmmBehindFlag(Recorder& recorder, std::uint64_t& flag, std::uint64_t value, std::uint64_t& done) {
+    std::uint32_t id = 0;
+    Require(sceAmprAmmSubmitCommandBuffer3(recorder.memory.data(), recorder.Offset(), 0, &id) == 0 && id != 0);
+    Require(std::atomic_ref<std::uint64_t>(done).load(std::memory_order_acquire) != value);
+    std::atomic_ref<std::uint64_t>(flag).store(value, std::memory_order_release);
+    struct Completion {
+        std::atomic<bool> finished{false};
+        int result = -1;
+        std::exception_ptr error;
+    };
+    const auto completion = std::make_shared<Completion>();
+    std::thread([id, completion] {
+        try {
+            completion->result = sceAmprAmmWaitCommandBufferCompletion(id);
+        } catch (...) {
+            completion->error = std::current_exception();
+        }
+        completion->finished.store(true, std::memory_order_release);
+    }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!completion->finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(completion->finished.load(std::memory_order_acquire));
+    if (completion->error) std::rethrow_exception(completion->error);
+    Require(completion->result == 0);
+    Require(std::atomic_ref<std::uint64_t>(done).load(std::memory_order_acquire) == value);
+}
+
+void TestAmmOnQueueWorker() {
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+    constexpr std::uint64_t block = 0x10000;
+    const std::uint64_t address = end - 16 * block;
+    const auto directMemory = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+    std::int64_t direct = -1;
+    Require(sceAmprAmmGiveDirectMemory(0, directMemory, block, block, 0, &direct) == 0 && direct >= 0);
+
+    alignas(8) std::uint64_t flag = 0;
+    alignas(8) std::uint64_t done = 0;
+    Recorder maps;
+    Require(sceAmprAmmCommandBufferConstructor(&maps.buffer) == 0);
+    Require(sceAmprCommandBufferWaitOnAddress(&maps.buffer, &flag, 1, 0, 0) == 0);
+    Require(sceAmprAmmCommandBufferMapDirect(&maps.buffer, address, direct, block, 0, cpuReadWrite) == 0);
+    Require(sceAmprCommandBufferWriteAddressOnCompletion(&maps.buffer, &done, 1) == 0);
+    SubmitAmmBehindFlag(maps, flag, 1, done);
+    At(address) = 0x7777;
+    At(address + block - 8) = 0x8888;
+    Require(At(address) == 0x7777 && At(address + block - 8) == 0x8888);
+
+    std::int64_t physical = -1;
+    Require(sceKernelAllocateDirectMemory(0, directMemory, page, page, 0, &physical) == 0);
+    Require(ThrowsRuntimeError([&] {
+        void* target = reinterpret_cast<void*>(address);
+        sceKernelMapDirectMemory(&target, page, 3, 0x90, physical, 0);
+    }));
+    Require(ThrowsRuntimeError([&] {
+        void* target = reinterpret_cast<void*>(address);
+        sceKernelMapFlexibleMemory(&target, page, 3, 0x90);
+    }));
+    Require(At(address) == 0x7777);
+
+#ifdef _WIN32
+    std::array<std::uint64_t, 1> words{};
+    Require(!GuestArena::GuestArenaArmOwned_nid_no_patch(address, block, words.data(), 1, 1));
+#endif
+
+    Recorder unmaps;
+    Require(sceAmprAmmCommandBufferConstructor(&unmaps.buffer) == 0);
+    Require(sceAmprCommandBufferWaitOnAddress(&unmaps.buffer, &flag, 2, 0, 0) == 0);
+    Require(sceAmprAmmCommandBufferUnmap(&unmaps.buffer, address, block) == 0);
+    Require(sceAmprCommandBufferWriteAddressOnCompletion(&unmaps.buffer, &done, 2) == 0);
+    SubmitAmmBehindFlag(unmaps, flag, 2, done);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(reinterpret_cast<const void*>(address), 0, &info, sizeof(info)) == 0);
+    Require((info.protection & 3) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, page) == 0);
+}
+
+int main() try {
     TestRecording("frame");
     TestRecording("");
     TestRecording("1234567");
@@ -2322,20 +2608,42 @@ int main() {
     TestMalformedCommandSizes();
     TestResolveSymbolicLink();
     TestGatherScatter();
-    TestAmmRangesAboveHintedMaps();
+    std::uintptr_t windowBase = 0;
+    std::size_t reservedBytes = 0;
+    int reserveError = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&windowBase, &reservedBytes, &reserveError);
     TestAmmUsageStats();
-    TestAmmRemapKeepsPoolReferences();
-    TestAmmMapFailureKeepsPoolOwnership();
-    TestAmmMapsScatteredPoolPages();
-    TestAmm();
-    TestAmmRemapAndProtect();
-    TestAmmPrt();
-    TestAmmPrtAllocationFailureKeepsZeros();
-    TestKernelWriteCommands();
-    TestAmmSubmitAfterGrowth();
+    if (windowBase != 0) {
+        TestAmmRangesAboveHintedMaps();
+        TestAmmRemapKeepsPoolReferences();
+        TestAmmMapFailureKeepsPoolOwnership();
+        TestAmmMapsScatteredPoolPages();
+        TestAmm();
+        TestAmmOnQueueWorker();
+        TestAmmRemapAndProtect();
+        TestAmmPrt();
+        TestAmmPrtAllocationFailureKeepsZeros();
+        TestKernelWriteCommands();
+        TestAmmSubmitAfterGrowth();
+    } else {
+        std::fprintf(stderr, "skipped AMM window checks: host reservation failed (OS error %d)\n", reserveError);
+        std::uint64_t ignored = 0;
+        bool refused = false;
+        try {
+            sceAmprAmmGetVirtualAddressRanges(&ignored, &ignored, &ignored, &ignored);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        Require(refused);
+    }
     TestExpandedBufferLifecycle();
     TestReadFileGrowsBehindHostCommands();
     TestConstructNopPayloadIntoBuffer();
     TestGuestPointerAndErrnoPreservation();
+    TestAsyncReadDispatchAndConcurrency();
+    TestPooledHandleReadsAndCleanup();
     return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "GuestAmpr: %s\n", error.what());
+    return 1;
 }

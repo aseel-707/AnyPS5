@@ -29,7 +29,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <new>
@@ -42,6 +43,10 @@
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -290,6 +295,11 @@ int _resolveForEach(const char* prefix, const char** paths, uint32_t count, uint
         }
         if (!_store(&ids[index], id) || (sizes && !_store(&sizes[index], size))) return _fail(GUEST_EFAULT);
         if (resolved) ++resolvedCount;
+        static const bool trace = std::getenv("APS5_TRACE_APR") != nullptr;
+        if (!resolved && trace) {
+            if (path.empty()) std::fprintf(stderr, "[apr] resolve entry %u of %u: null or over-long path, reported as not found\n", index, count);
+            else std::fprintf(stderr, "[apr] resolve entry %u of %u: %s not found\n", index, count, path.c_str());
+        }
         if (results && !_store(&results[index], resolved ? 0 : SCE_KERNEL_ERROR_ENOENT)) return _fail(GUEST_EFAULT);
     }
     return static_cast<int>(resolvedCount);
@@ -323,7 +333,94 @@ std::optional<AprFile> _findFile(std::uint32_t id) {
     return g_files[id];
 }
 
-int _readFile(const Apr::ReadFileCommand& command) {
+#ifdef _WIN32
+using NativeHandle = HANDLE;
+inline const NativeHandle InvalidNativeHandle = INVALID_HANDLE_VALUE;
+
+NativeHandle _openNativeReadHandle(const std::filesystem::path& hostPath, int& errorStatus) {
+    const HANDLE handle = ::CreateFileW(hostPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        errorStatus = (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? SCE_KERNEL_ERROR_ENOENT : SCE_KERNEL_ERROR_EIO;
+        return InvalidNativeHandle;
+    }
+    return handle;
+}
+
+void _closeNativeReadHandle(NativeHandle handle) {
+    if (handle != InvalidNativeHandle) ::CloseHandle(handle);
+}
+#else
+using NativeHandle = int;
+constexpr NativeHandle InvalidNativeHandle = -1;
+
+NativeHandle _openNativeReadHandle(const std::filesystem::path& hostPath, int& errorStatus) {
+    const int fd = ::open(hostPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        errorStatus = (errno == ENOENT || errno == ENOTDIR) ? SCE_KERNEL_ERROR_ENOENT : SCE_KERNEL_ERROR_EIO;
+        return InvalidNativeHandle;
+    }
+    return fd;
+}
+
+void _closeNativeReadHandle(NativeHandle handle) {
+    if (handle != InvalidNativeHandle) ::close(handle);
+}
+#endif
+
+class WorkerIo {
+public:
+    static constexpr std::size_t HandleCacheCapacity = 64;
+    static constexpr std::size_t ArchiveStagingBytes = 64u * 1024u;
+
+    WorkerIo() = default;
+    WorkerIo(const WorkerIo&) = delete;
+    WorkerIo& operator=(const WorkerIo&) = delete;
+
+    ~WorkerIo() {
+        CloseAll();
+    }
+
+    NativeHandle Acquire(std::uint32_t fileId, const std::filesystem::path& hostPath, int& errorStatus) {
+        if (const auto found = index.find(fileId); found != index.end()) {
+            lru.splice(lru.begin(), lru, found->second);
+            return found->second->second;
+        }
+        const NativeHandle handle = _openNativeReadHandle(hostPath, errorStatus);
+        if (handle == InvalidNativeHandle) return InvalidNativeHandle;
+        if (lru.size() >= HandleCacheCapacity) {
+            const auto evicted = lru.back();
+            lru.pop_back();
+            index.erase(evicted.first);
+            _closeNativeReadHandle(evicted.second);
+        }
+        lru.emplace_front(fileId, handle);
+        index.emplace(fileId, lru.begin());
+        return handle;
+    }
+
+    void CloseAll() {
+        for (const auto& entry : lru) _closeNativeReadHandle(entry.second);
+        lru.clear();
+        index.clear();
+    }
+
+    bool Empty() const {
+        return lru.empty();
+    }
+
+    std::vector<char>& ArchiveStaging() {
+        if (archiveStaging.empty()) archiveStaging.resize(ArchiveStagingBytes);
+        return archiveStaging;
+    }
+
+private:
+    std::list<std::pair<std::uint32_t, NativeHandle>> lru;
+    std::unordered_map<std::uint32_t, std::list<std::pair<std::uint32_t, NativeHandle>>::iterator> index;
+    std::vector<char> archiveStaging;
+};
+
+int _readFile(const Apr::ReadFileCommand& command, WorkerIo* io = nullptr) {
     static const bool trace = std::getenv("APS5_TRACE_APR") != nullptr;
     const auto found = _findFile(command.fileId);
     const auto failed = [&](int status, const char* why) {
@@ -336,7 +433,9 @@ int _readFile(const Apr::ReadFileCommand& command) {
     if (file.archived) {
         const GuestArena::HostWrite destination(reinterpret_cast<void*>(command.destination), command.size);
         if (!destination.Open()) return failed(SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory");
-        std::vector<char> staging(static_cast<std::size_t>(std::min<std::uint64_t>(command.size, 64u * 1024u)));
+        std::vector<char> localStaging;
+        std::vector<char>& staging = io ? io->ArchiveStaging() : localStaging;
+        if (!io) staging.resize(static_cast<std::size_t>(std::min<std::uint64_t>(command.size, WorkerIo::ArchiveStagingBytes)));
         std::uint64_t read = 0;
         while (read < command.size && command.offset + read < file.node.Size) {
             const auto wanted = std::min<std::uint64_t>(command.size - read, staging.size());
@@ -347,36 +446,80 @@ int _readFile(const Apr::ReadFileCommand& command) {
         }
         if (read != command.size) {
             if (command.offset + read < file.node.Size) return failed(SCE_KERNEL_ERROR_EIO, "the archive read came back short before the end of the entry");
+            if (trace) std::fprintf(stderr, "[apr] read of file %u SHORT: 0x%llx of 0x%llx at offset 0x%llx (rest zero-filled)\n", command.fileId, static_cast<unsigned long long>(read), static_cast<unsigned long long>(command.size), static_cast<unsigned long long>(command.offset));
             std::memset(reinterpret_cast<char*>(command.destination) + read, 0, static_cast<std::size_t>(command.size - read));
         }
         return 0;
     }
     const auto hostPath = _hostPath(file.path);
-    std::ifstream stream(hostPath, std::ios::binary);
-    if (!stream) {
-        std::error_code missing;
-        return failed(std::filesystem::exists(hostPath, missing) ? SCE_KERNEL_ERROR_EIO : SCE_KERNEL_ERROR_ENOENT, "cannot open the file");
+    int openError = SCE_KERNEL_ERROR_EIO;
+    NativeHandle handle = InvalidNativeHandle;
+    bool ownedHandle = false;
+    if (io) {
+        handle = io->Acquire(command.fileId, hostPath, openError);
+    } else {
+        handle = _openNativeReadHandle(hostPath, openError);
+        ownedHandle = handle != InvalidNativeHandle;
     }
-    stream.seekg(static_cast<std::streamoff>(command.offset));
+    struct ScopedHandle {
+        NativeHandle handle;
+        bool owned;
+        ~ScopedHandle() {
+            if (owned) _closeNativeReadHandle(handle);
+        }
+    } guard{handle, ownedHandle};
+    if (handle == InvalidNativeHandle) return failed(openError, "cannot open the file");
     const GuestArena::HostWrite destination(reinterpret_cast<void*>(command.destination), command.size);
     if (!destination.Open()) return failed(SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory");
-    std::vector<char> staging(static_cast<std::size_t>(std::min<std::uint64_t>(command.size, 64u * 1024u)));
+    if (static_cast<std::int64_t>(command.offset) < 0) return failed(SCE_KERNEL_ERROR_EIO, "cannot seek to the requested offset");
+    auto* const out = reinterpret_cast<char*>(command.destination);
     std::uint64_t read = 0;
+#ifdef _WIN32
     while (read < command.size) {
-        const auto wanted = static_cast<std::streamsize>(std::min<std::uint64_t>(command.size - read, staging.size()));
-        stream.read(staging.data(), wanted);
-        const auto obtained = static_cast<std::uint64_t>(stream.gcount());
-        if (obtained != 0) std::memcpy(reinterpret_cast<char*>(command.destination) + read, staging.data(), static_cast<std::size_t>(obtained));
+        if (read > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - command.offset) return failed(SCE_KERNEL_ERROR_EIO, "the read offset overflows");
+        const auto chunk = static_cast<DWORD>(std::min<std::uint64_t>(command.size - read, 0x40000000ull));
+        const auto at = command.offset + read;
+        OVERLAPPED overlapped{};
+        overlapped.Offset = static_cast<DWORD>(at);
+        overlapped.OffsetHigh = static_cast<DWORD>(at >> 32u);
+        DWORD obtained = 0;
+        if (!::ReadFile(handle, out + read, chunk, &obtained, &overlapped)) {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_HANDLE_EOF) {
+                read += obtained;
+                break;
+            }
+            if (err == ERROR_NOACCESS || err == ERROR_INVALID_USER_BUFFER) return failed(SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory");
+            return failed(SCE_KERNEL_ERROR_EIO, "the host read failed");
+        }
+        if (obtained == 0) break;
         read += obtained;
-        if (stream.bad()) return failed(SCE_KERNEL_ERROR_EIO, "the host read failed");
-        if (obtained != static_cast<std::uint64_t>(wanted)) break;
     }
     if (read != command.size) {
-        std::error_code sizeError;
-        const auto fileSize = std::filesystem::file_size(hostPath, sizeError);
-        if (!stream.eof() || sizeError || command.offset + read < fileSize) return failed(SCE_KERNEL_ERROR_EIO, "the read came back short before the end of the file");
-        std::memset(reinterpret_cast<char*>(command.destination) + read, 0, static_cast<std::size_t>(command.size - read));
+        LARGE_INTEGER fileSize{};
+        if (!::GetFileSizeEx(handle, &fileSize) || fileSize.QuadPart < 0 || command.offset + read < static_cast<std::uint64_t>(fileSize.QuadPart)) return failed(SCE_KERNEL_ERROR_EIO, "the read came back short before the end of the file");
+        if (trace) std::fprintf(stderr, "[apr] read of file %u SHORT: 0x%llx of 0x%llx at offset 0x%llx (rest zero-filled)\n", command.fileId, static_cast<unsigned long long>(read), static_cast<unsigned long long>(command.size), static_cast<unsigned long long>(command.offset));
+        std::memset(out + read, 0, static_cast<std::size_t>(command.size - read));
     }
+#else
+    while (read < command.size) {
+        if (read > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - command.offset) return failed(SCE_KERNEL_ERROR_EIO, "the read offset overflows");
+        const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(command.size - read, 0x40000000ull));
+        const auto at = static_cast<off_t>(command.offset + read);
+        ssize_t obtained = 0;
+        do {
+            obtained = ::pread(handle, out + read, chunk, at);
+        } while (obtained < 0 && errno == EINTR);
+        if (obtained < 0) return failed(errno == EFAULT ? SCE_KERNEL_ERROR_EFAULT : SCE_KERNEL_ERROR_EIO, "the host read failed");
+        if (obtained == 0) break;
+        read += static_cast<std::uint64_t>(obtained);
+    }
+    if (read != command.size) {
+        struct stat st{};
+        if (::fstat(handle, &st) != 0 || st.st_size < 0 || command.offset + read < static_cast<std::uint64_t>(st.st_size)) return failed(SCE_KERNEL_ERROR_EIO, "the read came back short before the end of the file");
+        std::memset(out + read, 0, static_cast<std::size_t>(command.size - read));
+    }
+#endif
     return 0;
 }
 
@@ -483,28 +626,50 @@ bool _waitSatisfied(std::uint32_t compare, std::uint64_t value, std::uint64_t re
     }
 }
 
+[[noreturn]] void _reject(const Apr::CommandBufferObject& buffer, std::uintptr_t origin, std::uint32_t cursor, std::string_view reason) {
+    std::string text(reason);
+    char part[96];
+    std::snprintf(part, sizeof(part), " at offset 0x%x of the 0x%x-byte command buffer at 0x%llx", cursor, buffer.offset, static_cast<unsigned long long>(origin));
+    text += part;
+    const auto left = cursor < buffer.offset ? std::min<std::uint32_t>(buffer.offset - cursor, 16u) : 0u;
+    if (left != 0) text += ':';
+    std::uint32_t at = 0;
+    for (; left - at >= sizeof(std::uint32_t); at += sizeof(std::uint32_t)) {
+        std::uint32_t word;
+        std::memcpy(&word, buffer.base + cursor + at, sizeof(word));
+        std::snprintf(part, sizeof(part), " 0x%08x", word);
+        text += part;
+    }
+    for (; at < left; ++at) {
+        std::snprintf(part, sizeof(part), " 0x%02x", buffer.base[cursor + at]);
+        text += part;
+    }
+    throw std::runtime_error(text);
+}
+
 template<class TCommand>
-TCommand _read(const Apr::CommandBufferObject& buffer, std::uint32_t cursor) {
+TCommand _read(const Apr::CommandBufferObject& buffer, std::uintptr_t origin, std::uint32_t cursor) {
     Apr::CommandHeader header;
     std::memcpy(&header, buffer.base + cursor, sizeof(header));
-    if (header.bytes < sizeof(TCommand)) throw std::runtime_error("APR: truncated command payload (opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)) + ", has " + std::to_string(header.bytes) + ", needs " + std::to_string(sizeof(TCommand)) + ")");
+    if (header.bytes < sizeof(TCommand)) _reject(buffer, origin, cursor, "APR: truncated command payload (opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)) + ", has " + std::to_string(header.bytes) + ", needs " + std::to_string(sizeof(TCommand)) + ")");
     TCommand command;
     std::memcpy(&command, buffer.base + cursor, sizeof(command));
     return command;
 }
 
-constexpr std::uint64_t AmmRangeBytes = 256ull << 30;
+constexpr std::uint64_t AmmRangeBytes = 480ull << 30;
 constexpr std::uint64_t AmmMultimapRangeBytes = 32ull << 30;
 constexpr std::uint64_t AmmReservedBytes = AmmRangeBytes + AmmMultimapRangeBytes;
-constexpr std::uint64_t AmmRangeAlignment = 64ull << 30;
 constexpr int GuestMapFixed = 0x10;
 constexpr int GuestMapNoOverwrite = 0x80;
 
 static_assert(AmmPool::PageBytes == PS5_PAGE_SIZE);
+static_assert(AmmReservedBytes == GuestArena::MapperWindowBytes);
 
 using AmmPage = AmmPool::Page;
 
 struct AmmState : AmmPool::Records {
+    std::mutex gift;
     std::mutex lock;
     std::uintptr_t base = 0;
     std::set<std::uintptr_t> prt;
@@ -517,13 +682,17 @@ AmmState& _amm() {
 
 std::uintptr_t _ammBase(AmmState& state) {
     if (state.base == 0) {
-        std::uintptr_t arenaBase = 0;
-        std::size_t arenaBytes = 0;
-        GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
-        if (arenaBase == 0 || arenaBytes < AmmReservedBytes) throw std::runtime_error("AMM: the guest address space arena cannot hold the virtual address range");
-        const auto top = GuestArena::GuestArenaHighestFree_nid_no_patch(AmmReservedBytes, AmmRangeAlignment);
-        if (top == 0) throw std::runtime_error("AMM: the guest address space arena has no free virtual address range");
-        void* address = reinterpret_cast<void*>(top);
+        std::uintptr_t windowBase = 0;
+        std::size_t windowBytes = 0;
+        int windowError = 0;
+        GuestArena::GuestArenaMapperWindow_nid_no_patch(&windowBase, &windowBytes, &windowError);
+        if (windowBase == 0 || windowBytes < AmmReservedBytes) {
+            char message[160];
+            std::snprintf(message, sizeof(message), "AMM: the host cannot reserve the AMM virtual address range at 0x%llx (OS error %d)", static_cast<unsigned long long>(GuestArena::MapperWindowStart), windowError);
+            throw std::runtime_error(message);
+        }
+        void* address = reinterpret_cast<void*>(windowBase);
+        const GuestArena::MapperAccess access;
         if (DoReserveVirtual(&address, AmmReservedBytes, GuestMapFixed | GuestMapNoOverwrite, 0) != 0) throw std::runtime_error("AMM: cannot reserve the virtual address range");
         state.base = reinterpret_cast<std::uintptr_t>(address);
     }
@@ -603,11 +772,13 @@ std::vector<AmmPage> _mappedPages(AmmState& state, std::uint64_t address, std::u
 
 void _reserve(std::uint64_t address, std::uint64_t size) {
     void* target = reinterpret_cast<void*>(address);
+    const GuestArena::MapperAccess access;
     if (DoReserveVirtual(&target, size, GuestMapFixed, 0) != 0) throw std::runtime_error("AMM: cannot return the range to the reservation");
 }
 
 void _mapRun(std::uint64_t address, std::uint64_t physical, std::uint64_t size, std::int32_t protection) {
     void* target = reinterpret_cast<void*>(address);
+    const GuestArena::MapperAccess access;
     if (DoMapDirect(&target, size, _ammHostProtection(protection), GuestMapFixed, static_cast<std::int64_t>(physical), 0) != 0) throw std::runtime_error("AMM: map failed");
 }
 
@@ -634,6 +805,7 @@ void _requirePrt(AmmState& state, std::uint64_t address, std::uint64_t size) {
 void _zeroPrt(std::uint64_t address, std::uint64_t size) {
     constexpr int GpuRead = 0x10;
     void* target = reinterpret_cast<void*>(address);
+    const GuestArena::MapperAccess access;
     if (DoMapZero(&target, size, GpuRead, GuestMapFixed) != 0) throw std::runtime_error("AMM: cannot map the unbacked PRT pages");
 }
 
@@ -681,6 +853,7 @@ void _ammAllocatePrt(const Apr::AmmProtectCommand& command) {
                 entry.type = command.type;
                 entry.protection = command.protection;
             }
+            const GuestArena::MapperAccess access;
             if (DoMprotect(reinterpret_cast<void*>(address), bytes, _ammHostProtection(command.protection)) != 0) throw std::runtime_error("AMM: protection change failed");
         } else {
             try {
@@ -757,6 +930,7 @@ void _ammProtect(const Apr::AmmProtectCommand& command, bool type) {
         const int host = _ammHostProtection(pages[first].protection);
         std::size_t last = first + 1;
         while (last < pages.size() && _ammHostProtection(pages[last].protection) == host) ++last;
+        const GuestArena::MapperAccess access;
         if (DoMprotect(reinterpret_cast<void*>(command.address + first * PS5_PAGE_SIZE), (last - first) * PS5_PAGE_SIZE, host) != 0) throw std::runtime_error("AMM: protection change failed");
         first = last;
     }
@@ -769,15 +943,121 @@ struct ReadCursor {
     std::uint64_t nextOffset = 0;
 };
 
-void _readResolved(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor& read, int& status) {
+void _readResolved(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor& read, int& status, WorkerIo* io = nullptr) {
     if (opcode != Apr::Opcode::ReadFile) {
         if (!read.valid) throw std::runtime_error("APR: gather or scatter read without a preceding read");
         command.fileId = read.fileId;
         if (opcode == Apr::Opcode::ReadFileGather) command.destination = read.nextDestination;
         if (opcode == Apr::Opcode::ReadFileScatter) command.offset = read.nextOffset;
     }
-    if (const int failure = _readFile(command); failure != 0 && status == 0) status = failure;
+    if (const int failure = _readFile(command, io); failure != 0 && status == 0) status = failure;
     read = {true, command.fileId, command.destination + command.size, command.offset + command.size};
+}
+
+bool _validateCommands(const std::uint8_t* base, std::uint32_t bytes) {
+    bool hasFileRead = false;
+    std::uint32_t cursor = 0;
+    while (cursor < bytes) {
+        if (bytes - cursor < Apr::NopHeaderBytes) throw std::runtime_error("APR: truncated command buffer");
+        std::uint32_t first;
+        std::memcpy(&first, base + cursor, sizeof(first));
+        if (Apr::IsNopHeader(first)) {
+            const std::uint32_t nopBytes = Apr::NopDwords(first) * Apr::NopHeaderBytes;
+            if (nopBytes > bytes - cursor) throw std::runtime_error("APR: malformed command");
+            cursor += nopBytes;
+            continue;
+        }
+        if ((first & 0xffu) == 0x28u) {
+            const auto format = first & 0xc0000fffu;
+            if (format != 0x428u && format != 0x528u) throw std::runtime_error("APR: unsupported native read header");
+            const std::uint32_t packetBytes = format == 0x528u ? 24u : 20u;
+            if (packetBytes > bytes - cursor) throw std::runtime_error("APR: truncated native read command");
+            std::array<std::uint32_t, 6> words{};
+            std::memcpy(words.data(), base + cursor, packetBytes);
+            if ((words[2] & 0x80000000u) != 0u || (words[4] & 0x30000u) != 0u || words[5] > 0xffu)
+                throw std::runtime_error("APR: unsupported native read flags");
+            const auto destination = (static_cast<std::uint64_t>(words[4] & 0xffffu) << 32u) | words[3];
+            const auto size = static_cast<std::uint64_t>(words[1]) + 1u;
+            constexpr std::uint64_t userLimit = 0xf00000000000ull;
+            if (destination > userLimit || size > userLimit - destination) throw std::runtime_error("APR: malformed native read range");
+            hasFileRead = true;
+            cursor += packetBytes;
+            continue;
+        }
+        if (cursor + sizeof(Apr::CommandHeader) > bytes) throw std::runtime_error("APR: truncated command buffer");
+        Apr::CommandHeader header;
+        std::memcpy(&header, base + cursor, sizeof(header));
+        if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
+            if (sizeof(Apr::CompactReadFileGatherCommand) > bytes - cursor) throw std::runtime_error("APR: truncated compact gather command");
+            Apr::CompactReadFileGatherCommand command;
+            std::memcpy(&command, base + cursor, sizeof(command));
+            const auto offset = static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
+            if (offset >= 0x10000000000ull) throw std::runtime_error("APR: malformed compact gather offset");
+            hasFileRead = true;
+            cursor += sizeof(command);
+            continue;
+        }
+        if (header.bytes < sizeof(header) || header.bytes > bytes - cursor) throw std::runtime_error("APR: malformed command");
+        const auto checkPayload = [&](std::size_t needed) {
+            if (header.bytes < needed) throw std::runtime_error("APR: truncated command payload (opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)) + ", has " + std::to_string(header.bytes) + ", needs " + std::to_string(needed) + ")");
+        };
+        switch (header.opcode) {
+        case Apr::Opcode::PushMarker:
+        case Apr::Opcode::PopMarker:
+        case Apr::Opcode::SetMarker:
+        case Apr::Opcode::ResetGatherScatterState:
+        case Apr::Opcode::MapEnd:
+            break;
+        case Apr::Opcode::ReadFile:
+        case Apr::Opcode::ReadFileGather:
+        case Apr::Opcode::ReadFileScatter:
+        case Apr::Opcode::ReadFileGatherScatter:
+            checkPayload(sizeof(Apr::ReadFileCommand));
+            hasFileRead = true;
+            break;
+        case Apr::Opcode::AmmMap:
+        case Apr::Opcode::AmmMapDirect:
+            checkPayload(sizeof(Apr::AmmMapCommand));
+            break;
+        case Apr::Opcode::AmmUnmap:
+        case Apr::Opcode::AmmMapAsPrt:
+        case Apr::Opcode::AmmUnmapToPrt:
+            checkPayload(sizeof(Apr::AmmUnmapCommand));
+            break;
+        case Apr::Opcode::AmmRemap:
+        case Apr::Opcode::AmmMultiMap:
+        case Apr::Opcode::AmmRemapIntoPrt:
+            checkPayload(sizeof(Apr::AmmRemapCommand));
+            break;
+        case Apr::Opcode::AmmAllocatePaForPrt:
+        case Apr::Opcode::AmmModifyProtect:
+        case Apr::Opcode::AmmModifyMtypeProtect:
+            checkPayload(sizeof(Apr::AmmProtectCommand));
+            break;
+        case Apr::Opcode::WriteAddress:
+            checkPayload(sizeof(Apr::WriteAddressCommand));
+            break;
+        case Apr::Opcode::WriteCounter:
+            checkPayload(sizeof(Apr::WriteCounterCommand));
+            break;
+        case Apr::Opcode::WaitOnAddress:
+        case Apr::Opcode::WaitOnCounter:
+            checkPayload(sizeof(Apr::WaitCommand));
+            break;
+        case Apr::Opcode::WriteKernelEventQueue:
+            checkPayload(sizeof(Apr::WriteKernelEventQueueCommand));
+            break;
+        case Apr::Opcode::WriteAddressFromTimeCounter:
+        case Apr::Opcode::WriteAddressFromCounter:
+        case Apr::Opcode::WriteAddressFromCounterPair:
+            checkPayload(sizeof(Apr::WriteAddressFromCounterCommand));
+            break;
+        default:
+            throw std::runtime_error("APR: unknown opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)));
+        }
+        cursor += header.bytes;
+    }
+    return hasFileRead;
 }
 
 struct Deferred {
@@ -786,50 +1066,61 @@ struct Deferred {
     int status = 0;
 };
 
-std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& status, std::uint32_t start = 0, ReadCursor read = {}, bool defer = false) {
+std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::uintptr_t origin, int& status, std::uint32_t start = 0, ReadCursor read = {}, bool defer = false, WorkerIo* io = nullptr) {
     std::uint32_t cursor = start;
     while (cursor < buffer.offset) {
-        if (buffer.offset - cursor < Apr::NopHeaderBytes) throw std::runtime_error("APR: truncated command buffer");
+        if (buffer.offset - cursor < Apr::NopHeaderBytes) _reject(buffer, origin, cursor, "APR: truncated command buffer");
         std::uint32_t first;
         std::memcpy(&first, buffer.base + cursor, sizeof(first));
         if (Apr::IsNopHeader(first)) {
             const std::uint32_t bytes = Apr::NopDwords(first) * Apr::NopHeaderBytes;
-            if (bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command");
+            if (bytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: malformed command");
             cursor += bytes;
             continue;
         }
         if ((first & 0xffu) == 0x28u) {
             const auto format = first & 0xc0000fffu;
-            if (format != 0x428u && format != 0x528u) throw std::runtime_error("APR: unsupported native read header");
+            if (format != 0x428u && format != 0x528u) _reject(buffer, origin, cursor, "APR: unsupported native read header");
             const std::uint32_t bytes = format == 0x528u ? 24u : 20u;
-            if (bytes > buffer.offset - cursor) throw std::runtime_error("APR: truncated native read command");
+            if (bytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated native read command");
             std::array<std::uint32_t, 6> words{};
             std::memcpy(words.data(), buffer.base + cursor, bytes);
             if ((words[2] & 0x80000000u) != 0u || (words[4] & 0x30000u) != 0u || words[5] > 0xffu)
-                throw std::runtime_error("APR: unsupported native read flags");
+                _reject(buffer, origin, cursor, "APR: unsupported native read flags");
             const auto destination = (static_cast<std::uint64_t>(words[4] & 0xffffu) << 32u) | words[3];
             const auto size = static_cast<std::uint64_t>(words[1]) + 1u;
             constexpr std::uint64_t userLimit = 0xf00000000000ull;
-            if (destination > userLimit || size > userLimit - destination) throw std::runtime_error("APR: malformed native read range");
+            if (destination > userLimit || size > userLimit - destination) _reject(buffer, origin, cursor, "APR: malformed native read range");
             const auto offset = (static_cast<std::uint64_t>(words[5]) << 32u) | (words[4] & 0xfffc0000u) | (first >> 12u);
-            _readResolved(Apr::Opcode::ReadFile, Apr::ReadFileCommand{{}, words[2], 0, destination, size, offset}, read, status);
+            _readResolved(Apr::Opcode::ReadFile, Apr::ReadFileCommand{{}, words[2], 0, destination, size, offset}, read, status, io);
             cursor += bytes;
             continue;
         }
-        if (cursor + sizeof(Apr::CommandHeader) > buffer.offset) throw std::runtime_error("APR: truncated command buffer");
+        if ((first & 0xfffu) == 0x205u) {
+            constexpr std::uint32_t writeBytes = 12u;
+            if (writeBytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated compact write-address command");
+            std::array<std::uint32_t, 3> words{};
+            std::memcpy(words.data(), buffer.base + cursor, writeBytes);
+            const auto address = (static_cast<std::uint64_t>((words[0] >> 16) & 0xffu) << 32u) | words[1];
+            const auto value = static_cast<std::uint64_t>((words[0] >> 12u) & 0xfu);
+            _writeAddress(Apr::WriteAddressCommand{{}, address, value, 0, 0});
+            cursor += writeBytes;
+            continue;
+        }
+        if (cursor + sizeof(Apr::CommandHeader) > buffer.offset) _reject(buffer, origin, cursor, "APR: truncated command buffer");
         Apr::CommandHeader header;
         std::memcpy(&header, buffer.base + cursor, sizeof(header));
         if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
-            if (sizeof(Apr::CompactReadFileGatherCommand) > buffer.offset - cursor) throw std::runtime_error("APR: truncated compact gather command");
+            if (sizeof(Apr::CompactReadFileGatherCommand) > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated compact gather command");
             Apr::CompactReadFileGatherCommand command;
             std::memcpy(&command, buffer.base + cursor, sizeof(command));
             const auto offset = static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
-            if (offset >= 0x10000000000ull) throw std::runtime_error("APR: malformed compact gather offset");
-            _readResolved(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, status);
+            if (offset >= 0x10000000000ull) _reject(buffer, origin, cursor, "APR: malformed compact gather offset");
+            _readResolved(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, status, io);
             cursor += sizeof(command);
             continue;
         }
-        if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command");
+        if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: malformed command");
         switch (header.opcode) {
         case Apr::Opcode::PushMarker:
         case Apr::Opcode::PopMarker:
@@ -839,52 +1130,52 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
         case Apr::Opcode::ReadFileGather:
         case Apr::Opcode::ReadFileScatter:
         case Apr::Opcode::ReadFileGatherScatter:
-            _readResolved(header.opcode, _read<Apr::ReadFileCommand>(buffer, cursor), read, status);
+            _readResolved(header.opcode, _read<Apr::ReadFileCommand>(buffer, origin, cursor), read, status, io);
             break;
         case Apr::Opcode::ResetGatherScatterState:
             read = {};
             break;
         case Apr::Opcode::AmmMap:
         case Apr::Opcode::AmmMapDirect:
-            _ammMap(_read<Apr::AmmMapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMapDirect);
+            _ammMap(_read<Apr::AmmMapCommand>(buffer, origin, cursor), header.opcode == Apr::Opcode::AmmMapDirect);
             break;
         case Apr::Opcode::AmmUnmap:
-            _ammUnmap(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+            _ammUnmap(_read<Apr::AmmUnmapCommand>(buffer, origin, cursor));
             break;
         case Apr::Opcode::AmmRemap:
         case Apr::Opcode::AmmMultiMap:
-            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMultiMap, false);
+            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, origin, cursor), header.opcode == Apr::Opcode::AmmMultiMap, false);
             break;
         case Apr::Opcode::AmmRemapIntoPrt:
-            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), false, true);
+            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, origin, cursor), false, true);
             break;
         case Apr::Opcode::AmmMapAsPrt:
-            _ammMapAsPrt(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+            _ammMapAsPrt(_read<Apr::AmmUnmapCommand>(buffer, origin, cursor));
             break;
         case Apr::Opcode::AmmUnmapToPrt:
-            _ammUnmapToPrt(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+            _ammUnmapToPrt(_read<Apr::AmmUnmapCommand>(buffer, origin, cursor));
             break;
         case Apr::Opcode::AmmAllocatePaForPrt:
-            _ammAllocatePrt(_read<Apr::AmmProtectCommand>(buffer, cursor));
+            _ammAllocatePrt(_read<Apr::AmmProtectCommand>(buffer, origin, cursor));
             break;
         case Apr::Opcode::AmmModifyProtect:
         case Apr::Opcode::AmmModifyMtypeProtect:
-            _ammProtect(_read<Apr::AmmProtectCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmModifyMtypeProtect);
+            _ammProtect(_read<Apr::AmmProtectCommand>(buffer, origin, cursor), header.opcode == Apr::Opcode::AmmModifyMtypeProtect);
             break;
         case Apr::Opcode::MapEnd:
             break;
         case Apr::Opcode::WriteAddress: {
-            const auto command = _read<Apr::WriteAddressCommand>(buffer, cursor);
+            const auto command = _read<Apr::WriteAddressCommand>(buffer, origin, cursor);
             _writeAddress(command);
             break;
         }
         case Apr::Opcode::WriteCounter: {
-            _writeCounter(_read<Apr::WriteCounterCommand>(buffer, cursor));
+            _writeCounter(_read<Apr::WriteCounterCommand>(buffer, origin, cursor));
             break;
         }
         case Apr::Opcode::WaitOnAddress:
         case Apr::Opcode::WaitOnCounter: {
-            const auto command = _read<Apr::WaitCommand>(buffer, cursor);
+            const auto command = _read<Apr::WaitCommand>(buffer, origin, cursor);
             const bool counter = header.opcode == Apr::Opcode::WaitOnCounter;
             const std::uint32_t unused = counter ? 64u - _counterField(command.access).bits : 0u;
             if (!counter) static_cast<void>(_loadGuestAddress(command.address));
@@ -898,26 +1189,26 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             break;
         }
         case Apr::Opcode::WriteKernelEventQueue: {
-            const auto command = _read<Apr::WriteKernelEventQueueCommand>(buffer, cursor);
+            const auto command = _read<Apr::WriteKernelEventQueueCommand>(buffer, origin, cursor);
             EqueueTriggerEvent_nid_postfix(static_cast<KernelEqueue>(command.equeue), static_cast<uintptr_t>(command.ident), EVFILT_AMPR, reinterpret_cast<void*>(command.data));
 
             break;
         }
         case Apr::Opcode::WriteAddressFromTimeCounter: {
-            const auto command = _read<Apr::WriteAddressFromCounterCommand>(buffer, cursor);
+            const auto command = _read<Apr::WriteAddressFromCounterCommand>(buffer, origin, cursor);
             _storeGuestAddress(command.address, sceKernelGetProcessTimeCounter());
             break;
         }
         case Apr::Opcode::WriteAddressFromCounter:
         case Apr::Opcode::WriteAddressFromCounterPair: {
-            const auto command = _read<Apr::WriteAddressFromCounterCommand>(buffer, cursor);
+            const auto command = _read<Apr::WriteAddressFromCounterCommand>(buffer, origin, cursor);
             std::uint64_t value = _counter(command.counter0);
             if (header.opcode == Apr::Opcode::WriteAddressFromCounterPair) value |= static_cast<std::uint64_t>(_counter(command.counter1)) << 32u;
             _storeGuestAddress(command.address, value);
             break;
         }
         default:
-            throw std::runtime_error("APR: unknown opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)));
+            _reject(buffer, origin, cursor, "APR: unknown opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)));
         }
         cursor += header.bytes;
     }
@@ -929,12 +1220,24 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
 extern "C" {
 
 int AmmGiveDirectMemory_nid_no_patch(std::int64_t searchStart, std::int64_t searchEnd, std::size_t size, std::size_t alignment, int usage, std::int64_t* offset) {
-    if (!offset || (usage != 0 && usage != 1)) return SCE_KERNEL_ERROR_EINVAL;
-    const int result = sceKernelAllocateDirectMemory(searchStart, searchEnd, size, alignment, 0, offset);
-    if (result != 0 || usage == 0) return result;
+    if (usage != 0 && usage != 1) return SCE_KERNEL_ERROR_EINVAL;
+    if (!DirectMemoryAllocationValid(searchStart, searchEnd, size, alignment, offset)) return SCE_KERNEL_ERROR_EINVAL;
     auto& state = _amm();
+    const std::lock_guard gift(state.gift);
+    if (usage == 1) {
+        const std::lock_guard lock(state.lock);
+        _ammBase(state);
+    }
+    std::int64_t physical = 0;
+    const int result = sceKernelAllocateDirectMemory(searchStart, searchEnd, size, alignment, 0, &physical);
+    if (result != 0) return result;
+    if (!GuestCopyOut_nid_no_patch(offset, &physical, sizeof(physical))) {
+        DirectMemoryFree(physical, size);
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (usage == 0) return 0;
     const std::lock_guard lock(state.lock);
-    _returnPoolPages(state, static_cast<std::uint64_t>(*offset), size);
+    _returnPoolPages(state, static_cast<std::uint64_t>(physical), size);
     return 0;
 }
 
@@ -948,6 +1251,31 @@ void AmmVirtualAddressRanges_nid_no_patch(std::uint64_t* start, std::uint64_t* e
     if (multimapEnd) *multimapEnd = base + AmmReservedBytes;
 }
 
+bool AmmClaimRelease_nid_no_patch(std::int64_t start, std::size_t bytes, bool requireAllocated) {
+    auto& state = _amm();
+    const auto first = static_cast<std::uint64_t>(start);
+    const auto end = first + bytes;
+    for (;;) {
+        {
+            const std::lock_guard gift(state.gift);
+            {
+                const std::lock_guard lock(state.lock);
+                const auto run = state.pool.upper_bound(first);
+                const bool free = (run != state.pool.begin() && std::prev(run)->first + std::prev(run)->second > first) || (run != state.pool.end() && run->first < end);
+                const auto used = state.pooledUses.lower_bound(first);
+                if (free || (used != state.pooledUses.end() && used->first < end)) {
+                    char message[128];
+                    std::snprintf(message, sizeof(message), "releasing direct memory 0x%llx+0x%llx given to the AMM pool", static_cast<unsigned long long>(first), static_cast<unsigned long long>(bytes));
+                    NotImplemented_nid_no_patch(message);
+                }
+            }
+            const auto claim = DirectMemoryTryClaimRelease(start, bytes, requireAllocated);
+            if (claim != DirectMemoryReleaseClaim::Busy) return claim == DirectMemoryReleaseClaim::Claimed;
+        }
+        if (DirectMemoryAwaitReleaseClaim(start, bytes, requireAllocated) == DirectMemoryReleaseClaim::Refused) return false;
+    }
+}
+
 struct AprQueue {
     std::mutex submit;
     std::mutex mutex;
@@ -956,6 +1284,7 @@ struct AprQueue {
         std::vector<std::uint8_t> commands;
         Deferred resume;
         std::uint32_t id = 0;
+        std::uintptr_t origin = 0;
     };
     std::deque<Work> pending;
     bool running = false;
@@ -992,10 +1321,16 @@ void _complete(bool amm, std::uint32_t id, int status) {
 AprQueue* _startQueue(bool amm) {
     auto* created = new AprQueue();
     Libc::StartHostThread([created, amm] {
+        WorkerIo io;
         for (;;) {
             AprQueue::Work work;
             {
                 std::unique_lock lock(created->mutex);
+                if (created->pending.empty() && !io.Empty()) {
+                    lock.unlock();
+                    io.CloseAll();
+                    lock.lock();
+                }
                 created->ready.wait(lock, [&] { return !created->pending.empty(); });
                 work = std::move(created->pending.front());
                 created->pending.pop_front();
@@ -1004,16 +1339,19 @@ AprQueue* _startQueue(bool amm) {
             int status = work.resume.status;
             try {
                 const auto bytes = static_cast<std::uint32_t>(work.commands.size());
-                _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, work.commands.data()}, status, work.resume.cursor, work.resume.read);
+                _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, work.commands.data()}, work.origin, status, work.resume.cursor, work.resume.read, false, &io);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "APR: %s\n", error.what());
                 std::fflush(stderr);
                 std::abort();
             }
+            bool drained = false;
             {
                 std::lock_guard lock(created->mutex);
                 created->running = false;
+                drained = created->pending.empty();
             }
+            if (drained) io.CloseAll();
             _complete(amm, work.id, status);
         }
     }).detach();
@@ -1033,7 +1371,9 @@ AprQueue& _queue(bool amm, std::uint32_t priority) {
     return *queue;
 }
 
-std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t bytes, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
+std::optional<std::uint32_t> _submit(std::vector<std::uint8_t> commands, std::uintptr_t origin, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
+    const auto bytes = static_cast<std::uint32_t>(commands.size());
+    const bool hasFileRead = _validateCommands(commands.data(), bytes);
     auto& queue = _queue(amm, priority);
     auto& completion = _completion(amm);
     std::lock_guard submitLock(queue.submit);
@@ -1048,25 +1388,26 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
         _complete(amm, id, 0);
         return std::nullopt;
     }
-    bool queued;
+    const bool forceWorker = !amm && hasFileRead;
+    bool queued = false;
     {
         std::lock_guard lock(queue.mutex);
-        queued = queue.running || !queue.pending.empty();
-    }
-    const auto enqueue = [&](Deferred resume) {
-        {
-            std::lock_guard lock(queue.mutex);
-            queue.pending.push_back({std::vector<std::uint8_t>(base, base + bytes), resume, id});
+        if (forceWorker || queue.running || !queue.pending.empty()) {
+            queue.pending.push_back({std::move(commands), {}, id, origin});
+            queued = true;
         }
-        queue.ready.notify_one();
-    };
+    }
     if (queued) {
-        enqueue({});
+        queue.ready.notify_one();
         return id;
     }
     int status = 0;
-    if (const auto deferred = _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, const_cast<std::uint8_t*>(base)}, status, 0, {}, true)) {
-        enqueue(*deferred);
+    if (const auto deferred = _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, commands.data()}, origin, status, 0, {}, true)) {
+        {
+            std::lock_guard lock(queue.mutex);
+            queue.pending.push_back({std::move(commands), *deferred, id, origin});
+        }
+        queue.ready.notify_one();
         return id;
     }
     _complete(amm, id, status);
@@ -1086,7 +1427,12 @@ void _waitSubmitted(std::uint32_t id, bool amm) {
 }
 
 std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes) {
-    return *_submit(static_cast<const std::uint8_t*>(base), bytes, true);
+    std::vector<std::uint8_t> commands;
+    if (bytes != 0) {
+        const auto* data = static_cast<const std::uint8_t*>(base);
+        commands.assign(data, data + bytes);
+    }
+    return *_submit(std::move(commands), reinterpret_cast<std::uintptr_t>(base), true);
 }
 
 bool AmmSubmitted_nid_no_patch(std::uint32_t id) {
@@ -1153,9 +1499,9 @@ int _submitGuest(const Apr::CommandBufferObject* buffer, uint32_t priority, uint
     if (!buffer) return _fail(GUEST_EINVAL);
     Apr::CommandBufferObject object{};
     if (!GuestCopyIn_nid_no_patch(&object, buffer, sizeof(object))) return _fail(GUEST_EFAULT);
-    const auto commands = _guestCommands(object);
+    auto commands = _guestCommands(object);
     if (!commands) return _fail(GUEST_EFAULT);
-    if (!_submit(commands->data(), static_cast<std::uint32_t>(commands->size()), false, priority, id, result)) return _fail(GUEST_EFAULT);
+    if (!_submit(std::move(*commands), reinterpret_cast<std::uintptr_t>(object.base), false, priority, id, result)) return _fail(GUEST_EFAULT);
     return 0;
 }
 
