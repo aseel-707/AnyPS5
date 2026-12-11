@@ -19,6 +19,15 @@ constexpr int kErrInvalidArg = static_cast<int>(0x80c40003);
 constexpr int kErrHandleNotFound = static_cast<int>(0x80c40004);
 constexpr std::uint32_t kFill = 0xaaaaaaaau;
 
+std::array<std::uint8_t, 0x40> MakeUpdateRecord(std::array<std::int32_t, 4> handles, const std::array<std::uint8_t, 0x18>& payload) {
+    std::array<std::uint8_t, 0x40> record{};
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+        std::memcpy(record.data() + i * sizeof(std::int32_t), &handles[i], sizeof(handles[i]));
+    }
+    std::memcpy(record.data() + 0x10, payload.data(), payload.size());
+    return record;
+}
+
 }
 
 int main() {
@@ -81,9 +90,57 @@ int main() {
     errno = EAGAIN;
     Require(scePadTrackerUpdate(reinterpret_cast<const void*>(0x10)) == kErrInvalidArg);
     Require(errno == EAGAIN);
-    Require(scePadTrackerUpdate(updateRecord.data()) == 0);
+
+    std::array<std::uint8_t, 0x18> payloadA{};
+    for (std::size_t i = 0; i < payloadA.size(); ++i) payloadA[i] = static_cast<std::uint8_t>(0x10 + i);
+    const auto singleHandleRecord = MakeUpdateRecord({1, 0, 0, 0}, payloadA);
+    Require(scePadTrackerUpdate(singleHandleRecord.data()) == 0);
     Require(scePadTrackerCalibrate() == 0);
+
+    state.fill(0x5a);
+    Require(scePadTrackerReadState(1, state.data()) == 0);
+    Require(state == payloadA);
+    state.fill(0x5a);
+    Require(scePadTrackerReadState(0, state.data()) == kErrHandleNotFound);
+    Require(scePadTrackerReadState(-1, state.data()) == kErrHandleNotFound);
+    Require(scePadTrackerReadState(2, state.data()) == kErrHandleNotFound);
+    Require(state[0] == 0x5a && state[0x17] == 0x5a);
+
+    std::array<std::uint8_t, 0x18> payloadB{};
+    for (std::size_t i = 0; i < payloadB.size(); ++i) payloadB[i] = static_cast<std::uint8_t>(0x80 + i);
+    const auto multiHandleRecord = MakeUpdateRecord({1, 2, 3, 4}, payloadB);
+    Require(scePadTrackerUpdate(multiHandleRecord.data()) == 0);
+    for (std::int32_t handle = 1; handle <= 4; ++handle) {
+        state.fill(0x5a);
+        Require(scePadTrackerReadState(handle, state.data()) == 0);
+        Require(state == payloadB);
+    }
+    state.fill(0x5a);
+    Require(scePadTrackerReadState(5, state.data()) == kErrHandleNotFound);
+    Require(state[0] == 0x5a && state[0x17] == 0x5a);
+
+    std::array<std::uint8_t, 0x18> payloadC{};
+    payloadC.fill(0xc3);
+    const auto dedupRecord = MakeUpdateRecord({7, 7, 0, -1}, payloadC);
+    Require(scePadTrackerUpdate(dedupRecord.data()) == 0);
+    state.fill(0x5a);
+    Require(scePadTrackerReadState(7, state.data()) == 0);
+    Require(state == payloadC);
+    Require(scePadTrackerReadState(1, state.data()) == kErrHandleNotFound);
+    Require(scePadTrackerReadState(0, state.data()) == kErrHandleNotFound);
+    Require(scePadTrackerReadState(-1, state.data()) == kErrHandleNotFound);
+
+    Require(scePadTrackerUpdate(nullptr) == kErrInvalidArg);
+    Require(scePadTrackerUpdate(reinterpret_cast<const void*>(0x10)) == kErrInvalidArg);
+    state.fill(0x5a);
+    Require(scePadTrackerReadState(7, state.data()) == 0);
+    Require(state == payloadC);
+
     Require(scePadTrackerUpdate(updateRecord.data()) == 0);
+    state.fill(0x5a);
+    Require(scePadTrackerReadState(0x3c3c3c3c, state.data()) == 0);
+    Require(state[0] == 0x3c && state[0x17] == 0x3c);
+    state.fill(0x5a);
     Require(scePadTrackerReadState(0, state.data()) == kErrHandleNotFound);
     Require(scePadTrackerReadState(1, state.data()) == kErrHandleNotFound);
     Require(state[0] == 0x5a && state[0x17] == 0x5a);
@@ -101,27 +158,41 @@ int main() {
     Require(scePadTrackerUpdate(pages + pageSize - 0x20) == kErrInvalidArg);
     Require(errno == EAGAIN);
     Require(scePadTrackerUpdate(pages + pageSize - 0x40) == 0);
+    Require(scePadTrackerReadState(0x3c3c3c3c, state.data()) == kErrHandleNotFound);
 
+    std::memcpy(pages + pageSize - 0x40, singleHandleRecord.data(), singleHandleRecord.size());
+    Require(scePadTrackerUpdate(pages + pageSize - 0x40) == 0);
     errno = EAGAIN;
     Require(scePadTrackerReadState(1, pages + pageSize - 0x10) == kErrInvalidArg);
     Require(errno == EAGAIN);
-    Require(scePadTrackerReadState(1, pages + pageSize - 0x18) == kErrHandleNotFound);
+    std::memset(pages + pageSize - 0x18, 0x5a, 0x18);
+    Require(scePadTrackerReadState(1, pages + pageSize - 0x18) == 0);
+    Require(std::memcmp(pages + pageSize - 0x18, payloadA.data(), payloadA.size()) == 0);
+    Require(scePadTrackerReadState(2, pages + pageSize - 0x18) == kErrHandleNotFound);
 
     Require(mprotect(pages, pageSize, PROT_READ) == 0);
     errno = EAGAIN;
     Require(scePadTrackerReadState(1, pages) == kErrInvalidArg);
     Require(errno == EAGAIN);
     Require(scePadTrackerUpdate(pages) == 0);
+    Require(scePadTrackerReadState(1, state.data()) == kErrHandleNotFound);
 
     Require(munmap(mapped, pageSize * 2) == 0);
 #endif
 
+    Require(scePadTrackerUpdate(singleHandleRecord.data()) == 0);
+    Require(scePadTrackerReadState(1, state.data()) == 0);
     Require(scePadTrackerTerm() == 0);
     Require(scePadTrackerTerm() == kErrNotInitialized);
     Require(scePadTrackerUpdate(updateRecord.data()) == kErrNotInitialized);
     Require(scePadTrackerReadState(1, state.data()) == kErrNotInitialized);
     Require(scePadTrackerInit(memoryA, memoryB, 0, 0) == 0);
-    Require(scePadTrackerUpdate(updateRecord.data()) == 0);
+    state.fill(0x5a);
+    Require(scePadTrackerReadState(1, state.data()) == kErrHandleNotFound);
+    Require(state[0] == 0x5a && state[0x17] == 0x5a);
+    Require(scePadTrackerUpdate(singleHandleRecord.data()) == 0);
+    Require(scePadTrackerReadState(1, state.data()) == 0);
+    Require(state == payloadA);
     Require(scePadTrackerTerm() == 0);
     return 0;
 }

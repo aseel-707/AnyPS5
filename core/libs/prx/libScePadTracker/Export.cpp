@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -18,6 +19,8 @@ constexpr std::uintptr_t MemoryAlignment = 0x4000;
 constexpr std::size_t UpdateRecordSize = 0x40;
 constexpr std::size_t TrackerStateSize = 0x18;
 constexpr std::size_t MaxTrackedHandles = 4;
+constexpr std::size_t UpdateHandleBytes = MaxTrackedHandles * sizeof(std::int32_t);
+static_assert(UpdateHandleBytes + TrackerStateSize <= UpdateRecordSize);
 
 struct TrackedPadSlot {
     bool active = false;
@@ -132,7 +135,27 @@ int APS5_VABI scePadTrackerUpdate(const void* data) {
     if (data == nullptr) return PAD_TRACKER_ERROR_INVALID_ARG;
     std::array<std::uint8_t, UpdateRecordSize> record{};
     if (!CopyInGuest(record.data(), data, record.size())) return PAD_TRACKER_ERROR_INVALID_ARG;
+    std::array<TrackedPadSlot, MaxTrackedHandles> nextHandles{};
+    std::size_t nextCount = 0;
+    for (std::size_t i = 0; i < MaxTrackedHandles; ++i) {
+        std::int32_t handle = 0;
+        std::memcpy(&handle, record.data() + i * sizeof(std::int32_t), sizeof(handle));
+        if (handle <= 0) continue;
+        bool duplicate = false;
+        for (std::size_t j = 0; j < nextCount; ++j) {
+            if (nextHandles[j].handle == handle) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        auto& slot = nextHandles[nextCount++];
+        slot.active = true;
+        slot.handle = handle;
+        std::memcpy(slot.state.data(), record.data() + UpdateHandleBytes, slot.state.size());
+    }
     lastUpdateRecord = record;
+    trackedHandles = nextHandles;
     ++updateCount;
     return 0;
 }
