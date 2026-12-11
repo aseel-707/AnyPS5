@@ -1,4 +1,5 @@
 #include "prx/libScePfs/include/Api.hpp"
+#include "prx/libScePfs/Kraken.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -90,42 +91,94 @@ struct BlockCommand {
     std::uint64_t encodedSize, fileOffset, extent, first, second, index;
 
     bool Version3() const { return (extent >> 63) != 0; }
-    bool SingleStoredHalf() const { return !Version3() && extent == HalfBlock && encodedSize == HalfBlock; }
+    bool SingleHalf() const { return !Version3() && encodedSize == extent; }
     std::uint64_t LogicalSize() const {
         if (Version3()) return extent & INT64_MAX;
-        return SingleStoredHalf() ? HalfBlock : FullBlock;
+        return SingleHalf() ? HalfBlock : FullBlock;
     }
     std::uint64_t LogicalOffset() const { return Version3() ? second & OffsetMask44 : index * FullBlock; }
 };
 
 static_assert(sizeof(BlockCommand) == 48);
 
-int CopyStoredBlock(const void* source, void* destination, const BlockCommand& block, std::uint64_t size,
-                    std::uint64_t offset, void* work, std::vector<std::uint8_t>& bytes, const char* function) {
+int DecodeHalf(const std::uint8_t* encoded, std::size_t encodedLen,
+               std::uint8_t* decoded, std::size_t decodedLen, bool stored) {
+    if (stored) {
+        if (encodedLen != decodedLen) return InvalidTable;
+        if (decodedLen != 0) std::memcpy(decoded, encoded, decodedLen);
+        return 0;
+    }
+    if (encodedLen == 0 || encodedLen > HalfBlock) return InvalidTable;
+    const KrakenStatus status = KrakenDecompress(encoded, encodedLen, decoded, decodedLen);
+    if (status == KrakenStatus::Ok) return 0;
+    if (status == KrakenStatus::UnsupportedCodec) return UnsupportedFormat;
+    return InvalidTable;
+}
+
+int DecodeBlock(const void* source, void* destination, const BlockCommand& block, std::uint64_t size,
+                std::uint64_t offset, void* work, std::vector<std::uint8_t>& encodedBytes,
+                std::vector<std::uint8_t>& decodedBytes) {
     if (!block.Version3() && block.index > (UINT64_MAX - FullBlock) / FullBlock) return OutOfRange;
     const auto start = block.LogicalOffset();
     const auto length = block.LogicalSize();
     if (length > FullBlock || size > UINT64_MAX - offset) return OutOfRange;
     const auto begin = std::max(start, offset);
     const auto end = std::min(start + length, offset + size);
-    if (end < begin || (block.SingleStoredHalf() && size != 0 && offset == start + length)) return OutOfRange;
+    if (end < begin || (block.SingleHalf() && size != 0 && offset == start + length)) return OutOfRange;
+    if (length == 0 || block.encodedSize == 0 || block.encodedSize > FullBlock) return InvalidTable;
+
+    std::uint64_t firstEncoded = 0;
+    std::uint64_t secondEncoded = 0;
+    std::uint64_t firstLogical = 0;
+    std::uint64_t secondLogical = 0;
+    bool hasSecond = false;
+    bool firstStored = false;
+    bool secondStored = false;
 
     if (block.Version3()) {
-        const auto firstSize = ((block.second >> 44) & 0x1ffff) + 1;
-        const bool firstStored = (block.first & (1ULL << 51)) != 0;
-        const bool secondStored = length <= HalfBlock || (block.first & (1ULL << 55)) != 0;
-        if (!firstStored || !secondStored || ((block.first >> 44) & 0xf) != 0) {
-            NotImplemented_nid_no_patch(function);
-        }
-        if (firstSize != std::min(length, HalfBlock) || block.encodedSize != length) return InvalidTable;
-    } else if (block.extent != HalfBlock || (block.encodedSize != HalfBlock && block.encodedSize != FullBlock)) {
-        NotImplemented_nid_no_patch(function);
+        if (((block.first >> 44) & 0xf) != 0) return UnsupportedLayout;
+        firstEncoded = ((block.second >> 44) & 0x1ffff) + 1;
+        if (firstEncoded > block.encodedSize) return InvalidTable;
+        secondEncoded = block.encodedSize - firstEncoded;
+        firstStored = (block.first & (1ULL << 51)) != 0;
+        firstLogical = std::min(length, HalfBlock);
+        hasSecond = length > HalfBlock;
+        secondStored = !hasSecond || (block.first & (1ULL << 55)) != 0;
+        secondLogical = hasSecond ? length - HalfBlock : 0;
+        if (firstStored && firstEncoded != firstLogical) return InvalidTable;
+        if (!hasSecond && secondEncoded != 0) return InvalidTable;
+        if (hasSecond && (secondEncoded == 0 || secondEncoded > HalfBlock)) return InvalidTable;
+        if (hasSecond && secondStored && secondEncoded != secondLogical) return InvalidTable;
+    } else {
+        if (block.extent == 0 || block.extent > HalfBlock || block.encodedSize < block.extent) return InvalidTable;
+        firstEncoded = block.extent;
+        secondEncoded = block.encodedSize - block.extent;
+        if (secondEncoded > HalfBlock) return InvalidTable;
+        hasSecond = secondEncoded != 0;
+        firstStored = firstEncoded == HalfBlock;
+        secondStored = !hasSecond || secondEncoded == HalfBlock;
+        firstLogical = HalfBlock;
+        secondLogical = hasSecond ? HalfBlock : 0;
     }
 
+    encodedBytes.resize(static_cast<std::size_t>(block.encodedSize));
+    if (!CopyIn(encodedBytes.data(), source, encodedBytes.size())) return InvalidArgument;
+
+    decodedBytes.resize(static_cast<std::size_t>(length));
+    if (const int code = DecodeHalf(encodedBytes.data(), static_cast<std::size_t>(firstEncoded),
+                                    decodedBytes.data(), static_cast<std::size_t>(firstLogical), firstStored); code != 0) {
+        return code;
+    }
+    if (hasSecond) {
+        if (const int code = DecodeHalf(encodedBytes.data() + firstEncoded, static_cast<std::size_t>(secondEncoded),
+                                        decodedBytes.data() + HalfBlock, static_cast<std::size_t>(secondLogical), secondStored); code != 0) {
+            return code;
+        }
+    }
+
+    if (!CopyOut(work, decodedBytes.data(), decodedBytes.size())) return InvalidArgument;
     const auto copySize = static_cast<std::size_t>(end - begin);
-    bytes.resize(block.encodedSize);
-    if (!CopyIn(bytes.data(), source, block.encodedSize) || !CopyOut(work, bytes.data(), block.encodedSize)) return InvalidArgument;
-    if (copySize && !CopyOut(AtOffset(destination, begin - offset), bytes.data() + (begin - start), copySize)) return InvalidArgument;
+    if (copySize && !CopyOut(AtOffset(destination, begin - offset), decodedBytes.data() + (begin - start), copySize)) return InvalidArgument;
     return 0;
 }
 
@@ -335,7 +388,8 @@ std::int64_t APS5_VABI scePfsPread(void* buffer, std::uint64_t size, std::uint64
         blockCount = boundaries - 1;
         if (const int code = FirstFileBlock(table, boundaries, offset, index); code != 0) return code;
     }
-    std::vector<std::uint8_t> bytes;
+    std::vector<std::uint8_t> encodedBytes;
+    std::vector<std::uint8_t> decodedBytes;
     auto position = offset;
     const auto end = offset + size;
     while (position < end) {
@@ -352,7 +406,7 @@ std::int64_t APS5_VABI scePfsPread(void* buffer, std::uint64_t size, std::uint64
         if (length > FullBlock || position < blockStart || position - blockStart >= length) return InvalidTable;
         const void* source = AtOffset(header, block.fileOffset);
         if (!source) return InvalidArgument;
-        if (const int code = CopyStoredBlock(source, buffer, block, size, offset, workBuffer, bytes, __func__); code != 0) return code;
+        if (const int code = DecodeBlock(source, buffer, block, size, offset, workBuffer, encodedBytes, decodedBytes); code != 0) return code;
         position = std::min(blockStart + length, end);
         ++index;
     }
@@ -363,8 +417,9 @@ int APS5_VABI scePfsPreadDecompressBlock(const void* source, void* destination, 
                                        std::uint64_t size, std::uint64_t offset, void* workBuffer) {
     BlockCommand block{};
     if (!source || !destination || !workBuffer || !command || !CopyIn(&block, command, sizeof(block))) return InvalidArgument;
-    std::vector<std::uint8_t> bytes;
-    return CopyStoredBlock(source, destination, block, size, offset, workBuffer, bytes, __func__);
+    std::vector<std::uint8_t> encodedBytes;
+    std::vector<std::uint8_t> decodedBytes;
+    return DecodeBlock(source, destination, block, size, offset, workBuffer, encodedBytes, decodedBytes);
 }
 
 int APS5_VABI scePfsValidate(const void* header, int mode) {
