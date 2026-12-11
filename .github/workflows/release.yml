@@ -44,6 +44,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           submodules: recursive
+          persist-credentials: false
       - name: Point the WinLibs CMake at the CA bundle of Git for Windows
         if: matrix.platform == 'windows'
         shell: bash
@@ -123,6 +124,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Build web converter
         shell: bash
         run: |
