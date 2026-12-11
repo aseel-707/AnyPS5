@@ -668,11 +668,69 @@ static_assert(AmmReservedBytes == GuestArena::MapperWindowBytes);
 
 using AmmPage = AmmPool::Page;
 
+constexpr std::uint16_t AmmPageTablePoolEntries = 512;
+constexpr std::uint32_t AmmRingIdleFlags = 0x7;
+constexpr unsigned AmmPageTableRegionShift = 21;
+
 struct AmmState : AmmPool::Records {
     std::mutex gift;
     std::mutex lock;
     std::uintptr_t base = 0;
     std::set<std::uintptr_t> prt;
+    std::uint16_t allocatedPageTablePoolEntries = 0;
+    std::uint16_t highWatermarkAllocatedEntries = 0;
+    int occupancyNotificationThreshold = 0;
+    bool occupancyThresholdReached = false;
+    std::uint64_t occupancyNotificationCount = 0;
+};
+
+void _updateAmmPageTablePoolOccupancy(AmmState& state) {
+    std::uint32_t regions = 0;
+    auto pageIt = state.pages.begin();
+    auto prtIt = state.prt.begin();
+    const auto pageEnd = state.pages.end();
+    const auto prtEnd = state.prt.end();
+    bool hasRegion = false;
+    std::uintptr_t lastRegion = 0;
+    while (pageIt != pageEnd || prtIt != prtEnd) {
+        std::uintptr_t address = 0;
+        if (prtIt == prtEnd || (pageIt != pageEnd && pageIt->first <= *prtIt)) {
+            address = pageIt->first;
+            ++pageIt;
+        } else {
+            address = *prtIt;
+            ++prtIt;
+        }
+        const std::uintptr_t region = address >> AmmPageTableRegionShift;
+        if (!hasRegion || region != lastRegion) {
+            hasRegion = true;
+            lastRegion = region;
+            ++regions;
+            if (regions >= AmmPageTablePoolEntries) break;
+        }
+    }
+    const auto allocated = static_cast<std::uint16_t>(std::min<std::uint32_t>(regions, AmmPageTablePoolEntries));
+    state.allocatedPageTablePoolEntries = allocated;
+    if (allocated > state.highWatermarkAllocatedEntries) state.highWatermarkAllocatedEntries = allocated;
+    if (state.occupancyNotificationThreshold <= 0) {
+        state.occupancyThresholdReached = false;
+        return;
+    }
+    const bool reached = static_cast<std::uint64_t>(allocated) * 100u >=
+                         static_cast<std::uint64_t>(AmmPageTablePoolEntries) * static_cast<std::uint64_t>(state.occupancyNotificationThreshold);
+    if (reached) {
+        if (!state.occupancyThresholdReached) {
+            state.occupancyThresholdReached = true;
+            ++state.occupancyNotificationCount;
+        }
+    } else {
+        state.occupancyThresholdReached = false;
+    }
+}
+
+struct AmmOccupancyGuard {
+    AmmState& state;
+    ~AmmOccupancyGuard() { _updateAmmPageTablePoolOccupancy(state); }
 };
 
 AmmState& _amm() {
@@ -812,6 +870,7 @@ void _zeroPrt(std::uint64_t address, std::uint64_t size) {
 void _ammUnmap(const Apr::AmmUnmapCommand& command) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _forgetPages(state, command.address, command.size);
     _clearPrt(state, command.address, command.size);
@@ -821,6 +880,7 @@ void _ammUnmap(const Apr::AmmUnmapCommand& command) {
 void _ammMapAsPrt(const Apr::AmmUnmapCommand& command) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _forgetPages(state, command.address, command.size);
     _zeroPrt(command.address, command.size);
@@ -830,6 +890,7 @@ void _ammMapAsPrt(const Apr::AmmUnmapCommand& command) {
 void _ammUnmapToPrt(const Apr::AmmUnmapCommand& command) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _requirePrt(state, command.address, command.size);
     _forgetPages(state, command.address, command.size);
@@ -839,6 +900,7 @@ void _ammUnmapToPrt(const Apr::AmmUnmapCommand& command) {
 void _ammAllocatePrt(const Apr::AmmProtectCommand& command) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _requirePrt(state, command.address, command.size);
     for (std::uint64_t offset = 0; offset < command.size;) {
@@ -870,6 +932,7 @@ void _ammAllocatePrt(const Apr::AmmProtectCommand& command) {
 void _ammMap(const Apr::AmmMapCommand& command, bool direct) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _reserve(command.address, command.size);
     _forgetPages(state, command.address, command.size);
@@ -897,6 +960,7 @@ void _ammMap(const Apr::AmmMapCommand& command, bool direct) {
 void _ammRemap(const Apr::AmmRemapCommand& command, bool alias, bool intoPrt) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _ammCheckRange(state, command.source, command.size);
     if ((alias || intoPrt) && command.address < command.source + command.size && command.source < command.address + command.size) throw std::runtime_error("AMM: remap onto its own source range");
@@ -954,52 +1018,59 @@ void _readResolved(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor&
     read = {true, command.fileId, command.destination + command.size, command.offset + command.size};
 }
 
-bool _validateCommands(const std::uint8_t* base, std::uint32_t bytes) {
+bool _validateCommands(const std::uint8_t* base, std::uint32_t bytes, std::uintptr_t origin) {
+    const Apr::CommandBufferObject view{Apr::BufferType::Generic, 0, bytes, 0, bytes, const_cast<std::uint8_t*>(base)};
     bool hasFileRead = false;
     std::uint32_t cursor = 0;
     while (cursor < bytes) {
-        if (bytes - cursor < Apr::NopHeaderBytes) throw std::runtime_error("APR: truncated command buffer");
+        if (bytes - cursor < Apr::NopHeaderBytes) _reject(view, origin, cursor, "APR: truncated command buffer");
         std::uint32_t first;
         std::memcpy(&first, base + cursor, sizeof(first));
         if (Apr::IsNopHeader(first)) {
             const std::uint32_t nopBytes = Apr::NopDwords(first) * Apr::NopHeaderBytes;
-            if (nopBytes > bytes - cursor) throw std::runtime_error("APR: malformed command");
+            if (nopBytes > bytes - cursor) _reject(view, origin, cursor, "APR: malformed command");
             cursor += nopBytes;
             continue;
         }
         if ((first & 0xffu) == 0x28u) {
             const auto format = first & 0xc0000fffu;
-            if (format != 0x428u && format != 0x528u) throw std::runtime_error("APR: unsupported native read header");
+            if (format != 0x428u && format != 0x528u) _reject(view, origin, cursor, "APR: unsupported native read header");
             const std::uint32_t packetBytes = format == 0x528u ? 24u : 20u;
-            if (packetBytes > bytes - cursor) throw std::runtime_error("APR: truncated native read command");
+            if (packetBytes > bytes - cursor) _reject(view, origin, cursor, "APR: truncated native read command");
             std::array<std::uint32_t, 6> words{};
             std::memcpy(words.data(), base + cursor, packetBytes);
             if ((words[2] & 0x80000000u) != 0u || (words[4] & 0x30000u) != 0u || words[5] > 0xffu)
-                throw std::runtime_error("APR: unsupported native read flags");
+                _reject(view, origin, cursor, "APR: unsupported native read flags");
             const auto destination = (static_cast<std::uint64_t>(words[4] & 0xffffu) << 32u) | words[3];
             const auto size = static_cast<std::uint64_t>(words[1]) + 1u;
             constexpr std::uint64_t userLimit = 0xf00000000000ull;
-            if (destination > userLimit || size > userLimit - destination) throw std::runtime_error("APR: malformed native read range");
+            if (destination > userLimit || size > userLimit - destination) _reject(view, origin, cursor, "APR: malformed native read range");
             hasFileRead = true;
             cursor += packetBytes;
             continue;
         }
-        if (cursor + sizeof(Apr::CommandHeader) > bytes) throw std::runtime_error("APR: truncated command buffer");
+        if ((first & 0xfffu) == 0x205u) {
+            constexpr std::uint32_t writeBytes = 12u;
+            if (writeBytes > bytes - cursor) _reject(view, origin, cursor, "APR: truncated compact write-address command");
+            cursor += writeBytes;
+            continue;
+        }
+        if (cursor + sizeof(Apr::CommandHeader) > bytes) _reject(view, origin, cursor, "APR: truncated command buffer");
         Apr::CommandHeader header;
         std::memcpy(&header, base + cursor, sizeof(header));
         if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
-            if (sizeof(Apr::CompactReadFileGatherCommand) > bytes - cursor) throw std::runtime_error("APR: truncated compact gather command");
+            if (sizeof(Apr::CompactReadFileGatherCommand) > bytes - cursor) _reject(view, origin, cursor, "APR: truncated compact gather command");
             Apr::CompactReadFileGatherCommand command;
             std::memcpy(&command, base + cursor, sizeof(command));
             const auto offset = static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
-            if (offset >= 0x10000000000ull) throw std::runtime_error("APR: malformed compact gather offset");
+            if (offset >= 0x10000000000ull) _reject(view, origin, cursor, "APR: malformed compact gather offset");
             hasFileRead = true;
             cursor += sizeof(command);
             continue;
         }
-        if (header.bytes < sizeof(header) || header.bytes > bytes - cursor) throw std::runtime_error("APR: malformed command");
+        if (header.bytes < sizeof(header) || header.bytes > bytes - cursor) _reject(view, origin, cursor, "APR: malformed command");
         const auto checkPayload = [&](std::size_t needed) {
-            if (header.bytes < needed) throw std::runtime_error("APR: truncated command payload (opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)) + ", has " + std::to_string(header.bytes) + ", needs " + std::to_string(needed) + ")");
+            if (header.bytes < needed) _reject(view, origin, cursor, "APR: truncated command payload (opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)) + ", has " + std::to_string(header.bytes) + ", needs " + std::to_string(needed) + ")");
         };
         switch (header.opcode) {
         case Apr::Opcode::PushMarker:
@@ -1053,7 +1124,7 @@ bool _validateCommands(const std::uint8_t* base, std::uint32_t bytes) {
             checkPayload(sizeof(Apr::WriteAddressFromCounterCommand));
             break;
         default:
-            throw std::runtime_error("APR: unknown opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)));
+            _reject(view, origin, cursor, "APR: unknown opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)));
         }
         cursor += header.bytes;
     }
@@ -1373,7 +1444,7 @@ AprQueue& _queue(bool amm, std::uint32_t priority) {
 
 std::optional<std::uint32_t> _submit(std::vector<std::uint8_t> commands, std::uintptr_t origin, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
     const auto bytes = static_cast<std::uint32_t>(commands.size());
-    const bool hasFileRead = _validateCommands(commands.data(), bytes);
+    const bool hasFileRead = _validateCommands(commands.data(), bytes, origin);
     auto& queue = _queue(amm, priority);
     auto& completion = _completion(amm);
     std::lock_guard submitLock(queue.submit);
@@ -1444,6 +1515,35 @@ bool AmmSubmitted_nid_no_patch(std::uint32_t id) {
     }
     _waitSubmitted(id, true);
     return true;
+}
+
+int AmmSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(int threshold) {
+    if (threshold < 0 || threshold > 100) return SCE_KERNEL_ERROR_EINVAL;
+    auto& state = _amm();
+    const std::lock_guard lock(state.lock);
+    if (state.occupancyNotificationThreshold != threshold) {
+        state.occupancyNotificationThreshold = threshold;
+        state.occupancyThresholdReached = false;
+    }
+    _updateAmmPageTablePoolOccupancy(state);
+    return 0;
+}
+
+void AmmGetUsageStats_nid_no_patch(std::uint16_t* totalEntries, std::uint16_t* allocatedEntries, std::uint16_t* highWatermark, std::uint32_t* ringIdleFlags) {
+    auto& state = _amm();
+    const std::lock_guard lock(state.lock);
+    if (totalEntries) *totalEntries = AmmPageTablePoolEntries;
+    if (allocatedEntries) *allocatedEntries = state.allocatedPageTablePoolEntries;
+    if (highWatermark) *highWatermark = state.highWatermarkAllocatedEntries;
+    if (ringIdleFlags) *ringIdleFlags = AmmRingIdleFlags;
+}
+
+void AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(int* threshold, bool* reached, std::uint64_t* notificationCount) {
+    auto& state = _amm();
+    const std::lock_guard lock(state.lock);
+    if (threshold) *threshold = state.occupancyNotificationThreshold;
+    if (reached) *reached = state.occupancyThresholdReached;
+    if (notificationCount) *notificationCount = state.occupancyNotificationCount;
 }
 
 int APS5_VABI sceKernelAprResolveFilepathsToIds(const char** paths, uint32_t count, uint32_t* ids, uint32_t* error_index) {

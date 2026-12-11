@@ -2306,6 +2306,31 @@ static void TestGuestPointerAndErrnoPreservation() {
     Require(sceAmprCommandBufferGetBufferBaseAddress(&buffer) == nullptr);
     Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
     Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0) == 0);
+    Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(101) == invalidArgument);
+    Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(-1) == invalidArgument);
+    Require(errno == EILSEQ);
+
+    std::uint64_t gatherState = 0;
+    std::uint64_t scatterState = 0;
+    std::array<std::uint8_t, 64> readDest{};
+    Require(sceAmprCommandBufferSetBuffer(&buffer, storage.data(), static_cast<std::uint32_t>(storage.size())) == 0);
+    Require(sceAmprAprCommandBufferConstructor(&buffer, &gatherState, &scatterState) == 0);
+    Require(errno == EILSEQ);
+    Require(sceAmprAprCommandBufferReadFile(&buffer, &gatherState, &scatterState, 1, readDest.data(), readDest.size(), 0) == 0);
+    Require(errno == EILSEQ);
+    Require(sceAmprAprCommandBufferReadFile(&buffer, &gatherState, &scatterState, 1, readDest.data(), 0, 0) == invalidArgument);
+    Require(errno == EILSEQ);
+    bool readFaulted = false;
+    try {
+        sceAmprAprCommandBufferReadFile(reinterpret_cast<Apr::CommandBufferObject*>(0x10), &gatherState, &scatterState, 1, readDest.data(), readDest.size(), 0);
+    } catch (const std::exception&) {
+        readFaulted = true;
+    }
+    Require(readFaulted);
+    Require(errno == EILSEQ);
     Require(sceAmprCommandBufferDestructor(&buffer) == 0);
 }
 
@@ -2571,6 +2596,125 @@ void TestAmmOnQueueWorker() {
     Require(sceKernelReleaseDirectMemory(physical, page) == 0);
 }
 
+void TestAmmOccupancyNotificationThreshold() {
+    errno = EILSEQ;
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(-1) == invalidArgument);
+    Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(std::numeric_limits<int>::min()) == invalidArgument);
+    Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(101) == invalidArgument);
+    Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(std::numeric_limits<int>::max()) == invalidArgument);
+    Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0) == 0);
+    Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(50) == 0);
+    Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(100) == 0);
+    Require(errno == EILSEQ);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(1) == 0);
+    Require(errno == EILSEQ);
+
+    int configuredThreshold = -1;
+    bool thresholdReached = true;
+    std::uint64_t notificationCount = 99;
+    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
+    Require(configuredThreshold == 1 && !thresholdReached && notificationCount == 0);
+
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+
+    constexpr std::uint64_t block = 0x10000;
+    constexpr std::uint64_t regionStride = 1ull << 21;
+    constexpr std::size_t regionCount = 6;
+    const std::uint64_t baseAddress = start + (1ull << 24);
+    Require(baseAddress + regionCount * regionStride <= end);
+
+    const auto directMemory = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+    std::int64_t direct = -1;
+    Require(sceAmprAmmGiveDirectMemory(0, directMemory, regionCount * block, block, 0, &direct) == 0 && direct >= 0);
+
+    const auto submitAndWait = [](Recorder& recorder) {
+        std::uint32_t id = 0;
+        Require(sceAmprAmmSubmitCommandBuffer3(recorder.memory.data(), recorder.Offset(), 0, &id) == 0 && id != 0);
+        Require(sceAmprAmmWaitCommandBufferCompletion(id) == 0);
+    };
+
+    Recorder mapFive;
+    Require(sceAmprAmmCommandBufferConstructor(&mapFive.buffer) == 0);
+    for (std::size_t index = 0; index < 5; ++index) {
+        Require(sceAmprAmmCommandBufferMapDirect(&mapFive.buffer, baseAddress + index * regionStride, direct + static_cast<std::int64_t>(index * block), block, 0, cpuReadWrite) == 0);
+    }
+    submitAndWait(mapFive);
+
+    AmmUsageStatsData stats{sizeof(AmmUsageStatsData), 0, 0};
+    Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
+    Require(stats.numPageTablePoolEntries == 512u);
+    Require(stats.allocatedPageTablePoolEntries == 5u);
+    Require(stats.highWatermarkAllocatedEntries == 5u);
+    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
+    Require(configuredThreshold == 1 && !thresholdReached && notificationCount == 0);
+
+    Recorder mapSixth;
+    Require(sceAmprAmmCommandBufferConstructor(&mapSixth.buffer) == 0);
+    Require(sceAmprAmmCommandBufferMapDirect(&mapSixth.buffer, baseAddress + 5 * regionStride, direct + static_cast<std::int64_t>(5 * block), block, 0, cpuReadWrite) == 0);
+    submitAndWait(mapSixth);
+
+    Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
+    Require(stats.allocatedPageTablePoolEntries == 6u);
+    Require(stats.highWatermarkAllocatedEntries == 6u);
+    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
+    Require(configuredThreshold == 1 && thresholdReached && notificationCount == 1);
+
+    Recorder unmapSixth;
+    Require(sceAmprAmmCommandBufferConstructor(&unmapSixth.buffer) == 0);
+    Require(sceAmprAmmCommandBufferUnmap(&unmapSixth.buffer, baseAddress + 5 * regionStride, block) == 0);
+    submitAndWait(unmapSixth);
+
+    Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
+    Require(stats.allocatedPageTablePoolEntries == 5u);
+    Require(stats.highWatermarkAllocatedEntries == 6u);
+    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
+    Require(configuredThreshold == 1 && !thresholdReached && notificationCount == 1);
+
+    Recorder remapSixth;
+    Require(sceAmprAmmCommandBufferConstructor(&remapSixth.buffer) == 0);
+    Require(sceAmprAmmCommandBufferMapDirect(&remapSixth.buffer, baseAddress + 5 * regionStride, direct + static_cast<std::int64_t>(5 * block), block, 0, cpuReadWrite) == 0);
+    submitAndWait(remapSixth);
+
+    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
+    Require(configuredThreshold == 1 && thresholdReached && notificationCount == 2);
+
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(1) == 0);
+    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
+    Require(configuredThreshold == 1 && thresholdReached && notificationCount == 2);
+
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0) == 0);
+    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
+    Require(configuredThreshold == 0 && !thresholdReached && notificationCount == 2);
+
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(1) == 0);
+    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
+    Require(configuredThreshold == 1 && thresholdReached && notificationCount == 3);
+
+    Recorder unmapAll;
+    Require(sceAmprAmmCommandBufferConstructor(&unmapAll.buffer) == 0);
+    for (std::size_t index = 0; index < regionCount; ++index) {
+        Require(sceAmprAmmCommandBufferUnmap(&unmapAll.buffer, baseAddress + index * regionStride, block) == 0);
+    }
+    submitAndWait(unmapAll);
+
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0) == 0);
+    Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
+    Require(stats.allocatedPageTablePoolEntries == 0u);
+    Require(stats.highWatermarkAllocatedEntries == 6u);
+    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
+    Require(configuredThreshold == 0 && !thresholdReached && notificationCount == 3);
+}
+
 int main() try {
     TestRecording("frame");
     TestRecording("");
@@ -2614,6 +2758,7 @@ int main() try {
     GuestArena::GuestArenaMapperWindow_nid_no_patch(&windowBase, &reservedBytes, &reserveError);
     TestAmmUsageStats();
     if (windowBase != 0) {
+        TestAmmOccupancyNotificationThreshold();
         TestAmmRangesAboveHintedMaps();
         TestAmmRemapKeepsPoolReferences();
         TestAmmMapFailureKeepsPoolOwnership();
