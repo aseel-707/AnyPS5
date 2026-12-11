@@ -499,9 +499,10 @@ void FormatHexFloat(DinkumPrintfState& state, char code, long double value) {
     const bool upper = code == 'A';
     const char* hexDigits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
     const char prefix[2] = {'0', upper ? 'X' : 'x'};
-    if (!CheckedCopyOut(state.s + state.n0, prefix, 2)) {
+    if (!CheckedCopyOut(state.s, prefix, 2)) {
         throw std::invalid_argument("_Ldtob: unwritable buffer");
     }
+    state.s += 2;
     state.n0 += 2;
 
     int exponent = 0;
@@ -563,7 +564,7 @@ void FormatHexFloat(DinkumPrintfState& state, char code, long double value) {
     expText += std::to_string(exponent < 0 ? -exponent : exponent);
 
     const std::string combined = body + expText;
-    if (!CheckedCopyOut(state.s + state.n0, combined.data(), combined.size())) {
+    if (!CheckedCopyOut(state.s, combined.data(), combined.size())) {
         throw std::invalid_argument("_Ldtob: unwritable buffer");
     }
 
@@ -716,7 +717,7 @@ void FormatInteger(DinkumPrintfState& state, char code) {
     }
     state.v.li = 0;
     state.n1 = static_cast<int>(buffer.size() - index);
-    if (!CheckedCopyOut(state.s + state.n0, buffer.data() + index, static_cast<std::size_t>(state.n1))) {
+    if (!CheckedCopyOut(state.s, buffer.data() + index, static_cast<std::size_t>(state.n1))) {
         throw std::invalid_argument("_Litob: unwritable output buffer");
     }
     if (state.n1 < state.prec) {
@@ -739,7 +740,7 @@ void FormatFloat(DinkumPrintfState& state, char code) {
 
     if (std::isnan(ldval)) {
         const char* text = upper ? "NAN" : "nan";
-        if (!CheckedCopyOut(state.s + state.n0, text, 3)) {
+        if (!CheckedCopyOut(state.s, text, 3)) {
             throw std::invalid_argument("_Ldtob: unwritable output buffer");
         }
         state.n1 = 3;
@@ -751,7 +752,7 @@ void FormatFloat(DinkumPrintfState& state, char code) {
     }
     if (std::isinf(ldval)) {
         const char* text = upper ? "INF" : "inf";
-        if (!CheckedCopyOut(state.s + state.n0, text, 3)) {
+        if (!CheckedCopyOut(state.s, text, 3)) {
             throw std::invalid_argument("_Ldtob: unwritable output buffer");
         }
         state.n1 = 3;
@@ -775,10 +776,10 @@ void FormatFloat(DinkumPrintfState& state, char code) {
 
     if (ldval == 0.0L) {
         const char zero = '0';
-        if (!CheckedCopyOut(state.s + state.n0, &zero, 1)) {
+        if (!CheckedCopyOut(state.s, &zero, 1)) {
             throw std::invalid_argument("_Ldtob: unwritable output buffer");
         }
-        ApplyGenld(state, code, state.s + state.n0, 1, 0);
+        ApplyGenld(state, code, state.s, 1, 0);
         return;
     }
 
@@ -786,19 +787,19 @@ void FormatFloat(DinkumPrintfState& state, char code) {
     const ExactDecimalResult rounded = FormatExactDecimalDigits(std::fabs(ldval), lower, state.prec);
     if (rounded.digits.empty()) {
         const char zero = '0';
-        if (!CheckedCopyOut(state.s + state.n0, &zero, 1)) {
+        if (!CheckedCopyOut(state.s, &zero, 1)) {
             throw std::invalid_argument("_Ldtob: unwritable output buffer");
         }
-        ApplyGenld(state, code, state.s + state.n0, 1, 0);
+        ApplyGenld(state, code, state.s, 1, 0);
         return;
     }
 
     const short nsig = static_cast<short>(std::min<std::size_t>(rounded.digits.size(), MaxGeneratedDigits));
     const short xexp = static_cast<short>(rounded.exponent);
-    if (!CheckedCopyOut(state.s + state.n0, rounded.digits.data(), static_cast<std::size_t>(nsig))) {
+    if (!CheckedCopyOut(state.s, rounded.digits.data(), static_cast<std::size_t>(nsig))) {
         throw std::invalid_argument("_Ldtob: unwritable output buffer");
     }
-    ApplyGenld(state, code, state.s + state.n0, nsig, xexp);
+    ApplyGenld(state, code, state.s, nsig, xexp);
 }
 
 void FormatWideFieldIntoScratch(DinkumPrintfState& state, const char16_t* wstr, char* ac) {
@@ -918,24 +919,20 @@ int PutTextImpl(DinkumPrintfState& state, const char* ac) {
         if (!EmitRepeated(state, ' ', pad)) return -1;
     }
 
-    const char* prefixBase = ac != nullptr ? ac : state.s;
-    const char* bodyBase = state.s != nullptr ? state.s : ac;
-
     if (state.n0 > 0) {
-        if (!EmitGuestBytes(state, prefixBase, state.n0, "_Puttxt")) return -1;
+        if (!EmitGuestBytes(state, ac, state.n0, "_Puttxt")) return -1;
     }
     if (state.nz0 > 0) {
         if (!EmitRepeated(state, '0', state.nz0)) return -1;
     }
     if (state.n1 > 0) {
-        const char* n1Ptr = (state.s != nullptr && state.s != ac && state.n0 == 0) ? state.s : (bodyBase + state.n0);
-        if (!EmitGuestBytes(state, n1Ptr, state.n1, "_Puttxt")) return -1;
+        if (!EmitGuestBytes(state, state.s, state.n1, "_Puttxt")) return -1;
     }
     if (state.nz1 > 0) {
         if (!EmitRepeated(state, '0', state.nz1)) return -1;
     }
     if (state.n2 > 0) {
-        const char* n2Ptr = bodyBase + state.n0 + state.n1;
+        const char* n2Ptr = state.s != nullptr ? state.s + state.n1 : nullptr;
         if (!EmitGuestBytes(state, n2Ptr, state.n2, "_Puttxt")) return -1;
     }
     if (state.nz2 > 0) {
@@ -990,7 +987,7 @@ void APS5_VABI _Putfld_nid_postfix(DinkumPrintfState* px, VaList* pap, char code
         throw std::invalid_argument("_Putfld: null scratch buffer");
     }
     VaList localArgs{};
-    const bool needsArgs = code != '%' && std::strchr("cdiouxXaAeEfFgGnpsS", code) != nullptr;
+    const bool needsArgs = code != '\0' && code != '%' && std::strchr("cdiouxXaAeEfFgGnpsS", code) != nullptr;
     if (needsArgs && !CheckedCopyIn(&localArgs, pap, sizeof(localArgs))) {
         throw std::invalid_argument("_Putfld: unreadable va_list");
     }
@@ -1045,6 +1042,7 @@ void APS5_VABI _Putfld_nid_postfix(DinkumPrintfState* px, VaList* pap, char code
             }
             state.n0 = 1;
         }
+        state.s = ac + state.n0;
         FormatInteger(state, code);
         break;
     }
@@ -1076,6 +1074,7 @@ void APS5_VABI _Putfld_nid_postfix(DinkumPrintfState* px, VaList* pap, char code
                 }
             }
         }
+        state.s = ac + state.n0;
         FormatInteger(state, code);
         if (code == 'o' && (state.flags & FlagHash) != 0 && value != 0 && state.nz0 == 0) {
             state.nz0 = 1;
@@ -1109,6 +1108,7 @@ void APS5_VABI _Putfld_nid_postfix(DinkumPrintfState* px, VaList* pap, char code
             state.n0 = 1;
         }
         LibcDetail::GuestLongDoubleStore(state.v.ld, value);
+        state.s = ac + state.n0;
         FormatFloat(state, code);
         break;
     }
@@ -1117,6 +1117,7 @@ void APS5_VABI _Putfld_nid_postfix(DinkumPrintfState* px, VaList* pap, char code
         if (state.secure != 0) {
             throw std::invalid_argument("_Putfld: %n disallowed in secure mode");
         }
+        state.width = 0;
         if (state.qual == 'b') {
             const auto count = static_cast<signed char>(state.nchar);
             if (!CheckedCopyOut(target, &count, sizeof(count))) {
@@ -1313,7 +1314,7 @@ int APS5_VABI _Printf_nid_postfix(DinkumPrintfProut pfn, void* arg, const char* 
             VaList peek = localArgs;
             if (FetchVaArg<const char*>(peek, "_Printf") == nullptr) return -1;
         }
-        if (code != '%' && std::strchr("cdiouxXaAeEfFgGnpsS", code) != nullptr && !hasArgs) {
+        if (code != '\0' && code != '%' && std::strchr("cdiouxXaAeEfFgGnpsS", code) != nullptr && !hasArgs) {
             throw std::invalid_argument("_Printf: null va_list for conversion");
         }
 

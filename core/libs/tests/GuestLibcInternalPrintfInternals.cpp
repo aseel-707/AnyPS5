@@ -135,7 +135,7 @@ void TestLitob() {
         std::array<char, 64> buf{};
         buf[0] = '-';
         DinkumPrintfState st{};
-        st.s = buf.data();
+        st.s = buf.data() + 1;
         st.n0 = 1;
         st.v.li = LLONG_MIN;
         st.prec = -1;
@@ -192,7 +192,7 @@ void TestLitob() {
         std::array<char, 64> buf{};
         buf[0] = '+';
         DinkumPrintfState st{};
-        st.s = buf.data();
+        st.s = buf.data() + 1;
         st.n0 = 1;
         st.v.li = 42;
         st.prec = -1;
@@ -307,7 +307,6 @@ void TestLdtob() {
     const auto formatLd = [](long double val, char code, int prec, unsigned short flags = 0, int width = 0, char sign = '\0') {
         std::array<char, 128> buf{};
         DinkumPrintfState st{};
-        st.s = buf.data();
         st.prec = prec;
         st.flags = flags;
         st.width = width;
@@ -315,6 +314,7 @@ void TestLdtob() {
             buf[0] = sign;
             st.n0 = 1;
         }
+        st.s = buf.data() + st.n0;
         LibcDetail::GuestLongDoubleStore(st.v.ld, val);
         _Ldtob_nid_postfix(&st, code);
         return AssembleState(st, buf.data());
@@ -329,6 +329,7 @@ void TestLdtob() {
     Require(formatLd(0.000123L, 'g', 4) == "0.000123", "_Ldtob g fixed");
     Require(formatLd(0.0000123L, 'g', 4) == "1.23e-05", "_Ldtob g scientific");
     Require(formatLd(1.5L, 'a', -1) == "0x1.8p+0", "_Ldtob hex float 1.5");
+    Require(formatLd(1.5L, 'a', -1, FlagZero, 11, '-') == "-0x001.8p+0", "_Ldtob negative hex float zero pad");
     Require(formatLd(1.5L, 'A', 3) == "0X1.800P+0", "_Ldtob hex float uppercase precision");
     Require(formatLd(0.0L, 'a', -1) == "0x0p+0", "_Ldtob hex float 0");
     Require(formatLd(1.75L, 'a', 0) == "0x1p+1", "_Ldtob hex float round carry");
@@ -452,6 +453,14 @@ void TestPutfld() {
         DinkumPrintfState st{};
         st.prec = -1;
         Require(ThrowsPreservingErrno([&] { CallPutfld(&st, 'S', buf.data(), longWide.data()); }), "_Putfld %S rejects scratch overflow");
+    }
+    {
+        std::array<char, 128> buf{};
+        DinkumPrintfState st{};
+        st.prec = -1;
+        _Putfld_nid_postfix(&st, nullptr, '\0', buf.data());
+        Require(st.n0 == 0 && st.n1 == 2 && st.s == buf.data(), "_Putfld NUL code with null va_list");
+        Require(buf[0] == '%' && buf[1] == '\0', "_Putfld NUL code literal output");
     }
 }
 
@@ -602,7 +611,7 @@ void TestPuttxt() {
         DinkumPrintfState st{};
         st.pfn = CaptureCallback;
         st.arg = &sink;
-        st.s = ac.data();
+        st.s = ac.data() + 1;
         st.n0 = 1;
         st.nz0 = 2;
         st.n1 = 3;
@@ -615,13 +624,55 @@ void TestPuttxt() {
     }
     {
         CaptureSink sink{};
+        const char prefix[] = "-0x";
+        const char body[] = "1.8p+2";
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.s = const_cast<char*>(body);
+        st.n0 = 3;
+        st.nz0 = 2;
+        st.n1 = 3;
+        st.nz1 = 1;
+        st.n2 = 3;
+        st.nz2 = 0;
+        st.width = 14;
+        Require(_Puttxt_nid_postfix(&st, prefix) == 0, "_Puttxt distinct ac and px->s buffers");
+        Require(sink.text == "  -0x001.80p+2" && st.nchar == 14, "_Puttxt distinct ac and px->s output");
+    }
+    {
+        CaptureSink sink{};
+        const char body[] = "xy";
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.s = const_cast<char*>(body);
+        st.n0 = 0;
+        st.n1 = 2;
+        Require(_Puttxt_nid_postfix(&st, nullptr) == 0, "_Puttxt null ac allowed when n0 is 0");
+        Require(sink.text == "xy" && st.nchar == 2, "_Puttxt null ac output");
+    }
+    {
+        CaptureSink sink{};
+        const char prefix[] = "-";
+        DinkumPrintfState st{};
+        st.pfn = CaptureCallback;
+        st.arg = &sink;
+        st.s = nullptr;
+        st.n0 = 1;
+        st.nz0 = 2;
+        Require(_Puttxt_nid_postfix(&st, prefix) == 0, "_Puttxt null s allowed when n1 and n2 are 0");
+        Require(sink.text == "-00" && st.nchar == 3, "_Puttxt null s output");
+    }
+    {
+        CaptureSink sink{};
         sink.failAfter = 1;
         std::array<char, 16> ac{};
         std::memcpy(ac.data(), "+99", 3);
         DinkumPrintfState st{};
         st.pfn = CaptureCallback;
         st.arg = &sink;
-        st.s = ac.data();
+        st.s = ac.data() + 1;
         st.n0 = 1;
         st.n1 = 2;
         Require(_Puttxt_nid_postfix(&st, ac.data()) == -1, "_Puttxt callback failure");
@@ -685,6 +736,14 @@ void TestPrintf() {
             1.5, 12345.0, 3.25L, static_cast<int>(0x1ff), static_cast<unsigned int>(0x10005u));
         Require(rc == static_cast<int>(sink.text.size()), "_Printf float and short qualifiers return count");
         Require(sink.text == "a=0x1.8p+0 g=1.23e+04 ld=3.25 hh=-1 h=5", "_Printf float and short qualifiers output");
+    }
+    {
+        CaptureSink sink{};
+        int count = -1;
+        const int rc = CallPrintf(&sink, 0, "abc%5n", &count);
+        Require(rc == 3, "_Printf abc%5n return count");
+        Require(sink.text == "abc", "_Printf abc%5n does not emit width padding");
+        Require(count == 3, "_Printf abc%5n stores 3");
     }
     {
         CaptureSink sink{};
