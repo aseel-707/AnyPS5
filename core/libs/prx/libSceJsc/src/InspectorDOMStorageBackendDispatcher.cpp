@@ -112,6 +112,80 @@ constexpr std::size_t HashTableMetadataWords = 4u;
 constexpr std::size_t HashTableMetadataBytes = HashTableMetadataWords * sizeof(unsigned);
 constexpr std::size_t HashTableSizeWordIndex = 3u;
 constexpr std::size_t HashTableMaskWordIndex = 2u;
+constexpr unsigned MaxObjectTableSize = 65536u;
+constexpr unsigned MaxObjectOrderSize = 32768u;
+constexpr unsigned MaxArrayElements = 65536u;
+constexpr unsigned MaxStringLength = 1u * 1024u * 1024u;
+constexpr unsigned MaxFrontendChannels = 256u;
+constexpr unsigned MaxProtocolErrors = 4096u;
+constexpr std::size_t MaxCallHostBytes = 8u * 1024u * 1024u;
+constexpr std::size_t MaxCallJsonNodes = 65536u;
+constexpr std::size_t MaxCallSerializedBytes = 8u * 1024u * 1024u;
+constexpr unsigned StringCopyChunkUnits = 1024u;
+
+struct CallBudget {
+    std::size_t hostBytes = 0;
+    std::size_t jsonNodes = 0;
+    std::size_t serializedBytes = 0;
+
+    void ConsumeHostBytes(std::size_t bytes, const char* function) {
+        if (bytes > MaxCallHostBytes - hostBytes) {
+            throw std::length_error(std::string(function) + ": per-call host memory budget exceeded");
+        }
+        hostBytes += bytes;
+    }
+
+    void ConsumeJsonNode(const char* function) {
+        if (jsonNodes >= MaxCallJsonNodes) {
+            throw std::length_error(std::string(function) + ": per-call JSON node budget exceeded");
+        }
+        ++jsonNodes;
+    }
+
+    void ConsumeSerializedBytes(std::size_t bytes, const char* function) {
+        if (bytes > MaxCallSerializedBytes - serializedBytes) {
+            throw std::length_error(std::string(function) + ": per-call serialized output budget exceeded");
+        }
+        serializedBytes += bytes;
+    }
+};
+
+void RequireGuestReadable(const void* address, std::size_t bytes, const char* function, const char* what) {
+    if (bytes == 0) return;
+    if (!address || !GuestReadable_nid_no_patch(address, bytes)) {
+        throw std::invalid_argument(std::string(function) + ": unreadable " + what);
+    }
+}
+
+template<typename TValue>
+std::vector<TValue> ReadGuestArray(
+    const void* address, unsigned count, unsigned maxCount, CallBudget& budget, const char* function, const char* what) {
+    if (count > maxCount) {
+        throw std::length_error(std::string(function) + ": " + what + " exceeds per-call limit");
+    }
+    if (count == 0) return {};
+    if (static_cast<std::size_t>(count) > std::numeric_limits<std::size_t>::max() / sizeof(TValue)) {
+        throw std::length_error(std::string(function) + ": " + what + " size overflow");
+    }
+    const std::size_t byteCount = static_cast<std::size_t>(count) * sizeof(TValue);
+    RequireGuestReadable(address, byteCount, function, what);
+    budget.ConsumeHostBytes(byteCount, function);
+    std::vector<TValue> values(count);
+    if (!GuestPtr<TValue>(address).CopyIn(values.data(), count)) {
+        throw std::invalid_argument(std::string(function) + ": unreadable " + what);
+    }
+    return values;
+}
+
+void PushOutput(std::string& output, char ch, CallBudget& budget, const char* function) {
+    budget.ConsumeSerializedBytes(1u, function);
+    output.push_back(ch);
+}
+
+void AppendOutput(std::string& output, std::string_view text, CallBudget& budget, const char* function) {
+    budget.ConsumeSerializedBytes(text.size(), function);
+    output.append(text);
+}
 
 void* AllocateGuest(std::size_t size) {
     const auto* allocator = Jsc::WtfAbi::RegisteredFastMalloc();
@@ -234,30 +308,43 @@ StringImpl* CreateGuest8BitString(std::string_view text) {
     return static_cast<StringImpl*>(storage);
 }
 
-bool StringImplEqualsAscii(const StringImpl* implPtr, std::string_view expected, const char* function) {
+bool StringImplEqualsAscii(const StringImpl* implPtr, std::string_view expected, CallBudget& budget, const char* function) {
     if (!implPtr) return false;
     const StringImpl impl = ReadGuest(implPtr, function, "StringImpl");
     if (impl.length != expected.size()) return false;
     if (impl.length == 0) return true;
     if (!impl.data) throw std::invalid_argument(std::string(function) + ": null StringImpl data");
-    if (impl.hashAndFlags & StringImplFlag8Bit) {
-        std::string buffer(impl.length, '\0');
-        if (!GuestBytes(impl.data).CopyIn(buffer.data(), impl.length)) {
-            throw std::invalid_argument(std::string(function) + ": unreadable 8-bit StringImpl characters");
+    if (impl.length > MaxStringLength) {
+        throw std::length_error(std::string(function) + ": StringImpl length exceeds per-call limit");
+    }
+    const bool is8Bit = (impl.hashAndFlags & StringImplFlag8Bit) != 0;
+    const std::size_t byteCount = static_cast<std::size_t>(impl.length) * (is8Bit ? 1u : sizeof(char16_t));
+    RequireGuestReadable(impl.data, byteCount, function, is8Bit ? "8-bit StringImpl characters" : "16-bit StringImpl characters");
+    budget.ConsumeHostBytes(byteCount, function);
+    const auto* base = static_cast<const std::uint8_t*>(impl.data);
+    for (unsigned offset = 0; offset < impl.length;) {
+        const unsigned chunk = std::min(impl.length - offset, StringCopyChunkUnits);
+        if (is8Bit) {
+            char buffer[StringCopyChunkUnits];
+            if (!GuestBytes(base + offset).CopyIn(buffer, chunk)) {
+                throw std::invalid_argument(std::string(function) + ": unreadable 8-bit StringImpl characters");
+            }
+            if (std::memcmp(buffer, expected.data() + offset, chunk) != 0) return false;
+        } else {
+            char16_t buffer[StringCopyChunkUnits];
+            if (!GuestPtr<char16_t>(base + static_cast<std::size_t>(offset) * sizeof(char16_t)).CopyIn(buffer, chunk)) {
+                throw std::invalid_argument(std::string(function) + ": unreadable 16-bit StringImpl characters");
+            }
+            for (unsigned i = 0; i < chunk; ++i) {
+                if (buffer[i] != static_cast<unsigned char>(expected[offset + i])) return false;
+            }
         }
-        return std::memcmp(buffer.data(), expected.data(), impl.length) == 0;
-    }
-    std::vector<char16_t> buffer(impl.length);
-    if (!GuestPtr<char16_t>(impl.data).CopyIn(buffer.data(), impl.length)) {
-        throw std::invalid_argument(std::string(function) + ": unreadable 16-bit StringImpl characters");
-    }
-    for (unsigned i = 0; i < impl.length; ++i) {
-        if (buffer[i] != static_cast<unsigned char>(expected[i])) return false;
+        offset += chunk;
     }
     return true;
 }
 
-bool StringImplEquals(const StringImpl* aPtr, const StringImpl* bPtr, const char* function) {
+bool StringImplEquals(const StringImpl* aPtr, const StringImpl* bPtr, CallBudget& budget, const char* function) {
     if (aPtr == bPtr) return true;
     if (!aPtr || !bPtr) return false;
     const StringImpl a = ReadGuest(aPtr, function, "StringImpl");
@@ -265,44 +352,62 @@ bool StringImplEquals(const StringImpl* aPtr, const StringImpl* bPtr, const char
     if (a.length != b.length) return false;
     if (a.length == 0) return true;
     if (!a.data || !b.data) throw std::invalid_argument(std::string(function) + ": null StringImpl data");
+    if (a.length > MaxStringLength) {
+        throw std::length_error(std::string(function) + ": StringImpl length exceeds per-call limit");
+    }
     const bool a8 = (a.hashAndFlags & StringImplFlag8Bit) != 0;
     const bool b8 = (b.hashAndFlags & StringImplFlag8Bit) != 0;
-    if (a8 && b8) {
-        std::vector<std::uint8_t> bufA(a.length);
-        std::vector<std::uint8_t> bufB(b.length);
-        if (!GuestBytes(a.data).CopyIn(bufA.data(), a.length) || !GuestBytes(b.data).CopyIn(bufB.data(), b.length)) {
-            throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
+    const std::size_t bytesA = static_cast<std::size_t>(a.length) * (a8 ? 1u : sizeof(char16_t));
+    const std::size_t bytesB = static_cast<std::size_t>(b.length) * (b8 ? 1u : sizeof(char16_t));
+    RequireGuestReadable(a.data, bytesA, function, "StringImpl data");
+    RequireGuestReadable(b.data, bytesB, function, "StringImpl data");
+    budget.ConsumeHostBytes(bytesA, function);
+    budget.ConsumeHostBytes(bytesB, function);
+    const auto* baseA = static_cast<const std::uint8_t*>(a.data);
+    const auto* baseB = static_cast<const std::uint8_t*>(b.data);
+    for (unsigned offset = 0; offset < a.length;) {
+        const unsigned chunk = std::min(a.length - offset, StringCopyChunkUnits);
+        if (a8 && b8) {
+            std::uint8_t bufA[StringCopyChunkUnits];
+            std::uint8_t bufB[StringCopyChunkUnits];
+            if (!GuestBytes(baseA + offset).CopyIn(bufA, chunk) || !GuestBytes(baseB + offset).CopyIn(bufB, chunk)) {
+                throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
+            }
+            if (std::memcmp(bufA, bufB, chunk) != 0) return false;
+        } else {
+            char16_t bufA[StringCopyChunkUnits];
+            char16_t bufB[StringCopyChunkUnits];
+            if (a8) {
+                std::uint8_t tmp[StringCopyChunkUnits];
+                if (!GuestBytes(baseA + offset).CopyIn(tmp, chunk)) {
+                    throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
+                }
+                for (unsigned i = 0; i < chunk; ++i) bufA[i] = tmp[i];
+            } else if (!GuestPtr<char16_t>(baseA + static_cast<std::size_t>(offset) * sizeof(char16_t)).CopyIn(bufA, chunk)) {
+                throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
+            }
+            if (b8) {
+                std::uint8_t tmp[StringCopyChunkUnits];
+                if (!GuestBytes(baseB + offset).CopyIn(tmp, chunk)) {
+                    throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
+                }
+                for (unsigned i = 0; i < chunk; ++i) bufB[i] = tmp[i];
+            } else if (!GuestPtr<char16_t>(baseB + static_cast<std::size_t>(offset) * sizeof(char16_t)).CopyIn(bufB, chunk)) {
+                throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
+            }
+            if (std::memcmp(bufA, bufB, static_cast<std::size_t>(chunk) * sizeof(char16_t)) != 0) return false;
         }
-        return std::memcmp(bufA.data(), bufB.data(), a.length) == 0;
+        offset += chunk;
     }
-    std::vector<char16_t> bufA(a.length);
-    std::vector<char16_t> bufB(b.length);
-    if (a8) {
-        std::vector<std::uint8_t> tmp(a.length);
-        if (!GuestBytes(a.data).CopyIn(tmp.data(), a.length)) throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
-        for (unsigned i = 0; i < a.length; ++i) bufA[i] = tmp[i];
-    } else if (!GuestPtr<char16_t>(a.data).CopyIn(bufA.data(), a.length)) {
-        throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
-    }
-    if (b8) {
-        std::vector<std::uint8_t> tmp(b.length);
-        if (!GuestBytes(b.data).CopyIn(tmp.data(), b.length)) throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
-        for (unsigned i = 0; i < b.length; ++i) bufB[i] = tmp[i];
-    } else if (!GuestPtr<char16_t>(b.data).CopyIn(bufB.data(), b.length)) {
-        throw std::invalid_argument(std::string(function) + ": unreadable StringImpl data");
-    }
-    return bufA == bufB;
+    return true;
 }
 
 StringImpl* DeletedKeySentinel() {
     return reinterpret_cast<StringImpl*>(~std::uintptr_t(0));
 }
 
-bool FindObjectProperty(const JsonObject* objectPtr, std::string_view name, JsonValue*& outValue, const char* function) {
-    outValue = nullptr;
-    if (!objectPtr) return false;
-    const JsonObject object = ReadGuest(objectPtr, function, "JSON::Object");
-    if (!object.mapTable) return false;
+std::vector<JsonKeyValuePair> ReadObjectBuckets(const JsonObject& object, CallBudget& budget, const char* function) {
+    if (!object.mapTable) return {};
     const auto tableAddress = reinterpret_cast<std::uintptr_t>(object.mapTable);
     if (tableAddress < HashTableMetadataBytes) {
         throw std::invalid_argument(std::string(function) + ": invalid JSON::Object map table");
@@ -317,47 +422,36 @@ bool FindObjectProperty(const JsonObject* objectPtr, std::string_view name, Json
     if (tableSize == 0 || (tableSize & (tableSize - 1u)) != 0 || tableSizeMask != tableSize - 1u) {
         throw std::invalid_argument(std::string(function) + ": corrupt JSON::Object map metadata");
     }
-    std::vector<JsonKeyValuePair> buckets(tableSize);
-    if (!GuestPtr<JsonKeyValuePair>(object.mapTable).CopyIn(buckets.data(), tableSize)) {
-        throw std::invalid_argument(std::string(function) + ": unreadable JSON::Object map buckets");
-    }
-    for (unsigned i = 0; i < tableSize; ++i) {
-        StringImpl* key = buckets[i].key.impl;
+    return ReadGuestArray<JsonKeyValuePair>(
+        object.mapTable, tableSize, MaxObjectTableSize, budget, function, "JSON::Object map buckets");
+}
+
+bool FindObjectProperty(
+    const JsonObject* objectPtr, std::string_view name, JsonValue*& outValue, CallBudget& budget, const char* function) {
+    outValue = nullptr;
+    if (!objectPtr) return false;
+    const JsonObject object = ReadGuest(objectPtr, function, "JSON::Object");
+    const std::vector<JsonKeyValuePair> buckets = ReadObjectBuckets(object, budget, function);
+    for (const JsonKeyValuePair& bucket : buckets) {
+        StringImpl* key = bucket.key.impl;
         if (!key || key == DeletedKeySentinel()) continue;
-        if (StringImplEqualsAscii(key, name, function)) {
-            outValue = buckets[i].value;
+        if (StringImplEqualsAscii(key, name, budget, function)) {
+            outValue = bucket.value;
             return true;
         }
     }
     return false;
 }
 
-bool FindObjectPropertyByString(const JsonObject& object, const StringImpl* keyPtr, JsonValue*& outValue, const char* function) {
+bool FindBucketPropertyByString(
+    const std::vector<JsonKeyValuePair>& buckets, const StringImpl* keyPtr, JsonValue*& outValue, CallBudget& budget, const char* function) {
     outValue = nullptr;
-    if (!object.mapTable || !keyPtr) return false;
-    const auto tableAddress = reinterpret_cast<std::uintptr_t>(object.mapTable);
-    if (tableAddress < HashTableMetadataBytes) {
-        throw std::invalid_argument(std::string(function) + ": invalid JSON::Object map table");
-    }
-    unsigned metadata[HashTableMetadataWords]{};
-    const auto* metadataPtr = reinterpret_cast<const unsigned*>(tableAddress - HashTableMetadataBytes);
-    if (!GuestPtr<unsigned>(metadataPtr).CopyIn(metadata, HashTableMetadataWords)) {
-        throw std::invalid_argument(std::string(function) + ": unreadable JSON::Object map metadata");
-    }
-    const unsigned tableSize = metadata[HashTableSizeWordIndex];
-    const unsigned tableSizeMask = metadata[HashTableMaskWordIndex];
-    if (tableSize == 0 || (tableSize & (tableSize - 1u)) != 0 || tableSizeMask != tableSize - 1u) {
-        throw std::invalid_argument(std::string(function) + ": corrupt JSON::Object map metadata");
-    }
-    std::vector<JsonKeyValuePair> buckets(tableSize);
-    if (!GuestPtr<JsonKeyValuePair>(object.mapTable).CopyIn(buckets.data(), tableSize)) {
-        throw std::invalid_argument(std::string(function) + ": unreadable JSON::Object map buckets");
-    }
-    for (unsigned i = 0; i < tableSize; ++i) {
-        StringImpl* bucketKey = buckets[i].key.impl;
+    if (!keyPtr) return false;
+    for (const JsonKeyValuePair& bucket : buckets) {
+        StringImpl* bucketKey = bucket.key.impl;
         if (!bucketKey || bucketKey == DeletedKeySentinel()) continue;
-        if (StringImplEquals(bucketKey, keyPtr, function)) {
-            outValue = buckets[i].value;
+        if (StringImplEquals(bucketKey, keyPtr, budget, function)) {
+            outValue = bucket.value;
             return true;
         }
     }
@@ -369,28 +463,33 @@ bool HasProtocolErrors(const BackendDispatcher* backendPtr, const char* function
     return backend.protocolErrors.size > 0;
 }
 
-void ReportProtocolErrorOwned(BackendDispatcher* backendPtr, CommonErrorCode errorCode, ScopedStringRef& ownedMessage, const char* function) {
+void ReportProtocolErrorOwned(
+    BackendDispatcher* backendPtr, CommonErrorCode errorCode, ScopedStringRef& ownedMessage, CallBudget& budget, const char* function) {
     BackendDispatcher backend = ReadGuest(backendPtr, function, "BackendDispatcher");
     auto& errors = backend.protocolErrors;
     if (errors.size > errors.capacity || (errors.size && !errors.buffer)) {
         throw std::invalid_argument(std::string(function) + ": corrupt BackendDispatcher protocolErrors vector");
     }
+    if (errors.size >= MaxProtocolErrors) {
+        throw std::length_error(std::string(function) + ": BackendDispatcher protocolErrors exceeds per-call limit");
+    }
     if (errors.size == errors.capacity) {
         const std::size_t grown = static_cast<std::size_t>(errors.capacity) + static_cast<std::size_t>(errors.capacity) / 4u + 1u;
         const std::size_t minimum = std::max<std::size_t>(grown, VectorMinCapacity);
         const std::size_t needed = static_cast<std::size_t>(errors.size) + 1u;
-        const std::size_t newCapacity = std::max(minimum, needed);
+        const std::size_t newCapacity = std::min<std::size_t>(std::max(minimum, needed), MaxProtocolErrors);
         if (newCapacity > ProtocolErrorMaxCapacity) {
             throw std::length_error(std::string(function) + ": BackendDispatcher protocolErrors overflow");
         }
-        auto* newBuffer = static_cast<ProtocolErrorEntry*>(AllocateGuest(newCapacity * sizeof(ProtocolErrorEntry)));
+        std::vector<ProtocolErrorEntry> existing;
         if (errors.size > 0) {
-            std::vector<ProtocolErrorEntry> existing(errors.size);
-            if (!GuestPtr<ProtocolErrorEntry>(errors.buffer).CopyIn(existing.data(), errors.size) ||
-                !GuestPtr<ProtocolErrorEntry>(newBuffer).CopyOut(existing.data(), errors.size)) {
-                FreeGuest(newBuffer);
-                throw std::invalid_argument(std::string(function) + ": failed to grow BackendDispatcher protocolErrors");
-            }
+            existing = ReadGuestArray<ProtocolErrorEntry>(
+                errors.buffer, errors.size, MaxProtocolErrors, budget, function, "BackendDispatcher protocolErrors");
+        }
+        auto* newBuffer = static_cast<ProtocolErrorEntry*>(AllocateGuest(newCapacity * sizeof(ProtocolErrorEntry)));
+        if (!existing.empty() && !GuestPtr<ProtocolErrorEntry>(newBuffer).CopyOut(existing.data(), existing.size())) {
+            FreeGuest(newBuffer);
+            throw std::invalid_argument(std::string(function) + ": failed to grow BackendDispatcher protocolErrors");
         }
         ProtocolErrorEntry* oldBuffer = errors.buffer;
         errors.buffer = newBuffer;
@@ -405,32 +504,34 @@ void ReportProtocolErrorOwned(BackendDispatcher* backendPtr, CommonErrorCode err
     WriteGuest(&backendPtr->protocolErrors.size, errors.size, function, "BackendDispatcher protocolErrors size");
 }
 
-void ReportProtocolErrorText(BackendDispatcher* backendPtr, CommonErrorCode errorCode, std::string_view message, const char* function) {
+void ReportProtocolErrorText(
+    BackendDispatcher* backendPtr, CommonErrorCode errorCode, std::string_view message, CallBudget& budget, const char* function) {
     ScopedStringRef owned(CreateGuest8BitString(message));
-    ReportProtocolErrorOwned(backendPtr, errorCode, owned, function);
+    ReportProtocolErrorOwned(backendPtr, errorCode, owned, budget, function);
 }
 
-JsonObject* GetRequiredObject(BackendDispatcher* backendPtr, const JsonObject* params, std::string_view name, const char* function) {
+JsonObject* GetRequiredObject(
+    BackendDispatcher* backendPtr, const JsonObject* params, std::string_view name, CallBudget& budget, const char* function) {
     if (!params) {
         ReportProtocolErrorText(backendPtr, CommonErrorCode::InvalidParams,
-            "'params' object must contain required parameter '" + std::string(name) + "' with type 'Object'.", function);
+            "'params' object must contain required parameter '" + std::string(name) + "' with type 'Object'.", budget, function);
         return nullptr;
     }
     JsonValue* valuePtr = nullptr;
-    if (!FindObjectProperty(params, name, valuePtr, function)) {
+    if (!FindObjectProperty(params, name, valuePtr, budget, function)) {
         ReportProtocolErrorText(backendPtr, CommonErrorCode::InvalidParams,
-            "Parameter '" + std::string(name) + "' with type 'Object' was not found.", function);
+            "Parameter '" + std::string(name) + "' with type 'Object' was not found.", budget, function);
         return nullptr;
     }
     if (!valuePtr) {
         ReportProtocolErrorText(backendPtr, CommonErrorCode::InvalidParams,
-            "Parameter '" + std::string(name) + "' has wrong type. It must be 'Object'.", function);
+            "Parameter '" + std::string(name) + "' has wrong type. It must be 'Object'.", budget, function);
         return nullptr;
     }
     const JsonValue value = ReadGuest(valuePtr, function, "JSON::Value");
     if (value.valueType != JsonValueType::Object) {
         ReportProtocolErrorText(backendPtr, CommonErrorCode::InvalidParams,
-            "Parameter '" + std::string(name) + "' has wrong type. It must be 'Object'.", function);
+            "Parameter '" + std::string(name) + "' has wrong type. It must be 'Object'.", budget, function);
         return nullptr;
     }
     auto* objectPtr = reinterpret_cast<JsonObject*>(valuePtr);
@@ -438,27 +539,28 @@ JsonObject* GetRequiredObject(BackendDispatcher* backendPtr, const JsonObject* p
     return objectPtr;
 }
 
-StringImpl* GetRequiredString(BackendDispatcher* backendPtr, const JsonObject* params, std::string_view name, const char* function) {
+StringImpl* GetRequiredString(
+    BackendDispatcher* backendPtr, const JsonObject* params, std::string_view name, CallBudget& budget, const char* function) {
     if (!params) {
         ReportProtocolErrorText(backendPtr, CommonErrorCode::InvalidParams,
-            "'params' object must contain required parameter '" + std::string(name) + "' with type 'String'.", function);
+            "'params' object must contain required parameter '" + std::string(name) + "' with type 'String'.", budget, function);
         return nullptr;
     }
     JsonValue* valuePtr = nullptr;
-    if (!FindObjectProperty(params, name, valuePtr, function)) {
+    if (!FindObjectProperty(params, name, valuePtr, budget, function)) {
         ReportProtocolErrorText(backendPtr, CommonErrorCode::InvalidParams,
-            "Parameter '" + std::string(name) + "' with type 'String' was not found.", function);
+            "Parameter '" + std::string(name) + "' with type 'String' was not found.", budget, function);
         return nullptr;
     }
     if (!valuePtr) {
         ReportProtocolErrorText(backendPtr, CommonErrorCode::InvalidParams,
-            "Parameter '" + std::string(name) + "' has wrong type. It must be 'String'.", function);
+            "Parameter '" + std::string(name) + "' has wrong type. It must be 'String'.", budget, function);
         return nullptr;
     }
     const JsonValue value = ReadGuest(valuePtr, function, "JSON::Value");
     if (value.valueType != JsonValueType::String) {
         ReportProtocolErrorText(backendPtr, CommonErrorCode::InvalidParams,
-            "Parameter '" + std::string(name) + "' has wrong type. It must be 'String'.", function);
+            "Parameter '" + std::string(name) + "' has wrong type. It must be 'String'.", budget, function);
         return nullptr;
     }
     if (value.data.string) {
@@ -472,120 +574,131 @@ char HexDigit(unsigned nibble) {
     return "0123456789ABCDEF"[nibble & 0xFu];
 }
 
-void AppendEscapedStringImpl(std::string& output, const StringImpl* implPtr, const char* function) {
-    output.push_back('"');
+void AppendEscapedStringImpl(std::string& output, const StringImpl* implPtr, CallBudget& budget, const char* function) {
+    PushOutput(output, '"', budget, function);
     if (implPtr) {
         const StringImpl impl = ReadGuest(implPtr, function, "StringImpl");
         if (impl.length > 0) {
             if (!impl.data) throw std::invalid_argument(std::string(function) + ": null StringImpl data");
-            const bool is8Bit = (impl.hashAndFlags & StringImplFlag8Bit) != 0;
-            std::vector<char16_t> codeUnits(impl.length);
-            if (is8Bit) {
-                std::vector<std::uint8_t> bytes(impl.length);
-                if (!GuestBytes(impl.data).CopyIn(bytes.data(), impl.length)) {
-                    throw std::invalid_argument(std::string(function) + ": unreadable 8-bit StringImpl data");
-                }
-                for (unsigned i = 0; i < impl.length; ++i) codeUnits[i] = bytes[i];
-            } else {
-                if (!GuestPtr<char16_t>(impl.data).CopyIn(codeUnits.data(), impl.length)) {
-                    throw std::invalid_argument(std::string(function) + ": unreadable 16-bit StringImpl data");
-                }
+            if (impl.length > MaxStringLength) {
+                throw std::length_error(std::string(function) + ": StringImpl length exceeds per-call limit");
             }
-            for (char16_t codeUnit : codeUnits) {
-                switch (codeUnit) {
-                case '\b':
-                    output.append("\\b");
-                    continue;
-                case '\f':
-                    output.append("\\f");
-                    continue;
-                case '\n':
-                    output.append("\\n");
-                    continue;
-                case '\r':
-                    output.append("\\r");
-                    continue;
-                case '\t':
-                    output.append("\\t");
-                    continue;
-                case '\\':
-                    output.append("\\\\");
-                    continue;
-                case '"':
-                    output.append("\\\"");
-                    continue;
+            const bool is8Bit = (impl.hashAndFlags & StringImplFlag8Bit) != 0;
+            const std::size_t byteCount = static_cast<std::size_t>(impl.length) * (is8Bit ? 1u : sizeof(char16_t));
+            RequireGuestReadable(impl.data, byteCount, function, is8Bit ? "8-bit StringImpl data" : "16-bit StringImpl data");
+            budget.ConsumeHostBytes(byteCount, function);
+            const auto* base = static_cast<const std::uint8_t*>(impl.data);
+            for (unsigned offset = 0; offset < impl.length;) {
+                const unsigned chunk = std::min(impl.length - offset, StringCopyChunkUnits);
+                char16_t codeUnits[StringCopyChunkUnits];
+                if (is8Bit) {
+                    std::uint8_t bytes[StringCopyChunkUnits];
+                    if (!GuestBytes(base + offset).CopyIn(bytes, chunk)) {
+                        throw std::invalid_argument(std::string(function) + ": unreadable 8-bit StringImpl data");
+                    }
+                    for (unsigned i = 0; i < chunk; ++i) codeUnits[i] = bytes[i];
+                } else {
+                    if (!GuestPtr<char16_t>(base + static_cast<std::size_t>(offset) * sizeof(char16_t)).CopyIn(codeUnits, chunk)) {
+                        throw std::invalid_argument(std::string(function) + ": unreadable 16-bit StringImpl data");
+                    }
                 }
-                if (codeUnit >= 32 && codeUnit < 127 && codeUnit != '<' && codeUnit != '>') {
-                    output.push_back(static_cast<char>(codeUnit));
-                    continue;
+                for (unsigned i = 0; i < chunk; ++i) {
+                    const char16_t codeUnit = codeUnits[i];
+                    switch (codeUnit) {
+                    case '\b':
+                        AppendOutput(output, "\\b", budget, function);
+                        continue;
+                    case '\f':
+                        AppendOutput(output, "\\f", budget, function);
+                        continue;
+                    case '\n':
+                        AppendOutput(output, "\\n", budget, function);
+                        continue;
+                    case '\r':
+                        AppendOutput(output, "\\r", budget, function);
+                        continue;
+                    case '\t':
+                        AppendOutput(output, "\\t", budget, function);
+                        continue;
+                    case '\\':
+                        AppendOutput(output, "\\\\", budget, function);
+                        continue;
+                    case '"':
+                        AppendOutput(output, "\\\"", budget, function);
+                        continue;
+                    }
+                    if (codeUnit >= 32 && codeUnit < 127 && codeUnit != '<' && codeUnit != '>') {
+                        PushOutput(output, static_cast<char>(codeUnit), budget, function);
+                        continue;
+                    }
+                    const char escaped[] = {'\\', 'u', HexDigit(codeUnit >> 12), HexDigit(codeUnit >> 8), HexDigit(codeUnit >> 4), HexDigit(codeUnit)};
+                    AppendOutput(output, std::string_view(escaped, sizeof(escaped)), budget, function);
                 }
-                const char escaped[] = {'\\', 'u', HexDigit(codeUnit >> 12), HexDigit(codeUnit >> 8), HexDigit(codeUnit >> 4), HexDigit(codeUnit)};
-                output.append(escaped, sizeof(escaped));
+                offset += chunk;
             }
         }
     }
-    output.push_back('"');
+    PushOutput(output, '"', budget, function);
 }
 
-void AppendJsonNumber(std::string& output, double number) {
+void AppendJsonNumber(std::string& output, double number, CallBudget& budget, const char* function) {
     if (!std::isfinite(number)) {
-        output.append("null");
+        AppendOutput(output, "null", budget, function);
         return;
     }
     if (number == 0.0) {
-        output.push_back('0');
+        PushOutput(output, '0', budget, function);
         return;
     }
     const double truncated = std::trunc(number);
     if (truncated == number && number >= -9007199254740992.0 && number <= 9007199254740992.0) {
-        output.append(std::to_string(static_cast<std::int64_t>(truncated)));
+        AppendOutput(output, std::to_string(static_cast<std::int64_t>(truncated)), budget, function);
         return;
     }
     char buffer[64]{};
     const int written = std::snprintf(buffer, sizeof(buffer), "%.17g", number);
     if (written <= 0) {
-        output.append("null");
+        AppendOutput(output, "null", budget, function);
         return;
     }
-    output.append(buffer, static_cast<std::size_t>(written));
+    AppendOutput(output, std::string_view(buffer, static_cast<std::size_t>(written)), budget, function);
 }
 
-void SerializeJsonValue(std::string& output, const JsonValue* valuePtr, int depth, const char* function) {
+void SerializeJsonValue(std::string& output, const JsonValue* valuePtr, int depth, CallBudget& budget, const char* function) {
     if (depth > JsonMaxDepth) {
         throw std::invalid_argument(std::string(function) + ": JSON nesting depth exceeded");
     }
+    budget.ConsumeJsonNode(function);
     const JsonValue value = ReadGuest(valuePtr, function, "JSON::Value");
     switch (value.valueType) {
     case JsonValueType::Null:
-        output.append("null");
+        AppendOutput(output, "null", budget, function);
         return;
     case JsonValueType::Boolean:
-        output.append(value.data.boolean ? "true" : "false");
+        AppendOutput(output, value.data.boolean ? "true" : "false", budget, function);
         return;
     case JsonValueType::Double:
     case JsonValueType::Integer:
-        AppendJsonNumber(output, value.data.number);
+        AppendJsonNumber(output, value.data.number, budget, function);
         return;
     case JsonValueType::String:
-        AppendEscapedStringImpl(output, value.data.string, function);
+        AppendEscapedStringImpl(output, value.data.string, budget, function);
         return;
     case JsonValueType::Array: {
         const JsonArray array = ReadGuest(reinterpret_cast<const JsonArray*>(valuePtr), function, "JSON::Array");
         if (array.elementsSize > array.elementsCapacity || (array.elementsSize && !array.elementsBuffer)) {
             throw std::invalid_argument(std::string(function) + ": invalid JSON::Array storage");
         }
-        output.push_back('[');
+        PushOutput(output, '[', budget, function);
         if (array.elementsSize > 0) {
-            std::vector<JsonValue*> elements(array.elementsSize);
-            if (!GuestPtr<JsonValue*>(array.elementsBuffer).CopyIn(elements.data(), array.elementsSize)) {
-                throw std::invalid_argument(std::string(function) + ": unreadable JSON::Array elements");
-            }
+            const std::vector<JsonValue*> elements = ReadGuestArray<JsonValue*>(
+                array.elementsBuffer, array.elementsSize, MaxArrayElements, budget, function, "JSON::Array elements");
             for (unsigned i = 0; i < array.elementsSize; ++i) {
-                if (i) output.push_back(',');
-                SerializeJsonValue(output, elements[i], depth + 1, function);
+                if (i) PushOutput(output, ',', budget, function);
+                SerializeJsonValue(output, elements[i], depth + 1, budget, function);
             }
         }
-        output.push_back(']');
+        PushOutput(output, ']', budget, function);
         return;
     }
     case JsonValueType::Object: {
@@ -593,42 +706,40 @@ void SerializeJsonValue(std::string& output, const JsonValue* valuePtr, int dept
         if (object.orderSize > object.orderCapacity || (object.orderSize && !object.orderBuffer)) {
             throw std::invalid_argument(std::string(function) + ": invalid JSON::Object order storage");
         }
-        output.push_back('{');
+        PushOutput(output, '{', budget, function);
         if (object.orderSize > 0) {
-            std::vector<JsonString> keys(object.orderSize);
-            if (!GuestPtr<JsonString>(object.orderBuffer).CopyIn(keys.data(), object.orderSize)) {
-                throw std::invalid_argument(std::string(function) + ": unreadable JSON::Object order keys");
-            }
+            const std::vector<JsonString> keys = ReadGuestArray<JsonString>(
+                object.orderBuffer, object.orderSize, MaxObjectOrderSize, budget, function, "JSON::Object order keys");
+            const std::vector<JsonKeyValuePair> buckets = ReadObjectBuckets(object, budget, function);
             for (unsigned i = 0; i < object.orderSize; ++i) {
-                if (i) output.push_back(',');
-                AppendEscapedStringImpl(output, keys[i].impl, function);
-                output.push_back(':');
+                if (i) PushOutput(output, ',', budget, function);
+                AppendEscapedStringImpl(output, keys[i].impl, budget, function);
+                PushOutput(output, ':', budget, function);
                 JsonValue* propValue = nullptr;
-                if (!FindObjectPropertyByString(object, keys[i].impl, propValue, function)) {
+                if (!FindBucketPropertyByString(buckets, keys[i].impl, propValue, budget, function)) {
                     throw std::invalid_argument(std::string(function) + ": missing JSON::Object property for order key");
                 }
-                SerializeJsonValue(output, propValue, depth + 1, function);
+                SerializeJsonValue(output, propValue, depth + 1, budget, function);
             }
         }
-        output.push_back('}');
+        PushOutput(output, '}', budget, function);
         return;
     }
     }
     throw std::invalid_argument(std::string(function) + ": unknown JSON::Value type");
 }
 
-void SendResponseJson(BackendDispatcher* backendPtr, std::int64_t requestId, std::string_view resultJson, const char* function) {
+void SendResponseJson(
+    BackendDispatcher* backendPtr, std::int64_t requestId, std::string_view resultJson, CallBudget& budget, const char* function) {
     const BackendDispatcher backend = ReadGuest(backendPtr, function, "BackendDispatcher");
     const FrontendRouter router = ReadGuest(backend.frontendRouter, function, "FrontendRouter");
     if (router.size > router.capacity || (router.size && !router.buffer)) {
         throw std::invalid_argument(std::string(function) + ": invalid FrontendRouter connections");
     }
-    std::vector<FrontendChannel*> channels(router.size);
-    if (router.size > 0 && !GuestPtr<FrontendChannel*>(router.buffer).CopyIn(channels.data(), router.size)) {
-        throw std::invalid_argument(std::string(function) + ": unreadable FrontendRouter channel buffer");
-    }
+    const std::vector<FrontendChannel*> channels = ReadGuestArray<FrontendChannel*>(
+        router.buffer, router.size, MaxFrontendChannels, budget, function, "FrontendRouter channel buffer");
     std::vector<void (APS5_VABI*)(FrontendChannel*, const JsonString*)> callbacks;
-    callbacks.reserve(router.size);
+    callbacks.reserve(channels.size());
     for (FrontendChannel* channelPtr : channels) {
         const FrontendChannel channel = ReadGuest(channelPtr, function, "FrontendChannel");
         const FrontendChannelVtable vtable = ReadGuest(channel.vtable, function, "FrontendChannel vtable");
@@ -638,13 +749,22 @@ void SendResponseJson(BackendDispatcher* backendPtr, std::int64_t requestId, std
         callbacks.push_back(vtable.sendMessageToFrontend);
     }
 
+    const std::string requestIdText = std::to_string(requestId);
+    constexpr std::string_view prefix = "{\"result\":";
+    constexpr std::string_view middle = ",\"id\":";
+    constexpr std::string_view suffix = "}";
+    budget.ConsumeSerializedBytes(prefix.size() + middle.size() + requestIdText.size() + suffix.size(), function);
+    if (resultJson.size() > MaxCallSerializedBytes) {
+        throw std::length_error(std::string(function) + ": per-call serialized output budget exceeded");
+    }
+
     std::string response;
-    response.reserve(resultJson.size() + 32u);
-    response.append("{\"result\":");
+    response.reserve(prefix.size() + resultJson.size() + middle.size() + requestIdText.size() + suffix.size());
+    response.append(prefix);
     response.append(resultJson);
-    response.append(",\"id\":");
-    response.append(std::to_string(requestId));
-    response.push_back('}');
+    response.append(middle);
+    response.append(requestIdText);
+    response.append(suffix);
 
     ScopedStringRef responseImpl(CreateGuest8BitString(response));
     JsonString message{responseImpl.impl};
@@ -681,13 +801,15 @@ bool HasNonEmptyError(const JsonString& error, const char* function) {
     return impl.length != 0;
 }
 
-void FinalizeSimpleCommand(BackendDispatcher* backendPtr, std::int64_t requestId, ScopedStringRef& errorRef, const char* function) {
+void FinalizeSimpleCommand(
+    BackendDispatcher* backendPtr, std::int64_t requestId, ScopedStringRef& errorRef, CallBudget& budget, const char* function) {
     JsonString error{errorRef.impl};
     if (!HasNonEmptyError(error, function)) {
-        SendResponseJson(backendPtr, requestId, "{}", function);
+        budget.ConsumeSerializedBytes(2u, function);
+        SendResponseJson(backendPtr, requestId, "{}", budget, function);
         return;
     }
-    ReportProtocolErrorOwned(backendPtr, CommonErrorCode::ServerError, errorRef, function);
+    ReportProtocolErrorOwned(backendPtr, CommonErrorCode::ServerError, errorRef, budget, function);
 }
 
 } // namespace
@@ -696,6 +818,7 @@ extern "C" {
 
 void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher6enableElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
     DOMStorageBackendDispatcher* self, std::int64_t requestId, JsonRefPtr<JsonObject>*) {
+    CallBudget budget;
     const auto context = LoadDispatcherContext(self, __func__);
     if (!context.agentVtable.enable) {
         throw std::invalid_argument("Inspector::DOMStorageBackendDispatcher::enable: null handler method");
@@ -703,11 +826,12 @@ void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher6enableElON3WTF6RefPtrI
     JsonString error{nullptr};
     context.agentVtable.enable(context.agent, &error);
     ScopedStringRef errorRef(error.impl);
-    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, __func__);
+    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, budget, __func__);
 }
 
 void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher7disableElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
     DOMStorageBackendDispatcher* self, std::int64_t requestId, JsonRefPtr<JsonObject>*) {
+    CallBudget budget;
     const auto context = LoadDispatcherContext(self, __func__);
     if (!context.agentVtable.disable) {
         throw std::invalid_argument("Inspector::DOMStorageBackendDispatcher::disable: null handler method");
@@ -715,21 +839,22 @@ void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher7disableElON3WTF6RefPtr
     JsonString error{nullptr};
     context.agentVtable.disable(context.agent, &error);
     ScopedStringRef errorRef(error.impl);
-    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, __func__);
+    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, budget, __func__);
 }
 
 void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
     DOMStorageBackendDispatcher* self, std::int64_t requestId, JsonRefPtr<JsonObject>* parameters) {
+    CallBudget budget;
     const auto context = LoadDispatcherContext(self, __func__);
     const JsonObject* params = LoadParametersPointer(parameters, __func__);
 
-    JsonObject* inStorageId = GetRequiredObject(context.backendDispatcher, params, "storageId", __func__);
+    JsonObject* inStorageId = GetRequiredObject(context.backendDispatcher, params, "storageId", budget, __func__);
     if (inStorageId) RefJsonValue(&inStorageId->base, __func__);
     ScopedJsonValueRef storageIdGuard(inStorageId ? &inStorageId->base : nullptr);
 
     if (HasProtocolErrors(context.backendDispatcher, __func__)) {
         ReportProtocolErrorText(context.backendDispatcher, CommonErrorCode::InvalidParams,
-            "Some arguments of method 'DOMStorage.getDOMStorageItems' can't be processed", __func__);
+            "Some arguments of method 'DOMStorage.getDOMStorageItems' can't be processed", budget, __func__);
         return;
     }
 
@@ -744,7 +869,7 @@ void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElO
     ScopedJsonValueRef entriesGuard(outEntries.ptr ? &outEntries.ptr->base : nullptr);
 
     if (HasNonEmptyError(error, __func__)) {
-        ReportProtocolErrorOwned(context.backendDispatcher, CommonErrorCode::ServerError, errorRef, __func__);
+        ReportProtocolErrorOwned(context.backendDispatcher, CommonErrorCode::ServerError, errorRef, budget, __func__);
         return;
     }
 
@@ -756,27 +881,29 @@ void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElO
         throw std::invalid_argument("Inspector::DOMStorageBackendDispatcher::getDOMStorageItems: entries is not a JSON::Array");
     }
 
-    std::string resultJson = "{\"entries\":";
-    SerializeJsonValue(resultJson, &outEntries.ptr->base, 0, __func__);
-    resultJson.push_back('}');
-    SendResponseJson(context.backendDispatcher, requestId, resultJson, __func__);
+    std::string resultJson;
+    AppendOutput(resultJson, "{\"entries\":", budget, __func__);
+    SerializeJsonValue(resultJson, &outEntries.ptr->base, 0, budget, __func__);
+    PushOutput(resultJson, '}', budget, __func__);
+    SendResponseJson(context.backendDispatcher, requestId, resultJson, budget, __func__);
 }
 
 void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher17setDOMStorageItemElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
     DOMStorageBackendDispatcher* self, std::int64_t requestId, JsonRefPtr<JsonObject>* parameters) {
+    CallBudget budget;
     const auto context = LoadDispatcherContext(self, __func__);
     const JsonObject* params = LoadParametersPointer(parameters, __func__);
 
-    JsonObject* inStorageId = GetRequiredObject(context.backendDispatcher, params, "storageId", __func__);
+    JsonObject* inStorageId = GetRequiredObject(context.backendDispatcher, params, "storageId", budget, __func__);
     if (inStorageId) RefJsonValue(&inStorageId->base, __func__);
     ScopedJsonValueRef storageIdGuard(inStorageId ? &inStorageId->base : nullptr);
 
-    ScopedStringRef inKeyGuard(GetRequiredString(context.backendDispatcher, params, "key", __func__));
-    ScopedStringRef inValueGuard(GetRequiredString(context.backendDispatcher, params, "value", __func__));
+    ScopedStringRef inKeyGuard(GetRequiredString(context.backendDispatcher, params, "key", budget, __func__));
+    ScopedStringRef inValueGuard(GetRequiredString(context.backendDispatcher, params, "value", budget, __func__));
 
     if (HasProtocolErrors(context.backendDispatcher, __func__)) {
         ReportProtocolErrorText(context.backendDispatcher, CommonErrorCode::InvalidParams,
-            "Some arguments of method 'DOMStorage.setDOMStorageItem' can't be processed", __func__);
+            "Some arguments of method 'DOMStorage.setDOMStorageItem' can't be processed", budget, __func__);
         return;
     }
 
@@ -789,23 +916,24 @@ void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher17setDOMStorageItemElON
     const JsonString inValue{inValueGuard.impl};
     context.agentVtable.setDOMStorageItem(context.agent, &error, inStorageId, &inKey, &inValue);
     ScopedStringRef errorRef(error.impl);
-    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, __func__);
+    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, budget, __func__);
 }
 
 void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher20removeDOMStorageItemElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
     DOMStorageBackendDispatcher* self, std::int64_t requestId, JsonRefPtr<JsonObject>* parameters) {
+    CallBudget budget;
     const auto context = LoadDispatcherContext(self, __func__);
     const JsonObject* params = LoadParametersPointer(parameters, __func__);
 
-    JsonObject* inStorageId = GetRequiredObject(context.backendDispatcher, params, "storageId", __func__);
+    JsonObject* inStorageId = GetRequiredObject(context.backendDispatcher, params, "storageId", budget, __func__);
     if (inStorageId) RefJsonValue(&inStorageId->base, __func__);
     ScopedJsonValueRef storageIdGuard(inStorageId ? &inStorageId->base : nullptr);
 
-    ScopedStringRef inKeyGuard(GetRequiredString(context.backendDispatcher, params, "key", __func__));
+    ScopedStringRef inKeyGuard(GetRequiredString(context.backendDispatcher, params, "key", budget, __func__));
 
     if (HasProtocolErrors(context.backendDispatcher, __func__)) {
         ReportProtocolErrorText(context.backendDispatcher, CommonErrorCode::InvalidParams,
-            "Some arguments of method 'DOMStorage.removeDOMStorageItem' can't be processed", __func__);
+            "Some arguments of method 'DOMStorage.removeDOMStorageItem' can't be processed", budget, __func__);
         return;
     }
 
@@ -817,21 +945,22 @@ void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher20removeDOMStorageItemE
     const JsonString inKey{inKeyGuard.impl};
     context.agentVtable.removeDOMStorageItem(context.agent, &error, inStorageId, &inKey);
     ScopedStringRef errorRef(error.impl);
-    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, __func__);
+    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, budget, __func__);
 }
 
 void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher20clearDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
     DOMStorageBackendDispatcher* self, std::int64_t requestId, JsonRefPtr<JsonObject>* parameters) {
+    CallBudget budget;
     const auto context = LoadDispatcherContext(self, __func__);
     const JsonObject* params = LoadParametersPointer(parameters, __func__);
 
-    JsonObject* inStorageId = GetRequiredObject(context.backendDispatcher, params, "storageId", __func__);
+    JsonObject* inStorageId = GetRequiredObject(context.backendDispatcher, params, "storageId", budget, __func__);
     if (inStorageId) RefJsonValue(&inStorageId->base, __func__);
     ScopedJsonValueRef storageIdGuard(inStorageId ? &inStorageId->base : nullptr);
 
     if (HasProtocolErrors(context.backendDispatcher, __func__)) {
         ReportProtocolErrorText(context.backendDispatcher, CommonErrorCode::InvalidParams,
-            "Some arguments of method 'DOMStorage.clearDOMStorageItems' can't be processed", __func__);
+            "Some arguments of method 'DOMStorage.clearDOMStorageItems' can't be processed", budget, __func__);
         return;
     }
 
@@ -842,7 +971,7 @@ void APS5_VABI _ZN9Inspector27DOMStorageBackendDispatcher20clearDOMStorageItemsE
     JsonString error{nullptr};
     context.agentVtable.clearDOMStorageItems(context.agent, &error, inStorageId);
     ScopedStringRef errorRef(error.impl);
-    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, __func__);
+    FinalizeSimpleCommand(context.backendDispatcher, requestId, errorRef, budget, __func__);
 }
 
 }

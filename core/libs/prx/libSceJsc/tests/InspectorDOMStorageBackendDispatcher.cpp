@@ -64,6 +64,16 @@ bool ThrowsInvalidArgument(TFunction function) {
     return false;
 }
 
+template<typename TFunction>
+bool ThrowsLengthError(TFunction function) {
+    try {
+        function();
+    } catch (const std::length_error&) {
+        return true;
+    }
+    return false;
+}
+
 std::string ReadStringImpl(const StringImpl* impl) {
     if (!impl || impl->length == 0) return {};
     Require(impl->data != nullptr);
@@ -708,6 +718,282 @@ void TestRegisteredFastMallocAndNullUnreadablePointers() {
     }));
 }
 
+struct GuardedTrailingPage {
+    void* base = nullptr;
+    std::size_t pageSize = 0;
+
+    GuardedTrailingPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? info.dwPageSize : 4096u;
+        base = VirtualAlloc(nullptr, pageSize * 2u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(base != nullptr);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(static_cast<std::uint8_t*>(base) + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096u;
+        void* mapped = mmap(nullptr, pageSize * 2u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        base = mapped == MAP_FAILED ? nullptr : mapped;
+        Require(base != nullptr);
+        Require(mprotect(static_cast<std::uint8_t*>(base) + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedTrailingPage() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 2u);
+#endif
+    }
+
+    std::uint8_t* GuardStart() const {
+        return static_cast<std::uint8_t*>(base) + pageSize;
+    }
+};
+
+const JsonValueVtable StaticJsonVtable{&TestValueCompleteDtor, &TestValueCompleteDtor};
+
+void TestBudgetAndReadabilityPreflights() {
+    UnreadablePage guard;
+    GuardedTrailingPage guardedTable;
+
+    {
+        DispatcherFixture fixture;
+        unsigned tableMetadata[4]{0u, 0u, 131071u, 131072u};
+        JsonObject oversizedTableObj{};
+        oversizedTableObj.base.vptr = &StaticJsonVtable;
+        oversizedTableObj.base.refCount = 2u;
+        oversizedTableObj.base.valueType = JsonValueType::Object;
+        oversizedTableObj.mapTable = reinterpret_cast<JsonKeyValuePair*>(tableMetadata + 4);
+        JsonRefPtr<JsonObject> paramsRef{&oversizedTableObj};
+        Require(ThrowsLengthError([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2001, &paramsRef);
+        }));
+    }
+
+    {
+        DispatcherFixture fixture;
+        auto* metadataPtr = reinterpret_cast<unsigned*>(guardedTable.GuardStart() - 4u * sizeof(unsigned));
+        metadataPtr[0] = 0u;
+        metadataPtr[1] = 0u;
+        metadataPtr[2] = 32767u;
+        metadataPtr[3] = 32768u;
+        JsonObject unreadableTableObj{};
+        unreadableTableObj.base.vptr = &StaticJsonVtable;
+        unreadableTableObj.base.refCount = 2u;
+        unreadableTableObj.base.valueType = JsonValueType::Object;
+        unreadableTableObj.mapTable = reinterpret_cast<JsonKeyValuePair*>(guardedTable.GuardStart());
+        JsonRefPtr<JsonObject> paramsRef{&unreadableTableObj};
+        Require(ThrowsInvalidArgument([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2002, &paramsRef);
+        }));
+    }
+
+    {
+        DispatcherFixture fixture;
+        Owned8BitString kStorageId("storageId");
+        TestJsonObjectBuilder storageIdObj({});
+        TestJsonObjectBuilder paramsObj({{&kStorageId.impl, &storageIdObj.object.base}});
+        JsonRefPtr<JsonObject> paramsRef{&paramsObj.object};
+
+        JsonArray oversizedArray{};
+        oversizedArray.base.vptr = &StaticJsonVtable;
+        oversizedArray.base.refCount = 2u;
+        oversizedArray.base.valueType = JsonValueType::Array;
+        oversizedArray.elementsBuffer = static_cast<JsonValue**>(guard.address);
+        oversizedArray.elementsCapacity = 65537u;
+        oversizedArray.elementsSize = 65537u;
+        fixture.handler.entriesToReturn = &oversizedArray;
+        Require(ThrowsLengthError([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2003, &paramsRef);
+        }));
+
+        JsonArray unreadableArray{};
+        unreadableArray.base.vptr = &StaticJsonVtable;
+        unreadableArray.base.refCount = 2u;
+        unreadableArray.base.valueType = JsonValueType::Array;
+        unreadableArray.elementsBuffer = static_cast<JsonValue**>(guard.address);
+        unreadableArray.elementsCapacity = 16384u;
+        unreadableArray.elementsSize = 16384u;
+        fixture.handler.entriesToReturn = &unreadableArray;
+        Require(ThrowsInvalidArgument([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2004, &paramsRef);
+        }));
+
+        JsonObject oversizedOrderObj{};
+        oversizedOrderObj.base.vptr = &StaticJsonVtable;
+        oversizedOrderObj.base.refCount = 2u;
+        oversizedOrderObj.base.valueType = JsonValueType::Object;
+        oversizedOrderObj.orderBuffer = static_cast<JsonString*>(guard.address);
+        oversizedOrderObj.orderCapacity = 32769u;
+        oversizedOrderObj.orderSize = 32769u;
+        JsonValue* oversizedOrderElems[1]{&oversizedOrderObj.base};
+        JsonArray outerOversizedOrder{};
+        outerOversizedOrder.base.vptr = &StaticJsonVtable;
+        outerOversizedOrder.base.refCount = 2u;
+        outerOversizedOrder.base.valueType = JsonValueType::Array;
+        outerOversizedOrder.elementsBuffer = oversizedOrderElems;
+        outerOversizedOrder.elementsCapacity = 1u;
+        outerOversizedOrder.elementsSize = 1u;
+        fixture.handler.entriesToReturn = &outerOversizedOrder;
+        Require(ThrowsLengthError([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2005, &paramsRef);
+        }));
+
+        JsonObject unreadableOrderObj{};
+        unreadableOrderObj.base.vptr = &StaticJsonVtable;
+        unreadableOrderObj.base.refCount = 2u;
+        unreadableOrderObj.base.valueType = JsonValueType::Object;
+        unreadableOrderObj.orderBuffer = static_cast<JsonString*>(guard.address);
+        unreadableOrderObj.orderCapacity = 16384u;
+        unreadableOrderObj.orderSize = 16384u;
+        JsonValue* unreadableOrderElems[1]{&unreadableOrderObj.base};
+        JsonArray outerUnreadableOrder{};
+        outerUnreadableOrder.base.vptr = &StaticJsonVtable;
+        outerUnreadableOrder.base.refCount = 2u;
+        outerUnreadableOrder.base.valueType = JsonValueType::Array;
+        outerUnreadableOrder.elementsBuffer = unreadableOrderElems;
+        outerUnreadableOrder.elementsCapacity = 1u;
+        outerUnreadableOrder.elementsSize = 1u;
+        fixture.handler.entriesToReturn = &outerUnreadableOrder;
+        Require(ThrowsInvalidArgument([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2006, &paramsRef);
+        }));
+
+        StringImpl oversizedString{3u, 1u * 1024u * 1024u + 1u, guard.address, StringImplFlag8Bit};
+        JsonValue oversizedStringVal{&StaticJsonVtable, 2u, JsonValueType::String, {.string = &oversizedString}};
+        JsonValue* oversizedStringElems[1]{&oversizedStringVal};
+        JsonArray outerOversizedString{};
+        outerOversizedString.base.vptr = &StaticJsonVtable;
+        outerOversizedString.base.refCount = 2u;
+        outerOversizedString.base.valueType = JsonValueType::Array;
+        outerOversizedString.elementsBuffer = oversizedStringElems;
+        outerOversizedString.elementsCapacity = 1u;
+        outerOversizedString.elementsSize = 1u;
+        fixture.handler.entriesToReturn = &outerOversizedString;
+        Require(ThrowsLengthError([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2007, &paramsRef);
+        }));
+
+        StringImpl unreadableString{3u, 65536u, guard.address, StringImplFlag8Bit};
+        JsonValue unreadableStringVal{&StaticJsonVtable, 2u, JsonValueType::String, {.string = &unreadableString}};
+        JsonValue* unreadableStringElems[1]{&unreadableStringVal};
+        JsonArray outerUnreadableString{};
+        outerUnreadableString.base.vptr = &StaticJsonVtable;
+        outerUnreadableString.base.refCount = 2u;
+        outerUnreadableString.base.valueType = JsonValueType::Array;
+        outerUnreadableString.elementsBuffer = unreadableStringElems;
+        outerUnreadableString.elementsCapacity = 1u;
+        outerUnreadableString.elementsSize = 1u;
+        fixture.handler.entriesToReturn = &outerUnreadableString;
+        Require(ThrowsInvalidArgument([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2008, &paramsRef);
+        }));
+
+        constexpr std::size_t dagDepth = 17u;
+        JsonArray dagNodes[dagDepth]{};
+        JsonValue* dagChildren[dagDepth][2]{};
+        JsonValue leafVal{&StaticJsonVtable, 2u, JsonValueType::Null, {.bits = 0u}};
+        for (std::size_t i = 0; i < dagDepth; ++i) {
+            JsonValue* child = (i + 1u < dagDepth) ? &dagNodes[i + 1u].base : &leafVal;
+            dagChildren[i][0] = child;
+            dagChildren[i][1] = child;
+            dagNodes[i].base.vptr = &StaticJsonVtable;
+            dagNodes[i].base.refCount = 2u;
+            dagNodes[i].base.valueType = JsonValueType::Array;
+            dagNodes[i].elementsBuffer = dagChildren[i];
+            dagNodes[i].elementsCapacity = 2u;
+            dagNodes[i].elementsSize = 2u;
+        }
+        fixture.handler.entriesToReturn = &dagNodes[0];
+        Require(ThrowsLengthError([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2009, &paramsRef);
+        }));
+
+        Owned8BitString escapingChunk(std::string(100u * 1024u, '\x01'));
+        JsonValue escapingVal{&StaticJsonVtable, 2u, JsonValueType::String, {.string = &escapingChunk.impl}};
+        std::vector<JsonValue*> escapingElems(20u, &escapingVal);
+        JsonArray escapingArray{};
+        escapingArray.base.vptr = &StaticJsonVtable;
+        escapingArray.base.refCount = 2u;
+        escapingArray.base.valueType = JsonValueType::Array;
+        escapingArray.elementsBuffer = escapingElems.data();
+        escapingArray.elementsCapacity = static_cast<unsigned>(escapingElems.size());
+        escapingArray.elementsSize = static_cast<unsigned>(escapingElems.size());
+        fixture.handler.entriesToReturn = &escapingArray;
+        Require(ThrowsLengthError([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2010, &paramsRef);
+        }));
+
+        Owned8BitString oneMegString(std::string(1u * 1024u * 1024u, 'a'));
+        JsonValue oneMegVal{&StaticJsonVtable, 2u, JsonValueType::String, {.string = &oneMegString.impl}};
+        std::vector<JsonValue*> hostBudgetElems(10u, &oneMegVal);
+        JsonArray hostBudgetArray{};
+        hostBudgetArray.base.vptr = &StaticJsonVtable;
+        hostBudgetArray.base.refCount = 2u;
+        hostBudgetArray.base.valueType = JsonValueType::Array;
+        hostBudgetArray.elementsBuffer = hostBudgetElems.data();
+        hostBudgetArray.elementsCapacity = static_cast<unsigned>(hostBudgetElems.size());
+        hostBudgetArray.elementsSize = static_cast<unsigned>(hostBudgetElems.size());
+        fixture.handler.entriesToReturn = &hostBudgetArray;
+        Require(ThrowsLengthError([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher18getDOMStorageItemsElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2011, &paramsRef);
+        }));
+    }
+
+    {
+        DispatcherFixture fixture;
+        JsonRefPtr<JsonObject> nullParams{nullptr};
+        fixture.router.buffer = static_cast<FrontendChannel**>(guard.address);
+        fixture.router.capacity = 257u;
+        fixture.router.size = 257u;
+        Require(ThrowsLengthError([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher6enableElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2012, &nullParams);
+        }));
+
+        fixture.router.capacity = 256u;
+        fixture.router.size = 256u;
+        Require(ThrowsInvalidArgument([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher6enableElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2013, &nullParams);
+        }));
+    }
+
+    {
+        DispatcherFixture fixture;
+        JsonRefPtr<JsonObject> nullParams{nullptr};
+        fixture.handler.errorToReturn = "boom";
+        fixture.backend.protocolErrors = {static_cast<ProtocolErrorEntry*>(guard.address), 4096u, 4096u};
+        Require(ThrowsLengthError([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher6enableElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2014, &nullParams);
+        }));
+
+        fixture.backend.protocolErrors = {static_cast<ProtocolErrorEntry*>(guard.address), 16u, 16u};
+        Require(ThrowsInvalidArgument([&] {
+            _ZN9Inspector27DOMStorageBackendDispatcher6enableElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE(
+                &fixture.dispatcher, 2015, &nullParams);
+        }));
+        fixture.backend.protocolErrors = {nullptr, 0u, 0u};
+    }
+}
+
 } // namespace
 
 int main() {
@@ -717,6 +1003,7 @@ int main() {
     TestSetRemoveClearDOMStorageItems();
     TestMissingAndInvalidParameters();
     TestRegisteredFastMallocAndNullUnreadablePointers();
+    TestBudgetAndReadabilityPreflights();
     std::puts("Inspector DOMStorageBackendDispatcher tests passed");
     return 0;
 }
