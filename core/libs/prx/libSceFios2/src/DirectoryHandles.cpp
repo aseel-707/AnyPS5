@@ -1,4 +1,5 @@
 #include "prx/libSceFios2/include/Api.hpp"
+#include "Archive.hpp"
 #include "Runtime.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -6,6 +7,7 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include <cstring>
+#include <set>
 #include <vector>
 
 namespace {
@@ -69,8 +71,16 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosDH* outDH, const char* pat
         }
         auto directory = std::make_shared<Fios::DirectoryHandle>();
         directory->path = target;
-        if (const std::int32_t error = ListNames(resolved, directory->names)) {
-            completion.error = error;
+        const bool hasArchiveDir = Fios::ListArchiveDirectory(resolved, directory->names);
+        std::vector<std::string> hostNames;
+        const std::int32_t hostError = ListNames(resolved, hostNames);
+        if (hostError == SCE_FIOS_OK) {
+            std::set<std::string> seen(directory->names.begin(), directory->names.end());
+            for (std::string& name : hostNames) {
+                if (seen.insert(name).second) directory->names.push_back(std::move(name));
+            }
+        } else if (!hasArchiveDir) {
+            completion.error = hostError;
             return;
         }
         const std::uint64_t required = RequiredBytes(directory->names);
