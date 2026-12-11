@@ -16,8 +16,8 @@ constexpr unsigned char DefaultIv[8] = {0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6
 extern "C" {
 
 int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, unsigned char* out, const unsigned char* in, std::uint32_t inlen) {
-    if (!key || !out || !in) throw std::invalid_argument(std::string(__func__) + ": null argument");
     if (inlen < 16 || (inlen & 7) != 0) return -1;
+    if (!key || !out || !in) throw std::invalid_argument(std::string(__func__) + ": null argument");
     const std::uint32_t blocks = inlen / 8;
     AesKey schedule;
     unsigned char a[8];
