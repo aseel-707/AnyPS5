@@ -177,4 +177,13 @@ int main() {
     auto* partial = reinterpret_cast<LegacyFreeType::GuestStreamRec*>(reinterpret_cast<unsigned char*>(overlap.data()) + 8);
     Require(FT_Stream_OpenLZW_nid_postfix(partial, &overlap[0]) == InvalidStreamOperation);
     Require(counter.allocations == counter.frees);
+
+    std::array<LegacyFreeType::GuestStreamRec, 2> overlapNoFree{};
+    overlapNoFree[0].base = compressed.data();
+    overlapNoFree[0].size = compressed.size();
+    overlapNoFree[0].memory = &noFree;
+    auto* partialNoFree = reinterpret_cast<LegacyFreeType::GuestStreamRec*>(reinterpret_cast<unsigned char*>(overlapNoFree.data()) + 8);
+    const int allocsBeforeOverlapFault = noFreeCounter.allocations;
+    Require(OpenFaults(partialNoFree, &overlapNoFree[0]));
+    Require(noFreeCounter.allocations > allocsBeforeOverlapFault && noFreeCounter.frees == 0);
 }

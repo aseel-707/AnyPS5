@@ -253,6 +253,7 @@ int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char*
     }
     if (aliased ? error == FT_Err_Ok : Overlaps(stream, source)) {
         if (output.close) output.close(&output);
+        RaiseFault(*state, function);
         return FT_Err_Invalid_Stream_Operation;
     }
     if (aliased) {
