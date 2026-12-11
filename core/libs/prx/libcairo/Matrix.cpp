@@ -4,6 +4,7 @@
 #include <CairoBackend.h>
 
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 
 static_assert(sizeof(CairoMatrix) == sizeof(cairo_matrix_t));
@@ -26,15 +27,29 @@ CairoMatrix Guest(const cairo_matrix_t& matrix) {
 template <typename T>
 T ReadGuest(const T* source, const char* function) {
     T value{};
-    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
-        NotImplemented_nid_no_patch(function);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
+    errno = savedErrno;
+    if (!ok)
+        GuestFault_nid_no_patch(function);
     return value;
 }
 
 template <typename T>
 void WriteGuest(T* destination, const T& value, const char* function) {
-    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
-        NotImplemented_nid_no_patch(function);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    if (!ok)
+        GuestFault_nid_no_patch(function);
+}
+
+void RequireWritable(void* destination, std::size_t bytes, const char* function) {
+    const int savedErrno = errno;
+    const bool ok = GuestWritable_nid_no_patch(destination, bytes);
+    errno = savedErrno;
+    if (!ok)
+        GuestFault_nid_no_patch(function);
 }
 
 }
@@ -94,13 +109,14 @@ int APS5_VABI cairo_matrix_invert(CairoMatrix* matrix) {
 
 void APS5_VABI cairo_matrix_transform_distance(const CairoMatrix* matrix, double* dx, double* dy) {
     const cairo_matrix_t backend = Backend(ReadGuest(matrix, __func__));
+    const bool sharedCoordinate = dx == dy;
     double x = ReadGuest(dx, __func__);
-    double y = ReadGuest(dy, __func__);
-    if (!GuestWritable_nid_no_patch(dx, sizeof(x)) || !GuestWritable_nid_no_patch(dy, sizeof(y)))
-        NotImplemented_nid_no_patch(__func__);
-    aps5_cairo_matrix_transform_distance(&backend, &x, &y);
+    double y = sharedCoordinate ? 0.0 : ReadGuest(dy, __func__);
+    RequireWritable(dx, sizeof(x), __func__);
+    if (!sharedCoordinate) RequireWritable(dy, sizeof(y), __func__);
+    aps5_cairo_matrix_transform_distance(&backend, &x, sharedCoordinate ? &x : &y);
     WriteGuest(dx, x, __func__);
-    WriteGuest(dy, y, __func__);
+    if (!sharedCoordinate) WriteGuest(dy, y, __func__);
 }
 
 void APS5_VABI cairo_matrix_transform_point(const CairoMatrix* matrix, double* x, double* y) {
@@ -108,9 +124,8 @@ void APS5_VABI cairo_matrix_transform_point(const CairoMatrix* matrix, double* x
     const bool sharedCoordinate = x == y;
     double pointX = ReadGuest(x, __func__);
     double pointY = sharedCoordinate ? 0.0 : ReadGuest(y, __func__);
-    if (!GuestWritable_nid_no_patch(x, sizeof(pointX)) ||
-        (!sharedCoordinate && !GuestWritable_nid_no_patch(y, sizeof(pointY))))
-        NotImplemented_nid_no_patch(__func__);
+    RequireWritable(x, sizeof(pointX), __func__);
+    if (!sharedCoordinate) RequireWritable(y, sizeof(pointY), __func__);
     aps5_cairo_matrix_transform_point(&backend, &pointX, sharedCoordinate ? &pointX : &pointY);
     WriteGuest(x, pointX, __func__);
     if (!sharedCoordinate) WriteGuest(y, pointY, __func__);
