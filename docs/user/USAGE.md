@@ -24,14 +24,19 @@ Each exported app includes `anyps5-conversion.json` next to the executable. The 
 
 ## Verify a release download
 
-Download the file from the [official AnyPS5 releases](https://github.com/boykopovar/AnyPS5/releases). Under **Assets** for that release, copy the `sha256:` digest next to the exact file name. If the file downloaded successfully, calculate its SHA-256 hash before opening it:
+Download the file and `SHA256SUMS` from the [official AnyPS5 releases](https://github.com/boykopovar/AnyPS5/releases) into the same directory, then verify the SHA-256 checksum before opening the file:
 
-- Windows PowerShell: `Get-FileHash -Algorithm SHA256 -LiteralPath "path\to\downloaded-file"`
-- Linux: `sha256sum -- "path/to/downloaded-file"`
+- Linux: `sha256sum -c --ignore-missing SHA256SUMS`
+- macOS: `shasum -a 256 -c --ignore-missing SHA256SUMS`
+- Windows PowerShell: `Get-FileHash -Algorithm SHA256 -LiteralPath "path\to\downloaded-file"` and compare the hash (ignoring letter case) with the matching entry in `SHA256SUMS` or the `sha256:` digest listed under **Assets** on the release page.
 
-- macOS: `shasum -a 256 -- "path/to/downloaded-file"`
+If the hash differs, discard the file. A matching hash confirms that the file matches the published asset.
 
-Compare the hash with the part after `sha256:`, ignoring letter case. If it differs, discard the file. A matching hash confirms that the file matches the published asset.
+To cryptographically verify that a downloaded file was built by the official AnyPS5 release workflow, install the [GitHub CLI](https://cli.github.com/) and run:
+
+```sh
+gh attestation verify path/to/downloaded-file --repo boykopovar/AnyPS5
+```
 
 If a browser or antivirus blocks the download, leave it blocked. Report the release link, file name, exact warning and the browser or antivirus that showed it. Include the file size in bytes and the hash if the file is available.
 

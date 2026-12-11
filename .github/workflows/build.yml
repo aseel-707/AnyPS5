@@ -348,7 +348,7 @@ jobs:
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
       - if: runner.os == 'Windows'
-        run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
+        run: printf '%s\n' 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
       - if: ${{ matrix.architectures == 'x86_64' }}
         run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
       - run: cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON -DCMAKE_OSX_ARCHITECTURES=${{ matrix.architectures }}
@@ -646,13 +646,16 @@ jobs:
           slots=$(( (mem_mb - 2048) / 1024 ))
           slots=$(( slots < 1 ? 1 : slots ))
           slot_dir=$CCACHE_DIR/compile-slots
-          mkdir -p -m 1777 "$slot_dir"
+          mkdir -p "$CCACHE_DIR"
+          mkdir -m 1777 "$slot_dir" 2>/dev/null || [ -d "$slot_dir" ]
           test -w "$slot_dir"
           echo "cpus=$cpus load=$busy mem_total_mb=$mem_mb -> build jobs $cpus, cold compiles $slots per host"
-          echo "CMAKE_BUILD_PARALLEL_LEVEL=$cpus" >> "$GITHUB_ENV"
-          echo "CCACHE_PREFIX=$GITHUB_WORKSPACE/tools/compile_slot.sh" >> "$GITHUB_ENV"
-          echo "ANYPS5_COMPILE_SLOT_DIR=$slot_dir" >> "$GITHUB_ENV"
-          echo "ANYPS5_COMPILE_SLOTS=$slots" >> "$GITHUB_ENV"
+          {
+            echo "CMAKE_BUILD_PARALLEL_LEVEL=$cpus"
+            echo "CCACHE_PREFIX=$GITHUB_WORKSPACE/tools/compile_slot.sh"
+            echo "ANYPS5_COMPILE_SLOT_DIR=$slot_dir"
+            echo "ANYPS5_COMPILE_SLOTS=$slots"
+          } >> "$GITHUB_ENV"
       - name: Fetch the FFmpeg prebuilt with retries
         shell: bash
         env:
@@ -678,7 +681,9 @@ jobs:
           done
           rm -f "$zip.part"
           echo "::warning::could not prefetch $name; leaving the download to CMake"
-      - run: cmake -S . -B build $CONFIGURE -DANYPS5_ENABLE_SPIRV_TOOLS=ON "-DCMAKE_EXE_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_SHARED_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_MODULE_LINKER_FLAGS=$LINKER_FLAGS"
+      - run: |
+          read -r -a configure <<< "$CONFIGURE"
+          cmake -S . -B build "${configure[@]}" -DANYPS5_ENABLE_SPIRV_TOOLS=ON "-DCMAKE_EXE_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_SHARED_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_MODULE_LINKER_FLAGS=$LINKER_FLAGS"
       - name: Check that every test executable is registered with ctest
         run: python3 tools/check_test_registration.py build
       - if: ${{ inputs.select }}
@@ -695,7 +700,7 @@ jobs:
           GRAPH_KEY: ${{ steps.test-graph-cache.outputs.cache-matched-key }}
         shell: bash
         run: |
-          graph_base=${GRAPH_KEY#test-graph-${RUNNER_OS}-}
+          graph_base=${GRAPH_KEY#"test-graph-${RUNNER_OS}-"}
           if [[ ! "$graph_base" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$graph_base" "$BASE" 2>/dev/null; then
             echo "Full run: no test graph cached at a commit in main history"
             rm -f build/select.ninja build/select.tests
@@ -836,7 +841,7 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/winlibs.zip" "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
-      - run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
+      - run: printf '%s\n' 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
       - name: Build the Vulkan loader
         if: github.event_name != 'pull_request'
         run: |
@@ -855,7 +860,7 @@ jobs:
             echo "::error::the loader build produced no vulkan-1.dll"
             exit 1
           fi
-          echo "$(cygpath -w "$(dirname "$dll")")" >> "$GITHUB_PATH"
+          cygpath -w "$(dirname "$dll")" >> "$GITHUB_PATH"
           echo "loader: $dll"
       - uses: hendrikmuhs/ccache-action@v1.2.24
         with:
@@ -910,7 +915,7 @@ jobs:
           GRAPH_KEY: ${{ steps.test-graph-cache.outputs.cache-matched-key }}
         shell: bash
         run: |
-          graph_base=${GRAPH_KEY#test-graph-${RUNNER_OS}-}
+          graph_base=${GRAPH_KEY#"test-graph-${RUNNER_OS}-"}
           if [[ ! "$graph_base" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$graph_base" "$BASE" 2>/dev/null; then
             echo "Full run: no test graph cached at a commit in main history"
             rm -f build/select.ninja build/select.tests

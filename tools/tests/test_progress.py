@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1379,16 +1380,43 @@ class LayoutTests(unittest.TestCase):
                 self.assertLessEqual(left + width, x + w + 1e-9)
                 self.assertLessEqual(top + height, y + h + 1e-9)
 class BadgeTests(unittest.TestCase):
+    @staticmethod
+    def relative_luminance(hex_color):
+        value = hex_color.lstrip("#")
+        if len(value) == 3:
+            value = "".join(ch * 2 for ch in value)
+        channels = []
+        for index in (0, 2, 4):
+            srgb = int(value[index:index + 2], 16) / 255
+            channels.append(srgb / 12.92 if srgb <= 0.04045 else ((srgb + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    def contrast_ratio(self, foreground, background):
+        l1 = self.relative_luminance(foreground)
+        l2 = self.relative_luminance(background)
+        lighter, darker = max(l1, l2), min(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
+
     def test_badge_colour_follows_the_percentage_thresholds(self):
-        for percent, colour in ((95, "#4c1"), (60, "#97ca00"), (30, "#dfb317"), (29, "#fe7d37")):
+        for percent, colour in ((95, "#1f7a1f"), (60, "#4d6b00"), (30, "#855e00"), (29, "#b84400")):
             with self.subTest(percent=percent):
-                self.assertIn(f'fill="{colour}"', progress.badge("x", {"percent": percent}))
+                markup = progress.badge("x", {"percent": percent})
+                self.assertIn(f'fill="{colour}"', markup)
+                self.assertGreaterEqual(self.contrast_ratio("#fff", colour), 4.5)
+        self.assertGreaterEqual(self.contrast_ratio("#fff", "#555"), 4.5)
 
     def test_badge_accepts_an_explicit_value_and_colour(self):
         markup = progress.badge("x", {"percent": 95}, value="3/4", color="#000")
         self.assertIn('fill="#000"', markup)
-        self.assertNotIn("#4c1", markup)
+        self.assertNotIn("#1f7a1f", markup)
         self.assertIn('aria-label="x: 3/4"', markup)
+
+    def test_badge_escapes_xml_reserved_characters(self):
+        markup = progress.badge('a & "b"', {"percent": 50}, value="<1/2>")
+        root = ET.fromstring(markup)
+        self.assertEqual(root.attrib["aria-label"], 'a & "b": <1/2>')
+        texts = [node.text for node in root.findall(".//{http://www.w3.org/2000/svg}text")]
+        self.assertEqual(texts, ['a & "b"', "<1/2>"])
 class BarAndRatioTests(unittest.TestCase):
     def test_worst_ratio_is_one_for_a_square_and_larger_for_a_skewed_row(self):
         self.assertEqual(progress.worst_ratio([4], 2), 1.0)
@@ -1484,6 +1512,103 @@ class ParallelLibraryScanTests(unittest.TestCase):
                 self.assertIn("AddedReady", grown["groups"][0]["done_names"])
                 self.assertEqual(grown["done"], first["done"])
             self.assertFalse((Path(directory) / ".cache").exists())
+
+
+class AccessibilityTests(unittest.TestCase):
+    def sample_inputs(self):
+        libraries = {
+            "done": 6,
+            "total": 10,
+            "percent": 60.0,
+            "groups": [{"name": "libScePad", "label": "Pad", "done": 6, "todo": 4}],
+        }
+        shaders = {
+            "done": 2,
+            "total": 4,
+            "percent": 50.0,
+            "groups": [{"name": "SOP1", "label": "SOP1", "done": 2, "todo": 2}],
+            "extra": [],
+        }
+        gfx1013 = {
+            "instructions": {"total": 10, "decoded": 7, "translated": 5},
+            "dpp": {"total": 2, "decoded": 1},
+            "forms": [{"encoding": "VOP1", "form": "base", "total": 10, "decoded": 7, "translated": 5, "missing": ["V_FOO"], "untranslated": ["V_QUX"]}],
+        }
+        shader_source = {
+            "isa": "AMD RDNA 2",
+            "instructions": {"total": 20, "decoded": 15, "translated": 9},
+            "dpp": {"total": 4, "decoded": 2},
+            "unsupported_throws": 3,
+            "forms": [{"encoding": "VOP1", "form": "base", "total": 20, "decoded": 15, "translated": 9, "missing": ["V_BAR"], "untranslated": ["V_BAZ"]}],
+            "untranslated": [("VOP1 (base)", ["V_BAZ"])],
+            "throw_areas": [{"name": "Decoder", "count": 3}],
+            "throw_sites": [],
+            "formats": {"total": 10, "sampled": 5, "buffer": 4, "host": 6},
+            "profiles": {"gfx1013": gfx1013},
+        }
+        return libraries, shaders, shader_source
+
+    def assert_all_tables_semantic(self, html):
+        tables = re.findall(r"<table>.*?</table>", html, re.S)
+        self.assertGreater(len(tables), 0)
+        for markup in tables:
+            self.assertIn('<caption class="sr-only">', markup)
+            self.assertIn("<thead>", markup)
+            self.assertIn('<th scope="col">', markup)
+            self.assertIn("<tbody>", markup)
+
+    def test_summary_includes_main_landmark_styles_and_dynamic_alt(self):
+        libraries, shaders, shader_source = self.sample_inputs()
+        html = progress.summary(libraries, shaders, shader_source)
+        self.assertIn("<body><main>", html)
+        self.assertIn("</main></body>", html)
+        self.assertIn(".sr-only{", html)
+        self.assertIn("tfoot th,tfoot td{font-weight:bold}", html)
+        self.assertNotIn('alt="progress"', html)
+        self.assertIn(
+            'alt="AnyPS5 progress map. System libraries: 60.0% (6/10 functions implemented); '
+            'gfx1013 reference shader forms decoded: 70.0% (7/10); '
+            'RDNA2 reference shader forms decoded: 75.0% (15/20). Detailed counts follow in the tables below."',
+            html,
+        )
+        self.assert_all_tables_semantic(html)
+        self.assertIn('<tfoot>\n<tr><th scope="row">Total</th><td>6</td><td>10</td><td>60.0%</td></tr>\n</tfoot>', html)
+        self.assertIn('<div class="bar" aria-hidden="true">', html)
+
+    def test_summary_and_render_fallback_without_shader_source(self):
+        libraries, shaders, _ = self.sample_inputs()
+        html = progress.summary(libraries, shaders, None)
+        self.assertIn(
+            'alt="AnyPS5 progress map. System libraries: 60.0% (6/10 functions implemented); '
+            'Shader instructions: 50.0% (2/4). Detailed counts follow in the tables below."',
+            html,
+        )
+        self.assert_all_tables_semantic(html)
+        svg = progress.render(libraries, shaders, None)
+        root = ET.fromstring(svg)
+        self.assertEqual(root.attrib["role"], "img")
+        self.assertEqual(root.attrib["aria-labelledby"], "progress-map-title progress-map-desc")
+        title = root.find("{http://www.w3.org/2000/svg}title")
+        desc = root.find("{http://www.w3.org/2000/svg}desc")
+        self.assertIsNotNone(title)
+        self.assertIsNotNone(desc)
+        self.assertEqual(title.attrib["id"], "progress-map-title")
+        self.assertEqual(desc.attrib["id"], "progress-map-desc")
+        self.assertIn("60.0% (6/10 functions implemented)", desc.text)
+        self.assertIn("50.0% (2/4)", desc.text)
+
+    def test_render_with_shader_source_and_without_gfx1013_profile(self):
+        libraries, shaders, shader_source = self.sample_inputs()
+        svg_with_profiles = progress.render(libraries, shaders, shader_source)
+        root = ET.fromstring(svg_with_profiles)
+        desc = root.find("{http://www.w3.org/2000/svg}desc")
+        self.assertIn("gfx1013 reference shader forms decoded: 70.0% (7/10)", desc.text)
+        self.assertIn("RDNA2 reference shader forms decoded: 75.0% (15/20)", desc.text)
+        without_profiles = {key: value for key, value in shader_source.items() if key != "profiles"}
+        svg_without_profiles = progress.render(libraries, shaders, without_profiles)
+        root_no_profiles = ET.fromstring(svg_without_profiles)
+        desc_no_profiles = root_no_profiles.find("{http://www.w3.org/2000/svg}desc")
+        self.assertIn("Shader forms decoded: 75.0% (15/20)", desc_no_profiles.text)
 
 
 if __name__ == "__main__":

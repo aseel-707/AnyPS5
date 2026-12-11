@@ -158,16 +158,41 @@ function selectControl(label, choices, value) {
 function button(text, label, click) {
     const control = element('button', text);
     control.type = 'button';
-    control.setAttribute('aria-label', label);
+    if (label) control.setAttribute('aria-label', label);
     control.addEventListener('click', click);
     return control;
 }
 
+function svgIcon(viewBox, width, height, paths, strokeWidth = '1.8') {
+    const create = tag => document.createElementNS ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
+    const svg = create('svg');
+    for (const [name, value] of [['viewBox', viewBox], ['width', String(width)], ['height', String(height)], ['aria-hidden', 'true'], ['focusable', 'false'], ['fill', 'none']]) {
+        svg.setAttribute(name, value);
+    }
+    for (const d of paths) {
+        const path = create('path');
+        for (const [name, value] of [['d', d], ['stroke', 'currentColor'], ['stroke-width', strokeWidth], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) {
+            path.setAttribute(name, value);
+        }
+        svg.append(path);
+    }
+    return svg;
+}
+
 function renderCategories() {
     const icons = ['face-icon', 'shoulder-icon', 'direction-icon', 'stick-icon', 'stick-icon', 'touch-icon'];
-    const symbols = ['△ ○ × □', 'L2 R2', '', 'L', 'R', ''];
+    const svgSpecs = {
+        1: ['0 0 46 16', 42, 15, [
+            'M2.5 3v10h5.5',
+            'M11 5.2c0-1.4 1.1-2.2 2.5-2.2s2.5.8 2.5 2.1c0 1.2-.7 2-2.1 3.2L11 11.2V13h5.2',
+            'M25.5 13V3h3.2c1.6 0 2.5.9 2.5 2.3 0 1.3-.9 2.2-2.2 2.4L31.4 13M25.5 7.8h3.2',
+            'M35 5.2c0-1.4 1.1-2.2 2.5-2.2s2.5.8 2.5 2.1c0 1.2-.7 2-2.1 3.2L35 11.2V13h5.2'
+        ], '1.6'],
+        3: ['0 0 16 16', 16, 16, ['M5 2.5v11h6.5'], '1.8'],
+        4: ['0 0 16 16', 16, 16, ['M4.5 13.5v-11h4c1.9 0 3.1 1 3.1 2.7 0 1.5-1 2.5-2.7 2.8l3.1 5.5M4.5 8h4'], '1.8']
+    };
     groups.forEach((group, index) => {
-        const category = button('', groupLabel(group.name), () => {
+        const category = button('', undefined, () => {
             selectedGroup = group.name;
             byId('search').value = '';
             filterActions();
@@ -178,8 +203,10 @@ function renderCategories() {
         icon.setAttribute('aria-hidden', 'true');
         const mark = element('span', undefined, icons[index]);
         if (index === 0) {
-            for (const symbol of symbols[index].split(' ')) mark.append(element('span', symbol));
-        } else mark.textContent = symbols[index];
+            for (const symbol of ['△', '○', '×', '□']) mark.append(element('span', symbol));
+        } else if (svgSpecs[index]) {
+            mark.append(svgIcon(...svgSpecs[index]));
+        }
         icon.append(mark);
         category.append(icon, element('span', t(`group${index}`), 'category-label'));
         category.addEventListener('keydown', event => {
