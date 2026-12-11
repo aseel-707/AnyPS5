@@ -432,13 +432,6 @@ def main():
                 wr_run = probe_linux_runtime(guest_prx, "write_relro")
                 assert wr_run.returncode == -signal.SIGSEGV, (deferred, wr_run.returncode)
 
-        lazy_res, lazy_out, lazy_guest = convert(relinker, work / "lazy-binding", covered_gnu, extra_args=["--lazy-binding"])
-        assert lazy_res.returncode != 0 and not lazy_out.exists() and not lazy_guest.exists(), (
-            lazy_res.returncode,
-            lazy_res.stdout,
-            lazy_res.stderr,
-        )
-
         unmapped_relro = build_guest_module(
             relro_headers=[(PT_GNU_RELRO, PF_R, 0, 0x8000, 0, 0x1000, 1)],
         )

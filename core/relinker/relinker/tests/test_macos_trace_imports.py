@@ -92,8 +92,6 @@ def main():
         result = relink(relinker, source, case / "output", "--trace-imports")
         assert result.returncode == 2 and "--trace-imports requires libc.prx" in result.stderr, (result.returncode, result.stderr)
         assert not (case / "output").exists()
-        result = relink(relinker, source, case / "output", "--trace-imports", "--lazy-binding")
-        assert result.returncode != 0 and "--trace-imports conflicts with --lazy-binding" in result.stderr, (result.returncode, result.stderr)
 
     print("macOS import tracing tests passed")
 

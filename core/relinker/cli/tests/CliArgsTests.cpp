@@ -53,7 +53,7 @@ void defaults() {
     require(args.inputPath == "input.elf", "input path was not captured");
     require(args.outputPath == "output.elf", "output path was not captured");
     require(!args.dryRun && !args.skipSyscallCheck && !args.trapSdkSyscallStubs && !args.skipSceModule && !args.toIntel && !args.writeRegistry &&
-        !args.toWindows && !args.lazyBinding && !args.autorun && !args.windowsDiagnostics && !args.windowsGui && !args.traceImports &&
+        !args.toWindows && !args.autorun && !args.windowsDiagnostics && !args.windowsGui && !args.traceImports &&
         !args.showHelp && !args.showVersion,
         "a flag defaulted to true");
     require(args.unusedFilterLevel == 0u, "unused filter level did not default to 0");
@@ -63,14 +63,13 @@ void defaults() {
 
 void booleanFlags() {
     const auto args = parse({"--skip-syscall-check", "--skip-sce-module", "--to-intel", "--registry",
-        "--windows", "--lazy-binding", "--autorun", "--windows-diagnostics", "--windows-gui",
+        "--windows", "--autorun", "--windows-diagnostics", "--windows-gui",
         "input.elf", "output.elf"});
     require(args.skipSyscallCheck, "--skip-syscall-check was ignored");
     require(args.skipSceModule, "--skip-sce-module was ignored");
     require(args.toIntel, "--to-intel was ignored");
     require(args.writeRegistry, "--registry was ignored");
     require(args.toWindows, "--windows was ignored");
-    require(args.lazyBinding, "--lazy-binding was ignored");
     require(args.autorun, "--autorun was ignored");
     require(args.windowsDiagnostics, "--windows-diagnostics was ignored");
     require(args.windowsGui, "--windows-gui was ignored");
@@ -150,9 +149,6 @@ void rpathRepeated() {
 void traceImports() {
     const auto args = parse({"--trace-imports", "input.elf", "output.elf"});
     require(args.traceImports, "--trace-imports was ignored");
-    const std::string conflict = "--trace-imports conflicts with --lazy-binding";
-    expectThrows({"--trace-imports", "--lazy-binding", "input.elf", "output.elf"}, conflict);
-    expectThrows({"--lazy-binding", "--trace-imports", "input.elf", "output.elf"}, conflict);
 }
 
 void helpAndVersion() {
@@ -303,7 +299,6 @@ void linuxFixedBase() {
     expectThrows({"--linux-fixed-base", "0x400000", "--linux-fixed-base", "0x400000", "input.elf", "output.elf"}, "--linux-fixed-base cannot be repeated");
     expectThrows({"--windows", "--linux-fixed-base", "0x400000", "input.elf", "output.exe"}, "--linux-fixed-base cannot be used with --windows or --macos");
     expectThrows({"--linux-fixed-base", "0x400000", "--macos", "input.elf", "output"}, "--linux-fixed-base cannot be used with --windows or --macos");
-    expectThrows({"--lazy-binding", "--linux-fixed-base", "0x400000", "input.elf", "output.elf"}, "--linux-fixed-base conflicts with --lazy-binding");
 }
 
 void macosFixedBase() {
@@ -397,7 +392,7 @@ void verifyMode() {
     expectThrows({"--verify-patches", "p.toml", "--verify-output", "out.elf", "--exclude-sce-module", "x.prx"}, noEffect);
     expectThrows({"--verify-patches", "p.toml", "--verify-output", "out.elf", "--skip-sce-module"}, noEffect);
     expectThrows({"--verify-patches", "p.toml", "in.elf", "extra"}, "unexpected argument: extra");
-    for (const auto* option : {"--windows", "--macos", "--to-intel", "--to-rosetta", "--frame-red-zone", "--trace-imports", "--lazy-binding", "--autorun", "--registry", "--skip-syscall-check", "--no-patches"})
+    for (const auto* option : {"--windows", "--macos", "--to-intel", "--to-rosetta", "--frame-red-zone", "--trace-imports", "--autorun", "--registry", "--skip-syscall-check", "--no-patches"})
         expectThrows({"--verify-patches", "p.toml", option, "in.elf"}, std::string(option) + " cannot be used with --verify-patches");
     expectThrows({"--verify-patches", "p.toml", "--rpath", "x", "in.elf"}, "--rpath cannot be used with --verify-patches");
     expectThrows({"--verify-patches", "p.toml", "--patches", "q.toml", "in.elf"}, "--patches cannot be used with --verify-patches");

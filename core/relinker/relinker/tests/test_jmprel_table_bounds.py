@@ -30,7 +30,6 @@ DT_GNU_HASH = 0x6FFFFEF5
 TARGET_OPTIONS = {
     "windows": ["--windows"],
     "macos": ["--macos"],
-    "lazy": ["--lazy-binding"],
     "fixed": ["--linux-fixed-base", "0x10000000"],
 }
 
@@ -194,7 +193,7 @@ def main():
                         run(relinker, work, f"{prefix}-none-in-plt-filter-{level}",
                             fixture(relocation_type=0, symbol_index=0, **options),
                             "Unsupported PLT relocation type", target=output_target, filter_level=level)
-        for output_target in ("linux", "fixed", "lazy", "windows", "macos"):
+        for output_target in ("linux", "fixed", "windows", "macos"):
             for data in (False, True):
                 prefix = f"{output_target}-{'glob-dat' if data else 'jump-slot'}-addend"
                 run(relinker, work, prefix + "-zero", fixture(linux=True, data_relocations=data), target=output_target)

@@ -49,20 +49,19 @@ def main():
         work = Path(directory)
         source = work / "input.elf"
         source.write_bytes(image())
-        for name, options, base, keeps_relro in (("default", [], DEFAULT_BASE, True), ("fixed", ["--linux-fixed-base", hex(BASE)], BASE, True), ("lazy", ["--lazy-binding"], 0, False)):
+        for name, options, base in (("default", [], DEFAULT_BASE), ("fixed", ["--linux-fixed-base", hex(BASE)], BASE)):
             output = work / (name + ".elf")
             result = subprocess.run([str(relinker), "--skip-sce-module", *options, str(source), str(output)],
                                     capture_output=True, text=True, timeout=20)
             assert result.returncode == 0, (result.stdout, result.stderr)
             found = {header[0]: header for header in headers(output.read_bytes())}
             assert PT_GNU_STACK in found, "PT_GNU_STACK was dropped"
-            assert (PT_GNU_RELRO in found) == keeps_relro, "PT_GNU_RELRO presence does not match the binding mode"
+            assert PT_GNU_RELRO in found, "PT_GNU_RELRO was dropped"
             stack = found[PT_GNU_STACK]
             assert stack[1] == 6 and stack[2:6] == (0, 0, 0, 0), stack
-            if keeps_relro:
-                relro = found[PT_GNU_RELRO]
-                assert relro[3:5] == (0x500 + base, 0x500 + base), relro
-                assert relro[5:7] == (0x100, 0x100), relro
+            relro = found[PT_GNU_RELRO]
+            assert relro[3:5] == (0x500 + base, 0x500 + base), relro
+            assert relro[5:7] == (0x100, 0x100), relro
 
         dropped_stack = image()
         struct.pack_into("<IIQQQQQQ", dropped_stack, 64 + 2 * 56, PT_SCE_VERSION, 0, 0, 0, 0, 0, 0, 1)

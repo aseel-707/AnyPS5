@@ -25,7 +25,7 @@ PT_LOAD = 1
 PT_TLS = 7
 DTPMOD64, DTPOFF64, TPOFF64, TPOFF32 = 16, 17, 18, 23
 LINK_TIME = {3: "got32", 4: "plt32", 9: "gotpcrel", 11: "32s", 41: "gotpcrelx", 42: "rex-gotpcrelx"}
-TARGETS = {(): "linux", ("--lazy-binding",): "lazy", ("--windows",): "windows", ("--macos",): "macos"}
+TARGETS = {(): "linux", ("--windows",): "windows", ("--macos",): "macos"}
 TLS_MEMSZ, TLS_ALIGN = 0x24, 16
 TLS_BLOCK = 0x30
 DEFAULT_BASE = 0x400000
@@ -257,22 +257,20 @@ def main():
         bound = "Runtime-bound executable TLS template relocation is not supported"
         for target, kind in ((0x1800, 1), (0x1800, 6), (0x1804, 1), (0x17fc, 6)):
             data = needing(image([(target, kind, FUNCTION, 0)], symbol_bytes=120))
-            for flags in (("--windows",), ("--windows", "--lazy-binding")):
-                name = f"template-import-{target:x}-{kind}-{len(flags)}"
-                result, output = relink(relinker, directory, name, data, *flags)
-                assert result.returncode == 2 and f"FAIL: {bound} (offset {target:#x})" in result.stderr, (
-                    name, result.returncode, result.stderr)
-                assert not output.exists(), name
-            for flags, label in (((), "linux"), (("--lazy-binding",), "lazy"), (("--macos",), "macos")):
+            name = f"template-import-{target:x}-{kind}"
+            result, output = relink(relinker, directory, name, data, "--windows")
+            assert result.returncode == 2 and f"FAIL: {bound} (offset {target:#x})" in result.stderr, (
+                name, result.returncode, result.stderr)
+            assert not output.exists(), name
+            for flags, label in (((), "linux"), (("--macos",), "macos")):
                 name = f"template-import-{target:x}-{kind}-{label}"
                 result, output = relink(relinker, directory, name, data, *flags)
                 assert result.returncode == 0 and output.exists(), (name, result.returncode, result.stderr)
         for target in (0x1100, 0x17f8, 0x1808):
             data = needing(image([(target, 1, FUNCTION, 0)], symbol_bytes=120))
-            for flags in (("--windows",), ("--windows", "--lazy-binding")):
-                name = f"outside-template-import-{target:x}-{len(flags)}"
-                result, output = relink(relinker, directory, name, data, *flags)
-                assert result.returncode == 0 and output.exists(), (name, result.returncode, result.stderr)
+            name = f"outside-template-import-{target:x}"
+            result, output = relink(relinker, directory, name, data, "--windows")
+            assert result.returncode == 0 and output.exists(), (name, result.returncode, result.stderr)
         for target in (0x17f8, 0x1808):
             name = f"outside-template-dtpmod-{target:x}"
             result, output = relink(relinker, directory, name, image([(target, DTPMOD64, NULL, 0)]), "--windows")

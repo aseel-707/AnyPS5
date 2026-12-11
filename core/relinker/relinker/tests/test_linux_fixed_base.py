@@ -1,4 +1,4 @@
-"""Check that the Linux executable is placed at 0x400000 by default or at the --linux-fixed-base address, with every address it holds rebased and p_paddr set to p_vaddr whatever the input held, that --lazy-binding keeps it position independent and warns, and that the largest image the relinker accepts ends below the guest arena."""
+"""Check that the Linux executable is placed at 0x400000 by default or at the --linux-fixed-base address, with every address it holds rebased and p_paddr set to p_vaddr whatever the input held, and that the largest image the relinker accepts ends below the guest arena."""
 
 from pathlib import Path
 import platform
@@ -22,7 +22,6 @@ ENTRY = 0x10
 SLOT = 0x800
 ADDRESS_TAGS = {3, 4, 5, 6, 7, 23, 0x6ffffef5}
 GUEST_ARENA_START = 0x200000000
-LAZY_WARNING = "with --lazy-binding the Linux executable stays position independent"
 
 
 def check_code(base):
@@ -92,23 +91,16 @@ def main():
         work = Path(directory)
         result, fixed_path = relink(relinker, work, "default", fixture())
         assert result.returncode == 0, (result.stdout, result.stderr)
-        assert LAZY_WARNING not in result.stdout + result.stderr, (result.stdout, result.stderr)
         result, explicit_path = relink(relinker, work, "explicit", fixture(), "--linux-fixed-base", hex(BASE))
         assert result.returncode == 0, (result.stdout, result.stderr)
         result, high_path = relink(relinker, work, "high", fixture(), "--linux-fixed-base", hex(HIGH_BASE))
         assert result.returncode == 0, (result.stdout, result.stderr)
-        result, lazy_path = relink(relinker, work, "lazy", fixture(), "--lazy-binding")
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        assert LAZY_WARNING in result.stdout + result.stderr, (result.stdout, result.stderr)
         fixed = fixed_path.read_bytes()
         high = high_path.read_bytes()
-        lazy = lazy_path.read_bytes()
 
         assert fixed == explicit_path.read_bytes(), "a relink without the option is not placed at 0x400000"
         assert struct.unpack_from("<H", fixed, 16)[0] == 2, "a default relink is not ET_EXEC"
         assert struct.unpack_from("<H", high, 16)[0] == 2, "a fixed-base relink is not ET_EXEC"
-        assert struct.unpack_from("<H", lazy, 16)[0] == 3, "a lazy-binding relink is no longer ET_DYN"
-        assert relocations(lazy) == [(SLOT, 8, ENTRY)], relocations(lazy)
         assert struct.unpack_from("<Q", high, 24)[0] == struct.unpack_from("<Q", fixed, 24)[0] + SHIFT, "entry not rebased"
 
         fixed_headers = headers(fixed)
@@ -154,9 +146,6 @@ def main():
 
         unused_physical = fixture()
         struct.pack_into("<Q", unused_physical, 64 + 24, 0xFFFFFFFFFFFFFFFF)
-        result, output = relink(relinker, work, "physical-lazy", unused_physical, "--lazy-binding")
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        assert [header[4] for header in headers(output.read_bytes()) if header[0] == PT_LOAD and header[3] == 0] == [0xFFFFFFFFFFFFFFFF], "--lazy-binding did not copy p_paddr unchanged"
         for name, options in (("physical-default", ()), ("physical-high", ("--linux-fixed-base", hex(HIGH_BASE)))):
             result, output = relink(relinker, work, name, unused_physical, *options)
             assert result.returncode == 0, (name, result.stdout, result.stderr)
@@ -167,16 +156,14 @@ def main():
         for far, accepted in ((0x7F000000, True), (0x80000000, False), (GUEST_ARENA_START - BASE - 0x1000, False)):
             spanning = fixture()
             struct.pack_into("<IIQQQQQQ", spanning, 64 + 2 * 56, PT_LOAD, 6, 0x5000, far, far, 0, 0x2000, 0x1000)
-            for options in ((), ("--lazy-binding",)):
-                result, output = relink(relinker, work, f"span-{far:x}{''.join(options)}", spanning, *options)
-                if not accepted:
-                    assert result.returncode == 2 and "Entry stub call exceeds rel32 range" in result.stderr and not output.exists(), (hex(far), options, result.returncode, result.stderr)
-                    continue
-                assert result.returncode == 0, (hex(far), options, result.stdout, result.stderr)
-                if not options:
-                    large_path = output
-                    end = max(header[3] + header[6] for header in headers(output.read_bytes()) if header[0] == PT_LOAD)
-                    assert BASE + far < end < GUEST_ARENA_START, ("the largest accepted image does not end below the guest arena", hex(end))
+            result, output = relink(relinker, work, f"span-{far:x}", spanning)
+            if not accepted:
+                assert result.returncode == 2 and "Entry stub call exceeds rel32 range" in result.stderr and not output.exists(), (hex(far), result.returncode, result.stderr)
+                continue
+            assert result.returncode == 0, (hex(far), result.stdout, result.stderr)
+            large_path = output
+            end = max(header[3] + header[6] for header in headers(output.read_bytes()) if header[0] == PT_LOAD)
+            assert BASE + far < end < GUEST_ARENA_START, ("the largest accepted image does not end below the guest arena", hex(end))
 
         filled = bytearray(relocated)
         filled[0x158:0x198] = b"\x41" * 0x40
