@@ -23,7 +23,7 @@ def blank_span(span, fill=" ", preserve_eol=False):
     if preserve_eol:
         if "\n" not in span and "\r" not in span:
             return fill * len(span)
-        return NON_EOL.sub(fill, span)
+        return NON_EOL.sub(lambda _: fill, span)
     if "\n" not in span:
         return fill * len(span)
     return "\n".join(fill * len(line) for line in span.split("\n"))
@@ -197,6 +197,8 @@ def scan_cpp(
         else:
             tail = directive_tail_re.match(text, trigger.end()) if directive_tail_re is not None else None
             end = tail.end() if tail is not None else trigger.end()
+            if end <= index:
+                raise ValueError("trigger_re matched zero-width directive span")
             out.append(text[pos:index])
             if keep_newlines:
                 out.append(blank_span(text[index:end], preserve_eol=preserve_eol))

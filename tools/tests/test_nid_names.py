@@ -213,6 +213,7 @@ class DatabaseCacheTests(unittest.TestCase):
             (tree / "tools").mkdir()
             tool = tree / "tools" / "nid_names.py"
             tool.write_bytes(Path(script).read_bytes())
+            (tree / "tools" / "cpp_lexer.py").write_bytes(Path(script).with_name("cpp_lexer.py").read_bytes())
             environment = {**os.environ, "ANYPS5_NID_DB": str(database), "TEMP": scratch, "TMP": scratch, "TMPDIR": scratch}
             result = subprocess.run([sys.executable, str(tool), "--nid", nid, "--json"], capture_output=True, text=True,
                                     env=environment, timeout=20)
@@ -615,6 +616,7 @@ class SourceCollectionTests(unittest.TestCase):
         tools.mkdir(exist_ok=True)
         tool = tools / "nid_names.py"
         tool.write_bytes(Path(nid_names.__file__).read_bytes())
+        (tools / "cpp_lexer.py").write_bytes(Path(nid_names.__file__).with_name("cpp_lexer.py").read_bytes())
         return subprocess.run([sys.executable, str(tool), *map(str, arguments)],
                               env={**os.environ, "PYTHONIOENCODING": "cp1252"},
                               capture_output=True, timeout=10)

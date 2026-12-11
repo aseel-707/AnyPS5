@@ -21,6 +21,9 @@ class BlankSpanTests(unittest.TestCase):
         self.assertEqual(cpp_lexer.blank_span(span, preserve_eol=False), "   \n    \n")
         self.assertEqual(cpp_lexer.blank_span(span, preserve_eol=True), "  \r\n   \r\n")
         self.assertEqual(cpp_lexer.blank_span(span, fill="_", preserve_eol=True), "__\r\n___\r\n")
+        self.assertEqual(cpp_lexer.blank_span("x", fill="\\", preserve_eol=True), "\\")
+        self.assertEqual(cpp_lexer.blank_span("x\n", fill="\\", preserve_eol=True), "\\\n")
+        self.assertEqual(cpp_lexer.blank_span(span, fill="\\", preserve_eol=True), "\\\\\r\n\\\\\\\r\n")
 
 
 class TokenBeforeTests(unittest.TestCase):
@@ -153,6 +156,15 @@ class ScanCppTests(unittest.TestCase):
         self.assertNotIn("#include", masked_non_define)
         self.assertIn("#define FOO(x) int x()", masked_non_define)
         self.assertIn("int ok = 1;", masked_non_define)
+
+    def test_zero_width_directive_trigger_raises(self):
+        with self.assertRaises(ValueError):
+            cpp_lexer.scan_cpp("#", trigger_re=re.compile(r"(?=#)"))
+        with self.assertRaises(ValueError):
+            cpp_lexer.scan_cpp("#", trigger_re=re.compile(r"(?=#)"), directive_tail_re=re.compile(r""))
+        masked = cpp_lexer.scan_cpp("#define X 1\nint ok = 1;\n", trigger_re=re.compile(r"(?=#)"), directive_tail_re=re.compile(r"[^\n]+"))
+        self.assertNotIn("#define", masked)
+        self.assertIn("int ok = 1;", masked)
 
     def test_parity_with_cpp_token_on_digit_separators_and_raw_strings(self):
         samples = [
