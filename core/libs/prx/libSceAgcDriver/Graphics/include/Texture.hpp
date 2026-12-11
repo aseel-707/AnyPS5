@@ -160,10 +160,15 @@ public:
         std::uint64_t changed;
     };
     static ReuseLookupCounts TakeReuseLookupCounts();
+    std::uint64_t Id() const { return id; }
     bool Released() const { return released.load(std::memory_order_acquire); }
     void MarkReleased() { released.store(true, std::memory_order_release); }
+    static std::shared_ptr<Texture> CreateForTest(std::shared_ptr<StorageTexture> source = nullptr);
 
 private:
+    struct TestTag {};
+    Texture(std::shared_ptr<StorageTexture> source, TestTag);
+    static std::uint64_t nextTextureId();
     Texture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, VkComponentMapping components, std::span<const std::byte> snapshot, std::shared_ptr<Buffer> staging, bool depthCompare, bool layerRows, const VkClearColorValue* clear, std::optional<std::span<const std::uint32_t>> packedSlabs, std::span<const HostImportCopy> sources);
     void release() noexcept;
     bool refreshBlockCopy();
@@ -203,6 +208,7 @@ private:
     std::unique_ptr<CommandBatch> upload;
     PerUseCopy perUseCopy = PerUseCopy::None;
     std::function<std::shared_ptr<Texture>()> reuseLookup;
+    std::uint64_t id = nextTextureId();
     std::atomic<bool> released{false};
     bool copiedOnce = false;
     bool srgbExpand = false;
@@ -315,6 +321,7 @@ public:
         ~CreationHandOver();
     };
     static std::shared_ptr<StorageTexture> Create(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel);
+    static std::shared_ptr<StorageTexture> CreateForTest(bool cached = true);
     static CreationHandOver PrepareCreation(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes, std::shared_ptr<StorageTexture> detached, bool& flushed);
     void AdoptHandOver(CreationHandOver handOver);
     ~StorageTexture();
@@ -918,6 +925,8 @@ private:
     void recordDirectUploadBarrier(VkCommandBuffer commands, bool discard);
     void recordDirectUploadDone(VkCommandBuffer commands);
     void release() noexcept;
+    struct TestTag {};
+    StorageTexture(TextureDetiler& detiler, bool cached, TestTag);
 
     Context context;
     TextureDetiler& detiler;

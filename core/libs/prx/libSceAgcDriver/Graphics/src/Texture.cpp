@@ -1520,6 +1520,17 @@ Texture::Texture(const Context& context, VkImage depthImage, VkFormat depthForma
     firstLayerRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
 }
 
+std::uint64_t Texture::nextTextureId() {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+Texture::Texture(std::shared_ptr<StorageTexture> source, TestTag) : storageSource(std::move(source)) {}
+
+std::shared_ptr<Texture> Texture::CreateForTest(std::shared_ptr<StorageTexture> source) {
+    return std::shared_ptr<Texture>(new Texture(std::move(source), TestTag{}));
+}
+
 Texture::~Texture() {
     release();
 }
@@ -9187,6 +9198,13 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     // consumes them.
     settle(false);
     if (profile) Profile().storageStore += timer.lap();
+}
+
+StorageTexture::StorageTexture(TextureDetiler& detiler, bool cached, TestTag) : detiler(detiler), cached(cached) {}
+
+std::shared_ptr<StorageTexture> StorageTexture::CreateForTest(bool cached) {
+    static TextureDetiler detiler(Context{}, TextureDetiler::Retired{});
+    return std::shared_ptr<StorageTexture>(new StorageTexture(detiler, cached, TestTag{}));
 }
 
 StorageTexture::~StorageTexture() {
