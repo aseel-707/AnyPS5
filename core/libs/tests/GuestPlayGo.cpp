@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -66,6 +67,16 @@ static int CheckPackageChunkTable(const std::filesystem::path& root) {
     Require(scePlayGoGetProgress(handle, nullptr, 3, &progress) == static_cast<int>(0x80B2000A));
     Require(scePlayGoGetProgress(handle, known, 3, nullptr) == static_cast<int>(0x80B2000A));
     Require(scePlayGoGetProgress(-1, known, 3, &progress) == static_cast<int>(0x80B20009));
+    Require(scePlayGoSnapshot(handle, "/app0/package_snapshot.txt") == 0);
+    {
+        std::ifstream snapshotFile(root / "app0" / "package_snapshot.txt", std::ios::binary);
+        Require(snapshotFile.good());
+        const std::string content((std::istreambuf_iterator<char>(snapshotFile)), std::istreambuf_iterator<char>());
+        Require(content.find("chunk_count=3\n") != std::string::npos);
+        Require(content.find("chunk=0 locus=3 progress=1/1\n") != std::string::npos);
+        Require(content.find("chunk=1 locus=3 progress=1/1\n") != std::string::npos);
+        Require(content.find("chunk=2 locus=3 progress=1/1\n") != std::string::npos);
+    }
     Require(scePlayGoClose(handle) == 0);
     return 0;
 }
@@ -115,6 +126,7 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     constexpr int badOptionalType = static_cast<int>(0x80B20024);
     constexpr int badScenarioConfiguration = static_cast<int>(0x80B20026);
     constexpr int badChunkId = static_cast<int>(0x80B2000C);
+    constexpr int ioError = static_cast<int>(0x80B20011);
 
     PlayGoInitParams init{};
     int handle = 0;
@@ -346,6 +358,48 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     Require(scePlayGoPrefetchOptionalChunk(handle, 1, &request) == badScenarioConfiguration);
     request.scenarios = 0x1F;
     Require(scePlayGoPrefetchOptionalChunk(handle, 1, &request) == 0);
+    Require(scePlayGoSnapshot(handle + 1, "/app0/snapshot.txt") == badHandle);
+    Require(scePlayGoSnapshot(-1, nullptr) == badHandle);
+    Require(scePlayGoSnapshot(handle, nullptr) == badPointer);
+    errno = 71;
+    Require(scePlayGoSnapshot(handle, reinterpret_cast<const char*>(0x10)) == badPointer);
+    Require(errno == 71);
+    Require(scePlayGoSnapshot(handle, "") == invalidArgument);
+    const std::string overlongPath(1024, 'a');
+    Require(scePlayGoSnapshot(handle, overlongPath.c_str()) == invalidArgument);
+    Require(scePlayGoSnapshot(handle, "/app0/sce_sys") == invalidArgument);
+    errno = 71;
+    Require(scePlayGoSnapshot(handle, "/app0/missing_dir/snapshot.txt") == ioError);
+    Require(errno == 71);
+    Require(scePlayGoSetInstallSpeed(handle, 1) == 0);
+    Require(scePlayGoSetLanguageMask(handle, 0x5) == 0);
+    errno = 71;
+    Require(scePlayGoSnapshot(handle, "/app0/snapshot.txt") == 0);
+    Require(errno == 71);
+    {
+        std::ifstream snapshotFile(root / "app0" / "snapshot.txt", std::ios::binary);
+        Require(snapshotFile.good());
+        const std::string content((std::istreambuf_iterator<char>(snapshotFile)), std::istreambuf_iterator<char>());
+        Require(content.find("handle=1\n") != std::string::npos);
+        Require(content.find("initialized=1\n") != std::string::npos);
+        Require(content.find("install_speed=1\n") != std::string::npos);
+        Require(content.find("language_mask=0x5\n") != std::string::npos);
+        Require(content.find("optional_languages=0xffffffffffffffff\n") != std::string::npos);
+        Require(content.find("optional_scenarios=0x1f\n") != std::string::npos);
+        Require(content.find("todo_count=0\n") != std::string::npos);
+        Require(content.find("chunk_count=1\n") != std::string::npos);
+        Require(content.find("chunk=0 locus=3 progress=1/1\n") != std::string::npos);
+    }
+    Require(scePlayGoSetInstallSpeed(handle, 2) == 0);
+    Require(scePlayGoSetLanguageMask(handle, ~0ull) == 0);
+    Require(scePlayGoSnapshot(handle, "/app0/snapshot.txt") == 0);
+    {
+        std::ifstream snapshotFile(root / "app0" / "snapshot.txt", std::ios::binary);
+        Require(snapshotFile.good());
+        const std::string content((std::istreambuf_iterator<char>(snapshotFile)), std::istreambuf_iterator<char>());
+        Require(content.find("install_speed=2\n") != std::string::npos);
+        Require(content.find("language_mask=0xffffffffffffffff\n") != std::string::npos);
+    }
     Require(scePlayGoClose(handle + 1) == badHandle);
     Require(scePlayGoClose(handle) == 0);
     Require(scePlayGoTerminate() == 0);
