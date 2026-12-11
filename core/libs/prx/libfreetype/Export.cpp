@@ -19,7 +19,8 @@ extern "C" {
 void APS5_VABI FT_Set_Default_Properties_nid_postfix(FreeType::GuestLibrary* library) {
     std::string environment;
     if (!CopyGuestEnvironment_nid_no_patch("FREETYPE_PROPERTIES", environment)) return;
-    FT_Library host = library ? library->host : nullptr;
+    FT_Library host = nullptr;
+    if (library && !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) return;
     std::size_t position = 0;
     while (position < environment.size()) {
         if (environment[position] == ' ' || environment[position] == '\t') {

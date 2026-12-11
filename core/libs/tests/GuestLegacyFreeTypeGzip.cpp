@@ -71,14 +71,10 @@ void Require(bool value) {
 }
 
 template <class F>
-bool Rejects(F call) {
+bool RejectsInvalidArgument(F call) {
     errno = 71;
-    try {
-        call();
-    } catch (const std::runtime_error&) {
-        return errno == 71;
-    }
-    return false;
+    const auto result = call();
+    return result == InvalidArgument && errno == 71;
 }
 
 class ReadOnlyPage {
@@ -307,7 +303,7 @@ void CheckUnusedMemory() {
         Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidFileFormat);
         Require(Same(output, untouched) && source.pos == 4);
         source = MemorySource(small.data(), small.size(), memory);
-        Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
+        Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidStreamOperation);
         Require(Same(output, untouched));
     }
 
@@ -383,7 +379,8 @@ void CheckFailedAllocation() {
     Require(output.read != nullptr && output.close != nullptr && output.base == nullptr && output.descriptor.pointer == nullptr);
     Require(output.size == TextLength && output.memory == &memory);
     std::array<unsigned char, 4> decoded{};
-    Require(Throws([&] { output.read(&output, 0, decoded.data(), decoded.size()); }));
+    Require(output.read(&output, 0, decoded.data(), decoded.size()) == 0);
+    Require(output.read(&output, 0, nullptr, 0) == 1);
     output.close(&output);
     auto large = LargeGzip;
     source = CallbackSource(large.data(), large.size(), &memory);
@@ -408,7 +405,7 @@ void CheckFailedAllocation() {
     source = MemorySource(small.data(), small.size(), &failsOnce);
     output = Filled();
     const auto untouched = output;
-    Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
+    Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidStreamOperation);
     Require(Same(output, untouched) && once.allocations == 1 && once.frees == 1 && once.live.empty());
 
     Counter kept;
@@ -416,7 +413,7 @@ void CheckFailedAllocation() {
     FreeType::GuestMemoryRec cannotFree{&kept, GuestAlloc, nullptr, GuestRealloc};
     source = MemorySource(small.data(), small.size(), &cannotFree);
     output = Filled();
-    Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
+    Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidStreamOperation);
     Require(Same(output, untouched) && kept.allocations == 1 && kept.frees == 0 && kept.live.size() == 1);
     ReleaseLeaks(kept);
 }
@@ -432,7 +429,7 @@ void CheckSourceReads() {
     Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidStreamOperation);
     Require(Same(output, untouched));
     source.read = ReadTooMuch;
-    Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
+    Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidStreamOperation);
     Require(Same(output, untouched) && counter.allocations == 0);
 }
 
@@ -447,8 +444,8 @@ void CheckOverlappingRecords() {
     Require(FT_Stream_OpenGzip_nid_postfix(output, source) == InvalidFileFormat);
     auto small = Gzip;
     *source = MemorySource(small.data(), small.size(), &memory);
-    Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(output, source); }));
-    ReleaseLeaks(counter);
+    Require(FT_Stream_OpenGzip_nid_postfix(output, source) == InvalidStreamOperation);
+    Require(counter.allocations > 0 && counter.allocations == counter.frees && counter.live.empty());
 }
 
 void CheckStreams() {
@@ -548,22 +545,32 @@ int main() {
     auto* badLength = reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10});
     auto* badBuffer = reinterpret_cast<std::uint8_t*>(std::uintptr_t{0x10});
     length = output.size();
-    Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(badMemory, output.data(), &length, Gzip.data(), Gzip.size()); }));
+    Require(RejectsInvalidArgument([&] { return FT_Gzip_Uncompress_nid_postfix(badMemory, output.data(), &length, Gzip.data(), Gzip.size()); }));
     Require(length == output.size());
-    Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), badLength, Gzip.data(), Gzip.size()); }));
-    Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, Gzip.size()); }));
+    Require(RejectsInvalidArgument([&] { return FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), badLength, Gzip.data(), Gzip.size()); }));
+    Require(RejectsInvalidArgument([&] { return FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, Gzip.size()); }));
     Require(length == output.size() && counter.allocations == counter.frees);
-    Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, badBuffer, &length, Gzip.data(), Gzip.size()); }));
+    Require(RejectsInvalidArgument([&] { return FT_Gzip_Uncompress_nid_postfix(&memory, badBuffer, &length, Gzip.data(), Gzip.size()); }));
     Require(length == output.size() && counter.allocations == counter.frees);
+    Require(RejectsInvalidArgument([&] { return FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, std::uint64_t{0x40000000}); }));
+    Require(length == output.size() && counter.allocations == counter.frees);
+    length = std::uint64_t{0x40000000};
+    Require(RejectsInvalidArgument([&] { return FT_Gzip_Uncompress_nid_postfix(&memory, badBuffer, &length, Gzip.data(), Gzip.size()); }));
+    Require(length == std::uint64_t{0x40000000} && counter.allocations == counter.frees);
 
     const ReadOnlyPage readOnlyOutput(output.size());
     std::array<std::uint8_t, 64> untouched{};
     untouched.fill(0x5a);
     output = untouched;
-    Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), readOnlyOutput.As<std::uint64_t>(), Gzip.data(), Gzip.size()); }));
+    Require(RejectsInvalidArgument([&] { return FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), readOnlyOutput.As<std::uint64_t>(), Gzip.data(), Gzip.size()); }));
     Require(output == untouched && counter.allocations == counter.frees);
     length = output.size();
-    Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, readOnlyOutput.As<std::uint8_t>(), &length, Gzip.data(), Gzip.size()); }));
+    Require(RejectsInvalidArgument([&] { return FT_Gzip_Uncompress_nid_postfix(&memory, readOnlyOutput.As<std::uint8_t>(), &length, Gzip.data(), Gzip.size()); }));
+    Require(length == output.size() && counter.allocations == counter.frees);
+
+    FreeType::GuestMemoryRec nullAlloc{&counter, nullptr, GuestFree, GuestRealloc};
+    length = output.size();
+    Require(FT_Gzip_Uncompress_nid_postfix(&nullAlloc, output.data(), &length, Gzip.data(), Gzip.size()) == InvalidArgument);
     Require(length == output.size() && counter.allocations == counter.frees);
     return 0;
 }

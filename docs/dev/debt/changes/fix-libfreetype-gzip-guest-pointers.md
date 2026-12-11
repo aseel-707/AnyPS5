@@ -2,4 +2,4 @@
 
 ## add Functional
 
-- [FT_Gzip_Uncompress guest pointers](../../../core/libs/prx/libfreetype/src/Gzip.cpp) (libfreetype) copies `memory`, `outputLength`, `input`, and `output` through `GuestCopyIn`/`GuestCopyOut`, preserving `errno` and calling `NotImplemented_nid_no_patch` on invalid or read-only guest addresses instead of dereferencing them on the host.
+- [FT_Gzip_Uncompress guest pointers](../../../core/libs/prx/libfreetype/src/Gzip.cpp) (libfreetype) preflights `input` readability and `output`/`outputLength` writability, reads `input` in 4 KiB chunks, and copies `memory`, `outputLength`, `input`, and `output` through `GuestCopyIn`/`GuestCopyOut`, returning `FT_Err_Invalid_Argument` with `errno` preserved on invalid or read-only guest addresses instead of dereferencing them on the host.

@@ -276,6 +276,8 @@ static void CheckErrors(const Api& api, FreeType::GuestLibrary* library, FT_Libr
     cases.push_back({MakeSource(FT_PIXEL_MODE_GRAY, 2, 2, false, 11), {0x20000 * 64, 0}, guestOffset, FT_PIXEL_MODE_BGRA, false});
     cases.push_back({MakeSource(FT_PIXEL_MODE_GRAY, 2, 2, false, 12), {0, -0x20000 * 64}, guestOffset, FT_PIXEL_MODE_BGRA, false});
     cases.push_back({MakeSource(FT_PIXEL_MODE_GRAY, 2, 2, false, 13), {0, 0}, {-0x20000 * 64, 0}, FT_PIXEL_MODE_BGRA, false});
+    cases.push_back({MakeSource(FT_PIXEL_MODE_GRAY, 2, 2, false, 16), {std::int64_t{1} << 40, 0}, guestOffset, FT_PIXEL_MODE_BGRA, false});
+    cases.push_back({MakeSource(FT_PIXEL_MODE_GRAY, 2, 2, false, 17), {0, 0}, {0, -(std::int64_t{1} << 40)}, FT_PIXEL_MODE_BGRA, false});
     cases.push_back({MakeSource(FT_PIXEL_MODE_GRAY, 2, 2, true, 14), {64, 0}, guestOffset, FT_PIXEL_MODE_BGRA, true});
     Source huge = MakeSource(FT_PIXEL_MODE_GRAY, 1, 1, false, 15);
     huge.guest.width = 0x8000;

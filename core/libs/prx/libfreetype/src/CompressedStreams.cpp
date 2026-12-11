@@ -1,6 +1,7 @@
 #include "prx/libfreetype/include/LegacyExports.hpp"
 #include "prx/libfreetype/include/GuestStream.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <ft2build.h>
 #include FT_BZIP2_H
@@ -42,16 +43,16 @@ State& StateOf(FT_Memory memory) {
 
 void* Allocate(FT_Memory memory, long size) {
     auto& state = StateOf(memory);
-    auto* guest = state.guestMemory;
-    if (!guest || !guest->alloc) {
+    FreeType::GuestMemoryRec guest{};
+    if (!state.guestMemory || !GuestCopyIn_nid_no_patch(&guest, state.guestMemory, sizeof(guest)) || !guest.alloc) {
         state.fault = true;
         return nullptr;
     }
-    void* block = guest->alloc(guest, size);
+    void* block = guest.alloc(state.guestMemory, size);
     if (state.opening && state.openAllocations++ == 0) {
         state.fileMissing = !block;
     } else if (state.opening && state.fileMissing && block) {
-        if (guest->free) guest->free(guest, block);
+        if (guest.free) guest.free(state.guestMemory, block);
         state.fault = true;
         return nullptr;
     }
@@ -60,22 +61,22 @@ void* Allocate(FT_Memory memory, long size) {
 
 void Release(FT_Memory memory, void* block) {
     auto& state = StateOf(memory);
-    auto* guest = state.guestMemory;
-    if (!guest || !guest->free) {
+    FreeType::GuestMemoryRec guest{};
+    if (!state.guestMemory || !GuestCopyIn_nid_no_patch(&guest, state.guestMemory, sizeof(guest)) || !guest.free) {
         state.fault = true;
         return;
     }
-    guest->free(guest, block);
+    guest.free(state.guestMemory, block);
 }
 
 void* Reallocate(FT_Memory memory, long current, long size, void* block) {
     auto& state = StateOf(memory);
-    auto* guest = state.guestMemory;
-    if (!guest || !guest->realloc) {
+    FreeType::GuestMemoryRec guest{};
+    if (!state.guestMemory || !GuestCopyIn_nid_no_patch(&guest, state.guestMemory, sizeof(guest)) || !guest.realloc) {
         state.fault = true;
         return nullptr;
     }
-    return guest->realloc(guest, current, size, block);
+    return guest.realloc(state.guestMemory, current, size, block);
 }
 
 void WriteSourcePos(GuestStreamRec* source, unsigned long pos) {
@@ -113,11 +114,21 @@ std::uint64_t APS5_VABI OutputRead(GuestStreamRec* stream, std::uint64_t offset,
     const std::lock_guard lock(state->mutex);
     if (state->closed) return 0;
     if (offset > std::numeric_limits<unsigned long>::max() || count > std::numeric_limits<unsigned long>::max() ||
-        !state->output.descriptor.pointer)
-        NotImplemented_nid_no_patch(__func__);
-    const auto result = state->output.read(&state->output, static_cast<unsigned long>(offset), buffer, static_cast<unsigned long>(count));
+        !state->output.descriptor.pointer) {
+        return count == 0 ? 1 : 0;
+    }
+    if (count > 0) {
+        if (!buffer) return 0;
+        GuestArena::HostWrite write(buffer, static_cast<std::size_t>(count));
+        if (!write.Open() || !GuestWritable_nid_no_patch(buffer, static_cast<std::size_t>(count))) return 0;
+        const auto result = state->output.read(&state->output, static_cast<unsigned long>(offset), buffer, static_cast<unsigned long>(count));
+        WriteSourcePos(state->source, state->input.pos);
+        if (state->fault) return 0;
+        return result;
+    }
+    const auto result = state->output.read(&state->output, static_cast<unsigned long>(offset), buffer, 0);
     WriteSourcePos(state->source, state->input.pos);
-    if (state->fault) NotImplemented_nid_no_patch(__func__);
+    if (state->fault) return 1;
     return result;
 }
 
@@ -134,7 +145,6 @@ void APS5_VABI OutputClose(GuestStreamRec* stream) {
     if (state->closed) return;
     state->closed = true;
     if (state->output.close) state->output.close(&state->output);
-    if (state->fault) NotImplemented_nid_no_patch(__func__);
     GuestStreamRec cleared{};
     if (GuestCopyIn_nid_no_patch(&cleared, stream, sizeof(cleared))) {
         cleared.read = nullptr;
@@ -164,7 +174,7 @@ void Publish(GuestStreamRec* stream, const State& state) {
 }
 
 template <typename TOpen>
-int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char* function) {
+int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open) {
     if (!stream || !source) return FT_Err_Invalid_Stream_Handle;
     const bool streamOk = GuestWritable_nid_no_patch(stream, sizeof(*stream));
     const bool sourceOk = GuestWritable_nid_no_patch(source, sizeof(*source));
@@ -174,7 +184,7 @@ int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char*
         return FT_Err_Invalid_Stream_Handle;
     }
     if (sourceRec.size > std::numeric_limits<unsigned long>::max() || sourceRec.pos > std::numeric_limits<unsigned long>::max())
-        NotImplemented_nid_no_patch(function);
+        return FT_Err_Invalid_Stream_Operation;
     auto state = std::make_shared<State>();
     state->source = source;
     state->guestMemory = sourceRec.memory;
@@ -192,12 +202,18 @@ int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char*
     state->opening = true;
     const FT_Error error = open(&output, &state->input);
     state->opening = false;
-    if (state->fault) NotImplemented_nid_no_patch(function);
+    if (state->fault) {
+        if (output.close && output.descriptor.pointer != state.get()) output.close(&output);
+        return error != FT_Err_Ok ? error : FT_Err_Invalid_Stream_Operation;
+    }
     if (output.descriptor.pointer == state.get()) {
         WriteSourcePos(source, state->input.pos);
         return error;
     }
-    if (aliased ? error == FT_Err_Ok : Overlaps(stream, source)) NotImplemented_nid_no_patch(function);
+    if (aliased ? error == FT_Err_Ok : Overlaps(stream, source)) {
+        if (output.close) output.close(&output);
+        return FT_Err_Invalid_Stream_Operation;
+    }
     if (aliased) {
         state->output = state->input;
     } else {
@@ -215,16 +231,16 @@ int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char*
 extern "C" {
 
 int APS5_VABI FT_Stream_OpenGzip_nid_postfix(GuestStreamRec* stream, GuestStreamRec* source) {
-    return Open(stream, source, FT_Stream_OpenGzip, __func__);
+    return Open(stream, source, FT_Stream_OpenGzip);
 }
 
 int APS5_VABI FT_Stream_OpenLZW_nid_postfix(GuestStreamRec* stream, GuestStreamRec* source) {
-    return Open(stream, source, FT_Stream_OpenLZW, __func__);
+    return Open(stream, source, FT_Stream_OpenLZW);
 }
 
 #ifdef FT_CONFIG_OPTION_USE_BZIP2
 int APS5_VABI FT_Stream_OpenBzip2_nid_postfix(GuestStreamRec* stream, GuestStreamRec* source) {
-    return Open(stream, source, FT_Stream_OpenBzip2, __func__);
+    return Open(stream, source, FT_Stream_OpenBzip2);
 }
 #else
 int APS5_VABI FT_Stream_OpenBzip2_nid_postfix(GuestStreamRec*, GuestStreamRec*) {

@@ -122,4 +122,27 @@ int main() {
     errno = 71;
     Require(FT_Stream_OpenLZW_nid_postfix(reinterpret_cast<LegacyFreeType::GuestStreamRec*>(0x10), reinterpret_cast<LegacyFreeType::GuestStreamRec*>(0x10)) == InvalidStreamHandle);
     Require(errno == 71);
+
+    source = {};
+    source.base = compressed.data();
+    source.size = compressed.size();
+    source.memory = nullptr;
+    output = {};
+    Require(FT_Stream_OpenLZW_nid_postfix(&output, &source) != 0);
+
+    source.memory = &memory;
+    output = {};
+    Require(FT_Stream_OpenLZW_nid_postfix(&output, &source) == 0);
+    Require(output.read(&output, 0, nullptr, 3) == 0);
+    Require(output.read(&output, 0, reinterpret_cast<unsigned char*>(std::uintptr_t{0x10}), 3) == 0);
+    output.close(&output);
+    Require(counter.allocations == counter.frees);
+
+    std::array<LegacyFreeType::GuestStreamRec, 2> overlap{};
+    overlap[0].base = compressed.data();
+    overlap[0].size = compressed.size();
+    overlap[0].memory = &memory;
+    auto* partial = reinterpret_cast<LegacyFreeType::GuestStreamRec*>(reinterpret_cast<unsigned char*>(overlap.data()) + 8);
+    Require(FT_Stream_OpenLZW_nid_postfix(partial, &overlap[0]) == InvalidStreamOperation);
+    Require(counter.allocations == counter.frees);
 }
