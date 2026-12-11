@@ -1,6 +1,12 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include <cstdint>
+
+struct BackupRestoreUtilInitParam {
+    std::uint64_t size;
+    std::uint64_t reserved;
+};
 
 extern "C" {
 
@@ -16,7 +22,7 @@ int APS5_VABI sceBackupRestoreUtilGetBackupProgress();
 int APS5_VABI sceBackupRestoreUtilGetRequiredSize();
 int APS5_VABI sceBackupRestoreUtilGetRestoreProgress();
 int APS5_VABI sceBackupRestoreUtilGetTitles();
-int APS5_VABI sceBackupRestoreUtilInitialize();
+int APS5_VABI sceBackupRestoreUtilInitialize(const BackupRestoreUtilInitParam* param);
 int APS5_VABI sceBackupRestoreUtilPrepareBackup();
 int APS5_VABI sceBackupRestoreUtilRestoreData();
 int APS5_VABI sceBackupRestoreUtilTerminate();
