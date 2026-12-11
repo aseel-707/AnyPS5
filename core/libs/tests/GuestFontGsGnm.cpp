@@ -714,9 +714,19 @@ void GnmSurfaceInitCases(bool neo) {
             Put32(config, offset, value);
             std::memset(surface, 0xcc, sizeof(surface));
             Require(sceFontGraphicsGnmSurfaceInit(surface, config) == SurfaceConfigInvalid);
-            for (std::size_t i = 0; i < 0x40; ++i) Require(surface[i] == 0);
-            for (std::size_t i = 0x80; i < sizeof(surface); ++i) Require(surface[i] == 0);
+            for (std::size_t i = 0; i < sizeof(surface); ++i) Require(surface[i] == 0);
+            config[0x0d] = 0x40;
+            std::memset(surface, 0xcc, sizeof(surface));
+            Require(sceFontGraphicsGnmSurfaceInit(surface, config) == SurfaceConfigInvalid);
+            for (std::size_t i = 0; i < sizeof(surface); ++i) Require(surface[i] == (i == 0x0e || i == 0x0f ? 0 : 0xcc));
         }
+        SurfaceConfig(config, SurfaceCases[5]);
+        config[0x0d] = 0x40;
+        std::memset(surface, 0xcc, sizeof(surface));
+        Require(sceFontGraphicsGnmSurfaceInit(surface, config) == SurfaceConfigInvalid);
+        for (std::size_t i = 0; i < 0x40; ++i) Require(surface[i] == (i == 0x0e || i == 0x0f ? 0 : 0xcc));
+        for (std::size_t i = 0; i < 16; ++i) Require(Get32(surface, 0x40 + 4 * i) == SurfaceCases[5].texture[neo][i]);
+        for (std::size_t i = 0x80; i < sizeof(surface); ++i) Require(surface[i] == 0xcc);
         for (std::uint32_t tileMode = 0; tileMode < 32; ++tileMode) {
             SurfaceConfig(config, SurfaceCases[1]);
             Put32(config, 0x20, tileMode);

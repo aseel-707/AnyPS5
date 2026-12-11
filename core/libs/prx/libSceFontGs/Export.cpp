@@ -726,7 +726,8 @@ std::uint32_t GnmTextureFormatWord(std::uint32_t format) {
 }
 
 bool GnmInitTexture(std::uint8_t* output, std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t tileMode,
-                    bool neo) {
+                    bool neo, bool& wroteTexture) {
+    wroteTexture = false;
     if (!GnmTextureFormatSupported(format) || width - 1 > 0x3fff || height - 1 > 0x3fff) return false;
     std::uint32_t texture[16] = {};
     if (neo) texture[6] = 8;
@@ -742,6 +743,7 @@ bool GnmInitTexture(std::uint8_t* output, std::uint32_t width, std::uint32_t hei
         texture[15] = height << 16 | (width & 0xffff);
     }
     std::memcpy(output, texture, sizeof(texture));
+    wroteTexture = true;
     return computed;
 }
 
@@ -981,8 +983,9 @@ int GnmSurfaceInit(void* surface, const void* config) {
     }
     const bool neo = sceKernelIsNeoMode() != 0;
     std::uint8_t out[0x80]{};
-    if (!GnmInitTexture(out + 0x40, width, height, format, tileMode, neo)) {
-        if (!WriteGuestBytes(static_cast<std::uint8_t*>(surface) + 0x40, out + 0x40, 0x40)) return FontGsInvalidParameter;
+    bool wroteTexture = false;
+    if (!GnmInitTexture(out + 0x40, width, height, format, tileMode, neo, wroteTexture)) {
+        if (wroteTexture && !WriteGuestBytes(static_cast<std::uint8_t*>(surface) + 0x40, out + 0x40, 0x40)) return FontGsInvalidParameter;
         return FontGsSurfaceConfigInvalid;
     }
     GnmSetTextureBase(out + 0x40, static_cast<std::uint32_t>(base >> 8));
