@@ -27,7 +27,9 @@ constexpr unsigned short FlagZero = 0x10;
 
 constexpr std::size_t PadChunkSize = 32;
 constexpr std::size_t ScratchBufferSize = 512;
-constexpr int MaxGeneratedDigits = 256;
+constexpr int MaxGeneratedDigits = 480;
+constexpr std::size_t MaxSpecifierScanSteps = 1024;
+constexpr int MaxPreSinkScanBytes = 16 * 1024 * 1024;
 
 bool CheckedCopyIn(void* destination, const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
@@ -166,10 +168,12 @@ bool EmitRepeated(DinkumPrintfState& state, char fill, int count) {
 
 int ReadGuestStringLength(const char* guestStr, int maxLen, const char* caller) {
     if (maxLen == 0) return 0;
+    const bool checkBudget = maxLen < 0 || maxLen > MaxPreSinkScanBytes;
+    const int scanLimit = checkBudget ? (MaxPreSinkScanBytes + 1) : maxLen;
     std::array<char, 256> chunk{};
     int length = 0;
-    while ((maxLen < 0 || length < maxLen) && length < INT_MAX) {
-        const int remaining = maxLen >= 0 ? (maxLen - length) : (INT_MAX - length);
+    while (length < scanLimit) {
+        const int remaining = scanLimit - length;
         const std::size_t want = static_cast<std::size_t>(std::min<int>(remaining, static_cast<int>(chunk.size())));
         const std::size_t got = ReadGuestBlock(chunk.data(), guestStr + length, want);
         if (got == 0) {
@@ -180,6 +184,9 @@ int ReadGuestStringLength(const char* guestStr, int maxLen, const char* caller) 
             return length;
         }
         length += static_cast<int>(got);
+    }
+    if (checkBudget) {
+        throw std::overflow_error(std::string(caller) + ": string scan exceeds budget");
     }
     return length;
 }
@@ -385,6 +392,7 @@ ExactDecimalResult FormatExactDecimalDigits(long double value, char lower, int p
 
     std::string digits;
     int decExp = 0;
+    bool hasMoreNonZero = false;
 
     if (exp2 >= 0) {
         const auto word = static_cast<std::size_t>(exp2) / 32;
@@ -440,6 +448,7 @@ ExactDecimalResult FormatExactDecimalDigits(long double value, char lower, int p
             }
             remaining = std::any_of(words.begin(), words.end(), [](std::uint32_t w) { return w != 0; });
         }
+        hasMoreNonZero = remaining;
         if (!integer.empty()) {
             decExp = static_cast<int>(integer.size()) - 1;
             digits = integer + fraction;
@@ -458,15 +467,24 @@ ExactDecimalResult FormatExactDecimalDigits(long double value, char lower, int p
     if (want < 0) {
         return {};
     }
+    const auto hasNonZeroAfter = [&](std::size_t start) {
+        if (hasMoreNonZero) return true;
+        for (std::size_t index = start; index < digits.size(); ++index) {
+            if (digits[index] != '0') return true;
+        }
+        return false;
+    };
     if (want == 0) {
-        if (digits[0] >= '5') {
+        if (digits[0] > '5' || (digits[0] == '5' && hasNonZeroAfter(1))) {
             return {"1", decExp + 1};
         }
         return {};
     }
-    if (want < static_cast<long long>(digits.size())) {
-        const auto cut = static_cast<std::size_t>(want);
-        const bool roundUp = digits[cut] >= '5';
+    const long long effectiveWant = std::min<long long>(want, MaxGeneratedDigits);
+    if (effectiveWant < static_cast<long long>(digits.size())) {
+        const auto cut = static_cast<std::size_t>(effectiveWant);
+        const bool roundUp = digits[cut] > '5' ||
+            (digits[cut] == '5' && (hasNonZeroAfter(cut + 1) || (((digits[cut - 1] - '0') & 1) != 0)));
         digits.resize(cut);
         if (roundUp) {
             bool carry = true;
@@ -488,9 +506,6 @@ ExactDecimalResult FormatExactDecimalDigits(long double value, char lower, int p
 
     while (digits.size() > 1 && digits.back() == '0') {
         digits.pop_back();
-    }
-    if (digits.size() > static_cast<std::size_t>(MaxGeneratedDigits)) {
-        digits.resize(static_cast<std::size_t>(MaxGeneratedDigits));
     }
     return {std::move(digits), decExp};
 }
@@ -859,15 +874,21 @@ int PutWideStringImpl(DinkumPrintfState& state, const char16_t* pwc) {
     }
 
     if ((state.flags & FlagMinus) == 0 && state.width > 0) {
+        if (state.nchar < 0 || state.width > INT_MAX - state.nchar) return -1;
         int measured = 0;
+        bool budgetExceeded = false;
         ForEachWideUtf8(pwc, limit, "_Putstr", [&](const char*, int encLen) {
             if (measured >= state.width) return false;
+            if (encLen > MaxPreSinkScanBytes - measured) {
+                budgetExceeded = true;
+                return false;
+            }
             measured += encLen;
             return measured < state.width;
         });
+        if (budgetExceeded) return -1;
         if (measured < state.width) {
             const int pad = state.width - measured;
-            if (state.nchar < 0 || state.width > INT_MAX - state.nchar) return -1;
             if (!EmitRepeated(state, ' ', pad)) return -1;
         }
     }
@@ -1231,6 +1252,7 @@ int APS5_VABI _Printf_nid_postfix(DinkumPrintfProut pfn, void* arg, const char* 
             throw std::invalid_argument("_Printf: incomplete format conversion");
         }
 
+        std::size_t specSteps = 0;
         state.flags = 0;
         for (;;) {
             const char ch = reader.Peek();
@@ -1240,6 +1262,7 @@ int APS5_VABI _Printf_nid_postfix(DinkumPrintfProut pfn, void* arg, const char* 
             else if (ch == '#') state.flags |= FlagHash;
             else if (ch == '0') state.flags |= FlagZero;
             else break;
+            if (++specSteps > MaxSpecifierScanSteps) return -1;
             reader.Next();
         }
 
@@ -1254,6 +1277,7 @@ int APS5_VABI _Printf_nid_postfix(DinkumPrintfProut pfn, void* arg, const char* 
             }
         } else {
             while (reader.Peek() >= '0' && reader.Peek() <= '9') {
+                if (++specSteps > MaxSpecifierScanSteps) return -1;
                 const int digit = reader.Next() - '0';
                 if (state.width > (INT_MAX - digit) / 10) return -1;
                 state.width = state.width * 10 + digit;
@@ -1271,6 +1295,7 @@ int APS5_VABI _Printf_nid_postfix(DinkumPrintfProut pfn, void* arg, const char* 
             } else {
                 state.prec = 0;
                 while (reader.Peek() >= '0' && reader.Peek() <= '9') {
+                    if (++specSteps > MaxSpecifierScanSteps) return -1;
                     const int digit = reader.Next() - '0';
                     if (state.prec > (INT_MAX - digit) / 10) return -1;
                     state.prec = state.prec * 10 + digit;

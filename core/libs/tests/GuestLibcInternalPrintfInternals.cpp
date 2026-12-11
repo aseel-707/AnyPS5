@@ -305,7 +305,7 @@ void TestGenld() {
 
 void TestLdtob() {
     const auto formatLd = [](long double val, char code, int prec, unsigned short flags = 0, int width = 0, char sign = '\0') {
-        std::array<char, 128> buf{};
+        std::array<char, 512> buf{};
         DinkumPrintfState st{};
         st.prec = prec;
         st.flags = flags;
@@ -324,7 +324,8 @@ void TestLdtob() {
     Require(formatLd(0.0L, 'f', 2, 0, 0, '-') == "-0.00", "_Ldtob -0.00");
     Require(formatLd(3.14159265L, 'f', 4) == "3.1416", "_Ldtob rounding f");
     Require(formatLd(9.999L, 'f', 2) == "10.00", "_Ldtob carry-out rounding");
-    Require(formatLd(1234.5L, 'e', 3) == "1.235e+03", "_Ldtob e format");
+    Require(formatLd(1234.5L, 'e', 3) == "1.234e+03", "_Ldtob e format round to even");
+    Require(formatLd(1235.5L, 'e', 3) == "1.236e+03", "_Ldtob e format round odd tie up");
     Require(formatLd(1234.5L, 'E', 2) == "1.23E+03", "_Ldtob E format");
     Require(formatLd(0.000123L, 'g', 4) == "0.000123", "_Ldtob g fixed");
     Require(formatLd(0.0000123L, 'g', 4) == "1.23e-05", "_Ldtob g scientific");
@@ -338,6 +339,17 @@ void TestLdtob() {
     Require(formatLd(std::numeric_limits<long double>::infinity(), 'e', -1) == "inf", "_Ldtob inf");
     Require(formatLd(std::numeric_limits<long double>::infinity(), 'E', -1, 0, 0, '-') == "-INF", "_Ldtob -INF");
     Require(formatLd(0x1p-65L, 'f', 65) == "0.00000000000000000002710505431213761085018632002174854278564453125", "_Ldtob exact 0x1p-65 %.65f");
+    {
+        const std::string p1000 = formatLd(0x1p1000L, 'f', 6);
+        Require(p1000.size() == 309, "_Ldtob 0x1p1000 %f length");
+        Require(p1000.substr(0, 20) == "10715086071862673209", "_Ldtob 0x1p1000 %f prefix");
+        Require(p1000.substr(p1000.size() - 15) == "68069376.000000", "_Ldtob 0x1p1000 %f exact suffix");
+    }
+    {
+        const std::string p1600 = formatLd(0x1p1600L, 'f', 6);
+        Require(p1600.size() == 489, "_Ldtob 0x1p1600 %f length");
+        Require(p1600.substr(p1600.size() - 14) == "4645400.000000", "_Ldtob 0x1p1600 rounds at 480-digit cap");
+    }
 }
 
 void TestPutfld() {
@@ -765,6 +777,42 @@ void TestPrintf() {
         const int rc = CallPrintf(&sink, 0, "%.65f", 0x1p-65);
         Require(rc == 67, "_Printf 0x1p-65 %.65f length");
         Require(sink.text == "0.00000000000000000002710505431213761085018632002174854278564453125", "_Printf 0x1p-65 %.65f exact");
+    }
+    {
+        CaptureSink sink{};
+        const int rc = CallPrintf(&sink, 0, "%f", 0x1p1000);
+        Require(rc == 309, "_Printf 0x1p1000 %f length");
+        Require(sink.text.size() == 309 && sink.text.substr(sink.text.size() - 15) == "68069376.000000", "_Printf 0x1p1000 %f ends in 68069376.000000");
+    }
+    {
+        CaptureSink sink{};
+        const int rc = CallPrintf(&sink, 0, "%Lf", 0x1p1600L);
+        Require(rc == 489, "_Printf 0x1p1600L %Lf length");
+        Require(sink.text.size() == 489 && sink.text.substr(sink.text.size() - 14) == "4645400.000000", "_Printf 0x1p1600L %Lf rounds at cap");
+    }
+    {
+        CaptureSink sink{};
+        const std::string manyFlags = "%" + std::string(1100, '+') + "d";
+        Require(CallPrintf(&sink, 0, manyFlags.c_str(), 1) == -1, "_Printf rejects excessive repeated flags");
+        Require(sink.calls == 0, "_Printf excessive repeated flags did not invoke callback");
+    }
+    {
+        CaptureSink sink{};
+        const std::string manyPrecZeros = "%." + std::string(1100, '0') + "d";
+        Require(CallPrintf(&sink, 0, manyPrecZeros.c_str(), 1) == -1, "_Printf rejects excessive precision zeros");
+        Require(sink.calls == 0, "_Printf excessive precision zeros did not invoke callback");
+    }
+    {
+        CaptureSink sink{};
+        std::string hugeNarrow(16u * 1024u * 1024u + 16u, 'a');
+        Require(CallPrintf(&sink, 0, "%s", hugeNarrow.c_str()) == -1, "_Printf rejects narrow %s exceeding pre-sink scan budget");
+        Require(sink.calls == 0, "_Printf oversized narrow %s did not invoke callback");
+    }
+    {
+        CaptureSink sink{};
+        std::u16string hugeWide(16u * 1024u * 1024u + 16u, u'a');
+        Require(CallPrintf(&sink, 0, "%20000000ls", hugeWide.c_str()) == -1, "_Printf rejects right-aligned %ls exceeding pre-sink scan budget");
+        Require(sink.calls == 0, "_Printf oversized right-aligned %ls did not invoke callback");
     }
     {
         CaptureSink sink{};
