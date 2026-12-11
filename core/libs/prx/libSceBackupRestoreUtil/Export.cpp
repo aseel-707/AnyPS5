@@ -11,7 +11,6 @@ namespace {
 constexpr int SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED = static_cast<int>(0x81300000u);
 constexpr int SCE_BACKUP_RESTORE_UTIL_ERROR_ALREADY_INITIALIZED = static_cast<int>(0x81300001u);
 constexpr int SCE_BACKUP_RESTORE_UTIL_ERROR_INVALID_ARGUMENT = static_cast<int>(0x81300002u);
-constexpr int SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_SUPPORTED = static_cast<int>(0x81300003u);
 
 static_assert(sizeof(BackupRestoreUtilInitParam) == 0x10);
 
@@ -24,12 +23,9 @@ std::mutex g_mutex;
 BackupRestoreUtilState g_state{};
 BackupRestoreUtilState* g_context = nullptr;
 
-int RequireInitializedOrUnsupported() {
+bool IsInitialized() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_context == nullptr) {
-        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
-    }
-    return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_SUPPORTED;
+    return g_context != nullptr;
 }
 
 } // namespace
@@ -37,51 +33,87 @@ int RequireInitializedOrUnsupported() {
 extern "C" {
 
 int APS5_VABI sceBackupRestoreUtilBackupData() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilCancelBackupData() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilCancelGetRequiredSize() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilCancelGetTitles() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilCancelRestoreData() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilDeleteBackupData() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilGetBackupDataInfo() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilGetBackupParam() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilGetBackupProgress() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilGetRequiredSize() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilGetRestoreProgress() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilGetTitles() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilInitialize(const BackupRestoreUtilInitParam* param) {
@@ -109,11 +141,17 @@ int APS5_VABI sceBackupRestoreUtilInitialize(const BackupRestoreUtilInitParam* p
 }
 
 int APS5_VABI sceBackupRestoreUtilPrepareBackup() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilRestoreData() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilTerminate() {
@@ -124,23 +162,38 @@ int APS5_VABI sceBackupRestoreUtilTerminate() {
 }
 
 int APS5_VABI sceBackupRestoreUtilCalcRequiredSize() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilCancelCalcRequiredSize() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilGetBackupTelemetryInfo() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilGetRestoreFailedTitles() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceBackupRestoreUtilGetRestoreTelemetryInfo() {
-    return RequireInitializedOrUnsupported();
+    if (!IsInitialized()) {
+        return SCE_BACKUP_RESTORE_UTIL_ERROR_NOT_INITIALIZED;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 }

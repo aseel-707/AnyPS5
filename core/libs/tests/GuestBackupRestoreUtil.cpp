@@ -1,4 +1,5 @@
 #include "prx/libSceBackupRestoreUtil/libSceBackupRestoreUtil.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
@@ -7,6 +8,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -18,7 +21,6 @@ namespace {
 constexpr int NotInitialized = static_cast<int>(0x81300000u);
 constexpr int AlreadyInitialized = static_cast<int>(0x81300001u);
 constexpr int InvalidArgument = static_cast<int>(0x81300002u);
-constexpr int NotSupported = static_cast<int>(0x81300003u);
 
 void ClobberErrno(std::uintptr_t, std::size_t) {
     errno = EACCES;
@@ -48,6 +50,41 @@ void RequireAllOperationsReturn(int expected) {
     Require(sceBackupRestoreUtilGetRequiredSize() == expected);
     Require(sceBackupRestoreUtilGetRestoreFailedTitles() == expected);
     Require(sceBackupRestoreUtilGetTitles() == expected);
+}
+
+template <typename Fn>
+void RequireThrowsNotImplemented(Fn fn, const char* expectedName) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    bool caught = false;
+    try {
+        (void)fn();
+    } catch (const std::runtime_error& error) {
+        caught = std::string(error.what()) == (std::string(expectedName) + " not implemented");
+    }
+    Require(caught);
+    Require(NotImplementedCalls_nid_no_patch() == before + 1);
+}
+
+void RequireAllOperationsThrowNotImplemented() {
+    RequireThrowsNotImplemented(sceBackupRestoreUtilGetBackupParam, "sceBackupRestoreUtilGetBackupParam");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilBackupData, "sceBackupRestoreUtilBackupData");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilGetBackupProgress, "sceBackupRestoreUtilGetBackupProgress");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilRestoreData, "sceBackupRestoreUtilRestoreData");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilGetRestoreProgress, "sceBackupRestoreUtilGetRestoreProgress");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilGetBackupDataInfo, "sceBackupRestoreUtilGetBackupDataInfo");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilCancelGetRequiredSize, "sceBackupRestoreUtilCancelGetRequiredSize");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilCancelGetTitles, "sceBackupRestoreUtilCancelGetTitles");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilPrepareBackup, "sceBackupRestoreUtilPrepareBackup");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilGetBackupTelemetryInfo, "sceBackupRestoreUtilGetBackupTelemetryInfo");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilGetRestoreTelemetryInfo, "sceBackupRestoreUtilGetRestoreTelemetryInfo");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilCancelCalcRequiredSize, "sceBackupRestoreUtilCancelCalcRequiredSize");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilCalcRequiredSize, "sceBackupRestoreUtilCalcRequiredSize");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilCancelBackupData, "sceBackupRestoreUtilCancelBackupData");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilCancelRestoreData, "sceBackupRestoreUtilCancelRestoreData");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilDeleteBackupData, "sceBackupRestoreUtilDeleteBackupData");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilGetRequiredSize, "sceBackupRestoreUtilGetRequiredSize");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilGetRestoreFailedTitles, "sceBackupRestoreUtilGetRestoreFailedTitles");
+    RequireThrowsNotImplemented(sceBackupRestoreUtilGetTitles, "sceBackupRestoreUtilGetTitles");
 }
 
 void TestGuardPagePointers() {
@@ -114,7 +151,7 @@ int main() {
     Require(sceBackupRestoreUtilInitialize(&validParam) == 0);
     Require(errno == EAGAIN);
 
-    RequireAllOperationsReturn(NotSupported);
+    RequireAllOperationsThrowNotImplemented();
 
     errno = EAGAIN;
     Require(sceBackupRestoreUtilInitialize(&validParam) == AlreadyInitialized);
@@ -135,7 +172,7 @@ int main() {
     errno = EAGAIN;
     Require(sceBackupRestoreUtilInitialize(&validParam) == 0);
     Require(errno == EAGAIN);
-    RequireAllOperationsReturn(NotSupported);
+    RequireAllOperationsThrowNotImplemented();
 
     Require(sceBackupRestoreUtilTerminate() == 0);
     RequireAllOperationsReturn(NotInitialized);
