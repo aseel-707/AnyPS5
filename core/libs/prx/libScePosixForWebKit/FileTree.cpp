@@ -80,6 +80,10 @@ int BasenameOffset(const std::string& path) {
 }
 
 int Visit(Walk& walk, const std::string& path, const std::string& access, const std::string& parent, int base, int level) {
+    if (level >= MaxWalkDepth) {
+        *__error_nid_postfix() = GuestEloop;
+        return -1;
+    }
     const bool follow = !walk.physical || level == 0;
     FileStat status{};
     const bool found = follow ? stat_nid_postfix(access.c_str(), &status) == 0 : lstat_nid_postfix(access.c_str(), &status) == 0;
@@ -113,10 +117,6 @@ int Visit(Walk& walk, const std::string& path, const std::string& access, const 
     }
     if (closeResult != 0) {
         *__error_nid_postfix() = closeError;
-        return -1;
-    }
-    if (level >= MaxWalkDepth) {
-        *__error_nid_postfix() = GuestEloop;
         return -1;
     }
     if (walk.changeDirectory && chdir_nid_postfix(access.c_str()) != 0) {
