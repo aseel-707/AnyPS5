@@ -11,7 +11,7 @@ def publish_job():
 class PublishJobTests(unittest.TestCase):
     def test_checkout_keeps_no_credentials(self):
         job = publish_job()
-        checkout = job.split("      - uses: actions/checkout@v7", 1)[1].split("      - uses:", 1)[0]
+        checkout = job.split("      - uses: actions/checkout@", 1)[1].split("      - uses:", 1)[0]
         self.assertIn("persist-credentials: false", checkout)
 
     def test_write_token_is_not_in_the_job_environment(self):

@@ -31,6 +31,7 @@ RULES = {
     "notes-file": ("error", "CONTRIBUTING.md#branches-and-pull-requests", "Notes, investigation and agent files go in the pull request, not in the repository; only the root AGENTS.md is allowed"),
     "binary": ("error", "docs/dev/CONVENTIONS.md", "Only UTF-8 text files in the repository; images go in the gist comments"),
     "ci-gate": ("error", "CONTRIBUTING.md#build-and-test", "A job that runs for pull requests needs a file filter: paths on the pull_request trigger, or needs eligibility and an if on its outputs"),
+    "action-pin": ("error", "CONTRIBUTING.md#build-and-test", "Pin external GitHub Actions in uses: to a 40-character commit SHA"),
     "doc-link": ("error", "CONTRIBUTING.md#documentation", "Relative link to a file that does not exist"),
     "doc-anchor": ("error", "CONTRIBUTING.md#documentation", "The #fragment of a link to a Markdown file does not match any heading of that file"),
     "commit-subject": ("error", "docs/dev/CONVENTIONS.md", "Commit subject is not Conventional Commits"),
@@ -95,6 +96,9 @@ BACKTICKS = re.compile(r"`+")
 INLINE = re.compile(BACKSLASH_ESCAPE.pattern + r"|`+")
 SECTION = re.compile(r"^#{2,3}(?!#)\s*(.+?)\s*$", re.M)
 KEY = re.compile(r"^( *)([A-Za-z0-9_-]+|'[^']*'|\"[^\"]*\"):(?:\s+(.*?))?\s*$")
+USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(.*?)\s*$")
+BLOCK_SCALAR = re.compile(r"^(\s*(?:-\s+)?)(?:[A-Za-z0-9_-]+|'[^']*'|\"[^\"]*\"):\s*[|>][+-]?\d*(?:\s+#.*)?$")
+PINNED_ACTION = re.compile(r"^[^/\s]+/[^/\s@]+(?:/[^@\s]+)*@[0-9a-f]{40}$")
 _NON_CODE_TRIGGER = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|["\']')
 _STRING_TAIL = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
 _CHAR_TAIL = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
@@ -550,6 +554,8 @@ class Check:
             if self.status[path] == "D" or not re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path):
                 continue
             source = self.show(path).splitlines()
+            for number, uses in unpinned_actions(source):
+                self.report("action-pin", path, number, uses)
             lines = [(number, KEY.match(re.sub(r"(^|\s)#.*", "", text))) for number, text in enumerate(source, 1)]
             lines = [(number, len(match[1]), match[2].strip("'\""), match[3] or "") for number, match in lines if match]
             triggers = [entry for entry in lines if entry[1] == 0 and entry[2] == "on"]
@@ -877,6 +883,41 @@ def jobs(lines, source):
         fields = {entry[2]: field(source, entry) for entry in children if entry[1] == child}
         result.append((number, name, re.findall(r"[A-Za-z0-9_-]+", fields.get("needs", "")), fields.get("if", "")))
     return result
+
+
+def action_ref(raw):
+    value = raw.strip()
+    if value.startswith(("'", '"')):
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end != -1:
+            return value[1:end].strip()
+    return re.sub(r"\s+#.*$", "", value).strip()
+
+
+def unpinned_actions(source):
+    findings = []
+    block_indent = None
+    for number, line in enumerate(source, 1):
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if block_indent is not None:
+            if not stripped or indent > block_indent:
+                continue
+            block_indent = None
+        scalar = BLOCK_SCALAR.match(line)
+        if scalar:
+            block_indent = len(scalar.group(1))
+            continue
+        match = USES.match(line)
+        if not match:
+            continue
+        ref = action_ref(match.group(1))
+        if not ref or ref.startswith(("./", "docker://")):
+            continue
+        if not PINNED_ACTION.fullmatch(ref):
+            findings.append((number, ref))
+    return findings
 
 
 def listed(debt, name, path):
