@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
     Require(sceVoiceQoSTerminate() == notInitialized);
     Require(sceVoiceQoSEnableChat() == notInitialized);
     Require(sceVoiceQoSDisableChat() == notInitialized);
+    for (std::int32_t mode : {-1, 0, 1, 2}) Require(sceVoiceQoSSetMode(mode) == notInitialized);
     std::int32_t uninitLocal = -1;
     std::int32_t uninitRemote = -1;
     Require(sceVoiceQoSGetLocalEndpoint(1, &uninitLocal) == notInitialized);
@@ -214,6 +216,35 @@ int main(int argc, char** argv) {
     Require(getStatusInt(connection, 2) == bitrateCap);
     Require(getStatusFloat(connection, 3) == 0.0f);
     Require(getStatusInt(connection, 4) == 1);
+    for (std::int32_t invalidMode : {std::numeric_limits<std::int32_t>::min(), -1, 2, 3, 0x100, std::numeric_limits<std::int32_t>::max()}) {
+        Require(sceVoiceQoSSetMode(invalidMode) == argumentInvalid);
+    }
+    Require(setBitrate(0, 9, 4650) == 0 && getBitrate(0, 9) == 4650);
+    Require(sceVoiceQoSSetMode(0) == 0 && getBitrate(0, 9) == 4650 && getBitrate(0, 4) == 4650);
+    Require(sceVoiceQoSSetMode(1) == 0);
+    Require(getStatusInt(connection, 2) == 48000);
+    for (std::int32_t slot = 0; slot < connectionLimit; ++slot) {
+        Require(getBitrate(slot, 4) == 48000 && getBitrate(slot, 9) == 24000);
+    }
+    Require(setBitrate(0, 9, 1000) == 0 && getBitrate(0, 9) == 24000);
+    Require(setBitrate(0, 9, 35000) == 0 && getBitrate(0, 9) == 32000);
+    Require(setBitrate(0, 4, 28000) == 0 && getBitrate(0, 4) == 32000);
+    Require(setBitrate(0, 4, 40000) == 0 && getBitrate(0, 4) == 40000);
+    Require(setBitrate(0, 9, 50000) == 0 && getBitrate(0, 9) == 40000);
+    Require(setBitrate(0, 4, 100000) == 0 && getBitrate(0, 4) == 48000);
+    Require(sceVoiceQoSSetMode(1) == 0 && getBitrate(0, 9) == 40000 && getBitrate(0, 4) == 48000);
+    for (std::int32_t invalidMode : {-1, 2, 0x100}) {
+        Require(sceVoiceQoSSetMode(invalidMode) == argumentInvalid);
+    }
+    Require(getBitrate(0, 9) == 40000 && getBitrate(0, 4) == 48000 && getStatusInt(connection, 2) == 48000);
+    std::int32_t hqRemote = -1;
+    Require(sceVoiceQoSCreateRemoteEndpoint(&hqRemote) == 0 && hqRemote >= 0);
+    Require(sceVoiceQoSDeleteRemoteEndpoint(hqRemote) == 0);
+    Require(sceVoiceQoSSetMode(0) == 0);
+    Require(getStatusInt(connection, 2) == bitrateCap);
+    for (std::int32_t slot = 0; slot < connectionLimit; ++slot) {
+        Require(getBitrate(slot, 4) == bitrateCap && getBitrate(slot, 9) == bitrateCap);
+    }
     const std::int32_t unusedConnection = connectionLimit - 1;
     Require(getStatusInt(unusedConnection, 2) == bitrateCap);
     Require(getStatusFloat(unusedConnection, 3) == 0.0f);
@@ -367,10 +398,15 @@ int main(int argc, char** argv) {
     Require(sceVoiceQoSEnd() == 0);
     Require(sceVoiceQoSEnd() == notInitialized);
     Require(sceVoiceQoSInitHQ(memory.data(), 0x40000, appType) == 0);
+    Require(sceVoiceQoSSetMode(1) == 0 && getBitrate(0, 4) == 48000 && getBitrate(0, 9) == 24000);
     Require(sceVoiceQoSTerminate() == 0);
     Require(sceVoiceQoSTerminate() == notInitialized);
     Require(sceVoiceQoSEnableChat() == notInitialized);
     Require(sceVoiceQoSDisableChat() == notInitialized);
+    for (std::int32_t mode : {-1, 0, 1, 2}) Require(sceVoiceQoSSetMode(mode) == notInitialized);
+    Require(sceVoiceQoSInit(memory.data(), 0x40000, appType) == 0);
+    Require(getBitrate(0, 4) == bitrateCap && getBitrate(0, 9) == 3850);
+    Require(sceVoiceQoSEnd() == 0);
     Require(sceVoiceQoSInit(nullptr, 0x40000, appType) == argumentInvalid);
 
     Require(sceVoiceQoSGetLocalEndpointAttribute(0, 0, nullptr, 0) == notInitialized);
@@ -378,6 +414,7 @@ int main(int argc, char** argv) {
     Require(setBitrate(1, 9, 5000) == notInitialized);
     Require(sceVoiceQoSGetStatus(1, 1, nullptr, 0) == notInitialized);
     Require(sceVoiceQoSDebugGetStatus(0, 200, nullptr, 4) == notInitialized);
-    Require(NotImplemented([] { sceVoiceQoSSetMode(); }));
+    Require(sceVoiceQoSSetMode(0) == notInitialized);
+    Require(sceVoiceQoSSetMode(1) == notInitialized);
     Require(sceVoiceEnd_nid_postfix() == voiceNotInitialized);
 }
