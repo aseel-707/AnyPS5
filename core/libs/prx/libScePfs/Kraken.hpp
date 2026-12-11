@@ -16,7 +16,7 @@ enum class KrakenStatus {
 };
 
 constexpr std::size_t KrakenBlockSize = 0x40000;
-constexpr std::size_t KrakenQuantumSize = 0x4000;
+constexpr std::size_t KrakenSubChunkSize = 0x20000;
 constexpr unsigned KrakenMaxHuffBits = 11;
 constexpr std::size_t KrakenHuffTableSize = 1u << KrakenMaxHuffBits;
 constexpr unsigned KrakenMaxMultiArrayDepth = 4;
@@ -29,6 +29,13 @@ std::uint32_t ReadBe24(const std::uint8_t* p) {
     return (static_cast<std::uint32_t>(p[0]) << 16) |
            (static_cast<std::uint32_t>(p[1]) << 8) |
            static_cast<std::uint32_t>(p[2]);
+}
+
+std::uint32_t ReadBe32(const std::uint8_t* p) {
+    return (static_cast<std::uint32_t>(p[0]) << 24) |
+           (static_cast<std::uint32_t>(p[1]) << 16) |
+           (static_cast<std::uint32_t>(p[2]) << 8) |
+           static_cast<std::uint32_t>(p[3]);
 }
 
 std::uint32_t KrakenCrc24(const std::uint8_t* data, std::size_t size) {
@@ -110,47 +117,20 @@ bool BuildKrakenHuffTable(const std::array<std::uint8_t, 256>& codeLengths, Krak
     return true;
 }
 
-bool ParseKrakenHuffTable(const std::uint8_t*& p, const std::uint8_t* end, KrakenHuffTable& table) {
-    if (p >= end) return false;
-    const std::uint8_t mode = *p++;
-    std::array<std::uint8_t, 256> codeLengths{};
-    if (mode == 0) {
-        if (end - p < 2) return false;
-        const std::uint8_t first = *p++;
-        const std::uint8_t last = *p++;
-        if (first > last) return false;
-        const std::size_t count = static_cast<std::size_t>(last - first) + 1;
-        const std::size_t packedBytes = (count + 1) / 2;
-        if (static_cast<std::size_t>(end - p) < packedBytes) return false;
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::uint8_t byte = p[i / 2];
-            codeLengths[first + i] = (i & 1u) == 0 ? static_cast<std::uint8_t>(byte >> 4) : static_cast<std::uint8_t>(byte & 0x0fu);
-        }
-        p += packedBytes;
-    } else if (mode == 1) {
-        if (p >= end) return false;
-        const std::size_t count = *p++;
-        if (count == 0 || static_cast<std::size_t>(end - p) < count * 2) return false;
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::uint8_t sym = *p++;
-            const std::uint8_t len = *p++;
-            if (len == 0 || codeLengths[sym] != 0) return false;
-            codeLengths[sym] = len;
-        }
-    } else if (mode == 2) {
-        if (p >= end) return false;
-        const std::uint8_t sym = *p++;
-        codeLengths[sym] = 1;
-    } else {
-        return false;
-    }
-    return BuildKrakenHuffTable(codeLengths, table);
-}
-
 class ForwardBitReader {
 public:
     ForwardBitReader(const std::uint8_t* start, const std::uint8_t* end)
         : cur_(start), end_(end) {}
+
+    bool ReadBits(unsigned count, std::uint32_t& out) {
+        Refill();
+        if (count == 0 || count > 24 || bits_ < count) return false;
+        out = static_cast<std::uint32_t>(buf_ >> (64 - count));
+        buf_ <<= count;
+        bits_ -= count;
+        bitsRead_ += count;
+        return true;
+    }
 
     bool DecodeSymbol(const KrakenHuffTable& table, std::uint8_t& out) {
         Refill();
@@ -161,7 +141,12 @@ public:
         out = table.symbols[peek];
         buf_ <<= len;
         bits_ -= len;
+        bitsRead_ += len;
         return true;
+    }
+
+    std::size_t BytesConsumed() const {
+        return (bitsRead_ + 7u) / 8u;
     }
 
     bool ValidEnd() const {
@@ -180,6 +165,7 @@ private:
     const std::uint8_t* end_;
     std::uint64_t buf_ = 0;
     unsigned bits_ = 0;
+    std::size_t bitsRead_ = 0;
 };
 
 class BackwardBitReader {
@@ -217,59 +203,82 @@ private:
     unsigned bits_ = 0;
 };
 
+bool ParseKrakenHuffTable(const std::uint8_t*& p, const std::uint8_t* end, KrakenHuffTable& table,
+                          bool& isSingleSymbol, std::uint8_t& singleSymbol) {
+    isSingleSymbol = false;
+    singleSymbol = 0;
+    const std::uint8_t* start = p;
+    ForwardBitReader reader(start, end);
+    std::uint32_t useNew = 0;
+    std::uint32_t golombMode = 0;
+    std::uint32_t numSyms = 0;
+    if (!reader.ReadBits(1, useNew) || useNew != 0) return false;
+    if (!reader.ReadBits(1, golombMode) || golombMode != 0) return false;
+    if (!reader.ReadBits(8, numSyms) || numSyms == 0) return false;
+
+    if (numSyms == 1) {
+        std::uint32_t sym = 0;
+        if (!reader.ReadBits(8, sym) || !reader.ValidEnd()) return false;
+        isSingleSymbol = true;
+        singleSymbol = static_cast<std::uint8_t>(sym);
+        p = end;
+        return true;
+    }
+
+    std::array<std::uint8_t, 256> codeLengths{};
+    for (std::uint32_t i = 0; i < numSyms; ++i) {
+        std::uint32_t sym = 0;
+        std::uint32_t len = 0;
+        if (!reader.ReadBits(8, sym) || !reader.ReadBits(4, len)) return false;
+        if (len == 0 || len > KrakenMaxHuffBits || codeLengths[sym] != 0) return false;
+        codeLengths[sym] = static_cast<std::uint8_t>(len);
+    }
+    const std::size_t consumed = reader.BytesConsumed();
+    if (consumed > static_cast<std::size_t>(end - start)) return false;
+    p = start + consumed;
+    return BuildKrakenHuffTable(codeLengths, table);
+}
+
 bool DecodeEntropyStream(const std::uint8_t*& p, const std::uint8_t* end, std::vector<std::uint8_t>& out,
                          std::size_t maxOutLen, unsigned depth = 0) {
     if (p >= end || depth > KrakenMaxMultiArrayDepth) return false;
     const std::uint8_t b0 = *p++;
     const unsigned type = (b0 >> 4) & 7u;
-    const bool longSize = (b0 & 0x80u) != 0;
-    std::size_t decodedLen = 0;
-    if (!longSize) {
-        if (p >= end) return false;
-        decodedLen = (static_cast<std::size_t>(b0 & 0x0fu) << 8) | *p++;
-    } else {
-        if (end - p < 2) return false;
-        decodedLen = (static_cast<std::size_t>(b0 & 0x0fu) << 16) |
-                     (static_cast<std::size_t>(p[0]) << 8) |
-                     static_cast<std::size_t>(p[1]);
-        p += 2;
-    }
-    if (decodedLen > maxOutLen) return false;
-    out.resize(decodedLen);
-
-    if (type == 0) {
-        if (static_cast<std::size_t>(end - p) < decodedLen) return false;
-        if (decodedLen != 0) std::memcpy(out.data(), p, decodedLen);
-        p += decodedLen;
-        return true;
-    }
-
-    if (type == 5) {
-        if (p >= end) return false;
-        const std::uint8_t fill = *p++;
-        std::fill(out.begin(), out.end(), fill);
-        return true;
-    }
+    const bool shortForm = (b0 & 0x80u) != 0;
 
     if (type == 1 || type == 2) {
+        std::size_t decodedLen = 0;
         std::size_t compLen = 0;
-        if (!longSize) {
+        if (shortForm) {
             if (end - p < 2) return false;
-            compLen = ReadBe16(p);
+            const std::uint32_t v = (static_cast<std::uint32_t>(b0 & 0x0fu) << 16) |
+                                    (static_cast<std::uint32_t>(p[0]) << 8) |
+                                    static_cast<std::uint32_t>(p[1]);
             p += 2;
+            decodedLen = static_cast<std::size_t>((v >> 10) & 0x3ffu) + 1u;
+            compLen = static_cast<std::size_t>(v & 0x3ffu);
         } else {
-            if (end - p < 3) return false;
-            compLen = ReadBe24(p);
-            p += 3;
+            if (end - p < 4) return false;
+            const std::uint32_t word = ReadBe32(p);
+            p += 4;
+            decodedLen = ((static_cast<std::size_t>(b0 & 0x0fu) << 14) |
+                          static_cast<std::size_t>((word >> 18) & 0x3fffu)) + 1u;
+            compLen = static_cast<std::size_t>(word & 0x3ffffu);
         }
-        if (static_cast<std::size_t>(end - p) < compLen) return false;
+        if (decodedLen > maxOutLen || static_cast<std::size_t>(end - p) < compLen) return false;
+        out.resize(decodedLen);
         const std::uint8_t* streamCur = p;
         const std::uint8_t* streamEnd = p + compLen;
         p += compLen;
-        if (decodedLen == 0) return streamCur == streamEnd;
 
         KrakenHuffTable table{};
-        if (!ParseKrakenHuffTable(streamCur, streamEnd, table)) return false;
+        bool isSingleSymbol = false;
+        std::uint8_t singleSymbol = 0;
+        if (!ParseKrakenHuffTable(streamCur, streamEnd, table, isSingleSymbol, singleSymbol)) return false;
+        if (isSingleSymbol) {
+            std::fill(out.begin(), out.end(), singleSymbol);
+            return true;
+        }
 
         if (type == 1) {
             ForwardBitReader reader(streamCur, streamEnd);
@@ -308,6 +317,34 @@ bool DecodeEntropyStream(const std::uint8_t*& p, const std::uint8_t* end, std::v
         return r0.ValidEnd() && r1.ValidEnd() && r2.ValidEnd();
     }
 
+    std::size_t decodedLen = 0;
+    if (shortForm) {
+        if (p >= end) return false;
+        decodedLen = (static_cast<std::size_t>(b0 & 0x0fu) << 8) | *p++;
+    } else {
+        if (end - p < 2) return false;
+        decodedLen = (static_cast<std::size_t>(b0 & 0x0fu) << 16) |
+                     (static_cast<std::size_t>(p[0]) << 8) |
+                     static_cast<std::size_t>(p[1]);
+        p += 2;
+    }
+    if (decodedLen > maxOutLen) return false;
+    out.resize(decodedLen);
+
+    if (type == 0) {
+        if (static_cast<std::size_t>(end - p) < decodedLen) return false;
+        if (decodedLen != 0) std::memcpy(out.data(), p, decodedLen);
+        p += decodedLen;
+        return true;
+    }
+
+    if (type == 5) {
+        if (p >= end) return false;
+        const std::uint8_t fill = *p++;
+        std::fill(out.begin(), out.end(), fill);
+        return true;
+    }
+
     if (type == 6) {
         if (p >= end) return false;
         const std::size_t count = *p++;
@@ -330,10 +367,12 @@ bool DecodeEntropyStream(const std::uint8_t*& p, const std::uint8_t* end, std::v
 bool ProcessKrakenLzRuns(unsigned litMode, const std::vector<std::uint8_t>& litBuf,
                          const std::vector<std::uint8_t>& cmdBuf, const std::vector<std::uint8_t>& offsBuf,
                          const std::uint8_t* extraCur, const std::uint8_t* extraEnd,
-                         std::uint8_t* dst, std::size_t dstPos, std::size_t quantumOutLen) {
+                         std::uint8_t* dst, std::size_t dstPos, std::size_t quantumOutLen,
+                         std::size_t historyFloor) {
     std::array<std::int64_t, 3> recent{-8, -8, -8};
     std::size_t out = dstPos;
     const std::size_t quantumEnd = dstPos + quantumOutLen;
+    const std::int64_t floorPos = static_cast<std::int64_t>(historyFloor);
     std::size_t litPos = 0;
     std::size_t offsPos = 0;
 
@@ -345,7 +384,7 @@ bool ProcessKrakenLzRuns(unsigned litMode, const std::vector<std::uint8_t>& litB
             const std::int64_t delta = recent[0];
             for (std::size_t i = 0; i < count; ++i) {
                 const std::int64_t ref = static_cast<std::int64_t>(out + i) + delta;
-                if (ref < 0) return false;
+                if (ref < floorPos) return false;
                 dst[out + i] = static_cast<std::uint8_t>(litBuf[litPos + i] + dst[static_cast<std::size_t>(ref)]);
             }
         }
@@ -354,7 +393,9 @@ bool ProcessKrakenLzRuns(unsigned litMode, const std::vector<std::uint8_t>& litB
         return true;
     };
 
-    for (const std::uint8_t cmd : cmdBuf) {
+    for (std::size_t cmdIdx = 0; cmdIdx < cmdBuf.size(); ++cmdIdx) {
+        if (out == quantumEnd) return false;
+        const std::uint8_t cmd = cmdBuf[cmdIdx];
         std::uint32_t litLen = cmd & 3u;
         if (litLen == 3u) {
             std::uint32_t extra = 0;
@@ -363,7 +404,10 @@ bool ProcessKrakenLzRuns(unsigned litMode, const std::vector<std::uint8_t>& litB
             litLen += extra;
         }
         if (!emitLiterals(litLen)) return false;
-        if (out == quantumEnd) break;
+        if (out == quantumEnd) {
+            if (cmdIdx + 1 != cmdBuf.size()) return false;
+            break;
+        }
 
         std::uint32_t matchLen = ((cmd >> 2) & 0x0fu) + 2u;
         if (((cmd >> 2) & 0x0fu) == 0x0fu) {
@@ -409,7 +453,7 @@ bool ProcessKrakenLzRuns(unsigned litMode, const std::vector<std::uint8_t>& litB
 
         if (matchLen > quantumEnd - out) return false;
         const std::int64_t matchStart = static_cast<std::int64_t>(out) + matchOffs;
-        if (matchStart < 0) return false;
+        if (matchStart < floorPos) return false;
         for (std::size_t i = 0; i < matchLen; ++i) {
             dst[out + i] = dst[static_cast<std::size_t>(matchStart) + i];
         }
@@ -422,42 +466,106 @@ bool ProcessKrakenLzRuns(unsigned litMode, const std::vector<std::uint8_t>& litB
     return out == quantumEnd && litPos == litBuf.size() && offsPos == offsBuf.size() && extraCur == extraEnd;
 }
 
-bool DecodeKrakenQuantum(const std::uint8_t* qSrc, std::size_t qSrcLen,
-                         std::uint8_t* dst, std::size_t dstPos, std::size_t quantumOutLen) {
-    if (qSrcLen == 0) return false;
-    const std::uint8_t* p = qSrc;
-    const std::uint8_t* end = qSrc + qSrcLen;
-    const std::uint8_t chunkType = *p++;
+bool DecodeKrakenEntropyOnly(const std::uint8_t* src, std::size_t srcLen,
+                             std::uint8_t* dst, std::size_t dstPos, std::size_t outLen) {
+    if (outLen == 0) return srcLen == 0;
+    if (!src || !dst || srcLen == 0) return false;
+    const std::uint8_t* p = src;
+    const std::uint8_t* end = src + srcLen;
+    std::vector<std::uint8_t> decoded;
+    if (!DecodeEntropyStream(p, end, decoded, outLen)) return false;
+    if (decoded.size() != outLen || p != end) return false;
+    std::memcpy(dst + dstPos, decoded.data(), outLen);
+    return true;
+}
 
-    if (chunkType == 2u) {
-        std::vector<std::uint8_t> decoded;
-        if (!DecodeEntropyStream(p, end, decoded, quantumOutLen)) return false;
-        if (decoded.size() != quantumOutLen || p != end) return false;
-        if (quantumOutLen != 0) std::memcpy(dst + dstPos, decoded.data(), quantumOutLen);
-        return true;
-    }
-
-    if (chunkType > 1u) return false;
-
+bool DecodeKrakenNewLz(unsigned litMode, const std::uint8_t* src, std::size_t srcLen,
+                       std::uint8_t* dst, std::size_t dstPos, std::size_t outLen,
+                       std::size_t historyFloor) {
+    if (outLen == 0) return srcLen == 0;
+    if (!src || !dst || srcLen == 0 || litMode > 1u || historyFloor > dstPos) return false;
+    const std::uint8_t* p = src;
+    const std::uint8_t* end = src + srcLen;
     std::vector<std::uint8_t> litBuf;
     std::vector<std::uint8_t> cmdBuf;
     std::vector<std::uint8_t> offsBuf;
-    if (!DecodeEntropyStream(p, end, litBuf, quantumOutLen)) return false;
-    if (!DecodeEntropyStream(p, end, cmdBuf, quantumOutLen)) return false;
-    if (!DecodeEntropyStream(p, end, offsBuf, quantumOutLen)) return false;
-    return ProcessKrakenLzRuns(chunkType, litBuf, cmdBuf, offsBuf, p, end, dst, dstPos, quantumOutLen);
+    if (!DecodeEntropyStream(p, end, litBuf, outLen)) return false;
+    if (!DecodeEntropyStream(p, end, cmdBuf, outLen)) return false;
+    if (!DecodeEntropyStream(p, end, offsBuf, outLen)) return false;
+    return ProcessKrakenLzRuns(litMode, litBuf, cmdBuf, offsBuf, p, end, dst, dstPos, outLen, historyFloor);
+}
+
+bool DecodeKrakenSubChunk(const std::uint8_t*& qCur, const std::uint8_t* qEnd,
+                          std::uint8_t* dst, std::size_t dstPos, std::size_t subOutLen,
+                          std::size_t historyFloor) {
+    if (qEnd - qCur < 3) return false;
+    const std::uint32_t subHdr = ReadBe24(qCur);
+    qCur += 3;
+    const std::uint32_t subSizeField = subHdr & 0x3ffffu;
+
+    if (subSizeField == 0x3ffffu) {
+        const std::uint32_t special = subHdr >> 18;
+        if (special == 1u) {
+            if (qCur >= qEnd) return false;
+            std::memset(dst + dstPos, *qCur++, subOutLen);
+            return true;
+        }
+        if (special == 0u) {
+            std::uint32_t dist = 0;
+            if (!ReadVarint(qCur, qEnd, dist) || dist == 0 || dist > dstPos - historyFloor) {
+                return false;
+            }
+            for (std::size_t i = 0; i < subOutLen; ++i) {
+                dst[dstPos + i] = dst[dstPos - dist + i];
+            }
+            return true;
+        }
+        return false;
+    }
+
+    const std::uint32_t subFlags = subHdr >> 18;
+    if ((subFlags >> 4) != 0) return false;
+    const std::size_t subCompSize = static_cast<std::size_t>(subSizeField) + 1u;
+    if (static_cast<std::size_t>(qEnd - qCur) < subCompSize) return false;
+    const std::uint8_t* subSrc = qCur;
+    qCur += subCompSize;
+
+    const bool subStored = (subFlags & 0x8u) != 0 || (subFlags == 0u && subCompSize == subOutLen);
+    if (subStored) {
+        if (subCompSize != subOutLen) return false;
+        std::memcpy(dst + dstPos, subSrc, subOutLen);
+        return true;
+    }
+    if (subFlags == 0u && subCompSize == 1u) {
+        std::memset(dst + dstPos, subSrc[0], subOutLen);
+        return true;
+    }
+
+    const unsigned subMode = subFlags & 0x3u;
+    const bool subRestart = (subFlags & 0x4u) != 0;
+    const std::size_t subHistoryFloor = subRestart ? dstPos : historyFloor;
+    if (subMode == 2u) {
+        return DecodeKrakenEntropyOnly(subSrc, subCompSize, dst, dstPos, subOutLen);
+    }
+    if (subMode <= 1u) {
+        return DecodeKrakenNewLz(subMode, subSrc, subCompSize, dst, dstPos, subOutLen, subHistoryFloor);
+    }
+    return false;
 }
 
 KrakenStatus KrakenDecompress(const std::uint8_t* src, std::size_t srcLen,
-                              std::uint8_t* dst, std::size_t dstLen) {
+                              std::uint8_t* dst, std::size_t dstPos, std::size_t dstLen,
+                              std::size_t historyFloor) {
     if (dstLen == 0) return srcLen == 0 ? KrakenStatus::Ok : KrakenStatus::InvalidStream;
-    if (!src || !dst || srcLen < 2 || dstLen > KrakenBlockSize) return KrakenStatus::InvalidStream;
+    if (!src || !dst || srcLen < 2 || dstLen > KrakenBlockSize || historyFloor > dstPos) {
+        return KrakenStatus::InvalidStream;
+    }
 
     const std::uint8_t* p = src;
     const std::uint8_t* end = src + srcLen;
-    std::size_t dstPos = 0;
+    const std::size_t dstEnd = dstPos + dstLen;
 
-    while (dstPos < dstLen) {
+    while (dstPos < dstEnd) {
         if (end - p < 2) return KrakenStatus::InvalidStream;
         const std::uint8_t b0 = *p++;
         const std::uint8_t b1 = *p++;
@@ -465,9 +573,10 @@ KrakenStatus KrakenDecompress(const std::uint8_t* src, std::size_t srcLen,
             return KrakenStatus::InvalidStream;
         }
         const bool uncompressedBlock = (b0 & 0x20u) != 0;
+        if ((b0 & 0x40u) != 0) historyFloor = dstPos;
         const std::uint8_t decoderType = b1 & 0x7fu;
         const bool useChecksums = (b1 & 0x80u) != 0;
-        const std::size_t blockOutLen = std::min(KrakenBlockSize, dstLen - dstPos);
+        const std::size_t blockOutLen = std::min(KrakenBlockSize, dstEnd - dstPos);
 
         if (uncompressedBlock) {
             if (static_cast<std::size_t>(end - p) < blockOutLen) return KrakenStatus::InvalidStream;
@@ -479,59 +588,72 @@ KrakenStatus KrakenDecompress(const std::uint8_t* src, std::size_t srcLen,
 
         if (decoderType != 6u) return KrakenStatus::UnsupportedCodec;
 
-        const std::size_t blockEnd = dstPos + blockOutLen;
-        while (dstPos < blockEnd) {
-            const std::size_t quantumOutLen = std::min(KrakenQuantumSize, blockEnd - dstPos);
+        const std::size_t quantumOutLen = blockOutLen;
+        if (end - p < 3) return KrakenStatus::InvalidStream;
+        const std::uint32_t v = ReadBe24(p);
+        p += 3;
+        const std::uint32_t sizeField = v & 0x3ffffu;
+
+        if (sizeField == 0x3ffffu) {
+            const std::uint32_t special = v >> 18;
+            if (special == 1u) {
+                if (p >= end) return KrakenStatus::InvalidStream;
+                std::memset(dst + dstPos, *p++, quantumOutLen);
+                dstPos += quantumOutLen;
+                continue;
+            }
+            if (special == 0u) {
+                std::uint32_t dist = 0;
+                if (!ReadVarint(p, end, dist) || dist == 0 || dist > dstPos - historyFloor) {
+                    return KrakenStatus::InvalidStream;
+                }
+                for (std::size_t i = 0; i < quantumOutLen; ++i) {
+                    dst[dstPos + i] = dst[dstPos - dist + i];
+                }
+                dstPos += quantumOutLen;
+                continue;
+            }
+            return KrakenStatus::InvalidStream;
+        }
+
+        if ((v >> 20) != 0) return KrakenStatus::InvalidStream;
+        const std::size_t compSize = static_cast<std::size_t>(sizeField) + 1u;
+        std::uint32_t expectedCrc = 0;
+        if (useChecksums) {
             if (end - p < 3) return KrakenStatus::InvalidStream;
-            const std::uint32_t v = ReadBe24(p);
+            expectedCrc = ReadBe24(p);
             p += 3;
-            const std::uint32_t sizeField = v & 0x3ffffu;
+        }
+        if (static_cast<std::size_t>(end - p) < compSize) return KrakenStatus::InvalidStream;
+        if (useChecksums && KrakenCrc24(p, compSize) != expectedCrc) {
+            return KrakenStatus::InvalidStream;
+        }
 
-            if (sizeField == 0x3ffffu) {
-                const std::uint32_t special = v >> 18;
-                if (special == 1u) {
-                    if (p >= end) return KrakenStatus::InvalidStream;
-                    std::memset(dst + dstPos, *p++, quantumOutLen);
-                    dstPos += quantumOutLen;
-                    continue;
-                }
-                if (special == 0u) {
-                    std::uint32_t dist = 0;
-                    if (!ReadVarint(p, end, dist) || dist == 0 || dist > dstPos) {
-                        return KrakenStatus::InvalidStream;
-                    }
-                    for (std::size_t i = 0; i < quantumOutLen; ++i) {
-                        dst[dstPos + i] = dst[dstPos - dist + i];
-                    }
-                    dstPos += quantumOutLen;
-                    continue;
-                }
-                return KrakenStatus::InvalidStream;
-            }
-
-            if ((v >> 20) != 0) return KrakenStatus::InvalidStream;
-            const std::size_t compSize = static_cast<std::size_t>(sizeField) + 1u;
-            std::uint32_t expectedCrc = 0;
-            if (useChecksums) {
-                if (end - p < 3) return KrakenStatus::InvalidStream;
-                expectedCrc = ReadBe24(p);
-                p += 3;
-            }
-            if (static_cast<std::size_t>(end - p) < compSize) return KrakenStatus::InvalidStream;
-            if (useChecksums && KrakenCrc24(p, compSize) != expectedCrc) {
-                return KrakenStatus::InvalidStream;
-            }
-
-            if (compSize == quantumOutLen) {
-                std::memcpy(dst + dstPos, p, quantumOutLen);
-            } else if (compSize == 1u) {
-                std::memset(dst + dstPos, p[0], quantumOutLen);
-            } else if (!DecodeKrakenQuantum(p, compSize, dst, dstPos, quantumOutLen)) {
-                return KrakenStatus::InvalidStream;
-            }
+        if (compSize == quantumOutLen) {
+            std::memcpy(dst + dstPos, p, quantumOutLen);
             p += compSize;
             dstPos += quantumOutLen;
+            continue;
         }
+        if (compSize == 1u) {
+            std::memset(dst + dstPos, p[0], quantumOutLen);
+            p += compSize;
+            dstPos += quantumOutLen;
+            continue;
+        }
+
+        const std::uint8_t* qCur = p;
+        const std::uint8_t* qEnd = p + compSize;
+        p += compSize;
+        const std::size_t quantumEnd = dstPos + quantumOutLen;
+        while (dstPos < quantumEnd) {
+            const std::size_t subOutLen = std::min(KrakenSubChunkSize, quantumEnd - dstPos);
+            if (!DecodeKrakenSubChunk(qCur, qEnd, dst, dstPos, subOutLen, historyFloor)) {
+                return KrakenStatus::InvalidStream;
+            }
+            dstPos += subOutLen;
+        }
+        if (qCur != qEnd) return KrakenStatus::InvalidStream;
     }
 
     return p == end ? KrakenStatus::Ok : KrakenStatus::InvalidStream;

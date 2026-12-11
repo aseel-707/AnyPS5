@@ -101,17 +101,35 @@ struct BlockCommand {
 
 static_assert(sizeof(BlockCommand) == 48);
 
-int DecodeHalf(const std::uint8_t* encoded, std::size_t encodedLen,
-               std::uint8_t* decoded, std::size_t decodedLen, bool stored) {
-    if (stored) {
-        if (encodedLen != decodedLen) return InvalidTable;
-        if (decodedLen != 0) std::memcpy(decoded, encoded, decodedLen);
-        return 0;
-    }
+int DecodeStoredHalf(const std::uint8_t* encoded, std::size_t encodedLen,
+                     std::uint8_t* decoded, std::size_t dstPos, std::size_t decodedLen) {
+    if (encodedLen != decodedLen) return InvalidTable;
+    if (decodedLen != 0) std::memcpy(decoded + dstPos, encoded, decodedLen);
+    return 0;
+}
+
+int DecodeFramedHalf(const std::uint8_t* encoded, std::size_t encodedLen,
+                     std::uint8_t* decoded, std::size_t dstPos, std::size_t decodedLen) {
     if (encodedLen == 0 || encodedLen > HalfBlock) return InvalidTable;
-    const KrakenStatus status = KrakenDecompress(encoded, encodedLen, decoded, decodedLen);
+    const KrakenStatus status = KrakenDecompress(encoded, encodedLen, decoded, dstPos, decodedLen, 0);
     if (status == KrakenStatus::Ok) return 0;
     if (status == KrakenStatus::UnsupportedCodec) return UnsupportedFormat;
+    return InvalidTable;
+}
+
+int DecodeV3CompressedHalf(const std::uint8_t* encoded, std::size_t encodedLen,
+                           std::uint8_t* decoded, std::size_t dstPos, std::size_t decodedLen,
+                           unsigned flags) {
+    if (encodedLen == 0 || encodedLen > HalfBlock) return InvalidTable;
+    const unsigned mode = flags & 0x3u;
+    const bool restart = (flags & 0x4u) != 0;
+    const std::size_t historyFloor = restart ? dstPos : 0;
+    if (mode == 2u) {
+        return DecodeKrakenEntropyOnly(encoded, encodedLen, decoded, dstPos, decodedLen) ? 0 : InvalidTable;
+    }
+    if (mode <= 1u) {
+        return DecodeKrakenNewLz(mode, encoded, encodedLen, decoded, dstPos, decodedLen, historyFloor) ? 0 : InvalidTable;
+    }
     return InvalidTable;
 }
 
@@ -134,16 +152,20 @@ int DecodeBlock(const void* source, void* destination, const BlockCommand& block
     bool hasSecond = false;
     bool firstStored = false;
     bool secondStored = false;
+    unsigned firstFlags = 0;
+    unsigned secondFlags = 0;
 
     if (block.Version3()) {
         if (((block.first >> 44) & 0xf) != 0) return UnsupportedLayout;
         firstEncoded = ((block.second >> 44) & 0x1ffff) + 1;
         if (firstEncoded > block.encodedSize) return InvalidTable;
         secondEncoded = block.encodedSize - firstEncoded;
-        firstStored = (block.first & (1ULL << 51)) != 0;
+        firstFlags = static_cast<unsigned>((block.first >> 48) & 0xfu);
+        secondFlags = static_cast<unsigned>((block.first >> 52) & 0xfu);
+        firstStored = (firstFlags & 0x8u) != 0;
         firstLogical = std::min(length, HalfBlock);
         hasSecond = length > HalfBlock;
-        secondStored = !hasSecond || (block.first & (1ULL << 55)) != 0;
+        secondStored = !hasSecond || (secondFlags & 0x8u) != 0;
         secondLogical = hasSecond ? length - HalfBlock : 0;
         if (firstStored && firstEncoded != firstLogical) return InvalidTable;
         if (!hasSecond && secondEncoded != 0) return InvalidTable;
@@ -165,15 +187,26 @@ int DecodeBlock(const void* source, void* destination, const BlockCommand& block
     if (!CopyIn(encodedBytes.data(), source, encodedBytes.size())) return InvalidArgument;
 
     decodedBytes.resize(static_cast<std::size_t>(length));
-    if (const int code = DecodeHalf(encodedBytes.data(), static_cast<std::size_t>(firstEncoded),
-                                    decodedBytes.data(), static_cast<std::size_t>(firstLogical), firstStored); code != 0) {
-        return code;
-    }
+    const int firstCode = firstStored
+        ? DecodeStoredHalf(encodedBytes.data(), static_cast<std::size_t>(firstEncoded),
+                           decodedBytes.data(), 0, static_cast<std::size_t>(firstLogical))
+        : (block.Version3()
+            ? DecodeV3CompressedHalf(encodedBytes.data(), static_cast<std::size_t>(firstEncoded),
+                                     decodedBytes.data(), 0, static_cast<std::size_t>(firstLogical), firstFlags)
+            : DecodeFramedHalf(encodedBytes.data(), static_cast<std::size_t>(firstEncoded),
+                               decodedBytes.data(), 0, static_cast<std::size_t>(firstLogical)));
+    if (firstCode != 0) return firstCode;
+
     if (hasSecond) {
-        if (const int code = DecodeHalf(encodedBytes.data() + firstEncoded, static_cast<std::size_t>(secondEncoded),
-                                        decodedBytes.data() + HalfBlock, static_cast<std::size_t>(secondLogical), secondStored); code != 0) {
-            return code;
-        }
+        const int secondCode = secondStored
+            ? DecodeStoredHalf(encodedBytes.data() + firstEncoded, static_cast<std::size_t>(secondEncoded),
+                               decodedBytes.data(), static_cast<std::size_t>(HalfBlock), static_cast<std::size_t>(secondLogical))
+            : (block.Version3()
+                ? DecodeV3CompressedHalf(encodedBytes.data() + firstEncoded, static_cast<std::size_t>(secondEncoded),
+                                         decodedBytes.data(), static_cast<std::size_t>(HalfBlock), static_cast<std::size_t>(secondLogical), secondFlags)
+                : DecodeFramedHalf(encodedBytes.data() + firstEncoded, static_cast<std::size_t>(secondEncoded),
+                                   decodedBytes.data(), static_cast<std::size_t>(HalfBlock), static_cast<std::size_t>(secondLogical)));
+        if (secondCode != 0) return secondCode;
     }
 
     if (!CopyOut(work, decodedBytes.data(), decodedBytes.size())) return InvalidArgument;
