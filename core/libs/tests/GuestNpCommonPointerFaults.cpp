@@ -58,6 +58,7 @@ std::size_t PageSize() {
 
 struct GuardRegion {
     std::uint8_t* base = nullptr;
+    std::uint8_t* unmapped = nullptr;
     std::size_t pageSize = 0;
 
     GuardRegion() : pageSize(PageSize()) {
@@ -67,27 +68,35 @@ struct GuardRegion {
         DWORD previous = 0;
         Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0, "Windows guard page");
         Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_READONLY, &previous) != 0, "Windows read-only page");
+        unmapped = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE, PAGE_NOACCESS));
+        Require(unmapped != nullptr, "Windows reserve-only unmapped page");
 #else
-        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, pageSize * 5, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         Require(mapped != MAP_FAILED, "POSIX mmap");
         base = static_cast<std::uint8_t*>(mapped);
         Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0, "POSIX guard page");
         Require(mprotect(base + pageSize * 2, pageSize, PROT_READ) == 0, "POSIX read-only page");
+        Require(mprotect(base + pageSize * 4, pageSize, PROT_NONE) == 0, "POSIX sentinel page");
+        Require(munmap(base + pageSize * 3, pageSize) == 0, "POSIX unmapped page");
+        unmapped = base + pageSize * 3;
 #endif
     }
 
     ~GuardRegion() {
-        if (base == nullptr) return;
 #ifdef _WIN32
-        VirtualFree(base, 0, MEM_RELEASE);
+        if (unmapped != nullptr) VirtualFree(unmapped, 0, MEM_RELEASE);
+        if (base != nullptr) VirtualFree(base, 0, MEM_RELEASE);
 #else
-        munmap(base, pageSize * 3);
+        if (base != nullptr) {
+            munmap(base, pageSize * 3);
+            munmap(base + pageSize * 4, pageSize);
+        }
 #endif
     }
 
     template <typename T>
     T* Unmapped() const {
-        return reinterpret_cast<T*>(base + pageSize);
+        return reinterpret_cast<T*>(unmapped);
     }
 
     template <typename T>
@@ -194,6 +203,76 @@ void TestHeapAndAllocatorFaults(const GuardRegion& region) {
     NpAllocatorEx readOnlyAllocEx{readOnlyAlloc, 0};
     Require(Faults([&] { _ZN3sce2np6ObjectnwEmR16SceNpAllocatorEx(16, &readOnlyAllocEx); }), "Object new into read-only buffer faults");
     Require(tracker.live == 0 && tracker.allocations == 3 && tracker.releases == 3, "Object new releases read-only buffer without leaking");
+
+    TrackingAllocator validTracker{};
+    NpAllocator validAlloc{TrackAllocate, TrackReallocate, TrackRelease, &validTracker};
+    std::array<char, 1200> longText{};
+    for (std::size_t i = 0; i + 1 < longText.size(); ++i) longText[i] = static_cast<char>('a' + (i % 26));
+    longText.back() = '\0';
+    char* dupLong = _sceNpAllocatorStrdup(&validAlloc, longText.data());
+    Require(dupLong != nullptr && std::strcmp(dupLong, longText.data()) == 0, "strdup copies multi-chunk string accurately");
+    _sceNpAllocatorFree(&validAlloc, dupLong);
+    char* dupEmpty = _sceNpAllocatorStrndup(&validAlloc, "", 8);
+    Require(dupEmpty != nullptr && dupEmpty[0] == '\0', "strndup copies empty string accurately");
+    _sceNpAllocatorFree(&validAlloc, dupEmpty);
+    Require(validTracker.live == 0, "valid strdup/strndup allocations freed cleanly");
+}
+
+struct SkipTestReader {
+    const void* const* vtable;
+    std::size_t remaining;
+};
+
+struct SkipTestCtx {
+    const void* const* vtable;
+    std::int64_t* targetCounter;
+    std::int64_t delta;
+    bool applied;
+};
+
+int APS5_VABI SkipTestRead(NpStreamReader* self, void*, void* out, std::size_t size, std::size_t* read) {
+    auto* reader = reinterpret_cast<SkipTestReader*>(self);
+    const std::size_t take = reader->remaining < size ? reader->remaining : size;
+    if (take > 0) std::memset(out, 0x5A, take);
+    reader->remaining -= take;
+    *read = take;
+    return 0;
+}
+
+int APS5_VABI SkipTestNotify(NpStreamCtx* self, const void*, std::size_t size) {
+    auto* ctx = reinterpret_cast<SkipTestCtx*>(self);
+    if (!ctx->applied && size > 0 && ctx->targetCounter != nullptr) {
+        *ctx->targetCounter += ctx->delta;
+        ctx->applied = true;
+    }
+    return 0;
+}
+
+void TestStreamSkipSemantics(const GuardRegion& region) {
+    const void* readerVtable[3] = {nullptr, nullptr, reinterpret_cast<const void*>(&SkipTestRead)};
+    const void* ctxVtable[3] = {nullptr, nullptr, reinterpret_cast<const void*>(&SkipTestNotify)};
+
+    SkipTestReader zeroReader{readerVtable, 4};
+    Require(_ZN3sce2np12StreamReader8SkipDataEPNS0_6HandleElPl(
+                reinterpret_cast<NpStreamReader*>(&zeroReader), nullptr, 0, region.ReadOnly<std::int64_t>()) == 0,
+        "SkipData zero size succeeds with read-only counter");
+    Require(zeroReader.remaining == 4, "SkipData zero size does not read stream");
+
+    std::int64_t skippedAll = 0;
+    SkipTestReader allReader{readerVtable, 1};
+    SkipTestCtx allCtx{ctxVtable, &skippedAll, 10, false};
+    Require(_ZN3sce2np12StreamReader7SkipAllEPNS0_6HandleEPNS0_9StreamCtxEPl(
+                reinterpret_cast<NpStreamReader*>(&allReader), nullptr, reinterpret_cast<NpStreamCtx*>(&allCtx), &skippedAll) == 0,
+        "SkipAll with callback counter update succeeds");
+    Require(skippedAll == 11, "SkipAll preserves synchronous callback counter update");
+
+    std::int64_t skippedData = 0;
+    SkipTestReader dataReader{readerVtable, 3};
+    SkipTestCtx dataCtx{ctxVtable, &skippedData, 10, false};
+    Require(_ZN3sce2np12StreamReader8SkipDataEPNS0_6HandleEPNS0_9StreamCtxElPl(
+                reinterpret_cast<NpStreamReader*>(&dataReader), nullptr, reinterpret_cast<NpStreamCtx*>(&dataCtx), 3, &skippedData) == 0,
+        "SkipData with callback counter update succeeds");
+    Require(skippedData == 13, "SkipData preserves synchronous callback counter update");
 }
 
 void TestTimeAndCalloutFaults(const GuardRegion& region) {
@@ -309,6 +388,7 @@ int main() {
     TestTimeAndCalloutFaults(region);
     TestSyncObjectFaults(region);
     TestValueObjectAndStringsFaults(region);
+    TestStreamSkipSemantics(region);
     std::puts("NP common pointer fault tests passed");
     return 0;
 }

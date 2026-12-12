@@ -149,11 +149,29 @@ bool GuestTextLength(const char* text, std::size_t maximum, std::size_t& length)
     return true;
 }
 
+bool CopyGuestStringWithTerminator(char* destination, const char* source, std::size_t length) {
+    if (!Writable(destination, length + 1)) return false;
+    std::array<char, 512> chunk{};
+    std::size_t offset = 0;
+    while (offset < length) {
+        const std::size_t remaining = length - offset;
+        const std::size_t count = std::min(remaining, chunk.size() - 1);
+        if (!CopyIn(chunk.data(), source + offset, count)) return false;
+        if (count == remaining) {
+            chunk[count] = '\0';
+            return CopyOut(destination + offset, chunk.data(), count + 1);
+        }
+        if (!CopyOut(destination + offset, chunk.data(), count)) return false;
+        offset += count;
+    }
+    const char terminator = '\0';
+    return CopyOut(destination, &terminator, 1);
+}
+
 char* DuplicateGuestText(NpAllocatorEx* allocator, const char* text, std::size_t length) {
     auto* copy = static_cast<char*>(_sceNpAllocatorExMalloc(allocator, length + 1));
     if (copy == nullptr) return nullptr;
-    const char terminator = '\0';
-    if (!Writable(copy, length + 1) || !CopyIn(copy, text, length) || !CopyOut(copy + length, &terminator, 1)) {
+    if (!CopyGuestStringWithTerminator(copy, text, length)) {
         _sceNpAllocatorExFree(allocator, copy);
         return nullptr;
     }
@@ -392,8 +410,9 @@ std::uint64_t AlignKernelMemory(std::uint64_t size) {
 
 int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name, void** mappedAddress = nullptr) {
     RequireGuestWritable(memory, sizeof(*memory), __func__);
-    NpKernelMemory local{};
+    auto local = LoadGuestOrFault<NpKernelMemory>(memory, __func__);
     local.size = size;
+    local.reserved = 0;
     const int result = sceKernelMapNamedFlexibleMemory(&local.address, size, NP_KERNEL_MEMORY_PROTECTION, 0, name);
     if (result < 0) return result;
     if (!CopyOut(memory, &local, sizeof(local))) {
@@ -404,10 +423,14 @@ int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name
     return result;
 }
 
+void UnmapKernelMemory(void* address, std::uint64_t size) {
+    if (address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), size);
+}
+
 void UnmapKernelMemory(NpKernelMemory* memory) {
     auto local = LoadGuestOrFault<NpKernelMemory>(memory, __func__);
     RequireGuestWritable(memory, sizeof(*memory), __func__);
-    if (local.address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(local.address), local.size);
+    UnmapKernelMemory(local.address, local.size);
     local.address = nullptr;
     StoreGuestOrFault(memory, &local, sizeof(local), __func__);
 }
@@ -441,7 +464,14 @@ int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
     void* mapped = nullptr;
     int result = MapKernelMemory(memoryPtr, alignedSize, name, &mapped);
     if (result < 0) return result;
-    result = InitHeap(heapPtr, mapped, alignedSize, name);
+    try {
+        result = InitHeap(heapPtr, mapped, alignedSize, name);
+    } catch (...) {
+        UnmapKernelMemory(mapped, alignedSize);
+        const NpMemoryHeap empty{};
+        CopyOut(heap, &empty, sizeof(empty));
+        throw;
+    }
     if (result >= 0) return result;
     UnmapKernelMemory(memoryPtr);
     const NpMemoryHeap empty{};
@@ -586,8 +616,7 @@ int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std
 }
 
 int SkipAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t* skipped) {
-    std::int64_t totalSkipped = 0;
-    if (skipped != nullptr && (!CopyIn(&totalSkipped, skipped, sizeof(totalSkipped)) || !Writable(skipped, sizeof(*skipped)))) {
+    if (skipped != nullptr && (!Readable(skipped, sizeof(*skipped)) || !Writable(skipped, sizeof(*skipped)))) {
         return NP_ERROR_INVALID_ARGUMENT;
     }
     std::uint8_t buffer[NP_STREAM_CHUNK]{};
@@ -597,8 +626,10 @@ int SkipAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t* 
         if (result >= 0 && got > sizeof(buffer)) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
         if (result >= 0) result = StreamNotify(ctx, buffer, got);
         if (skipped != nullptr) {
-            totalSkipped += static_cast<std::int64_t>(got);
-            if (!CopyOut(skipped, &totalSkipped, sizeof(totalSkipped))) return NP_ERROR_INVALID_ARGUMENT;
+            std::int64_t currentSkipped = 0;
+            if (!CopyIn(&currentSkipped, skipped, sizeof(currentSkipped))) return NP_ERROR_INVALID_ARGUMENT;
+            currentSkipped += static_cast<std::int64_t>(got);
+            if (!CopyOut(skipped, &currentSkipped, sizeof(currentSkipped))) return NP_ERROR_INVALID_ARGUMENT;
         }
         if (result < 0) return result;
         if (got == 0) return 0;
@@ -624,8 +655,8 @@ int ReadData(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, st
 }
 
 int SkipData(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t size, std::int64_t* skipped) {
-    std::int64_t totalSkipped = 0;
-    if (skipped != nullptr && (!CopyIn(&totalSkipped, skipped, sizeof(totalSkipped)) || !Writable(skipped, sizeof(*skipped)))) {
+    if (size < 1) return 0;
+    if (skipped != nullptr && (!Readable(skipped, sizeof(*skipped)) || !Writable(skipped, sizeof(*skipped)))) {
         return NP_ERROR_INVALID_ARGUMENT;
     }
     std::uint8_t buffer[NP_STREAM_CHUNK]{};
@@ -634,8 +665,10 @@ int SkipData(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t 
         std::size_t done = 0;
         result = ReadData(self, handle, ctx, buffer, std::min(static_cast<std::size_t>(size), sizeof(buffer)), &done);
         if (skipped != nullptr) {
-            totalSkipped += static_cast<std::int64_t>(done);
-            if (!CopyOut(skipped, &totalSkipped, sizeof(totalSkipped))) return NP_ERROR_INVALID_ARGUMENT;
+            std::int64_t currentSkipped = 0;
+            if (!CopyIn(&currentSkipped, skipped, sizeof(currentSkipped))) return NP_ERROR_INVALID_ARGUMENT;
+            currentSkipped += static_cast<std::int64_t>(done);
+            if (!CopyOut(skipped, &currentSkipped, sizeof(currentSkipped))) return NP_ERROR_INVALID_ARGUMENT;
         }
         size -= static_cast<std::int64_t>(done);
         if (result < 0) return result;
@@ -1162,8 +1195,7 @@ char* APS5_VABI _sceNpHeapStrdup(NpHeap* heap, const char* text) {
     if (!GuestTextLength(text, SIZE_MAX - 1, length)) return nullptr;
     auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(local.mspace, length + 1));
     if (copy == nullptr) return nullptr;
-    const char terminator = '\0';
-    if (!Writable(copy, length + 1) || !CopyIn(copy, text, length) || !CopyOut(copy + length, &terminator, 1)) {
+    if (!CopyGuestStringWithTerminator(copy, text, length)) {
         sceLibcMspaceFree_nid_postfix(local.mspace, copy);
         return nullptr;
     }
@@ -1177,8 +1209,7 @@ char* APS5_VABI _sceNpHeapStrndup(NpHeap* heap, const char* text, std::size_t ma
     if (!GuestTextLength(text, std::min(maxLength, SIZE_MAX - 1), length)) return nullptr;
     auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(local.mspace, length + 1));
     if (copy == nullptr) return nullptr;
-    const char terminator = '\0';
-    if (!Writable(copy, length + 1) || !CopyIn(copy, text, length) || !CopyOut(copy + length, &terminator, 1)) {
+    if (!CopyGuestStringWithTerminator(copy, text, length)) {
         sceLibcMspaceFree_nid_postfix(local.mspace, copy);
         return nullptr;
     }
@@ -1210,8 +1241,7 @@ char* APS5_VABI _sceNpAllocatorStrdup(NpAllocator* allocator, const char* text) 
     if (!GuestTextLength(text, SIZE_MAX - 1, length)) return nullptr;
     auto* copy = static_cast<char*>(callbacks.allocate(length + 1, callbacks.context));
     if (copy == nullptr) return nullptr;
-    const char terminator = '\0';
-    if (!Writable(copy, length + 1) || !CopyIn(copy, text, length) || !CopyOut(copy + length, &terminator, 1)) {
+    if (!CopyGuestStringWithTerminator(copy, text, length)) {
         if (callbacks.release != nullptr) callbacks.release(copy, callbacks.context);
         return nullptr;
     }
@@ -1225,8 +1255,7 @@ char* APS5_VABI _sceNpAllocatorStrndup(NpAllocator* allocator, const char* text,
     if (!GuestTextLength(text, std::min(maxLength, SIZE_MAX - 1), length)) return nullptr;
     auto* copy = static_cast<char*>(callbacks.allocate(length + 1, callbacks.context));
     if (copy == nullptr) return nullptr;
-    const char terminator = '\0';
-    if (!Writable(copy, length + 1) || !CopyIn(copy, text, length) || !CopyOut(copy + length, &terminator, 1)) {
+    if (!CopyGuestStringWithTerminator(copy, text, length)) {
         if (callbacks.release != nullptr) callbacks.release(copy, callbacks.context);
         return nullptr;
     }
@@ -1578,8 +1607,8 @@ static void* APS5_VABI CalloutThread(void* arg) {
 
 int APS5_VABI sceNpCalloutInitCtx(NpCalloutContext* context, const char* name, std::size_t stackSize, int priority,
     KernelCpumask affinity) {
-    const auto existing = LoadGuestOrFault<NpCalloutContext>(context, __func__);
-    if (existing.initialized > 0) return NP_ERROR_ALREADY_INITIALIZED;
+    const int existingInitialized = LoadGuestOrFault<int>(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), __func__);
+    if (existingInitialized > 0) return NP_ERROR_ALREADY_INITIALIZED;
     RequireGuestWritable(context, sizeof(*context), __func__);
     auto* mutexPtr = GuestFieldPtr<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
     auto* condPtr = GuestFieldPtr<PthreadCond>(context, offsetof(NpCalloutContext, cond));
@@ -1594,8 +1623,26 @@ int APS5_VABI sceNpCalloutInitCtx(NpCalloutContext* context, const char* name, s
     if (result >= 0) {
         result = sceNpCreateThread(threadPtr, CalloutThread, context, priority, stackSize, affinity, name);
         if (result >= 0) {
-            const int initialized = 1;
-            StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
+            Pthread thread = nullptr;
+            CopyIn(&thread, threadPtr, sizeof(thread));
+            try {
+                const int initialized = 1;
+                StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
+            } catch (...) {
+                const int stop = 1;
+                bool signaled = false;
+                if (sceNpMutexLock(mutexPtr) == 0) {
+                    MutexUnlockGuard unlock(mutexPtr);
+                    signaled = CopyOut(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, stopping)), &stop, sizeof(stop));
+                    if (signaled) sceNpCondSignal(condPtr);
+                }
+                if (signaled && thread != nullptr) {
+                    sceNpJoinThread(thread, nullptr);
+                    sceNpCondDestroy(condPtr);
+                    sceNpMutexDestroy(mutexPtr);
+                }
+                throw;
+            }
             return 0;
         }
         sceNpCondDestroy(condPtr);
@@ -1605,28 +1652,31 @@ int APS5_VABI sceNpCalloutInitCtx(NpCalloutContext* context, const char* name, s
 }
 
 void APS5_VABI sceNpCalloutTermCtx(NpCalloutContext* context) {
-    const auto local = LoadGuestOrFault<NpCalloutContext>(context, __func__);
-    if (local.initialized == 0) return;
+    const int currentInitialized = LoadGuestOrFault<int>(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), __func__);
+    if (currentInitialized == 0) return;
     RequireGuestWritable(context, sizeof(*context), __func__);
+    const auto thread = LoadGuestOrFault<Pthread>(GuestFieldPtr<Pthread>(context, offsetof(NpCalloutContext, thread)), __func__);
     auto* mutexPtr = GuestFieldPtr<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
     auto* condPtr = GuestFieldPtr<PthreadCond>(context, offsetof(NpCalloutContext, cond));
     const int initialized = 0;
-    if (scePthreadEqual(scePthreadSelf(), local.thread) != 0) {
+    if (scePthreadEqual(scePthreadSelf(), thread) != 0) {
         sceNpMutexLock(mutexPtr);
         sceNpMutexUnlock(mutexPtr);
         sceNpCondDestroy(condPtr);
         sceNpMutexDestroy(mutexPtr);
-        scePthreadDetach(local.thread);
+        scePthreadDetach(thread);
         StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
         calloutContextEnded = true;
         return;
     }
     sceNpMutexLock(mutexPtr);
-    const int stopping = 1;
-    StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, stopping)), &stopping, sizeof(stopping), __func__);
-    sceNpCondSignal(condPtr);
-    sceNpMutexUnlock(mutexPtr);
-    sceNpJoinThread(local.thread, nullptr);
+    {
+        MutexUnlockGuard unlock(mutexPtr);
+        const int stopping = 1;
+        StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, stopping)), &stopping, sizeof(stopping), __func__);
+        sceNpCondSignal(condPtr);
+    }
+    sceNpJoinThread(thread, nullptr);
     sceNpCondDestroy(condPtr);
     sceNpMutexDestroy(mutexPtr);
     StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
@@ -1634,8 +1684,8 @@ void APS5_VABI sceNpCalloutTermCtx(NpCalloutContext* context) {
 
 int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* callout, std::uint64_t usec,
     void (APS5_VABI *handler)(void* arg), void* arg) {
-    const auto localCtx = LoadGuestOrFault<NpCalloutContext>(context, __func__);
-    if (localCtx.initialized == 0) return NP_ERROR_NOT_INITIALIZED;
+    const int initialized = LoadGuestOrFault<int>(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), __func__);
+    if (initialized == 0) return NP_ERROR_NOT_INITIALIZED;
     RequireGuestWritable(context, sizeof(*context), __func__);
     RequireGuestReadable(callout, sizeof(*callout), __func__);
     RequireGuestWritable(callout, sizeof(*callout), __func__);
@@ -1679,8 +1729,8 @@ int APS5_VABI sceNpCalloutStartOnCtx(NpCalloutContext* context, NpCallout* callo
 }
 
 int APS5_VABI sceNpCalloutStopOnCtx(NpCalloutContext* context, NpCallout* callout, int* wasPending) {
-    const auto localCtx = LoadGuestOrFault<NpCalloutContext>(context, __func__);
-    if (localCtx.initialized == 0) return NP_ERROR_NOT_INITIALIZED;
+    const int initialized = LoadGuestOrFault<int>(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), __func__);
+    if (initialized == 0) return NP_ERROR_NOT_INITIALIZED;
     if (wasPending != nullptr && !Writable(wasPending, sizeof(*wasPending))) return NP_ERROR_INVALID_ARGUMENT;
     RequireGuestWritable(context, sizeof(*context), __func__);
     auto* mutexPtr = GuestFieldPtr<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
@@ -2481,12 +2531,16 @@ int APS5_VABI _ZN3sce2np9RefObject6AddRefEv(NpRefObject* self) {
 
 int APS5_VABI _ZN3sce2np9RefObject7ReleaseEv(NpRefObject* self) {
     using Destroy = void(APS5_VABI*)(NpRefObject*);
-    const auto local = LoadGuestOrFault<NpRefObject>(self, __func__);
+    RequireGuestReadable(self, sizeof(*self), __func__);
     RequireGuestWritable(self, sizeof(*self), __func__);
     const int count = static_cast<int>(static_cast<std::uint32_t>(sceNpAtomicDec32(GuestFieldPtr<std::int32_t>(self, offsetof(NpRefObject, refCount)))) - 1);
     if (count == 0) {
+        const void* const* vtable = nullptr;
         void* destroyPtr = nullptr;
-        if (!CopyIn(&destroyPtr, GuestFieldPtr<const void*>(local.vtable, sizeof(void*)), sizeof(destroyPtr)) || destroyPtr == nullptr) {
+        if (!CopyIn(&vtable, GuestFieldPtr<const void* const*>(self, offsetof(NpRefObject, vtable)), sizeof(vtable)) ||
+            vtable == nullptr ||
+            !CopyIn(&destroyPtr, GuestFieldPtr<const void*>(vtable, sizeof(void*)), sizeof(destroyPtr)) ||
+            destroyPtr == nullptr) {
             GuestFault_nid_no_patch(__func__);
         }
         reinterpret_cast<Destroy>(destroyPtr)(self);
