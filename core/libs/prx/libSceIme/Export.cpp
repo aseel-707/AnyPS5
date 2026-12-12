@@ -4,6 +4,7 @@
 #include "prx/libSceIme/include/ImeClipboard.hpp"
 #include <atomic>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
@@ -11,11 +12,14 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -33,8 +37,35 @@ static_assert(sizeof(ImeVshTextGeometry) == 16);
 
 namespace {
 
+struct VshSession {
+    std::array<std::uint8_t, 256> rawParam{};
+    PositionAndForm form{0, 0.0f, 0.0f, 0, 0, 793u, 408u};
+    std::u16string text;
+    std::uint32_t caretIndex = 0;
+    std::u16string preedit;
+    std::uint32_t preeditCaretIndex = 0;
+    std::int32_t preeditFirst = 0;
+    std::int32_t preeditSecond = 0;
+    std::u16string selectionText;
+    std::int32_t selectionFirst = 0;
+    std::int32_t selectionSecond = 0;
+    std::u16string confirmedString;
+    std::int32_t confirmedParam1 = 0;
+    std::int32_t confirmedParam2 = 0;
+    std::int32_t confirmedParam3 = 0;
+    std::int32_t reconvertOption = 0;
+    bool autoReconverting = false;
+    ImeVshCaretGeometry caretGeometry{};
+    ImeVshTextGeometry preeditGeometry{};
+    ImeVshTextGeometry selectGeometry{};
+    std::array<std::uint8_t, 8> preeditMetaInfo{};
+    std::vector<std::uint8_t> textInfoPayload;
+    std::uint64_t revision = 0;
+};
+
 constexpr int ErrorBusy = static_cast<int>(0x80bc0001u);
 constexpr int ErrorNotOpened = static_cast<int>(0x80bc0002u);
+constexpr int ErrorNoMemory = static_cast<int>(0x80bc0003u);
 constexpr int ErrorConnectionFailed = static_cast<int>(0x80bc0004u);
 constexpr int ErrorInvalidText = static_cast<int>(0x80bc0006u);
 constexpr int ErrorInvalidUserId = static_cast<int>(0x80bc0010u);
@@ -115,10 +146,62 @@ struct EditOutcome {
     bool invalidAddress = false;
 };
 
+struct KeyboardSession {
+    KeyboardParam param{};
+    EventHandler handler = nullptr;
+    uint32_t mode = 0;
+};
+
+constexpr std::size_t VshParamSize = 256;
+constexpr std::size_t PreeditMetaInfoSize = 8;
+constexpr std::size_t MaxVshTextInfoSize = 65536;
+constexpr std::size_t DictionaryWordSize = 224;
+constexpr std::size_t DictionaryMaxWords = 50;
+
+struct DictionaryRecord {
+    std::array<std::uint8_t, DictionaryWordSize> bytes{};
+};
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() noexcept { errno = saved; }
+};
+
+bool CopyIn(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!source) return false;
+    const ErrnoGuard guard;
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!destination) return false;
+    const ErrnoGuard guard;
+    return GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+bool IsEmptyDictionaryWord(const DictionaryRecord& record) {
+    return std::all_of(record.bytes.begin(), record.bytes.end(), [](std::uint8_t value) { return value == 0; });
+}
+
 std::mutex g_keyboardMutex;
-std::set<int32_t> g_openKeyboards;
+std::map<int32_t, KeyboardSession> g_openKeyboards;
 std::mutex g_imeMutex;
 std::optional<Session> g_session;
+bool g_moduleInitialized = false;
+std::uint32_t g_moduleInitCount = 0;
+std::mutex g_vshMutex;
+std::atomic<std::uintptr_t> g_nextVshContextId{1};
+std::map<std::uintptr_t, std::unique_ptr<VshSession>> g_vshContexts;
+
+VshSession* FindVshSessionLocked(ImeVshContext* context) {
+    const auto it = g_vshContexts.find(reinterpret_cast<std::uintptr_t>(context));
+    return it != g_vshContexts.end() ? it->second.get() : nullptr;
+}
+std::mutex g_dicMutex;
+std::map<std::pair<std::int32_t, std::uint64_t>, std::vector<DictionaryRecord>> g_userDictionaries;
+std::map<std::int32_t, std::vector<DictionaryRecord>> g_learnDictionaries;
 std::atomic<ImeHostTextSink> g_textSink{nullptr};
 std::atomic<ImeHostPreeditSink> g_preeditSink{nullptr};
 std::atomic<ImeHostPadSink> g_padSink{nullptr};
@@ -240,12 +323,85 @@ EditDelta ComputeEditDelta(const std::u16string& before, const std::u16string& a
             static_cast<std::int32_t>(afterTail - prefix) - static_cast<std::int32_t>(beforeTail - prefix)};
 }
 
-void NormalizeCaret(Session& session) {
-    if (session.caret > session.text.size()) session.caret = static_cast<std::uint32_t>(session.text.size());
-    if (session.caret > 0 && session.caret < session.text.size() &&
-        IsHighSurrogate(session.text[session.caret - 1]) && IsLowSurrogate(session.text[session.caret])) {
-        ++session.caret;
+bool SplitsSurrogatePair(const std::u16string& text, std::size_t boundary) {
+    return boundary > 0 && boundary < text.size() &&
+           IsHighSurrogate(text[boundary - 1]) && IsLowSurrogate(text[boundary]);
+}
+
+void NormalizeCaretIndex(const std::u16string& text, std::uint32_t& caret) {
+    if (caret > text.size()) caret = static_cast<std::uint32_t>(text.size());
+    if (SplitsSurrogatePair(text, caret)) {
+        ++caret;
     }
+}
+
+void NormalizeCaret(Session& session) {
+    NormalizeCaretIndex(session.text, session.caret);
+}
+
+int VshUpdateContextImpl(ImeVshContext* context, const char16_t* text, std::uint32_t caretIndex) {
+    if (!context) return ErrorInvalidAddress;
+    std::u16string localText;
+    if (text != nullptr) {
+        if (!ReadGuestText(text, MaxTextLength, &localText)) return ErrorInvalidAddress;
+        if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
+    }
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    if (text != nullptr) {
+        if (caretIndex > localText.size()) return ErrorInvalidParam;
+        session->text = std::move(localText);
+    } else if (caretIndex > session->text.size()) {
+        return ErrorInvalidParam;
+    }
+    session->caretIndex = caretIndex;
+    NormalizeCaretIndex(session->text, session->caretIndex);
+    ++session->revision;
+    return 0;
+}
+
+int VshNotifyCurrentTextInfoImpl(ImeVshContext* context, const char16_t* text, std::int32_t caretIndex,
+                                 std::int32_t preeditFirst, std::int32_t preeditSecond,
+                                 std::int32_t selectionFirst, std::int32_t selectionSecond,
+                                 std::int32_t option, bool reconvert) {
+    if (!context || !text) return ErrorInvalidAddress;
+    if (caretIndex < 0) return ErrorInvalidParam;
+    std::u16string localText;
+    if (!ReadGuestText(text, MaxTextLength, &localText)) return ErrorInvalidAddress;
+    if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
+    if (static_cast<std::size_t>(caretIndex) > localText.size()) return ErrorInvalidParam;
+    std::u16string localPreedit;
+    if (preeditFirst >= 0 && preeditSecond > 0 && static_cast<std::size_t>(preeditFirst) <= localText.size()) {
+        const std::size_t start = static_cast<std::size_t>(preeditFirst);
+        const std::size_t len = std::min(static_cast<std::size_t>(preeditSecond), localText.size() - start);
+        if (SplitsSurrogatePair(localText, start) || SplitsSurrogatePair(localText, start + len)) {
+            return ErrorInvalidParam;
+        }
+        localPreedit = localText.substr(start, len);
+    }
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->text = std::move(localText);
+    session->caretIndex = static_cast<std::uint32_t>(caretIndex);
+    NormalizeCaretIndex(session->text, session->caretIndex);
+    session->preeditFirst = preeditFirst;
+    session->preeditSecond = preeditSecond;
+    session->selectionFirst = selectionFirst;
+    session->selectionSecond = selectionSecond;
+    session->preedit = std::move(localPreedit);
+    if (!session->preedit.empty()) {
+        NormalizeCaretIndex(session->preedit, session->preeditCaretIndex);
+    } else {
+        session->preeditCaretIndex = 0;
+    }
+    if (reconvert) {
+        session->reconvertOption = option;
+        session->autoReconverting = !session->preedit.empty();
+    }
+    ++session->revision;
+    return 0;
 }
 
 bool RunTextFilter(ImeTextFilter filter, const std::u16string& text, std::uint32_t maxLength, bool multiline,
@@ -843,18 +999,26 @@ int APS5_VABI sceImeKeyboardGetResourceId(int32_t user_id, KeyboardResourceIdArr
 }
 
 int APS5_VABI sceImeKeyboardOpen(int32_t user_id, const KeyboardParam* param) {
- if (!param) return ErrorInvalidAddress;
- if (user_id == UserIdInvalid) return ErrorInvalidUserId;
- std::lock_guard lock(g_keyboardMutex);
- if (!g_openKeyboards.insert(user_id).second) return ErrorBusy;
- return 0;
+    if (!param) return ErrorInvalidAddress;
+    KeyboardParam localParam{};
+    if (!CopyIn(&localParam, param, sizeof(localParam))) return ErrorInvalidAddress;
+    if (user_id == UserIdInvalid) return ErrorInvalidUserId;
+    std::lock_guard lock(g_keyboardMutex);
+    KeyboardSession session{};
+    session.param = localParam;
+    session.handler = localParam.handler;
+    if (!g_openKeyboards.emplace(user_id, std::move(session)).second) return ErrorBusy;
+    return 0;
 }
 
 int APS5_VABI sceImeKeyboardSetMode(int32_t user_id, uint32_t mode) {
- if (user_id == UserIdInvalid) return ErrorInvalidUserId;
- std::lock_guard lock(g_keyboardMutex);
- if (!g_openKeyboards.contains(user_id)) return ErrorNotOpened;
- return (mode & ~ValidKeyboardModes) == 0 ? 0 : ErrorInvalidMode;
+    if (user_id == UserIdInvalid) return ErrorInvalidUserId;
+    std::lock_guard lock(g_keyboardMutex);
+    const auto it = g_openKeyboards.find(user_id);
+    if (it == g_openKeyboards.end()) return ErrorNotOpened;
+    if ((mode & ~ValidKeyboardModes) != 0) return ErrorInvalidMode;
+    it->second.mode = mode;
+    return 0;
 }
 
 int APS5_VABI sceImeFilterText(char16_t* dst, int32_t* out_length, uint32_t capacity,
@@ -1003,7 +1167,24 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
 }
 
 int APS5_VABI sceImeVshOpen(ImeVshContext** context, const ImeVshParameter* parameter, const char16_t* text) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !parameter) return ErrorInvalidAddress;
+    std::array<std::uint8_t, VshParamSize> localParam{};
+    if (!CopyIn(localParam.data(), parameter, localParam.size())) return ErrorInvalidAddress;
+    std::u16string initialText;
+    if (text != nullptr) {
+        if (!ReadGuestText(text, MaxTextLength, &initialText)) return ErrorInvalidAddress;
+        if (!ValidText(initialText.data(), initialText.size(), true)) return ErrorInvalidText;
+    }
+    auto created = std::make_unique<VshSession>();
+    created->rawParam = localParam;
+    created->text = std::move(initialText);
+    created->caretIndex = static_cast<std::uint32_t>(created->text.size());
+    std::uintptr_t id = g_nextVshContextId.fetch_add(1, std::memory_order_relaxed);
+    if (id == 0) id = g_nextVshContextId.fetch_add(1, std::memory_order_relaxed);
+    auto* handle = reinterpret_cast<ImeVshContext*>(id);
+    if (!CopyOut(context, &handle, sizeof(handle))) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    g_vshContexts.emplace(id, std::move(created));
     return 0;
 }
 
@@ -1013,57 +1194,144 @@ int APS5_VABI sceImeKeyboardUpdate(EventHandler handler) {
 }
 
 int APS5_VABI sceImeVshUpdate(ImeVshContext* context) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshUpdateContext(ImeVshContext* context, const char16_t* text, std::uint32_t caretIndex) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return VshUpdateContextImpl(context, text, caretIndex);
 }
 
 int APS5_VABI sceImeVshClearPreedit(ImeVshContext* context) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->preedit.clear();
+    session->preeditCaretIndex = 0;
+    session->preeditFirst = 0;
+    session->preeditSecond = 0;
+    session->preeditMetaInfo = {};
+    session->autoReconverting = false;
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshNotifySetText(ImeVshContext* context, const char16_t* text, std::uint32_t length) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !text) return ErrorInvalidAddress;
+    std::u16string localText;
+    if (!ReadGuestText(text, std::min<std::size_t>(length, MaxTextLength), &localText)) return ErrorInvalidAddress;
+    if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->text = std::move(localText);
+    NormalizeCaretIndex(session->text, session->caretIndex);
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshSetCaretGeometry(ImeVshContext* context, const ImeVshCaretGeometry* geometry) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !geometry) return ErrorInvalidAddress;
+    ImeVshCaretGeometry localGeometry{};
+    if (!CopyIn(&localGeometry, geometry, sizeof(localGeometry))) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->caretGeometry = localGeometry;
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshConfirmPreedit(ImeVshContext* context) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    if (!session->preedit.empty()) {
+        const std::size_t room = MaxTextLength > session->text.size() ? MaxTextLength - session->text.size() : 0;
+        std::size_t count = std::min(session->preedit.size(), room);
+        if (count > 0 && count < session->preedit.size() && IsHighSurrogate(session->preedit[count - 1])) --count;
+        if (count > 0) {
+            NormalizeCaretIndex(session->text, session->caretIndex);
+            session->text.insert(session->caretIndex, session->preedit, 0, count);
+            session->caretIndex += static_cast<std::uint32_t>(count);
+        }
+        session->confirmedString = session->preedit;
+        session->preedit.clear();
+        session->preeditCaretIndex = 0;
+        session->preeditFirst = 0;
+        session->preeditSecond = 0;
+        session->autoReconverting = false;
+    }
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshSetCaretIndexInPreedit(ImeVshContext* context, std::int32_t index) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context) return ErrorInvalidAddress;
+    if (index < 0) return ErrorInvalidParam;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    if (static_cast<std::size_t>(index) > session->preedit.size()) return ErrorInvalidParam;
+    session->preeditCaretIndex = static_cast<std::uint32_t>(index);
+    NormalizeCaretIndex(session->preedit, session->preeditCaretIndex);
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshSetPreeditGeometry(ImeVshContext* context, const ImeVshTextGeometry* geometry) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !geometry) return ErrorInvalidAddress;
+    ImeVshTextGeometry localGeometry{};
+    if (!CopyIn(&localGeometry, geometry, sizeof(localGeometry))) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->preeditGeometry = localGeometry;
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshSetSelectGeometry(ImeVshContext* context, const ImeVshTextGeometry* geometry) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !geometry) return ErrorInvalidAddress;
+    ImeVshTextGeometry localGeometry{};
+    if (!CopyIn(&localGeometry, geometry, sizeof(localGeometry))) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->selectGeometry = localGeometry;
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshClose(ImeVshContext* context) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context) return ErrorInvalidAddress;
+    std::unique_ptr<VshSession> removed;
+    {
+        std::lock_guard lock(g_vshMutex);
+        const auto it = g_vshContexts.find(reinterpret_cast<std::uintptr_t>(context));
+        if (it == g_vshContexts.end()) return ErrorNotOpened;
+        removed = std::move(it->second);
+        g_vshContexts.erase(it);
+    }
     return 0;
 }
 
 int APS5_VABI sceImeVshGetPanelPositionAndForm(ImeVshContext* context, PositionAndForm* form) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !form) return ErrorInvalidAddress;
+    PositionAndForm localForm{};
+    {
+        std::lock_guard lock(g_vshMutex);
+        const VshSession* session = FindVshSessionLocked(context);
+        if (!session) return ErrorNotOpened;
+        localForm = session->form;
+    }
+    if (!CopyOut(form, &localForm, sizeof(localForm))) return ErrorInvalidAddress;
     return 0;
 }
 
@@ -1099,12 +1367,31 @@ int APS5_VABI sceImeForTestFunction(void) {
 }
 
 int APS5_VABI sceImeVshInformConfirmdString2(ImeVshContext* context, const char16_t* text, std::int32_t firstParameter, std::int32_t secondParameter, std::int32_t thirdParameter) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !text) return ErrorInvalidAddress;
+    std::u16string localText;
+    if (!ReadGuestText(text, MaxTextLength, &localText)) return ErrorInvalidAddress;
+    if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->confirmedString = std::move(localText);
+    session->confirmedParam1 = firstParameter;
+    session->confirmedParam2 = secondParameter;
+    session->confirmedParam3 = thirdParameter;
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshSetSelectionText(ImeVshContext* context, const char16_t* text, std::uint32_t length) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !text) return ErrorInvalidAddress;
+    std::u16string localText;
+    if (!ReadGuestText(text, std::min<std::size_t>(length, MaxTextLength), &localText)) return ErrorInvalidAddress;
+    if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->selectionText = std::move(localText);
+    ++session->revision;
     return 0;
 }
 
@@ -1124,62 +1411,159 @@ int APS5_VABI sceImeCheckRemoteEventParam(ImeEvent* event, std::uint8_t repair) 
 }
 
 int APS5_VABI sceImeKeyboardOpenInternal(std::int32_t userId, EventHandler handler, const KeyboardParam* param) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!param) return ErrorInvalidAddress;
+    KeyboardParam localParam{};
+    if (!CopyIn(&localParam, param, sizeof(localParam))) return ErrorInvalidAddress;
+    if (userId == UserIdInvalid) return ErrorInvalidUserId;
+    std::lock_guard lock(g_keyboardMutex);
+    KeyboardSession session{};
+    session.param = localParam;
+    session.handler = handler != nullptr ? handler : localParam.handler;
+    if (!g_openKeyboards.emplace(userId, std::move(session)).second) return ErrorBusy;
     return 0;
 }
 
 int APS5_VABI sceImeVshSetParam(ImeVshContext* context, const ImeVshParameter* parameter) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !parameter) return ErrorInvalidAddress;
+    std::array<std::uint8_t, VshParamSize> localParam{};
+    if (!CopyIn(localParam.data(), parameter, localParam.size())) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->rawParam = localParam;
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshUpdateContext2(ImeVshContext* context, const char16_t* text, std::uint32_t caretIndex) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return VshUpdateContextImpl(context, text, caretIndex);
 }
 
 int APS5_VABI sceImeVshSendTextInfo(ImeVshContext* context, const void* info, std::uint32_t size) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context) return ErrorInvalidAddress;
+    if (size > MaxVshTextInfoSize) return ErrorInvalidParam;
+    if (size > 0 && !info) return ErrorInvalidAddress;
+    std::vector<std::uint8_t> payload(size);
+    if (size > 0 && !CopyIn(payload.data(), info, size)) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->textInfoPayload = std::move(payload);
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshInformConfirmdString(ImeVshContext* context, const char16_t* text, std::int32_t parameter) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !text) return ErrorInvalidAddress;
+    std::u16string localText;
+    if (!ReadGuestText(text, MaxTextLength, &localText)) return ErrorInvalidAddress;
+    if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->confirmedString = std::move(localText);
+    session->confirmedParam1 = parameter;
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshNotifyCurrentTextInfo(ImeVshContext* context, const char16_t* text, std::int32_t caretIndex, std::int32_t preeditFirst, std::int32_t preeditSecond, std::int32_t selectionFirst, std::int32_t selectionSecond) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return VshNotifyCurrentTextInfoImpl(context, text, caretIndex, preeditFirst, preeditSecond, selectionFirst, selectionSecond, 0, false);
 }
 
 int APS5_VABI sceImeVshNotifyCurrentTextInfoForReconvertText(ImeVshContext* context, const char16_t* text, std::int32_t caretIndex, std::int32_t preeditFirst, std::int32_t preeditSecond, std::int32_t selectionFirst, std::int32_t selectionSecond, std::int32_t option) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return VshNotifyCurrentTextInfoImpl(context, text, caretIndex, preeditFirst, preeditSecond, selectionFirst, selectionSecond, option, true);
 }
 
 int APS5_VABI sceImeVshNotifyDeleteText(ImeVshContext* context, const char16_t* text, std::int32_t length, std::int32_t parameter) {
-    NotImplemented_nid_no_patch(__func__);
+    (void)parameter;
+    if (!context) return ErrorInvalidAddress;
+    if (length < 0) return ErrorInvalidParam;
+    std::u16string localText;
+    if (text != nullptr) {
+        if (!ReadGuestText(text, MaxTextLength, &localText)) return ErrorInvalidAddress;
+        if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
+    }
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    if (text != nullptr) {
+        session->text = std::move(localText);
+        NormalizeCaretIndex(session->text, session->caretIndex);
+    } else if (length > 0 && session->caretIndex > 0) {
+        std::size_t removeCount = std::min<std::size_t>(static_cast<std::size_t>(length), session->caretIndex);
+        std::size_t start = session->caretIndex - removeCount;
+        if (start > 0 && start < session->text.size() &&
+            IsHighSurrogate(session->text[start - 1]) && IsLowSurrogate(session->text[start])) {
+            --start;
+            ++removeCount;
+        }
+        session->text.erase(start, removeCount);
+        session->caretIndex = static_cast<std::uint32_t>(start);
+    }
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshNotifyUpdateCaretText(ImeVshContext* context, const char16_t* text, std::int32_t length, std::int32_t parameter) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context) return ErrorInvalidAddress;
+    if (length < 0) return ErrorInvalidParam;
+    std::u16string localText;
+    if (text != nullptr) {
+        if (!ReadGuestText(text, std::min<std::size_t>(static_cast<std::size_t>(length), MaxTextLength), &localText)) return ErrorInvalidAddress;
+        if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
+    }
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    if (text != nullptr) {
+        session->text = std::move(localText);
+    }
+    if (parameter >= 0 && static_cast<std::size_t>(parameter) <= session->text.size()) {
+        session->caretIndex = static_cast<std::uint32_t>(parameter);
+    }
+    NormalizeCaretIndex(session->text, session->caretIndex);
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshCheckAutoReConvertingPreeditText(ImeVshContext* context, const char16_t* text) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!context || !text) return ErrorInvalidAddress;
+    std::u16string localText;
+    if (!ReadGuestText(text, MaxTextLength, &localText)) return ErrorInvalidAddress;
+    if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
+    std::lock_guard lock(g_vshMutex);
+    const VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    return (session->autoReconverting && !session->preedit.empty() && session->preedit == localText) ? 1 : 0;
 }
 
 int APS5_VABI sceImeVshSetPanelPosition(ImeVshContext* context, float x, float y, std::int32_t horizontalAlignment, std::int32_t verticalAlignment) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context) return ErrorInvalidAddress;
+    if (!(x >= 0.0f && x < 3840.0f)) return ErrorInvalidPosX;
+    if (!(y >= 0.0f && y < 2160.0f)) return ErrorInvalidPosY;
+    if (horizontalAlignment < 0 || horizontalAlignment > static_cast<std::int32_t>(AlignmentLast)) return ErrorInvalidHorizontalAlignment;
+    if (verticalAlignment < 0 || verticalAlignment > static_cast<std::int32_t>(AlignmentLast)) return ErrorInvalidVerticalAlignment;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->form.posx = x;
+    session->form.posy = y;
+    session->form.horizontal_alignment = static_cast<std::uint32_t>(horizontalAlignment);
+    session->form.vertical_alignment = static_cast<std::uint32_t>(verticalAlignment);
+    ++session->revision;
     return 0;
 }
 
 int APS5_VABI sceImeVshNotifyPreeditMetaInfo(ImeVshContext* context, const ImePreeditMetaInfo* info) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!context || !info) return ErrorInvalidAddress;
+    std::array<std::uint8_t, PreeditMetaInfoSize> localInfo{};
+    if (!CopyIn(localInfo.data(), info, localInfo.size())) return ErrorInvalidAddress;
+    std::lock_guard lock(g_vshMutex);
+    VshSession* session = FindVshSessionLocked(context);
+    if (!session) return ErrorNotOpened;
+    session->preeditMetaInfo = localInfo;
+    ++session->revision;
     return 0;
 }
 
@@ -1194,41 +1578,119 @@ int APS5_VABI sceImeConfigGet(std::uint64_t unusedArgument, std::uint64_t config
 }
 
 int APS5_VABI sceImeDicGetWords(std::int32_t userId, std::uint64_t dictionary, ImeDictionaryWord* words) {
-    NotImplemented_nid_no_patch(__func__);
+    if (userId == UserIdInvalid) return ErrorInvalidUserId;
+    if (!words) return ErrorInvalidAddress;
+    std::array<DictionaryRecord, DictionaryMaxWords> output{};
+    {
+        std::lock_guard lock(g_dicMutex);
+        const auto it = g_userDictionaries.find({userId, dictionary});
+        if (it != g_userDictionaries.end()) {
+            const std::size_t count = std::min(it->second.size(), DictionaryMaxWords);
+            for (std::size_t i = 0; i < count; ++i) output[i] = it->second[i];
+        }
+    }
+    if (!CopyOut(words, output.data(), output.size() * DictionaryWordSize)) return ErrorInvalidAddress;
     return 0;
 }
 
 int APS5_VABI sceImeDicAddWord(std::int32_t userId, std::uint64_t dictionary, const ImeDictionaryWord* word) {
-    NotImplemented_nid_no_patch(__func__);
+    if (userId == UserIdInvalid) return ErrorInvalidUserId;
+    if (!word) return ErrorInvalidAddress;
+    DictionaryRecord record{};
+    if (!CopyIn(record.bytes.data(), word, record.bytes.size())) return ErrorInvalidAddress;
+    if (IsEmptyDictionaryWord(record)) return ErrorInvalidParam;
+    std::lock_guard lock(g_dicMutex);
+    auto& entries = g_userDictionaries[{userId, dictionary}];
+    for (const auto& existing : entries) {
+        if (existing.bytes == record.bytes) return ErrorBusy;
+    }
+    if (entries.size() >= DictionaryMaxWords) return ErrorNoMemory;
+    entries.push_back(record);
     return 0;
 }
 
 int APS5_VABI sceImeDicDeleteWord(std::int32_t userId, std::uint64_t dictionary, const ImeDictionaryWord* word) {
-    NotImplemented_nid_no_patch(__func__);
+    if (userId == UserIdInvalid) return ErrorInvalidUserId;
+    if (!word) return ErrorInvalidAddress;
+    DictionaryRecord record{};
+    if (!CopyIn(record.bytes.data(), word, record.bytes.size())) return ErrorInvalidAddress;
+    if (IsEmptyDictionaryWord(record)) return ErrorInvalidParam;
+    std::lock_guard lock(g_dicMutex);
+    const auto it = g_userDictionaries.find({userId, dictionary});
+    if (it == g_userDictionaries.end()) return ErrorInvalidParam;
+    auto& entries = it->second;
+    const auto found = std::find_if(entries.begin(), entries.end(), [&](const DictionaryRecord& existing) {
+        return existing.bytes == record.bytes;
+    });
+    if (found == entries.end()) return ErrorInvalidParam;
+    entries.erase(found);
+    if (entries.empty()) g_userDictionaries.erase(it);
     return 0;
 }
 
 int APS5_VABI sceImeDicReplaceWord(std::int32_t userId, std::uint64_t dictionary, const ImeDictionaryWord* oldWord, const ImeDictionaryWord* newWord) {
-    NotImplemented_nid_no_patch(__func__);
+    if (userId == UserIdInvalid) return ErrorInvalidUserId;
+    if (!oldWord || !newWord) return ErrorInvalidAddress;
+    DictionaryRecord oldRecord{};
+    DictionaryRecord newRecord{};
+    if (!CopyIn(oldRecord.bytes.data(), oldWord, oldRecord.bytes.size())) return ErrorInvalidAddress;
+    if (!CopyIn(newRecord.bytes.data(), newWord, newRecord.bytes.size())) return ErrorInvalidAddress;
+    if (IsEmptyDictionaryWord(oldRecord) || IsEmptyDictionaryWord(newRecord)) return ErrorInvalidParam;
+    std::lock_guard lock(g_dicMutex);
+    const auto it = g_userDictionaries.find({userId, dictionary});
+    if (it == g_userDictionaries.end()) return ErrorInvalidParam;
+    auto& entries = it->second;
+    const auto found = std::find_if(entries.begin(), entries.end(), [&](const DictionaryRecord& existing) {
+        return existing.bytes == oldRecord.bytes;
+    });
+    if (found == entries.end()) return ErrorInvalidParam;
+    if (newRecord.bytes != oldRecord.bytes) {
+        const auto duplicate = std::find_if(entries.begin(), entries.end(), [&](const DictionaryRecord& existing) {
+            return existing.bytes == newRecord.bytes;
+        });
+        if (duplicate != entries.end()) return ErrorBusy;
+    }
+    *found = newRecord;
     return 0;
 }
 
 int APS5_VABI sceImeDicDeleteLearnDics(std::int32_t userId) {
-    NotImplemented_nid_no_patch(__func__);
+    if (userId == UserIdInvalid) return ErrorInvalidUserId;
+    std::lock_guard lock(g_dicMutex);
+    g_learnDictionaries.erase(userId);
     return 0;
 }
 
 int APS5_VABI sceImeDicDeleteUserDics(std::int32_t userId) {
-    NotImplemented_nid_no_patch(__func__);
+    if (userId == UserIdInvalid) return ErrorInvalidUserId;
+    std::lock_guard lock(g_dicMutex);
+    for (auto it = g_userDictionaries.begin(); it != g_userDictionaries.end();) {
+        if (it->first.first == userId) it = g_userDictionaries.erase(it);
+        else ++it;
+    }
     return 0;
 }
+
 int APS5_VABI FinalizeImeModule_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+    std::map<std::uintptr_t, std::unique_ptr<VshSession>> vshToDelete;
+    {
+        std::scoped_lock lock(g_imeMutex, g_keyboardMutex, g_vshMutex);
+        if (g_session) {
+            g_session.reset();
+            ReleasePanel();
+        }
+        g_openKeyboards.clear();
+        vshToDelete.swap(g_vshContexts);
+        g_moduleInitialized = false;
+        g_moduleInitCount = 0;
+    }
     return 0;
 }
 
 int APS5_VABI InitializeImeModule_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(g_imeMutex);
+    g_moduleInitialized = true;
+    ++g_moduleInitCount;
     return 0;
 }
 
