@@ -77,6 +77,8 @@ struct Api {
     decltype(&sceAjmiFinalize) finalize;
     decltype(&sceAjmiInstanceCreate) create;
     decltype(&sceAjmiInstanceDestroy) destroy;
+    decltype(&sceAjmiInstanceExtend) extend;
+    decltype(&sceAjmiInstanceSwitch) instanceSwitch;
     decltype(&sceAjmiBatchWait) wait;
     decltype(&sceAjmiBatchCancel) cancel;
     decltype(&sceAjmiModuleRegister) moduleRegister;
@@ -206,6 +208,39 @@ void CheckInstances(const Api& alias, const Api& native, decltype(&sceAjmiInstan
     }
     std::uint32_t refused = 0xA5A5A5A5u;
     Require(alias.create(context, 2, std::uint64_t{1} << 63, &refused) == InvalidFlags && refused == 0xA5A5A5A5u);
+    for (const std::uint64_t flags : std::array<std::uint64_t, 9>{0x180u, 0x300u, 0x380u, 0x2000u, 0x2380u, 0x4000u, 0x8000u, std::uint64_t{1} << 60, std::numeric_limits<std::uint64_t>::max()}) {
+        for (const std::uint32_t testContext : {0u, context, std::numeric_limits<std::uint32_t>::max()}) {
+            for (const std::uint32_t codec : {0u, 1u, 2u, 24u}) {
+                for (const std::uint32_t instance : {0u, first.value, std::numeric_limits<std::uint32_t>::max()}) {
+                    errno = 71;
+                    Require(alias.extend(testContext, codec, flags, instance) == InvalidFlags && errno == 71);
+                    Require(native.extend(testContext, codec, flags, instance) == InvalidFlags && errno == 71);
+                    Require(alias.instanceSwitch(testContext, codec, flags, instance) == InvalidFlags && errno == 71);
+                    Require(native.instanceSwitch(testContext, codec, flags, instance) == InvalidFlags && errno == 71);
+                }
+            }
+        }
+    }
+    const auto expectDriverThrow = [](auto fn, std::uint32_t testContext, std::uint32_t codec, std::uint64_t flags, std::uint32_t instance) {
+        std::string message;
+        try {
+            fn(testContext, codec, flags, instance);
+        } catch (const std::exception& error) {
+            message = error.what();
+        }
+        Require(!message.empty());
+        return message;
+    };
+    for (const std::uint64_t flags : std::array<std::uint64_t, 6>{0u, 0x100u, 0x17fu, 0x1002u, 0x2400u, 0x0fff000000000000ull}) {
+        Require(expectDriverThrow(alias.extend, context, 24, flags, first.value) ==
+                expectDriverThrow(native.extend, context, 24, flags, first.value));
+        Require(expectDriverThrow(alias.extend, 0, 0, flags, 0) ==
+                expectDriverThrow(native.extend, 0, 0, flags, 0));
+        Require(expectDriverThrow(alias.instanceSwitch, context, 24, flags, first.value) ==
+                expectDriverThrow(native.instanceSwitch, context, 24, flags, first.value));
+        Require(expectDriverThrow(alias.instanceSwitch, 0, 0, flags, 0) ==
+                expectDriverThrow(native.instanceSwitch, 0, 0, flags, 0));
+    }
     first.Check();
     second.Check();
 }
@@ -289,6 +324,8 @@ int main(int argc, char** argv) {
         aliasModule.Import<decltype(Api::finalize)>(patched ? "BD002VBfhuE" : "sceAjmiFinalize"),
         aliasModule.Import<decltype(Api::create)>(patched ? "ofRX8Vq0ss0" : "sceAjmiInstanceCreate"),
         aliasModule.Import<decltype(Api::destroy)>(patched ? "YtubBgSeNH0" : "sceAjmiInstanceDestroy"),
+        aliasModule.Import<decltype(Api::extend)>(patched ? "pfPwiigOE3A" : "sceAjmiInstanceExtend"),
+        aliasModule.Import<decltype(Api::instanceSwitch)>(patched ? "LESEGgm133w" : "sceAjmiInstanceSwitch"),
         aliasModule.Import<decltype(Api::wait)>(patched ? "JJ9g04D344Q" : "sceAjmiBatchWait"),
         aliasModule.Import<decltype(Api::cancel)>(patched ? "6lWAGxD8NLs" : "sceAjmiBatchCancel"),
         aliasModule.Import<decltype(Api::moduleRegister)>(patched ? "dmwcwCeItmE" : "sceAjmiModuleRegister"),
@@ -301,6 +338,8 @@ int main(int argc, char** argv) {
         nativeModule.Import<decltype(Api::finalize)>(patched ? "MHur6qCsUus" : "sceAjmFinalize"),
         nativeModule.Import<decltype(Api::create)>(patched ? "AxoDrINp4J8" : "sceAjmInstanceCreate"),
         nativeModule.Import<decltype(Api::destroy)>(patched ? "RbLbuKv8zho" : "sceAjmInstanceDestroy"),
+        nativeModule.Import<decltype(Api::extend)>(patched ? "YDFR0dDVGAg" : "sceAjmInstanceExtend"),
+        nativeModule.Import<decltype(Api::instanceSwitch)>(patched ? "rgLjmfdXocI" : "sceAjmInstanceSwitch"),
         nativeModule.Import<decltype(Api::wait)>(patched ? "-qLsfDAywIY" : "sceAjmBatchWait"),
         nativeModule.Import<decltype(Api::cancel)>(patched ? "NVDXiUesSbA" : "sceAjmBatchCancel"),
         nativeModule.Import<decltype(Api::moduleRegister)>(patched ? "Q3dyFuwGn64" : "sceAjmModuleRegister"),
