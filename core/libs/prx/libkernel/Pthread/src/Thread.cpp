@@ -1262,6 +1262,10 @@ static void RecycleJoinedThread(Pthread* storage) {
     ReleaseThread(joined);
 }
 
+extern "C" void RecycleJoinedPthread_nid_no_patch(Pthread* storage) {
+    RecycleJoinedThread(storage);
+}
+
 #ifdef _WIN32
 // The title's job workers ("BPE JobWorkerThread CPU0".."CPU12") spin at full load on one core each.
 // Pinning them to the efficiency cores of a hybrid CPU (APS5_JOB_AFFINITY=1, with the driver's

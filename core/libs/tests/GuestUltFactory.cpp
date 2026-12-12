@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +63,7 @@ std::int32_t APS5_VABI ParkedEntry(std::uint64_t arg) {
 struct SelfJoinArgs {
     void* factory = nullptr;
     std::atomic<void*>* threadHandle = nullptr;
+    std::atomic<bool>* selfJoinDone = nullptr;
 };
 
 std::int32_t APS5_VABI SelfJoinEntry(std::uint64_t rawArg) {
@@ -73,7 +75,21 @@ std::int32_t APS5_VABI SelfJoinEntry(std::uint64_t rawArg) {
     std::int32_t status = -1;
     CHECK(sceUltAbstractThreadFactoryJoinThread(args->factory, handle, &status) == State);
     CHECK(status == -1);
+    args->selfJoinDone->store(true, std::memory_order_release);
     return 55;
+}
+
+struct CancelJoinArgs {
+    void* factory = nullptr;
+    void* thread = nullptr;
+    std::atomic<bool>* entered = nullptr;
+};
+
+void* APS5_VABI CancelJoinerEntry(void* rawArg) {
+    auto* args = static_cast<CancelJoinArgs*>(rawArg);
+    args->entered->store(true, std::memory_order_release);
+    (void)sceUltAbstractThreadFactoryJoinThread(args->factory, args->thread, nullptr);
+    return nullptr;
 }
 
 std::int32_t APS5_VABI UlthreadOpsEntry(std::uint64_t arg) {
@@ -94,7 +110,9 @@ void ModuleLifecycle() {
 
     MutexBuffer mutex{};
     CHECK(sceUltMutexCreate(&mutex, "mod-mutex", nullptr, nullptr, 0) == Ok);
+    CHECK(sceUltFinalize() == Busy);
     CHECK(sceUltModuleFinalize() == Ok);
+    CHECK(sceUltFinalize() == Busy);
     CHECK(sceUltMutexTryLock(&mutex) == Ok);
     CHECK(sceUltMutexUnlock(&mutex) == Ok);
 
@@ -178,10 +196,12 @@ void KernelFactory() {
     CHECK(sceUltAbstractThreadFactoryJoinThread(abstractA, t1, &status) == Ok && status == 101);
 
     std::atomic<void*> selfHandle{nullptr};
-    SelfJoinArgs selfArgs{abstractB, &selfHandle};
+    std::atomic<bool> selfJoinDone{false};
+    SelfJoinArgs selfArgs{abstractB, &selfHandle, &selfJoinDone};
     void* selfThread = nullptr;
     CHECK(sceUltAbstractThreadFactoryCreateThread(abstractB, &selfThread, "self", SelfJoinEntry, reinterpret_cast<std::uintptr_t>(&selfArgs)) == Ok);
     selfHandle.store(selfThread, std::memory_order_release);
+    while (!selfJoinDone.load(std::memory_order_acquire)) std::this_thread::yield();
     CHECK(sceUltAbstractThreadFactoryJoinThread(abstractB, selfThread, &status) == Ok && status == 55);
 
     CHECK(sceUltKernelThreadFactoryFinalize(&factoryA) == Ok);
@@ -231,6 +251,8 @@ void UlthreadFactory() {
     CHECK(sceUltAbstractThreadFactoryCreateThread(abstractFactory, &t3, "u3", UlthreadOpsEntry, 5) == Busy);
 
     CHECK(sceUltUlthreadFactoryFinalize(&factory) == Busy);
+    CHECK(sceUltUlthreadTryJoin(t1, nullptr) == State);
+    CHECK(sceUltUlthreadJoin(t1, nullptr) == State);
 
     std::int32_t status = 0;
     CHECK(sceUltAbstractThreadFactoryJoinThread(abstractFactory, t2, &status) == Ok && status == 99);
@@ -239,14 +261,26 @@ void UlthreadFactory() {
     CHECK(sceUltAbstractThreadFactoryCreateThread(abstractFactory, &t3, "u3-reuse", UlthreadOpsEntry, 5) == Ok);
     CHECK(sceUltAbstractThreadFactoryJoinThread(abstractFactory, t3, &status) == Ok && status == 15);
 
+    std::atomic<bool> joinerEntered{false};
+    CancelJoinArgs cancelArgs{abstractFactory, t1, &joinerEntered};
+    Pthread joiner = nullptr;
+    CHECK(scePthreadCreate(&joiner, nullptr, CancelJoinerEntry, &cancelArgs, "u-cancel-join") == 0);
+    while (!joinerEntered.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(scePthreadCancel(joiner) == 0);
+    void* joinerResult = nullptr;
+    CHECK(scePthreadJoin(joiner, &joinerResult) == 0);
+
     gRelease.store(true, std::memory_order_release);
     CHECK(sceUltAbstractThreadFactoryJoinThread(abstractFactory, t1, &status) == Ok && status == 77);
 
     std::atomic<void*> selfHandle{nullptr};
-    SelfJoinArgs selfArgs{abstractFactory, &selfHandle};
+    std::atomic<bool> selfJoinDone{false};
+    SelfJoinArgs selfArgs{abstractFactory, &selfHandle, &selfJoinDone};
     void* selfThread = nullptr;
     CHECK(sceUltAbstractThreadFactoryCreateThread(abstractFactory, &selfThread, "u-self", SelfJoinEntry, reinterpret_cast<std::uintptr_t>(&selfArgs)) == Ok);
     selfHandle.store(selfThread, std::memory_order_release);
+    while (!selfJoinDone.load(std::memory_order_acquire)) std::this_thread::yield();
     CHECK(sceUltAbstractThreadFactoryJoinThread(abstractFactory, selfThread, &status) == Ok && status == 55);
 
     CHECK(sceUltUlthreadFactoryFinalize(&factory) == Ok);
@@ -267,6 +301,7 @@ void Validation() {
     CHECK(sceUltKernelThreadFactoryInitialize(misaligned + 1, "kf", 1, 0, nullptr) == Alignment);
     CHECK(sceUltKernelThreadFactoryInitialize(&kf, "kf", 0, 0, nullptr) == Range);
     CHECK(sceUltKernelThreadFactoryInitialize(&kf, "kf", 1, 4096, nullptr) == Range);
+    CHECK(sceUltKernelThreadFactoryInitialize(&kf, "kf", 1, static_cast<std::uint64_t>(std::numeric_limits<unsigned>::max()), nullptr) == Range);
     CHECK(sceUltKernelThreadFactoryInitialize(&kf, "kf", 1, 0, optParam) == Invalid);
     optParam[0] = 0x6C696275;
     optParam[1] = 0x6C746D61;
@@ -288,6 +323,7 @@ void Validation() {
     CHECK(sceUltUlthreadFactoryInitialize(&uf, "uf", 1, 1, 1024, misaligned + 1, nullptr) == Alignment);
     CHECK(sceUltUlthreadFactoryInitialize(&uf, "uf", 0, 1, 1024, workArea.data(), nullptr) == Range);
     CHECK(sceUltUlthreadFactoryInitialize(&uf, "uf", 1, 0, 1024, workArea.data(), nullptr) == Range);
+    CHECK(sceUltUlthreadFactoryInitialize(&uf, "uf", 1, 1, 1024, reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 15u), nullptr) == Range);
     CHECK(sceUltUlthreadFactoryInitialize(&uf, "uf", 1, 1, 1024, workArea.data(), optParam) == Ok);
 
     uf.bytes[0] = 0x3C;
