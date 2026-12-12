@@ -343,6 +343,23 @@ void TestResDataExports() {
     std::int32_t aliasLen = 0;
     const char16_t* aliasPtr = res_getAlias_nid_postfix(&resData, aliasRes, &aliasLen);
     Require(aliasPtr != nullptr && aliasLen == 12 && Utf16ToAscii(aliasPtr, aliasLen) == "/target/path", "res_getAlias");
+
+    const char* preservedKey = "keep-me";
+    const std::uint32_t badIndex = res_getTableItemByIndex_nid_postfix(&resData, rootRes, -1, &preservedKey);
+    Require(badIndex == RES_BOGUS && std::string_view(preservedKey) == "keep-me", "res_getTableItemByIndex preserves key on failure");
+
+    ResourceData clearedData = resData;
+    std::int32_t failedStatus = 1;
+    res_read_nid_postfix(&clearedData, &info, resBytes.data() + HeaderSize,
+        static_cast<std::int32_t>(resBytes.size() - HeaderSize), &failedStatus);
+    Require(failedStatus == 1 && clearedData.pRoot == nullptr, "res_read clears ResourceData on incoming error");
+
+    status = 0;
+    Require(Throws([&] { res_read_nid_postfix(&clearedData, &info, nullptr, 0, &status); }), "res_read null inBytes faults");
+    ResourceData forgedData = resData;
+    forgedData.pRoot = reinterpret_cast<const std::int32_t*>(static_cast<std::uintptr_t>(0x1000));
+    Require(Throws([&] { static_cast<void>(res_getResource_nid_postfix(&forgedData, "str")); }), "res_getResource rejects unvalidated ResourceData");
+    Require(Throws([&] { static_cast<void>(res_getArrayItem_nid_postfix(&resData, (TypeArray << TypeShift) | 0x00ffffffu, 0)); }), "res_getArrayItem rejects out-of-bounds offset");
 }
 
 void TestUresExports() {
@@ -373,6 +390,12 @@ void TestUresExports() {
     UResourceBundle* items = ures_getByKey(en, "items", nullptr, &status);
     Require(items != nullptr && status == 0, "ures_getByKey items");
 
+    std::array<char, 32> utf8Buf{};
+    std::int32_t utf8Len = static_cast<std::int32_t>(utf8Buf.size());
+    const char* utf8Item = ures_getUTF8StringByIndex_nid_postfix(items, 0, utf8Buf.data(), &utf8Len, 1, &status);
+    Require(utf8Item != nullptr && status == 0 && std::string_view(utf8Item, static_cast<std::size_t>(utf8Len)) == "one",
+        "ures_getUTF8StringByIndex on ures_getByKey result");
+
     const char* keyOut = nullptr;
     std::int32_t strLen = 0;
     const char16_t* s0 = ures_getNextString_nid_postfix(items, &strLen, &keyOut, &status);
@@ -384,6 +407,18 @@ void TestUresExports() {
     UResourceBundle* child0 = ures_getNextResource_nid_postfix(items, nullptr, &status);
     Require(child0 != nullptr && status == 0, "ures_getNextResource after reset");
     ures_close(child0);
+
+    alignas(8) std::array<std::uint8_t, 200> closedFillInStorage{};
+    auto* closedFillIn = reinterpret_cast<UResourceBundle*>(closedFillInStorage.data());
+    ures_initStackObject_nid_postfix(closedFillIn);
+    ures_close(closedFillIn);
+    std::int32_t errStatus = 1;
+    ures_openFillIn_nid_postfix(closedFillIn, "slice8pkg", "en", &errStatus);
+    Require(Throws([&] { ures_close(closedFillIn); }), "failed ures_openFillIn must not re-register bundle");
+    errStatus = 0;
+    static_cast<void>(ures_getByIndex_nid_postfix(items, 999, closedFillIn, &errStatus));
+    Require(errStatus > 0 && Throws([&] { ures_close(closedFillIn); }), "failed ures_getByIndex must not re-register fillIn");
+
     ures_close(items);
     ures_close(en);
 
@@ -416,6 +451,14 @@ void TestUresExports() {
     Require(status == 0 && writtenBack == static_cast<std::int32_t>(origResB.size()), "ures_swap reverse");
     udata_closeSwapper_nid_postfix(toNative);
     Require(roundTripped == origResB, "ures_swap roundtrip mismatch");
+
+    std::int32_t failedSwapStatus = 1;
+    Require(ures_swap_nid_postfix(reinterpret_cast<const UDataSwapper*>(static_cast<std::uintptr_t>(1)),
+        origResB.data(), static_cast<std::int32_t>(origResB.size()), swapped.data(), &failedSwapStatus) == 0,
+        "ures_swap failed status returns 0 before touching swapper");
+    Require(uprv_ebcdicFromAscii_nid_postfix(reinterpret_cast<const UDataSwapper*>(static_cast<std::uintptr_t>(1)),
+        origResB.data(), 4, swapped.data(), &failedSwapStatus) == 0,
+        "uprv_ebcdicFromAscii failed status returns 0 before touching swapper");
 }
 
 struct KeyValue {
@@ -436,27 +479,38 @@ struct CharNameCollector {
     int count = 0;
 };
 
-void APS5_VABI AdderAdd(USet* set, UChar32 c) {
+struct GuestUSetAdder {
+    USet* set;
+    void (APS5_VABI* add)(USet*, std::int32_t);
+    void (APS5_VABI* addRange)(USet*, std::int32_t, std::int32_t);
+    void (APS5_VABI* addString)(USet*, const char16_t*, std::int32_t);
+    void (APS5_VABI* remove)(USet*, std::int32_t);
+    void (APS5_VABI* removeRange)(USet*, std::int32_t, std::int32_t);
+};
+
+static_assert(sizeof(GuestUSetAdder) == sizeof(USetAdder));
+
+void APS5_VABI AdderAdd(USet* set, std::int32_t c) {
     static_cast<void>(c);
     reinterpret_cast<CharNameCollector*>(set)->count++;
 }
 
-void APS5_VABI AdderAddRange(USet* set, UChar32 start, UChar32 end) {
+void APS5_VABI AdderAddRange(USet* set, std::int32_t start, std::int32_t end) {
     reinterpret_cast<CharNameCollector*>(set)->count += static_cast<int>(end - start + 1);
 }
 
-void APS5_VABI AdderAddString(USet* set, const UChar* s, std::int32_t length) {
+void APS5_VABI AdderAddString(USet* set, const char16_t* s, std::int32_t length) {
     static_cast<void>(s);
     static_cast<void>(length);
     reinterpret_cast<CharNameCollector*>(set)->count++;
 }
 
-void APS5_VABI AdderRemove(USet* set, UChar32 c) {
+void APS5_VABI AdderRemove(USet* set, std::int32_t c) {
     static_cast<void>(set);
     static_cast<void>(c);
 }
 
-void APS5_VABI AdderRemoveRange(USet* set, UChar32 start, UChar32 end) {
+void APS5_VABI AdderRemoveRange(USet* set, std::int32_t start, std::int32_t end) {
     static_cast<void>(set);
     static_cast<void>(start);
     static_cast<void>(end);
@@ -482,14 +536,14 @@ void TestUprvExports() {
     Require(uprv_getMaxCharNameLength_nid_postfix() >= 0, "uprv_getMaxCharNameLength");
 
     CharNameCollector collector{};
-    USetAdder adder{};
+    GuestUSetAdder adder{};
     adder.set = reinterpret_cast<USet*>(&collector);
     adder.add = AdderAdd;
     adder.addRange = AdderAddRange;
     adder.addString = AdderAddString;
     adder.remove = AdderRemove;
     adder.removeRange = AdderRemoveRange;
-    uprv_getCharNameCharacters_nid_postfix(&adder);
+    uprv_getCharNameCharacters_nid_postfix(reinterpret_cast<const USetAdder*>(&adder));
     Require(collector.count >= 0, "uprv_getCharNameCharacters");
 
     std::array<char16_t, 16> numBuf{};
@@ -528,6 +582,14 @@ void TestUprvExports() {
     Require(uprv_stableBinarySearch_nid_postfix(reinterpret_cast<char*>(sorted.data()), 5, &target25, sizeof(KeyValue), CompareKeyValue, &ascending) < 0, "uprv_stableBinarySearch missing");
     Require(uprv_stableBinarySearch_nid_postfix(reinterpret_cast<char*>(sorted.data()), 0, &target10, sizeof(KeyValue), CompareKeyValue, &ascending) == -1, "uprv_stableBinarySearch empty");
 
+    std::int32_t overflowStatus = 0;
+    uprv_sortArray_nid_postfix(items.data(), 3, 1073741824, CompareKeyValue, &ascending, 0, &overflowStatus);
+    Require(overflowStatus == static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR), "uprv_sortArray rejects int32 overflow");
+    Require(Throws([&] {
+        static_cast<void>(uprv_stableBinarySearch_nid_postfix(
+            reinterpret_cast<char*>(sorted.data()), 131072, &target20, 32768, CompareKeyValue, &ascending));
+    }), "uprv_stableBinarySearch rejects int32 overflow");
+
     uprv_tzset_nid_postfix();
     const std::int32_t tz = uprv_timezone_nid_postfix();
     Require(tz >= -86400 && tz <= 86400, "uprv_timezone range");
@@ -548,6 +610,10 @@ std::int8_t APS5_VABI CleanupFuncB() {
     return 1;
 }
 
+std::int8_t APS5_VABI CleanupFuncThrows() {
+    throw std::runtime_error("simulated cleanup failure");
+}
+
 void TestUclnExports() {
     CleanupCounterA = 0;
     CleanupCounterB = 0;
@@ -564,9 +630,15 @@ void TestUclnExports() {
     ucln_cleanupOne_nid_postfix(999);
     ucln_registerCleanup_nid_postfix(-1, CleanupFuncA);
     ucln_registerCleanup_nid_postfix(999, CleanupFuncA);
+    Require(Throws([&] {
+        ucln_registerCleanup_nid_postfix(4, reinterpret_cast<std::int8_t (APS5_VABI*)()>(static_cast<std::uintptr_t>(1)));
+    }), "ucln_registerCleanup rejects non-executable callback");
 
+    u_setDataDirectory_nid_postfix("/tmp/icu-test-dir");
+    ucln_registerCleanup_nid_postfix(3, CleanupFuncThrows);
     u_cleanup_nid_postfix();
-    Require(CleanupCounterA == 1, "u_cleanup invokes registered ucln callbacks");
+    Require(CleanupCounterA == 1, "u_cleanup invokes remaining ucln callbacks despite earlier throw");
+    Require(std::string_view(u_getDataDirectory_nid_postfix()).empty(), "u_cleanup resets data directory despite callback throw");
 }
 
 void* APS5_VABI TestAlloc(const void*, std::size_t size) {

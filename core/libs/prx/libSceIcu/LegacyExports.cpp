@@ -854,14 +854,19 @@ APS5_EXPORT("40y5c743WCw", sceIcuLegacyUnknown_40y5c743WCw_nid_no_patch);
 
 
 void APS5_VABI ures_openDirectFillIn_nid_postfix(UResourceBundle* bundle, const char* path, const char* localeID, std::int32_t* error) {
-    if (bundle) GuestWritableOrThrow(bundle, sizeof(*bundle));
     if (!error) APS5_INVALID_ARG_EX;
+    std::int32_t incoming = 0;
+    if (!GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming))) APS5_INVALID_ARG_EX;
+    if (incoming > 0) return;
+    if (bundle) GuestWritableOrThrow(bundle, sizeof(*bundle));
     GuestWritableOrThrow(error, sizeof(*error));
     const std::string package = OptionalGuestString(path);
     const std::string locale = OptionalGuestString(localeID);
-    ures_openDirectFillIn(bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr,
-        reinterpret_cast<UErrorCode*>(error));
-    if (bundle) Icu::RegisterResourceBundleHandle(bundle, true);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    ures_openDirectFillIn(bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr, &localStatus);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
+    if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
 }
 
 int APS5_VABI _ZN6icu_6822UCharCharacterIterator12firstPostIncEv_nid_postfix() {
@@ -5789,12 +5794,29 @@ APS5_EXPORT("gIBOGIUVhFo", sceIcuLegacyUnknown_gIBOGIUVhFo_nid_no_patch);
 
 UResourceBundle* APS5_VABI ures_findResource_nid_postfix(const char* path, UResourceBundle* fillIn, std::int32_t* error) {
     if (!path) APS5_INVALID_ARG_EX;
+    if (!error) return fillIn;
+    std::int32_t incoming = 0;
+    if (!GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming))) APS5_INVALID_ARG_EX;
+    if (incoming > 0) return fillIn;
     if (fillIn) GuestWritableOrThrow(fillIn, sizeof(*fillIn));
-    if (error) GuestWritableOrThrow(error, sizeof(*error));
+    GuestWritableOrThrow(error, sizeof(*error));
     const std::string copy = GuestString(path);
-    UResourceBundle* result = ures_findResource(copy.c_str(), fillIn, reinterpret_cast<UErrorCode*>(error));
-    if (result) Icu::RegisterResourceBundleHandle(result, result == fillIn);
-    return result;
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    UResourceBundle* result = ures_findResource(copy.c_str(), fillIn, &localStatus);
+    struct OwnedGuard {
+        UResourceBundle* bundle;
+        ~OwnedGuard() {
+            if (bundle) ures_close(bundle);
+        }
+    } guard{result && result != fillIn ? result : nullptr};
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
+    if (result && U_SUCCESS(localStatus)) {
+        Icu::RegisterResourceBundleHandle(result, result == fillIn);
+        guard.bundle = nullptr;
+        return result;
+    }
+    return result == fillIn ? fillIn : nullptr;
 }
 
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EE12aliasInsteadEPci_nid_postfix() {
@@ -6113,13 +6135,30 @@ int APS5_VABI _ZN6icu_6814ResourceBundle7getNextER10UErrorCode_nid_postfix() {
 UResourceBundle* APS5_VABI ures_findSubResource_nid_postfix(const UResourceBundle* bundle, char* path, UResourceBundle* fillIn, std::int32_t* error) {
     if (!bundle) APS5_INVALID_ARG_EX;
     if (!path) APS5_INVALID_ARG_EX;
+    if (!error) return fillIn;
+    std::int32_t incoming = 0;
+    if (!GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming))) APS5_INVALID_ARG_EX;
+    if (incoming > 0) return fillIn;
     const std::string copy = GuestString(path);
     GuestWritableOrThrow(path, copy.size() + 1);
     if (fillIn) GuestWritableOrThrow(fillIn, sizeof(*fillIn));
-    if (error) GuestWritableOrThrow(error, sizeof(*error));
-    UResourceBundle* result = ures_findSubResource(bundle, path, fillIn, reinterpret_cast<UErrorCode*>(error));
-    if (result) Icu::RegisterResourceBundleHandle(result, result == fillIn);
-    return result;
+    GuestWritableOrThrow(error, sizeof(*error));
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    UResourceBundle* result = ures_findSubResource(bundle, path, fillIn, &localStatus);
+    struct OwnedGuard {
+        UResourceBundle* bundle;
+        ~OwnedGuard() {
+            if (bundle) ures_close(bundle);
+        }
+    } guard{result && result != fillIn ? result : nullptr};
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
+    if (result && U_SUCCESS(localStatus)) {
+        Icu::RegisterResourceBundleHandle(result, result == fillIn);
+        guard.bundle = nullptr;
+        return result;
+    }
+    return result == fillIn ? fillIn : nullptr;
 }
 
 int APS5_VABI sceIcuLegacyUnknown_irJxwJwbxlU_nid_no_patch() {
@@ -8001,14 +8040,19 @@ int APS5_VABI _ZN6icu_685Edits8Iterator17updateNextIndexesEv_nid_postfix() {
 }
 
 void APS5_VABI ures_openFillIn_nid_postfix(UResourceBundle* bundle, const char* path, const char* localeID, std::int32_t* error) {
-    if (bundle) GuestWritableOrThrow(bundle, sizeof(*bundle));
     if (!error) APS5_INVALID_ARG_EX;
+    std::int32_t incoming = 0;
+    if (!GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming))) APS5_INVALID_ARG_EX;
+    if (incoming > 0) return;
+    if (bundle) GuestWritableOrThrow(bundle, sizeof(*bundle));
     GuestWritableOrThrow(error, sizeof(*error));
     const std::string package = OptionalGuestString(path);
     const std::string locale = OptionalGuestString(localeID);
-    ures_openFillIn(bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr,
-        reinterpret_cast<UErrorCode*>(error));
-    if (bundle) Icu::RegisterResourceBundleHandle(bundle, true);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    ures_openFillIn(bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr, &localStatus);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
+    if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
 }
 
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIteratorC2ERKS0__nid_postfix() {
@@ -8450,13 +8494,29 @@ int APS5_VABI _ZNK6icu_6814ResourceBundle6getIntER10UErrorCode_nid_postfix() {
 
 UResourceBundle* APS5_VABI ures_openNoDefault_nid_postfix(const char* path, const char* localeID, std::int32_t* error) {
     if (!error) APS5_INVALID_ARG_EX;
+    std::int32_t incoming = 0;
+    if (!GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming))) APS5_INVALID_ARG_EX;
+    if (incoming > 0) return nullptr;
     GuestWritableOrThrow(error, sizeof(*error));
     const std::string package = OptionalGuestString(path);
     const std::string locale = OptionalGuestString(localeID);
-    UResourceBundle* result = ures_openNoDefault(path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr,
-        reinterpret_cast<UErrorCode*>(error));
-    if (result) Icu::RegisterResourceBundleHandle(result, false);
-    return result;
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    UResourceBundle* result = ures_openNoDefault(
+        path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr, &localStatus);
+    struct OwnedGuard {
+        UResourceBundle* bundle;
+        ~OwnedGuard() {
+            if (bundle) ures_close(bundle);
+        }
+    } guard{result};
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
+    if (result && U_SUCCESS(localStatus)) {
+        Icu::RegisterResourceBundleHandle(result, false);
+        guard.bundle = nullptr;
+        return result;
+    }
+    return nullptr;
 }
 
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EPKDsi_nid_postfix() {

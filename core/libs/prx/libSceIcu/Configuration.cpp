@@ -161,14 +161,18 @@ void APS5_VABI u_setTimeZoneFilesDirectory_nid_postfix(const char* path, std::in
 
 
 void APS5_VABI u_cleanup_nid_postfix() {
+    struct ConfigResetGuard {
+        ~ConfigResetGuard() {
+            {
+                const std::lock_guard lock(MemoryLock);
+                Memory = {};
+            }
+            const std::lock_guard lock(DirectoryLock);
+            DataDirectory.clear();
+            TimeZoneDirectory.clear();
+        }
+    } resetGuard;
     Icu::RunRegisteredLibraryCleanups();
-    {
-        const std::lock_guard lock(MemoryLock);
-        Memory = {};
-    }
-    const std::lock_guard lock(DirectoryLock);
-    DataDirectory.clear();
-    TimeZoneDirectory.clear();
 }
 
 void IcuReleaseMemory_nid_no_patch(void* memory) {

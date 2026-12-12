@@ -9,17 +9,25 @@
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/uresbund.cpp
 
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "unicode/ures.h"
 #include "unicode/ustring.h"
 #include "unicode/utf16.h"
 #include "unicode/utf8.h"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
+
+constexpr auto& IcuUresGetUTF8String = ures_getUTF8String;
+constexpr auto& IcuUresGetUTF8StringByIndex = ures_getUTF8StringByIndex;
+constexpr auto& IcuUresGetUTF8StringByKey = ures_getUTF8StringByKey;
 
 constexpr std::size_t Icu68ResourceOffset = 172;
 constexpr std::size_t Icu68RootOffset = 48;
@@ -236,6 +244,23 @@ const char* APS5_VABI ures_getUTF8String_nid_postfix(const UResourceBundle* resB
     CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
+    if (Icu::IsRegisteredResourceBundleHandle(resB)) {
+        std::int32_t localLength = 0;
+        if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, __func__);
+        if (dest && localLength > 0) {
+            const bool writable = GuestWritable_nid_no_patch(dest, static_cast<std::size_t>(localLength));
+            errno = savedErrno;
+            if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
+        }
+        const GuestArena::HostWrite destWrite(dest, dest && localLength > 0 ? static_cast<std::size_t>(localLength) : 0u);
+        UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
+        const char* result = IcuUresGetUTF8String(
+            resB, dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
+        if (length) CopyOut(length, &localLength, sizeof(localLength), savedErrno, __func__);
+        const auto outgoing = static_cast<std::int32_t>(localStatus);
+        CopyOut(status, &outgoing, sizeof(outgoing), savedErrno, __func__);
+        return result;
+    }
 
     std::uint32_t resource;
     CopyIn(&resource, reinterpret_cast<const std::uint8_t*>(resB) + Icu68ResourceOffset, sizeof(resource), savedErrno,
@@ -259,6 +284,23 @@ const char* APS5_VABI ures_getUTF8StringByIndex_nid_postfix(const UResourceBundl
     CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
+    if (Icu::IsRegisteredResourceBundleHandle(resB)) {
+        std::int32_t localLength = 0;
+        if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, __func__);
+        if (dest && localLength > 0) {
+            const bool writable = GuestWritable_nid_no_patch(dest, static_cast<std::size_t>(localLength));
+            errno = savedErrno;
+            if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
+        }
+        const GuestArena::HostWrite destWrite(dest, dest && localLength > 0 ? static_cast<std::size_t>(localLength) : 0u);
+        UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
+        const char* result = IcuUresGetUTF8StringByIndex(
+            resB, index, dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
+        if (length) CopyOut(length, &localLength, sizeof(localLength), savedErrno, __func__);
+        const auto outgoing = static_cast<std::int32_t>(localStatus);
+        CopyOut(status, &outgoing, sizeof(outgoing), savedErrno, __func__);
+        return result;
+    }
 
     std::int32_t size = 0;
     CopyIn(&size, reinterpret_cast<const std::uint8_t*>(resB) + Icu68SizeOffset, sizeof(size), savedErrno, __func__);
@@ -297,6 +339,25 @@ const char* APS5_VABI ures_getUTF8StringByKey_nid_postfix(const UResourceBundle*
     CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
+    if (Icu::IsRegisteredResourceBundleHandle(resB)) {
+        std::string hostKey;
+        if (key) ReadGuestString(key, hostKey, savedErrno, __func__);
+        std::int32_t localLength = 0;
+        if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, __func__);
+        if (dest && localLength > 0) {
+            const bool writable = GuestWritable_nid_no_patch(dest, static_cast<std::size_t>(localLength));
+            errno = savedErrno;
+            if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
+        }
+        const GuestArena::HostWrite destWrite(dest, dest && localLength > 0 ? static_cast<std::size_t>(localLength) : 0u);
+        UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
+        const char* result = IcuUresGetUTF8StringByKey(
+            resB, key ? hostKey.c_str() : nullptr, dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
+        if (length) CopyOut(length, &localLength, sizeof(localLength), savedErrno, __func__);
+        const auto outgoing = static_cast<std::int32_t>(localStatus);
+        CopyOut(status, &outgoing, sizeof(outgoing), savedErrno, __func__);
+        return result;
+    }
 
     std::uint32_t resource;
     CopyIn(&resource, reinterpret_cast<const std::uint8_t*>(resB) + Icu68ResourceOffset, sizeof(resource), savedErrno,

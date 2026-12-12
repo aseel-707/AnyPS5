@@ -181,19 +181,37 @@ const std::int32_t* APS5_VABI ures_getIntVector_nid_postfix(
 
 UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* resB, std::int32_t index,
     UResourceBundle* fillIn, std::int32_t* status) {
+    if (!status) return fillIn;
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return fillIn;
     RequireBundle(resB, __func__);
     RequireBundle(fillIn, __func__);
     RequireWritable(fillIn, sizeof(UResourceBundle), __func__);
     RequireWritable(status, sizeof(std::int32_t), __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
-    const GuestArena::HostWrite statusWrite(status, status ? sizeof(std::int32_t) : 0u);
-    UResourceBundle* result = ures_getByIndex(resB, index, fillIn, reinterpret_cast<UErrorCode*>(status));
-    if (result) Icu::RegisterResourceBundleHandle(result, result == fillIn);
-    return result;
+    UResourceBundle* result = ures_getByIndex(resB, index, fillIn, &localStatus);
+    struct OwnedGuard {
+        UResourceBundle* bundle;
+        ~OwnedGuard() {
+            if (bundle) ures_close(bundle);
+        }
+    } guard{result && result != fillIn ? result : nullptr};
+    WriteStatus(status, static_cast<std::int32_t>(localStatus), __func__);
+    if (result && U_SUCCESS(localStatus)) {
+        Icu::RegisterResourceBundleHandle(result, result == fillIn);
+        guard.bundle = nullptr;
+        return result;
+    }
+    return result == fillIn ? fillIn : nullptr;
 }
 
 const char* APS5_VABI ures_getVersionNumberInternal_nid_postfix(const UResourceBundle* resB) {
-    RequireBundle(resB, __func__);
+    if (!resB) return nullptr;
+    UResourceBundle snapshot{};
+    ReadGuest(&snapshot, resB, sizeof(snapshot), __func__);
+    if (!snapshot.fVersion) RequireWritable(const_cast<UResourceBundle*>(resB), sizeof(UResourceBundle), __func__);
+    const GuestArena::HostWrite bundleWrite(const_cast<UResourceBundle*>(resB), sizeof(UResourceBundle));
     return ures_getVersionNumberInternal(resB);
 }
 

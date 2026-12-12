@@ -12,6 +12,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ures.h"
+#include "uresimp.h"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -25,8 +26,17 @@
 namespace {
 
 constexpr auto& IcuUresClose = ures_close;
+
+struct BundleRegistryEntry {
+    bool isStackObject = false;
+    bool closing = false;
+    std::uint32_t magic1 = 0;
+    std::uint32_t magic2 = 0;
+    UResourceDataEntry* data = nullptr;
+};
+
 std::mutex BundleRegistryMutex;
-std::unordered_map<UResourceBundle*, bool> BundleRegistry;
+std::unordered_map<const UResourceBundle*, BundleRegistryEntry> BundleRegistry;
 
 constexpr std::size_t Icu68ResourceBundleSize = 200;
 constexpr std::size_t Icu68ResourceDataEntryOffset = 8;
@@ -60,18 +70,26 @@ namespace Icu {
 
 void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject) {
     if (!bundle) return;
+    UResourceBundle snapshot{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&snapshot, bundle, sizeof(snapshot));
+    errno = savedErrno;
+    BundleRegistryEntry entry{};
+    entry.isStackObject = isStackObject;
+    if (copied) {
+        entry.magic1 = snapshot.fMagic1;
+        entry.magic2 = snapshot.fMagic2;
+        entry.data = snapshot.fData;
+    }
     const std::lock_guard lock(BundleRegistryMutex);
-    BundleRegistry[bundle] = isStackObject;
+    BundleRegistry[bundle] = entry;
 }
 
-bool UnregisterResourceBundleHandle(UResourceBundle* bundle, bool& isStackObject) {
+bool IsRegisteredResourceBundleHandle(const UResourceBundle* bundle) {
     if (!bundle) return false;
     const std::lock_guard lock(BundleRegistryMutex);
     const auto it = BundleRegistry.find(bundle);
-    if (it == BundleRegistry.end()) return false;
-    isStackObject = it->second;
-    BundleRegistry.erase(it);
-    return true;
+    return it != BundleRegistry.end() && !it->second.closing;
 }
 
 }
@@ -82,20 +100,51 @@ void APS5_VABI ures_close(UResourceBundle* resB) {
     if (!resB) {
         return;
     }
-    bool isStackObject = false;
-    if (!Icu::UnregisterResourceBundleHandle(resB, isStackObject)) {
-        throw std::runtime_error(std::string(__func__) + ": unknown resource bundle handle");
+    BundleRegistryEntry entry{};
+    {
+        const std::lock_guard lock(BundleRegistryMutex);
+        const auto it = BundleRegistry.find(resB);
+        if (it == BundleRegistry.end() || it->second.closing) {
+            throw std::runtime_error(std::string(__func__) + ": unknown resource bundle handle");
+        }
+        it->second.closing = true;
+        entry = it->second;
     }
-    if (isStackObject) {
+    struct CloseRollbackGuard {
+        const UResourceBundle* handle;
+        bool committed = false;
+        ~CloseRollbackGuard() {
+            if (committed) return;
+            const std::lock_guard lock(BundleRegistryMutex);
+            const auto it = BundleRegistry.find(handle);
+            if (it != BundleRegistry.end()) {
+                it->second.closing = false;
+            }
+        }
+    } rollbackGuard{resB};
+    if (entry.isStackObject) {
         const int savedErrno = errno;
-        const bool writable = GuestWritable_nid_no_patch(resB, Icu68ResourceBundleSize);
+        const bool accessible =
+            GuestReadable_nid_no_patch(resB, sizeof(UResourceBundle)) &&
+            GuestWritable_nid_no_patch(resB, sizeof(UResourceBundle));
         errno = savedErrno;
-        if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable resource bundle");
-        const GuestArena::HostWrite bundleWrite(resB, Icu68ResourceBundleSize);
+        if (!accessible) throw std::invalid_argument(std::string(__func__) + ": unwritable resource bundle");
+        UResourceBundle snapshot{};
+        const int copyErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&snapshot, resB, sizeof(snapshot));
+        errno = copyErrno;
+        if (!copied) throw std::invalid_argument(std::string(__func__) + ": unreadable resource bundle");
+        if (snapshot.fData != entry.data || snapshot.fMagic1 != entry.magic1 || snapshot.fMagic2 != entry.magic2) {
+            throw std::runtime_error(std::string(__func__) + ": corrupted resource bundle handle");
+        }
+        const GuestArena::HostWrite bundleWrite(resB, sizeof(UResourceBundle));
         IcuUresClose(resB);
-        return;
+    } else {
+        IcuUresClose(resB);
     }
-    IcuUresClose(resB);
+    rollbackGuard.committed = true;
+    const std::lock_guard lock(BundleRegistryMutex);
+    BundleRegistry.erase(resB);
 }
 
 void APS5_VABI ures_initStackObject_nid_postfix(UResourceBundle* resB) {
@@ -148,7 +197,9 @@ std::uint32_t APS5_VABI ures_getUInt_nid_postfix(const UResourceBundle* resB, st
     }
 
     std::uint32_t resource;
-    const auto* resourceAddress = reinterpret_cast<const std::uint8_t*>(resB) + Icu68ResourceOffset;
+    const std::size_t resourceOffset =
+        Icu::IsRegisteredResourceBundleHandle(resB) ? offsetof(UResourceBundle, fRes) : Icu68ResourceOffset;
+    const auto* resourceAddress = reinterpret_cast<const std::uint8_t*>(resB) + resourceOffset;
     CopyIn(&resource, resourceAddress, sizeof(resource), savedErrno, __func__);
     if ((resource >> TypeShift) != IntegerType) {
         currentStatus = ResourceTypeMismatch;

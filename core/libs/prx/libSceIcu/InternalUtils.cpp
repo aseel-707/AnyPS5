@@ -119,8 +119,17 @@ void RequireWritable(void* address, std::size_t bytes, const char* caller) {
 
 void RequireReadable(const void* address, std::size_t bytes, const char* caller) {
     if (!address || bytes == 0) return;
-    std::vector<std::uint8_t> scratch(bytes);
-    ReadGuest(scratch.data(), address, bytes, caller);
+    const int savedErrno = errno;
+    const bool readable = GuestReadable_nid_no_patch(address, bytes);
+    errno = savedErrno;
+    if (!readable) throw std::invalid_argument(std::string(caller) + ": unreadable guest memory");
+}
+
+bool ExceedsIcuSignedIndexLimit(std::int32_t length, std::int32_t itemSize) {
+    constexpr auto maxInt32 = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    const auto uLength = static_cast<std::size_t>(length);
+    const auto uItemSize = static_cast<std::size_t>(itemSize);
+    return length > std::numeric_limits<std::int32_t>::max() / 2 || uLength > maxInt32 / uItemSize;
 }
 
 std::string ReadGuestString(const char* source, const char* caller) {
@@ -190,7 +199,7 @@ void APS5_VABI uprv_sortArray_nid_postfix(
     if (length <= 1) return;
     const auto uLength = static_cast<std::size_t>(length);
     const auto uItemSize = static_cast<std::size_t>(itemSize);
-    if (uLength > std::numeric_limits<std::size_t>::max() / uItemSize) {
+    if (ExceedsIcuSignedIndexLimit(length, itemSize)) {
         const std::int32_t illegalArg = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
         WriteGuest(pErrorCode, &illegalArg, sizeof(illegalArg), __func__);
         return;
@@ -217,7 +226,7 @@ std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(
         if (!array || !item) throw std::invalid_argument(std::string(__func__) + ": null search buffer");
         const auto uLength = static_cast<std::size_t>(length);
         const auto uItemSize = static_cast<std::size_t>(itemSize);
-        if (uLength > std::numeric_limits<std::size_t>::max() / uItemSize) {
+        if (ExceedsIcuSignedIndexLimit(length, itemSize)) {
             throw std::invalid_argument(std::string(__func__) + ": overflowing search size");
         }
         RequireReadable(array, uLength * uItemSize, __func__);
