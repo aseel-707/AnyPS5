@@ -101,6 +101,10 @@ static void CheckGeometryErrors(const Api& api, FreeType::GuestLibrary* library)
     Require(api.geometry(library, reinterpret_cast<const FreeType::GuestVector*>(std::uintptr_t{0x10})) == FT_Err_Invalid_Argument);
     errno = 71;
     Require(api.geometry(reinterpret_cast<FreeType::GuestLibrary*>(std::uintptr_t{0x10}), geometry.data()) == FT_Err_Invalid_Library_Handle && errno == 71);
+    if constexpr (std::numeric_limits<FT_Pos>::max() < std::numeric_limits<std::int64_t>::max()) {
+        const Geometry outOfRange{{{static_cast<std::int64_t>(std::numeric_limits<FT_Pos>::max()) + 1, 0}, {0, 0}, {0, 0}}};
+        Require(api.geometry(library, outOfRange.data()) == FT_Err_Invalid_Argument);
+    }
 }
 
 static Rendered RenderGuest(const Api& api, FreeType::GuestFaceRec* face, std::int32_t mode) {

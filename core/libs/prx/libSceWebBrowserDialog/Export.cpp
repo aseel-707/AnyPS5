@@ -32,9 +32,24 @@ static_assert(offsetof(WebBrowserDialogEvent, secondString) == 0x830);
 static_assert(offsetof(WebBrowserDialogEvent, reserved) == 0x1030);
 
 namespace {
+enum class PendingRequestKind {
+    None,
+    Navigate,
+    Zoom,
+};
+
 std::mutex g_mutex;
 int g_status = 0;
 bool g_open = false;
+PendingRequestKind g_pendingKind = PendingRequestKind::None;
+char g_pendingUrl[0x800]{};
+WebBrowserDialogZoomParam g_pendingZoom{};
+
+void ClearPendingRequest() {
+    g_pendingKind = PendingRequestKind::None;
+    std::memset(g_pendingUrl, 0, sizeof(g_pendingUrl));
+    g_pendingZoom = {};
+}
 
 bool CopyIn(void* dst, const void* src, std::size_t size) {
     const int savedErrno = errno;
@@ -69,6 +84,19 @@ bool LengthWithin(const char* text, std::size_t limit) {
     return length != 0 && length < limit;
 }
 
+bool CopyUrl(char (&out)[0x800], const char* text) {
+    if (!text) return false;
+    std::size_t length = 0;
+    while (length < sizeof(out)) {
+        char c = '\0';
+        if (!CopyIn(&c, text + length, sizeof(c))) return false;
+        out[length] = c;
+        if (c == '\0') break;
+        ++length;
+    }
+    return length != 0 && length < sizeof(out);
+}
+
 int OpenDialog(const void* param) {
     {
         std::lock_guard lock(g_mutex);
@@ -79,6 +107,7 @@ int OpenDialog(const void* param) {
         if (!CopyIn(&probe, param, 1)) return COMMON_DIALOG_ERROR_ARG_NULL;
         g_status = COMMON_DIALOG_STATUS_FINISHED;
         g_open = true;
+        ClearPendingRequest();
     }
     PsnDialogNoticeOffer_nid_postfix(PsnDialogNoticeKind::GenericFeature);
     return 0;
@@ -101,6 +130,7 @@ int APS5_VABI sceWebBrowserDialogInitialize(void) {
     std::lock_guard lock(g_mutex);
     if (g_status != COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
     g_status = COMMON_DIALOG_STATUS_INITIALIZED;
+    ClearPendingRequest();
     return 0;
 }
 
@@ -109,6 +139,7 @@ int APS5_VABI sceWebBrowserDialogTerminate(void) {
     if (g_status == COMMON_DIALOG_STATUS_INITIALIZED || g_status == COMMON_DIALOG_STATUS_FINISHED) {
         g_status = COMMON_DIALOG_STATUS_NONE;
         g_open = false;
+        ClearPendingRequest();
         return 0;
     }
     if (g_status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
@@ -118,6 +149,7 @@ int APS5_VABI sceWebBrowserDialogTerminate(void) {
 int APS5_VABI sceWebBrowserDialogClose(void) {
     std::lock_guard lock(g_mutex);
     g_open = false;
+    ClearPendingRequest();
     const int status = g_status;
     if (status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
     if (status != COMMON_DIALOG_STATUS_RUNNING) return COMMON_DIALOG_ERROR_NOT_RUNNING;
@@ -157,7 +189,10 @@ int APS5_VABI sceWebBrowserDialogOpen(const void* param) {
 
 int APS5_VABI sceWebBrowserDialogUpdateStatus(void) {
     std::lock_guard lock(g_mutex);
-    if (g_status == COMMON_DIALOG_STATUS_FINISHED) g_open = false;
+    if (g_status == COMMON_DIALOG_STATUS_FINISHED) {
+        g_open = false;
+        ClearPendingRequest();
+    }
     return g_status;
 }
 
@@ -202,6 +237,7 @@ int APS5_VABI sceWebBrowserDialogOpenForPredeterminedContent(const void* param, 
     if (status == COMMON_DIALOG_STATUS_RUNNING) return COMMON_DIALOG_ERROR_INVALID_STATE;
     g_status = COMMON_DIALOG_STATUS_FINISHED;
     g_open = true;
+    ClearPendingRequest();
     lock.unlock();
     PsnDialogNoticeOffer_nid_postfix(PsnDialogNoticeKind::GenericFeature);
     return 0;
@@ -237,12 +273,16 @@ int APS5_VABI sceWebBrowserDialogNavigate(const WebBrowserDialogNavigateParam* p
     if (param == nullptr) return COMMON_DIALOG_ERROR_ARG_NULL;
     WebBrowserDialogNavigateParam local{};
     if (!CopyIn(&local, param, sizeof(local))) return COMMON_DIALOG_ERROR_ARG_NULL;
+    char url[0x800]{};
     if (!ValidateCommonDialogBaseParam(local.base, reinterpret_cast<std::uintptr_t>(param)) || local.size != sizeof(local) ||
-        !LengthWithin(local.url, 0x800) || !ReservedClear(local.reserved))
+        !CopyUrl(url, local.url) || !ReservedClear(local.reserved))
         return COMMON_DIALOG_ERROR_PARAMETER;
     std::lock_guard lock(g_mutex);
     if (!DialogOpen()) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
+    if (g_pendingKind != PendingRequestKind::None) return COMMON_DIALOG_ERROR_INVALID_STATE;
+    g_pendingKind = PendingRequestKind::Navigate;
+    std::memcpy(g_pendingUrl, url, sizeof(g_pendingUrl));
+    return 0;
 }
 
 int APS5_VABI sceWebBrowserDialogSetZoom(const WebBrowserDialogZoomParam* param) {
@@ -254,7 +294,10 @@ int APS5_VABI sceWebBrowserDialogSetZoom(const WebBrowserDialogZoomParam* param)
         return COMMON_DIALOG_ERROR_PARAMETER;
     std::lock_guard lock(g_mutex);
     if (!DialogOpen()) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
+    if (g_pendingKind != PendingRequestKind::None) return COMMON_DIALOG_ERROR_INVALID_STATE;
+    g_pendingKind = PendingRequestKind::Zoom;
+    g_pendingZoom = local;
+    return 0;
 }
 
 }
