@@ -5,8 +5,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 
 namespace {
 
@@ -22,17 +20,6 @@ void Require(bool condition, const char* message) {
         std::fprintf(stderr, "Camera: %s\n", message);
         std::abort();
     }
-}
-
-template <typename TCall>
-void RequireNotImplemented(TCall call, const std::string& name) {
-    try {
-        call();
-    } catch (const std::runtime_error& error) {
-        Require(std::string(error.what()) == name + " not implemented", "a declared camera function threw another error");
-        return;
-    }
-    Require(false, "a declared camera function returned");
 }
 
 CameraStartParameter Start(std::uint32_t level0, std::uint32_t level1) {
@@ -301,10 +288,13 @@ int main() {
     CheckSystemCalls(false);
     CheckOpen();
     CheckSystemCalls(true);
-    RequireNotImplemented([] { sceCameraGetDeviceID(); }, "sceCameraGetDeviceID");
+    errno = 71;
+    Require(sceCameraGetDeviceID() == ErrorNotConnected, "the device id while open with no camera must report NOT_CONNECTED");
+    Require(errno == 71, "preserve errno on device id while open");
     CheckStart();
     CheckFrames();
     CheckClose();
+    Require(sceCameraGetDeviceID() == ErrorNotInit, "the device id must report NOT_INIT after closing");
     Require(sceCameraGetCalibData() == ErrorNotConnected, "calibration data must report NOT_CONNECTED after closing");
     return 0;
 }
