@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -239,15 +240,24 @@ void fillTrophyPlaceholderData(std::int32_t userId, std::uint32_t serviceLabel, 
     data.timestamp_tick = tick.value_or(0);
 }
 
+std::vector<std::int32_t> packageFreeTrophyIds(std::uint32_t serviceLabel) {
+    auto ids = NpTrophy2::TitleStore().RecordedTrophyIds(serviceLabel);
+    if (ids.empty()) ids.push_back(NP_TROPHY2_TROPHY_ID_DEFAULT);
+    return ids;
+}
+
 NpTrophy2SystemTitleInfo buildTitleInfo(const std::string& titleId, std::uint32_t serviceLabel, std::optional<std::int32_t> userId) {
     NpTrophy2SystemTitleInfo info{};
     NpTrophy2::CopyText(info.np_title_id, sizeof(info.np_title_id), titleId);
     info.service_label = serviceLabel;
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
-        info.num_trophies = NP_TROPHY2_NUM_TROPHIES;
-        info.unlocked_trophies = userId ? static_cast<std::uint32_t>(NpTrophy2::TitleStore().UnlockCount(*userId, serviceLabel)) : 0u;
-        info.progress_percentage = 0;
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        const auto total = static_cast<std::uint32_t>(trophyIds.size());
+        const auto unlocked = userId ? static_cast<std::uint32_t>(NpTrophy2::TitleStore().UnlockCount(*userId, serviceLabel)) : 0u;
+        info.num_trophies = total;
+        info.unlocked_trophies = unlocked;
+        info.progress_percentage = total == 0 ? 0u : unlocked * 100u / total;
         NpTrophy2::CopyText(info.title, sizeof(info.title), NP_TROPHY2_GAME_TITLE);
         return info;
     }
@@ -508,12 +518,14 @@ int APS5_VABI sceNpTrophy2SystemGetTrophyTitleConf(int context, int handle, cons
     NpTrophy2::CopyText(local.np_title_id, sizeof(local.np_title_id), titleId);
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        const auto total = static_cast<std::uint32_t>(trophyIds.size());
         local.num_groups = NP_TROPHY2_NUM_GROUPS;
-        local.num_trophies = NP_TROPHY2_NUM_TROPHIES;
+        local.num_trophies = total;
         local.num_platinum = NP_TROPHY2_NUM_PLATINUM;
         local.num_gold = NP_TROPHY2_NUM_GOLD;
         local.num_silver = NP_TROPHY2_NUM_SILVER;
-        local.num_bronze = NP_TROPHY2_NUM_BRONZE;
+        local.num_bronze = total;
     } else {
         const auto counts = NpTrophy2::CountTrophies(*package, std::nullopt, [](std::int32_t) { return false; });
         local.num_groups = static_cast<std::uint32_t>(package->groups.size());
@@ -540,12 +552,14 @@ int APS5_VABI sceNpTrophy2SystemGetTrophyTitleDetails(int context, int handle, c
     NpTrophy2GameDetails local{};
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        const auto total = static_cast<std::uint32_t>(trophyIds.size());
         local.num_groups = NP_TROPHY2_NUM_GROUPS;
-        local.num_trophies = NP_TROPHY2_NUM_TROPHIES;
+        local.num_trophies = total;
         local.num_platinum = NP_TROPHY2_NUM_PLATINUM;
         local.num_gold = NP_TROPHY2_NUM_GOLD;
         local.num_silver = NP_TROPHY2_NUM_SILVER;
-        local.num_bronze = NP_TROPHY2_NUM_BRONZE;
+        local.num_bronze = total;
         NpTrophy2::CopyText(local.title, sizeof(local.title), NP_TROPHY2_GAME_TITLE);
     } else {
         const auto counts = NpTrophy2::CountTrophies(*package, std::nullopt, [](std::int32_t) { return false; });
@@ -574,7 +588,12 @@ int APS5_VABI sceNpTrophy2SystemGetTrophyTitleData(int context, int handle, int 
     NpTrophy2GameData local{};
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
-        local.unlocked_trophies = static_cast<std::uint32_t>(NpTrophy2::TitleStore().UnlockCount(userId, serviceLabel));
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        const auto total = static_cast<std::uint32_t>(trophyIds.size());
+        const auto unlocked = static_cast<std::uint32_t>(NpTrophy2::TitleStore().UnlockCount(userId, serviceLabel));
+        local.unlocked_trophies = unlocked;
+        local.unlocked_bronze = unlocked;
+        local.progress_percentage = total == 0 ? 0u : unlocked * 100u / total;
     } else {
         const auto counts = NpTrophy2::CountTrophies(*package, std::nullopt, NpTrophy2::UnlockedBy(userId, serviceLabel));
         local.unlocked_trophies = counts.unlocked;
@@ -602,12 +621,14 @@ int APS5_VABI sceNpTrophy2SystemGetTrophyGroupConf(int context, int handle, cons
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
         if (groupId < NpTrophy2::BaseGroup) return SCE_NP_TROPHY2_ERROR_INVALID_GROUP_ID;
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        const auto total = static_cast<std::uint32_t>(trophyIds.size());
         local.group_id = groupId < 0 ? NP_TROPHY2_GROUP_ID_BASE : groupId;
-        local.num_trophies = NP_TROPHY2_NUM_TROPHIES;
+        local.num_trophies = total;
         local.num_platinum = NP_TROPHY2_NUM_PLATINUM;
         local.num_gold = NP_TROPHY2_NUM_GOLD;
         local.num_silver = NP_TROPHY2_NUM_SILVER;
-        local.num_bronze = NP_TROPHY2_NUM_BRONZE;
+        local.num_bronze = total;
     } else {
         if (!package->groups.contains(groupId)) return SCE_NP_TROPHY2_ERROR_INVALID_GROUP_ID;
         const auto counts = NpTrophy2::CountTrophies(*package, groupId, [](std::int32_t) { return false; });
@@ -636,12 +657,14 @@ int APS5_VABI sceNpTrophy2SystemGetTrophyGroupDetails(int context, int handle, c
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
         if (groupId < NpTrophy2::BaseGroup) return SCE_NP_TROPHY2_ERROR_INVALID_GROUP_ID;
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        const auto total = static_cast<std::uint32_t>(trophyIds.size());
         local.group_id = groupId < 0 ? NP_TROPHY2_GROUP_ID_BASE : groupId;
-        local.num_trophies = NP_TROPHY2_NUM_TROPHIES;
+        local.num_trophies = total;
         local.num_platinum = NP_TROPHY2_NUM_PLATINUM;
         local.num_gold = NP_TROPHY2_NUM_GOLD;
         local.num_silver = NP_TROPHY2_NUM_SILVER;
-        local.num_bronze = NP_TROPHY2_NUM_BRONZE;
+        local.num_bronze = total;
         NpTrophy2::CopyText(local.title, sizeof(local.title), NP_TROPHY2_GROUP_TITLE);
     } else {
         const auto found = package->groups.find(groupId);
@@ -673,8 +696,13 @@ int APS5_VABI sceNpTrophy2SystemGetTrophyGroupData(int context, int handle, int 
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
         if (groupId < NpTrophy2::BaseGroup) return SCE_NP_TROPHY2_ERROR_INVALID_GROUP_ID;
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        const auto total = static_cast<std::uint32_t>(trophyIds.size());
+        const auto unlocked = static_cast<std::uint32_t>(NpTrophy2::TitleStore().UnlockCount(userId, serviceLabel));
         local.group_id = groupId < 0 ? NP_TROPHY2_GROUP_ID_BASE : groupId;
-        local.unlocked_trophies = static_cast<std::uint32_t>(NpTrophy2::TitleStore().UnlockCount(userId, serviceLabel));
+        local.unlocked_trophies = unlocked;
+        local.unlocked_bronze = unlocked;
+        local.progress_percentage = total == 0 ? 0u : unlocked * 100u / total;
     } else {
         if (!package->groups.contains(groupId)) return SCE_NP_TROPHY2_ERROR_INVALID_GROUP_ID;
         const auto counts = NpTrophy2::CountTrophies(*package, groupId, NpTrophy2::UnlockedBy(userId, serviceLabel));
@@ -704,6 +732,8 @@ int APS5_VABI sceNpTrophy2SystemGetTrophyConf(int context, int handle, const cha
     NpTrophy2SystemTrophyConf local{};
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        if (!std::binary_search(trophyIds.begin(), trophyIds.end(), trophyId)) return SCE_NP_TROPHY2_ERROR_INVALID_TROPHY_ID;
         local.trophy_id = trophyId;
         local.trophy_grade = NP_TROPHY2_TROPHY_GRADE_BRONZE;
         local.group_id = NP_TROPHY2_GROUP_ID_BASE;
@@ -740,6 +770,8 @@ int APS5_VABI sceNpTrophy2SystemGetTrophyDetails(int context, int handle, const 
     NpTrophy2Details local{};
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        if (!std::binary_search(trophyIds.begin(), trophyIds.end(), trophyId)) return SCE_NP_TROPHY2_ERROR_INVALID_TROPHY_ID;
         fillTrophyPlaceholderDetails(trophyId, local);
     } else {
         const auto found = package->trophies.find(trophyId);
@@ -764,6 +796,8 @@ int APS5_VABI sceNpTrophy2SystemGetTrophyData(int context, int handle, int userI
     NpTrophy2Data local{};
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        if (!std::binary_search(trophyIds.begin(), trophyIds.end(), trophyId)) return SCE_NP_TROPHY2_ERROR_INVALID_TROPHY_ID;
         fillTrophyPlaceholderData(userId, serviceLabel, trophyId, local);
     } else {
         const auto found = package->trophies.find(trophyId);
@@ -795,13 +829,14 @@ int APS5_VABI sceNpTrophy2SystemGetTrophySetArray(int context, int handle, int u
     };
     const auto* package = NpTrophy2::Package(serviceLabel);
     if (package == nullptr) {
-        if (offset == 0 && cappedLimit != 0) {
-            if (detailsArray != nullptr) fillTrophyPlaceholderDetails(NP_TROPHY2_TROPHY_ID_DEFAULT, localDetails);
-            if (dataArray != nullptr) fillTrophyPlaceholderData(userId, serviceLabel, NP_TROPHY2_TROPHY_ID_DEFAULT, localData);
+        const auto trophyIds = packageFreeTrophyIds(serviceLabel);
+        const std::size_t start = std::min<std::size_t>(offset, trophyIds.size());
+        for (std::size_t i = start; i < trophyIds.size() && written < cappedLimit; ++i, ++written) {
+            if (detailsArray != nullptr) fillTrophyPlaceholderDetails(trophyIds[i], localDetails);
+            if (dataArray != nullptr) fillTrophyPlaceholderData(userId, serviceLabel, trophyIds[i], localData);
             if (!copyOut()) {
                 APS5_INVALID_ARG_EX;
             }
-            written = 1;
         }
     } else {
         auto it = package->trophies.begin();
@@ -890,27 +925,57 @@ int APS5_VABI sceNpTrophy2SystemRemoveTitleData(int context, int handle, int use
     if (const int status = validateContextAndHandle(context, handle); status != SCE_NP_TROPHY2_OK) return status;
     std::string titleId;
     if (const int status = checkMatchingTitleId(npTitleId, titleId); status != SCE_NP_TROPHY2_OK) return status;
-    NpTrophy2::TitleStore().RemoveTitle(userId, serviceLabel);
-    NpTrophy2::TitleStats().RemoveTitle(userId, serviceLabel);
-    enqueueUpdate(userId, titleId, serviceLabel);
+    bool changed = false;
+    std::exception_ptr failure;
+    {
+        std::lock_guard transaction(NpTrophy2::StoreTransactionMutex());
+        try {
+            changed = NpTrophy2::TitleStore().RemoveTitle(userId, serviceLabel);
+            if (NpTrophy2::TitleStats().RemoveTitle(userId, serviceLabel)) changed = true;
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+    if (changed) enqueueUpdate(userId, titleId, serviceLabel);
+    if (failure) std::rethrow_exception(failure);
     return SCE_NP_TROPHY2_OK;
 }
 
 int APS5_VABI sceNpTrophy2SystemRemoveUserData(int context, int handle, int userId) {
     ErrnoGuard errnoGuard;
     if (const int status = validateContextAndHandle(context, handle); status != SCE_NP_TROPHY2_OK) return status;
-    NpTrophy2::TitleStore().RemoveUser(userId);
-    NpTrophy2::TitleStats().RemoveUser(userId);
-    enqueueUpdate(userId, currentTitleId(), 0);
+    bool changed = false;
+    std::exception_ptr failure;
+    {
+        std::lock_guard transaction(NpTrophy2::StoreTransactionMutex());
+        try {
+            changed = NpTrophy2::TitleStore().RemoveUser(userId);
+            if (NpTrophy2::TitleStats().RemoveUser(userId)) changed = true;
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+    if (changed) enqueueUpdate(userId, currentTitleId(), 0);
+    if (failure) std::rethrow_exception(failure);
     return SCE_NP_TROPHY2_OK;
 }
 
 int APS5_VABI sceNpTrophy2SystemRemoveAll(int context, int handle) {
     ErrnoGuard errnoGuard;
     if (const int status = validateContextAndHandle(context, handle); status != SCE_NP_TROPHY2_OK) return status;
-    NpTrophy2::TitleStore().RemoveAll();
-    NpTrophy2::TitleStats().RemoveAll();
-    enqueueUpdate(0, currentTitleId(), 0);
+    bool changed = false;
+    std::exception_ptr failure;
+    {
+        std::lock_guard transaction(NpTrophy2::StoreTransactionMutex());
+        try {
+            changed = NpTrophy2::TitleStore().RemoveAll();
+            if (NpTrophy2::TitleStats().RemoveAll()) changed = true;
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+    if (changed) enqueueUpdate(0, currentTitleId(), 0);
+    if (failure) std::rethrow_exception(failure);
     return SCE_NP_TROPHY2_OK;
 }
 

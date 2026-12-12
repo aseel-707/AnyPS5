@@ -1,8 +1,11 @@
 #include "prx/libSceNpTrophy2/include/Api.hpp"
 #include "prx/libSceNpTrophy2/include/NpTrophy2Constants.hpp"
 #include "prx/libSceNpTrophy2/include/NpTrophy2Types.hpp"
+#include "prx/libSceNpTrophy2/include/TitleTrophies.hpp"
 #include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -429,6 +432,129 @@ void testInvalidGuestPointers() {
     check(sceNpTrophy2SystemDestroyContext(ctx) == SCE_NP_TROPHY2_OK, "ctx destroy failed");
 }
 
+void testPackageFreeModelAndCaseInsensitiveScan() {
+    writeFile("app0/sce_sys/trophy2/TROPHY07.UCP", makeUcp({
+        {"tropconf.json", R"({"defaultLanguage":"en-US","trophies":[{"id":"0","grade":"B"}]})"},
+        {"tropmeta_en-US.json", R"({"metadata":{"titleMetadata":{"name":"UpperCase"},"groupMetadata":[],"trophyMetadata":[{"id":"0","name":"T0","detail":"D0"}]}})"}
+    }));
+    const auto installed = NpTrophy2::InstalledServiceLabels();
+    check(std::find(installed.begin(), installed.end(), 7u) != installed.end(), "case-insensitive trophy UCP filename was not discovered");
+
+    int ctx = -1;
+    int handle = -1;
+    check(sceNpTrophy2SystemCreateContext(&ctx, 0) == SCE_NP_TROPHY2_OK, "ctx create failed");
+    check(sceNpTrophy2SystemCreateHandle(&handle) == SCE_NP_TROPHY2_OK, "handle create failed");
+
+    constexpr std::uint32_t noPkgLabel = 5;
+    NpTrophy2SystemTitleConf conf{};
+    check(sceNpTrophy2SystemGetTrophyTitleConf(ctx, handle, ActiveTitle, noPkgLabel, &conf) == SCE_NP_TROPHY2_OK, "package-free conf failed");
+    check(conf.num_trophies == 1 && conf.num_bronze == 1, "package-free default count mismatch");
+    NpTrophy2Details det{};
+    check(sceNpTrophy2SystemGetTrophyDetails(ctx, handle, ActiveTitle, noPkgLabel, 0, &det) == SCE_NP_TROPHY2_OK && det.trophy_id == 0,
+          "package-free default trophy lookup failed");
+    check(sceNpTrophy2SystemGetTrophyDetails(ctx, handle, ActiveTitle, noPkgLabel, 1, &det) == SCE_NP_TROPHY2_ERROR_INVALID_TROPHY_ID,
+          "package-free unrecorded trophy lookup did not fail");
+
+    check(sceNpTrophy2SystemDebugUnlockTrophy(ctx, handle, UserA, ActiveTitle, noPkgLabel, 0) == SCE_NP_TROPHY2_OK, "package-free unlock 0 failed");
+    check(sceNpTrophy2SystemDebugUnlockTrophy(ctx, handle, UserA, ActiveTitle, noPkgLabel, 1) == SCE_NP_TROPHY2_OK, "package-free unlock 1 failed");
+
+    check(sceNpTrophy2SystemGetTrophyTitleConf(ctx, handle, ActiveTitle, noPkgLabel, &conf) == SCE_NP_TROPHY2_OK, "package-free conf after unlock failed");
+    check(conf.num_trophies == 2 && conf.num_bronze == 2, "package-free conf did not reflect both recorded trophies");
+    NpTrophy2GameData gameData{};
+    check(sceNpTrophy2SystemGetTrophyTitleData(ctx, handle, UserA, ActiveTitle, noPkgLabel, &gameData) == SCE_NP_TROPHY2_OK, "package-free title data failed");
+    check(gameData.unlocked_trophies == 2 && gameData.unlocked_bronze == 2 && gameData.progress_percentage == 100, "package-free title data mismatch");
+
+    NpTrophy2Details setDetails[4]{};
+    NpTrophy2Data setData[4]{};
+    std::uint32_t setCount = 0;
+    check(sceNpTrophy2SystemGetTrophySetArray(ctx, handle, UserA, ActiveTitle, noPkgLabel, 0, 4, setDetails, setData, &setCount) == SCE_NP_TROPHY2_OK,
+          "package-free set array failed");
+    check(setCount == 2 && setDetails[0].trophy_id == 0 && setData[0].unlocked && setDetails[1].trophy_id == 1 && setData[1].unlocked,
+          "package-free set array did not enumerate all recorded trophies");
+
+    setCount = 0;
+    check(sceNpTrophy2SystemGetTrophySetArray(ctx, handle, UserA, ActiveTitle, noPkgLabel, 1, 1, setDetails, setData, &setCount) == SCE_NP_TROPHY2_OK,
+          "package-free set array pagination failed");
+    check(setCount == 1 && setDetails[0].trophy_id == 1 && setData[0].unlocked, "package-free pagination mismatch");
+
+    check(sceNpTrophy2SystemRemoveTitleData(ctx, handle, UserA, ActiveTitle, noPkgLabel) == SCE_NP_TROPHY2_OK, "package-free cleanup failed");
+    check(sceNpTrophy2SystemDestroyHandle(handle) == SCE_NP_TROPHY2_OK, "handle destroy failed");
+    check(sceNpTrophy2SystemDestroyContext(ctx) == SCE_NP_TROPHY2_OK, "ctx destroy failed");
+}
+
+void testRemovalNotificationsAndStoreErrors() {
+    int ctx = -1;
+    int handle = -1;
+    check(sceNpTrophy2SystemCreateContext(&ctx, 0) == SCE_NP_TROPHY2_OK, "ctx create failed");
+    check(sceNpTrophy2SystemCreateHandle(&handle) == SCE_NP_TROPHY2_OK, "handle create failed");
+
+    std::vector<RecordedUpdate> updates;
+    const int cbId = sceNpTrophy2SystemRegisterTitleUpdateCallback(ctx, onTitleUpdate, &updates);
+    check(cbId > 0, "callback register failed");
+
+    check(sceNpTrophy2SystemRemoveTitleData(ctx, handle, UserA, ActiveTitle, 9) == SCE_NP_TROPHY2_OK, "no-op RemoveTitleData failed");
+    check(sceNpTrophy2SystemCheckCallback(ctx) == SCE_NP_TROPHY2_OK && updates.empty(), "no-op RemoveTitleData sent spurious update");
+
+    check(sceNpTrophy2SystemDebugUnlockTrophy(ctx, handle, UserA, ActiveTitle, 9, 0) == SCE_NP_TROPHY2_OK, "unlock label 9 failed");
+    check(sceNpTrophy2SystemCheckCallback(ctx) == SCE_NP_TROPHY2_OK, "drain callback failed");
+    updates.clear();
+
+    const auto statPath = NpTrophy2::TitleStats().RecordPath(UserA, 9);
+    std::filesystem::create_directories(statPath / "nested");
+    bool statRemovalThrew = false;
+    try {
+        sceNpTrophy2SystemRemoveTitleData(ctx, handle, UserA, ActiveTitle, 9);
+    } catch (const std::filesystem::filesystem_error&) {
+        statRemovalThrew = true;
+    }
+    check(statRemovalThrew, "blocked stat deletion did not propagate error");
+    check(sceNpTrophy2SystemCheckCallback(ctx) == SCE_NP_TROPHY2_OK && updates.size() == 1 && updates[0].serviceLabel == 9,
+          "committed unlock deletion did not notify listeners when stat deletion failed");
+    std::filesystem::remove_all(statPath);
+
+    const auto written = WrittenPaths_nid_no_patch();
+    const auto trophyDir = NpTrophy2::TitleStore().RecordPath(UserA, 9).parent_path().lexically_normal();
+    check(std::find(written.begin(), written.end(), trophyDir) != written.end(), "record deletion did not track parent directory write");
+
+    const auto absentDir = std::filesystem::current_path() / "absent-store";
+    NpTrophy2::TrophyStore absentStore(absentDir);
+    check(!absentStore.RemoveUser(UserA), "absent dir RemoveUser reported change");
+    check(!absentStore.RemoveAll(), "absent dir RemoveAll reported change");
+    check(absentStore.ListServiceLabels(std::nullopt).empty(), "absent dir ListServiceLabels not empty");
+
+    const auto fileAsDir = std::filesystem::current_path() / "file-not-dir";
+    writeFile(fileAsDir.string().c_str(), "not a directory");
+    NpTrophy2::TrophyStore badTrophyStore(fileAsDir);
+    NpTrophy2::StatStore badStatStore(fileAsDir);
+    auto expectFsError = [](auto fn) {
+        try {
+            fn();
+        } catch (const std::filesystem::filesystem_error&) {
+            return true;
+        }
+        return false;
+    };
+    check(expectFsError([&] { badTrophyStore.RemoveUser(UserA); }), "TrophyStore::RemoveUser swallowed directory error");
+    check(expectFsError([&] { badTrophyStore.RemoveAll(); }), "TrophyStore::RemoveAll swallowed directory error");
+    check(expectFsError([&] { (void)badTrophyStore.ListServiceLabels(std::nullopt); }), "TrophyStore::ListServiceLabels swallowed directory error");
+    check(expectFsError([&] { badStatStore.RemoveUser(UserA); }), "StatStore::RemoveUser swallowed directory error");
+    check(expectFsError([&] { badStatStore.RemoveAll(); }), "StatStore::RemoveAll swallowed directory error");
+    check(expectFsError([&] { (void)badStatStore.ListServiceLabels(std::nullopt); }), "StatStore::ListServiceLabels swallowed directory error");
+
+    const auto trophyPkgDir = std::filesystem::current_path() / "app0" / "sce_sys" / "trophy2";
+    const auto trophyPkgBackup = std::filesystem::current_path() / "app0" / "sce_sys" / "trophy2.bak";
+    std::filesystem::rename(trophyPkgDir, trophyPkgBackup);
+    check(NpTrophy2::InstalledServiceLabels().empty(), "missing trophy2 dir did not return empty label list");
+    writeFile(trophyPkgDir.string().c_str(), "not a directory");
+    check(expectFsError([&] { (void)NpTrophy2::InstalledServiceLabels(); }), "InstalledServiceLabels swallowed directory scan error");
+    std::filesystem::remove(trophyPkgDir);
+    std::filesystem::rename(trophyPkgBackup, trophyPkgDir);
+
+    check(sceNpTrophy2SystemUnregisterTitleUpdateCallback(ctx, cbId) == SCE_NP_TROPHY2_OK, "unregister failed");
+    check(sceNpTrophy2SystemDestroyHandle(handle) == SCE_NP_TROPHY2_OK, "handle destroy failed");
+    check(sceNpTrophy2SystemDestroyContext(ctx) == SCE_NP_TROPHY2_OK, "ctx destroy failed");
+}
+
 }
 
 int main() {
@@ -441,6 +567,8 @@ int main() {
     testQueriesAndDebugUnlockLock();
     testIconUrisAndReading();
     testTitleListingAndRemoval();
+    testPackageFreeModelAndCaseInsensitiveScan();
+    testRemovalNotificationsAndStoreErrors();
     testInvalidGuestPointers();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);

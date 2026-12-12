@@ -100,10 +100,31 @@ bool parseRecordFilename(std::string_view filename, std::string_view suffix, std
     return parseNumber(stem.substr(0, underscore), userId) && parseNumber(stem.substr(underscore + 1), serviceLabel);
 }
 
-void removeRecordFile(const std::filesystem::path& path) {
+bool removeRecordFile(const std::filesystem::path& path) {
     std::error_code error;
-    std::filesystem::remove(path, error);
+    const bool removed = std::filesystem::remove(path, error);
     if (error) throw std::filesystem::filesystem_error("cannot remove the trophy record", path, error);
+    if (removed) {
+        const auto parent = path.parent_path();
+        if (!parent.empty()) RecordWrittenPath_nid_no_patch(parent);
+    }
+    return removed;
+}
+
+template <typename TCallback>
+void forEachDirectoryEntry(const std::filesystem::path& directory, TCallback&& callback) {
+    std::error_code error;
+    const bool exists = std::filesystem::exists(directory, error);
+    if (error) throw std::filesystem::filesystem_error("cannot check the trophy directory", directory, error);
+    if (!exists) return;
+    std::filesystem::directory_iterator it(directory, error);
+    if (error == std::errc::no_such_file_or_directory) return;
+    if (error) throw std::filesystem::filesystem_error("cannot list the trophy directory", directory, error);
+    for (const std::filesystem::directory_iterator end; it != end;) {
+        callback(*it);
+        it.increment(error);
+        if (error) throw std::filesystem::filesystem_error("cannot list the trophy directory", directory, error);
+    }
 }
 
 struct Listener {
@@ -191,47 +212,100 @@ std::size_t TrophyStore::UnlockCount(std::int32_t userId, std::uint32_t serviceL
     return record({userId, serviceLabel}).size();
 }
 
-void TrophyStore::RemoveTitle(std::int32_t userId, std::uint32_t serviceLabel) {
+std::vector<std::int32_t> TrophyStore::RecordedTrophyIds(std::uint32_t serviceLabel) {
     std::lock_guard lock(mutex);
-    records.erase({userId, serviceLabel});
-    removeRecordFile(RecordPath(userId, serviceLabel));
+    std::vector<std::int32_t> ids;
+    for (const auto& [key, unlocks] : records) {
+        if (key.second != serviceLabel) continue;
+        for (const auto& [trophyId, tick] : unlocks) {
+            (void)tick;
+            ids.push_back(trophyId);
+        }
+    }
+    forEachDirectoryEntry(directory, [&](const std::filesystem::directory_entry& entry) {
+        const auto name = entry.path().filename().string();
+        if (name.ends_with(".stats.txt")) return;
+        std::int32_t fileUser = 0;
+        std::uint32_t fileLabel = 0;
+        if (!parseRecordFilename(name, ".txt", fileUser, fileLabel) || fileLabel != serviceLabel) return;
+        for (const auto& [trophyId, tick] : record({fileUser, fileLabel})) {
+            (void)tick;
+            ids.push_back(trophyId);
+        }
+    });
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
 }
 
-void TrophyStore::RemoveUser(std::int32_t userId) {
+bool TrophyStore::RemoveTitle(std::int32_t userId, std::uint32_t serviceLabel) {
     std::lock_guard lock(mutex);
+    const bool removedFile = removeRecordFile(RecordPath(userId, serviceLabel));
+    const auto found = records.find({userId, serviceLabel});
+    const bool hadCached = found != records.end() && !found->second.empty();
+    if (found != records.end()) records.erase(found);
+    return removedFile || hadCached;
+}
+
+bool TrophyStore::RemoveUser(std::int32_t userId) {
+    std::lock_guard lock(mutex);
+    std::vector<std::pair<Key, std::filesystem::path>> toRemove;
+    forEachDirectoryEntry(directory, [&](const std::filesystem::directory_entry& entry) {
+        const auto name = entry.path().filename().string();
+        if (name.ends_with(".stats.txt")) return;
+        std::int32_t fileUser = 0;
+        std::uint32_t fileLabel = 0;
+        if (parseRecordFilename(name, ".txt", fileUser, fileLabel) && fileUser == userId) {
+            toRemove.emplace_back(Key{fileUser, fileLabel}, entry.path());
+        }
+    });
+    bool changed = false;
+    for (const auto& [key, path] : toRemove) {
+        if (removeRecordFile(path)) changed = true;
+        const auto found = records.find(key);
+        if (found != records.end()) {
+            if (!found->second.empty()) changed = true;
+            records.erase(found);
+        }
+    }
     for (auto it = records.begin(); it != records.end();) {
-        if (it->first.first == userId) it = records.erase(it);
-        else ++it;
+        if (it->first.first == userId) {
+            if (!it->second.empty()) changed = true;
+            it = records.erase(it);
+        } else {
+            ++it;
+        }
     }
-    std::error_code error;
-    if (!std::filesystem::exists(directory, error) || error) return;
-    std::vector<std::filesystem::path> toRemove;
-    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-        if (error) break;
-        const auto name = entry.path().filename().string();
-        if (name.ends_with(".stats.txt")) continue;
-        std::int32_t fileUser = 0;
-        std::uint32_t fileLabel = 0;
-        if (parseRecordFilename(name, ".txt", fileUser, fileLabel) && fileUser == userId) toRemove.push_back(entry.path());
-    }
-    for (const auto& path : toRemove) removeRecordFile(path);
+    return changed;
 }
 
-void TrophyStore::RemoveAll() {
+bool TrophyStore::RemoveAll() {
     std::lock_guard lock(mutex);
-    records.clear();
-    std::error_code error;
-    if (!std::filesystem::exists(directory, error) || error) return;
-    std::vector<std::filesystem::path> toRemove;
-    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-        if (error) break;
+    std::vector<std::pair<Key, std::filesystem::path>> toRemove;
+    forEachDirectoryEntry(directory, [&](const std::filesystem::directory_entry& entry) {
         const auto name = entry.path().filename().string();
-        if (name.ends_with(".stats.txt")) continue;
+        if (name.ends_with(".stats.txt")) return;
         std::int32_t fileUser = 0;
         std::uint32_t fileLabel = 0;
-        if (parseRecordFilename(name, ".txt", fileUser, fileLabel)) toRemove.push_back(entry.path());
+        if (parseRecordFilename(name, ".txt", fileUser, fileLabel)) {
+            toRemove.emplace_back(Key{fileUser, fileLabel}, entry.path());
+        }
+    });
+    bool changed = false;
+    for (const auto& [key, path] : toRemove) {
+        if (removeRecordFile(path)) changed = true;
+        const auto found = records.find(key);
+        if (found != records.end()) {
+            if (!found->second.empty()) changed = true;
+            records.erase(found);
+        }
     }
-    for (const auto& path : toRemove) removeRecordFile(path);
+    for (const auto& [key, unlocks] : records) {
+        (void)key;
+        if (!unlocks.empty()) changed = true;
+    }
+    records.clear();
+    return changed;
 }
 
 std::vector<std::uint32_t> TrophyStore::ListServiceLabels(std::optional<std::int32_t> userId) {
@@ -241,19 +315,15 @@ std::vector<std::uint32_t> TrophyStore::ListServiceLabels(std::optional<std::int
         if (unlocks.empty()) continue;
         if (!userId || key.first == *userId) labels.push_back(key.second);
     }
-    std::error_code error;
-    if (std::filesystem::exists(directory, error) && !error) {
-        for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-            if (error) break;
-            const auto name = entry.path().filename().string();
-            if (name.ends_with(".stats.txt")) continue;
-            std::int32_t fileUser = 0;
-            std::uint32_t fileLabel = 0;
-            if (!parseRecordFilename(name, ".txt", fileUser, fileLabel)) continue;
-            if (userId && fileUser != *userId) continue;
-            if (!record({fileUser, fileLabel}).empty()) labels.push_back(fileLabel);
-        }
-    }
+    forEachDirectoryEntry(directory, [&](const std::filesystem::directory_entry& entry) {
+        const auto name = entry.path().filename().string();
+        if (name.ends_with(".stats.txt")) return;
+        std::int32_t fileUser = 0;
+        std::uint32_t fileLabel = 0;
+        if (!parseRecordFilename(name, ".txt", fileUser, fileLabel)) return;
+        if (userId && fileUser != *userId) return;
+        if (!record({fileUser, fileLabel}).empty()) labels.push_back(fileLabel);
+    });
     std::sort(labels.begin(), labels.end());
     labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
     return labels;
@@ -326,45 +396,72 @@ std::map<std::uint64_t, std::uint64_t> StatStore::Values(std::int32_t userId, st
     return record({userId, serviceLabel});
 }
 
-void StatStore::RemoveTitle(std::int32_t userId, std::uint32_t serviceLabel) {
+bool StatStore::RemoveTitle(std::int32_t userId, std::uint32_t serviceLabel) {
     std::lock_guard lock(mutex);
-    records.erase({userId, serviceLabel});
-    removeRecordFile(RecordPath(userId, serviceLabel));
+    const bool removedFile = removeRecordFile(RecordPath(userId, serviceLabel));
+    const auto found = records.find({userId, serviceLabel});
+    const bool hadCached = found != records.end() && !found->second.empty();
+    if (found != records.end()) records.erase(found);
+    return removedFile || hadCached;
 }
 
-void StatStore::RemoveUser(std::int32_t userId) {
+bool StatStore::RemoveUser(std::int32_t userId) {
     std::lock_guard lock(mutex);
+    std::vector<std::pair<Key, std::filesystem::path>> toRemove;
+    forEachDirectoryEntry(directory, [&](const std::filesystem::directory_entry& entry) {
+        const auto name = entry.path().filename().string();
+        std::int32_t fileUser = 0;
+        std::uint32_t fileLabel = 0;
+        if (parseRecordFilename(name, ".stats.txt", fileUser, fileLabel) && fileUser == userId) {
+            toRemove.emplace_back(Key{fileUser, fileLabel}, entry.path());
+        }
+    });
+    bool changed = false;
+    for (const auto& [key, path] : toRemove) {
+        if (removeRecordFile(path)) changed = true;
+        const auto found = records.find(key);
+        if (found != records.end()) {
+            if (!found->second.empty()) changed = true;
+            records.erase(found);
+        }
+    }
     for (auto it = records.begin(); it != records.end();) {
-        if (it->first.first == userId) it = records.erase(it);
-        else ++it;
+        if (it->first.first == userId) {
+            if (!it->second.empty()) changed = true;
+            it = records.erase(it);
+        } else {
+            ++it;
+        }
     }
-    std::error_code error;
-    if (!std::filesystem::exists(directory, error) || error) return;
-    std::vector<std::filesystem::path> toRemove;
-    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-        if (error) break;
-        const auto name = entry.path().filename().string();
-        std::int32_t fileUser = 0;
-        std::uint32_t fileLabel = 0;
-        if (parseRecordFilename(name, ".stats.txt", fileUser, fileLabel) && fileUser == userId) toRemove.push_back(entry.path());
-    }
-    for (const auto& path : toRemove) removeRecordFile(path);
+    return changed;
 }
 
-void StatStore::RemoveAll() {
+bool StatStore::RemoveAll() {
     std::lock_guard lock(mutex);
-    records.clear();
-    std::error_code error;
-    if (!std::filesystem::exists(directory, error) || error) return;
-    std::vector<std::filesystem::path> toRemove;
-    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-        if (error) break;
+    std::vector<std::pair<Key, std::filesystem::path>> toRemove;
+    forEachDirectoryEntry(directory, [&](const std::filesystem::directory_entry& entry) {
         const auto name = entry.path().filename().string();
         std::int32_t fileUser = 0;
         std::uint32_t fileLabel = 0;
-        if (parseRecordFilename(name, ".stats.txt", fileUser, fileLabel)) toRemove.push_back(entry.path());
+        if (parseRecordFilename(name, ".stats.txt", fileUser, fileLabel)) {
+            toRemove.emplace_back(Key{fileUser, fileLabel}, entry.path());
+        }
+    });
+    bool changed = false;
+    for (const auto& [key, path] : toRemove) {
+        if (removeRecordFile(path)) changed = true;
+        const auto found = records.find(key);
+        if (found != records.end()) {
+            if (!found->second.empty()) changed = true;
+            records.erase(found);
+        }
     }
-    for (const auto& path : toRemove) removeRecordFile(path);
+    for (const auto& [key, stats] : records) {
+        (void)key;
+        if (!stats.empty()) changed = true;
+    }
+    records.clear();
+    return changed;
 }
 
 std::vector<std::uint32_t> StatStore::ListServiceLabels(std::optional<std::int32_t> userId) {
@@ -374,18 +471,14 @@ std::vector<std::uint32_t> StatStore::ListServiceLabels(std::optional<std::int32
         if (stats.empty()) continue;
         if (!userId || key.first == *userId) labels.push_back(key.second);
     }
-    std::error_code error;
-    if (std::filesystem::exists(directory, error) && !error) {
-        for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-            if (error) break;
-            const auto name = entry.path().filename().string();
-            std::int32_t fileUser = 0;
-            std::uint32_t fileLabel = 0;
-            if (!parseRecordFilename(name, ".stats.txt", fileUser, fileLabel)) continue;
-            if (userId && fileUser != *userId) continue;
-            if (!record({fileUser, fileLabel}).empty()) labels.push_back(fileLabel);
-        }
-    }
+    forEachDirectoryEntry(directory, [&](const std::filesystem::directory_entry& entry) {
+        const auto name = entry.path().filename().string();
+        std::int32_t fileUser = 0;
+        std::uint32_t fileLabel = 0;
+        if (!parseRecordFilename(name, ".stats.txt", fileUser, fileLabel)) return;
+        if (userId && fileUser != *userId) return;
+        if (!record({fileUser, fileLabel}).empty()) labels.push_back(fileLabel);
+    });
     std::sort(labels.begin(), labels.end());
     labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
     return labels;
@@ -394,6 +487,11 @@ std::vector<std::uint32_t> StatStore::ListServiceLabels(std::optional<std::int32
 StatStore& TitleStats() {
     static StatStore store(ResolvePath_nid_no_patch(TrophyRootGuest));
     return store;
+}
+
+std::mutex& StoreTransactionMutex() {
+    static std::mutex mutex;
+    return mutex;
 }
 
 std::optional<std::uint64_t> ContextUnlockTick(int context, std::int32_t trophyId) {
