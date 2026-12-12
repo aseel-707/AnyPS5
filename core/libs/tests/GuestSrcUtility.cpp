@@ -25,6 +25,7 @@ constexpr int INVALID_CHANNELS = static_cast<int>(0x815D0002);
 constexpr int INVALID_MODE = static_cast<int>(0x815D0003);
 constexpr int INVALID_INPUT_RATE = static_cast<int>(0x815D0004);
 constexpr int INVALID_OUTPUT_RATE = static_cast<int>(0x815D0005);
+constexpr int AJM_ERROR = static_cast<int>(0x815D0009);
 constexpr int HANDLE_SIZE = 0x9678;
 constexpr std::uint64_t MAGIC = 0xDEADBEEFBAADF00Dull;
 
@@ -85,7 +86,7 @@ void CheckPriority() {
 }
 
 void CheckGuestPointerAccess() {
-    constexpr std::size_t kRegionSize = 0xA000;
+    constexpr std::size_t kRegionSize = 0xB000;
     std::uint8_t* page = nullptr;
 #ifdef _WIN32
     page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kRegionSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -113,6 +114,11 @@ void CheckGuestPointerAccess() {
             "get must report an unreadable priority field as invalid handle");
     Require(sceSrcUtilitySetPriority(page, 1) == INVALID_HANDLE && errno == 71,
             "set must report an unwritable handle as invalid handle");
+    std::uint32_t delay = 11;
+    Require(sceSrcUtilityGetDelaySamples(page, &delay) == INVALID_HANDLE && delay == 11 && errno == 71,
+            "get delay samples must report an unreadable handle field as invalid handle");
+    Require(sceSrcUtilityTerminateEx(reinterpret_cast<std::uint32_t*>(page)) == INVALID_POINTER && errno == 71,
+            "terminate ex must report an unreadable context pointer as invalid pointer");
 #ifdef _WIN32
     Require(VirtualProtect(page, 4096, PAGE_READWRITE, &oldProtect) != 0, "make first page writable for initialization");
 #else
@@ -120,6 +126,27 @@ void CheckGuestPointerAccess() {
 #endif
     std::memset(page, 0, kRegionSize);
     Require(sceSrcUtilityInitialize(1, 0, 44100, 48000, page) == 0, "initialize the mapped handle");
+    std::uint32_t* protectedOut = reinterpret_cast<std::uint32_t*>(page + kRegionSize - 4096);
+    std::uint32_t sharedContext = 0;
+    Require(sceSrcUtilityInitializeEx(&sharedContext) == 0 && sharedContext != 0, "initialize ex for pointer protection checks");
+    *protectedOut = sharedContext;
+#ifdef _WIN32
+    Require(VirtualProtect(protectedOut, 4096, PAGE_READONLY, &oldProtect) != 0, "make output page read-only");
+#else
+    Require(mprotect(protectedOut, 4096, PROT_READ) == 0, "make output page read-only");
+#endif
+    errno = 73;
+    Require(sceSrcUtilityGetDelaySamples(page, protectedOut) == INVALID_POINTER && errno == 73,
+            "get delay samples must report a read-only output as invalid pointer");
+    Require(sceSrcUtilityTerminateEx(protectedOut) == INVALID_POINTER && *protectedOut == sharedContext && errno == 73,
+            "terminate ex must report a read-only context pointer as invalid pointer");
+#ifdef _WIN32
+    Require(VirtualProtect(protectedOut, 4096, PAGE_READWRITE, &oldProtect) != 0, "restore writable output page");
+#else
+    Require(mprotect(protectedOut, 4096, PROT_READ | PROT_WRITE) == 0, "restore writable output page");
+#endif
+    Require(sceSrcUtilityTerminateEx(protectedOut) == 0 && *protectedOut == 0,
+            "terminate ex succeeds after restoring write access");
 #ifdef _WIN32
     Require(VirtualProtect(page, 4096, PAGE_READONLY, &oldProtect) != 0, "make the state field read-only");
 #else
@@ -183,6 +210,13 @@ void CheckEarlyAnswers() {
     Require(sceSrcUtilityFlush(handle.data(), 0, &first, &second) == FLUSHED, "flush after a flush");
     Require(sceSrcUtilityResample(handle.data(), -1, nullptr, 0, nullptr, &second) == INVALID_POINTER, "resample refuses a negative count");
     Require(sceSrcUtilityGetDelaySamples(handle.data(), nullptr) == INVALID_POINTER, "get delay samples needs output pointer");
+    std::uint32_t syntheticDelay = 42;
+    Require(sceSrcUtilityGetDelaySamples(handle.data(), &syntheticDelay) == AJM_ERROR && syntheticDelay == 42,
+            "get delay samples rejects a synthetic handle without an ajm instance");
+    Require(sceSrcUtilityTerminateEx(nullptr) == INVALID_POINTER, "terminate ex needs a context pointer");
+    std::uint32_t zeroContext = 0;
+    Require(sceSrcUtilityTerminateEx(&zeroContext) == AJM_ERROR && zeroContext == 0,
+            "terminate ex rejects an uninitialized context");
     Require(first == 0 && second == 0, "flush checks write nothing");
 
     Require(sceSrcUtilityGetAjmContext(nullptr, &context) == INVALID_HANDLE && context == 7, "the context needs a handle");
@@ -208,6 +242,8 @@ void CheckResampleAndFlush() {
         Require(sceSrcUtilityGetPriority(handle.data(), &priority) == 0 && priority == 0x28, "default priority is 0x28");
         std::uint32_t context = 0;
         Require(sceSrcUtilityGetAjmContext(handle.data(), &context) == 0 && context != 0, "ajm context populated");
+        std::uint32_t initialDelay = 99;
+        Require(sceSrcUtilityGetDelaySamples(handle.data(), &initialDelay) == 0 && initialDelay == 0, "initial delay is zero");
 
         constexpr std::uint32_t inFrames = 441;
         std::vector<float> input(static_cast<std::size_t>(inFrames) * channels);
@@ -220,12 +256,16 @@ void CheckResampleAndFlush() {
         std::uint32_t outFrames = 0;
         Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inFrames), input.data(), 1024, output.data(), &outFrames) == 0, "upsample succeeds");
         Require(outFrames > 400 && outFrames <= 512, "upsample frame count near 480");
+        std::uint32_t activeDelay = 0;
+        Require(sceSrcUtilityGetDelaySamples(handle.data(), &activeDelay) == 0 && activeDelay > 0, "delay samples positive after resample");
 
         std::vector<float> flushOut(1024 * channels, 0.0f);
         std::uint32_t flushedFrames = 0;
         Require(sceSrcUtilityFlush(handle.data(), 1024, flushOut.data(), &flushedFrames) == 0, "flush succeeds");
         const std::uint32_t totalFrames = outFrames + flushedFrames;
         Require(totalFrames >= 460 && totalFrames <= 510, "total upsampled frames near 480");
+        std::uint32_t flushedDelay = 99;
+        Require(sceSrcUtilityGetDelaySamples(handle.data(), &flushedDelay) == 0 && flushedDelay == 0, "delay samples zero after flush");
 
         const float midSample = output[(outFrames / 2) * channels + (channels - 1)];
         Require(std::fabs(midSample - 0.25f) < 0.05f, "dc level preserved on last channel");
@@ -234,10 +274,13 @@ void CheckResampleAndFlush() {
         Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inFrames), input.data(), 1024, output.data(), &outFrames) == FLUSHED, "resample after flush returns flushed");
         Require(sceSrcUtilityFinalize(handle.data()) == 0, "finalize succeeds");
         Require(sceSrcUtilityFinalize(handle.data()) == INVALID_HANDLE, "finalize clears magic");
+        Require(sceSrcUtilityGetDelaySamples(handle.data(), &flushedDelay) == INVALID_HANDLE, "get delay samples rejects finalized handle");
     }
 
     std::uint32_t sharedContext = 0;
     Require(sceSrcUtilityInitializeEx(&sharedContext) == 0 && sharedContext != 0, "initialize ex succeeds");
+    std::uint32_t liveContext = 0;
+    Require(sceSrcUtilityInitializeEx(&liveContext) == 0 && liveContext != 0 && liveContext != sharedContext, "second initialize ex succeeds");
     std::vector<std::uint8_t> handle(HANDLE_SIZE, 0xDD);
     Require(sceSrcUtilityCreateEx(&sharedContext, 2, 1, 48000, 44100, handle.data()) == 0, "create ex succeeds");
     std::uint32_t handleContext = 0;
@@ -248,12 +291,24 @@ void CheckResampleAndFlush() {
     std::vector<float> output(1024 * 2, 0.0f);
     std::uint32_t outFrames = 0;
     Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inFrames), input.data(), 1024, output.data(), &outFrames) == 0, "downsample succeeds");
+    std::uint32_t exDelay = 0;
+    Require(sceSrcUtilityGetDelaySamples(handle.data(), &exDelay) == 0 && exDelay > 0, "ex delay samples positive after resample");
     std::uint32_t flushedFrames = 0;
     Require(sceSrcUtilityFlush(handle.data(), 1024, output.data(), &flushedFrames) == 0, "downsample flush succeeds");
+    Require(sceSrcUtilityGetDelaySamples(handle.data(), &exDelay) == 0 && exDelay == 0, "ex delay samples zero after flush");
     const std::uint32_t total = outFrames + flushedFrames;
     Require(total >= 420 && total <= 465, "total downsampled frames near 441");
     Require(sceSrcUtilityDeleteEx(handle.data()) == 0, "delete ex succeeds");
     Require(sceSrcUtilityDeleteEx(handle.data()) == INVALID_HANDLE, "delete ex clears magic");
+    std::uint32_t savedContext = sharedContext;
+    Require(sceSrcUtilityTerminateEx(&sharedContext) == 0 && sharedContext == 0, "terminate ex succeeds and clears context");
+    Require(sceSrcUtilityTerminateEx(&sharedContext) == AJM_ERROR, "second terminate ex rejects cleared context");
+    Require(sceSrcUtilityCreateEx(&sharedContext, 2, 1, 48000, 44100, handle.data()) == AJM_ERROR, "create ex rejects cleared context");
+    Require(sceSrcUtilityCreateEx(&savedContext, 2, 1, 48000, 44100, handle.data()) == AJM_ERROR, "create ex rejects saved terminated context");
+    Require(sceSrcUtilityTerminateEx(&savedContext) == AJM_ERROR && savedContext != 0, "terminate ex rejects saved terminated context");
+    Require(sceSrcUtilityCreateEx(&liveContext, 2, 1, 48000, 44100, handle.data()) == 0, "create ex succeeds with live context");
+    Require(sceSrcUtilityDeleteEx(handle.data()) == 0, "delete ex succeeds for live context");
+    Require(sceSrcUtilityTerminateEx(&liveContext) == 0 && liveContext == 0, "terminate ex succeeds for live context");
 }
 
 }
