@@ -87,7 +87,7 @@ if(BUILD_TESTING)
 
     add_test_executable(guest_np_common_pointer_fault_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCommonPointerFaults.cpp)
     target_include_directories(guest_np_common_pointer_fault_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_np_common_pointer_fault_tests PRIVATE libSceNpCommon libc)
+    target_link_libraries(guest_np_common_pointer_fault_tests PRIVATE libSceNpCommon libkernel libc)
     configure_windows_unwind(guest_np_common_pointer_fault_tests)
     add_test(NAME guest_np_common_pointer_faults COMMAND guest_np_common_pointer_fault_tests)
     set_tests_properties(guest_np_common_pointer_faults PROPERTIES TIMEOUT 20)

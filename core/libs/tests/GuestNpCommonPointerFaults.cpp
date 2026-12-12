@@ -1,12 +1,16 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -124,6 +128,52 @@ struct GuardRegion {
 #endif
     }
 };
+
+struct ProtectablePage {
+    std::uint8_t* page = nullptr;
+    std::size_t pageSize = 0;
+
+    ProtectablePage() : pageSize(PageSize()) {
+#ifdef _WIN32
+        page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(page != nullptr, "Windows ProtectablePage VirtualAlloc");
+#else
+        void* mapped = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "POSIX ProtectablePage mmap");
+        page = static_cast<std::uint8_t*>(mapped);
+#endif
+    }
+
+    ~ProtectablePage() {
+        if (page == nullptr) return;
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, pageSize);
+#endif
+    }
+
+    void SetWritable(bool writable) const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(page, pageSize, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0,
+            "Windows ProtectablePage VirtualProtect");
+#else
+        Require(mprotect(page, pageSize, writable ? (PROT_READ | PROT_WRITE) : PROT_READ) == 0,
+            "POSIX ProtectablePage mprotect");
+#endif
+    }
+
+    template <typename T>
+    T* As() const {
+        return reinterpret_cast<T*>(page);
+    }
+};
+
+void APS5_VABI CountCalloutHandler(void* arg) {
+    auto* counter = static_cast<std::atomic<int>*>(arg);
+    counter->fetch_add(1, std::memory_order_relaxed);
+}
 
 struct TrackingAllocator {
     int live = 0;
@@ -311,6 +361,37 @@ void TestTimeAndCalloutFaults(const GuardRegion& region) {
     Require(sceNpCalloutInitCtx(&ctx, "np-fault-test-reinit", 0x4000, 0, 0) == 0, "callout context reinitializes after retry");
     sceNpCalloutTermCtx(&ctx);
 
+    ProtectablePage calloutPage;
+    auto* roCtx = calloutPage.As<NpCalloutContext>();
+    *roCtx = {};
+    Require(sceNpCalloutInitCtx(roCtx, "np-worker-dequeue", 0x4000, 0, 0) == 0, "worker dequeue callout context initializes");
+    std::atomic<int> dequeueCalls{0};
+    NpCallout dequeueTask{};
+    Require(sceNpCalloutStartOnCtx64(roCtx, &dequeueTask, 50000, &CountCalloutHandler, &dequeueCalls) == 0,
+        "worker dequeue callout starts");
+    calloutPage.SetWritable(false);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool workerStopped = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        try {
+            if (sceNpCalloutStartOnCtx64(roCtx, &dequeueTask, 1000, &CountCalloutHandler, &dequeueCalls) == NP_NOT_INITIALIZED) {
+                workerStopped = true;
+                break;
+            }
+        } catch (const std::runtime_error&) {
+        }
+    }
+    Require(workerStopped, "callout worker stops after dequeue CopyOut fails");
+    Require(dequeueCalls.load(std::memory_order_relaxed) == 0, "failed dequeue CopyOut does not invoke callback");
+    calloutPage.SetWritable(true);
+    Require(sceNpCalloutStartOnCtx64(roCtx, &dequeueTask, 1000, &CountCalloutHandler, &dequeueCalls) == NP_NOT_INITIALIZED,
+        "CalloutStart rejects context after worker exits on dequeue failure");
+    roCtx->cond = nullptr;
+    roCtx->mutex = nullptr;
+    sceNpCalloutTermCtx(roCtx);
+    Require(roCtx->initialized == 0, "CalloutTerm cleans up stopped worker using saved handles");
+
     NpKernelMemory memA{};
     void* addrA = nullptr;
     Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-stale-a", &addrA, &memA) == 0 && addrA != nullptr,
@@ -318,10 +399,18 @@ void TestTimeAndCalloutFaults(const GuardRegion& region) {
     const NpKernelMemory staleA = memA;
     Require(sceNpFreeKernelMemory(&memA) == 0 && memA.address == nullptr, "kernel memory A frees");
 
-    NpKernelMemory memB{};
+    constexpr int MAP_FIXED_FLAG = 0x10;
+    void* reserved = addrA;
+    Require(sceKernelReserveVirtualRange(&reserved, staleA.size, MAP_FIXED_FLAG, 0) == 0 && reserved == addrA,
+        "reserved virtual range reclaims A original address");
+
+    ProtectablePage descriptorPage;
+    auto* memB = descriptorPage.As<NpKernelMemory>();
+    *memB = {};
+    memB->address = reserved;
     void* addrB = nullptr;
-    Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-stale-b", &addrB, &memB) == 0 && addrB != nullptr,
-        "kernel memory B allocates");
+    Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-stale-b", &addrB, memB) == 0 && addrB == addrA,
+        "kernel memory B reuses A original address");
     static_cast<std::uint8_t*>(addrB)[0] = 0x5A;
 
     memA = staleA;
@@ -329,11 +418,40 @@ void TestTimeAndCalloutFaults(const GuardRegion& region) {
         "retrying free on stale kernel memory descriptor clears descriptor without unmapping reused range");
     Require(static_cast<std::uint8_t*>(addrB)[0] == 0x5A, "kernel memory B remains mapped after stale A retry");
 
-    region.WriteReadOnly(&memB, sizeof(memB));
-    Require(Faults([&] { sceNpFreeKernelMemory(region.ReadOnly<NpKernelMemory>()); }),
+    descriptorPage.SetWritable(false);
+    Require(Faults([&] { sceNpFreeKernelMemory(memB); }),
         "freeing read-only kernel memory descriptor faults");
     Require(static_cast<std::uint8_t*>(addrB)[0] == 0x5A, "kernel memory B remains mapped after read-only free fault");
-    Require(sceNpFreeKernelMemory(&memB) == 0 && memB.address == nullptr, "kernel memory B frees cleanly");
+    descriptorPage.SetWritable(true);
+    Require(sceNpFreeKernelMemory(memB) == 0 && memB->address == nullptr, "kernel memory B frees cleanly");
+
+    NpKernelMemory memReloc{};
+    void* addrReloc = nullptr;
+    Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-reloc", &addrReloc, &memReloc) == 0 && addrReloc != nullptr,
+        "kernel memory for relocation test allocates");
+    NpKernelMemory memRelocCopy = memReloc;
+    Require(sceNpFreeKernelMemory(&memRelocCopy) == 0 && memRelocCopy.address == nullptr,
+        "relocated kernel memory descriptor frees cleanly");
+
+    alignas(16) std::array<std::uint8_t, 0x8000> heapStorage{};
+    NpHeap heapA{};
+    Require(sceNpHeapInit(&heapA, heapStorage.data(), heapStorage.size(), "np-heap-a") == 0 && heapA.mspace != nullptr,
+        "heap A initializes");
+    const NpHeap staleHeapA = heapA;
+    sceNpHeapDestroy(&heapA);
+    Require(heapA.mspace == nullptr, "heap A destroys");
+
+    NpHeap heapB{};
+    Require(sceNpHeapInit(&heapB, heapStorage.data(), heapStorage.size(), "np-heap-b") == 0 && heapB.mspace != nullptr,
+        "heap B initializes over same backing storage");
+    void* blockB = _sceNpHeapMalloc(&heapB, 64);
+    Require(blockB != nullptr, "heap B allocates block");
+    heapA = staleHeapA;
+    sceNpHeapDestroy(&heapA);
+    Require(heapA.mspace == nullptr, "stale heap A retry clears descriptor without destroying heap B");
+    _sceNpHeapFree(&heapB, blockB);
+    sceNpHeapDestroy(&heapB);
+    Require(heapB.mspace == nullptr, "heap B destroys cleanly");
 }
 
 void TestSyncObjectFaults(const GuardRegion& region) {
