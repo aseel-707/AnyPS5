@@ -63,5 +63,39 @@ int main() {
     Require(errno == 71);
     std::size_t copiedRequired = 0;
     Require(sceHttpUriCopy(nullptr, &source, nullptr, 0, &copiedRequired) == 0 && copiedRequired == 16);
+
+    char built[128]{};
+    std::size_t builtRequired = 0;
+    errno = 71;
+    Require(sceHttpUriBuild(built, &builtRequired, sizeof(built), reinterpret_cast<const SceHttpUriElement*>(0x10), 0x03) == invalidUrl);
+    Require(errno == 71);
+    source.hostname = reinterpret_cast<char*>(0x10);
+    errno = 71;
+    Require(sceHttpUriBuild(built, &builtRequired, sizeof(built), &source, 0x02) == invalidUrl);
+    Require(errno == 71);
+    source.hostname = const_cast<char*>("example.com");
+    errno = 71;
+    Require(sceHttpUriBuild(nullptr, reinterpret_cast<std::size_t*>(0x10), 0, &source, 0x02) == invalidValue);
+    Require(errno == 71);
+    errno = 71;
+    Require(sceHttpUriBuild(reinterpret_cast<char*>(0x10), &builtRequired, sizeof(built), &source, 0x02) == invalidValue);
+    Require(errno == 71);
+    Require(sceHttpUriBuild(built, &builtRequired, sizeof(built), &source, 0x02) == 0 && std::strcmp(built, "//example.com") == 0);
+
+    char merged[256]{};
+    std::size_t mergedRequired = 0;
+    errno = 71;
+    Require(sceHttpUriMerge(merged, reinterpret_cast<const char*>(0x10), "rel", &mergedRequired, sizeof(merged), 0) == invalidValue);
+    Require(errno == 71);
+    errno = 71;
+    Require(sceHttpUriMerge(merged, "http://example.com/a/b", reinterpret_cast<const char*>(0x10), &mergedRequired, sizeof(merged), 0) == invalidValue);
+    Require(errno == 71);
+    errno = 71;
+    Require(sceHttpUriMerge(nullptr, "http://example.com/a/b", "c", reinterpret_cast<std::size_t*>(0x10), 0, 0) == invalidValue);
+    Require(errno == 71);
+    errno = 71;
+    Require(sceHttpUriMerge(reinterpret_cast<char*>(0x10), "http://example.com/a/b", "c", &mergedRequired, sizeof(merged), 0) == invalidValue);
+    Require(errno == 71);
+    Require(sceHttpUriMerge(merged, "http://example.com/a/b", "c", &mergedRequired, sizeof(merged), 0) == 0 && std::strcmp(merged, "http://example.com/a/c") == 0);
     return 0;
 }
