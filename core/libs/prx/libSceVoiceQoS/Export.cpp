@@ -68,6 +68,11 @@ struct Connection {
 
 constexpr std::int32_t VOICE_QOS_CONNECTION_ATTR_MAX_BITRATE = 4;
 constexpr std::int32_t VOICE_QOS_CONNECTION_ATTR_BITRATE = 9;
+constexpr std::int32_t VOICE_QOS_MODE_NORMAL = 0;
+constexpr std::int32_t VOICE_QOS_MODE_HQ = 1;
+constexpr std::int32_t VOICE_QOS_MIN_BITRATE_NORMAL = 3850;
+constexpr std::int32_t VOICE_QOS_MIN_BITRATE_HQ = 24000;
+constexpr std::int32_t VOICE_QOS_MAX_BITRATE_HQ = 48000;
 constexpr std::size_t VOICE_QOS_CONNECTION_RECORDS = 15;
 constexpr std::int32_t VoiceQoSBitrates[] = {3850, 4650, 5700, 7300, 14400, 16000, 22533, 24000, 28000, 32000, 36000, 40000, 44000, 48000};
 struct ConnectionBitrate {
@@ -85,6 +90,7 @@ struct QoS {
     std::mutex mutex;
     bool initialized = false;
     std::int32_t appType = 0;
+    std::int32_t mode = VOICE_QOS_MODE_NORMAL;
     std::int32_t endpointLimit = 0;
     std::array<ConnectionBitrate, VOICE_QOS_CONNECTION_RECORDS> bitrates{};
     std::optional<Endpoint> local;
@@ -100,8 +106,17 @@ QoS& State() {
     return qos;
 }
 
-std::int32_t ConnectionBitrateCap(const QoS& qos) {
+std::int32_t RemoteVoicePortBitrate(const QoS& qos) {
     return qos.appType == VOICE_QOS_APP_TYPE_10000000 ? 22533 : 7300;
+}
+
+std::int32_t ConnectionBitrateCap(const QoS& qos) {
+    if (qos.mode == VOICE_QOS_MODE_HQ) return VOICE_QOS_MAX_BITRATE_HQ;
+    return RemoteVoicePortBitrate(qos);
+}
+
+std::int32_t ConnectionBitrateMin(const QoS& qos) {
+    return qos.mode == VOICE_QOS_MODE_HQ ? VOICE_QOS_MIN_BITRATE_HQ : VOICE_QOS_MIN_BITRATE_NORMAL;
 }
 
 bool HasSlot(std::uint16_t mask, std::int32_t id, std::int32_t limit) {
@@ -157,7 +172,8 @@ int APS5_VABI sceVoiceQoSInit(void* memBlock, uint32_t memSize, int32_t appType)
     }
     qos.endpointLimit = appType == VOICE_QOS_APP_TYPE_10000000 ? 15 : 7;
     qos.appType = appType;
-    const ConnectionBitrate initial = appType == VOICE_QOS_APP_TYPE_10000000 ? ConnectionBitrate{22533, 3850} : ConnectionBitrate{7300, 3850};
+    qos.mode = VOICE_QOS_MODE_NORMAL;
+    const ConnectionBitrate initial{ConnectionBitrateCap(qos), ConnectionBitrateMin(qos)};
     qos.bitrates.fill(initial);
     qos.initialized = true;
     return 0;
@@ -176,6 +192,7 @@ int APS5_VABI sceVoiceQoSEnd() {
         }
         qos.remoteMask = 0;
         qos.connectionMask = 0;
+        qos.mode = VOICE_QOS_MODE_NORMAL;
         qos.initialized = false;
         sceVoiceStop();
         return sceVoiceEnd_nid_postfix();
@@ -241,7 +258,7 @@ int APS5_VABI sceVoiceQoSCreateRemoteEndpoint(int32_t* remoteId) {
         param.port_type = VOICE_PORT_IN_VOICE;
         param.threshold = VOICE_PORT_THRESHOLD;
         param.volume = 1.0f;
-        param.voice.bitrate = ConnectionBitrateCap(qos);
+        param.voice.bitrate = RemoteVoicePortBitrate(qos);
         std::uint32_t inPort = 0;
         const int result = sceVoiceCreatePort(&inPort, &param);
         if (result != 0) return result;
@@ -304,10 +321,10 @@ int APS5_VABI sceVoiceQoSSetConnectionAttribute(std::int32_t connectionId, std::
         if (!CopyIn(&requested, value, sizeof(requested))) return SCE_VOICE_ERROR_LIBVOICEQOS_ARGUMENT_INVALID;
         ConnectionBitrate& record = qos.bitrates[static_cast<std::size_t>(connectionId)];
         if (attributeId == VOICE_QOS_CONNECTION_ATTR_MAX_BITRATE) {
-            const std::int32_t cap = qos.appType == VOICE_QOS_APP_TYPE_10000000 ? 22533 : 7300;
+            const std::int32_t cap = ConnectionBitrateCap(qos);
             record.maximum = std::min(std::max(requested, record.current), cap);
         } else {
-            record.current = QuantizeBitrate(std::min(std::max(requested, 3850), record.maximum));
+            record.current = QuantizeBitrate(std::min(std::max(requested, ConnectionBitrateMin(qos)), record.maximum));
         }
         return 0;
     });
@@ -464,9 +481,19 @@ int APS5_VABI sceVoiceQoSInitHQ(void* memory, std::uint32_t memorySize, std::int
     return sceVoiceQoSInit(memory, memorySize, appType);
 }
 
-int APS5_VABI sceVoiceQoSSetMode() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceVoiceQoSSetMode(std::int32_t mode) {
+    return Locked([&](QoS& qos) -> int {
+        if (mode != VOICE_QOS_MODE_NORMAL && mode != VOICE_QOS_MODE_HQ) return SCE_VOICE_ERROR_LIBVOICEQOS_ARGUMENT_INVALID;
+        if (qos.mode == mode) return 0;
+        qos.mode = mode;
+        const std::int32_t minBitrate = ConnectionBitrateMin(qos);
+        const std::int32_t maxBitrate = ConnectionBitrateCap(qos);
+        for (ConnectionBitrate& record : qos.bitrates) {
+            record.maximum = mode == VOICE_QOS_MODE_HQ ? maxBitrate : std::min(record.maximum, maxBitrate);
+            record.current = QuantizeBitrate(std::clamp(record.current, minBitrate, record.maximum));
+        }
+        return 0;
+    });
 }
 
 int APS5_VABI sceVoiceQoSTerminate() {

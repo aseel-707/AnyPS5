@@ -27,7 +27,7 @@ int APS5_VABI sceVoiceQoSDisableChat();
 int APS5_VABI sceVoiceQoSGetStatus(int32_t connectionId, int32_t statusId, void* value, int32_t size);
 int APS5_VABI sceVoiceQoSDebugGetStatus(std::int32_t connectionId, std::int32_t statusId, void* value, std::int32_t size);
 int APS5_VABI sceVoiceQoSInitHQ(void* memory, std::uint32_t memorySize, std::int32_t appType);
-int APS5_VABI sceVoiceQoSSetMode();
+int APS5_VABI sceVoiceQoSSetMode(std::int32_t mode);
 int APS5_VABI sceVoiceQoSTerminate();
 
 }
