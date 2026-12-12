@@ -741,6 +741,11 @@ int APS5_VABI sceLncUtilInitialize() {
  return SYSTEM_SERVICE_OK;
 }
 
+int APS5_VABI sceLncUtilTerminate() {
+ LncUtilInitialized.store(false, std::memory_order_relaxed);
+ return SYSTEM_SERVICE_OK;
+}
+
 int APS5_VABI sceSystemServiceGetAppIdOfRunningBigApp(void) {
  return SYSTEM_SERVICE_RUNNING_APP_ID;
 }
