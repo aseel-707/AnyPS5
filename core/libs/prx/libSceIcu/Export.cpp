@@ -179,14 +179,6 @@ int APS5_VABI ucnv_toUnicode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucurr_getName() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ucurr_openISOCurrencies() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ures_getByKey() {
     NotImplemented_nid_no_patch(__func__);
 }

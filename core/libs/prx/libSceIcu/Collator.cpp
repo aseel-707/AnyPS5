@@ -1,42 +1,148 @@
+#include "prx/libSceIcu/CollatorBackend.hpp"
+#include "prx/libSceIcu/DefaultLocaleName.hpp"
+#include "prx/libSceIcu/Iterator.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libSceIcu/Set.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
 constexpr std::int32_t UcolDefault = -1;
+constexpr std::int32_t UcolEqual = 0;
+constexpr std::int32_t MemoryAllocationError = 7;
+constexpr std::int32_t BufferOverflowError = 15;
+constexpr std::int32_t StackReorderCapacity = 32;
 
-bool Failure(const std::int32_t* status, const char* caller) {
-    Icu::RequireStatus(status);
-    const int savedErrno = errno;
-    std::int32_t value = 0;
-    const bool ok = GuestCopyIn_nid_no_patch(&value, status, sizeof(value));
-    errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
-    return value > 0;
-}
-
-void WriteStatus(std::int32_t* status, std::int32_t value, const char* caller) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(status, &value, sizeof(value));
-    errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
-}
-
-bool CollationKeyword(const char* keyword, const char* caller) {
-    constexpr char expected[] = "collation";
-    for (std::size_t index = 0; index < sizeof(expected); ++index) {
-        char unit = 0;
-        const int savedErrno = errno;
-        const bool ok = GuestCopyIn_nid_no_patch(&unit, keyword + index, sizeof(unit));
-        errno = savedErrno;
-        if (!ok) NotImplemented_nid_no_patch(caller);
-        if (unit != expected[index]) return false;
+struct CollatorSlot {
+    void* handle;
+    std::mutex mutex;
+    explicit CollatorSlot(void* coll) : handle(coll) {}
+    ~CollatorSlot() {
+        if (handle) Icu::CollatorBackend::Close(handle);
     }
-    return true;
+};
+
+std::mutex g_collatorsMutex;
+std::unordered_map<const void*, std::shared_ptr<CollatorSlot>> g_openCollators;
+
+std::shared_ptr<CollatorSlot> AcquireCollator(const void* coll) {
+    if (!coll) return nullptr;
+    std::lock_guard lock(g_collatorsMutex);
+    const auto it = g_openCollators.find(coll);
+    return it == g_openCollators.end() ? nullptr : it->second;
+}
+
+std::shared_ptr<CollatorSlot> UnregisterCollator(const void* coll) {
+    if (!coll) return nullptr;
+    std::lock_guard lock(g_collatorsMutex);
+    const auto it = g_openCollators.find(coll);
+    if (it == g_openCollators.end()) return nullptr;
+    auto slot = std::move(it->second);
+    g_openCollators.erase(it);
+    return slot;
+}
+
+bool CopyIn(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
+std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
+    if (!status) GuestFault_nid_no_patch(caller);
+    std::int32_t value = 0;
+    if (!CopyIn(&value, status, sizeof(value))) GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgoing, const char* caller) {
+    if (outgoing == incoming) return;
+    if (!CopyOut(status, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(caller);
+}
+
+std::string ReadGuestCString(const char* source, std::int32_t length, const char* caller) {
+    std::string text;
+    if (length >= 0) {
+        if (length == 0) return text;
+        text.resize(static_cast<std::size_t>(length));
+        if (!CopyIn(text.data(), source, static_cast<std::size_t>(length))) GuestFault_nid_no_patch(caller);
+        return text;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    std::size_t offset = 0;
+    for (;;) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
+        const auto address = base + offset;
+        const std::size_t pageRemaining = 4096 - (address % 4096);
+        const std::size_t count = pageRemaining < 256 ? pageRemaining : 256;
+        char chunk[256];
+        if (!CopyIn(chunk, reinterpret_cast<const void*>(address), count)) GuestFault_nid_no_patch(caller);
+        const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count));
+        text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : count);
+        if (end) return text;
+        offset += count;
+    }
+}
+
+std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, const char* caller) {
+    std::u16string text;
+    if (length >= 0) {
+        if (length == 0) return text;
+        const auto count = static_cast<std::size_t>(length);
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) GuestFault_nid_no_patch(caller);
+        text.resize(count);
+        if (!CopyIn(text.data(), source, count * sizeof(char16_t))) GuestFault_nid_no_patch(caller);
+        return text;
+    }
+    for (;;) {
+        char16_t unit = 0;
+        if (!CopyIn(&unit, source + text.size(), sizeof(unit))) GuestFault_nid_no_patch(caller);
+        if (unit == 0) return text;
+        text.push_back(unit);
+    }
+}
+
+Icu::CollatorBackend::GuestIteratorBridge LoadIterator(UCharIterator* guest, const char* caller) {
+    UCharIterator copy{};
+    if (!CopyIn(&copy, guest, sizeof(copy))) GuestFault_nid_no_patch(caller);
+    Icu::CollatorBackend::GuestIteratorBridge bridge{};
+    bridge.guest = guest;
+    bridge.length = copy.length;
+    bridge.start = copy.start;
+    bridge.index = copy.index;
+    bridge.limit = copy.limit;
+    bridge.reservedField = copy.reservedField;
+    bridge.getIndex = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::GetIndexFn>(copy.getIndex);
+    bridge.move = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::MoveFn>(copy.move);
+    bridge.hasNext = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::HasNextFn>(copy.hasNext);
+    bridge.hasPrevious = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::HasPreviousFn>(copy.hasPrevious);
+    bridge.current = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::CurrentFn>(copy.current);
+    bridge.next = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::NextFn>(copy.next);
+    bridge.previous = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::PreviousFn>(copy.previous);
+    bridge.reservedFn = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::ReservedFn>(copy.reservedFn);
+    bridge.getState = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::GetStateFn>(copy.getState);
+    bridge.setState = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::SetStateFn>(copy.setState);
+    return bridge;
 }
 
 } // namespace
@@ -45,76 +151,327 @@ extern "C" {
 
 void APS5_VABI ucol_close_nid_postfix(UCollator* coll) {
     if (!coll) return;
-    NotImplemented_nid_no_patch(__func__);
+    auto slot = UnregisterCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
 }
 
-std::int32_t APS5_VABI ucol_getAttribute_nid_postfix(const UCollator* coll, std::int32_t, std::int32_t* status) {
-    if (Failure(status, __func__) || !coll) {
-        return UcolDefault;
+std::int32_t APS5_VABI ucol_getAttribute_nid_postfix(const UCollator* coll, std::int32_t attr, std::int32_t* status) {
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0 || !coll) return UcolDefault;
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    std::int32_t outgoing = incoming;
+    std::int32_t result = UcolDefault;
+    {
+        std::lock_guard lock(slot->mutex);
+        result = Icu::CollatorBackend::GetAttribute(slot->handle, attr, &outgoing);
     }
-    NotImplemented_nid_no_patch(__func__);
+    WriteStatus(status, incoming, outgoing, __func__);
+    return result;
 }
 
-void APS5_VABI ucol_getContractionsAndExpansions_nid_postfix(const UCollator* coll, USet*, USet*, std::int8_t, std::int32_t* status) {
-    if (Failure(status, __func__)) return;
+void APS5_VABI ucol_getContractionsAndExpansions_nid_postfix(const UCollator* coll, USet* contractions, USet* expansions,
+                                                             std::int8_t addPrefixes, std::int32_t* status) {
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return;
     if (!coll) {
-        WriteStatus(status, Icu::IllegalArgument, __func__);
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return;
     }
-    NotImplemented_nid_no_patch(__func__);
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    USet* nativeContractions = contractions ? Icu::MutableNativeSet(contractions) : nullptr;
+    USet* nativeExpansions = expansions ? Icu::MutableNativeSet(expansions) : nullptr;
+    std::int32_t outgoing = incoming;
+    {
+        std::lock_guard lock(slot->mutex);
+        Icu::CollatorBackend::GetContractionsAndExpansions(slot->handle, nativeContractions, nativeExpansions,
+                                                           addPrefixes != 0, &outgoing);
+    }
+    WriteStatus(status, incoming, outgoing, __func__);
 }
 
 UEnumeration* APS5_VABI ucol_getKeywordValues_nid_postfix(const char* keyword, std::int32_t* status) {
-    if (Failure(status, __func__)) return nullptr;
-    if (!keyword || !CollationKeyword(keyword, __func__)) {
-        WriteStatus(status, Icu::IllegalArgument, __func__);
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
+    if (!keyword) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return nullptr;
     }
-    NotImplemented_nid_no_patch(__func__);
+    const std::string keywordCopy = ReadGuestCString(keyword, -1, __func__);
+    if (keywordCopy != "collation") {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+        return nullptr;
+    }
+    std::int32_t outgoing = incoming;
+    UEnumeration* result = Icu::CollatorBackend::GetKeywordValues(keywordCopy.c_str(), &outgoing, __func__);
+    try {
+        WriteStatus(status, incoming, outgoing, __func__);
+    } catch (...) {
+        if (result) uenum_close_nid_postfix(result);
+        throw;
+    }
+    return result;
 }
 
-UEnumeration* APS5_VABI ucol_getKeywordValuesForLocale_nid_postfix(const char*, const char*, std::int8_t, std::int32_t* status) {
-    if (Failure(status, __func__)) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
+UEnumeration* APS5_VABI ucol_getKeywordValuesForLocale_nid_postfix(const char* key, const char* locale,
+                                                                   std::int8_t commonlyUsed, std::int32_t* status) {
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
+    std::string keyCopy;
+    if (key) keyCopy = ReadGuestCString(key, -1, __func__);
+    std::string localeCopy;
+    const char* resolvedLocale = nullptr;
+    if (locale) {
+        localeCopy = ReadGuestCString(locale, -1, __func__);
+        resolvedLocale = localeCopy.c_str();
+    } else {
+        resolvedLocale = Icu::DefaultLocaleName();
+    }
+    std::int32_t outgoing = incoming;
+    UEnumeration* result = Icu::CollatorBackend::GetKeywordValuesForLocale(
+        key ? keyCopy.c_str() : nullptr, resolvedLocale, commonlyUsed != 0, &outgoing, __func__);
+    try {
+        WriteStatus(status, incoming, outgoing, __func__);
+    } catch (...) {
+        if (result) uenum_close_nid_postfix(result);
+        throw;
+    }
+    return result;
 }
 
-std::int32_t APS5_VABI ucol_getReorderCodes_nid_postfix(const UCollator*, std::int32_t*, std::int32_t, std::int32_t* status) {
-    if (Failure(status, __func__)) {
+std::int32_t APS5_VABI ucol_getReorderCodes_nid_postfix(const UCollator* coll, std::int32_t* dest,
+                                                        std::int32_t destCapacity, std::int32_t* status) {
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return 0;
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    if (destCapacity < 0 || (dest == nullptr && destCapacity > 0)) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
-    NotImplemented_nid_no_patch(__func__);
+    std::int32_t outgoing = incoming;
+    std::int32_t count = 0;
+    if (destCapacity == 0) {
+        std::lock_guard lock(slot->mutex);
+        count = Icu::CollatorBackend::GetReorderCodes(slot->handle, nullptr, 0, &outgoing);
+    } else if (destCapacity <= StackReorderCapacity) {
+        std::int32_t stackDest[StackReorderCapacity]{};
+        {
+            std::lock_guard lock(slot->mutex);
+            count = Icu::CollatorBackend::GetReorderCodes(slot->handle, stackDest, destCapacity, &outgoing);
+        }
+        if (outgoing <= 0 && count > 0) {
+            const auto toCopy = static_cast<std::size_t>(std::min(count, destCapacity));
+            if (!CopyOut(dest, stackDest, toCopy * sizeof(std::int32_t))) GuestFault_nid_no_patch(__func__);
+        }
+    } else {
+        std::int32_t probeStatus = incoming;
+        std::int32_t probeCount = 0;
+        std::int32_t stackDest[StackReorderCapacity]{};
+        {
+            std::lock_guard lock(slot->mutex);
+            probeCount = Icu::CollatorBackend::GetReorderCodes(slot->handle, stackDest, StackReorderCapacity, &probeStatus);
+        }
+        if (probeStatus != BufferOverflowError) {
+            outgoing = probeStatus;
+            count = probeCount;
+            if (outgoing <= 0 && count > 0) {
+                const auto toCopy = static_cast<std::size_t>(std::min(count, destCapacity));
+                if (!CopyOut(dest, stackDest, toCopy * sizeof(std::int32_t))) GuestFault_nid_no_patch(__func__);
+            }
+        } else {
+            const auto hostCapacity = static_cast<std::size_t>(std::min(destCapacity, probeCount));
+            std::vector<std::int32_t> hostDest(hostCapacity);
+            {
+                std::lock_guard lock(slot->mutex);
+                count = Icu::CollatorBackend::GetReorderCodes(slot->handle, hostDest.data(),
+                                                              static_cast<std::int32_t>(hostCapacity), &outgoing);
+            }
+            if (outgoing <= 0 && count > 0) {
+                const auto toCopy = static_cast<std::size_t>(std::min(count, static_cast<std::int32_t>(hostCapacity)));
+                if (!CopyOut(dest, hostDest.data(), toCopy * sizeof(std::int32_t))) GuestFault_nid_no_patch(__func__);
+            }
+        }
+    }
+    WriteStatus(status, incoming, outgoing, __func__);
+    return count;
 }
 
-const char16_t* APS5_VABI ucol_getRules_nid_postfix(const UCollator*, std::int32_t*) {
-    NotImplemented_nid_no_patch(__func__);
+const char16_t* APS5_VABI ucol_getRules_nid_postfix(const UCollator* coll, std::int32_t* length) {
+    if (!coll || !length) GuestFault_nid_no_patch(__func__);
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    std::int32_t outLength = 0;
+    const char16_t* rules = nullptr;
+    {
+        std::lock_guard lock(slot->mutex);
+        rules = Icu::CollatorBackend::GetRules(slot->handle, &outLength);
+    }
+    if (!CopyOut(length, &outLength, sizeof(outLength))) GuestFault_nid_no_patch(__func__);
+    return rules;
 }
 
-USet* APS5_VABI ucol_getTailoredSet_nid_postfix(const UCollator*, std::int32_t* status) {
-    if (Failure(status, __func__)) {
+UColAttributeValue APS5_VABI ucol_getStrength_nid_postfix(const UCollator* coll) {
+    if (!coll) return UCOL_DEFAULT;
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    std::lock_guard lock(slot->mutex);
+    return static_cast<UColAttributeValue>(Icu::CollatorBackend::GetStrength(slot->handle));
+}
+
+USet* APS5_VABI ucol_getTailoredSet_nid_postfix(const UCollator* coll, std::int32_t* status) {
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    std::int32_t outgoing = incoming;
+    USet* nativeSet = nullptr;
+    {
+        std::lock_guard lock(slot->mutex);
+        nativeSet = Icu::CollatorBackend::GetTailoredSet(slot->handle, &outgoing);
+    }
+    USet* guestSet = nullptr;
+    if (outgoing <= 0 && nativeSet) {
+        guestSet = Icu::WrapOwnedSet(nativeSet);
+        if (!guestSet) outgoing = MemoryAllocationError;
+    }
+    try {
+        WriteStatus(status, incoming, outgoing, __func__);
+    } catch (...) {
+        if (guestSet) uset_close_nid_postfix(guestSet);
+        throw;
+    }
+    return guestSet;
+}
+
+UCollator* APS5_VABI ucol_open_nid_postfix(const char* locale, std::int32_t* status) {
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
+    std::string localeCopy;
+    const char* resolvedLocale = nullptr;
+    if (locale) {
+        localeCopy = ReadGuestCString(locale, -1, __func__);
+        resolvedLocale = localeCopy.c_str();
+    } else {
+        resolvedLocale = Icu::DefaultLocaleName();
+    }
+    std::int32_t outgoing = incoming;
+    void* native = Icu::CollatorBackend::Open(resolvedLocale, &outgoing);
+    if (!native) {
+        WriteStatus(status, incoming, outgoing, __func__);
         return nullptr;
     }
-    NotImplemented_nid_no_patch(__func__);
-}
-
-UCollator* APS5_VABI ucol_open_nid_postfix(const char*, std::int32_t* status) {
-    if (Failure(status, __func__)) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
-}
-
-void APS5_VABI ucol_setAttribute_nid_postfix(UCollator* coll, UColAttribute, UColAttributeValue, std::int32_t* status) {
-    if (Failure(status, __func__) || coll == nullptr) {
-        return;
+    auto slot = std::make_shared<CollatorSlot>(native);
+    const void* key = slot->handle;
+    {
+        std::lock_guard lock(g_collatorsMutex);
+        g_openCollators.emplace(key, slot);
     }
-    NotImplemented_nid_no_patch(__func__);
+    try {
+        WriteStatus(status, incoming, outgoing, __func__);
+    } catch (...) {
+        std::lock_guard lock(g_collatorsMutex);
+        g_openCollators.erase(key);
+        throw;
+    }
+    return reinterpret_cast<UCollator*>(const_cast<void*>(key));
 }
 
-std::int32_t APS5_VABI ucol_strcollIter_nid_postfix(const UCollator* coll, UCharIterator* sIter, UCharIterator* tIter, std::int32_t* status) {
-    if (!status || Failure(status, __func__)) return 0;
+void APS5_VABI ucol_setAttribute_nid_postfix(UCollator* coll, UColAttribute attr, UColAttributeValue value,
+                                             std::int32_t* status) {
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0 || !coll) return;
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    std::int32_t outgoing = incoming;
+    {
+        std::lock_guard lock(slot->mutex);
+        Icu::CollatorBackend::SetAttribute(slot->handle, static_cast<std::int32_t>(attr),
+                                           static_cast<std::int32_t>(value), &outgoing);
+    }
+    WriteStatus(status, incoming, outgoing, __func__);
+}
+
+void APS5_VABI ucol_setStrength_nid_postfix(UCollator* coll, UColAttributeValue strength) {
+    if (!coll) return;
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    std::lock_guard lock(slot->mutex);
+    Icu::CollatorBackend::SetStrength(slot->handle, static_cast<std::int32_t>(strength));
+}
+
+std::int32_t APS5_VABI ucol_strcoll_nid_postfix(const UCollator* coll, const char16_t* source, std::int32_t sourceLength,
+                                                const char16_t* target, std::int32_t targetLength) {
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    if ((source == nullptr && sourceLength != 0) || (target == nullptr && targetLength != 0) ||
+        sourceLength < -1 || targetLength < -1) {
+        return UcolEqual;
+    }
+    std::u16string sourceCopy;
+    if (source) sourceCopy = ReadGuestU16String(source, sourceLength, __func__);
+    std::u16string targetCopy;
+    if (target) targetCopy = ReadGuestU16String(target, targetLength, __func__);
+    const auto* srcPtr = source ? sourceCopy.c_str() : nullptr;
+    const auto srcLen = source ? static_cast<std::int32_t>(sourceCopy.size()) : 0;
+    const auto* tgtPtr = target ? targetCopy.c_str() : nullptr;
+    const auto tgtLen = target ? static_cast<std::int32_t>(targetCopy.size()) : 0;
+    std::lock_guard lock(slot->mutex);
+    return Icu::CollatorBackend::Strcoll(slot->handle, srcPtr, srcLen, tgtPtr, tgtLen);
+}
+
+std::int32_t APS5_VABI ucol_strcollUTF8_nid_postfix(const UCollator* coll, const char* source, std::int32_t sourceLength,
+                                                    const char* target, std::int32_t targetLength,
+                                                    std::int32_t* status) {
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return UcolEqual;
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    if ((source == nullptr && sourceLength != 0) || (target == nullptr && targetLength != 0) ||
+        sourceLength < -1 || targetLength < -1) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+        return UcolEqual;
+    }
+    std::string sourceCopy;
+    if (source) sourceCopy = ReadGuestCString(source, sourceLength, __func__);
+    std::string targetCopy;
+    if (target) targetCopy = ReadGuestCString(target, targetLength, __func__);
+    const auto* srcPtr = source ? sourceCopy.c_str() : nullptr;
+    const auto srcLen = source ? static_cast<std::int32_t>(sourceCopy.size()) : 0;
+    const auto* tgtPtr = target ? targetCopy.c_str() : nullptr;
+    const auto tgtLen = target ? static_cast<std::int32_t>(targetCopy.size()) : 0;
+    std::int32_t outgoing = incoming;
+    std::int32_t result = UcolEqual;
+    {
+        std::lock_guard lock(slot->mutex);
+        result = Icu::CollatorBackend::StrcollUTF8(slot->handle, srcPtr, srcLen, tgtPtr, tgtLen, &outgoing);
+    }
+    WriteStatus(status, incoming, outgoing, __func__);
+    return result;
+}
+
+std::int32_t APS5_VABI ucol_strcollIter_nid_postfix(const UCollator* coll, UCharIterator* sIter, UCharIterator* tIter,
+                                                    std::int32_t* status) {
+    if (!status) return UcolEqual;
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return UcolEqual;
     if (!sIter || !tIter || !coll) {
-        WriteStatus(status, Icu::IllegalArgument, __func__);
-        return 0;
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+        return UcolEqual;
     }
-    NotImplemented_nid_no_patch(__func__);
+    auto slot = AcquireCollator(coll);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    auto sourceBridge = LoadIterator(sIter, __func__);
+    auto targetBridge = LoadIterator(tIter, __func__);
+    std::int32_t outgoing = incoming;
+    std::int32_t result = UcolEqual;
+    {
+        std::lock_guard lock(slot->mutex);
+        result = Icu::CollatorBackend::StrcollIter(slot->handle, &sourceBridge, &targetBridge, &outgoing);
+    }
+    WriteStatus(status, incoming, outgoing, __func__);
+    return result;
 }
 
 }

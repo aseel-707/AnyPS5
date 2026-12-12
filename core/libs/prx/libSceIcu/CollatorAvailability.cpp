@@ -68,7 +68,7 @@ std::int32_t APS5_VABI ucol_countAvailable_nid_postfix() {
 const char* APS5_VABI ucol_getAvailable_nid_postfix(std::int32_t localeIndex) {
     const auto& available = Available();
     if (!available.List || localeIndex >= available.Count) return nullptr;
-    if (localeIndex < 0) NotImplemented_nid_no_patch(__func__);
+    if (localeIndex < 0) GuestFault_nid_no_patch(__func__);
     return available.List[localeIndex].getName();
 }
 

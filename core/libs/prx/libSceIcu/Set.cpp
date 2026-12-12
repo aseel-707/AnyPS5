@@ -46,6 +46,30 @@ const USet* Icu::NativeSet(const USet* set) {
     return guest.borrowed ? guest.borrowed : guest.owned.toUSet();
 }
 
+USet* Icu::MutableNativeSet(USet* set) {
+    if (!set) GuestFault_nid_no_patch(__func__);
+    std::int32_t magic = 0;
+    const int saved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&magic, set, sizeof(magic));
+    errno = saved;
+    if (!ok || magic != SetMagic) GuestFault_nid_no_patch(__func__);
+    auto* guest = reinterpret_cast<GuestSet*>(set);
+    if (guest->borrowed) GuestFault_nid_no_patch(__func__);
+    return guest->owned.toUSet();
+}
+
+USet* Icu::WrapOwnedSet(USet* nativeSet) {
+    if (!nativeSet) return nullptr;
+    auto* wrapped = new (std::nothrow) GuestSet();
+    if (!wrapped) {
+        uset_close(nativeSet);
+        return nullptr;
+    }
+    wrapped->owned = *icu::UnicodeSet::fromUSet(nativeSet);
+    uset_close(nativeSet);
+    return reinterpret_cast<USet*>(wrapped);
+}
+
 extern "C" {
 
 const USet* APS5_VABI u_getBinaryPropertySet_nid_postfix(std::int32_t property, std::int32_t* error) {

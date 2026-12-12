@@ -1002,6 +1002,9 @@ endif()
 set(ICU_RECOVERED_SOURCES
     Calendar.cpp
     Collator.cpp
+    CollatorBackend.cpp
+    Currency.cpp
+    CurrencyBackend.cpp
     DataMemoryClose.cpp
     DateFormat.cpp
     DateIntervalFormat.cpp
@@ -1498,4 +1501,33 @@ if(BUILD_TESTING)
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
         endif()
     endforeach()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_collator_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CollatorBehavior.cpp)
+    target_include_directories(guest_icu_collator_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ICU_SOURCE_DIR}/common)
+    target_link_libraries(guest_icu_collator_behavior_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_collator_behavior_tests)
+    add_test(NAME guest_icu_collator_behavior
+        COMMAND guest_icu_collator_behavior_tests
+            ${CMAKE_SOURCE_DIR}/3rdparty/icu/icu4j/main/collate/src/main/resources/com/ibm/icu/impl/data/icudata/coll)
+    set_tests_properties(guest_icu_collator_behavior PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_icu_collator_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
+    add_test_executable(guest_icu_currency_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CurrencyBehavior.cpp)
+    target_include_directories(guest_icu_currency_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ICU_SOURCE_DIR}/common)
+    target_link_libraries(guest_icu_currency_behavior_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_currency_behavior_tests)
+    add_test(NAME guest_icu_currency_behavior
+        COMMAND guest_icu_currency_behavior_tests
+            ${CMAKE_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata
+            ${CMAKE_SOURCE_DIR}/3rdparty/icu/icu4j/main/currdata/src/main/resources/com/ibm/icu/impl/data/icudata/curr)
+    set_tests_properties(guest_icu_currency_behavior PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_icu_currency_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
 endif()
