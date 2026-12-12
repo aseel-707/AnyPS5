@@ -7,6 +7,7 @@
 #include <cstdio>
 
 #if defined(__linux__)
+#include <atomic>
 #include <dlfcn.h>
 #endif
 #ifdef _WIN32
@@ -105,6 +106,84 @@ Word ResolveStub(Word personality) {
     Word target = 0;
     std::memcpy(&target, reinterpret_cast<const void*>(slot), sizeof(target));
     return target ? target : personality;
+}
+#endif
+
+#if defined(__linux__)
+bool KnownPersonality(Word personality) {
+    return personality == reinterpret_cast<Word>(__gxx_personality_v0_nid_postfix) ||
+           personality == reinterpret_cast<Word>(__gxx_personality_v0) ||
+           personality == reinterpret_cast<Word>(__gcc_personality_v0_nid_postfix) ||
+           personality == reinterpret_cast<Word>(__gcc_personality_v0);
+}
+
+[[gnu::noinline]] void* HostUnwindHandle() {
+    static std::atomic<void*> cached {nullptr};
+    void* handle = cached.load(std::memory_order_acquire);
+    if (handle) return handle;
+    handle = dlopen("libgcc_s.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (!handle) handle = dlopen("libgcc_s.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (handle) cached.store(handle, std::memory_order_release);
+    return handle;
+}
+
+[[gnu::noinline]] void* ResolveHostUnwind(const char* name, const char* version, const void* self) {
+    void* symbol = nullptr;
+    if (void* handle = HostUnwindHandle()) {
+#if defined(__GLIBC__)
+        if (version) symbol = dlvsym(handle, name, version);
+#endif
+        if (!symbol) symbol = dlsym(handle, name);
+    }
+    if (!symbol || symbol == self) {
+#if defined(__GLIBC__)
+        symbol = version ? dlvsym(RTLD_NEXT, name, version) : nullptr;
+#else
+        symbol = nullptr;
+#endif
+        if (!symbol) symbol = dlsym(RTLD_NEXT, name);
+    }
+    return symbol == self ? nullptr : symbol;
+}
+
+using HostRaiseFn = _Unwind_Reason_Code (*)(_Unwind_Exception*);
+using HostResumeFn = void (*)(_Unwind_Exception*);
+using HostDeleteFn = void (*)(_Unwind_Exception*);
+
+[[gnu::noinline]] HostRaiseFn HostRaiseException() {
+    static std::atomic<HostRaiseFn> cached {nullptr};
+    if (auto fn = cached.load(std::memory_order_acquire)) return fn;
+    auto fn = reinterpret_cast<HostRaiseFn>(ResolveHostUnwind(
+        "_Unwind_RaiseException", "GCC_3.0", reinterpret_cast<const void*>(&_Unwind_RaiseException_nid_postfix)));
+    if (fn) cached.store(fn, std::memory_order_release);
+    return fn;
+}
+
+[[gnu::noinline]] HostResumeFn HostResume() {
+    static std::atomic<HostResumeFn> cached {nullptr};
+    if (auto fn = cached.load(std::memory_order_acquire)) return fn;
+    auto fn = reinterpret_cast<HostResumeFn>(ResolveHostUnwind(
+        "_Unwind_Resume", "GCC_3.0", reinterpret_cast<const void*>(&_Unwind_Resume_nid_postfix)));
+    if (fn) cached.store(fn, std::memory_order_release);
+    return fn;
+}
+
+[[gnu::noinline]] HostRaiseFn HostResumeOrRethrow() {
+    static std::atomic<HostRaiseFn> cached {nullptr};
+    if (auto fn = cached.load(std::memory_order_acquire)) return fn;
+    auto fn = reinterpret_cast<HostRaiseFn>(ResolveHostUnwind(
+        "_Unwind_Resume_or_Rethrow", "GCC_3.3", reinterpret_cast<const void*>(&_Unwind_Resume_or_Rethrow_nid_postfix)));
+    if (fn) cached.store(fn, std::memory_order_release);
+    return fn;
+}
+
+[[gnu::noinline]] HostDeleteFn HostDeleteException() {
+    static std::atomic<HostDeleteFn> cached {nullptr};
+    if (auto fn = cached.load(std::memory_order_acquire)) return fn;
+    auto fn = reinterpret_cast<HostDeleteFn>(ResolveHostUnwind(
+        "_Unwind_DeleteException", "GCC_3.0", reinterpret_cast<const void*>(&_Unwind_DeleteException_nid_postfix)));
+    if (fn) cached.store(fn, std::memory_order_release);
+    return fn;
 }
 #endif
 
@@ -1066,6 +1145,11 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
         LibcUnwind::Frame frame; LibcUnwind::Rules rules;
         if (!LibcUnwind::GetRules(context, frame, rules)) return _URC_END_OF_STACK;
         if (frame.personality) {
+#if defined(__linux__)
+            if (!LibcException::Native(exception->exception_class) && !LibcUnwind::KnownPersonality(frame.personality)) {
+                if (const auto raise = LibcUnwind::HostRaiseException()) return raise(exception);
+            }
+#endif
             auto result = LibcUnwind::CallPersonality(frame.personality, _UA_SEARCH_PHASE, exception, &context);
             if (result == _URC_HANDLER_FOUND) {
                 exception->private_2 = context.cfa;
@@ -1079,22 +1163,41 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
 }
 
 [[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* exception) {
-#if defined(__linux__)
-    if (!LibcException::Native(exception->exception_class) && !exception->private_1) {
-        using Resume = void (*)(_Unwind_Exception*);
-        const auto resume = reinterpret_cast<Resume>(dlsym(RTLD_NEXT, "_Unwind_Resume"));
-        if (!resume) std::abort();
-        resume(exception);
-    }
-#endif
     _Unwind_Context context;
     LibcCaptureRegisters(context.registers);
     if (!LibcUnwind::Step(context)) std::abort();
+#if defined(__linux__)
+    if (exception && !LibcException::Native(exception->exception_class)) {
+        LibcUnwind::Frame frame; LibcUnwind::Rules rules;
+        auto probe = context;
+        const bool known = LibcUnwind::GetRules(probe, frame, rules) && frame.personality && LibcUnwind::KnownPersonality(frame.personality);
+        if (!known) {
+            const auto resume = LibcUnwind::HostResume();
+            if (!resume) std::abort();
+            resume(exception);
+        }
+    }
+#endif
     LibcUnwind::PhaseTwo(context, exception);
     std::abort();
 }
 
 _Unwind_Reason_Code APS5_VABI _Unwind_Resume_or_Rethrow_nid_postfix(_Unwind_Exception* exception) {
+#if defined(__linux__)
+    if (exception && exception->private_1 && !LibcException::Native(exception->exception_class)) {
+        _Unwind_Context context;
+        LibcCaptureRegisters(context.registers);
+        if (!LibcUnwind::Step(context)) std::abort();
+        LibcUnwind::Frame frame; LibcUnwind::Rules rules;
+        auto probe = context;
+        const bool known = LibcUnwind::GetRules(probe, frame, rules) && frame.personality && LibcUnwind::KnownPersonality(frame.personality);
+        if (!known) {
+            if (const auto rethrow = LibcUnwind::HostResumeOrRethrow()) return rethrow(exception);
+        }
+        LibcUnwind::PhaseTwo(context, exception);
+        std::abort();
+    }
+#endif
     if (exception->private_1) _Unwind_Resume_nid_postfix(exception);
     return _Unwind_RaiseException_nid_postfix(exception);
 }
@@ -1104,6 +1207,13 @@ void APS5_VABI _Unwind_DeleteException_nid_postfix(_Unwind_Exception* exception)
     if (exception && LibcException::Gnu(exception->exception_class)) {
         _Unwind_DeleteException(exception);
         return;
+    }
+#elif defined(__linux__)
+    if (exception && LibcException::Gnu(exception->exception_class)) {
+        if (const auto remove = LibcUnwind::HostDeleteException()) {
+            remove(exception);
+            return;
+        }
     }
 #endif
     if (exception && exception->exception_cleanup) exception->exception_cleanup(_URC_FOREIGN_EXCEPTION_CAUGHT, exception);
