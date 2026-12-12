@@ -55,6 +55,9 @@ namespace {
         float biasIntegral[3] = {0.0f, 0.0f, 0.0f};
         bool tiltCorrection = true;
         bool angularVelocityDeadband = false;
+        bool angularVelocityBiasCorrection = false;
+        std::array<float, 3> gyroBias{0.0f, 0.0f, 0.0f};
+        bool coPilot = false;
         std::uint8_t nextTouchId = 0;
         bool prevTouchActive[2] = {false, false};
         std::uint8_t touchIds[2] = {0, 0};
@@ -79,8 +82,10 @@ namespace {
     }();
     std::exception_ptr failure;
     bool initialized = false;
+    bool forceIntercepted = false;
     Pad::InputScript* Script();
     constexpr float kAngularVelocityDeadband = 0.017453292f;
+    constexpr float kGyroBiasMaxRate = 0.05f;
 
     bool RefreshAudioHaptics(PadSlot& slot) {
         if (std::chrono::steady_clock::now() >= slot.audioHapticEnd) slot.audioHapticRumble = {};
@@ -174,10 +179,12 @@ void Pad::Initialize() {
     if (failure) std::rethrow_exception(failure);
     Script();
     if (!initialized) {
+        forceIntercepted = false;
         const std::uint64_t now = sceKernelGetProcessTime();
         for (std::size_t i = 0; i < slots.size(); ++i) {
             slots[i].timestamp = now;
             slots[i].lastFuseTime = now;
+            slots[i].gyroBias = {0.0f, 0.0f, 0.0f};
             slots[i].queue.clear();
             slots[i].queueBase = slots[i].state;
             slots[i].pressedSinceRead = 0;
@@ -210,16 +217,17 @@ void InjectSticks(std::array<std::uint8_t, 4>& sticks, const Pad::InputCommandFi
 
 PadData BuildData(PadSlot& slot, const PadInputState& state, std::uint64_t changeTime, std::uint64_t fuseTime, const Pad::InputCommandFile::Input& injected, int port) {
     PadData data{};
-    const bool intercepted = state.intercepted;
+    const bool intercepted = state.intercepted || forceIntercepted;
     data.buttons = intercepted ? kInterceptedButton : state.buttons | injected.buttons;
-    auto sticks = state.sticks;
+    auto sticks = intercepted ? std::array<std::uint8_t, 4>{128, 128, 128, 128} : state.sticks;
     if (!intercepted) InjectSticks(sticks, injected);
     data.left_stick_x = sticks[0];
     data.left_stick_y = sticks[1];
     data.right_stick_x = sticks[2];
     data.right_stick_y = sticks[3];
     const auto trigger = [&](std::uint8_t analog, std::uint32_t bit) -> std::uint8_t {
-        return !intercepted && ((injected.buttons & bit) != 0 || (analog == 0 && (state.buttons & bit) != 0)) ? 255 : analog;
+        if (intercepted) return 0;
+        return (injected.buttons & bit) != 0 || (analog == 0 && (state.buttons & bit) != 0) ? 255 : analog;
     };
     data.analog_buttons_l2 = trigger(state.analogButtonsL2, 0x100);
     data.analog_buttons_r2 = trigger(state.analogButtonsR2, 0x200);
@@ -228,14 +236,29 @@ PadData BuildData(PadSlot& slot, const PadInputState& state, std::uint64_t chang
     const std::array<float, 3> rest{0.0f, 9.80665f, 0.0f};
     const std::array<float, 3>& accel = live ? state.accel : rest;
     std::array<float, 3> gyro = live ? state.gyro : std::array<float, 3>{0.0f, 0.0f, 0.0f};
+    float dt = 0.0f;
+    if (live) {
+        dt = slot.lastFuseTime != 0 && fuseTime > slot.lastFuseTime ? static_cast<float>(fuseTime - slot.lastFuseTime) * 1e-6f : 0.0f;
+        dt = std::min(dt, 0.1f);
+        if (slot.angularVelocityBiasCorrection) {
+            const bool stationary = std::fabs(gyro[0]) < kGyroBiasMaxRate && std::fabs(gyro[1]) < kGyroBiasMaxRate && std::fabs(gyro[2]) < kGyroBiasMaxRate;
+            if (stationary && dt > 0.0f) {
+                const float alpha = std::min(1.0f, dt * 5.0f);
+                for (std::size_t i = 0; i < 3; ++i) {
+                    slot.gyroBias[i] += alpha * (gyro[i] - slot.gyroBias[i]);
+                }
+            }
+            for (std::size_t i = 0; i < 3; ++i) {
+                gyro[i] -= slot.gyroBias[i];
+            }
+        }
+    }
     if (slot.angularVelocityDeadband) {
         for (float& axis : gyro) {
             if (axis < kAngularVelocityDeadband && axis > -kAngularVelocityDeadband) axis = 0.0f;
         }
     }
     if (live) {
-        float dt = slot.lastFuseTime != 0 && fuseTime > slot.lastFuseTime ? static_cast<float>(fuseTime - slot.lastFuseTime) * 1e-6f : 0.0f;
-        dt = std::min(dt, 0.1f);
         fuse(slot, dt, accel, gyro);
     } else {
         slot.orientation = Quat{};
@@ -271,7 +294,7 @@ PadData BuildData(PadSlot& slot, const PadInputState& state, std::uint64_t chang
         if (!tp.active) { slot.prevTouchActive[i] = false; continue; }
         if (!slot.prevTouchActive[i]) slot.touchIds[i] = static_cast<std::uint8_t>(slot.nextTouchId++ & 0x7F);
         slot.prevTouchActive[i] = true;
-        if (injectedContact) continue;
+        if (injectedContact || intercepted) continue;
         if (touchNum == 0) {
             data.touch_data_touch0_x = tp.x; data.touch_data_touch0_y = tp.y; data.touch_data_touch0_id = slot.touchIds[i];
         } else {
@@ -476,7 +499,7 @@ PadData Pad::ReadState(int port) {
     auto& slot = slots[port];
     const bool withdrawn = WithdrawnPort(port, slot);
     PadData data = withdrawn ? WithdrawnData(slot.timestamp) : BuildData(slot, slot.state, now, now, injected, port);
-    if (!withdrawn && !slot.state.intercepted && slot.pressedSinceRead != 0 && now - slot.pressedAt <= LatchExpiry(slot)) {
+    if (!withdrawn && !slot.state.intercepted && !forceIntercepted && slot.pressedSinceRead != 0 && now - slot.pressedAt <= LatchExpiry(slot)) {
         data.buttons |= slot.pressedSinceRead;
         if (slot.pressedSinceRead & 0x100u) data.analog_buttons_l2 = std::max(data.analog_buttons_l2, slot.pressedAnalogL2);
         if (slot.pressedSinceRead & 0x200u) data.analog_buttons_r2 = std::max(data.analog_buttons_r2, slot.pressedAnalogR2);
@@ -698,6 +721,7 @@ void Pad::ResetOrientation(int port) {
     std::lock_guard lock(stateMutex);
     slots[port].orientation = Quat{};
     slots[port].biasIntegral[0] = slots[port].biasIntegral[1] = slots[port].biasIntegral[2] = 0.0f;
+    slots[port].gyroBias = {0.0f, 0.0f, 0.0f};
     slots[port].lastFuseTime = std::max(slots[port].lastFuseTime, static_cast<std::uint64_t>(sceKernelGetProcessTime()));
 }
 
@@ -720,6 +744,48 @@ void Pad::SetAngularVelocityDeadband(int port, bool enabled) {
 
 void Pad::SetAngularVelocityDeadband(bool enabled) {
     SetAngularVelocityDeadband(0, enabled);
+}
+
+void Pad::SetAngularVelocityBiasCorrection(int port, bool enabled) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+    std::lock_guard lock(stateMutex);
+    slots[port].angularVelocityBiasCorrection = enabled;
+    if (!enabled) slots[port].gyroBias = {0.0f, 0.0f, 0.0f};
+}
+
+void Pad::SetAngularVelocityBiasCorrection(bool enabled) {
+    SetAngularVelocityBiasCorrection(0, enabled);
+}
+
+void Pad::SetForceIntercepted(bool enabled) {
+    std::lock_guard lock(stateMutex);
+    if (forceIntercepted == enabled) return;
+    forceIntercepted = enabled;
+    if (enabled) {
+        for (auto& slot : slots) {
+            slot.pressedSinceRead = 0;
+            slot.pressedAnalogL2 = 0;
+            slot.pressedAnalogR2 = 0;
+            slot.queue.clear();
+        }
+    }
+}
+
+bool Pad::IsForceIntercepted() {
+    std::lock_guard lock(stateMutex);
+    return forceIntercepted;
+}
+
+void Pad::SetCoPilot(int port, bool enabled) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+    std::lock_guard lock(stateMutex);
+    slots[port].coPilot = enabled;
+}
+
+bool Pad::IsCoPilot(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return false;
+    std::lock_guard lock(stateMutex);
+    return slots[port].coPilot;
 }
 
 void Pad::SetMotionEnabled(int port, bool enabled) {
@@ -758,7 +824,7 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
         slot.state.hasMotion == input.hasMotion && slot.state.accel == input.accel && slot.state.gyro == input.gyro &&
         slot.state.touch == input.touch && slot.state.deviceKind == input.deviceKind && slot.state.intercepted == input.intercepted) return;
     slot.timestamp = sceKernelGetProcessTime();
-    if (input.intercepted) {
+    if (input.intercepted || forceIntercepted) {
         slot.pressedSinceRead = 0;
         slot.pressedAnalogL2 = 0;
         slot.pressedAnalogR2 = 0;

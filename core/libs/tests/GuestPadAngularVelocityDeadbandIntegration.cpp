@@ -197,14 +197,8 @@ void TestClosedStandardHandleBehavior() {
 void TestBiasCorrectionBehavior() {
     const int handle0 = 1;
     Require(scePadSetAngularVelocityBiasCorrectionState(handle0, false) == PAD_OK);
-
-    bool caught = false;
-    try {
-        scePadSetAngularVelocityBiasCorrectionState(handle0, true);
-    } catch (...) {
-        caught = true;
-    }
-    Require(caught);
+    Require(scePadSetAngularVelocityBiasCorrectionState(handle0, true) == PAD_OK);
+    Require(scePadSetAngularVelocityBiasCorrectionState(handle0, false) == PAD_OK);
 
     for (int invalid : {-100, -1, 0, 3, 4, 32, 33, 9999}) {
         Require(scePadSetAngularVelocityBiasCorrectionState(invalid, false) == PAD_ERROR_INVALID_HANDLE);
