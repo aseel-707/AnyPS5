@@ -1,4 +1,5 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
+#include "prx/libSceAddressSanitizer/ReportAndGlobals.hpp"
 #include <cstdint>
 #include <cstddef>
 #include "SceTypes.hpp"
@@ -16,9 +17,8 @@ int APS5_VABI __asan_address_is_poisoned() {
     return 0;
 }
 
-int APS5_VABI __asan_after_dynamic_init() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_after_dynamic_init() {
+    AsanSlice6::AfterDynamicInit();
 }
 
 int APS5_VABI __asan_aligned_alloc() {
@@ -36,9 +36,8 @@ int APS5_VABI __asan_allocas_unpoison() {
     return 0;
 }
 
-int APS5_VABI __asan_before_dynamic_init() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_before_dynamic_init(const char* moduleName) {
+    AsanSlice6::BeforeDynamicInit(moduleName, __func__);
 }
 
 int APS5_VABI __asan_calloc() {
@@ -46,19 +45,16 @@ int APS5_VABI __asan_calloc() {
     return 0;
 }
 
-int APS5_VABI __asan_current_error_report() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+const char* APS5_VABI __asan_current_error_report() {
+    return AsanSlice6::CurrentErrorReport();
 }
 
-int APS5_VABI __asan_current_error_report_size() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI __asan_current_error_report_size() {
+    return AsanSlice6::CurrentErrorReportSize();
 }
 
-int APS5_VABI __asan_describe_address() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_describe_address(void* addr) {
+    AsanSlice6::DescribeAddress(addr);
 }
 
 int APS5_VABI __asan_destroy_fake_stack() {
@@ -206,39 +202,32 @@ int APS5_VABI __asan_get_free_stack() {
     return 0;
 }
 
-int APS5_VABI __asan_get_report_access_size() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI __asan_get_report_access_size() {
+    return AsanSlice6::GetReportAccessSize();
 }
 
 int APS5_VABI __asan_get_report_access_type() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return AsanSlice6::GetReportAccessType();
 }
 
-int APS5_VABI __asan_get_report_address() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_get_report_address() {
+    return AsanSlice6::GetReportAddress();
 }
 
-int APS5_VABI __asan_get_report_bp() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_get_report_bp() {
+    return AsanSlice6::GetReportBp();
 }
 
-int APS5_VABI __asan_get_report_description() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+const char* APS5_VABI __asan_get_report_description() {
+    return AsanSlice6::GetReportDescription();
 }
 
-int APS5_VABI __asan_get_report_pc() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_get_report_pc() {
+    return AsanSlice6::GetReportPc();
 }
 
-int APS5_VABI __asan_get_report_sp() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_get_report_sp() {
+    return AsanSlice6::GetReportSp();
 }
 
 int APS5_VABI __asan_get_shadow_mapping() {
@@ -246,9 +235,8 @@ int APS5_VABI __asan_get_shadow_mapping() {
     return 0;
 }
 
-int APS5_VABI __asan_handle_no_return() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_handle_no_return() {
+    AsanSlice6::HandleNoReturn();
 }
 
 int APS5_VABI __asan_init() {
@@ -326,9 +314,8 @@ int APS5_VABI __asan_load_cxx_array_cookie() {
     return 0;
 }
 
-int APS5_VABI __asan_locate_address() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+const char* APS5_VABI __asan_locate_address(void* addr, char* name, std::size_t nameSize, void** regionAddress, std::size_t* regionSize) {
+    return AsanSlice6::LocateAddress(addr, name, nameSize, regionAddress, regionSize, __func__);
 }
 
 int APS5_VABI __asan_malloc() {
@@ -416,19 +403,16 @@ int APS5_VABI __asan_region_is_poisoned() {
     return 0;
 }
 
-int APS5_VABI __asan_register_elf_globals() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_register_elf_globals(std::uintptr_t* flag, void* start, void* stop) {
+    AsanSlice6::RegisterElfGlobals(flag, start, stop, __func__);
 }
 
-int APS5_VABI __asan_register_globals() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_register_globals(void* globals, std::size_t n) {
+    AsanSlice6::RegisterGlobals(globals, n, __func__);
 }
 
-int APS5_VABI __asan_register_image_globals() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_register_image_globals(std::uintptr_t* flag) {
+    AsanSlice6::RegisterImageGlobals(flag, __func__);
 }
 
 int APS5_VABI __asan_report_error() {
@@ -436,124 +420,244 @@ int APS5_VABI __asan_report_error() {
     return 0;
 }
 
-int APS5_VABI __asan_report_exp_load1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load1(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 1, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load16(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 16, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load16_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 16, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load1_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 1, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load2(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 2, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load2_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 2, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load4(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 4, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load4_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 4, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load8(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 8, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load8_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 8, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load_n() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load_n(std::uintptr_t addr, std::size_t size, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, size, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_load_n_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_load_n_noabort(std::uintptr_t addr, std::size_t size, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, size, false, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store1(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 1, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store16(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 16, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store16_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 16, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store1_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 1, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store2(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 2, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store2_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 2, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store4(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 4, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store4_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 4, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store8(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 8, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store8_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, 8, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store_n() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store_n(std::uintptr_t addr, std::size_t size, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, size, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        true, __func__);
 }
 
-int APS5_VABI __asan_report_exp_store_n_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_exp_store_n_noabort(std::uintptr_t addr, std::size_t size, std::uint32_t exp) {
+    int spMarker = 0;
+    AsanSlice6::RecordExpReport(
+        addr, size, true, exp,
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)),
+        reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)),
+        reinterpret_cast<std::uintptr_t>(&spMarker),
+        false, __func__);
 }
 
 int APS5_VABI __asan_report_load1() {
@@ -617,8 +721,7 @@ int APS5_VABI __asan_report_load_n_noabort() {
 }
 
 int APS5_VABI __asan_report_present() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return AsanSlice6::ReportPresent();
 }
 
 int APS5_VABI __asan_report_store1() {
@@ -681,9 +784,8 @@ int APS5_VABI __asan_report_store_n_noabort() {
     return 0;
 }
 
-int APS5_VABI __asan_set_error_report_callback() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_error_report_callback(void (APS5_VABI* callback)(const char*)) {
+    AsanSlice6::SetErrorReportCallback(callback);
 }
 
 int APS5_VABI __asan_set_shadow_00() {
@@ -991,19 +1093,16 @@ int APS5_VABI __asan_unpoison_stack_memory() {
     return 0;
 }
 
-int APS5_VABI __asan_unregister_elf_globals() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_unregister_elf_globals(std::uintptr_t* flag, void* start, void* stop) {
+    AsanSlice6::UnregisterElfGlobals(flag, start, stop, __func__);
 }
 
-int APS5_VABI __asan_unregister_globals() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_unregister_globals(void* globals, std::size_t n) {
+    AsanSlice6::UnregisterGlobals(globals, n, __func__);
 }
 
-int APS5_VABI __asan_unregister_image_globals() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_unregister_image_globals(std::uintptr_t* flag) {
+    AsanSlice6::UnregisterImageGlobals(flag, __func__);
 }
 
 int APS5_VABI __asan_update_allocation_context() {
