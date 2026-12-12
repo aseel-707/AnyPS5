@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include "tests/GuestUnwindModuleInfoFixture.hpp"
 #include <cstddef>
@@ -93,7 +94,7 @@ static void RequireTerminatedFrames(const ModuleInfoForUnwind& info, std::uint64
     Require(terminator == 0);
 }
 
-static std::string FixtureCopyPath() {
+static std::filesystem::path FixtureCopyPath() {
     HMODULE linked = nullptr;
     Require(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         reinterpret_cast<LPCWSTR>(GetUnwindFixture()), &linked));
@@ -101,7 +102,7 @@ static std::string FixtureCopyPath() {
     Require(GetModuleFileNameW(linked, original, MAX_PATH) != 0);
     const auto copy = std::filesystem::path(original).replace_filename("unwind_fixture_copy.dll");
     std::filesystem::copy_file(original, copy, std::filesystem::copy_options::overwrite_existing);
-    return copy.string();
+    return copy;
 }
 
 static FixtureCopy LoadFixtureCopy(const std::string& path) {
@@ -181,7 +182,9 @@ int main() {
 
     CheckContract(address, 0xffff800000000000ull, info);
 
-    const auto path = FixtureCopyPath();
+    const auto copyPath = FixtureCopyPath();
+    AddPathAlias_nid_no_patch("/unwind-fixture", copyPath.parent_path().string().c_str());
+    const auto path = "/unwind-fixture/" + copyPath.filename().string();
     LookupOfEditedCopy(path, [](UnwindFixture& edited) { edited.header.version = 2; }, true);
     for (const std::uint8_t encoding : {0x3b, 0x9b, 0x0f, 0xff}) {
         LookupOfEditedCopy(path, [encoding](UnwindFixture& edited) { edited.header.framePointerEncoding = encoding; }, true);
@@ -189,7 +192,8 @@ int main() {
     LookupOfEditedCopy(path, [](UnwindFixture& edited) { edited.frames.cieLength = 0xffffffffu; }, true);
     LookupOfEditedCopy(path, [](UnwindFixture&) {}, false);
     ReloadedModuleIsRead(path);
-    std::filesystem::remove(path);
+    RemovePathAlias_nid_no_patch("/unwind-fixture");
+    std::filesystem::remove(copyPath);
 
     ModuleInfoForUnwind host{};
 

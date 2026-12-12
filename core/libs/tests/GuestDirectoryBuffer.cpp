@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
@@ -29,7 +30,8 @@ static void CheckName(const std::u8string& utf8Name) {
     Require(std::filesystem::create_directory(root));
     const std::string name(utf8Name.begin(), utf8Name.end());
     { std::ofstream file(root / std::filesystem::path(utf8Name)); Require(static_cast<bool>(file)); }
-    const int directory = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    AddPathAlias_nid_no_patch("/directory-buffer", root.string().c_str());
+    const int directory = sceKernelOpen("/directory-buffer", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(directory >= 0);
     std::array<char, 512> buffer;
     buffer.fill('x');
@@ -54,14 +56,14 @@ static void CheckName(const std::u8string& utf8Name) {
     std::uint16_t storedSize = 0;
     std::memcpy(&storedSize, buffer.data() + 4, sizeof(storedSize));
     Require(storedSize == recordSize);
-    const auto rootUtf8 = root.u8string();
-    const std::string enumeratedPath = std::string(rootUtf8.begin(), rootUtf8.end()) + '/' + (buffer.data() + 8);
+    const std::string enumeratedPath = std::string("/directory-buffer/") + (buffer.data() + 8);
     const int file = sceKernelOpen(enumeratedPath.c_str(), SCE_KERNEL_O_RDONLY, 0);
     Require(file >= 0 && sceKernelClose(file) == 0);
     Require(sceKernelGetdents(directory, buffer.data(), 8) == 0);
     Require(sceKernelGetdents(directory, buffer.data(), 256) == 0);
     Require(sceKernelClose(directory) == 0);
     Require(sceKernelGetdents(-1, buffer.data(), 256) == SCE_KERNEL_ERROR_EBADF);
+    RemovePathAlias_nid_no_patch("/directory-buffer");
     std::filesystem::remove_all(root);
 }
 
@@ -72,7 +74,8 @@ static void CheckOversizedName() {
     std::u8string name;
     for (int i = 0; i < 86; ++i) name += u8"\u30bb";
     { std::ofstream file(root / std::filesystem::path(name)); Require(static_cast<bool>(file)); }
-    const int directory = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    AddPathAlias_nid_no_patch("/directory-buffer", root.string().c_str());
+    const int directory = sceKernelOpen("/directory-buffer", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(directory >= 0);
     std::array<char, 512> buffer;
     bool threw = false;
@@ -84,6 +87,7 @@ static void CheckOversizedName() {
     }
     Require(threw);
     Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch("/directory-buffer");
     std::filesystem::remove_all(root);
 }
 
@@ -93,7 +97,8 @@ static void CheckReadOnlyDestination() {
         ("anyps5-directory-readonly-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root));
     { std::ofstream file(root / "entry.bin"); Require(static_cast<bool>(file)); }
-    int directory = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    AddPathAlias_nid_no_patch("/directory-buffer", root.string().c_str());
+    int directory = sceKernelOpen("/directory-buffer", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(directory >= 0);
     std::int64_t physical = 0;
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &physical) == 0);
@@ -102,7 +107,7 @@ static void CheckReadOnlyDestination() {
     std::int64_t base = -1;
     Require(sceKernelGetdirentries(directory, static_cast<char*>(mapping), 4096, &base) > 0);
     Require(sceKernelClose(directory) == 0);
-    directory = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    directory = sceKernelOpen("/directory-buffer", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(directory >= 0);
     Require(sceKernelMprotect(mapping, page, 1) == 0);
     Require(sceKernelGetdirentries(directory, static_cast<char*>(mapping), 4096, &base) == SCE_KERNEL_ERROR_EFAULT);
@@ -115,6 +120,7 @@ static void CheckReadOnlyDestination() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), page) == 0);
     Require(sceKernelReleaseDirectMemory(physical, page) == 0);
     Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch("/directory-buffer");
     std::filesystem::remove_all(root);
 }
 
