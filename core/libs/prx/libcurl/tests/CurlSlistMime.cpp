@@ -12,6 +12,12 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -74,6 +80,89 @@ static bool Throws(Call call) {
     return false;
 }
 
+class ProtectableSlot {
+public:
+    ProtectableSlot() {
+#ifdef _WIN32
+        page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(page != nullptr);
+#else
+        page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED);
+#endif
+        *Get() = nullptr;
+    }
+    ~ProtectableSlot() {
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, 4096);
+#endif
+    }
+    ProtectableSlot(const ProtectableSlot&) = delete;
+    ProtectableSlot& operator=(const ProtectableSlot&) = delete;
+    guest_curl_httppost** Get() const { return static_cast<guest_curl_httppost**>(page); }
+    void MakeReadOnly() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    }
+
+private:
+    void* page = nullptr;
+};
+
+struct FaultingFormState {
+    const ProtectableSlot* slotToProtect = nullptr;
+    void* hostNode = nullptr;
+    std::unordered_set<void*> freedPointers;
+};
+
+static FaultingFormState faultingFormState;
+
+static void* APS5_VABI FaultingFormMalloc(size_t size) {
+    auto* const pointer = malloc_nid_postfix(size);
+    if (pointer) faultingFormState.freedPointers.erase(pointer);
+    return pointer;
+}
+
+static void APS5_VABI FaultingFormFree(void* pointer) {
+    if (faultingFormState.slotToProtect && pointer && pointer == faultingFormState.hostNode) {
+        auto* const slot = faultingFormState.slotToProtect;
+        faultingFormState.slotToProtect = nullptr;
+        faultingFormState.hostNode = nullptr;
+        slot->MakeReadOnly();
+    }
+    if (pointer) faultingFormState.freedPointers.insert(pointer);
+    free_nid_postfix(pointer);
+}
+
+static void* APS5_VABI FaultingFormRealloc(void* pointer, size_t size) {
+    auto* const resized = realloc_nid_postfix(pointer, size);
+    if (resized) faultingFormState.freedPointers.erase(resized);
+    return resized;
+}
+
+static char* APS5_VABI FaultingFormStrdup(const char* text) {
+    auto* const copy = strdup_nid_postfix(text);
+    if (copy) faultingFormState.freedPointers.erase(copy);
+    return copy;
+}
+
+static void* APS5_VABI FaultingFormCalloc(size_t count, size_t size) {
+    auto* const pointer = calloc_nid_postfix(count, size);
+    if (pointer) {
+        faultingFormState.freedPointers.erase(pointer);
+        if (faultingFormState.slotToProtect && !faultingFormState.hostNode &&
+            count == 1 && size == sizeof(curl_httppost))
+            faultingFormState.hostNode = pointer;
+    }
+    return pointer;
+}
+
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     {
@@ -128,6 +217,8 @@ int main() {
         guest_curl_httppost* emptyLast = nullptr;
         Require(Throws([&] { curl_formadd_nid_postfix(unmappedSlot, &emptyLast, CURLFORM_COPYNAME, "x", CURLFORM_COPYCONTENTS, "y", CURLFORM_END); }));
         Require(emptyLast == nullptr);
+        Require(Throws([&] { curl_formadd_nid_postfix(nullptr, &emptyLast, CURLFORM_COPYNAME, "x", CURLFORM_COPYCONTENTS, "y", CURLFORM_END); }));
+        Require(Throws([&] { curl_formadd_nid_postfix(&form, nullptr, CURLFORM_COPYNAME, "x", CURLFORM_COPYCONTENTS, "y", CURLFORM_END); }));
         std::string serialized;
         Require(curl_formget_nid_postfix(form, &serialized, AppendForm) == CURLE_OK);
         Require(serialized.find("Content-Disposition: form-data; name=\"first\"\r\n\r\none\r\n") != std::string::npos);
@@ -221,4 +312,24 @@ int main() {
     curl_mime_free_nid_postfix(nullptr);
     curl_easy_cleanup_nid_postfix(easy);
     curl_global_cleanup_nid_postfix();
+    {
+        Require(curl_global_init_mem_nid_postfix(CURL_GLOBAL_DEFAULT, FaultingFormMalloc, FaultingFormFree,
+            FaultingFormRealloc, FaultingFormStrdup, FaultingFormCalloc) == CURLE_OK);
+        ProtectableSlot lastSlot;
+        guest_curl_httppost* form = nullptr;
+        faultingFormState.freedPointers.clear();
+        faultingFormState.slotToProtect = &lastSlot;
+        Require(Throws([&] {
+            curl_formadd_nid_postfix(&form, lastSlot.Get(), CURLFORM_COPYNAME, "published",
+                CURLFORM_COPYCONTENTS, "kept", CURLFORM_END);
+        }));
+        Require(faultingFormState.slotToProtect == nullptr);
+        Require(form != nullptr);
+        Require(!faultingFormState.freedPointers.contains(form));
+        Require(*lastSlot.Get() == nullptr);
+        Require(std::strcmp(form->name, "published") == 0 && std::strcmp(form->contents, "kept") == 0);
+        curl_formfree_nid_postfix(form);
+        Require(faultingFormState.freedPointers.contains(form));
+        curl_global_cleanup_nid_postfix();
+    }
 }
