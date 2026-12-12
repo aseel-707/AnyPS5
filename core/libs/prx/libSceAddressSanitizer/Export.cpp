@@ -1,8 +1,137 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
-#include <cstdint>
+#include <algorithm>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <utility>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+
+namespace {
+
+struct ErrnoGuard {
+    int saved{errno};
+    ~ErrnoGuard() { errno = saved; }
+};
+
+std::mutex g_slice3ReportMutex;
+AsanSlice3Report_nid_no_patch g_slice3LastReport{};
+
+void CopyText(char (&destination)[64], const char* source) {
+    if (source == nullptr) {
+        destination[0] = '\0';
+        return;
+    }
+    const std::size_t length = std::min<std::size_t>(std::strlen(source), sizeof(destination) - 1);
+    std::memcpy(destination, source, length);
+    destination[length] = '\0';
+}
+
+void RecordSlice3Error(std::uintptr_t addr, std::size_t size, std::uint32_t exp, bool isWrite, bool isExperimental, bool aborted, const char* entryPoint, const char* description) {
+    std::lock_guard<std::mutex> lock(g_slice3ReportMutex);
+    g_slice3LastReport.sequence += 1;
+    g_slice3LastReport.address = addr;
+    g_slice3LastReport.accessSize = size;
+    g_slice3LastReport.exp = exp;
+    g_slice3LastReport.isWrite = isWrite;
+    g_slice3LastReport.isExperimental = isExperimental;
+    g_slice3LastReport.aborted = aborted;
+    CopyText(g_slice3LastReport.entryPoint, entryPoint);
+    CopyText(g_slice3LastReport.description, description);
+}
+
+bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
+    if (size == 0) return true;
+    if (addr == 0 || size > UINTPTR_MAX - addr) return false;
+
+    constexpr int MaxAttempts = 8;
+    for (int attempt = 0; attempt < MaxAttempts; ++attempt) {
+        const std::uint64_t generationBefore = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+        if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) return true;
+
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trappedRuns;
+        GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(
+            addr, size,
+            +[](void* context, std::uintptr_t begin, std::uintptr_t end) {
+                if (begin < end) {
+                    static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end);
+                }
+            },
+            &trappedRuns);
+
+        if (trappedRuns.empty()) {
+            if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) return true;
+            if (GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() != generationBefore) continue;
+            return false;
+        }
+
+        std::sort(trappedRuns.begin(), trappedRuns.end());
+        const std::uintptr_t limit = addr + size;
+        std::uintptr_t cursor = addr;
+        bool gapFailed = false;
+        for (const auto& [rawBegin, rawEnd] : trappedRuns) {
+            const std::uintptr_t runBegin = std::max(rawBegin, addr);
+            const std::uintptr_t runEnd = std::min(rawEnd, limit);
+            if (runEnd <= cursor) continue;
+            if (runBegin > cursor) {
+                if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), static_cast<std::size_t>(runBegin - cursor))) {
+                    gapFailed = true;
+                    break;
+                }
+            }
+            cursor = std::max(cursor, runEnd);
+            if (cursor >= limit) return true;
+        }
+        if (!gapFailed && cursor < limit) {
+            if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), static_cast<std::size_t>(limit - cursor))) {
+                gapFailed = true;
+            }
+        }
+        if (!gapFailed) return true;
+
+        if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) return true;
+        if (attempt == 0 || GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() != generationBefore) continue;
+        return false;
+    }
+    return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size);
+}
+
+bool IsGuestRangeWritable(std::uintptr_t addr, std::size_t size) {
+    if (size == 0) return true;
+    if (addr == 0 || size > UINTPTR_MAX - addr) return false;
+    return GuestWritable_nid_no_patch(reinterpret_cast<void*>(addr), size);
+}
+
+void CheckExperimentalAccess(std::uintptr_t addr, std::size_t size, std::uint32_t exp, bool isWrite, bool abortOnError, const char* funcName) {
+    const ErrnoGuard guard;
+    if (size == 0) return;
+    bool accessible = false;
+    try {
+        accessible = isWrite ? IsGuestRangeWritable(addr, size) : IsGuestRangeReadable(addr, size);
+    } catch (...) {
+        if (!abortOnError) return;
+        throw;
+    }
+    if (accessible) return;
+    RecordSlice3Error(addr, size, exp, isWrite, true, abortOnError, funcName, isWrite ? "invalid-write" : "invalid-read");
+    if (abortOnError) {
+        GuestFault_nid_no_patch(funcName);
+    }
+}
+
+void ReportAccessViolation(std::uintptr_t addr, std::size_t size, bool isWrite, bool abortOnError, const char* funcName) {
+    const ErrnoGuard guard;
+    RecordSlice3Error(addr, size, 0, isWrite, false, abortOnError, funcName, isWrite ? "reported-write" : "reported-read");
+    if (abortOnError) {
+        GuestFault_nid_no_patch(funcName);
+    }
+}
+
+}
 
 extern "C" {
 
@@ -66,124 +195,100 @@ int APS5_VABI __asan_destroy_fake_stack() {
     return 0;
 }
 
-int APS5_VABI __asan_exp_load1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load1(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 1, exp, false, true, __func__);
 }
 
-int APS5_VABI __asan_exp_load16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load16(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 16, exp, false, true, __func__);
 }
 
-int APS5_VABI __asan_exp_load16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load16_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 16, exp, false, false, __func__);
 }
 
-int APS5_VABI __asan_exp_load1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load1_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 1, exp, false, false, __func__);
 }
 
-int APS5_VABI __asan_exp_load2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load2(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 2, exp, false, true, __func__);
 }
 
-int APS5_VABI __asan_exp_load2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load2_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 2, exp, false, false, __func__);
 }
 
-int APS5_VABI __asan_exp_load4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load4(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 4, exp, false, true, __func__);
 }
 
-int APS5_VABI __asan_exp_load4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load4_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 4, exp, false, false, __func__);
 }
 
-int APS5_VABI __asan_exp_load8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load8(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 8, exp, false, true, __func__);
 }
 
-int APS5_VABI __asan_exp_load8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_load8_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 8, exp, false, false, __func__);
 }
 
-int APS5_VABI __asan_exp_loadN() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_loadN(std::uintptr_t addr, std::size_t size, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, size, exp, false, true, __func__);
 }
 
-int APS5_VABI __asan_exp_loadN_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_loadN_noabort(std::uintptr_t addr, std::size_t size, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, size, exp, false, false, __func__);
 }
 
-int APS5_VABI __asan_exp_store1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store1(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 1, exp, true, true, __func__);
 }
 
-int APS5_VABI __asan_exp_store16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store16(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 16, exp, true, true, __func__);
 }
 
-int APS5_VABI __asan_exp_store16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store16_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 16, exp, true, false, __func__);
 }
 
-int APS5_VABI __asan_exp_store1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store1_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 1, exp, true, false, __func__);
 }
 
-int APS5_VABI __asan_exp_store2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store2(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 2, exp, true, true, __func__);
 }
 
-int APS5_VABI __asan_exp_store2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store2_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 2, exp, true, false, __func__);
 }
 
-int APS5_VABI __asan_exp_store4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store4(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 4, exp, true, true, __func__);
 }
 
-int APS5_VABI __asan_exp_store4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store4_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 4, exp, true, false, __func__);
 }
 
-int APS5_VABI __asan_exp_store8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store8(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 8, exp, true, true, __func__);
 }
 
-int APS5_VABI __asan_exp_store8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_store8_noabort(std::uintptr_t addr, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, 8, exp, true, false, __func__);
 }
 
-int APS5_VABI __asan_exp_storeN() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_storeN(std::uintptr_t addr, std::size_t size, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, size, exp, true, true, __func__);
 }
 
-int APS5_VABI __asan_exp_storeN_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_exp_storeN_noabort(std::uintptr_t addr, std::size_t size, std::uint32_t exp) {
+    CheckExperimentalAccess(addr, size, exp, true, false, __func__);
 }
 
 int APS5_VABI __asan_free() {
@@ -556,64 +661,52 @@ int APS5_VABI __asan_report_exp_store_n_noabort() {
     return 0;
 }
 
-int APS5_VABI __asan_report_load1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load1(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 1, false, true, __func__);
 }
 
-int APS5_VABI __asan_report_load16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load16(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 16, false, true, __func__);
 }
 
-int APS5_VABI __asan_report_load16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load16_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 16, false, false, __func__);
 }
 
-int APS5_VABI __asan_report_load1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load1_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 1, false, false, __func__);
 }
 
-int APS5_VABI __asan_report_load2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load2(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 2, false, true, __func__);
 }
 
-int APS5_VABI __asan_report_load2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load2_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 2, false, false, __func__);
 }
 
-int APS5_VABI __asan_report_load4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load4(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 4, false, true, __func__);
 }
 
-int APS5_VABI __asan_report_load4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load4_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 4, false, false, __func__);
 }
 
-int APS5_VABI __asan_report_load8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load8(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 8, false, true, __func__);
 }
 
-int APS5_VABI __asan_report_load8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load8_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 8, false, false, __func__);
 }
 
-int APS5_VABI __asan_report_load_n() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load_n(std::uintptr_t addr, std::size_t size) {
+    ReportAccessViolation(addr, size, false, true, __func__);
 }
 
-int APS5_VABI __asan_report_load_n_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_load_n_noabort(std::uintptr_t addr, std::size_t size) {
+    ReportAccessViolation(addr, size, false, false, __func__);
 }
 
 int APS5_VABI __asan_report_present() {
@@ -621,64 +714,52 @@ int APS5_VABI __asan_report_present() {
     return 0;
 }
 
-int APS5_VABI __asan_report_store1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store1(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 1, true, true, __func__);
 }
 
-int APS5_VABI __asan_report_store16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store16(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 16, true, true, __func__);
 }
 
-int APS5_VABI __asan_report_store16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store16_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 16, true, false, __func__);
 }
 
-int APS5_VABI __asan_report_store1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store1_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 1, true, false, __func__);
 }
 
-int APS5_VABI __asan_report_store2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store2(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 2, true, true, __func__);
 }
 
-int APS5_VABI __asan_report_store2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store2_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 2, true, false, __func__);
 }
 
-int APS5_VABI __asan_report_store4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store4(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 4, true, true, __func__);
 }
 
-int APS5_VABI __asan_report_store4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store4_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 4, true, false, __func__);
 }
 
-int APS5_VABI __asan_report_store8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store8(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 8, true, true, __func__);
 }
 
-int APS5_VABI __asan_report_store8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store8_noabort(std::uintptr_t addr) {
+    ReportAccessViolation(addr, 8, true, false, __func__);
 }
 
-int APS5_VABI __asan_report_store_n() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store_n(std::uintptr_t addr, std::size_t size) {
+    ReportAccessViolation(addr, size, true, true, __func__);
 }
 
-int APS5_VABI __asan_report_store_n_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_report_store_n_noabort(std::uintptr_t addr, std::size_t size) {
+    ReportAccessViolation(addr, size, true, false, __func__);
 }
 
 int APS5_VABI __asan_set_error_report_callback() {
@@ -1509,6 +1590,25 @@ int APS5_VABI __ubsan_handle_vla_bound_not_positive_abort() {
 int APS5_VABI __ubsan_vptr_type_cache() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
+}
+
+bool AsanSlice3LastReport_nid_no_patch(AsanSlice3Report_nid_no_patch* out) {
+    if (out == nullptr) return false;
+    AsanSlice3Report_nid_no_patch snapshot{};
+    {
+        std::lock_guard<std::mutex> lock(g_slice3ReportMutex);
+        if (g_slice3LastReport.sequence == 0) return false;
+        snapshot = g_slice3LastReport;
+    }
+    if (!GuestCopyOut_nid_no_patch(out, &snapshot, sizeof(snapshot))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    return true;
+}
+
+void AsanSlice3ResetReport_nid_no_patch() {
+    std::lock_guard<std::mutex> lock(g_slice3ReportMutex);
+    g_slice3LastReport = {};
 }
 
 }
