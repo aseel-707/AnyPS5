@@ -1247,9 +1247,11 @@ TreeNode* CopySubtree(Object* object, const TreeNode* source, TreeNode* where, s
     TreeNode* right = objectLocal.head;
     try {
         WriteNodeParent(node, where, caller);
-        left = CopySubtree(object, srcLocal.left, node, copiedCount, caller);
+        TreeNode* srcLeft = RequireGuestRead(source, caller).left;
+        left = CopySubtree(object, srcLeft, node, copiedCount, caller);
         WriteNodeLeft(node, left, caller);
-        right = CopySubtree(object, srcLocal.right, node, copiedCount, caller);
+        TreeNode* srcRight = RequireGuestRead(source, caller).right;
+        right = CopySubtree(object, srcRight, node, copiedCount, caller);
         WriteNodeRight(node, right, caller);
     } catch (...) {
         if (right != objectLocal.head) {
@@ -1290,11 +1292,11 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
             leftMost = Minimum(root, caller);
             rightMost = Maximum(root, caller);
         }
-        dstLocal.size = copiedCount;
-        RequireGuestWrite(object, dstLocal, caller);
         WriteNodeParent(dstLocal.head, root, caller);
         WriteNodeLeft(dstLocal.head, leftMost, caller);
         WriteNodeRight(dstLocal.head, rightMost, caller);
+        dstLocal.size = copiedCount;
+        RequireGuestWrite(object, dstLocal, caller);
         published = true;
     } catch (...) {
         if (!published && root != dstLocal.head) {
@@ -1307,6 +1309,9 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
             WriteNodeParent(dstLocal.head, dstLocal.head, caller);
             WriteNodeLeft(dstLocal.head, dstLocal.head, caller);
             WriteNodeRight(dstLocal.head, dstLocal.head, caller);
+        } catch (...) {
+        }
+        try {
             dstLocal.size = 0;
             RequireGuestWrite(object, dstLocal, caller);
         } catch (...) {
