@@ -42,10 +42,99 @@
 
 #include "prx/libwebrtc/include/FieldTrial.hpp"
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
+#include "prx/libc/include/General.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace {
 
 const char* trialsInitString = nullptr;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
+void CopyInChecked(void* dst, const void* src, std::size_t bytes, const char* message) {
+    if (!src)
+        throw std::invalid_argument(message);
+    ErrnoGuard guard;
+    if (!GuestCopyIn_nid_no_patch(dst, src, bytes))
+        throw std::invalid_argument(message);
+}
+
+std::string ReadView(WebRtcStringView view, const char* message) {
+    std::string out;
+    if (view.size == 0)
+        return out;
+    if (!view.data)
+        throw std::invalid_argument(message);
+    out.resize(view.size);
+    std::size_t offset = 0;
+    while (offset < view.size) {
+        const std::size_t chunk = std::min<std::size_t>(4096, view.size - offset);
+        CopyInChecked(out.data() + offset, view.data + offset, chunk, message);
+        offset += chunk;
+    }
+    return out;
+}
+
+std::string ReadCString(const char* src, const char* message) {
+    std::string out;
+    if (!src)
+        return out;
+    for (std::size_t i = 0;; ++i) {
+        char ch = '\0';
+        CopyInChecked(&ch, src + i, 1, message);
+        if (ch == '\0')
+            break;
+        out.push_back(ch);
+    }
+    return out;
+}
+
+void WriteGuestString(WebRtcGuestString* result, std::string_view text, const char* message) {
+    if (!result)
+        throw std::invalid_argument(message);
+    {
+        ErrnoGuard guard;
+        if (!GuestWritable_nid_no_patch(result, sizeof(*result)))
+            throw std::invalid_argument(message);
+    }
+    WebRtcGuestString host{};
+    host.reserved = 0;
+    host.size = text.size();
+    if (text.size() <= WebRtcGuestStringInlineCapacity) {
+        if (!text.empty())
+            std::memcpy(host.buffer, text.data(), text.size());
+        host.buffer[text.size()] = '\0';
+        host.capacity = WebRtcGuestStringInlineCapacity;
+    } else {
+        const std::size_t capacity = text.size() | WebRtcGuestStringInlineCapacity;
+        if (capacity > std::numeric_limits<std::size_t>::max() - 1)
+            throw std::bad_alloc();
+        auto* storage = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
+        std::memcpy(storage, text.data(), text.size());
+        storage[text.size()] = '\0';
+        host.pointer = storage;
+        host.capacity = capacity;
+    }
+    ErrnoGuard guard;
+    if (!GuestCopyOut_nid_no_patch(result, &host, sizeof(host))) {
+        if (host.capacity > WebRtcGuestStringInlineCapacity)
+            GuestStringStorage::Deallocate(host.pointer, host.capacity + 1);
+        throw std::invalid_argument(message);
+    }
+}
 
 }
 
@@ -63,6 +152,31 @@ extern "C" {
 
 void APS5_VABI _ZN6webrtc11field_trial25InitFieldTrialsFromStringEPKc_nid_postfix(const char* trialsString) {
     trialsInitString = trialsString;
+}
+
+WebRtcGuestString* APS5_VABI _ZN6webrtc11field_trial12FindFullNameENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(WebRtcGuestString* result, WebRtcStringView name) {
+    constexpr const char* message = "field_trial::FindFullName requires valid arguments";
+    const std::string target = ReadView(name, message);
+    const std::string trials = ReadCString(trialsInitString, message);
+    std::string_view found;
+    std::size_t nextItem = 0;
+    while (nextItem < trials.size()) {
+        const std::size_t nameEnd = trials.find('/', nextItem);
+        if (nameEnd == std::string::npos || nextItem == nameEnd)
+            break;
+        const std::size_t groupEnd = trials.find('/', nameEnd + 1);
+        if (groupEnd == std::string::npos || nameEnd + 1 == groupEnd)
+            break;
+        const std::string_view trialName(trials.data() + nextItem, nameEnd - nextItem);
+        const std::string_view groupName(trials.data() + nameEnd + 1, groupEnd - nameEnd - 1);
+        nextItem = groupEnd + 1;
+        if (trialName == target) {
+            found = groupName;
+            break;
+        }
+    }
+    WriteGuestString(result, found, message);
+    return result;
 }
 
 }

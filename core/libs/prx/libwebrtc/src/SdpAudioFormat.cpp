@@ -55,14 +55,21 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace {
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
 void RequireWritable(void* address, std::size_t bytes, const char* message) {
     if (!address)
         throw std::invalid_argument(message);
+    ErrnoGuard guard;
     if (!GuestWritable_nid_no_patch(address, bytes))
         throw std::invalid_argument(message);
 }
@@ -70,6 +77,7 @@ void RequireWritable(void* address, std::size_t bytes, const char* message) {
 void CopyInChecked(void* destination, const void* source, std::size_t bytes, const char* message) {
     if (!source)
         throw std::invalid_argument(message);
+    ErrnoGuard guard;
     if (!GuestCopyIn_nid_no_patch(destination, source, bytes))
         throw std::invalid_argument(message);
 }
@@ -87,8 +95,44 @@ void ProbeReadableChunks(const void* address, std::size_t totalBytes, const char
 }
 
 void CopyOutChecked(void* destination, const void* source, std::size_t bytes, const char* message) {
+    ErrnoGuard guard;
     if (!GuestCopyOut_nid_no_patch(destination, source, bytes))
         throw std::invalid_argument(message);
+}
+
+WebRtcStringMapNode* MapEndNode(const WebRtcStringMap* map) {
+    return reinterpret_cast<WebRtcStringMapNode*>(reinterpret_cast<std::uintptr_t>(map) + offsetof(WebRtcStringMap, root));
+}
+
+std::string ReadView(WebRtcStringView view, const char* message) {
+    std::string out;
+    if (view.size == 0)
+        return out;
+    if (!view.data)
+        throw std::invalid_argument(message);
+    out.resize(view.size);
+    std::size_t offset = 0;
+    while (offset < view.size) {
+        const std::size_t chunk = std::min<std::size_t>(4096, view.size - offset);
+        CopyInChecked(out.data() + offset, view.data + offset, chunk, message);
+        offset += chunk;
+    }
+    return out;
+}
+
+std::string ReadGuestStringValue(const WebRtcGuestString& text, const char* message) {
+    if (text.size == 0)
+        return {};
+    if (text.capacity <= WebRtcGuestStringInlineCapacity)
+        return std::string(text.buffer, text.size);
+    std::string out(text.size, '\0');
+    std::size_t offset = 0;
+    while (offset < text.size) {
+        const std::size_t chunk = std::min<std::size_t>(4096, text.size - offset);
+        CopyInChecked(out.data() + offset, text.pointer + offset, chunk, message);
+        offset += chunk;
+    }
+    return out;
 }
 
 WebRtcSdpAudioFormat ReadFormat(const WebRtcSdpAudioFormat* format, const char* message) {
@@ -306,9 +350,138 @@ void ValidateFormat(const WebRtcSdpAudioFormat& format, const WebRtcStringMapNod
     ValidateMapNodes(format.parameters, end, message, outNodes);
 }
 
+void BuildGuestString(const std::string& text, WebRtcGuestString& destination) {
+    InitStringEmpty(destination);
+    if (text.size() <= WebRtcGuestStringInlineCapacity) {
+        if (!text.empty())
+            std::memcpy(destination.buffer, text.data(), text.size());
+        destination.buffer[text.size()] = '\0';
+        destination.size = text.size();
+        return;
+    }
+    const std::size_t capacity = text.size() | WebRtcGuestStringInlineCapacity;
+    if (capacity > std::numeric_limits<std::size_t>::max() - 1)
+        throw std::bad_alloc();
+    auto* data = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
+    std::memcpy(data, text.data(), text.size());
+    data[text.size()] = '\0';
+    destination.pointer = data;
+    destination.size = text.size();
+    destination.capacity = capacity;
+}
+
 }
 
 extern "C" {
+
+void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEim_nid_postfix(WebRtcSdpAudioFormat* format, WebRtcStringView name, int clockrateHz, std::size_t numChannels) {
+    constexpr const char* message = "SdpAudioFormat constructor requires valid objects";
+    RequireWritable(format, sizeof(*format), message);
+    const std::string nameText = ReadView(name, message);
+
+    StringGuard nameGuard;
+    BuildGuestString(nameText, nameGuard.value);
+    nameGuard.active = true;
+
+    WebRtcSdpAudioFormat result{};
+    result.name = nameGuard.value;
+    result.clockrateHz = clockrateHz;
+    result.numChannels = numChannels;
+    ResetMap(result.parameters, GuestEndNode(format));
+    CopyOutChecked(format, &result, sizeof(result), message);
+    nameGuard.active = false;
+}
+
+void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEimRKNS1_3mapINS1_12basic_stringIcS4_NS1_9allocatorIcEEEESA_NS1_4lessISA_EENS8_INS1_4pairIKSA_SA_EEEEEE_nid_postfix(WebRtcSdpAudioFormat* format, WebRtcStringView name, int clockrateHz, std::size_t numChannels, const WebRtcStringMap* parameters) {
+    constexpr const char* message = "SdpAudioFormat constructor requires valid objects";
+    RequireWritable(format, sizeof(*format), message);
+    const std::string nameText = ReadView(name, message);
+    WebRtcStringMap paramsSnapshot{};
+    CopyInChecked(&paramsSnapshot, parameters, sizeof(paramsSnapshot), message);
+
+    StringGuard nameGuard;
+    BuildGuestString(nameText, nameGuard.value);
+    nameGuard.active = true;
+
+    WebRtcSdpAudioFormat result{};
+    NodeGuard nodeGuard;
+    CloneMap(paramsSnapshot, MapEndNode(parameters), result.parameters, GuestEndNode(format), nodeGuard, message);
+
+    result.name = nameGuard.value;
+    result.clockrateHz = clockrateHz;
+    result.numChannels = numChannels;
+    CopyOutChecked(format, &result, sizeof(result), message);
+    nameGuard.active = false;
+    nodeGuard.active = false;
+}
+
+void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEimONS1_3mapINS1_12basic_stringIcS4_NS1_9allocatorIcEEEESA_NS1_4lessISA_EENS8_INS1_4pairIKSA_SA_EEEEEE_nid_postfix(WebRtcSdpAudioFormat* format, WebRtcStringView name, int clockrateHz, std::size_t numChannels, WebRtcStringMap* parameters) {
+    constexpr const char* message = "SdpAudioFormat constructor requires valid objects";
+    RequireWritable(format, sizeof(*format), message);
+    RequireWritable(parameters, sizeof(*parameters), message);
+    const std::string nameText = ReadView(name, message);
+    WebRtcStringMap sourceParams{};
+    CopyInChecked(&sourceParams, parameters, sizeof(sourceParams), message);
+    std::vector<ValidatedNode> validated;
+    ValidateMapNodes(sourceParams, MapEndNode(parameters), message, validated);
+    if (sourceParams.size != 0)
+        RequireWritable(&sourceParams.root->links.parent, sizeof(sourceParams.root->links.parent), message);
+
+    StringGuard nameGuard;
+    BuildGuestString(nameText, nameGuard.value);
+    nameGuard.active = true;
+
+    WebRtcSdpAudioFormat result{};
+    result.name = nameGuard.value;
+    result.clockrateHz = clockrateHz;
+    result.numChannels = numChannels;
+    if (sourceParams.size == 0) {
+        ResetMap(result.parameters, GuestEndNode(format));
+        CopyOutChecked(format, &result, sizeof(result), message);
+    } else {
+        WebRtcStringMap clearedParams{};
+        ResetMap(clearedParams, MapEndNode(parameters));
+        result.parameters = sourceParams;
+        WebRtcStringMapNode* const destEnd = GuestEndNode(format);
+        WebRtcStringMapNode* const sourceEnd = MapEndNode(parameters);
+        CopyOutChecked(format, &result, sizeof(result), message);
+        try {
+            CopyOutChecked(parameters, &clearedParams, sizeof(clearedParams), message);
+            CopyOutChecked(&result.parameters.root->links.parent, &destEnd, sizeof(destEnd), message);
+        } catch (...) {
+            ErrnoGuard rollbackGuard;
+            GuestCopyOut_nid_no_patch(&result.parameters.root->links.parent, &sourceEnd, sizeof(sourceEnd));
+            GuestCopyOut_nid_no_patch(parameters, &sourceParams, sizeof(sourceParams));
+            throw;
+        }
+    }
+    nameGuard.active = false;
+}
+
+WebRtcOptionalString* APS5_VABI _ZN6webrtc18GetFormatParameterERKNS_14SdpAudioFormatENSt8__sce_v217basic_string_viewIcNS3_11char_traitsIcEEEE_nid_postfix(WebRtcOptionalString* result, const WebRtcSdpAudioFormat* format, WebRtcStringView param) {
+    constexpr const char* message = "GetFormatParameter requires valid arguments";
+    RequireWritable(result, sizeof(*result), message);
+    const WebRtcSdpAudioFormat snapshot = ReadFormat(format, message);
+    std::vector<ValidatedNode> validated;
+    ValidateMapNodes(snapshot.parameters, GuestEndNode(format), message, validated);
+    const std::string target = ReadView(param, message);
+
+    WebRtcOptionalString output{};
+    output.engaged = false;
+    StringGuard valueGuard;
+    for (const ValidatedNode& node : validated) {
+        if (ReadGuestStringValue(node.copy.key, message) == target) {
+            CopyString(node.copy.value, valueGuard.value, message);
+            valueGuard.active = true;
+            output.value = valueGuard.value;
+            output.engaged = true;
+            break;
+        }
+    }
+    CopyOutChecked(result, &output, sizeof(output), message);
+    valueGuard.active = false;
+    return result;
+}
 
 void WebRtcValidateSdpAudioFormat_nid_no_patch(const WebRtcSdpAudioFormat* format, const char* message) {
     const WebRtcSdpAudioFormat snapshot = ReadFormat(format, message);

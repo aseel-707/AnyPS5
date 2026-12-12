@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -99,6 +100,50 @@ void APS5_VABI _ZN6webrtc11FileWrapperC1EOS0__nid_postfix(WebRtcFileWrapper* wra
     source.file = nullptr;
     if (!CopyOutWrapper(wrapper, destination) || !CopyOutWrapper(other, source))
         throw std::invalid_argument("FileWrapper move: invalid object");
+}
+
+WebRtcFileWrapper* APS5_VABI _ZN6webrtc11FileWrapper13OpenWriteOnlyENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPi_nid_postfix(WebRtcFileWrapper* result, WebRtcStringView fileNameUtf8, int* error) {
+    constexpr const char* message = "FileWrapper::OpenWriteOnly requires valid arguments";
+    if (!WritableWrapper(result))
+        throw std::invalid_argument(message);
+    if (error) {
+        ErrnoGuard errnoGuard;
+        const GuestArena::HostWrite hostWrite(error, sizeof(*error));
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(error, sizeof(*error)))
+            throw std::invalid_argument(message);
+    }
+    if (fileNameUtf8.size != 0 && !fileNameUtf8.data)
+        throw std::invalid_argument(message);
+    std::string path(fileNameUtf8.size, '\0');
+    std::size_t offset = 0;
+    while (offset < fileNameUtf8.size) {
+        const std::size_t chunk = std::min<std::size_t>(4096, fileNameUtf8.size - offset);
+        ErrnoGuard errnoGuard;
+        if (!GuestBytes(fileNameUtf8.data + offset).CopyIn(path.data() + offset, chunk))
+            throw std::invalid_argument(message);
+        offset += chunk;
+    }
+    FileStream* stream = nullptr;
+    int openErrno = 0;
+    if (path.find('\0') != std::string::npos) {
+        openErrno = EINVAL;
+    } else {
+        stream = fopen_nid_postfix(path.c_str(), "wb");
+        if (!stream)
+            openErrno = errno;
+    }
+    if (!stream && error) {
+        ErrnoGuard errnoGuard;
+        if (!GuestPtr<int>(error).CopyOut(openErrno))
+            throw std::invalid_argument(message);
+    }
+    const WebRtcFileWrapper local{stream};
+    if (!CopyOutWrapper(result, local)) {
+        if (stream)
+            fclose_nid_postfix(stream);
+        throw std::invalid_argument(message);
+    }
+    return result;
 }
 
 }

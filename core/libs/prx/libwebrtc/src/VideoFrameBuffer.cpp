@@ -42,15 +42,24 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
 constexpr std::size_t AddRefSlot = 0;
 constexpr std::size_t TypeSlot = 4;
 constexpr std::int32_t NativeType = 0;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
 
 const void* Slot(const WebRtcVideoFrameBuffer* buffer, std::size_t slot, const char* function) {
     if (!buffer || !buffer->vtable)
@@ -59,6 +68,26 @@ const void* Slot(const WebRtcVideoFrameBuffer* buffer, std::size_t slot, const c
     if (!entry)
         throw std::invalid_argument(function);
     return entry;
+}
+
+void WriteGuestString(WebRtcGuestString* result, std::string_view text, const char* message) {
+    if (!result)
+        throw std::invalid_argument(message);
+    {
+        ErrnoGuard guard;
+        if (!GuestWritable_nid_no_patch(result, sizeof(*result)))
+            throw std::invalid_argument(message);
+    }
+    WebRtcGuestString host{};
+    host.reserved = 0;
+    host.size = text.size();
+    host.capacity = WebRtcGuestStringInlineCapacity;
+    if (!text.empty())
+        std::memcpy(host.buffer, text.data(), text.size());
+    host.buffer[text.size()] = '\0';
+    ErrnoGuard guard;
+    if (!GuestCopyOut_nid_no_patch(result, &host, sizeof(host)))
+        throw std::invalid_argument(message);
 }
 
 }
@@ -88,6 +117,14 @@ void** APS5_VABI _ZN6webrtc16VideoFrameBuffer20GetMappedFrameBufferEN3rtc9ArrayV
     if (type != NativeType)
         throw std::runtime_error("VideoFrameBuffer::GetMappedFrameBuffer requires a native buffer");
     *result = nullptr;
+    return result;
+}
+
+WebRtcGuestString* APS5_VABI _ZNK6webrtc16VideoFrameBuffer22storage_representationB8__sce_v2Ev_nid_postfix(WebRtcGuestString* result, const WebRtcVideoFrameBuffer* buffer) {
+    constexpr const char* message = "VideoFrameBuffer::storage_representation requires a valid buffer and result";
+    if (!buffer)
+        throw std::invalid_argument(message);
+    WriteGuestString(result, "?", message);
     return result;
 }
 

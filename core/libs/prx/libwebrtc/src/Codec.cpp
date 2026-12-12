@@ -54,6 +54,7 @@
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace WebRtcSdpStorage;
@@ -164,9 +165,61 @@ std::size_t ValidateFeedback(const WebRtcFeedbackParamVector& params, const char
     return count;
 }
 
+std::string ReadGuestStringValue(const WebRtcGuestString& text, const char* message) {
+    if (text.size == 0)
+        return {};
+    if (text.capacity <= WebRtcGuestStringInlineCapacity)
+        return std::string(text.buffer, text.size);
+    std::string out(text.size, '\0');
+    std::size_t offset = 0;
+    while (offset < text.size) {
+        const std::size_t chunk = std::min<std::size_t>(4096, text.size - offset);
+        CopyInChecked(out.data() + offset, text.pointer + offset, chunk, message);
+        offset += chunk;
+    }
+    return out;
+}
+
 }
 
 extern "C" {
+
+bool APS5_VABI _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(const WebRtcCodec* codec, const WebRtcGuestString* name, WebRtcGuestString* out) {
+    constexpr const char* message = "Codec::GetParam requires valid arguments";
+    WebRtcCodec snapshot{};
+    CopyInChecked(&snapshot, codec, sizeof(snapshot), message);
+    WebRtcGuestString nameSnapshot{};
+    CopyInChecked(&nameSnapshot, name, sizeof(nameSnapshot), message);
+    ValidateString(nameSnapshot, message);
+    const std::string targetName = ReadGuestStringValue(nameSnapshot, message);
+
+    const auto* const paramsEnd = reinterpret_cast<const WebRtcStringMapNode*>(reinterpret_cast<std::uintptr_t>(codec) + offsetof(WebRtcCodec, params) + offsetof(WebRtcStringMap, root));
+    bool found = false;
+    WebRtcGuestString foundValue{};
+    VisitMapNodes(snapshot.params, paramsEnd, message, [&](const WebRtcStringMapNode*, const WebRtcStringMapNode& node, std::size_t, bool) {
+        if (!found && ReadGuestStringValue(node.key, message) == targetName) {
+            foundValue = node.value;
+            found = true;
+        }
+    });
+    if (!found)
+        return false;
+    if (out) {
+        RequireWritable(out, sizeof(*out), message);
+        WebRtcGuestString existing{};
+        CopyInChecked(&existing, out, sizeof(existing), message);
+        ValidateString(existing, message);
+        StringGuard copyGuard;
+        CopyString(foundValue, copyGuard.value, message);
+        copyGuard.active = true;
+        ErrnoGuard guard;
+        if (!GuestCopyOut_nid_no_patch(out, &copyGuard.value, sizeof(copyGuard.value)))
+            throw std::invalid_argument(message);
+        copyGuard.active = false;
+        ReleaseString(existing);
+    }
+    return true;
+}
 
 WebRtcCodec* APS5_VABI _ZN7cricket16CreateVideoCodecERKN6webrtc14SdpVideoFormatE_nid_postfix(WebRtcCodec* result, const WebRtcSdpVideoFormat* format) {
     constexpr const char* message = "CreateVideoCodec requires a valid format and a writable result";

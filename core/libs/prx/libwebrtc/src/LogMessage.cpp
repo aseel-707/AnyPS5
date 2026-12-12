@@ -93,6 +93,8 @@ void UpdateMinLogSeverity() {
 constexpr std::size_t StringCapacityMask = 15;
 constexpr std::int64_t MinusInfinity = INT64_MIN;
 constexpr int LineRefSinkSlot = 8;
+constexpr int StringViewSinkSlot = 7;
+constexpr int StringSinkSlot = 4;
 constexpr int StringSeveritySinkSlot = 3;
 constexpr std::size_t GuestChunk = 4096;
 
@@ -160,6 +162,21 @@ std::string ReadText(const char* data, std::size_t size) {
 
 std::string ReadString(const WebRtcGuestString& string) {
     return ReadText(WebRtcGuestStringData(string), string.size);
+}
+
+std::string ReadCString(const char* ptr) {
+    if (!ptr)
+        throw std::invalid_argument("LogSink::OnLogMessage requires a readable tag");
+    std::string text;
+    char ch = 0;
+    for (std::size_t offset = 0; offset < 65536; ++offset) {
+        if (!GuestCopyIn_nid_no_patch(&ch, ptr + offset, 1))
+            throw std::invalid_argument("LogSink::OnLogMessage requires a readable tag");
+        if (ch == '\0')
+            return text;
+        text.push_back(ch);
+    }
+    throw std::invalid_argument("LogSink::OnLogMessage tag exceeds limit");
 }
 
 template<typename TValue> std::string Decimal(TValue value) {
@@ -377,6 +394,25 @@ template<typename TList> void LogArguments(const WebRtcLogArgType* format, TList
     _ZN3rtc10LogMessageD1Ev_nid_postfix(&message);
 }
 
+void DispatchTaggedMessage(WebRtcLogSink* sink, std::string_view messageText, std::int32_t severity, const char* tag) {
+    const std::string tagText = ReadCString(tag);
+    std::string combined;
+    combined.reserve(tagText.size() + 2 + messageText.size());
+    combined.append(tagText);
+    combined.append(": ");
+    combined.append(messageText);
+    WebRtcGuestString text;
+    InitString(text);
+    Append(text, combined);
+    try {
+        SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*, std::int32_t)>(sink, StringSeveritySinkSlot)(sink, &text, severity);
+    } catch (...) {
+        ReleaseString(text);
+        throw;
+    }
+    ReleaseString(text);
+}
+
 }
 
 extern "C" {
@@ -506,6 +542,49 @@ void APS5_VABI _ZN3rtc7LogSink12OnLogMessageERKNS_10LogLineRefE_nid_postfix(WebR
     Append(text, formatted);
     try {
         SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*, std::int32_t)>(sink, StringSeveritySinkSlot)(sink, &text, hostLine.severity);
+    } catch (...) {
+        ReleaseString(text);
+        throw;
+    }
+    ReleaseString(text);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEENS_15LoggingSeverityEPKc_nid_postfix(WebRtcLogSink* sink, const WebRtcGuestString* message, std::int32_t severity, const char* tag) {
+    if (!sink || !message)
+        throw std::invalid_argument("LogSink::OnLogMessage requires a sink and a message");
+    WebRtcGuestString hostMessage{};
+    if (!GuestPtr<WebRtcGuestString>(message).CopyIn(hostMessage))
+        throw std::invalid_argument("LogSink::OnLogMessage requires a readable message");
+    const std::string messageText = ReadString(hostMessage);
+    DispatchTaggedMessage(sink, messageText, severity, tag);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEENS_15LoggingSeverityEPKc_nid_postfix(WebRtcLogSink* sink, WebRtcStringView message, std::int32_t severity, const char* tag) {
+    if (!sink)
+        throw std::invalid_argument("LogSink::OnLogMessage requires a sink");
+    if (message.size != 0 && !message.data)
+        throw std::invalid_argument("LogSink::OnLogMessage requires readable string data");
+    const std::string messageText = message.size == 0 ? std::string() : ReadText(message.data, message.size);
+    DispatchTaggedMessage(sink, messageText, severity, tag);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEENS_15LoggingSeverityE_nid_postfix(WebRtcLogSink* sink, WebRtcStringView message, std::int32_t) {
+    if (!sink)
+        throw std::invalid_argument("LogSink::OnLogMessage requires a sink");
+    SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, WebRtcStringView)>(sink, StringViewSinkSlot)(sink, message);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(WebRtcLogSink* sink, WebRtcStringView message) {
+    if (!sink)
+        throw std::invalid_argument("LogSink::OnLogMessage requires a sink");
+    if (message.size != 0 && !message.data)
+        throw std::invalid_argument("LogSink::OnLogMessage requires readable string data");
+    const std::string textData = message.size == 0 ? std::string() : ReadText(message.data, message.size);
+    WebRtcGuestString text;
+    InitString(text);
+    Append(text, textData);
+    try {
+        SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*)>(sink, StringSinkSlot)(sink, &text);
     } catch (...) {
         ReleaseString(text);
         throw;
