@@ -561,6 +561,9 @@ if(BUILD_TESTING)
         add_test(NAME guest_pointer_audit_libSceNpCommon COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/guest_pointer_audit.py libSceNpCommon --require-zero)
         set_tests_properties(guest_pointer_audit_libSceNpCommon PROPERTIES TIMEOUT 20)
+        add_test(NAME guest_pointer_audit_libSceJson COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/guest_pointer_audit.py libSceJson --require-zero)
+        set_tests_properties(guest_pointer_audit_libSceJson PROPERTIES TIMEOUT 20)
         if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
             add_test(NAME tools_catalog_json COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_catalog_json.py)
