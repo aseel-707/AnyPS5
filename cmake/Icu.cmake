@@ -353,6 +353,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/units_router.cpp
     ${ICU_SOURCE_DIR}/i18n/unum.cpp
     ${ICU_SOURCE_DIR}/i18n/unumsys.cpp
+    ${ICU_SOURCE_DIR}/i18n/utmscale.cpp
     ${ICU_SOURCE_DIR}/i18n/vtzone.cpp
     ${ICU_SOURCE_DIR}/i18n/zonemeta.cpp
     ${ICU_SOURCE_DIR}/i18n/fpositer.cpp
