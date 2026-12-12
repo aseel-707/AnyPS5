@@ -392,12 +392,48 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
         CloseHandle(handle);
         return true;
     }
-    if (tagInfo.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+    if (tagInfo.ReparseTag == IO_REPARSE_TAG_SYMLINK || tagInfo.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
         std::array<std::byte, MAXIMUM_REPARSE_DATA_BUFFER_SIZE> data{};
         DWORD size = 0;
         const BOOL ok = DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0, data.data(), static_cast<DWORD>(data.size()), &size, nullptr);
         CloseHandle(handle);
         if (!ok) return false;
+        const auto extractName = [&](std::size_t headerSize, USHORT offset, USHORT length, bool stripNtPrefix, std::wstring& out) {
+            const std::size_t begin = headerSize + offset;
+            if (length == 0 || length % sizeof(wchar_t) != 0 || begin + length > size) return false;
+            out.resize(length / sizeof(wchar_t));
+            std::memcpy(out.data(), data.data() + begin, length);
+            if (stripNtPrefix) {
+                if (out.starts_with(LR"(\??\UNC\)") || out.starts_with(LR"(\\?\UNC\)")) out.replace(0, 8, LR"(\\)");
+                else if (out.starts_with(LR"(\??\)") || out.starts_with(LR"(\\?\)")) out.erase(0, 4);
+            }
+            return !out.empty();
+        };
+        if (tagInfo.ReparseTag == IO_REPARSE_TAG_SYMLINK) {
+            struct SymlinkHeader {
+                ULONG tag;
+                USHORT dataLength;
+                USHORT reserved;
+                USHORT substituteNameOffset;
+                USHORT substituteNameLength;
+                USHORT printNameOffset;
+                USHORT printNameLength;
+                ULONG flags;
+            } header{};
+            if (size < sizeof(header)) return false;
+            std::memcpy(&header, data.data(), sizeof(header));
+            if (header.tag != IO_REPARSE_TAG_SYMLINK) return false;
+            const bool relative = (header.flags & 1u) != 0;
+            std::wstring linkTarget;
+            const bool extracted = relative
+                ? extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, false, linkTarget)
+                : (extractName(sizeof(header), header.printNameOffset, header.printNameLength, false, linkTarget) ||
+                   extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, true, linkTarget));
+            if (!extracted) return false;
+            target = StripVerbatimPrefix(std::filesystem::path(std::move(linkTarget)));
+            isSymlink = true;
+            return true;
+        }
         struct MountPointHeader {
             ULONG tag;
             USHORT dataLength;
@@ -410,17 +446,9 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
         if (size < sizeof(header)) return false;
         std::memcpy(&header, data.data(), sizeof(header));
         if (header.tag != IO_REPARSE_TAG_MOUNT_POINT) return false;
-        const auto extractName = [&](USHORT offset, USHORT length, std::wstring& out) {
-            const std::size_t begin = sizeof(header) + offset;
-            if (length == 0 || length % sizeof(wchar_t) != 0 || begin + length > size) return false;
-            out.resize(length / sizeof(wchar_t));
-            std::memcpy(out.data(), data.data() + begin, length);
-            if (out.starts_with(LR"(\??\)") || out.starts_with(LR"(\\?\)")) out.erase(0, 4);
-            return !out.empty();
-        };
         std::wstring junctionTarget;
-        if (!extractName(header.printNameOffset, header.printNameLength, junctionTarget) &&
-            !extractName(header.substituteNameOffset, header.substituteNameLength, junctionTarget)) {
+        if (!extractName(sizeof(header), header.printNameOffset, header.printNameLength, true, junctionTarget) &&
+            !extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, true, junctionTarget)) {
             return false;
         }
         target = StripVerbatimPrefix(std::filesystem::path(std::move(junctionTarget)));
