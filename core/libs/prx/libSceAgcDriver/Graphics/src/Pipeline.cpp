@@ -2095,7 +2095,7 @@ std::shared_ptr<Pipeline> PrebuildCachedPipeline(const Context& context, const S
         const auto found = store.index.find(hashKey(key));
         if (found != store.index.end()) {
             if (!std::ranges::equal(found->second->key, key)) return {};
-            if (alive(*found->second, context)) return found->second->pipeline;
+            if (storeAlive(store, context)) return found->second->pipeline;
         }
     }
     return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout);
