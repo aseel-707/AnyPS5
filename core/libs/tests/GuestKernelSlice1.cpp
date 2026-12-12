@@ -94,8 +94,15 @@ static void CheckFileOpenAndSeek() {
 
     const int randFd = sceKernelOpen("/dev/urandom", 0x0000 | 0x0010, 0);
     Check(randFd >= 0);
+    const int randSharedFd = sceKernelOpen("/dev/urandom", 0x0000 | 0x0010 | 0x0004, 0);
+    Check(randSharedFd >= 0);
+    Check(sceKernelOpen("/dev/urandom", 0x0000 | 0x0020 | 0x0004, 0) == SCE_KERNEL_ERROR_EAGAIN);
     Check(sceKernelLseek(randFd, 0, 3) == SCE_KERNEL_ERROR_ENOTTY);
+    Check(sceKernelClose(randSharedFd) == 0);
     Check(sceKernelClose(randFd) == 0);
+    const int randExFd = sceKernelOpen("/dev/urandom", 0x0000 | 0x0020 | 0x0004, 0);
+    Check(randExFd >= 0);
+    Check(sceKernelClose(randExFd) == 0);
 
     const int dirFd = sceKernelOpen(base.string().c_str(), 0x0000 | 0x20000, 0);
     Check(dirFd >= 0);

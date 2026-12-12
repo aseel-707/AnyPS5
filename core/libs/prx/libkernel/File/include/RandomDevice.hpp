@@ -13,7 +13,9 @@ bool IsNullDevice(int fd);
 bool IsRandomDevice(int fd);
 bool ReadRandomDevice(int fd, void* buf, std::size_t nbytes);
 void RememberRandomDevice(int fd);
+void DuplicateRandomDevice(int from, int to);
 void ForgetRandomDevice(int fd);
+int FlockDevice(int fd, int operation);
 
 }
 

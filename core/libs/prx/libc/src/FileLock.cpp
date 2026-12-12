@@ -80,7 +80,6 @@ bool SetDirectoryLock(const DirectoryKey& key, int& held, int mode, bool nonbloc
 }
 
 std::optional<DirectoryKey> DirectoryOf(HANDLE handle) {
-    if (::GetFileType(handle) == FILE_TYPE_CHAR) return DirectoryKey{0, 0};
     BY_HANDLE_FILE_INFORMATION information{};
     if (!::GetFileInformationByHandle(handle, &information) || (information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return std::nullopt;
     return DirectoryKey{information.dwVolumeSerialNumber, (static_cast<std::uint64_t>(information.nFileIndexHigh) << 32) | information.nFileIndexLow};
