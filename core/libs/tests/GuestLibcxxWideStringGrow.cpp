@@ -84,6 +84,21 @@ void TestGrowth() {
     std::memcpy(storage.data(), &large, sizeof(large));
 
     const auto grow = _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix;
+    grow(storage.data(), 23, 32, extended.size(), 0, 5, 30);
+    large = ReadLong(storage);
+    Require(large.taggedAllocation == 57 && large.size == extended.size() && large.data != nullptr);
+    Require(std::equal(extended.begin() + 5, extended.end(), large.data + 30));
+
+    std::copy(extended.begin(), extended.end(), large.data);
+    large.data[extended.size()] = 0;
+    large.size = extended.size();
+    std::memcpy(storage.data(), &large, sizeof(large));
+
+    grow(storage.data(), 55, 32768, extended.size(), 0, 0, 0);
+    large = ReadLong(storage);
+    Require(large.taggedAllocation == 32825 && large.size == extended.size() && large.data != nullptr);
+    Require(std::equal(extended.begin(), extended.end(), large.data));
+
     const auto before = storage;
     {
         const auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(
@@ -91,7 +106,7 @@ void TestGrowth() {
         Require(pin != nullptr);
         bool rejected = false;
         try {
-            grow(storage.data(), 23, 32, extended.size(), 0, 5, 30);
+            grow(storage.data(), 32823, 32, extended.size(), 0, 5, 30);
         } catch (const std::runtime_error&) {
             rejected = true;
         }
@@ -99,9 +114,9 @@ void TestGrowth() {
         Require(std::equal(extended.begin(), extended.end(), large.data));
     }
 
-    grow(storage.data(), 23, 32, extended.size(), 0, 5, 30);
+    grow(storage.data(), 32823, 32, extended.size(), 0, 5, 30);
     large = ReadLong(storage);
-    Require(large.taggedAllocation == 57 && large.size == extended.size() && large.data != nullptr);
+    Require(large.taggedAllocation == 65649 && large.size == extended.size() && large.data != nullptr);
     Require(std::equal(extended.begin() + 5, extended.end(), large.data + 30));
     _ZdlPv_nid_postfix(large.data);
 }
