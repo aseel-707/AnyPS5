@@ -7,14 +7,28 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace VorbisDec;
 
@@ -48,6 +62,19 @@ bool Throws(TCall call) {
     return false;
 }
 
+struct ReadGate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool armed = false;
+    bool entered = false;
+    bool release = false;
+};
+
+struct OrderRecorder {
+    std::mutex mutex;
+    std::vector<int> order;
+};
+
 struct Source {
     const std::vector<unsigned char>* bytes = nullptr;
     std::size_t position = 0;
@@ -58,13 +85,35 @@ struct Source {
     bool throwOnClose = false;
     std::size_t gapStart = 0;
     std::size_t gapSize = 0;
+    ReadGate* gate = nullptr;
+    OrderRecorder* recorder = nullptr;
+    int recordTag = 0;
+    bool recorded = false;
+    std::size_t maxReadBytes = 0;
 };
 
 std::size_t ReadBytes(Source& source, void* buffer, std::size_t size, std::size_t count) {
+    if (source.gate) {
+        std::unique_lock lock(source.gate->mutex);
+        if (source.gate->armed) {
+            source.gate->armed = false;
+            source.gate->entered = true;
+            source.gate->cv.notify_all();
+            source.gate->cv.wait(lock, [&] { return source.gate->release; });
+        }
+    }
+    if (source.recorder && source.recordTag != 0 && !source.recorded) {
+        source.recorded = true;
+        const std::lock_guard lock(source.recorder->mutex);
+        source.recorder->order.push_back(source.recordTag);
+    }
     if (source.throwOnRead) throw std::runtime_error("read callback");
     if (source.probe) source.probed = sceVorbisDecStreams(source.probe);
     if (size == 0) return 0;
-    const std::size_t items = std::min(count, (source.bytes->size() + source.gapSize - source.position) / size);
+    std::size_t items = std::min(count, (source.bytes->size() + source.gapSize - source.position) / size);
+    if (source.maxReadBytes != 0) {
+        items = std::min(items, std::max<std::size_t>(1, source.maxReadBytes / size));
+    }
     auto* out = static_cast<unsigned char*>(buffer);
     std::size_t remaining = items * size;
     while (remaining != 0) {
@@ -719,6 +768,505 @@ void TestBitrateHalfTies() {
     Require(tested[0] && tested[1]);
 }
 
+struct GuardedPages {
+    std::size_t pageSize = 4096;
+    unsigned char* base = nullptr;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &previous) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    int* ReadOnlyInt() const { return reinterpret_cast<int*>(base + pageSize); }
+    int* NoAccessInt() const { return reinterpret_cast<int*>(base + pageSize * 2); }
+    int* StraddlingInt() const { return reinterpret_cast<int*>(base + pageSize - sizeof(int) / 2); }
+};
+
+void TestDecodePriority(const std::vector<unsigned char>& stream) {
+    GuestFile first;
+    GuestFile second;
+    GuestFile unopened;
+    int priority = -1;
+
+    Require(sceVorbisDecGetDecodePriority(nullptr, &priority) == OV_EINVAL && priority == -1);
+    Require(sceVorbisDecGetDecodePriority(unopened.Get(), &priority) == OV_EINVAL && priority == -1);
+    Require(sceVorbisDecGetDecodePriority(unopened.Get(), nullptr) == OV_EINVAL);
+    Require(sceVorbisDecSetDecodePriority(nullptr, 40) == OV_EINVAL);
+    Require(sceVorbisDecSetDecodePriority(unopened.Get(), 40) == OV_EINVAL);
+
+    Source firstSource{&stream};
+    Source secondSource{&stream};
+    Require(sceVorbisDecOpenCallbacks(&firstSource, first.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecOpenCallbacks(&secondSource, second.Get(), nullptr, 0, SeekableCallbacks) == 0);
+
+    Require(sceVorbisDecGetDecodePriority(first.Get(), nullptr) == OV_EINVAL);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 40);
+    Require(sceVorbisDecGetDecodePriority(second.Get(), &priority) == 0 && priority == 40);
+
+    Require(sceVorbisDecSetDecodePriority(first.Get(), 20) == 0);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 20);
+    Require(sceVorbisDecGetDecodePriority(second.Get(), &priority) == 0 && priority == 40);
+
+    Require(sceVorbisDecSetDecodePriority(first.Get(), 100) == 0);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 100);
+
+    Require(sceVorbisDecSetDecodePriority(second.Get(), 65) == 0);
+    Require(sceVorbisDecGetDecodePriority(second.Get(), &priority) == 0 && priority == 65);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 100);
+
+    for (const int invalid : {19, 101, 0, -1, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()}) {
+        Require(sceVorbisDecSetDecodePriority(first.Get(), invalid) == OV_EINVAL);
+        Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 100);
+    }
+
+    GuardedPages pages;
+    errno = ENOENT;
+    Require(sceVorbisDecGetDecodePriority(first.Get(), pages.ReadOnlyInt()) == OV_EFAULT);
+    Require(errno == ENOENT);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), pages.NoAccessInt()) == OV_EFAULT);
+    Require(errno == ENOENT);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), pages.StraddlingInt()) == OV_EFAULT);
+    Require(errno == ENOENT);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 100);
+
+    Source reopenedSource{&stream};
+    Require(sceVorbisDecOpenCallbacks(&reopenedSource, first.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == 0 && priority == 40);
+
+    Require(sceVorbisDecClear(first.Get()) == 0);
+    Require(sceVorbisDecClear(second.Get()) == 0);
+    priority = 77;
+    Require(sceVorbisDecGetDecodePriority(first.Get(), &priority) == OV_EINVAL && priority == 77);
+    Require(sceVorbisDecSetDecodePriority(first.Get(), 40) == OV_EINVAL);
+    Require(first.Untouched() && second.Untouched() && unopened.Untouched());
+}
+
+void TestLastDecodeError(const std::vector<unsigned char>& stream) {
+    GuestFile first;
+    GuestFile second;
+    GuestFile streaming;
+    GuestFile unopened;
+
+    Require(sceVorbisDecGetLastDecodeError(nullptr) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(unopened.Get()) == OV_EINVAL);
+
+    Source firstSource{&stream};
+    Source secondSource{&stream};
+    Source streamSource{&stream};
+    Require(sceVorbisDecOpenCallbacks(&firstSource, first.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecOpenCallbacks(&secondSource, second.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecOpenCallbacks(&streamSource, streaming.Get(), nullptr, 0, StreamingCallbacks) == 0);
+
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(second.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(streaming.Get()) == 0);
+
+    std::array<char, 4096> buffer{};
+    int bitstream = -1;
+    Require(sceVorbisDecRead(first.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream) > 0);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == 0);
+
+    Require(sceVorbisDecPcmSeek(first.Get(), -1) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(second.Get()) == 0);
+
+    Require(sceVorbisDecPcmTell(first.Get()) >= 0);
+    Require(sceVorbisDecInfo(first.Get(), -1) != nullptr);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+
+    Require(sceVorbisDecSetDecodePriority(first.Get(), 10) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+
+    Require(sceVorbisDecRead(first.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream) > 0);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == 0);
+
+    Require(sceVorbisDecPcmSeek(streaming.Get(), 0) == OV_ENOSEEK);
+    Require(sceVorbisDecGetLastDecodeError(streaming.Get()) == OV_ENOSEEK);
+    Require(sceVorbisDecRead(streaming.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream) > 0);
+    Require(sceVorbisDecGetLastDecodeError(streaming.Get()) == 0);
+
+    Require(sceVorbisDecCrossLap(first.Get(), unopened.Get()) == OV_EINVAL);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+    Require(sceVorbisDecCrossLap(first.Get(), second.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(second.Get()) == 0);
+
+    std::vector<unsigned char> corrupted = stream;
+    std::size_t holeOffset = 0;
+    for (std::size_t index = 4096; index + 4 <= corrupted.size(); ++index) {
+        if (std::memcmp(corrupted.data() + index, "OggS", 4) == 0) {
+            holeOffset = index;
+            break;
+        }
+    }
+    Require(holeOffset != 0);
+    corrupted[holeOffset] = 'X';
+    corrupted[holeOffset + 1] = 'Y';
+
+    GuestFile holeFile;
+    Source holeSource{&corrupted};
+    Require(sceVorbisDecOpenCallbacks(&holeSource, holeFile.Get(), nullptr, 0, StreamingCallbacks) == 0);
+    Require(sceVorbisDecGetLastDecodeError(holeFile.Get()) == 0);
+    bool sawHole = false;
+    for (int step = 0; step < 512; ++step) {
+        const std::int64_t got = sceVorbisDecRead(holeFile.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        if (got == OV_HOLE) {
+            sawHole = true;
+            Require(sceVorbisDecGetLastDecodeError(holeFile.Get()) == OV_HOLE);
+            break;
+        }
+        Require(got > 0);
+        Require(sceVorbisDecGetLastDecodeError(holeFile.Get()) == 0);
+    }
+    Require(sawHole);
+
+    Source reopenedSource{&stream};
+    Require(sceVorbisDecOpenCallbacks(&reopenedSource, holeFile.Get(), nullptr, 0, SeekableCallbacks) == 0);
+    Require(sceVorbisDecGetLastDecodeError(holeFile.Get()) == 0);
+
+    Require(sceVorbisDecClear(first.Get()) == 0);
+    Require(sceVorbisDecClear(second.Get()) == 0);
+    Require(sceVorbisDecClear(streaming.Get()) == 0);
+    Require(sceVorbisDecClear(holeFile.Get()) == 0);
+    Require(sceVorbisDecGetLastDecodeError(first.Get()) == OV_EINVAL);
+    Require(first.Untouched() && second.Untouched() && streaming.Untouched() && holeFile.Untouched() && unopened.Untouched());
+}
+
+struct ReentrantFilterContext {
+    void* innerHandle = nullptr;
+    std::int64_t innerBytes = 0;
+    int calls = 0;
+};
+
+void APS5_VABI GuestReentrantFilter(float**, std::int64_t, std::int64_t, void* param) {
+    auto* context = static_cast<ReentrantFilterContext*>(param);
+    if (context->calls++ != 0) return;
+    std::array<char, 1024> nested{};
+    int bitstream = -1;
+    context->innerBytes = sceVorbisDecRead(context->innerHandle, nested.data(), static_cast<int>(nested.size()), 0, 2, 1, &bitstream);
+}
+
+void WaitGateEntered(ReadGate& gate) {
+    std::unique_lock lock(gate.mutex);
+    gate.cv.wait(lock, [&] { return gate.entered; });
+}
+
+void ReleaseGate(ReadGate& gate) {
+    {
+        const std::lock_guard lock(gate.mutex);
+        gate.release = true;
+    }
+    gate.cv.notify_all();
+}
+
+void WaitThreadStarted(std::atomic<bool>& started) {
+    while (!started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+}
+
+void OpenUnbufferedAudioStream(Source& source, void* vf) {
+    source.maxReadBytes = 1;
+    Require(sceVorbisDecOpenCallbacks(&source, vf, nullptr, 0, StreamingCallbacks) == 0);
+    source.maxReadBytes = 0;
+}
+
+void TestDecodePriorityScheduling(const std::vector<unsigned char>& stream) {
+    {
+        GuestFile blocker;
+        GuestFile low;
+        GuestFile midFirst;
+        GuestFile midSecond;
+        GuestFile high;
+        ReadGate gate;
+        OrderRecorder recorder;
+
+        Source blockerSource{&stream};
+        Source lowSource{&stream};
+        Source midFirstSource{&stream};
+        Source midSecondSource{&stream};
+        Source highSource{&stream};
+
+        OpenUnbufferedAudioStream(blockerSource, blocker.Get());
+        OpenUnbufferedAudioStream(lowSource, low.Get());
+        OpenUnbufferedAudioStream(midFirstSource, midFirst.Get());
+        OpenUnbufferedAudioStream(midSecondSource, midSecond.Get());
+        OpenUnbufferedAudioStream(highSource, high.Get());
+
+        Require(sceVorbisDecSetDecodePriority(low.Get(), 20) == 0);
+        Require(sceVorbisDecSetDecodePriority(midFirst.Get(), 60) == 0);
+        Require(sceVorbisDecSetDecodePriority(midSecond.Get(), 60) == 0);
+        Require(sceVorbisDecSetDecodePriority(high.Get(), 100) == 0);
+
+        gate.armed = true;
+        blockerSource.gate = &gate;
+        lowSource.recorder = &recorder;
+        lowSource.recordTag = 20;
+        midFirstSource.recorder = &recorder;
+        midFirstSource.recordTag = 61;
+        midSecondSource.recorder = &recorder;
+        midSecondSource.recordTag = 62;
+        highSource.recorder = &recorder;
+        highSource.recordTag = 100;
+
+        std::int64_t blockerGot = 0;
+        std::int64_t lowGot = 0;
+        std::int64_t midFirstGot = 0;
+        std::int64_t midSecondGot = 0;
+        std::int64_t highGot = 0;
+        FilterLog filterLog;
+
+        std::thread blockerThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            blockerGot = sceVorbisDecRead(blocker.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        });
+        WaitGateEntered(gate);
+
+        std::atomic<bool> lowStarted{false};
+        std::thread lowThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            lowStarted.store(true, std::memory_order_release);
+            lowGot = sceVorbisDecRead(low.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        });
+        WaitThreadStarted(lowStarted);
+
+        std::atomic<bool> midFirstStarted{false};
+        std::thread midFirstThread([&] {
+            float** pcm = nullptr;
+            int bitstream = -1;
+            midFirstStarted.store(true, std::memory_order_release);
+            midFirstGot = sceVorbisDecReadFloat(midFirst.Get(), &pcm, 512, &bitstream);
+        });
+        WaitThreadStarted(midFirstStarted);
+
+        std::atomic<bool> midSecondStarted{false};
+        std::thread midSecondThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            midSecondStarted.store(true, std::memory_order_release);
+            midSecondGot = sceVorbisDecReadFilter(midSecond.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream, GuestHalve, &filterLog);
+        });
+        WaitThreadStarted(midSecondStarted);
+
+        std::atomic<bool> highStarted{false};
+        std::thread highThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            highStarted.store(true, std::memory_order_release);
+            highGot = sceVorbisDecRead(high.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        });
+        WaitThreadStarted(highStarted);
+
+        ReleaseGate(gate);
+        blockerThread.join();
+        lowThread.join();
+        midFirstThread.join();
+        midSecondThread.join();
+        highThread.join();
+
+        Require(blockerGot > 0 && lowGot > 0 && midFirstGot > 0 && midSecondGot > 0 && highGot > 0);
+        Require(filterLog.calls > 0);
+        const std::vector<int> expected{100, 61, 62, 20};
+        Require(recorder.order == expected);
+
+        Require(sceVorbisDecClear(blocker.Get()) == 0);
+        Require(sceVorbisDecClear(low.Get()) == 0);
+        Require(sceVorbisDecClear(midFirst.Get()) == 0);
+        Require(sceVorbisDecClear(midSecond.Get()) == 0);
+        Require(sceVorbisDecClear(high.Get()) == 0);
+    }
+
+    {
+        GuestFile blocker;
+        GuestFile first;
+        GuestFile second;
+        ReadGate gate;
+        OrderRecorder recorder;
+
+        Source blockerSource{&stream};
+        Source firstSource{&stream};
+        Source secondSource{&stream};
+
+        OpenUnbufferedAudioStream(blockerSource, blocker.Get());
+        OpenUnbufferedAudioStream(firstSource, first.Get());
+        OpenUnbufferedAudioStream(secondSource, second.Get());
+
+        Require(sceVorbisDecSetDecodePriority(first.Get(), 95) == 0);
+        Require(sceVorbisDecSetDecodePriority(second.Get(), 25) == 0);
+        Require(sceVorbisDecSetDecodePriority(first.Get(), 25) == 0);
+        Require(sceVorbisDecSetDecodePriority(second.Get(), 95) == 0);
+
+        gate.armed = true;
+        blockerSource.gate = &gate;
+        firstSource.recorder = &recorder;
+        firstSource.recordTag = 1;
+        secondSource.recorder = &recorder;
+        secondSource.recordTag = 2;
+
+        std::int64_t blockerGot = 0;
+        std::int64_t firstGot = 0;
+        std::int64_t secondGot = 0;
+
+        std::thread blockerThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            blockerGot = sceVorbisDecRead(blocker.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        });
+        WaitGateEntered(gate);
+
+        std::atomic<bool> firstStarted{false};
+        std::thread firstThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            firstStarted.store(true, std::memory_order_release);
+            firstGot = sceVorbisDecRead(first.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        });
+        WaitThreadStarted(firstStarted);
+
+        std::atomic<bool> secondStarted{false};
+        std::thread secondThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            secondStarted.store(true, std::memory_order_release);
+            secondGot = sceVorbisDecRead(second.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        });
+        WaitThreadStarted(secondStarted);
+
+        ReleaseGate(gate);
+        blockerThread.join();
+        firstThread.join();
+        secondThread.join();
+
+        Require(blockerGot > 0 && firstGot > 0 && secondGot > 0);
+        const std::vector<int> expected{2, 1};
+        Require(recorder.order == expected);
+
+        Require(sceVorbisDecClear(blocker.Get()) == 0);
+        Require(sceVorbisDecClear(first.Get()) == 0);
+        Require(sceVorbisDecClear(second.Get()) == 0);
+    }
+
+    {
+        GuestFile blocker;
+        GuestFile low;
+        GuestFile high;
+        ReadGate gate;
+        OrderRecorder recorder;
+
+        Source blockerSource{&stream};
+        Source lowSource{&stream};
+        Source highSource{&stream};
+
+        OpenUnbufferedAudioStream(blockerSource, blocker.Get());
+        OpenUnbufferedAudioStream(lowSource, low.Get());
+        OpenUnbufferedAudioStream(highSource, high.Get());
+
+        Require(sceVorbisDecSetDecodePriority(low.Get(), 20) == 0);
+        Require(sceVorbisDecSetDecodePriority(high.Get(), 100) == 0);
+
+        gate.armed = true;
+        blockerSource.gate = &gate;
+        blockerSource.throwOnRead = true;
+        lowSource.recorder = &recorder;
+        lowSource.recordTag = 20;
+        highSource.recorder = &recorder;
+        highSource.recordTag = 100;
+
+        bool threw = false;
+        std::int64_t lowGot = 0;
+        std::int64_t highGot = 0;
+
+        std::thread blockerThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            threw = Throws<std::runtime_error>([&] {
+                sceVorbisDecRead(blocker.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+            });
+        });
+        WaitGateEntered(gate);
+
+        std::atomic<bool> lowStarted{false};
+        std::thread lowThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            lowStarted.store(true, std::memory_order_release);
+            lowGot = sceVorbisDecRead(low.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        });
+        WaitThreadStarted(lowStarted);
+
+        std::atomic<bool> highStarted{false};
+        std::thread highThread([&] {
+            std::array<char, 4096> buffer{};
+            int bitstream = -1;
+            highStarted.store(true, std::memory_order_release);
+            highGot = sceVorbisDecRead(high.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream);
+        });
+        WaitThreadStarted(highStarted);
+
+        ReleaseGate(gate);
+        blockerThread.join();
+        lowThread.join();
+        highThread.join();
+
+        Require(threw && lowGot > 0 && highGot > 0);
+        const std::vector<int> expected{100, 20};
+        Require(recorder.order == expected);
+
+        Require(sceVorbisDecClear(blocker.Get()) == 0);
+        Require(sceVorbisDecClear(low.Get()) == 0);
+        Require(sceVorbisDecClear(high.Get()) == 0);
+    }
+
+    {
+        GuestFile outer;
+        GuestFile inner;
+        Source outerSource{&stream};
+        Source innerSource{&stream};
+        Require(sceVorbisDecOpenCallbacks(&outerSource, outer.Get(), nullptr, 0, SeekableCallbacks) == 0);
+        Require(sceVorbisDecOpenCallbacks(&innerSource, inner.Get(), nullptr, 0, SeekableCallbacks) == 0);
+        Require(sceVorbisDecSetDecodePriority(outer.Get(), 80) == 0);
+        Require(sceVorbisDecSetDecodePriority(inner.Get(), 30) == 0);
+
+        ReentrantFilterContext context{inner.Get(), 0, 0};
+        std::array<char, 4096> buffer{};
+        int bitstream = -1;
+        const std::int64_t got = sceVorbisDecReadFilter(outer.Get(), buffer.data(), static_cast<int>(buffer.size()), 0, 2, 1, &bitstream, GuestReentrantFilter, &context);
+        Require(got > 0 && context.calls > 0 && context.innerBytes > 0);
+
+        Require(sceVorbisDecClear(outer.Get()) == 0);
+        Require(sceVorbisDecClear(inner.Get()) == 0);
+    }
+}
+
 }
 
 int main() {
@@ -738,10 +1286,9 @@ int main() {
     TestThrowingCallbacks(stream);
     TestStreamingBitrates();
     TestBitrateHalfTies();
-
-    Require(Throws<std::runtime_error>([] { sceVorbisDecGetDecodePriority(); }));
-    Require(Throws<std::runtime_error>([] { sceVorbisDecSetDecodePriority(); }));
-    Require(Throws<std::runtime_error>([] { sceVorbisDecGetLastDecodeError(); }));
+    TestDecodePriority(stream);
+    TestDecodePriorityScheduling(stream);
+    TestLastDecodeError(stream);
 
     std::puts("All VorbisDec guest tests passed");
     return 0;
