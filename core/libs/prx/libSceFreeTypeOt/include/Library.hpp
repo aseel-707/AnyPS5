@@ -6,10 +6,17 @@
 
 #include <cstdint>
 
+namespace FreeType {
+
+using GuestDebugHookFunc = std::int32_t (APS5_VABI*)(void*);
+
+}
+
 extern "C" {
 
 int APS5_VABI FT_Reference_Library_nid_postfix(FreeType::GuestLibrary* library);
 int APS5_VABI FT_New_Library_nid_postfix(FreeType::GuestMemoryRec* memory, FreeType::GuestLibrary** alibrary);
 void* APS5_VABI FT_Lookup_Renderer_nid_postfix(FreeType::GuestLibrary* library, std::uint32_t format, void** node);
+void APS5_VABI FT_Set_Debug_Hook_nid_postfix(FreeType::GuestLibrary* library, std::uint32_t hookIndex, FreeType::GuestDebugHookFunc debugHook);
 
 }
