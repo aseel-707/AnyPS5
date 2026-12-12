@@ -27,8 +27,21 @@ constexpr int kNullArray = static_cast<int>(0x8055311Au);
 
 std::recursive_mutex g_recordsMutex;
 std::atomic<bool> g_initialized{false};
+std::size_t g_maxInuseSize = 0;
 Uds::Owned<NpUniversalDataSystemEventPropertyArray> g_arrays;
 Uds::Owned<NpUniversalDataSystemEventPropertyObject> g_objects;
+
+std::size_t CurrentInuseSize() {
+    std::size_t total = 0;
+    g_arrays.ForEach([&](const auto* root) { total += Uds::MessagePackSize(*root); });
+    g_objects.ForEach([&](const auto* root) { total += Uds::MessagePackSize(*root); });
+    return total;
+}
+
+void UpdatePeakMemoryStat() {
+    const std::size_t current = CurrentInuseSize();
+    if (current > g_maxInuseSize) g_maxInuseSize = current;
+}
 
 bool ValueContainsObject(const Uds::Value& value, const void* target);
 
@@ -133,6 +146,7 @@ int APS5_VABI sceNpUniversalDataSystemIntInitialize(const NpUniversalDataSystemI
     if (copy.memory == nullptr) return kInvalidArgument;
     bool expected = false;
     if (!g_initialized.compare_exchange_strong(expected, true)) return kAlreadyInitialized;
+    g_maxInuseSize = 0;
     return 0;
 }
 
@@ -141,6 +155,7 @@ int APS5_VABI sceNpUniversalDataSystemIntTerminate(void) {
     if (!g_initialized.exchange(false)) return kNotInitialized;
     g_arrays.Clear();
     g_objects.Clear();
+    g_maxInuseSize = 0;
     return 0;
 }
 
@@ -156,7 +171,11 @@ int APS5_VABI sceNpUniversalDataSystemIntGetMemoryStat(NpUniversalDataSystemMemo
     std::lock_guard<std::recursive_mutex> recordsLock(g_recordsMutex);
     if (!g_initialized.load()) return kNotInitialized;
     if (stat == nullptr) return kInvalidArgument;
-    NotImplemented_nid_no_patch(__func__);
+    const std::size_t current = CurrentInuseSize();
+    if (current > g_maxInuseSize) g_maxInuseSize = current;
+    const NpUniversalDataSystemMemoryStat value{0, g_maxInuseSize, current};
+    const bool copied = GuestCopyOut_nid_no_patch(stat, &value, sizeof(value));
+    return copied ? 0 : kInvalidArgument;
 }
 
 int APS5_VABI sceNpUniversalDataSystemIntCreateRecordArray(void** record) {
@@ -174,6 +193,7 @@ int APS5_VABI sceNpUniversalDataSystemIntCreateRecordArray(void** record) {
         g_arrays.Release(static_cast<NpUniversalDataSystemEventPropertyArray*>(created));
         return kInvalidArgument;
     }
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -192,6 +212,7 @@ int APS5_VABI sceNpUniversalDataSystemIntCreateRecordObject(void** record) {
         g_objects.Release(static_cast<NpUniversalDataSystemEventPropertyObject*>(created));
         return kInvalidArgument;
     }
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -213,6 +234,7 @@ int APS5_VABI sceNpUniversalDataSystemIntCreateRecordData(const char* recordType
         g_objects.Release(data);
         return kInvalidArgument;
     }
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -258,6 +280,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetBool(void* record, bool v
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -267,6 +290,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetInt32(void* record, std::
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -276,6 +300,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetInt64(void* record, std::
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -285,6 +310,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetUInt32(void* record, std:
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -294,6 +320,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetUInt64(void* record, std:
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -303,6 +330,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetFloat32(void* record, flo
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -312,6 +340,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetFloat64(void* record, dou
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -322,6 +351,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetString(void* record, cons
     if (array == nullptr) return kNullArray;
     if (value == nullptr) return kNullValue;
     array->Add(std::string(value));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -333,6 +363,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetBinary(void* record, cons
     if (value == nullptr) return kNullValue;
     const auto* bytes = static_cast<const std::uint8_t*>(value);
     array->Add(Uds::Binary(bytes, bytes + size));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -351,6 +382,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetObject(void* record, cons
         if (!copied) return kInvalidArgument;
     }
     array->Add(std::move(child));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -369,6 +401,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetArray(void* record, const
         if (!copied) return kInvalidArgument;
     }
     array->Add(std::move(child));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -379,6 +412,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetBool(void* record, const
     if (object == nullptr) return kNullObject;
     if (!ValidKey(key)) return kInvalidKey;
     object->Set(key, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -389,6 +423,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetInt32(void* record, cons
     if (object == nullptr) return kNullObject;
     if (!ValidKey(key)) return kInvalidKey;
     object->Set(key, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -399,6 +434,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetInt64(void* record, cons
     if (object == nullptr) return kNullObject;
     if (!ValidKey(key)) return kInvalidKey;
     object->Set(key, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -409,6 +445,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetUInt32(void* record, con
     if (object == nullptr) return kNullObject;
     if (!ValidKey(key)) return kInvalidKey;
     object->Set(key, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -419,6 +456,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetUInt64(void* record, con
     if (object == nullptr) return kNullObject;
     if (!ValidKey(key)) return kInvalidKey;
     object->Set(key, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -429,6 +467,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetFloat32(void* record, co
     if (object == nullptr) return kNullObject;
     if (!ValidKey(key)) return kInvalidKey;
     object->Set(key, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -439,6 +478,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetFloat64(void* record, co
     if (object == nullptr) return kNullObject;
     if (!ValidKey(key)) return kInvalidKey;
     object->Set(key, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -450,6 +490,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetString(void* record, con
     if (!ValidKey(key)) return kInvalidKey;
     if (value == nullptr) return kNullValue;
     object->Set(key, std::string(value));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -462,6 +503,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetBinary(void* record, con
     if (value == nullptr) return kNullValue;
     const auto* bytes = static_cast<const std::uint8_t*>(value);
     object->Set(key, Uds::Binary(bytes, bytes + size));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -481,6 +523,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetObject(void* record, con
         if (!copied) return kInvalidArgument;
     }
     object->Set(key, std::move(child));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -500,6 +543,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetArray(void* record, cons
         if (!copied) return kInvalidArgument;
     }
     object->Set(key, std::move(child));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
