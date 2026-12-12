@@ -1043,13 +1043,15 @@ void TestBufferParseMutatedByAllocator() {
     std::string json = "{\"a\":\"hello\",\"b\":111}";
     const std::size_t pos = json.find("111");
     Require(pos != std::string::npos, "locate target digits in mutable buffer");
-    MutatingBufferAllocatorContext ctx {json.data() + pos, false, 0};
+    MutatingBufferAllocatorContext ctx {nullptr, false, 0};
     MemAllocator mutAlloc {mutatingBufferAllocatorVtable};
     Initializer init {};
     _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
     InitParameter param {&mutAlloc, &ctx, 16};
     Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
             "initialize buffer mutation test");
+    Require(!ctx.mutated, "initialize did not mutate buffer before parse");
+    ctx.target = json.data() + pos;
 
     Value val {};
     _ZN3sce4Json5ValueC1Ev_nid_no_patch(&val);
@@ -1108,6 +1110,328 @@ void TestParseRealOpposingExponents() {
     Require(liveAllocations == baseline, "ParseReal opposing exponents test leaks no memory");
 }
 
+struct CopySubtreeFaultAllocatorContext {
+    GuardedRegion* region;
+    long live;
+    bool armed;
+    std::size_t treeNodeAllocs;
+    std::size_t flipAtTreeNodeAlloc;
+    bool flipped;
+};
+
+void* APS5_VABI CopySubtreeFaultAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<CopySubtreeFaultAllocatorContext*>(userData);
+    if (ctx->armed && size == sizeof(TreeNode)) {
+        ++ctx->treeNodeAllocs;
+        if (ctx->treeNodeAllocs == 1) {
+            ++ctx->live;
+            return ctx->region->base;
+        }
+        if (ctx->treeNodeAllocs == ctx->flipAtTreeNodeAlloc && !ctx->flipped) {
+            ctx->region->MakeReadOnly();
+            ctx->flipped = true;
+        }
+    }
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI CopySubtreeFaultDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<CopySubtreeFaultAllocatorContext*>(userData);
+    if (pointer == nullptr) return;
+    --ctx->live;
+    if (ctx->region != nullptr && pointer == ctx->region->base) return;
+    std::free(pointer);
+}
+
+void* const copySubtreeFaultAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&CopySubtreeFaultAllocate),
+    reinterpret_cast<void*>(&CopySubtreeFaultDeallocate),
+};
+
+void TestCopySubtreeUnwritableNodeFaultCleanup() {
+    GuardedRegion region;
+    CopySubtreeFaultAllocatorContext ctx {&region, 0, false, 0, 0, false};
+    MemAllocator alloc {copySubtreeFaultAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&alloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize CopySubtree unwritable node fault test");
+
+    Value src {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&src);
+    const char* srcJson =
+        "{\"a_01234567890123456789\":\"left_01234567890123456789\","
+        "\"m_01234567890123456789\":\"root_01234567890123456789\","
+        "\"z_01234567890123456789\":\"right_01234567890123456789\"}";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&src, srcJson, std::strlen(srcJson)) == 0,
+            "parse 3-key source object for CopySubtree fault test");
+
+    Value dst {};
+    _ZN3sce4Json5ValueC1ENS0_9ValueTypeE_nid_no_patch(&dst, TypeObject);
+    const long baseline = ctx.live;
+
+    for (std::size_t flipAt : {std::size_t {2}, std::size_t {3}}) {
+        region.MakeReadWrite();
+        ctx.armed = true;
+        ctx.treeNodeAllocs = 0;
+        ctx.flipAtTreeNodeAlloc = flipAt;
+        ctx.flipped = false;
+        RequireGuestFault(
+            [&] {
+                _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(
+                    &dst, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(&src));
+            },
+            "_ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch",
+            "CopySubtree faults when parent node becomes read-only before child publication");
+        ctx.armed = false;
+        Require(ctx.flipped, "CopySubtree fault test flipped parent node read-only");
+        region.MakeReadWrite();
+        Require(ctx.live == baseline, "CopySubtree unwritable-node fault reclaims children, key, value, and node");
+        Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 0, "CopySubtree fault leaves destination empty");
+    }
+
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&dst);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&src);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0, "terminate CopySubtree fault test");
+    Require(ctx.live == 0, "zero leaked allocations in CopySubtree fault test");
+}
+
+struct CallbackMutatingAllocatorContext {
+    Value* target;
+    const Value* source;
+    bool armed;
+    bool triggered;
+    bool appendArray;
+    long live;
+};
+
+void* APS5_VABI CallbackMutatingAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<CallbackMutatingAllocatorContext*>(userData);
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI CallbackMutatingDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<CallbackMutatingAllocatorContext*>(userData);
+    if (pointer != nullptr) {
+        --ctx->live;
+        std::free(pointer);
+    }
+    if (!ctx->armed || ctx->triggered) return;
+    ctx->triggered = true;
+    ctx->armed = false;
+    if (ctx->appendArray) {
+        _ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(
+            ctx->target, _ZNK3sce4Json5Value8getArrayEv_nid_no_patch(ctx->source));
+    } else {
+        _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(
+            ctx->target, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(ctx->source));
+    }
+}
+
+void* const callbackMutatingAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&CallbackMutatingAllocate),
+    reinterpret_cast<void*>(&CallbackMutatingDeallocate),
+};
+
+void TestEraseLiveArrayCount() {
+    CallbackMutatingAllocatorContext ctx {nullptr, nullptr, false, false, true, 0};
+    MemAllocator alloc {callbackMutatingAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&alloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize Erase live array count test");
+
+    Value dst {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&dst);
+    const char* dstJson = "[10,20]";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&dst, dstJson, std::strlen(dstJson)) == 0,
+            "parse dst array");
+
+    Value src {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&src);
+    const char* srcJson = "[1]";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&src, srcJson, std::strlen(srcJson)) == 0,
+            "parse src array");
+
+    Value grown {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&grown);
+    const char* grownJson = "[1,99]";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&grown, grownJson, std::strlen(grownJson)) == 0,
+            "parse grown array");
+
+    ctx.target = &dst;
+    ctx.source = &grown;
+    ctx.armed = true;
+    _ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(
+        &dst, _ZNK3sce4Json5Value8getArrayEv_nid_no_patch(&src));
+    Require(ctx.triggered, "Erase dealloc callback fired and appended to array");
+    Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 2,
+            "Erase preserves live array count after dealloc callback append");
+    Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEm_nid_no_patch(&dst, 0)) == 1,
+            "Erase array element 0 preserved");
+    Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEm_nid_no_patch(&dst, 1)) == 99,
+            "Erase array callback-appended element 1 preserved");
+
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&grown);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&src);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&dst);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0, "terminate Erase live array count test");
+    Require(ctx.live == 0, "zero leaked allocations in Erase live array count test");
+}
+
+void TestAssignObjectLiveSourceCount() {
+    CallbackMutatingAllocatorContext ctx {nullptr, nullptr, false, false, false, 0};
+    MemAllocator alloc {callbackMutatingAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&alloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize AssignObject live source count test");
+
+    Value dst {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&dst);
+    const char* dstJson = "{\"old\":1}";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&dst, dstJson, std::strlen(dstJson)) == 0,
+            "parse dst object");
+
+    Value src {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&src);
+    const char* srcJson = "{\"a\":1}";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&src, srcJson, std::strlen(srcJson)) == 0,
+            "parse src object");
+
+    Value grown {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&grown);
+    const char* grownJson = "{\"a\":1,\"b\":2}";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&grown, grownJson, std::strlen(grownJson)) == 0,
+            "parse grown object");
+
+    ctx.target = &src;
+    ctx.source = &grown;
+    ctx.armed = true;
+    _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(
+        &dst, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(&src));
+    Require(ctx.triggered, "AssignObject dealloc callback mutated source object");
+    Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 2,
+            "AssignObject records live source count after destination deallocation");
+    Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "a")) == 1,
+            "AssignObject copied original key");
+    Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "b")) == 2,
+            "AssignObject copied callback-added key");
+
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&grown);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&src);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&dst);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0, "terminate AssignObject live source count test");
+    Require(ctx.live == 0, "zero leaked allocations in AssignObject live source count test");
+}
+
+struct ConstructHeaderFaultAllocatorContext {
+    GuardedRegion* region;
+    std::size_t headerSize;
+    std::size_t sentinelSize;
+    bool returnRegionOnce;
+    bool flipOnSentinel;
+    bool flipped;
+    long live;
+};
+
+void* APS5_VABI ConstructHeaderFaultAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<ConstructHeaderFaultAllocatorContext*>(userData);
+    if (ctx->returnRegionOnce && size == ctx->headerSize) {
+        ctx->returnRegionOnce = false;
+        ++ctx->live;
+        return ctx->region->base;
+    }
+    if (ctx->flipOnSentinel && size == ctx->sentinelSize && !ctx->flipped) {
+        ctx->region->MakeReadOnly();
+        ctx->flipped = true;
+    }
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI ConstructHeaderFaultDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<ConstructHeaderFaultAllocatorContext*>(userData);
+    if (pointer == nullptr) return;
+    --ctx->live;
+    if (ctx->region != nullptr && pointer == ctx->region->base) return;
+    std::free(pointer);
+}
+
+void* const constructHeaderFaultAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&ConstructHeaderFaultAllocate),
+    reinterpret_cast<void*>(&ConstructHeaderFaultDeallocate),
+};
+
+void TestConstructArrayAndObjectFinalWriteFaultCleanup() {
+    GuardedRegion region;
+    ConstructHeaderFaultAllocatorContext ctx {&region, 0, 0, false, false, false, 0};
+    MemAllocator alloc {constructHeaderFaultAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&alloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize ConstructArray/ConstructObject final write fault test");
+
+    {
+        Value val {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&val);
+        region.MakeReadWrite();
+        ctx.headerSize = sizeof(Array);
+        ctx.sentinelSize = sizeof(ListNode);
+        ctx.returnRegionOnce = true;
+        ctx.flipOnSentinel = true;
+        ctx.flipped = false;
+        const long baseline = ctx.live;
+        RequireGuestFault(
+            [&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(&val, TypeArray); },
+            "_ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch",
+            "ConstructArray faults when array header becomes read-only before sentinel transfer");
+        Require(ctx.flipped, "ConstructArray test flipped header read-only during sentinel allocation");
+        region.MakeReadWrite();
+        Require(ctx.live == baseline, "ConstructArray final header write fault releases unpublished sentinel");
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&val);
+    }
+
+    {
+        Value val {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&val);
+        region.MakeReadWrite();
+        ctx.headerSize = sizeof(Object);
+        ctx.sentinelSize = sizeof(TreeNode);
+        ctx.returnRegionOnce = true;
+        ctx.flipOnSentinel = true;
+        ctx.flipped = false;
+        const long baseline = ctx.live;
+        RequireGuestFault(
+            [&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(&val, TypeObject); },
+            "_ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch",
+            "ConstructObject faults when object header becomes read-only before sentinel transfer");
+        Require(ctx.flipped, "ConstructObject test flipped header read-only during sentinel allocation");
+        region.MakeReadWrite();
+        Require(ctx.live == baseline, "ConstructObject final header write fault releases unpublished sentinel");
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&val);
+    }
+
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0,
+            "terminate ConstructArray/ConstructObject final write fault test");
+    Require(ctx.live == 0, "zero leaked allocations in ConstructArray/ConstructObject final write fault test");
+}
+
 }
 
 int main() {
@@ -1117,6 +1441,10 @@ int main() {
     TestReservePublicationFaultCleanup();
     TestInsertBeforeDeepCopyFaultCleanup();
     TestAssignObjectPublicationFaultCleanup();
+    TestCopySubtreeUnwritableNodeFaultCleanup();
+    TestEraseLiveArrayCount();
+    TestAssignObjectLiveSourceCount();
+    TestConstructArrayAndObjectFinalWriteFaultCleanup();
     TestBufferParseMutatedByAllocator();
 
     Initializer initializer {};
