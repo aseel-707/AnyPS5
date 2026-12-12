@@ -12,7 +12,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -116,6 +120,42 @@ struct ErrnoGuard {
     ErrnoGuard() : saved(errno) {}
     ~ErrnoGuard() { errno = saved; }
 };
+
+using HandlePtr = std::shared_ptr<Icu::UTextBackend::Handle>;
+
+struct BoundHandle {
+    std::uint64_t token = 0;
+    Icu::UTextBackend::ProviderKind provider = Icu::UTextBackend::ProviderKind::Utf8;
+    HandlePtr handle;
+};
+
+struct ResolvedHandle {
+    bool isBuiltin = false;
+    Icu::UTextBackend::ProviderKind provider = Icu::UTextBackend::ProviderKind::Utf8;
+    HandlePtr handle;
+};
+
+std::mutex gHandleMutex;
+std::unordered_map<std::uintptr_t, BoundHandle> gHandles;
+std::unordered_set<std::uintptr_t> gFrozenCustom;
+std::uint64_t gNextToken = 0x4943555400000001ull;
+
+extern const GuestUTextFuncs gUtf8Funcs;
+extern const GuestUTextFuncs gUCharsFuncs;
+extern const GuestUTextFuncs gConstUniStrFuncs;
+
+UText* APS5_VABI HostClone(UText* dest, const UText* src, std::int8_t deep, std::int32_t* status);
+std::int64_t APS5_VABI HostNativeLength(UText* ut);
+std::int8_t APS5_VABI HostAccess(UText* ut, std::int64_t nativeIndex, std::int8_t forward);
+std::int32_t APS5_VABI HostExtract(UText* ut, std::int64_t start, std::int64_t limit, char16_t* dest,
+                                   std::int32_t destCapacity, std::int32_t* status);
+std::int32_t APS5_VABI HostReplace(UText* ut, std::int64_t start, std::int64_t limit, const char16_t* replacementText,
+                                   std::int32_t replacementLength, std::int32_t* status);
+void APS5_VABI HostCopy(UText* ut, std::int64_t start, std::int64_t limit, std::int64_t destIndex,
+                        std::int8_t move, std::int32_t* status);
+std::int64_t APS5_VABI HostMapOffsetToNative(const UText* ut);
+std::int32_t APS5_VABI HostMapNativeIndexToUTF16(const UText* ut, std::int64_t nativeIndex);
+void APS5_VABI HostClose(UText* ut);
 
 template <typename T>
 T ReadValue(const void* source, const char* caller) {
@@ -251,6 +291,7 @@ GuestUTextFuncs LoadFuncs(const GuestUText& ut, const char* caller) {
 }
 
 char16_t ReadChunkUnit(const GuestUText& ut, std::int32_t offset, const char* caller) {
+    if (offset < 0 || offset >= ut.chunkLength) GuestFault_nid_no_patch(caller);
     return ReadValue<char16_t>(ut.chunkContents + offset, caller);
 }
 
@@ -292,77 +333,211 @@ void ApplyChunkState(GuestUText& g, const Icu::UTextBackend::ChunkState& state) 
     g.chunkContents = state.chunkContents;
 }
 
-Icu::UTextBackend::Handle* HostHandle(const GuestUText& g, const char* caller) {
-    auto* handle = static_cast<Icu::UTextBackend::Handle*>(g.privP);
-    if (!handle) GuestFault_nid_no_patch(caller);
-    return handle;
+const GuestUTextFuncs* BuiltinFuncsFor(Icu::UTextBackend::ProviderKind provider) {
+    switch (provider) {
+        case Icu::UTextBackend::ProviderKind::Utf8: return &gUtf8Funcs;
+        case Icu::UTextBackend::ProviderKind::UChars: return &gUCharsFuncs;
+        case Icu::UTextBackend::ProviderKind::ConstUnicodeString: return &gConstUniStrFuncs;
+    }
+    return &gUtf8Funcs;
 }
 
-UText* APS5_VABI HostClone(UText* dest, const UText* src, std::int8_t deep, std::int32_t* status) {
-    const std::int32_t incoming = ReadStatus(status, __func__);
+bool IsBuiltinFuncsTable(const GuestUTextFuncs* funcs) {
+    return funcs == &gUtf8Funcs || funcs == &gUCharsFuncs || funcs == &gConstUniStrFuncs;
+}
+
+bool IsBuiltinHostCallback(std::uintptr_t address) {
+    return address == reinterpret_cast<std::uintptr_t>(&HostClone) ||
+           address == reinterpret_cast<std::uintptr_t>(&HostNativeLength) ||
+           address == reinterpret_cast<std::uintptr_t>(&HostAccess) ||
+           address == reinterpret_cast<std::uintptr_t>(&HostExtract) ||
+           address == reinterpret_cast<std::uintptr_t>(&HostReplace) ||
+           address == reinterpret_cast<std::uintptr_t>(&HostCopy) ||
+           address == reinterpret_cast<std::uintptr_t>(&HostMapOffsetToNative) ||
+           address == reinterpret_cast<std::uintptr_t>(&HostMapNativeIndexToUTF16) ||
+           address == reinterpret_cast<std::uintptr_t>(&HostClose);
+}
+
+template <typename Fn>
+Fn ValidateCustomCallback(Fn fn, bool allowNull, const char* caller) {
+    if (fn == nullptr) {
+        if (allowNull) return nullptr;
+        GuestFault_nid_no_patch(caller);
+    }
+    const auto address = reinterpret_cast<std::uintptr_t>(fn);
+    if (IsBuiltinHostCallback(address)) GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    if (!GuestExecutableAddress_nid_no_patch(address)) GuestFault_nid_no_patch(caller);
+    return fn;
+}
+
+std::uint64_t TokenFromPrivP(const void* privP) {
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(privP));
+}
+
+void* PrivPFromToken(std::uint64_t token) {
+    return reinterpret_cast<void*>(static_cast<std::uintptr_t>(token));
+}
+
+std::uint64_t AllocateToken() {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    std::uint64_t token = gNextToken++;
+    if (token == 0) token = gNextToken++;
+    return token;
+}
+
+void RegisterHandle(const UText* ut, std::uint64_t token, Icu::UTextBackend::ProviderKind provider, HandlePtr handle) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    gFrozenCustom.erase(key);
+    gHandles[key] = BoundHandle{token, provider, std::move(handle)};
+}
+
+void ClearFrozenCustom(const UText* ut) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    gFrozenCustom.erase(reinterpret_cast<std::uintptr_t>(ut));
+}
+
+void MarkFrozenCustom(const UText* ut) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    gFrozenCustom.insert(reinterpret_cast<std::uintptr_t>(ut));
+}
+
+bool IsFrozenCustom(const UText* ut) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    return gFrozenCustom.find(reinterpret_cast<std::uintptr_t>(ut)) != gFrozenCustom.end();
+}
+
+ResolvedHandle ResolveHandle(const UText* ut, const GuestUText& g, const char* caller) {
+    const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto it = gHandles.find(key);
+    if (it != gHandles.end()) {
+        const std::uint64_t token = TokenFromPrivP(g.privP);
+        if (token == 0 || token != it->second.token || g.pFuncs != BuiltinFuncsFor(it->second.provider)) {
+            GuestFault_nid_no_patch(caller);
+        }
+        return ResolvedHandle{true, it->second.provider, it->second.handle};
+    }
+    if (IsBuiltinFuncsTable(g.pFuncs)) {
+        GuestFault_nid_no_patch(caller);
+    }
+    return ResolvedHandle{false, Icu::UTextBackend::ProviderKind::Utf8, nullptr};
+}
+
+bool CloseRegisteredBuiltin(UText* ut, const GuestUText& g, const char* caller) {
+    HandlePtr handle;
+    {
+        const auto key = reinterpret_cast<std::uintptr_t>(ut);
+        std::lock_guard<std::mutex> lock(gHandleMutex);
+        const auto it = gHandles.find(key);
+        if (it == gHandles.end()) {
+            if (IsBuiltinFuncsTable(g.pFuncs)) {
+                GuestFault_nid_no_patch(caller);
+            }
+            return false;
+        }
+        const std::uint64_t token = TokenFromPrivP(g.privP);
+        if (token == 0 || token != it->second.token || g.pFuncs != BuiltinFuncsFor(it->second.provider)) {
+            GuestFault_nid_no_patch(caller);
+        }
+        handle = std::move(it->second.handle);
+        gHandles.erase(it);
+    }
+    handle.reset();
+    GuestUText updated = g;
+    updated.privP = nullptr;
+    updated.context = nullptr;
+    StoreUText(ut, updated, caller);
+    return true;
+}
+
+void ValidateChunkCursor(const ResolvedHandle& resolved, const GuestUText& g, const char* caller) {
+    if (resolved.isBuiltin) {
+        if (!Icu::UTextBackend::ValidateCursor(resolved.handle.get(), ToChunkState(g))) {
+            GuestFault_nid_no_patch(caller);
+        }
+        return;
+    }
+    if (g.chunkLength < 0 || g.chunkOffset < 0 || g.chunkOffset > g.chunkLength) {
+        GuestFault_nid_no_patch(caller);
+    }
+}
+
+UText* BuiltinClone(UText* dest, const UText* src, const GuestUText& srcGuest, const ResolvedHandle& srcResolved,
+                    std::int8_t deep, std::int32_t* status, const char* caller) {
+    const std::int32_t incoming = ReadStatus(status, caller);
     if (incoming > 0) return nullptr;
-    const GuestUText srcGuest = LoadUText(src, __func__);
-    auto* srcHandle = HostHandle(srcGuest, __func__);
     std::int32_t local = incoming;
     Icu::UTextBackend::ChunkState destState{};
-    auto* destHandle = Icu::UTextBackend::Clone(srcHandle, ToChunkState(srcGuest), deep != 0, &destState, &local);
+    bool validState = true;
+    HandlePtr destHandle(
+        Icu::UTextBackend::Clone(srcResolved.handle.get(), ToChunkState(srcGuest), deep != 0, &destState, &local, &validState),
+        Icu::UTextBackend::Close);
+    if (!validState) GuestFault_nid_no_patch(caller);
     if (local > 0 || !destHandle) {
-        WriteStatus(status, incoming, local, __func__);
+        WriteStatus(status, incoming, local, caller);
         return nullptr;
     }
     UText* result = utext_setup(dest, 0, status);
-    const std::int32_t setupStatus = ReadStatus(status, __func__);
+    const std::int32_t setupStatus = ReadStatus(status, caller);
     if (setupStatus > 0 || !result) {
-        Icu::UTextBackend::Close(destHandle);
         return result;
     }
-    GuestUText destGuest = LoadUText(result, __func__);
-    destGuest.pFuncs = srcGuest.pFuncs;
-    destGuest.context = (deep != 0) ? Icu::UTextBackend::Context(destHandle) : srcGuest.context;
-    destGuest.privP = destHandle;
+    const std::uint64_t token = AllocateToken();
+    GuestUText destGuest = LoadUText(result, caller);
+    destGuest.pFuncs = BuiltinFuncsFor(srcResolved.provider);
+    destGuest.context = (deep != 0) ? Icu::UTextBackend::Context(destHandle.get()) : srcGuest.context;
+    destGuest.privP = PrivPFromToken(token);
     ApplyChunkState(destGuest, destState);
-    StoreUText(result, destGuest, __func__);
-    WriteStatus(status, incoming, local, __func__);
+    StoreUText(result, destGuest, caller);
+    RegisterHandle(result, token, srcResolved.provider, std::move(destHandle));
+    WriteStatus(status, incoming, local, caller);
     return result;
 }
 
-std::int64_t APS5_VABI HostNativeLength(UText* ut) {
-    GuestUText g = LoadUText(ut, __func__);
-    auto* handle = HostHandle(g, __func__);
+std::int64_t BuiltinNativeLength(UText* ut, GuestUText& g, const ResolvedHandle& resolved, const char* caller) {
     auto state = ToChunkState(g);
-    const std::int64_t length = Icu::UTextBackend::NativeLength(handle, &state);
+    std::int64_t length = 0;
+    if (!Icu::UTextBackend::NativeLength(resolved.handle.get(), &state, &length)) {
+        GuestFault_nid_no_patch(caller);
+    }
     ApplyChunkState(g, state);
-    StoreUText(ut, g, __func__);
+    StoreUText(ut, g, caller);
     return length;
 }
 
-std::int8_t APS5_VABI HostAccess(UText* ut, std::int64_t nativeIndex, std::int8_t forward) {
-    GuestUText g = LoadUText(ut, __func__);
-    auto* handle = HostHandle(g, __func__);
+bool BuiltinAccess(UText* ut, GuestUText& g, const ResolvedHandle& resolved, std::int64_t nativeIndex, bool forward,
+                   const char* caller) {
     auto state = ToChunkState(g);
-    const bool ok = Icu::UTextBackend::Access(handle, nativeIndex, forward != 0, &state);
+    bool accessed = false;
+    if (!Icu::UTextBackend::Access(resolved.handle.get(), nativeIndex, forward, &state, &accessed)) {
+        GuestFault_nid_no_patch(caller);
+    }
     ApplyChunkState(g, state);
-    StoreUText(ut, g, __func__);
-    return ok ? 1 : 0;
+    StoreUText(ut, g, caller);
+    return accessed;
 }
 
-std::int32_t APS5_VABI HostExtract(UText* ut, std::int64_t start, std::int64_t limit, char16_t* dest,
-                                   std::int32_t destCapacity, std::int32_t* status) {
-    const std::int32_t incoming = ReadStatus(status, __func__);
+std::int32_t BuiltinExtract(UText* ut, GuestUText& g, const ResolvedHandle& resolved, std::int64_t start,
+                            std::int64_t limit, char16_t* dest, std::int32_t destCapacity, std::int32_t* status,
+                            const char* caller) {
+    const std::int32_t incoming = ReadStatus(status, caller);
     if (incoming > 0) return 0;
     if (destCapacity < 0 || (dest == nullptr && destCapacity > 0)) {
-        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+        WriteStatus(status, incoming, Icu::IllegalArgument, caller);
         return 0;
     }
-    GuestUText g = LoadUText(ut, __func__);
-    auto* handle = HostHandle(g, __func__);
     auto state = ToChunkState(g);
     std::vector<char16_t> buffer(destCapacity > 0 ? static_cast<std::size_t>(destCapacity) : 0u);
     std::int32_t local = incoming;
-    const std::int32_t length = Icu::UTextBackend::Extract(
-        handle, start, limit, destCapacity > 0 ? buffer.data() : nullptr, destCapacity, &state, &local);
+    std::int32_t length = 0;
+    if (!Icu::UTextBackend::Extract(resolved.handle.get(), start, limit, destCapacity > 0 ? buffer.data() : nullptr,
+                                    destCapacity, &state, &local, &length)) {
+        GuestFault_nid_no_patch(caller);
+    }
     ApplyChunkState(g, state);
-    StoreUText(ut, g, __func__);
+    StoreUText(ut, g, caller);
     if (destCapacity > 0 && (local <= 0 || local == Icu::BufferOverflow)) {
         const std::size_t written = (length < destCapacity)
             ? static_cast<std::size_t>(length) + 1u
@@ -370,74 +545,142 @@ std::int32_t APS5_VABI HostExtract(UText* ut, std::int64_t start, std::int64_t l
         if (written > 0) {
             ErrnoGuard guard;
             if (!GuestCopyOut_nid_no_patch(dest, buffer.data(), written * sizeof(char16_t))) {
-                GuestFault_nid_no_patch(__func__);
+                GuestFault_nid_no_patch(caller);
             }
         }
     }
-    WriteStatus(status, incoming, local, __func__);
+    WriteStatus(status, incoming, local, caller);
     return length;
+}
+
+std::int32_t BuiltinReplace(UText* ut, GuestUText& g, const ResolvedHandle& resolved, std::int64_t start,
+                            std::int64_t limit, const char16_t* replacementText, std::int32_t replacementLength,
+                            std::int32_t* status, const char* caller) {
+    const std::int32_t incoming = ReadStatus(status, caller);
+    if (incoming > 0) return 0;
+    if (!Icu::UTextBackend::IsWritable(resolved.handle.get())) {
+        WriteStatus(status, incoming, NoWritePermission, caller);
+        return 0;
+    }
+    if (replacementText == nullptr && replacementLength != 0) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, caller);
+        return 0;
+    }
+    if (replacementLength < -1) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, caller);
+        return 0;
+    }
+    const std::u16string hostReplacement = ReadGuestU16(replacementText, replacementLength, caller);
+    auto state = ToChunkState(g);
+    std::int32_t local = incoming;
+    std::int32_t delta = 0;
+    if (!Icu::UTextBackend::Replace(resolved.handle.get(), start, limit, hostReplacement.c_str(),
+                                    static_cast<std::int32_t>(hostReplacement.size()), &state, &local, &delta)) {
+        GuestFault_nid_no_patch(caller);
+    }
+    ApplyChunkState(g, state);
+    StoreUText(ut, g, caller);
+    WriteStatus(status, incoming, local, caller);
+    return delta;
+}
+
+void BuiltinCopy(UText* ut, GuestUText& g, const ResolvedHandle& resolved, std::int64_t start, std::int64_t limit,
+                 std::int64_t destIndex, std::int8_t move, std::int32_t* status, const char* caller) {
+    const std::int32_t incoming = ReadStatus(status, caller);
+    if (incoming > 0) return;
+    if (!Icu::UTextBackend::IsWritable(resolved.handle.get())) {
+        WriteStatus(status, incoming, NoWritePermission, caller);
+        return;
+    }
+    auto state = ToChunkState(g);
+    std::int32_t local = incoming;
+    if (!Icu::UTextBackend::Copy(resolved.handle.get(), start, limit, destIndex, move != 0, &state, &local)) {
+        GuestFault_nid_no_patch(caller);
+    }
+    ApplyChunkState(g, state);
+    StoreUText(ut, g, caller);
+    WriteStatus(status, incoming, local, caller);
+}
+
+std::int64_t BuiltinMapOffsetToNative(const GuestUText& g, const ResolvedHandle& resolved, const char* caller) {
+    std::int64_t nativeIndex = 0;
+    if (!Icu::UTextBackend::MapOffsetToNative(resolved.handle.get(), ToChunkState(g), &nativeIndex)) {
+        GuestFault_nid_no_patch(caller);
+    }
+    return nativeIndex;
+}
+
+std::int32_t BuiltinMapNativeIndexToUTF16(const GuestUText& g, const ResolvedHandle& resolved, std::int64_t nativeIndex,
+                                          const char* caller) {
+    std::int32_t offset = 0;
+    if (!Icu::UTextBackend::MapNativeIndexToUTF16(resolved.handle.get(), ToChunkState(g), nativeIndex, &offset)) {
+        GuestFault_nid_no_patch(caller);
+    }
+    return offset;
+}
+
+UText* APS5_VABI HostClone(UText* dest, const UText* src, std::int8_t deep, std::int32_t* status) {
+    const GuestUText srcGuest = LoadUText(src, __func__);
+    const ResolvedHandle resolved = ResolveHandle(src, srcGuest, __func__);
+    if (!resolved.isBuiltin) GuestFault_nid_no_patch(__func__);
+    return BuiltinClone(dest, src, srcGuest, resolved, deep, status, __func__);
+}
+
+std::int64_t APS5_VABI HostNativeLength(UText* ut) {
+    GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (!resolved.isBuiltin) GuestFault_nid_no_patch(__func__);
+    return BuiltinNativeLength(ut, g, resolved, __func__);
+}
+
+std::int8_t APS5_VABI HostAccess(UText* ut, std::int64_t nativeIndex, std::int8_t forward) {
+    GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (!resolved.isBuiltin) GuestFault_nid_no_patch(__func__);
+    return BuiltinAccess(ut, g, resolved, nativeIndex, forward != 0, __func__) ? 1 : 0;
+}
+
+std::int32_t APS5_VABI HostExtract(UText* ut, std::int64_t start, std::int64_t limit, char16_t* dest,
+                                   std::int32_t destCapacity, std::int32_t* status) {
+    GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (!resolved.isBuiltin) GuestFault_nid_no_patch(__func__);
+    return BuiltinExtract(ut, g, resolved, start, limit, dest, destCapacity, status, __func__);
 }
 
 std::int32_t APS5_VABI HostReplace(UText* ut, std::int64_t start, std::int64_t limit, const char16_t* replacementText,
                                    std::int32_t replacementLength, std::int32_t* status) {
-    const std::int32_t incoming = ReadStatus(status, __func__);
-    if (incoming > 0) return 0;
-    if (replacementText == nullptr && replacementLength != 0) {
-        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
-        return 0;
-    }
-    if (replacementLength < -1) {
-        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
-        return 0;
-    }
-    const std::u16string hostReplacement = ReadGuestU16(replacementText, replacementLength, __func__);
     GuestUText g = LoadUText(ut, __func__);
-    auto* handle = HostHandle(g, __func__);
-    auto state = ToChunkState(g);
-    std::int32_t local = incoming;
-    const std::int32_t delta = Icu::UTextBackend::Replace(
-        handle, start, limit, hostReplacement.c_str(), static_cast<std::int32_t>(hostReplacement.size()), &state, &local);
-    ApplyChunkState(g, state);
-    StoreUText(ut, g, __func__);
-    WriteStatus(status, incoming, local, __func__);
-    return delta;
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (!resolved.isBuiltin) GuestFault_nid_no_patch(__func__);
+    return BuiltinReplace(ut, g, resolved, start, limit, replacementText, replacementLength, status, __func__);
 }
 
 void APS5_VABI HostCopy(UText* ut, std::int64_t start, std::int64_t limit, std::int64_t destIndex,
                         std::int8_t move, std::int32_t* status) {
-    const std::int32_t incoming = ReadStatus(status, __func__);
-    if (incoming > 0) return;
     GuestUText g = LoadUText(ut, __func__);
-    auto* handle = HostHandle(g, __func__);
-    auto state = ToChunkState(g);
-    std::int32_t local = incoming;
-    Icu::UTextBackend::Copy(handle, start, limit, destIndex, move != 0, &state, &local);
-    ApplyChunkState(g, state);
-    StoreUText(ut, g, __func__);
-    WriteStatus(status, incoming, local, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (!resolved.isBuiltin) GuestFault_nid_no_patch(__func__);
+    BuiltinCopy(ut, g, resolved, start, limit, destIndex, move, status, __func__);
 }
 
 std::int64_t APS5_VABI HostMapOffsetToNative(const UText* ut) {
     const GuestUText g = LoadUText(ut, __func__);
-    const auto* handle = HostHandle(g, __func__);
-    return Icu::UTextBackend::MapOffsetToNative(handle, ToChunkState(g));
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (!resolved.isBuiltin) GuestFault_nid_no_patch(__func__);
+    return BuiltinMapOffsetToNative(g, resolved, __func__);
 }
 
 std::int32_t APS5_VABI HostMapNativeIndexToUTF16(const UText* ut, std::int64_t nativeIndex) {
     const GuestUText g = LoadUText(ut, __func__);
-    const auto* handle = HostHandle(g, __func__);
-    return Icu::UTextBackend::MapNativeIndexToUTF16(handle, ToChunkState(g), nativeIndex);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (!resolved.isBuiltin) GuestFault_nid_no_patch(__func__);
+    return BuiltinMapNativeIndexToUTF16(g, resolved, nativeIndex, __func__);
 }
 
 void APS5_VABI HostClose(UText* ut) {
-    GuestUText g = LoadUText(ut, __func__);
-    auto* handle = static_cast<Icu::UTextBackend::Handle*>(g.privP);
-    if (handle) {
-        Icu::UTextBackend::Close(handle);
-        g.privP = nullptr;
-        g.context = nullptr;
-        StoreUText(ut, g, __func__);
-    }
+    const GuestUText g = LoadUText(ut, __func__);
+    if (!CloseRegisteredBuiltin(ut, g, __func__)) GuestFault_nid_no_patch(__func__);
 }
 
 const GuestUTextFuncs gUtf8Funcs = {
@@ -489,10 +732,45 @@ const char gEmptyUtf8[] = {0};
 const char16_t gEmptyUChars[] = {0};
 
 bool CallAccess(UText* ut, std::int64_t index, bool forward, const char* caller) {
-    const GuestUText g = LoadUText(ut, caller);
+    GuestUText g = LoadUText(ut, caller);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, caller);
+    if (resolved.isBuiltin) {
+        return BuiltinAccess(ut, g, resolved, index, forward, caller);
+    }
     const GuestUTextFuncs funcs = LoadFuncs(g, caller);
-    if (!funcs.access) GuestFault_nid_no_patch(caller);
-    return funcs.access(ut, index, forward ? 1 : 0) != 0;
+    const AccessFn accessFn = ValidateCustomCallback(funcs.access, false, caller);
+    return accessFn(ut, index, forward ? 1 : 0) != 0;
+}
+
+std::int64_t CallMapOffsetToNative(const UText* ut, const GuestUText& g, const ResolvedHandle& resolved,
+                                   const char* caller) {
+    if (resolved.isBuiltin) {
+        return BuiltinMapOffsetToNative(g, resolved, caller);
+    }
+    const GuestUTextFuncs funcs = LoadFuncs(g, caller);
+    const MapOffsetToNativeFn mapFn = ValidateCustomCallback(funcs.mapOffsetToNative, false, caller);
+    return mapFn(ut);
+}
+
+std::int32_t CallMapNativeIndexToUTF16(const UText* ut, const GuestUText& g, const ResolvedHandle& resolved,
+                                       std::int64_t nativeIndex, const char* caller) {
+    if (resolved.isBuiltin) {
+        return BuiltinMapNativeIndexToUTF16(g, resolved, nativeIndex, caller);
+    }
+    const GuestUTextFuncs funcs = LoadFuncs(g, caller);
+    const MapNativeIndexToUTF16Fn mapFn = ValidateCustomCallback(funcs.mapNativeIndexToUTF16, false, caller);
+    return mapFn(ut, nativeIndex);
+}
+
+void CloseProvider(UText* ut, const GuestUText& g, const char* caller) {
+    if (CloseRegisteredBuiltin(ut, g, caller)) return;
+    ClearFrozenCustom(ut);
+    if (g.pFuncs != nullptr) {
+        const CloseFn closeFn = ReadValue<CloseFn>(
+            reinterpret_cast<const std::uint8_t*>(g.pFuncs) + offsetof(GuestUTextFuncs, close), caller);
+        const CloseFn validated = ValidateCustomCallback(closeFn, true, caller);
+        if (validated != nullptr) validated(ut);
+    }
 }
 
 }
@@ -542,11 +820,11 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
     }
 
     GuestUText g = LoadUText(ut, __func__);
-    if ((g.flags & UtextOpen) != 0 && g.pFuncs != nullptr) {
-        const CloseFn closeFn = ReadValue<CloseFn>(
-            reinterpret_cast<const std::uint8_t*>(g.pFuncs) + offsetof(GuestUTextFuncs, close), __func__);
-        if (closeFn != nullptr) closeFn(ut);
+    if ((g.flags & UtextOpen) != 0) {
+        CloseProvider(ut, g, __func__);
         g = LoadUText(ut, __func__);
+    } else {
+        ClearFrozenCustom(ut);
     }
     g.flags &= ~UtextOpen;
     WriteField<std::int32_t>(ut, offsetof(GuestUText, flags), g.flags, __func__);
@@ -600,12 +878,8 @@ UText* APS5_VABI utext_close(UText* ut) {
     const std::uint32_t magic = ReadField<std::uint32_t>(ut, offsetof(GuestUText, magic), __func__);
     const std::int32_t initialFlags = ReadField<std::int32_t>(ut, offsetof(GuestUText, flags), __func__);
     if (magic != UtextMagic || (initialFlags & UtextOpen) == 0) return ut;
-    const auto* functions = ReadField<const GuestUTextFuncs*>(ut, offsetof(GuestUText, pFuncs), __func__);
-    if (functions != nullptr) {
-        const CloseFn close = ReadValue<CloseFn>(
-            reinterpret_cast<const std::uint8_t*>(functions) + offsetof(GuestUTextFuncs, close), __func__);
-        if (close != nullptr) close(ut);
-    }
+    const GuestUText g = LoadUText(ut, __func__);
+    CloseProvider(ut, g, __func__);
     std::int32_t flags = ReadField<std::int32_t>(ut, offsetof(GuestUText, flags), __func__) & ~UtextOpen;
     WriteField<std::int32_t>(ut, offsetof(GuestUText, flags), flags, __func__);
     if ((flags & UtextExtraHeapAllocated) != 0) {
@@ -641,7 +915,7 @@ UText* APS5_VABI utext_openUTF8_nid_postfix(UText* ut, const char* s, std::int64
     }
     std::int32_t local = incoming;
     Icu::UTextBackend::ChunkState state{};
-    auto* handle = Icu::UTextBackend::OpenUTF8(s, length, &state, &local);
+    HandlePtr handle(Icu::UTextBackend::OpenUTF8(s, length, &state, &local), Icu::UTextBackend::Close);
     if (local > 0 || !handle) {
         WriteStatus(status, incoming, local, __func__);
         return nullptr;
@@ -649,15 +923,16 @@ UText* APS5_VABI utext_openUTF8_nid_postfix(UText* ut, const char* s, std::int64
     ut = utext_setup(ut, 0, status);
     const std::int32_t setupStatus = ReadStatus(status, __func__);
     if (setupStatus > 0 || !ut) {
-        Icu::UTextBackend::Close(handle);
         return ut;
     }
+    const std::uint64_t token = AllocateToken();
     GuestUText g = LoadUText(ut, __func__);
     g.pFuncs = &gUtf8Funcs;
     g.context = s;
-    g.privP = handle;
+    g.privP = PrivPFromToken(token);
     ApplyChunkState(g, state);
     StoreUText(ut, g, __func__);
+    RegisterHandle(ut, token, Icu::UTextBackend::ProviderKind::Utf8, std::move(handle));
     WriteStatus(status, incoming, local, __func__);
     return ut;
 }
@@ -679,7 +954,7 @@ UText* APS5_VABI utext_openUChars(UText* ut, const char16_t* s, std::int64_t len
     }
     std::int32_t local = incoming;
     Icu::UTextBackend::ChunkState state{};
-    auto* handle = Icu::UTextBackend::OpenUChars(s, length, &state, &local);
+    HandlePtr handle(Icu::UTextBackend::OpenUChars(s, length, &state, &local), Icu::UTextBackend::Close);
     if (local > 0 || !handle) {
         WriteStatus(status, incoming, local, __func__);
         return nullptr;
@@ -687,15 +962,16 @@ UText* APS5_VABI utext_openUChars(UText* ut, const char16_t* s, std::int64_t len
     ut = utext_setup(ut, 0, status);
     const std::int32_t setupStatus = ReadStatus(status, __func__);
     if (setupStatus > 0 || !ut) {
-        Icu::UTextBackend::Close(handle);
         return ut;
     }
+    const std::uint64_t token = AllocateToken();
     GuestUText g = LoadUText(ut, __func__);
     g.pFuncs = &gUCharsFuncs;
     g.context = s;
-    g.privP = handle;
+    g.privP = PrivPFromToken(token);
     ApplyChunkState(g, state);
     StoreUText(ut, g, __func__);
+    RegisterHandle(ut, token, Icu::UTextBackend::ProviderKind::UChars, std::move(handle));
     WriteStatus(status, incoming, local, __func__);
     return ut;
 }
@@ -745,7 +1021,7 @@ UText* APS5_VABI utext_openConstUnicodeString(UText* ut, const void* s, std::int
     }
     std::int32_t local = incoming;
     Icu::UTextBackend::ChunkState state{};
-    auto* handle = Icu::UTextBackend::OpenConstUnicodeString(buffer, length, &state, &local);
+    HandlePtr handle(Icu::UTextBackend::OpenConstUnicodeString(buffer, length, &state, &local), Icu::UTextBackend::Close);
     if (local > 0 || !handle) {
         WriteStatus(status, incoming, local, __func__);
         return nullptr;
@@ -753,15 +1029,16 @@ UText* APS5_VABI utext_openConstUnicodeString(UText* ut, const void* s, std::int
     ut = utext_setup(ut, 0, status);
     const std::int32_t setupStatus = ReadStatus(status, __func__);
     if (setupStatus > 0 || !ut) {
-        Icu::UTextBackend::Close(handle);
         return ut;
     }
+    const std::uint64_t token = AllocateToken();
     GuestUText g = LoadUText(ut, __func__);
     g.pFuncs = &gConstUniStrFuncs;
     g.context = s;
-    g.privP = handle;
+    g.privP = PrivPFromToken(token);
     ApplyChunkState(g, state);
     StoreUText(ut, g, __func__);
+    RegisterHandle(ut, token, Icu::UTextBackend::ProviderKind::ConstUnicodeString, std::move(handle));
     WriteStatus(status, incoming, local, __func__);
     return ut;
 }
@@ -771,9 +1048,15 @@ UText* APS5_VABI utext_clone_nid_postfix(UText* dest, const UText* src, std::int
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return dest;
     const GuestUText srcGuest = LoadUText(src, __func__);
-    const GuestUTextFuncs funcs = LoadFuncs(srcGuest, __func__);
-    if (!funcs.clone) GuestFault_nid_no_patch(__func__);
-    UText* result = funcs.clone(dest, src, deep, status);
+    const ResolvedHandle resolved = ResolveHandle(src, srcGuest, __func__);
+    UText* result = nullptr;
+    if (resolved.isBuiltin) {
+        result = BuiltinClone(dest, src, srcGuest, resolved, deep, status, __func__);
+    } else {
+        const GuestUTextFuncs funcs = LoadFuncs(srcGuest, __func__);
+        const CloneFn cloneFn = ValidateCustomCallback(funcs.clone, false, __func__);
+        result = cloneFn(dest, src, deep, status);
+    }
     const std::int32_t afterStatus = ReadStatus(status, __func__);
     if (afterStatus > 0) return result;
     if (result == nullptr) {
@@ -800,39 +1083,48 @@ std::int8_t APS5_VABI utext_equals_nid_postfix(const UText* a, const UText* b) {
 }
 
 std::int64_t APS5_VABI utext_nativeLength_nid_postfix(UText* ut) {
-    const GuestUText g = LoadUText(ut, __func__);
+    GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (resolved.isBuiltin) {
+        return BuiltinNativeLength(ut, g, resolved, __func__);
+    }
     const GuestUTextFuncs funcs = LoadFuncs(g, __func__);
-    if (!funcs.nativeLength) GuestFault_nid_no_patch(__func__);
-    return funcs.nativeLength(ut);
+    const NativeLengthFn lengthFn = ValidateCustomCallback(funcs.nativeLength, false, __func__);
+    return lengthFn(ut);
 }
 
 std::int8_t APS5_VABI utext_isLengthExpensive_nid_postfix(const UText* ut) {
     const GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (resolved.isBuiltin) {
+        return (Icu::UTextBackend::ProviderProperties(resolved.handle.get()) & ProviderLengthIsExpensive) != 0 ? 1 : 0;
+    }
     return (g.providerProperties & ProviderLengthIsExpensive) != 0 ? 1 : 0;
 }
 
 std::int64_t APS5_VABI utext_getNativeIndex_nid_postfix(const UText* ut) {
     const GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (g.chunkOffset <= g.nativeIndexingLimit) {
         return g.chunkNativeStart + g.chunkOffset;
     }
-    const GuestUTextFuncs funcs = LoadFuncs(g, __func__);
-    if (!funcs.mapOffsetToNative) GuestFault_nid_no_patch(__func__);
-    return funcs.mapOffsetToNative(ut);
+    return CallMapOffsetToNative(ut, g, resolved, __func__);
 }
 
 void APS5_VABI utext_setNativeIndex_nid_postfix(UText* ut, std::int64_t nativeIndex) {
     GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (nativeIndex < g.chunkNativeStart || nativeIndex >= g.chunkNativeLimit) {
         CallAccess(ut, nativeIndex, true, __func__);
         g = LoadUText(ut, __func__);
+        ValidateChunkCursor(resolved, g, __func__);
     } else if (static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart) <= g.nativeIndexingLimit) {
         g.chunkOffset = static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
     } else {
-        const GuestUTextFuncs funcs = LoadFuncs(g, __func__);
-        if (!funcs.mapNativeIndexToUTF16) GuestFault_nid_no_patch(__func__);
-        g.chunkOffset = funcs.mapNativeIndexToUTF16(ut, nativeIndex);
+        g.chunkOffset = CallMapNativeIndexToUTF16(ut, g, resolved, nativeIndex, __func__);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
     }
     if (g.chunkOffset < g.chunkLength) {
@@ -841,6 +1133,7 @@ void APS5_VABI utext_setNativeIndex_nid_postfix(UText* ut, std::int64_t nativeIn
             if (g.chunkOffset == 0) {
                 CallAccess(ut, g.chunkNativeStart, false, __func__);
                 g = LoadUText(ut, __func__);
+                ValidateChunkCursor(resolved, g, __func__);
             }
             if (g.chunkOffset > 0) {
                 const char16_t lead = ReadChunkUnit(g, g.chunkOffset - 1, __func__);
@@ -855,11 +1148,14 @@ void APS5_VABI utext_setNativeIndex_nid_postfix(UText* ut, std::int64_t nativeIn
 
 std::int8_t APS5_VABI utext_moveIndex32_nid_postfix(UText* ut, std::int32_t delta) {
     GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (delta > 0) {
         do {
             if (g.chunkOffset >= g.chunkLength) {
                 if (!CallAccess(ut, g.chunkNativeLimit, true, __func__)) return 0;
                 g = LoadUText(ut, __func__);
+                ValidateChunkCursor(resolved, g, __func__);
             }
             const char16_t c = ReadChunkUnit(g, g.chunkOffset, __func__);
             if (IsSurrogate(c)) {
@@ -875,6 +1171,7 @@ std::int8_t APS5_VABI utext_moveIndex32_nid_postfix(UText* ut, std::int32_t delt
             if (g.chunkOffset <= 0) {
                 if (!CallAccess(ut, g.chunkNativeStart, false, __func__)) return 0;
                 g = LoadUText(ut, __func__);
+                ValidateChunkCursor(resolved, g, __func__);
             }
             const char16_t c = ReadChunkUnit(g, g.chunkOffset - 1, __func__);
             if (IsSurrogate(c)) {
@@ -891,6 +1188,8 @@ std::int8_t APS5_VABI utext_moveIndex32_nid_postfix(UText* ut, std::int32_t delt
 
 std::int64_t APS5_VABI utext_getPreviousNativeIndex_nid_postfix(UText* ut) {
     GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     const std::int32_t i = g.chunkOffset - 1;
     if (i >= 0) {
         const char16_t c = ReadChunkUnit(g, i, __func__);
@@ -899,9 +1198,8 @@ std::int64_t APS5_VABI utext_getPreviousNativeIndex_nid_postfix(UText* ut) {
                 return g.chunkNativeStart + i;
             }
             WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), i, __func__);
-            const GuestUTextFuncs funcs = LoadFuncs(g, __func__);
-            if (!funcs.mapOffsetToNative) GuestFault_nid_no_patch(__func__);
-            const std::int64_t result = funcs.mapOffsetToNative(ut);
+            g.chunkOffset = i;
+            const std::int64_t result = CallMapOffsetToNative(ut, g, resolved, __func__);
             WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), i + 1, __func__);
             return result;
         }
@@ -915,9 +1213,12 @@ std::int64_t APS5_VABI utext_getPreviousNativeIndex_nid_postfix(UText* ut) {
 
 std::int32_t APS5_VABI utext_current32_nid_postfix(UText* ut) {
     GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (g.chunkOffset == g.chunkLength) {
         if (!CallAccess(ut, g.chunkNativeLimit, true, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
+        ValidateChunkCursor(resolved, g, __func__);
     }
     const std::int32_t c = ReadChunkUnit(g, g.chunkOffset, __func__);
     if (!IsLead(c)) return c;
@@ -928,10 +1229,12 @@ std::int32_t APS5_VABI utext_current32_nid_postfix(UText* ut) {
         const std::int64_t nativePosition = g.chunkNativeLimit;
         if (CallAccess(ut, nativePosition, true, __func__)) {
             const GuestUText nextG = LoadUText(ut, __func__);
+            ValidateChunkCursor(resolved, nextG, __func__);
             trail = ReadChunkUnit(nextG, nextG.chunkOffset, __func__);
         }
         const bool restored = CallAccess(ut, nativePosition, false, __func__);
         g = LoadUText(ut, __func__);
+        ValidateChunkCursor(resolved, g, __func__);
         g.chunkOffset = g.chunkLength - 1;
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
         if (!restored) return Sentinel;
@@ -942,6 +1245,8 @@ std::int32_t APS5_VABI utext_current32_nid_postfix(UText* ut) {
 
 std::int32_t APS5_VABI utext_char32At_nid_postfix(UText* ut, std::int64_t nativeIndex) {
     GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (nativeIndex >= g.chunkNativeStart && nativeIndex < g.chunkNativeStart + g.nativeIndexingLimit) {
         g.chunkOffset = static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
@@ -950,6 +1255,7 @@ std::int32_t APS5_VABI utext_char32At_nid_postfix(UText* ut, std::int64_t native
     }
     utext_setNativeIndex_nid_postfix(ut, nativeIndex);
     g = LoadUText(ut, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (nativeIndex >= g.chunkNativeStart && g.chunkOffset < g.chunkLength) {
         std::int32_t c = ReadChunkUnit(g, g.chunkOffset, __func__);
         if (IsSurrogate(c)) c = utext_current32_nid_postfix(ut);
@@ -960,9 +1266,12 @@ std::int32_t APS5_VABI utext_char32At_nid_postfix(UText* ut, std::int64_t native
 
 std::int32_t APS5_VABI utext_next32_nid_postfix(UText* ut) {
     GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (g.chunkOffset >= g.chunkLength) {
         if (!CallAccess(ut, g.chunkNativeLimit, true, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
+        ValidateChunkCursor(resolved, g, __func__);
     }
     const std::int32_t c = ReadChunkUnit(g, g.chunkOffset, __func__);
     g.chunkOffset++;
@@ -971,6 +1280,7 @@ std::int32_t APS5_VABI utext_next32_nid_postfix(UText* ut) {
     if (g.chunkOffset >= g.chunkLength) {
         if (!CallAccess(ut, g.chunkNativeLimit, true, __func__)) return c;
         g = LoadUText(ut, __func__);
+        ValidateChunkCursor(resolved, g, __func__);
     }
     const std::int32_t trail = ReadChunkUnit(g, g.chunkOffset, __func__);
     if (!IsTrail(trail)) return c;
@@ -981,9 +1291,12 @@ std::int32_t APS5_VABI utext_next32_nid_postfix(UText* ut) {
 
 std::int32_t APS5_VABI utext_previous32_nid_postfix(UText* ut) {
     GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (g.chunkOffset <= 0) {
         if (!CallAccess(ut, g.chunkNativeStart, false, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
+        ValidateChunkCursor(resolved, g, __func__);
     }
     g.chunkOffset--;
     WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
@@ -992,6 +1305,7 @@ std::int32_t APS5_VABI utext_previous32_nid_postfix(UText* ut) {
     if (g.chunkOffset <= 0) {
         if (!CallAccess(ut, g.chunkNativeStart, false, __func__)) return c;
         g = LoadUText(ut, __func__);
+        ValidateChunkCursor(resolved, g, __func__);
     }
     const std::int32_t lead = ReadChunkUnit(g, g.chunkOffset - 1, __func__);
     if (!IsLead(lead)) return c;
@@ -1002,16 +1316,17 @@ std::int32_t APS5_VABI utext_previous32_nid_postfix(UText* ut) {
 
 std::int32_t APS5_VABI utext_next32From_nid_postfix(UText* ut, std::int64_t nativeIndex) {
     GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (nativeIndex < g.chunkNativeStart || nativeIndex >= g.chunkNativeLimit) {
         if (!CallAccess(ut, nativeIndex, true, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
+        ValidateChunkCursor(resolved, g, __func__);
     } else if (nativeIndex - g.chunkNativeStart <= static_cast<std::int64_t>(g.nativeIndexingLimit)) {
         g.chunkOffset = static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
     } else {
-        const GuestUTextFuncs funcs = LoadFuncs(g, __func__);
-        if (!funcs.mapNativeIndexToUTF16) GuestFault_nid_no_patch(__func__);
-        g.chunkOffset = funcs.mapNativeIndexToUTF16(ut, nativeIndex);
+        g.chunkOffset = CallMapNativeIndexToUTF16(ut, g, resolved, nativeIndex, __func__);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
     }
     std::int32_t c = ReadChunkUnit(g, g.chunkOffset, __func__);
@@ -1026,20 +1341,22 @@ std::int32_t APS5_VABI utext_next32From_nid_postfix(UText* ut, std::int64_t nati
 
 std::int32_t APS5_VABI utext_previous32From_nid_postfix(UText* ut, std::int64_t nativeIndex) {
     GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    ValidateChunkCursor(resolved, g, __func__);
     if (nativeIndex <= g.chunkNativeStart || nativeIndex > g.chunkNativeLimit) {
         if (!CallAccess(ut, nativeIndex, false, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
+        ValidateChunkCursor(resolved, g, __func__);
     } else if (nativeIndex - g.chunkNativeStart <= static_cast<std::int64_t>(g.nativeIndexingLimit)) {
         g.chunkOffset = static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
     } else {
-        const GuestUTextFuncs funcs = LoadFuncs(g, __func__);
-        if (!funcs.mapNativeIndexToUTF16) GuestFault_nid_no_patch(__func__);
-        g.chunkOffset = funcs.mapNativeIndexToUTF16(ut, nativeIndex);
+        g.chunkOffset = CallMapNativeIndexToUTF16(ut, g, resolved, nativeIndex, __func__);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
         if (g.chunkOffset == 0) {
             if (!CallAccess(ut, nativeIndex, false, __func__)) return Sentinel;
             g = LoadUText(ut, __func__);
+            ValidateChunkCursor(resolved, g, __func__);
         }
     }
     g.chunkOffset--;
@@ -1056,24 +1373,45 @@ std::int32_t APS5_VABI utext_extract_nid_postfix(UText* ut, std::int64_t nativeS
                                                  char16_t* dest, std::int32_t destCapacity, std::int32_t* status) {
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return 0;
-    const GuestUText g = LoadUText(ut, __func__);
+    GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (resolved.isBuiltin) {
+        return BuiltinExtract(ut, g, resolved, nativeStart, nativeLimit, dest, destCapacity, status, __func__);
+    }
     const GuestUTextFuncs funcs = LoadFuncs(g, __func__);
-    if (!funcs.extract) GuestFault_nid_no_patch(__func__);
-    return funcs.extract(ut, nativeStart, nativeLimit, dest, destCapacity, status);
+    const ExtractFn extractFn = ValidateCustomCallback(funcs.extract, false, __func__);
+    return extractFn(ut, nativeStart, nativeLimit, dest, destCapacity, status);
 }
 
 std::int8_t APS5_VABI utext_isWritable_nid_postfix(const UText* ut) {
     const GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (resolved.isBuiltin) {
+        return Icu::UTextBackend::IsWritable(resolved.handle.get()) ? 1 : 0;
+    }
+    if (IsFrozenCustom(ut)) return 0;
     return (g.providerProperties & ProviderWritable) != 0 ? 1 : 0;
 }
 
 void APS5_VABI utext_freeze_nid_postfix(UText* ut) {
-    const std::int32_t props = ReadField<std::int32_t>(ut, offsetof(GuestUText, providerProperties), __func__);
-    WriteField<std::int32_t>(ut, offsetof(GuestUText, providerProperties), props & ~ProviderWritable, __func__);
+    const GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (resolved.isBuiltin) {
+        Icu::UTextBackend::ChunkState state{};
+        Icu::UTextBackend::Freeze(resolved.handle.get(), &state);
+        WriteField<std::int32_t>(ut, offsetof(GuestUText, providerProperties), state.providerProperties, __func__);
+        return;
+    }
+    MarkFrozenCustom(ut);
+    WriteField<std::int32_t>(ut, offsetof(GuestUText, providerProperties), g.providerProperties & ~ProviderWritable, __func__);
 }
 
 std::int8_t APS5_VABI utext_hasMetaData_nid_postfix(const UText* ut) {
     const GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (resolved.isBuiltin) {
+        return (Icu::UTextBackend::ProviderProperties(resolved.handle.get()) & ProviderHasMetaData) != 0 ? 1 : 0;
+    }
     return (g.providerProperties & ProviderHasMetaData) != 0 ? 1 : 0;
 }
 
@@ -1082,29 +1420,37 @@ std::int32_t APS5_VABI utext_replace_nid_postfix(UText* ut, std::int64_t nativeS
                                                  std::int32_t* status) {
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return 0;
-    const GuestUText g = LoadUText(ut, __func__);
-    if ((g.providerProperties & ProviderWritable) == 0) {
+    GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (resolved.isBuiltin) {
+        return BuiltinReplace(ut, g, resolved, nativeStart, nativeLimit, replacementText, replacementLength, status, __func__);
+    }
+    if (IsFrozenCustom(ut) || (g.providerProperties & ProviderWritable) == 0) {
         WriteStatus(status, incoming, NoWritePermission, __func__);
         return 0;
     }
     const GuestUTextFuncs funcs = LoadFuncs(g, __func__);
-    if (!funcs.replace) GuestFault_nid_no_patch(__func__);
-    return funcs.replace(ut, nativeStart, nativeLimit, replacementText, replacementLength, status);
+    const ReplaceFn replaceFn = ValidateCustomCallback(funcs.replace, false, __func__);
+    return replaceFn(ut, nativeStart, nativeLimit, replacementText, replacementLength, status);
 }
 
 void APS5_VABI utext_copy_nid_postfix(UText* ut, std::int64_t nativeStart, std::int64_t nativeLimit,
                                       std::int64_t destIndex, std::int8_t move, std::int32_t* status) {
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return;
-    const GuestUText g = LoadUText(ut, __func__);
-    if ((g.providerProperties & ProviderWritable) == 0) {
+    GuestUText g = LoadUText(ut, __func__);
+    const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
+    if (resolved.isBuiltin) {
+        BuiltinCopy(ut, g, resolved, nativeStart, nativeLimit, destIndex, move, status, __func__);
+        return;
+    }
+    if (IsFrozenCustom(ut) || (g.providerProperties & ProviderWritable) == 0) {
         WriteStatus(status, incoming, NoWritePermission, __func__);
         return;
     }
     const GuestUTextFuncs funcs = LoadFuncs(g, __func__);
-    const auto fn = funcs.copy;
-    if (!fn) GuestFault_nid_no_patch(__func__);
-    fn(ut, nativeStart, nativeLimit, destIndex, move, status);
+    const CopyFn copyFn = ValidateCustomCallback(funcs.copy, false, __func__);
+    copyFn(ut, nativeStart, nativeLimit, destIndex, move, status);
 }
 
 }
