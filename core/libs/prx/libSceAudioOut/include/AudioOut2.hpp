@@ -74,8 +74,8 @@ int APS5_VABI sceAudioOut2DebugStateCtrl(void);
 int APS5_VABI sceAudioOut2ContextBedWrite(AudioOut2ContextHandle ctx, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5, uint32_t layout, uint8_t flag);
 int APS5_VABI sceAudioOut2PortCreateEx(AudioOut2ContextHandle ctx, const AudioOut2PortParam* params, AudioOut2PortHandle* port);
 int APS5_VABI sceAudioOut2Terminate(void);
-int APS5_VABI sceAudioOut2PortRegister(void);
-int APS5_VABI sceAudioOut2PortUnregister(void);
+int APS5_VABI sceAudioOut2PortRegister(AudioOut2PortHandle port);
+int APS5_VABI sceAudioOut2PortUnregister(AudioOut2PortHandle port);
 int APS5_VABI sceAudioOut2GetAmbisonicsEncodeCoefficients(const void* params, float* coefficients, AudioOut2Position direction);
 int APS5_VABI sceAudioOut2GetHrtfIdForCronos(void);
 
