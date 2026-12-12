@@ -73,8 +73,8 @@ struct DriverSnapshot {
 };
 
 struct LogRecord {
-    std::array<char, SCE_REG_MGR_MAX_LOG_LINE_BYTES> text{};
-    std::size_t length = 0;
+    std::array<char, SCE_REG_MGR_MAX_LOG_LINE_BYTES> text;
+    std::size_t length;
 };
 
 struct RegionMapping {
@@ -467,12 +467,10 @@ public:
         return 0;
     }
 
-    int backupPushData(std::uint32_t expectedTag, const void* buffer, std::size_t size) {
-        if (buffer == nullptr || size < SCE_REG_MGR_BACKUP_HEADER_SIZE || size > SCE_REG_MGR_MAX_BACKUP_SIZE) {
-            return SCE_REG_MGR_ERROR_INVALID_PARAM;
-        }
-        std::vector<std::uint8_t> image(size);
-        if (!CopyInReg(image.data(), buffer, size)) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+    [[gnu::noinline]] static bool parseBackupImage(
+        std::uint32_t expectedTag,
+        const std::vector<std::uint8_t>& image,
+        std::unordered_map<std::int64_t, RegEntry>& restored) {
         const std::uint32_t magic = ReadLe32(image.data());
         const std::uint32_t version = ReadLe32(image.data() + 4);
         const std::uint32_t tag = ReadLe32(image.data() + 8);
@@ -480,47 +478,59 @@ public:
         const std::uint32_t checksum = ReadLe32(image.data() + 16);
         if (magic != SCE_REG_MGR_BACKUP_MAGIC || version != SCE_REG_MGR_BACKUP_FORMAT_VERSION ||
             tag != expectedTag || entryCount > SCE_REG_MGR_MAX_BACKUP_ENTRIES) {
-            return SCE_REG_MGR_ERROR_INVALID_PARAM;
+            return false;
         }
         const std::uint32_t computed = ComputeFnv1a32(image.data() + SCE_REG_MGR_BACKUP_HEADER_SIZE,
             image.size() - SCE_REG_MGR_BACKUP_HEADER_SIZE);
-        if (computed != checksum) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+        if (computed != checksum) return false;
 
-        std::unordered_map<std::int64_t, RegEntry> restored;
         restored.reserve(entryCount);
         std::size_t offset = SCE_REG_MGR_BACKUP_HEADER_SIZE;
         for (std::uint32_t index = 0; index < entryCount; ++index) {
             if (image.size() - offset < SCE_REG_MGR_BACKUP_ENTRY_HEADER_SIZE) {
-                return SCE_REG_MGR_ERROR_INVALID_PARAM;
+                return false;
             }
             const auto key = static_cast<std::int64_t>(ReadLe64(image.data() + offset));
             const std::uint8_t rawType = image[offset + 8];
             const std::uint32_t payloadSize = ReadLe32(image.data() + offset + 9);
             offset += SCE_REG_MGR_BACKUP_ENTRY_HEADER_SIZE;
-            if (image.size() - offset < payloadSize) return SCE_REG_MGR_ERROR_INVALID_PARAM;
-            if (restored.find(key) != restored.end()) return SCE_REG_MGR_ERROR_INVALID_PARAM;
-            RegEntry entry;
+            if (image.size() - offset < payloadSize) return false;
+            auto [it, inserted] = restored.try_emplace(key);
+            if (!inserted) return false;
+            RegEntry& entry = it->second;
             entry.present = true;
             entry.changedMask = 0xff;
             if (rawType == static_cast<std::uint8_t>(TypeInt)) {
-                if (payloadSize != sizeof(std::int32_t)) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+                if (payloadSize != sizeof(std::int32_t)) return false;
                 entry.type = TypeInt;
                 entry.intVal = static_cast<std::int32_t>(ReadLe32(image.data() + offset));
             } else if (rawType == static_cast<std::uint8_t>(TypeStr)) {
-                if (payloadSize > SCE_REG_MGR_MAX_STRING_SIZE) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+                if (payloadSize > SCE_REG_MGR_MAX_STRING_SIZE) return false;
                 entry.type = TypeStr;
                 entry.strVal.assign(reinterpret_cast<const char*>(image.data() + offset), payloadSize);
             } else if (rawType == static_cast<std::uint8_t>(TypeBin)) {
-                if (payloadSize > SCE_REG_MGR_MAX_BINARY_SIZE) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+                if (payloadSize > SCE_REG_MGR_MAX_BINARY_SIZE) return false;
                 entry.type = TypeBin;
                 entry.binVal.assign(image.data() + offset, image.data() + offset + payloadSize);
             } else {
-                return SCE_REG_MGR_ERROR_INVALID_PARAM;
+                return false;
             }
             offset += payloadSize;
-            restored.emplace(key, std::move(entry));
         }
-        if (offset != image.size()) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+        return offset == image.size();
+    }
+
+    int backupPushData(std::uint32_t expectedTag, const void* buffer, std::size_t size) {
+        if (buffer == nullptr || size < SCE_REG_MGR_BACKUP_HEADER_SIZE || size > SCE_REG_MGR_MAX_BACKUP_SIZE) {
+            return SCE_REG_MGR_ERROR_INVALID_PARAM;
+        }
+        std::vector<std::uint8_t> image(size);
+        if (!CopyInReg(image.data(), buffer, size)) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+
+        std::unordered_map<std::int64_t, RegEntry> restored;
+        if (!parseBackupImage(expectedTag, image, restored)) {
+            return SCE_REG_MGR_ERROR_INVALID_PARAM;
+        }
 
         std::lock_guard<std::mutex> lock(mutex_);
         entries_ = std::move(restored);
@@ -962,7 +972,7 @@ private:
         record.length = clamped;
     }
 
-    void recordMutationLocked(const char* op, std::int64_t key) noexcept {
+    [[gnu::noinline]] void recordMutationLocked(const char* op, std::int64_t key) noexcept {
         ++updateCount_;
         if (!loggingEnabled_) return;
         char buffer[SCE_REG_MGR_MAX_LOG_LINE_BYTES]{};
@@ -982,7 +992,7 @@ private:
     std::uint64_t cachedDrvSnapshotGen_ = 0;
     std::size_t retainedDrvSnapshotBytes_ = 0;
     std::unordered_map<int64_t, RegEntry> nvsSnapshot_;
-    std::array<LogRecord, SCE_REG_MGR_MAX_LOG_ENTRIES> logRing_{};
+    std::array<LogRecord, SCE_REG_MGR_MAX_LOG_ENTRIES> logRing_;
     std::size_t logHead_ = 0;
     std::size_t logCount_ = 0;
     std::uint32_t updateCount_ = 0;
