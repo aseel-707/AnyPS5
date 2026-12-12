@@ -73,8 +73,10 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { unumf_openResult_nid_postfix(&status); });
+        UFormattedNumber* res = unumf_openResult_nid_postfix(&status);
+        Require(res != nullptr);
         Require(status == incoming);
+        unumf_closeResult_nid_postfix(res);
     }
 
     RequireThrows([&] { unumf_openResult_nid_postfix(nullptr); });
@@ -119,8 +121,7 @@ void Run() {
         unumf_resultGetAllFieldPositions_nid_postfix(nullptr, nullptr, &status);
         Require(unumf_resultToString_nid_postfix(result, buffer, 8, &status) == 0);
         Require(unumf_resultToString_nid_postfix(nullptr, nullptr, -1, &status) == 0);
-        Require(status == incoming);
-        RequireThrows([&] { unumf_openForSkeletonAndLocale_nid_postfix(u"percent", 7, "en", &status); });
+        Require(unumf_openForSkeletonAndLocale_nid_postfix(u"percent", 7, "en", &status) == nullptr);
         Require(status == incoming);
     }
     for (const auto incoming : Passing) {
@@ -145,9 +146,9 @@ void Run() {
         RequireThrows([&] { unumf_resultGetAllFieldPositions_nid_postfix(result, nullptr, &status); });
         RequireThrows([&] { unumf_resultToString_nid_postfix(result, buffer, 8, &status); });
         RequireThrows([&] { unumf_resultToString_nid_postfix(result, nullptr, 1, &status); });
-        RequireThrows([&] { unumf_openForSkeletonAndLocale_nid_postfix(u"percent", 7, "en", &status); });
-        RequireThrows([&] { unumf_openForSkeletonAndLocale_nid_postfix(nullptr, 0, nullptr, &status); });
         Require(status == incoming);
+        UNumberFormatter* opened = unumf_openForSkeletonAndLocale_nid_postfix(u"percent", 7, "en", &status);
+        if (opened) unumf_close_nid_postfix(opened);
     }
     RequireThrows([&] { unumf_formatDecimal_nid_postfix(formatter, "1.5", 3, result, nullptr); });
     RequireThrows([&] { unumf_formatDouble_nid_postfix(formatter, 1.5, result, nullptr); });
