@@ -1257,16 +1257,12 @@ void TestCertificateChainFileErrorPaths() {
     LibreSslCtx context{};
     ERR_clear_error_nid_postfix();
     AddChainFilePriorErrors();
-    bool threw = false;
-    try {
-        static_cast<void>(SSL_CTX_use_certificate_chain_file_nid_postfix(&context, guestFilename.c_str()));
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw, "unsupported certificate-chain decoder path must not report fake success");
-    Require(ERR_get_error_nid_postfix() == 0, "chain helper clears prior errors after opening the BIO");
+    Require(SSL_CTX_use_certificate_chain_file_nid_postfix(&context, guestFilename.c_str()) == 0,
+            "invalid DER certificate-chain input must fail cleanly");
+    Require(ERR_get_error_nid_postfix() != 0, "invalid DER certificate-chain decode records an error");
+    ERR_clear_error_nid_postfix();
     Require(std::filesystem::remove(path), "certificate-chain BIO path released its input file");
-    Require(allocations == 0, "unsupported certificate-chain decode leaked BIO storage");
+    Require(allocations == 0, "invalid certificate-chain decode leaked BIO storage");
     RemovePathAlias_nid_no_patch(AliasPrefix);
 }
 
@@ -1302,17 +1298,13 @@ void TestPemReadX509FileWrapper() {
             "write a certificate record to the borrowed PEM file");
     Require(fflush_nid_postfix(&stream) == 0, "flush the certificate record before reading it back");
     Require(fseek_nid_postfix(&stream, 0, SEEK_SET) == 0, "rewind the certificate record file");
-    bool conversionThrew = false;
-    try {
-        static_cast<void>(PEM_read_X509_nid_postfix(&stream, &output, nullptr, nullptr));
-    } catch (const std::runtime_error&) {
-        conversionThrew = true;
-    }
-    Require(conversionThrew, "a certificate record reaches the unsupported conversion and propagates");
+    Require(PEM_read_X509_nid_postfix(&stream, &output, nullptr, nullptr) == nullptr,
+            "an invalid DER certificate record fails conversion cleanly");
     Require(allocations == 0 && stream.IsOpen() && output == sentinel,
-            "reader exception frees only the borrowed BIO and preserves stream and output");
-    Require(ERR_get_error_nid_postfix() == 0, "the unsupported conversion queues no OpenSSL errors");
-    Require(fclose_nid_postfix(&stream) == 0, "close borrowed PEM file after the reader exception");
+            "failed conversion frees only the borrowed BIO and preserves stream and output");
+    Require(ERR_get_error_nid_postfix() != 0, "the failed conversion queues an OpenSSL error");
+    ERR_clear_error_nid_postfix();
+    Require(fclose_nid_postfix(&stream) == 0, "close borrowed PEM file after the failed conversion");
 }
 
 std::uint64_t ErrorCode(int library, int reason) {

@@ -52,6 +52,7 @@ public:
     void SetServerName(const char* name);
     void SetVerifyMode(int sslVerifyMode);
     void TrustCertificates(const unsigned char* pem, std::size_t size);
+    void TrustCertificateDer(const unsigned char* der, std::size_t size);
     void UseCertificate(const unsigned char* certificatePem, std::size_t certificateSize, const unsigned char* keyPem, std::size_t keySize);
 
     Result Handshake();

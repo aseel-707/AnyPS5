@@ -515,6 +515,13 @@ void Connection::TrustCertificates(const unsigned char* pem, std::size_t size) {
         Fail("trusted certificates rejected", result);
 }
 
+void Connection::TrustCertificateDer(const unsigned char* der, std::size_t size) {
+    state->RequireUnstarted("TrustCertificateDer");
+    if (!der || size == 0) throw std::invalid_argument("LibreSSL TLS engine: empty trusted certificate DER");
+    if (int result = mbedtls_x509_crt_parse_der(&state->trusted, der, size))
+        Fail("trusted certificate DER rejected", result);
+}
+
 void Connection::UseCertificate(const unsigned char* certificatePem, std::size_t certificateSize, const unsigned char* keyPem, std::size_t keySize) {
     state->RequireUnstarted("UseCertificate");
     const auto certificate = Terminated(certificatePem, certificateSize, "certificate");

@@ -387,6 +387,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libSceLibreSsl/include/TlsEngine.hpp"
+#include "prx/libSceLibreSsl/include/X509Internal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
@@ -401,6 +402,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 using namespace SslLayout;
 using EngineResult = LibreSslTls::Result;
@@ -593,7 +595,25 @@ void RequireModelled(const LibreSslSsl& ssl, const LibreSslSslInternal& internal
     if (param->depth != -1) Unmodelled(function, "a verification depth limit is set");
     const auto* store = static_cast<const LibreSslX509Store*>(ctx.certStore);
     if (!store) throw std::invalid_argument(std::string(function) + ": null certificate store");
-    if (Populated(store->objects) || Populated(store->lookupMethods)) Unmodelled(function, "the certificate store holds trusted certificates or lookups");
+    if (Populated(store->lookupMethods)) Unmodelled(function, "the certificate store holds lookups");
+    if (Populated(store->objects)) {
+        constexpr std::uint64_t X509VFlagCrlCheck = 0x4;
+        const std::uint64_t verifyFlags = param->flags | (store->param ? store->param->flags : 0);
+        const auto* objects = static_cast<const LibreSslStack*>(store->objects);
+        for (int i = 0; i < objects->num; ++i) {
+            const auto* obj = reinterpret_cast<const LibreSslX509Object*>(objects->data[i]);
+            if (!obj) continue;
+            if (obj->type == LibreSslX509LookupX509) {
+                if (!obj->data || LibreSslX509CopyDer_nid_no_patch(static_cast<const LibreSslX509*>(obj->data), nullptr, 0) == 0)
+                    Unmodelled(function, "the certificate store holds a certificate without DER bytes");
+            } else if (obj->type == LibreSslX509LookupCrl) {
+                if (verifyFlags & X509VFlagCrlCheck)
+                    Unmodelled(function, "CRL verification is enabled on TLS connections");
+            } else {
+                Unmodelled(function, "the certificate store holds an unsupported object type");
+            }
+        }
+    }
 }
 
 std::unique_ptr<Tls> MakeConnection(LibreSslSsl& ssl, bool server, const char* function) {
@@ -608,20 +628,62 @@ std::unique_ptr<Tls> MakeConnection(LibreSslSsl& ssl, bool server, const char* f
     } catch (const std::invalid_argument&) {
         Unmodelled(function, "descriptor " + std::to_string(descriptor) + " is not a guest socket");
     }
+    if (!server) {
+        const auto& ctx = *static_cast<const LibreSslCtx*>(ssl.ctx);
+        const auto* store = static_cast<const LibreSslX509Store*>(ctx.certStore);
+        if (store && Populated(store->objects)) {
+            const auto* objects = static_cast<const LibreSslStack*>(store->objects);
+            for (int i = 0; i < objects->num; ++i) {
+                const auto* obj = reinterpret_cast<const LibreSslX509Object*>(objects->data[i]);
+                if (!obj || obj->type != LibreSslX509LookupX509 || !obj->data) continue;
+                const auto* cert = static_cast<const LibreSslX509*>(obj->data);
+                const std::size_t len = LibreSslX509CopyDer_nid_no_patch(cert, nullptr, 0);
+                if (len == 0) continue;
+                std::vector<unsigned char> der(len);
+                LibreSslX509CopyDer_nid_no_patch(cert, der.data(), der.size());
+                tls->TrustCertificateDer(der.data(), der.size());
+            }
+        }
+    }
     tls->SetVerifyMode(!server && ssl.verifyMode != 0 ? LibreSslTls::SslVerifyPeer : LibreSslTls::SslVerifyNone);
     if (!server && ssl.tlsextHostname) tls->SetServerName(ssl.tlsextHostname);
     return tls;
 }
 
-std::int64_t VerifyResult(const Tls& tls, const char* function) {
-    if (!(tls.VerifyFlags() & MBEDTLS_X509_BADCERT_NOT_TRUSTED)) Unmodelled(function, "the engine verified a chain against an empty trust store");
-    switch (tls.PeerChain()) {
-    case LibreSslTls::ChainShape::SelfSignedLeaf: return VerifyErrorDepthZeroSelfSigned;
-    case LibreSslTls::ChainShape::EndsInSelfSigned: return VerifyErrorSelfSignedInChain;
-    case LibreSslTls::ChainShape::Incomplete: return VerifyErrorUnableToGetIssuerLocally;
-    case LibreSslTls::ChainShape::None: break;
+bool HasTrustedCertificates(const LibreSslSsl& ssl) {
+    if (!ssl.ctx) return false;
+    const auto& ctx = *static_cast<const LibreSslCtx*>(ssl.ctx);
+    const auto* store = static_cast<const LibreSslX509Store*>(ctx.certStore);
+    if (!store || !Populated(store->objects)) return false;
+    const auto* objects = static_cast<const LibreSslStack*>(store->objects);
+    for (int i = 0; i < objects->num; ++i) {
+        const auto* obj = reinterpret_cast<const LibreSslX509Object*>(objects->data[i]);
+        if (obj && obj->type == LibreSslX509LookupX509 && obj->data) return true;
     }
-    Unmodelled(function, "the engine saw no peer certificate chain");
+    return false;
+}
+
+std::int64_t VerifyResult(const LibreSslSsl& ssl, const Tls& tls, const char* function) {
+    const std::uint32_t flags = tls.VerifyFlags();
+    if (flags == 0) {
+        if (!HasTrustedCertificates(ssl)) Unmodelled(function, "the engine verified a chain against an empty trust store");
+        return 0;
+    }
+    if (flags & MBEDTLS_X509_BADCERT_REVOKED) return 23;
+    if (flags & MBEDTLS_X509_BADCERT_EXPIRED) return 10;
+    if (flags & MBEDTLS_X509_BADCERT_FUTURE) return 9;
+    if (flags & MBEDTLS_X509_BADCERT_CN_MISMATCH) return 62;
+    if (flags & MBEDTLS_X509_BADCERT_NOT_TRUSTED) {
+        switch (tls.PeerChain()) {
+        case LibreSslTls::ChainShape::SelfSignedLeaf: return VerifyErrorDepthZeroSelfSigned;
+        case LibreSslTls::ChainShape::EndsInSelfSigned: return VerifyErrorSelfSignedInChain;
+        case LibreSslTls::ChainShape::Incomplete: return VerifyErrorUnableToGetIssuerLocally;
+        case LibreSslTls::ChainShape::None: break;
+        }
+        Unmodelled(function, "the engine saw no peer certificate chain");
+    }
+    if (flags & MBEDTLS_X509_BADCERT_BAD_KEY) return 7;
+    return 24;
 }
 
 int HandshakeFailure(LibreSslSsl& ssl, LibreSslSslInternal& internal, LibreSsl::Bio& bio, Session& session, bool server, const char* function) {
@@ -629,7 +691,7 @@ int HandshakeFailure(LibreSslSsl& ssl, LibreSslSslInternal& internal, LibreSsl::
     switch (tls.FailureKind()) {
     case LibreSslTls::Failure::VerifyFailed:
         if (server) break;
-        ssl.verifyResult = VerifyResult(tls, function);
+        ssl.verifyResult = VerifyResult(ssl, tls, function);
         internal.state = StateConnectCertB;
         Succeeded(internal, bio);
         LibreSslPutSslError_nid_no_patch(&ssl, ReasonCertificateVerifyFailed);
@@ -669,7 +731,7 @@ int Handshake(LibreSslSsl& ssl, bool server, const char* function) {
     if (Wait(internal, bio, result, *session->tls)) return -1;
     switch (result) {
     case EngineResult::Done:
-        if (!server) ssl.verifyResult = VerifyResult(*session->tls, function);
+        if (!server) ssl.verifyResult = VerifyResult(ssl, *session->tls, function);
         internal.state = StateOk;
         Succeeded(internal, bio);
         return 1;
