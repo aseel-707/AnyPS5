@@ -62,6 +62,29 @@ static bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
     return ok;
 }
 
+static int CopyGuestString(const char* src, std::size_t limit, std::string& out) {
+    const auto preserved = errno;
+    const int result = CopyGuestString_nid_no_patch(src, limit, out);
+    errno = preserved;
+    return result;
+}
+
+static bool ValidTimeoutArguments(std::int32_t resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout,
+    std::uint32_t sendTimeout, std::uint32_t recvTimeout) {
+    constexpr std::uint32_t minResolveTimeout = 1000000;
+    constexpr std::uint32_t minTransferTimeout = 10000000;
+    auto belowMinimum = [](std::uint32_t timeout, std::uint32_t minimum) { return timeout != 0 && timeout < minimum; };
+    if (resolveRetry < 0) return false;
+    if (resolveRetry == 0 && resolveTimeout == 0 && connTimeout == 0 && sendTimeout == 0 && recvTimeout == 0) {
+        return false;
+    }
+    if (belowMinimum(resolveTimeout, minResolveTimeout) || belowMinimum(connTimeout, minTransferTimeout) ||
+        belowMinimum(sendTimeout, minTransferTimeout) || belowMinimum(recvTimeout, minTransferTimeout)) {
+        return false;
+    }
+    return true;
+}
+
 static constexpr int NP_IN_GAME_MESSAGE_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80552B02);
 static constexpr int SCE_NP_ASM_ERROR_ALREADY_INITIALIZED = static_cast<int>(0x8055A201);
 static constexpr int SCE_NP_ASM_ERROR_NOT_INITIALIZED = static_cast<int>(0x8055A202);
@@ -199,9 +222,109 @@ std::mutex idMapperMutex;
 std::uint32_t nextIdMapperRequest = 1;
 std::vector<int> idMapperRequests;
 constexpr std::size_t NP_MANAGER_INT_REQUEST_SLOTS = 64;
+constexpr std::size_t NP_MANAGER_INT_HEADER_LIMIT = 0x2000;
+
+struct ManagerIntRequestEntry {
+    int id = 0;
+    bool hasTimeout = false;
+    std::int32_t resolveRetry = 0;
+    std::uint32_t resolveTimeout = 0;
+    std::uint32_t connTimeout = 0;
+    std::uint32_t sendTimeout = 0;
+    std::uint32_t recvTimeout = 0;
+    std::vector<std::pair<std::string, std::string>> headers;
+};
+
 std::mutex managerIntMutex;
 std::uint32_t nextManagerIntRequest = 1;
-std::vector<int> managerIntRequests;
+std::vector<ManagerIntRequestEntry> managerIntRequests;
+
+ManagerIntRequestEntry* FindManagerIntRequest(int reqId) {
+    for (auto& entry : managerIntRequests) {
+        if (entry.id == reqId) return &entry;
+    }
+    return nullptr;
+}
+
+int SignedOutManagerIntRequest(int reqId) {
+    if (reqId <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(managerIntMutex);
+    return FindManagerIntRequest(reqId) != nullptr ? SCE_NP_ERROR_SIGNED_OUT : SCE_NP_ERROR_REQUEST_NOT_FOUND;
+}
+
+int CheckManagerIntState(int reqId, int userId, std::uint32_t* state) {
+    if (userId == USER_SERVICE_USER_ID_INVALID || !state || reqId <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    {
+        std::lock_guard lock(managerIntMutex);
+        if (!FindManagerIntRequest(reqId)) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    }
+    constexpr std::uint32_t signedOut = NP_STATE_SIGNED_OUT;
+    if (!CopyGuestOut(state, &signedOut, sizeof(signedOut))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return 0;
+}
+
+struct NpCallbackTable8 {
+    static constexpr std::size_t MaxSlots = 8;
+    struct Entry {
+        void* callback = nullptr;
+        void* userdata = nullptr;
+    };
+    std::mutex mutex;
+    std::array<Entry, MaxSlots> entries{};
+
+    int Add(void* callback, void* userdata) {
+        if (!callback) return SCE_NP_ERROR_INVALID_ARGUMENT;
+        std::lock_guard lock(mutex);
+        for (const auto& entry : entries) {
+            if (entry.callback == callback) return SCE_NP_ERROR_CALLBACK_ALREADY_REGISTERED;
+        }
+        for (std::size_t index = 0; index < MaxSlots; ++index) {
+            if (entries[index].callback) continue;
+            entries[index] = {callback, userdata};
+            return static_cast<int>(index) + 1;
+        }
+        return SCE_NP_ERROR_CALLBACK_MAX;
+    }
+
+    int Remove(int callbackId) {
+        if (static_cast<std::uint32_t>(callbackId) - 1u >= static_cast<std::uint32_t>(MaxSlots)) {
+            return SCE_NP_ERROR_INVALID_ID;
+        }
+        std::lock_guard lock(mutex);
+        auto& entry = entries[static_cast<std::size_t>(callbackId - 1)];
+        if (!entry.callback) return SCE_NP_ERROR_CALLBACK_NOT_REGISTERED;
+        entry = {};
+        return 0;
+    }
+};
+
+NpCallbackTable8 intSigninStateCallbacks;
+NpCallbackTable8 intActiveSigninStateCallbacks;
+NpCallbackTable8 intOnlineIdChangeCallbacks;
+NpCallbackTable8 intPlusMemberTypeCallbacks;
+NpCallbackTable8 intCheckCallbacks;
+
+std::mutex titleIdMutex;
+NpTitleId storedNpTitleId{};
+NpTitleSecret storedNpTitleSecret{};
+
+constexpr int NP_TPIP_FIRST_REQUEST_ID = 0x30000001;
+constexpr std::size_t NP_TPIP_MAX_LIVE_REQUESTS = 32;
+std::mutex tpipRequestMutex;
+std::uint32_t tpipRequestMask = 0;
+
+int FindLiveTpipRequestSlot(int reqId) {
+    if (reqId < NP_TPIP_FIRST_REQUEST_ID) return -1;
+    const auto slot = static_cast<std::uint32_t>(reqId - NP_TPIP_FIRST_REQUEST_ID);
+    if (slot >= NP_TPIP_MAX_LIVE_REQUESTS || (tpipRequestMask & (1u << slot)) == 0) return -1;
+    return static_cast<int>(slot);
+}
+
+int SignedOutTpipRequest(int reqId) {
+    if (reqId <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(tpipRequestMutex);
+    return FindLiveTpipRequestSlot(reqId) >= 0 ? SCE_NP_ERROR_SIGNED_OUT : SCE_NP_ERROR_REQUEST_NOT_FOUND;
+}
 
 int SignedOutRequest(int reqId) {
     if (reqId == 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
@@ -313,6 +436,14 @@ struct GamePresenceCallbackEntry {
 std::mutex gamePresenceMutex;
 std::array<GamePresenceCallbackEntry, NP_GAME_PRESENCE_CALLBACK_MAX> gamePresenceCallbacksA{};
 int nextGamePresenceHandle = 0;
+
+std::mutex intGamePresenceMutex;
+std::array<GamePresenceCallbackEntry, NP_GAME_PRESENCE_CALLBACK_MAX> intGamePresenceCallbacks{};
+int nextIntGamePresenceHandle = 0;
+}
+
+int NpIntUnregisterCheckCallback_nid_no_patch(int callbackId) {
+    return intCheckCallbacks.Remove(callbackId);
 }
 
 extern "C" {
@@ -690,29 +821,53 @@ int APS5_VABI sceNpInGameMessageSendDataA(std::int32_t libCtxId, const void* des
     if (!FindInGameMessageContext(libCtxId)) return NP_IN_GAME_MESSAGE_ERROR_LIB_CONTEXT_NOT_FOUND;
     return NP_IN_GAME_MESSAGE_ERROR_NOT_CONNECTED;
 }
-int APS5_VABI sceNpIntGetAppType(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpIntGetAppType(std::int32_t* appType) {
+    if (!appType) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    constexpr std::int32_t standardAppType = 0;
+    if (!CopyGuestOut(appType, &standardAppType, sizeof(standardAppType))) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
-int APS5_VABI sceNpIntGetGamePresenceStatus(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpIntGetGamePresenceStatus(int userId, std::uint32_t* status) {
+    if (userId == USER_SERVICE_USER_ID_INVALID || !status) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    constexpr std::uint32_t presence = NP_GAME_PRESENCE_STATUS_OFFLINE;
+    if (!CopyGuestOut(status, &presence, sizeof(presence))) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
-int APS5_VABI sceNpIntGetNpTitleId(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpIntGetNpTitleId(NpTitleId* titleId) {
+    if (!titleId) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    NpTitleId snapshot{};
+    {
+        std::lock_guard lock(titleIdMutex);
+        snapshot = storedNpTitleId;
+    }
+    if (!CopyGuestOut(titleId, &snapshot, sizeof(snapshot))) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
-int APS5_VABI sceNpIntGetNpTitleIdSecret(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpIntGetNpTitleIdSecret(NpTitleSecret* titleSecret) {
+    if (!titleSecret) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    NpTitleSecret snapshot{};
+    {
+        std::lock_guard lock(titleIdMutex);
+        snapshot = storedNpTitleSecret;
+    }
+    if (!CopyGuestOut(titleSecret, &snapshot, sizeof(snapshot))) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
-int APS5_VABI sceNpIntRegisterCheckCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpIntRegisterCheckCallback(void* callback, void* userdata) {
+    return intCheckCallbacks.Add(callback, userdata);
 }
-int APS5_VABI sceNpIntRegisterGamePresenceCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpIntRegisterGamePresenceCallback(void* callback, void* userdata) {
+    if (!callback) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(intGamePresenceMutex);
+    for (auto& entry : intGamePresenceCallbacks) {
+        if (entry.inUse) continue;
+        entry.handle = ++nextIntGamePresenceHandle;
+        entry.callback = callback;
+        entry.userdata = userdata;
+        entry.inUse = true;
+        return entry.handle;
+    }
+    return SCE_NP_ERROR_CALLBACK_MAX;
 }
 int APS5_VABI sceNpIsPlusMember(int, bool* isMember) {
     if (!isMember) return SCE_NP_ERROR_INVALID_ARGUMENT;
@@ -722,23 +877,31 @@ int APS5_VABI sceNpIsPlusMember(int, bool* isMember) {
 }
 int APS5_VABI sceNpManagerIntAbortRequest(int reqId) {
     std::lock_guard lock(managerIntMutex);
-    return ContainsValue(managerIntRequests, reqId) ? 0 : SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    return FindManagerIntRequest(reqId) != nullptr ? 0 : SCE_NP_ERROR_REQUEST_NOT_FOUND;
 }
-int APS5_VABI sceNpManagerIntAddActiveSigninStateCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntAddActiveSigninStateCallback(void* callback, void* userdata) {
+    return intActiveSigninStateCallbacks.Add(callback, userdata);
 }
-int APS5_VABI sceNpManagerIntAddOnlineIdChangeCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntAddOnlineIdChangeCallback(void* callback, void* userdata) {
+    return intOnlineIdChangeCallbacks.Add(callback, userdata);
 }
-int APS5_VABI sceNpManagerIntAddPlusMemberTypeCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntAddPlusMemberTypeCallback(void* callback, void* userdata) {
+    return intPlusMemberTypeCallbacks.Add(callback, userdata);
 }
-int APS5_VABI sceNpManagerIntAddSigninStateCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntAddSigninStateCallback(void* callback, void* userdata) {
+    return intSigninStateCallbacks.Add(callback, userdata);
+}
+int APS5_VABI sceNpManagerIntRemoveActiveSigninStateCallback(int callbackId) {
+    return intActiveSigninStateCallbacks.Remove(callbackId);
+}
+int APS5_VABI sceNpManagerIntRemoveOnlineIdChangeCallback(int callbackId) {
+    return intOnlineIdChangeCallbacks.Remove(callbackId);
+}
+int APS5_VABI sceNpManagerIntRemovePlusMemberTypeCallback(int callbackId) {
+    return intPlusMemberTypeCallbacks.Remove(callbackId);
+}
+int APS5_VABI sceNpManagerIntRemoveSigninStateCallback(int callbackId) {
+    return intSigninStateCallbacks.Remove(callbackId);
 }
 int APS5_VABI sceNpManagerIntAuthGetAuthorizationCode(int reqId, int userId, const void* parameter, const void* optionalParameter, std::uint32_t firstValue, std::uint32_t secondValue, std::uint8_t flag, void* output) {
     (void)reqId;
@@ -753,37 +916,35 @@ int APS5_VABI sceNpManagerIntAuthGetIdToken(int reqId, int userId, const void* f
     if (userId == USER_SERVICE_USER_ID_INVALID || !firstParameter || !secondParameter || !thirdParameter || !output) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return SCE_NP_ERROR_SIGNED_OUT;
 }
-int APS5_VABI sceNpManagerIntCheckNpAvailability(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntCheckNpAvailability(int reqId, int userId) {
+    if (userId == USER_SERVICE_USER_ID_INVALID) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutManagerIntRequest(reqId);
 }
-int APS5_VABI sceNpManagerIntCheckNpAvailabilityByPid(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntCheckNpAvailabilityByPid(int reqId, int userId, int pid) {
+    if (userId == USER_SERVICE_USER_ID_INVALID || pid <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutManagerIntRequest(reqId);
 }
-int APS5_VABI sceNpManagerIntCheckNpState(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntCheckNpState(int reqId, int userId, std::uint32_t* state) {
+    return CheckManagerIntState(reqId, userId, state);
 }
-int APS5_VABI sceNpManagerIntCheckNpStateA(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntCheckNpStateA(int reqId, int userId, std::uint32_t* state) {
+    return CheckManagerIntState(reqId, userId, state);
 }
 int APS5_VABI sceNpManagerIntClearGameAccessToken(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-int APS5_VABI sceNpManagerIntClearOnlineIdChangeFlag(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntClearOnlineIdChangeFlag(int userId) {
+    if (userId == USER_SERVICE_USER_ID_INVALID) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_ERROR_SIGNED_OUT;
 }
 int APS5_VABI sceNpManagerIntClearTicket(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-int APS5_VABI sceNpManagerIntClearUsedFlag(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntClearUsedFlag(int userId) {
+    if (userId == USER_SERVICE_USER_ID_INVALID) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_ERROR_SIGNED_OUT;
 }
 int APS5_VABI sceNpManagerIntClearVshAccessToken(void) {
     NotImplemented_nid_no_patch(__func__);
@@ -806,7 +967,8 @@ int APS5_VABI sceNpManagerIntCreateRequest(void) {
     if (managerIntRequests.size() >= NP_MANAGER_INT_REQUEST_SLOTS) return NP_MANAGER_INT_REQUEST_TABLE_FULL;
     const int reqId = static_cast<int>(nextManagerIntRequest++);
     if (reqId <= 0) return reqId;
-    if (!InsertUniqueValue(managerIntRequests, reqId)) return NP_MANAGER_INT_REQUEST_DUPLICATE;
+    if (FindManagerIntRequest(reqId) != nullptr) return NP_MANAGER_INT_REQUEST_DUPLICATE;
+    managerIntRequests.push_back(ManagerIntRequestEntry{reqId});
     return reqId;
 }
 int APS5_VABI sceNpManagerIntDeleteLoginContext(void) {
@@ -815,7 +977,67 @@ int APS5_VABI sceNpManagerIntDeleteLoginContext(void) {
 }
 int APS5_VABI sceNpManagerIntDeleteRequest(int reqId) {
     std::lock_guard lock(managerIntMutex);
-    return SwapEraseValue(managerIntRequests, reqId) ? 0 : NP_MANAGER_INT_REQUEST_NOT_IN_TABLE;
+    for (std::size_t index = 0; index < managerIntRequests.size(); ++index) {
+        if (managerIntRequests[index].id == reqId) {
+            if (index + 1 < managerIntRequests.size()) {
+                managerIntRequests[index] = std::move(managerIntRequests.back());
+            }
+            managerIntRequests.pop_back();
+            return 0;
+        }
+    }
+    return NP_MANAGER_INT_REQUEST_NOT_IN_TABLE;
+}
+int APS5_VABI sceNpManagerIntSetTimeout(int reqId, std::int32_t resolveRetry, std::uint32_t resolveTimeout,
+    std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout) {
+    if (reqId <= 0 || !ValidTimeoutArguments(resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout)) {
+        return SCE_NP_ERROR_INVALID_ARGUMENT;
+    }
+    std::lock_guard lock(managerIntMutex);
+    ManagerIntRequestEntry* entry = FindManagerIntRequest(reqId);
+    if (!entry) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    entry->hasTimeout = true;
+    entry->resolveRetry = resolveRetry;
+    entry->resolveTimeout = resolveTimeout;
+    entry->connTimeout = connTimeout;
+    entry->sendTimeout = sendTimeout;
+    entry->recvTimeout = recvTimeout;
+    return 0;
+}
+int APS5_VABI sceNpManagerIntSetRequestHeader(int reqId, const char* name, const char* value) {
+    if (reqId <= 0 || !name || !value) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::string copiedName;
+    const int nameResult = CopyGuestString(name, NP_MANAGER_INT_HEADER_LIMIT, copiedName);
+    if (nameResult == 63 || nameResult == 12) return SCE_NP_ERROR_OUT_OF_MEMORY;
+    if (nameResult != 0 || copiedName.empty()) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::string copiedValue;
+    const int valueResult = CopyGuestString(value, NP_MANAGER_INT_HEADER_LIMIT, copiedValue);
+    if (valueResult == 63 || valueResult == 12) return SCE_NP_ERROR_OUT_OF_MEMORY;
+    if (valueResult != 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(managerIntMutex);
+    ManagerIntRequestEntry* entry = FindManagerIntRequest(reqId);
+    if (!entry) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    for (auto& header : entry->headers) {
+        if (header.first == copiedName) {
+            header.second = std::move(copiedValue);
+            return 0;
+        }
+    }
+    entry->headers.emplace_back(std::move(copiedName), std::move(copiedValue));
+    return 0;
+}
+int APS5_VABI sceNpManagerIntSetPlusMemberTypeNB(int userId, std::uint32_t memberType) {
+    (void)memberType;
+    if (userId == USER_SERVICE_USER_ID_INVALID) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_ERROR_SIGNED_OUT;
+}
+int APS5_VABI sceNpManagerIntSignout(int userId) {
+    if (userId == USER_SERVICE_USER_ID_INVALID) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_ERROR_SIGNED_OUT;
+}
+int APS5_VABI sceNpManagerIntTemporarySignout(int userId) {
+    if (userId == USER_SERVICE_USER_ID_INVALID) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_ERROR_SIGNED_OUT;
 }
 int APS5_VABI sceNpManagerIntGetAccessTokenViaImplicitFlow(void) {
     NotImplemented_nid_no_patch(__func__);
@@ -826,9 +1048,9 @@ int APS5_VABI sceNpManagerIntGetAccountAge(int reqId, int userId, std::uint8_t* 
     if (userId == USER_SERVICE_USER_ID_INVALID || !age) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return SCE_NP_ERROR_SIGNED_OUT;
 }
-int APS5_VABI sceNpManagerIntGetAccountCountry(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntGetAccountCountry(int userId, void* countryCode) {
+    if (userId == USER_SERVICE_USER_ID_INVALID || !countryCode) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_ERROR_SIGNED_OUT;
 }
 int APS5_VABI sceNpManagerIntGetAccountCountryA(int userId, void* countryCode) {
     if (userId == USER_SERVICE_USER_ID_INVALID || !countryCode) return SCE_NP_ERROR_INVALID_ARGUMENT;
@@ -912,9 +1134,9 @@ int APS5_VABI sceNpManagerIntGetGameAccessToken(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-int APS5_VABI sceNpManagerIntGetIssuerId(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntGetIssuerId(int userId, std::int32_t* issuerId) {
+    if (userId == USER_SERVICE_USER_ID_INVALID || !issuerId) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_ERROR_SIGNED_OUT;
 }
 int APS5_VABI sceNpManagerIntGetNpEnv(void* npEnv) {
     if (!npEnv) return SCE_NP_ERROR_INVALID_ARGUMENT;
@@ -956,13 +1178,13 @@ int APS5_VABI sceNpManagerIntGetParentalControlFlag(int userId, void* flag) {
     if (userId == USER_SERVICE_USER_ID_INVALID || !flag) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return SCE_NP_ERROR_SIGNED_OUT;
 }
-int APS5_VABI sceNpManagerIntGetParentalControlInfo(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntGetParentalControlInfo(int reqId, int userId, std::int8_t* age, void* info) {
+    if (userId == USER_SERVICE_USER_ID_INVALID || !age || !info) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutManagerIntRequest(reqId);
 }
-int APS5_VABI sceNpManagerIntGetPlusMemberType(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpManagerIntGetPlusMemberType(int reqId, int userId, std::uint32_t* memberType) {
+    if (userId == USER_SERVICE_USER_ID_INVALID || !memberType) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutManagerIntRequest(reqId);
 }
 int APS5_VABI sceNpManagerIntGetPlusMemberTypeNB(int userId, void* memberType) {
     if (userId == USER_SERVICE_USER_ID_INVALID || !memberType) return SCE_NP_ERROR_INVALID_ARGUMENT;
@@ -1374,23 +1596,26 @@ int APS5_VABI sceNpSetContentRestriction(const NpContentRestriction* restriction
 int APS5_VABI sceNpSetNpTitleId(const NpTitleId* title_id, const NpTitleSecret* title_secret) {
     constexpr std::uint32_t NpTitleIdCheckedSdkVersion = 0x04500000u;
     if (!title_id || !title_secret) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    if (ApplicationCompiledSdkVersion() < NpTitleIdCheckedSdkVersion) return 0;
-    bool wellFormed = false;
-    if (!ReadsAsNpTitleId(title_id, wellFormed)) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    return wellFormed ? 0 : SCE_NP_ERROR_INVALID_NP_TITLE_ID;
+    if (ApplicationCompiledSdkVersion() >= NpTitleIdCheckedSdkVersion) {
+        bool wellFormed = false;
+        if (!ReadsAsNpTitleId(title_id, wellFormed)) return SCE_NP_ERROR_INVALID_ARGUMENT;
+        if (!wellFormed) return SCE_NP_ERROR_INVALID_NP_TITLE_ID;
+    }
+    NpTitleId localTitleId{};
+    const bool hasTitleId = CopyGuestIn(&localTitleId, title_id, sizeof(localTitleId));
+    NpTitleSecret localTitleSecret{};
+    const bool hasTitleSecret = CopyGuestIn(&localTitleSecret, title_secret, sizeof(localTitleSecret));
+    if (hasTitleId || hasTitleSecret) {
+        std::lock_guard lock(titleIdMutex);
+        if (hasTitleId) storedNpTitleId = localTitleId;
+        if (hasTitleSecret) storedNpTitleSecret = localTitleSecret;
+    }
+    return 0;
 }
 
 int APS5_VABI sceNpSetTimeout(int reqId, int32_t resolveRetry, uint32_t resolveTimeout, uint32_t connTimeout,
     uint32_t sendTimeout, uint32_t recvTimeout) {
-    constexpr uint32_t minResolveTimeout = 1000000;
-    constexpr uint32_t minTransferTimeout = 10000000;
-    auto belowMinimum = [](uint32_t timeout, uint32_t minimum) { return timeout != 0 && timeout < minimum; };
-    if (reqId <= 0 || resolveRetry < 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    if (resolveRetry == 0 && resolveTimeout == 0 && connTimeout == 0 && sendTimeout == 0 && recvTimeout == 0) {
-        return SCE_NP_ERROR_INVALID_ARGUMENT;
-    }
-    if (belowMinimum(resolveTimeout, minResolveTimeout) || belowMinimum(connTimeout, minTransferTimeout) ||
-        belowMinimum(sendTimeout, minTransferTimeout) || belowMinimum(recvTimeout, minTransferTimeout)) {
+    if (reqId <= 0 || !ValidTimeoutArguments(resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout)) {
         return SCE_NP_ERROR_INVALID_ARGUMENT;
     }
     std::lock_guard lock(requestMutex);
@@ -1578,28 +1803,39 @@ int APS5_VABI sceNpSnsFacebookGetAccessToken() {
     return 0;
 }
 
-int APS5_VABI sceNpTpipAbortRequest() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpTpipAbortRequest(int reqId) {
+    if (reqId <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(tpipRequestMutex);
+    return FindLiveTpipRequestSlot(reqId) >= 0 ? 0 : SCE_NP_ERROR_REQUEST_NOT_FOUND;
 }
 
-int APS5_VABI sceNpTpipCheckPlus() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpTpipCheckPlus(int reqId, const void* param, void* result) {
+    if (reqId <= 0 || !param || !result) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutTpipRequest(reqId);
 }
 
-int APS5_VABI sceNpTpipCheckPremium() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpTpipCheckPremium(int reqId, const NpCheckPremiumParameter* param, NpCheckPremiumResult* result) {
+    if (reqId <= 0 || !param || !result) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    NpPremiumParameterFields fields{};
+    if (const int refused = ReadPremiumParameter(param, fields)) return refused;
+    if (!AllZero(fields.rest, sizeof(fields.rest))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutTpipRequest(reqId);
 }
 
-int APS5_VABI sceNpTpipCreateRequest() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpTpipCreateRequest(void) {
+    std::lock_guard lock(tpipRequestMutex);
+    if (tpipRequestMask == 0xffffffffu) return SCE_NP_ERROR_REQUEST_MAX;
+    const int slot = std::countr_one(tpipRequestMask);
+    tpipRequestMask |= (1u << slot);
+    return NP_TPIP_FIRST_REQUEST_ID + slot;
 }
 
-int APS5_VABI sceNpTpipDeleteRequest() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpTpipDeleteRequest(int reqId) {
+    if (reqId <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(tpipRequestMutex);
+    const int slot = FindLiveTpipRequestSlot(reqId);
+    if (slot < 0) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    tpipRequestMask &= ~(1u << slot);
     return 0;
 }
 
