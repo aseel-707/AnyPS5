@@ -739,11 +739,117 @@ void TestBudgetCappedAllocator() {
     Require(ctx.live == 0, "zero leaked allocations in budget allocator test");
 }
 
+struct FlipReadOnlyAllocatorContext {
+    GuardedRegion* region;
+    long live;
+    bool armed;
+};
+
+void* APS5_VABI FlipReadOnlyAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<FlipReadOnlyAllocatorContext*>(userData);
+    if (ctx->armed && ctx->region != nullptr) {
+        ctx->region->MakeReadOnly();
+    }
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI FlipReadOnlyDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<FlipReadOnlyAllocatorContext*>(userData);
+    if (pointer != nullptr) --ctx->live;
+    std::free(pointer);
+}
+
+void* const flipReadOnlyAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&FlipReadOnlyAllocate),
+    reinterpret_cast<void*>(&FlipReadOnlyDeallocate),
+};
+
+void TestSetTypeFinalWriteFaultCleanup() {
+    GuardedRegion region;
+    FlipReadOnlyAllocatorContext ctx {&region, 0, false};
+    MemAllocator flipAlloc {flipReadOnlyAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&flipAlloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize with flip-read-only allocator");
+
+    const ValueType types[] = {TypeString, TypeArray, TypeObject};
+    for (const ValueType targetType : types) {
+        region.MakeReadWrite();
+        auto* value = reinterpret_cast<Value*>(region.base);
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(value);
+        const long baseline = ctx.live;
+        ctx.armed = true;
+        RequireGuestFault(
+            [&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(value, targetType); },
+            "_ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch",
+            "SetType faults on final write after allocator makes destination read-only");
+        ctx.armed = false;
+        region.MakeReadWrite();
+        Require(ctx.live == baseline, "SetType final write fault leaks no payload allocations");
+        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(value) == TypeNull,
+                "SetType leaves value as TypeNull after final write fault");
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(value);
+        Require(ctx.live == baseline, "destroying Value after SetType fault leaks no allocations");
+    }
+
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0, "terminate flip-read-only allocator");
+    Require(ctx.live == 0, "zero leaked allocations in SetType final write fault test");
+}
+
+void TestParseRealOpposingExponents() {
+    const long baseline = liveAllocations;
+
+    {
+        std::string doc = "0." + std::string(1000005, '0') + "125e+1000004";
+        Value val {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&val);
+        Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&val, doc.data(), doc.size()) == 0,
+                "parse tiny fractional real with large positive canceling exponent");
+        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&val) == TypeReal, "opposing fractional real has TypeReal");
+        Require(*_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&val) == 0.0125,
+                "opposing fractional real cancels exponents exactly to 0.0125");
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&val);
+    }
+
+    {
+        std::string doc = "125" + std::string(1000005, '0') + "e-1000006";
+        Value val {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&val);
+        Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&val, doc.data(), doc.size()) == 0,
+                "parse huge integer real with large negative canceling exponent");
+        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&val) == TypeReal, "opposing integer real has TypeReal");
+        Require(*_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&val) == 12.5,
+                "opposing integer real cancels exponents exactly to 12.5");
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&val);
+    }
+
+    {
+        std::string doc = "-0." + std::string(600, '0') + "5e+600";
+        Value val {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&val);
+        Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&val, doc.data(), doc.size()) == 0,
+                "parse negative real with >512 zeros and canceling exponent");
+        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&val) == TypeReal, "negative opposing real has TypeReal");
+        Require(*_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&val) == -0.5,
+                "negative opposing real cancels exponents exactly to -0.5");
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&val);
+    }
+
+    Require(liveAllocations == baseline, "ParseReal opposing exponents test leaks no memory");
+}
+
 }
 
 int main() {
     TestInitializerFaults();
     TestBudgetCappedAllocator();
+    TestSetTypeFinalWriteFaultCleanup();
 
     Initializer initializer {};
     _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&initializer);
@@ -755,6 +861,7 @@ int main() {
     TestParserFaults();
     TestStreamCallbackMutationAndLargeStrings();
     TestLiveInputStreamProgress();
+    TestParseRealOpposingExponents();
 
     Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&initializer) == 0, "terminate");
     Require(liveAllocations == 0, "zero leaked allocations at exit");

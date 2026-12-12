@@ -572,43 +572,60 @@ void CopyValue(Value* value, const Value* source, const char* caller, bool value
     SetValue(value, source, caller, true);
 }
 
+struct ListNodeGuard {
+    ListNode* node;
+    const bool& valueConstructed;
+    const bool& linked;
+    const char* caller;
+
+    ~ListNodeGuard() {
+        if (linked || node == nullptr) return;
+        try {
+            if (valueConstructed) DestroyValue(MemberAddress<Value>(node, offsetof(ListNode, value)), caller);
+            Release(node, caller);
+        } catch (...) {
+        }
+    }
+};
+
 ListNode* InsertBefore(Array* array, ListNode* where, const Value* value, const char* caller) {
+    auto* node = static_cast<ListNode*>(AllocateRequired(sizeof(ListNode), caller));
+    bool valueConstructed = false;
+    bool linked = false;
+    ListNodeGuard guard {node, valueConstructed, linked, caller};
+    RequireGuestWritable(node, caller);
+    Value* nodeValue = MemberAddress<Value>(node, offsetof(ListNode, value));
+    if (value == nullptr) InitValue(nodeValue, caller);
+    else CopyValue(nodeValue, value, caller, true);
+    valueConstructed = true;
     Array arrayLocal = RequireGuestRead(array, caller);
     RequireGuestWritable(array, caller);
     ListNode whereLocal = RequireGuestRead(where, caller);
     RequireGuestWritable(where, caller);
+    ListNode* prevPtr = whereLocal.previous;
     ListNode prevLocal {};
-    if (whereLocal.previous != where) {
-        prevLocal = RequireGuestRead(whereLocal.previous, caller);
-        RequireGuestWritable(whereLocal.previous, caller);
-    }
-    auto* node = static_cast<ListNode*>(AllocateRequired(sizeof(ListNode), caller));
-    try {
-        RequireGuestWritable(node, caller);
-        Value* nodeValue = MemberAddress<Value>(node, offsetof(ListNode, value));
-        if (value == nullptr) InitValue(nodeValue, caller);
-        else CopyValue(nodeValue, value, caller, true);
-    } catch (...) {
-        Release(node, caller);
-        throw;
+    if (prevPtr != where) {
+        prevLocal = RequireGuestRead(prevPtr, caller);
+        RequireGuestWritable(prevPtr, caller);
     }
     ListNode nodeLocal = RequireGuestRead(node, caller);
     nodeLocal.next = where;
-    nodeLocal.previous = whereLocal.previous;
+    nodeLocal.previous = prevPtr;
     RequireGuestWrite(node, nodeLocal, caller);
-    ++arrayLocal.size;
-    RequireGuestWrite(array, arrayLocal, caller);
-    if (whereLocal.previous == where) {
+    if (prevPtr == where) {
         whereLocal.previous = node;
         whereLocal.next = node;
         RequireGuestWrite(where, whereLocal, caller);
+        linked = true;
     } else {
-        ListNode* prevPtr = whereLocal.previous;
         whereLocal.previous = node;
         RequireGuestWrite(where, whereLocal, caller);
+        linked = true;
         prevLocal.next = node;
         RequireGuestWrite(prevPtr, prevLocal, caller);
     }
+    ++arrayLocal.size;
+    RequireGuestWrite(array, arrayLocal, caller);
     return node;
 }
 
@@ -805,12 +822,15 @@ TreeNode* BuyNode(Object* object, const String* key, const Value* value, char co
         String* nodeKey = MemberAddress<String>(node, offsetof(TreeNode, key));
         Value* nodeValue = MemberAddress<Value>(node, offsetof(TreeNode, value));
         ConstructString(nodeKey, caller);
-        Assign(nodeKey, key, caller, true);
         try {
+            Assign(nodeKey, key, caller, true);
             if (value == nullptr) InitValue(nodeValue, caller);
             else CopyValue(nodeValue, value, caller, true);
         } catch (...) {
-            DestroyString(nodeKey, caller);
+            try {
+                DestroyString(nodeKey, caller);
+            } catch (...) {
+            }
             throw;
         }
     } catch (...) {
@@ -874,15 +894,13 @@ void RotateRight(Object* object, TreeNode* where, const char* caller) {
     WriteNodeParent(where, node, caller);
 }
 
-void Link(Object* object, bool addLeft, TreeNode* where, TreeNode* node, bool& linked, const char* caller, bool targetsVerified = false) {
+void Link(Object* object, bool addLeft, TreeNode* where, TreeNode* node, bool& linked, const char* caller) {
     Object objectLocal = RequireGuestRead(object, caller);
     TreeNode* head = objectLocal.head;
     const TreeNode headLocal = RequireGuestRead(head, caller);
-    if (!targetsVerified) {
-        RequireGuestWritable(object, caller);
-        RequireGuestWritable(head, caller);
-        if (where != head) RequireGuestWritable(where, caller);
-    }
+    RequireGuestWritable(object, caller);
+    RequireGuestWritable(head, caller);
+    if (where != head) RequireGuestWritable(where, caller);
     WriteNodeParent(node, where, caller);
     if (where == head) {
         WriteNodeParent(head, node, caller);
@@ -1032,13 +1050,10 @@ Value* Subscript(Object* object, const String* key, const char* caller) {
         addLeft = Less(key, MemberAddress<const String>(current, offsetof(TreeNode, key)), caller);
         current = addLeft ? currentLocal.left : currentLocal.right;
     }
-    RequireGuestWritable(object, caller);
-    RequireGuestWritable(objectLocal.head, caller);
-    if (parent != objectLocal.head) RequireGuestWritable(parent, caller);
     TreeNode* node = BuyNode(object, key, nullptr, Red, caller);
     bool linked = false;
     TreeNodeGuard guard {node, linked, caller};
-    Link(object, addLeft, parent, node, linked, caller, true);
+    Link(object, addLeft, parent, node, linked, caller);
     return MemberAddress<Value>(node, offsetof(TreeNode, value));
 }
 
@@ -1193,7 +1208,39 @@ void SetType(Value* value, ValueType type, const char* caller, bool valueVerifie
         break;
     }
     local.type = type;
-    RequireGuestWrite(value, local, caller);
+    try {
+        RequireGuestWrite(value, local, caller);
+    } catch (...) {
+        if (type == TypeString && local.payload.string != nullptr) {
+            try {
+                DestroyString(local.payload.string, caller);
+            } catch (...) {
+            }
+            try {
+                Release(local.payload.string, caller);
+            } catch (...) {
+            }
+        } else if (type == TypeArray && local.payload.array != nullptr) {
+            try {
+                DestroyArray(local.payload.array, caller);
+            } catch (...) {
+            }
+            try {
+                Release(local.payload.array, caller);
+            } catch (...) {
+            }
+        } else if (type == TypeObject && local.payload.object != nullptr) {
+            try {
+                DestroyObject(local.payload.object, caller);
+            } catch (...) {
+            }
+            try {
+                Release(local.payload.object, caller);
+            } catch (...) {
+            }
+        }
+        throw;
+    }
 }
 
 void SetBoolean(Value* value, bool source, const char* caller, bool valueVerified = false) {
@@ -1710,15 +1757,17 @@ struct GuestInputStreamScope {
     const char* caller;
     bool committed = false;
 
+    static constexpr std::size_t StateOffset = offsetof(InputStream, character);
+    static constexpr std::size_t StateSize = offsetof(InputStream, pushedBack) + sizeof(bool) - StateOffset;
+
     void SyncToGuest() {
-        RequireGuestWrite(MemberAddress<std::int32_t>(guest, offsetof(InputStream, character)), local.character, caller);
-        RequireGuestWrite(MemberAddress<std::int32_t>(guest, offsetof(InputStream, status)), local.status, caller);
-        RequireGuestWrite(MemberAddress<bool>(guest, offsetof(InputStream, pushedBack)), local.pushedBack, caller);
+        if (guest == nullptr || !WriteGuestBytes(MemberAddress<char>(guest, StateOffset), MemberAddress<const char>(&local, StateOffset), StateSize)) {
+            RaiseGuestFault(caller, __FILE__, __LINE__);
+        }
     }
 
     static int APS5_VABI ReadProxy(char& character, void* context) {
         auto* scope = static_cast<GuestInputStreamScope*>(context);
-        scope->SyncToGuest();
         const InputStream before = RequireGuestRead(scope->guest, scope->caller);
         if (before.read == nullptr) RaiseGuestFault(scope->caller, __FILE__, __LINE__);
         const int status = before.read(character, before.context);
@@ -1744,10 +1793,8 @@ struct GuestInputStreamScope {
     ~GuestInputStreamScope() {
         if (committed) return;
         try {
-            if (ProbeGuestWritable(guest, sizeof(InputStream))) {
-                (void)WriteGuestBytes(MemberAddress<std::int32_t>(guest, offsetof(InputStream, character)), &local.character, sizeof(local.character));
-                (void)WriteGuestBytes(MemberAddress<std::int32_t>(guest, offsetof(InputStream, status)), &local.status, sizeof(local.status));
-                (void)WriteGuestBytes(MemberAddress<bool>(guest, offsetof(InputStream, pushedBack)), &local.pushedBack, sizeof(local.pushedBack));
+            if (ProbeGuestWritable(MemberAddress<char>(guest, StateOffset), StateSize)) {
+                (void)WriteGuestBytes(MemberAddress<char>(guest, StateOffset), MemberAddress<const char>(&local, StateOffset), StateSize);
             }
         } catch (...) {
         }
@@ -1757,17 +1804,26 @@ struct GuestInputStreamScope {
 int Get(InputStream& stream, const char* caller) {
     if (stream.pushedBack) {
         stream.pushedBack = false;
+        if (stream.read == GuestInputStreamScope::ReadProxy) {
+            static_cast<GuestInputStreamScope*>(stream.context)->SyncToGuest();
+        }
         return stream.character;
     }
     if (stream.read == nullptr) RaiseGuestFault(caller, __FILE__, __LINE__);
     char character = static_cast<char>(0xff);
     stream.status = stream.read(character, stream.context);
     stream.character = static_cast<unsigned char>(character);
+    if (stream.read == GuestInputStreamScope::ReadProxy) {
+        static_cast<GuestInputStreamScope*>(stream.context)->SyncToGuest();
+    }
     return stream.character;
 }
 
 void Unget(InputStream& stream) {
     stream.pushedBack = true;
+    if (stream.read == GuestInputStreamScope::ReadProxy) {
+        static_cast<GuestInputStreamScope*>(stream.context)->SyncToGuest();
+    }
 }
 
 bool BufferExhausted(const InputStream& stream) {
@@ -2038,6 +2094,7 @@ double ParseReal(const LocalString& text, const char* caller) {
     }
     constexpr std::size_t MaxSigDigits = 780;
     constexpr std::int64_t ExpClamp = 1000000;
+    constexpr std::int64_t WideExpLimit = 1000000000000000000LL;
     char norm[1024]{};
     std::size_t outLen = 0;
     auto emitChar = [&](char ch) {
@@ -2088,8 +2145,13 @@ double ParseReal(const LocalString& text, const char* caller) {
                 }
                 if (ch >= '0' && ch <= '9') {
                     expHasDigit = true;
-                    if (parsedExp < ExpClamp) {
-                        parsedExp = std::min(ExpClamp, parsedExp * 10 + (ch - '0'));
+                    const std::int64_t digit = ch - '0';
+                    if (parsedExp < WideExpLimit) {
+                        if (parsedExp > (WideExpLimit - digit) / 10) {
+                            parsedExp = WideExpLimit;
+                        } else {
+                            parsedExp = parsedExp * 10 + digit;
+                        }
                     }
                     continue;
                 }
@@ -2100,16 +2162,16 @@ double ParseReal(const LocalString& text, const char* caller) {
                 seenAnyDigit = true;
                 if (!seenNonZero) {
                     if (ch == '0') {
-                        if (seenDot && extraExp > -ExpClamp) --extraExp;
+                        if (seenDot && extraExp > -WideExpLimit) --extraExp;
                         continue;
                     }
                     seenNonZero = true;
-                    if (seenDot && extraExp > -ExpClamp) --extraExp;
+                    if (seenDot && extraExp > -WideExpLimit) --extraExp;
                     emitChar(ch);
                     sigDigits = 1;
                     continue;
                 }
-                if (!seenDot && extraExp < ExpClamp) ++extraExp;
+                if (!seenDot && extraExp < WideExpLimit) ++extraExp;
                 if (sigDigits < MaxSigDigits) {
                     if (sigDigits == 1) emitPoint();
                     emitChar(ch);
