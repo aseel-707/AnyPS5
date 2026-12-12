@@ -4,14 +4,27 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
 namespace {
 
 constexpr int SCE_NP_TTS_ERROR_INVALID_ARGUMENT = static_cast<int>(0x8194F004u);
-constexpr std::uint32_t INITIALIZE_PARAM_VALUE = 0x20000;
-constexpr int SCE_NP_TTS_ERROR_NOT_INITIALIZED = static_cast<int>(0x8194F009);
+constexpr int SCE_NP_TTS_ERROR_ALREADY_INITIALIZED = static_cast<int>(0x8194F008u);
+constexpr std::uint32_t INITIALIZE_PARAM_VALUE = 0x20000u;
+constexpr int SCE_NP_TTS_ERROR_NOT_INITIALIZED = static_cast<int>(0x8194F009u);
+
+struct TextToSpeechState {
+    std::mutex mutex;
+    bool initialized = false;
+    std::uint32_t initParamHeader = 0;
+};
+
+TextToSpeechState& State() {
+    static TextToSpeechState state;
+    return state;
+}
 
 }
 
@@ -42,14 +55,24 @@ int APS5_VABI sceNpTextToSpeechInitialize(const void* param) {
     const bool copied = GuestCopyIn_nid_no_patch(bytes, param, sizeof(bytes));
     errno = savedErrno;
     if (!copied) return SCE_NP_TTS_ERROR_INVALID_ARGUMENT;
-    std::uint32_t value;
+    std::uint32_t value = 0;
     std::memcpy(&value, bytes, sizeof(value));
     if (value != INITIALIZE_PARAM_VALUE) return SCE_NP_TTS_ERROR_INVALID_ARGUMENT;
-    NotImplemented_nid_no_patch(__func__);
+    TextToSpeechState& state = State();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.initialized) return SCE_NP_TTS_ERROR_ALREADY_INITIALIZED;
+    state.initialized = true;
+    state.initParamHeader = value;
+    return 0;
 }
 
 int APS5_VABI sceNpTextToSpeechTerminate() {
-    return SCE_NP_TTS_ERROR_NOT_INITIALIZED;
+    TextToSpeechState& state = State();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.initialized) return SCE_NP_TTS_ERROR_NOT_INITIALIZED;
+    state.initialized = false;
+    state.initParamHeader = 0;
+    return 0;
 }
 
 int APS5_VABI libSceNpTextToSpeechUnknown__minus_wGjkwcjXWs_nid_no_patch() {

@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "prx/libc/include/GuestArena.hpp"
@@ -51,7 +52,9 @@ int main() {
         return count;
     };
 
-    auto* stream = fopen_nid_postfix(path.string().c_str(), "rb");
+    AddPathAlias_nid_no_patch("/stream-buffer", path.parent_path().string().c_str());
+    const auto guestPath = "/stream-buffer/" + path.filename().string();
+    auto* stream = fopen_nid_postfix(guestPath.c_str(), "rb");
     Require(stream != nullptr, "open the file");
     Require(setvbuf_nid_postfix(stream, buffer, 0, bufferBytes) == 0, "give the stream a buffer in guest memory");
     {
@@ -80,6 +83,7 @@ int main() {
     Require(fgetc_nid_postfix(stream) == EOF && ferror_nid_postfix(stream) == 0, "end of file without an error");
     Require(fclose_nid_postfix(stream) == 0, "close the stream");
     Require(std::all_of(buffer, buffer + bufferBytes, [](char value) { return value == '!'; }), "guest stream buffer left untouched");
+    RemovePathAlias_nid_no_patch("/stream-buffer");
     std::filesystem::remove(path);
     return 0;
 }
