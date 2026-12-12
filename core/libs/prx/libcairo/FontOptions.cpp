@@ -100,7 +100,7 @@ CairoScaledFont* APS5_VABI cairo_scaled_font_create(CairoFontFace* face, const C
     const bool readable = (!fontMatrix || GuestCopyIn_nid_no_patch(&matrix, fontMatrix, sizeof(matrix))) &&
         (!ctm || GuestCopyIn_nid_no_patch(&transform, ctm, sizeof(transform)));
     errno = previousErrno;
-    if (!readable) NotImplemented_nid_no_patch(__func__);
+    if (!readable) GuestFault_nid_no_patch(__func__);
     CairoContextFontOptions values{};
     if (!Invalid(options)) {
         const auto* storage = Storage(options);

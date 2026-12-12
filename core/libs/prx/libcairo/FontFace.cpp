@@ -271,7 +271,7 @@ CairoFontFace* APS5_VABI cairo_ft_font_face_create_for_ft_face(FreeType::GuestFa
 
 CairoFontFace* APS5_VABI cairo_font_face_reference(CairoFontFace* fontFace) {
     if (fontFace && State(fontFace)->backend) {
-        if (State(fontFace)->finalizing) NotImplemented_nid_no_patch(__func__);
+        if (State(fontFace)->finalizing) GuestFault_nid_no_patch(__func__);
         aps5_cairo_font_face_reference(State(fontFace)->backend);
         return fontFace;
     }
@@ -284,13 +284,13 @@ void APS5_VABI cairo_font_face_destroy(CairoFontFace* fontFace) {
     if (!fontFace || State(fontFace)->immortal) return;
     auto* state = State(fontFace);
     if (state->backend) {
-        if (state->finalizing) NotImplemented_nid_no_patch(__func__);
+        if (state->finalizing) GuestFault_nid_no_patch(__func__);
         aps5_cairo_font_face_destroy(state->backend);
         return;
     }
     if (state->pattern) {
         if (state->references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-        if (state->finalizing) NotImplemented_nid_no_patch(__func__);
+        if (state->finalizing) GuestFault_nid_no_patch(__func__);
         state->finalizing = true;
         Finalize(state);
         return;
@@ -305,7 +305,7 @@ void APS5_VABI cairo_font_face_destroy(CairoFontFace* fontFace) {
         count = state->references.load(std::memory_order_acquire);
         while (count != 1 && !state->references.compare_exchange_weak(count, count - 1, std::memory_order_acq_rel)) {}
         if (count != 1) return;
-        if (state->finalizing) NotImplemented_nid_no_patch(__func__);
+        if (state->finalizing) GuestFault_nid_no_patch(__func__);
         state->finalizing = true;
         Cache().Erase(state);
     }
@@ -324,7 +324,7 @@ int APS5_VABI cairo_font_face_set_user_data(CairoFontFace* fontFace, const Cairo
     if (!fontFace) GuestFault_nid_no_patch(__func__);
     auto* state = State(fontFace);
     if (state->immortal) return state->status;
-    if (state->finalizing) NotImplemented_nid_no_patch(__func__);
+    if (state->finalizing) GuestFault_nid_no_patch(__func__);
     const CairoFontFaceState::UserDataSlot replacement =
         data ? CairoFontFaceState::UserDataSlot{key, data, destroy} : CairoFontFaceState::UserDataSlot{};
     std::size_t selected = state->userData.size();

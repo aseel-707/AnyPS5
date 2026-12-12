@@ -64,18 +64,22 @@ void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
         GuestFault_nid_no_patch(caller);
 }
 
-void RequireReadable(const double* source, std::size_t count, const char* caller) {
-    std::array<double, 4096> probe;
+std::vector<double> CopyDashes(const double* source, std::size_t count, const char* caller) {
+    std::vector<double> destination;
+    std::array<double, 4096> chunkBuffer;
     const int savedErrno = errno;
-    bool ok = true;
-    for (std::size_t done = 0; ok && done < count;) {
-        const std::size_t chunk = std::min(count - done, probe.size());
-        ok = GuestCopyIn_nid_no_patch(probe.data(), source + done, chunk * sizeof(double));
+    for (std::size_t done = 0; done < count;) {
+        const std::size_t chunk = std::min(count - done, chunkBuffer.size());
+        if (!GuestCopyIn_nid_no_patch(chunkBuffer.data(), source + done, chunk * sizeof(double))) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        destination.insert(destination.end(), chunkBuffer.begin(),
+                           chunkBuffer.begin() + static_cast<std::ptrdiff_t>(chunk));
         done += chunk;
     }
     errno = savedErrno;
-    if (!ok)
-        NotImplemented_nid_no_patch(caller);
+    return destination;
 }
 
 bool InError(CairoContext* context) {
@@ -254,10 +258,12 @@ void APS5_VABI cairo_set_dash(CairoContext* context, const double* dashes, int n
         return;
     if (numDashes > 0) {
         if (!dashes)
-            NotImplemented_nid_no_patch(__func__);
-        RequireReadable(dashes, static_cast<std::size_t>(numDashes), __func__);
+            GuestFault_nid_no_patch(__func__);
+        const std::vector<double> hostDashes = CopyDashes(dashes, static_cast<std::size_t>(numDashes), __func__);
+        aps5_cairo_set_dash(Backend(context), hostDashes.data(), numDashes, offset);
+        return;
     }
-    aps5_cairo_set_dash(Backend(context), dashes, numDashes, offset);
+    aps5_cairo_set_dash(Backend(context), nullptr, numDashes, offset);
 }
 
 void APS5_VABI cairo_get_dash(CairoContext* context, double* dashes, double* offset) {
