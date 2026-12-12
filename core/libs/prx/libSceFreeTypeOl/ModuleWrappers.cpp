@@ -14,8 +14,11 @@ FREETYPEOL_STUB("KLaWCpRxYWo", sceFreeTypeOlFtaAddModulePsaux)
 FREETYPEOL_STUB("qodr9TJuFds", sceFreeTypeOlFtaAddModulePshinter)
 FREETYPEOL_STUB("Ic8JMhUFe88", sceFreeTypeOlFtaAddModulePsnames)
 FREETYPEOL_STUB("CIrV8Sq2Uic", sceFreeTypeOlFtaAddModuleRaster1)
+FREETYPEOL_STUB("wbyY8kfNfaI", sceFreeTypeOlFtaAddModuleRaster5)
 FREETYPEOL_STUB("eS+4GhL28gs", sceFreeTypeOlFtaAddModuleSfnt)
 FREETYPEOL_STUB("XpA3dnvjl8w", sceFreeTypeOlFtaAddModuleSmooth)
+FREETYPEOL_STUB("NLA7bmDS1jc", sceFreeTypeOlFtaAddModuleSmoothLcd)
+FREETYPEOL_STUB("xcJCXHqBrjE", sceFreeTypeOlFtaAddModuleSmoothLcdv)
 FREETYPEOL_STUB("oKG-LjaBzzs", sceFreeTypeOlFtaAddModuleT1cid)
 FREETYPEOL_STUB("zxsyxyiLthM", sceFreeTypeOlFtaAddModuleTruetype)
 FREETYPEOL_STUB("+v66TBg7tzA", sceFreeTypeOlFtaAddModuleType1)
@@ -30,8 +33,11 @@ FREETYPEOL_STUB("wGGhfabJAbs", sceFreeTypeOlFtaRemoveModulePsaux)
 FREETYPEOL_STUB("KuJkc0qDvOQ", sceFreeTypeOlFtaRemoveModulePshinter)
 FREETYPEOL_STUB("jqMurvieLBk", sceFreeTypeOlFtaRemoveModulePsnames)
 FREETYPEOL_STUB("z9YQIyuTMV4", sceFreeTypeOlFtaRemoveModuleRaster1)
+FREETYPEOL_STUB("SKUldaN3e2A", sceFreeTypeOlFtaRemoveModuleRaster5)
 FREETYPEOL_STUB("50HTRXvbW-k", sceFreeTypeOlFtaRemoveModuleSfnt)
 FREETYPEOL_STUB("M5dtVv0ln5Q", sceFreeTypeOlFtaRemoveModuleSmooth)
+FREETYPEOL_STUB("xtb9fOR6ilA", sceFreeTypeOlFtaRemoveModuleSmoothLcd)
+FREETYPEOL_STUB("6z2P2V2XCiI", sceFreeTypeOlFtaRemoveModuleSmoothLcdv)
 FREETYPEOL_STUB("MJVrwM6aTTk", sceFreeTypeOlFtaRemoveModuleT1cid)
 FREETYPEOL_STUB("EveUtaCYQgk", sceFreeTypeOlFtaRemoveModuleTruetype)
 FREETYPEOL_STUB("B7Sw-iUs7e4", sceFreeTypeOlFtaRemoveModuleType1)
@@ -58,7 +64,10 @@ FREETYPEOL_STUB("xqjAbn8VNGo", sceFreeTypeOlFtaSupportFormatType42)
 FREETYPEOL_STUB("oM0zMNCfXKM", sceFreeTypeOlFtaSupportModules)
 FREETYPEOL_STUB("SDPzjFN7y4E", sceFreeTypeOlFtaSupportHinterAutoFitter)
 FREETYPEOL_STUB("3dTNNBoujn0", sceFreeTypeOlFtaSupportRendererRaster1)
+FREETYPEOL_STUB("Tzm-z36UYKg", sceFreeTypeOlFtaSupportRendererRaster5)
 FREETYPEOL_STUB("b7S96aD8dkE", sceFreeTypeOlFtaSupportRendererSmooth)
+FREETYPEOL_STUB("M94SjXo-UVA", sceFreeTypeOlFtaSupportRendererSmoothLcd)
+FREETYPEOL_STUB("Ns9a-LjOcDw", sceFreeTypeOlFtaSupportRendererSmoothLcdv)
 FREETYPEOL_STUB("oJm1lThZ3iQ", sceFreeTypeOlDoneGlyphSlot)
 FREETYPEOL_STUB("bZYqFlUVPCY", sceFreeTypeOlFtaExportModuleAutofitter)
 FREETYPEOL_STUB("ZhVdSRyrpUI", sceFreeTypeOlFtaExportModuleBdf)
@@ -71,8 +80,11 @@ FREETYPEOL_STUB("4TJ1qJGXAV8", sceFreeTypeOlFtaExportModulePsaux)
 FREETYPEOL_STUB("IewcaRR3F8I", sceFreeTypeOlFtaExportModulePshinter)
 FREETYPEOL_STUB("vuuFugcw5ss", sceFreeTypeOlFtaExportModulePsnames)
 FREETYPEOL_STUB("xaswa+ndZS0", sceFreeTypeOlFtaExportModuleRaster1)
+FREETYPEOL_STUB("6zDeyzjWz-8", sceFreeTypeOlFtaExportModuleRaster5)
 FREETYPEOL_STUB("5-z1quqcDYo", sceFreeTypeOlFtaExportModuleSfnt)
 FREETYPEOL_STUB("VVfxa65sWF0", sceFreeTypeOlFtaExportModuleSmooth)
+FREETYPEOL_STUB("+bRRhPeBqZI", sceFreeTypeOlFtaExportModuleSmoothLcd)
+FREETYPEOL_STUB("q7kTOFaQrW4", sceFreeTypeOlFtaExportModuleSmoothLcdv)
 FREETYPEOL_STUB("aX8PI-h3+dE", sceFreeTypeOlFtaExportModuleT1cid)
 FREETYPEOL_STUB("KIKL0rz6o-A", sceFreeTypeOlFtaExportModuleTruetype)
 FREETYPEOL_STUB("QPh+yb2Y8AQ", sceFreeTypeOlFtaExportModuleType1)
@@ -80,6 +92,7 @@ FREETYPEOL_STUB("u36SHyuWQCA", sceFreeTypeOlFtaExportModuleType42)
 FREETYPEOL_STUB("ZHsmiChQLTk", sceFreeTypeOlFtaExportModuleWinfonts)
 FREETYPEOL_STUB("mCIXittfvrw", sceFreeTypeOlFtaAddModule)
 FREETYPEOL_STUB("LonHHN98tMI", sceFreeTypeOlAddModule)
+FREETYPEOL_STUB("5NYsP564wwY", sceFreeTypeOlGetModuleInterface)
 #undef FREETYPEOL_STUB
 }
 #else
@@ -96,8 +109,11 @@ FREETYPEOL_STUB("LonHHN98tMI", sceFreeTypeOlAddModule)
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace FreeType;
@@ -157,10 +173,112 @@ int SupportModules(void* library, const FT_Module_Class* first, const FT_Module_
     return error != 0 ? error : SupportModule(library, second);
 }
 
+FT_Error RenderSmoothLcd(FT_Renderer renderer, FT_GlyphSlot slot, FT_Render_Mode mode, const FT_Vector* origin) {
+    if (mode != FT_RENDER_MODE_LCD) return FT_Err_Cannot_Render_Glyph;
+    return ft_smooth_renderer_class.render_glyph(renderer, slot, mode, origin);
+}
+
+FT_Error RenderSmoothLcdv(FT_Renderer renderer, FT_GlyphSlot slot, FT_Render_Mode mode, const FT_Vector* origin) {
+    if (mode != FT_RENDER_MODE_LCD_V) return FT_Err_Cannot_Render_Glyph;
+    return ft_smooth_renderer_class.render_glyph(renderer, slot, mode, origin);
+}
+
+const FT_Renderer_Class& Raster5RendererClass() {
+    static const FT_Renderer_Class value = [] {
+        FT_Renderer_Class copy = ft_raster1_renderer_class;
+        copy.root.module_name = "raster5";
+        return copy;
+    }();
+    return value;
+}
+
+FT_Error InitSmoothLcdModule(FT_Module module) {
+    auto* renderer = reinterpret_cast<FT_Renderer>(module);
+    FT_Library library = renderer->root.library;
+    const bool hasSmooth = FT_Get_Module(library, "smooth") != nullptr ||
+                           FT_Get_Module(library, "smooth-lcd") != nullptr ||
+                           FT_Get_Module(library, "smooth-lcdv") != nullptr;
+#ifdef FT_CONFIG_OPTION_SUBPIXEL_RENDERING
+    if (hasSmooth) {
+        FT_LcdFiveTapFilter saved{};
+        std::memcpy(saved, library->lcd_weights, sizeof(saved));
+        const FT_Error error = ft_smooth_renderer_class.root.module_init(module);
+        std::memcpy(library->lcd_weights, saved, sizeof(saved));
+        return error;
+    }
+#else
+    const bool hasCustomGeometry =
+        library->lcd_geometry[0].x != 0 || library->lcd_geometry[0].y != 0 ||
+        library->lcd_geometry[1].x != 0 || library->lcd_geometry[1].y != 0 ||
+        library->lcd_geometry[2].x != 0 || library->lcd_geometry[2].y != 0;
+    if (hasSmooth || hasCustomGeometry) {
+        const FT_Vector saved[3] = {
+            library->lcd_geometry[0],
+            library->lcd_geometry[1],
+            library->lcd_geometry[2],
+        };
+        const FT_Error error = ft_smooth_renderer_class.root.module_init(module);
+        library->lcd_geometry[0] = saved[0];
+        library->lcd_geometry[1] = saved[1];
+        library->lcd_geometry[2] = saved[2];
+        return error;
+    }
+#endif
+    return ft_smooth_renderer_class.root.module_init(module);
+}
+
+const FT_Renderer_Class& SmoothLcdRendererClass() {
+    static const FT_Renderer_Class value = [] {
+        FT_Renderer_Class copy = ft_smooth_renderer_class;
+        copy.root.module_name = "smooth-lcd";
+        copy.root.module_init = InitSmoothLcdModule;
+        copy.render_glyph = RenderSmoothLcd;
+        return copy;
+    }();
+    return value;
+}
+
+const FT_Renderer_Class& SmoothLcdvRendererClass() {
+    static const FT_Renderer_Class value = [] {
+        FT_Renderer_Class copy = ft_smooth_renderer_class;
+        copy.root.module_name = "smooth-lcdv";
+        copy.root.module_init = InitSmoothLcdModule;
+        copy.render_glyph = RenderSmoothLcdv;
+        return copy;
+    }();
+    return value;
+}
+
+std::string CopyGuestCString(const char* source, const char* func) {
+    std::string result;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    std::size_t offset = 0;
+    const int savedErrno = errno;
+    for (;;) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(func);
+        }
+        const auto current = base + offset;
+        const std::size_t toPageEnd = 4096 - (current % 4096);
+        const std::size_t chunk = toPageEnd < 256 ? toPageEnd : 256;
+        char buffer[256];
+        const bool copied = GuestCopyIn_nid_no_patch(buffer, reinterpret_cast<const void*>(current), chunk);
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(func);
+        if (const auto* end = static_cast<const char*>(std::memchr(buffer, '\0', chunk))) {
+            result.append(buffer, static_cast<std::size_t>(end - buffer));
+            return result;
+        }
+        result.append(buffer, chunk);
+        offset += chunk;
+    }
+}
+
 int RemoveModule(void* library, const char* name) {
-    auto* guest = static_cast<GuestLibrary*>(library);
-    const auto host = guest ? guest->host : nullptr;
+    const auto host = ReadGuestHost(library);
     if (!host) return 0x21;
+    auto* guest = static_cast<GuestLibrary*>(library);
     FT_Module module = FT_Get_Module(host, name);
     if (!module) return 0;
     for (const auto& face : guest->faces) {
@@ -280,8 +398,9 @@ const std::vector<ExportedModule>& ExportedModules() {
             ModuleClass(autofit_module_class), ModuleClass(bdf_driver_class), ModuleClass(cff_driver_class),
             ModuleClass(gxv_module_class), ModuleClass(otv_module_class), ModuleClass(pcf_driver_class),
             ModuleClass(pfr_driver_class), ModuleClass(psaux_module_class), ModuleClass(pshinter_module_class),
-            ModuleClass(psnames_module_class), ModuleClass(ft_raster1_renderer_class), ModuleClass(sfnt_module_class),
-            ModuleClass(ft_smooth_renderer_class), ModuleClass(t1cid_driver_class), ModuleClass(tt_driver_class),
+            ModuleClass(psnames_module_class), ModuleClass(ft_raster1_renderer_class), ModuleClass(Raster5RendererClass()),
+            ModuleClass(sfnt_module_class), ModuleClass(ft_smooth_renderer_class), ModuleClass(SmoothLcdRendererClass()),
+            ModuleClass(SmoothLcdvRendererClass()), ModuleClass(t1cid_driver_class), ModuleClass(tt_driver_class),
             ModuleClass(t1_driver_class), ModuleClass(t42_driver_class), ModuleClass(winfnt_driver_class)};
         std::vector<ExportedModule> result;
         result.reserve(std::size(natives));
@@ -356,6 +475,11 @@ void APS5_VABI sceFreeTypeOlFtaAddModuleRaster1_nid_postfix(void* library) {
 }
 APS5_EXPORT("CIrV8Sq2Uic", sceFreeTypeOlFtaAddModuleRaster1_nid_postfix);
 
+void APS5_VABI sceFreeTypeOlFtaAddModuleRaster5_nid_postfix(void* library) {
+    (void)AddModule(library, ModuleClass(Raster5RendererClass()));
+}
+APS5_EXPORT("wbyY8kfNfaI", sceFreeTypeOlFtaAddModuleRaster5_nid_postfix);
+
 void APS5_VABI sceFreeTypeOlFtaAddModuleSfnt_nid_postfix(void* library) {
     (void)AddModule(library, ModuleClass(sfnt_module_class));
 }
@@ -365,6 +489,16 @@ void APS5_VABI sceFreeTypeOlFtaAddModuleSmooth_nid_postfix(void* library) {
     (void)AddModule(library, ModuleClass(ft_smooth_renderer_class));
 }
 APS5_EXPORT("XpA3dnvjl8w", sceFreeTypeOlFtaAddModuleSmooth_nid_postfix);
+
+void APS5_VABI sceFreeTypeOlFtaAddModuleSmoothLcd_nid_postfix(void* library) {
+    (void)AddModule(library, ModuleClass(SmoothLcdRendererClass()));
+}
+APS5_EXPORT("NLA7bmDS1jc", sceFreeTypeOlFtaAddModuleSmoothLcd_nid_postfix);
+
+void APS5_VABI sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_postfix(void* library) {
+    (void)AddModule(library, ModuleClass(SmoothLcdvRendererClass()));
+}
+APS5_EXPORT("xcJCXHqBrjE", sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_postfix);
 
 void APS5_VABI sceFreeTypeOlFtaAddModuleT1cid_nid_postfix(void* library) {
     (void)AddModule(library, ModuleClass(t1cid_driver_class));
@@ -452,6 +586,11 @@ int APS5_VABI sceFreeTypeOlFtaRemoveModuleRaster1_nid_postfix(void* library) {
 }
 APS5_EXPORT("z9YQIyuTMV4", sceFreeTypeOlFtaRemoveModuleRaster1_nid_postfix);
 
+int APS5_VABI sceFreeTypeOlFtaRemoveModuleRaster5_nid_postfix(void* library) {
+    return RemoveModule(library, "raster5");
+}
+APS5_EXPORT("SKUldaN3e2A", sceFreeTypeOlFtaRemoveModuleRaster5_nid_postfix);
+
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleSfnt_nid_postfix(void* library) {
     return RemoveModule(library, "sfnt");
 }
@@ -461,6 +600,16 @@ int APS5_VABI sceFreeTypeOlFtaRemoveModuleSmooth_nid_postfix(void* library) {
     return RemoveModule(library, "smooth");
 }
 APS5_EXPORT("M5dtVv0ln5Q", sceFreeTypeOlFtaRemoveModuleSmooth_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_postfix(void* library) {
+    return RemoveModule(library, "smooth-lcd");
+}
+APS5_EXPORT("xtb9fOR6ilA", sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_postfix(void* library) {
+    return RemoveModule(library, "smooth-lcdv");
+}
+APS5_EXPORT("6z2P2V2XCiI", sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_postfix);
 
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleT1cid_nid_postfix(void* library) {
     return RemoveModule(library, "t1cid");
@@ -625,10 +774,25 @@ int APS5_VABI sceFreeTypeOlFtaSupportRendererRaster1_nid_postfix(void* library) 
 }
 APS5_EXPORT("3dTNNBoujn0", sceFreeTypeOlFtaSupportRendererRaster1_nid_postfix);
 
+int APS5_VABI sceFreeTypeOlFtaSupportRendererRaster5_nid_postfix(void* library) {
+    return SupportModule(library, ModuleClass(Raster5RendererClass()));
+}
+APS5_EXPORT("Tzm-z36UYKg", sceFreeTypeOlFtaSupportRendererRaster5_nid_postfix);
+
 int APS5_VABI sceFreeTypeOlFtaSupportRendererSmooth_nid_postfix(void* library) {
     return SupportModule(library, ModuleClass(ft_smooth_renderer_class));
 }
 APS5_EXPORT("b7S96aD8dkE", sceFreeTypeOlFtaSupportRendererSmooth_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix(void* library) {
+    return SupportModule(library, ModuleClass(SmoothLcdRendererClass()));
+}
+APS5_EXPORT("M94SjXo-UVA", sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix(void* library) {
+    return SupportModule(library, ModuleClass(SmoothLcdvRendererClass()));
+}
+APS5_EXPORT("Ns9a-LjOcDw", sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix);
 
 int APS5_VABI sceFreeTypeOlFtaSupportModules_nid_postfix(void* library) {
     const auto host = ReadGuestHost(library);
@@ -710,6 +874,11 @@ const void* APS5_VABI sceFreeTypeOlFtaExportModuleRaster1_nid_postfix() {
 }
 APS5_EXPORT("xaswa+ndZS0", sceFreeTypeOlFtaExportModuleRaster1_nid_postfix);
 
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleRaster5_nid_postfix() {
+    return ExportModule(ModuleClass(Raster5RendererClass()));
+}
+APS5_EXPORT("6zDeyzjWz-8", sceFreeTypeOlFtaExportModuleRaster5_nid_postfix);
+
 const void* APS5_VABI sceFreeTypeOlFtaExportModuleSfnt_nid_postfix() {
     return ExportModule(ModuleClass(sfnt_module_class));
 }
@@ -719,6 +888,16 @@ const void* APS5_VABI sceFreeTypeOlFtaExportModuleSmooth_nid_postfix() {
     return ExportModule(ModuleClass(ft_smooth_renderer_class));
 }
 APS5_EXPORT("VVfxa65sWF0", sceFreeTypeOlFtaExportModuleSmooth_nid_postfix);
+
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleSmoothLcd_nid_postfix() {
+    return ExportModule(ModuleClass(SmoothLcdRendererClass()));
+}
+APS5_EXPORT("+bRRhPeBqZI", sceFreeTypeOlFtaExportModuleSmoothLcd_nid_postfix);
+
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleSmoothLcdv_nid_postfix() {
+    return ExportModule(ModuleClass(SmoothLcdvRendererClass()));
+}
+APS5_EXPORT("q7kTOFaQrW4", sceFreeTypeOlFtaExportModuleSmoothLcdv_nid_postfix);
 
 const void* APS5_VABI sceFreeTypeOlFtaExportModuleT1cid_nid_postfix() {
     return ExportModule(ModuleClass(t1cid_driver_class));
@@ -754,6 +933,22 @@ int APS5_VABI sceFreeTypeOlAddModule_nid_postfix(void* library, const void* modu
     return AddGuestModule(library, module, __func__);
 }
 APS5_EXPORT("LonHHN98tMI", sceFreeTypeOlAddModule_nid_postfix);
+
+const void* APS5_VABI sceFreeTypeOlGetModuleInterface_nid_no_patch(void* library, const char* modName) {
+    if (!library || !modName) return nullptr;
+    FT_Library host = nullptr;
+    const int savedErrno = errno;
+    const bool aligned = reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) == 0;
+    const bool copied = aligned && GuestCopyIn_nid_no_patch(&host, &static_cast<GuestLibrary*>(library)->host, sizeof(host));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    if (!host) return nullptr;
+    const std::string name = CopyGuestCString(modName, __func__);
+    const void* iface = FT_Get_Module_Interface(host, name.c_str());
+    if (!iface) return nullptr;
+    NotImplemented_nid_no_patch(__func__);
+}
+APS5_EXPORT("5NYsP564wwY", sceFreeTypeOlGetModuleInterface_nid_no_patch);
 
 }
 
