@@ -2102,4 +2102,17 @@ if(BUILD_TESTING)
         set_tests_properties(guest_hub_app_util guest_hub_app_util_ps_subscriptions guest_hub_app_util_installation_status PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHubAppUtil>")
     endif()
+
+    if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
+        add_test_executable(guest_address_sanitizer_slice3_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/GuestAddressSanitizerSlice3.cpp)
+        target_include_directories(guest_address_sanitizer_slice3_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(guest_address_sanitizer_slice3_tests PRIVATE libSceAddressSanitizer libc)
+        configure_windows_unwind(guest_address_sanitizer_slice3_tests)
+        add_test(NAME guest_address_sanitizer_slice3 COMMAND guest_address_sanitizer_slice3_tests)
+        set_tests_properties(guest_address_sanitizer_slice3 PROPERTIES TIMEOUT 20)
+        if(WIN32)
+            set_tests_properties(guest_address_sanitizer_slice3 PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAddressSanitizer>")
+        endif()
+    endif()
 endif()
