@@ -187,6 +187,7 @@ target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/unifiedcache.cpp
     ${ICU_SOURCE_DIR}/common/unistr_case_locale.cpp
     ${ICU_SOURCE_DIR}/common/unistr_cnv.cpp
+    ${ICU_SOURCE_DIR}/common/unistr_props.cpp
     ${ICU_SOURCE_DIR}/common/unistr_titlecase_brkiter.cpp
     ${ICU_SOURCE_DIR}/common/uset.cpp
     ${ICU_SOURCE_DIR}/common/usetiter.cpp
@@ -226,6 +227,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/calendar.cpp
     ${ICU_SOURCE_DIR}/i18n/cecal.cpp
     ${ICU_SOURCE_DIR}/i18n/chnsecal.cpp
+    ${ICU_SOURCE_DIR}/i18n/choicfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/compactdecimalformat.cpp
     ${ICU_SOURCE_DIR}/i18n/coptccal.cpp
     ${ICU_SOURCE_DIR}/i18n/curramt.cpp
@@ -233,6 +235,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/currpinf.cpp
     ${ICU_SOURCE_DIR}/i18n/currunit.cpp
     ${ICU_SOURCE_DIR}/i18n/dangical.cpp
+    ${ICU_SOURCE_DIR}/i18n/datefmt.cpp
     ${ICU_SOURCE_DIR}/i18n/dayperiodrules.cpp
     ${ICU_SOURCE_DIR}/i18n/dcfmtsym.cpp
     ${ICU_SOURCE_DIR}/i18n/decContext.cpp
@@ -247,6 +250,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/double-conversion-string-to-double.cpp
     ${ICU_SOURCE_DIR}/i18n/double-conversion-strtod.cpp
     ${ICU_SOURCE_DIR}/i18n/dtfmtsym.cpp
+    ${ICU_SOURCE_DIR}/i18n/dtptngen.cpp
     ${ICU_SOURCE_DIR}/i18n/dtrule.cpp
     ${ICU_SOURCE_DIR}/i18n/erarules.cpp
     ${ICU_SOURCE_DIR}/i18n/ethpccal.cpp
@@ -268,6 +272,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/measunit.cpp
     ${ICU_SOURCE_DIR}/i18n/measunit_extra.cpp
     ${ICU_SOURCE_DIR}/i18n/measure.cpp
+    ${ICU_SOURCE_DIR}/i18n/msgfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/nfrule.cpp
     ${ICU_SOURCE_DIR}/i18n/nfsubs.cpp
     ${ICU_SOURCE_DIR}/i18n/nfrs.cpp
@@ -320,9 +325,13 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/rbtz.cpp
     ${ICU_SOURCE_DIR}/i18n/region.cpp
     ${ICU_SOURCE_DIR}/i18n/reldatefmt.cpp
+    ${ICU_SOURCE_DIR}/i18n/reldtfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/scientificnumberformatter.cpp
+    ${ICU_SOURCE_DIR}/i18n/selfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/sharedbreakiterator.cpp
     ${ICU_SOURCE_DIR}/i18n/simpletz.cpp
+    ${ICU_SOURCE_DIR}/i18n/smpdtfmt.cpp
+    ${ICU_SOURCE_DIR}/i18n/smpdtfst.cpp
     ${ICU_SOURCE_DIR}/i18n/standardplural.cpp
     ${ICU_SOURCE_DIR}/i18n/string_segment.cpp
     ${ICU_SOURCE_DIR}/i18n/taiwncal.cpp
@@ -334,14 +343,17 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/tzrule.cpp
     ${ICU_SOURCE_DIR}/i18n/tztrans.cpp
     ${ICU_SOURCE_DIR}/i18n/ucal.cpp
+    ${ICU_SOURCE_DIR}/i18n/udat.cpp
     ${ICU_SOURCE_DIR}/i18n/ulistformatter.cpp
     ${ICU_SOURCE_DIR}/i18n/ufieldpositer.cpp
+    ${ICU_SOURCE_DIR}/i18n/umsg.cpp
     ${ICU_SOURCE_DIR}/i18n/units_complexconverter.cpp
     ${ICU_SOURCE_DIR}/i18n/units_converter.cpp
     ${ICU_SOURCE_DIR}/i18n/units_data.cpp
     ${ICU_SOURCE_DIR}/i18n/units_router.cpp
     ${ICU_SOURCE_DIR}/i18n/unum.cpp
     ${ICU_SOURCE_DIR}/i18n/unumsys.cpp
+    ${ICU_SOURCE_DIR}/i18n/utmscale.cpp
     ${ICU_SOURCE_DIR}/i18n/vtzone.cpp
     ${ICU_SOURCE_DIR}/i18n/zonemeta.cpp
     ${ICU_SOURCE_DIR}/i18n/fpositer.cpp
@@ -354,5 +366,5 @@ set_source_files_properties(
     ${ICU_SOURCE_DIR}/i18n/rbnf.cpp
     PROPERTIES COMPILE_DEFINITIONS UCONFIG_NO_COLLATION=1)
 if(WIN32)
-    target_sources(icu_i18n PRIVATE ${ICU_SOURCE_DIR}/i18n/winnmfmt.cpp ${ICU_SOURCE_DIR}/i18n/wintzimpl.cpp)
+    target_sources(icu_i18n PRIVATE ${ICU_SOURCE_DIR}/i18n/windtfmt.cpp ${ICU_SOURCE_DIR}/i18n/winnmfmt.cpp ${ICU_SOURCE_DIR}/i18n/wintzimpl.cpp)
 endif()

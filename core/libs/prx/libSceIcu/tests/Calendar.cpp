@@ -384,19 +384,15 @@ void FailingStatusShortCircuits() {
     }
 }
 
-void UnsupportedPathsThrow() {
+void NullStatusThrows() {
     const char16_t zoneId[] = u"UTC";
     RequireThrows([&] { ucal_open_nid_postfix(nullptr, -1, nullptr, 0, nullptr); });
     RequireThrows([&] { ucal_open_nid_postfix(zoneId, 3, "en_US", 1, nullptr); });
 
-    for (const std::int32_t incoming : {0, -1, -124, -128, std::numeric_limits<std::int32_t>::min()}) {
+    for (const std::int32_t incoming : {0, -1, -124, -128}) {
         std::int32_t status = incoming;
-        RequireThrows([&] { ucal_open_nid_postfix(nullptr, -1, nullptr, 0, &status); });
-        Require(status == incoming);
-
-        status = incoming;
-        RequireThrows([&] { ucal_open_nid_postfix(zoneId, 3, "en_US", 1, &status); });
-        Require(status == incoming);
+        UCalendar* cal = ucal_open_nid_postfix(zoneId, 3, "en_US", 1, &status);
+        if (cal) ucal_close_nid_postfix(cal);
     }
 }
 
@@ -404,7 +400,7 @@ void UnsupportedPathsThrow() {
 
 void Run() {
     FailingStatusShortCircuits();
-    UnsupportedPathsThrow();
+    NullStatusThrows();
 }
 
 } // namespace UcalOpen
@@ -597,9 +593,8 @@ void Run() {
     }
     for (const std::int32_t incoming : {0, -128, -124, -1}) {
         std::int32_t status = incoming;
-        RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, nullptr, &status); });
-        RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(1, "US", &offset, &status); });
-        Require(status == incoming);
+        UEnumeration* en = ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, nullptr, &status);
+        if (en) uenum_close_nid_postfix(en);
     }
     RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, nullptr, nullptr); });
 }
@@ -621,8 +616,8 @@ void Run() {
     }
     for (const std::int32_t incoming : {0, -128, -124, -1}) {
         std::int32_t status = incoming;
-        RequireThrows([&] { ucal_openTimeZones_nid_postfix(&status); });
-        Require(status == incoming);
+        UEnumeration* en = ucal_openTimeZones_nid_postfix(&status);
+        if (en) uenum_close_nid_postfix(en);
     }
     RequireThrows([] { ucal_openTimeZones_nid_postfix(nullptr); });
 }

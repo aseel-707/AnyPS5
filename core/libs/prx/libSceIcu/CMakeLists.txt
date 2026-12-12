@@ -1001,9 +1001,11 @@ endif()
 
 set(ICU_RECOVERED_SOURCES
     Calendar.cpp
+    CalendarBackend.cpp
     Collator.cpp
     DataMemoryClose.cpp
     DateFormat.cpp
+    DateFormatBackend.cpp
     DateIntervalFormat.cpp
     DateTimePatternGenerator.cpp
     FieldPositionIterator.cpp
@@ -1015,6 +1017,7 @@ set(ICU_RECOVERED_SOURCES
     NumberFormat.cpp
     NumberFormatBackend.cpp
     NumberFormatter.cpp
+    NumberFormatterBackend.cpp
     NumberingSystem.cpp
     PluralRules.cpp
     PluralRulesBackend.cpp
@@ -1060,6 +1063,26 @@ if(BUILD_TESTING)
         set_tests_properties(guest_icu_recovered_signatures PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
+    add_test_executable(guest_icu_calendar_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CalendarBehavior.cpp)
+    target_include_directories(guest_icu_calendar_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_calendar_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_calendar_behavior_tests)
+    add_test(NAME guest_icu_calendar_behavior COMMAND guest_icu_calendar_behavior_tests)
+    set_tests_properties(guest_icu_calendar_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_calendar_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_date_format_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/DateFormatBehavior.cpp)
+    target_include_directories(guest_icu_date_format_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_date_format_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_date_format_behavior_tests)
+    add_test(NAME guest_icu_date_format_behavior COMMAND guest_icu_date_format_behavior_tests)
+    set_tests_properties(guest_icu_date_format_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_date_format_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
     add_test_executable(guest_icu_number_format_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NumberFormatBehavior.cpp)
     target_include_directories(guest_icu_number_format_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_number_format_behavior_tests PRIVATE libSceIcu icu_common)
@@ -1068,6 +1091,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_number_format_behavior PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_number_format_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_number_formatter_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NumberFormatterBehavior.cpp)
+    target_include_directories(guest_icu_number_formatter_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_number_formatter_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_number_formatter_behavior_tests)
+    add_test(NAME guest_icu_number_formatter_behavior COMMAND guest_icu_number_formatter_behavior_tests)
+    set_tests_properties(guest_icu_number_formatter_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_number_formatter_behavior PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_relative_date_time_formatter_behavior_tests
