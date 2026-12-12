@@ -573,17 +573,19 @@ void LoadState(Context& context) {
     if (error) throw std::filesystem::filesystem_error("sceNpTrophy: cannot check the unlock state", context.state, error);
     if (!exists) return;
     if (!std::filesystem::is_regular_file(context.state, error)) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
-    std::ifstream file(context.state);
-    if (!file) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
-    for (;;) {
-        file >> std::ws;
-        if (file.bad()) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
-        if (file.eof()) break;
-        int id = 0;
-        if (!(file >> id)) throw std::runtime_error("sceNpTrophy: malformed unlock state " + context.state.string());
-        if (IsValidTrophyId(context, id) && !IsUnlocked(context.unlockedFlags, id)) {
-            context.unlockedFlags.bits[id >> 5] |= 1u << (id & 31);
-            ++context.unlockedCount;
+    {
+        std::ifstream file(context.state);
+        if (!file) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
+        for (;;) {
+            file >> std::ws;
+            if (file.bad()) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
+            if (file.eof()) break;
+            int id = 0;
+            if (!(file >> id)) throw std::runtime_error("sceNpTrophy: malformed unlock state " + context.state.string());
+            if (IsValidTrophyId(context, id) && !IsUnlocked(context.unlockedFlags, id)) {
+                context.unlockedFlags.bits[id >> 5] |= 1u << (id & 31);
+                ++context.unlockedCount;
+            }
         }
     }
     if (context.hasConf) {
