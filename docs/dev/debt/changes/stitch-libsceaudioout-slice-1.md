@@ -1,13 +1,6 @@
 # libSceAudioOut
 
 ## remove [sceAudioOutOpenEx]
-## remove [sceAudioOutDeviceIdOpen]
-## remove [sceAudioOutPtOpen]
-## remove [sceAudioOutPtClose]
-## remove [sceAudioOutPtGetLastOutputTime]
-## remove [sceAudioOutExPtOpen]
-## remove [sceAudioOutExPtClose]
-## remove [sceAudioOutExPtGetLastOutputTime]
 ## remove [sceAudioOutExGetLastOutputTime]
 ## remove [sceAudioOutExConfigureOutputMode]
 ## remove [sceAudioOutExSystemInfoIsSupportedAudioOutExMode]
@@ -38,7 +31,7 @@
 
 ## add Functional
 
-- [sceAudioOutOpenEx, sceAudioOutDeviceIdOpen, sceAudioOutPt* and sceAudioOutExPt*](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - `sceAudioOutOpenEx`, `sceAudioOutDeviceIdOpen` and `sceAudioOutPtOpen` forward to `sceAudioOutOpen` after validating parameters; `sceAudioOutExPtOpen` forwards to `sceAudioOutExOpen`. `sceAudioOutPtClose`/`sceAudioOutExPtClose` close matching ports and `*GetLastOutputTime` (including `sceAudioOutExGetLastOutputTime` and `sceAudioOutSysGetLastOutputTime`) report the port's last output timestamp via checked guest writes preserving `errno`. Device-ID routing and console-specific passthrough semantics are unmeasured. Closes when: measured on a PS5.
+- [sceAudioOutOpenEx, sceAudioOutExGetLastOutputTime and sceAudioOutSysGetLastOutputTime](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - `sceAudioOutOpenEx` forwards to `sceAudioOutOpen`. `sceAudioOutExGetLastOutputTime` and `sceAudioOutSysGetLastOutputTime` report the matching Ex or Sys port's last output timestamp via checked guest writes preserving `errno`. Any console-specific `sceAudioOutOpenEx` differences from `sceAudioOutOpen` and unmapped-pointer error codes are unmeasured. Closes when: measured on a PS5.
 
 - [sceAudioOutEx* and sceAudioOutSys* info/mode queries](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - `sceAudioOutExConfigureOutputMode`, `sceAudioOutExGetSystemInfo`, `sceAudioOutExGetOutputInfo`, `sceAudioOutExSystemInfoIsSupportedAudioOutExMode`, `sceAudioOutSysConfigureOutputMode`, `sceAudioOutSysGetMonitorInfo`, `sceAudioOutSysHdmiMonitorInfoIsSupportedAudioOutMode`, `sceAudioOutSysGetSystemInfo` and `sceAudioOutSysGetOutputInfo` track the configured Ex/Sys mode and target and expose host-side mode support masks (`0x61F` for Ex, bit 5 for Sys TrueHD MAT) with checked guest memory access preserving `errno`. Struct layouts and hardware EDID/HDMI descriptors are unmeasured. Closes when: measured on a PS5.
 

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 static void Require(bool value, const char* message) {
@@ -35,7 +36,7 @@ constexpr int kErrAo2InvalidHandle = static_cast<int>(0x80260503);
 constexpr int kErrAo2Control = static_cast<int>(0x80268009);
 constexpr int kErrAo2InvalidPointer = static_cast<int>(0x8026800C);
 
-void TestOpenExAndDeviceIdOpen() {
+void TestOpenEx() {
     Require(sceAudioOutOpenEx(0xFF, 0, 0, 0, 48000, 1) == kErrInvalidSize, "OpenEx rejects length 0");
     Require(sceAudioOutOpenEx(0xFF, 0, 0, 256, 0, 1) == kErrInvalidSampleFreq, "OpenEx rejects freq 0");
     Require(sceAudioOutOpenEx(0xFF, 0, 0, 256, 48000, 99) == kErrInvalidFormat, "OpenEx rejects invalid format");
@@ -46,49 +47,19 @@ void TestOpenExAndDeviceIdOpen() {
     Require(sceAudioOutGetPortState(hEx, &state) == 0, "GetPortState succeeds on OpenEx handle");
     Require(state.channel == 2, "OpenEx stereo port reports 2 channels");
     Require(sceAudioOutClose(hEx) == 0, "Close succeeds on OpenEx handle");
-
-    Require(sceAudioOutDeviceIdOpen(0, -1, 0, 256, 48000, 1) == kErrInvalidPortType, "DeviceIdOpen rejects negative type");
-    Require(sceAudioOutDeviceIdOpen(0, 0, 0, 0, 48000, 1) == kErrInvalidSize, "DeviceIdOpen rejects length 0");
-    Require(sceAudioOutDeviceIdOpen(0, 0, 0, 256, 0, 1) == kErrInvalidSampleFreq, "DeviceIdOpen rejects freq 0");
-    Require(sceAudioOutDeviceIdOpen(0, 0, 0, 256, -48000, 1) == kErrInvalidSampleFreq, "DeviceIdOpen rejects negative freq");
-    Require(sceAudioOutDeviceIdOpen(0, 0, 0, 256, 48000, 99) == kErrInvalidFormat, "DeviceIdOpen rejects invalid format");
-
-    const int hDev = sceAudioOutDeviceIdOpen(0x12345678ULL, 0, 0, 256, 48000, 1);
-    Require(hDev > 0, "DeviceIdOpen opens a valid port");
-    Require(sceAudioOutClose(hDev) == 0, "Close succeeds on DeviceIdOpen handle");
 }
 
-void TestPtAndExPtAndTimestamps() {
-    Require(sceAudioOutPtOpen(0xFF, -1, 0, 256, 48000, 1) == kErrInvalidPortType, "PtOpen rejects negative type");
-    const int hPt = sceAudioOutPtOpen(0xFF, 0, 0, 256, 48000, 1);
-    Require(hPt > 0, "PtOpen succeeds");
-
+void TestExAndSysTimestamps() {
     std::vector<std::int16_t> silence(256 * 2, 0);
-    Require(sceAudioOutOutput(hPt, silence.data()) >= 0, "Output succeeds on Pt port");
-
-    std::uint64_t tsPt = 0;
-    Require(sceAudioOutPtGetLastOutputTime(hPt, nullptr) == kErrInvalidPointer, "PtGetLastOutputTime rejects null");
-    errno = 71;
-    Require(sceAudioOutPtGetLastOutputTime(hPt, reinterpret_cast<std::uint64_t*>(0x10)) == kErrInvalidPointer, "PtGetLastOutputTime rejects unwritable ptr");
-    Require(errno == 71, "PtGetLastOutputTime preserves errno");
-    Require(sceAudioOutPtGetLastOutputTime(hPt, &tsPt) == 0, "PtGetLastOutputTime succeeds");
-    Require(tsPt > 0, "PtGetLastOutputTime reports non-zero timestamp after output");
-    Require(sceAudioOutPtClose(hPt) == 0, "PtClose succeeds");
-    Require(sceAudioOutPtClose(hPt) == kErrInvalidPort, "PtClose rejects already-closed handle");
-
-    Require(sceAudioOutExPtOpen(0xFF, 11) == kErrExMode, "ExPtOpen rejects invalid mode");
-    const int hExPt = sceAudioOutExPtOpen(0xFF, 1);
-    Require(hExPt > 0, "ExPtOpen succeeds for valid mode");
-    Require(sceAudioOutOutput(hExPt, silence.data()) >= 0, "Output succeeds on ExPt port");
-
-    std::uint64_t tsExPt = 0;
-    Require(sceAudioOutExPtGetLastOutputTime(hExPt, &tsExPt) == 0, "ExPtGetLastOutputTime succeeds");
-    Require(tsExPt > 0, "ExPtGetLastOutputTime reports non-zero timestamp");
 
     const int hEx = sceAudioOutExOpen(0xFF, 1);
     Require(hEx > 0, "ExOpen succeeds");
     Require(sceAudioOutOutput(hEx, silence.data()) >= 0, "Output succeeds on Ex port");
     std::uint64_t tsEx = 0;
+    Require(sceAudioOutExGetLastOutputTime(hEx, nullptr) == kErrInvalidPointer, "ExGetLastOutputTime rejects null");
+    errno = 71;
+    Require(sceAudioOutExGetLastOutputTime(hEx, reinterpret_cast<std::uint64_t*>(0x10)) == kErrInvalidPointer, "ExGetLastOutputTime rejects unwritable ptr");
+    Require(errno == 71, "ExGetLastOutputTime preserves errno");
     Require(sceAudioOutExGetLastOutputTime(hEx, &tsEx) == 0, "ExGetLastOutputTime succeeds on Ex port");
     Require(tsEx > 0, "ExGetLastOutputTime reports non-zero timestamp");
     Require(sceAudioOutExClose(hEx) == 0, "ExClose succeeds");
@@ -96,11 +67,8 @@ void TestPtAndExPtAndTimestamps() {
     const int hMain = sceAudioOutOpen(0xFF, 0, 0, 256, 48000, 1);
     Require(hMain > 0, "Open main port succeeds");
     Require(sceAudioOutExGetLastOutputTime(hMain, &tsEx) == kErrInvalidPort, "ExGetLastOutputTime rejects non-Ex port");
-    Require(sceAudioOutExPtClose(hMain) == kErrInvalidPort, "ExPtClose rejects non-Ex port");
     Require(sceAudioOutSysGetLastOutputTime(hMain, &tsEx) == kErrInvalidPort, "SysGetLastOutputTime rejects non-Sys port");
     Require(sceAudioOutClose(hMain) == 0, "Close main port succeeds");
-
-    Require(sceAudioOutExPtClose(hExPt) == 0, "ExPtClose succeeds");
 
     const int hSys = sceAudioOutSysOpen(0xFF, 5);
     Require(hSys > 0, "SysOpen succeeds for mode 5");
@@ -219,6 +187,15 @@ void TestVolumeMuteStatusAndPid() {
     Require(sceAudioOutSetVolumeDown(-1) == kErrInvalidParam, "SetVolumeDown rejects negative");
     Require(sceAudioOutSetVolumeDown(2) == kErrInvalidParam, "SetVolumeDown rejects > 1");
     Require(sceAudioOutSetVolumeDown(1) == 0, "SetVolumeDown accepts 1");
+
+    const int hBgm = sceAudioOutOpen(0xFF, 1, 0, 256, 48000, 1);
+    Require(hBgm > 0, "Open BGM port succeeds");
+    int maxVolumes[2] = {std::numeric_limits<int>::max(), std::numeric_limits<int>::min()};
+    Require(sceAudioOutSetVolume(hBgm, 0x3, maxVolumes) == 0, "SetVolume accepts extreme gains on BGM port");
+    std::vector<std::int16_t> extremeBuf(256 * 2, std::numeric_limits<std::int16_t>::max());
+    Require(sceAudioOutOutput(hBgm, extremeBuf.data()) >= 0, "Output succeeds on BGM port with extreme volume and volumeDown");
+    Require(sceAudioOutClose(hBgm) == 0, "Close BGM port succeeds");
+
     Require(sceAudioOutSetVolumeDown(0) == 0, "SetVolumeDown resets to 0");
 
     std::vector<std::int16_t> mainBuf(256 * 2, 0);
@@ -382,8 +359,8 @@ int main() {
     TestAudioOut2BeforeInit();
     Require(sceAudioOut2Initialize() == 0, "sceAudioOut2Initialize succeeds");
     Require(sceAudioOutInit() == 0, "sceAudioOutInit succeeds");
-    TestOpenExAndDeviceIdOpen();
-    TestPtAndExPtAndTimestamps();
+    TestOpenEx();
+    TestExAndSysTimestamps();
     TestExAndSysInfoAndModes();
     TestVolumeMuteStatusAndPid();
     TestAudioOut2Slice1();

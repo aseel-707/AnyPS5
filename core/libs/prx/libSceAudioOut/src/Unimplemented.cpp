@@ -26,6 +26,36 @@ int APS5_VABI sceAudioOutGetSimulatedHandleStatusInfo(void) {
     return static_cast<int>(0x809B00FF);
 }
 
+int APS5_VABI sceAudioOutPtOpen(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceAudioOutPtClose(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceAudioOutPtGetLastOutputTime(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceAudioOutExPtOpen(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceAudioOutExPtClose(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceAudioOutExPtGetLastOutputTime(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceAudioOutGetInfoOpenNum(void) {
     return 0;
 }

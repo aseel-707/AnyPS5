@@ -41,8 +41,6 @@ static constexpr int PORT_TYPE_PERSONAL = 3;
 static constexpr int PORT_TYPE_PADSPK = 4;
 static constexpr int PORT_TYPE_EX = 6;
 static constexpr int PORT_TYPE_SYS = 7;
-static constexpr int PORT_TYPE_PT = 8;
-static constexpr int PORT_TYPE_EX_PT = 9;
 static constexpr int PORT_TYPE_VIBRATION = 10;
 static constexpr int PORT_TYPE_AUDIO3D = 126;
 static constexpr int PORT_TYPE_AUX = 127;
@@ -139,7 +137,6 @@ struct Port {
     int volume[8] = {};
     int mixLevel = DEFAULT_VOLUME;
     int padSpkVolume = DEFAULT_PADSPK_VOLUME;
-    std::uint64_t deviceId = 0;
     std::uint64_t lastDataOutputTime = 0;
     std::uint64_t virtualQueueEnd = 0;
     std::uint64_t nextDeviceRetry = 0;
@@ -428,14 +425,17 @@ static const void* prepareBuffer(const Port& port, const void* data, std::vector
     } else {
         auto* dst = reinterpret_cast<std::int16_t*>(buf.data());
         const auto* src = static_cast<const std::int16_t*>(data);
+        const std::int64_t baseDenom = static_cast<std::int64_t>(DEFAULT_VOLUME) * DEFAULT_VOLUME;
         const std::int64_t padNum = port.type == PORT_TYPE_PADSPK ? port.padSpkVolume : DEFAULT_PADSPK_VOLUME;
-        const std::int64_t downDen = volumeDown ? 2 : 1;
-        const std::int64_t denom = static_cast<std::int64_t>(DEFAULT_VOLUME) * DEFAULT_VOLUME * DEFAULT_PADSPK_VOLUME * downDen;
+        const std::int64_t extraDenom = static_cast<std::int64_t>(DEFAULT_PADSPK_VOLUME) * (volumeDown ? 2 : 1);
         for (std::uint32_t fr = 0; fr < frames; fr++) {
             for (std::uint32_t c = 0; c < ch; c++) {
                 const auto srcCh = isStd ? STD_8CH_MAP[c] : c;
                 std::int64_t s = static_cast<std::int64_t>(src[fr * ch + srcCh]) *
-                    port.volume[c] * port.mixLevel * padNum / denom;
+                    port.volume[c] * port.mixLevel / baseDenom;
+                if (padNum != extraDenom) {
+                    s = s * padNum / extraDenom;
+                }
                 s = std::clamp(s,
                     static_cast<std::int64_t>(std::numeric_limits<std::int16_t>::min()),
                     static_cast<std::int64_t>(std::numeric_limits<std::int16_t>::max()));
@@ -587,20 +587,6 @@ static int missingPortError(int handle) {
     return handle > 0 && handle <= PORTS_MAX && g_closedMainHandles[handle - 1] ? -2144993279 : -2144993277;
 }
 
-static bool parseFormat(std::uint32_t param, Format& format) {
-    switch (param & FORMAT_MASK) {
-        case 0: format = Format::S16Mono; return true;
-        case 1: format = Format::S16Stereo; return true;
-        case 2: format = Format::S16_8Ch; return true;
-        case 3: format = Format::F32Mono; return true;
-        case 4: format = Format::F32Stereo; return true;
-        case 5: format = Format::F32_8Ch; return true;
-        case 6: format = Format::S16_8ChStd; return true;
-        case 7: format = Format::F32_8ChStd; return true;
-        default: return false;
-    }
-}
-
 static bool copyOutGuest(void* destination, const void* source, std::size_t size) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(destination, source, size);
@@ -632,18 +618,7 @@ static int getTypedLastOutputTime(int handle, int expectedType, std::uint64_t* o
     return copyOutGuest(outputTime, &time, sizeof(time)) ? 0 : -2144993276;
 }
 
-static int closeTypedPort(int handle, int expectedType) {
-    if (handle <= 0 || handle > PORTS_MAX) return -2144993277;
-    std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::lock_guard<std::mutex> lock(Ports().mutex);
-    Port* port = getPort(handle);
-    if (port == nullptr || port->type != expectedType) return -2144993277;
-    closeDevice(*port);
-    *port = Port{};
-    return 0;
-}
-
-static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format format, std::uint64_t deviceId = 0) {
+static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format format) {
     std::lock_guard<std::mutex> lock(Ports().mutex);
     for (int i = 0; i < PORTS_MAX; i++) {
         if (!Ports().ports[i].used) {
@@ -656,7 +631,6 @@ static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format 
             port.freq = freq;
             port.format = format;
             port.channels = channelsForFormat(format);
-            port.deviceId = deviceId;
             port.padSpkVolume = DEFAULT_PADSPK_VOLUME;
             port.lastDataOutputTime = 0;
             port.hostGain = HostGainRamp(freq / 100, HostVolumeGain_nid_no_patch());
@@ -673,7 +647,7 @@ static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format 
             for (int c = 0; c < port.channels; c++) {
                 port.volume[c] = DEFAULT_VOLUME;
             }
-            if (type != PORT_TYPE_VIBRATION && type != PORT_TYPE_EX && type != PORT_TYPE_SYS && type != PORT_TYPE_PT && type != PORT_TYPE_EX_PT) {
+            if (type != PORT_TYPE_VIBRATION && type != PORT_TYPE_EX && type != PORT_TYPE_SYS) {
                 if (!openDevice(port)) port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
             }
             if (traceEnabled()) std::fprintf(stderr, "[audioout] port %d: type %d, %u samples at %u Hz, format %d, device %u\n", i + 1, type, len, freq, static_cast<int>(format), static_cast<unsigned>(port.device));
@@ -952,52 +926,18 @@ int APS5_VABI sceAudioOutGetPortState(int handle, AudioOutPortState* state) {
 }
 
 int APS5_VABI sceAudioOutDeviceIdOpen(std::uint64_t deviceId, std::int32_t type, std::int32_t index, std::uint32_t length, std::int32_t frequency, std::uint32_t parameter) {
+    (void)deviceId;
+    (void)type;
     (void)index;
-    if (!portTypeValid(type)) return -2144993270;
-    if (length == 0) return -2144993274;
-    if (frequency <= 0) return -2144993272;
-    Format format = Format::Unknown;
-    if (!parseFormat(parameter, format)) return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT;
-    if (type == PORT_TYPE_VIBRATION && channelsForFormat(format) > 2) throw std::runtime_error("sceAudioOutDeviceIdOpen: vibration layouts above stereo are not implemented");
-    return allocatePort(type, length, static_cast<std::uint32_t>(frequency), format, deviceId);
+    (void)length;
+    (void)frequency;
+    (void)parameter;
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOutOpenEx(int userId, int type, int index, std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
     return sceAudioOutOpen(userId, type, index, len, freq, param);
-}
-
-int APS5_VABI sceAudioOutPtOpen(int userId, int type, int index, std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
-    (void)userId;
-    (void)index;
-    if (type < 0) return -2144993270;
-    if (len == 0) return -2144993274;
-    if (freq == 0) return -2144993272;
-    Format format = Format::Unknown;
-    if (!parseFormat(param, format)) return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT;
-    return allocatePort(PORT_TYPE_PT, len, freq, format);
-}
-
-int APS5_VABI sceAudioOutPtClose(int handle) {
-    return closeTypedPort(handle, PORT_TYPE_PT);
-}
-
-int APS5_VABI sceAudioOutPtGetLastOutputTime(int handle, std::uint64_t* outputTime) {
-    return getTypedLastOutputTime(handle, PORT_TYPE_PT, outputTime);
-}
-
-int APS5_VABI sceAudioOutExPtOpen(int userId, std::uint32_t mode) {
-    (void)userId;
-    if (mode > EX_OPEN_MODE_MAX || ((EX_OPEN_MODES >> mode) & 1) == 0) return ERROR_EX_INVALID_MODE;
-    const bool highRate = mode == 3 || mode == 4 || mode == 10;
-    return allocatePort(PORT_TYPE_EX_PT, highRate ? 1024 : 256, highRate ? 192000 : 48000, Format::S16Stereo);
-}
-
-int APS5_VABI sceAudioOutExPtClose(int handle) {
-    return closeTypedPort(handle, PORT_TYPE_EX_PT);
-}
-
-int APS5_VABI sceAudioOutExPtGetLastOutputTime(int handle, std::uint64_t* outputTime) {
-    return getTypedLastOutputTime(handle, PORT_TYPE_EX_PT, outputTime);
 }
 
 int APS5_VABI sceAudioOutExGetLastOutputTime(int handle, std::uint64_t* outputTime) {
