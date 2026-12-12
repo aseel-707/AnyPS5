@@ -16,6 +16,7 @@
 #include <cstring>
 #include <atomic>
 #include <mutex>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -223,6 +224,7 @@ std::uint32_t nextIdMapperRequest = 1;
 std::vector<int> idMapperRequests;
 constexpr std::size_t NP_MANAGER_INT_REQUEST_SLOTS = 64;
 constexpr std::size_t NP_MANAGER_INT_HEADER_LIMIT = 0x2000;
+constexpr std::size_t NP_MANAGER_INT_MAX_HEADERS = 64;
 
 struct ManagerIntRequestEntry {
     int id = 0;
@@ -1023,7 +1025,12 @@ int APS5_VABI sceNpManagerIntSetRequestHeader(int reqId, const char* name, const
             return 0;
         }
     }
-    entry->headers.emplace_back(std::move(copiedName), std::move(copiedValue));
+    if (entry->headers.size() >= NP_MANAGER_INT_MAX_HEADERS) return SCE_NP_ERROR_OUT_OF_MEMORY;
+    try {
+        entry->headers.emplace_back(std::move(copiedName), std::move(copiedValue));
+    } catch (const std::bad_alloc&) {
+        return SCE_NP_ERROR_OUT_OF_MEMORY;
+    }
     return 0;
 }
 int APS5_VABI sceNpManagerIntSetPlusMemberTypeNB(int userId, std::uint32_t memberType) {

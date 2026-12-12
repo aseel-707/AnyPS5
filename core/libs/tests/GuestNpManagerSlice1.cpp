@@ -125,6 +125,13 @@ void CheckManagerIntRequestConfig() {
     Require(sceNpManagerIntSetRequestHeader(reqId, "X-Test", "two") == 0, "SetRequestHeader updates existing header");
     Require(sceNpManagerIntSetRequestHeader(reqId, "X-Empty", "") == 0, "SetRequestHeader accepts empty value");
 
+    for (int i = 2; i < 64; ++i) {
+        const std::string headerName = "X-Cap-" + std::to_string(i);
+        Require(sceNpManagerIntSetRequestHeader(reqId, headerName.c_str(), "v") == 0, "SetRequestHeader accepts headers up to cap");
+    }
+    Require(sceNpManagerIntSetRequestHeader(reqId, "X-Cap-Overflow", "v") == OutOfMemory, "SetRequestHeader rejects new header beyond cap");
+    Require(sceNpManagerIntSetRequestHeader(reqId, "X-Test", "three") == 0, "SetRequestHeader still updates existing header at cap");
+
     Require(sceNpManagerIntDeleteRequest(reqId) == 0, "DeleteRequest deletes live request");
     Require(sceNpManagerIntSetTimeout(reqId, 1, 1000000, 10000000, 10000000, 10000000) == RequestNotFound, "SetTimeout rejects deleted request");
     Require(sceNpManagerIntSetRequestHeader(reqId, "X-Test", "1") == RequestNotFound, "SetRequestHeader rejects deleted request");
