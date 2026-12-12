@@ -59,8 +59,10 @@ static void Junction(const std::filesystem::path& link, const std::filesystem::p
 }
 
 static void OutsideApp0() {
-    const auto root = std::filesystem::absolute("anyps5-directory-links-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto dirName = "anyps5-directory-links-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::absolute(dirName);
+    const auto guestRoot = "/" + dirName;
     Require(std::filesystem::create_directory(root));
     Require(std::filesystem::create_directory(root / "directory"));
     { std::ofstream file(root / "regular"); file << "data"; }
@@ -79,7 +81,7 @@ static void OutsideApp0() {
         Require(GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
         std::fprintf(stderr, "Symbolic-link cases require Windows developer mode or symbolic-link privilege; junction cases still run\n");
     }
-    const int descriptor = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    const int descriptor = sceKernelOpen(guestRoot.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(descriptor >= 0);
     std::map<std::string, std::uint8_t> entries;
     std::array<char, 64> buffer{};
@@ -105,9 +107,9 @@ static void OutsideApp0() {
         if (entries.at(name) != 10)
             std::fprintf(stderr, "%s: getdents type %u, expected DT_LNK (10)\n", name.c_str(), entries.at(name));
         Require(entries.at(name) == 10);
-        const auto path = root / name;
+        const auto guestPath = guestRoot + "/" + name;
         FileStat status{};
-        Require(lstat_nid_postfix(path.string().c_str(), &status) == 0);
+        Require(lstat_nid_postfix(guestPath.c_str(), &status) == 0);
         Require((status.st_mode & 0170000) == 0120000);
     }
     for (const auto& name : links) Require(RemoveDirectoryW((root / name).c_str()) != 0 || DeleteFileW((root / name).c_str()) != 0);
@@ -219,9 +221,11 @@ static void LongNoFollow(const std::filesystem::path& parent) {
     const auto external = base / "external";
     Require(CreateDirectoryW(Extended(external).c_str(), nullptr) != 0);
     LongJunction(deep / "packed", external);
-    const auto link = (deep / "packed").string();
-    Require(link.size() >= MAX_PATH);
-    Require(sceKernelOpen(link.c_str(), SCE_KERNEL_O_NOFOLLOW, 0) == static_cast<int>(0x8002001Fu));
+    AddPathAlias_nid_no_patch("/long-nofollow", base.string().c_str());
+    const auto guestLink = "/long-nofollow/" + (deep / "packed").lexically_relative(base).generic_string();
+    Require(ResolveDiskPath_nid_no_patch(guestLink.c_str()).native().size() >= MAX_PATH);
+    Require(sceKernelOpen(guestLink.c_str(), SCE_KERNEL_O_NOFOLLOW, 0) == static_cast<int>(0x8002001Fu));
+    RemovePathAlias_nid_no_patch("/long-nofollow");
     Require(RemoveDirectoryW(Extended(deep / "packed").c_str()) != 0);
     Require(RemoveDirectoryW(Extended(external).c_str()) != 0);
     RemoveDirectories(base, deep);
@@ -288,7 +292,7 @@ int main() {
     Require(Types("/app0/real").at("nested") == 4);
     Require(Types("/app0/packed").at("nested") == 10);
     Require(Types("/data").at("saved") == 10);
-    Require(Types((root / "app0-sibling").string().c_str()).at("saved") == 10);
+    Require(Types("/app0-sibling").at("saved") == 10);
     FileStat status{};
     Require(lstat_nid_postfix("/app0/packed", &status) == 0 && (status.st_mode & 0170000) == 0120000);
     for (auto it = links.rbegin(); it != links.rend(); ++it) Require(RemoveDirectoryW((root / *it).c_str()) != 0 || DeleteFileW((root / *it).c_str()) != 0);
