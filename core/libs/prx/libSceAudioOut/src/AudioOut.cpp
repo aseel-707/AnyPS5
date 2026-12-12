@@ -1,4 +1,5 @@
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
+#include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include "prx/libSceAudioOut/include/OutputDevice.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -46,7 +47,9 @@ static constexpr int PORT_TYPE_AUX = 127;
 
 static constexpr int PORTS_MAX = 32;
 static constexpr int DEFAULT_VOLUME = 32768;
+static constexpr int DEFAULT_PADSPK_VOLUME = 127;
 static constexpr int DEFAULT_PADSPK_MIX_LEVEL = 11626;
+static constexpr std::uint32_t MAX_INFO_BUFFER_SIZE = 4096;
 static constexpr std::uint32_t FORMAT_MASK = 0xFFu;
 static constexpr std::uint64_t TARGET_LATENCY_US = 40000;
 static constexpr std::uint64_t DRAIN_TIMEOUT_US = 200000;
@@ -133,6 +136,7 @@ struct Port {
     int channels = 0;
     int volume[8] = {};
     int mixLevel = DEFAULT_VOLUME;
+    int padSpkVolume = DEFAULT_PADSPK_VOLUME;
     std::uint64_t lastDataOutputTime = 0;
     std::uint64_t virtualQueueEnd = 0;
     std::uint64_t nextDeviceRetry = 0;
@@ -160,6 +164,15 @@ static PortState& Ports() {
 static std::array<std::mutex, PORTS_MAX> g_outputMutexes;
 static bool g_sdlInitialized = false;
 static std::uint64_t g_portGenerations = 0;
+static std::atomic<bool> g_allMute{false};
+static std::atomic<std::int32_t> g_volumeDown{0};
+static std::atomic<std::uint32_t> g_exOutputMode{EX_CONFIGURE_MODE_DEFAULT};
+static std::atomic<std::uint32_t> g_exOutputTarget{EX_CONFIGURE_TARGET_DEFAULT};
+static std::atomic<std::uint32_t> g_sysOutputMode{EX_CONFIGURE_MODE_DEFAULT};
+static std::atomic<std::uint32_t> g_sysOutputTarget{EX_CONFIGURE_TARGET_DEFAULT};
+static std::mutex g_focusLock;
+static std::vector<int> g_attachedPids;
+static int g_focusPid = 0;
 
 static bool traceEnabled() {
     static const bool enabled = std::getenv("APS5_TRACE_AUDIOOUT") != nullptr;
@@ -373,7 +386,15 @@ static const void* prepareBuffer(const Port& port, const void* data, std::vector
     const auto bps = bytesPerSample(port.format);
     const auto size = checkedBufferSize(frames, ch, bps);
 
-    bool volumeChanged = port.mixLevel != DEFAULT_VOLUME;
+    const bool muted = g_allMute.load(std::memory_order_relaxed);
+    if (muted) {
+        buf.assign(size, 0);
+        return buf.data();
+    }
+
+    const bool volumeDown = g_volumeDown.load(std::memory_order_relaxed) != 0;
+    const bool padSpkScaled = port.type == PORT_TYPE_PADSPK && port.padSpkVolume != DEFAULT_PADSPK_VOLUME;
+    bool volumeChanged = port.mixLevel != DEFAULT_VOLUME || volumeDown || padSpkScaled;
     for (std::uint32_t i = 0; i < ch; i++) {
         if (port.volume[i] != DEFAULT_VOLUME) {
             volumeChanged = true;
@@ -387,11 +408,13 @@ static const void* prepareBuffer(const Port& port, const void* data, std::vector
 
     buf.resize(size);
     const bool isStd = formatIsStd(port.format) && ch == 8;
+    const float globalScale = (volumeDown ? 0.5f : 1.0f) *
+        (port.type == PORT_TYPE_PADSPK ? static_cast<float>(port.padSpkVolume) / static_cast<float>(DEFAULT_PADSPK_VOLUME) : 1.0f);
 
     if (formatIsFloat(port.format)) {
         auto* dst = reinterpret_cast<float*>(buf.data());
         const auto* src = static_cast<const float*>(data);
-        const float mixLevel = static_cast<float>(port.mixLevel) / static_cast<float>(DEFAULT_VOLUME);
+        const float mixLevel = (static_cast<float>(port.mixLevel) / static_cast<float>(DEFAULT_VOLUME)) * globalScale;
         for (std::uint32_t fr = 0; fr < frames; fr++) {
             for (std::uint32_t c = 0; c < ch; c++) {
                 const auto srcCh = isStd ? STD_8CH_MAP[c] : c;
@@ -402,11 +425,17 @@ static const void* prepareBuffer(const Port& port, const void* data, std::vector
     } else {
         auto* dst = reinterpret_cast<std::int16_t*>(buf.data());
         const auto* src = static_cast<const std::int16_t*>(data);
+        const std::int64_t baseDenom = static_cast<std::int64_t>(DEFAULT_VOLUME) * DEFAULT_VOLUME;
+        const std::int64_t padNum = port.type == PORT_TYPE_PADSPK ? port.padSpkVolume : DEFAULT_PADSPK_VOLUME;
+        const std::int64_t extraDenom = static_cast<std::int64_t>(DEFAULT_PADSPK_VOLUME) * (volumeDown ? 2 : 1);
         for (std::uint32_t fr = 0; fr < frames; fr++) {
             for (std::uint32_t c = 0; c < ch; c++) {
                 const auto srcCh = isStd ? STD_8CH_MAP[c] : c;
                 std::int64_t s = static_cast<std::int64_t>(src[fr * ch + srcCh]) *
-                    port.volume[c] * port.mixLevel / (static_cast<std::int64_t>(DEFAULT_VOLUME) * DEFAULT_VOLUME);
+                    port.volume[c] * port.mixLevel / baseDenom;
+                if (padNum != extraDenom) {
+                    s = s * padNum / extraDenom;
+                }
                 s = std::clamp(s,
                     static_cast<std::int64_t>(std::numeric_limits<std::int16_t>::min()),
                     static_cast<std::int64_t>(std::numeric_limits<std::int16_t>::max()));
@@ -558,6 +587,37 @@ static int missingPortError(int handle) {
     return handle > 0 && handle <= PORTS_MAX && g_closedMainHandles[handle - 1] ? -2144993279 : -2144993277;
 }
 
+static bool copyOutGuest(void* destination, const void* source, std::size_t size) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    return copied;
+}
+
+static bool copyInGuest(void* destination, const void* source, std::size_t size) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    return copied;
+}
+
+static int copyOutSizedInfo(void* destination, std::uint32_t destinationSize, const void* source, std::size_t sourceSize) {
+    if (destination == nullptr) return static_cast<int>(0x80260004);
+    if (destinationSize < sourceSize || destinationSize > MAX_INFO_BUFFER_SIZE) return static_cast<int>(0x80260006);
+    std::vector<std::uint8_t> buffer(destinationSize, 0);
+    std::memcpy(buffer.data(), source, sourceSize);
+    return copyOutGuest(destination, buffer.data(), buffer.size()) ? 0 : static_cast<int>(0x80260004);
+}
+
+static int getTypedLastOutputTime(int handle, int expectedType, std::uint64_t* outputTime) {
+    if (outputTime == nullptr) return -2144993276;
+    std::lock_guard<std::mutex> lock(Ports().mutex);
+    Port* port = getPort(handle);
+    if (port == nullptr || port->type != expectedType) return -2144993277;
+    const std::uint64_t time = port->lastDataOutputTime;
+    return copyOutGuest(outputTime, &time, sizeof(time)) ? 0 : -2144993276;
+}
+
 static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format format) {
     std::lock_guard<std::mutex> lock(Ports().mutex);
     for (int i = 0; i < PORTS_MAX; i++) {
@@ -571,6 +631,7 @@ static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format 
             port.freq = freq;
             port.format = format;
             port.channels = channelsForFormat(format);
+            port.padSpkVolume = DEFAULT_PADSPK_VOLUME;
             port.lastDataOutputTime = 0;
             port.hostGain = HostGainRamp(freq / 100, HostVolumeGain_nid_no_patch());
             port.virtualQueueEnd = sceKernelGetProcessTime();
@@ -837,6 +898,10 @@ int APS5_VABI sceAudioOutGetPortState(int handle, AudioOutPortState* state) {
             localState.channel = 1;
             break;
         case PORT_TYPE_PADSPK:
+            localState.output = 4;
+            localState.channel = 1;
+            localState.volume = static_cast<std::int16_t>(port->padSpkVolume);
+            break;
         case PORT_TYPE_VIBRATION:
             localState.output = 4;
             localState.channel = 1;
@@ -861,8 +926,26 @@ int APS5_VABI sceAudioOutGetPortState(int handle, AudioOutPortState* state) {
 }
 
 int APS5_VABI sceAudioOutDeviceIdOpen(std::uint64_t deviceId, std::int32_t type, std::int32_t index, std::uint32_t length, std::int32_t frequency, std::uint32_t parameter) {
+    (void)deviceId;
+    (void)type;
+    (void)index;
+    (void)length;
+    (void)frequency;
+    (void)parameter;
     NotImplemented_nid_no_patch(__func__);
     return 0;
+}
+
+int APS5_VABI sceAudioOutOpenEx(int userId, int type, int index, std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
+    return sceAudioOutOpen(userId, type, index, len, freq, param);
+}
+
+int APS5_VABI sceAudioOutExGetLastOutputTime(int handle, std::uint64_t* outputTime) {
+    return getTypedLastOutputTime(handle, PORT_TYPE_EX, outputTime);
+}
+
+int APS5_VABI sceAudioOutSysGetLastOutputTime(int handle, std::uint64_t* outputTime) {
+    return getTypedLastOutputTime(handle, PORT_TYPE_SYS, outputTime);
 }
 
 int APS5_VABI sceAudioOutSysClose(int handle) {
@@ -892,6 +975,8 @@ int APS5_VABI sceAudioOutSysConfigureOutput(int type, std::uint64_t flags, std::
     if (target != SYS_CONFIGURE_TARGET_HDMI) {
         throw std::runtime_error("sceAudioOutSysConfigureOutput: target " + std::to_string(target) + " not supported");
     }
+    g_sysOutputMode.store(mode, std::memory_order_relaxed);
+    g_sysOutputTarget.store(target, std::memory_order_relaxed);
     static std::atomic<std::uint64_t> calls{0};
     if (const auto occurrence = AudioOutTraceOccurrence(calls))
         std::fprintf(stderr, "[audioout] SysConfigureOutput: HDMI TrueHD output accepted; the host output is not reconfigured (call %llu)\n", static_cast<unsigned long long>(occurrence));
@@ -962,6 +1047,8 @@ int APS5_VABI sceAudioOutExConfigureOutput(int control, std::uint64_t flags, std
     if ((target < 1 || target > 3) && target != EX_CONFIGURE_TARGET_DEFAULT) {
         throw std::runtime_error("sceAudioOutExConfigureOutput: target " + std::to_string(target) + " not supported");
     }
+    g_exOutputMode.store(mode, std::memory_order_relaxed);
+    g_exOutputTarget.store(target, std::memory_order_relaxed);
     static std::atomic<std::uint64_t> calls{0};
     if (const auto occurrence = AudioOutTraceOccurrence(calls))
         std::fprintf(stderr, "[audioout] ExConfigureOutput: mode 0x%x, target 0x%x accepted; the host output is not reconfigured (call %llu)\n", mode, target, static_cast<unsigned long long>(occurrence));
@@ -1008,6 +1095,152 @@ int APS5_VABI sceAudioOutGetSystemState(AudioOutSystemState* state) {
     if (const auto occurrence = AudioOutTraceOccurrence(queries))
         std::fprintf(stderr, "[audioout] GetSystemState: reported loudness 0; the host mix is not measured (query %llu)\n", static_cast<unsigned long long>(occurrence));
     return 0;
+}
+
+int APS5_VABI sceAudioOutExConfigureOutputMode(std::uint32_t mode) {
+    if (mode != EX_CONFIGURE_MODE_DEFAULT && (mode > EX_OPEN_MODE_MAX || ((EX_OPEN_MODES >> mode) & 1) == 0)) {
+        return ERROR_EX_INVALID_MODE;
+    }
+    g_exOutputMode.store(mode, std::memory_order_relaxed);
+    return 0;
+}
+
+int APS5_VABI sceAudioOutExSystemInfoIsSupportedAudioOutExMode(const void* systemInfo, std::uint32_t mode) {
+    if (systemInfo == nullptr) return static_cast<int>(0x80260004);
+    AudioOutExSystemInfo local{};
+    if (!copyInGuest(&local, systemInfo, sizeof(local))) return static_cast<int>(0x80260004);
+    if (mode > EX_OPEN_MODE_MAX) return 0;
+    return ((local.supportedModesMask >> mode) & 1u) != 0 ? 1 : 0;
+}
+
+int APS5_VABI sceAudioOutExGetSystemInfo(void* info, std::uint32_t size) {
+    AudioOutExSystemInfo local{};
+    local.supportedModesMask = EX_OPEN_MODES;
+    local.activeMode = g_exOutputMode.load(std::memory_order_relaxed);
+    return copyOutSizedInfo(info, size, &local, sizeof(local));
+}
+
+int APS5_VABI sceAudioOutExGetOutputInfo(int control, void* info, std::uint32_t size) {
+    if (control != 0) return ERROR_EX_INVALID_CONTROL;
+    AudioOutExOutputInfo local{};
+    local.activeMode = g_exOutputMode.load(std::memory_order_relaxed);
+    local.activeTarget = g_exOutputTarget.load(std::memory_order_relaxed);
+    return copyOutSizedInfo(info, size, &local, sizeof(local));
+}
+
+int APS5_VABI sceAudioOutSysConfigureOutputMode(std::uint32_t mode) {
+    if (mode != SYS_OPEN_MODE_TRUEHD && mode != EX_CONFIGURE_MODE_DEFAULT) {
+        return ERROR_EX_INVALID_MODE;
+    }
+    g_sysOutputMode.store(mode, std::memory_order_relaxed);
+    return 0;
+}
+
+int APS5_VABI sceAudioOutSysGetMonitorInfo(int type, void* info, std::uint32_t size) {
+    if (info == nullptr) return static_cast<int>(0x80260004);
+    if (size != HDMI_MONITOR_INFO_SIZE) return static_cast<int>(0x80260006);
+    if (type != MONITOR_TYPE_HDMI) return static_cast<int>(0x8026000C);
+    const std::array<std::uint8_t, HDMI_MONITOR_INFO_SIZE> empty{};
+    return copyOutGuest(info, empty.data(), empty.size()) ? 0 : static_cast<int>(0x80260004);
+}
+
+int APS5_VABI sceAudioOutSysHdmiMonitorInfoIsSupportedAudioOutMode(const void* monitorInfo, std::uint32_t mode) {
+    if (monitorInfo == nullptr) return static_cast<int>(0x80260004);
+    AudioOutSysHdmiMonitorInfo local{};
+    if (!copyInGuest(&local, monitorInfo, sizeof(local))) return static_cast<int>(0x80260004);
+    if (mode >= 32u) return 0;
+    return ((local.supportedModesMask >> mode) & 1u) != 0 ? 1 : 0;
+}
+
+int APS5_VABI sceAudioOutSysGetSystemInfo(void* info, std::uint32_t size) {
+    AudioOutSysSystemInfo local{};
+    local.supportedModesMask = 1u << SYS_OPEN_MODE_TRUEHD;
+    local.activeMode = g_sysOutputMode.load(std::memory_order_relaxed);
+    return copyOutSizedInfo(info, size, &local, sizeof(local));
+}
+
+int APS5_VABI sceAudioOutSysGetOutputInfo(int type, void* info, std::uint32_t size) {
+    if (type != static_cast<int>(SYS_CONFIGURE_TYPE_HDMI)) return static_cast<int>(0x8026000C);
+    AudioOutSysOutputInfo local{};
+    local.activeMode = g_sysOutputMode.load(std::memory_order_relaxed);
+    local.activeTarget = g_sysOutputTarget.load(std::memory_order_relaxed);
+    return copyOutSizedInfo(info, size, &local, sizeof(local));
+}
+
+int APS5_VABI sceAudioOutSetPadSpkVolume(std::int32_t handle, std::int32_t volume) {
+    if (volume < 0 || volume > DEFAULT_PADSPK_VOLUME) return -2144993271;
+    std::lock_guard<std::mutex> lock(Ports().mutex);
+    Port* port = getPort(handle);
+    if (port == nullptr) return -2144993277;
+    if (port->type != PORT_TYPE_PADSPK) return -2144993270;
+    port->padSpkVolume = volume;
+    return 0;
+}
+
+int APS5_VABI sceAudioOutSetAllMute(std::uint32_t mute) {
+    if (mute > 1u) return static_cast<int>(0x8026000C);
+    g_allMute.store(mute != 0u, std::memory_order_relaxed);
+    return 0;
+}
+
+int APS5_VABI sceAudioOutSetVolumeDown(std::int32_t volumeDown) {
+    if (volumeDown < 0 || volumeDown > 1) return static_cast<int>(0x8026000C);
+    g_volumeDown.store(volumeDown, std::memory_order_relaxed);
+    return 0;
+}
+
+int APS5_VABI sceAudioOutGetHandleStatusInfo(int handle, AudioOutHandleStatusInfo* info) {
+    if (info == nullptr) return -2144993276;
+    AudioOutHandleStatusInfo local{};
+    {
+        std::lock_guard<std::mutex> lock(Ports().mutex);
+        Port* port = getPort(handle);
+        if (port == nullptr) return missingPortError(handle);
+        local.handle = handle;
+        local.type = port->type;
+        local.channels = static_cast<std::uint32_t>(port->channels);
+        local.samplingFreq = port->freq;
+        local.samplesNum = port->samplesNum;
+        local.volume = port->type == PORT_TYPE_PADSPK ? port->padSpkVolume : DEFAULT_PADSPK_VOLUME;
+        local.active = port->lastDataOutputTime != 0 ? 1u : 0u;
+    }
+    return copyOutGuest(info, &local, sizeof(local)) ? 0 : -2144993276;
+}
+
+int APS5_VABI sceAudioOutGetSimulatedBusUsableStatusByBusType(int busType) {
+    if (!portTypeValid(busType)) return -2144993270;
+    return 1;
+}
+
+int APS5_VABI sceAudioOutAttachToApplicationByPid(int pid) {
+    if (pid < 0) return static_cast<int>(0x8026000C);
+    std::lock_guard<std::mutex> lock(g_focusLock);
+    if (std::find(g_attachedPids.begin(), g_attachedPids.end(), pid) == g_attachedPids.end()) {
+        g_attachedPids.push_back(pid);
+    }
+    g_focusPid = pid;
+    return 0;
+}
+
+int APS5_VABI sceAudioOutDetachFromApplicationByPid(int pid) {
+    if (pid < 0) return static_cast<int>(0x8026000C);
+    std::lock_guard<std::mutex> lock(g_focusLock);
+    const auto it = std::remove(g_attachedPids.begin(), g_attachedPids.end(), pid);
+    g_attachedPids.erase(it, g_attachedPids.end());
+    if (g_focusPid == pid) {
+        g_focusPid = g_attachedPids.empty() ? 0 : g_attachedPids.back();
+    }
+    return 0;
+}
+
+int APS5_VABI sceAudioOutGetFocusEnablePid(int* pid) {
+    if (pid == nullptr) return static_cast<int>(0x80260004);
+    int focusPid = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_focusLock);
+        focusPid = g_focusPid;
+    }
+    return copyOutGuest(pid, &focusPid, sizeof(focusPid)) ? 0 : static_cast<int>(0x80260004);
 }
 
 }
