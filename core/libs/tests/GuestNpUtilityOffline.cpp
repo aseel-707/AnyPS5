@@ -1,4 +1,4 @@
-#include "prx/libSceNpUtility/include/Api.hpp"
+#include "prx/libSceNpUtility/libSceNpUtility.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <cerrno>
@@ -209,13 +209,50 @@ void CheckNpUtilityPayloads() {
     Require(sceNpAppInfoIntCreateRequest(reinterpret_cast<std::int32_t*>(0x10)) == AppInfoInvalid, "sceNpAppInfoIntCreateRequest", "an unwritable request output was taken");
     Require(errno == 71, "sceNpAppInfoIntCreateRequest", "an unwritable output changed errno");
     Require(sceNpAppInfoIntCreateRequest(&request) == 0 && request == 1, "sceNpAppInfoIntCreateRequest", "the first request is not id 1");
+    unsigned char appInfoOutA[16];
+    unsigned char appInfoOutB[16];
+    std::memset(appInfoOutA, 0xA5, sizeof(appInfoOutA));
+    std::memset(appInfoOutB, 0x5A, sizeof(appInfoOutB));
+    const std::uint32_t liveAppInfoReq = static_cast<std::uint32_t>(request);
+    const std::uint32_t badAppInfoReq = liveAppInfoReq + 100u;
+    Require(sceNpAppInfoIntCheckAvailability(badAppInfoReq, selfNpId, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailability", "an unknown request was taken");
+    Require(sceNpAppInfoIntCheckAvailabilityA(badAppInfoReq, 1, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailabilityA", "an unknown request was taken");
+    Require(sceNpAppInfoIntCheckAvailabilityAll(badAppInfoReq, selfNpId, 1, appInfoOutA, 1, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailabilityAll", "an unknown request was taken");
+    Require(sceNpAppInfoIntCheckAvailabilityAllA(badAppInfoReq, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailabilityAllA", "an unknown request was taken");
+    Require(sceNpAppInfoIntCheckServiceAvailability(badAppInfoReq, selfNpId, 1, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailability", "an unknown request was taken");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityA(badAppInfoReq, 1, 1, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailabilityA", "an unknown request was taken");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityAll(badAppInfoReq, selfNpId, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailabilityAll", "an unknown request was taken");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityAllA(badAppInfoReq, 1, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailabilityAllA", "an unknown request was taken");
+    Require(sceNpAppInfoIntCheckAvailability(liveAppInfoReq, selfNpId, 1, appInfoOutA, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailability", "availability did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckAvailabilityA(liveAppInfoReq, 1, 1, appInfoOutA, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityA", "availability A did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckAvailabilityAll(liveAppInfoReq, selfNpId, 1, appInfoOutA, 1, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityAll", "availability all did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckAvailabilityAll(liveAppInfoReq, selfNpId, 1, nullptr, 0, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityAll", "empty availability all did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckAvailabilityAllA(liveAppInfoReq, 1, 1, appInfoOutA, 1, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityAllA", "availability all A did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckAvailabilityAllA(liveAppInfoReq, 1, 1, nullptr, 0, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityAllA", "empty availability all A did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckServiceAvailability(liveAppInfoReq, selfNpId, 1, 1, appInfoOutA, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailability", "service availability did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityA(liveAppInfoReq, 1, 1, 1, appInfoOutA, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityA", "service availability A did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityAll(liveAppInfoReq, selfNpId, 1, 1, appInfoOutA, 1, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityAll", "service availability all did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityAll(liveAppInfoReq, selfNpId, 1, 1, nullptr, 0, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityAll", "empty service availability all did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityAllA(liveAppInfoReq, 1, 1, 1, appInfoOutA, 1, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityAllA", "service availability all A did not return SIGNED_OUT");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityAllA(liveAppInfoReq, 1, 1, 1, nullptr, 0, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityAllA", "empty service availability all A did not return SIGNED_OUT");
+    Require(appInfoOutA[0] == 0xA5 && appInfoOutA[15] == 0xA5 && appInfoOutB[0] == 0x5A && appInfoOutB[15] == 0x5A, "sceNpAppInfoIntCheckAvailability", "output buffers were modified while signed out");
     Require(sceNpAppInfoIntAbortRequest() == 0, "sceNpAppInfoIntAbortRequest", "aborting the request failed");
+    Require(sceNpAppInfoIntCheckAvailability(liveAppInfoReq, selfNpId, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailability", "an aborted request was taken");
     Require(sceNpAppInfoIntAbortRequest() == AppInfoInvalid, "sceNpAppInfoIntAbortRequest", "an aborted request was found");
     Require(sceNpAppInfoIntCreateRequest(&request) == 0 && request == 2, "sceNpAppInfoIntCreateRequest", "the second request is not id 2");
     Require(sceNpAppInfoIntDestroyRequest() == 0, "sceNpAppInfoIntDestroyRequest", "destroying the request failed");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityA(static_cast<std::uint32_t>(request), 1, 1, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailabilityA", "a destroyed request was taken");
     Require(sceNpAppInfoIntAbortRequest() == AppInfoInvalid, "sceNpAppInfoIntAbortRequest", "a destroyed request was found");
     sceNpAppInfoIntFinalize();
     Require(sceNpAppInfoIntCreateRequest(&request) == AppInfoNotInitialized, "sceNpAppInfoIntCreateRequest", "a request was created after finalization");
+    Require(sceNpAppInfoIntCheckAvailability(1, selfNpId, 1, appInfoOutA, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckAvailability", "availability was checked after finalization");
+    Require(sceNpAppInfoIntCheckAvailabilityA(1, 1, 1, appInfoOutA, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckAvailabilityA", "availability A was checked after finalization");
+    Require(sceNpAppInfoIntCheckAvailabilityAll(1, selfNpId, 1, appInfoOutA, 1, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckAvailabilityAll", "availability all was checked after finalization");
+    Require(sceNpAppInfoIntCheckAvailabilityAllA(1, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckAvailabilityAllA", "availability all A was checked after finalization");
+    Require(sceNpAppInfoIntCheckServiceAvailability(1, selfNpId, 1, 1, appInfoOutA, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckServiceAvailability", "service availability was checked after finalization");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityA(1, 1, 1, 1, appInfoOutA, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckServiceAvailabilityA", "service availability A was checked after finalization");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityAll(1, selfNpId, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckServiceAvailabilityAll", "service availability all was checked after finalization");
+    Require(sceNpAppInfoIntCheckServiceAvailabilityAllA(1, 1, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckServiceAvailabilityAllA", "service availability all A was checked after finalization");
     char npTitleId[16] = {};
     Require(sceNpTitleMetadataIntGetNpTitleId(nullptr, 0, npTitleId) == static_cast<int>(0x8055AA03u), "sceNpTitleMetadataIntGetNpTitleId", "a null title id was taken");
     Require(sceNpTitleMetadataIntGetNpTitleId("PPSA00000", 9, nullptr) == static_cast<int>(0x8055AA03u), "sceNpTitleMetadataIntGetNpTitleId", "a null output was taken");
@@ -365,13 +402,26 @@ void CheckServiceChecker2() {
 }
 
 void CheckTitleMetadataRequests() {
+    constexpr int TitleMetadataInvalid = static_cast<int>(0x8055AA03u);
     constexpr int TitleMetadataNotFound = static_cast<int>(0x8055AA09u);
+    unsigned char infoIn[16];
+    unsigned char infoOut[16];
+    std::memset(infoIn, 0x3C, sizeof(infoIn));
+    std::memset(infoOut, 0xC3, sizeof(infoOut));
     Require(sceNpTitleMetadataIntAbortRequest(1) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "an abort was accepted before initialization");
     Require(sceNpTitleMetadataIntDeleteRequest(1) == TitleMetadataNotFound, "sceNpTitleMetadataIntDeleteRequest", "a delete was accepted before initialization");
+    Require(sceNpTitleMetadataIntGetInfo(1, nullptr, infoOut) == TitleMetadataInvalid, "sceNpTitleMetadataIntGetInfo", "a null argument 2 was taken");
+    Require(sceNpTitleMetadataIntGetInfo(1, infoIn, nullptr) == TitleMetadataInvalid, "sceNpTitleMetadataIntGetInfo", "a null argument 3 was taken");
+    Require(sceNpTitleMetadataIntGetInfo(1, infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "get info was accepted before any request existed");
     const std::int32_t req1 = sceNpTitleMetadataIntCreateRequest();
     Require(req1 == 1, "sceNpTitleMetadataIntCreateRequest", "the first request is not id 1");
     const std::int32_t req2 = sceNpTitleMetadataIntCreateRequest();
     Require(req2 == 2, "sceNpTitleMetadataIntCreateRequest", "the second request is not id 2");
+    Require(sceNpTitleMetadataIntGetInfo(static_cast<std::uint32_t>(req2 + 100), infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "an unknown request was accepted");
+    Require(sceNpTitleMetadataIntGetInfo(0u, infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "request id 0 was accepted");
+    Require(sceNpTitleMetadataIntGetInfo(0xFFFFFFFFu, infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "request id -1 was accepted");
+    Require(sceNpTitleMetadataIntGetInfo(static_cast<std::uint32_t>(req1), infoIn, infoOut) == SignedOut, "sceNpTitleMetadataIntGetInfo", "a live request did not return SIGNED_OUT");
+    Require(infoIn[0] == 0x3C && infoIn[15] == 0x3C && infoOut[0] == 0xC3 && infoOut[15] == 0xC3, "sceNpTitleMetadataIntGetInfo", "buffers were modified while signed out");
     Require(sceNpTitleMetadataIntAbortRequest(req2 + 100) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "an unknown request was accepted");
     Require(sceNpTitleMetadataIntAbortRequest(0) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "request id 0 was accepted");
     Require(sceNpTitleMetadataIntAbortRequest(-1) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "request id -1 was accepted");
@@ -380,6 +430,7 @@ void CheckTitleMetadataRequests() {
     Require(sceNpTitleMetadataIntDeleteRequest(-1) == TitleMetadataNotFound, "sceNpTitleMetadataIntDeleteRequest", "request id -1 was deleted");
     Require(sceNpTitleMetadataIntAbortRequest(req1) == 0, "sceNpTitleMetadataIntAbortRequest", "aborting request 1 failed");
     Require(sceNpTitleMetadataIntDeleteRequest(req1) == 0, "sceNpTitleMetadataIntDeleteRequest", "deleting aborted request 1 failed");
+    Require(sceNpTitleMetadataIntGetInfo(static_cast<std::uint32_t>(req1), infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "a deleted request was accepted");
     Require(sceNpTitleMetadataIntDeleteRequest(req1) == TitleMetadataNotFound, "sceNpTitleMetadataIntDeleteRequest", "duplicate delete of request 1 was accepted");
     Require(sceNpTitleMetadataIntDeleteRequest(req2) == 0, "sceNpTitleMetadataIntDeleteRequest", "deleting request 2 failed");
     Require(sceNpTitleMetadataIntAbortRequest(req2) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "request 2 was found after state reset");
@@ -445,8 +496,12 @@ void CheckLookupNet() {
     Require(sceNpLookupNetIsInit(reinterpret_cast<int*>(0x10)) != 0, "sceNpLookupNetIsInit", "an unwritable output was taken");
     Require(errno == 71, "sceNpLookupNetIsInit", "an unwritable output changed errno");
     Require(sceNpLookupNetTerm() == NotInitialized, "sceNpLookupNetTerm", "terminating an uninitialized service was taken");
+    Require(sceNpLookupNetConvertJidToNpId() == NotInitialized, "sceNpLookupNetConvertJidToNpId", "converting before initialization was taken");
+    Require(sceNpLookupNetConvertNpIdToJid() == NotInitialized, "sceNpLookupNetConvertNpIdToJid", "converting before initialization was taken");
     Require(sceNpLookupNetCreateTitleCtx(nullptr, selfNpId) == NotInitialized, "sceNpLookupNetCreateTitleCtx", "a context was created before initialization");
     Require(sceNpLookupNetInit() == 0, "sceNpLookupNetInit", "initialization failed");
+    Require(sceNpLookupNetConvertJidToNpId() == SignedOut, "sceNpLookupNetConvertJidToNpId", "converting while signed out did not return SIGNED_OUT");
+    Require(sceNpLookupNetConvertNpIdToJid() == SignedOut, "sceNpLookupNetConvertNpIdToJid", "converting while signed out did not return SIGNED_OUT");
     Require(sceNpLookupNetIsInit(&initialized) == 0 && initialized == 1, "sceNpLookupNetIsInit", "the service did not report itself initialized");
     Require(sceNpLookupNetInit() == 0, "sceNpLookupNetInit", "a second initialization was refused");
     Require(sceNpLookupNetTerm() == 0, "sceNpLookupNetTerm", "the first termination failed");
@@ -522,6 +577,8 @@ void CheckLookupNet() {
     Require(sceNpLookupNetTerm() == 0, "sceNpLookupNetTerm", "the second termination failed");
     Require(sceNpLookupNetIsInit(&initialized) == 0 && initialized == 0, "sceNpLookupNetTerm", "the service stayed initialized");
     Require(sceNpLookupNetTerm() == NotInitialized, "sceNpLookupNetTerm", "a terminated service was terminated again");
+    Require(sceNpLookupNetConvertJidToNpId() == NotInitialized, "sceNpLookupNetConvertJidToNpId", "converting after termination was taken");
+    Require(sceNpLookupNetConvertNpIdToJid() == NotInitialized, "sceNpLookupNetConvertNpIdToJid", "converting after termination was taken");
 }
 
 void CheckLookupNetInitVariants() {
@@ -574,6 +631,8 @@ void CheckBandwidthTestInitStart() {
     Require(sceNpBandwidthTestInitStart() == SignedOut, "sceNpBandwidthTestInitStart", "starting a test while signed out did not return SIGNED_OUT");
     Require(sceNpBandwidthTestInitStart() == sceNpBandwidthTestInitStartDownload(nullptr), "sceNpBandwidthTestInitStart", "the answer differs from sceNpBandwidthTestInitStartDownload");
     Require(sceNpBandwidthTestInitStart() == sceNpBandwidthTestInitStartUpload(nullptr), "sceNpBandwidthTestInitStart", "the answer differs from sceNpBandwidthTestInitStartUpload");
+    Require(sceNpBandwidthTestInitStartDownloadInternal() == SignedOut, "sceNpBandwidthTestInitStartDownloadInternal", "starting an internal download test while signed out did not return SIGNED_OUT");
+    Require(sceNpBandwidthTestInitStartUploadInternal() == SignedOut, "sceNpBandwidthTestInitStartUploadInternal", "starting an internal upload test while signed out did not return SIGNED_OUT");
 }
 
 void CheckBandwidthTestShutdownWithDetailedInfo() {
