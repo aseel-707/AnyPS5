@@ -1,0 +1,362 @@
+#include "prx/libkernel_sys/include/Api.hpp"
+#include "prx/libkernel_sys/include/AdditionalExports.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "ProcessParametersFixture.hpp"
+#include "SceTypes.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
+
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+alignas(16) std::array<std::byte, 0x40> g_processParams{};
+constexpr std::size_t PageSize = 0x4000;
+
+struct DirectMemoryQueryInfo {
+    std::int64_t start;
+    std::int64_t end;
+    int memoryType;
+};
+
+void Require(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "KERNEL SYS SLICE 1: %s\n", message);
+        std::abort();
+    }
+}
+
+void CheckMemoryExports() {
+    constexpr int GuestProtReadWrite = 0x3;
+    constexpr int GuestMapPrivateAnon = 0x1002;
+    void* mapped = mmap2_nid_postfix(nullptr, PageSize, GuestProtReadWrite, GuestMapPrivateAnon, -1, 0);
+    Require(mapped != reinterpret_cast<void*>(-1) && mapped != nullptr, "mmap2 failed");
+    std::memset(mapped, 0x5a, PageSize);
+    Require(static_cast<unsigned char*>(mapped)[0] == 0x5a, "mmap2 memory not writable");
+
+    VirtualQueryInfo vqInfo{};
+    Require(sceKernelVirtualQueryAll(mapped, 0, &vqInfo, sizeof(vqInfo)) == 0, "sceKernelVirtualQueryAll failed");
+    Require(vqInfo.start <= reinterpret_cast<std::uintptr_t>(mapped) && vqInfo.end > reinterpret_cast<std::uintptr_t>(mapped),
+            "sceKernelVirtualQueryAll range mismatch");
+    Require(sceKernelVirtualQueryAll(mapped, 0, reinterpret_cast<VirtualQueryInfo*>(0x10), sizeof(vqInfo)) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelVirtualQueryAll bad pointer did not return EFAULT");
+    Require(munmap_nid_postfix(mapped, PageSize) == 0, "munmap after mmap2 failed");
+
+    *__error_nid_postfix() = 0x32;
+    Require(sceKernelMlockall(1) == SCE_KERNEL_ERROR_EPERM, "sceKernelMlockall did not return EPERM");
+    Require(*__error_nid_postfix() == 0x32, "sceKernelMlockall clobbered errno");
+
+    const std::size_t dmemSize = 64 * 1024;
+    const std::int64_t totalDmem = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+    Require(totalDmem >= static_cast<std::int64_t>(dmemSize * 2), "insufficient direct memory");
+
+    std::int64_t phys1 = -1;
+    Require(sceKernelAllocateDirectMemory2(0, totalDmem, dmemSize, dmemSize, 0, &phys1) == 0, "sceKernelAllocateDirectMemory2 failed");
+    Require(phys1 >= 0, "sceKernelAllocateDirectMemory2 returned negative offset");
+    Require(sceKernelAllocateDirectMemory2(0, totalDmem, dmemSize, dmemSize, 0, reinterpret_cast<int64_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelAllocateDirectMemory2 bad pointer did not return EFAULT");
+
+    std::int64_t phys2 = -1;
+    Require(sceKernelAllocateDirectMemoryForMiniApp(0, totalDmem, dmemSize, dmemSize, 0, &phys2) == 0,
+            "sceKernelAllocateDirectMemoryForMiniApp failed");
+    Require(phys2 >= 0 && phys2 != phys1, "sceKernelAllocateDirectMemoryForMiniApp returned invalid offset");
+
+    DirectMemoryQueryInfo qinfo{};
+    Require(sceKernelDirectMemoryQueryForId(0, phys1, 0, &qinfo, sizeof(qinfo)) == 0, "sceKernelDirectMemoryQueryForId pid 0 failed");
+    Require(qinfo.start == phys1 && qinfo.end == phys1 + static_cast<std::int64_t>(dmemSize), "DirectMemoryQueryForId range mismatch");
+    Require(sceKernelDirectMemoryQueryForId(-1, phys1, 0, &qinfo, sizeof(qinfo)) == 0, "sceKernelDirectMemoryQueryForId pid -1 failed");
+    Require(sceKernelDirectMemoryQueryForId(getpid_nid_postfix(), phys1, 0, &qinfo, sizeof(qinfo)) == 0,
+            "sceKernelDirectMemoryQueryForId own pid failed");
+    Require(sceKernelDirectMemoryQueryForId(getpid_nid_postfix() + 1000, phys1, 0, &qinfo, sizeof(qinfo)) == SCE_KERNEL_ERROR_ESRCH,
+            "sceKernelDirectMemoryQueryForId invalid pid did not return ESRCH");
+    Require(sceKernelDirectMemoryQueryForId(0, phys1, 0, reinterpret_cast<void*>(0x10), sizeof(qinfo)) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelDirectMemoryQueryForId bad pointer did not return EFAULT");
+
+    void* dmAddr1 = nullptr;
+    Require(sceKernelInternalMapDirectMemory(&dmAddr1, dmemSize, GuestProtReadWrite, 0, phys1, dmemSize) == 0,
+            "sceKernelInternalMapDirectMemory failed");
+    Require(dmAddr1 != nullptr, "sceKernelInternalMapDirectMemory returned null");
+    Require(sceKernelInternalMapDirectMemory(reinterpret_cast<void**>(0x10), dmemSize, GuestProtReadWrite, 0, phys1, dmemSize) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelInternalMapDirectMemory bad pointer did not return EFAULT");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(dmAddr1), dmemSize) == 0, "sceKernelMunmap dmAddr1 failed");
+
+    void* dmAddr2 = nullptr;
+    Require(sceKernelInternalMapNamedDirectMemory(&dmAddr2, dmemSize, GuestProtReadWrite, 0, phys2, dmemSize, "slice1_dmem") == 0,
+            "sceKernelInternalMapNamedDirectMemory failed");
+    Require(dmAddr2 != nullptr, "sceKernelInternalMapNamedDirectMemory returned null");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(dmAddr2), dmemSize) == 0, "sceKernelMunmap dmAddr2 failed");
+
+    Require(sceKernelReleaseDirectMemory(phys1, dmemSize) == 0, "release phys1 failed");
+    Require(sceKernelReleaseDirectMemory(phys2, dmemSize) == 0, "release phys2 failed");
+
+    void* fmem1 = nullptr;
+    Require(sceKernelMapFlexibleMemoryInternal(&fmem1, PageSize, GuestProtReadWrite, 0) == 0 && fmem1 != nullptr,
+            "sceKernelMapFlexibleMemoryInternal failed");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(fmem1), PageSize) == 0, "unmap fmem1 failed");
+
+    void* fmem2 = nullptr;
+    Require(sceKernelMapFlexibleMemoryInternal2(&fmem2, PageSize, GuestProtReadWrite, 0) == 0 && fmem2 != nullptr,
+            "sceKernelMapFlexibleMemoryInternal2 failed");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(fmem2), PageSize) == 0, "unmap fmem2 failed");
+
+    void* fmem3 = nullptr;
+    Require(sceKernelMapNamedFlexibleMemoryInternal2(&fmem3, PageSize, GuestProtReadWrite, 0, "slice1_fmem") == 0 && fmem3 != nullptr,
+            "sceKernelMapNamedFlexibleMemoryInternal2 failed");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(fmem3), PageSize) == 0, "unmap fmem3 failed");
+
+    void* fmem4 = nullptr;
+    Require(sceKernelMapNamedSystemFlexibleMemory2(&fmem4, PageSize, GuestProtReadWrite, 0, "slice1_sys_fmem") == 0 && fmem4 != nullptr,
+            "sceKernelMapNamedSystemFlexibleMemory2 failed");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(fmem4), PageSize) == 0, "unmap fmem4 failed");
+
+    std::uint64_t resident = 0;
+    std::uint64_t mappedBytes = 0;
+    Require(sceKernelGetResidentFmemCount2(getpid_nid_postfix(), &resident, &mappedBytes) == 0,
+            "sceKernelGetResidentFmemCount2 failed");
+    Require(sceKernelGetResidentFmemCount2(getpid_nid_postfix(), reinterpret_cast<uint64_t*>(0x10), &mappedBytes) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelGetResidentFmemCount2 bad pointer did not return EFAULT");
+
+    int cpuTotal = 0;
+    int cpuAvail = 0;
+    int gpuTotal = 0;
+    int gpuAvail = 0;
+    Require(get_page_table_stats_nid_postfix(&cpuTotal, &cpuAvail, &gpuTotal, &gpuAvail) == 0,
+            "get_page_table_stats failed");
+    Require(cpuTotal > 0 && gpuTotal > 0 && cpuAvail <= cpuTotal && gpuAvail <= gpuTotal,
+            "get_page_table_stats returned invalid values");
+    *__error_nid_postfix() = 0;
+    Require(get_page_table_stats_nid_postfix(reinterpret_cast<int*>(0x10), &cpuAvail, &gpuTotal, &gpuAvail) == -1 &&
+            *__error_nid_postfix() == 14,
+            "get_page_table_stats bad pointer did not set EFAULT");
+}
+
+void CheckModuleExports() {
+    std::vector<KernelModule> handles(256, -1);
+    std::size_t actual = 0;
+    Require(__sys_dl_get_list_nid_postfix(handles.data(), handles.size(), &actual) == 0 && actual > 0,
+            "__sys_dl_get_list failed");
+    *__error_nid_postfix() = 0;
+    Require(__sys_dl_get_list_nid_postfix(nullptr, 0, &actual) == -1 && *__error_nid_postfix() == 14,
+            "__sys_dl_get_list null pointer did not set EFAULT");
+
+    std::vector<KernelModule> libdbgHandles(256, -1);
+    std::size_t libdbgActual = 0;
+    Require(__sys_dynlib_get_list_for_libdbg_nid_postfix(libdbgHandles.data(), libdbgHandles.size(), &libdbgActual) == 0 &&
+            libdbgActual == actual,
+            "__sys_dynlib_get_list_for_libdbg mismatch");
+
+    std::vector<KernelModule> modListHandles(256, -1);
+    std::size_t modListActual = 0;
+    Require(get_module_info_list_nid_postfix(modListHandles.data(), modListHandles.size(), &modListActual) == 0 &&
+            modListActual == actual,
+            "get_module_info_list mismatch");
+
+    std::vector<KernelModule> list2Handles(256, -1);
+    std::size_t list2Actual = 0;
+    Require(__sys_dynlib_get_list2_nid_postfix(list2Handles.data(), list2Handles.size(), &list2Actual) == 0 &&
+            list2Actual <= actual,
+            "__sys_dynlib_get_list2 failed");
+
+    const KernelModule exeHandle = sceKernelGetExecutableModuleHandle();
+    ModuleInfo info{};
+    info.st_size = sizeof(info);
+    Require(__sys_dl_get_info_nid_postfix(exeHandle, &info) == 0 && info.segment_count > 0,
+            "__sys_dl_get_info failed");
+    *__error_nid_postfix() = 0;
+    Require(__sys_dl_get_info_nid_postfix(exeHandle, reinterpret_cast<ModuleInfo*>(0x10)) == -1 && *__error_nid_postfix() == 14,
+            "__sys_dl_get_info bad pointer did not set EFAULT");
+
+    ModuleInfo info2{};
+    info2.st_size = sizeof(info2);
+    const int dlInfo2Res = __sys_dl_get_info_2_nid_postfix(exeHandle, &info2);
+    Require(dlInfo2Res == 0 || (dlInfo2Res == -1 && *__error_nid_postfix() == 3),
+            "__sys_dl_get_info_2 unexpected result");
+
+    ModuleInfo dynInfo2{};
+    dynInfo2.st_size = sizeof(dynInfo2);
+    const int dynInfo2Res = __sys_dynlib_get_info2_nid_postfix(exeHandle, &dynInfo2);
+    Require(dynInfo2Res == dlInfo2Res, "__sys_dynlib_get_info2 mismatch with __sys_dl_get_info_2");
+
+    ModuleInfoEx infoEx{};
+    infoEx.st_size = sizeof(infoEx);
+    Require(__sys_dynlib_get_info_for_libdbg_nid_postfix(exeHandle, &infoEx) == 0 && infoEx.id == exeHandle,
+            "__sys_dynlib_get_info_for_libdbg failed");
+    *__error_nid_postfix() = 0;
+    Require(__sys_dynlib_get_info_for_libdbg_nid_postfix(-1, &infoEx) == -1 && *__error_nid_postfix() == 3,
+            "__sys_dynlib_get_info_for_libdbg invalid handle did not set ESRCH");
+
+    const std::uint64_t firstAddr = sceKernelGetFirstImageAddr();
+    Require(firstAddr != 0 && firstAddr == info.segments[0].address, "sceKernelGetFirstImageAddr mismatch");
+
+    int loadRes = -1;
+    Require(sceKernelLoadStartModuleInternalForMono(nullptr, 0, nullptr, 0, nullptr, &loadRes) ==
+            static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT),
+            "sceKernelLoadStartModuleInternalForMono null path did not return EFAULT");
+    Require(sceKernelLoadStartModuleInternalForMono("/system/common/lib/nonexistent_mono.sprx", 0, nullptr, 0, nullptr, &loadRes) ==
+            static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT),
+            "sceKernelLoadStartModuleInternalForMono nonexistent path did not return ENOENT");
+}
+
+void CheckProcessAndSystemExports() {
+    std::int32_t sdkVer = 0;
+    Require(get_sdk_compiled_version_nid_postfix(&sdkVer) == 0 && sdkVer == 0x07008001,
+            "get_sdk_compiled_version failed");
+    *__error_nid_postfix() = 0;
+    Require(get_sdk_compiled_version_nid_postfix(nullptr) == -1 && *__error_nid_postfix() == 22,
+            "get_sdk_compiled_version null did not set EINVAL");
+    *__error_nid_postfix() = 0;
+    Require(get_sdk_compiled_version_nid_postfix(reinterpret_cast<std::int32_t*>(0x10)) == -1 && *__error_nid_postfix() == 14,
+            "get_sdk_compiled_version bad pointer did not set EFAULT");
+
+    SceKernelSystemSwVersion swVer{};
+    Require(sceKernelGetPs4SystemSwVersion(&swVer) == 0 && swVer.version != 0,
+            "sceKernelGetPs4SystemSwVersion failed");
+    Require(sceKernelGetPs4SystemSwVersion(reinterpret_cast<SceKernelSystemSwVersion*>(0x10)) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelGetPs4SystemSwVersion bad pointer did not return EFAULT");
+
+    std::array<std::uint8_t, 0x58> appInfo1{};
+    std::array<std::uint8_t, 0x58> appInfo2{};
+    Require(sceKernelGetAppInfo2(getpid_nid_postfix(), appInfo1.data()) == 0, "sceKernelGetAppInfo2 failed");
+    Require(sceKernelGetAppInfoByAppId(1, appInfo2.data()) == 0, "sceKernelGetAppInfoByAppId(1) failed");
+    Require(appInfo1 == appInfo2, "sceKernelGetAppInfoByAppId mismatch with sceKernelGetAppInfo2");
+    Require(sceKernelGetAppInfoByAppId(0, appInfo2.data()) == 0, "sceKernelGetAppInfoByAppId(0) failed");
+    Require(sceKernelGetAppInfoByAppId(99, appInfo2.data()) == SCE_KERNEL_ERROR_ESRCH,
+            "sceKernelGetAppInfoByAppId invalid appId did not return ESRCH");
+    Require(sceKernelGetAppInfoByAppId(1, reinterpret_cast<void*>(0x10)) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelGetAppInfoByAppId bad pointer did not return EFAULT");
+
+    std::uint32_t category = 0;
+    Require(sceKernelGetAppCategoryTypeByAppId(1, &category) == 0 && category == 7u,
+            "sceKernelGetAppCategoryTypeByAppId(1) failed");
+    category = 0;
+    Require(sceKernelGetAppCategoryTypeByAppId(0, &category) == 0 && category == 7u,
+            "sceKernelGetAppCategoryTypeByAppId(0) failed");
+    Require(sceKernelGetAppCategoryTypeByAppId(1, nullptr) == SCE_KERNEL_ERROR_EINVAL,
+            "sceKernelGetAppCategoryTypeByAppId null did not return EINVAL");
+    Require(sceKernelGetAppCategoryTypeByAppId(42, &category) == SCE_KERNEL_ERROR_ESRCH,
+            "sceKernelGetAppCategoryTypeByAppId invalid appId did not return ESRCH");
+    Require(sceKernelGetAppCategoryTypeByAppId(1, reinterpret_cast<std::uint32_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelGetAppCategoryTypeByAppId bad pointer did not return EFAULT");
+
+    errno = 0x51;
+    std::size_t sbLen = 0;
+    char sbBuf[64]{};
+    Require(sceKernelSandboxPath(nullptr, nullptr) == SCE_KERNEL_ERROR_EINVAL, "sceKernelSandboxPath null len did not return EINVAL");
+    Require(sceKernelSandboxPath(sbBuf, reinterpret_cast<std::size_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelSandboxPath bad len pointer did not return EFAULT");
+    Require(sceKernelSandboxPath(sbBuf, &sbLen) == SCE_KERNEL_ERROR_ENOMEM && sbLen >= 2,
+            "sceKernelSandboxPath zero capacity did not return ENOMEM");
+    const std::size_t requiredLen = sbLen;
+    Require(sceKernelSandboxPath(reinterpret_cast<char*>(0x10), &sbLen) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelSandboxPath bad buf pointer did not return EFAULT");
+    sbLen = sizeof(sbBuf);
+    Require(sceKernelSandboxPath(sbBuf, &sbLen) == 0 && sbLen == requiredLen && sbBuf[0] == '/',
+            "sceKernelSandboxPath failed");
+    Require(errno == 0x51, "sceKernelSandboxPath clobbered errno");
+
+    errno = 0x52;
+    char procName[32]{};
+    Require(sceKernelGetProcessName(0, nullptr) == SCE_KERNEL_ERROR_EINVAL, "sceKernelGetProcessName null did not return EINVAL");
+    Require(sceKernelGetProcessName(getpid_nid_postfix() + 999, procName) == SCE_KERNEL_ERROR_ESRCH,
+            "sceKernelGetProcessName invalid pid did not return ESRCH");
+    Require(sceKernelGetProcessName(0, reinterpret_cast<char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelGetProcessName bad pointer did not return EFAULT");
+    Require(sceKernelGetProcessName(0, procName) == 0 && std::strcmp(procName, "eboot.bin") == 0,
+            "sceKernelGetProcessName default name mismatch");
+
+    Require(sceKernelSetProcessName(nullptr) == SCE_KERNEL_ERROR_EINVAL, "sceKernelSetProcessName null did not return EINVAL");
+    Require(sceKernelSetProcessName(reinterpret_cast<const char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelSetProcessName bad pointer did not return EFAULT");
+    const std::string tooLong(40, 'a');
+    Require(sceKernelSetProcessName(tooLong.c_str()) == SCE_KERNEL_ERROR_ENAMETOOLONG,
+            "sceKernelSetProcessName too long did not return ENAMETOOLONG");
+    Require(sceKernelSetProcessName("slice1_proc") == 0, "sceKernelSetProcessName failed");
+    std::memset(procName, 0, sizeof(procName));
+    Require(sceKernelGetProcessName(getpid_nid_postfix(), procName) == 0 && std::strcmp(procName, "slice1_proc") == 0,
+            "sceKernelGetProcessName after set mismatch");
+    Require(errno == 0x52, "process name functions clobbered errno");
+
+    Require(sceKernelInternalHeapPrintBacktraceWithModuleInfo() == 0,
+            "sceKernelInternalHeapPrintBacktraceWithModuleInfo failed");
+    Require(sceKernelGetSanitizerMallocReplace() == sceKernelGetSanitizerMallocReplaceExternal(),
+            "sceKernelGetSanitizerMallocReplace mismatch");
+    Require(sceKernelGetSanitizerNewReplace() == sceKernelGetSanitizerNewReplaceExternal(),
+            "sceKernelGetSanitizerNewReplace mismatch");
+
+    const int kq = __sys_kqueueex_nid_postfix("slice1_kq", 0);
+    Require(kq >= 0, "__sys_kqueueex failed");
+    Require(close_nid_postfix(kq) == 0, "close after __sys_kqueueex failed");
+    const int kqNull = __sys_kqueueex_nid_postfix(nullptr, 1);
+    Require(kqNull >= 0, "__sys_kqueueex null name flags=1 failed");
+    Require(close_nid_postfix(kqNull) == 0, "close after __sys_kqueueex(null, 1) failed");
+    *__error_nid_postfix() = 0;
+    Require(__sys_kqueueex_nid_postfix(nullptr, 2) == -1 && *__error_nid_postfix() == 22,
+            "__sys_kqueueex invalid flags did not set EINVAL");
+    *__error_nid_postfix() = 0;
+    Require(__sys_kqueueex_nid_postfix(reinterpret_cast<const char*>(0x10), 0) == -1 && *__error_nid_postfix() == 14,
+            "__sys_kqueueex bad name pointer did not set EFAULT");
+
+    PthreadMutex mutex{};
+    Require(pthread_mutex_init_for_mono_nid_postfix(&mutex, nullptr) == 0, "pthread_mutex_init_for_mono failed");
+    Require(pthread_mutex_lock_nid_postfix(&mutex) == 0, "lock mono mutex failed");
+    Require(pthread_mutex_unlock_nid_postfix(&mutex) == 0, "unlock mono mutex failed");
+    Require(pthread_mutex_destroy_nid_postfix(&mutex) == 0, "destroy mono mutex failed");
+
+    KernelSchedParam param{};
+    int policy = 0;
+    Require(pthread_getschedparam_nid_postfix(pthread_self_nid_postfix(), &policy, &param) == 0,
+            "pthread_getschedparam failed");
+    Require(pthread_setschedother_np_nid_postfix(pthread_self_nid_postfix(), policy, &param) == 0,
+            "pthread_setschedother_np failed");
+
+    sceKernelSetGPI(0x12345678u);
+    Require(sceKernelGetGPO() == 0x12345678u, "sceKernelGetGPO/sceKernelSetGPI roundtrip failed");
+    sceKernelSetGPI(0u);
+    Require(sceKernelGetGPO() == 0u, "sceKernelGetGPO reset failed");
+}
+
+}
+
+int main() {
+    const auto original = std::filesystem::current_path();
+    const auto directory = original / ("kernel-sys-slice1-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directory(directory), "test directory could not be created");
+    std::filesystem::current_path(directory);
+    std::filesystem::create_directories("app0/sce_sys");
+    {
+        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
+        param << R"({"titleId":"PPSA00001","applicationCategoryType":7,"localizedParameters":{"en-US":{"titleName":"Slice1"}}})";
+        Require(static_cast<bool>(param), "param.json could not be written");
+    }
+
+    const std::uint64_t size = g_processParams.size();
+    const std::uint32_t magic = 0x4942524f;
+    const std::uint32_t ps4SdkVersion = 0x07008001;
+    const std::uint32_t ps5SdkVersion = 0x0a008001;
+    std::memcpy(g_processParams.data(), &size, sizeof(size));
+    std::memcpy(g_processParams.data() + 8, &magic, sizeof(magic));
+    std::memcpy(g_processParams.data() + 0x10, &ps4SdkVersion, sizeof(ps4SdkVersion));
+    std::memcpy(g_processParams.data() + 0x14, &ps5SdkVersion, sizeof(ps5SdkVersion));
+    Require(ProcessParametersFixture::Install(g_processParams.data(), g_processParams.size()),
+            "process parameters were not installed");
+
+    CheckMemoryExports();
+    CheckModuleExports();
+    CheckProcessAndSystemExports();
+
+    std::filesystem::current_path(original);
+    std::filesystem::remove_all(directory);
+    std::puts("KERNEL SYS SLICE 1 tests passed");
+    return 0;
+}
