@@ -180,7 +180,6 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool pairCreated = false;
     std::optional<GuestSockets::LocalCredentials> peerCredentials;
     bool connectWait = false;
-    bool localCreds = false;
     Socket(NativeSocket value, int family, int type) : value(value), family(family), type(type) {}
     ~Socket() {
         if (value == Invalid) return;
@@ -1252,9 +1251,10 @@ GuestSockets::LocalCredentials CurrentCredentials() {
 }
 
 int UnsupportedLevelError(const Socket& socket, int level, int option, bool set) {
-    static_cast<void>(option);
     if (socket.family == GuestUnix) {
         if (level != 0) return 22;
+        const bool handledByFreeBsd = (!set && option == GuestLocalPeerCredentials) || option == GuestLocalCredentials || option == GuestLocalConnectWait;
+        if (handledByFreeBsd) NotImplemented_nid_no_patch("setsockopt, getsockopt: LOCAL_PEERCRED, LOCAL_CREDS and LOCAL_CONNWAIT on an AF_UNIX socket");
         return set ? 42 : 45;
     }
     const bool ownProtocol = level == 17 && socket.type == 2 && socket.family == 2;
@@ -2236,13 +2236,12 @@ int APS5_VABI setsockopt_nid_postfix(int descriptor, int level, int option,
     }
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
-    if (socket->family == GuestUnix && level == 0 && (option == GuestLocalConnectWait || option == GuestLocalCredentials)) {
+    if (socket->family == GuestUnix && level == 0 && option == GuestLocalConnectWait) {
         if (length < sizeof(int)) return Fail(22);
         int enable = 0;
         if (!GuestCopyIn_nid_no_patch(&enable, value, sizeof(enable))) return Fail(14);
         std::lock_guard lock(socket->modeMutex);
-        if (option == GuestLocalConnectWait) socket->connectWait = enable != 0;
-        else socket->localCreds = enable != 0;
+        socket->connectWait = enable != 0;
         return 0;
     }
     if (level != 0xffff && (level != 0 || socket->family == GuestUnix) && level != 6 && level != 41) return Fail(UnsupportedLevelError(*socket, level, option, true));
@@ -2274,13 +2273,11 @@ int APS5_VABI getsockopt_nid_postfix(int descriptor, int level, int option,
     if (!socket) return -1;
     if (socket->family == GuestUnix && level == 0 && (option == GuestLocalPeerCredentials || option == GuestLocalCredentials || option == GuestLocalConnectWait)) {
         bool connectWait = false;
-        bool localCreds = false;
         {
             std::lock_guard lock(socket->modeMutex);
             connectWait = socket->connectWait;
-            localCreds = socket->localCreds;
         }
-        const int error = GuestSockets::GetLocalLevelOption(socket->peerCredentials ? &*socket->peerCredentials : nullptr, socket->type == 1, connectWait, localCreds, option, value, &declared);
+        const int error = GuestSockets::GetLocalLevelOption(socket->peerCredentials ? &*socket->peerCredentials : nullptr, socket->type == 1, connectWait, option, value, &declared);
         if (error != 0) return Fail(error);
         return GuestCopyOut_nid_no_patch(length, &declared, sizeof(declared)) ? 0 : Fail(14);
     }
@@ -3186,7 +3183,39 @@ std::shared_ptr<Socket> PassedSocket(int native) {
     auto socket = std::make_shared<Socket>(native, family, guestType);
     sockaddr_storage peer{};
     socklen_t peerLength = sizeof(peer);
-    socket->connectStarted = guestType != 1 || ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
+    const bool connected = ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
+    socket->connectStarted = guestType != 1 || connected;
+    if (family == GuestUnix && guestType != 2 && connected) {
+#ifdef __linux__
+        ucred credentials{};
+        socklen_t credentialsLength = sizeof(credentials);
+        if (::getsockopt(native, SOL_SOCKET, SO_PEERCRED, &credentials, &credentialsLength) == 0) {
+            if (credentials.pid == ::getpid()) {
+                socket->peerCredentials = CurrentCredentials();
+            } else {
+                GuestSockets::LocalCredentials resolved{};
+                resolved.user = static_cast<std::uint32_t>(credentials.uid);
+                resolved.groupCount = 1;
+                resolved.groups[0] = static_cast<std::uint32_t>(credentials.gid);
+                socket->peerCredentials = resolved;
+            }
+        }
+#elif defined(__APPLE__)
+        uid_t euid = 0;
+        gid_t egid = 0;
+        if (::getpeereid(native, &euid, &egid) == 0) {
+            if (euid == ::geteuid()) {
+                socket->peerCredentials = CurrentCredentials();
+            } else {
+                GuestSockets::LocalCredentials resolved{};
+                resolved.user = static_cast<std::uint32_t>(euid);
+                resolved.groupCount = 1;
+                resolved.groups[0] = static_cast<std::uint32_t>(egid);
+                socket->peerCredentials = resolved;
+            }
+        }
+#endif
+    }
     return socket;
 }
 class ReceivedRights {
@@ -3734,11 +3763,8 @@ static bool PollDataQueued(std::uintptr_t value, bool pipe, short host, int lowW
     if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &length) != 0 || ::ioctl(descriptor, FIONREAD, &queued) != 0)
 #endif
         throw std::runtime_error("poll: querying the receive buffer of a socket failed, errno " + std::to_string(NativeError()));
-    if (type == SOCK_DGRAM) {
-        if ((host & (NativePollIn | POLLRDNORM)) == 0) return false;
-        return lowWater <= 1 || queued >= static_cast<decltype(queued)>(lowWater);
-    }
-    return queued >= static_cast<decltype(queued)>(lowWater);
+    if (type == SOCK_DGRAM) return (host & (NativePollIn | POLLRDNORM)) != 0;
+    return queued >= static_cast<decltype(queued)>(type == SOCK_STREAM ? lowWater : 1);
 }
 
 #ifdef __APPLE__
@@ -3962,6 +3988,8 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                     std::lock_guard lock(socket->modeMutex);
                     lowWater = std::max(1, socket->options.receiveLowWater);
                 }
+                if (!receiveShut && lowWater > 1 && socket->type != 1 && !Listening(*socket))
+                    NotImplemented_nid_no_patch("poll: POLLINIGNEOF on a datagram or sequenced-packet socket whose SO_RCVLOWAT is above 1");
                 if (receiveShut || !PollDataQueued(static_cast<std::uintptr_t>(native[i].fd), pipe, host, lowWater))
                     entry.revents = static_cast<short>(entry.revents & ~GuestPollReadable);
             }

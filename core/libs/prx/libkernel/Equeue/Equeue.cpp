@@ -1000,6 +1000,9 @@ static int AddDescriptorEvent(KernelEqueue eq, int fd, std::size_t size, void* u
             return SCE_KERNEL_ERROR_EPIPE;
         }
     }
+    if (isSocket && size > 1 && GuestSockets::Type(fd) != 1) {
+        NotImplemented_nid_no_patch(filter == EVFILT_READ ? "sceKernelAddReadEvent: low watermark above 1 on a socket that is not a stream" : "sceKernelAddWriteEvent: low watermark above 1 on a socket that is not a stream");
+    }
     if (isFile) {
         return EqueueAddEvent_nid_postfix(eq, FileEvent(fd, filter, EV_ADD, udata));
     }

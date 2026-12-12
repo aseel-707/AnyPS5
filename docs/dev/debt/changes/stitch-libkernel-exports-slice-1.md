@@ -11,7 +11,3 @@
 ## change [cpuset, cpuset_getid, cpuset_setid]
 
 - [cpuset, cpuset_getid, cpuset_setid](../../../core/libs/prx/libkernel/System/src/Cpuset.cpp) (libkernel) - console root IDs and inheritance are unverified; `CPU_WHICH_JAIL` returns `ESRCH` (matching `cpuset_getaffinity` and `cpuset_setaffinity`). CPU set allocation, assignment and queries follow FreeBSD 11.4 `kern_cpuset.c` (`cpuset` allocates from 2; `cpuset_setid` supports `CPU_WHICH_PID`; `cpuset_getid` supports `CPU_WHICH_PID`, `CPU_WHICH_TID` and `CPU_WHICH_CPUSET`). Output writes use `GuestCopyOut_nid_no_patch` (`EFAULT` on bad pointers), with level/which/id errors returned before copyout.
-
-## change [SO_LINGER on macOS]
-
-- [SO_LINGER on macOS](../../../core/libs/prx/libkernel/Socket/src/SocketOptions.cpp) (libkernel) - `setsockopt` and `sceNetSetsockopt` pass `SO_LINGER` through `SO_LINGER_SEC` directly; XNU stores linger time in a `short` of 1/100 s and returns `EDOM` above 327 seconds where FreeBSD 11.4 accepts up to 65535.

@@ -478,11 +478,33 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
                 error = *__error_nid_postfix();
             } else {
 #ifdef _WIN32
-                std::error_code resizeError;
-                std::filesystem::resize_file(native, 0, resizeError);
-                if (resizeError) error = SceErrorFromErrno(resizeError.value()) & 0xffff;
+                const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+                if (handle == INVALID_HANDLE_VALUE) {
+                    error = SceErrorFromErrno(EBADF) & 0xffff;
+                } else {
+                    const HANDLE writer = ReOpenFile(handle, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+                    if (writer == INVALID_HANDLE_VALUE) {
+                        error = SceErrorFromErrno(WindowsOpenError_nid_no_patch(GetLastError())) & 0xffff;
+                    } else {
+                        FILE_END_OF_FILE_INFO end{};
+                        end.EndOfFile.QuadPart = 0;
+                        if (!SetFileInformationByHandle(writer, FileEndOfFileInfo, &end, sizeof(end))) {
+                            error = SceErrorFromErrno(WindowsOpenError_nid_no_patch(GetLastError())) & 0xffff;
+                        }
+                        CloseHandle(writer);
+                    }
+                }
+#elif defined(__linux__)
+                const std::string procPath = "/proc/self/fd/" + std::to_string(fd);
+                const int writer = ::open(procPath.c_str(), O_WRONLY | O_CLOEXEC);
+                if (writer < 0) {
+                    error = SceErrorFromErrno(errno) & 0xffff;
+                } else {
+                    if (::ftruncate(writer, 0) != 0) error = SceErrorFromErrno(errno) & 0xffff;
+                    ::close(writer);
+                }
 #else
-                if (::truncate(native.c_str(), 0) != 0) error = SceErrorFromErrno(errno) & 0xffff;
+                NotImplemented_nid_no_patch("open with O_RDONLY, O_TRUNC and O_SHLOCK or O_EXLOCK");
 #endif
             }
         } else {

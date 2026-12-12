@@ -759,10 +759,13 @@ static void PollsIgnoringEofByWhatIsQueued() {
     const int datagramLowWater = 2;
     Require(setsockopt_nid_postfix(receiver, SocketLevel, ReceiveLowWater, &datagramLowWater, sizeof(datagramLowWater)) == 0);
     Require(sendto_nid_postfix(sender, "y", 1, 0, address.data(), size) == 1);
-    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
-    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'y');
-    Require(sendto_nid_postfix(sender, "yz", 2, 0, address.data(), size) == 2);
-    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    bool threw = false;
+    try {
+        poll_nid_postfix(&datagram, 1, 1000);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw);
     for (const int descriptor : {receiver, sender}) Require(close_nid_postfix(descriptor) == 0);
 
     const int listener = socket_nid_postfix(2, Stream, 0);

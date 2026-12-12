@@ -3,6 +3,7 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -11,7 +12,10 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 static void Require(bool value, int line) {
     if (!value) {
@@ -92,6 +96,41 @@ static void CheckFileOpenAndSeek() {
     Check(sceKernelLseek(truncLockFd, 0, 2) == 0);
     Check(sceKernelClose(truncLockFd) == 0);
 
+    const auto racePath = base / "race-a.bin";
+    const auto replacementPath = base / "race-b.bin";
+    {
+        std::ofstream out(racePath, std::ios::binary);
+        out << "original-data";
+        Check(static_cast<bool>(out));
+    }
+    {
+        std::ofstream out(replacementPath, std::ios::binary);
+        out << "replacement";
+        Check(static_cast<bool>(out));
+    }
+    const int holderFd = open_nid_postfix(racePath.string().c_str(), 0x0000 | 0x0020, 0);
+    Check(holderFd >= 0);
+    std::atomic<bool> openerStarted{false};
+    int racedFd = -1;
+    std::thread opener([&] {
+        openerStarted.store(true);
+        racedFd = open_nid_postfix(racePath.string().c_str(), 0x0000 | 0x0400 | 0x0020, 0);
+    });
+    while (!openerStarted.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    Check(sceKernelRename(replacementPath.string().c_str(), racePath.string().c_str()) == 0);
+    Check(sceKernelClose(holderFd) == 0);
+    opener.join();
+    Check(racedFd >= 0);
+    Check(sceKernelLseek(racedFd, 0, 2) == 0);
+    Check(sceKernelClose(racedFd) == 0);
+    {
+        std::ifstream in(racePath, std::ios::binary);
+        std::string contents;
+        in >> contents;
+        Check(contents == "replacement");
+    }
+
     const int randFd = sceKernelOpen("/dev/urandom", 0x0000 | 0x0010, 0);
     Check(randFd >= 0);
     const int randSharedFd = sceKernelOpen("/dev/urandom", 0x0000 | 0x0010 | 0x0004, 0);
@@ -123,28 +162,72 @@ static void CheckSocketOptionsAndPoll() {
     Check(socketpair_nid_postfix(1, 1, 0, streamPair) == 0);
 
     int enable = 1;
-    Check(setsockopt_nid_postfix(streamPair[0], 0, 2, &enable, sizeof(enable)) == 0);
-    int outVal = 0;
+    bool localCredsSetThrew = false;
+    try {
+        setsockopt_nid_postfix(streamPair[0], 0, 2, &enable, sizeof(enable));
+    } catch (const std::runtime_error&) {
+        localCredsSetThrew = true;
+    }
+    Check(localCredsSetThrew);
+
+    int outVal = -1;
     std::uint32_t outLen = sizeof(outVal);
     Check(getsockopt_nid_postfix(streamPair[0], 0, 2, &outVal, &outLen) == 0);
-    Check(outVal == 1 && outLen == sizeof(outVal));
-
-    enable = 0;
-    Check(_setsockopt_nid_postfix(streamPair[0], 0, 2, &enable, sizeof(enable)) == 0);
-    outLen = sizeof(outVal);
-    Check(_getsockopt_nid_postfix(streamPair[0], 0, 2, &outVal, &outLen) == 0);
-    Check(outVal == 0);
+    Check(outVal == 0 && outLen == sizeof(outVal));
 
     enable = 1;
-    Check(setsockopt_nid_postfix(streamPair[0], 0, 4, &enable, sizeof(enable)) == 0);
+    Check(_setsockopt_nid_postfix(streamPair[0], 0, 4, &enable, sizeof(enable)) == 0);
     outLen = sizeof(outVal);
-    Check(getsockopt_nid_postfix(streamPair[0], 0, 4, &outVal, &outLen) == 0);
+    Check(_getsockopt_nid_postfix(streamPair[0], 0, 4, &outVal, &outLen) == 0);
     Check(outVal == 1);
 
     unsigned char xucred[76]{};
     std::uint32_t xucredLen = sizeof(xucred);
     Check(getsockopt_nid_postfix(streamPair[0], 0, 1, xucred, &xucredLen) == 0);
     Check(xucredLen == sizeof(xucred));
+
+#ifndef _WIN32
+    int carrier[2]{-1, -1};
+    Check(socketpair_nid_postfix(1, 1, 0, carrier) == 0);
+    std::vector<unsigned char> control(24, 0);
+    const std::uint32_t cmsgLen = 20;
+    const int cmsgLevel = 0xffff;
+    const int cmsgType = 1;
+    std::memcpy(control.data(), &cmsgLen, sizeof(cmsgLen));
+    std::memcpy(control.data() + 4, &cmsgLevel, sizeof(cmsgLevel));
+    std::memcpy(control.data() + 8, &cmsgType, sizeof(cmsgType));
+    std::memcpy(control.data() + 16, &streamPair[0], sizeof(streamPair[0]));
+    char token = 'p';
+    KernelIovec sendVec{&token, 1};
+    GuestMsghdr sendHdr{};
+    sendHdr.iov = &sendVec;
+    sendHdr.iovLength = 1;
+    sendHdr.control = control.data();
+    sendHdr.controlLength = static_cast<std::uint32_t>(control.size());
+    Check(sendmsg_nid_postfix(carrier[0], &sendHdr, 0) == 1);
+
+    char recvToken = 0;
+    std::vector<unsigned char> recvControl(64, 0);
+    KernelIovec recvVec{&recvToken, 1};
+    GuestMsghdr recvHdr{};
+    recvHdr.iov = &recvVec;
+    recvHdr.iovLength = 1;
+    recvHdr.control = recvControl.data();
+    recvHdr.controlLength = static_cast<std::uint32_t>(recvControl.size());
+    Check(recvmsg_nid_postfix(carrier[1], &recvHdr, 0) == 1 && recvToken == 'p');
+    Check(recvHdr.controlLength >= 20);
+    int transferredFd = -1;
+    std::memcpy(&transferredFd, recvControl.data() + 16, sizeof(transferredFd));
+    Check(transferredFd >= 0);
+
+    unsigned char transferredCred[76]{};
+    std::uint32_t transferredCredLen = sizeof(transferredCred);
+    Check(getsockopt_nid_postfix(transferredFd, 0, 1, transferredCred, &transferredCredLen) == 0);
+    Check(transferredCredLen == sizeof(transferredCred) && std::memcmp(xucred, transferredCred, sizeof(xucred)) == 0);
+    Check(close_nid_postfix(transferredFd) == 0);
+    Check(close_nid_postfix(carrier[0]) == 0);
+    Check(close_nid_postfix(carrier[1]) == 0);
+#endif
 
     Check(close_nid_postfix(streamPair[0]) == 0);
     Check(close_nid_postfix(streamPair[1]) == 0);
@@ -163,16 +246,13 @@ static void CheckSocketOptionsAndPoll() {
     Check(sendto_nid_postfix(dgramPair[1], twoBytes, 2, 0, nullptr, 0) == 2);
 
     GuestPollDescriptor pfd{dgramPair[0], 0x2001, 0};
-    Check(poll_nid_postfix(&pfd, 1, 0) == 0 && pfd.revents == 0);
-
-    char drain[8]{};
-    Check(recv_nid_postfix(dgramPair[0], drain, sizeof(drain), 0) == 2);
-
-    const char sixBytes[6]{'1', '2', '3', '4', '5', '6'};
-    Check(sendto_nid_postfix(dgramPair[1], sixBytes, 6, 0, nullptr, 0) == 6);
-
-    pfd = GuestPollDescriptor{dgramPair[0], 0x2001, 0};
-    Check(poll_nid_postfix(&pfd, 1, 0) == 1 && (pfd.revents & 0x0001) == 0x0001);
+    bool dgramPollThrew = false;
+    try {
+        poll_nid_postfix(&pfd, 1, 0);
+    } catch (const std::runtime_error&) {
+        dgramPollThrew = true;
+    }
+    Check(dgramPollThrew);
 
     Check(close_nid_postfix(dgramPair[0]) == 0);
     Check(close_nid_postfix(dgramPair[1]) == 0);
@@ -208,11 +288,23 @@ static void CheckEqueueReadWrite() {
     Check(sceKernelAddReadEvent(0, dirFd, 1, nullptr) == SCE_KERNEL_ERROR_EBADF);
     Check(sceKernelClose(dirFd) == 0);
 
+    int streamPair[2]{-1, -1};
+    Check(socketpair_nid_postfix(1, 1, 0, streamPair) == 0);
+    Check(sceKernelAddReadEvent(eq, streamPair[0], 4, reinterpret_cast<void*>(0x300)) == 0);
+    const auto hugeSize = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) + 100u;
+    Check(sceKernelAddWriteEvent(eq, streamPair[0], hugeSize, reinterpret_cast<void*>(0x400)) == 0);
+    Check(close_nid_postfix(streamPair[0]) == 0);
+    Check(close_nid_postfix(streamPair[1]) == 0);
+
     int dgramPair[2]{-1, -1};
     Check(socketpair_nid_postfix(1, 2, 0, dgramPair) == 0);
-    Check(sceKernelAddReadEvent(eq, dgramPair[0], 4, reinterpret_cast<void*>(0x300)) == 0);
-    const auto hugeSize = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) + 100u;
-    Check(sceKernelAddWriteEvent(eq, dgramPair[0], hugeSize, reinterpret_cast<void*>(0x400)) == 0);
+    bool dgramReadThrew = false;
+    try {
+        sceKernelAddReadEvent(eq, dgramPair[0], 4, reinterpret_cast<void*>(0x500));
+    } catch (const std::runtime_error&) {
+        dgramReadThrew = true;
+    }
+    Check(dgramReadThrew);
     Check(close_nid_postfix(dgramPair[0]) == 0);
     Check(close_nid_postfix(dgramPair[1]) == 0);
 
