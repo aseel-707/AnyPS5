@@ -613,11 +613,15 @@ int main(int argc, char** argv) {
 
     std::uint32_t liveAjmContext = 0;
     Require(sceAudiodecGetAjmContext(liveCtx, nullptr, &liveAjmContext) == 0, "Get live AJM context");
-    alignas(8) unsigned char savedContext[sizeof(liveCtx)];
+    alignas(8) unsigned char savedContext[sizeof(liveCtx)]{};
     std::memcpy(savedContext, liveCtx, sizeof(savedContext));
     Require(sceAudiodecTerminate(liveCtx) == 0, "Terminate live context");
-    Require(sceAjmInstanceDestroy(liveAjmContext, static_cast<std::uint32_t>(mp3Handle)) == static_cast<int>(0x80930003u),
-            "Terminate releases the live decoder's AJM instance");
+    Require(sceAudiodecDecode2Ex(savedContext, static_cast<std::uint32_t>(mp3Handle), &mp3Ctrl) == ErrorInvalidHandle,
+            "Terminate releases the live decoder instance");
+    Require(sceAudiodecClearContextEx(savedContext, static_cast<std::uint32_t>(mp3Handle)) == ErrorInvalidHandle,
+            "ClearContextEx rejects the terminated decoder instance");
+    Require(sceAjmInstanceDestroy(liveAjmContext, static_cast<std::uint32_t>(mp3Handle)) == static_cast<int>(0x80930002u),
+            "Terminate retires the live decoder's AJM context");
     Require(sceAudiodecCreateDecoderEx(savedContext, &mp3Ctrl, 2) == static_cast<int>(0x80930002u),
             "CreateDecoderEx rejects a copy of the terminated context");
     Require(sceAudiodecTerminate(savedContext) == 0, "Repeated termination leaves the context retired");
@@ -634,8 +638,10 @@ int main(int argc, char** argv) {
     Require(sceAudiodecUnregisterCodec(reference.data(), 3) == 0, "Unregister M4AAC on module context");
 
     std::memset(lock, 0, 16);
-    Require(sceAudiodecRegisterCodec(context, 1) == 0, "RegisterCodec succeeds");
-    Require(sceAudiodecUnregisterCodec(context, 1) == 0, "UnregisterCodec succeeds");
+    Require(sceAudiodecRegisterCodec(context, 1) == static_cast<int>(0x80930002u), "RegisterCodec rejects uninitialized context");
+    Require(sceAudiodecUnregisterCodec(context, 1) == static_cast<int>(0x80930002u), "UnregisterCodec rejects uninitialized context");
+    Require(sceAudiodecRegisterCodec(reference.data(), 1) == 0, "RegisterCodec succeeds on module context");
+    Require(sceAudiodecUnregisterCodec(reference.data(), 1) == 0, "UnregisterCodec succeeds on module context");
 
     CheckHostWriteGuards(reference);
 
