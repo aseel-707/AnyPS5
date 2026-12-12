@@ -1731,6 +1731,17 @@ struct SaveDataMount2 {
     int pad2;
 };
 
+struct SaveDataMountPs4 {
+    std::int32_t user_id;
+    std::int32_t pad;
+    const void* title_id;
+    const SceSaveDataDirName* dir_name;
+    const void* fingerprint;
+    std::uint64_t blocks;
+    std::uint32_t mount_mode;
+    std::uint8_t reserved[32];
+};
+
 struct SaveDataDirNameSearchCond {
     std::int32_t user_id;
     std::int32_t pad;

@@ -170,4 +170,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_savedata_slot_limits PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSaveData.native>")
     endif()
+
+    add_test_executable(guest_savedata_slice1_tests ${LIBS_INCLUDE_DIR}/tests/GuestSaveDataSlice1.cpp)
+    target_include_directories(guest_savedata_slice1_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_savedata_slice1_tests PRIVATE libSceSaveData.native libc)
+    configure_windows_unwind(guest_savedata_slice1_tests)
+    add_test(NAME guest_savedata_slice1 COMMAND guest_savedata_slice1_tests)
+    set_tests_properties(guest_savedata_slice1 PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_savedata_slice1 PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSaveData.native>")
+    endif()
 endif()

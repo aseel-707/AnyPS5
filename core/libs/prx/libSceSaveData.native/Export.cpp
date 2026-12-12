@@ -2146,8 +2146,24 @@ int APS5_VABI sceSaveDataDirNameSearch2(const SaveDataDirNameSearchCond* cond, S
 }
 
 int APS5_VABI sceSaveDataPrepareForTransferring(const SaveDataMountPoint* mountPoint, const SaveDataPrepareParam* param) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    SaveDataMountPoint localPoint{};
+    if (!copy_mount_point(mountPoint, &localPoint)) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    if (param != nullptr) {
+        SaveDataPrepareParam localParam{};
+        if (!readGuest(param, localParam)) {
+            return SAVE_DATA_ERROR_PARAMETER;
+        }
+    }
+    std::lock_guard lock(g_slots_mutex);
+    if (find_slot_by_mount_point(localPoint.data) == -1) {
+        return SAVE_DATA_ERROR_NOT_MOUNTED;
+    }
+    return SAVE_DATA_OK;
 }
 
 int APS5_VABI sceSaveDataCheckIpmiIfSize() {
@@ -2297,19 +2313,25 @@ int APS5_VABI sceSaveDataCheckBackupData(const SaveDataCheckBackupData* check) {
     return rc;
 }
 
-int APS5_VABI sceSaveDataCheckBackupDataForCdlg(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataCheckBackupDataForCdlg(const SaveDataCheckBackupData* check) {
+    std::string dir = "(null)";
+    const int rc = checkBackupData(check, &dir);
+    SAVEDATA_TRACE("checkBackupDataForCdlg dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
-int APS5_VABI sceSaveDataCheckBackupDataInternal(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataCheckBackupDataInternal(const SaveDataCheckBackupData* check) {
+    std::string dir = "(null)";
+    const int rc = checkBackupData(check, &dir);
+    SAVEDATA_TRACE("checkBackupDataInternal dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
-int APS5_VABI sceSaveDataCheckBackupDataLight(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataCheckBackupDataLight(const SaveDataCheckBackupData* check) {
+    std::string dir = "(null)";
+    const int rc = checkBackupData(check, &dir);
+    SAVEDATA_TRACE("checkBackupDataLight dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataCheckCloudData(void) {
@@ -2349,14 +2371,101 @@ int APS5_VABI sceSaveDataDebugGetThreadId(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataDeleteAllUser(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+static int deleteAllSaveRoots() {
+    const int savedErrno = errno;
+    std::lock_guard memLock(g_mem_mutex);
+    for (const char* root : {SAVE_DIR, BACKUP_DIR, BACKUP_STAGING_DIR, BACKUP_OLD_DIR, RESTORE_STAGING_DIR, RESTORE_OLD_DIR, MEM_DIR}) {
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(root, ec);
+        if (status.type() == std::filesystem::file_type::not_found) {
+            continue;
+        }
+        if (ec) {
+            errno = savedErrno;
+            return SAVE_DATA_ERROR_INTERNAL;
+        }
+        RemoveTree(root, ec);
+        if (ec) {
+            errno = savedErrno;
+            return SAVE_DATA_ERROR_INTERNAL;
+        }
+    }
+    errno = savedErrno;
+    return SAVE_DATA_OK;
 }
 
-int APS5_VABI sceSaveDataDeleteBackupData(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataDeleteAllUser(void) {
+    std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    if (any_slot_used()) {
+        return SAVE_DATA_ERROR_BUSY;
+    }
+    return deleteAllSaveRoots();
+}
+
+static int deleteBackupData(const SaveDataDelete* del, std::string* traceDir) {
+    const int savedErrno = errno;
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    SaveDataDelete localDel{};
+    if (!readGuest(del, localDel) || localDel.dir_name == nullptr) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    std::string dirName;
+    if (!parse_dir_name(localDel.dir_name, &dirName)) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    if (traceDir != nullptr) *traceDir = dirName;
+    if (localDel.title_id != nullptr) {
+        SceSaveDataTitleId localTitle{};
+        if (!readGuest(localDel.title_id, localTitle)) {
+            return SAVE_DATA_ERROR_PARAMETER;
+        }
+        if (std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) != 0) {
+            return SAVE_DATA_ERROR_NOT_FOUND;
+        }
+    }
+    std::lock_guard lock(g_slots_mutex);
+    std::error_code error;
+    if (isMountedDirectory(save_root() + "/" + dirName, error)) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_BUSY;
+    }
+    if (error) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_INTERNAL;
+    }
+    try {
+        require_plain_paths(dirName, {BACKUP_DIR, BACKUP_STAGING_DIR, BACKUP_OLD_DIR});
+        bool found = false;
+        for (const char* root : {BACKUP_STAGING_DIR, BACKUP_OLD_DIR, BACKUP_DIR}) {
+            if (plain_type(backup_entry(root, dirName)) != std::filesystem::file_type::not_found) {
+                found = true;
+            }
+        }
+        if (!found) {
+            errno = savedErrno;
+            return SAVE_DATA_ERROR_NOT_FOUND;
+        }
+        for (const char* root : {BACKUP_STAGING_DIR, BACKUP_OLD_DIR, BACKUP_DIR}) {
+            remove_backup_copy("backup.delete", backup_entry(root, dirName));
+        }
+    } catch (const std::filesystem::filesystem_error&) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_INTERNAL;
+    }
+    errno = savedErrno;
+    return SAVE_DATA_OK;
+}
+
+int APS5_VABI sceSaveDataDeleteBackupData(const SaveDataDelete* del) {
+    std::string dir = "(null)";
+    const int rc = deleteBackupData(del, &dir);
+    SAVEDATA_TRACE("deleteBackupData dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataDeleteCloudData(void) {
@@ -2369,19 +2478,60 @@ int APS5_VABI sceSaveDataDeleteProspero(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataDeleteTitle(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataDeleteTitle(const SceSaveDataTitleId* titleId) {
+    SceSaveDataTitleId localTitle{};
+    if (titleId != nullptr && !readGuest(titleId, localTitle)) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    if (titleId != nullptr && std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) != 0) {
+        return SAVE_DATA_ERROR_NOT_FOUND;
+    }
+    if (any_slot_used()) {
+        return SAVE_DATA_ERROR_BUSY;
+    }
+    return deleteAllSaveRoots();
 }
 
-int APS5_VABI sceSaveDataDeleteUser(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataDeleteUser(std::int32_t userId) {
+    const int savedErrno = errno;
+    std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    if (userId == -1 || userId == 0) {
+        return SAVE_DATA_ERROR_INVALID_LOGIN_USER;
+    }
+    for (const auto& slot : g_slots) {
+        if (slot.used && slot.user_id == userId) {
+            return SAVE_DATA_ERROR_BUSY;
+        }
+    }
+    std::lock_guard memLock(g_mem_mutex);
+    const std::string userMemDir = std::string(MEM_DIR) + "/u" + std::to_string(userId);
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(userMemDir, ec);
+    if (status.type() == std::filesystem::file_type::not_found) {
+        errno = savedErrno;
+        return SAVE_DATA_OK;
+    }
+    if (ec) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_INTERNAL;
+    }
+    RemoveTree(userMemDir, ec);
+    errno = savedErrno;
+    return ec ? SAVE_DATA_ERROR_INTERNAL : SAVE_DATA_OK;
 }
 
-int APS5_VABI sceSaveDataDirNameSearchInternal(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataDirNameSearchInternal(const SaveDataDirNameSearchCond* cond, SaveDataDirNameSearchResult* result) {
+    SearchTrace trace;
+    const int rc = dirNameSearch(cond, result, &trace);
+    SAVEDATA_TRACE("dirNameSearchInternal user=%d pattern=%.*s hit=%u set=%u -> 0x%08x", trace.readable ? trace.user_id : -1, static_cast<int>(sizeof(SceSaveDataDirName::data)), trace.named ? trace.name.data : "(all)", trace.hit_num, trace.set_num, static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataDownload(void) {
@@ -2570,9 +2720,8 @@ int APS5_VABI sceSaveDataInitialize2(const void* init) {
     return sceSaveDataInitialize3(init);
 }
 
-int APS5_VABI sceSaveDataInitializeForCdlg(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataInitializeForCdlg(const void* init) {
+    return sceSaveDataInitialize3(init);
 }
 
 int APS5_VABI sceSaveDataIsDeletingUsbDb(void) {
@@ -2606,14 +2755,52 @@ int APS5_VABI sceSaveDataMount5() {
     return 0;
 }
 
-int APS5_VABI sceSaveDataMountInternal(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+static int mountPs4Variant(const SaveDataMountPs4* mount, SaveDataMountResult* mountResult) {
+    const int savedErrno = errno;
+    SaveDataMountPs4 localMount{};
+    if (!readGuest(mount, localMount) || mountResult == nullptr || localMount.dir_name == nullptr) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    if (g_initializations == 0) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    if (localMount.mount_mode == 0) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    if (localMount.title_id != nullptr) {
+        SceSaveDataTitleId localTitle{};
+        if (!readGuest(static_cast<const SceSaveDataTitleId*>(localMount.title_id), localTitle)) {
+            errno = savedErrno;
+            return SAVE_DATA_ERROR_PARAMETER;
+        }
+        if (std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) != 0) {
+            errno = savedErrno;
+            return SAVE_DATA_ERROR_NOT_FOUND;
+        }
+    }
+    SaveDataMount3 converted{};
+    converted.user_id = localMount.user_id;
+    converted.dir_name = localMount.dir_name;
+    converted.blocks = localMount.blocks;
+    converted.mount_mode = localMount.mount_mode;
+    const int rc = mount3(&converted, mountResult);
+    errno = savedErrno;
+    return rc;
 }
 
-int APS5_VABI sceSaveDataMountSys(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataMountInternal(const SaveDataMountPs4* mount, SaveDataMountResult* mountResult) {
+    const int rc = mountPs4Variant(mount, mountResult);
+    SAVEDATA_TRACE("mountInternal -> 0x%08x", static_cast<unsigned>(rc));
+    return rc;
+}
+
+int APS5_VABI sceSaveDataMountSys(const SaveDataMountPs4* mount, SaveDataMountResult* mountResult) {
+    const int rc = mountPs4Variant(mount, mountResult);
+    SAVEDATA_TRACE("mountSys -> 0x%08x", static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataRebuildDatabase(void) {
@@ -2683,9 +2870,11 @@ int APS5_VABI sceSaveDataRestoreBackupData(const SaveDataRestoreBackupData* rest
     return rc;
 }
 
-int APS5_VABI sceSaveDataRestoreBackupDataForCdlg(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataRestoreBackupDataForCdlg(const SaveDataRestoreBackupData* restore) {
+    std::string dir = "(null)";
+    const int rc = restoreBackupData(restore, &dir);
+    SAVEDATA_TRACE("restoreBackupDataForCdlg dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataRestoreLoadSaveDataMemory(void) {
@@ -2709,8 +2898,13 @@ int APS5_VABI sceSaveDataSetSaveDataLibraryUser(void) {
 }
 
 int APS5_VABI sceSaveDataShutdownStart(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    g_convertProgress = 0.0f;
+    g_backupProgress = 0.0f;
+    return SAVE_DATA_OK;
 }
 
 int APS5_VABI sceSaveDataSupportedFakeBrokenStatus(void) {
@@ -2723,9 +2917,14 @@ int APS5_VABI sceSaveDataSyncCloudList(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataUmountSys(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataUmountSys(const SaveDataMountPoint* mountPoint) {
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    std::string point = "(null)";
+    const int rc = unmountMountPoint(mountPoint, &point, false);
+    SAVEDATA_TRACE("umountSys point=%s -> 0x%08x", point.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
 static int umountWithBackup(const SaveDataMountPoint* mount_point, std::string* tracePoint) {
