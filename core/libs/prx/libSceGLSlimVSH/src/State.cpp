@@ -146,7 +146,7 @@ bool Query_nid_no_patch(GLenum name, QueryValues& result) {
         auto t = c.textures[c.activeTexture][name == 0x8514];
         set1(double(t ? t->name : 0)); break;
     }
-    case 0x8b8d: set1(0); break;
+    case 0x8b8d: set1(double(c.currentProgram ? c.currentProgram->name : 0)); break;
     case 0x0d33: case 0x851c: case 0x84e8: set1(2048); break;
     case 0x0d3a: set2(2048, 2048); break;
     case 0x8869: case 0x8872: case 0x8b4d: set1(8); break;
@@ -158,7 +158,7 @@ bool Query_nid_no_patch(GLenum name, QueryValues& result) {
     case 0x0d50: set1(4); break;
     case 0x80a8: case 0x80a9: case 0x86a2: case 0x8df9: set1(0); break;
     case 0x86a3: case 0x8df8: result.count = 0; break;
-    case 0x8dfa: NotImplemented_nid_no_patch(__func__);
+    case 0x8dfa: set1(1); break;
     case 0x8b9a: set1(0x1401); break;
     case 0x8b9b: set1(0x1908); break;
     case 0x0d52: case 0x0d53: case 0x0d54: case 0x0d55: case 0x0d56: case 0x0d57: {
