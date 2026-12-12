@@ -1,8 +1,470 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
-#include <cstdint>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 #include "SceTypes.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/MallocManagedSize.hpp"
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+#endif
+
+namespace {
+
+constexpr std::size_t MaxBacktraceFrames = 64;
+constexpr std::size_t MaxAllocContexts = 4096;
+constexpr std::size_t MaxFreeContexts = 4096;
+constexpr std::size_t MaxHookedAllocations = 16384;
+constexpr std::size_t MaxPoisonedCookies = 4096;
+constexpr std::size_t MaxCoveragePcs = 65536;
+constexpr std::size_t MaxGuardsPerInit = 1u << 20;
+constexpr std::size_t MaxDumpPcs = 1u << 20;
+constexpr std::size_t MaxReportPathLength = 4096;
+constexpr std::size_t MaxFormatLength = 4096;
+constexpr std::size_t ChunkElements = 256;
+
+class ErrnoGuard {
+public:
+    ErrnoGuard() : savedErrno(errno) {}
+    ~ErrnoGuard() { errno = savedErrno; }
+    ErrnoGuard(const ErrnoGuard&) = delete;
+    ErrnoGuard& operator=(const ErrnoGuard&) = delete;
+
+private:
+    int savedErrno;
+};
+
+struct StackRecord {
+    std::vector<void*> frames;
+    std::int32_t threadId = 0;
+};
+
+struct CoverageGuardRange {
+    std::uintptr_t start = 0;
+    std::uintptr_t stop = 0;
+};
+
+struct ResolvedAddress {
+    std::uintptr_t address = 0;
+    std::uintptr_t moduleBase = 0;
+    std::uintptr_t symbolAddress = 0;
+    std::string moduleName;
+    std::string symbolName;
+    bool hasModule = false;
+    bool hasSymbol = false;
+};
+
+struct FiberState {
+    const void* currentBottom = nullptr;
+    std::size_t currentSize = 0;
+    const void* nextBottom = nullptr;
+    std::size_t nextSize = 0;
+    bool switching = false;
+    std::uintptr_t token = 0;
+};
+
+struct SanitizerRuntimeState {
+    std::mutex mutex;
+    std::unordered_map<std::uintptr_t, StackRecord> allocStacks;
+    std::unordered_map<std::uintptr_t, StackRecord> freeStacks;
+    std::unordered_map<std::uintptr_t, std::size_t> hookedAllocations;
+    std::unordered_set<std::uintptr_t> poisonedCookies;
+    std::vector<CoverageGuardRange> guardRanges;
+    std::vector<std::uintptr_t> tracedPcs;
+    std::uint32_t nextGuardId = 1;
+    std::uint64_t mallocHookCount = 0;
+    std::uint64_t freeHookCount = 0;
+    std::uint64_t purgeCount = 0;
+    std::uint64_t coverageDumpCount = 0;
+    std::uint64_t ptrCompareCount = 0;
+    std::uint64_t ptrCompareMismatchCount = 0;
+    std::uint64_t ptrSubCount = 0;
+    std::uint64_t ptrSubMismatchCount = 0;
+    bool sandboxNotified = false;
+    void (APS5_VABI* deathCallback)() = nullptr;
+    int reportFd = -1;
+    std::array<char, MaxReportPathLength + 1> reportPathBuffer{};
+    std::string reportPath{"stderr"};
+
+    SanitizerRuntimeState() {
+        std::memcpy(reportPathBuffer.data(), "stderr", 7);
+    }
+};
+
+SanitizerRuntimeState& RuntimeState() {
+    static auto* state = new SanitizerRuntimeState();
+    return *state;
+}
+
+std::atomic<std::int32_t>& NextThreadId() {
+    static auto* counter = new std::atomic<std::int32_t>(1);
+    return *counter;
+}
+
+std::int32_t CurrentThreadId() {
+    thread_local std::int32_t tid = NextThreadId().fetch_add(1, std::memory_order_relaxed);
+    return tid;
+}
+
+thread_local FiberState gFiberState{};
+
+std::vector<void*> CaptureCurrentStack(std::size_t skipFrames) {
+    void* rawFrames[MaxBacktraceFrames] = {};
+    int captured = 0;
+#if defined(__linux__) || defined(__APPLE__)
+    captured = backtrace(rawFrames, static_cast<int>(MaxBacktraceFrames));
+#elif defined(_WIN32)
+    captured = static_cast<int>(CaptureStackBackTrace(0, static_cast<DWORD>(MaxBacktraceFrames), rawFrames, nullptr));
+#endif
+    std::vector<void*> frames;
+    if (captured <= 0) return frames;
+    const std::size_t start = std::min(skipFrames, static_cast<std::size_t>(captured));
+    frames.reserve(static_cast<std::size_t>(captured) - start);
+    for (std::size_t index = start; index < static_cast<std::size_t>(captured); ++index) {
+        if (rawFrames[index] != nullptr) frames.push_back(rawFrames[index]);
+    }
+    return frames;
+}
+
+ResolvedAddress ResolveHostAddress(const void* address) {
+    ResolvedAddress resolved{};
+    resolved.address = reinterpret_cast<std::uintptr_t>(address);
+    if (address == nullptr) return resolved;
+#if defined(__linux__) || defined(__APPLE__)
+    Dl_info info{};
+    if (dladdr(address, &info) != 0) {
+        if (info.dli_fname != nullptr) {
+            resolved.moduleName = info.dli_fname;
+            resolved.moduleBase = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+            resolved.hasModule = true;
+        }
+        if (info.dli_sname != nullptr) {
+            resolved.symbolName = info.dli_sname;
+            resolved.symbolAddress = reinterpret_cast<std::uintptr_t>(info.dli_saddr);
+            resolved.hasSymbol = true;
+        }
+    }
+#elif defined(_WIN32)
+    HMODULE module = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(address), &module) != 0 && module != nullptr) {
+        char pathBuffer[MAX_PATH] = {};
+        const DWORD length = GetModuleFileNameA(module, pathBuffer, MAX_PATH);
+        if (length > 0 && length < MAX_PATH) {
+            resolved.moduleName.assign(pathBuffer, length);
+            resolved.moduleBase = reinterpret_cast<std::uintptr_t>(module);
+            resolved.hasModule = true;
+        }
+    }
+#endif
+    return resolved;
+}
+
+void WriteAllFd(int fd, const char* data, std::size_t length) {
+    std::size_t written = 0;
+    while (written < length) {
+#if defined(_WIN32)
+        const int chunk = static_cast<int>(std::min<std::size_t>(length - written, 65536));
+        const int result = _write(fd, data + written, static_cast<unsigned int>(chunk));
+#else
+        const ssize_t result = ::write(fd, data + written, length - written);
+#endif
+        if (result <= 0) break;
+        written += static_cast<std::size_t>(result);
+    }
+}
+
+void WriteReportOutput(const std::string& text) {
+    if (text.empty()) return;
+    int fd = -1;
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        fd = RuntimeState().reportFd;
+        path = RuntimeState().reportPath;
+    }
+    if (fd >= 0) {
+        WriteAllFd(fd, text.data(), text.size());
+        return;
+    }
+    if (path == "stdout") {
+        std::fwrite(text.data(), 1, text.size(), stdout);
+        std::fflush(stdout);
+        return;
+    }
+    if (path.empty() || path == "stderr") {
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        std::fflush(stderr);
+        return;
+    }
+    std::FILE* file = std::fopen(path.c_str(), "ab");
+    if (file != nullptr) {
+        std::fwrite(text.data(), 1, text.size(), file);
+        std::fclose(file);
+    }
+}
+
+std::string FormatHex(std::uintptr_t value) {
+    char buffer[32] = {};
+    std::snprintf(buffer, sizeof(buffer), "0x%llx", static_cast<unsigned long long>(value));
+    return std::string(buffer);
+}
+
+std::string FormatSymbolizedPc(const ResolvedAddress& resolved, const std::string& format) {
+    std::string output;
+    output.reserve(format.size() + 64);
+    const std::string moduleName = resolved.hasModule ? resolved.moduleName : "<unknown module>";
+    const std::uintptr_t moduleOffset = resolved.hasModule && resolved.address >= resolved.moduleBase
+        ? resolved.address - resolved.moduleBase
+        : resolved.address;
+    const std::string symbolName = resolved.hasSymbol ? resolved.symbolName : "<unknown>";
+    const std::uintptr_t symbolOffset = resolved.hasSymbol && resolved.address >= resolved.symbolAddress
+        ? resolved.address - resolved.symbolAddress
+        : 0;
+    for (std::size_t index = 0; index < format.size(); ++index) {
+        if (format[index] != '%' || index + 1 >= format.size()) {
+            output.push_back(format[index]);
+            continue;
+        }
+        const char spec = format[++index];
+        switch (spec) {
+            case '%':
+                output.push_back('%');
+                break;
+            case 'p':
+                output += FormatHex(resolved.address);
+                break;
+            case 'm':
+                output += moduleName;
+                break;
+            case 'o':
+                output += FormatHex(moduleOffset);
+                break;
+            case 'f':
+                output += symbolName;
+                break;
+            case 'q':
+                output += FormatHex(symbolOffset);
+                break;
+            case 's':
+                output.push_back('?');
+                break;
+            case 'l':
+            case 'c':
+                output.push_back('0');
+                break;
+            case 'F':
+                if (resolved.hasSymbol) {
+                    output += "in ";
+                    output += resolved.symbolName;
+                }
+                break;
+            case 'S':
+            case 'L':
+            case 'M':
+                output.push_back('(');
+                output += moduleName;
+                output.push_back('+');
+                output += FormatHex(moduleOffset);
+                output.push_back(')');
+                break;
+            default:
+                output.push_back('%');
+                output.push_back(spec);
+                break;
+        }
+    }
+    return output;
+}
+
+std::string FormatSymbolizedGlobal(const ResolvedAddress& resolved, const std::string& format) {
+    std::string output;
+    output.reserve(format.size() + 64);
+    const std::string moduleName = resolved.hasModule ? resolved.moduleName : "<unknown module>";
+    const std::uintptr_t moduleOffset = resolved.hasModule && resolved.address >= resolved.moduleBase
+        ? resolved.address - resolved.moduleBase
+        : resolved.address;
+    const std::string globalName = resolved.hasSymbol ? resolved.symbolName : "<unknown>";
+    for (std::size_t index = 0; index < format.size(); ++index) {
+        if (format[index] != '%' || index + 1 >= format.size()) {
+            output.push_back(format[index]);
+            continue;
+        }
+        const char spec = format[++index];
+        switch (spec) {
+            case '%':
+                output.push_back('%');
+                break;
+            case 'g':
+                output += globalName;
+                break;
+            case 'p':
+                output += FormatHex(resolved.address);
+                break;
+            case 'm':
+                output += moduleName;
+                break;
+            case 'o':
+                output += FormatHex(moduleOffset);
+                break;
+            case 's':
+                output.push_back('?');
+                break;
+            case 'l':
+                output.push_back('0');
+                break;
+            default:
+                output.push_back('%');
+                output.push_back(spec);
+                break;
+        }
+    }
+    return output;
+}
+
+bool TryQueryHeapStatsFast(MallocManagedSize& stats) {
+    stats = {};
+    stats.size = sizeof(MallocManagedSize);
+    stats.version = 1;
+    try {
+        return ApplicationHeapStatsFast_nid_no_patch(&stats) == 0;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool FindTrackedAllocationBase(const std::unordered_map<std::uintptr_t, std::size_t>& allocations,
+                               std::uintptr_t address,
+                               std::uintptr_t& baseOut) {
+    for (const auto& entry : allocations) {
+        const std::uintptr_t base = entry.first;
+        const std::size_t size = entry.second;
+        if (address >= base && (address - base) <= size) {
+            baseOut = base;
+            return true;
+        }
+    }
+    return false;
+}
+
+void CheckPointerPair(const volatile void* a, const volatile void* b, bool isSub) {
+    const auto addrA = reinterpret_cast<std::uintptr_t>(a);
+    const auto addrB = reinterpret_cast<std::uintptr_t>(b);
+    bool mismatch = false;
+    std::uintptr_t baseA = 0;
+    std::uintptr_t baseB = 0;
+    {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        if (isSub) {
+            ++RuntimeState().ptrSubCount;
+        } else {
+            ++RuntimeState().ptrCompareCount;
+        }
+        if (addrA != addrB && addrA != 0 && addrB != 0) {
+            const bool foundA = FindTrackedAllocationBase(RuntimeState().hookedAllocations, addrA, baseA);
+            const bool foundB = FindTrackedAllocationBase(RuntimeState().hookedAllocations, addrB, baseB);
+            if (foundA && foundB && baseA != baseB) {
+                mismatch = true;
+                if (isSub) {
+                    ++RuntimeState().ptrSubMismatchCount;
+                } else {
+                    ++RuntimeState().ptrCompareMismatchCount;
+                }
+            }
+        }
+    }
+    if (mismatch) {
+        char buffer[160] = {};
+        std::snprintf(buffer, sizeof(buffer),
+                      "ERROR: AddressSanitizer: invalid-pointer-pair: 0x%llx 0x%llx\n",
+                      static_cast<unsigned long long>(addrA),
+                      static_cast<unsigned long long>(addrB));
+        WriteReportOutput(buffer);
+    }
+}
+
+void DumpTracePcGuardCoverageImpl() {
+    std::vector<std::uintptr_t> pcs;
+    std::uint64_t dumpIndex = 0;
+    {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        pcs = RuntimeState().tracedPcs;
+        dumpIndex = ++RuntimeState().coverageDumpCount;
+    }
+    char header[128] = {};
+    std::snprintf(header, sizeof(header),
+                  "SanitizerCoverage: dump #%llu: %zu PCs\n",
+                  static_cast<unsigned long long>(dumpIndex),
+                  pcs.size());
+    std::string report(header);
+    for (std::uintptr_t pc : pcs) {
+        report += "  ";
+        report += FormatHex(pc);
+        report.push_back('\n');
+    }
+    WriteReportOutput(report);
+}
+
+std::size_t QueryStackRecord(const std::unordered_map<std::uintptr_t, StackRecord>& table,
+                             void* addr,
+                             void** trace,
+                             std::size_t size,
+                             std::int32_t* threadId,
+                             const char* funcName) {
+    if (size > 0 && trace == nullptr) GuestFault_nid_no_patch(funcName);
+    if (threadId != nullptr && !GuestWritable_nid_no_patch(threadId, sizeof(std::int32_t))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    if (size > 0) {
+        const std::size_t probeCount = std::min(size, MaxBacktraceFrames);
+        if (!GuestWritable_nid_no_patch(trace, probeCount * sizeof(void*))) {
+            GuestFault_nid_no_patch(funcName);
+        }
+    }
+    StackRecord record{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        const auto it = table.find(reinterpret_cast<std::uintptr_t>(addr));
+        if (it != table.end()) {
+            record = it->second;
+            found = true;
+        }
+    }
+    if (!found) return 0;
+    if (threadId != nullptr) {
+        if (!GuestCopyOut_nid_no_patch(threadId, &record.threadId, sizeof(std::int32_t))) {
+            GuestFault_nid_no_patch(funcName);
+        }
+    }
+    if (size == 0 || record.frames.empty()) return 0;
+    const std::size_t count = std::min(size, record.frames.size());
+    if (!GuestCopyOut_nid_no_patch(trace, record.frames.data(), count * sizeof(void*))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    return count;
+}
+
+}
 
 extern "C" {
 
@@ -191,9 +653,9 @@ int APS5_VABI __asan_free() {
     return 0;
 }
 
-int APS5_VABI __asan_get_alloc_stack() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI __asan_get_alloc_stack(void* addr, void** trace, std::size_t size, std::int32_t* threadId) {
+    ErrnoGuard errnoGuard;
+    return QueryStackRecord(RuntimeState().allocStacks, addr, trace, size, threadId, __func__);
 }
 
 int APS5_VABI __asan_get_current_fake_stack() {
@@ -201,9 +663,9 @@ int APS5_VABI __asan_get_current_fake_stack() {
     return 0;
 }
 
-int APS5_VABI __asan_get_free_stack() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI __asan_get_free_stack(void* addr, void** trace, std::size_t size, std::int32_t* threadId) {
+    ErrnoGuard errnoGuard;
+    return QueryStackRecord(RuntimeState().freeStacks, addr, trace, size, threadId, __func__);
 }
 
 int APS5_VABI __asan_get_report_access_size() {
@@ -336,9 +798,18 @@ int APS5_VABI __asan_malloc() {
     return 0;
 }
 
-int APS5_VABI __asan_malloc_stats() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __asan_malloc_stats(void* stats) {
+    ErrnoGuard errnoGuard;
+    if (stats == nullptr) GuestFault_nid_no_patch(__func__);
+    MallocManagedSize localStats{};
+    if (!GuestCopyIn_nid_no_patch(&localStats, stats, sizeof(MallocManagedSize))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const int result = ApplicationHeapStats_nid_no_patch(&localStats);
+    if (!GuestCopyOut_nid_no_patch(stats, &localStats, sizeof(MallocManagedSize))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    return result;
 }
 
 int APS5_VABI __asan_malloc_usable_size() {
@@ -366,14 +837,19 @@ int APS5_VABI __asan_memset() {
     return 0;
 }
 
-int APS5_VABI __asan_option_detect_stack_use_after_return() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
+int __asan_option_detect_stack_use_after_return = 0;
 
-int APS5_VABI __asan_poison_cxx_array_cookie() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_poison_cxx_array_cookie(void* p) {
+    ErrnoGuard errnoGuard;
+    if (p == nullptr) return;
+    if (!GuestReadable_nid_no_patch(p, sizeof(std::size_t))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    if (RuntimeState().poisonedCookies.size() >= MaxPoisonedCookies) {
+        RuntimeState().poisonedCookies.clear();
+    }
+    RuntimeState().poisonedCookies.insert(reinterpret_cast<std::uintptr_t>(p));
 }
 
 int APS5_VABI __asan_poison_intra_object_redzone() {
@@ -396,9 +872,36 @@ int APS5_VABI __asan_posix_memalign() {
     return 0;
 }
 
-int APS5_VABI __asan_print_accumulated_stats() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_print_accumulated_stats() {
+    ErrnoGuard errnoGuard;
+    MallocManagedSize heapStats{};
+    const bool hasHeapStats = TryQueryHeapStatsFast(heapStats);
+    std::uint64_t mallocHooks = 0;
+    std::uint64_t freeHooks = 0;
+    std::size_t trackedAllocs = 0;
+    std::size_t tracedPcs = 0;
+    {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        mallocHooks = RuntimeState().mallocHookCount;
+        freeHooks = RuntimeState().freeHookCount;
+        trackedAllocs = RuntimeState().hookedAllocations.size();
+        tracedPcs = RuntimeState().tracedPcs.size();
+    }
+    const std::size_t unmappedBytes = hasHeapStats && heapStats.maxSystemSize > heapStats.currentSystemSize
+        ? heapStats.maxSystemSize - heapStats.currentSystemSize
+        : 0;
+    char buffer[512] = {};
+    std::snprintf(buffer, sizeof(buffer),
+                  "Stats: %zuM malloced (%zuM system, %zuM unmapped)\n"
+                  "Stats: hooks: %llu mallocs, %llu frees, %zu live, %zu coverage PCs\n",
+                  hasHeapStats ? heapStats.currentInuseSize / (1024u * 1024u) : 0u,
+                  hasHeapStats ? heapStats.currentSystemSize / (1024u * 1024u) : 0u,
+                  unmappedBytes / (1024u * 1024u),
+                  static_cast<unsigned long long>(mallocHooks),
+                  static_cast<unsigned long long>(freeHooks),
+                  trackedAllocs,
+                  tracedPcs);
+    WriteReportOutput(buffer);
 }
 
 int APS5_VABI __asan_realloc() {
@@ -1006,9 +1509,19 @@ int APS5_VABI __asan_unregister_image_globals() {
     return 0;
 }
 
-int APS5_VABI __asan_update_allocation_context() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __asan_update_allocation_context(void* addr) {
+    ErrnoGuard errnoGuard;
+    if (addr == nullptr || !GuestReadable_nid_no_patch(addr, 1)) return 0;
+    StackRecord record{};
+    record.frames = CaptureCurrentStack(1);
+    record.threadId = CurrentThreadId();
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    if (RuntimeState().allocStacks.size() >= MaxAllocContexts &&
+        RuntimeState().allocStacks.find(reinterpret_cast<std::uintptr_t>(addr)) == RuntimeState().allocStacks.end()) {
+        RuntimeState().allocStacks.erase(RuntimeState().allocStacks.begin());
+    }
+    RuntimeState().allocStacks[reinterpret_cast<std::uintptr_t>(addr)] = std::move(record);
+    return 1;
 }
 
 int APS5_VABI __asan_version_mismatch_check_v6() {
@@ -1026,9 +1539,9 @@ int APS5_VABI __asan_version_mismatch_check_v8() {
     return 0;
 }
 
-int APS5_VABI __sancov_default_options() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+const char* APS5_VABI __sancov_default_options() {
+    ErrnoGuard errnoGuard;
+    return "";
 }
 
 int APS5_VABI __sanitizer_annotate_contiguous_container() {
@@ -1046,19 +1559,70 @@ int APS5_VABI __sanitizer_contiguous_container_find_bad_address() {
     return 0;
 }
 
-int APS5_VABI __sanitizer_cov_dump() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_cov_dump() {
+    ErrnoGuard errnoGuard;
+    DumpTracePcGuardCoverageImpl();
 }
 
-int APS5_VABI __sanitizer_cov_trace_pc_guard() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_cov_trace_pc_guard(std::uint32_t* guard) {
+    ErrnoGuard errnoGuard;
+    if (guard == nullptr) GuestFault_nid_no_patch(__func__);
+    std::uint32_t guardId = 0;
+    if (!GuestCopyIn_nid_no_patch(&guardId, guard, sizeof(std::uint32_t))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (guardId == 0) return;
+    const auto callerPc = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    if (RuntimeState().tracedPcs.size() < MaxCoveragePcs) {
+        RuntimeState().tracedPcs.push_back(callerPc);
+    }
 }
 
-int APS5_VABI __sanitizer_cov_trace_pc_guard_init() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_cov_trace_pc_guard_init(std::uint32_t* start, std::uint32_t* stop) {
+    ErrnoGuard errnoGuard;
+    if (start == stop) return;
+    const auto startAddr = reinterpret_cast<std::uintptr_t>(start);
+    const auto stopAddr = reinterpret_cast<std::uintptr_t>(stop);
+    if (start == nullptr || stop == nullptr || stopAddr < startAddr ||
+        ((stopAddr - startAddr) % sizeof(std::uint32_t)) != 0) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const std::size_t totalGuards = (stopAddr - startAddr) / sizeof(std::uint32_t);
+    if (totalGuards > MaxGuardsPerInit) GuestFault_nid_no_patch(__func__);
+    std::uint32_t firstGuard = 0;
+    if (!GuestCopyIn_nid_no_patch(&firstGuard, start, sizeof(std::uint32_t))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (firstGuard != 0) return;
+    std::uint32_t baseGuardId = 0;
+    {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        baseGuardId = RuntimeState().nextGuardId;
+        std::uint32_t nextId = baseGuardId;
+        for (std::size_t index = 0; index < totalGuards; ++index) {
+            if (++nextId == 0) nextId = 1;
+        }
+        RuntimeState().nextGuardId = nextId;
+    }
+    std::array<std::uint32_t, ChunkElements> chunk{};
+    std::uint32_t currentId = baseGuardId;
+    std::size_t offset = 0;
+    while (offset < totalGuards) {
+        const std::size_t batch = std::min(ChunkElements, totalGuards - offset);
+        for (std::size_t index = 0; index < batch; ++index) {
+            if (currentId == 0) currentId = 1;
+            chunk[index] = currentId;
+            if (++currentId == 0) currentId = 1;
+        }
+        auto* dest = reinterpret_cast<void*>(startAddr + offset * sizeof(std::uint32_t));
+        if (!GuestCopyOut_nid_no_patch(dest, chunk.data(), batch * sizeof(std::uint32_t))) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        offset += batch;
+    }
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    RuntimeState().guardRanges.push_back(CoverageGuardRange{startAddr, stopAddr});
 }
 
 int APS5_VABI __sanitizer_double_ended_contiguous_container_find_bad_address() {
@@ -1066,24 +1630,104 @@ int APS5_VABI __sanitizer_double_ended_contiguous_container_find_bad_address() {
     return 0;
 }
 
-int APS5_VABI __sanitizer_dump_coverage() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_dump_coverage(const std::uintptr_t* pcs, std::uintptr_t len) {
+    ErrnoGuard errnoGuard;
+    if (len == 0) {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        ++RuntimeState().coverageDumpCount;
+        return;
+    }
+    if (pcs == nullptr || len > MaxDumpPcs ||
+        len > std::numeric_limits<std::size_t>::max() / sizeof(std::uintptr_t)) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const auto baseAddr = reinterpret_cast<std::uintptr_t>(pcs);
+    std::array<std::uintptr_t, ChunkElements> chunk{};
+    std::vector<std::uintptr_t> nonZeroPcs;
+    std::size_t offset = 0;
+    const auto total = static_cast<std::size_t>(len);
+    while (offset < total) {
+        const std::size_t batch = std::min(ChunkElements, total - offset);
+        const auto* src = reinterpret_cast<const void*>(baseAddr + offset * sizeof(std::uintptr_t));
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), src, batch * sizeof(std::uintptr_t))) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        for (std::size_t index = 0; index < batch; ++index) {
+            if (chunk[index] != 0 && nonZeroPcs.size() < MaxCoveragePcs) {
+                nonZeroPcs.push_back(chunk[index]);
+            }
+        }
+        offset += batch;
+    }
+    std::uint64_t dumpIndex = 0;
+    {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        dumpIndex = ++RuntimeState().coverageDumpCount;
+    }
+    char header[128] = {};
+    std::snprintf(header, sizeof(header),
+                  "SanitizerCoverage: explicit dump #%llu: %zu/%zu PCs\n",
+                  static_cast<unsigned long long>(dumpIndex),
+                  nonZeroPcs.size(),
+                  total);
+    std::string report(header);
+    for (std::uintptr_t pc : nonZeroPcs) {
+        report += "  ";
+        report += FormatHex(pc);
+        report.push_back('\n');
+    }
+    WriteReportOutput(report);
 }
 
-int APS5_VABI __sanitizer_dump_trace_pc_guard_coverage() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_dump_trace_pc_guard_coverage() {
+    ErrnoGuard errnoGuard;
+    DumpTracePcGuardCoverageImpl();
 }
 
-int APS5_VABI __sanitizer_finish_switch_fiber() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_finish_switch_fiber(void* fakeStackSave, const void** bottomOld, std::size_t* sizeOld) {
+    ErrnoGuard errnoGuard;
+    (void)fakeStackSave;
+    if (bottomOld != nullptr && !GuestWritable_nid_no_patch(bottomOld, sizeof(const void*))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (sizeOld != nullptr && !GuestWritable_nid_no_patch(sizeOld, sizeof(std::size_t))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const void* previousBottom = gFiberState.currentBottom;
+    const std::size_t previousSize = gFiberState.currentSize;
+    if (bottomOld != nullptr && !GuestCopyOut_nid_no_patch(bottomOld, &previousBottom, sizeof(const void*))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (sizeOld != nullptr && !GuestCopyOut_nid_no_patch(sizeOld, &previousSize, sizeof(std::size_t))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (gFiberState.switching) {
+        gFiberState.currentBottom = gFiberState.nextBottom;
+        gFiberState.currentSize = gFiberState.nextSize;
+        gFiberState.nextBottom = nullptr;
+        gFiberState.nextSize = 0;
+        gFiberState.switching = false;
+    }
 }
 
-int APS5_VABI __sanitizer_free_hook() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_free_hook(const volatile void* ptr) {
+    ErrnoGuard errnoGuard;
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    StackRecord freeRecord{};
+    if (addr != 0) {
+        freeRecord.frames = CaptureCurrentStack(1);
+        freeRecord.threadId = CurrentThreadId();
+    }
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    ++RuntimeState().freeHookCount;
+    if (addr == 0) return;
+    RuntimeState().hookedAllocations.erase(addr);
+    RuntimeState().allocStacks.erase(addr);
+    if (RuntimeState().freeStacks.size() >= MaxFreeContexts &&
+        RuntimeState().freeStacks.find(addr) == RuntimeState().freeStacks.end()) {
+        RuntimeState().freeStacks.erase(RuntimeState().freeStacks.begin());
+    }
+    RuntimeState().freeStacks[addr] = std::move(freeRecord);
 }
 
 int APS5_VABI __sanitizer_get_allocated_begin() {
@@ -1126,74 +1770,161 @@ int APS5_VABI __sanitizer_get_ownership() {
     return 0;
 }
 
-int APS5_VABI __sanitizer_get_report_path() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+const char* APS5_VABI __sanitizer_get_report_path() {
+    ErrnoGuard errnoGuard;
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    return RuntimeState().reportPathBuffer.data();
 }
 
-int APS5_VABI __sanitizer_get_unmapped_bytes() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI __sanitizer_get_unmapped_bytes() {
+    ErrnoGuard errnoGuard;
+    MallocManagedSize stats{};
+    if (!TryQueryHeapStatsFast(stats)) return 0;
+    if (stats.maxSystemSize <= stats.currentSystemSize) return 0;
+    return stats.maxSystemSize - stats.currentSystemSize;
 }
 
-int APS5_VABI __sanitizer_malloc_hook() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_malloc_hook(const volatile void* ptr, std::size_t size) {
+    ErrnoGuard errnoGuard;
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    ++RuntimeState().mallocHookCount;
+    if (addr == 0) return;
+    RuntimeState().freeStacks.erase(addr);
+    if (RuntimeState().hookedAllocations.size() >= MaxHookedAllocations &&
+        RuntimeState().hookedAllocations.find(addr) == RuntimeState().hookedAllocations.end()) {
+        RuntimeState().hookedAllocations.erase(RuntimeState().hookedAllocations.begin());
+    }
+    RuntimeState().hookedAllocations[addr] = size;
 }
 
-int APS5_VABI __sanitizer_print_stack_trace() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_print_stack_trace() {
+    ErrnoGuard errnoGuard;
+    const std::vector<void*> frames = CaptureCurrentStack(1);
+    std::string output;
+    if (frames.empty()) {
+        output = "    #0 0x0 (<unknown module>)\n";
+    } else {
+        for (std::size_t index = 0; index < frames.size(); ++index) {
+            const ResolvedAddress resolved = ResolveHostAddress(frames[index]);
+            char prefix[32] = {};
+            std::snprintf(prefix, sizeof(prefix), "    #%zu ", index);
+            output += prefix;
+            output += FormatSymbolizedPc(resolved, "%p %F %M");
+            output.push_back('\n');
+        }
+    }
+    WriteReportOutput(output);
 }
 
-int APS5_VABI __sanitizer_ptr_cmp() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_ptr_cmp(const volatile void* a, const volatile void* b) {
+    ErrnoGuard errnoGuard;
+    CheckPointerPair(a, b, false);
 }
 
-int APS5_VABI __sanitizer_ptr_sub() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_ptr_sub(const volatile void* a, const volatile void* b) {
+    ErrnoGuard errnoGuard;
+    CheckPointerPair(a, b, true);
 }
 
-int APS5_VABI __sanitizer_purge_allocator() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_purge_allocator() {
+    ErrnoGuard errnoGuard;
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    RuntimeState().freeStacks.clear();
+    RuntimeState().poisonedCookies.clear();
+    ++RuntimeState().purgeCount;
 }
 
-int APS5_VABI __sanitizer_sandbox_on_notify() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_sandbox_on_notify(void* reserved) {
+    ErrnoGuard errnoGuard;
+    if (reserved != nullptr && !GuestReadable_nid_no_patch(reserved, 1)) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        RuntimeState().sandboxNotified = true;
+    }
+    std::fflush(stderr);
+    std::fflush(stdout);
 }
 
-int APS5_VABI __sanitizer_set_death_callback() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_set_death_callback(void (APS5_VABI* callback)()) {
+    ErrnoGuard errnoGuard;
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    RuntimeState().deathCallback = callback;
 }
 
-int APS5_VABI __sanitizer_set_report_fd() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_set_report_fd(void* fd) {
+    ErrnoGuard errnoGuard;
+    const auto descriptor = static_cast<int>(reinterpret_cast<std::intptr_t>(fd));
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    RuntimeState().reportFd = descriptor;
 }
 
-int APS5_VABI __sanitizer_set_report_path() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_set_report_path(const char* path) {
+    ErrnoGuard errnoGuard;
+    std::string nextPath = "stderr";
+    if (path != nullptr) {
+        std::string copied;
+        if (CopyGuestString_nid_no_patch(path, MaxReportPathLength, copied) != 0) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        nextPath = std::move(copied);
+    }
+    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    RuntimeState().reportPath = nextPath;
+    RuntimeState().reportFd = -1;
+    const std::size_t copyLen = std::min(nextPath.size(), MaxReportPathLength);
+    std::memcpy(RuntimeState().reportPathBuffer.data(), nextPath.data(), copyLen);
+    RuntimeState().reportPathBuffer[copyLen] = '\0';
 }
 
-int APS5_VABI __sanitizer_start_switch_fiber() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_start_switch_fiber(void** fakeStackSave, const void* bottom, std::size_t size) {
+    ErrnoGuard errnoGuard;
+    void* savedToken = reinterpret_cast<void*>(gFiberState.token + 1);
+    if (fakeStackSave != nullptr) {
+        if (!GuestCopyOut_nid_no_patch(fakeStackSave, &savedToken, sizeof(void*))) {
+            GuestFault_nid_no_patch(__func__);
+        }
+    }
+    ++gFiberState.token;
+    gFiberState.nextBottom = bottom;
+    gFiberState.nextSize = size;
+    gFiberState.switching = true;
 }
 
-int APS5_VABI __sanitizer_symbolize_global() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_symbolize_global(void* dataAddr, const char* fmt, char* outBuf, std::size_t outBufSize) {
+    ErrnoGuard errnoGuard;
+    if (fmt == nullptr) GuestFault_nid_no_patch(__func__);
+    std::string format;
+    if (CopyGuestString_nid_no_patch(fmt, MaxFormatLength, format) != 0) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (outBufSize == 0) return;
+    if (outBuf == nullptr) GuestFault_nid_no_patch(__func__);
+    const ResolvedAddress resolved = ResolveHostAddress(dataAddr);
+    std::string formatted = FormatSymbolizedGlobal(resolved, format);
+    if (formatted.size() >= outBufSize) formatted.resize(outBufSize - 1);
+    if (!GuestCopyOut_nid_no_patch(outBuf, formatted.c_str(), formatted.size() + 1)) {
+        GuestFault_nid_no_patch(__func__);
+    }
 }
 
-int APS5_VABI __sanitizer_symbolize_pc() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_symbolize_pc(void* pc, const char* fmt, char* outBuf, std::size_t outBufSize) {
+    ErrnoGuard errnoGuard;
+    if (fmt == nullptr) GuestFault_nid_no_patch(__func__);
+    std::string format;
+    if (CopyGuestString_nid_no_patch(fmt, MaxFormatLength, format) != 0) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (outBufSize == 0) return;
+    if (outBuf == nullptr) GuestFault_nid_no_patch(__func__);
+    const ResolvedAddress resolved = ResolveHostAddress(pc);
+    std::string formatted = FormatSymbolizedPc(resolved, format);
+    if (formatted.size() >= outBufSize) formatted.resize(outBufSize - 1);
+    if (!GuestCopyOut_nid_no_patch(outBuf, formatted.c_str(), formatted.size() + 1)) {
+        GuestFault_nid_no_patch(__func__);
+    }
 }
 
 int APS5_VABI __sanitizer_unaligned_load16() {
