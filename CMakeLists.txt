@@ -1020,6 +1020,9 @@ if(BUILD_TESTING)
         add_test(NAME runtime_call_graph COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_runtime_call_graph.py)
         set_tests_properties(runtime_call_graph PROPERTIES TIMEOUT 20)
+        add_test(NAME tools_cpp_lexer COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_cpp_lexer.py)
+        set_tests_properties(tools_cpp_lexer PROPERTIES TIMEOUT 20)
         function(register_check_compile_remaining_tests)
             if(TEST check_compile)
                 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
@@ -1105,9 +1108,6 @@ if(BUILD_TESTING)
         add_test(NAME conventions_comment_masking COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_comment_masking.py)
         set_tests_properties(conventions_comment_masking PROPERTIES TIMEOUT 20)
-        add_test(NAME tools_cpp_lexer COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_cpp_lexer.py)
-        set_tests_properties(tools_cpp_lexer PROPERTIES TIMEOUT 20)
         add_test(NAME tools_intervals_complete COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_intervals_complete.py)
         set_tests_properties(tools_intervals_complete PROPERTIES TIMEOUT 20)
