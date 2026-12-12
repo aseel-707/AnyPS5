@@ -1,0 +1,250 @@
+#pragma once
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+
+namespace AsanFakeStack {
+
+constexpr std::size_t NumSizeClasses = 11;
+
+constexpr std::size_t FrameSizeForClass(std::size_t classId) noexcept {
+    return std::size_t{64} << classId;
+}
+
+struct ErrnoGuard {
+    int savedErrno;
+    ErrnoGuard() noexcept : savedErrno(errno) {}
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+    ErrnoGuard(const ErrnoGuard&) = delete;
+    ErrnoGuard& operator=(const ErrnoGuard&) = delete;
+};
+
+struct FakeFrame {
+    std::uintptr_t begin;
+    std::uintptr_t end;
+    std::size_t classId;
+    void* rawAllocation;
+};
+
+struct FakeStack {
+    void* handle = nullptr;
+    std::mutex mutex;
+    std::map<std::uintptr_t, FakeFrame> frames;
+};
+
+struct FakeStackRegistry {
+    std::mutex mutex;
+    std::unordered_map<void*, std::shared_ptr<FakeStack>> stacks;
+
+    static FakeStackRegistry& Instance() {
+        static auto* instance = new FakeStackRegistry();
+        return *instance;
+    }
+
+    std::shared_ptr<FakeStack> Find(void* handle) {
+        if (handle == nullptr) return nullptr;
+        std::lock_guard lock(mutex);
+        const auto it = stacks.find(handle);
+        if (it == stacks.end()) return nullptr;
+        return it->second;
+    }
+
+    void Register(const std::shared_ptr<FakeStack>& stack) {
+        std::lock_guard lock(mutex);
+        stacks.emplace(stack->handle, stack);
+    }
+
+    void Unregister(void* handle) {
+        if (handle == nullptr) return;
+        std::lock_guard lock(mutex);
+        stacks.erase(handle);
+    }
+
+    std::vector<std::shared_ptr<FakeStack>> Snapshot() {
+        std::vector<std::shared_ptr<FakeStack>> result;
+        std::lock_guard lock(mutex);
+        result.reserve(stacks.size());
+        for (const auto& entry : stacks) result.push_back(entry.second);
+        return result;
+    }
+};
+
+inline void ReleaseFakeStack(const std::shared_ptr<FakeStack>& stack) {
+    if (!stack) return;
+    FakeStackRegistry::Instance().Unregister(stack->handle);
+    std::map<std::uintptr_t, FakeFrame> toFree;
+    {
+        std::lock_guard lock(stack->mutex);
+        toFree.swap(stack->frames);
+    }
+    for (const auto& entry : toFree) {
+        if (entry.second.rawAllocation != nullptr) {
+            free_nid_postfix(entry.second.rawAllocation);
+        }
+    }
+    if (stack->handle != nullptr) {
+        free_nid_postfix(stack->handle);
+        stack->handle = nullptr;
+    }
+}
+
+struct ThreadFakeStackSlot {
+    std::shared_ptr<FakeStack> stack;
+
+    ~ThreadFakeStackSlot() {
+        if (!stack) return;
+        try {
+            ReleaseFakeStack(stack);
+        } catch (...) {
+        }
+        stack.reset();
+    }
+};
+
+inline ThreadFakeStackSlot& CurrentSlot() {
+    thread_local ThreadFakeStackSlot slot;
+    return slot;
+}
+
+inline std::shared_ptr<FakeStack> EnsureCurrentFakeStack() {
+    auto& slot = CurrentSlot();
+    if (slot.stack) return slot.stack;
+    void* handle = malloc_nid_postfix(sizeof(std::uintptr_t));
+    if (handle == nullptr) return nullptr;
+    try {
+        auto created = std::make_shared<FakeStack>();
+        created->handle = handle;
+        FakeStackRegistry::Instance().Register(created);
+        slot.stack = created;
+        return created;
+    } catch (...) {
+        free_nid_postfix(handle);
+        return nullptr;
+    }
+}
+
+inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
+    const ErrnoGuard errnoGuard;
+    if (classId >= NumSizeClasses) return 0;
+    const std::size_t frameSize = FrameSizeForClass(classId);
+    if (size > frameSize) return 0;
+
+    void* raw = aligned_alloc_nid_postfix(frameSize, frameSize);
+    if (raw == nullptr) raw = malloc_nid_postfix(frameSize);
+    if (raw == nullptr) return 0;
+
+    auto stack = EnsureCurrentFakeStack();
+    if (!stack) {
+        free_nid_postfix(raw);
+        return 0;
+    }
+
+    const auto begin = reinterpret_cast<std::uintptr_t>(raw);
+    const auto end = begin + frameSize;
+    try {
+        std::lock_guard lock(stack->mutex);
+        stack->frames.insert_or_assign(begin, FakeFrame{begin, end, classId, raw});
+    } catch (...) {
+        free_nid_postfix(raw);
+        return 0;
+    }
+    return begin;
+}
+
+inline bool TryRemoveFrame(const std::shared_ptr<FakeStack>& stack, std::size_t classId, std::uintptr_t ptr, void*& rawOut) {
+    if (!stack) return false;
+    std::lock_guard lock(stack->mutex);
+    const auto it = stack->frames.find(ptr);
+    if (it == stack->frames.end() || it->second.classId != classId) return false;
+    rawOut = it->second.rawAllocation;
+    stack->frames.erase(it);
+    return true;
+}
+
+inline void FreeFrame(std::size_t classId, std::uintptr_t ptr, std::size_t) {
+    const ErrnoGuard errnoGuard;
+    if (ptr == 0 || classId >= NumSizeClasses) return;
+
+    void* rawToFree = nullptr;
+    if (TryRemoveFrame(CurrentSlot().stack, classId, ptr, rawToFree)) {
+        if (rawToFree != nullptr) free_nid_postfix(rawToFree);
+        return;
+    }
+
+    const auto allStacks = FakeStackRegistry::Instance().Snapshot();
+    for (const auto& stack : allStacks) {
+        if (TryRemoveFrame(stack, classId, ptr, rawToFree)) {
+            if (rawToFree != nullptr) free_nid_postfix(rawToFree);
+            return;
+        }
+    }
+}
+
+inline void* GetCurrentFakeStack() {
+    const ErrnoGuard errnoGuard;
+    const auto& stack = CurrentSlot().stack;
+    return stack ? stack->handle : nullptr;
+}
+
+inline void* AddrIsInFakeStack(void* fakeStack, void* addr, void** beg, void** end, const char* funcName) {
+    const ErrnoGuard errnoGuard;
+    if (fakeStack == nullptr || addr == nullptr) return nullptr;
+
+    const auto stack = FakeStackRegistry::Instance().Find(fakeStack);
+    if (!stack) return nullptr;
+
+    const auto target = reinterpret_cast<std::uintptr_t>(addr);
+    bool found = false;
+    std::uintptr_t frameBegin = 0;
+    std::uintptr_t frameEnd = 0;
+    {
+        std::lock_guard lock(stack->mutex);
+        if (!stack->frames.empty()) {
+            auto it = stack->frames.upper_bound(target);
+            if (it != stack->frames.begin()) {
+                --it;
+                if (target >= it->second.begin && target < it->second.end) {
+                    found = true;
+                    frameBegin = it->second.begin;
+                    frameEnd = it->second.end;
+                }
+            }
+        }
+    }
+
+    if (!found) return nullptr;
+
+    void* begValue = reinterpret_cast<void*>(frameBegin);
+    void* endValue = reinterpret_cast<void*>(frameEnd);
+
+    if (beg != nullptr && !GuestWritable_nid_no_patch(beg, sizeof(begValue))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    if (end != nullptr && !GuestWritable_nid_no_patch(end, sizeof(endValue))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    if (beg != nullptr && !GuestCopyOut_nid_no_patch(beg, &begValue, sizeof(begValue))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    if (end != nullptr && !GuestCopyOut_nid_no_patch(end, &endValue, sizeof(endValue))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    return begValue;
+}
+
+inline void DestroyCurrentFakeStack() {
+    const ErrnoGuard errnoGuard;
+    auto& slot = CurrentSlot();
+    auto stack = std::move(slot.stack);
+    ReleaseFakeStack(stack);
+}
+
+}
