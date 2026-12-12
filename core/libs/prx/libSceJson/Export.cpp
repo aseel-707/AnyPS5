@@ -1164,7 +1164,7 @@ void ReleaseDetachedTreeNode(TreeNode* node, const char* caller) {
     }
 }
 
-TreeNode* CopySubtree(Object* object, const TreeNode* source, TreeNode* where, const char* caller) {
+TreeNode* CopySubtree(Object* object, const TreeNode* source, TreeNode* where, std::size_t& copiedCount, const char* caller) {
     const Object objectLocal = RequireGuestRead(object, caller);
     TreeNode* result = objectLocal.head;
     const TreeNode srcLocal = RequireGuestRead(source, caller);
@@ -1176,9 +1176,9 @@ TreeNode* CopySubtree(Object* object, const TreeNode* source, TreeNode* where, c
     TreeNode* right = objectLocal.head;
     try {
         WriteNodeParent(node, where, caller);
-        left = CopySubtree(object, srcLocal.left, node, caller);
+        left = CopySubtree(object, srcLocal.left, node, copiedCount, caller);
         WriteNodeLeft(node, left, caller);
-        right = CopySubtree(object, srcLocal.right, node, caller);
+        right = CopySubtree(object, srcLocal.right, node, copiedCount, caller);
         WriteNodeRight(node, right, caller);
     } catch (...) {
         if (right != objectLocal.head) {
@@ -1196,6 +1196,7 @@ TreeNode* CopySubtree(Object* object, const TreeNode* source, TreeNode* where, c
         ReleaseDetachedTreeNode(node, caller);
         throw;
     }
+    ++copiedCount;
     return result;
 }
 
@@ -1210,20 +1211,20 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
     TreeNode* root = dstLocal.head;
     bool published = false;
     try {
-        root = CopySubtree(object, Root(source, caller), dstLocal.head, caller);
+        std::size_t copiedCount = 0;
+        root = CopySubtree(object, Root(source, caller), dstLocal.head, copiedCount, caller);
         TreeNode* leftMost = dstLocal.head;
         TreeNode* rightMost = dstLocal.head;
         if (!RequireGuestRead(root, caller).isNil) {
             leftMost = Minimum(root, caller);
             rightMost = Maximum(root, caller);
         }
-        const Object srcLive = RequireGuestRead(source, caller);
         RequireGuestWritable(object, caller);
         RequireGuestWritable(dstLocal.head, caller);
         WriteNodeParent(dstLocal.head, root, caller);
         WriteNodeLeft(dstLocal.head, leftMost, caller);
         WriteNodeRight(dstLocal.head, rightMost, caller);
-        dstLocal.size = srcLive.size;
+        dstLocal.size = copiedCount;
         RequireGuestWrite(object, dstLocal, caller);
         published = true;
     } catch (...) {

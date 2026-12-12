@@ -1336,6 +1336,86 @@ void TestAssignObjectLiveSourceCount() {
     Require(ctx.live == 0, "zero leaked allocations in AssignObject live source count test");
 }
 
+struct MidCopyObjectMutatorContext {
+    Value* sourceValue;
+    bool armed;
+    bool triggered;
+    long live;
+};
+
+void* APS5_VABI MidCopyObjectMutatorAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<MidCopyObjectMutatorContext*>(userData);
+    if (ctx->armed && !ctx->triggered) {
+        ctx->armed = false;
+        ctx->triggered = true;
+        ReplacementStreamContext streamCtx {"\"b\":2}", 0, 0};
+        InputStream stream {ReplacementRead, &streamCtx, -1, 0, false};
+        Require(_ZN3sce4Json6Parser11parseObjectERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(
+                    ctx->sourceValue, &stream, nullptr),
+                "mid-copy allocator callback inserts extra key into source object");
+    }
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI MidCopyObjectMutatorDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<MidCopyObjectMutatorContext*>(userData);
+    if (pointer != nullptr) {
+        --ctx->live;
+        std::free(pointer);
+    }
+}
+
+void* const midCopyObjectMutatorAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&MidCopyObjectMutatorAllocate),
+    reinterpret_cast<void*>(&MidCopyObjectMutatorDeallocate),
+};
+
+void TestAssignObjectMidCopySourceMutation() {
+    MidCopyObjectMutatorContext ctx {nullptr, false, false, 0};
+    MemAllocator alloc {midCopyObjectMutatorAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&alloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize AssignObject mid-copy source mutation test");
+
+    Value dst {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&dst);
+    const char* dstJson = "{}";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&dst, dstJson, std::strlen(dstJson)) == 0,
+            "parse empty dst object");
+
+    Value src {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&src);
+    const char* srcJson = "{\"a\":1}";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&src, srcJson, std::strlen(srcJson)) == 0,
+            "parse single-key src object");
+
+    ctx.sourceValue = &src;
+    ctx.armed = true;
+    _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(
+        &dst, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(&src));
+    Require(ctx.triggered, "AssignObject mid-copy allocator callback mutated source object");
+    Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&src) == 2,
+            "source object grew to 2 keys during CopySubtree");
+    Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 1,
+            "AssignObject publishes copied node count matching copied tree");
+    Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "a")) == 1,
+            "AssignObject preserved copied key");
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "b")) == TypeNull,
+            "AssignObject destination does not expose uncopied key");
+
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&src);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&dst);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0,
+            "terminate AssignObject mid-copy source mutation test");
+    Require(ctx.live == 0, "zero leaked allocations in AssignObject mid-copy source mutation test");
+}
+
 struct ConstructHeaderFaultAllocatorContext {
     GuardedRegion* region;
     std::size_t headerSize;
@@ -1444,6 +1524,7 @@ int main() {
     TestCopySubtreeUnwritableNodeFaultCleanup();
     TestEraseLiveArrayCount();
     TestAssignObjectLiveSourceCount();
+    TestAssignObjectMidCopySourceMutation();
     TestConstructArrayAndObjectFinalWriteFaultCleanup();
     TestBufferParseMutatedByAllocator();
 
