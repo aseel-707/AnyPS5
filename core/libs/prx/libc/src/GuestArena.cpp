@@ -866,6 +866,12 @@ bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* s
     return OwnedByGuest(destination, bytes) && GuardedStore(destination, source, bytes) == 0;
 }
 
+bool GuestArenaStoreGuarded_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    const auto guardBytes = std::max<std::size_t>(bytes, 16);
+    return destination != 0 && source != nullptr && guardBytes <= std::numeric_limits<std::uintptr_t>::max() - destination && GuardedStore(destination, source, bytes) == 0;
+}
+
 bool GuestArenaRecoverWrite_nid_no_patch(EXCEPTION_POINTERS* exception) {
     const auto* record = exception->ExceptionRecord;
     const auto code = record->ExceptionCode;

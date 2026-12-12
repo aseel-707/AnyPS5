@@ -2918,18 +2918,18 @@ class ReleaseChecksumsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             files = {
-                "b_1.bin": b"underscore",
+                "c_1.bin": b"underscore",
                 "a.bin": b"alpha",
                 "B.bin": b"upper",
-                "b.bin": b"dot",
-                "b-1.bin": b"hyphen",
+                "c.bin": b"dot",
+                "c-1.bin": b"hyphen",
             }
             for name, data in files.items():
                 (output / name).write_bytes(data)
             package_release.write_checksums(output)
             raw = (output / "SHA256SUMS").read_bytes()
             self.assertNotIn(b"\r", raw)
-            expected_order = ["B.bin", "a.bin", "b-1.bin", "b.bin", "b_1.bin"]
+            expected_order = ["B.bin", "a.bin", "c-1.bin", "c.bin", "c_1.bin"]
             expected_lines = [f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in expected_order]
             self.assertEqual(raw, "".join(expected_lines).encode("utf-8"))
             sha256sum = shutil.which("sha256sum")
