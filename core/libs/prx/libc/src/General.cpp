@@ -409,6 +409,15 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
             }
             return !out.empty();
         };
+        const auto isAbsoluteDriveOrUnc = [](const std::wstring& value) {
+            if (value.size() >= 3 &&
+                ((value[0] >= L'A' && value[0] <= L'Z') || (value[0] >= L'a' && value[0] <= L'z')) &&
+                value[1] == L':' && (value[2] == L'\\' || value[2] == L'/')) {
+                return true;
+            }
+            return value.size() >= 3 && value[0] == L'\\' && value[1] == L'\\' &&
+                value[2] != L'\\' && value[2] != L'?' && value[2] != L'.';
+        };
         if (tagInfo.ReparseTag == IO_REPARSE_TAG_SYMLINK) {
             struct SymlinkHeader {
                 ULONG tag;
@@ -429,6 +438,7 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
                 ? extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, false, linkTarget)
                 : extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, true, linkTarget);
             if (!extracted) return false;
+            if (!relative && !isAbsoluteDriveOrUnc(linkTarget)) return false;
             target = StripVerbatimPrefix(std::filesystem::path(std::move(linkTarget)));
             isSymlink = true;
             return true;
@@ -446,10 +456,10 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
         std::memcpy(&header, data.data(), sizeof(header));
         if (header.tag != IO_REPARSE_TAG_MOUNT_POINT) return false;
         std::wstring junctionTarget;
-        if (!extractName(sizeof(header), header.printNameOffset, header.printNameLength, true, junctionTarget) &&
-            !extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, true, junctionTarget)) {
+        if (!extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, true, junctionTarget)) {
             return false;
         }
+        if (!isAbsoluteDriveOrUnc(junctionTarget)) return false;
         target = StripVerbatimPrefix(std::filesystem::path(std::move(junctionTarget)));
         isSymlink = true;
         return true;
