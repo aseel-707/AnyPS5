@@ -15,14 +15,14 @@ void CopyIn(void* destination, const void* source, std::size_t bytes, const char
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) NotImplemented_nid_no_patch(caller);
+    if (!copied) GuestFault_nid_no_patch(caller);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) NotImplemented_nid_no_patch(caller);
+    if (!copied) GuestFault_nid_no_patch(caller);
 }
 
 std::string ReadString(const char* source, const char* caller) {
@@ -30,7 +30,7 @@ std::string ReadString(const char* source, const char* caller) {
     const int savedErrno = errno;
     const int error = CopyGuestString_nid_no_patch(source, MaximumStringLength, text);
     errno = savedErrno;
-    if (error != 0) NotImplemented_nid_no_patch(caller);
+    if (error != 0) GuestFault_nid_no_patch(caller);
     return text;
 }
 
@@ -43,11 +43,11 @@ const char16_t* APS5_VABI uloc_getTableStringWithFallback_nid_postfix(const char
                                                                      const char* itemKey, std::int32_t* pLength,
                                                                      std::int32_t* pErrorCode) {
     const char* caller = __func__;
-    Icu::RequireStatus(pErrorCode);
+    if (!pErrorCode) GuestFault_nid_no_patch(caller);
     std::int32_t incoming = 0;
     CopyIn(&incoming, pErrorCode, sizeof(incoming), caller);
     if (incoming > 0) return nullptr;
-    if (!tableKey || !itemKey) NotImplemented_nid_no_patch(caller);
+    if (!tableKey || !itemKey) GuestFault_nid_no_patch(caller);
 
     const std::string hostPath = path ? ReadString(path, caller) : std::string();
     const std::string hostLocale = locale ? ReadString(locale, caller) : std::string();

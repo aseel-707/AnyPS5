@@ -249,4 +249,24 @@ std::int32_t APS5_VABI uloc_getCharacterOrientation(const char* localeId, std::i
     return IsRightToLeftLanguage(subtags.language) ? ULOC_LAYOUT_RTL : ULOC_LAYOUT_LTR;
 }
 
+std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId, std::int32_t* status) {
+    if (!status) return ULOC_LAYOUT_UNKNOWN;
+    std::int32_t incoming = 0;
+    if (!CopyIn(status, incoming)) GuestFault_nid_no_patch(__func__);
+    if (incoming > 0) return ULOC_LAYOUT_UNKNOWN;
+    std::string copiedLocale;
+    if (localeId && !CopyInCString(localeId, copiedLocale)) GuestFault_nid_no_patch(__func__);
+    const char* safeLocale = localeId ? copiedLocale.c_str() : Icu::DefaultLocaleName();
+    auto local = static_cast<UErrorCode>(incoming);
+    const ULayoutType orientation = uloc_getLineOrientation(safeLocale, &local);
+    const auto outgoing = static_cast<std::int32_t>(local);
+    if (outgoing != incoming) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing));
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(__func__);
+    }
+    return static_cast<std::int32_t>(orientation);
+}
+
 }
