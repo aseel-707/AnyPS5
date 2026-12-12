@@ -370,6 +370,230 @@ int main() {
             }),
             "PlayerForRead::getPlatform crossing");
 
+    Require(Faults([&] {
+                _ZN3sce2Np9CppWebApi6Common6String21intrusive_ptr_add_refEPS3_(
+                    reinterpret_cast<CommonString*>(guarded.base + 1));
+            }),
+            "String::intrusive_ptr_add_ref misaligned");
+    Require(Faults([&] {
+                _ZN3sce2Np9CppWebApi6Common6String21intrusive_ptr_sub_refEPS3_(
+                    reinterpret_cast<CommonString*>(guarded.base + 1));
+            }),
+            "String::intrusive_ptr_sub_ref misaligned");
+    Require(Faults([&] {
+                _ZN3sce2Np9CppWebApi6Common6Binary21intrusive_ptr_add_refEPS3_(
+                    reinterpret_cast<CommonBinary*>(guarded.base + 1));
+            }),
+            "Binary::intrusive_ptr_add_ref misaligned");
+    Require(Faults([&] {
+                _ZN3sce2Np9CppWebApi6Common6Binary21intrusive_ptr_sub_refEPS3_(
+                    reinterpret_cast<CommonBinary*>(guarded.base + 1));
+            }),
+            "Binary::intrusive_ptr_sub_ref misaligned");
+
+    {
+        std::array<std::uint8_t, 64> dummyRefObj{};
+        std::int32_t initialRef = 1;
+        std::memcpy(dummyRefObj.data(), &initialRef, sizeof(initialRef));
+        ProtectedPage readOnlyRefObj(dummyRefObj.data(), dummyRefObj.size(), true);
+        IntrusivePtr sourceReadOnlyRef{readOnlyRefObj.base, nullptr, &libContext};
+        IntrusivePtr destCopy{reinterpret_cast<void*>(0x1234), nullptr, nullptr};
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116JoinMatchRequestEEC1ERS7_(
+                        &destCopy, &sourceReadOnlyRef);
+                }),
+                "CopyIntrusivePtr read-only refcount faults");
+        Require(destCopy.object == reinterpret_cast<void*>(0x1234),
+                "CopyIntrusivePtr does not publish destination on refcount fault");
+    }
+
+    {
+        IntrusivePtr playerForRelease{};
+        Require(_ZN3sce2Np9CppWebApi7Matches2V118AddedPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_11AddedPlayerEEE(
+                    &libContext, "ro_release", 1, &playerForRelease) == 0,
+                "AddedPlayerFactory::create for read-only release");
+        ProtectedPage readOnlyHandle(&playerForRelease, sizeof(playerForRelease), true);
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V111AddedPlayerEED1Ev(
+                        reinterpret_cast<IntrusivePtr*>(readOnlyHandle.base));
+                }),
+                "ReleaseIntrusivePtr read-only handle faults before decrement");
+        std::int32_t refAfterFault = 0;
+        std::memcpy(&refAfterFault, playerForRelease.object, sizeof(refAfterFault));
+        Require(refAfterFault == 1, "ReleaseIntrusivePtr preserves refcount on read-only handle fault");
+        _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V111AddedPlayerEED1Ev(&playerForRelease);
+        Require(playerForRelease.object == nullptr, "ReleaseIntrusivePtr clears writable handle");
+
+        IntrusivePtr emptyHandle{};
+        ProtectedPage readOnlyEmptyHandle(&emptyHandle, sizeof(emptyHandle), true);
+        _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V111AddedPlayerEED1Ev(
+            reinterpret_cast<IntrusivePtr*>(readOnlyEmptyHandle.base));
+    }
+
+    {
+        CommonString refString{};
+        _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&refString, &libContext);
+        refString.referenceCount = 7;
+        Require(_ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(&refString, "alpha") == 0, "String::copyFrom preserves refcount");
+        Require(refString.referenceCount == 7, "String refcount preserved after copyFrom");
+        Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&refString, "_beta") == 0, "String::append preserves refcount");
+        Require(refString.referenceCount == 7, "String refcount preserved after append");
+        Require(_ZNK3sce2Np9CppWebApi6Common6String4sizeEv(&refString) == 10, "String::size after append");
+        Require(_ZNK3sce2Np9CppWebApi6Common6String6lengthEv(&refString) == 10, "String::length after append");
+        _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE(&refString, &libContext);
+        Require(refString.referenceCount == 7, "String refcount preserved after setContext");
+        _ZN3sce2Np9CppWebApi6Common6String5clearEv(&refString);
+        Require(refString.referenceCount == 7, "String refcount preserved after clear");
+
+        CommonString nearLimit{};
+        _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&nearLimit, &libContext);
+        Require(_ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(&nearLimit, "x") == 0, "String nearLimit init");
+        nearLimit.bufferSize = 16u * 1024u * 1024u;
+        Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&nearLimit, "y") == static_cast<int>(0x80553504),
+                "String::append rejects overflow past MaxGuestStringBytes");
+        nearLimit.bufferSize = 2;
+        Require(_ZNK3sce2Np9CppWebApi6Common6String4sizeEv(&nearLimit) == 1, "String::size intact after rejected append");
+        _ZN3sce2Np9CppWebApi6Common6String5clearEv(&nearLimit);
+
+        CommonBinary refBinary{};
+        _ZN3sce2Np9CppWebApi6Common6BinaryC1EPNS2_10LibContextE(&refBinary, &libContext);
+        refBinary.referenceCount = 9;
+        const std::array<std::uint8_t, 4> bytes{1, 2, 3, 4};
+        Require(_ZN3sce2Np9CppWebApi6Common6Binary9setBinaryEPKvm(&refBinary, bytes.data(), bytes.size()) == 0,
+                "Binary::setBinary preserves refcount");
+        Require(refBinary.referenceCount == 9, "Binary refcount preserved after setBinary");
+        Require(_ZN3sce2Np9CppWebApi6Common6Binary12appendBinaryEPKvm(&refBinary, bytes.data(), bytes.size()) == 0,
+                "Binary::appendBinary preserves refcount");
+        Require(refBinary.referenceCount == 9, "Binary refcount preserved after appendBinary");
+        _ZN3sce2Np9CppWebApi6Common6Binary5clearEv(&refBinary);
+        Require(refBinary.referenceCount == 9, "Binary refcount preserved after clear");
+    }
+
+    {
+        unsigned char* crossingVec = guarded.Crossing(0x38);
+        std::memset(crossingVec, 0xAB, sizeof(IntrusivePtr));
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(
+                        reinterpret_cast<IntrusivePtr*>(crossingVec), &libContext);
+                }),
+                "Vector<String>::C1 faults when +0x38 is on guard page");
+        for (std::size_t i = 0; i < sizeof(IntrusivePtr); ++i) {
+            Require(crossingVec[i] == 0xAB, "Vector<String>::C1 does not mutate handle before +0x38 check");
+        }
+        unsigned char* misalignedVec = guarded.base + 1;
+        std::memset(misalignedVec, 0xCD, sizeof(IntrusivePtr));
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(
+                        reinterpret_cast<IntrusivePtr*>(misalignedVec), &libContext);
+                }),
+                "Vector<String>::C1 faults on misaligned +0x38");
+        for (std::size_t i = 0; i < sizeof(IntrusivePtr); ++i) {
+            Require(misalignedVec[i] == 0xCD, "Vector<String>::C1 does not mutate handle on misaligned self");
+        }
+    }
+
+    {
+        IntrusivePtr existingPlayer{};
+        Require(_ZN3sce2Np9CppWebApi7Matches2V118AddedPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_11AddedPlayerEEE(
+                    &libContext, "keeper", 1, &existingPlayer) == 0,
+                "AddedPlayerFactory::create initial valid");
+        void* const originalObject = existingPlayer.object;
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi7Matches2V118AddedPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_11AddedPlayerEEE(
+                        &libContext, reinterpret_cast<const char*>(guarded.Crossing(4)), 1, &existingPlayer);
+                }),
+                "AddedPlayerFactory::create crossing name faults");
+        Require(existingPlayer.object == originalObject, "AddedPlayerFactory preserves out on init fault");
+        _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V111AddedPlayerEED1Ev(&existingPlayer);
+    }
+
+    {
+        struct FakeEmptyVectorBody {
+            std::uint64_t magic;
+            void* libContext;
+            std::uint8_t reserved[0x20];
+            std::int32_t referenceCount;
+            std::int32_t elementKind;
+            void* elements;
+            std::uint64_t size;
+            std::uint64_t capacity;
+        };
+        FakeEmptyVectorBody emptyBody{};
+        emptyBody.magic = 0x434e507056656342ULL;
+        emptyBody.libContext = &libContext;
+        emptyBody.referenceCount = 1;
+        emptyBody.elementKind = 1;
+        emptyBody.elements = nullptr;
+        emptyBody.size = 0;
+        emptyBody.capacity = 0;
+        unsigned char* edgeHandleMemory = guarded.Crossing(sizeof(IntrusivePtr));
+        const IntrusivePtr edgeHandle{&emptyBody, nullptr, &libContext};
+        std::memcpy(edgeHandleMemory, &edgeHandle, sizeof(edgeHandle));
+        IntrusivePtr joinReq{};
+        Require(_ZN3sce2Np9CppWebApi7Matches2V123JoinMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_11AddedPlayerEEEEEPNS9_INS3_16JoinMatchRequestEEE(
+                    &libContext, reinterpret_cast<const IntrusivePtr*>(edgeHandleMemory), &joinReq) == 0,
+                "CopyMatchesVector handles empty tagged host vector without reading past 24-byte handle");
+        _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116JoinMatchRequestEED1Ev(&joinReq);
+    }
+
+    {
+        unsigned char* crossingPlayer = guarded.Crossing(88);
+        std::memset(crossingPlayer, 0, 88);
+        CommonString sentinelString{};
+        sentinelString.buffer = reinterpret_cast<char*>(0x2468);
+        sentinelString.bufferSize = 5;
+        std::memcpy(crossingPlayer + 56, &sentinelString, sizeof(sentinelString));
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi7Matches2V111AddedPlayer13setPlayerNameEPKc(crossingPlayer, "alice");
+                }),
+                "AddedPlayer::setPlayerName faults when flag byte is on guard page");
+        CommonString afterFault{};
+        std::memcpy(&afterFault, crossingPlayer + 56, sizeof(afterFault));
+        Require(afterFault.buffer == reinterpret_cast<char*>(0x2468) && afterFault.bufferSize == 5,
+                "AddedPlayer::setPlayerName preserves string when flag byte faults");
+    }
+
+    {
+        IntrusivePtr rankingBody{};
+        Require(_ZN3sce2Np9CppWebApi12Leaderboards2V128GetRankingRequestBodyFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_21GetRankingRequestBodyEEE(
+                    &libContext, &rankingBody) == 0,
+                "GetRankingRequestBodyFactory::create valid");
+        IntrusivePtr validUser{};
+        Require(_ZN3sce2Np9CppWebApi12Leaderboards2V111UserFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_4UserEEE(
+                    &libContext, &validUser) == 0,
+                "UserFactory::create valid");
+        std::array<std::uint8_t, 64> readOnlyUserBytes{};
+        ProtectedPage readOnlyUserObj(readOnlyUserBytes.data(), readOnlyUserBytes.size(), true);
+        std::array<IntrusivePtr, 2> rawUsers{
+            validUser,
+            IntrusivePtr{readOnlyUserObj.base, nullptr, &libContext},
+        };
+        struct RawRankingUserVector {
+            IntrusivePtr inlineElement;
+            IntrusivePtr* begin;
+            IntrusivePtr* capacityEnd;
+            IntrusivePtr* end;
+            std::int32_t references;
+            const void* context;
+        };
+        RawRankingUserVector badVec{};
+        badVec.begin = rawUsers.data();
+        badVec.end = rawUsers.data() + rawUsers.size();
+        badVec.capacityEnd = badVec.end;
+        badVec.context = &libContext;
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi12Leaderboards2V121GetRankingRequestBody8setUsersERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_4UserEEEEE(
+                        rankingBody.object, &badVec);
+                }),
+                "GetRankingRequestBody::setUsers faults cleanly on read-only second user");
+        std::int32_t userRefAfterRollback = 0;
+        std::memcpy(&userRefAfterRollback, validUser.object, sizeof(userRefAfterRollback));
+        Require(userRefAfterRollback == 1,
+                "GetRankingRequestBody::setUsers rollback releases only completed prefix");
+        _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V14UserEED1Ev(&validUser);
+        _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121GetRankingRequestBodyEED1Ev(&rankingBody);
+    }
+
     Require(errno == 1357, "errno preserved across all guest pointer faults");
 
     Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&libContext) == 0, "Common::terminate valid");

@@ -157,12 +157,14 @@ static void ZeroGuestBytes(void* destination, const std::size_t bytes, const cha
     }
 }
 
+static constexpr std::size_t MaxGuestStringBytes = 16u * 1024u * 1024u;
+
 static bool CopyGuestCString(const char* source, std::string& out, const char* function, bool* outOfMemory = nullptr) {
     if (outOfMemory != nullptr) *outOfMemory = false;
     out.clear();
     if (source == nullptr) GuestFault_nid_no_patch(function);
     constexpr std::size_t InitialLimit = 4096;
-    constexpr std::size_t MaxLimit = 16u * 1024u * 1024u;
+    constexpr std::size_t MaxLimit = MaxGuestStringBytes;
     std::size_t limit = InitialLimit;
     while (true) {
         int error = 0;
@@ -186,21 +188,25 @@ static bool CopyGuestCString(const char* source, std::string& out, const char* f
     }
 }
 
-static std::int32_t GuestAtomicAddRef(void* object, const std::size_t offset, const char* function) {
+static void* GuestAtomicTarget(void* object, const std::size_t offset, const char* function) {
     void* target = GuestOffsetMutable(object, offset, sizeof(std::int32_t), function);
+    if (reinterpret_cast<std::uintptr_t>(target) % alignof(std::int32_t) != 0) GuestFault_nid_no_patch(function);
     GuestRequireWritable(target, sizeof(std::int32_t), function);
+    return target;
+}
+
+static std::int32_t GuestAtomicAddRef(void* object, const std::size_t offset, const char* function) {
+    void* target = GuestAtomicTarget(object, offset, function);
     return std::atomic_ref<std::int32_t>(*static_cast<std::int32_t*>(target)).fetch_add(1) + 1;
 }
 
 static std::int32_t GuestAtomicSubRef(void* object, const std::size_t offset, const char* function) {
-    void* target = GuestOffsetMutable(object, offset, sizeof(std::int32_t), function);
-    GuestRequireWritable(target, sizeof(std::int32_t), function);
+    void* target = GuestAtomicTarget(object, offset, function);
     return std::atomic_ref<std::int32_t>(*static_cast<std::int32_t*>(target)).fetch_sub(1);
 }
 
 static void GuestAtomicStoreRef(void* object, const std::size_t offset, const std::int32_t value, const char* function) {
-    void* target = GuestOffsetMutable(object, offset, sizeof(std::int32_t), function);
-    GuestRequireWritable(target, sizeof(std::int32_t), function);
+    void* target = GuestAtomicTarget(object, offset, function);
     std::atomic_ref<std::int32_t>(*static_cast<std::int32_t*>(target)).store(value);
 }
 
@@ -1740,16 +1746,21 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10
     state->mapping = mapping;
     state->mappingSize = static_cast<std::uint64_t>(arenaSize);
     state->context = context;
-    try {
-        g_libContextOwned.push_back(std::move(owned));
-        g_libContextStates.push_back(state);
-    } catch (...) {
+    bool pushedOwned = false;
+    bool pushedState = false;
+    auto rollback = MakeRollback([&] {
+        if (pushedState) g_libContextStates.pop_back();
         state->destroyed = true;
         ReleaseLibContextArena(state);
-        throw;
-    }
+        if (pushedOwned) g_libContextOwned.pop_back();
+    });
+    g_libContextOwned.push_back(std::move(owned));
+    pushedOwned = true;
+    g_libContextStates.push_back(state);
+    pushedState = true;
     const auto encoded = reinterpret_cast<std::uint64_t>(state);
     WriteGuestObject(context, encoded, __func__);
+    rollback.Dismiss();
     return 0;
 }
 
@@ -1841,8 +1852,7 @@ static bool SameVectorHandle(const IntrusivePtr& left, const IntrusivePtr& right
     return left.object == right.object && left.deleter == right.deleter && left.libContext == right.libContext;
 }
 
-static void RememberVectorHandle(const IntrusivePtr* self) {
-    const auto handle = ReadGuestObject<IntrusivePtr>(self, __func__);
+static void RememberVectorHandleValue(const void* self, const IntrusivePtr& handle) {
     const bool tagged = TaggedVectorObject(handle.object);
     std::lock_guard lock(VectorHandlesMutex);
     const auto found = VectorHandles.find(self);
@@ -1865,6 +1875,10 @@ static void RememberVectorHandle(const IntrusivePtr* self) {
     }
 }
 
+static void RememberVectorHandle(const IntrusivePtr* self) {
+    RememberVectorHandleValue(self, ReadGuestObject<IntrusivePtr>(self, __func__));
+}
+
 static std::size_t IntrusiveReferenceOffset(const IntrusivePtr& handle, const std::size_t requested) {
     return VectorReferenceOffset(requested) && TaggedVectorObject(handle.object) ? VectorReferenceCountOffset : requested;
 }
@@ -1872,16 +1886,57 @@ static std::size_t IntrusiveReferenceOffset(const IntrusivePtr& handle, const st
 static void CopyIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, const std::size_t referenceCountOffset) {
     const auto copied = ReadGuestObject<IntrusivePtr>(source, __func__);
     GuestRequireWritable(self, sizeof(IntrusivePtr), __func__);
+    const std::size_t refOffset = copied.object != nullptr ? IntrusiveReferenceOffset(copied, referenceCountOffset) : 0;
+    bool acquired = false;
+    bool registered = false;
+    auto rollback = MakeRollback([&] {
+        if (registered) ForgetVectorHandle(self);
+        if (acquired) {
+            try {
+                GuestAtomicSubRef(copied.object, refOffset, __func__);
+            } catch (...) {
+            }
+        }
+    });
+    if (copied.object != nullptr) {
+        GuestAtomicAddRef(copied.object, refOffset, __func__);
+        acquired = true;
+    }
+    if (VectorReferenceOffset(referenceCountOffset)) {
+        RememberVectorHandleValue(self, copied);
+        registered = true;
+    }
     WriteGuestObject(self, copied, __func__);
-    if (VectorReferenceOffset(referenceCountOffset)) RememberVectorHandle(self);
-    if (copied.object) GuestAtomicAddRef(copied.object, IntrusiveReferenceOffset(copied, referenceCountOffset), __func__);
+    rollback.Dismiss();
+}
+
+static void ReleaseIntrusivePtrValue(const IntrusivePtr& handle, const std::size_t referenceCountOffset,
+                                     const char* function, IntrusivePtrDestroy destroy) {
+    if (!handle.object) return;
+    if (GuestAtomicSubRef(handle.object, IntrusiveReferenceOffset(handle, referenceCountOffset), function) != 1) return;
+    if (handle.deleter != nullptr) {
+        handle.deleter(handle.object);
+    } else if (TaggedVectorObject(handle.object)) {
+        DestroyVectorBody(handle.object);
+    } else {
+        LibContextState* state = AcquireLibContext(handle.libContext);
+        if (state != nullptr) {
+            if (destroy != nullptr) destroy(handle.object);
+            sceLibcMspaceFree_nid_postfix(state->mspace, handle.object);
+            ReleaseLibContext(state);
+        }
+    }
 }
 
 static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceCountOffset,
                                 const char* function, IntrusivePtrDestroy destroy) {
     auto handle = ReadGuestObject<IntrusivePtr>(self, function);
+    if (!handle.object) {
+        if (VectorReferenceOffset(referenceCountOffset)) ForgetVectorHandle(self);
+        return;
+    }
+    GuestRequireWritable(self, sizeof(IntrusivePtr), function);
     if (VectorReferenceOffset(referenceCountOffset)) ForgetVectorHandle(self);
-    if (!handle.object) return;
     if (GuestAtomicSubRef(handle.object, IntrusiveReferenceOffset(handle, referenceCountOffset), function) != 1) return;
     if (handle.deleter != nullptr) {
         handle.deleter(handle.object);
@@ -1905,8 +1960,30 @@ static void AssignIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, c
     const auto selfValue = ReadGuestObject<IntrusivePtr>(self, function);
     const auto sourceValue = ReadGuestObject<IntrusivePtr>(source, function);
     if (selfValue.object == sourceValue.object) return;
-    ReleaseIntrusivePtr(self, referenceCountOffset, function, destroy);
-    CopyIntrusivePtr(self, source, referenceCountOffset);
+    GuestRequireWritable(self, sizeof(IntrusivePtr), function);
+    const std::size_t newRefOffset = sourceValue.object != nullptr ? IntrusiveReferenceOffset(sourceValue, referenceCountOffset) : 0;
+    bool acquired = false;
+    auto rollback = MakeRollback([&] {
+        if (acquired) {
+            try {
+                GuestAtomicSubRef(sourceValue.object, newRefOffset, function);
+            } catch (...) {
+            }
+        }
+    });
+    if (sourceValue.object != nullptr) {
+        GuestAtomicAddRef(sourceValue.object, newRefOffset, function);
+        acquired = true;
+    }
+    WriteGuestObject(self, sourceValue, function);
+    if (VectorReferenceOffset(referenceCountOffset)) {
+        try {
+            RememberVectorHandleValue(self, sourceValue);
+        } catch (...) {
+        }
+    }
+    rollback.Dismiss();
+    ReleaseIntrusivePtrValue(selfValue, referenceCountOffset, function, destroy);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121GetRankingRequestBodyEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -2079,13 +2156,16 @@ static constexpr int StringInvalidArgument = static_cast<int>(0x80553503);
 static constexpr int StringOutOfMemory = static_cast<int>(0x80553504);
 
 static void ResetString(CommonString* self) {
-    auto state = ReadGuestObject<CommonString>(self, __func__);
-    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    const auto state = ReadGuestObject<CommonString>(self, __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                            sizeof(state.buffer) + sizeof(state.bufferSize), __func__),
+                         sizeof(state.buffer) + sizeof(state.bufferSize), __func__);
     char* const oldBuffer = state.buffer;
     void* const context = state.libContext;
-    state.buffer = nullptr;
-    state.bufferSize = 0;
-    WriteGuestObject(self, state, __func__);
+    char* const nullBuffer = nullptr;
+    const std::uint64_t zeroSize = 0;
+    WriteGuestField(self, offsetof(CommonString, buffer), nullBuffer, __func__);
+    WriteGuestField(self, offsetof(CommonString, bufferSize), zeroSize, __func__);
     DeallocateContextOrHost(context, oldBuffer);
 }
 
@@ -2095,9 +2175,11 @@ static void APS5_VABI DestroyString(void* object) {
 
 
 static int AssignString(CommonString* self, const char* text) {
-    auto state = ReadGuestObject<CommonString>(self, __func__);
+    const auto state = ReadGuestObject<CommonString>(self, __func__);
     if (text == nullptr) return StringInvalidArgument;
-    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                            sizeof(state.buffer) + sizeof(state.bufferSize), __func__),
+                         sizeof(state.buffer) + sizeof(state.bufferSize), __func__);
     std::string copied;
     bool outOfMemory = false;
     if (!CopyGuestCString(text, copied, __func__, &outOfMemory)) return StringOutOfMemory;
@@ -2107,9 +2189,8 @@ static int AssignString(CommonString* self, const char* text) {
     auto rollback = MakeRollback([context = state.libContext, buffer] { LibContextDeallocate(context, buffer); });
     std::memcpy(buffer, copied.c_str(), length);
     char* const oldBuffer = state.buffer;
-    state.buffer = buffer;
-    state.bufferSize = length;
-    WriteGuestObject(self, state, __func__);
+    WriteGuestField(self, offsetof(CommonString, buffer), buffer, __func__);
+    WriteGuestField(self, offsetof(CommonString, bufferSize), static_cast<std::uint64_t>(length), __func__);
     rollback.Dismiss();
     LibContextDeallocate(state.libContext, oldBuffer);
     return 0;
@@ -2137,22 +2218,25 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(CommonString* self
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* self, const CommonString* source) {
-    auto selfState = ReadGuestObject<CommonString>(self, __func__);
+    const auto selfState = ReadGuestObject<CommonString>(self, __func__);
     const auto sourceState = ReadGuestObject<CommonString>(source, __func__);
-    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                            sizeof(CommonString) - offsetof(CommonString, buffer), __func__),
+                         sizeof(CommonString) - offsetof(CommonString, buffer), __func__);
     void* const previousContext = selfState.libContext;
     void* const allocationContext = previousContext != nullptr ? previousContext : sourceState.libContext;
     if (sourceState.bufferSize == 0) {
         char* const oldBuffer = selfState.buffer;
-        selfState.buffer = nullptr;
-        selfState.bufferSize = 0;
-        selfState.libContext = allocationContext;
-        WriteGuestObject(self, selfState, __func__);
+        char* const nullBuffer = nullptr;
+        const std::uint64_t zeroSize = 0;
+        WriteGuestField(self, offsetof(CommonString, buffer), nullBuffer, __func__);
+        WriteGuestField(self, offsetof(CommonString, bufferSize), zeroSize, __func__);
+        WriteGuestField(self, offsetof(CommonString, libContext), allocationContext, __func__);
         DeallocateContextOrHost(previousContext, oldBuffer);
         return 0;
     }
     if (sourceState.buffer == nullptr) return StringInvalidArgument;
-    if (sourceState.bufferSize > std::numeric_limits<std::size_t>::max()) return StringOutOfMemory;
+    if (sourceState.bufferSize > MaxGuestStringBytes) return StringOutOfMemory;
     const auto copySize = static_cast<std::size_t>(sourceState.bufferSize);
     GuestRequireReadable(sourceState.buffer, copySize, __func__);
     char* buffer = static_cast<char*>(LibContextAllocate(allocationContext, copySize));
@@ -2160,10 +2244,9 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* se
     auto rollback = MakeRollback([allocationContext, buffer] { LibContextDeallocate(allocationContext, buffer); });
     GuestCopyInChecked(buffer, sourceState.buffer, copySize, __func__);
     char* const oldBuffer = selfState.buffer;
-    selfState.buffer = buffer;
-    selfState.bufferSize = sourceState.bufferSize;
-    selfState.libContext = allocationContext;
-    WriteGuestObject(self, selfState, __func__);
+    WriteGuestField(self, offsetof(CommonString, buffer), buffer, __func__);
+    WriteGuestField(self, offsetof(CommonString, bufferSize), sourceState.bufferSize, __func__);
+    WriteGuestField(self, offsetof(CommonString, libContext), allocationContext, __func__);
     rollback.Dismiss();
     LibContextDeallocate(previousContext, oldBuffer);
     return 0;
@@ -2200,19 +2283,20 @@ bool APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringeqERKS3_(const CommonString* se
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE(CommonString* self, void* libContext) {
-    auto state = ReadGuestObject<CommonString>(self, __func__);
-    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    const auto state = ReadGuestObject<CommonString>(self, __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                            sizeof(CommonString) - offsetof(CommonString, buffer), __func__),
+                         sizeof(CommonString) - offsetof(CommonString, buffer), __func__);
     if (state.buffer == nullptr || state.libContext == libContext) {
-        state.libContext = libContext;
-        WriteGuestObject(self, state, __func__);
+        WriteGuestField(self, offsetof(CommonString, libContext), libContext, __func__);
         return;
     }
     void* const previousContext = state.libContext;
     char* const oldBuffer = state.buffer;
     if (state.bufferSize == 0) {
-        state.buffer = nullptr;
-        state.libContext = libContext;
-        WriteGuestObject(self, state, __func__);
+        char* const nullBuffer = nullptr;
+        WriteGuestField(self, offsetof(CommonString, buffer), nullBuffer, __func__);
+        WriteGuestField(self, offsetof(CommonString, libContext), libContext, __func__);
         LibContextDeallocate(previousContext, oldBuffer);
         return;
     }
@@ -2222,9 +2306,8 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE
     if (migrated == nullptr) throw std::bad_alloc();
     auto rollback = MakeRollback([libContext, migrated] { LibContextDeallocate(libContext, migrated); });
     GuestCopyInChecked(migrated, oldBuffer, copySize, __func__);
-    state.buffer = migrated;
-    state.libContext = libContext;
-    WriteGuestObject(self, state, __func__);
+    WriteGuestField(self, offsetof(CommonString, buffer), migrated, __func__);
+    WriteGuestField(self, offsetof(CommonString, libContext), libContext, __func__);
     rollback.Dismiss();
     LibContextDeallocate(previousContext, oldBuffer);
 }
@@ -2450,18 +2533,23 @@ static constexpr int BinaryInvalidArgument = static_cast<int>(0x80553503);
 static constexpr int BinaryOutOfMemory = static_cast<int>(0x80553504);
 
 static void ResetBinary(CommonBinary* self) {
-    auto state = ReadGuestObject<CommonBinary>(self, __func__);
-    GuestRequireWritable(self, sizeof(CommonBinary), __func__);
+    const auto state = ReadGuestObject<CommonBinary>(self, __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonBinary, buffer),
+                                            sizeof(state.buffer) + sizeof(state.size), __func__),
+                         sizeof(state.buffer) + sizeof(state.size), __func__);
     void* const oldBuffer = state.buffer;
-    state.buffer = nullptr;
-    state.size = 0;
-    WriteGuestObject(self, state, __func__);
+    void* const nullBuffer = nullptr;
+    const std::uint64_t zeroSize = 0;
+    WriteGuestField(self, offsetof(CommonBinary, buffer), nullBuffer, __func__);
+    WriteGuestField(self, offsetof(CommonBinary, size), zeroSize, __func__);
     std::free(oldBuffer);
 }
 
 static int SetBinary(CommonBinary* self, const void* data, const std::uint64_t size) {
-    auto state = ReadGuestObject<CommonBinary>(self, __func__);
-    GuestRequireWritable(self, sizeof(CommonBinary), __func__);
+    const auto state = ReadGuestObject<CommonBinary>(self, __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonBinary, buffer),
+                                            sizeof(state.buffer) + sizeof(state.size), __func__),
+                         sizeof(state.buffer) + sizeof(state.size), __func__);
     if (size == 0) {
         ResetBinary(self);
         return 0;
@@ -2475,19 +2563,20 @@ static int SetBinary(CommonBinary* self, const void* data, const std::uint64_t s
     auto rollback = MakeRollback([buffer] { std::free(buffer); });
     GuestCopyInChecked(buffer, data, byteCount, __func__);
     void* const oldBuffer = state.buffer;
-    state.buffer = buffer;
-    state.size = size;
-    WriteGuestObject(self, state, __func__);
+    WriteGuestField(self, offsetof(CommonBinary, buffer), buffer, __func__);
+    WriteGuestField(self, offsetof(CommonBinary, size), size, __func__);
     rollback.Dismiss();
     std::free(oldBuffer);
     return 0;
 }
 
 static int AppendBinary(CommonBinary* self, const void* data, const std::uint64_t size) {
-    auto state = ReadGuestObject<CommonBinary>(self, __func__);
+    const auto state = ReadGuestObject<CommonBinary>(self, __func__);
     if (size == 0) return 0;
     if (data == nullptr) return BinaryInvalidArgument;
-    GuestRequireWritable(self, sizeof(CommonBinary), __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonBinary, buffer),
+                                            sizeof(state.buffer) + sizeof(state.size), __func__),
+                         sizeof(state.buffer) + sizeof(state.size), __func__);
     if (size > UINT64_MAX - state.size) return BinaryOutOfMemory;
     const std::uint64_t total = state.size + size;
     if (total > SIZE_MAX) return BinaryOutOfMemory;
@@ -2501,9 +2590,9 @@ static int AppendBinary(CommonBinary* self, const void* data, const std::uint64_
     if (oldCount != 0) GuestCopyInChecked(buffer, state.buffer, oldCount, __func__);
     GuestCopyInChecked(buffer + oldCount, data, addCount, __func__);
     void* const oldBuffer = state.buffer;
-    state.buffer = buffer;
-    state.size = total;
-    WriteGuestObject(self, state, __func__);
+    void* const newBuffer = buffer;
+    WriteGuestField(self, offsetof(CommonBinary, buffer), newBuffer, __func__);
+    WriteGuestField(self, offsetof(CommonBinary, size), total, __func__);
     rollback.Dismiss();
     std::free(oldBuffer);
     return 0;
@@ -2626,18 +2715,20 @@ static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementK
         body->libContext = live ? handle.libContext : nullptr;
         body->referenceCount = 1;
         body->elementKind = elementKind;
-        auto rollback = MakeRollback([self, body, previous = handle, function] {
-            WriteGuestObject(self, previous, function);
-            LibContextDeallocate(body->libContext, body);
-        });
         handle.object = body;
         handle.deleter = &DestroyVectorBody;
-        WriteGuestObject(self, handle, function);
+        bool registered = false;
+        auto rollback = MakeRollback([self, body, &registered] {
+            if (registered) ForgetVectorHandle(self);
+            LibContextDeallocate(body->libContext, body);
+        });
         try {
-            RememberVectorHandle(self);
+            RememberVectorHandleValue(self, handle);
+            registered = true;
         } catch (const std::bad_alloc&) {
             return nullptr;
         }
+        WriteGuestObject(self, handle, function);
         rollback.Dismiss();
         return body;
     }
@@ -3051,8 +3142,10 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
+    GuestRequireWritable(self, sizeof(IntrusivePtr), __func__);
+    (void)GuestAtomicTarget(self, StringVectorReferenceCountOffset, __func__);
     GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
-    ReferenceCount(self, StringVectorReferenceCountOffset).store(0);
+    GuestAtomicStoreRef(self, StringVectorReferenceCountOffset, 0, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V120RequestPlayerSessionEEEE8pushBackERKS8_(IntrusivePtr* self, const void* element) {
@@ -3111,8 +3204,10 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi25joinPl
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, const char* text) {
     if (text == nullptr) return StringInvalidArgument;
-    auto current = ReadGuestObject<CommonString>(self, __func__);
-    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    const auto current = ReadGuestObject<CommonString>(self, __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                            sizeof(current.buffer) + sizeof(current.bufferSize), __func__),
+                         sizeof(current.buffer) + sizeof(current.bufferSize), __func__);
     std::string suffix{};
     bool outOfMemory = false;
     if (!CopyGuestCString(text, suffix, __func__, &outOfMemory)) {
@@ -3121,17 +3216,19 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, 
     if (suffix.empty()) return 0;
     const std::size_t oldLength = current.buffer != nullptr && current.bufferSize != 0
         ? static_cast<std::size_t>(current.bufferSize - 1) : 0;
+    if (oldLength >= MaxGuestStringBytes || suffix.size() >= MaxGuestStringBytes - oldLength) {
+        return StringOutOfMemory;
+    }
     if (oldLength != 0) GuestRequireReadable(current.buffer, oldLength, __func__);
     const std::size_t newSize = oldLength + suffix.size() + 1;
     char* buffer = static_cast<char*>(LibContextAllocate(current.libContext, newSize));
     if (buffer == nullptr) return StringOutOfMemory;
-    auto rollback = MakeRollback([&current, buffer] { LibContextDeallocate(current.libContext, buffer); });
+    auto rollback = MakeRollback([context = current.libContext, buffer] { LibContextDeallocate(context, buffer); });
     if (oldLength != 0) GuestCopyInChecked(buffer, current.buffer, oldLength, __func__);
     std::memcpy(buffer + oldLength, suffix.c_str(), suffix.size() + 1);
-    char* oldBuffer = current.buffer;
-    current.buffer = buffer;
-    current.bufferSize = newSize;
-    WriteGuestObject(self, current, __func__);
+    char* const oldBuffer = current.buffer;
+    WriteGuestField(self, offsetof(CommonString, buffer), buffer, __func__);
+    WriteGuestField(self, offsetof(CommonString, bufferSize), static_cast<std::uint64_t>(newSize), __func__);
     rollback.Dismiss();
     LibContextDeallocate(current.libContext, oldBuffer);
     return 0;
@@ -5088,9 +5185,11 @@ static void DestroyMatchesString(CommonString* self) {
 }
 
 static int AssignMatchesString(CommonString* self, const char* text) {
-    auto state = ReadGuestObject<CommonString>(self, __func__);
+    const auto state = ReadGuestObject<CommonString>(self, __func__);
     if (text == nullptr) return ParameterInvalidArgument;
-    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                            sizeof(state.buffer) + sizeof(state.bufferSize), __func__),
+                         sizeof(state.buffer) + sizeof(state.bufferSize), __func__);
     std::string copied;
     bool outOfMemory = false;
     if (!CopyGuestCString(text, copied, __func__, &outOfMemory)) return MatchesOutOfMemory;
@@ -5102,9 +5201,8 @@ static int AssignMatchesString(CommonString* self, const char* text) {
     }
     auto rollback = MakeRollback([buffer] { std::free(buffer); });
     std::memcpy(buffer, copied.c_str(), length + 1);
-    state.buffer = buffer;
-    state.bufferSize = length + 1;
-    WriteGuestObject(self, state, __func__);
+    WriteGuestField(self, offsetof(CommonString, buffer), buffer, __func__);
+    WriteGuestField(self, offsetof(CommonString, bufferSize), static_cast<std::uint64_t>(length + 1), __func__);
     rollback.Dismiss();
     std::free(oldBuffer);
     return 0;
@@ -5284,20 +5382,34 @@ static void APS5_VABI DestroyMatchesModelMembers24And48(void* object) {
     std::free(object);
 }
 
-static int MatchesFactoryCreate(const void* context, IntrusivePtr* out, const std::size_t size, void (APS5_VABI* deleter)(void*), IntrusivePtr* createdOut = nullptr) {
+extern "C++" {
+template <typename Init>
+static int MatchesFactoryCreateWithInit(const void* context, IntrusivePtr* out, const std::size_t size,
+                                        void (APS5_VABI* deleter)(void*), Init&& init) {
     if (context == nullptr || out == nullptr) return ParameterInvalidArgument;
     GuestRequireWritable(out, sizeof(IntrusivePtr), __func__);
     void* object = std::calloc(1, size);
     if (object == nullptr) return MatchesOutOfMemory;
-    auto rollback = MakeRollback([object] { std::free(object); });
+    const IntrusivePtr created{object, deleter, const_cast<void*>(context)};
     *reinterpret_cast<const void**>(static_cast<std::uint8_t*>(object) + 0x08) = context;
     ReferenceCount(object, ReferenceCountOffset).store(1);
+    auto rollback = MakeRollback([created] {
+        if (created.deleter != nullptr) {
+            created.deleter(created.object);
+        } else {
+            std::free(created.object);
+        }
+    });
+    const int initResult = init(created);
     ReleaseIntrusivePtr(out, ReferenceCountOffset, __func__);
-    const IntrusivePtr created{object, deleter, const_cast<void*>(context)};
     WriteGuestObject(out, created, __func__);
-    if (createdOut != nullptr) *createdOut = created;
     rollback.Dismiss();
-    return 0;
+    return initResult;
+}
+}
+
+static int MatchesFactoryCreate(const void* context, IntrusivePtr* out, const std::size_t size, void (APS5_VABI* deleter)(void*)) {
+    return MatchesFactoryCreateWithInit(context, out, size, deleter, [](const IntrusivePtr&) { return 0; });
 }
 
 static int CopyMatchesVector(IntrusivePtr* member, const IntrusivePtr* source, void* libContext) {
@@ -5313,12 +5425,10 @@ static int CopyMatchesVector(IntrusivePtr* member, const IntrusivePtr* source, v
     const IntrusivePtr* end = nullptr;
     if (TaggedVectorObject(sourceHandle.object)) {
         const auto* body = static_cast<const VectorBody*>(sourceHandle.object);
-        if (body->elementKind == 1) {
-            begin = static_cast<const IntrusivePtr*>(body->elements);
-            end = begin + body->size;
-        }
-    }
-    if (begin == nullptr && end == nullptr) {
+        if (body->elementKind != 1) return ParameterInvalidArgument;
+        begin = static_cast<const IntrusivePtr*>(body->elements);
+        end = begin + body->size;
+    } else {
         begin = ReadGuestField<const IntrusivePtr*>(source, 0x18, __func__);
         end = ReadGuestField<const IntrusivePtr*>(source, 0x28, __func__);
     }
@@ -5330,25 +5440,57 @@ static int CopyMatchesVector(IntrusivePtr* member, const IntrusivePtr* source, v
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V111AddedPlayer12setAccountIdEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 96), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 128, 1, __func__);
+static int SetMatchesStringAndFlag(void* self, const std::size_t stringOffset, const std::size_t flagOffset,
+                                   const char* value, const char* function) {
+    auto* stringMember = reinterpret_cast<CommonString*>(GuestOffsetMutable(self, stringOffset, sizeof(CommonString), function));
+    const auto state = ReadGuestObject<CommonString>(stringMember, function);
+    if (value == nullptr) return ParameterInvalidArgument;
+    GuestRequireWritable(GuestOffsetMutable(stringMember, offsetof(CommonString, buffer),
+                                            sizeof(state.buffer) + sizeof(state.bufferSize), function),
+                         sizeof(state.buffer) + sizeof(state.bufferSize), function);
+    GuestRequireWritable(GuestOffsetMutable(self, flagOffset, sizeof(std::uint8_t), function),
+                         sizeof(std::uint8_t), function);
+    std::string copied;
+    bool outOfMemory = false;
+    if (!CopyGuestCString(value, copied, function, &outOfMemory)) return MatchesOutOfMemory;
+    const std::size_t length = copied.size();
+    char* const oldBuffer = state.buffer;
+    char* const buffer = static_cast<char*>(std::malloc(length + 1));
+    if (buffer == nullptr) return MatchesOutOfMemory;
+    auto rollback = MakeRollback([buffer] { std::free(buffer); });
+    std::memcpy(buffer, copied.c_str(), length + 1);
+    WriteGuestField(stringMember, offsetof(CommonString, buffer), buffer, function);
+    WriteGuestField(stringMember, offsetof(CommonString, bufferSize), static_cast<std::uint64_t>(length + 1), function);
+    WriteGuestField<std::uint8_t>(self, flagOffset, 1, function);
+    rollback.Dismiss();
+    std::free(oldBuffer);
     return 0;
+}
+
+static int SetMatchesIntrusivePtrAndFlag(void* self, const std::size_t memberOffset, const std::size_t flagOffset,
+                                         const IntrusivePtr* value, const std::size_t referenceCountOffset,
+                                         const bool requireNonNullObject, const char* function) {
+    if (value == nullptr) return ParameterBodyMissing;
+    if (requireNonNullObject && ReadGuestObject<IntrusivePtr>(value, function).object == nullptr) return ParameterBodyMissing;
+    auto* member = reinterpret_cast<IntrusivePtr*>(GuestOffsetMutable(self, memberOffset, sizeof(IntrusivePtr), function));
+    GuestRequireWritable(member, sizeof(IntrusivePtr), function);
+    GuestRequireWritable(GuestOffsetMutable(self, flagOffset, sizeof(std::uint8_t), function),
+                         sizeof(std::uint8_t), function);
+    AssignIntrusivePtr(member, value, referenceCountOffset, function);
+    WriteGuestField<std::uint8_t>(self, flagOffset, 1, function);
+    return 0;
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V111AddedPlayer12setAccountIdEPKc(void* self, const char* value) {
+    return SetMatchesStringAndFlag(self, 96, 128, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V111AddedPlayer13setPlayerNameEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 56), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 88, 1, __func__);
-    return 0;
+    return SetMatchesStringAndFlag(self, 56, 88, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V111AddedPlayer9setTeamIdEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 136), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 168, 1, __func__);
-    return 0;
+    return SetMatchesStringAndFlag(self, 136, 168, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V113RemovedPlayer9setReasonERKNS3_11LeaveReasonE(void* self, const int* value) {
@@ -5362,17 +5504,11 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V116JoinMatchRequest17setNpServiceLab
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V116RequestMatchTeam10setMembersERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_13RequestMemberEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 88), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 112, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 88, 112, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V116RequestMatchTeam11setTeamNameEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 48), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 80, 1, __func__);
-    return 0;
+    return SetMatchesStringAndFlag(self, 48, 80, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V117LeaveMatchRequest17setNpServiceLabelERKi(void* self, const int* value) {
@@ -5381,31 +5517,24 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V117LeaveMatchRequest17setNpServiceLa
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118AddedPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_11AddedPlayerEEE(void* self, const char* name, std::int32_t playerType, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0xb0, &DestroyAddedPlayer, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    ConstructMatchesString(MatchesStringAt(handle.object, 56), handle.libContext);
-    ConstructMatchesString(MatchesStringAt(handle.object, 96), handle.libContext);
-    ConstructMatchesString(MatchesStringAt(handle.object, 136), handle.libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
-    if (assigned < 0) return assigned;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = playerType;
-    return 0;
+    return MatchesFactoryCreateWithInit(self, out, 0xb0, &DestroyAddedPlayer, [name, playerType](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        ConstructMatchesString(MatchesStringAt(handle.object, 56), handle.libContext);
+        ConstructMatchesString(MatchesStringAt(handle.object, 96), handle.libContext);
+        ConstructMatchesString(MatchesStringAt(handle.object, 136), handle.libContext);
+        const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+        if (assigned < 0) return assigned;
+        *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = playerType;
+        return 0;
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest13setCustomDataEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 0x70), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 0x90, 1, __func__);
-    return 0;
+    return SetMatchesStringAndFlag(self, 0x70, 0x90, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest15setInGameRosterERKNS1_6Common12IntrusivePtrINS3_19RequestInGameRosterEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr || ReadGuestObject<IntrusivePtr>(value, __func__).object == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 152), value, ReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 176, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 152, 176, value, ReferenceCountOffset, true, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest17setExpirationTimeERKi(void* self, const int* value) {
@@ -5419,31 +5548,19 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest17setNpServiceL
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest9setZoneIdEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 56), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 88, 1, __func__);
-    return 0;
+    return SetMatchesStringAndFlag(self, 56, 88, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118RequestMatchPlayer12setAccountIdEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 96), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 128, 1, __func__);
-    return 0;
+    return SetMatchesStringAndFlag(self, 96, 128, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118RequestMatchPlayer13setPlayerNameEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 56), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 88, 1, __func__);
-    return 0;
+    return SetMatchesStringAndFlag(self, 56, 88, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118RequestTeamResults20setTeamMemberResultsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_23RequestTeamMemberResultEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 72), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 96, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 72, 96, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118RequestTeamResults8setScoreERKd(void* self, const double* value) {
@@ -5452,24 +5569,15 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118RequestTeamResults8setScoreERKd(v
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V119RequestInGameRoster10setPlayersERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_18RequestMatchPlayerEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 16), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 40, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 16, 40, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V119RequestInGameRoster8setTeamsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_16RequestMatchTeamEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 48, 72, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V119RequestMatchResults20setCompetitiveResultERKNS1_6Common12IntrusivePtrINS3_24RequestCompetitiveResultEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr || ReadGuestObject<IntrusivePtr>(value, __func__).object == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 32), value, ReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 56, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 32, 56, value, ReferenceCountOffset, true, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V119RequestMatchResults20setCooperativeResultERKNS3_24RequestCooperativeResultE(void* self, const int* value) {
@@ -5478,11 +5586,10 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V119RequestMatchResults20setCooperati
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RemovedPlayerFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_13RemovedPlayerEEE(void* self, const char* name, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x38, &DestroyMatchesModelString16, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+    return MatchesFactoryCreateWithInit(self, out, 0x38, &DestroyMatchesModelString16, [name](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120ReportResultsRequest17setNpServiceLabelERKi(void* self, const int* value) {
@@ -5491,18 +5598,14 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120ReportResultsRequest17setNpServic
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120ReportResultsRequest18setMatchStatisticsERKNS1_6Common12IntrusivePtrINS3_22RequestMatchStatisticsEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr || ReadGuestObject<IntrusivePtr>(value, __func__).object == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, ReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 48, 72, value, ReferenceCountOffset, true, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RequestMemberFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_13RequestMemberEEE(void* self, const char* name, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelString16, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+    return MatchesFactoryCreateWithInit(self, out, 0x30, &DestroyMatchesModelString16, [name](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RequestPlayerResults8setScoreERKd(void* self, const double* value) {
@@ -5511,82 +5614,55 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RequestPlayerResults8setScoreERKd
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RequestTeamStatistic23setTeamMemberStatisticsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_26RequestTeamMemberStatisticEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 80), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 104, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 80, 104, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RequestTeamStatistic8setStatsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 48, 72, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V122RequestMatchStatistics17setTeamStatisticsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_20RequestTeamStatisticEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 48, 72, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V122RequestMatchStatistics19setPlayerStatisticsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_22RequestPlayerStatisticEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 16), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 40, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 16, 40, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V123JoinMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_11AddedPlayerEEEEEPNS9_INS3_16JoinMatchRequestEEE(void* self, const IntrusivePtr* players, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelVector24, &handle);
-    if (created != 0) return created;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 24), players, handle.libContext);
+    return MatchesFactoryCreateWithInit(self, out, 0x30, &DestroyMatchesModelVector24, [players](const IntrusivePtr& handle) {
+        return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 24), players, handle.libContext);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V123RequestMatchTeamFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_16RequestMatchTeamEEE(void* self, const char* name, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x78, &DestroyRequestMatchTeam, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    ConstructMatchesString(MatchesStringAt(handle.object, 48), handle.libContext);
-    return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+    return MatchesFactoryCreateWithInit(self, out, 0x78, &DestroyRequestMatchTeam, [name](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        ConstructMatchesString(MatchesStringAt(handle.object, 48), handle.libContext);
+        return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124LeaveMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_13RemovedPlayerEEEEEPNS9_INS3_17LeaveMatchRequestEEE(void* self, const IntrusivePtr* players, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelVector24, &handle);
-    if (created != 0) return created;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 24), players, handle.libContext);
+    return MatchesFactoryCreateWithInit(self, out, 0x30, &DestroyMatchesModelVector24, [players](const IntrusivePtr& handle) {
+        return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 24), players, handle.libContext);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124RequestCompetitiveResult14setTeamResultsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_18RequestTeamResultsEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 48, 72, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124RequestCompetitiveResult16setPlayerResultsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_20RequestPlayerResultsEEEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 16), value, VectorReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 40, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 16, 40, value, VectorReferenceCountOffset, false, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest13setCustomDataEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 0x48), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 0x68, 1, __func__);
-    return 0;
+    return SetMatchesStringAndFlag(self, 0x48, 0x68, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest15setInGameRosterERKNS1_6Common12IntrusivePtrINS3_19RequestInGameRosterEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr || ReadGuestObject<IntrusivePtr>(value, __func__).object == nullptr) return ParameterBodyMissing;
-    AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 112), value, ReferenceCountOffset, __func__);
-    WriteGuestField<std::uint8_t>(self, 136, 1, __func__);
-    return 0;
+    return SetMatchesIntrusivePtrAndFlag(self, 112, 136, value, ReferenceCountOffset, true, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest17setExpirationTimeERKi(void* self, const int* value) {
@@ -5600,10 +5676,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest17setNpSe
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest9setZoneIdEPKc(void* self, const char* value) {
-    const int result = AssignMatchesString(MatchesStringAt(self, 24), value);
-    if (result < 0) return result;
-    WriteGuestField<std::uint8_t>(self, 56, 1, __func__);
-    return 0;
+    return SetMatchesStringAndFlag(self, 24, 56, value, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchStatusRequest17setNpServiceLabelERKi(void* self, const int* value) {
@@ -5612,47 +5685,43 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchStatusRequest17setNpSe
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(void* self, const char* name, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0xb8, &DestroyCreateMatchRequest, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 24), handle.libContext);
-    ConstructMatchesString(MatchesStringAt(handle.object, 56), handle.libContext);
-    return AssignMatchesString(MatchesStringAt(handle.object, 24), name);
+    return MatchesFactoryCreateWithInit(self, out, 0xb8, &DestroyCreateMatchRequest, [name](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 24), handle.libContext);
+        ConstructMatchesString(MatchesStringAt(handle.object, 56), handle.libContext);
+        return AssignMatchesString(MatchesStringAt(handle.object, 24), name);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V125RequestMatchPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_18RequestMatchPlayerEEE(void* self, const char* name, std::int32_t playerType, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x88, &DestroyRequestMatchPlayer, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    ConstructMatchesString(MatchesStringAt(handle.object, 56), handle.libContext);
-    ConstructMatchesString(MatchesStringAt(handle.object, 96), handle.libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
-    if (assigned < 0) return assigned;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = playerType;
-    return 0;
+    return MatchesFactoryCreateWithInit(self, out, 0x88, &DestroyRequestMatchPlayer, [name, playerType](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        ConstructMatchesString(MatchesStringAt(handle.object, 56), handle.libContext);
+        ConstructMatchesString(MatchesStringAt(handle.object, 96), handle.libContext);
+        const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+        if (assigned < 0) return assigned;
+        *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = playerType;
+        return 0;
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V125RequestTeamResultsFactory6createEPNS1_6Common10LibContextEPKciPNS5_12IntrusivePtrINS3_18RequestTeamResultsEEE(void* self, const char* name, std::int32_t rank, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x68, &DestroyMatchesModelString16AndVector72, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
-    if (assigned < 0) return assigned;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = rank;
-    return 0;
+    return MatchesFactoryCreateWithInit(self, out, 0x68, &DestroyMatchesModelString16AndVector72, [name, rank](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+        if (assigned < 0) return assigned;
+        *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = rank;
+        return 0;
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V126AdditionalStatisticFactory6createEPNS1_6Common10LibContextEPKcS9_PNS5_12IntrusivePtrINS3_19AdditionalStatisticEEE(void* self, const char* name, const char* value, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x50, &DestroyMatchesModelStrings16And48, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    ConstructMatchesString(MatchesStringAt(handle.object, 48), handle.libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
-    if (assigned < 0) return assigned;
-    return AssignMatchesString(MatchesStringAt(handle.object, 48), value);
+    return MatchesFactoryCreateWithInit(self, out, 0x50, &DestroyMatchesModelStrings16And48, [name, value](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        ConstructMatchesString(MatchesStringAt(handle.object, 48), handle.libContext);
+        const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+        if (assigned < 0) return assigned;
+        return AssignMatchesString(MatchesStringAt(handle.object, 48), value);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V126RequestInGameRosterFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_19RequestInGameRosterEEE(void* self, IntrusivePtr* out) {
@@ -5660,39 +5729,35 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V126RequestInGameRosterFactory6create
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V126RequestMatchResultsFactory6createEPNS1_6Common10LibContextENS3_14ResultsVersionEPNS5_12IntrusivePtrINS3_19RequestMatchResultsEEE(void* self, std::int32_t version, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x40, &DestroyRequestMatchResults, &handle);
-    if (created != 0) return created;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x10) = version;
-    return 0;
+    return MatchesFactoryCreateWithInit(self, out, 0x40, &DestroyRequestMatchResults, [version](const IntrusivePtr& handle) {
+        *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x10) = version;
+        return 0;
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V127ReportResultsRequestFactory6createEPNS1_6Common10LibContextENS5_12IntrusivePtrINS3_19RequestMatchResultsEEEPNS8_INS3_20ReportResultsRequestEEE(void* self, const IntrusivePtr* results, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x50, &DestroyMatchesModelMembers24And48, &handle);
-    if (created != 0) return created;
-    if (results == nullptr || ReadGuestObject<IntrusivePtr>(results, __func__).object == nullptr) return ParameterBodyMissing;
-    CopyIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 24), results, ReferenceCountOffset);
-    return 0;
+    return MatchesFactoryCreateWithInit(self, out, 0x50, &DestroyMatchesModelMembers24And48, [results](const IntrusivePtr& handle) {
+        if (results == nullptr || ReadGuestObject<IntrusivePtr>(results, __func__).object == nullptr) return ParameterBodyMissing;
+        CopyIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 24), results, ReferenceCountOffset);
+        return 0;
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V127RequestPlayerResultsFactory6createEPNS1_6Common10LibContextEPKciPNS5_12IntrusivePtrINS3_20RequestPlayerResultsEEE(void* self, const char* name, std::int32_t rank, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x48, &DestroyMatchesModelString16, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
-    if (assigned < 0) return assigned;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = rank;
-    return 0;
+    return MatchesFactoryCreateWithInit(self, out, 0x48, &DestroyMatchesModelString16, [name, rank](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+        if (assigned < 0) return assigned;
+        *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = rank;
+        return 0;
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V127RequestTeamStatisticFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_20RequestTeamStatisticEEE(void* self, const char* name, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x70, &DestroyRequestTeamStatistic, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+    return MatchesFactoryCreateWithInit(self, out, 0x70, &DestroyRequestTeamStatistic, [name](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V129RequestMatchStatisticsFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_22RequestMatchStatisticsEEE(void* self, IntrusivePtr* out) {
@@ -5700,24 +5765,22 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V129RequestMatchStatisticsFactory6cre
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V129RequestPlayerStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_22RequestPlayerStatisticEEE(void* self, const char* name, const IntrusivePtr* statistics, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x48, &DestroyMatchesModelString16AndVector48, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
-    if (assigned < 0) return assigned;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 48), statistics, handle.libContext);
+    return MatchesFactoryCreateWithInit(self, out, 0x48, &DestroyMatchesModelString16AndVector48, [name, statistics](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+        if (assigned < 0) return assigned;
+        return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 48), statistics, handle.libContext);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V130RequestTeamMemberResultFactory6createEPNS1_6Common10LibContextEPKcdPNS5_12IntrusivePtrINS3_23RequestTeamMemberResultEEE(void* self, const char* name, double score, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x38, &DestroyMatchesModelString16, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
-    if (assigned < 0) return assigned;
-    *reinterpret_cast<double*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = score;
-    return 0;
+    return MatchesFactoryCreateWithInit(self, out, 0x38, &DestroyMatchesModelString16, [name, score](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+        if (assigned < 0) return assigned;
+        *reinterpret_cast<double*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = score;
+        return 0;
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V131RequestCompetitiveResultFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_24RequestCompetitiveResultEEE(void* self, IntrusivePtr* out) {
@@ -5725,29 +5788,26 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V131RequestCompetitiveResultFactory6c
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchDetailRequestFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_24UpdateMatchDetailRequestEEE(void* self, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0xa8, &DestroyUpdateMatchDetailRequest, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 24), handle.libContext);
-    return 0;
+    return MatchesFactoryCreateWithInit(self, out, 0xa8, &DestroyUpdateMatchDetailRequest, [](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 24), handle.libContext);
+        return 0;
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchStatusRequestFactory6createEPNS1_6Common10LibContextENS3_12UpdateStatusEPNS5_12IntrusivePtrINS3_24UpdateMatchStatusRequestEEE(void* self, std::int32_t status, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x20, &DestroyMatchesModel, &handle);
-    if (created != 0) return created;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x18) = status;
-    return 0;
+    return MatchesFactoryCreateWithInit(self, out, 0x20, &DestroyMatchesModel, [status](const IntrusivePtr& handle) {
+        *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x18) = status;
+        return 0;
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V133RequestTeamMemberStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_26RequestTeamMemberStatisticEEE(void* self, const char* name, const IntrusivePtr* statistics, IntrusivePtr* out) {
-    IntrusivePtr handle{};
-    const int created = MatchesFactoryCreate(self, out, 0x48, &DestroyMatchesModelString16AndVector48, &handle);
-    if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
-    if (assigned < 0) return assigned;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 48), statistics, handle.libContext);
+    return MatchesFactoryCreateWithInit(self, out, 0x48, &DestroyMatchesModelString16AndVector48, [name, statistics](const IntrusivePtr& handle) {
+        ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+        const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
+        if (assigned < 0) return assigned;
+        return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 48), statistics, handle.libContext);
+    });
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi10leaveMatchEiRKNS4_21ParameterToLeaveMatchERNS1_6Common11TransactionINS8_15DefaultResponseENS8_12IntrusivePtrINS8_18ResponseHeaderBaseEEEEE(void* self) {
@@ -7305,12 +7365,17 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124Update
     void* libContext = current.libContext;
     if (object != nullptr) GuestAtomicAddRef(object, ReferenceCountOffset, __func__);
     auto rollback = MakeRollback([object] {
-        if (object != nullptr) GuestAtomicSubRef(object, ReferenceCountOffset, __func__);
+        if (object != nullptr) {
+            try {
+                GuestAtomicSubRef(object, ReferenceCountOffset, __func__);
+            } catch (...) {
+            }
+        }
     });
-    ReleaseIntrusivePtr(self, ReferenceCountOffset, __func__);
     const IntrusivePtr updated{object, nullptr, libContext};
     WriteGuestObject(self, updated, __func__);
     rollback.Dismiss();
+    ReleaseIntrusivePtrValue(current, ReferenceCountOffset, __func__, nullptr);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchDetailRequestEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -7332,12 +7397,17 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124Update
     void* libContext = current.libContext;
     if (object != nullptr) GuestAtomicAddRef(object, ReferenceCountOffset, __func__);
     auto rollback = MakeRollback([object] {
-        if (object != nullptr) GuestAtomicSubRef(object, ReferenceCountOffset, __func__);
+        if (object != nullptr) {
+            try {
+                GuestAtomicSubRef(object, ReferenceCountOffset, __func__);
+            } catch (...) {
+            }
+        }
     });
-    ReleaseIntrusivePtr(self, ReferenceCountOffset, __func__);
     const IntrusivePtr updated{object, nullptr, libContext};
     WriteGuestObject(self, updated, __func__);
     rollback.Dismiss();
+    ReleaseIntrusivePtrValue(current, ReferenceCountOffset, __func__, nullptr);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchStatusRequestEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -8247,7 +8317,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V121GetRankingRequestBody8setUs
     if (!ReserveRankingUsers(copy, count < 4 ? 8 : 2 * count)) return ParameterOutOfMemory;
     for (std::size_t i = 0; i < count; ++i) {
         const auto item = ReadGuestObject<IntrusivePtr>(source.begin + i, __func__);
-        CopyIntrusivePtr(copy->end++, &item, ReferenceCountOffset);
+        CopyIntrusivePtr(copy->end, &item, ReferenceCountOffset);
+        ++copy->end;
     }
     copy->references = 1;
     const IntrusivePtr updated{copy, nullptr, context};
