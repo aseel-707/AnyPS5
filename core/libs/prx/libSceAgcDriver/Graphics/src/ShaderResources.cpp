@@ -2342,7 +2342,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     bool storageScanned = false;
     bool sampledSkipped = false;
     bool storageSkipped = false;
-    if (TexturesReleased().load(std::memory_order_acquire)) {
+    if (ReleasedTextures().any.load(std::memory_order_acquire)) {
         std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::try_to_lock);
         if (gpu.owns_lock()) {
             std::vector<std::shared_ptr<ShaderResources>> released;
@@ -6256,10 +6256,10 @@ bool ResourceCache::TryDropSampled(std::size_t maxEntries, std::vector<std::shar
     if (!lock.owns_lock()) return false;
     for (auto it = entries.end(); it != entries.begin() && evicted.size() < maxEntries;) {
         --it;
-        if (it->second->SampledTextures().empty()) continue;
-        evicted.push_back(std::move(it->second));
-        index.erase(it->first);
-        it = entries.erase(it);
+        if (it->resources->SampledTextures().empty()) continue;
+        const auto victim = it;
+        it = std::next(victim);
+        evictEntry(victim, &evicted);
     }
     return true;
 }
