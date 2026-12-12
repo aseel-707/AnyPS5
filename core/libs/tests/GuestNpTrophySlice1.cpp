@@ -55,7 +55,13 @@ void WritePackage(const std::filesystem::path& path, const std::vector<std::pair
 
 void TestCaptureScreenshot(int handle, int registeredContext, int unregisteredContext) {
     const ScreenshotTarget validOne[1] = {{registeredContext, 0}};
-    Require(sceNpTrophyCaptureScreenshot(handle, validOne, 1) == 0, "capture single screenshot target");
+    bool oneThrew = false;
+    try {
+        sceNpTrophyCaptureScreenshot(handle, validOne, 1);
+    } catch (const std::runtime_error& error) {
+        oneThrew = std::string(error.what()) == "sceNpTrophyCaptureScreenshot not implemented";
+    }
+    Require(oneThrew, "capture single screenshot target throws NotImplemented after validation");
 
     const ScreenshotTarget validFour[4] = {
         {registeredContext, 0},
@@ -63,7 +69,13 @@ void TestCaptureScreenshot(int handle, int registeredContext, int unregisteredCo
         {registeredContext, 2},
         {registeredContext, 3},
     };
-    Require(sceNpTrophyCaptureScreenshot(handle, validFour, 4) == 0, "capture four screenshot targets");
+    bool fourThrew = false;
+    try {
+        sceNpTrophyCaptureScreenshot(handle, validFour, 4);
+    } catch (const std::runtime_error& error) {
+        fourThrew = std::string(error.what()) == "sceNpTrophyCaptureScreenshot not implemented";
+    }
+    Require(fourThrew, "capture four screenshot targets throws NotImplemented after validation");
 
     Require(sceNpTrophyCaptureScreenshot(handle, nullptr, 1) == InvalidArgument, "null targets rejected");
     Require(sceNpTrophyCaptureScreenshot(handle, validOne, 0) == InvalidArgument, "zero targets rejected");
@@ -108,8 +120,8 @@ void TestTrophyConfSfm(int handle, int context) {
     Require(gameDetails.numGroups == 1, "one DLC group reported");
     Require(gameDetails.numTrophies == 4, "four trophies reported");
     Require(gameDetails.numPlatinum == 1 && gameDetails.numGold == 1 && gameDetails.numSilver == 1 && gameDetails.numBronze == 1, "per-grade game counts");
-    Require(std::strcmp(gameDetails.title, "Test & Demo") == 0, "decoded game title");
-    Require(std::strcmp(gameDetails.description, "Desc <1> \"ok\"") == 0, "decoded game description");
+    Require(std::strcmp(gameDetails.title, "Test & Demo & &#x26;") == 0, "decoded game title with numeric entities and comment ignored");
+    Require(std::strcmp(gameDetails.description, "Desc <1> \"ok\" \xe3\x81\x82") == 0, "decoded game description with hex utf8 entity");
     Require(gameData.unlockedTrophies == 0 && gameData.progressPercentage == 0, "initial game progress");
 
     GroupDetails baseDetails{};
@@ -188,8 +200,8 @@ void TestEncryptedEsfmMultiGroupStillThrows(int handle) {
     bool groupThrew = false;
     try {
         sceNpTrophyGetGroupInfo(context, handle, 0, &groupDetails, nullptr);
-    } catch (const std::runtime_error&) {
-        groupThrew = true;
+    } catch (const std::runtime_error& error) {
+        groupThrew = std::string(error.what()) == "sceNpTrophyGetGroupInfo not implemented";
     }
     Require(groupThrew, "encrypted multi-group GetGroupInfo still throws NotImplemented");
 
@@ -198,11 +210,97 @@ void TestEncryptedEsfmMultiGroupStillThrows(int handle) {
     bool trophyThrew = false;
     try {
         sceNpTrophyGetTrophyInfo(context, handle, 0, &trophyDetails, nullptr);
-    } catch (const std::runtime_error&) {
-        trophyThrew = true;
+    } catch (const std::runtime_error& error) {
+        trophyThrew = std::string(error.what()) == "sceNpTrophyGetTrophyInfo not implemented";
     }
     Require(trophyThrew, "encrypted multi-group GetTrophyInfo still throws NotImplemented");
     Require(sceNpTrophyDestroyContext(context) == 0, "destroy encrypted multi-group context");
+}
+
+void TestMalformedAndGappedSfmRejected(int handle) {
+    WritePackage("app0/sce_sys/trophy/trophy06.trp", {
+        {"TROPCONF.SFM", "<trophyconf version=\"1.1\"><title-name>Truncated</title-name>"},
+        {"ICON0.PNG", "icon"},
+        {"GR000.PNG", "grp0"},
+        {"TROP000.PNG", "t0"},
+    });
+    int malformedContext = 0;
+    Require(sceNpTrophyCreateContext(&malformedContext, 1, 6, 0) == 0, "create malformed SFM context");
+    Require(sceNpTrophyRegisterContext(malformedContext, handle, 0) == 0, "register malformed SFM context");
+    GameDetails details{};
+    details.size = sizeof(details);
+    Require(sceNpTrophyGetGameInfo(malformedContext, handle, &details, nullptr) == 0, "get game info on malformed SFM");
+    Require(details.title[0] == '\0' && details.numTrophies == 1 && details.numGroups == 1, "malformed SFM falls back to icons without setting hasConf");
+    GroupDetails groupDetails{};
+    groupDetails.size = sizeof(groupDetails);
+    bool groupThrew = false;
+    try {
+        sceNpTrophyGetGroupInfo(malformedContext, handle, 0, &groupDetails, nullptr);
+    } catch (const std::runtime_error& error) {
+        groupThrew = std::string(error.what()) == "sceNpTrophyGetGroupInfo not implemented";
+    }
+    Require(groupThrew, "malformed SFM still throws NotImplemented on DLC group");
+    Require(sceNpTrophyDestroyContext(malformedContext) == 0, "destroy malformed SFM context");
+
+    WritePackage("app0/sce_sys/trophy/trophy07.trp", {
+        {"TROPCONF.SFM", "<trophyconf><trophy id=\"001\" ttype=\"B\"><name>Gap</name></trophy></trophyconf>"},
+        {"ICON0.PNG", "icon"},
+    });
+    int gappedContext = 0;
+    Require(sceNpTrophyCreateContext(&gappedContext, 1, 7, 0) == 0, "create gapped SFM context");
+    Require(sceNpTrophyRegisterContext(gappedContext, handle, 0) == 0, "register gapped SFM context");
+    details = {};
+    details.size = sizeof(details);
+    Require(sceNpTrophyGetGameInfo(gappedContext, handle, &details, nullptr) == 0, "get game info on gapped SFM");
+    Require(details.numTrophies == 0, "gapped SFM without icon 0 does not create unlockable slot 0");
+    int platinum = 0;
+    Require(sceNpTrophyUnlockTrophy(gappedContext, handle, 0, &platinum) == InvalidTrophyId, "gap slot 0 is not unlockable");
+    Require(sceNpTrophyUnlockTrophy(gappedContext, handle, 1, &platinum) == InvalidTrophyId, "rejected gapped slot 1 is not unlockable");
+    Require(sceNpTrophyDestroyContext(gappedContext) == 0, "destroy gapped SFM context");
+}
+
+void TestNonPlatinumTargetNotAwardedAndSaveReconciliation(int handle) {
+    const std::string nonPlatXml =
+        "<trophyconf version=\"1.1\">"
+        "<trophy id=\"000\" ttype=\"G\" pid=\"-1\"><name>Gold Target</name></trophy>"
+        "<trophy id=\"001\" ttype=\"B\" pid=\"0\"><name>Bronze Link</name></trophy>"
+        "</trophyconf>";
+    WritePackage("app0/sce_sys/trophy/trophy08.trp", {
+        {"TROPCONF.SFM", nonPlatXml},
+        {"TROP000.PNG", "t0"},
+        {"TROP001.PNG", "t1"},
+    });
+    int nonPlatContext = 0;
+    Require(sceNpTrophyCreateContext(&nonPlatContext, 1, 8, 0) == 0, "create non-platinum pid context");
+    Require(sceNpTrophyRegisterContext(nonPlatContext, handle, 0) == 0, "register non-platinum pid context");
+    int platinum = 0;
+    Require(sceNpTrophyUnlockTrophy(nonPlatContext, handle, 1, &platinum) == 0 && platinum == -1, "non-platinum pid target is not awarded");
+    TrophyFlagArray flags{};
+    std::uint32_t count = 0;
+    Require(sceNpTrophyGetTrophyUnlockState(nonPlatContext, handle, &flags, &count) == 0 && flags.bits[0] == 0x02u, "only bronze trophy unlocked");
+    Require(sceNpTrophyDestroyContext(nonPlatContext) == 0, "destroy non-platinum pid context");
+
+    std::filesystem::create_directories("_trophy");
+    {
+        std::ofstream legacyState("_trophy/trophy00.2", std::ios::binary | std::ios::trunc);
+        legacyState << "1\n2\n";
+    }
+    int reconcileContext = 0;
+    Require(sceNpTrophyCreateContext(&reconcileContext, 2, 0, 0) == 0, "create reconcile context");
+    Require(sceNpTrophyRegisterContext(reconcileContext, handle, 0) == 0, "register reconcile context");
+    flags = {};
+    count = 0;
+    Require(sceNpTrophyGetTrophyUnlockState(reconcileContext, handle, &flags, &count) == 0 && count == 4 && flags.bits[0] == 0x07u, "legacy save reconciles earned platinum");
+    {
+        std::ifstream persisted("_trophy/trophy00.2");
+        bool sawZero = false;
+        int id = -1;
+        while (persisted >> id) {
+            if (id == 0) sawZero = true;
+        }
+        Require(sawZero, "reconciled platinum persisted to save file");
+    }
+    Require(sceNpTrophyDestroyContext(reconcileContext) == 0, "destroy reconcile context");
 }
 
 }
@@ -217,14 +315,15 @@ int main() {
     const std::string xml =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         "<trophyconf version=\"1.1\">"
-        "<title-name>Test &amp; Demo</title-name>"
-        "<title-detail>Desc &lt;1&gt; &quot;ok&quot;</title-detail>"
-        "<group id=\"000\"><name>Base Game</name><detail>Main Story</detail></group>"
-        "<group id=\"001\"><name>DLC Pack 1</name><detail>Extra Quests</detail></group>"
+        "<!-- <title-name>Old title</title-name> -->"
+        "<title-name>Test &#x26; Demo &#38; &amp;#x26;</title-name>"
+        "<title-detail>Desc &lt;1&gt; &quot;ok&quot; &#x3042;</title-detail>"
+        "<group id = \"000\"><name>Base Game</name><detail>Main Story</detail></group>"
+        "<group id = \"001\"><name>DLC Pack 1</name><detail>Extra Quests</detail></group>"
         "<trophy id=\"000\" hidden=\"no\" ttype=\"P\" pid=\"-1\"><name>Master</name><detail>Earn all base trophies</detail></trophy>"
         "<trophy id=\"001\" hidden=\"yes\" ttype=\"B\" pid=\"0\"><name>First Step</name><detail>Start game</detail></trophy>"
         "<trophy id=\"002\" hidden=\"no\" ttype=\"G\" pid=\"0\"><name>Boss</name><detail>Beat boss</detail></trophy>"
-        "<trophy id=\"003\" hidden=\"no\" ttype=\"S\" gid=\"001\" pid=\"-1\"><name>DLC Hero</name><detail>Clear DLC</detail></trophy>"
+        "<trophy id=\"003\" hidden=\"no\" ttype=\"S\" gid = \"001\" pid=\"-1\"><name>DLC Hero</name><detail>Clear DLC</detail></trophy>"
         "</trophyconf>";
 
     WritePackage("app0/sce_sys/trophy/trophy00.trp", {
@@ -256,6 +355,8 @@ int main() {
     Require(sceNpTrophyGetTrophyUnlockState(context, handle, &flags, &count) == 0 && count == 4 && flags.bits[0] == 0x0fu, "platinum and all unlocks persisted");
 
     TestEncryptedEsfmMultiGroupStillThrows(handle);
+    TestMalformedAndGappedSfmRejected(handle);
+    TestNonPlatinumTargetNotAwardedAndSaveReconciliation(handle);
 
     Require(sceNpTrophyDestroyContext(unregisteredContext) == 0, "destroy unregistered context");
     Require(sceNpTrophyDestroyContext(context) == 0, "destroy context");

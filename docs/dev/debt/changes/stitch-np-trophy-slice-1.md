@@ -1,8 +1,8 @@
 # libSceNpTrophy
 
-## add Silent stubs
+## add Functional
 
-- [sceNpTrophyCaptureScreenshot](../../../core/libs/prx/libSceNpTrophy/Export.cpp) (libSceNpTrophy) - validates the handle, target count (1..4), readable guest target array (returning 0x80551604 with errno preserved on unreadable memory as a host-safety fallback), and each target's registered context and trophy ID, then returns 0 without capturing a host framebuffer screenshot. Not measured on a console.
+- [sceNpTrophyCaptureScreenshot](../../../core/libs/prx/libSceNpTrophy/Export.cpp) (libSceNpTrophy) - validates the handle, target count (1..4), readable guest target array (returning 0x80551604 with errno preserved on unreadable memory as a host-safety fallback), and each target's registered context and trophy ID, then throws through `NotImplemented_nid_no_patch` because host screenshot capture is not implemented. Not measured on a console.
 
 ## change [sceNpTrophyCaptureScreenshot, sceNpTrophyConfigGetTrophyDetails, sceNpTrophyConfigGetTrophyFlagArray, sceNpTrophyConfigGetTrophyGroupArray, sceNpTrophyConfigGetTrophyGroupDetails, sceNpTrophyConfigGetTrophySetInfo, sceNpTrophyConfigGetTrophySetInfoInGroup, sceNpTrophyConfigGetTrophySetVersion, sceNpTrophyConfigGetTrophyTitleDetails, sceNpTrophyIntAbortHandle, sceNpTrophyIntCheckNetSyncTitles, sceNpTrophyIntCreateHandle]
 
