@@ -102,10 +102,6 @@ bool DashReadFaults(const double* dashes, std::size_t count) {
     return false;
 }
 
-// Copies a dash array the walk above found safe into host memory, so a guest that unmaps it while
-// Cairo reads it cannot fault the host. Returns nullopt when some element is unreadable (Cairo stops
-// at an earlier negative element there) or the array is too large to copy; the caller then forwards
-// the guest pointer as before.
 std::optional<std::vector<double>> TryCopyDashes(const double* source, std::size_t count) {
     constexpr std::size_t MaxHostDashes = std::size_t{1} << 20;
     if (!source || count > MaxHostDashes)
