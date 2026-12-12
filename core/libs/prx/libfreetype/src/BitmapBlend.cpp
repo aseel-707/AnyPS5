@@ -16,9 +16,10 @@ static_assert(sizeof(FT_Bitmap) == sizeof(FreeType::GuestBitmap) && offsetof(FT_
 
 namespace {
 
-FT_Vector Vector(const FreeType::GuestVector& vector, const char* function) {
-    if (!std::in_range<FT_Pos>(vector.x) || !std::in_range<FT_Pos>(vector.y)) NotImplemented_nid_no_patch(function);
-    return {static_cast<FT_Pos>(vector.x), static_cast<FT_Pos>(vector.y)};
+bool ReadVector(const FreeType::GuestVector& vector, FT_Vector& result) {
+    if (!std::in_range<FT_Pos>(vector.x) || !std::in_range<FT_Pos>(vector.y)) return false;
+    result = {static_cast<FT_Pos>(vector.x), static_cast<FT_Pos>(vector.y)};
+    return true;
 }
 
 FT_Bitmap Native(const FreeType::GuestBitmap& bitmap) {
@@ -69,8 +70,9 @@ int APS5_VABI freetypeLegacyBitmapBlend_nid_no_patch(FreeType::GuestLibrary* lib
         !GuestCopyIn_nid_no_patch(&offset, targetOffset, sizeof(offset))) {
         return FT_Err_Invalid_Argument;
     }
-    const FT_Vector nativeSourceOffset = Vector(sourceOffset, __func__);
-    FT_Vector nativeTargetOffset = Vector(offset, __func__);
+    FT_Vector nativeSourceOffset{};
+    FT_Vector nativeTargetOffset{};
+    if (!ReadVector(sourceOffset, nativeSourceOffset) || !ReadVector(offset, nativeTargetOffset)) return FT_Err_Invalid_Argument;
     FT_Bitmap nativeSource = Native(sourceRecord);
     FT_Bitmap nativeTarget = Native(targetRecord);
     std::vector<unsigned char> sourcePixels;

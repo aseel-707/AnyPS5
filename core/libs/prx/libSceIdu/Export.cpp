@@ -3,6 +3,7 @@
 #include "prx/libSceIdu/include/Api.hpp"
 #include <cstdint>
 #include <cstddef>
+#include <mutex>
 #include <stdexcept>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -11,6 +12,21 @@ namespace {
 
 constexpr int SCE_IDU_ERROR_INVALID_ARGUMENT = static_cast<int>(0xFFFFFF99u);
 constexpr int SCE_IDU_ERROR_NOT_INITIALIZED = static_cast<int>(0xFFFFFF9Au);
+constexpr int SCE_IDU_ERROR_ALREADY_INITIALIZED = static_cast<int>(0xFFFFFF9Bu);
+
+struct SceIduInitParam {
+    std::uint32_t size;
+    std::uint32_t flags;
+};
+static_assert(sizeof(SceIduInitParam) == 8);
+
+struct IduState {
+    bool initialized = false;
+    SceIduInitParam param{};
+};
+
+std::mutex g_mutex;
+IduState g_state{};
 
 std::uint32_t ReadWord(const void* source, const char* function) {
     std::uint32_t value = 0;
@@ -50,8 +66,13 @@ int APS5_VABI sceIduGetEnv() {
 
 int APS5_VABI sceIduInit(const void* param) {
     if (param == nullptr) return SCE_IDU_ERROR_INVALID_ARGUMENT;
-    if (ReadWord(param, __func__) != 8) return SCE_IDU_ERROR_INVALID_ARGUMENT;
-    NotImplemented_nid_no_patch(__func__);
+    if (ReadWord(param, __func__) != sizeof(SceIduInitParam)) return SCE_IDU_ERROR_INVALID_ARGUMENT;
+    SceIduInitParam localParam{};
+    if (!GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam))) throw std::invalid_argument(__func__);
+    std::lock_guard lock(g_mutex);
+    if (g_state.initialized) return SCE_IDU_ERROR_ALREADY_INITIALIZED;
+    g_state.initialized = true;
+    g_state.param = localParam;
     return 0;
 }
 
@@ -81,6 +102,9 @@ int APS5_VABI sceIduReboot() {
 }
 
 int APS5_VABI sceIduTerm() {
+    std::lock_guard lock(g_mutex);
+    g_state.initialized = false;
+    g_state.param = {};
     return 0;
 }
 

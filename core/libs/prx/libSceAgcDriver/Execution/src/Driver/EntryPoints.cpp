@@ -163,6 +163,14 @@ extern "C" void AgcDriverSuspendPoint_nid_postfix() try {
     LibcAwaitExit_nid_postfix();
 }
 
+extern "C" int AgcDriverSetSubmitMode_nid_postfix(std::uint32_t mode) {
+    return AgcDriver::DriverDetail::Driver::Get().SetSubmitMode(mode);
+}
+
+extern "C" std::uint32_t AgcDriverGetSubmitFlags_nid_postfix() {
+    return AgcDriver::DriverDetail::Driver::Get().SubmitFlags();
+}
+
 extern "C" std::uint32_t AgcDriverReserveEopFlip_nid_postfix(const AgcDriver::FlipInfo& info) {
     const auto token = AgcDriver::DriverDetail::Driver::Get().ReserveEopFlip(info);
     if (auto* const recorder = AgcDriver::FrameRecorder::Active(); recorder != nullptr && token != 0) {
