@@ -45,6 +45,222 @@ static int SetSessionScalar(void* self, std::size_t offset, const T* value, cons
     return result;
 }
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template <typename Callback>
+struct ScopeRollback {
+    Callback callback;
+    bool active = true;
+    ~ScopeRollback() noexcept {
+        if (active) callback();
+    }
+    void Dismiss() noexcept { active = false; }
+};
+
+template <typename Callback>
+static ScopeRollback<Callback> MakeRollback(Callback callback) {
+    return ScopeRollback<Callback>{std::move(callback), true};
+}
+
+static bool GuestSpanValid(const void* pointer, const std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (pointer == nullptr) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+static const void* GuestOffsetConst(const void* base, const std::size_t offset, const std::size_t width, const char* function) {
+    if (base == nullptr) GuestFault_nid_no_patch(function);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - address) GuestFault_nid_no_patch(function);
+    const auto target = reinterpret_cast<const void*>(address + offset);
+    if (!GuestSpanValid(target, width)) GuestFault_nid_no_patch(function);
+    return target;
+}
+
+static void* GuestOffsetMutable(void* base, const std::size_t offset, const std::size_t width, const char* function) {
+    return const_cast<void*>(GuestOffsetConst(base, offset, width, function));
+}
+
+static void GuestRequireReadable(const void* source, const std::size_t bytes, const char* function) {
+    if (bytes == 0) return;
+    if (!GuestSpanValid(source, bytes)) GuestFault_nid_no_patch(function);
+    const ErrnoGuard savedErrno;
+    if (!GuestReadable_nid_no_patch(source, bytes)) GuestFault_nid_no_patch(function);
+}
+
+static void GuestRequireWritable(void* destination, const std::size_t bytes, const char* function) {
+    if (bytes == 0) return;
+    if (!GuestSpanValid(destination, bytes)) GuestFault_nid_no_patch(function);
+    const ErrnoGuard savedErrno;
+    if (!GuestWritable_nid_no_patch(destination, bytes)) GuestFault_nid_no_patch(function);
+}
+
+static void GuestCopyInChecked(void* destination, const void* source, const std::size_t bytes, const char* function) {
+    if (bytes == 0) return;
+    if (!GuestSpanValid(source, bytes)) GuestFault_nid_no_patch(function);
+    const ErrnoGuard savedErrno;
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes)) GuestFault_nid_no_patch(function);
+}
+
+static void GuestCopyOutChecked(void* destination, const void* source, const std::size_t bytes, const char* function) {
+    if (bytes == 0) return;
+    if (!GuestSpanValid(destination, bytes)) GuestFault_nid_no_patch(function);
+    const ErrnoGuard savedErrno;
+    if (!GuestWritable_nid_no_patch(destination, bytes) ||
+        !GuestCopyOut_nid_no_patch(destination, source, bytes)) {
+        GuestFault_nid_no_patch(function);
+    }
+}
+
+template <typename T>
+static T ReadGuestObject(const void* source, const char* function) {
+    T value{};
+    GuestCopyInChecked(&value, source, sizeof(T), function);
+    return value;
+}
+
+template <typename T>
+static void WriteGuestObject(void* destination, const T& value, const char* function) {
+    GuestCopyOutChecked(destination, &value, sizeof(T), function);
+}
+
+template <typename T>
+static T ReadGuestField(const void* base, const std::size_t offset, const char* function) {
+    T value{};
+    GuestCopyInChecked(&value, GuestOffsetConst(base, offset, sizeof(T), function), sizeof(T), function);
+    return value;
+}
+
+template <typename T>
+static void WriteGuestField(void* base, const std::size_t offset, const T& value, const char* function) {
+    GuestCopyOutChecked(GuestOffsetMutable(base, offset, sizeof(T), function), &value, sizeof(T), function);
+}
+
+static bool ReadGuestBoolField(const void* base, const std::size_t offset, const char* function) {
+    return ReadGuestField<std::uint8_t>(base, offset, function) != 0;
+}
+
+static void ZeroGuestBytes(void* destination, const std::size_t bytes, const char* function) {
+    if (bytes == 0) return;
+    GuestRequireWritable(destination, bytes, function);
+    std::array<std::uint8_t, 256> zeros{};
+    std::size_t written = 0;
+    const auto base = reinterpret_cast<std::uintptr_t>(destination);
+    while (written < bytes) {
+        const std::size_t chunk = (bytes - written) < zeros.size() ? (bytes - written) : zeros.size();
+        GuestCopyOutChecked(reinterpret_cast<void*>(base + written), zeros.data(), chunk, function);
+        written += chunk;
+    }
+}
+
+static bool CopyGuestCString(const char* source, std::string& out, const char* function, bool* outOfMemory = nullptr) {
+    if (outOfMemory != nullptr) *outOfMemory = false;
+    out.clear();
+    if (source == nullptr) GuestFault_nid_no_patch(function);
+    constexpr std::size_t InitialLimit = 4096;
+    constexpr std::size_t MaxLimit = 16u * 1024u * 1024u;
+    std::size_t limit = InitialLimit;
+    while (true) {
+        int error = 0;
+        {
+            const ErrnoGuard savedErrno;
+            error = CopyGuestString_nid_no_patch(source, limit, out);
+        }
+        if (error == 0) return true;
+        if (error == 12) {
+            if (outOfMemory != nullptr) {
+                *outOfMemory = true;
+                return false;
+            }
+            throw std::bad_alloc();
+        }
+        if (error == 63 && limit < MaxLimit) {
+            limit = limit <= MaxLimit / 2 ? limit * 2 : MaxLimit;
+            continue;
+        }
+        GuestFault_nid_no_patch(function);
+    }
+}
+
+static std::int32_t GuestAtomicAddRef(void* object, const std::size_t offset, const char* function) {
+    void* target = GuestOffsetMutable(object, offset, sizeof(std::int32_t), function);
+    GuestRequireWritable(target, sizeof(std::int32_t), function);
+    return std::atomic_ref<std::int32_t>(*static_cast<std::int32_t*>(target)).fetch_add(1) + 1;
+}
+
+static std::int32_t GuestAtomicSubRef(void* object, const std::size_t offset, const char* function) {
+    void* target = GuestOffsetMutable(object, offset, sizeof(std::int32_t), function);
+    GuestRequireWritable(target, sizeof(std::int32_t), function);
+    return std::atomic_ref<std::int32_t>(*static_cast<std::int32_t*>(target)).fetch_sub(1);
+}
+
+static void GuestAtomicStoreRef(void* object, const std::size_t offset, const std::int32_t value, const char* function) {
+    void* target = GuestOffsetMutable(object, offset, sizeof(std::int32_t), function);
+    GuestRequireWritable(target, sizeof(std::int32_t), function);
+    std::atomic_ref<std::int32_t>(*static_cast<std::int32_t*>(target)).store(value);
+}
+
+static void* GuestIntrusivePtrObject(const IntrusivePtr* self, const char* function) {
+    return ReadGuestObject<IntrusivePtr>(self, function).object;
+}
+
+static bool GuestIntrusivePtrBool(const IntrusivePtr* self, const char* function) {
+    return ReadGuestObject<IntrusivePtr>(self, function).object != nullptr;
+}
+
+static void GuestIntrusivePtrReset(IntrusivePtr* self, const char* function) {
+    const IntrusivePtr empty{};
+    WriteGuestObject(self, empty, function);
+}
+
+static void GuestIntrusivePtrInit(IntrusivePtr* self, void* object, void (APS5_VABI* deleter)(void*), void* libContext, const char* function) {
+    const IntrusivePtr value{object, deleter, libContext};
+    WriteGuestObject(self, value, function);
+}
+
+static void* GuestIteratorElement(const void* self, const char* function) {
+    return ReadGuestObject<CommonIterator>(self, function).element;
+}
+
+static void GuestIteratorInit(void* iterator, void* element, const char* function) {
+    GuestRequireWritable(iterator, sizeof(CommonIterator), function);
+    WriteGuestField<std::uint32_t>(iterator, 0, 0, function);
+    WriteGuestField<void*>(iterator, 8, element, function);
+}
+
+static bool GuestConstIteratorNotEqual(const void* self, const void* other, const char* function) {
+    const auto left = ReadGuestObject<CommonConstIterator>(self, function);
+    const auto right = ReadGuestObject<CommonConstIterator>(other, function);
+    return left.element != right.element;
+}
+
+template <typename T>
+static void GuestSetScalarAndFlag(void* self, const std::size_t valueOffset, const std::size_t flagOffset, const T* value, const char* function) {
+    const T copied = ReadGuestObject<T>(value, function);
+    void* valueTarget = GuestOffsetMutable(self, valueOffset, sizeof(T), function);
+    void* flagTarget = GuestOffsetMutable(self, flagOffset, 1, function);
+    GuestRequireWritable(valueTarget, sizeof(T), function);
+    GuestRequireWritable(flagTarget, 1, function);
+    const std::uint8_t flag = 1;
+    GuestCopyOutChecked(valueTarget, &copied, sizeof(T), function);
+    GuestCopyOutChecked(flagTarget, &flag, 1, function);
+}
+
+static void GuestSetBoolAndFlag(void* self, const std::size_t valueOffset, const std::size_t flagOffset, const bool* value, const char* function) {
+    const std::uint8_t copied = ReadGuestObject<bool>(value, function) ? 1 : 0;
+    void* valueTarget = GuestOffsetMutable(self, valueOffset, 1, function);
+    void* flagTarget = GuestOffsetMutable(self, flagOffset, 1, function);
+    GuestRequireWritable(valueTarget, 1, function);
+    GuestRequireWritable(flagTarget, 1, function);
+    const std::uint8_t flag = 1;
+    GuestCopyOutChecked(valueTarget, &copied, 1, function);
+    GuestCopyOutChecked(flagTarget, &flag, 1, function);
+}
+
 static constexpr int SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN = static_cast<int>(0x80552907);
 static constexpr std::size_t ReferenceCountOffset = 0;
 static constexpr std::size_t VectorReferenceCountOffset = 0x30;
@@ -64,47 +280,43 @@ struct TransactionBaseObject {
 };
 
 static int SetTransactionCallback(void* rawSelf, void* handler, void* handlerWithArgument, void* argument) {
-    auto* self = static_cast<TransactionBaseObject*>(rawSelf);
-    if (self->libContext == nullptr || self->body == nullptr) return TransactionNotStarted;
+    const auto self = ReadGuestObject<TransactionBaseObject>(rawSelf, __func__);
+    if (self.libContext == nullptr || self.body == nullptr) return TransactionNotStarted;
     if (handler == nullptr || handlerWithArgument == nullptr) return TransactionInvalidArgument;
-    auto* callbacks = reinterpret_cast<void**>(self->body + TransactionBodyCallbackOffset);
+    std::array<void*, 2> callbacks{};
+    GuestCopyInChecked(callbacks.data(), GuestOffsetConst(self.body, TransactionBodyCallbackOffset, sizeof(callbacks), __func__), sizeof(callbacks), __func__);
     if (callbacks[0] != nullptr && callbacks[1] != nullptr) return TransactionCallbackAlreadySet;
-    callbacks[0] = handler;
-    callbacks[1] = handlerWithArgument;
-    *reinterpret_cast<void**>(self->body + TransactionBodyCallbackArgumentOffset) = argument;
+    std::array<void*, 3> updated{handler, handlerWithArgument, argument};
+    GuestCopyOutChecked(GuestOffsetMutable(self.body, TransactionBodyCallbackOffset, sizeof(updated), __func__), updated.data(), sizeof(updated), __func__);
     return 0;
 }
 
 static int SetResponseInformationOption(void* rawSelf, void* option) {
-    auto* self = static_cast<TransactionBaseObject*>(rawSelf);
-    if (self->libContext == nullptr || self->body == nullptr) return TransactionNotStarted;
-    *reinterpret_cast<void**>(self->body + TransactionBodyOptionOffset) = option;
+    const auto self = ReadGuestObject<TransactionBaseObject>(rawSelf, __func__);
+    if (self.libContext == nullptr || self.body == nullptr) return TransactionNotStarted;
+    WriteGuestField(self.body, TransactionBodyOptionOffset, option, __func__);
     return 0;
 }
 
 static void* GetResponseInformationOption(const void* rawSelf) {
-    const auto* self = static_cast<const TransactionBaseObject*>(rawSelf);
-    if (self->body == nullptr) return nullptr;
-    return *reinterpret_cast<void* const*>(self->body + TransactionBodyOptionOffset);
+    const auto self = ReadGuestObject<TransactionBaseObject>(rawSelf, __func__);
+    if (self.body == nullptr) return nullptr;
+    return ReadGuestField<void*>(self.body, TransactionBodyOptionOffset, __func__);
 }
 
 static int GetResponseHeaders(const void* rawSelf, void* headers) {
     (void)headers;
-    const auto* self = static_cast<const TransactionBaseObject*>(rawSelf);
-    if (self->libContext == nullptr || self->body == nullptr) return TransactionNotStarted;
+    const auto self = ReadGuestObject<TransactionBaseObject>(rawSelf, __func__);
+    if (self.libContext == nullptr || self.body == nullptr) return TransactionNotStarted;
     return TransactionNotStarted;
 }
 
 static void SetExpirationTime(void* rawSelf, const std::int32_t* value) {
-    auto* self = static_cast<unsigned char*>(rawSelf);
-    *reinterpret_cast<std::int32_t*>(self + 0x11c) = *value;
-    *(self + 0x120) = 1;
+    GuestSetScalarAndFlag(rawSelf, 0x11c, 0x120, value, __func__);
 }
 
 static void SetNonPsnSupported(void* rawSelf, const bool* value) {
-    auto* self = static_cast<unsigned char*>(rawSelf);
-    *(self + 0x121) = *value ? 1 : 0;
-    *(self + 0x122) = 1;
+    GuestSetBoolAndFlag(rawSelf, 0x121, 0x122, value, __func__);
 }
 static constexpr int LibContextInvalidArgument = static_cast<int>(0x80553503);
 static constexpr int LibContextOutOfMemory = static_cast<int>(0x80553504);
@@ -112,10 +324,6 @@ static constexpr int LibContextNotInitialized = static_cast<int>(0x80553502);
 static constexpr int LibContextAlreadyInitialized = static_cast<int>(0x80553511);
 static constexpr int LibContextUnsupported = static_cast<int>(0x80553519);
 
-// Offline PSN: request entry points (API calls, transaction start/readData, factories) fail with
-// SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN, the constant shadPS4/fpPS4 document for this code; parameter
-// bookkeeping succeeds; the audited accessors read the measured offsets and the rest stay
-// unimplemented because a failed request never produces a response.
 extern "C" {
 
 static void ConstructParameter(void* self);
@@ -137,35 +345,46 @@ struct ParameterObject {
 static constexpr unsigned char ParameterImplementation = 0;
 
 static void ConstructParameter(void* self) {
-    *static_cast<ParameterObject*>(self) = {};
+    const ParameterObject empty{};
+    WriteGuestObject(self, empty, __func__);
 }
 
 static int InitializeParameter(void* self, const std::uint64_t* context, const bool argumentsPresent) {
     if (context == nullptr) return ParameterInvalidArgument;
-    if (*context == 0) return ParameterNotInitialized;
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (parameter->implementation != nullptr) return ParameterAlreadyInitialized;
+    if (ReadGuestObject<std::uint64_t>(context, __func__) == 0) return ParameterNotInitialized;
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (parameter.implementation != nullptr) return ParameterAlreadyInitialized;
     if (!argumentsPresent) return ParameterInvalidArgument;
-    parameter->implementation = &ParameterImplementation;
+    parameter.implementation = &ParameterImplementation;
+    WriteGuestObject(self, parameter, __func__);
     return 0;
 }
 
 static int SetParameterText(const void* self, const char* text) {
-    if (static_cast<const ParameterObject*>(self)->implementation == nullptr) return ParameterNotInitialized;
+    if (ReadGuestObject<ParameterObject>(self, __func__).implementation == nullptr) return ParameterNotInitialized;
     return text == nullptr ? ParameterInvalidArgument : 0;
 }
 
 static int TerminateParameter(void* self) {
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (parameter->implementation == nullptr) return ParameterTerminatedUninitialized;
-    parameter->implementation = nullptr;
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (parameter.implementation == nullptr) return ParameterTerminatedUninitialized;
+    parameter.implementation = nullptr;
+    WriteGuestObject(self, parameter, __func__);
     return 0;
 }
 
 static int InitializeParameterWithBody(void* self, const std::uint64_t* context, const bool textsPresent, const IntrusivePtr* body) {
     const int result = InitializeParameter(self, context, textsPresent);
-    if (result != 0 || (body != nullptr && body->object != nullptr)) return result;
-    static_cast<ParameterObject*>(self)->implementation = nullptr;
+    if (result != 0) return result;
+    auto rollback = MakeRollback([self] {
+        auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+        parameter.implementation = nullptr;
+        WriteGuestObject(self, parameter, __func__);
+    });
+    if (body != nullptr && ReadGuestObject<IntrusivePtr>(body, __func__).object != nullptr) {
+        rollback.Dismiss();
+        return 0;
+    }
     return ParameterBodyMissing;
 }
 
@@ -193,14 +412,17 @@ static void DestroyCommonString(CommonString* self) {
 
 static int AssignCommonString(CommonString* self, const char* text) {
     if (text == nullptr) return ParameterInvalidArgument;
-    const std::size_t length = std::strlen(text);
+    std::string copied;
+    bool outOfMemory = false;
+    if (!CopyGuestCString(text, copied, __func__, &outOfMemory)) return ParameterOutOfMemory;
+    const std::size_t length = copied.size();
     char* const oldBuffer = self->buffer;
     char* const buffer = static_cast<char*>(std::malloc(length + 1));
     if (buffer == nullptr) {
         self->buffer = oldBuffer;
         return ParameterOutOfMemory;
     }
-    std::memcpy(buffer, text, length + 1);
+    std::memcpy(buffer, copied.c_str(), length + 1);
     self->buffer = buffer;
     self->bufferSize = length + 1;
     std::free(oldBuffer);
@@ -228,16 +450,18 @@ struct ActivityParameterState {
 
 static_assert(sizeof(ActivityParameter) == 0x10 && offsetof(ActivityParameter, state) == 0x08);
 
-static void DestroyActivityParameter(ActivityParameter* self) {
-    std::free(self->state);
-    self->state = nullptr;
-    self->base = nullptr;
+static void DestroyActivityParameter(void* rawSelf) {
+    auto self = ReadGuestObject<ActivityParameter>(rawSelf, __func__);
+    GuestRequireWritable(rawSelf, sizeof(ActivityParameter), __func__);
+    void* const state = self.state;
+    const ActivityParameter empty{};
+    WriteGuestObject(rawSelf, empty, __func__);
+    std::free(state);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28ParameterToGetUserActivitiesC1Ev(void* rawSelf) {
-    auto* self = static_cast<ActivityParameter*>(rawSelf);
-    self->base = nullptr;
-    self->state = nullptr;
+    const ActivityParameter empty{};
+    WriteGuestObject(rawSelf, empty, __func__);
     return 0;
 }
 
@@ -246,7 +470,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28ParameterToGetUserActivitiesD1Ev(void* rawSelf) {
-    DestroyActivityParameter(static_cast<ActivityParameter*>(rawSelf));
+    DestroyActivityParameter(rawSelf);
     return 0;
 }
 
@@ -256,34 +480,38 @@ int APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28
 
 int APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28ParameterToGetUserActivities10initializeEPNS1_6Common10LibContextENS7_12IntrusivePtrINS7_6VectorINS7_6StringEEEEE(void* rawSelf, void* libContext, const IntrusivePtr* accountIds) {
     (void)accountIds;
-    auto* self = static_cast<ActivityParameter*>(rawSelf);
     if (libContext == nullptr) return ActivityInvalidArgument;
-    if (self->base != nullptr || self->state != nullptr) return ActivityAlreadyInitialized;
+    auto self = ReadGuestObject<ActivityParameter>(rawSelf, __func__);
+    if (self.base != nullptr || self.state != nullptr) return ActivityAlreadyInitialized;
+    GuestRequireWritable(rawSelf, sizeof(ActivityParameter), __func__);
     auto* state = static_cast<ActivityParameterState*>(std::malloc(sizeof(ActivityParameterState)));
     if (state == nullptr) return ActivityOutOfMemory;
+    auto rollback = MakeRollback([state] { std::free(state); });
     state->limit = 0;
     state->npServiceLabel = 0;
-    self->base = libContext;
-    self->state = state;
+    self.base = libContext;
+    self.state = state;
+    WriteGuestObject(rawSelf, self, __func__);
+    rollback.Dismiss();
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28ParameterToGetUserActivities9terminateEv(void* rawSelf) {
-    auto* self = static_cast<ActivityParameter*>(rawSelf);
-    if (self->base == nullptr) return ActivityNotInitialized;
-    DestroyActivityParameter(self);
+    const auto self = ReadGuestObject<ActivityParameter>(rawSelf, __func__);
+    if (self.base == nullptr) return ActivityNotInitialized;
+    DestroyActivityParameter(rawSelf);
     return 0;
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28ParameterToGetUserActivities8setlimitEi(void* rawSelf, int limit) {
-    auto* self = static_cast<ActivityParameter*>(rawSelf);
-    auto* state = static_cast<ActivityParameterState*>(self->state);
+    const auto self = ReadGuestObject<ActivityParameter>(rawSelf, __func__);
+    auto* state = static_cast<ActivityParameterState*>(self.state);
     if (state != nullptr) state->limit = limit;
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28ParameterToGetUserActivities17setnpServiceLabelEi(void* rawSelf, int label) {
-    auto* self = static_cast<ActivityParameter*>(rawSelf);
-    auto* state = static_cast<ActivityParameterState*>(self->state);
+    const auto self = ReadGuestObject<ActivityParameter>(rawSelf, __func__);
+    auto* state = static_cast<ActivityParameterState*>(self.state);
     if (state != nullptr) state->npServiceLabel = label;
 }
 
@@ -303,11 +531,11 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi10Activities2V114UserActivities8Activ
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi10Activities2V114UserActivities8Activity9getHiddenEv(const void* self) {
-    return *reinterpret_cast<const bool*>(static_cast<const std::byte*>(self) + 0x50);
+    return ReadGuestField<bool>(self, 0x50, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi10Activities2V114UserActivities8Activity12matchIdIsSetEv(const void* self) {
-    return *reinterpret_cast<const bool*>(static_cast<const std::byte*>(self) + 0x78);
+    return ReadGuestField<bool>(self, 0x78, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi10Activities2V114UserActivities8Activity10getMatchIdEv(const void* self) {
@@ -384,15 +612,15 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_10Activities2V114
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_10Activities2V114UserActivities14UserActivitiesEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_10Activities2V114UserActivities14UserActivitiesEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_10Activities2V114UserActivities8ActivityEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_10Activities2V114UserActivities14UserActivitiesEEEEEED1Ev(IntrusivePtr* self) {
@@ -412,11 +640,11 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_10Ac
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_10Activities2V114UserActivities14UserActivitiesEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_10Activities2V114UserActivities8ActivityEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_10Activities2V114UserActivities14UserActivitiesEEEEneERKSA_(const void* self, const void* other) {
@@ -438,7 +666,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEED1Ev(void* self) {
@@ -448,7 +676,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE(void* self, void* context) {
     (void)self;
     if (context == nullptr) return ParameterInvalidArgument;
-    if (*static_cast<std::uint64_t*>(context) == 0) return ParameterNotInitialized;
+    if (ReadGuestObject<std::uint64_t>(context, __func__) == 0) return ParameterNotInitialized;
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
@@ -527,24 +755,30 @@ int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V19BoardsApi18getBoardDefinitio
 
 int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V19BoardsApi29ParameterToGetBoardDefinition10initializeEPNS1_6Common10LibContextEi(void* self, const std::uint64_t* context, int boardId) {
     if (context == nullptr) return ParameterInvalidArgument;
-    if (*context == 0) return ParameterNotInitialized;
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (parameter->implementation != nullptr) return ParameterAlreadyInitialized;
+    if (ReadGuestObject<std::uint64_t>(context, __func__) == 0) return ParameterNotInitialized;
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (parameter.implementation != nullptr) return ParameterAlreadyInitialized;
+    GuestRequireWritable(self, sizeof(ParameterObject), __func__);
     void* implementation = AllocateParameterImplementation(BoardDefinitionImplementationSize);
     if (implementation == nullptr) return ParameterOutOfMemory;
+    auto rollback = MakeRollback([implementation] { std::free(implementation); });
     *static_cast<std::int32_t*>(implementation) = boardId;
     ConstructCommonString(CommonStringAt(implementation, 0x08), const_cast<std::uint64_t*>(context));
-    parameter->implementation = implementation;
+    parameter.implementation = implementation;
+    WriteGuestObject(self, parameter, __func__);
+    rollback.Dismiss();
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V19BoardsApi29ParameterToGetBoardDefinition9terminateEv(void* self) {
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (parameter->implementation == nullptr) return ParameterTerminatedUninitialized;
-    void* implementation = const_cast<void*>(parameter->implementation);
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (parameter.implementation == nullptr) return ParameterTerminatedUninitialized;
+    GuestRequireWritable(self, sizeof(ParameterObject), __func__);
+    void* implementation = const_cast<void*>(parameter.implementation);
     DestroyCommonString(CommonStringAt(implementation, 0x08));
     std::free(implementation);
-    parameter->implementation = nullptr;
+    parameter.implementation = nullptr;
+    WriteGuestObject(self, parameter, __func__);
     return 0;
 }
 
@@ -782,9 +1016,7 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRead11getOnlineI
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRead11getPlatformEv(void* self) {
-    std::uint32_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x30, sizeof(value));
-    return static_cast<int>(value);
+    return static_cast<int>(ReadGuestField<std::uint32_t>(self, 0x30, __func__));
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRead11getTeamNameEv(void* self) {
@@ -792,39 +1024,27 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRe
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRead12getAccountIdEv(const void* self) {
-    std::uint64_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x10, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRead13onlineIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x2d, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x2d, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRead13platformIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x34, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x34, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRead13teamNameIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x58, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x58, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRead14accountIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x18, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x18, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V113PlayerForRead21playerAttributesIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x80, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x80, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead11getOnlineIdEv(void* out, const void* self) {
@@ -832,9 +1052,7 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead11getOn
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead11getPlatformEv(void* self) {
-    std::uint32_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x30, sizeof(value));
-    return static_cast<int>(value);
+    return static_cast<int>(ReadGuestField<std::uint32_t>(self, 0x30, __func__));
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead11getTeamNameEv(void* self) {
@@ -846,39 +1064,27 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOf
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead12getAccountIdEv(const void* self) {
-    std::uint64_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x10, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead13onlineIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x2d, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x2d, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead13platformIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x34, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x34, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead13teamNameIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x58, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x58, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead13ticketIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x80, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x80, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V118PlayerForOfferRead14accountIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x18, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x18, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody10getOfferIdEv(void* self) {
@@ -890,27 +1096,19 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody11get
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody11statusIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0xa0, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0xa0, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody12offerIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x50, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x50, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody12playersIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x98, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x98, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody13locationIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0xc0, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0xc0, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody14getRulesetNameEv(void* self) {
@@ -918,35 +1116,27 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferRes
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody16rulesetNameIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x78, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x78, __func__);
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody18getCreatedDateTimeEv(void* self) {
-    std::uint64_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0xe8, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint64_t>(self, 0xe8, __func__);
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody18getUpdatedDateTimeEv(void* self) {
-    std::uint64_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0xf8, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint64_t>(self, 0xf8, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody20createdDateTimeIsSetEv(void* self) {
-    return static_cast<const std::uint8_t*>(self)[0xf0] != 0;
+    return ReadGuestBoolField(self, 0xf0, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody20updatedDateTimeIsSetEv(void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x100] != 0;
+    return ReadGuestBoolField(self, 0x100, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V120GetOfferResponseBody9getStatusEv(void* self) {
-    std::uint32_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x9c, sizeof(value));
-    return static_cast<int>(value);
+    return static_cast<int>(ReadGuestField<std::uint32_t>(self, 0x9c, __func__));
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody11getTicketIdEv(void* self) {
@@ -954,9 +1144,7 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketRe
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody11statusIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0xc0, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0xc0, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody12getSubmitterEv(void* out, const void* self) {
@@ -964,15 +1152,11 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody12ge
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody12playersIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0xb8, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0xb8, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody13ticketIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x50, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x50, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody14getRulesetNameEv(void* self) {
@@ -980,47 +1164,35 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketRe
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody14submitterIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x108, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x108, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody16rulesetNameIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x78, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x78, __func__);
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody18getCreatedDateTimeEv(void* self) {
-    std::uint64_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x130, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint64_t>(self, 0x130, __func__);
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody18getUpdatedDateTimeEv(void* self) {
-    std::uint64_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x140, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint64_t>(self, 0x140, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody20createdDateTimeIsSetEv(void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x138] != 0;
+    return ReadGuestBoolField(self, 0x138, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody20updatedDateTimeIsSetEv(void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x148] != 0;
+    return ReadGuestBoolField(self, 0x148, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody21ticketAttributesIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x98, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x98, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V121GetTicketResponseBody9getStatusEv(void* self) {
-    std::uint32_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0xbc, sizeof(value));
-    return static_cast<int>(value);
+    return static_cast<int>(ReadGuestField<std::uint32_t>(self, 0xbc, __func__));
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V124SubmitTicketResponseBody11getTicketIdEv(const void* self) {
@@ -1028,9 +1200,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V124SubmitTicketRespons
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V124SubmitTicketResponseBody13ticketIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x50, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x50, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V18Location16getGameSessionIdEv(void* self) {
@@ -1038,9 +1208,7 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V18Location16ge
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V18Location18gameSessionIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x30, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x30, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V19Attribute7getNameEv(void* self) {
@@ -1048,9 +1216,7 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V19Attribute7ge
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V19Attribute7getTypeEv(void* self) {
-    std::uint32_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x30, sizeof(value));
-    return static_cast<int>(value);
+    return static_cast<int>(ReadGuestField<std::uint32_t>(self, 0x30, __func__));
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V19Attribute8getValueEv(void* self) {
@@ -1058,27 +1224,19 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V19Attribute8ge
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V19Submitter11getPlatformEv(void* self) {
-    std::uint32_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x1c, sizeof(value));
-    return static_cast<int>(value);
+    return static_cast<int>(ReadGuestField<std::uint32_t>(self, 0x1c, __func__));
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V19Submitter12getAccountIdEv(const void* self) {
-    std::uint64_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x10, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V19Submitter13platformIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x20, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x20, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi11Matchmaking2V19Submitter14accountIdIsSetEv(void* self) {
-    std::uint8_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x18, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint8_t>(self, 0x18, __func__);
 }
 
 struct CloudParameterLayout {
@@ -1100,35 +1258,41 @@ static void DestroyCloudParameterData(void* data, const CloudParameterLayout& la
 static int InitializeCloudParameter(void* self, const std::uint64_t* context, const CloudParameterLayout& layout,
                                    std::span<const char* const> arguments) {
     if (!context) return ParameterInvalidArgument;
-    if (!*context) return ParameterNotInitialized;
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (parameter->implementation) return ParameterAlreadyInitialized;
+    if (!ReadGuestObject<std::uint64_t>(context, __func__)) return ParameterNotInitialized;
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (parameter.implementation) return ParameterAlreadyInitialized;
+    GuestRequireWritable(self, sizeof(ParameterObject), __func__);
     void* data = AllocateParameterImplementation(layout.size);
     if (!data) return ParameterOutOfMemory;
+    auto rollback = MakeRollback([data, &layout] { DestroyCloudParameterData(data, layout); });
     auto* libContext = const_cast<std::uint64_t*>(context);
     for (auto offset : layout.strings) ConstructCommonString(CommonStringAt(data, offset), libContext);
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const int status = AssignCommonString(CommonStringAt(data, layout.strings[i]), arguments[i]);
         if (status != 0) {
-            DestroyCloudParameterData(data, layout);
             return status;
         }
     }
     std::memcpy(static_cast<std::uint8_t*>(data) + layout.size - sizeof(libContext), &libContext, sizeof(libContext));
-    parameter->implementation = data;
+    parameter.implementation = data;
+    WriteGuestObject(self, parameter, __func__);
+    rollback.Dismiss();
     return 0;
 }
 
 static int TerminateCloudParameter(void* self, const CloudParameterLayout& layout) {
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (!parameter->implementation) return ParameterTerminatedUninitialized;
-    DestroyCloudParameterData(const_cast<void*>(parameter->implementation), layout);
-    parameter->implementation = nullptr;
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (!parameter.implementation) return ParameterTerminatedUninitialized;
+    GuestRequireWritable(self, sizeof(ParameterObject), __func__);
+    void* const implementation = const_cast<void*>(parameter.implementation);
+    parameter.implementation = nullptr;
+    WriteGuestObject(self, parameter, __func__);
+    DestroyCloudParameterData(implementation, layout);
     return 0;
 }
 
 static std::uint8_t* CloudParameterData(void* self) {
-    return static_cast<std::uint8_t*>(const_cast<void*>(static_cast<ParameterObject*>(self)->implementation));
+    return static_cast<std::uint8_t*>(const_cast<void*>(ReadGuestObject<ParameterObject>(self, __func__).implementation));
 }
 
 static int SetCloudString(void* self, const char* text, std::size_t offset, std::size_t flag = 0) {
@@ -1220,7 +1384,10 @@ static void ReleaseLibContextArena(LibContextState* state) {
 static LibContextState* FindLibContextLocked(void* libContext) {
     if (libContext == nullptr) return nullptr;
     void* stored = nullptr;
-    std::memcpy(&stored, libContext, sizeof(stored));
+    {
+        const ErrnoGuard savedErrno;
+        if (!GuestCopyIn_nid_no_patch(&stored, libContext, sizeof(stored))) return nullptr;
+    }
     for (LibContextState* state : g_libContextStates) {
         if (state->magic != LibContextMagic || state->context != libContext) continue;
         if (state->terminated || state == stored) return state;
@@ -1474,7 +1641,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi42ParameterWithB
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi42ParameterWithBinaryRequestBodyToUploadData14setRequestBodyEPKhm(void* self, const void* data, std::size_t size) {
-    if (static_cast<const ParameterObject*>(self)->implementation == nullptr) return ParameterNotInitialized;
+    if (ReadGuestObject<ParameterObject>(self, __func__).implementation == nullptr) return ParameterNotInitialized;
     if (data == nullptr && size != 0) return ParameterInvalidArgument;
     return 0;
 }
@@ -1494,7 +1661,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi42ParameterWithB
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V110DataStatus22getLastUpdatedDateTimeEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x40);
+    return ReadGuestField<std::uint64_t>(self, 0x40, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V110DataStatus7getInfoEv(const void* self) {
@@ -1502,24 +1669,20 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V110DataStatus7ge
 }
 
 const char* APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi25UploadDataResponseHeaders24getXPsnAtomicOperationIdEv(const void* self) {
-    const char* value = *reinterpret_cast<const char* const*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    const char* value = ReadGuestField<const char*>(self, 0x10, __func__);
     return value != nullptr ? value : "";
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi25UploadDataResponseHeaders24hasXPsnAtomicOperationIdEv(const void* self) {
-    const auto* header = static_cast<const std::uint8_t*>(*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x10));
-    return header != nullptr && *reinterpret_cast<const std::uint8_t*>(header + 0x20) != 0;
+    const void* header = ReadGuestField<const void*>(self, 0x10, __func__);
+    return header != nullptr && ReadGuestBoolField(header, 0x20, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(void* self) {
-    auto* bytes = static_cast<std::uint8_t*>(self);
-    std::memset(bytes, 0, 0x10);
-    const std::int32_t value = 0x2bc;
-    std::memcpy(bytes + 0x10, &value, sizeof(value));
-    const std::uint64_t storage = 0x8000;
-    std::memcpy(bytes + 0x18, &storage, sizeof(storage));
-    const std::int32_t arenaSize = 0x80000;
-    std::memcpy(bytes + 0x20, &arenaSize, sizeof(arenaSize));
+    ZeroGuestBytes(self, 0x24, __func__);
+    WriteGuestField<std::int32_t>(self, 0x10, 0x2bc, __func__);
+    WriteGuestField<std::uint64_t>(self, 0x18, 0x8000, __func__);
+    WriteGuestField<std::int32_t>(self, 0x20, 0x80000, __func__);
     return 0;
 }
 
@@ -1529,16 +1692,24 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10InitParamsD1Ev(void* self) {
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(uint64_t* self) {
-    *self = 0;
+    const std::uint64_t zero = 0;
+    WriteGuestObject(self, zero, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(const void* params, uint64_t* context) {
     if (context == nullptr) return LibContextInvalidArgument;
+    GuestRequireWritable(context, sizeof(*context), __func__);
     std::unique_lock<std::mutex> lock(g_libContextGuard);
     LibContextState* existing = FindLibContextLocked(context);
     if (existing != nullptr && !existing->terminated) return LibContextAlreadyInitialized;
     if (params == nullptr) return LibContextInvalidArgument;
+
+    const auto mode = ReadGuestField<std::uint64_t>(params, 0, __func__);
+    const auto arenaSize = ReadGuestField<std::int32_t>(params, 0x20, __func__);
+    if (mode > 1) return LibContextUnsupported;
+    if (arenaSize <= 0) return LibContextOutOfMemory;
+
     if (existing != nullptr) {
         DetachLibContextLocked(existing);
         existing->released = true;
@@ -1549,13 +1720,6 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10
             g_libContextDestroyed.wait(lock, [existing] { return existing->destroyed; });
         }
     }
-
-    std::uint64_t mode = 0;
-    std::int32_t arenaSize = 0x80000;
-    std::memcpy(&mode, params, sizeof(mode));
-    std::memcpy(&arenaSize, static_cast<const std::uint8_t*>(params) + 0x20, sizeof(arenaSize));
-    if (mode > 1) return LibContextUnsupported;
-    if (arenaSize <= 0) return LibContextOutOfMemory;
 
     auto owned = std::make_unique<LibContextState>();
     constexpr const char* Name = "SceNpCppCallbackWorker";
@@ -1584,12 +1748,13 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10
         ReleaseLibContextArena(state);
         throw;
     }
-    *context = reinterpret_cast<std::uint64_t>(state);
+    const auto encoded = reinterpret_cast<std::uint64_t>(state);
+    WriteGuestObject(context, encoded, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -1599,7 +1764,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -1609,7 +1774,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V130GetBoardDefinitionResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -1643,7 +1808,8 @@ static bool VectorReferenceOffset(const std::size_t offset) {
 static bool TaggedVectorObject(const void* object) {
     if (object == nullptr) return false;
     std::uint64_t tag = 0;
-    std::memcpy(&tag, object, sizeof(tag));
+    const ErrnoGuard savedErrno;
+    if (!GuestCopyIn_nid_no_patch(&tag, object, sizeof(tag))) return false;
     return tag == VectorBodyMagic;
 }
 
@@ -1676,18 +1842,19 @@ static bool SameVectorHandle(const IntrusivePtr& left, const IntrusivePtr& right
 }
 
 static void RememberVectorHandle(const IntrusivePtr* self) {
-    const bool tagged = TaggedVectorObject(self->object);
+    const auto handle = ReadGuestObject<IntrusivePtr>(self, __func__);
+    const bool tagged = TaggedVectorObject(handle.object);
     std::lock_guard lock(VectorHandlesMutex);
     const auto found = VectorHandles.find(self);
-    if (found != VectorHandles.end() && SameVectorHandle(found->second.value, *self) && found->second.hostBody == tagged) return;
+    if (found != VectorHandles.end() && SameVectorHandle(found->second.value, handle) && found->second.hostBody == tagged) return;
     ForgetVectorHandleLocked(self);
-    if (self->object == nullptr) return;
+    if (handle.object == nullptr) return;
     auto owners = VectorHandleOwners.end();
     try {
-        owners = VectorHandleOwners.try_emplace(self->object).first;
+        owners = VectorHandleOwners.try_emplace(handle.object).first;
         owners->second.insert(self);
         try {
-            VectorHandles.emplace(self, VectorHandleRegistration{*self, tagged});
+            VectorHandles.emplace(self, VectorHandleRegistration{handle, tagged});
         } catch (...) {
             owners->second.erase(self);
             throw;
@@ -1698,41 +1865,46 @@ static void RememberVectorHandle(const IntrusivePtr* self) {
     }
 }
 
-static std::size_t IntrusiveReferenceOffset(const IntrusivePtr* self, const std::size_t requested) {
-    return VectorReferenceOffset(requested) && TaggedVectorObject(self->object) ? VectorReferenceCountOffset : requested;
+static std::size_t IntrusiveReferenceOffset(const IntrusivePtr& handle, const std::size_t requested) {
+    return VectorReferenceOffset(requested) && TaggedVectorObject(handle.object) ? VectorReferenceCountOffset : requested;
 }
 
 static void CopyIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, const std::size_t referenceCountOffset) {
-    *self = *source;
+    const auto copied = ReadGuestObject<IntrusivePtr>(source, __func__);
+    GuestRequireWritable(self, sizeof(IntrusivePtr), __func__);
+    WriteGuestObject(self, copied, __func__);
     if (VectorReferenceOffset(referenceCountOffset)) RememberVectorHandle(self);
-    if (self->object) ReferenceCount(self->object, IntrusiveReferenceOffset(self, referenceCountOffset)).fetch_add(1);
+    if (copied.object) GuestAtomicAddRef(copied.object, IntrusiveReferenceOffset(copied, referenceCountOffset), __func__);
 }
 
 static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceCountOffset,
                                 const char* function, IntrusivePtrDestroy destroy) {
-    (void)function;
+    auto handle = ReadGuestObject<IntrusivePtr>(self, function);
     if (VectorReferenceOffset(referenceCountOffset)) ForgetVectorHandle(self);
-    if (!self->object) return;
-    if (ReferenceCount(self->object, IntrusiveReferenceOffset(self, referenceCountOffset)).fetch_sub(1) != 1) return;
-    if (self->deleter != nullptr) {
-        self->deleter(self->object);
-    } else if (TaggedVectorObject(self->object)) {
-        DestroyVectorBody(self->object);
+    if (!handle.object) return;
+    if (GuestAtomicSubRef(handle.object, IntrusiveReferenceOffset(handle, referenceCountOffset), function) != 1) return;
+    if (handle.deleter != nullptr) {
+        handle.deleter(handle.object);
+    } else if (TaggedVectorObject(handle.object)) {
+        DestroyVectorBody(handle.object);
     } else {
-        LibContextState* state = AcquireLibContext(self->libContext);
+        LibContextState* state = AcquireLibContext(handle.libContext);
         if (state != nullptr) {
-            if (destroy != nullptr) destroy(self->object);
-            sceLibcMspaceFree_nid_postfix(state->mspace, self->object);
+            if (destroy != nullptr) destroy(handle.object);
+            sceLibcMspaceFree_nid_postfix(state->mspace, handle.object);
             ReleaseLibContext(state);
         }
     }
-    self->object = nullptr;
-    self->deleter = nullptr;
+    handle.object = nullptr;
+    handle.deleter = nullptr;
+    WriteGuestObject(self, handle, function);
 }
 
 static void AssignIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, const std::size_t referenceCountOffset,
                                const char* function, IntrusivePtrDestroy destroy = nullptr) {
-    if (self->object == source->object) return;
+    const auto selfValue = ReadGuestObject<IntrusivePtr>(self, function);
+    const auto sourceValue = ReadGuestObject<IntrusivePtr>(source, function);
+    if (selfValue.object == sourceValue.object) return;
     ReleaseIntrusivePtr(self, referenceCountOffset, function, destroy);
     CopyIntrusivePtr(self, source, referenceCountOffset);
 }
@@ -1742,7 +1914,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121GetRankingRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121GetRankingRequestBodyEED1Ev(IntrusivePtr* self) {
@@ -1750,7 +1922,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -1762,7 +1934,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V122
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V122RecordScoreRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V122RecordScoreRequestBodyEED1Ev(IntrusivePtr* self) {
@@ -1770,7 +1942,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V122
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -1778,7 +1950,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V123
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V130GetBoardDefinitionResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V130GetBoardDefinitionResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -1786,7 +1958,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V130
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V14UserEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V14UserEED1Ev(IntrusivePtr* self) {
@@ -1794,7 +1966,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V14U
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V19RecordApi26RecordScoreResponseHeadersEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V19RecordApi26RecordScoreResponseHeadersEED1Ev(IntrusivePtr* self) {
@@ -1907,9 +2079,14 @@ static constexpr int StringInvalidArgument = static_cast<int>(0x80553503);
 static constexpr int StringOutOfMemory = static_cast<int>(0x80553504);
 
 static void ResetString(CommonString* self) {
-    DeallocateContextOrHost(self->libContext, self->buffer);
-    self->buffer = nullptr;
-    self->bufferSize = 0;
+    auto state = ReadGuestObject<CommonString>(self, __func__);
+    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    char* const oldBuffer = state.buffer;
+    void* const context = state.libContext;
+    state.buffer = nullptr;
+    state.bufferSize = 0;
+    WriteGuestObject(self, state, __func__);
+    DeallocateContextOrHost(context, oldBuffer);
 }
 
 static void APS5_VABI DestroyString(void* object) {
@@ -1918,22 +2095,29 @@ static void APS5_VABI DestroyString(void* object) {
 
 
 static int AssignString(CommonString* self, const char* text) {
+    auto state = ReadGuestObject<CommonString>(self, __func__);
     if (text == nullptr) return StringInvalidArgument;
-    const std::size_t length = std::strlen(text) + 1;
-    char* buffer = static_cast<char*>(LibContextAllocate(self->libContext, length));
+    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    std::string copied;
+    bool outOfMemory = false;
+    if (!CopyGuestCString(text, copied, __func__, &outOfMemory)) return StringOutOfMemory;
+    const std::size_t length = copied.size() + 1;
+    char* buffer = static_cast<char*>(LibContextAllocate(state.libContext, length));
     if (buffer == nullptr) return StringOutOfMemory;
-    std::memcpy(buffer, text, length);
-    LibContextDeallocate(self->libContext, self->buffer);
-    self->buffer = buffer;
-    self->bufferSize = length;
+    auto rollback = MakeRollback([context = state.libContext, buffer] { LibContextDeallocate(context, buffer); });
+    std::memcpy(buffer, copied.c_str(), length);
+    char* const oldBuffer = state.buffer;
+    state.buffer = buffer;
+    state.bufferSize = length;
+    WriteGuestObject(self, state, __func__);
+    rollback.Dismiss();
+    LibContextDeallocate(state.libContext, oldBuffer);
     return 0;
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(CommonString* self, void* libContext) {
-    self->referenceCount = 0;
-    self->buffer = nullptr;
-    self->bufferSize = 0;
-    self->libContext = libContext;
+    const CommonString value{0, nullptr, 0, libContext};
+    WriteGuestObject(self, value, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringC1Ev(CommonString* self) {
@@ -1953,21 +2137,35 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(CommonString* self
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* self, const CommonString* source) {
-    void* const previousContext = self->libContext;
-    void* const allocationContext = previousContext != nullptr ? previousContext : source->libContext;
-    if (source->bufferSize == 0) {
-        ResetString(self);
-        self->libContext = allocationContext;
+    auto selfState = ReadGuestObject<CommonString>(self, __func__);
+    const auto sourceState = ReadGuestObject<CommonString>(source, __func__);
+    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    void* const previousContext = selfState.libContext;
+    void* const allocationContext = previousContext != nullptr ? previousContext : sourceState.libContext;
+    if (sourceState.bufferSize == 0) {
+        char* const oldBuffer = selfState.buffer;
+        selfState.buffer = nullptr;
+        selfState.bufferSize = 0;
+        selfState.libContext = allocationContext;
+        WriteGuestObject(self, selfState, __func__);
+        DeallocateContextOrHost(previousContext, oldBuffer);
         return 0;
     }
-    if (source->buffer == nullptr) return StringInvalidArgument;
-    char* buffer = static_cast<char*>(LibContextAllocate(allocationContext, source->bufferSize));
+    if (sourceState.buffer == nullptr) return StringInvalidArgument;
+    if (sourceState.bufferSize > std::numeric_limits<std::size_t>::max()) return StringOutOfMemory;
+    const auto copySize = static_cast<std::size_t>(sourceState.bufferSize);
+    GuestRequireReadable(sourceState.buffer, copySize, __func__);
+    char* buffer = static_cast<char*>(LibContextAllocate(allocationContext, copySize));
     if (buffer == nullptr) return StringOutOfMemory;
-    std::memcpy(buffer, source->buffer, source->bufferSize);
-    LibContextDeallocate(previousContext, self->buffer);
-    self->buffer = buffer;
-    self->bufferSize = source->bufferSize;
-    self->libContext = allocationContext;
+    auto rollback = MakeRollback([allocationContext, buffer] { LibContextDeallocate(allocationContext, buffer); });
+    GuestCopyInChecked(buffer, sourceState.buffer, copySize, __func__);
+    char* const oldBuffer = selfState.buffer;
+    selfState.buffer = buffer;
+    selfState.bufferSize = sourceState.bufferSize;
+    selfState.libContext = allocationContext;
+    WriteGuestObject(self, selfState, __func__);
+    rollback.Dismiss();
+    LibContextDeallocate(previousContext, oldBuffer);
     return 0;
 }
 
@@ -1976,44 +2174,67 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String5clearEv(CommonString* self) {
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String4sizeEv(const CommonString* self) {
-    return self->buffer != nullptr ? static_cast<std::uint64_t>(std::strlen(self->buffer)) : 0;
+    const auto state = ReadGuestObject<CommonString>(self, __func__);
+    if (state.buffer == nullptr) return 0;
+    std::string text;
+    CopyGuestCString(state.buffer, text, __func__);
+    return static_cast<std::uint64_t>(text.size());
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String6lengthEv(const CommonString* self) {
-    return self->buffer != nullptr ? static_cast<std::uint64_t>(std::strlen(self->buffer)) : 0;
+    const auto state = ReadGuestObject<CommonString>(self, __func__);
+    if (state.buffer == nullptr) return 0;
+    std::string text;
+    CopyGuestCString(state.buffer, text, __func__);
+    return static_cast<std::uint64_t>(text.size());
 }
 
 bool APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringeqERKS3_(const CommonString* self, const CommonString* other) {
-    const char* left = self->buffer != nullptr ? self->buffer : "";
-    const char* right = other->buffer != nullptr ? other->buffer : "";
-    return std::strncmp(left, right, std::strlen(left) + 1) == 0;
+    const auto leftState = ReadGuestObject<CommonString>(self, __func__);
+    const auto rightState = ReadGuestObject<CommonString>(other, __func__);
+    std::string left;
+    std::string right;
+    if (leftState.buffer != nullptr) CopyGuestCString(leftState.buffer, left, __func__);
+    if (rightState.buffer != nullptr) CopyGuestCString(rightState.buffer, right, __func__);
+    return left == right;
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE(CommonString* self, void* libContext) {
-    if (self->buffer == nullptr || self->libContext == libContext) {
-        self->libContext = libContext;
+    auto state = ReadGuestObject<CommonString>(self, __func__);
+    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    if (state.buffer == nullptr || state.libContext == libContext) {
+        state.libContext = libContext;
+        WriteGuestObject(self, state, __func__);
         return;
     }
-    if (self->bufferSize == 0) {
-        LibContextDeallocate(self->libContext, self->buffer);
-        self->buffer = nullptr;
-        self->libContext = libContext;
+    void* const previousContext = state.libContext;
+    char* const oldBuffer = state.buffer;
+    if (state.bufferSize == 0) {
+        state.buffer = nullptr;
+        state.libContext = libContext;
+        WriteGuestObject(self, state, __func__);
+        LibContextDeallocate(previousContext, oldBuffer);
         return;
     }
-    char* migrated = static_cast<char*>(LibContextAllocate(libContext, self->bufferSize));
+    const auto copySize = static_cast<std::size_t>(state.bufferSize);
+    GuestRequireReadable(oldBuffer, copySize, __func__);
+    char* migrated = static_cast<char*>(LibContextAllocate(libContext, copySize));
     if (migrated == nullptr) throw std::bad_alloc();
-    std::memcpy(migrated, self->buffer, self->bufferSize);
-    LibContextDeallocate(self->libContext, self->buffer);
-    self->buffer = migrated;
-    self->libContext = libContext;
+    auto rollback = MakeRollback([libContext, migrated] { LibContextDeallocate(libContext, migrated); });
+    GuestCopyInChecked(migrated, oldBuffer, copySize, __func__);
+    state.buffer = migrated;
+    state.libContext = libContext;
+    WriteGuestObject(self, state, __func__);
+    rollback.Dismiss();
+    LibContextDeallocate(previousContext, oldBuffer);
 }
 
 std::int32_t APS5_VABI _ZN3sce2Np9CppWebApi6Common6String21intrusive_ptr_add_refEPS3_(CommonString* self) {
-    return std::atomic_ref<std::int32_t>(self->referenceCount).fetch_add(1) + 1;
+    return GuestAtomicAddRef(self, offsetof(CommonString, referenceCount), __func__);
 }
 
 std::int32_t APS5_VABI _ZN3sce2Np9CppWebApi6Common6String21intrusive_ptr_sub_refEPS3_(CommonString* self) {
-    return std::atomic_ref<std::int32_t>(self->referenceCount).fetch_sub(1);
+    return GuestAtomicSubRef(self, offsetof(CommonString, referenceCount), __func__);
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_12Leaderboards2V15EntryEEEE3endEv(void* out, void* self) {
@@ -2030,16 +2251,18 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_12Le
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(uint64_t* context) {
     if (context == nullptr) return LibContextNotInitialized;
+    GuestRequireWritable(context, sizeof(*context), __func__);
     std::lock_guard<std::mutex> lock(g_libContextGuard);
     LibContextState* state = FindLibContextLocked(context);
     if (state == nullptr || state->terminated) return LibContextNotInitialized;
+    const std::uint64_t zero = 0;
+    WriteGuestObject(context, zero, __func__);
     state->terminated = true;
-    *context = 0;
     return 0;
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V122GetRankingResponseBody22getLastUpdatedDateTimeEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x50);
+    return ReadGuestField<std::uint64_t>(self, 0x50, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V123RecordScoreResponseBody10getTmpRankEv(const void* self) {
@@ -2047,7 +2270,7 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V123RecordScoreResponseBody10g
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V123RecordScoreResponseBody16getTmpSerialRankEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x34);
+    return ReadGuestField<std::uint32_t>(self, 0x34, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody11getSortModeEv(const void* self) {
@@ -2055,7 +2278,7 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponse
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody13getEntryLimitEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x30);
+    return ReadGuestField<std::uint32_t>(self, 0x30, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody13getUpdateModeEv(const void* self) {
@@ -2063,47 +2286,47 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponse
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody13sortModeIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x70] != 0;
+    return ReadGuestBoolField(self, 0x70, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody15entryLimitIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x34] != 0;
+    return ReadGuestBoolField(self, 0x34, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody15updateModeIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x78] != 0;
+    return ReadGuestBoolField(self, 0x78, __func__);
 }
 
 std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody16getMaxScoreLimitEv(const void* self) {
-    return *reinterpret_cast<const std::int64_t*>(static_cast<const std::uint8_t*>(self) + 0x50);
+    return ReadGuestField<std::int64_t>(self, 0x50, __func__);
 }
 
 std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody16getMinScoreLimitEv(const void* self) {
-    return *reinterpret_cast<const std::int64_t*>(static_cast<const std::uint8_t*>(self) + 0x60);
+    return ReadGuestField<std::int64_t>(self, 0x60, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody18maxScoreLimitIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x58] != 0;
+    return ReadGuestBoolField(self, 0x58, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody18minScoreLimitIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x68] != 0;
+    return ReadGuestBoolField(self, 0x68, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody20getLargeDataNumLimitEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x38);
+    return ReadGuestField<std::uint32_t>(self, 0x38, __func__);
 }
 
 std::size_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody21getLargeDataSizeLimitEv(const void* self) {
-    return *reinterpret_cast<const std::size_t*>(static_cast<const std::uint8_t*>(self) + 0x40);
+    return ReadGuestField<std::size_t>(self, 0x40, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody22largeDataNumLimitIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x3c] != 0;
+    return ReadGuestBoolField(self, 0x3c, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody23largeDataSizeLimitIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x48] != 0;
+    return ReadGuestBoolField(self, 0x48, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry10getCommentEv(const void* self) {
@@ -2119,11 +2342,11 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry11getOnlineIdEv(void
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry12commentIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x38] != 0;
+    return ReadGuestBoolField(self, 0x38, __func__);
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry12getAccountIdEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 const CommonBinary* APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry12getSmallDataEv(const void* self) {
@@ -2131,43 +2354,35 @@ const CommonBinary* APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry12getS
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry13getSerialRankEv(const void* self) {
-    std::uint32_t value;
-    std::memcpy(&value, static_cast<const std::byte*>(self) + 0x98, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint32_t>(self, 0x98, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry13objectIdIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x68] != 0;
+    return ReadGuestBoolField(self, 0x68, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry14getHighestRankEv(const void* self) {
-    std::uint32_t value;
-    std::memcpy(&value, static_cast<const std::byte*>(self) + 0x3c, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint32_t>(self, 0x3c, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry14smallDataIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0xb8] != 0;
+    return ReadGuestBoolField(self, 0xb8, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry20getHighestSerialRankEv(const void* self) {
-    std::uint32_t value;
-    std::memcpy(&value, static_cast<const std::byte*>(self) + 0x40, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint32_t>(self, 0x40, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry7getPcIdEv(const void* self) {
-    std::int32_t value;
-    std::memcpy(&value, static_cast<const std::byte*>(self) + 0x80, sizeof(value));
-    return value;
+    return ReadGuestField<std::int32_t>(self, 0x80, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry7getRankEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x88);
+    return ReadGuestField<std::uint32_t>(self, 0x88, __func__);
 }
 
 std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V15Entry8getScoreEv(const void* self) {
-    return *reinterpret_cast<const std::int64_t*>(static_cast<const std::uint8_t*>(self) + 0x90);
+    return ReadGuestField<std::int64_t>(self, 0x90, __func__);
 }
 
 const char* APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V19RecordApi26RecordScoreResponseHeaders24getXPsnAtomicOperationIdEv(const void* self) {
@@ -2188,43 +2403,43 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121GetRankingRequestBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V122RecordScoreRequestBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V130GetBoardDefinitionResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V14UserEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V15EntryEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V19RecordApi26RecordScoreResponseHeadersEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6BinaryEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_12Leaderboards2V15EntryEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEE18getResponseHeadersERSB_(const void* self, void* headers) {
@@ -2235,40 +2450,62 @@ static constexpr int BinaryInvalidArgument = static_cast<int>(0x80553503);
 static constexpr int BinaryOutOfMemory = static_cast<int>(0x80553504);
 
 static void ResetBinary(CommonBinary* self) {
-    std::free(self->buffer);
-    self->buffer = nullptr;
-    self->size = 0;
+    auto state = ReadGuestObject<CommonBinary>(self, __func__);
+    GuestRequireWritable(self, sizeof(CommonBinary), __func__);
+    void* const oldBuffer = state.buffer;
+    state.buffer = nullptr;
+    state.size = 0;
+    WriteGuestObject(self, state, __func__);
+    std::free(oldBuffer);
 }
 
 static int SetBinary(CommonBinary* self, const void* data, const std::uint64_t size) {
+    auto state = ReadGuestObject<CommonBinary>(self, __func__);
+    GuestRequireWritable(self, sizeof(CommonBinary), __func__);
     if (size == 0) {
         ResetBinary(self);
         return 0;
     }
     if (data == nullptr) return BinaryInvalidArgument;
     if (size > SIZE_MAX) return BinaryOutOfMemory;
-    void* buffer = std::malloc(static_cast<std::size_t>(size));
+    const auto byteCount = static_cast<std::size_t>(size);
+    GuestRequireReadable(data, byteCount, __func__);
+    void* buffer = std::malloc(byteCount);
     if (buffer == nullptr) return BinaryOutOfMemory;
-    std::memcpy(buffer, data, static_cast<std::size_t>(size));
-    std::free(self->buffer);
-    self->buffer = buffer;
-    self->size = size;
+    auto rollback = MakeRollback([buffer] { std::free(buffer); });
+    GuestCopyInChecked(buffer, data, byteCount, __func__);
+    void* const oldBuffer = state.buffer;
+    state.buffer = buffer;
+    state.size = size;
+    WriteGuestObject(self, state, __func__);
+    rollback.Dismiss();
+    std::free(oldBuffer);
     return 0;
 }
 
 static int AppendBinary(CommonBinary* self, const void* data, const std::uint64_t size) {
+    auto state = ReadGuestObject<CommonBinary>(self, __func__);
     if (size == 0) return 0;
     if (data == nullptr) return BinaryInvalidArgument;
-    if (size > UINT64_MAX - self->size) return BinaryOutOfMemory;
-    const std::uint64_t total = self->size + size;
+    GuestRequireWritable(self, sizeof(CommonBinary), __func__);
+    if (size > UINT64_MAX - state.size) return BinaryOutOfMemory;
+    const std::uint64_t total = state.size + size;
     if (total > SIZE_MAX) return BinaryOutOfMemory;
+    const auto oldCount = static_cast<std::size_t>(state.size);
+    const auto addCount = static_cast<std::size_t>(size);
+    if (oldCount != 0) GuestRequireReadable(state.buffer, oldCount, __func__);
+    GuestRequireReadable(data, addCount, __func__);
     auto* buffer = static_cast<std::uint8_t*>(std::malloc(static_cast<std::size_t>(total)));
     if (buffer == nullptr) return BinaryOutOfMemory;
-    if (self->size != 0) std::memcpy(buffer, self->buffer, static_cast<std::size_t>(self->size));
-    std::memcpy(buffer + static_cast<std::size_t>(self->size), data, static_cast<std::size_t>(size));
-    std::free(self->buffer);
-    self->buffer = buffer;
-    self->size = total;
+    auto rollback = MakeRollback([buffer] { std::free(buffer); });
+    if (oldCount != 0) GuestCopyInChecked(buffer, state.buffer, oldCount, __func__);
+    GuestCopyInChecked(buffer + oldCount, data, addCount, __func__);
+    void* const oldBuffer = state.buffer;
+    state.buffer = buffer;
+    state.size = total;
+    WriteGuestObject(self, state, __func__);
+    rollback.Dismiss();
+    std::free(oldBuffer);
     return 0;
 }
 
@@ -2276,10 +2513,8 @@ static_assert(sizeof(CommonBinary) == 0x20 && offsetof(CommonBinary, buffer) == 
 static_assert(offsetof(CommonBinary, size) == 0x10 && offsetof(CommonBinary, libContext) == 0x18);
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6BinaryC1EPNS2_10LibContextE(CommonBinary* self, void* libContext) {
-    self->referenceCount = 0;
-    self->buffer = nullptr;
-    self->size = 0;
-    self->libContext = libContext;
+    const CommonBinary value{0, nullptr, 0, libContext};
+    WriteGuestObject(self, value, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6BinaryC2EPNS2_10LibContextE(CommonBinary* self, void* libContext) {
@@ -2299,19 +2534,19 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6Binary5clearEv(CommonBinary* self) {
 }
 
 std::int32_t APS5_VABI _ZN3sce2Np9CppWebApi6Common6Binary21intrusive_ptr_add_refEPS3_(CommonBinary* self) {
-    return std::atomic_ref<std::int32_t>(self->referenceCount).fetch_add(1) + 1;
+    return GuestAtomicAddRef(self, offsetof(CommonBinary, referenceCount), __func__);
 }
 
 std::int32_t APS5_VABI _ZN3sce2Np9CppWebApi6Common6Binary21intrusive_ptr_sub_refEPS3_(CommonBinary* self) {
-    return std::atomic_ref<std::int32_t>(self->referenceCount).fetch_sub(1);
+    return GuestAtomicSubRef(self, offsetof(CommonBinary, referenceCount), __func__);
 }
 
 std::size_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6Binary4sizeEv(const CommonBinary* self) {
-    return self->size;
+    return static_cast<std::size_t>(ReadGuestObject<CommonBinary>(self, __func__).size);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common6Binary9getBinaryEv(const CommonBinary* self) {
-    return self->buffer;
+    return ReadGuestObject<CommonBinary>(self, __func__).buffer;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6Binary9setBinaryEPKvm(CommonBinary* self, const void* data, const std::uint64_t size) {
@@ -2324,7 +2559,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6Binary12appendBinaryEPKvm(CommonBinary
 
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_12Leaderboards2V15EntryEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_12Leaderboards2V15EntryEEEEneERKS9_(const void* self, const void* other) {
@@ -2367,45 +2602,46 @@ static void APS5_VABI DestroyVectorBody(void* object) {
 }
 
 static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementKind, const char* function) {
-    auto* direct = static_cast<VectorBody*>(static_cast<void*>(self));
-    if (direct != nullptr && direct->magic == VectorBodyMagic) {
+    if (self == nullptr) GuestFault_nid_no_patch(function);
+    if (TaggedVectorObject(self)) {
+        auto* direct = static_cast<VectorBody*>(static_cast<void*>(self));
         if (direct->elementKind != elementKind) {
             NotImplemented_nid_no_patch(function);
             return nullptr;
         }
         return direct;
     }
-    auto* body = static_cast<VectorBody*>(self->object);
+    auto handle = ReadGuestObject<IntrusivePtr>(self, function);
+    auto* body = static_cast<VectorBody*>(handle.object);
     if (body == nullptr) {
-        const bool live = LibContextLive(self->libContext);
-        if (self->libContext != nullptr && !live) throw std::runtime_error("libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
+        GuestRequireWritable(self, sizeof(IntrusivePtr), function);
+        const bool live = LibContextLive(handle.libContext);
+        if (handle.libContext != nullptr && !live) throw std::runtime_error("libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
         body = live
-            ? static_cast<VectorBody*>(LibContextAllocate(self->libContext, sizeof(VectorBody)))
+            ? static_cast<VectorBody*>(LibContextAllocate(handle.libContext, sizeof(VectorBody)))
             : static_cast<VectorBody*>(std::calloc(1, sizeof(VectorBody)));
         if (body == nullptr) return nullptr;
         std::memset(body, 0, sizeof(VectorBody));
         body->magic = VectorBodyMagic;
-        body->libContext = live ? self->libContext : nullptr;
+        body->libContext = live ? handle.libContext : nullptr;
         body->referenceCount = 1;
         body->elementKind = elementKind;
-        self->object = body;
-        self->deleter = &DestroyVectorBody;
+        auto rollback = MakeRollback([self, body, previous = handle, function] {
+            WriteGuestObject(self, previous, function);
+            LibContextDeallocate(body->libContext, body);
+        });
+        handle.object = body;
+        handle.deleter = &DestroyVectorBody;
+        WriteGuestObject(self, handle, function);
         try {
             RememberVectorHandle(self);
         } catch (const std::bad_alloc&) {
-            self->object = nullptr;
-            self->deleter = nullptr;
-            LibContextDeallocate(body->libContext, body);
             return nullptr;
-        } catch (...) {
-            self->object = nullptr;
-            self->deleter = nullptr;
-            LibContextDeallocate(body->libContext, body);
-            throw;
         }
+        rollback.Dismiss();
         return body;
     }
-    if (self->deleter == &DestroyVectorBody) {
+    if (handle.deleter == &DestroyVectorBody) {
         if (!TaggedVectorObject(body) || body->elementKind != elementKind) NotImplemented_nid_no_patch(function);
     } else {
         body = const_cast<VectorBody*>(HostVectorBody(self, elementKind, function));
@@ -2431,58 +2667,63 @@ static bool VectorGrow(VectorBody* body, const std::size_t elementSize) {
 }
 
 static const VectorBody* ResolveVectorBody(const void* self) {
-    const auto* direct = static_cast<const VectorBody*>(self);
-    if (direct == nullptr) return nullptr;
-    if (direct->magic == VectorBodyMagic) return direct;
-    return static_cast<const VectorBody*>(static_cast<const IntrusivePtr*>(self)->object);
+    if (self == nullptr) return nullptr;
+    if (TaggedVectorObject(self)) return static_cast<const VectorBody*>(self);
+    return static_cast<const VectorBody*>(ReadGuestObject<IntrusivePtr>(self, __func__).object);
 }
 
 
 static std::uint64_t HostVectorSize(const void* self, const std::size_t elementSize, const char* function) {
     if (const auto* body = HostVectorBody(self, 0, function)) return body->size;
     if (self == nullptr) return 0;
-    std::uintptr_t first = 0;
-    std::memcpy(&first, self, sizeof(first));
+    const auto first = ReadGuestField<std::uintptr_t>(self, 0, function);
     if (first == 0) return 0;
-    std::uintptr_t last = 0;
-    std::memcpy(&last, static_cast<const std::uint8_t*>(self) + 0x10, sizeof(last));
+    const auto last = ReadGuestField<std::uintptr_t>(self, 0x10, function);
     return (last - first) / elementSize;
 }
 
 static IntrusivePtr* HostVectorElement(void* self, const std::uint64_t index, const char* function) {
     if (const auto* body = HostVectorBody(self, 1, function)) return static_cast<IntrusivePtr*>(body->elements) + index;
     if (self == nullptr) NotImplemented_nid_no_patch(function);
-    IntrusivePtr* first = nullptr;
-    std::memcpy(&first, self, sizeof(first));
+    auto* first = ReadGuestField<IntrusivePtr*>(self, 0, function);
     if (first == nullptr) NotImplemented_nid_no_patch(function);
     return first + index;
 }
 
 static int VectorPushBackIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* element) {
+    const auto copy = ReadGuestObject<IntrusivePtr>(element, __func__);
     VectorBody* body = VectorBodyFor(self, 1, __func__);
     if (body == nullptr) return StringOutOfMemory;
-    const IntrusivePtr copy = *element;
+    if (copy.object != nullptr) {
+        GuestRequireWritable(GuestOffsetMutable(copy.object, ReferenceCountOffset, sizeof(std::int32_t), __func__), sizeof(std::int32_t), __func__);
+    }
     if (!VectorGrow(body, sizeof(IntrusivePtr))) return StringOutOfMemory;
     auto* elements = static_cast<IntrusivePtr*>(body->elements);
     elements[body->size] = copy;
-    if (copy.object != nullptr) ReferenceCount(copy.object, ReferenceCountOffset).fetch_add(1);
+    if (copy.object != nullptr) GuestAtomicAddRef(copy.object, ReferenceCountOffset, __func__);
     body->size += 1;
     return 0;
 }
 
 static int VectorPushBackString(IntrusivePtr* self, const CommonString* element) {
+    const auto source = ReadGuestObject<CommonString>(element, __func__);
+    std::string text;
+    bool outOfMemory = false;
+    if (source.buffer != nullptr) {
+        if (!CopyGuestCString(source.buffer, text, __func__, &outOfMemory)) return StringOutOfMemory;
+    }
     VectorBody* body = VectorBodyFor(self, 2, __func__);
     if (body == nullptr) return StringOutOfMemory;
-    CommonString copy = *element;
+    CommonString copy = source;
     copy.referenceCount = 0;
     copy.buffer = nullptr;
     copy.bufferSize = 0;
     copy.libContext = body->libContext;
-    if (element->buffer != nullptr) {
-        const std::size_t length = std::strlen(element->buffer) + 1;
+    if (source.buffer != nullptr) {
+        const std::size_t length = text.size() + 1;
         copy.buffer = static_cast<char*>(AllocateContextOrHost(body->libContext, length));
         if (copy.buffer == nullptr) return StringOutOfMemory;
-        std::memcpy(copy.buffer, element->buffer, length);
+        std::memcpy(copy.buffer, text.c_str(), length);
         copy.bufferSize = length;
     }
     if (!VectorGrow(body, sizeof(CommonString))) {
@@ -2503,9 +2744,9 @@ static IntrusivePtr* IntrusiveVectorElements(const IntrusivePtr* self, const boo
 }
 
 static CommonString* StringVectorElements(const IntrusivePtr* self, const bool end, const char* function) {
-    const auto* body = static_cast<const VectorBody*>(self->object);
+    const auto* body = static_cast<const VectorBody*>(ReadGuestObject<IntrusivePtr>(self, function).object);
     if (body == nullptr) return nullptr;
-    if (body->magic != VectorBodyMagic || body->elementKind != 2) NotImplemented_nid_no_patch(function);
+    if (!TaggedVectorObject(body) || body->elementKind != 2) NotImplemented_nid_no_patch(function);
     auto* elements = static_cast<CommonString*>(body->elements);
     return end && body->size != 0 ? elements + body->size : elements;
 }
@@ -2516,8 +2757,7 @@ static const VectorBody* HostVectorBody(const void* self, const std::int32_t ele
     if (TaggedVectorObject(self)) {
         body = static_cast<const VectorBody*>(self);
     } else {
-        IntrusivePtr value{};
-        std::memcpy(&value, self, sizeof(value));
+        const auto value = ReadGuestObject<IntrusivePtr>(self, function);
         bool known = false;
         bool host = false;
         {
@@ -2548,38 +2788,34 @@ static void* VectorIteratorElement(const void* self, const std::int32_t elementK
         return static_cast<std::uint8_t*>(body->elements) + (end ? body->size * elementSize : 0);
     }
     if (self == nullptr) return nullptr;
-    void* first = nullptr;
-    std::memcpy(&first, self, sizeof(first));
+    void* first = ReadGuestField<void*>(self, 0, function);
     if (!end || first == nullptr) return first;
-    void* last = nullptr;
-    std::memcpy(&last, static_cast<const std::uint8_t*>(self) + 0x10, sizeof(last));
-    return last;
+    return ReadGuestField<void*>(self, 0x10, function);
 }
 
 static void* HostVectorBegin(void* out, const void* self, const std::int32_t elementKind, const char* function) {
     void* element = VectorIteratorElement(self, elementKind, 0, false, function);
-    auto* it = static_cast<CommonIterator*>(out);
-    it->referenceCount = 0;
-    it->element = element;
+    GuestIteratorInit(out, element, function);
     return out;
 }
 
 static void* HostVectorEnd(void* out, const void* self, const std::int32_t elementKind, const std::size_t elementSize, const char* function) {
     void* element = VectorIteratorElement(self, elementKind, elementSize, true, function);
-    auto* it = static_cast<CommonIterator*>(out);
-    it->referenceCount = 0;
-    it->element = element;
+    GuestIteratorInit(out, element, function);
     return out;
 }
 
 static void* HostIteratorAdvance(void* self, const std::size_t elementSize) {
-    auto* it = static_cast<CommonIterator*>(self);
-    it->element = static_cast<std::uint8_t*>(it->element) + elementSize;
+    auto it = ReadGuestObject<CommonIterator>(self, __func__);
+    it.element = static_cast<std::uint8_t*>(it.element) + elementSize;
+    WriteGuestObject(self, it, __func__);
     return self;
 }
 
 static bool HostIteratorNotEqual(const void* self, const void* other) {
-    return static_cast<const CommonIterator*>(self)->element != static_cast<const CommonIterator*>(other)->element;
+    const auto left = ReadGuestObject<CommonIterator>(self, __func__);
+    const auto right = ReadGuestObject<CommonIterator>(other, __func__);
+    return left.element != right.element;
 }
 
 static bool VectorReserve(VectorBody* body, const std::size_t elementSize, const std::uint64_t count) {
@@ -2595,20 +2831,26 @@ static bool VectorReserve(VectorBody* body, const std::size_t elementSize, const
 }
 
 static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, const char* function) {
+    if (source == nullptr) GuestFault_nid_no_patch(function);
+    const bool sourceIsBody = TaggedVectorObject(source);
+    const auto sourceHandle = sourceIsBody ? IntrusivePtr{} : ReadGuestObject<IntrusivePtr>(source, function);
+    const auto* sourceDirect = sourceIsBody ? static_cast<const VectorBody*>(static_cast<const void*>(source)) : nullptr;
+    const auto* sourceBody = sourceIsBody ? sourceDirect : static_cast<const VectorBody*>(sourceHandle.object);
     VectorBody* body = VectorBodyFor(self, 1, function);
     if (body == nullptr) return ParameterOutOfMemory;
-    const auto* sourceDirect = static_cast<const VectorBody*>(static_cast<const void*>(source));
-    const bool sourceIsBody = sourceDirect != nullptr && sourceDirect->magic == VectorBodyMagic;
-    const auto* sourceBody = sourceIsBody ? sourceDirect : static_cast<const VectorBody*>(source->object);
-    if (body != static_cast<VectorBody*>(static_cast<void*>(self)) && self->libContext == nullptr) {
-        self->libContext = sourceIsBody ? sourceDirect->libContext : source->libContext;
-        try {
-            RememberVectorHandle(self);
-        } catch (const std::bad_alloc&) {
-            return ParameterOutOfMemory;
+    if (body != static_cast<VectorBody*>(static_cast<void*>(self))) {
+        auto selfHandle = ReadGuestObject<IntrusivePtr>(self, function);
+        if (selfHandle.libContext == nullptr) {
+            selfHandle.libContext = sourceIsBody ? sourceDirect->libContext : sourceHandle.libContext;
+            WriteGuestObject(self, selfHandle, function);
+            try {
+                RememberVectorHandle(self);
+            } catch (const std::bad_alloc&) {
+                return ParameterOutOfMemory;
+            }
         }
     }
-    if (sourceBody != nullptr && (sourceBody->magic != VectorBodyMagic || sourceBody->elementKind != 1)) {
+    if (sourceBody != nullptr && (!TaggedVectorObject(sourceBody) || sourceBody->elementKind != 1)) {
         NotImplemented_nid_no_patch(function);
         return ParameterOutOfMemory;
     }
@@ -2632,46 +2874,57 @@ static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, co
 }
 
 static void* CopyOnlineId(void* out, const void* self, const std::size_t memberOffset) {
-    std::memcpy(out, static_cast<const std::uint8_t*>(self) + memberOffset, 0x14);
+    std::array<std::uint8_t, 0x14> buffer{};
+    GuestCopyInChecked(buffer.data(), GuestOffsetConst(self, memberOffset, buffer.size(), __func__), buffer.size(), __func__);
+    GuestCopyOutChecked(out, buffer.data(), buffer.size(), __func__);
     return out;
 }
 
 static void* CopyMemberIntrusivePtr(void* out, const void* self, const std::size_t memberOffset, const std::size_t referenceCountOffset) {
     CopyIntrusivePtr(static_cast<IntrusivePtr*>(out),
-                     reinterpret_cast<const IntrusivePtr*>(static_cast<const std::uint8_t*>(self) + memberOffset),
+                     static_cast<const IntrusivePtr*>(GuestOffsetConst(self, memberOffset, sizeof(IntrusivePtr), __func__)),
                      referenceCountOffset);
     return out;
 }
 
 static void InitHostString(void* field, void* context) {
-    *static_cast<CommonString*>(field) = {};
-    static_cast<CommonString*>(field)->libContext = context;
+    CommonString empty{};
+    empty.libContext = context;
+    WriteGuestObject(field, empty, __func__);
 }
 
 static void DestroyHostString(void* field) {
-    auto* str = static_cast<CommonString*>(field);
-    if (str->buffer != nullptr) {
-        std::free(str->buffer);
-        str->buffer = nullptr;
-        str->bufferSize = 0;
+    auto str = ReadGuestObject<CommonString>(field, __func__);
+    if (str.buffer != nullptr) {
+        GuestRequireWritable(field, sizeof(CommonString), __func__);
+        std::free(str.buffer);
+        str.buffer = nullptr;
+        str.bufferSize = 0;
+        WriteGuestObject(field, str, __func__);
     }
 }
 
 static int HostVectorCopyFromStrings(IntrusivePtr* self, const IntrusivePtr* source, const char* function) {
+    if (source == nullptr) GuestFault_nid_no_patch(function);
+    const bool sourceIsBody = TaggedVectorObject(source);
+    const auto sourceHandle = sourceIsBody ? IntrusivePtr{} : ReadGuestObject<IntrusivePtr>(source, function);
+    const auto* sourceDirect = sourceIsBody ? static_cast<const VectorBody*>(static_cast<const void*>(source)) : nullptr;
+    const auto* sourceBody = sourceIsBody ? sourceDirect : static_cast<const VectorBody*>(sourceHandle.object);
     VectorBody* body = VectorBodyFor(self, 2, function);
     if (body == nullptr) return ParameterOutOfMemory;
-    const auto* sourceDirect = static_cast<const VectorBody*>(static_cast<const void*>(source));
-    const bool sourceIsBody = sourceDirect != nullptr && sourceDirect->magic == VectorBodyMagic;
-    const auto* sourceBody = sourceIsBody ? sourceDirect : static_cast<const VectorBody*>(source->object);
-    if (body != static_cast<VectorBody*>(static_cast<void*>(self)) && self->libContext == nullptr) {
-        self->libContext = sourceIsBody ? sourceDirect->libContext : source->libContext;
-        try {
-            RememberVectorHandle(self);
-        } catch (const std::bad_alloc&) {
-            return ParameterOutOfMemory;
+    if (body != static_cast<VectorBody*>(static_cast<void*>(self))) {
+        auto selfHandle = ReadGuestObject<IntrusivePtr>(self, function);
+        if (selfHandle.libContext == nullptr) {
+            selfHandle.libContext = sourceIsBody ? sourceDirect->libContext : sourceHandle.libContext;
+            WriteGuestObject(self, selfHandle, function);
+            try {
+                RememberVectorHandle(self);
+            } catch (const std::bad_alloc&) {
+                return ParameterOutOfMemory;
+            }
         }
     }
-    if (sourceBody != nullptr && (sourceBody->magic != VectorBodyMagic || sourceBody->elementKind != 2)) {
+    if (sourceBody != nullptr && (!TaggedVectorObject(sourceBody) || sourceBody->elementKind != 2)) {
         NotImplemented_nid_no_patch(function);
         return ParameterOutOfMemory;
     }
@@ -2715,7 +2968,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V120RequestPlayerSessionEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V120RequestPlayerSession16setMaxSpectatorsERKi(void* self, const int* value) {
@@ -2744,7 +2997,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi38Parame
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V120RequestPlayerSessionEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERS8_() {
@@ -2752,11 +3005,11 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V151PostPlayerSessionsSessionIdMemberPlayersRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi29ParameterToLeavePlayerSessionD1Ev(void* self) {
@@ -2782,7 +3035,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V113PlayerSessionEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V120RequestPlayerSession20setInvitableUserTypeERKNS3_17InvitableUserTypeE(void* self, const int* value) {
@@ -2790,9 +3043,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V120RequestPlayerSession20set
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V132RequestCreatePlayerSessionPlayerEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V132RequestCreatePlayerSessionPlayerEED1Ev(IntrusivePtr* self) {
@@ -2800,9 +3051,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
     ReferenceCount(self, StringVectorReferenceCountOffset).store(0);
 }
 
@@ -2823,7 +3072,7 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sess
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V129PostPlayerSessionsRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V136UsersPlayerSessionsInvitationForReadEEEEEED1Ev(IntrusivePtr* self) {
@@ -2831,11 +3080,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V136UsersPlayerSessionsInvitationForReadEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -2844,11 +3093,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V115LocalizedStringEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -2862,23 +3111,35 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi25joinPl
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, const char* text) {
     if (text == nullptr) return StringInvalidArgument;
-    if (*text == '\0') return 0;
-    const std::size_t oldLength = self->buffer != nullptr && self->bufferSize != 0
-        ? static_cast<std::size_t>(self->bufferSize - 1) : 0;
-    const std::size_t textLength = std::strlen(text);
-    const std::size_t newSize = oldLength + textLength + 1;
-    char* buffer = static_cast<char*>(LibContextAllocate(self->libContext, newSize));
+    auto current = ReadGuestObject<CommonString>(self, __func__);
+    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    std::string suffix{};
+    bool outOfMemory = false;
+    if (!CopyGuestCString(text, suffix, __func__, &outOfMemory)) {
+        return outOfMemory ? StringOutOfMemory : StringInvalidArgument;
+    }
+    if (suffix.empty()) return 0;
+    const std::size_t oldLength = current.buffer != nullptr && current.bufferSize != 0
+        ? static_cast<std::size_t>(current.bufferSize - 1) : 0;
+    if (oldLength != 0) GuestRequireReadable(current.buffer, oldLength, __func__);
+    const std::size_t newSize = oldLength + suffix.size() + 1;
+    char* buffer = static_cast<char*>(LibContextAllocate(current.libContext, newSize));
     if (buffer == nullptr) return StringOutOfMemory;
-    if (oldLength != 0) std::memcpy(buffer, self->buffer, oldLength);
-    std::memcpy(buffer + oldLength, text, textLength + 1);
-    LibContextDeallocate(self->libContext, self->buffer);
-    self->buffer = buffer;
-    self->bufferSize = newSize;
+    auto rollback = MakeRollback([&current, buffer] { LibContextDeallocate(current.libContext, buffer); });
+    if (oldLength != 0) GuestCopyInChecked(buffer, current.buffer, oldLength, __func__);
+    std::memcpy(buffer + oldLength, suffix.c_str(), suffix.size() + 1);
+    char* oldBuffer = current.buffer;
+    current.buffer = buffer;
+    current.bufferSize = newSize;
+    WriteGuestObject(self, current, __func__);
+    rollback.Dismiss();
+    LibContextDeallocate(current.libContext, oldBuffer);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendERKS3_(CommonString* self, const CommonString* source) {
-    return _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(self, source->buffer != nullptr ? source->buffer : "");
+    const auto src = ReadGuestObject<CommonString>(source, __func__);
+    return _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(self, src.buffer != nullptr ? src.buffer : "");
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V132RequestCreatePlayerSessionPlayerEEEE8pushBackERKS8_(IntrusivePtr* self, const void* element) {
@@ -2899,7 +3160,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi31Parame
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V110FromMemberEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V132RequestPlayerSessionMemberPlayerEED1Ev(IntrusivePtr* self) {
@@ -2907,7 +3168,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -2922,7 +3183,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V136UsersPlayerSessionsInvitationForRead12getSessionIdEv(const void* self) {
@@ -2963,7 +3224,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi27getPla
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V132RequestPlayerSessionMemberPlayerEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V120RequestPlayerSessionEED1Ev(IntrusivePtr* self) {
@@ -2971,15 +3232,15 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V113PlayerSessionEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V124PlayerSessionPushContextEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V110FromMemberEED1Ev(IntrusivePtr* self) {
@@ -2987,7 +3248,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi38ParameterToGetPlayerSessionInvitationsC1Ev(void* self) {
@@ -3001,7 +3262,7 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14Se
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -3010,15 +3271,11 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V120RequestPlayerSession19set
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V120RequestPlayerSession17setExpirationTimeERKi(void* rawSelf, const int* value) {
-    auto* self = static_cast<std::uint8_t*>(rawSelf);
-    std::memcpy(self + 0x11c, value, sizeof(*value));
-    self[0x120] = 1;
+    GuestSetScalarAndFlag<std::int32_t>(rawSelf, 0x11c, 0x120, value, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V120RequestPlayerSession18setNonPsnSupportedERKb(void* rawSelf, const bool* value) {
-    auto* self = static_cast<std::uint8_t*>(rawSelf);
-    std::memcpy(self + 0x121, value, sizeof(*value));
-    self[0x122] = 1;
+    GuestSetBoolAndFlag(rawSelf, 0x121, 0x122, value, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERS8_() {
@@ -3043,11 +3300,11 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V136UsersPlayerSessionsInvitationForRead14sessionIdIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x98] != 0;
+    return ReadGuestBoolField(self, 0x98, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V136UsersPlayerSessionsInvitationForRead17invitationIdIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x30] != 0;
+    return ReadGuestBoolField(self, 0x30, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -3064,7 +3321,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi36Parame
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBody16invitationsIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x48] != 0;
+    return ReadGuestBoolField(self, 0x48, __func__);
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V113PlayerSessionEEEEixEm(void* self, std::uint64_t index) {
@@ -3080,7 +3337,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V136UsersPlayerSessionsInvitationForReadEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi38ParameterToGetPlayerSessionInvitations9setfieldsENS1_6Common12IntrusivePtrINS6_6VectorINS6_6StringEEEEE() {
@@ -3093,17 +3350,14 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15DefaultResponseD1Ev(void* self) {
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEC1EPS6_PNS2_10LibContextE(IntrusivePtr* self, void* body, void* libContext) {
-    self->object = body;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    const IntrusivePtr handle{body, nullptr, libContext};
+    WriteGuestObject(self, handle, __func__);
     RememberVectorHandle(self);
-    if (body) ReferenceCount(body, IntrusiveReferenceOffset(self, StringVectorReferenceCountOffset)).fetch_add(1);
+    if (body != nullptr) GuestAtomicAddRef(body, IntrusiveReferenceOffset(handle, StringVectorReferenceCountOffset), __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V120RequestPlayerSessionEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V133RequestPlayerSessionPlayerFactory6createEPNS1_6Common10LibContextEPKcS9_PNS5_12IntrusivePtrINS3_26RequestPlayerSessionPlayerEEE() {
@@ -3120,7 +3374,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi36Parame
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V136UsersPlayerSessionsInvitationForRead9fromIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x50] != 0;
+    return ReadGuestBoolField(self, 0x50, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V126RequestPlayerSessionPlayer15setPushContextsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_24PlayerSessionPushContextEEEEE() {
@@ -3149,7 +3403,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(IntrusivePtr* self, const void* element) {
@@ -3165,7 +3419,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi38Parame
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -3185,7 +3439,7 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V154GetUsersAccountIdPlayer
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V132RequestCreatePlayerSessionPlayerEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE6finishEv() {
@@ -3201,7 +3455,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponse
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V136UsersPlayerSessionsInvitationForRead22receivedTimestampIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0xe0] != 0;
+    return ReadGuestBoolField(self, 0xe0, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEED1Ev(void* self) {
@@ -3236,9 +3490,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V124PlayerSessionPushContextEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V124PlayerSessionPushContextEEEED1Ev(IntrusivePtr* self) {
@@ -3246,11 +3498,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sessi
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V136UsersPlayerSessionsInvitationForReadEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 const char* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V113PlayerSession12getSessionIdEv(const void* self) {
@@ -3289,15 +3541,15 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V59ContainerEEEEEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V59ContainerEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V59ContainerEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V59ContainerEEEEEED1Ev(IntrusivePtr* self) {
@@ -3305,7 +3557,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V57ProductEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V57ProductEEEEEED1Ev(IntrusivePtr* self) {
@@ -3313,7 +3565,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V53SkuEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V53SkuEEEEEED1Ev(IntrusivePtr* self) {
@@ -3321,7 +3573,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_17TitleCloudStorage2V110DataStatusEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_17TitleCloudStorage2V110DataStatusEEEEEED1Ev(IntrusivePtr* self) {
@@ -3333,7 +3585,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_13InGameCatalog2V59
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_13InGameCatalog2V59ContainerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_13InGameCatalog2V59ContainerEED1Ev(IntrusivePtr* self) {
@@ -3345,7 +3597,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_13InGameCatalog2V57
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_13InGameCatalog2V57ProductEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_13InGameCatalog2V57ProductEED1Ev(IntrusivePtr* self) {
@@ -3353,15 +3605,15 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_13InGameCatalog2V57
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V110DataStatusEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -3369,7 +3621,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V15OwnerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V15OwnerEED1Ev(IntrusivePtr* self) {
@@ -3381,7 +3633,7 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_13In
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_13InGameCatalog2V57ProductEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_13InGameCatalog2V57ProductEEEEppEv(void* self) {
@@ -3393,7 +3645,7 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_17Ti
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_17TitleCloudStorage2V110DataStatusEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_17TitleCloudStorage2V110DataStatusEEEEppEv(void* self) {
@@ -3401,12 +3653,12 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_17Ti
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6VectorINS4_INS1_13InGameCatalog2V59ContainerEEEEEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6VectorINS4_INS1_13InGameCatalog2V59ContainerEEEEEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERSB_(const void* self, void* response) {
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
+    if (ReadGuestField<const void*>(self, 0x08, __func__) == nullptr ||
+        ReadGuestField<const void*>(self, 0x00, __func__) == nullptr) {
         return TransactionNotStarted;
     }
     (void)response;
@@ -3418,7 +3670,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERS8_(const void* self, void* response) {
@@ -3439,7 +3691,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS2_6VectorINS4_INS1_13InGameCatalog2V59ContainerEEEEEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE(void* self, void* context) {
     (void)self;
     if (context == nullptr) return ParameterInvalidArgument;
-    if (*static_cast<std::uint64_t*>(context) == 0) return ParameterNotInitialized;
+    if (ReadGuestObject<std::uint64_t>(context, __func__) == 0) return ParameterNotInitialized;
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
@@ -3483,14 +3735,12 @@ std::size_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_17TitleCloudStorage2V110DataStatusEEEE5beginEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, false, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, false, __func__), __func__);
     return iterator;
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_17TitleCloudStorage2V110DataStatusEEEE3endEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, true, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, true, __func__), __func__);
     return iterator;
 }
 
@@ -3505,20 +3755,24 @@ int APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToG
 
 int APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToGetContainer10initializeEPNS1_6Common10LibContextE(void* self, const std::uint64_t* context) {
     if (context == nullptr) return ParameterInvalidArgument;
-    if (*context == 0) return ParameterNotInitialized;
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (parameter->implementation != nullptr) return ParameterAlreadyInitialized;
+    if (ReadGuestObject<std::uint64_t>(context, __func__) == 0) return ParameterNotInitialized;
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (parameter.implementation != nullptr) return ParameterAlreadyInitialized;
+    GuestRequireWritable(self, sizeof(ParameterObject), __func__);
     void* implementation = AllocateParameterImplementation(ContainerImplementationSize);
     if (implementation == nullptr) return ParameterOutOfMemory;
+    auto rollback = MakeRollback([implementation] { std::free(implementation); });
     ConstructCommonString(CommonStringAt(implementation, 0x00), const_cast<std::uint64_t*>(context));
     ConstructCommonString(CommonStringAt(implementation, 0x58), const_cast<std::uint64_t*>(context));
     *reinterpret_cast<void**>(static_cast<std::uint8_t*>(implementation) + 0x80) = const_cast<std::uint64_t*>(context);
-    parameter->implementation = implementation;
+    parameter.implementation = implementation;
+    WriteGuestObject(self, parameter, __func__);
+    rollback.Dismiss();
     return 0;
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToGetContainer13isInitializedEv(const void* self) {
-    return static_cast<const ParameterObject*>(self)->implementation != nullptr;
+    return ReadGuestObject<ParameterObject>(self, __func__).implementation != nullptr;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToGetContainer15setserviceLabelEi(void* self, int serviceLabel) {
@@ -3532,13 +3786,15 @@ int APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToG
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToGetContainer9terminateEv(void* self) {
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (parameter->implementation == nullptr) return ParameterTerminatedUninitialized;
-    void* implementation = const_cast<void*>(parameter->implementation);
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (parameter.implementation == nullptr) return ParameterTerminatedUninitialized;
+    GuestRequireWritable(self, sizeof(ParameterObject), __func__);
+    void* implementation = const_cast<void*>(parameter.implementation);
     DestroyCommonString(CommonStringAt(implementation, 0x58));
     DestroyCommonString(CommonStringAt(implementation, 0x00));
     std::free(implementation);
-    parameter->implementation = nullptr;
+    parameter.implementation = nullptr;
+    WriteGuestObject(self, parameter, __func__);
     return 0;
 }
 
@@ -3564,7 +3820,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V57Product7getTypeEv(
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V57Product9skusIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x1f8) != 0;
+    return ReadGuestBoolField(self, 0x1f8, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi23ParameterToDownloadData11setobjectIdEPKc(void* self, const char* value) {
@@ -3623,7 +3879,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi26getMultiDataSt
 }
 
 std::size_t APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V110DataStatus11getDataSizeEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 const char* APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V110DataStatus11getObjectIdEv(const void* self) {
@@ -3635,7 +3891,7 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V110DataStatus8getOwner
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V110DataStatus9getSlotIdEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0xb4);
+    return ReadGuestField<std::uint32_t>(self, 0xb4, __func__);
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V132GetMultiDataStatusesResponseBody17getDataStatusListEv(void* out, void* self) {
@@ -3643,7 +3899,7 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V132GetMultiDataStatuses
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V132GetMultiDataStatusesResponseBody23getTotalDataStatusCountEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x5c);
+    return ReadGuestField<std::uint32_t>(self, 0x5c, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V15Owner12getAccountIdEv(const void* self) {
@@ -3747,7 +4003,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V120RequestPlayerSession14set
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead16customData2IsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x200) != 0;
+    return ReadGuestBoolField(self, 0x200, __func__);
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V124GetBlockingUsersResponse9getBlocksEv(void* self) {
@@ -3826,7 +4082,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi31Parame
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead16customData1IsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x1e0) != 0;
+    return ReadGuestBoolField(self, 0x1e0, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi38addPlayerSessionJoinableSpecifiedUsersEiRKNS4_49ParameterToAddPlayerSessionJoinableSpecifiedUsersERNS1_6Common11TransactionINS8_12IntrusivePtrINS3_61PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENSA_INS8_18ResponseHeaderBaseEEEEE() {
@@ -3928,9 +4184,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi37Parame
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118LeaderWithOnlineId12getAccountIdEv(const void* self) {
-    std::uint64_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x10, sizeof(value));
-    return value;
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V139PatchPlayerSessionsSessionIdRequestBody20setInvitableUserTypeERKNS3_23CustomInvitableUserTypeE(void* self, const int* value) {
@@ -3951,7 +4205,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionFor
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V127ResponsePlayerSessionPlayer12getAccountIdEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE11hasResponseEv() {
@@ -3963,7 +4217,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -4026,7 +4280,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -4040,7 +4294,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -4054,7 +4308,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -4068,7 +4322,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_15
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -4082,7 +4336,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_30
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -4096,7 +4350,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter2V
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter2V219WebApiFilterRequestEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter2V219WebApiFilterRequestEED1Ev(IntrusivePtr* self) {
@@ -4104,7 +4358,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter2V
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_18ResponseHeaderBaseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_18ResponseHeaderBaseEED1Ev(IntrusivePtr* self) {
@@ -4112,7 +4366,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_18ResponseHeaderBas
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEED1Ev(IntrusivePtr* self) {
@@ -4133,15 +4387,15 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V112JoinableUserEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V120PlayerSessionForReadEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V118LeaderWithOnlineIdEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V112JoinableUserEEEED1Ev(IntrusivePtr* self) {
@@ -4171,24 +4425,21 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common13ConstIteratorImED2Ev(void* self) {
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V121GetRankingRequestBody17setNpServiceLabelERKj(void* self, const std::uint32_t* label) {
-    *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(self) + 0x28) = *label;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 0x2c) = 1;
+    GuestSetScalarAndFlag<std::uint32_t>(self, 0x28, 0x2c, label, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V122RecordScoreRequestBody15setWaitsForDataERKb(void* self, const bool* value) {
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 0x79) = *value ? 1 : 0;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 0x7a) = 1;
+    GuestSetBoolAndFlag(self, 0x79, 0x7a, value, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V122RecordScoreRequestBody17setNpServiceLabelERKj(void* self, const std::uint32_t* label) {
-    *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(self) + 0x44) = *label;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 0x48) = 1;
+    GuestSetScalarAndFlag<std::uint32_t>(self, 0x44, 0x48, label, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V19BoardsApi29ParameterToGetBoardDefinition9setfieldsEPKc(void* self, const char* fields) {
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (parameter->implementation == nullptr) return ParameterNotInitialized;
-    void* implementation = const_cast<void*>(parameter->implementation);
+    const auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (parameter.implementation == nullptr) return ParameterNotInitialized;
+    void* implementation = const_cast<void*>(parameter.implementation);
     const int result = AssignCommonString(CommonStringAt(implementation, 0x08), fields);
     if (result < 0) return result;
     *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(implementation) + 0x28) = 1;
@@ -4196,37 +4447,35 @@ int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V19BoardsApi29ParameterToGetBoa
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToGetContainer14setkeepHtmlTagEb(void* self, bool value) {
-    void* implementation = *reinterpret_cast<void**>(static_cast<std::uint8_t*>(self) + 0x08);
+    void* implementation = ReadGuestField<void*>(self, 0x08, __func__);
     if (implementation == nullptr) return;
     *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(implementation) + 0x29) = value ? 1 : 0;
     *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(implementation) + 0x2a) = 1;
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToGetContainer20setuseCurrencySymbolEb(void* self, bool value) {
-    void* implementation = *reinterpret_cast<void**>(static_cast<std::uint8_t*>(self) + 0x08);
+    void* implementation = ReadGuestField<void*>(self, 0x08, __func__);
     if (implementation == nullptr) return;
     *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(implementation) + 0x53) = value ? 1 : 0;
     *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(implementation) + 0x54) = 1;
 }
 
 IntrusivePtr APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V59Container7getSkusEv(void* self) {
-    IntrusivePtr result = *reinterpret_cast<const IntrusivePtr*>(static_cast<const std::uint8_t*>(self) + 0x208);
-    if (result.object != nullptr) ReferenceCount(result.object, VectorReferenceCountOffset).fetch_add(1);
+    const auto result = ReadGuestField<IntrusivePtr>(self, 0x208, __func__);
+    if (result.object != nullptr) GuestAtomicAddRef(result.object, VectorReferenceCountOffset, __func__);
     return result;
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V122GetRankingResponseBody12entriesIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x48) != 0;
+    return ReadGuestBoolField(self, 0x48, __func__);
 }
 
 std::int32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V122GetRankingResponseBody18getTotalEntryCountEv(const void* self) {
-    std::int32_t value;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x58, sizeof(value));
-    return value;
+    return ReadGuestField<std::int32_t>(self, 0x58, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V122RecordScoreRequestBody17needsTmpRankIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x42) != 0;
+    return ReadGuestBoolField(self, 0x42, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku10getEndDateEv(const void* self) {
@@ -4234,11 +4483,11 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku10getEndDateEv(
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku12endDateIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0xa8) != 0;
+    return ReadGuestBoolField(self, 0xa8, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V59Container13childrenIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x240) != 0;
+    return ReadGuestBoolField(self, 0x240, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V59Container14getDescriptionEv(const void* self) {
@@ -4254,7 +4503,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V59Container14getRele
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V59Container16releaseDateIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0xc8) != 0;
+    return ReadGuestBoolField(self, 0xc8, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V59Container5getIdEv(const void* self) {
@@ -4270,7 +4519,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V59Container8getLabel
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V59Container9skusIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x220) != 0;
+    return ReadGuestBoolField(self, 0x220, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V161PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE6finishEv() {
@@ -4290,7 +4539,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V149PostPlayerSessionsSessionIdInvitationsRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE6finishEv() {
@@ -4314,11 +4563,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V12ToEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V160PostPlayerSessionsSessionIdJoinableSpecifiedUsersRequestBodyEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -4326,11 +4575,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V120PlayerSessionForReadEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V161PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -4397,7 +4646,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common18ResponseHeaderBase14getHeaderValueEPKcRNS2_12IntrusivePtrINS2_6StringEEE(const CommonResponseHeaderBase* self, const char* name, IntrusivePtr* value) {
     (void)name;
     (void)value;
-    if (self->headers == nullptr) return ParameterBodyMissing;
+    if (ReadGuestObject<CommonResponseHeaderBase>(self, __func__).headers == nullptr) return ParameterBodyMissing;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -4431,15 +4680,15 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorImEppEv(void* self) {
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V113BasicPresence12getAccountIdEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V113BasicPresence12getInContextEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x21) != 0;
+    return ReadGuestBoolField(self, 0x21, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V113BasicPresence15getOnlineStatusEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x1c);
+    return ReadGuestField<std::uint32_t>(self, 0x1c, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi15ProfanityFilter2V223FilterProfanityResponse10getMessageEv(const void* self) {
@@ -4447,50 +4696,50 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi15ProfanityFilter2V223FilterProfanity
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponse13getRestrictedEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x30) != 0;
+    return ReadGuestBoolField(self, 0x30, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V113BasicPresenceEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_18ResponseHeaderBaseEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_18ResponseHeaderBaseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 static_assert(sizeof(CommonResponseHeaderBase) == 0x10 && offsetof(CommonResponseHeaderBase, headers) == 0x08);
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common18ResponseHeaderBaseC1Ev(CommonResponseHeaderBase* self) {
-    self->referenceCount = 0;
-    self->headers = nullptr;
+    const CommonResponseHeaderBase empty{};
+    WriteGuestObject(self, empty, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common18ResponseHeaderBaseC2Ev(CommonResponseHeaderBase* self) {
@@ -4506,27 +4755,27 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common18ResponseHeaderBaseD2Ev(CommonRespons
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V113BasicPresenceEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V113BasicPresenceEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorImEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorImEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
@@ -4559,7 +4808,7 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sess
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V143PutPlayerSessionsSessionIdLeaderRequestBodyEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -4571,11 +4820,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -4596,21 +4845,19 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V113PlayerSessionEEEEEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V149PostPlayerSessionsSessionIdInvitationsRequestBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEEEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V112JoinableUserEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V130RequestPlayerSessionInvitationEED1Ev(IntrusivePtr* self) {
@@ -4618,17 +4865,15 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V160PostPlayerSessionsSessionIdJoinableSpecifiedUsersRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERS8_() {
@@ -4652,7 +4897,7 @@ std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12Intru
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11UserProfile2V113BasicPresenceEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE11hasResponseEv() {
@@ -4678,7 +4923,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V143PutPlayerSessionsSessionIdLeaderRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V161PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEED1Ev(void* self) {
@@ -4695,7 +4940,7 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11Us
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V139PatchPlayerSessionsSessionIdRequestBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V113PlayerSessionEED1Ev(IntrusivePtr* self) {
@@ -4703,11 +4948,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V139PatchPlayerSessionsSessionIdRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V113PlayerSessionEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V161PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE11hasResponseEv() {
@@ -4723,11 +4968,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V130RequestPlayerSessionInvitationEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V133ResponsePlayerSessionMemberPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERS8_() {
@@ -4735,13 +4980,11 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V113PlayerSessionEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V130RequestPlayerSessionInvitationEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V161PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5getIdEv() {
@@ -4749,7 +4992,7 @@ std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12Intru
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorImEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V118LeaderWithOnlineIdEED1Ev(IntrusivePtr* self) {
@@ -4797,7 +5040,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sessi
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V120PlayerSessionForReadEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5getIdEv() {
@@ -4813,11 +5056,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V113PlayerSessionEEEEEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku10labelIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x80) != 0;
+    return ReadGuestBoolField(self, 0x80, __func__);
 }
 
 struct MatchesParameter {
@@ -4845,88 +5088,104 @@ static void DestroyMatchesString(CommonString* self) {
 }
 
 static int AssignMatchesString(CommonString* self, const char* text) {
+    auto state = ReadGuestObject<CommonString>(self, __func__);
     if (text == nullptr) return ParameterInvalidArgument;
-    const std::size_t length = std::strlen(text);
-    char* const oldBuffer = self->buffer;
+    GuestRequireWritable(self, sizeof(CommonString), __func__);
+    std::string copied;
+    bool outOfMemory = false;
+    if (!CopyGuestCString(text, copied, __func__, &outOfMemory)) return MatchesOutOfMemory;
+    const std::size_t length = copied.size();
+    char* const oldBuffer = state.buffer;
     char* const buffer = static_cast<char*>(std::malloc(length + 1));
     if (buffer == nullptr) {
-        self->buffer = oldBuffer;
         return MatchesOutOfMemory;
     }
-    std::memcpy(buffer, text, length + 1);
-    self->buffer = buffer;
-    self->bufferSize = length + 1;
+    auto rollback = MakeRollback([buffer] { std::free(buffer); });
+    std::memcpy(buffer, copied.c_str(), length + 1);
+    state.buffer = buffer;
+    state.bufferSize = length + 1;
+    WriteGuestObject(self, state, __func__);
+    rollback.Dismiss();
     std::free(oldBuffer);
     return 0;
 }
 
 static int InitializeMatchesParameter(void* self, const std::uint64_t* context, const bool hasText, const char* text, const std::size_t implementationSize, const std::size_t bodyOffset, const std::size_t contextOffset, const IntrusivePtr* body) {
     if (context == nullptr) return ParameterInvalidArgument;
-    if (*context == 0) return ParameterNotInitialized;
-    auto* parameter = static_cast<MatchesParameter*>(self);
-    if (parameter->implementation != nullptr) return ParameterAlreadyInitialized;
+    if (ReadGuestObject<std::uint64_t>(context, __func__) == 0) return ParameterNotInitialized;
+    auto parameter = ReadGuestObject<MatchesParameter>(self, __func__);
+    if (parameter.implementation != nullptr) return ParameterAlreadyInitialized;
+    GuestRequireWritable(self, sizeof(MatchesParameter), __func__);
     void* implementation = std::calloc(1, implementationSize);
     if (implementation == nullptr) return MatchesOutOfMemory;
+    auto rollback = MakeRollback([implementation, hasText] {
+        if (hasText) DestroyMatchesString(MatchesStringAt(implementation, 0));
+        std::free(implementation);
+    });
     void* libContext = const_cast<std::uint64_t*>(context);
     if (hasText) ConstructMatchesString(MatchesStringAt(implementation, 0), libContext);
     *reinterpret_cast<void**>(static_cast<std::uint8_t*>(implementation) + contextOffset) = libContext;
     if (hasText) {
         const int result = AssignMatchesString(MatchesStringAt(implementation, 0), text);
-        if (result < 0) {
-            DestroyMatchesString(MatchesStringAt(implementation, 0));
-            std::free(implementation);
-            return result;
-        }
+        if (result < 0) return result;
     }
-    if (body == nullptr || body->object == nullptr) {
-        if (hasText) DestroyMatchesString(MatchesStringAt(implementation, 0));
-        std::free(implementation);
-        return ParameterBodyMissing;
-    }
+    if (body == nullptr) return ParameterBodyMissing;
+    const auto bodyHandle = ReadGuestObject<IntrusivePtr>(body, __func__);
+    if (bodyHandle.object == nullptr) return ParameterBodyMissing;
+    GuestAtomicAddRef(bodyHandle.object, ReferenceCountOffset, __func__);
     auto* destination = reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(implementation) + bodyOffset);
-    *destination = *body;
-    ReferenceCount(destination->object, ReferenceCountOffset).fetch_add(1);
-    parameter->implementation = implementation;
+    *destination = bodyHandle;
+    parameter.implementation = implementation;
+    WriteGuestObject(self, parameter, __func__);
+    rollback.Dismiss();
     return 0;
 }
 
 static int TerminateMatchesParameter(void* self, const bool hasText, const std::size_t bodyOffset) {
-    auto* parameter = static_cast<MatchesParameter*>(self);
-    if (parameter->implementation == nullptr) return ParameterTerminatedUninitialized;
-    void* implementation = parameter->implementation;
+    auto parameter = ReadGuestObject<MatchesParameter>(self, __func__);
+    if (parameter.implementation == nullptr) return ParameterTerminatedUninitialized;
+    GuestRequireWritable(self, sizeof(MatchesParameter), __func__);
+    void* implementation = parameter.implementation;
+    parameter.implementation = nullptr;
+    WriteGuestObject(self, parameter, __func__);
     if (hasText) DestroyMatchesString(MatchesStringAt(implementation, 0));
     ReleaseIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(implementation) + bodyOffset), ReferenceCountOffset, __func__);
     std::free(implementation);
-    parameter->implementation = nullptr;
     return 0;
 }
 
 static int InitializeGetMatchDetailParameter(void* self, const std::uint64_t* context, const char* text) {
     if (context == nullptr) return ParameterInvalidArgument;
-    if (*context == 0) return ParameterNotInitialized;
-    auto* parameter = static_cast<MatchesParameter*>(self);
-    if (parameter->implementation != nullptr) return ParameterAlreadyInitialized;
+    if (ReadGuestObject<std::uint64_t>(context, __func__) == 0) return ParameterNotInitialized;
+    auto parameter = ReadGuestObject<MatchesParameter>(self, __func__);
+    if (parameter.implementation != nullptr) return ParameterAlreadyInitialized;
+    GuestRequireWritable(self, sizeof(MatchesParameter), __func__);
     void* implementation = std::calloc(1, 0x38);
     if (implementation == nullptr) return MatchesOutOfMemory;
+    auto rollback = MakeRollback([implementation] {
+        DestroyMatchesString(MatchesStringAt(implementation, 0));
+        std::free(implementation);
+    });
     void* libContext = const_cast<std::uint64_t*>(context);
     ConstructMatchesString(MatchesStringAt(implementation, 0), libContext);
     *reinterpret_cast<void**>(static_cast<std::uint8_t*>(implementation) + 0x30) = libContext;
     const int result = AssignMatchesString(MatchesStringAt(implementation, 0), text);
-    if (result < 0) {
-        DestroyMatchesString(MatchesStringAt(implementation, 0));
-        std::free(implementation);
-        return result;
-    }
-    parameter->implementation = implementation;
+    if (result < 0) return result;
+    parameter.implementation = implementation;
+    WriteGuestObject(self, parameter, __func__);
+    rollback.Dismiss();
     return 0;
 }
 
 static int TerminateGetMatchDetailParameter(void* self) {
-    auto* parameter = static_cast<MatchesParameter*>(self);
-    if (parameter->implementation == nullptr) return ParameterTerminatedUninitialized;
-    DestroyMatchesString(MatchesStringAt(parameter->implementation, 0));
-    std::free(parameter->implementation);
-    parameter->implementation = nullptr;
+    auto parameter = ReadGuestObject<MatchesParameter>(self, __func__);
+    if (parameter.implementation == nullptr) return ParameterTerminatedUninitialized;
+    GuestRequireWritable(self, sizeof(MatchesParameter), __func__);
+    void* implementation = parameter.implementation;
+    parameter.implementation = nullptr;
+    WriteGuestObject(self, parameter, __func__);
+    DestroyMatchesString(MatchesStringAt(implementation, 0));
+    std::free(implementation);
     return 0;
 }
 
@@ -5025,42 +5284,48 @@ static void APS5_VABI DestroyMatchesModelMembers24And48(void* object) {
     std::free(object);
 }
 
-static int MatchesFactoryCreate(const void* context, IntrusivePtr* out, const std::size_t size, void (APS5_VABI* deleter)(void*)) {
+static int MatchesFactoryCreate(const void* context, IntrusivePtr* out, const std::size_t size, void (APS5_VABI* deleter)(void*), IntrusivePtr* createdOut = nullptr) {
     if (context == nullptr || out == nullptr) return ParameterInvalidArgument;
+    GuestRequireWritable(out, sizeof(IntrusivePtr), __func__);
     void* object = std::calloc(1, size);
     if (object == nullptr) return MatchesOutOfMemory;
+    auto rollback = MakeRollback([object] { std::free(object); });
     *reinterpret_cast<const void**>(static_cast<std::uint8_t*>(object) + 0x08) = context;
     ReferenceCount(object, ReferenceCountOffset).store(1);
-    try {
-        ReleaseIntrusivePtr(out, ReferenceCountOffset, __func__);
-    } catch (...) {
-        std::free(object);
-        throw;
-    }
-    out->object = object;
-    out->deleter = deleter;
-    out->libContext = const_cast<void*>(context);
+    ReleaseIntrusivePtr(out, ReferenceCountOffset, __func__);
+    const IntrusivePtr created{object, deleter, const_cast<void*>(context)};
+    WriteGuestObject(out, created, __func__);
+    if (createdOut != nullptr) *createdOut = created;
+    rollback.Dismiss();
     return 0;
 }
 
 static int CopyMatchesVector(IntrusivePtr* member, const IntrusivePtr* source, void* libContext) {
     if (source == nullptr) return ParameterInvalidArgument;
-    if (source->object == nullptr) return 0;
-    if (member->libContext == nullptr) member->libContext = libContext;
-    const IntrusivePtr* begin;
-    const IntrusivePtr* end;
-    const auto* body = static_cast<const VectorBody*>(source->object);
-    if (body->magic == VectorBodyMagic && body->elementKind == 1) {
-        begin = static_cast<const IntrusivePtr*>(body->elements);
-        end = begin + body->size;
-    } else {
-        const auto* vector = reinterpret_cast<const std::uint8_t*>(source);
-        begin = *reinterpret_cast<IntrusivePtr* const*>(vector + 0x18);
-        end = *reinterpret_cast<IntrusivePtr* const*>(vector + 0x28);
+    const auto sourceHandle = ReadGuestObject<IntrusivePtr>(source, __func__);
+    if (sourceHandle.object == nullptr) return 0;
+    auto memberHandle = ReadGuestObject<IntrusivePtr>(member, __func__);
+    if (memberHandle.libContext == nullptr) {
+        memberHandle.libContext = libContext;
+        WriteGuestObject(member, memberHandle, __func__);
+    }
+    const IntrusivePtr* begin = nullptr;
+    const IntrusivePtr* end = nullptr;
+    if (TaggedVectorObject(sourceHandle.object)) {
+        const auto* body = static_cast<const VectorBody*>(sourceHandle.object);
+        if (body->elementKind == 1) {
+            begin = static_cast<const IntrusivePtr*>(body->elements);
+            end = begin + body->size;
+        }
+    }
+    if (begin == nullptr && end == nullptr) {
+        begin = ReadGuestField<const IntrusivePtr*>(source, 0x18, __func__);
+        end = ReadGuestField<const IntrusivePtr*>(source, 0x28, __func__);
     }
     for (const IntrusivePtr* element = begin; element != end; ++element) {
-        if (element->object == nullptr) return ParameterInvalidArgument;
-        if (VectorPushBackIntrusivePtr(member, element) != 0) return MatchesOutOfMemory;
+        const auto item = ReadGuestObject<IntrusivePtr>(element, __func__);
+        if (item.object == nullptr) return ParameterInvalidArgument;
+        if (VectorPushBackIntrusivePtr(member, &item) != 0) return MatchesOutOfMemory;
     }
     return 0;
 }
@@ -5068,328 +5333,326 @@ static int CopyMatchesVector(IntrusivePtr* member, const IntrusivePtr* source, v
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V111AddedPlayer12setAccountIdEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 96), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 128) = 1;
+    WriteGuestField<std::uint8_t>(self, 128, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V111AddedPlayer13setPlayerNameEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 56), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 88) = 1;
+    WriteGuestField<std::uint8_t>(self, 88, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V111AddedPlayer9setTeamIdEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 136), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 168) = 1;
+    WriteGuestField<std::uint8_t>(self, 168, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V113RemovedPlayer9setReasonERKNS3_11LeaveReasonE(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 48) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 52) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 48, 52, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V116JoinMatchRequest17setNpServiceLabelERKi(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 16) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 20) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 16, 20, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V116RequestMatchTeam10setMembersERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_13RequestMemberEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 88), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 112) = 1;
+    WriteGuestField<std::uint8_t>(self, 112, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V116RequestMatchTeam11setTeamNameEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 48), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 80) = 1;
+    WriteGuestField<std::uint8_t>(self, 80, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V117LeaveMatchRequest17setNpServiceLabelERKi(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 16) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 20) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 16, 20, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118AddedPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_11AddedPlayerEEE(void* self, const char* name, std::int32_t playerType, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0xb0, &DestroyAddedPlayer);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0xb0, &DestroyAddedPlayer, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    ConstructMatchesString(MatchesStringAt(out->object, 56), out->libContext);
-    ConstructMatchesString(MatchesStringAt(out->object, 96), out->libContext);
-    ConstructMatchesString(MatchesStringAt(out->object, 136), out->libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    ConstructMatchesString(MatchesStringAt(handle.object, 56), handle.libContext);
+    ConstructMatchesString(MatchesStringAt(handle.object, 96), handle.libContext);
+    ConstructMatchesString(MatchesStringAt(handle.object, 136), handle.libContext);
+    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
     if (assigned < 0) return assigned;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(out->object) + 0x30) = playerType;
+    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = playerType;
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest13setCustomDataEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 0x70), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 0x90) = 1;
+    WriteGuestField<std::uint8_t>(self, 0x90, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest15setInGameRosterERKNS1_6Common12IntrusivePtrINS3_19RequestInGameRosterEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr || value->object == nullptr) return ParameterBodyMissing;
+    if (value == nullptr || ReadGuestObject<IntrusivePtr>(value, __func__).object == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 152), value, ReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 176) = 1;
+    WriteGuestField<std::uint8_t>(self, 176, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest17setExpirationTimeERKi(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 92) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 96) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 92, 96, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest17setNpServiceLabelERKi(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 16) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 20) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 16, 20, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest9setZoneIdEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 56), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 88) = 1;
+    WriteGuestField<std::uint8_t>(self, 88, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118RequestMatchPlayer12setAccountIdEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 96), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 128) = 1;
+    WriteGuestField<std::uint8_t>(self, 128, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118RequestMatchPlayer13setPlayerNameEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 56), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 88) = 1;
+    WriteGuestField<std::uint8_t>(self, 88, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118RequestTeamResults20setTeamMemberResultsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_23RequestTeamMemberResultEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 72), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 96) = 1;
+    WriteGuestField<std::uint8_t>(self, 96, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V118RequestTeamResults8setScoreERKd(void* self, const double* value) {
-    *reinterpret_cast<double*>(static_cast<std::uint8_t*>(self) + 56) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 64) = 1;
+    GuestSetScalarAndFlag<double>(self, 56, 64, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V119RequestInGameRoster10setPlayersERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_18RequestMatchPlayerEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 16), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 40) = 1;
+    WriteGuestField<std::uint8_t>(self, 40, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V119RequestInGameRoster8setTeamsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_16RequestMatchTeamEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 72) = 1;
+    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V119RequestMatchResults20setCompetitiveResultERKNS1_6Common12IntrusivePtrINS3_24RequestCompetitiveResultEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr || value->object == nullptr) return ParameterBodyMissing;
+    if (value == nullptr || ReadGuestObject<IntrusivePtr>(value, __func__).object == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 32), value, ReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 56) = 1;
+    WriteGuestField<std::uint8_t>(self, 56, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V119RequestMatchResults20setCooperativeResultERKNS3_24RequestCooperativeResultE(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 20) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 24) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 20, 24, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RemovedPlayerFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_13RemovedPlayerEEE(void* self, const char* name, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x38, &DestroyMatchesModelString16);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x38, &DestroyMatchesModelString16, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    return AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120ReportResultsRequest17setNpServiceLabelERKi(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 16) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 20) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 16, 20, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120ReportResultsRequest18setMatchStatisticsERKNS1_6Common12IntrusivePtrINS3_22RequestMatchStatisticsEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr || value->object == nullptr) return ParameterBodyMissing;
+    if (value == nullptr || ReadGuestObject<IntrusivePtr>(value, __func__).object == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, ReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 72) = 1;
+    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RequestMemberFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_13RequestMemberEEE(void* self, const char* name, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelString16);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelString16, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    return AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RequestPlayerResults8setScoreERKd(void* self, const double* value) {
-    *reinterpret_cast<double*>(static_cast<std::uint8_t*>(self) + 56) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 64) = 1;
+    GuestSetScalarAndFlag<double>(self, 56, 64, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RequestTeamStatistic23setTeamMemberStatisticsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_26RequestTeamMemberStatisticEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 80), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 104) = 1;
+    WriteGuestField<std::uint8_t>(self, 104, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V120RequestTeamStatistic8setStatsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 72) = 1;
+    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V122RequestMatchStatistics17setTeamStatisticsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_20RequestTeamStatisticEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 72) = 1;
+    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V122RequestMatchStatistics19setPlayerStatisticsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_22RequestPlayerStatisticEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 16), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 40) = 1;
+    WriteGuestField<std::uint8_t>(self, 40, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V123JoinMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_11AddedPlayerEEEEEPNS9_INS3_16JoinMatchRequestEEE(void* self, const IntrusivePtr* players, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelVector24);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelVector24, &handle);
     if (created != 0) return created;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 24), players, out->libContext);
+    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 24), players, handle.libContext);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V123RequestMatchTeamFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_16RequestMatchTeamEEE(void* self, const char* name, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x78, &DestroyRequestMatchTeam);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x78, &DestroyRequestMatchTeam, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    ConstructMatchesString(MatchesStringAt(out->object, 48), out->libContext);
-    return AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    ConstructMatchesString(MatchesStringAt(handle.object, 48), handle.libContext);
+    return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124LeaveMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_13RemovedPlayerEEEEEPNS9_INS3_17LeaveMatchRequestEEE(void* self, const IntrusivePtr* players, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelVector24);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelVector24, &handle);
     if (created != 0) return created;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 24), players, out->libContext);
+    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 24), players, handle.libContext);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124RequestCompetitiveResult14setTeamResultsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_18RequestTeamResultsEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 48), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 72) = 1;
+    WriteGuestField<std::uint8_t>(self, 72, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124RequestCompetitiveResult16setPlayerResultsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_20RequestPlayerResultsEEEEE(void* self, const IntrusivePtr* value) {
     if (value == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 16), value, VectorReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 40) = 1;
+    WriteGuestField<std::uint8_t>(self, 40, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest13setCustomDataEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 0x48), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 0x68) = 1;
+    WriteGuestField<std::uint8_t>(self, 0x68, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest15setInGameRosterERKNS1_6Common12IntrusivePtrINS3_19RequestInGameRosterEEE(void* self, const IntrusivePtr* value) {
-    if (value == nullptr || value->object == nullptr) return ParameterBodyMissing;
+    if (value == nullptr || ReadGuestObject<IntrusivePtr>(value, __func__).object == nullptr) return ParameterBodyMissing;
     AssignIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(self) + 112), value, ReferenceCountOffset, __func__);
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 136) = 1;
+    WriteGuestField<std::uint8_t>(self, 136, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest17setExpirationTimeERKi(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 60) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 64) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 60, 64, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest17setNpServiceLabelERKi(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 16) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 20) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 16, 20, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest9setZoneIdEPKc(void* self, const char* value) {
     const int result = AssignMatchesString(MatchesStringAt(self, 24), value);
     if (result < 0) return result;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 56) = 1;
+    WriteGuestField<std::uint8_t>(self, 56, 1, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchStatusRequest17setNpServiceLabelERKi(void* self, const int* value) {
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(self) + 16) = *value;
-    *reinterpret_cast<std::uint8_t*>(static_cast<std::uint8_t*>(self) + 20) = 1;
+    GuestSetScalarAndFlag<std::int32_t>(self, 16, 20, value, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(void* self, const char* name, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0xb8, &DestroyCreateMatchRequest);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0xb8, &DestroyCreateMatchRequest, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 24), out->libContext);
-    ConstructMatchesString(MatchesStringAt(out->object, 56), out->libContext);
-    return AssignMatchesString(MatchesStringAt(out->object, 24), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 24), handle.libContext);
+    ConstructMatchesString(MatchesStringAt(handle.object, 56), handle.libContext);
+    return AssignMatchesString(MatchesStringAt(handle.object, 24), name);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V125RequestMatchPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_18RequestMatchPlayerEEE(void* self, const char* name, std::int32_t playerType, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x88, &DestroyRequestMatchPlayer);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x88, &DestroyRequestMatchPlayer, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    ConstructMatchesString(MatchesStringAt(out->object, 56), out->libContext);
-    ConstructMatchesString(MatchesStringAt(out->object, 96), out->libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    ConstructMatchesString(MatchesStringAt(handle.object, 56), handle.libContext);
+    ConstructMatchesString(MatchesStringAt(handle.object, 96), handle.libContext);
+    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
     if (assigned < 0) return assigned;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(out->object) + 0x30) = playerType;
+    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = playerType;
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V125RequestTeamResultsFactory6createEPNS1_6Common10LibContextEPKciPNS5_12IntrusivePtrINS3_18RequestTeamResultsEEE(void* self, const char* name, std::int32_t rank, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x68, &DestroyMatchesModelString16AndVector72);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x68, &DestroyMatchesModelString16AndVector72, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
     if (assigned < 0) return assigned;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(out->object) + 0x30) = rank;
+    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = rank;
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V126AdditionalStatisticFactory6createEPNS1_6Common10LibContextEPKcS9_PNS5_12IntrusivePtrINS3_19AdditionalStatisticEEE(void* self, const char* name, const char* value, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x50, &DestroyMatchesModelStrings16And48);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x50, &DestroyMatchesModelStrings16And48, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    ConstructMatchesString(MatchesStringAt(out->object, 48), out->libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    ConstructMatchesString(MatchesStringAt(handle.object, 48), handle.libContext);
+    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
     if (assigned < 0) return assigned;
-    return AssignMatchesString(MatchesStringAt(out->object, 48), value);
+    return AssignMatchesString(MatchesStringAt(handle.object, 48), value);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V126RequestInGameRosterFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_19RequestInGameRosterEEE(void* self, IntrusivePtr* out) {
@@ -5397,35 +5660,39 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V126RequestInGameRosterFactory6create
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V126RequestMatchResultsFactory6createEPNS1_6Common10LibContextENS3_14ResultsVersionEPNS5_12IntrusivePtrINS3_19RequestMatchResultsEEE(void* self, std::int32_t version, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x40, &DestroyRequestMatchResults);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x40, &DestroyRequestMatchResults, &handle);
     if (created != 0) return created;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(out->object) + 0x10) = version;
+    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x10) = version;
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V127ReportResultsRequestFactory6createEPNS1_6Common10LibContextENS5_12IntrusivePtrINS3_19RequestMatchResultsEEEPNS8_INS3_20ReportResultsRequestEEE(void* self, const IntrusivePtr* results, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x50, &DestroyMatchesModelMembers24And48);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x50, &DestroyMatchesModelMembers24And48, &handle);
     if (created != 0) return created;
-    if (results == nullptr || results->object == nullptr) return ParameterBodyMissing;
-    CopyIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 24), results, ReferenceCountOffset);
+    if (results == nullptr || ReadGuestObject<IntrusivePtr>(results, __func__).object == nullptr) return ParameterBodyMissing;
+    CopyIntrusivePtr(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 24), results, ReferenceCountOffset);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V127RequestPlayerResultsFactory6createEPNS1_6Common10LibContextEPKciPNS5_12IntrusivePtrINS3_20RequestPlayerResultsEEE(void* self, const char* name, std::int32_t rank, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x48, &DestroyMatchesModelString16);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x48, &DestroyMatchesModelString16, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
     if (assigned < 0) return assigned;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(out->object) + 0x30) = rank;
+    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = rank;
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V127RequestTeamStatisticFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_20RequestTeamStatisticEEE(void* self, const char* name, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x70, &DestroyRequestTeamStatistic);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x70, &DestroyRequestTeamStatistic, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    return AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    return AssignMatchesString(MatchesStringAt(handle.object, 16), name);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V129RequestMatchStatisticsFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_22RequestMatchStatisticsEEE(void* self, IntrusivePtr* out) {
@@ -5433,21 +5700,23 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V129RequestMatchStatisticsFactory6cre
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V129RequestPlayerStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_22RequestPlayerStatisticEEE(void* self, const char* name, const IntrusivePtr* statistics, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x48, &DestroyMatchesModelString16AndVector48);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x48, &DestroyMatchesModelString16AndVector48, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
     if (assigned < 0) return assigned;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 48), statistics, out->libContext);
+    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 48), statistics, handle.libContext);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V130RequestTeamMemberResultFactory6createEPNS1_6Common10LibContextEPKcdPNS5_12IntrusivePtrINS3_23RequestTeamMemberResultEEE(void* self, const char* name, double score, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x38, &DestroyMatchesModelString16);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x38, &DestroyMatchesModelString16, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
     if (assigned < 0) return assigned;
-    *reinterpret_cast<double*>(static_cast<std::uint8_t*>(out->object) + 0x30) = score;
+    *reinterpret_cast<double*>(static_cast<std::uint8_t*>(handle.object) + 0x30) = score;
     return 0;
 }
 
@@ -5456,26 +5725,29 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V131RequestCompetitiveResultFactory6c
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchDetailRequestFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_24UpdateMatchDetailRequestEEE(void* self, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0xa8, &DestroyUpdateMatchDetailRequest);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0xa8, &DestroyUpdateMatchDetailRequest, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 24), out->libContext);
+    ConstructMatchesString(MatchesStringAt(handle.object, 24), handle.libContext);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchStatusRequestFactory6createEPNS1_6Common10LibContextENS3_12UpdateStatusEPNS5_12IntrusivePtrINS3_24UpdateMatchStatusRequestEEE(void* self, std::int32_t status, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x20, &DestroyMatchesModel);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x20, &DestroyMatchesModel, &handle);
     if (created != 0) return created;
-    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(out->object) + 0x18) = status;
+    *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(handle.object) + 0x18) = status;
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V133RequestTeamMemberStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_26RequestTeamMemberStatisticEEE(void* self, const char* name, const IntrusivePtr* statistics, IntrusivePtr* out) {
-    const int created = MatchesFactoryCreate(self, out, 0x48, &DestroyMatchesModelString16AndVector48);
+    IntrusivePtr handle{};
+    const int created = MatchesFactoryCreate(self, out, 0x48, &DestroyMatchesModelString16AndVector48, &handle);
     if (created != 0) return created;
-    ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
-    const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
+    ConstructMatchesString(MatchesStringAt(handle.object, 16), handle.libContext);
+    const int assigned = AssignMatchesString(MatchesStringAt(handle.object, 16), name);
     if (assigned < 0) return assigned;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 48), statistics, out->libContext);
+    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(handle.object) + 48), statistics, handle.libContext);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi10leaveMatchEiRKNS4_21ParameterToLeaveMatchERNS1_6Common11TransactionINS8_15DefaultResponseENS8_12IntrusivePtrINS8_18ResponseHeaderBaseEEEEE(void* self) {
@@ -5517,7 +5789,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch9ter
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatchC1Ev(void* self) {
-    *static_cast<MatchesParameter*>(self) = {};
+    const MatchesParameter empty{};
+    WriteGuestObject(self, empty, __func__);
     return 0;
 }
 
@@ -5535,7 +5808,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi21ParameterToLeaveMatch9te
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi21ParameterToLeaveMatchC1Ev(void* self) {
-    *static_cast<MatchesParameter*>(self) = {};
+    const MatchesParameter empty{};
+    WriteGuestObject(self, empty, __func__);
     return 0;
 }
 
@@ -5553,7 +5827,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi22ParameterToCreateMatch9t
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi22ParameterToCreateMatchC1Ev(void* self) {
-    *static_cast<MatchesParameter*>(self) = {};
+    const MatchesParameter empty{};
+    WriteGuestObject(self, empty, __func__);
     return 0;
 }
 
@@ -5571,7 +5846,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi24ParameterToReportResults
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi24ParameterToReportResultsC1Ev(void* self) {
-    *static_cast<MatchesParameter*>(self) = {};
+    const MatchesParameter empty{};
+    WriteGuestObject(self, empty, __func__);
     return 0;
 }
 
@@ -5605,7 +5881,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi25ParameterToGetMatchDetai
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi25ParameterToGetMatchDetailC1Ev(void* self) {
-    *static_cast<MatchesParameter*>(self) = {};
+    const MatchesParameter empty{};
+    WriteGuestObject(self, empty, __func__);
     return 0;
 }
 
@@ -5619,7 +5896,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi28ParameterToUpdateMatchDe
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi28ParameterToUpdateMatchDetailC1Ev(void* self) {
-    *static_cast<MatchesParameter*>(self) = {};
+    const MatchesParameter empty{};
+    WriteGuestObject(self, empty, __func__);
     return 0;
 }
 
@@ -5637,7 +5915,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi28ParameterToUpdateMatchSt
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi28ParameterToUpdateMatchStatusC1Ev(void* self) {
-    *static_cast<MatchesParameter*>(self) = {};
+    const MatchesParameter empty{};
+    WriteGuestObject(self, empty, __func__);
     return 0;
 }
 
@@ -5656,11 +5935,11 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi7Matches2V119CreateMatchResponse10get
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi7Matches2V119RequestInGameRoster10teamsIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x48) != 0;
+    return ReadGuestBoolField(self, 0x48, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi7Matches2V119RequestInGameRoster12playersIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x28) != 0;
+    return ReadGuestBoolField(self, 0x28, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi7Matches2V122GetMatchDetailResponse10getMatchIdEv(const void* self) {
@@ -5676,16 +5955,16 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi7Matches2V122GetMatchDetailResponse13
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi7Matches2V122GetMatchDetailResponse15customDataIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x158) != 0;
+    return ReadGuestBoolField(self, 0x158, __func__);
 }
 
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku10priceIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0xd8) != 0;
+    return ReadGuestBoolField(self, 0xd8, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku8getPriceEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0xd4);
+    return ReadGuestField<std::uint32_t>(self, 0xd4, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku15getDisplayPriceEv(const void* self) {
@@ -5697,7 +5976,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToG
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku18originalPriceIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x108) != 0;
+    return ReadGuestBoolField(self, 0x108, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V57Product14getDescriptionEv(const void* self) {
@@ -5717,11 +5996,11 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V57Product14getDispla
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku16getOriginalPriceEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x104);
+    return ReadGuestField<std::uint32_t>(self, 0x104, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku25displayOriginalPriceIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x130) != 0;
+    return ReadGuestBoolField(self, 0x130, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku8getLabelEv(const void* self) {
@@ -5733,7 +6012,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToG
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V57Product16releaseDateIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0xa0) != 0;
+    return ReadGuestBoolField(self, 0xa0, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToGetContainer15setcontainerIdsEPKc(void* self, const char* containerIds) {
@@ -5745,7 +6024,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi13InGameCatalog2V512ContainerApi23ParameterToG
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V53Sku17displayPriceIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x100) != 0;
+    return ReadGuestBoolField(self, 0x100, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi13InGameCatalog2V57Product5getIdEv(const void* self) {
@@ -5785,11 +6064,11 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_13In
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V57ProductEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_13InGameCatalog2V53SkuEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_13InGameCatalog2V53SkuEEEED2Ev(void* self) {
@@ -5802,11 +6081,11 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_13InGa
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_13InGameCatalog2V59ContainerEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_13InGameCatalog2V53SkuEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V59ContainerEEEEEEC1ERKSA_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -5832,7 +6111,7 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_13InGa
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13InGameCatalog2V53SkuEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_13InGameCatalog2V53SkuEEEEppEv(void* self) {
@@ -5848,12 +6127,14 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_13
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_6StringEEppEv(CommonIterator* self) {
-    self->element = static_cast<CommonString*>(self->element) + 1;
+    auto iterator = ReadGuestObject<CommonIterator>(self, __func__);
+    iterator.element = static_cast<CommonString*>(iterator.element) + 1;
+    WriteGuestObject(self, iterator, __func__);
     return self;
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorImEEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common13ConstIteratorINS2_6StringEED2Ev(void* self) {
@@ -5866,11 +6147,11 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8copyFromERKS5_(vo
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorImEEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_6StringEEneERKS5_(const CommonIterator* self, const CommonIterator* other) {
-    return self->element != other->element;
+    return ReadGuestObject<CommonIterator>(self, __func__).element != ReadGuestObject<CommonIterator>(other, __func__).element;
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE11hasResponseEv() {
@@ -5878,7 +6159,7 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE3endEv(CommonIterator* iterator, const IntrusivePtr* self) {
@@ -5886,7 +6167,13 @@ CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE3endEv
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringeqEPKc(const CommonString* self, const char* other) {
-    return other != nullptr && std::strcmp(self->buffer != nullptr ? self->buffer : "", other) == 0;
+    const auto current = ReadGuestObject<CommonString>(self, __func__);
+    if (other == nullptr) return 0;
+    std::string lhs{};
+    if (current.buffer != nullptr && !CopyGuestCString(current.buffer, lhs, __func__)) return 0;
+    std::string rhs{};
+    if (!CopyGuestCString(other, rhs, __func__)) return 0;
+    return lhs == rhs ? 1 : 0;
 }
 
 std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE5getIdEv() {
@@ -5903,11 +6190,11 @@ CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE5begin
 
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_6StringEEdeEv(const CommonIterator* self) {
-    return static_cast<CommonString*>(self->element);
+    return static_cast<CommonString*>(ReadGuestObject<CommonIterator>(self, __func__).element);
 }
 
 // --------------------------------------------------------------------------
@@ -5917,7 +6204,7 @@ CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_6StringEEdeEv(
 // --------------------------------------------------------------------------
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V112BasicProfile19personalDetailIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x40) != 0;
+    return ReadGuestBoolField(self, 0x40, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V115BasicProfileApi28ParameterToGetPublicProfiles9terminateEv() {
@@ -5925,17 +6212,9 @@ int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V115BasicProfileApi28ParameterTo
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V112BasicProfileC1EPNS1_6Common10LibContextE(void* self, void* context) {
-    auto* object = static_cast<std::uint8_t*>(self);
-    *reinterpret_cast<std::uint32_t*>(object) = 0;
-    *reinterpret_cast<void**>(object + 8) = context;
-    std::memset(object + 0x10, 0, 0x38);
-    InitHostString(object + 0x48, context);
-    object[0x68] = 0;
-    std::memset(object + 0x70, 0, 0x40);
-    *reinterpret_cast<std::uint64_t*>(object + 0xb0) = 0;
-    object[0xb8] = 0;
-    *reinterpret_cast<std::uint32_t*>(object + 0xbc) = 0;
-    object[0xc0] = 0;
+    ZeroGuestBytes(self, 0xc1, __func__);
+    WriteGuestField<void*>(self, 0x08, context, __func__);
+    InitHostString(GuestOffsetMutable(self, 0x48, sizeof(CommonString), __func__), context);
     return 0;
 }
 
@@ -5952,7 +6231,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V124G
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V115BasicProfileApi28ParameterToGetPublicProfiles10initializeEPNS1_6Common10LibContextEPKc() {
@@ -5965,11 +6244,11 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V112BasicProfile25isOfficiallyVerifiedIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0xaa) != 0;
+    return ReadGuestBoolField(self, 0xaa, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V113BasicPresence14accountIdIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x18) != 0;
+    return ReadGuestBoolField(self, 0x18, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V112BasicProfileEEEEEED1Ev(IntrusivePtr* self) {
@@ -5977,20 +6256,13 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V113BasicPresence12setAccountIdERKm(void* self, const std::uint64_t* accountId) {
-    auto* object = static_cast<std::uint8_t*>(self);
-    *reinterpret_cast<std::uint64_t*>(object + 0x10) = *accountId;
-    object[0x18] = 1;
+    GuestSetScalarAndFlag<std::uint64_t>(self, 0x10, 0x18, accountId, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V113BasicPresenceC1EPNS1_6Common10LibContextE(void* self, void* context) {
-    auto* object = static_cast<std::uint8_t*>(self);
-    *reinterpret_cast<std::uint32_t*>(object) = 0;
-    *reinterpret_cast<void**>(object + 8) = context;
-    *reinterpret_cast<std::uint64_t*>(object + 0x10) = 0;
-    object[0x18] = 0;
-    *reinterpret_cast<std::uint32_t*>(object + 0x1c) = 0;
-    std::memset(object + 0x1f, 0, 4);
+    ZeroGuestBytes(self, 0x23, __func__);
+    WriteGuestField<void*>(self, 0x08, context, __func__);
     return 0;
 }
 
@@ -6011,14 +6283,12 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V113BasicPresence12setInContextERKb(void* self, const bool* inContext) {
-    auto* object = static_cast<std::uint8_t*>(self);
-    object[0x21] = *inContext ? 1 : 0;
-    object[0x22] = 1;
+    GuestSetBoolAndFlag(self, 0x21, 0x22, inContext, __func__);
     return 0;
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V112BasicProfileEEEEEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEE11hasResponseEv() {
@@ -6042,10 +6312,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V118G
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V112BasicProfile11setOnlineIdERK13SceNpOnlineId(void* self, const void* onlineId) {
-    auto* object = static_cast<std::uint8_t*>(self);
-    std::memcpy(object + 0x10, onlineId, 0x10);
-    *reinterpret_cast<std::uint32_t*>(object + 0x20) = *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(onlineId) + 0x10);
-    object[0x24] = 1;
+    std::array<std::uint8_t, 0x14> id{};
+    GuestCopyInChecked(id.data(), onlineId, id.size(), __func__);
+    GuestRequireWritable(self, 0x25, __func__);
+    GuestCopyOutChecked(GuestOffsetMutable(self, 0x10, id.size(), __func__), id.data(), id.size(), __func__);
+    WriteGuestField<std::uint8_t>(self, 0x24, 1, __func__);
     return 0;
 }
 
@@ -6054,7 +6325,7 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V113BasicPresenceEEEEEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V113BasicPresenceEED1Ev(IntrusivePtr* self) {
@@ -6066,7 +6337,7 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V112BasicProfile17getPersonal
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1ERKSB_(void* self) {
@@ -6075,13 +6346,13 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_30
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V112BasicProfileEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V112BasicProfile11getOnlineIdEv(void* out, const void* self) {
-    std::memcpy(out, static_cast<const std::uint8_t*>(self) + 0x10, 0x10);
-    *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(out) + 0x10) =
-        *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x20);
+    std::array<std::uint8_t, 0x14> id{};
+    GuestCopyInChecked(id.data(), GuestOffsetConst(self, 0x10, id.size(), __func__), id.size(), __func__);
+    GuestCopyOutChecked(out, id.data(), id.size(), __func__);
     return out;
 }
 
@@ -6098,11 +6369,11 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V114PersonalDetail14get
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V112BasicProfile13onlineIdIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x24) != 0;
+    return ReadGuestBoolField(self, 0x24, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V113BasicPresence14inContextIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x22) != 0;
+    return ReadGuestBoolField(self, 0x22, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE11hasResponseEv() {
@@ -6110,7 +6381,7 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V114PersonalDetailEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEC1ERKS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -6139,15 +6410,15 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V113B
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V112BasicProfile23getIsOfficiallyVerifiedEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0xa9) != 0;
+    return ReadGuestBoolField(self, 0xa9, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V112BasicProfileEEEEEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERS8_() {
@@ -6159,11 +6430,11 @@ int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V115BasicProfileApi17getPublicPr
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V113BasicPresenceEEEEEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V112BasicProfileEEEEEEaSERKSA_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -6175,7 +6446,7 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEED1Ev(IntrusivePtr* self) {
@@ -6215,18 +6486,16 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V112BasicProfile23setIsOfficiallyVerifiedERKb(void* self, const bool* verified) {
-    auto* object = static_cast<std::uint8_t*>(self);
-    object[0xa9] = *verified ? 1 : 0;
-    object[0xaa] = 1;
+    GuestSetBoolAndFlag(self, 0xa9, 0xaa, verified, __func__);
     return 0;
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V113BasicPresence17onlineStatusIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x20) != 0;
+    return ReadGuestBoolField(self, 0x20, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V115BasicProfileApi28ParameterToGetPublicProfilesD1Ev() {
@@ -6250,7 +6519,7 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V113BasicPresenceD1Ev(void* se
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -6276,7 +6545,7 @@ std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12Intru
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V112BasicProfileEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V19BlocksApi27ParameterToGetBlockingUsers9setoffsetEi() {
@@ -6288,9 +6557,7 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11User
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V113BasicPresence15setOnlineStatusERKNS3_12OnlineStatusE(void* self, const std::uint32_t* status) {
-    auto* object = static_cast<std::uint8_t*>(self);
-    *reinterpret_cast<std::uint32_t*>(object + 0x1c) = *status;
-    object[0x20] = 1;
+    GuestSetScalarAndFlag<std::uint32_t>(self, 0x1c, 0x20, status, __func__);
     return 0;
 }
 
@@ -6299,14 +6566,13 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11UserProfile2V112BasicProfileEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEEaSERKSB_(void* self, const void* source) {
-    auto* dst = static_cast<std::uint64_t*>(self);
-    const auto* src = static_cast<const std::uint64_t*>(source);
-    dst[0] = src[0];
-    dst[1] = src[1];
+    std::array<std::uint64_t, 2> state{};
+    GuestCopyInChecked(state.data(), source, sizeof(state), __func__);
+    GuestCopyOutChecked(self, state.data(), sizeof(state), __func__);
     return self;
 }
 
@@ -6540,7 +6806,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -6554,7 +6820,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -6580,7 +6846,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -6594,7 +6860,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -6616,7 +6882,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -6638,7 +6904,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_7M
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_7Matches2V119CreateMatchResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -6679,7 +6945,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6V
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2_12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -6693,7 +6959,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V121PlayerForTicketCreateEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V121PlayerForTicketCreateEED1Ev(IntrusivePtr* self) {
@@ -6705,7 +6971,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V123S
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V123SubmitTicketRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V123SubmitTicketRequestBodyEED1Ev(IntrusivePtr* self) {
@@ -6713,7 +6979,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V123S
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V19AttributeEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V19AttributeEED1Ev(IntrusivePtr* self) {
@@ -6729,7 +6995,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V118RequestGameSessionEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V118RequestGameSessionEED1Ev(IntrusivePtr* self) {
@@ -6741,7 +7007,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V122GameSessionPushContextEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V122GameSessionPushContextEED1Ev(IntrusivePtr* self) {
@@ -6753,7 +7019,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V124RequestGameSessionPlayerEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V124RequestGameSessionPlayerEED1Ev(IntrusivePtr* self) {
@@ -6765,7 +7031,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V127PostGameSessionsRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V127PostGameSessionsRequestBodyEED1Ev(IntrusivePtr* self) {
@@ -6773,7 +7039,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V128RequestJoinGameSessionPlayerEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V128RequestJoinGameSessionPlayerEED1Ev(IntrusivePtr* self) {
@@ -6785,7 +7051,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V130RequestGameSessionMemberPlayerEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V130RequestGameSessionMemberPlayerEED1Ev(IntrusivePtr* self) {
@@ -6797,7 +7063,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V137PatchGameSessionsSessionIdRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V137PatchGameSessionsSessionIdRequestBodyEED1Ev(IntrusivePtr* self) {
@@ -6809,7 +7075,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V149PostGameSessionsSessionIdMemberPlayersRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V149PostGameSessionsSessionIdMemberPlayersRequestBodyEED1Ev(IntrusivePtr* self) {
@@ -6817,7 +7083,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEED1Ev(IntrusivePtr* self) {
@@ -6829,7 +7095,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V122SetDataInfoRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V122SetDataInfoRequestBodyEED1Ev(IntrusivePtr* self) {
@@ -6837,7 +7103,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi25UploadDataResponseHeadersEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi25UploadDataResponseHeadersEED1Ev(IntrusivePtr* self) {
@@ -6845,7 +7111,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V111AddedPlayerEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V111AddedPlayerEED1Ev(IntrusivePtr* self) {
@@ -6853,7 +7119,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V111AddedP
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V113RemovedPlayerEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V113RemovedPlayerEED1Ev(IntrusivePtr* self) {
@@ -6861,7 +7127,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V113Remove
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V113RequestMemberEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V113RequestMemberEED1Ev(IntrusivePtr* self) {
@@ -6873,7 +7139,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116JoinMa
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116JoinMatchRequestEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116JoinMatchRequestEED1Ev(IntrusivePtr* self) {
@@ -6881,7 +7147,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116JoinMa
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116RequestMatchTeamEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116RequestMatchTeamEED1Ev(IntrusivePtr* self) {
@@ -6893,7 +7159,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V117LeaveM
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V117LeaveMatchRequestEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V117LeaveMatchRequestEED1Ev(IntrusivePtr* self) {
@@ -6905,7 +7171,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118Create
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118CreateMatchRequestEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118CreateMatchRequestEED1Ev(IntrusivePtr* self) {
@@ -6913,7 +7179,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118Create
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118RequestMatchPlayerEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118RequestMatchPlayerEED1Ev(IntrusivePtr* self) {
@@ -6921,7 +7187,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118RequestTeamResultsEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118RequestTeamResultsEED1Ev(IntrusivePtr* self) {
@@ -6929,7 +7195,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119AdditionalStatisticEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119AdditionalStatisticEED1Ev(IntrusivePtr* self) {
@@ -6937,7 +7203,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119Additi
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119CreateMatchResponseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119CreateMatchResponseEED1Ev(IntrusivePtr* self) {
@@ -6945,7 +7211,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119Create
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119RequestInGameRosterEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119RequestInGameRosterEED1Ev(IntrusivePtr* self) {
@@ -6957,7 +7223,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119RequestMatchResultsEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119RequestMatchResultsEED1Ev(IntrusivePtr* self) {
@@ -6969,7 +7235,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120Report
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120ReportResultsRequestEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120ReportResultsRequestEED1Ev(IntrusivePtr* self) {
@@ -6977,7 +7243,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120Report
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120RequestPlayerResultsEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120RequestPlayerResultsEED1Ev(IntrusivePtr* self) {
@@ -6985,7 +7251,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120RequestTeamStatisticEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120RequestTeamStatisticEED1Ev(IntrusivePtr* self) {
@@ -6993,7 +7259,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122GetMatchDetailResponseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122GetMatchDetailResponseEED1Ev(IntrusivePtr* self) {
@@ -7001,7 +7267,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122GetMat
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122RequestMatchStatisticsEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122RequestMatchStatisticsEED1Ev(IntrusivePtr* self) {
@@ -7009,7 +7275,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122RequestPlayerStatisticEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122RequestPlayerStatisticEED1Ev(IntrusivePtr* self) {
@@ -7017,7 +7283,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V123RequestTeamMemberResultEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V123RequestTeamMemberResultEED1Ev(IntrusivePtr* self) {
@@ -7025,7 +7291,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V123Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124RequestCompetitiveResultEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124RequestCompetitiveResultEED1Ev(IntrusivePtr* self) {
@@ -7033,13 +7299,18 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchDetailRequestEE5resetEPS6_(IntrusivePtr* self, void* object) {
-    if (self->object == object) return;
-    void* libContext = self->libContext;
+    const auto current = ReadGuestObject<IntrusivePtr>(self, __func__);
+    if (current.object == object) return;
+    GuestRequireWritable(self, sizeof(IntrusivePtr), __func__);
+    void* libContext = current.libContext;
+    if (object != nullptr) GuestAtomicAddRef(object, ReferenceCountOffset, __func__);
+    auto rollback = MakeRollback([object] {
+        if (object != nullptr) GuestAtomicSubRef(object, ReferenceCountOffset, __func__);
+    });
     ReleaseIntrusivePtr(self, ReferenceCountOffset, __func__);
-    self->object = object;
-    self->deleter = nullptr;
-    self->libContext = libContext;
-    if (object != nullptr) ReferenceCount(object, ReferenceCountOffset).fetch_add(1);
+    const IntrusivePtr updated{object, nullptr, libContext};
+    WriteGuestObject(self, updated, __func__);
+    rollback.Dismiss();
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchDetailRequestEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -7047,7 +7318,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124Update
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchDetailRequestEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchDetailRequestEED1Ev(IntrusivePtr* self) {
@@ -7055,13 +7326,18 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124Update
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchStatusRequestEE5resetEPS6_(IntrusivePtr* self, void* object) {
-    if (self->object == object) return;
-    void* libContext = self->libContext;
+    const auto current = ReadGuestObject<IntrusivePtr>(self, __func__);
+    if (current.object == object) return;
+    GuestRequireWritable(self, sizeof(IntrusivePtr), __func__);
+    void* libContext = current.libContext;
+    if (object != nullptr) GuestAtomicAddRef(object, ReferenceCountOffset, __func__);
+    auto rollback = MakeRollback([object] {
+        if (object != nullptr) GuestAtomicSubRef(object, ReferenceCountOffset, __func__);
+    });
     ReleaseIntrusivePtr(self, ReferenceCountOffset, __func__);
-    self->object = object;
-    self->deleter = nullptr;
-    self->libContext = libContext;
-    if (object != nullptr) ReferenceCount(object, ReferenceCountOffset).fetch_add(1);
+    const IntrusivePtr updated{object, nullptr, libContext};
+    WriteGuestObject(self, updated, __func__);
+    rollback.Dismiss();
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchStatusRequestEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -7069,7 +7345,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124Update
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchStatusRequestEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchStatusRequestEED1Ev(IntrusivePtr* self) {
@@ -7077,7 +7353,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124Update
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V126RequestTeamMemberStatisticEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V126RequestTeamMemberStatisticEED1Ev(IntrusivePtr* self) {
@@ -7237,9 +7513,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchm
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchmaking2V121PlayerForTicketCreateEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchmaking2V121PlayerForTicketCreateEEEED1Ev(IntrusivePtr* self) {
@@ -7251,9 +7525,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchm
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchmaking2V19AttributeEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchmaking2V19AttributeEEEED1Ev(IntrusivePtr* self) {
@@ -7273,9 +7545,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sessio
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V118RequestGameSessionEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V118RequestGameSessionEEEED1Ev(IntrusivePtr* self) {
@@ -7291,9 +7561,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sessio
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V122GameSessionPushContextEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V122GameSessionPushContextEEEED1Ev(IntrusivePtr* self) {
@@ -7305,9 +7573,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sessio
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V124RequestGameSessionPlayerEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V124RequestGameSessionPlayerEEEED1Ev(IntrusivePtr* self) {
@@ -7319,9 +7585,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sessio
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V128RequestJoinGameSessionPlayerEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V128RequestJoinGameSessionPlayerEEEED1Ev(IntrusivePtr* self) {
@@ -7333,9 +7597,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V111AddedPlayerEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V111AddedPlayerEEEED1Ev(IntrusivePtr* self) {
@@ -7347,9 +7609,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V113RemovedPlayerEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V113RemovedPlayerEEEED1Ev(IntrusivePtr* self) {
@@ -7361,9 +7621,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V113RequestMemberEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V113RequestMemberEEEED1Ev(IntrusivePtr* self) {
@@ -7375,9 +7633,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V116RequestMatchTeamEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V116RequestMatchTeamEEEED1Ev(IntrusivePtr* self) {
@@ -7389,9 +7645,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V118RequestMatchPlayerEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V118RequestMatchPlayerEEEED1Ev(IntrusivePtr* self) {
@@ -7403,9 +7657,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V118RequestTeamResultsEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V118RequestTeamResultsEEEED1Ev(IntrusivePtr* self) {
@@ -7417,9 +7669,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V119AdditionalStatisticEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V119AdditionalStatisticEEEED1Ev(IntrusivePtr* self) {
@@ -7431,9 +7681,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V120RequestPlayerResultsEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V120RequestPlayerResultsEEEED1Ev(IntrusivePtr* self) {
@@ -7445,9 +7693,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V120RequestTeamStatisticEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V120RequestTeamStatisticEEEED1Ev(IntrusivePtr* self) {
@@ -7459,9 +7705,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V122RequestPlayerStatisticEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V122RequestPlayerStatisticEEEED1Ev(IntrusivePtr* self) {
@@ -7473,9 +7717,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V123RequestTeamMemberResultEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V123RequestTeamMemberResultEEEED1Ev(IntrusivePtr* self) {
@@ -7487,9 +7729,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V126RequestTeamMemberStatisticEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V126RequestTeamMemberStatisticEEEED1Ev(IntrusivePtr* self) {
@@ -7600,15 +7840,15 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V114PersonalDetail13get
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V114PersonalDetail13lastNameIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x80) != 0;
+    return ReadGuestBoolField(self, 0x80, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V114PersonalDetail14firstNameIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x30) != 0;
+    return ReadGuestBoolField(self, 0x30, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V114PersonalDetail15middleNameIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x58) != 0;
+    return ReadGuestBoolField(self, 0x58, __func__);
 }
 
 
@@ -7632,7 +7872,7 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V114Representative11getOnl
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V114Representative12getAccountIdEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead14getCustomData1Ev(const void* self) {
@@ -7648,15 +7888,15 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead14ge
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead16customData1IsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0xe8) != 0;
+    return ReadGuestBoolField(self, 0xe8, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead16customData2IsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x108) != 0;
+    return ReadGuestBoolField(self, 0x108, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead16matchmakingIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x128) != 0;
+    return ReadGuestBoolField(self, 0x128, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead17getRepresentativeEv(void* out, void* self) {
@@ -7664,7 +7904,7 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead17ge
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead19representativeIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0xc8) != 0;
+    return ReadGuestBoolField(self, 0xc8, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118LeaderWithOnlineId11getOnlineIdEv(void* out, const void* self) {
@@ -7676,7 +7916,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118MatchmakingForRe
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead11leaderIsSetEv(const void* self) {
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<const std::uint8_t*>(self) + 0x110) != 0;
+    return ReadGuestBoolField(self, 0x110, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERS8_() {
@@ -7684,163 +7924,163 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V121PlayerForTicketCreateEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V123SubmitTicketRequestBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V19RecordApi26RecordScoreResponseHeadersEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V111GameSessionEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V114RepresentativeEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V118GameSessionForReadEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V118GameSessionForReadEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V118GameSessionForReadEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V118MatchmakingForReadEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V118RequestGameSessionEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V120PlayerSessionForReadEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V120PlayerSessionForReadEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V122GameSessionPushContextEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V124PlayerSessionPushContextEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V124RequestGameSessionPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V128RequestJoinGameSessionPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V137PatchGameSessionsSessionIdRequestBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi25UploadDataResponseHeadersEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V111AddedPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V113RemovedPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116JoinMatchRequestEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V116RequestMatchTeamEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V117LeaveMatchRequestEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118CreateMatchRequestEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118RequestMatchPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V118RequestTeamResultsEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119CreateMatchResponseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119RequestInGameRosterEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V119RequestMatchResultsEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120ReportResultsRequestEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120RequestPlayerResultsEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V120RequestTeamStatisticEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122GetMatchDetailResponseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V122RequestMatchStatisticsEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124RequestCompetitiveResultEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchDetailRequestEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchStatusRequestEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 
@@ -7866,39 +8106,51 @@ static_assert(sizeof(RankingParameterState) == 0x30 && offsetof(RankingParameter
 static int CreateRankingModel(const std::uint64_t* context, IntrusivePtr* out, std::size_t size,
                               void (APS5_VABI* destroy)(void*)) {
     if (!context || !out) return ParameterInvalidArgument;
-    if (!*context) return ParameterOutOfMemory;
+    if (!ReadGuestObject<std::uint64_t>(context, __func__)) return ParameterOutOfMemory;
     return MatchesFactoryCreate(context, out, size, destroy);
 }
 
 static void ConstructRankingVector(RankingUserVector* vector, const void* context) {
-    *vector = {};
-    vector->begin = vector->capacityEnd = vector->end = &vector->inlineElement;
-    vector->context = context;
+    GuestRequireWritable(vector, sizeof(RankingUserVector), __func__);
+    RankingUserVector value{};
+    value.begin = value.capacityEnd = value.end = reinterpret_cast<IntrusivePtr*>(
+        GuestOffsetMutable(vector, offsetof(RankingUserVector, inlineElement), sizeof(IntrusivePtr), __func__));
+    value.context = context;
+    WriteGuestObject(vector, value, __func__);
 }
 
 static void DestroyRankingVector(RankingUserVector* vector) {
-    for (auto* element = vector->begin; element != vector->end; ++element)
+    auto state = ReadGuestObject<RankingUserVector>(vector, __func__);
+    auto* inlineSlot = reinterpret_cast<IntrusivePtr*>(
+        GuestOffsetMutable(vector, offsetof(RankingUserVector, inlineElement), sizeof(IntrusivePtr), __func__));
+    for (auto* element = state.begin; element != state.end; ++element)
         ReleaseIntrusivePtr(element, ReferenceCountOffset, __func__);
-    if (vector->begin != &vector->inlineElement) std::free(vector->begin);
+    if (state.begin != inlineSlot) std::free(state.begin);
 }
 
 static bool ReserveRankingUsers(RankingUserVector* vector, std::size_t capacity) {
     if (capacity > static_cast<std::size_t>(PTRDIFF_MAX) / sizeof(IntrusivePtr)) return false;
-    const auto size = vector->end - vector->begin;
-    void* heap = vector->begin == &vector->inlineElement ? nullptr : vector->begin;
+    auto state = ReadGuestObject<RankingUserVector>(vector, __func__);
+    GuestRequireWritable(vector, sizeof(RankingUserVector), __func__);
+    auto* inlineSlot = reinterpret_cast<IntrusivePtr*>(
+        GuestOffsetMutable(vector, offsetof(RankingUserVector, inlineElement), sizeof(IntrusivePtr), __func__));
+    const auto size = state.end - state.begin;
+    void* heap = state.begin == inlineSlot ? nullptr : state.begin;
     auto* data = static_cast<IntrusivePtr*>(std::realloc(heap, capacity * sizeof(IntrusivePtr)));
     if (!data) return false;
-    vector->begin = data;
-    vector->end = data + size;
-    vector->capacityEnd = data + capacity;
+    state.begin = data;
+    state.end = data + size;
+    state.capacityEnd = data + capacity;
+    WriteGuestObject(vector, state, __func__);
     return true;
 }
 
 static void ReleaseRankingUsers(IntrusivePtr* member) {
-    auto* vector = static_cast<RankingUserVector*>(member->object);
-    if (!vector || std::atomic_ref(vector->references).fetch_sub(1) != 1) return;
-    if (member->deleter) {
-        member->deleter(vector);
+    const auto handle = ReadGuestObject<IntrusivePtr>(member, __func__);
+    auto* vector = static_cast<RankingUserVector*>(handle.object);
+    if (!vector || GuestAtomicSubRef(vector, offsetof(RankingUserVector, references), __func__) != 1) return;
+    if (handle.deleter) {
+        handle.deleter(vector);
     } else {
         DestroyRankingVector(vector);
         std::free(vector);
@@ -7913,11 +8165,8 @@ static void APS5_VABI DestroyRankingRequest(void* object) {
 }
 
 static int SetRankingInteger(void* self, std::size_t offset, const int* input) {
-    int value;
-    std::memcpy(&value, input, sizeof(value));
-    auto* data = static_cast<std::uint8_t*>(self);
-    std::memcpy(data + offset, &value, sizeof(value));
-    data[offset + sizeof(value)] = 1;
+    const int value = ReadGuestObject<int>(input, __func__);
+    GuestSetScalarAndFlag(self, offset, offset + sizeof(value), input, __func__);
     return value;
 }
 
@@ -7926,11 +8175,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V111UserFactory6createEPNS1_6Co
 }
 
 std::uint64_t APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V14User12setAccountIdERKm(void* self, const std::uint64_t* input) {
-    std::uint64_t value;
-    std::memcpy(&value, input, sizeof(value));
-    auto* data = static_cast<std::uint8_t*>(self);
-    std::memcpy(data + 0x10, &value, sizeof(value));
-    data[0x18] = 1;
+    const auto value = ReadGuestObject<std::uint64_t>(input, __func__);
+    GuestSetScalarAndFlag<std::uint64_t>(self, 0x10, 0x18, input, __func__);
     return value;
 }
 
@@ -7964,12 +8210,17 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_12Leade
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_12Leaderboards2V14UserEEEE8pushBackERKS8_(void* self, const IntrusivePtr* input) {
     auto* vector = static_cast<RankingUserVector*>(self);
-    const IntrusivePtr value = *input;
-    if (vector->end == vector->capacityEnd) {
-        const auto size = static_cast<std::size_t>(vector->end - vector->begin);
+    auto state = ReadGuestObject<RankingUserVector>(vector, __func__);
+    GuestRequireWritable(vector, sizeof(RankingUserVector), __func__);
+    const auto value = ReadGuestObject<IntrusivePtr>(input, __func__);
+    if (state.end == state.capacityEnd) {
+        const auto size = static_cast<std::size_t>(state.end - state.begin);
         if (!ReserveRankingUsers(vector, size ? 2 * size : 8)) return ParameterOutOfMemory;
+        state = ReadGuestObject<RankingUserVector>(vector, __func__);
     }
-    CopyIntrusivePtr(vector->end++, &value, ReferenceCountOffset);
+    CopyIntrusivePtr(state.end, &value, ReferenceCountOffset);
+    state.end += 1;
+    WriteGuestObject(vector, state, __func__);
     return 0;
 }
 
@@ -7978,76 +8229,90 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_12Leade
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V121GetRankingRequestBody8setUsersERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_4UserEEEEE(void* self, const void* users) {
-    auto* data = static_cast<std::uint8_t*>(self);
-    void* context = *reinterpret_cast<void**>(data + 8);
-    const auto* source = static_cast<const RankingUserVector*>(users);
+    void* context = ReadGuestField<void*>(self, 0x08, __func__);
+    const auto source = ReadGuestObject<RankingUserVector>(users, __func__);
+    auto* member = reinterpret_cast<IntrusivePtr*>(GuestOffsetMutable(self, 0x60, sizeof(IntrusivePtr), __func__));
+    const auto previous = ReadGuestObject<IntrusivePtr>(member, __func__);
+    GuestRequireWritable(self, 0x79, __func__);
+    const auto count = static_cast<std::size_t>(source.end - source.begin);
+    if (count > static_cast<std::size_t>(PTRDIFF_MAX) / sizeof(IntrusivePtr)) return ParameterOutOfMemory;
+    if (count != 0) GuestRequireReadable(source.begin, count * sizeof(IntrusivePtr), __func__);
     auto* copy = static_cast<RankingUserVector*>(std::malloc(sizeof(RankingUserVector)));
     if (!copy) return ParameterOutOfMemory;
     ConstructRankingVector(copy, context);
-    const auto count = static_cast<std::size_t>(source->end - source->begin);
-    if (!ReserveRankingUsers(copy, count < 4 ? 8 : 2 * count)) {
+    auto rollback = MakeRollback([copy] {
+        DestroyRankingVector(copy);
         std::free(copy);
-        return ParameterOutOfMemory;
+    });
+    if (!ReserveRankingUsers(copy, count < 4 ? 8 : 2 * count)) return ParameterOutOfMemory;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto item = ReadGuestObject<IntrusivePtr>(source.begin + i, __func__);
+        CopyIntrusivePtr(copy->end++, &item, ReferenceCountOffset);
     }
-    for (auto* item = source->begin; item != source->end; ++item)
-        CopyIntrusivePtr(copy->end++, item, ReferenceCountOffset);
     copy->references = 1;
-    auto* member = reinterpret_cast<IntrusivePtr*>(data + 0x60);
-    IntrusivePtr previous = *member;
-    *member = {copy, nullptr, context};
-    data[0x78] = 1;
-    ReleaseRankingUsers(&previous);
+    const IntrusivePtr updated{copy, nullptr, context};
+    WriteGuestObject(member, updated, __func__);
+    WriteGuestField<std::uint8_t>(self, 0x78, 1, __func__);
+    rollback.Dismiss();
+    IntrusivePtr prevCopy = previous;
+    ReleaseRankingUsers(&prevCopy);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V17ViewApi21ParameterToGetRanking10initializeEPNS1_6Common10LibContextEi(void* self, const std::uint64_t* context, int boardId) {
     if (!context) return ParameterInvalidArgument;
-    if (!*context) return ParameterNotInitialized;
-    auto* parameter = static_cast<ParameterObject*>(self);
-    if (parameter->implementation) return ParameterAlreadyInitialized;
+    if (ReadGuestObject<std::uint64_t>(context, __func__) == 0) return ParameterNotInitialized;
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    if (parameter.implementation) return ParameterAlreadyInitialized;
+    GuestRequireWritable(self, sizeof(ParameterObject), __func__);
     auto* state = static_cast<RankingParameterState*>(AllocateParameterImplementation(sizeof(RankingParameterState)));
     if (!state) return ParameterOutOfMemory;
+    auto rollback = MakeRollback([state] { std::free(state); });
     state->boardId = boardId;
     state->context = context;
-    parameter->implementation = state;
+    parameter.implementation = state;
+    WriteGuestObject(self, parameter, __func__);
+    rollback.Dismiss();
     return 0;
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V17ViewApi21ParameterToGetRanking24setgetRankingRequestBodyENS1_6Common12IntrusivePtrINS3_21GetRankingRequestBodyEEE(void* self, const IntrusivePtr* body) {
-    auto* state = static_cast<RankingParameterState*>(const_cast<void*>(static_cast<ParameterObject*>(self)->implementation));
+    auto* state = static_cast<RankingParameterState*>(const_cast<void*>(ReadGuestObject<ParameterObject>(self, __func__).implementation));
     if (!state) return;
     AssignIntrusivePtr(&state->body, body, ReferenceCountOffset, __func__);
     state->hasBody = 1;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V17ViewApi21ParameterToGetRanking9terminateEv(void* self) {
-    auto* parameter = static_cast<ParameterObject*>(self);
-    auto* state = static_cast<RankingParameterState*>(const_cast<void*>(parameter->implementation));
+    auto parameter = ReadGuestObject<ParameterObject>(self, __func__);
+    auto* state = static_cast<RankingParameterState*>(const_cast<void*>(parameter.implementation));
     if (!state) return ParameterTerminatedUninitialized;
+    GuestRequireWritable(self, sizeof(ParameterObject), __func__);
     ReleaseIntrusivePtr(&state->body, ReferenceCountOffset, __func__);
     std::free(state);
-    parameter->implementation = nullptr;
+    parameter.implementation = nullptr;
+    WriteGuestObject(self, parameter, __func__);
     return 0;
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_12Leaderboards2V15EntryEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V111GameSessionEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V118GameSessionForReadEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V118GameSessionForReadEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V120PlayerSessionForReadEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
@@ -8150,7 +8415,8 @@ std::size_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1
 
 
 const char* APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String5c_strEv(const CommonString* self) {
-    return self->buffer != nullptr ? self->buffer : "";
+    const auto current = ReadGuestObject<CommonString>(self, __func__);
+    return current.buffer != nullptr ? current.buffer : "";
 }
 
 
@@ -8168,17 +8434,14 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6String
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEC1EPS6_PFvS8_EPNS2_10LibContextE(IntrusivePtr* self, void* body, void (APS5_VABI* deleter)(void*), void* libContext) {
-    self->object = body;
-    self->deleter = deleter;
-    self->libContext = libContext;
+    const IntrusivePtr handle{body, deleter, libContext};
+    WriteGuestObject(self, handle, __func__);
     RememberVectorHandle(self);
-    if (body) ReferenceCount(body, IntrusiveReferenceOffset(self, StringVectorReferenceCountOffset)).fetch_add(1);
+    if (body != nullptr) GuestAtomicAddRef(body, IntrusiveReferenceOffset(handle, StringVectorReferenceCountOffset), __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 
@@ -8195,7 +8458,9 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorImEEEaSERS6_
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String5emptyEv(const CommonString* self) {
-    return self->buffer == nullptr || self->buffer[0] == '\0';
+    const auto current = ReadGuestObject<CommonString>(self, __func__);
+    if (current.buffer == nullptr) return 1;
+    return ReadGuestObject<char>(current.buffer, __func__) == '\0' ? 1 : 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V115BasicProfileApi16getPublicProfileEiRKNS4_27ParameterToGetPublicProfileERNS1_6Common11TransactionINS8_12IntrusivePtrINS3_24GetPublicProfileResponseEEENSA_INS8_18ResponseHeaderBaseEEEEE() {
@@ -8219,7 +8484,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V115BasicProfileApi27ParameterTo
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V124GetPublicProfileResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -8241,9 +8506,7 @@ static constexpr std::size_t FriendVectorReferenceCount = 0x30;
 static constexpr std::size_t FriendPlayerSessions = 0x30;
 
 static const void* FriendVectorReadPointer(const void* self, const std::size_t offset) {
-    const void* value = nullptr;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + offset, sizeof(value));
-    return value;
+    return ReadGuestField<const void*>(self, offset, __func__);
 }
 
 static std::uint64_t FriendVectorSize(const void* self) {
@@ -8281,11 +8544,9 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi35Parame
 
 static bool TransactionStarted(const void* self) {
     if (self == nullptr) return false;
-    std::uint64_t first = 0;
-    std::uint64_t second = 0;
-    std::memcpy(&first, self, sizeof(first));
-    std::memcpy(&second, static_cast<const std::uint8_t*>(self) + sizeof(first), sizeof(second));
-    return first != 0 && second != 0;
+    std::array<std::uint64_t, 2> words{};
+    GuestCopyInChecked(words.data(), self, sizeof(words), __func__);
+    return words[0] != 0 && words[1] != 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi24getFriendsPlayerSessionsEiRKNS4_35ParameterToGetFriendsPlayerSessionsERNS1_6Common11TransactionINS8_12IntrusivePtrINS3_36GetFriendsPlayerSessionsResponseBodyEEENSA_INS8_18ResponseHeaderBaseEEEEE(int self, const void* parameter, void* transaction) {
@@ -8310,7 +8571,7 @@ IntrusivePtr APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V16Friend17getPlayer
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V136GetFriendsPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
     return 0;
 }
 
@@ -8325,11 +8586,11 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V114PersonalDetailEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V124GetPublicProfileResponseEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V124GetPublicProfileResponseEED1Ev(IntrusivePtr* self) {
@@ -8353,27 +8614,27 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V112BasicProfileEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V113BasicPresenceEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V124GetPublicProfileResponseEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V16AvatarEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V112BasicProfileEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V16AvatarEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 std::size_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11UserProfile2V112BasicProfileEEEE4sizeEv(const void* self) {
@@ -8383,7 +8644,7 @@ std::size_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V136GetFriendsPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE(void* self, const std::uint64_t* context) {
     (void)self;
     if (context == nullptr) return ParameterInvalidArgument;
-    if (*context == 0) return ParameterNotInitialized;
+    if (ReadGuestObject<std::uint64_t>(context, __func__) == 0) return ParameterNotInitialized;
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
@@ -8398,7 +8659,7 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V136GetFriendsPlayerSessionsResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V136GetFriendsPlayerSessionsResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -8406,7 +8667,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V136GetFriendsPlayerSessionsResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V16FriendEEC1ERKS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -8418,15 +8679,15 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V16FriendEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V16FriendEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V16FriendEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V125FriendJoinedPlayerSessionEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -8438,11 +8699,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V125FriendJoinedPlayerSessionEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V125FriendJoinedPlayerSessionEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V16FriendEEEEEED1Ev(IntrusivePtr* self) {
@@ -8450,11 +8711,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V16FriendEEEEEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V16FriendEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V125FriendJoinedPlayerSessionEEEEEED1Ev(IntrusivePtr* self) {
@@ -8462,25 +8723,23 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V125FriendJoinedPlayerSessionEEEEEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V125FriendJoinedPlayerSessionEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 const char* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V16Friend12getAccountIdEv(const void* self) {
-    const char* value = nullptr;
-    std::memcpy(&value, static_cast<const std::uint8_t*>(self) + 0x10, sizeof(value));
-    return value;
+    return ReadGuestField<const char*>(self, 0x10, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V16Friend14accountIdIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x18] != 0;
+    return ReadGuestBoolField(self, 0x18, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V16Friend19playerSessionsIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x48] != 0;
+    return ReadGuestBoolField(self, 0x48, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V125FriendJoinedPlayerSession12getSessionIdEv(const void* self) {
@@ -8488,7 +8747,7 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V125FriendJo
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V125FriendJoinedPlayerSession14sessionIdIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x30] != 0;
+    return ReadGuestBoolField(self, 0x30, __func__);
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V16FriendEEEE4sizeEv(const void* self) {
@@ -8526,12 +8785,11 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_14SessionManager2V16FriendEEEEdeEv(const void* self) {
-    return static_cast<const CommonConstIterator*>(self)->element;
+    return ReadGuestObject<CommonConstIterator>(self, __func__).element;
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_14SessionManager2V16FriendEEEEneERKS9_(const void* self, const void* other) {
-    return static_cast<const CommonConstIterator*>(self)->element !=
-           static_cast<const CommonConstIterator*>(other)->element;
+    return GuestConstIteratorNotEqual(self, other, __func__);
 }
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS9_PvEPFvliSD_ESD_(void* self, void* handler, void* handlerWithArgument, void* argument) {
     return SetTransactionCallback(self, handler, handlerWithArgument, argument);
@@ -8718,7 +8976,7 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultRespons
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEED1Ev(void* self) {
@@ -8726,7 +8984,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6BinaryEEENS4_INS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEEEC1Ev(void* self) {
-    std::memset(self, 0, 0x10);
+    ZeroGuestBytes(self, 0x10, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6BinaryEEENS4_INS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEEED1Ev(void* self) {
@@ -8734,7 +8992,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEED1Ev(IntrusivePtr* self) {
@@ -8742,7 +9000,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEED1Ev(IntrusivePtr* self) {
@@ -8788,7 +9046,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -8796,7 +9054,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V120G
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V121GetTicketResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V121GetTicketResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -8804,7 +9062,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V121G
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -8812,7 +9070,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V124S
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V18LocationEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V18LocationEED1Ev(IntrusivePtr* self) {
@@ -8873,26 +9131,22 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchmaking2V113PlayerForReadEEEE3endEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, true, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, true, __func__), __func__);
     return iterator;
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchmaking2V113PlayerForReadEEEE5beginEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, false, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, false, __func__), __func__);
     return iterator;
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchmaking2V118PlayerForOfferReadEEEE3endEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, true, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, true, __func__), __func__);
     return iterator;
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchmaking2V118PlayerForOfferReadEEEE5beginEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, false, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, false, __func__), __func__);
     return iterator;
 }
 
@@ -8960,23 +9214,23 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi25UploadDataResponseHeadersEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V115GameSessionsApi26ParameterToGetGameSessions18setjoinStateFilterEPKc(void* self, const char* text) {
@@ -9171,7 +9425,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V155PatchPlayerSessionsSessionIdMembersAccountIdRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V155PatchPlayerSessionsSessionIdMembersAccountIdRequestBodyEED1Ev(IntrusivePtr* self) {
@@ -9179,7 +9433,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V155PostPlayerSessionsSessionIdMemberSpectatorsResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V155PostPlayerSessionsSessionIdMemberSpectatorsResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -9237,26 +9491,22 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V119PlayerSessionPlayerEEEE3endEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, true, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, true, __func__), __func__);
     return iterator;
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V119PlayerSessionPlayerEEEE5beginEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, false, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, false, __func__), __func__);
     return iterator;
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V122PlayerSessionSpectatorEEEE3endEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, true, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, true, __func__), __func__);
     return iterator;
 }
 
 CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V122PlayerSessionSpectatorEEEE5beginEv(CommonIterator* iterator, const IntrusivePtr* self) {
-    iterator->referenceCount = 0;
-    iterator->element = IntrusiveVectorElements(self, false, __func__);
+    GuestIteratorInit(iterator, IntrusiveVectorElements(self, false, __func__), __func__);
     return iterator;
 }
 
@@ -9281,7 +9531,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V117GameSessionPlaye
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V117GameSessionPlayer16customData1IsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x98] != 0;
+    return ReadGuestBoolField(self, 0x98, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V117GameSessionPlayer16getJoinTimestampEv(const void* self) {
@@ -9289,11 +9539,11 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V117GameSessionPlaye
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead13getMaxPlayersEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x5c);
+    return ReadGuestField<std::uint32_t>(self, 0x5c, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead15maxPlayersIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x60] != 0;
+    return ReadGuestBoolField(self, 0x60, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead19getCreatedTimestampEv(const void* self) {
@@ -9301,11 +9551,11 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRe
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead21createdTimestampIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x58] != 0;
+    return ReadGuestBoolField(self, 0x58, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead23supportedPlatformsIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0xa8] != 0;
+    return ReadGuestBoolField(self, 0xa8, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118LeaderWithOnlineId11getPlatformEv(const void* self) {
@@ -9321,7 +9571,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V119PlayerSessionPla
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V119PlayerSessionPlayer12getAccountIdEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V119PlayerSessionPlayer14getCustomData1Ev(const void* self) {
@@ -9329,7 +9579,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V119PlayerSessionPla
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V119PlayerSessionPlayer16customData1IsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x88] != 0;
+    return ReadGuestBoolField(self, 0x88, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V119PlayerSessionPlayer16getJoinTimestampEv(const void* self) {
@@ -9337,31 +9587,31 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V119PlayerSessionPla
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead11memberIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x88] != 0;
+    return ReadGuestBoolField(self, 0x88, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead13getMaxPlayersEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x5c);
+    return ReadGuestField<std::uint32_t>(self, 0x5c, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead14sessionIdIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x30] != 0;
+    return ReadGuestBoolField(self, 0x30, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead15getJoinDisabledEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x89] != 0;
+    return ReadGuestBoolField(self, 0x89, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead15maxPlayersIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x60] != 0;
+    return ReadGuestBoolField(self, 0x60, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead16getMaxSpectatorsEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x64);
+    return ReadGuestField<std::uint32_t>(self, 0x64, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead18maxSpectatorsIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x68] != 0;
+    return ReadGuestBoolField(self, 0x68, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead19getCreatedTimestampEv(const void* self) {
@@ -9369,15 +9619,15 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionFor
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead20getInvitableUserTypeEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x15c);
+    return ReadGuestField<std::uint32_t>(self, 0x15c, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead21createdTimestampIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x58] != 0;
+    return ReadGuestBoolField(self, 0x58, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead23supportedPlatformsIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0xa8] != 0;
+    return ReadGuestBoolField(self, 0xa8, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead9getMemberEv(void* out, const void* self) {
@@ -9393,7 +9643,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V122PlayerSessionSpe
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V122PlayerSessionSpectator12getAccountIdEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V122PlayerSessionSpectator14getCustomData1Ev(const void* self) {
@@ -9401,7 +9651,7 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V122PlayerSessionSpe
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V122PlayerSessionSpectator16customData1IsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x88] != 0;
+    return ReadGuestBoolField(self, 0x88, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V122PlayerSessionSpectator16getJoinTimestampEv(const void* self) {
@@ -9409,11 +9659,11 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V122PlayerSessionSpe
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V126PlayerSessionMemberForRead12playersIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x28] != 0;
+    return ReadGuestBoolField(self, 0x28, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V126PlayerSessionMemberForRead15spectatorsIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x48] != 0;
+    return ReadGuestBoolField(self, 0x48, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V131JoinedPlayerSessionWithPlatform12getSessionIdEv(const void* self) {
@@ -9437,55 +9687,55 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V119PlayerSessionPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V122PlayerSessionSpectatorEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V126PlayerSessionMemberForReadEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V131JoinedPlayerSessionWithPlatformEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V132RequestCreatePlayerSessionPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V143GetUsersAccountIdPlayerSessionsResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V155PatchPlayerSessionsSessionIdMembersAccountIdRequestBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V119PlayerSessionPlayerEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V122PlayerSessionSpectatorEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V131JoinedPlayerSessionWithPlatformEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V131JoinedPlayerSessionWithPlatformEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V131JoinedPlayerSessionWithPlatformEEEE4sizeEv(const void* self) {
@@ -9493,7 +9743,7 @@ std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrIN
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V119PlayerSessionPlayerEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V119PlayerSessionPlayerEEEEneERKS9_(const void* self, const void* other) {
@@ -9501,7 +9751,7 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14Se
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V122PlayerSessionSpectatorEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V122PlayerSessionSpectatorEEEEneERKS9_(const void* self, const void* other) {
@@ -9521,101 +9771,100 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6BinaryEED1Ev(Intru
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V113PlayerForReadEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V113PlayerForReadEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V118PlayerForOfferReadEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V118PlayerForOfferReadEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V121GetTicketResponseBodyEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V121GetTicketResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V18LocationEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V18LocationEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V19AttributeEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V19SubmitterEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V19SubmitterEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11Matchmaking2V113PlayerForReadEEEEEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11Matchmaking2V113PlayerForReadEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11Matchmaking2V118PlayerForOfferReadEEEEEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11Matchmaking2V118PlayerForOfferReadEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11Matchmaking2V19AttributeEEEEEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11Matchmaking2V19AttributeEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_11Matchmaking2V19AttributeEEEEdeEv(const void* self) {
-    return static_cast<const CommonConstIterator*>(self)->element;
+    return ReadGuestObject<CommonConstIterator>(self, __func__).element;
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_11Matchmaking2V19AttributeEEEEneERKS9_(const void* self, const void* other) {
-    return static_cast<const CommonConstIterator*>(self)->element !=
-           static_cast<const CommonConstIterator*>(other)->element;
+    return GuestConstIteratorNotEqual(self, other, __func__);
 }
 
 CommonConstIterator APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11Matchmaking2V19AttributeEEEE3endEv(const void* self) {
@@ -9627,7 +9876,7 @@ CommonConstIterator APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12Intrusiv
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11Matchmaking2V113PlayerForReadEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11Matchmaking2V113PlayerForReadEEEEneERKS9_(const void* self, const void* other) {
@@ -9635,7 +9884,7 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11Ma
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11Matchmaking2V118PlayerForOfferReadEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11Matchmaking2V118PlayerForOfferReadEEEEneERKS9_(const void* self, const void* other) {
@@ -9697,7 +9946,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V123MemberWithMultiPlatformEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V123MemberWithMultiPlatformEED1Ev(IntrusivePtr* self) {
@@ -9709,7 +9958,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -9717,7 +9966,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -9725,7 +9974,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEED1Ev(IntrusivePtr* self) {
@@ -9737,7 +9986,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdSessionMessageRequestBodyEEC1Ev(IntrusivePtr* self) {
-    *self = {};
+    GuestIntrusivePtrReset(self, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdSessionMessageRequestBodyEED1Ev(IntrusivePtr* self) {
@@ -9793,9 +10042,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sessio
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V123MemberWithMultiPlatformEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
-    self->object = nullptr;
-    self->deleter = nullptr;
-    self->libContext = libContext;
+    GuestIntrusivePtrInit(self, nullptr, nullptr, libContext, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V123MemberWithMultiPlatformEEEED1Ev(IntrusivePtr* self) {
@@ -9831,19 +10078,19 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V117GameSess
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V117GameSessionPlayer12getAccountIdEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    return ReadGuestField<std::uint64_t>(self, 0x10, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V117GameSessionPlayer12getJoinStateEv(const void* self) {
-    return *reinterpret_cast<const std::int32_t*>(static_cast<const std::uint8_t*>(self) + 0x78);
+    return ReadGuestField<std::int32_t>(self, 0x78, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V117GameSessionPlayer14joinStateIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x7c] != 0;
+    return ReadGuestBoolField(self, 0x7c, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead11memberIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x88] != 0;
+    return ReadGuestBoolField(self, 0x88, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead12getSessionIdEv(const void* self) {
@@ -9851,7 +10098,7 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSess
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead14sessionIdIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x30] != 0;
+    return ReadGuestBoolField(self, 0x30, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V118GameSessionForRead9getMemberEv(void* out, const void* self) {
@@ -9863,15 +10110,15 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSe
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead19getJoinableUserTypeEv(const void* self) {
-    return *reinterpret_cast<const std::int32_t*>(static_cast<const std::uint8_t*>(self) + 0x134);
+    return ReadGuestField<std::int32_t>(self, 0x134, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V120PlayerSessionForRead21joinableUserTypeIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x138] != 0;
+    return ReadGuestBoolField(self, 0x138, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V124GameSessionMemberForRead12playersIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x28] != 0;
+    return ReadGuestBoolField(self, 0x28, __func__);
 }
 
 const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V131ResponsePlayerSessionInvitation15getInvitationIdEv(const void* self) {
@@ -9879,7 +10126,7 @@ const CommonString* APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V131Response
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBody16invitationsIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x48] != 0;
+    return ReadGuestBoolField(self, 0x48, __func__);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERS8_() {
@@ -9895,51 +10142,51 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V117GameSessionPlayerEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V124GameSessionMemberForReadEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V131ResponsePlayerSessionInvitationEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V111GameSessionEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V113PlayerSessionEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V117GameSessionPlayerEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V118GameSessionForReadEEEEEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V120PlayerSessionForReadEEEEEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V131ResponsePlayerSessionInvitationEEEEEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14SessionManager2V131ResponsePlayerSessionInvitationEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V118GameSessionForReadEEEE5emptyEv(const void* self) {
@@ -9951,15 +10198,15 @@ std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrIN
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V111GameSessionEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V113PlayerSessionEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V117GameSessionPlayerEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V117GameSessionPlayerEEEEneERKS9_(const void* self, const void* other) {
@@ -9971,7 +10218,7 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14Se
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V131ResponsePlayerSessionInvitationEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14SessionManager2V131ResponsePlayerSessionInvitationEEEEneERKS9_(const void* self, const void* other) {
@@ -10049,23 +10296,23 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V112BasicProfile10getAb
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V112BasicProfile12aboutMeIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x68] != 0;
+    return ReadGuestBoolField(self, 0x68, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V112BasicProfile12avatarsIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x88] != 0;
+    return ReadGuestBoolField(self, 0x88, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V114PersonalDetail20profilePicturesIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0xc8] != 0;
+    return ReadGuestBoolField(self, 0xc8, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V118GetFriendsResponse13getNextOffsetEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x50);
+    return ReadGuestField<std::uint32_t>(self, 0x50, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V118GetFriendsResponse17getTotalItemCountEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x48);
+    return ReadGuestField<std::uint32_t>(self, 0x48, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V124GetPublicProfileResponse17getPersonalDetailEv(void* out, const void* self) {
@@ -10073,7 +10320,7 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V124GetPublicProfileResponse1
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V124GetPublicProfileResponse19personalDetailIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x60] != 0;
+    return ReadGuestBoolField(self, 0x60, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V16Avatar6getUrlEv(const void* self) {
@@ -10081,48 +10328,47 @@ const void* APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V16Avatar6getUrlEv(cons
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V16Avatar7getSizeEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(self) + 0x10);
+    return ReadGuestField<std::uint32_t>(self, 0x10, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V16Avatar8urlIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x38] != 0;
+    return ReadGuestBoolField(self, 0x38, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi11UserProfile2V16Avatar9sizeIsSetEv(const void* self) {
-    return static_cast<const std::uint8_t*>(self)[0x14] != 0;
+    return ReadGuestBoolField(self, 0x14, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V112BasicProfileEEdeEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V114PersonalDetailEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11UserProfile2V16AvatarEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V16AvatarEEEEEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V16AvatarEEEEEEcvbEv(const IntrusivePtr* self) {
-    return self->object != nullptr;
+    return GuestIntrusivePtrBool(self, __func__);
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V16AvatarEEEEEEptEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_11UserProfile2V113BasicPresenceEEEEdeEv(const void* self) {
-    return static_cast<const CommonConstIterator*>(self)->element;
+    return ReadGuestObject<CommonConstIterator>(self, __func__).element;
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS1_11UserProfile2V113BasicPresenceEEEEneERKS9_(const void* self, const void* other) {
-    return static_cast<const CommonConstIterator*>(self)->element !=
-           static_cast<const CommonConstIterator*>(other)->element;
+    return GuestConstIteratorNotEqual(self, other, __func__);
 }
 
 const void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11UserProfile2V112BasicProfileEEEEixEm(const void* self, std::uint64_t index) {
@@ -10142,7 +10388,7 @@ std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrIN
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11UserProfile2V16AvatarEEEEdeEv(const void* self) {
-    return static_cast<const CommonIterator*>(self)->element;
+    return GuestIteratorElement(self, __func__);
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_11UserProfile2V16AvatarEEEEneERKS9_(const void* self, const void* other) {
@@ -10192,5 +10438,5 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
 }
 
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_12Leaderboards2V15EntryEEEEEE3getEv(const IntrusivePtr* self) {
-    return self->object;
+    return GuestIntrusivePtrObject(self, __func__);
 }
