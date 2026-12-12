@@ -76,15 +76,15 @@ struct CairoPathState {
     CairoContext* context{nullptr};
 
     CairoPathState() {
-        surface = cairo_image_surface_create(CairoFormatArgb32, 1, 1);
+        surface = CairoImageSurfaceCreate_nid_no_patch(CairoFormatArgb32, 1, 1);
         if (surface) {
-            context = cairo_create(surface);
+            context = CairoCreate_nid_no_patch(surface);
         }
     }
 
     ~CairoPathState() {
         if (context) {
-            cairo_destroy(context);
+            CairoDestroy_nid_no_patch(context);
         }
         if (surface) {
             CairoSurfaceDestroy_nid_no_patch(surface);
@@ -98,7 +98,7 @@ struct CairoPathState {
 struct CairoPathDeleter {
     void operator()(CairoPath* path) const {
         if (path) {
-            cairo_path_destroy(path);
+            CairoPathDestroy_nid_no_patch(path);
         }
     }
 };
@@ -166,7 +166,7 @@ WebCore::CairoPath* ClonePathHandle(WebCore::CairoPath* sourceHandle, const char
         if (!sourceState) {
             GuestFault_nid_no_patch(func);
         }
-        copiedPath.reset(cairo_copy_path(sourceState->context));
+        copiedPath.reset(CairoCopyPath_nid_no_patch(sourceState->context));
     }
     WebCore::CairoPath* newHandle = AllocatePathHandle(func);
     {
@@ -177,7 +177,7 @@ WebCore::CairoPath* ClonePathHandle(WebCore::CairoPath* sourceHandle, const char
             GuestFault_nid_no_patch(func);
         }
         if (copiedPath) {
-            cairo_append_path(newState->context, copiedPath.get());
+            CairoAppendPath_nid_no_patch(newState->context, copiedPath.get());
         }
     }
     return newHandle;
@@ -223,40 +223,40 @@ void AddBeziersForRoundedRect(CairoContext* cr, const WebCore::FloatRect& rect,
     const double maxX = static_cast<double>(rect.m_location.m_x) + static_cast<double>(rect.m_size.m_width);
     const double maxY = static_cast<double>(rect.m_location.m_y) + static_cast<double>(rect.m_size.m_height);
 
-    cairo_move_to(cr, x + topLeft.m_width, y);
-    cairo_line_to(cr, maxX - topRight.m_width, y);
+    CairoMoveTo_nid_no_patch(cr, x + topLeft.m_width, y);
+    CairoLineTo_nid_no_patch(cr, maxX - topRight.m_width, y);
     if (topRight.m_width > 0.0f || topRight.m_height > 0.0f) {
-        cairo_curve_to(cr,
+        CairoCurveTo_nid_no_patch(cr,
             maxX - topRight.m_width * CircleControlPoint, y,
             maxX, y + topRight.m_height * CircleControlPoint,
             maxX, y + topRight.m_height);
     }
 
-    cairo_line_to(cr, maxX, maxY - bottomRight.m_height);
+    CairoLineTo_nid_no_patch(cr, maxX, maxY - bottomRight.m_height);
     if (bottomRight.m_width > 0.0f || bottomRight.m_height > 0.0f) {
-        cairo_curve_to(cr,
+        CairoCurveTo_nid_no_patch(cr,
             maxX, maxY - bottomRight.m_height * CircleControlPoint,
             maxX - bottomRight.m_width * CircleControlPoint, maxY,
             maxX - bottomRight.m_width, maxY);
     }
 
-    cairo_line_to(cr, x + bottomLeft.m_width, maxY);
+    CairoLineTo_nid_no_patch(cr, x + bottomLeft.m_width, maxY);
     if (bottomLeft.m_width > 0.0f || bottomLeft.m_height > 0.0f) {
-        cairo_curve_to(cr,
+        CairoCurveTo_nid_no_patch(cr,
             x + bottomLeft.m_width * CircleControlPoint, maxY,
             x, maxY - bottomLeft.m_height * CircleControlPoint,
             x, maxY - bottomLeft.m_height);
     }
 
-    cairo_line_to(cr, x, y + topLeft.m_height);
+    CairoLineTo_nid_no_patch(cr, x, y + topLeft.m_height);
     if (topLeft.m_width > 0.0f || topLeft.m_height > 0.0f) {
-        cairo_curve_to(cr,
+        CairoCurveTo_nid_no_patch(cr,
             x, y + topLeft.m_height * CircleControlPoint,
             x + topLeft.m_width * CircleControlPoint, y,
             x + topLeft.m_width, y);
     }
 
-    cairo_close_path(cr);
+    CairoClosePath_nid_no_patch(cr);
 }
 
 void ConstructDefault(WebCore::Path* self, const char* func) {
@@ -434,7 +434,7 @@ void APS5_VABI _ZN7WebCore4Path5clearEv(WebCore::Path* self) {
     if (!state) {
         GuestFault_nid_no_patch(__func__);
     }
-    cairo_new_path(state->context);
+    CairoNewPath_nid_no_patch(state->context);
 }
 
 void APS5_VABI _ZN7WebCore4Path6moveToERKNS_10FloatPointE(WebCore::Path* self, const WebCore::FloatPoint* point) {
@@ -450,7 +450,7 @@ void APS5_VABI _ZN7WebCore4Path6moveToERKNS_10FloatPointE(WebCore::Path* self, c
     if (!state) {
         GuestFault_nid_no_patch(__func__);
     }
-    cairo_move_to(state->context, pt.m_x, pt.m_y);
+    CairoMoveTo_nid_no_patch(state->context, pt.m_x, pt.m_y);
 }
 
 void APS5_VABI _ZN7WebCore4Path9addLineToERKNS_10FloatPointE(WebCore::Path* self, const WebCore::FloatPoint* point) {
@@ -466,7 +466,7 @@ void APS5_VABI _ZN7WebCore4Path9addLineToERKNS_10FloatPointE(WebCore::Path* self
     if (!state) {
         GuestFault_nid_no_patch(__func__);
     }
-    cairo_line_to(state->context, pt.m_x, pt.m_y);
+    CairoLineTo_nid_no_patch(state->context, pt.m_x, pt.m_y);
 }
 
 void APS5_VABI _ZN7WebCore4Path14addQuadCurveToERKNS_10FloatPointES3_(WebCore::Path* self, const WebCore::FloatPoint* controlPoint, const WebCore::FloatPoint* endPoint) {
@@ -485,12 +485,12 @@ void APS5_VABI _ZN7WebCore4Path14addQuadCurveToERKNS_10FloatPointES3_(WebCore::P
     }
     double x = 0.0;
     double y = 0.0;
-    cairo_get_current_point(state->context, &x, &y);
+    CairoGetCurrentPoint_nid_no_patch(state->context, &x, &y);
     const double x1 = cp.m_x;
     const double y1 = cp.m_y;
     const double x2 = end.m_x;
     const double y2 = end.m_y;
-    cairo_curve_to(state->context,
+    CairoCurveTo_nid_no_patch(state->context,
         x + (2.0 / 3.0) * (x1 - x), y + (2.0 / 3.0) * (y1 - y),
         x2 + (2.0 / 3.0) * (x1 - x2), y2 + (2.0 / 3.0) * (y1 - y2),
         x2, y2);
@@ -511,7 +511,7 @@ void APS5_VABI _ZN7WebCore4Path16addBezierCurveToERKNS_10FloatPointES3_S3_(WebCo
     if (!state) {
         GuestFault_nid_no_patch(__func__);
     }
-    cairo_curve_to(state->context, cp1.m_x, cp1.m_y, cp2.m_x, cp2.m_y, end.m_x, end.m_y);
+    CairoCurveTo_nid_no_patch(state->context, cp1.m_x, cp1.m_y, cp2.m_x, cp2.m_y, end.m_x, end.m_y);
 }
 
 void APS5_VABI _ZN7WebCore4Path14addRoundedRectERKNS_9FloatRectERKNS_9FloatSizeENS0_19RoundedRectStrategyE(WebCore::Path* self, const WebCore::FloatRect* rect, const WebCore::FloatSize* roundingRadii, WebCore::PathRoundedRectStrategy) {
@@ -565,7 +565,7 @@ void APS5_VABI _ZN7WebCore4Path14addRoundedRectERKNS_16FloatRoundedRectENS0_19Ro
         GuestFault_nid_no_patch(__func__);
     }
     if (!IsRoundedRectRenderable(roundedCopy)) {
-        cairo_rectangle(state->context,
+        CairoRectangle_nid_no_patch(state->context,
             roundedCopy.m_rect.m_location.m_x, roundedCopy.m_rect.m_location.m_y,
             roundedCopy.m_rect.m_size.m_width, roundedCopy.m_rect.m_size.m_height);
         return;
@@ -589,7 +589,7 @@ void APS5_VABI _ZN7WebCore4Path12closeSubpathEv(WebCore::Path* self) {
     if (!state) {
         GuestFault_nid_no_patch(__func__);
     }
-    cairo_close_path(state->context);
+    CairoClosePath_nid_no_patch(state->context);
 }
 
 bool APS5_VABI _ZNK7WebCore4Path6isNullEv(const WebCore::Path* self) {
@@ -616,7 +616,7 @@ std::size_t APS5_VABI _ZNK7WebCore4Path12elementCountEv(const WebCore::Path* sel
         if (!state) {
             GuestFault_nid_no_patch(__func__);
         }
-        copiedPath.reset(cairo_copy_path(state->context));
+        copiedPath.reset(CairoCopyPath_nid_no_patch(state->context));
     }
     if (!copiedPath || copiedPath->status != 0 || !copiedPath->data || copiedPath->num_data <= 0) {
         return 0;
@@ -652,7 +652,7 @@ WebCore::FloatRect APS5_VABI _ZNK7WebCore4Path16fastBoundingRectEv(const WebCore
         if (!state) {
             GuestFault_nid_no_patch(__func__);
         }
-        cairo_path_extents(state->context, &x0, &y0, &x1, &y1);
+        CairoPathExtents_nid_no_patch(state->context, &x0, &y0, &x1, &y1);
     }
     WebCore::FloatRect result{};
     result.m_location.m_x = static_cast<float>(x0);
@@ -687,7 +687,7 @@ void APS5_VABI _ZNK7WebCore4Path5applyERKN3WTF8FunctionIFvRKNS_11PathElementEEEE
         if (!state) {
             GuestFault_nid_no_patch(__func__);
         }
-        ScopedCairoPath copiedPath(cairo_copy_path(state->context));
+        ScopedCairoPath copiedPath(CairoCopyPath_nid_no_patch(state->context));
         if (copiedPath && copiedPath->status == 0 && copiedPath->data && copiedPath->num_data > 0) {
             for (int i = 0; i < copiedPath->num_data;) {
                 const CairoPathData* data = &copiedPath->data[i];
