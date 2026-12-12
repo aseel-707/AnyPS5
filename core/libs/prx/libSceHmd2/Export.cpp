@@ -86,52 +86,13 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
-struct ReprojectionEventBinding {
-    KernelEqueue queue = 0;
-    std::int32_t eventId = 0;
-    bool registered = false;
-};
-
-struct ReprojectionSessionState {
-    bool hasActiveFrame = false;
-    std::uint64_t activeFrameId = 0;
-    std::uint64_t frameCount = 0;
-    bool mirroringEnabled = false;
-    Hmd2::MirroringParameter mirroringParameter{};
-    Hmd2::MirroringOption mirroringOption{};
-    std::uint64_t renderConfigFlags = 0;
-    ReprojectionEventBinding userEventStart{};
-    ReprojectionEventBinding userEventEnd{};
-    ReprojectionEventBinding gpuEventStart{};
-    ReprojectionEventBinding gpuEventEnd{};
-};
-
-struct GazeState {
-    std::int32_t trackingMode = 0;
-    bool calibrationActive = false;
-    Hmd2::CalibrationPoint lastCalibrationPoint{};
-    std::int32_t requestedEnabledEye = 0;
-};
-
-struct Vr2dState {
-    bool game = false;
-    bool miniApp = false;
-    bool commonDlg = false;
-    bool commonDlgMiniApp = false;
-};
-
 std::mutex stateMutex;
 bool initialized = false;
 std::int32_t openHandle = 0;
 Hmd2::FieldOfView currentFieldOfView = DefaultFieldOfView;
-bool ipdOffsetEnabled = false;
-float ipdOffset = 0.0f;
-GazeState gazeState{};
-Vr2dState vr2dState{};
 
 std::mutex reprojectionMutex;
 Hmd2::ReprojectionState* reprojectionState = nullptr;
-ReprojectionSessionState reprojectionSession{};
 std::uint8_t allowPositionalReprojection = 0;
 
 std::int32_t BeforeInitialize(std::int32_t answer, const char* name) {
@@ -217,10 +178,6 @@ std::int32_t APS5_VABI sceHmd2Terminate() {
     initialized = false;
     openHandle = 0;
     currentFieldOfView = DefaultFieldOfView;
-    ipdOffsetEnabled = false;
-    ipdOffset = 0.0f;
-    gazeState = {};
-    vr2dState = {};
     return 0;
 }
 
@@ -295,32 +252,35 @@ std::int32_t APS5_VABI sceHmd2Open(std::int32_t userId, std::int32_t type, std::
 }
 
 int APS5_VABI sceHmd2ReprojectionBeginFrame(std::uint64_t frameId) {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    reprojectionSession.hasActiveFrame = true;
-    reprojectionSession.activeFrameId = frameId;
-    ++reprojectionSession.frameCount;
-    return 0;
+    (void)frameId;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceHmd2ReprojectionDisableMirroring() {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    reprojectionSession.mirroringEnabled = false;
-    reprojectionSession.mirroringParameter = {};
-    return 0;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceHmd2ReprojectionDisableVrMode() {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    reprojectionState->outputMode = 0;
-    return 0;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceHmd2ReprojectionEnableMirroring(const Hmd2::MirroringParameter* parameter) {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     if (parameter == nullptr) return Hmd2::ParameterNull;
     Hmd2::MirroringParameter localParam{};
     if (!CopyGuestIn(&localParam, parameter, sizeof(localParam)) ||
@@ -328,9 +288,7 @@ int APS5_VABI sceHmd2ReprojectionEnableMirroring(const Hmd2::MirroringParameter*
         localParam.displayMemory == nullptr) {
         return Hmd2::ParameterNull;
     }
-    reprojectionSession.mirroringEnabled = true;
-    reprojectionSession.mirroringParameter = localParam;
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceHmd2ReprojectionEnableVrMode(std::uint64_t mode) {
@@ -377,7 +335,6 @@ int APS5_VABI sceHmd2ReprojectionInitialize(const Hmd2::ReprojectionInitializePa
                           ? localParam.timingInterval
                           : Hmd2::ReprojectionTimingDefault;
     reprojectionState = state;
-    reprojectionSession = {};
     return 0;
 }
 
@@ -404,8 +361,10 @@ int APS5_VABI sceHmd2ReprojectionSetAllowPositionalReprojection(std::uint8_t mod
 }
 
 int APS5_VABI sceHmd2ReprojectionSetMirroringOption(const Hmd2::MirroringOption* option) {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     if (option == nullptr) return Hmd2::ParameterNull;
     Hmd2::MirroringOption localOption{};
     if (!CopyGuestIn(&localOption, option, sizeof(localOption))) {
@@ -414,8 +373,7 @@ int APS5_VABI sceHmd2ReprojectionSetMirroringOption(const Hmd2::MirroringOption*
     for (const std::uint32_t word : localOption.reserved) {
         if (word != 0) return Hmd2::ParameterInvalid;
     }
-    reprojectionSession.mirroringOption = localOption;
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceHmd2ReprojectionSetParam(std::uint32_t bufferSetId, std::uint64_t frameId, const Hmd2::ReprojectionParameter* parameter, std::uint64_t reserved) {
@@ -437,11 +395,12 @@ int APS5_VABI sceHmd2ReprojectionSetParamWithBuffer(std::uint32_t bufferSetId, s
 }
 
 int APS5_VABI sceHmd2ReprojectionSetRenderConfig(std::uint64_t flags, std::uint64_t reserved, std::uint64_t reserved2) {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     if ((flags & ~(1ull | (1ull << 32))) != 0 || reserved != 0 || reserved2 != 0) return Hmd2::ParameterInvalid;
-    reprojectionSession.renderConfigFlags = flags;
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceHmd2ReprojectionSetTiming(std::int32_t timing) {
@@ -459,7 +418,6 @@ int APS5_VABI sceHmd2ReprojectionSetTiming(std::int32_t timing) {
 int APS5_VABI sceHmd2ReprojectionTerminate() {
     std::lock_guard lock(reprojectionMutex);
     reprojectionState = nullptr;
-    reprojectionSession = {};
     return 0;
 }
 
@@ -506,19 +464,23 @@ int APS5_VABI sceHmd2ReprojectionSet() {
 }
 
 int APS5_VABI sceHmd2ReprojectionSetEventGpuEnd(KernelEqueue queue, std::int32_t eventId) {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    (void)eventId;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     if (queue == 0) return Hmd2::ParameterNull;
-    reprojectionSession.gpuEventEnd = {queue, eventId, true};
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceHmd2ReprojectionSetEventGpuStart(KernelEqueue queue, std::int32_t eventId) {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    (void)eventId;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     if (queue == 0) return Hmd2::ParameterNull;
-    reprojectionSession.gpuEventStart = {queue, eventId, true};
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceHmd2RpeorjectionSetParam() {
@@ -537,16 +499,14 @@ APS5_EXPORT("Qta2bkstbFk", Hmd2BeforeInitializeZero);
 APS5_EXPORT("5ZcObnDRBXE", Hmd2BeforeInitializeZero);
 APS5_EXPORT("AvPNn0qx4WQ", Hmd2BeforeInitializeZero);
 int APS5_VABI sceHmd2SetIpdOffset(std::uint8_t enabled, float offset) {
-    std::lock_guard lock(stateMutex);
-    ipdOffsetEnabled = enabled != 0;
-    ipdOffset = offset;
-    return 0;
+    (void)enabled;
+    (void)offset;
+    return BeforeInitialize(0, __func__);
 }
 APS5_EXPORT("pmmNM06rLqU", Hmd2BeforeInitializeZero);
 int APS5_VABI sceHmd2GazeActivateGazeTracking(std::int32_t mode) {
-    std::lock_guard lock(stateMutex);
-    gazeState.trackingMode = mode;
-    return 0;
+    (void)mode;
+    return BeforeInitialize(0, __func__);
 }
 APS5_EXPORT("NmKIfVxr2s0", Hmd2BeforeInitializeZero);
 APS5_EXPORT("KeDLkkp62Gg", Hmd2BeforeInitializeZero);
@@ -572,26 +532,24 @@ std::int32_t APS5_VABI Hmd2BeforeInitializeError0004() {
 APS5_EXPORT("zNc9IkgawMI", Hmd2BeforeInitializeError0004);
 int APS5_VABI sceHmd2GazeStartUserCalibration() {
     std::lock_guard lock(stateMutex);
-    gazeState.calibrationActive = false;
     return Hmd2::Error0004;
 }
 int APS5_VABI sceHmd2GazeStopUserCalibration() {
     std::lock_guard lock(stateMutex);
-    gazeState.calibrationActive = false;
     return Hmd2::Error0004;
 }
 APS5_EXPORT("CKlkvNngofQ", Hmd2BeforeInitializeError0004);
 int APS5_VABI sceHmd2GazeSetUserCalibrationPoint(Hmd2::CalibrationPoint point) {
+    (void)point;
     std::lock_guard lock(stateMutex);
-    gazeState.lastCalibrationPoint = point;
     return Hmd2::Error0004;
 }
 APS5_EXPORT("qlzgyG3s0RY", Hmd2BeforeInitializeError0004);
 APS5_EXPORT("kTIDrDLzMv0", Hmd2BeforeInitializeError0004);
 APS5_EXPORT("9Gee0ef8a+U", Hmd2BeforeInitializeError0004);
 int APS5_VABI sceHmd2GazeSetEnabledEye(std::int32_t eye) {
+    (void)eye;
     std::lock_guard lock(stateMutex);
-    gazeState.requestedEnabledEye = eye;
     return Hmd2::Error0004;
 }
 
@@ -647,30 +605,36 @@ APS5_EXPORT("d3SEIYTP6wc", Hmd2BeforeInitializeReprojectionNotInitialized);
 APS5_EXPORT("EVECbTvBezo", Hmd2BeforeInitializeReprojectionNotInitialized);
 APS5_EXPORT("ciusPdJKjSU", Hmd2BeforeInitializeReprojectionNotInitialized);
 int APS5_VABI sceHmd2ReprojectionSetUserEventStart(KernelEqueue queue, std::int32_t eventId) {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    (void)eventId;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     if (queue == 0) return Hmd2::ParameterNull;
-    reprojectionSession.userEventStart = {queue, eventId, true};
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 int APS5_VABI sceHmd2ReprojectionSetUserEventEnd(KernelEqueue queue, std::int32_t eventId) {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    (void)eventId;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     if (queue == 0) return Hmd2::ParameterNull;
-    reprojectionSession.userEventEnd = {queue, eventId, true};
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 int APS5_VABI sceHmd2ReprojectionClearUserEventStart() {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    reprojectionSession.userEventStart = {};
-    return 0;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 int APS5_VABI sceHmd2ReprojectionClearUserEventEnd() {
-    std::lock_guard lock(reprojectionMutex);
-    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    reprojectionSession.userEventEnd = {};
-    return 0;
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
+    NotImplemented_nid_no_patch(__func__);
 }
 int APS5_VABI sceHmd2ReprojectionGetCurrentOutput(Hmd2::ReprojectionOutput* output) {
     return BeforeInitialize(Hmd2::ReprojectionNotInitialized, __func__);
@@ -1222,20 +1186,16 @@ std::int32_t APS5_VABI sceHmd2InternalCreateSharedMemory() {
     return Hmd2BeforeInitializeZero();
 }
 std::int32_t APS5_VABI sceHmd2InternalIsGameVr2d() {
-    std::lock_guard lock(stateMutex);
-    return initialized && vr2dState.game ? 1 : 0;
+    return 0;
 }
 std::int32_t APS5_VABI sceHmd2InternalIsMiniAppVr2d() {
-    std::lock_guard lock(stateMutex);
-    return initialized && vr2dState.miniApp ? 1 : 0;
+    return 0;
 }
 std::int32_t APS5_VABI sceHmd2InternalIsCommonDlgVr2d() {
-    std::lock_guard lock(stateMutex);
-    return initialized && vr2dState.commonDlg ? 1 : 0;
+    return 0;
 }
 std::int32_t APS5_VABI sceHmd2InternalIsCommonDlgMiniAppVr2d() {
-    std::lock_guard lock(stateMutex);
-    return initialized && vr2dState.commonDlgMiniApp ? 1 : 0;
+    return 0;
 }
 std::int32_t APS5_VABI sceHmd2InternalMapSharedMemory() {
     return Hmd2BeforeInitializeZero();

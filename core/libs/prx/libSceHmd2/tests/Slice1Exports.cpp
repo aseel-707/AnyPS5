@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -30,6 +31,16 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "FAIL: %s\n", message);
     std::abort();
+}
+
+template <typename Call>
+bool Throws(Call call) {
+    try {
+        call();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
 }
 
 struct GuardedPage {
@@ -93,9 +104,9 @@ void TestReprojectionSlice(GuardedPage& guarded) {
     initParam.displayMemory = display.data();
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == 0, "reprojection initialize");
 
-    Require(sceHmd2ReprojectionBeginFrame(0) == 0, "begin frame 0");
-    Require(sceHmd2ReprojectionBeginFrame(42) == 0, "begin frame 42");
-    Require(sceHmd2ReprojectionBeginFrame(~0ull) == 0, "begin frame max");
+    Require(Throws([] { sceHmd2ReprojectionBeginFrame(0); }), "begin frame 0 throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionBeginFrame(42); }), "begin frame 42 throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionBeginFrame(~0ull); }), "begin frame max throws not implemented");
 
     Require(sceHmd2ReprojectionEnableMirroring(nullptr) == Hmd2::ParameterNull, "enable mirroring null param");
     errno = ENOENT;
@@ -117,9 +128,8 @@ void TestReprojectionSlice(GuardedPage& guarded) {
     Hmd2::MirroringParameter goodMirror{mirrorWork.data(), mirrorDisplay.data()};
     Require(sceHmd2ReprojectionEnableMirroring(&badMirror1) == Hmd2::ParameterNull, "enable mirroring null workMemory");
     Require(sceHmd2ReprojectionEnableMirroring(&badMirror2) == Hmd2::ParameterNull, "enable mirroring null displayMemory");
-    Require(sceHmd2ReprojectionEnableMirroring(&goodMirror) == 0, "enable mirroring valid");
-    Require(sceHmd2ReprojectionDisableMirroring() == 0, "disable mirroring");
-    Require(sceHmd2ReprojectionDisableMirroring() == 0, "disable mirroring idempotent");
+    Require(Throws([&] { sceHmd2ReprojectionEnableMirroring(&goodMirror); }), "enable mirroring valid throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionDisableMirroring(); }), "disable mirroring throws not implemented");
 
     Require(sceHmd2ReprojectionSetMirroringOption(nullptr) == Hmd2::ParameterNull, "set mirroring option null");
     errno = ENOENT;
@@ -139,14 +149,14 @@ void TestReprojectionSlice(GuardedPage& guarded) {
     Require(sceHmd2ReprojectionSetMirroringOption(&badOption) == Hmd2::ParameterInvalid, "set mirroring option nonzero reserved");
     Hmd2::MirroringOption goodOption{};
     goodOption.mode = 1;
-    Require(sceHmd2ReprojectionSetMirroringOption(&goodOption) == 0, "set mirroring option valid");
+    Require(Throws([&] { sceHmd2ReprojectionSetMirroringOption(&goodOption); }), "set mirroring option valid throws not implemented");
 
-    Require(sceHmd2ReprojectionDisableVrMode() == 0, "disable VR mode");
+    Require(Throws([] { sceHmd2ReprojectionDisableVrMode(); }), "disable VR mode throws not implemented");
 
-    Require(sceHmd2ReprojectionSetRenderConfig(0, 0, 0) == 0, "render config 0");
-    Require(sceHmd2ReprojectionSetRenderConfig(1, 0, 0) == 0, "render config bit 0");
-    Require(sceHmd2ReprojectionSetRenderConfig(1ull << 32, 0, 0) == 0, "render config bit 32");
-    Require(sceHmd2ReprojectionSetRenderConfig(1ull | (1ull << 32), 0, 0) == 0, "render config both valid bits");
+    Require(Throws([] { sceHmd2ReprojectionSetRenderConfig(0, 0, 0); }), "render config 0 throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionSetRenderConfig(1, 0, 0); }), "render config bit 0 throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionSetRenderConfig(1ull << 32, 0, 0); }), "render config bit 32 throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionSetRenderConfig(1ull | (1ull << 32), 0, 0); }), "render config both valid bits throws not implemented");
     Require(sceHmd2ReprojectionSetRenderConfig(2, 0, 0) == Hmd2::ParameterInvalid, "render config invalid flag");
     Require(sceHmd2ReprojectionSetRenderConfig(0, 1, 0) == Hmd2::ParameterInvalid, "render config nonzero reserved1");
     Require(sceHmd2ReprojectionSetRenderConfig(0, 0, 1) == Hmd2::ParameterInvalid, "render config nonzero reserved2");
@@ -156,12 +166,12 @@ void TestReprojectionSlice(GuardedPage& guarded) {
     Require(sceHmd2ReprojectionSetEventGpuStart(0, 9) == Hmd2::ParameterNull, "set GPU event start null queue");
     Require(sceHmd2ReprojectionSetEventGpuEnd(0, 10) == Hmd2::ParameterNull, "set GPU event end null queue");
 
-    Require(sceHmd2ReprojectionSetUserEventStart(100, 1) == 0, "set user event start valid");
-    Require(sceHmd2ReprojectionSetUserEventEnd(100, 2) == 0, "set user event end valid");
-    Require(sceHmd2ReprojectionClearUserEventStart() == 0, "clear user event start valid");
-    Require(sceHmd2ReprojectionClearUserEventEnd() == 0, "clear user event end valid");
-    Require(sceHmd2ReprojectionSetEventGpuStart(200, 3) == 0, "set GPU event start valid");
-    Require(sceHmd2ReprojectionSetEventGpuEnd(200, 4) == 0, "set GPU event end valid");
+    Require(Throws([] { sceHmd2ReprojectionSetUserEventStart(100, 1); }), "set user event start valid throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionSetUserEventEnd(100, 2); }), "set user event end valid throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionClearUserEventStart(); }), "clear user event start throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionClearUserEventEnd(); }), "clear user event end throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionSetEventGpuStart(200, 3); }), "set GPU event start valid throws not implemented");
+    Require(Throws([] { sceHmd2ReprojectionSetEventGpuEnd(200, 4); }), "set GPU event end valid throws not implemented");
 
     Require(sceHmd2ReprojectionTerminate() == 0, "reprojection terminate");
 
