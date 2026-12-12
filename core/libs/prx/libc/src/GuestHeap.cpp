@@ -129,6 +129,10 @@ public:
         return _classes[classIndex(total)].bytes;
     }
 
+    bool BypassesLargeCache(std::size_t blockBytes) const {
+        return blockBytes > MaximumSmallBytes && blockBytes > LargeCache::Budget();
+    }
+
     void Free(void* raw, std::size_t blockBytes) {
         if (blockBytes > MaximumSmallBytes) {
             _large.Put(raw, blockBytes);
@@ -254,6 +258,10 @@ private:
                 }
             }
             for (const auto& [evictedRaw, evictedBytes] : evicted) release(evictedRaw, evictedBytes);
+        }
+
+        static std::size_t Budget() {
+            return budget();
         }
 
     private:
@@ -455,10 +463,30 @@ void GuestHeapFree_nid_postfix(void* pointer) {
     if (pointer == nullptr) return;
     auto& shard = BlockTable::Get().ShardFor(pointer);
     Block block{};
+    bool bypassLargeCache = false;
     {
         std::lock_guard lock(shard.lock);
         block = validatedBlockLocked(shard, pointer);
-        if (!block.directRegistered) shard.entries.erase(pointer);
+        bypassLargeCache = !block.directRegistered && block.arenaBacked && ArenaHeap::Get().BypassesLargeCache(block.blockBytes);
+        if (!block.directRegistered && !bypassLargeCache) shard.entries.erase(pointer);
+    }
+    if (bypassLargeCache) {
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.RequireUnpinned(block.raw, block.blockBytes);
+            {
+                std::lock_guard lock(shard.lock);
+                block = validatedBlockLocked(shard, pointer);
+            }
+            mutation.Remove(block.raw);
+            {
+                std::lock_guard lock(shard.lock);
+                shard.entries.erase(pointer);
+            }
+        }
+        shrink(usage().inUse, block.blockBytes);
+        ArenaHeap::Get().FreeDirect(block.raw, block.blockBytes);
+        return;
     }
     if (!block.directRegistered) {
         shrink(usage().inUse, block.blockBytes);
@@ -478,10 +506,31 @@ void GuestHeapFillAndFree_nid_no_patch(void* pointer, int fill) {
     if (pointer == nullptr) return;
     auto& shard = BlockTable::Get().ShardFor(pointer);
     Block block{};
+    bool bypassLargeCache = false;
     {
         std::lock_guard lock(shard.lock);
         block = validatedBlockLocked(shard, pointer);
-        if (!block.directRegistered) shard.entries.erase(pointer);
+        bypassLargeCache = !block.directRegistered && block.arenaBacked && ArenaHeap::Get().BypassesLargeCache(block.blockBytes);
+        if (!block.directRegistered && !bypassLargeCache) shard.entries.erase(pointer);
+    }
+    if (bypassLargeCache) {
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.RequireUnpinned(block.raw, block.blockBytes);
+            {
+                std::lock_guard lock(shard.lock);
+                block = validatedBlockLocked(shard, pointer);
+            }
+            std::memset(pointer, fill, block.requestedBytes);
+            mutation.Remove(block.raw);
+            {
+                std::lock_guard lock(shard.lock);
+                shard.entries.erase(pointer);
+            }
+        }
+        shrink(usage().inUse, block.blockBytes);
+        ArenaHeap::Get().FreeDirect(block.raw, block.blockBytes);
+        return;
     }
     if (!block.directRegistered) {
         std::memset(pointer, fill, block.requestedBytes);
