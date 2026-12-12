@@ -13,4 +13,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_np_matching2_offline PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpMatching2>")
     endif()
+
+    add_test_executable(guest_np_matching2_slice1_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpMatching2Slice1.cpp)
+    target_include_directories(guest_np_matching2_slice1_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_matching2_slice1_tests PRIVATE libSceNpMatching2)
+    configure_windows_unwind(guest_np_matching2_slice1_tests)
+    add_test(NAME guest_np_matching2_slice1 COMMAND guest_np_matching2_slice1_tests)
+    set_tests_properties(guest_np_matching2_slice1 PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_np_matching2_slice1 PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpMatching2>")
+    endif()
 endif()

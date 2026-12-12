@@ -1,10 +1,11 @@
 #include "prx/libSceNpMatching2/include/Api.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -16,12 +17,16 @@ static constexpr int SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_STARTED = static_cast<in
 static constexpr int SCE_NP_MATCHING2_ERROR_INVALID_CONTEXT_ID = static_cast<int>(0x80550C0B);
 static constexpr int SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND = static_cast<int>(0x80550C06);
 static constexpr int SCE_NP_MATCHING2_ERROR_INVALID_SERVER_ID = static_cast<int>(0x80550C0C);
+static constexpr int SCE_NP_MATCHING2_ERROR_INVALID_WORLD_ID = static_cast<int>(0x80550C0D);
+static constexpr int SCE_NP_MATCHING2_ERROR_INVALID_LOBBY_ID = static_cast<int>(0x80550C0E);
 static constexpr int SCE_NP_MATCHING2_ERROR_INVALID_ROOM_ID = static_cast<int>(0x80550C0F);
 static constexpr int SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE = static_cast<int>(0x80550C28);
 static constexpr int SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND = static_cast<int>(0x80550C3A);
 static constexpr int SCE_NP_MATCHING2_ERROR_INVALID_CONTEXT = static_cast<int>(0x80550C3B);
 static constexpr int SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED = static_cast<int>(0x80550E01);
 static constexpr int SCE_NP_MATCHING2_SIGNALING_ERROR_CTX_NOT_FOUND = static_cast<int>(0x80550E05);
+static constexpr int SCE_NP_MATCHING2_SIGNALING_ERROR_REQ_NOT_FOUND = static_cast<int>(0x80550E07);
+static constexpr int SCE_NP_MATCHING2_SIGNALING_ERROR_RESULT_NOT_FOUND = static_cast<int>(0x80550E13);
 static constexpr int SCE_NP_MATCHING2_SIGNALING_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80550E15);
 static constexpr int SCE_NP_MATCHING2_SIGNALING_ERROR_PEER_NOT_FOUND = static_cast<int>(0x80550E19);
 static constexpr int SCE_NET_ERROR_RESOLVER_ETIMEDOUT = static_cast<int>(0x804101E2);
@@ -30,6 +35,9 @@ static constexpr int MAX_CONTEXTS = 10;
 static constexpr std::uint16_t CONTEXT_A_FLAG = 0x100;
 static constexpr std::uint64_t CREATE_CONTEXT_PARAMETER_SIZE = 0x28;
 static constexpr std::uint64_t CREATE_CONTEXT_PARAMETER_A_SIZE = 0x10;
+static constexpr std::uint64_t DEFAULT_POOL_SIZE = 0x80000;
+static constexpr std::uint64_t DEFAULT_SSL_POOL_SIZE = 0x40000;
+static constexpr std::uint64_t SIGNALING_NET_INFO_SIZE = 0x18;
 
 namespace {
 
@@ -38,14 +46,41 @@ static_assert(sizeof(NpMatching2InitializeParameter) == 0x30);
 
 static_assert(sizeof(NpMatching2CreateContextParameter) == CREATE_CONTEXT_PARAMETER_SIZE);
 static_assert(sizeof(NpMatching2CreateContextParameterA) == CREATE_CONTEXT_PARAMETER_A_SIZE);
+static_assert(sizeof(NpMatching2MemoryInfo) == 0x18);
+static_assert(sizeof(NpMatching2SignalingNetInfo) == SIGNALING_NET_INFO_SIZE);
+
+struct CallbackEntry {
+    void* callback = nullptr;
+    void* userdata = nullptr;
+};
+
+struct Matching2Context {
+    bool isContextA = false;
+    bool manualUdpMode = false;
+    CallbackEntry roomEventCallback{};
+    CallbackEntry roomMessageCallback{};
+    CallbackEntry lobbyEventCallback{};
+    CallbackEntry lobbyMessageCallback{};
+    CallbackEntry signalingCallback{};
+    CallbackEntry manualUdpSignalingCallback{};
+};
 
 std::mutex matching2Mutex;
 bool matching2Initialized = false;
-std::unordered_set<std::uint16_t> contexts;
+std::unordered_map<std::uint16_t, Matching2Context> contexts;
 int nextContextId = 1;
 std::uint16_t signalingPort = 0;
+CallbackEntry contextCallback{};
+NpMatching2MemoryInfo memoryInfo{};
+NpMatching2MemoryInfo sslMemoryInfo{};
 
-enum class Leading { ServerId, RoomId };
+enum class Leading { ServerId, WorldId, LobbyId, RoomId };
+
+void UpdateMemoryUsage() {
+    const std::uint64_t usage = std::min(memoryInfo.totalMemSize, static_cast<std::uint64_t>(contexts.size()) * sizeof(Matching2Context));
+    memoryInfo.curMemUsage = usage;
+    memoryInfo.maxMemUsage = std::max(memoryInfo.maxMemUsage, usage);
+}
 
 int CheckContext(std::uint16_t ctxId) {
     if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
@@ -59,7 +94,10 @@ int AllocateContext(std::uint16_t* ctxId, std::uint16_t flag) {
         const std::uint16_t resultId = candidate | flag;
         const bool written = GuestCopyOut_nid_no_patch(ctxId, &resultId, sizeof(resultId));
         if (!written) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
-        contexts.insert(resultId);
+        Matching2Context context{};
+        context.isContextA = flag != 0;
+        contexts.emplace(resultId, context);
+        UpdateMemoryUsage();
         nextContextId = candidate % MAX_CONTEXTS + 1;
         return 0;
     }
@@ -79,6 +117,16 @@ int CheckRequest(const void* request, const std::uint32_t* requestId, Leading le
         if (!CopyInGuestValue(serverId, request)) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
         return serverId == 0 ? SCE_NP_MATCHING2_ERROR_INVALID_SERVER_ID : 0;
     }
+    if (leading == Leading::WorldId) {
+        std::uint32_t worldId = 0;
+        if (!CopyInGuestValue(worldId, request)) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+        return worldId == 0 ? SCE_NP_MATCHING2_ERROR_INVALID_WORLD_ID : 0;
+    }
+    if (leading == Leading::LobbyId) {
+        std::uint64_t lobbyId = 0;
+        if (!CopyInGuestValue(lobbyId, request)) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+        return lobbyId == 0 ? SCE_NP_MATCHING2_ERROR_INVALID_LOBBY_ID : 0;
+    }
     std::uint64_t roomId = 0;
     if (!CopyInGuestValue(roomId, request)) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     return roomId == 0 ? SCE_NP_MATCHING2_ERROR_INVALID_ROOM_ID : 0;
@@ -92,8 +140,29 @@ int StartRequest(const char* name, std::uint16_t ctxId, const void* request, con
     return 0;
 }
 
+int OfflineRequest(std::uint16_t ctxId, const void* request, const std::uint32_t* requestId, Leading leading, int offlineError) {
+    std::lock_guard lock(matching2Mutex);
+    if (const int error = CheckRequest(request, requestId, leading)) return error;
+    return contexts.contains(ctxId) ? offlineError : SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
+}
+
 int CheckLocal(std::uint16_t ctxId) {
     return contexts.contains(ctxId) ? SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_STARTED : SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
+}
+
+int CheckRoomLocal(std::uint16_t ctxId, std::uint64_t roomId, const void* output) {
+    std::lock_guard lock(matching2Mutex);
+    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
+    if (!output) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+    if (!contexts.contains(ctxId)) return SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
+    return roomId == 0 ? SCE_NP_MATCHING2_ERROR_INVALID_ROOM_ID : SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_STARTED;
+}
+
+int CopyMemoryInfoOut(NpMatching2MemoryInfo* memInfo, const NpMatching2MemoryInfo& source) {
+    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
+    if (!memInfo) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+    const bool copied = GuestCopyOut_nid_no_patch(memInfo, &source, sizeof(source));
+    return copied ? 0 : SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
 }
 
 int ConnectionInfo(std::uint16_t ctxId, const void* info) {
@@ -101,6 +170,14 @@ int ConnectionInfo(std::uint16_t ctxId, const void* info) {
     if (!matching2Initialized) return SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED;
     if (!info) return SCE_NP_MATCHING2_SIGNALING_ERROR_INVALID_ARGUMENT;
     return contexts.contains(ctxId) ? SCE_NP_MATCHING2_SIGNALING_ERROR_PEER_NOT_FOUND : SCE_NP_MATCHING2_SIGNALING_ERROR_CTX_NOT_FOUND;
+}
+
+int SignalingPeerOperation(std::uint16_t ctxId, std::uint64_t roomId, std::uint16_t memberId) {
+    std::lock_guard lock(matching2Mutex);
+    if (!matching2Initialized) return SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!contexts.contains(ctxId)) return SCE_NP_MATCHING2_SIGNALING_ERROR_CTX_NOT_FOUND;
+    if (roomId == 0 || memberId == 0) return SCE_NP_MATCHING2_SIGNALING_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_MATCHING2_SIGNALING_ERROR_PEER_NOT_FOUND;
 }
 
 }
@@ -142,6 +219,7 @@ int APS5_VABI sceNpMatching2DestroyContext(std::uint16_t ctxId) {
     std::lock_guard lock(matching2Mutex);
     if (const int error = CheckContext(ctxId)) return error;
     contexts.erase(ctxId);
+    UpdateMemoryUsage();
     return 0;
 }
 
@@ -154,14 +232,12 @@ int APS5_VABI sceNpMatching2GetRoomDataExternalList() {
 
 int APS5_VABI sceNpMatching2GetRoomDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
     (void)requestOpt;
-    return StartRequest(__func__, ctxId, request, requestId, Leading::RoomId);
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
-int APS5_VABI sceNpMatching2GetRoomMemberDataInternal() {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2GetRoomMemberDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
 int APS5_VABI sceNpMatching2GetServerId(std::uint16_t ctxId, std::uint16_t* serverId) {
@@ -198,6 +274,11 @@ int APS5_VABI sceNpMatching2Initialize(const NpMatching2InitializeParameter* par
     std::uint64_t size = 0;
     const bool copied = GuestCopyIn_nid_no_patch(&size, &param->size, sizeof(size));
     if (!copied || (size != offsetof(NpMatching2InitializeParameter, sslPoolSize) && size != sizeof(NpMatching2InitializeParameter))) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+    NpMatching2InitializeParameter localParam{};
+    if (!GuestCopyIn_nid_no_patch(&localParam, param, static_cast<std::size_t>(size))) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+    memoryInfo = NpMatching2MemoryInfo{localParam.poolSize != 0 ? localParam.poolSize : DEFAULT_POOL_SIZE, 0, 0};
+    const std::uint64_t configuredSsl = size == sizeof(NpMatching2InitializeParameter) ? localParam.sslPoolSize : 0;
+    sslMemoryInfo = NpMatching2MemoryInfo{configuredSsl != 0 ? configuredSsl : DEFAULT_SSL_POOL_SIZE, 0, 0};
     matching2Initialized = true;
     return 0;
 }
@@ -209,46 +290,42 @@ int APS5_VABI sceNpMatching2JoinRoom() {
     return 0;
 }
 
-int APS5_VABI sceNpMatching2KickoutRoomMember() {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2KickoutRoomMember(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
 int APS5_VABI sceNpMatching2LeaveRoom(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
     (void)requestOpt;
-    std::lock_guard lock(matching2Mutex);
-    if (const int error = CheckRequest(request, requestId, Leading::RoomId)) return error;
-    return contexts.contains(ctxId) ? SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND : SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
 int APS5_VABI sceNpMatching2RegisterContextCallback(void* callback, void* userdata) {
-    (void)callback;
-    (void)userdata;
     std::lock_guard lock(matching2Mutex);
-    return matching2Initialized ? 0 : SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
+    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
+    contextCallback = CallbackEntry{callback, userdata};
+    return 0;
 }
 
 int APS5_VABI sceNpMatching2RegisterRoomEventCallback(std::uint16_t ctxId, void* callback, void* userdata) {
-    (void)callback;
-    (void)userdata;
     std::lock_guard lock(matching2Mutex);
-    return CheckContext(ctxId);
+    if (const int error = CheckContext(ctxId)) return error;
+    contexts[ctxId].roomEventCallback = CallbackEntry{callback, userdata};
+    return 0;
 }
 
 int APS5_VABI sceNpMatching2RegisterRoomMessageCallback(std::uint16_t ctxId, void* callback, void* userdata) {
-    (void)callback;
-    (void)userdata;
     std::lock_guard lock(matching2Mutex);
-    return CheckContext(ctxId);
+    if (const int error = CheckContext(ctxId)) return error;
+    contexts[ctxId].roomMessageCallback = CallbackEntry{callback, userdata};
+    return 0;
 }
 
 int APS5_VABI sceNpMatching2RegisterSignalingCallback(std::uint16_t ctxId, void* callback, void* userdata) {
-    (void)callback;
-    (void)userdata;
     std::lock_guard lock(matching2Mutex);
-    return CheckContext(ctxId);
+    if (const int error = CheckContext(ctxId)) return error;
+    contexts[ctxId].signalingCallback = CallbackEntry{callback, userdata};
+    return 0;
 }
 
 int APS5_VABI sceNpMatching2SearchRoom() {
@@ -258,22 +335,21 @@ int APS5_VABI sceNpMatching2SearchRoom() {
     return 0;
 }
 
-int APS5_VABI sceNpMatching2SendRoomChatMessage() {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2SendRoomChatMessage(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
 int APS5_VABI sceNpMatching2SendRoomMessage(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
-    (void)ctxId;
     (void)requestOpt;
-    (void)requestId;
     std::lock_guard lock(matching2Mutex);
     if (!request) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!requestId) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+    std::uint64_t roomId = 0;
+    if (!CopyInGuestValue(roomId, request)) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+    if (roomId == 0) return SCE_NP_MATCHING2_ERROR_INVALID_ROOM_ID;
+    return contexts.contains(ctxId) ? SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND : SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
 }
 
 int APS5_VABI sceNpMatching2SetDefaultRequestOptParam(std::uint16_t ctxId, const void* requestOpt) {
@@ -285,19 +361,17 @@ int APS5_VABI sceNpMatching2SetDefaultRequestOptParam(std::uint16_t ctxId, const
 
 int APS5_VABI sceNpMatching2SetRoomDataExternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
     (void)requestOpt;
-    return StartRequest(__func__, ctxId, request, requestId, Leading::RoomId);
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
 int APS5_VABI sceNpMatching2SetRoomDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
     (void)requestOpt;
-    return StartRequest(__func__, ctxId, request, requestId, Leading::RoomId);
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
-int APS5_VABI sceNpMatching2SetRoomMemberDataInternal() {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2SetRoomMemberDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
 int APS5_VABI sceNpMatching2SetUserInfo(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
@@ -318,6 +392,9 @@ int APS5_VABI sceNpMatching2Terminate(void) {
     matching2Initialized = false;
     contexts.clear();
     nextContextId = 1;
+    contextCallback = CallbackEntry{};
+    memoryInfo = NpMatching2MemoryInfo{};
+    sslMemoryInfo = NpMatching2MemoryInfo{};
     return 0;
 }
 
@@ -351,32 +428,24 @@ int APS5_VABI sceNpMatching2CreateJoinRoomA(void) {
     return 0;
 }
 
-int APS5_VABI sceNpMatching2GetLobbyInfoList(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2GetLobbyInfoList(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::WorldId, SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_STARTED);
 }
 
-int APS5_VABI sceNpMatching2GetLobbyMemberDataInternal(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2GetLobbyMemberDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::LobbyId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
-int APS5_VABI sceNpMatching2GetLobbyMemberDataInternalList(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2GetLobbyMemberDataInternalList(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::LobbyId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
-int APS5_VABI sceNpMatching2GetMemoryInfo(void) {
+int APS5_VABI sceNpMatching2GetMemoryInfo(NpMatching2MemoryInfo* memInfo) {
     std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return CopyMemoryInfoOut(memInfo, memoryInfo);
 }
 
 int APS5_VABI sceNpMatching2GetRoomJoinedSlotMaskLocal(std::uint16_t ctxId, std::uint64_t roomId, std::uint64_t* joinedSlotMask) {
@@ -394,32 +463,25 @@ int APS5_VABI sceNpMatching2GetRoomMemberDataExternalList(void) {
     return 0;
 }
 
-int APS5_VABI sceNpMatching2GetRoomMemberIdListLocal(void) {
+int APS5_VABI sceNpMatching2GetRoomMemberIdListLocal(std::uint16_t ctxId, std::uint64_t roomId, std::uint16_t* memberId, std::uint64_t memberIdNum) {
     std::lock_guard lock(matching2Mutex);
     if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!memberId && memberIdNum != 0) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+    if (!contexts.contains(ctxId)) return SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
+    return roomId == 0 ? SCE_NP_MATCHING2_ERROR_INVALID_ROOM_ID : SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_STARTED;
 }
 
-int APS5_VABI sceNpMatching2GetRoomPasswordLocal(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2GetRoomPasswordLocal(std::uint16_t ctxId, std::uint64_t roomId, void* roomPassword) {
+    return CheckRoomLocal(ctxId, roomId, roomPassword);
 }
 
-int APS5_VABI sceNpMatching2GetSignalingOptParamLocal(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2GetSignalingOptParamLocal(std::uint16_t ctxId, std::uint64_t roomId, void* optParam) {
+    return CheckRoomLocal(ctxId, roomId, optParam);
 }
 
-int APS5_VABI sceNpMatching2GetSslMemoryInfo(void) {
+int APS5_VABI sceNpMatching2GetSslMemoryInfo(NpMatching2MemoryInfo* memInfo) {
     std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return CopyMemoryInfoOut(memInfo, sslMemoryInfo);
 }
 
 int APS5_VABI sceNpMatching2GetUserInfoListA(void) {
@@ -438,18 +500,14 @@ int APS5_VABI sceNpMatching2GetWorldIdArrayForAllServers(std::uint16_t ctxId, vo
     return SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE;
 }
 
-int APS5_VABI sceNpMatching2GrantRoomOwner(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2GrantRoomOwner(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
-int APS5_VABI sceNpMatching2JoinLobby(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2JoinLobby(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::LobbyId, SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_STARTED);
 }
 
 int APS5_VABI sceNpMatching2JoinRoomA(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
@@ -457,39 +515,35 @@ int APS5_VABI sceNpMatching2JoinRoomA(std::uint16_t ctxId, const void* request, 
     return StartRequest(__func__, ctxId, request, requestId, Leading::RoomId);
 }
 
-int APS5_VABI sceNpMatching2LeaveLobby(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2LeaveLobby(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::LobbyId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
 int APS5_VABI sceNpMatching2RegisterLobbyEventCallback(std::uint16_t ctxId, void* callback, void* userdata) {
-    (void)callback;
-    (void)userdata;
     std::lock_guard lock(matching2Mutex);
-    return CheckContext(ctxId);
+    if (const int error = CheckContext(ctxId)) return error;
+    contexts[ctxId].lobbyEventCallback = CallbackEntry{callback, userdata};
+    return 0;
 }
 
 int APS5_VABI sceNpMatching2RegisterLobbyMessageCallback(std::uint16_t ctxId, void* callback, void* userdata) {
-    (void)callback;
-    (void)userdata;
     std::lock_guard lock(matching2Mutex);
-    return CheckContext(ctxId);
-}
-
-int APS5_VABI sceNpMatching2RegisterManualUdpSignalingCallback(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
+    if (const int error = CheckContext(ctxId)) return error;
+    contexts[ctxId].lobbyMessageCallback = CallbackEntry{callback, userdata};
     return 0;
 }
 
-int APS5_VABI sceNpMatching2SendLobbyChatMessage(void) {
+int APS5_VABI sceNpMatching2RegisterManualUdpSignalingCallback(std::uint16_t ctxId, void* callback, void* userdata) {
     std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
+    if (const int error = CheckContext(ctxId)) return error;
+    contexts[ctxId].manualUdpSignalingCallback = CallbackEntry{callback, userdata};
     return 0;
+}
+
+int APS5_VABI sceNpMatching2SendLobbyChatMessage(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::LobbyId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
 namespace {
@@ -522,53 +576,44 @@ int APS5_VABI sceNpMatching2SetExtraInitParam(const void* param) {
     return 0;
 }
 
-int APS5_VABI sceNpMatching2SetLobbyMemberDataInternal(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2SetLobbyMemberDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::LobbyId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
-int APS5_VABI sceNpMatching2SetRoomDataInternalExt(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2SetRoomDataInternalExt(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
-int APS5_VABI sceNpMatching2SetSignalingOptParam(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2SetSignalingOptParam(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
+    (void)requestOpt;
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
-int APS5_VABI sceNpMatching2SignalingAbortConnection(void) {
+int APS5_VABI sceNpMatching2SignalingAbortConnection(std::uint16_t ctxId, std::uint64_t roomId, std::uint16_t memberId) {
+    return SignalingPeerOperation(ctxId, roomId, memberId);
+}
+
+int APS5_VABI sceNpMatching2SignalingCancelPeerNetInfo(std::uint16_t ctxId, std::uint32_t reqId) {
     std::lock_guard lock(matching2Mutex);
     if (!matching2Initialized) return SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
+    if (!contexts.contains(ctxId)) return SCE_NP_MATCHING2_SIGNALING_ERROR_CTX_NOT_FOUND;
+    if (reqId == 0) return SCE_NP_MATCHING2_SIGNALING_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_MATCHING2_SIGNALING_ERROR_REQ_NOT_FOUND;
+}
+
+int APS5_VABI sceNpMatching2SignalingEnableManualUdpMode(std::uint16_t ctxId) {
+    std::lock_guard lock(matching2Mutex);
+    if (!matching2Initialized) return SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED;
+    const auto it = contexts.find(ctxId);
+    if (it == contexts.end()) return SCE_NP_MATCHING2_SIGNALING_ERROR_CTX_NOT_FOUND;
+    it->second.manualUdpMode = true;
     return 0;
 }
 
-int APS5_VABI sceNpMatching2SignalingCancelPeerNetInfo(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceNpMatching2SignalingEnableManualUdpMode(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceNpMatching2SignalingEstablishConnection(void) {
-    std::lock_guard lock(matching2Mutex);
-    if (!matching2Initialized) return SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpMatching2SignalingEstablishConnection(std::uint16_t ctxId, std::uint64_t roomId, std::uint16_t memberId) {
+    return SignalingPeerOperation(ctxId, roomId, memberId);
 }
 
 int APS5_VABI sceNpMatching2SignalingGetConnectionInfoA(std::uint16_t ctxId, std::uint64_t roomId, std::uint16_t memberId, std::int32_t infoType, void* info) {
@@ -598,23 +643,30 @@ extern "C" bool NpMatching2IsInitialized_nid_no_patch() {
     return matching2Initialized;
 }
 
-int APS5_VABI sceNpMatching2SignalingGetPeerNetInfo(void) {
+int APS5_VABI sceNpMatching2SignalingGetPeerNetInfo(std::uint16_t ctxId, std::uint64_t roomId, std::uint16_t memberId, std::uint32_t* reqId) {
     std::lock_guard lock(matching2Mutex);
     if (!matching2Initialized) return SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!reqId) return SCE_NP_MATCHING2_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (!contexts.contains(ctxId)) return SCE_NP_MATCHING2_SIGNALING_ERROR_CTX_NOT_FOUND;
+    if (roomId == 0 || memberId == 0) return SCE_NP_MATCHING2_SIGNALING_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_MATCHING2_SIGNALING_ERROR_PEER_NOT_FOUND;
 }
 
-int APS5_VABI sceNpMatching2SignalingGetPeerNetInfoResult(void) {
+int APS5_VABI sceNpMatching2SignalingGetPeerNetInfoResult(std::uint16_t ctxId, std::uint64_t roomId, std::uint16_t memberId, NpMatching2SignalingNetInfo* netInfo) {
     std::lock_guard lock(matching2Mutex);
     if (!matching2Initialized) return SCE_NP_MATCHING2_SIGNALING_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!netInfo) return SCE_NP_MATCHING2_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (!contexts.contains(ctxId)) return SCE_NP_MATCHING2_SIGNALING_ERROR_CTX_NOT_FOUND;
+    if (roomId == 0 || memberId == 0) return SCE_NP_MATCHING2_SIGNALING_ERROR_INVALID_ARGUMENT;
+    std::uint64_t size = 0;
+    const bool copied = GuestCopyIn_nid_no_patch(&size, &netInfo->size, sizeof(size));
+    if (!copied || size != SIGNALING_NET_INFO_SIZE) return SCE_NP_MATCHING2_SIGNALING_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_MATCHING2_SIGNALING_ERROR_RESULT_NOT_FOUND;
 }
 
 int APS5_VABI sceNpMatching2SignalingGetPingInfo(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
     (void)requestOpt;
-    return StartRequest(__func__, ctxId, request, requestId, Leading::RoomId);
+    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
 }
 
 int APS5_VABI sceNpMatching2SignalingGetPort(std::uint16_t* port) {
