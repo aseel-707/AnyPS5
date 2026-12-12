@@ -1,0 +1,28 @@
+# libSceHttp
+
+## change [sceHttpDbgShowStat](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp)
+
+- [sceHttpDbgShowStat](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - the native diagnostic consumes no arguments; it prints library state. A PS5 Pro payload process (13.60) printed `**** libhttp debug information ****` with a MEMORY POOL table and the active-connection and current-request counts, and returned a value that was identical across all four `sceHttpDbgShow*Stat` calls of each run but differed between runs (`0x86e22b39`, `0x4bce3005`, `0x3d87fc21`) - the return is undefined, not a status. AnyPS5 prints live pool, connection and request counts to `stderr` and returns 0.
+
+## change [sceHttpDbgShowConnectionStat](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp)
+
+- [sceHttpDbgShowConnectionStat](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - the native diagnostic consumes no arguments; it prints library state: a PS5 Pro payload process (13.60) printed only the active-connection count line, and returned the same undefined per-run value as `sceHttpDbgShowStat`. AnyPS5 prints the active-connection count to `stderr` and returns 0.
+
+## change [sceHttpDbgShowRequestStat](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp)
+
+- [sceHttpDbgShowRequestStat](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - the native diagnostic consumes no arguments; it prints library state: a PS5 Pro payload process (13.60) printed only the current-request count line, and returned the same undefined per-run value as `sceHttpDbgShowStat`. AnyPS5 prints the current-request count to `stderr` and returns 0.
+
+## change [sceHttpDbgShowMemoryPoolStat](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp)
+
+- [sceHttpDbgShowMemoryPoolStat](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - the native diagnostic consumes no arguments; it prints library state: a PS5 Pro payload process (13.60) printed only the MEMORY POOL current/max table, and returned the same undefined per-run value as `sceHttpDbgShowStat`. AnyPS5 prints live pool counts to `stderr` and returns 0.
+
+## change [sceHttpAuthCacheFlush, sceHttpCookieFlush]
+
+- [sceHttpAuthCacheFlush, sceHttpCookieFlush](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - the context-id signatures follow [SharpProspero](https://github.com/SvenGDK/SharpProspero/blob/main/src/SharpProspero/Interop/Net/Http.cs), and the NIDs `zzB0StvRab4` and `seCvUt91WHY` match [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/network/http.cpp). `sceHttpAuthCacheFlush` clears the per-context auth cache used by `sceHttpAuthCacheExport` and `sceHttpAuthCacheImport`; `sceHttpCookieFlush` empties the cookie store below. `sceHttpCookieFlush` returns `INVALID_ID` (0x80431100) for any id without a live context (13.42). `sceHttpAuthCacheFlush` returns `BEFORE_INIT` (0x80431001) when no context is alive and `INVALID_ID` for an unknown, deleted or non-context handle; its codes are unmeasured on PS5 hardware; shadPS4 only stubs these calls. Network-backed caches remain unimplemented.
+
+## add Functional
+
+- [sceHttpAuthCacheExport and sceHttpAuthCacheImport](../../../core/libs/prx/libSceHttp/src/AuthCache.cpp) (libSceHttp) - export writes a host-defined binary blob (`APS5AC1`, little-endian length-prefixed auth cache entries) and import replaces the per-context auth cache with it, cleared by `sceHttpAuthCacheFlush` and `sceHttpTerm`. On a PS5 Pro payload process (13.60) before `sceHttpInit`, `sceHttpAuthCacheExport(0, ...)` blocked without returning and `sceHttpAuthCacheImport` was unreached; console format and valid-id behavior remain unmeasured. A null buffer queries size, a short buffer returns `ERROR_OUT_OF_SIZE`, and malformed, truncated, oversized or unreadable inputs return `ERROR_INVALID_VALUE` or `ERROR_OUT_OF_SIZE` leaving the cache unchanged.
+- [sceHttpAddRequestHeaderRaw and sceHttpRequestGetAllHeaders](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - headers are stored per template, connection or request, inherited by children, and returned with the formatted content length; offline requests do not reach the network. Raw header parsing rejects missing colons, invalid names, embedded newlines, modes outside 0..1 and `id <= 0` (`ERROR_INVALID_VALUE`, matching 13.60). `sceHttpRequestGetAllHeaders` returns `ERROR_INVALID_ID` for non-request handles (leaving outputs untouched, matching 13.60) and `ERROR_OUT_OF_SIZE` for short buffers; returned `HttpRequestHeader` pointers reference a request-owned snapshot kept valid across header edits, removals and size queries until the next header-fetching call on that request, `sceHttpDeleteRequest` or final `sceHttpTerm`. Valid-id console behavior and unmapped pointer fallbacks are unmeasured.
+- [sceHttpDbgGetConnectionStat and sceHttpDbgGetRequestStat](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - both validate connection/request handle kind (`ERROR_INVALID_ID` before or after init, leaving outputs untouched as measured on 13.60) and zero 16-byte stat structs (`HttpRequestStat` layout, valid-id console behavior and field semantics remain unmeasured).
+- [sceHttpUriBuild and sceHttpUriMerge guest pointers](../../../core/libs/prx/libSceHttp/src/Uri.cpp) (libSceHttp) - copying guest `SceHttpUriElement`, URL strings and output buffers through `GuestCopyIn_nid_no_patch` and `GuestCopyOut_nid_no_patch` (preserving host `errno`) and returning `ERROR_INVALID_URL` or `ERROR_INVALID_VALUE` on unreadable or unwritable memory is a host-safety fallback; console behavior on unmapped memory is unmeasured.
