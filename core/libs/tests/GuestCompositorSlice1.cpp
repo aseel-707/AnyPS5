@@ -260,6 +260,29 @@ void CheckCommandBufferAndResolution() {
     Require(sceCompositorGetRenderTargetResolution(&width, &height) == CompositorOk);
     Require(width == 3840 && height == 2160);
 
+    Require(sceCompositorFlush() == CompositorOk);
+    Require(sceCompositorGetRemainedCommandNum() == initialCapacity);
+    Require(sceCompositorLockCommandBuffer(initialCapacity) == CompositorOk);
+    Require(sceCompositorGetRemainedCommandNum() == 0);
+    Require(sceCompositorSetResolutionCommand(1920, 1080) == CompositorErrorOutOfMemory);
+    Require(sceCompositorReserveCommandBuffer(1) == CompositorErrorOutOfMemory);
+    Require(sceCompositorReleaseCommandBuffer() == CompositorOk);
+    Require(sceCompositorGetRemainedCommandNum() == 0);
+    Require(sceCompositorLockCommandBuffer(1) == CompositorErrorOutOfMemory);
+    Require(sceCompositorGetRenderTargetResolution(&width, &height) == CompositorOk);
+    Require(width == 3840 && height == 2160);
+
+    Require(sceCompositorFlush() == CompositorOk);
+    Require(sceCompositorLockCommandBuffer(initialCapacity - 1) == CompositorOk);
+    Require(sceCompositorGetRemainedCommandNum() == 1);
+    Require(sceCompositorSetResolutionCommand(1920, 1080) == CompositorOk);
+    Require(sceCompositorGetRemainedCommandNum() == 0);
+    Require(sceCompositorSetResolutionCommand(1280, 720) == CompositorErrorOutOfMemory);
+    Require(sceCompositorReleaseCommandBuffer() == CompositorOk);
+    Require(sceCompositorGetRemainedCommandNum() == 0);
+    Require(sceCompositorGetRenderTargetResolution(&width, &height) == CompositorOk);
+    Require(width == 1920 && height == 1080);
+
     Require(sceCompositorQuit() == CompositorOk);
 }
 

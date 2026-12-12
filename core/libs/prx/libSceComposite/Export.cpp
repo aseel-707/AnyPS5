@@ -222,7 +222,8 @@ int APS5_VABI sceCompositorGetDummySize() {
 std::uint32_t APS5_VABI sceCompositorGetRemainedCommandNum() {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_state.initialized) return 0;
-    return CompositorCommandBufferCapacity - g_state.commandBufferUsed;
+    const std::uint32_t occupied = g_state.commandBufferUsed + g_state.commandBufferPendingLock;
+    return occupied >= CompositorCommandBufferCapacity ? 0 : CompositorCommandBufferCapacity - occupied;
 }
 
 int APS5_VABI sceCompositorGetRenderTargetResolution(std::uint32_t* width, std::uint32_t* height) {
@@ -301,7 +302,10 @@ int APS5_VABI sceCompositorLockCommandBuffer(std::uint32_t commandNum) {
     if (commandNum == 0) return CompositorErrorInvalidArgument;
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_state.initialized || g_state.commandBufferLocked) return CompositorErrorInvalidState;
-    if (commandNum > CompositorCommandBufferCapacity - g_state.commandBufferUsed) return CompositorErrorOutOfMemory;
+    const std::uint32_t occupied = g_state.commandBufferUsed + g_state.commandBufferPendingLock;
+    if (occupied >= CompositorCommandBufferCapacity || commandNum > CompositorCommandBufferCapacity - occupied) {
+        return CompositorErrorOutOfMemory;
+    }
     g_state.commandBufferLocked = true;
     g_state.commandBufferPendingLock = commandNum;
     return CompositorOk;
@@ -341,6 +345,9 @@ int APS5_VABI sceCompositorQuit() {
 int APS5_VABI sceCompositorReleaseCommandBuffer() {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_state.initialized || !g_state.commandBufferLocked) return CompositorErrorInvalidState;
+    if (g_state.commandBufferPendingLock > CompositorCommandBufferCapacity - g_state.commandBufferUsed) {
+        return CompositorErrorOutOfMemory;
+    }
     g_state.commandBufferUsed += g_state.commandBufferPendingLock;
     g_state.commandBufferPendingLock = 0;
     g_state.commandBufferLocked = false;
@@ -362,7 +369,10 @@ int APS5_VABI sceCompositorReserveCommandBuffer(std::uint32_t commandNum) {
     if (commandNum == 0) return CompositorErrorInvalidArgument;
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_state.initialized) return CompositorErrorInvalidState;
-    if (commandNum > CompositorCommandBufferCapacity - g_state.commandBufferUsed) return CompositorErrorOutOfMemory;
+    const std::uint32_t occupied = g_state.commandBufferUsed + g_state.commandBufferPendingLock;
+    if (occupied >= CompositorCommandBufferCapacity || commandNum > CompositorCommandBufferCapacity - occupied) {
+        return CompositorErrorOutOfMemory;
+    }
     g_state.commandBufferReserved = commandNum;
     return CompositorOk;
 }
@@ -480,7 +490,9 @@ int APS5_VABI sceCompositorSetResolutionCommand(std::uint32_t width, std::uint32
     }
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_state.initialized) return CompositorErrorInvalidState;
-    if (g_state.commandBufferUsed >= CompositorCommandBufferCapacity) return CompositorErrorOutOfMemory;
+    if (g_state.commandBufferUsed + g_state.commandBufferPendingLock >= CompositorCommandBufferCapacity) {
+        return CompositorErrorOutOfMemory;
+    }
     ++g_state.commandBufferUsed;
     g_state.renderTargetWidth = width;
     g_state.renderTargetHeight = height;
@@ -626,11 +638,11 @@ int APS5_VABI sceCompositorMemoryPoolCreate(std::size_t size) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_state.initialized || !g_state.memoryPool.empty()) return CompositorErrorInvalidState;
     try {
-        g_state.memoryPool.assign(size, 0);
-        g_state.memoryPoolCommitted.assign(size, 0);
+        std::vector<std::uint8_t> pool(size, 0);
+        std::vector<std::uint8_t> committed(size, 0);
+        g_state.memoryPool = std::move(pool);
+        g_state.memoryPoolCommitted = std::move(committed);
     } catch (const std::bad_alloc&) {
-        g_state.memoryPool.clear();
-        g_state.memoryPoolCommitted.clear();
         return CompositorErrorOutOfMemory;
     }
     return CompositorOk;
@@ -642,9 +654,9 @@ int APS5_VABI sceCompositorPermanentMemoryCreate(std::size_t size) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_state.initialized || !g_state.permanentMemory.empty()) return CompositorErrorInvalidState;
     try {
-        g_state.permanentMemory.assign(size, 0);
+        std::vector<std::uint8_t> permanent(size, 0);
+        g_state.permanentMemory = std::move(permanent);
     } catch (const std::bad_alloc&) {
-        g_state.permanentMemory.clear();
         return CompositorErrorOutOfMemory;
     }
     return CompositorOk;
@@ -656,9 +668,9 @@ int APS5_VABI sceCompositorSecondaryMemoryCreate(std::size_t size) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_state.initialized || !g_state.secondaryMemory.empty()) return CompositorErrorInvalidState;
     try {
-        g_state.secondaryMemory.assign(size, 0);
+        std::vector<std::uint8_t> secondary(size, 0);
+        g_state.secondaryMemory = std::move(secondary);
     } catch (const std::bad_alloc&) {
-        g_state.secondaryMemory.clear();
         return CompositorErrorOutOfMemory;
     }
     return CompositorOk;
@@ -730,7 +742,7 @@ extern "C" {
 int APS5_VABI sceCompositorSecondaryMemoryRelease() {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_state.initialized || g_state.secondaryMemory.empty()) return CompositorErrorInvalidState;
-    g_state.secondaryMemory.clear();
+    std::vector<std::uint8_t>{}.swap(g_state.secondaryMemory);
     return CompositorOk;
 }
 
