@@ -3,6 +3,12 @@
 #include "SceTypes.hpp"
 
 inline constexpr int NP_TROPHY_NUM_MAX = 128;
+inline constexpr std::uint32_t NP_TROPHY_SCREENSHOT_TARGET_NUM_MAX = 4;
+
+struct ScreenshotTarget {
+    std::int32_t context;
+    std::int32_t trophyId;
+};
 
 struct GameData {
     std::uint64_t size;
@@ -90,7 +96,7 @@ int APS5_VABI sceNpTrophyGetGameInfo(int contextId, int handle, GameDetails* det
 int APS5_VABI sceNpTrophyGetGroupInfo(int contextId, int handle, int groupId, GroupDetails* details, GroupData* data);
 int APS5_VABI sceNpTrophyGetTrophyInfo(int contextId, int handle, int trophyId, TrophyDetails* details, TrophyData* data);
 
-int APS5_VABI sceNpTrophyCaptureScreenshot();
+int APS5_VABI sceNpTrophyCaptureScreenshot(int handle, const ScreenshotTarget* targets, std::uint32_t numTargets);
 int APS5_VABI sceNpTrophyConfigGetTrophyDetails();
 int APS5_VABI sceNpTrophyConfigGetTrophyFlagArray();
 int APS5_VABI sceNpTrophyConfigGetTrophyGroupArray();
