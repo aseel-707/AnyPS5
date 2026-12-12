@@ -2,7 +2,6 @@
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
 #include "ucnv_io.h"
 #include <algorithm>
@@ -54,8 +53,7 @@ void RequireReadable(const void* source, std::size_t bytes, const char* caller) 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
     if (bytes == 0) return;
     const RestoreErrno restore;
-    const GuestArena::HostWrite guard(destination, bytes);
-    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, bytes)) GuestFault_nid_no_patch(caller);
+    if (!GuestWritable_nid_no_patch(destination, bytes)) GuestFault_nid_no_patch(caller);
 }
 
 std::int32_t ReadStatus(std::int32_t* error, const char* caller) {
@@ -107,10 +105,128 @@ std::u16string CopyGuestU16String(const char16_t* source, const char* caller) {
     }
 }
 
-std::size_t CopyCountForTerminatedResult(std::int32_t result, std::int32_t capacity) {
+bool CopyGuestConverterName(const char* source, std::string& result, const char* caller) {
+    result.clear();
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    std::size_t offset = 0;
+    bool seenComma = false;
+    for (;;) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
+        const auto current = base + offset;
+        const std::size_t pageRemaining = 4096 - current % 4096;
+        std::size_t count = pageRemaining < 256 ? pageRemaining : 256;
+        if (!seenComma) {
+            const std::size_t baseRemaining = static_cast<std::size_t>(UCNV_MAX_CONVERTER_NAME_LENGTH) - result.size();
+            if (baseRemaining == 0) return false;
+            if (count > baseRemaining) count = baseRemaining;
+        }
+        char buffer[256];
+        CopyIn(buffer, reinterpret_cast<const void*>(current), count, caller);
+        const auto* end = static_cast<const char*>(std::memchr(buffer, 0, count));
+        const std::size_t chunkLen = end ? static_cast<std::size_t>(end - buffer) : count;
+        if (!seenComma) {
+            const auto* comma = static_cast<const char*>(std::memchr(buffer, UCNV_OPTION_SEP_CHAR, chunkLen));
+            if (comma) seenComma = true;
+        }
+        result.append(buffer, chunkLen);
+        if (end) return true;
+        if (!seenComma && result.size() >= static_cast<std::size_t>(UCNV_MAX_CONVERTER_NAME_LENGTH)) return false;
+        offset += count;
+    }
+}
+
+bool CopyGuestConverterNameU16(const char16_t* source, std::u16string& result, const char* caller) {
+    result.clear();
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    std::size_t offsetUnits = 0;
+    for (;;) {
+        if (offsetUnits > (std::numeric_limits<std::uintptr_t>::max() - base) / sizeof(char16_t))
+            GuestFault_nid_no_patch(caller);
+        const std::size_t remaining = static_cast<std::size_t>(UCNV_MAX_CONVERTER_NAME_LENGTH) - result.size();
+        if (remaining == 0) return false;
+        const auto current = base + offsetUnits * sizeof(char16_t);
+        const std::size_t pageRemainingBytes = 4096 - current % 4096;
+        const std::size_t pageUnits = std::max<std::size_t>(1, pageRemainingBytes / sizeof(char16_t));
+        const std::size_t count = std::min<std::size_t>({pageUnits, std::size_t{128}, remaining});
+        char16_t buffer[128];
+        CopyIn(buffer, reinterpret_cast<const void*>(current), count * sizeof(char16_t), caller);
+        const auto* end = std::find(buffer, buffer + count, char16_t{0});
+        result.append(buffer, static_cast<std::size_t>(end - buffer));
+        if (end != buffer + count) return true;
+        if (result.size() >= static_cast<std::size_t>(UCNV_MAX_CONVERTER_NAME_LENGTH)) return false;
+        offsetUnits += count;
+    }
+}
+
+std::size_t CopyCountForTerminatedResult(std::int32_t result, std::int32_t capacity, UErrorCode status) {
     if (result < 0 || capacity <= 0) return 0;
-    if (result < capacity) return static_cast<std::size_t>(result) + 1;
-    return static_cast<std::size_t>(capacity);
+    const auto written = std::min(static_cast<std::size_t>(result), static_cast<std::size_t>(capacity));
+    if (U_SUCCESS(status) && result < capacity) return written + 1;
+    return written;
+}
+
+bool CanUseGetNextUCharLookahead(const UConverter* converter, const char* data, std::size_t length) {
+    if (length == 0) return false;
+    UErrorCode pendingStatus = U_ZERO_ERROR;
+    if (ucnv_toUCountPending(converter, &pendingStatus) != 0 || U_FAILURE(pendingStatus)) return false;
+    const auto type = ucnv_getType(converter);
+    if (type == UCNV_LATIN_1) return true;
+    if (type == UCNV_US_ASCII) return static_cast<unsigned char>(data[0]) < 0x80;
+    if (type == UCNV_UTF8) {
+        const auto b0 = static_cast<unsigned char>(data[0]);
+        if (b0 < 0x80) return true;
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            return length >= 2 && (static_cast<unsigned char>(data[1]) & 0xC0) == 0x80;
+        }
+        if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (length < 3) return false;
+            const auto b1 = static_cast<unsigned char>(data[1]);
+            const auto b2 = static_cast<unsigned char>(data[2]);
+            if ((b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0) return b1 >= 0xA0 && b1 <= 0xBF;
+            if (b0 == 0xED) return b1 >= 0x80 && b1 <= 0x9F;
+            return (b1 & 0xC0) == 0x80;
+        }
+        if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (length < 4) return false;
+            const auto b1 = static_cast<unsigned char>(data[1]);
+            const auto b2 = static_cast<unsigned char>(data[2]);
+            const auto b3 = static_cast<unsigned char>(data[3]);
+            if ((b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0) return b1 >= 0x90 && b1 <= 0xBF;
+            if (b0 == 0xF4) return b1 >= 0x80 && b1 <= 0x8F;
+            return (b1 & 0xC0) == 0x80;
+        }
+        return false;
+    }
+    if (type == UCNV_UTF16_BigEndian || type == UCNV_UTF16_LittleEndian) {
+        if (length < 2) return false;
+        const bool be = type == UCNV_UTF16_BigEndian;
+        const auto readUnit = [data, be](std::size_t off) -> std::uint16_t {
+            const auto b0 = static_cast<std::uint16_t>(static_cast<unsigned char>(data[off]));
+            const auto b1 = static_cast<std::uint16_t>(static_cast<unsigned char>(data[off + 1]));
+            return be ? static_cast<std::uint16_t>((b0 << 8) | b1) : static_cast<std::uint16_t>(b0 | (b1 << 8));
+        };
+        const std::uint16_t first = readUnit(0);
+        if (first < 0xD800 || first > 0xDFFF) return true;
+        if (first <= 0xDBFF && length >= 4) {
+            const std::uint16_t second = readUnit(2);
+            return second >= 0xDC00 && second <= 0xDFFF;
+        }
+        return false;
+    }
+    if (type == UCNV_UTF32_BigEndian || type == UCNV_UTF32_LittleEndian) {
+        if (length < 4) return false;
+        const auto b0 = static_cast<std::uint32_t>(static_cast<unsigned char>(data[0]));
+        const auto b1 = static_cast<std::uint32_t>(static_cast<unsigned char>(data[1]));
+        const auto b2 = static_cast<std::uint32_t>(static_cast<unsigned char>(data[2]));
+        const auto b3 = static_cast<std::uint32_t>(static_cast<unsigned char>(data[3]));
+        const std::uint32_t cp = type == UCNV_UTF32_BigEndian
+                                     ? ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+                                     : (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        return cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF);
+    }
+    return false;
 }
 
 }
@@ -129,19 +245,22 @@ std::size_t CopyCountForTerminatedResult(std::int32_t result, std::int32_t capac
 extern "C" {
 
 UConverter* APS5_VABI ucnv_open(const char* converterName, std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return nullptr;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return nullptr;
     std::string nameCopy;
     const char* hostName = nullptr;
     if (converterName) {
-        nameCopy = CopyGuestCString(converterName, __func__);
+        if (!CopyGuestConverterName(converterName, nameCopy, __func__)) {
+            WriteStatusIfChanged(err, static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR), incoming, __func__);
+            return nullptr;
+        }
         hostName = nameCopy.c_str();
     }
     auto status = static_cast<UErrorCode>(incoming);
     UConverter* result = HostOpen(hostName, &status);
     if (static_cast<std::int32_t>(status) != incoming) {
-        const RestoreErrno restore;
         const auto finalStatus = static_cast<std::int32_t>(status);
         if (!GuestCopyOut_nid_no_patch(err, &finalStatus, sizeof(finalStatus))) {
             HostClose(result);
@@ -152,12 +271,17 @@ UConverter* APS5_VABI ucnv_open(const char* converterName, std::int32_t* err) {
 }
 
 void APS5_VABI ucnv_close(UConverter* converter) {
+    const RestoreErrno restore;
     if (!converter) return;
-    ReleaseConverterCallbacks_nid_no_patch(converter);
+    struct ReleaseGuard {
+        UConverter* handle;
+        ~ReleaseGuard() { ReleaseConverterCallbacks_nid_no_patch(handle); }
+    } releaseGuard{converter};
     HostClose(converter);
 }
 
 const char* APS5_VABI ucnv_getName(const UConverter* converter, std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return nullptr;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return nullptr;
@@ -168,15 +292,18 @@ const char* APS5_VABI ucnv_getName(const UConverter* converter, std::int32_t* er
 }
 
 void APS5_VABI ucnv_reset(UConverter* converter) {
+    const RestoreErrno restore;
     HostReset(converter);
 }
 
 void APS5_VABI ucnv_setFallback(UConverter* cnv, std::int8_t usesFallback) {
+    const RestoreErrno restore;
     if (!cnv) GuestFault_nid_no_patch(__func__);
     HostSetFallback(cnv, usesFallback != 0);
 }
 
 void APS5_VABI ucnv_setSubstChars(UConverter* converter, const char* subChars, std::int8_t len, std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return;
@@ -196,6 +323,7 @@ void APS5_VABI ucnv_setSubstChars(UConverter* converter, const char* subChars, s
 void APS5_VABI ucnv_fromUnicode(UConverter* converter, char** target, const char* targetLimit,
                                 const char16_t** source, const char16_t* sourceLimit, std::int32_t* offsets,
                                 std::int8_t flush, std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return;
@@ -209,13 +337,14 @@ void APS5_VABI ucnv_fromUnicode(UConverter* converter, char** target, const char
     const char16_t* guestSource = nullptr;
     CopyIn(&guestTarget, target, sizeof(guestTarget), __func__);
     CopyIn(&guestSource, source, sizeof(guestSource), __func__);
-    if (!guestTarget || !targetLimit || !guestSource || !sourceLimit ||
-        targetLimit < guestTarget || sourceLimit < guestSource) {
+    if (!guestTarget || !targetLimit || targetLimit < guestTarget ||
+        (guestSource == nullptr) != (sourceLimit == nullptr) ||
+        (guestSource && sourceLimit < guestSource)) {
         status = U_ILLEGAL_ARGUMENT_ERROR;
         WriteStatusIfChanged(err, static_cast<std::int32_t>(status), incoming, __func__);
         return;
     }
-    const auto sourceCount = static_cast<std::size_t>(sourceLimit - guestSource);
+    const auto sourceCount = guestSource ? static_cast<std::size_t>(sourceLimit - guestSource) : std::size_t{0};
     const auto targetCount = static_cast<std::size_t>(targetLimit - guestTarget);
     if (sourceCount > std::numeric_limits<std::size_t>::max() / sizeof(char16_t) ||
         (offsets && targetCount > std::numeric_limits<std::size_t>::max() / sizeof(std::int32_t))) {
@@ -270,6 +399,7 @@ void APS5_VABI ucnv_fromUnicode(UConverter* converter, char** target, const char
 void APS5_VABI ucnv_toUnicode(UConverter* converter, char16_t** target, const char16_t* targetLimit,
                               const char** source, const char* sourceLimit, std::int32_t* offsets,
                               std::int8_t flush, std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return;
@@ -283,13 +413,14 @@ void APS5_VABI ucnv_toUnicode(UConverter* converter, char16_t** target, const ch
     const char* guestSource = nullptr;
     CopyIn(&guestTarget, target, sizeof(guestTarget), __func__);
     CopyIn(&guestSource, source, sizeof(guestSource), __func__);
-    if (!guestTarget || !targetLimit || !guestSource || !sourceLimit ||
-        targetLimit < guestTarget || sourceLimit < guestSource) {
+    if (!guestTarget || !targetLimit || targetLimit < guestTarget ||
+        (guestSource == nullptr) != (sourceLimit == nullptr) ||
+        (guestSource && sourceLimit < guestSource)) {
         status = U_ILLEGAL_ARGUMENT_ERROR;
         WriteStatusIfChanged(err, static_cast<std::int32_t>(status), incoming, __func__);
         return;
     }
-    const auto sourceCount = static_cast<std::size_t>(sourceLimit - guestSource);
+    const auto sourceCount = guestSource ? static_cast<std::size_t>(sourceLimit - guestSource) : std::size_t{0};
     const auto targetCount = static_cast<std::size_t>(targetLimit - guestTarget);
     if (targetCount > std::numeric_limits<std::size_t>::max() / sizeof(char16_t) ||
         (offsets && targetCount > std::numeric_limits<std::size_t>::max() / sizeof(std::int32_t))) {
@@ -343,6 +474,7 @@ void APS5_VABI ucnv_toUnicode(UConverter* converter, char16_t** target, const ch
 
 std::int32_t APS5_VABI ucnv_toUChars(UConverter* cnv, char16_t* dest, std::int32_t destCapacity,
                                      const char* src, std::int32_t srcLength, std::int32_t* pErrorCode) {
+    const RestoreErrno restore;
     if (!pErrorCode) return 0;
     const std::int32_t incoming = ReadStatus(pErrorCode, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return 0;
@@ -380,7 +512,7 @@ std::int32_t APS5_VABI ucnv_toUChars(UConverter* cnv, char16_t* dest, std::int32
     }
     const std::int32_t result = HostToUChars(cnv, destCapacity > 0 ? hostDest.data() : nullptr, destCapacity,
                                              hostSrcPtr, hostSrcLen, &status);
-    const std::size_t toCopy = CopyCountForTerminatedResult(result, destCapacity);
+    const std::size_t toCopy = CopyCountForTerminatedResult(result, destCapacity, status);
     if (dest && toCopy > 0) CopyOut(dest, hostDest.data(), toCopy * sizeof(char16_t), __func__);
     WriteStatusIfChanged(pErrorCode, static_cast<std::int32_t>(status), incoming, __func__);
     return result;
@@ -390,6 +522,7 @@ void APS5_VABI ucnv_convertEx(UConverter* targetCnv, UConverter* sourceCnv, char
                               const char** source, const char* sourceLimit, char16_t* pivotStart,
                               char16_t** pivotSource, char16_t** pivotTarget, const char16_t* pivotLimit,
                               std::int8_t reset, std::int8_t flush, std::int32_t* pErrorCode) {
+    const RestoreErrno restore;
     if (!pErrorCode) return;
     const std::int32_t incoming = ReadStatus(pErrorCode, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return;
@@ -403,8 +536,8 @@ void APS5_VABI ucnv_convertEx(UConverter* targetCnv, UConverter* sourceCnv, char
     const char* guestSource = nullptr;
     CopyIn(&guestTarget, target, sizeof(guestTarget), __func__);
     CopyIn(&guestSource, source, sizeof(guestSource), __func__);
-    if (!guestTarget || !targetLimit || !guestSource || !sourceLimit ||
-        targetLimit < guestTarget || sourceLimit < guestSource) {
+    if (!guestTarget || !targetLimit || !guestSource || targetLimit < guestTarget ||
+        (sourceLimit != nullptr && sourceLimit < guestSource)) {
         status = U_ILLEGAL_ARGUMENT_ERROR;
         WriteStatusIfChanged(pErrorCode, static_cast<std::int32_t>(status), incoming, __func__);
         return;
@@ -417,7 +550,7 @@ void APS5_VABI ucnv_convertEx(UConverter* targetCnv, UConverter* sourceCnv, char
     char16_t* hostPivotSource = nullptr;
     char16_t* hostPivotTarget = nullptr;
     if (hasPivot) {
-        if (!pivotSource || !pivotTarget || !pivotLimit || pivotLimit < pivotStart) {
+        if (!pivotSource || !pivotTarget || !pivotLimit || pivotLimit <= pivotStart) {
             status = U_ILLEGAL_ARGUMENT_ERROR;
             WriteStatusIfChanged(pErrorCode, static_cast<std::int32_t>(status), incoming, __func__);
             return;
@@ -436,10 +569,12 @@ void APS5_VABI ucnv_convertEx(UConverter* targetCnv, UConverter* sourceCnv, char
         if (pivotCap > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) GuestFault_nid_no_patch(__func__);
         RequireWritable(pivotStart, pivotCap * sizeof(char16_t), __func__);
         hostPivot.resize(pivotCap);
-        if (!reset && guestPivotTarget > guestPivotSource) {
+        if (!reset) {
             const auto srcOffset = static_cast<std::size_t>(guestPivotSource - pivotStart);
             const auto liveCount = static_cast<std::size_t>(guestPivotTarget - guestPivotSource);
-            CopyIn(hostPivot.data() + srcOffset, guestPivotSource, liveCount * sizeof(char16_t), __func__);
+            if (liveCount > 0) {
+                CopyIn(hostPivot.data() + srcOffset, guestPivotSource, liveCount * sizeof(char16_t), __func__);
+            }
             hostPivotSource = hostPivot.data() + srcOffset;
             hostPivotTarget = hostPivot.data() + srcOffset + liveCount;
         } else {
@@ -448,18 +583,27 @@ void APS5_VABI ucnv_convertEx(UConverter* targetCnv, UConverter* sourceCnv, char
         }
     }
 
-    const auto sourceCount = static_cast<std::size_t>(sourceLimit - guestSource);
+    std::string hostSourceString;
+    std::vector<char> hostSourceBytes;
+    const char* sourceCursor = nullptr;
+    std::size_t sourceCount = 0;
+    if (sourceLimit == nullptr) {
+        hostSourceString = CopyGuestCString(guestSource, __func__);
+        sourceCount = hostSourceString.size();
+        sourceCursor = hostSourceString.data();
+    } else {
+        sourceCount = static_cast<std::size_t>(sourceLimit - guestSource);
+        RequireReadable(guestSource, sourceCount, __func__);
+        hostSourceBytes.resize(sourceCount);
+        if (sourceCount > 0) CopyIn(hostSourceBytes.data(), guestSource, sourceCount, __func__);
+        sourceCursor = hostSourceBytes.data();
+    }
     const auto targetCount = static_cast<std::size_t>(targetLimit - guestTarget);
-    RequireReadable(guestSource, sourceCount, __func__);
     RequireWritable(guestTarget, targetCount, __func__);
-
-    std::vector<char> hostSource(sourceCount);
-    if (sourceCount > 0) CopyIn(hostSource.data(), guestSource, sourceCount, __func__);
     std::vector<char> hostTarget(targetCount);
 
     char* targetCursor = hostTarget.data();
     const char* targetEnd = targetCursor + targetCount;
-    const char* sourceCursor = hostSource.data();
     const char* sourceEnd = sourceCursor + sourceCount;
     char dummyTarget = 0;
     char dummySource = 0;
@@ -483,8 +627,12 @@ void APS5_VABI ucnv_convertEx(UConverter* targetCnv, UConverter* sourceCnv, char
 
     const auto written = static_cast<std::size_t>(targetCursor - targetStart);
     const auto consumed = static_cast<std::size_t>(sourceCursor - sourceStart);
+    const bool wroteTerminator = flush != 0 && U_SUCCESS(status) && written < targetCount;
+    const std::size_t copyBytes = written + (wroteTerminator ? std::size_t{1} : std::size_t{0});
+    if (copyBytes > 0) {
+        CopyOut(guestTarget, hostTarget.data(), copyBytes, __func__);
+    }
     if (written > 0) {
-        CopyOut(guestTarget, hostTarget.data(), written, __func__);
         char* updatedTarget = guestTarget + written;
         CopyOut(target, &updatedTarget, sizeof(updatedTarget), __func__);
     }
@@ -508,19 +656,22 @@ void APS5_VABI ucnv_convertEx(UConverter* targetCnv, UConverter* sourceCnv, char
 }
 
 UConverter* APS5_VABI ucnv_openU_nid_postfix(const char16_t* name, std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return nullptr;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return nullptr;
     std::u16string nameCopy;
     const char16_t* hostName = nullptr;
     if (name) {
-        nameCopy = CopyGuestU16String(name, __func__);
+        if (!CopyGuestConverterNameU16(name, nameCopy, __func__)) {
+            WriteStatusIfChanged(err, static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR), incoming, __func__);
+            return nullptr;
+        }
         hostName = nameCopy.c_str();
     }
     auto status = static_cast<UErrorCode>(incoming);
     UConverter* result = ucnv_openU(hostName, &status);
     if (static_cast<std::int32_t>(status) != incoming) {
-        const RestoreErrno restore;
         const auto finalStatus = static_cast<std::int32_t>(status);
         if (!GuestCopyOut_nid_no_patch(err, &finalStatus, sizeof(finalStatus))) {
             HostClose(result);
@@ -531,13 +682,13 @@ UConverter* APS5_VABI ucnv_openU_nid_postfix(const char16_t* name, std::int32_t*
 }
 
 UConverter* APS5_VABI ucnv_openCCSID_nid_postfix(std::int32_t codepage, std::int32_t platform, std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return nullptr;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return nullptr;
     auto status = static_cast<UErrorCode>(incoming);
     UConverter* result = ucnv_openCCSID(codepage, static_cast<UConverterPlatform>(platform), &status);
     if (static_cast<std::int32_t>(status) != incoming) {
-        const RestoreErrno restore;
         const auto finalStatus = static_cast<std::int32_t>(status);
         if (!GuestCopyOut_nid_no_patch(err, &finalStatus, sizeof(finalStatus))) {
             HostClose(result);
@@ -549,6 +700,7 @@ UConverter* APS5_VABI ucnv_openCCSID_nid_postfix(std::int32_t codepage, std::int
 
 UConverter* APS5_VABI ucnv_safeClone_nid_postfix(const UConverter* cnv, void* stackBuffer, std::int32_t* pBufferSize,
                                                  std::int32_t* status) {
+    const RestoreErrno restore;
     if (!status) return nullptr;
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return nullptr;
@@ -567,18 +719,23 @@ UConverter* APS5_VABI ucnv_safeClone_nid_postfix(const UConverter* cnv, void* st
     const std::int32_t incomingBufferSize = hostBufferSize;
     (void)stackBuffer;
     UConverter* cloned = ucnv_safeClone(cnv, nullptr, hostBufferSizePtr, &hostStatus);
+    if (cloned) CloneConverterCallbacks_nid_no_patch(cloned);
     if (pBufferSize && hostBufferSize != incomingBufferSize) {
-        const RestoreErrno restore;
         if (!GuestCopyOut_nid_no_patch(pBufferSize, &hostBufferSize, sizeof(hostBufferSize))) {
-            HostClose(cloned);
+            if (cloned) {
+                HostClose(cloned);
+                ReleaseConverterCallbacks_nid_no_patch(cloned);
+            }
             GuestFault_nid_no_patch(__func__);
         }
     }
     if (static_cast<std::int32_t>(hostStatus) != incoming) {
-        const RestoreErrno restore;
         const auto finalStatus = static_cast<std::int32_t>(hostStatus);
         if (!GuestCopyOut_nid_no_patch(status, &finalStatus, sizeof(finalStatus))) {
-            HostClose(cloned);
+            if (cloned) {
+                HostClose(cloned);
+                ReleaseConverterCallbacks_nid_no_patch(cloned);
+            }
             GuestFault_nid_no_patch(__func__);
         }
     }
@@ -586,10 +743,12 @@ UConverter* APS5_VABI ucnv_safeClone_nid_postfix(const UConverter* cnv, void* st
 }
 
 void APS5_VABI ucnv_resetFromUnicode_nid_postfix(UConverter* converter) {
+    const RestoreErrno restore;
     ucnv_resetFromUnicode(converter);
 }
 
 void APS5_VABI ucnv_resetToUnicode_nid_postfix(UConverter* converter) {
+    const RestoreErrno restore;
     ucnv_resetToUnicode(converter);
 }
 
@@ -629,9 +788,11 @@ std::int32_t APS5_VABI ucnv_getPlatform_nid_postfix(const UConverter* converter,
 }
 
 void APS5_VABI ucnv_getStarters_nid_postfix(const UConverter* converter, std::int8_t* starters, std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return;
+    if (!converter) GuestFault_nid_no_patch(__func__);
     auto status = static_cast<UErrorCode>(incoming);
     if (!starters) {
         ucnv_getStarters(converter, nullptr, &status);
@@ -671,6 +832,7 @@ void APS5_VABI ucnv_getSubstChars_nid_postfix(const UConverter* converter, char*
 
 void APS5_VABI ucnv_setSubstString_nid_postfix(UConverter* cnv, const char16_t* s, std::int32_t length,
                                                std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return;
@@ -792,6 +954,7 @@ std::int32_t APS5_VABI ucnv_toUCountPending_nid_postfix(const UConverter* cnv, s
 
 std::int32_t APS5_VABI ucnv_getNextUChar_nid_postfix(UConverter* converter, const char** source,
                                                      const char* sourceLimit, std::int32_t* err) {
+    const RestoreErrno restore;
     if (!err) return 0xffff;
     const std::int32_t incoming = ReadStatus(err, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return 0xffff;
@@ -803,18 +966,49 @@ std::int32_t APS5_VABI ucnv_getNextUChar_nid_postfix(UConverter* converter, cons
     }
     const char* guestSource = nullptr;
     CopyIn(&guestSource, source, sizeof(guestSource), __func__);
-    if (!guestSource || !sourceLimit || sourceLimit < guestSource) {
+    if ((guestSource == nullptr) != (sourceLimit == nullptr) ||
+        (guestSource && sourceLimit < guestSource)) {
         status = U_ILLEGAL_ARGUMENT_ERROR;
         WriteStatusIfChanged(err, static_cast<std::int32_t>(status), incoming, __func__);
         return 0xffff;
     }
-    const auto sourceCount = static_cast<std::size_t>(sourceLimit - guestSource);
-    RequireReadable(guestSource, sourceCount, __func__);
-    std::vector<char> hostSource(sourceCount);
-    if (sourceCount > 0) CopyIn(hostSource.data(), guestSource, sourceCount, __func__);
+    const auto sourceCount = guestSource ? static_cast<std::size_t>(sourceLimit - guestSource) : std::size_t{0};
+    if (sourceCount > 0x7fffffffu) {
+        status = U_ILLEGAL_ARGUMENT_ERROR;
+        WriteStatusIfChanged(err, static_cast<std::int32_t>(status), incoming, __func__);
+        return 0xffff;
+    }
+
+    constexpr std::size_t kLookaheadBytes = 64;
+    std::array<char, kLookaheadBytes> stackSource{};
+    std::vector<char> hostSource;
     char dummySource = 0;
-    const char* sourceCursor = sourceCount > 0 ? hostSource.data() : &dummySource;
-    const char* sourceEnd = sourceCursor + sourceCount;
+    const char* sourceCursor = &dummySource;
+    const char* sourceEnd = &dummySource;
+
+    if (sourceCount > 0 && sourceCount <= kLookaheadBytes) {
+        CopyIn(stackSource.data(), guestSource, sourceCount, __func__);
+        sourceCursor = stackSource.data();
+        sourceEnd = sourceCursor + sourceCount;
+    } else if (sourceCount > kLookaheadBytes) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(guestSource);
+        const std::size_t pageRemaining = 4096 - addr % 4096;
+        const std::size_t lookaheadLen = pageRemaining >= 8
+                                             ? std::min<std::size_t>(kLookaheadBytes, pageRemaining)
+                                             : kLookaheadBytes;
+        CopyIn(stackSource.data(), guestSource, lookaheadLen, __func__);
+        if (CanUseGetNextUCharLookahead(converter, stackSource.data(), lookaheadLen)) {
+            sourceCursor = stackSource.data();
+            sourceEnd = sourceCursor + lookaheadLen;
+        } else {
+            RequireReadable(guestSource, sourceCount, __func__);
+            hostSource.resize(sourceCount);
+            CopyIn(hostSource.data(), guestSource, sourceCount, __func__);
+            sourceCursor = hostSource.data();
+            sourceEnd = sourceCursor + sourceCount;
+        }
+    }
+
     const char* const sourceStart = sourceCursor;
     const UChar32 result = ucnv_getNextUChar(converter, &sourceCursor, sourceEnd, &status);
     const auto consumed = static_cast<std::size_t>(sourceCursor - sourceStart);
@@ -829,6 +1023,7 @@ std::int32_t APS5_VABI ucnv_getNextUChar_nid_postfix(UConverter* converter, cons
 std::int32_t APS5_VABI ucnv_fromUChars_nid_postfix(UConverter* cnv, char* dest, std::int32_t destCapacity,
                                                    const char16_t* src, std::int32_t srcLength,
                                                    std::int32_t* pErrorCode) {
+    const RestoreErrno restore;
     if (!pErrorCode) return 0;
     const std::int32_t incoming = ReadStatus(pErrorCode, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return 0;
@@ -866,7 +1061,7 @@ std::int32_t APS5_VABI ucnv_fromUChars_nid_postfix(UConverter* cnv, char* dest, 
     }
     const std::int32_t result = ucnv_fromUChars(cnv, destCapacity > 0 ? hostDest.data() : nullptr, destCapacity,
                                                 hostSrcPtr, hostSrcLen, &status);
-    const std::size_t toCopy = CopyCountForTerminatedResult(result, destCapacity);
+    const std::size_t toCopy = CopyCountForTerminatedResult(result, destCapacity, status);
     if (dest && toCopy > 0) CopyOut(dest, hostDest.data(), toCopy, __func__);
     WriteStatusIfChanged(pErrorCode, static_cast<std::int32_t>(status), incoming, __func__);
     return result;
@@ -875,6 +1070,7 @@ std::int32_t APS5_VABI ucnv_fromUChars_nid_postfix(UConverter* cnv, char* dest, 
 std::int32_t APS5_VABI ucnv_convert_nid_postfix(const char* toConverterName, const char* fromConverterName,
                                                 char* target, std::int32_t targetCapacity, const char* source,
                                                 std::int32_t sourceLength, std::int32_t* pErrorCode) {
+    const RestoreErrno restore;
     if (!pErrorCode) return 0;
     const std::int32_t incoming = ReadStatus(pErrorCode, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return 0;
@@ -889,11 +1085,17 @@ std::int32_t APS5_VABI ucnv_convert_nid_postfix(const char* toConverterName, con
     const char* hostToName = nullptr;
     const char* hostFromName = nullptr;
     if (toConverterName) {
-        toNameCopy = CopyGuestCString(toConverterName, __func__);
+        if (!CopyGuestConverterName(toConverterName, toNameCopy, __func__)) {
+            WriteStatusIfChanged(pErrorCode, static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR), incoming, __func__);
+            return 0;
+        }
         hostToName = toNameCopy.c_str();
     }
     if (fromConverterName) {
-        fromNameCopy = CopyGuestCString(fromConverterName, __func__);
+        if (!CopyGuestConverterName(fromConverterName, fromNameCopy, __func__)) {
+            WriteStatusIfChanged(pErrorCode, static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR), incoming, __func__);
+            return 0;
+        }
         hostFromName = fromNameCopy.c_str();
     }
     std::string hostSrcString;
@@ -924,7 +1126,7 @@ std::int32_t APS5_VABI ucnv_convert_nid_postfix(const char* toConverterName, con
     const std::int32_t result = ucnv_convert(hostToName, hostFromName,
                                              targetCapacity > 0 ? hostTarget.data() : nullptr, targetCapacity,
                                              hostSrcPtr, hostSrcLen, &status);
-    const std::size_t toCopy = CopyCountForTerminatedResult(result, targetCapacity);
+    const std::size_t toCopy = CopyCountForTerminatedResult(result, targetCapacity, status);
     if (target && toCopy > 0) CopyOut(target, hostTarget.data(), toCopy, __func__);
     WriteStatusIfChanged(pErrorCode, static_cast<std::int32_t>(status), incoming, __func__);
     return result;
@@ -933,6 +1135,7 @@ std::int32_t APS5_VABI ucnv_convert_nid_postfix(const char* toConverterName, con
 std::int32_t APS5_VABI ucnv_fromAlgorithmic_nid_postfix(UConverter* cnv, std::int32_t algorithmicType, char* target,
                                                         std::int32_t targetCapacity, const char* source,
                                                         std::int32_t sourceLength, std::int32_t* pErrorCode) {
+    const RestoreErrno restore;
     if (!pErrorCode) return 0;
     const std::int32_t incoming = ReadStatus(pErrorCode, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return 0;
@@ -971,7 +1174,7 @@ std::int32_t APS5_VABI ucnv_fromAlgorithmic_nid_postfix(UConverter* cnv, std::in
     const std::int32_t result = ucnv_fromAlgorithmic(cnv, static_cast<UConverterType>(algorithmicType),
                                                      targetCapacity > 0 ? hostTarget.data() : nullptr, targetCapacity,
                                                      hostSrcPtr, hostSrcLen, &status);
-    const std::size_t toCopy = CopyCountForTerminatedResult(result, targetCapacity);
+    const std::size_t toCopy = CopyCountForTerminatedResult(result, targetCapacity, status);
     if (target && toCopy > 0) CopyOut(target, hostTarget.data(), toCopy, __func__);
     WriteStatusIfChanged(pErrorCode, static_cast<std::int32_t>(status), incoming, __func__);
     return result;
@@ -980,6 +1183,7 @@ std::int32_t APS5_VABI ucnv_fromAlgorithmic_nid_postfix(UConverter* cnv, std::in
 std::int32_t APS5_VABI ucnv_toAlgorithmic_nid_postfix(std::int32_t algorithmicType, UConverter* cnv, char* target,
                                                       std::int32_t targetCapacity, const char* source,
                                                       std::int32_t sourceLength, std::int32_t* pErrorCode) {
+    const RestoreErrno restore;
     if (!pErrorCode) return 0;
     const std::int32_t incoming = ReadStatus(pErrorCode, __func__);
     if (U_FAILURE(static_cast<UErrorCode>(incoming))) return 0;
@@ -1018,7 +1222,7 @@ std::int32_t APS5_VABI ucnv_toAlgorithmic_nid_postfix(std::int32_t algorithmicTy
     const std::int32_t result = ucnv_toAlgorithmic(static_cast<UConverterType>(algorithmicType), cnv,
                                                    targetCapacity > 0 ? hostTarget.data() : nullptr, targetCapacity,
                                                    hostSrcPtr, hostSrcLen, &status);
-    const std::size_t toCopy = CopyCountForTerminatedResult(result, targetCapacity);
+    const std::size_t toCopy = CopyCountForTerminatedResult(result, targetCapacity, status);
     if (target && toCopy > 0) CopyOut(target, hostTarget.data(), toCopy, __func__);
     WriteStatusIfChanged(pErrorCode, static_cast<std::int32_t>(status), incoming, __func__);
     return result;

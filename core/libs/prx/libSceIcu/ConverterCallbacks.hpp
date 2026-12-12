@@ -37,4 +37,5 @@ void APS5_VABI ucnv_cbFromUWriteUChars_nid_postfix(Icu::ConverterFromUnicodeArgs
 void APS5_VABI ucnv_cbToUWriteSub_nid_postfix(Icu::ConverterToUnicodeArgs* arguments, std::int32_t offsetIndex, std::int32_t* error);
 void APS5_VABI ucnv_cbToUWriteUChars_nid_postfix(Icu::ConverterToUnicodeArgs* arguments, const char16_t* source, std::int32_t length, std::int32_t offsetIndex, std::int32_t* error);
 void ReleaseConverterCallbacks_nid_no_patch(UConverter* converter);
+void CloneConverterCallbacks_nid_no_patch(UConverter* cloned);
 }

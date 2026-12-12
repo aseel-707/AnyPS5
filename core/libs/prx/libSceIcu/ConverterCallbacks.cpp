@@ -377,24 +377,26 @@ void APS5_VABI ucnv_cbToUWriteSub_nid_postfix(Icu::ConverterToUnicodeArgs* argum
 
     UConverterToUnicodeArgs native{};
     if (!GuestCopyIn_nid_no_patch(&native, arguments, sizeof(native))) APS5_INVALID_ARG_EX;
+    if (!native.converter) APS5_INVALID_ARG_EX;
     const auto start = reinterpret_cast<std::uintptr_t>(native.target);
     const auto limit = reinterpret_cast<std::uintptr_t>(native.targetLimit);
     if (limit < start) APS5_INVALID_ARG_EX;
     const auto capacityBytes = static_cast<std::size_t>(limit - start);
+    if ((capacityBytes % sizeof(char16_t)) != 0) APS5_INVALID_ARG_EX;
     const auto capacityUnits = capacityBytes / sizeof(char16_t);
     if (capacityUnits > SIZE_MAX / sizeof(std::int32_t)) APS5_INVALID_ARG_EX;
-    const std::size_t writeUnits = (std::min)(capacityUnits, std::size_t{2});
+    const std::size_t writeUnits = (std::min)(capacityUnits, std::size_t{1});
     const GuestArena::HostWrite argumentAccess(arguments, sizeof(native));
     const GuestArena::HostWrite targetAccess(native.target, writeUnits * sizeof(char16_t));
     const GuestArena::HostWrite offsetAccess(native.offsets, native.offsets ? writeUnits * sizeof(std::int32_t) : 0);
-    const GuestArena::HostWrite converterAccess(native.converter, native.converter ? sizeof(UConverter) : 0);
+    const GuestArena::HostWrite converterAccess(native.converter, sizeof(UConverter));
     const GuestArena::HostWrite errorAccess(error, sizeof(*error));
     if (!argumentAccess.Open() || !targetAccess.Open() || !offsetAccess.Open() ||
         !converterAccess.Open() || !errorAccess.Open() ||
         !GuestWritable_nid_no_patch(arguments, sizeof(native)) ||
         !GuestWritable_nid_no_patch(native.target, writeUnits * sizeof(char16_t)) ||
         (native.offsets && !GuestWritable_nid_no_patch(native.offsets, writeUnits * sizeof(std::int32_t))) ||
-        (native.converter && !GuestWritable_nid_no_patch(native.converter, sizeof(UConverter))) ||
+        !GuestWritable_nid_no_patch(native.converter, sizeof(UConverter)) ||
         !GuestWritable_nid_no_patch(error, sizeof(*error))) APS5_INVALID_ARG_EX;
 
     ucnv_cbToUWriteSub(reinterpret_cast<UConverterToUnicodeArgs*>(arguments), offsetIndex,
@@ -415,9 +417,11 @@ void APS5_VABI ucnv_cbToUWriteUChars_nid_postfix(Icu::ConverterToUnicodeArgs* ar
     const auto start = reinterpret_cast<std::uintptr_t>(native.target);
     const auto limit = reinterpret_cast<std::uintptr_t>(native.targetLimit);
     if (limit < start) APS5_INVALID_ARG_EX;
+    const auto capacityBytes = static_cast<std::size_t>(limit - start);
+    if ((capacityBytes % sizeof(char16_t)) != 0) APS5_INVALID_ARG_EX;
     const auto requested = static_cast<std::size_t>(length);
     if (requested > SIZE_MAX / sizeof(char16_t)) APS5_INVALID_ARG_EX;
-    const auto capacityUnits = static_cast<std::size_t>(limit - start) / sizeof(char16_t);
+    const auto capacityUnits = capacityBytes / sizeof(char16_t);
     const auto transferred = (std::min)(requested, capacityUnits);
     const auto remaining = requested - transferred;
     const bool bufferRemainder = remaining > 0 && native.converter;
@@ -447,6 +451,58 @@ void ReleaseConverterCallbacks_nid_no_patch(UConverter* converter) {
         std::remove_if(converterCallBacks.begin(), converterCallBacks.end(),
                        [converter](const auto& candidate) { return candidate->converter == converter; }),
         converterCallBacks.end());
+}
+
+void CloneConverterCallbacks_nid_no_patch(UConverter* cloned) {
+    if (!cloned) return;
+
+    UConverterFromUCallback fromAction = nullptr;
+    const void* fromContext = nullptr;
+    ucnv_getFromUCallBack(cloned, &fromAction, &fromContext);
+    if (fromAction == ForwardFromU) {
+        GuestFromU inherited{};
+        bool needsClone = false;
+        {
+            std::lock_guard lock(converterCallBacksMutex);
+            for (const auto& candidate : converterCallBacks) {
+                if (candidate.get() == fromContext && candidate->converter != cloned) {
+                    inherited = {candidate->fromU, candidate->fromUContext};
+                    needsClone = true;
+                    break;
+                }
+            }
+        }
+        if (needsClone) {
+            auto& record = CallBackFor(cloned, false);
+            WriteFromU(&record, inherited.action, inherited.context);
+            UErrorCode setErr = U_ZERO_ERROR;
+            U_ICU_ENTRY_POINT_RENAME(ucnv_setFromUCallBack)(cloned, ForwardFromU, &record, nullptr, nullptr, &setErr);
+        }
+    }
+
+    UConverterToUCallback toAction = nullptr;
+    const void* toContext = nullptr;
+    ucnv_getToUCallBack(cloned, &toAction, &toContext);
+    if (toAction == ForwardToU) {
+        GuestToU inherited{};
+        bool needsClone = false;
+        {
+            std::lock_guard lock(converterCallBacksMutex);
+            for (const auto& candidate : converterCallBacks) {
+                if (candidate.get() == toContext && candidate->converter != cloned) {
+                    inherited = {candidate->toU, candidate->toUContext};
+                    needsClone = true;
+                    break;
+                }
+            }
+        }
+        if (needsClone) {
+            auto& record = CallBackFor(cloned, true);
+            WriteToU(&record, inherited.action, inherited.context);
+            UErrorCode setErr = U_ZERO_ERROR;
+            U_ICU_ENTRY_POINT_RENAME(ucnv_setToUCallBack)(cloned, ForwardToU, &record, nullptr, nullptr, &setErr);
+        }
+    }
 }
 
 void APS5_VABI ucnv_getFromUCallBack_nid_postfix(const UConverter* converter, Icu::ConverterFromUCallback* action,

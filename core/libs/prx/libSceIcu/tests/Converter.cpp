@@ -110,17 +110,53 @@ struct GuardedPages {
 
 struct CustomToUContext {
     int calls = 0;
+    int closeCalls = 0;
+    int cloneCalls = 0;
     bool useSub = false;
+    bool mutateErrno = false;
+    bool replaceOnClone = false;
+    bool writeTwoOnError = false;
 };
+
+void APS5_VABI ClonedReplacementToUCallback(const void* context, Icu::ConverterToUnicodeArgs* args, const char*,
+                                            std::int32_t, std::int32_t reason, std::int32_t* err) {
+    auto* state = const_cast<CustomToUContext*>(static_cast<const CustomToUContext*>(context));
+    if (reason == 4) {
+        state->closeCalls++;
+        return;
+    }
+    if (reason > 2) return;
+    state->calls++;
+    *err = ZeroError;
+    const char16_t replacement[] = {u'Z'};
+    ucnv_cbToUWriteUChars_nid_postfix(args, replacement, 1, 0, err);
+}
 
 void APS5_VABI CustomToUCallback(const void* context, Icu::ConverterToUnicodeArgs* args, const char*,
                                  std::int32_t, std::int32_t reason, std::int32_t* err) {
-    if (reason > 2) return;
     auto* state = const_cast<CustomToUContext*>(static_cast<const CustomToUContext*>(context));
+    if (state->mutateErrno) errno = 99;
+    if (reason == 4) {
+        state->closeCalls++;
+        return;
+    }
+    if (reason == 5) {
+        state->cloneCalls++;
+        if (state->replaceOnClone) {
+            auto* nativeArgs = reinterpret_cast<GuestToUnicodeArgs*>(args);
+            std::int32_t cbStatus = ZeroError;
+            ucnv_setToUCallBack(nativeArgs->converter, ClonedReplacementToUCallback, context, nullptr, nullptr, &cbStatus);
+        }
+        return;
+    }
+    if (reason > 2) return;
     state->calls++;
     *err = ZeroError;
     if (state->useSub) {
         ucnv_cbToUWriteSub_nid_postfix(args, 0, err);
+    } else if (state->writeTwoOnError) {
+        const char16_t replacement[] = {u'P', u'Q'};
+        ucnv_cbToUWriteUChars_nid_postfix(args, replacement, 2, 0, err);
     } else {
         const char16_t replacement[] = {u'!', u'?'};
         ucnv_cbToUWriteUChars_nid_postfix(args, replacement, 2, 0, err);
@@ -319,17 +355,13 @@ void TestStreamingPendingInvalidAndNextUChar() {
     Require(status == ZeroError && invULen == 1 && invU16[0] == 0xD800, "getInvalidUChars");
 
     ucnv_reset(utf8);
-    const char* nextSrc = encoded;
-    const char* nextLimit = encoded + encLen;
-    ucnv_fromUnicode(utf8, &tgt, encoded + sizeof(encoded), &src, input + 5, nullptr, 1, &status);
-    ucnv_reset(utf8);
     status = ZeroError;
     tgt = encoded;
     src = input;
     ucnv_fromUnicode(utf8, &tgt, encoded + sizeof(encoded), &src, input + 5, nullptr, 1, &status);
     Require(status == ZeroError, "re-encode for getNextUChar");
-    nextSrc = encoded;
-    nextLimit = tgt;
+    const char* nextSrc = encoded;
+    const char* nextLimit = tgt;
     Require(ucnv_getNextUChar_nid_postfix(utf8, &nextSrc, nextLimit, &status) == 'H' && status == ZeroError, "getNextUChar H");
     Require(ucnv_getNextUChar_nid_postfix(utf8, &nextSrc, nextLimit, &status) == 'i' && status == ZeroError, "getNextUChar i");
     Require(ucnv_getNextUChar_nid_postfix(utf8, &nextSrc, nextLimit, &status) == 0x00E9 && status == ZeroError, "getNextUChar e-acute");
@@ -514,6 +546,317 @@ void TestGuestPointerSafetyAndErrno() {
     ucnv_close(utf8);
 }
 
+void TestReviewEdgeCases() {
+    std::int32_t status = ZeroError;
+
+    {
+        UConverter* orig = ucnv_open("UTF-8", &status);
+        Require(status == ZeroError && orig != nullptr, "open for close/clone callback");
+        CustomToUContext ctx{};
+        ctx.mutateErrno = true;
+        ucnv_setToUCallBack(orig, CustomToUCallback, &ctx, nullptr, nullptr, &status);
+        Require(status == ZeroError, "install custom ToU");
+
+        std::int32_t cloneSize = 0;
+        UConverter* cloned = ucnv_safeClone_nid_postfix(orig, nullptr, &cloneSize, &status);
+        Require(cloned == nullptr && status == ZeroError && cloneSize > 0, "safeClone sizing");
+        cloned = ucnv_safeClone_nid_postfix(orig, nullptr, &cloneSize, &status);
+        Require(cloned != nullptr && (status == ZeroError || status == SafeCloneAllocatedWarning), "safeClone create");
+        Require(ctx.cloneCalls == 1, "safeClone invoked UCNV_CLONE");
+
+        status = ZeroError;
+        ucnv_setToUCallBack(orig, UCNV_TO_U_CALLBACK_STOP_nid_postfix, nullptr, nullptr, nullptr, &status);
+        Require(status == ZeroError, "replace orig callback");
+        errno = 77;
+        ucnv_close(orig);
+        Require(errno == 77, "errno preserved across ucnv_close");
+
+        const char badInput[] = {'\xFF'};
+        char16_t out[4]{};
+        char16_t* tgt = out;
+        const char* src = badInput;
+        errno = 77;
+        ucnv_toUnicode(cloned, &tgt, out + 4, &src, badInput + 1, nullptr, 1, &status);
+        Require(status == ZeroError && (tgt - out) == 2 && out[0] == u'!' && out[1] == u'?',
+                "clone retains independent callback after orig replaced and closed");
+        Require(errno == 77, "errno preserved across ucnv_toUnicode callback");
+
+        ucnv_close(cloned);
+        Require(ctx.closeCalls == 1, "clone close delivered UCNV_CLOSE");
+        Require(errno == 77, "errno preserved across clone close callback");
+    }
+
+    {
+        status = ZeroError;
+        UConverter* orig = ucnv_open("UTF-8", &status);
+        Require(status == ZeroError && orig != nullptr, "open for clone-replace callback");
+        CustomToUContext ctx{};
+        ctx.replaceOnClone = true;
+        ucnv_setToUCallBack(orig, CustomToUCallback, &ctx, nullptr, nullptr, &status);
+        Require(status == ZeroError, "install clone-replacing ToU");
+
+        UConverter* cloned = ucnv_safeClone_nid_postfix(orig, nullptr, nullptr, &status);
+        Require(cloned != nullptr && (status == ZeroError || status == SafeCloneAllocatedWarning), "safeClone replace");
+        Require(ctx.cloneCalls == 1, "clone-replace saw UCNV_CLONE");
+
+        status = ZeroError;
+        const char badInput[] = {'\xFF'};
+        char16_t out[4]{};
+        char16_t* tgt = out;
+        const char* src = badInput;
+        ucnv_toUnicode(cloned, &tgt, out + 4, &src, badInput + 1, nullptr, 1, &status);
+        Require(status == ZeroError && (tgt - out) == 1 && out[0] == u'Z',
+                "safeClone preserved callback installed during UCNV_CLONE");
+
+        ucnv_close(cloned);
+        ucnv_close(orig);
+        Require(ctx.closeCalls == 2, "both orig and clone delivered UCNV_CLOSE");
+    }
+
+    {
+        status = ZeroError;
+        UConverter* utf8 = ucnv_open("UTF-8", &status);
+        Require(status == ZeroError && utf8 != nullptr, "open UTF-8 null/null drain");
+        CustomToUContext ctx{};
+        ctx.writeTwoOnError = true;
+        ucnv_setToUCallBack(utf8, CustomToUCallback, &ctx, nullptr, nullptr, &status);
+        Require(status == ZeroError, "setToUCallBack two-char");
+
+        const char badByte[] = {'\xFF'};
+        char16_t singleOut[1]{};
+        char16_t* tgt = singleOut;
+        const char* src = badByte;
+        ucnv_toUnicode(utf8, &tgt, singleOut + 1, &src, badByte + 1, nullptr, 0, &status);
+        Require(status == BufferOverflow && singleOut[0] == u'P', "buffered second replacement unit");
+
+        status = ZeroError;
+        const char* nullSrc = nullptr;
+        const std::int32_t drained = ucnv_getNextUChar_nid_postfix(utf8, &nullSrc, nullptr, &status);
+        Require(status == ZeroError && drained == u'Q' && nullSrc == nullptr, "getNextUChar null/null drains overflow");
+
+        status = ZeroError;
+        const char* mismatchSrc = nullptr;
+        Require(ucnv_getNextUChar_nid_postfix(utf8, &mismatchSrc, badByte + 1, &status) == 0xffff &&
+                status == IllegalArgument, "getNextUChar mismatched null/nonnull rejected");
+
+        status = ZeroError;
+        char16_t drainBuf[2]{};
+        tgt = drainBuf;
+        nullSrc = nullptr;
+        ucnv_toUnicode(utf8, &tgt, drainBuf + 2, &nullSrc, nullptr, nullptr, 0, &status);
+        Require(status == ZeroError && tgt == drainBuf, "toUnicode null/null accepted");
+
+        status = ZeroError;
+        char byteBuf[4]{};
+        char* bTgt = byteBuf;
+        const char16_t* nullU16 = nullptr;
+        ucnv_fromUnicode(utf8, &bTgt, byteBuf + 4, &nullU16, nullptr, nullptr, 0, &status);
+        Require(status == ZeroError && bTgt == byteBuf, "fromUnicode null/null accepted");
+
+        status = ZeroError;
+        const char16_t someU16[] = {u'A'};
+        nullU16 = nullptr;
+        ucnv_fromUnicode(utf8, &bTgt, byteBuf + 4, &nullU16, someU16 + 1, nullptr, 0, &status);
+        Require(status == IllegalArgument, "fromUnicode mismatched null/nonnull rejected");
+
+        ucnv_close(utf8);
+    }
+
+    {
+        status = ZeroError;
+        UConverter* utf8 = ucnv_open("UTF-8", &status);
+        UConverter* ascii = ucnv_open("US-ASCII", &status);
+        Require(status == ZeroError && utf8 != nullptr && ascii != nullptr, "open for convertEx edge cases");
+
+        const char* nulTermSrc = "Hello";
+        char out[16];
+        std::memset(out, 0x5A, sizeof(out));
+        char* tgt = out;
+        const char* src = nulTermSrc;
+        ucnv_convertEx(ascii, utf8, &tgt, out + sizeof(out), &src, nullptr,
+                       nullptr, nullptr, nullptr, nullptr, 1, 1, &status);
+        Require(status == ZeroError && (tgt - out) == 5 && (src - nulTermSrc) == 5, "convertEx sourceLimit==nullptr");
+        Require(std::memcmp(out, "Hello", 5) == 0 && out[5] == '\0' && out[6] == 0x5A,
+                "convertEx NUL terminator written without advancing target");
+
+        status = ZeroError;
+        std::memset(out, 0x5A, sizeof(out));
+        tgt = out;
+        const char emptyStr[] = "";
+        src = emptyStr;
+        ucnv_convertEx(ascii, utf8, &tgt, out + sizeof(out), &src, emptyStr,
+                       nullptr, nullptr, nullptr, nullptr, 1, 1, &status);
+        Require(status == ZeroError && tgt == out && out[0] == '\0' && out[1] == 0x5A,
+                "convertEx empty payload still writes NUL terminator");
+
+        status = ZeroError;
+        const char embeddedNul[] = {'A', '\0', 'B'};
+        std::memset(out, 0x5A, sizeof(out));
+        tgt = out;
+        src = embeddedNul;
+        ucnv_convertEx(ascii, utf8, &tgt, out + sizeof(out), &src, embeddedNul + 3,
+                       nullptr, nullptr, nullptr, nullptr, 1, 1, &status);
+        Require(status == ZeroError && (tgt - out) == 3 && out[0] == 'A' && out[1] == '\0' && out[2] == 'B' &&
+                out[3] == '\0', "convertEx explicit limit preserves embedded NUL");
+
+        status = ZeroError;
+        char16_t pivot[4]{};
+        char16_t* pSrc = pivot;
+        char16_t* pTgt = pivot;
+        tgt = out;
+        src = nulTermSrc;
+        ucnv_convertEx(ascii, utf8, &tgt, out + sizeof(out), &src, nulTermSrc + 5,
+                       pivot, &pSrc, &pTgt, pivot, 1, 1, &status);
+        Require(status == IllegalArgument, "convertEx rejects zero-capacity pivot");
+
+        status = ZeroError;
+        UConverter* utf8Src = ucnv_open("UTF-8", &status);
+        UConverter* utf8Tgt = ucnv_open("UTF-8", &status);
+        const char16_t twoByteU16[] = {0x00E9};
+        char oneByte[1]{};
+        char* oneTgt = oneByte;
+        const char16_t* uSrc = twoByteU16;
+        ucnv_fromUnicode(utf8Tgt, &oneTgt, oneByte + 1, &uSrc, twoByteU16 + 1, nullptr, 1, &status);
+        Require(status == BufferOverflow, "seed targetCnv charErrorBuffer");
+
+        status = ZeroError;
+        pSrc = pivot + 2;
+        pTgt = pivot + 2;
+        tgt = out;
+        src = emptyStr;
+        ucnv_convertEx(utf8Tgt, utf8Src, &tgt, out + sizeof(out), &src, emptyStr,
+                       pivot, &pSrc, &pTgt, pivot + 4, 0, 0, &status);
+        Require(status == ZeroError && (tgt - out) == 1 && pSrc == pivot + 2 && pTgt == pivot + 2,
+                "convertEx preserves equal nonzero pivot offsets on early drain");
+
+        ucnv_close(utf8Tgt);
+        ucnv_close(utf8Src);
+        ucnv_close(ascii);
+        ucnv_close(utf8);
+    }
+
+    {
+        status = ZeroError;
+        UConverter* utf8 = ucnv_open("UTF-8", &status);
+        Require(status == ZeroError && utf8 != nullptr, "open UTF-8 for lookahead getNextUChar");
+        std::string longUtf8;
+        for (int i = 0; i < 40; ++i) longUtf8 += "A\xC3\xA9\xF0\x9F\x98\x80";
+        const char* cur = longUtf8.data();
+        const char* end = cur + longUtf8.size();
+        for (int i = 0; i < 40; ++i) {
+            Require(ucnv_getNextUChar_nid_postfix(utf8, &cur, end, &status) == 'A' && status == ZeroError,
+                    "lookahead ASCII");
+            Require(ucnv_getNextUChar_nid_postfix(utf8, &cur, end, &status) == 0x00E9 && status == ZeroError,
+                    "lookahead 2-byte");
+            Require(ucnv_getNextUChar_nid_postfix(utf8, &cur, end, &status) == 0x1F600 && status == ZeroError,
+                    "lookahead 4-byte");
+        }
+        Require(cur == end, "lookahead consumed all");
+        ucnv_close(utf8);
+    }
+
+    {
+        status = ZeroError;
+        char targetBuf[8];
+        std::memset(targetBuf, 0x5A, sizeof(targetBuf));
+        const std::int32_t badConv = ucnv_convert_nid_postfix("UTF-8", "no-such-src-xyz", targetBuf, 8, "abc", 3, &status);
+        Require(badConv == 0 && status != ZeroError && targetBuf[0] == 0x5A,
+                "ucnv_convert error does not clobber target[0]");
+
+        status = ZeroError;
+        UConverter* utf8 = ucnv_open("UTF-8", &status);
+        char16_t uDest[8];
+        std::fill_n(uDest, 8, char16_t{0x1234});
+        const std::int32_t badToU = ucnv_toUChars(utf8, uDest, 8, nullptr, -1, &status);
+        Require(badToU == 0 && status == IllegalArgument && uDest[0] == 0x1234,
+                "ucnv_toUChars error does not clobber dest[0]");
+
+        status = ZeroError;
+        ucnv_setToUCallBack(utf8, UCNV_TO_U_CALLBACK_STOP_nid_postfix, nullptr, nullptr, nullptr, &status);
+        std::fill_n(uDest, 8, char16_t{0x1234});
+        const char partialBad[] = {'A', '\xFF'};
+        const std::int32_t partialRes = ucnv_toUChars(utf8, uDest, 8, partialBad, 2, &status);
+        Require(status == IllegalCharFound && partialRes == 1 && uDest[0] == u'A' && uDest[1] == 0x1234,
+                "ucnv_toUChars preserves partial output without writing bogus terminator");
+
+        status = ZeroError;
+        std::fill_n(uDest, 8, char16_t{0x1234});
+        const std::int32_t emptyToU = ucnv_toUChars(utf8, uDest, 8, "", 0, &status);
+        Require(status == ZeroError && emptyToU == 0 && uDest[0] == 0 && uDest[1] == 0x1234,
+                "ucnv_toUChars valid empty writes terminator");
+
+        status = ZeroError;
+        std::memset(targetBuf, 0x5A, sizeof(targetBuf));
+        const std::int32_t badFromU = ucnv_fromUChars_nid_postfix(utf8, targetBuf, 8, nullptr, -1, &status);
+        Require(badFromU == 0 && status == IllegalArgument && targetBuf[0] == 0x5A,
+                "ucnv_fromUChars error does not clobber dest[0]");
+
+        ucnv_close(utf8);
+    }
+
+    {
+        GuardedPages pages;
+        pages.Protect(1, false, false);
+        char* overlongBase = pages.begin + pages.size - 60;
+        std::memset(overlongBase, 'A', 60);
+        status = ZeroError;
+        Require(ucnv_open(overlongBase, &status) == nullptr && status == IllegalArgument,
+                "ucnv_open rejects 60-byte base name without reading unreadable suffix");
+
+        status = ZeroError;
+        char convOut[8]{};
+        Require(ucnv_convert_nid_postfix(overlongBase, "UTF-8", convOut, 8, "a", 1, &status) == 0 &&
+                status == IllegalArgument, "ucnv_convert rejects overlong converter name");
+
+        char16_t* overlongU16 = reinterpret_cast<char16_t*>(pages.begin + pages.size - 60 * sizeof(char16_t));
+        std::fill_n(overlongU16, 60, char16_t{u'A'});
+        status = ZeroError;
+        Require(ucnv_openU_nid_postfix(overlongU16, &status) == nullptr && status == IllegalArgument,
+                "ucnv_openU rejects 60-unit name without reading unreadable suffix");
+
+        status = ZeroError;
+        UConverter* withOpt = ucnv_open("UTF-8,swaplfnl", &status);
+        Require(status == ZeroError && withOpt != nullptr, "ucnv_open preserves comma-separated options");
+        ucnv_close(withOpt);
+    }
+
+    {
+        std::int8_t starters[256]{};
+        status = IllegalArgument;
+        ucnv_getStarters_nid_postfix(nullptr, starters, &status);
+        Require(status == IllegalArgument, "getStarters prefailed status returns early on null converter");
+        status = ZeroError;
+        RequireAnyThrow([&] { ucnv_getStarters_nid_postfix(nullptr, starters, &status); },
+                        "getStarters null converter faults when status is ok");
+    }
+
+    {
+        status = ZeroError;
+        UConverter* utf8 = ucnv_open("UTF-8", &status);
+        char rawBuf[4]{};
+        GuestToUnicodeArgs oddArgs{};
+        oddArgs.size = sizeof(oddArgs);
+        oddArgs.converter = utf8;
+        oddArgs.target = reinterpret_cast<char16_t*>(rawBuf);
+        oddArgs.targetLimit = reinterpret_cast<const char16_t*>(rawBuf + 1);
+        const char16_t ch[] = {u'X'};
+        RequireAnyThrow([&] {
+            ucnv_cbToUWriteUChars_nid_postfix(reinterpret_cast<Icu::ConverterToUnicodeArgs*>(&oddArgs), ch, 1, 0, &status);
+        }, "cbToUWriteUChars rejects odd byte capacity");
+        RequireAnyThrow([&] {
+            ucnv_cbToUWriteSub_nid_postfix(reinterpret_cast<Icu::ConverterToUnicodeArgs*>(&oddArgs), 0, &status);
+        }, "cbToUWriteSub rejects odd byte capacity");
+
+        oddArgs.targetLimit = reinterpret_cast<const char16_t*>(rawBuf + 4);
+        oddArgs.converter = nullptr;
+        RequireAnyThrow([&] {
+            ucnv_cbToUWriteSub_nid_postfix(reinterpret_cast<Icu::ConverterToUnicodeArgs*>(&oddArgs), 0, &status);
+        }, "cbToUWriteSub rejects null converter");
+
+        ucnv_close(utf8);
+    }
+}
+
 }
 
 int main() {
@@ -524,4 +867,5 @@ int main() {
     TestToUCallbackWriteHelpers();
     TestIoHelpers();
     TestGuestPointerSafetyAndErrno();
+    TestReviewEdgeCases();
 }
