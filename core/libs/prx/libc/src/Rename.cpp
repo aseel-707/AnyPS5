@@ -230,7 +230,8 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to) {
         const auto source = ResolvePathNoFollow_nid_no_patch(from, false, false);
         const int sourceError = SourceLookupError_nid_no_patch(source);
         if (destinationError) {
-            errno = sourceError ? sourceError : destinationError;
+            constexpr int GuestEnametoolong = 63;
+            errno = destinationError == GuestEnametoolong ? destinationError : (sourceError ? sourceError : destinationError);
             return -1;
         }
         std::filesystem::path destination;
