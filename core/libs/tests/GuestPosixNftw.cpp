@@ -37,6 +37,7 @@ constexpr int FtwChdir = 0x08;
 constexpr int FtwUnknown = 0x10;
 constexpr int GuestEnoent = 2;
 constexpr int GuestEinval = 22;
+constexpr int GuestEloop = 62;
 
 struct GuestFtw {
     int base;
@@ -143,13 +144,41 @@ void TestRejectsBadArguments() {
     Require(*__error_nid_postfix() == GuestEinval);
     Require(g_records.empty());
 
-    bool thrown = false;
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, -3, 0) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    Require(g_records.empty());
+
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwUnknown) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    Require(g_records.empty());
+
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwPhys | FtwUnknown) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    Require(g_records.empty());
+
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{0x10}), Recorder, 4, 0) == -1);
+    Require(*__error_nid_postfix() == 14);
+    Require(g_records.empty());
+
+    bool nullPathThrown = false;
     try {
-        nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwUnknown);
-    } catch (const std::exception&) {
-        thrown = true;
+        nftw_nid_postfix(nullptr, Recorder, 4, 0);
+    } catch (const std::invalid_argument&) {
+        nullPathThrown = true;
     }
-    Require(thrown);
+    Require(nullPathThrown);
+
+    bool nullFnThrown = false;
+    try {
+        nftw_nid_postfix("/anyps5-nftw-test", nullptr, 4, 0);
+    } catch (const std::invalid_argument&) {
+        nullFnThrown = true;
+    }
+    Require(nullFnThrown);
 }
 
 #ifndef _WIN32
@@ -311,6 +340,37 @@ void RemoveDirectoryLink(const std::filesystem::path& link) {
 #endif
 }
 
+#ifndef _WIN32
+void TestMaxWalkDepth(std::random_device& random) {
+    const std::string saved = CurrentDirectory();
+    const std::string deepName = "anyps5-nftw-deep-" + std::to_string(random());
+    const auto deepRoot = std::filesystem::current_path() / deepName;
+    Require(std::filesystem::create_directory(deepRoot));
+    std::filesystem::path cursor = deepRoot;
+    for (int depth = 0; depth < 511; ++depth) {
+        cursor /= "a";
+        Require(std::filesystem::create_directory(cursor));
+    }
+    Require(chdir_nid_postfix(deepName.c_str()) == 0);
+    g_records.clear();
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(".", Recorder, 4, FtwPhys) == 0);
+    Require(g_records.size() == 512);
+    Require(g_records.back().level == 511 && g_records.back().type == FtwD);
+
+    cursor /= "a";
+    Require(std::filesystem::create_directory(cursor));
+    g_records.clear();
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(".", Recorder, 4, FtwPhys) == -1);
+    Require(*__error_nid_postfix() == GuestEloop);
+    for (const Record& record : g_records) Require(record.type != FtwNs && record.level < 512);
+
+    Require(chdir_nid_postfix(saved.c_str()) == 0);
+    Require(std::filesystem::remove_all(deepRoot) > 0);
+}
+#endif
+
 void TestPhysicalFollowsRootLink(const std::filesystem::path& root) {
     const std::filesystem::path links = root.string() + "-links";
     Require(std::filesystem::create_directory(links));
@@ -358,6 +418,9 @@ int main() {
     TestRejectsBadArguments();
     TestStopBelowRoot();
     TestTrailingSlashBase();
+#ifndef _WIN32
+    TestMaxWalkDepth(random);
+#endif
     TestPhysicalFollowsRootLink(root);
     TestChangeDirectoryRefused();
     TestMountWithinOneFilesystem();
