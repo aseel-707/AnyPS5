@@ -26,7 +26,36 @@ using NKWebKit::TransformOpAbi::TextStream;
 using NKWebKit::TransformOpAbi::TryPublishGuestValue;
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kAxisEpsilon = 1.0e-6;
+
+struct Axis {
+    double x;
+    double y;
+    double z;
+};
+
+std::optional<Axis> NormalizeAxis(double x, double y, double z) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        return std::nullopt;
+    }
+    const double maxAbs = std::max({std::abs(x), std::abs(y), std::abs(z)});
+    if (!(maxAbs > 0.0)) {
+        return std::nullopt;
+    }
+    const double sx = x / maxAbs;
+    const double sy = y / maxAbs;
+    const double sz = z / maxAbs;
+    const double len = std::hypot(sx, sy, sz);
+    if (!(len > 0.0) || !std::isfinite(len)) {
+        return std::nullopt;
+    }
+    return Axis{sx / len, sy / len, sz / len};
+}
+
+double SignedZAngle(const WebCore::RotateTransformOperation& op) {
+    if (op.m_z < 0.0) return -op.m_angle;
+    if (op.m_z > 0.0) return op.m_angle;
+    return 0.0;
+}
 
 double Deg2Rad(double degrees) {
     return degrees * (kPi / 180.0);
@@ -335,33 +364,33 @@ WebCore::TransformOperationRef APS5_VABI _ZN7WebCore24RotateTransformOperation5b
         return Create(local.m_x, local.m_y, local.m_z, local.m_angle * progress, *outputType);
     }
     if (*outputType == WebCore::TransformOperation::Type::Rotate) {
-        return Create(0.0, 0.0, 1.0, BlendDouble(fromRotate->m_angle, local.m_angle, progress), *outputType);
+        const double fromAngle = SignedZAngle(*fromRotate);
+        const double toAngle = SignedZAngle(local);
+        return Create(0.0, 0.0, 1.0, BlendDouble(fromAngle, toAngle, progress), *outputType);
     }
-    const double fromLen = std::hypot(fromRotate->m_x, fromRotate->m_y, fromRotate->m_z);
-    const double toLen = std::hypot(local.m_x, local.m_y, local.m_z);
-    if (!(fromLen > 0.0) && !(toLen > 0.0)) {
+    const auto fromAxis = NormalizeAxis(fromRotate->m_x, fromRotate->m_y, fromRotate->m_z);
+    const auto toAxis = NormalizeAxis(local.m_x, local.m_y, local.m_z);
+    if (!fromAxis && !toAxis) {
         return Create(0.0, 0.0, 1.0, 0.0, *outputType);
     }
-    if (!(fromLen > 0.0)) {
+    if (!fromAxis) {
         return Create(local.m_x, local.m_y, local.m_z, BlendDouble(0.0, local.m_angle, progress), *outputType);
     }
-    if (!(toLen > 0.0)) {
+    if (!toAxis) {
         return Create(fromRotate->m_x, fromRotate->m_y, fromRotate->m_z, BlendDouble(fromRotate->m_angle, 0.0, progress), *outputType);
     }
-    const double fx = fromRotate->m_x / fromLen;
-    const double fy = fromRotate->m_y / fromLen;
-    const double fz = fromRotate->m_z / fromLen;
-    const double tx = local.m_x / toLen;
-    const double ty = local.m_y / toLen;
-    const double tz = local.m_z / toLen;
-    const double dot = fx * tx + fy * ty + fz * tz;
-    if (std::abs(dot - 1.0) <= kAxisEpsilon) {
-        return Create(local.m_x, local.m_y, local.m_z, BlendDouble(fromRotate->m_angle, local.m_angle, progress), *outputType);
+    const double cx = fromAxis->y * toAxis->z - fromAxis->z * toAxis->y;
+    const double cy = fromAxis->z * toAxis->x - fromAxis->x * toAxis->z;
+    const double cz = fromAxis->x * toAxis->y - fromAxis->y * toAxis->x;
+    if (cx == 0.0 && cy == 0.0 && cz == 0.0) {
+        const double dot = fromAxis->x * toAxis->x + fromAxis->y * toAxis->y + fromAxis->z * toAxis->z;
+        const double fromAngle = dot < 0.0 ? -fromRotate->m_angle : fromRotate->m_angle;
+        return Create(local.m_x, local.m_y, local.m_z, BlendDouble(fromAngle, local.m_angle, progress), *outputType);
     }
-    if (std::abs(dot + 1.0) <= kAxisEpsilon) {
-        return Create(local.m_x, local.m_y, local.m_z, BlendDouble(-fromRotate->m_angle, local.m_angle, progress), *outputType);
-    }
-    return BlendDifferentAxes(fx, fy, fz, fromRotate->m_angle, tx, ty, tz, local.m_angle, progress, *outputType);
+    return BlendDifferentAxes(
+        fromAxis->x, fromAxis->y, fromAxis->z, fromRotate->m_angle,
+        toAxis->x, toAxis->y, toAxis->z, local.m_angle,
+        progress, *outputType);
 }
 
 }
