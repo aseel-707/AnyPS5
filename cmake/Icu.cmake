@@ -89,6 +89,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/udataswp.cpp
     ${ICU_SOURCE_DIR}/common/uhash.cpp
     ${ICU_SOURCE_DIR}/common/uinvchar.cpp
+    ${ICU_SOURCE_DIR}/common/uiter.cpp
     ${ICU_SOURCE_DIR}/common/umapfile.cpp
     ${ICU_SOURCE_DIR}/common/umath.cpp
     ${ICU_SOURCE_DIR}/common/umutablecptrie.cpp
@@ -222,10 +223,32 @@ endif()
 target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/astro.cpp
     ${ICU_SOURCE_DIR}/i18n/basictz.cpp
+    ${ICU_SOURCE_DIR}/i18n/bocsu.cpp
     ${ICU_SOURCE_DIR}/i18n/buddhcal.cpp
     ${ICU_SOURCE_DIR}/i18n/calendar.cpp
     ${ICU_SOURCE_DIR}/i18n/cecal.cpp
     ${ICU_SOURCE_DIR}/i18n/chnsecal.cpp
+    ${ICU_SOURCE_DIR}/i18n/coleitr.cpp
+    ${ICU_SOURCE_DIR}/i18n/coll.cpp
+    ${ICU_SOURCE_DIR}/i18n/collation.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationbuilder.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationcompare.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationdata.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationdatabuilder.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationdatareader.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationdatawriter.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationfastlatin.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationfastlatinbuilder.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationfcd.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationiterator.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationkeys.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationroot.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationrootelements.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationruleparser.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationsets.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationsettings.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationtailoring.cpp
+    ${ICU_SOURCE_DIR}/i18n/collationweights.cpp
     ${ICU_SOURCE_DIR}/i18n/compactdecimalformat.cpp
     ${ICU_SOURCE_DIR}/i18n/coptccal.cpp
     ${ICU_SOURCE_DIR}/i18n/curramt.cpp
@@ -320,9 +343,11 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/rbtz.cpp
     ${ICU_SOURCE_DIR}/i18n/region.cpp
     ${ICU_SOURCE_DIR}/i18n/reldatefmt.cpp
+    ${ICU_SOURCE_DIR}/i18n/rulebasedcollator.cpp
     ${ICU_SOURCE_DIR}/i18n/scientificnumberformatter.cpp
     ${ICU_SOURCE_DIR}/i18n/sharedbreakiterator.cpp
     ${ICU_SOURCE_DIR}/i18n/simpletz.cpp
+    ${ICU_SOURCE_DIR}/i18n/sortkey.cpp
     ${ICU_SOURCE_DIR}/i18n/standardplural.cpp
     ${ICU_SOURCE_DIR}/i18n/string_segment.cpp
     ${ICU_SOURCE_DIR}/i18n/taiwncal.cpp
@@ -334,6 +359,10 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/tzrule.cpp
     ${ICU_SOURCE_DIR}/i18n/tztrans.cpp
     ${ICU_SOURCE_DIR}/i18n/ucal.cpp
+    ${ICU_SOURCE_DIR}/i18n/ucol.cpp
+    ${ICU_SOURCE_DIR}/i18n/ucol_res.cpp
+    ${ICU_SOURCE_DIR}/i18n/ucol_sit.cpp
+    ${ICU_SOURCE_DIR}/i18n/uitercollationiterator.cpp
     ${ICU_SOURCE_DIR}/i18n/ulistformatter.cpp
     ${ICU_SOURCE_DIR}/i18n/ufieldpositer.cpp
     ${ICU_SOURCE_DIR}/i18n/units_complexconverter.cpp
@@ -342,6 +371,8 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/units_router.cpp
     ${ICU_SOURCE_DIR}/i18n/unum.cpp
     ${ICU_SOURCE_DIR}/i18n/unumsys.cpp
+    ${ICU_SOURCE_DIR}/i18n/utf16collationiterator.cpp
+    ${ICU_SOURCE_DIR}/i18n/utf8collationiterator.cpp
     ${ICU_SOURCE_DIR}/i18n/vtzone.cpp
     ${ICU_SOURCE_DIR}/i18n/zonemeta.cpp
     ${ICU_SOURCE_DIR}/i18n/fpositer.cpp

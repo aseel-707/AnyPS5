@@ -8,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -22,6 +23,19 @@ struct GuestSet {
     icu::UnicodeSet owned;
     const USet* borrowed{};
 };
+
+std::mutex g_ownedSetsMutex;
+std::unordered_set<const GuestSet*> g_ownedSets;
+
+bool RegisterOwnedSet(GuestSet* set) {
+    try {
+        std::lock_guard lock(g_ownedSetsMutex);
+        g_ownedSets.insert(set);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
 
 const GuestSet& Check(const USet* set) {
     if (!set) APS5_INVALID_ARG_EX;
@@ -44,6 +58,32 @@ void WriteError(std::int32_t* error, std::int32_t value, const char* caller) {
 const USet* Icu::NativeSet(const USet* set) {
     const auto& guest = Check(set);
     return guest.borrowed ? guest.borrowed : guest.owned.toUSet();
+}
+
+USet* Icu::MutableNativeSet(USet* set) {
+    if (!set) GuestFault_nid_no_patch(__func__);
+    auto* guest = reinterpret_cast<GuestSet*>(set);
+    {
+        std::lock_guard lock(g_ownedSetsMutex);
+        if (g_ownedSets.find(guest) == g_ownedSets.end()) GuestFault_nid_no_patch(__func__);
+    }
+    return guest->owned.toUSet();
+}
+
+USet* Icu::WrapOwnedSet(USet* nativeSet) {
+    if (!nativeSet) return nullptr;
+    auto* wrapped = new (std::nothrow) GuestSet();
+    if (!wrapped) {
+        uset_close(nativeSet);
+        return nullptr;
+    }
+    wrapped->owned = *icu::UnicodeSet::fromUSet(nativeSet);
+    uset_close(nativeSet);
+    if (wrapped->owned.isBogus() || !RegisterOwnedSet(wrapped)) {
+        delete wrapped;
+        return nullptr;
+    }
+    return reinterpret_cast<USet*>(wrapped);
 }
 
 extern "C" {
@@ -75,13 +115,23 @@ const USet* APS5_VABI u_getBinaryPropertySet_nid_postfix(std::int32_t property, 
 }
 
 USet* APS5_VABI uset_openEmpty_nid_postfix() {
-    return reinterpret_cast<USet*>(new (std::nothrow) GuestSet());
+    auto* created = new (std::nothrow) GuestSet();
+    if (!created) return nullptr;
+    if (!RegisterOwnedSet(created)) {
+        delete created;
+        return nullptr;
+    }
+    return reinterpret_cast<USet*>(created);
 }
 
 void APS5_VABI uset_close_nid_postfix(USet* set) {
     if (!set) return;
     auto& target = Check(set);
     if (target.borrowed) NotImplemented_nid_no_patch(__func__);
+    {
+        std::lock_guard lock(g_ownedSetsMutex);
+        if (g_ownedSets.erase(&target) == 0) APS5_INVALID_ARG_EX;
+    }
     target.magic = 0;
     delete &target;
 }
