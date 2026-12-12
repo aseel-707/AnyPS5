@@ -38,12 +38,79 @@ struct UserEvent {
 
 std::deque<UserEvent> eventQueue;
 std::array<bool, USER_SERVICE_MAX_USERS> userConnected{true, false, false, false};
+int foregroundUserId{USER_SERVICE_INITIAL_USER_ID};
+
+struct PerUserSettings {
+    std::array<char, USER_SERVICE_MAX_USER_NAME_LENGTH + 1> userName{};
+    UserServiceGamePresets gamePresets{};
+    bool hasKeyboardType{false};
+    std::int32_t keyboardType{0};
+    std::int32_t japaneseInputType{0};
+    std::int32_t traditionalChineseInputType{0};
+    std::int32_t platformPrivacyWs1{0};
+    std::int32_t vibrationEnabled{1};
+    std::int32_t vibrationStrength{1};
+    std::int32_t triggerEffectEnabled{1};
+    std::int32_t triggerEffectStrength{1};
+    std::int32_t lightBarBaseBrightness{2};
+    std::int32_t keyRepeatStartingTime{1};
+    std::int32_t keyRepeatSpeed{1};
+    std::int32_t mouseHandType{0};
+    std::int32_t mousePointerSpeed{1};
+    std::int32_t padSpeakerVolume{100};
+    std::int32_t volumeForController{100};
+    std::int32_t volumeForSidetone{0};
+    std::int32_t monoOutput{0};
+};
+
+std::array<PerUserSettings, USER_SERVICE_MAX_USERS> MakeDefaultUserSettings() {
+    std::array<PerUserSettings, USER_SERVICE_MAX_USERS> settings{};
+    for (int i = 0; i < USER_SERVICE_MAX_USERS; ++i) {
+        std::strncpy(settings[i].userName.data(), USER_SERVICE_USER_NAMES[i], USER_SERVICE_MAX_USER_NAME_LENGTH);
+        settings[i].userName[USER_SERVICE_MAX_USER_NAME_LENGTH] = '\0';
+    }
+    return settings;
+}
+
+std::array<PerUserSettings, USER_SERVICE_MAX_USERS> userSettings = MakeDefaultUserSettings();
 
 int UserIndex(int userId) {
     if (userId >= USER_SERVICE_INITIAL_USER_ID && userId < USER_SERVICE_INITIAL_USER_ID + USER_SERVICE_MAX_USERS) {
         return userId - USER_SERVICE_INITIAL_USER_ID;
     }
     return -1;
+}
+
+int GetUserInt32Setting(std::int32_t userId, std::int32_t* value, std::int32_t PerUserSettings::* field) {
+    if (value == nullptr) {
+        return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    const int index = UserIndex(userId);
+    if (index < 0) {
+        return USER_SERVICE_ERROR_UNKNOWN_USER;
+    }
+    std::int32_t result{};
+    {
+        std::lock_guard lock(userMutex);
+        result = userSettings[index].*field;
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(value, &result, sizeof(result));
+    errno = savedErrno;
+    if (!copied) {
+        return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    return USER_SERVICE_OK;
+}
+
+int SetUserInt32Setting(std::int32_t userId, std::int32_t value, std::int32_t PerUserSettings::* field) {
+    const int index = UserIndex(userId);
+    if (index < 0) {
+        return USER_SERVICE_ERROR_UNKNOWN_USER;
+    }
+    std::lock_guard lock(userMutex);
+    userSettings[index].*field = value;
+    return USER_SERVICE_OK;
 }
 
 bool IsUserLoggedIn(int userId) {
@@ -102,26 +169,6 @@ static int32_t KeyboardTypeForSystemLanguage() {
  return keyboard_types[language];
 }
 
-static int32_t NoInputVariant() {
- return 0;
-}
-
-static int ReportKeyboardSetting(int user_id, int32_t* type, int32_t (*value)()) {
- if (type == nullptr) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
- if (UserIndex(user_id) < 0) {
-  return USER_SERVICE_ERROR_UNKNOWN_USER;
- }
- const int32_t result = value();
- const int savedErrno = errno;
- const bool copied = GuestCopyOut_nid_no_patch(type, &result, sizeof(result));
- errno = savedErrno;
- if (!copied) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
- return USER_SERVICE_OK;
-}
 bool UserGroupSlotExists(int index) {
     if (index < 0 || index > 128) {
         return false;
@@ -288,6 +335,15 @@ void UserServiceSetUserConnected_nid_postfix(int userIndex, bool connected) {
         std::lock_guard lock(userMutex);
         if (userConnected[userIndex] != connected) {
             userConnected[userIndex] = connected;
+            if (!connected && foregroundUserId == userId) {
+                foregroundUserId = USER_SERVICE_INITIAL_USER_ID;
+                for (int i = 0; i < USER_SERVICE_MAX_USERS; ++i) {
+                    if (userConnected[i]) {
+                        foregroundUserId = USER_SERVICE_INITIAL_USER_ID + i;
+                        break;
+                    }
+                }
+            }
             if (initialized.load()) {
                 notify = true;
                 bool collapsed = false;
@@ -405,7 +461,12 @@ int APS5_VABI sceUserServiceGetGamePresets(int user_id, UserServiceGamePresets* 
  if (!IsUserLoggedIn(user_id)) {
   return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
+ const int index = UserIndex(user_id);
  UserServiceGamePresets localPresets{};
+ {
+  std::lock_guard lock(userMutex);
+  localPresets = userSettings[index].gamePresets;
+ }
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(presets, &localPresets, sizeof(localPresets));
  errno = savedErrno;
@@ -478,7 +539,10 @@ int APS5_VABI sceUserServiceGetUserName(int user_id, char* name, size_t size) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
  std::array<char, 256> chunk{};
- std::strncpy(chunk.data(), USER_SERVICE_USER_NAMES[index], std::min(size, chunk.size()));
+ {
+  std::lock_guard lock(userMutex);
+  std::strncpy(chunk.data(), userSettings[index].userName.data(), std::min(size, chunk.size()));
+ }
  const int savedErrno = errno;
  std::size_t offset = 0;
  while (offset < size) {
@@ -571,9 +635,14 @@ int APS5_VABI sceUserServiceGetPlatformPrivacyWs1(int32_t user_id, int32_t* valu
     if (value == nullptr) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;
     }
-    const int32_t zero = 0;
+    const int index = UserIndex(user_id);
+    int32_t localValue = 0;
+    {
+        std::lock_guard lock(userMutex);
+        localValue = userSettings[index].platformPrivacyWs1;
+    }
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(value, &zero, sizeof(zero));
+    const bool copied = GuestCopyOut_nid_no_patch(value, &localValue, sizeof(localValue));
     errno = savedErrno;
     if (!copied) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;
@@ -585,7 +654,11 @@ int APS5_VABI sceUserServiceGetForegroundUser(int* user_id) {
  if (user_id == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
- const int foregroundUser = USER_SERVICE_INITIAL_USER_ID;
+ int foregroundUser = USER_SERVICE_INITIAL_USER_ID;
+ {
+  std::lock_guard lock(userMutex);
+  foregroundUser = foregroundUserId;
+ }
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(user_id, &foregroundUser, sizeof(foregroundUser));
  errno = savedErrno;
@@ -633,15 +706,38 @@ int APS5_VABI sceUserServiceGetUserColor(int user_id, int* color) {
 }
 
 int APS5_VABI sceUserServiceGetKeyboardType(int user_id, int32_t* type) {
- return ReportKeyboardSetting(user_id, type, KeyboardTypeForSystemLanguage);
+ if (type == nullptr) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ const int index = UserIndex(user_id);
+ if (index < 0) {
+  return USER_SERVICE_ERROR_UNKNOWN_USER;
+ }
+ bool hasOverride = false;
+ int32_t result = 0;
+ {
+  std::lock_guard lock(userMutex);
+  hasOverride = userSettings[index].hasKeyboardType;
+  result = userSettings[index].keyboardType;
+ }
+ if (!hasOverride) {
+  result = KeyboardTypeForSystemLanguage();
+ }
+ const int savedErrno = errno;
+ const bool copied = GuestCopyOut_nid_no_patch(type, &result, sizeof(result));
+ errno = savedErrno;
+ if (!copied) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ return USER_SERVICE_OK;
 }
 
 int APS5_VABI sceUserServiceGetJapaneseInputType(int user_id, int32_t* type) {
- return ReportKeyboardSetting(user_id, type, NoInputVariant);
+ return GetUserInt32Setting(user_id, type, &PerUserSettings::japaneseInputType);
 }
 
 int APS5_VABI sceUserServiceGetTraditionalChineseInputType(int user_id, int32_t* type) {
- return ReportKeyboardSetting(user_id, type, NoInputVariant);
+ return GetUserInt32Setting(user_id, type, &PerUserSettings::traditionalChineseInputType);
 }
 
 int APS5_VABI sceUserServiceGetNpAccountId(int user_id, uint64_t* account_id) {
@@ -709,9 +805,8 @@ int APS5_VABI sceUserServiceSetNpCountryCode(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetJapaneseInputType(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetJapaneseInputType(int userId, std::int32_t type) {
+    return SetUserInt32Setting(userId, type, &PerUserSettings::japaneseInputType);
 }
 
 int APS5_VABI sceUserServiceSetGlsBroadcastersComment(void) {
@@ -839,9 +934,8 @@ int APS5_VABI sceUserServiceGetUserStatus(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetTraditionalChineseInputType(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetTraditionalChineseInputType(int userId, std::int32_t type) {
+    return SetUserInt32Setting(userId, type, &PerUserSettings::traditionalChineseInputType);
 }
 
 int APS5_VABI sceUserServiceGetHmd2MuteAssign(void) {
@@ -879,9 +973,8 @@ int APS5_VABI sceUserServiceGetCaptureStatus2(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetLightBarBaseBrightness(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetLightBarBaseBrightness(std::int32_t userId, std::int32_t brightness) {
+    return SetUserInt32Setting(userId, brightness, &PerUserSettings::lightBarBaseBrightness);
 }
 
 int APS5_VABI sceUserServiceGetGlsCameraContrast(void) {
@@ -949,9 +1042,8 @@ int APS5_VABI sceUserServiceSetParentalBrowser(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetPadSpeakerVolume(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetPadSpeakerVolume(std::int32_t userId, std::int32_t* volume) {
+    return GetUserInt32Setting(userId, volume, &PerUserSettings::padSpeakerVolume);
 }
 
 int APS5_VABI sceUserServiceGetGlsHintFlag(void) {
@@ -969,9 +1061,8 @@ int APS5_VABI sceUserServiceGetAccessibilityKeyremapDataAston(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetKeyRepeatSpeed(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetKeyRepeatSpeed(std::int32_t userId, std::int32_t speed) {
+    return SetUserInt32Setting(userId, speed, &PerUserSettings::keyRepeatSpeed);
 }
 
 int APS5_VABI sceUserServiceSetUserGroupName(int groupIndex, const char* name) {
@@ -1026,9 +1117,8 @@ int APS5_VABI sceUserServiceGetVoiceAgentLanguage(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetVolumeForController(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetVolumeForController(std::int32_t userId, std::int32_t volume) {
+    return SetUserInt32Setting(userId, volume, &PerUserSettings::volumeForController);
 }
 
 int APS5_VABI sceUserServiceGetGlsAccessTokenNiconicoLive(void) {
@@ -1255,9 +1345,8 @@ int APS5_VABI sceUserServiceGetA11yControllerLedBrightness(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetKeyRepeatStartingTime(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetKeyRepeatStartingTime(std::int32_t userId, std::int32_t* startingTime) {
+    return GetUserInt32Setting(userId, startingTime, &PerUserSettings::keyRepeatStartingTime);
 }
 
 int APS5_VABI sceUserServiceSetGlsLiveQuality(void) {
@@ -1650,9 +1739,8 @@ int APS5_VABI sceUserServiceSetFaceRecognitionDeleteCount(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetTriggerEffectStrength(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetTriggerEffectStrength(std::int32_t userId, std::int32_t* strength) {
+    return GetUserInt32Setting(userId, strength, &PerUserSettings::triggerEffectStrength);
 }
 
 int APS5_VABI sceUserServiceSetGlsIsTwitterEnabled(void) {
@@ -1759,9 +1847,8 @@ int APS5_VABI sceUserServiceSetPbtcWednesdayHoursEnd(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetMonoOutput(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetMonoOutput(std::int32_t userId, std::int32_t enabled) {
+    return SetUserInt32Setting(userId, enabled, &PerUserSettings::monoOutput);
 }
 
 int APS5_VABI sceUserServiceSetPartyChatTranscriptionVoiceType(void) {
@@ -1799,9 +1886,8 @@ int APS5_VABI sceUserServiceSetNpNpId(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetTriggerEffectStrength(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetTriggerEffectStrength(std::int32_t userId, std::int32_t strength) {
+    return SetUserInt32Setting(userId, strength, &PerUserSettings::triggerEffectStrength);
 }
 
 int APS5_VABI sceUserServiceGetGlsIsRecievedMessageHidden(void) {
@@ -1841,9 +1927,8 @@ int APS5_VABI sceUserServiceSetAppSortOrder(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetMouseHandType(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetMouseHandType(std::int32_t userId, std::int32_t handType) {
+    return SetUserInt32Setting(userId, handType, &PerUserSettings::mouseHandType);
 }
 
 int APS5_VABI sceUserServiceGetIsQuickSignup(void) {
@@ -1922,9 +2007,8 @@ int APS5_VABI sceUserServiceSetAccessibilityKeyremapDataAston(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetVolumeForSidetone(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetVolumeForSidetone(std::int32_t userId, std::int32_t* volume) {
+    return GetUserInt32Setting(userId, volume, &PerUserSettings::volumeForSidetone);
 }
 
 int APS5_VABI sceUserServiceSetProControllerUniqueId2(void) {
@@ -1942,9 +2026,8 @@ int APS5_VABI sceUserServiceSetHmd2GazeTarget(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetKeyRepeatSpeed(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetKeyRepeatSpeed(std::int32_t userId, std::int32_t* speed) {
+    return GetUserInt32Setting(userId, speed, &PerUserSettings::keyRepeatSpeed);
 }
 
 int APS5_VABI sceUserServiceSetParentalDvd(void) {
@@ -1957,9 +2040,8 @@ int APS5_VABI sceUserServiceGetImePointerMode(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetVolumeForController(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetVolumeForController(std::int32_t userId, std::int32_t* volume) {
+    return GetUserInt32Setting(userId, volume, &PerUserSettings::volumeForController);
 }
 
 int APS5_VABI sceUserServiceGetGlsBroadcastChannel(void) {
@@ -2007,9 +2089,15 @@ int APS5_VABI sceUserServiceGetNpDateOfBirth(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetKeyboardType(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetKeyboardType(int userId, std::int32_t type) {
+    const int index = UserIndex(userId);
+    if (index < 0) {
+        return USER_SERVICE_ERROR_UNKNOWN_USER;
+    }
+    std::lock_guard lock(userMutex);
+    userSettings[index].hasKeyboardType = true;
+    userSettings[index].keyboardType = type;
+    return USER_SERVICE_OK;
 }
 
 int APS5_VABI sceUserServiceSetParentalGame(void) {
@@ -2182,9 +2270,8 @@ int APS5_VABI sceUserServiceSetHmd2ScreenSize(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetTriggerEffectEnabled(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetTriggerEffectEnabled(std::int32_t userId, std::int32_t* enabled) {
+    return GetUserInt32Setting(userId, enabled, &PerUserSettings::triggerEffectEnabled);
 }
 
 int APS5_VABI sceUserServiceGetA11yControllerInitialSetupProgress(void) {
@@ -2287,9 +2374,8 @@ int APS5_VABI sceUserServiceGetPasscode(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetMousePointerSpeed(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetMousePointerSpeed(std::int32_t userId, std::int32_t speed) {
+    return SetUserInt32Setting(userId, speed, &PerUserSettings::mousePointerSpeed);
 }
 
 int APS5_VABI sceUserServiceGetGlsBroadcastUiLayout(void) {
@@ -2415,8 +2501,16 @@ int APS5_VABI sceUserServiceSetShareStatus2(void) {
 }
 
 int APS5_VABI sceUserServiceSetForegroundUser(int userId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    const int index = UserIndex(userId);
+    if (index < 0) {
+        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
+    }
+    std::lock_guard lock(userMutex);
+    if (!userConnected[index]) {
+        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
+    }
+    foregroundUserId = userId;
+    return USER_SERVICE_OK;
 }
 
 int APS5_VABI sceUserServiceSetGlsAccessTokenTwitch(void) {
@@ -2429,9 +2523,27 @@ int APS5_VABI sceUserServiceGetNpOfflineAccountAdult(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetGamePresets(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetGamePresets(int userId, const UserServiceGamePresets* presets) {
+    if (presets == nullptr) {
+        return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    if (!IsUserLoggedIn(userId)) {
+        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
+    }
+    UserServiceGamePresets localPresets{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&localPresets, presets, sizeof(localPresets));
+    errno = savedErrno;
+    if (!copied) {
+        return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    if (localPresets.this_size != 0 && localPresets.this_size != sizeof(UserServiceGamePresets)) {
+        return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    const int index = UserIndex(userId);
+    std::lock_guard lock(userMutex);
+    userSettings[index].gamePresets = localPresets;
+    return USER_SERVICE_OK;
 }
 
 int APS5_VABI sceUserServiceSetNotificationSettings(void) {
@@ -2694,9 +2806,8 @@ int APS5_VABI sceUserServiceGetHoldAudioOutDevice(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetVibrationStrength(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetVibrationStrength(std::int32_t userId, std::int32_t strength) {
+    return SetUserInt32Setting(userId, strength, &PerUserSettings::vibrationStrength);
 }
 
 int APS5_VABI sceUserServiceUnregisterEventCallback(UserServiceEventCallback callback, void* userData) {
@@ -2802,9 +2913,8 @@ int APS5_VABI sceUserServiceSetGlsCameraEliminationLevel(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetVibrationStrength(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetVibrationStrength(std::int32_t userId, std::int32_t* strength) {
+    return GetUserInt32Setting(userId, strength, &PerUserSettings::vibrationStrength);
 }
 
 int APS5_VABI sceUserServiceGetNpAccountUpgradeFlag(void) {
@@ -2837,9 +2947,8 @@ int APS5_VABI sceUserServiceGetHearingAssistAdjustmentLevelRight(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetPlatformPrivacyWs1Internal(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetPlatformPrivacyWs1Internal(std::int32_t userId, std::int32_t* value) {
+    return sceUserServiceGetPlatformPrivacyWs1(userId, value);
 }
 
 int APS5_VABI sceUserServiceGetGlsIsRecDisabled(void) {
@@ -2867,14 +2976,18 @@ int APS5_VABI sceUserServiceSetGazeActivate(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetPlatformPrivacyWs1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetPlatformPrivacyWs1(std::int32_t userId, std::int32_t value) {
+    if (!IsUserLoggedIn(userId)) {
+        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
+    }
+    const int index = UserIndex(userId);
+    std::lock_guard lock(userMutex);
+    userSettings[index].platformPrivacyWs1 = value;
+    return USER_SERVICE_OK;
 }
 
-int APS5_VABI sceUserServiceSetVolumeForSidetone(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetVolumeForSidetone(std::int32_t userId, std::int32_t volume) {
+    return SetUserInt32Setting(userId, volume, &PerUserSettings::volumeForSidetone);
 }
 
 int APS5_VABI sceUserServiceSetSaveDataTutorialFlag(void) {
@@ -2987,9 +3100,8 @@ int APS5_VABI sceUserServiceSetGlsBroadcastUiLayout(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetVibrationEnabled(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetVibrationEnabled(std::int32_t userId, std::int32_t enabled) {
+    return SetUserInt32Setting(userId, enabled, &PerUserSettings::vibrationEnabled);
 }
 
 int APS5_VABI sceUserServiceSetPbtcAdditionalTime(void) {
@@ -3001,9 +3113,8 @@ int APS5_VABI sceUserServiceIsSharePlayClientUser(std::int32_t userId) {
     return (static_cast<std::uint32_t>(userId) & 0xf0000000u) == 0x30000000u ? 1 : 0;
 }
 
-int APS5_VABI sceUserServiceGetMonoOutput(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetMonoOutput(std::int32_t userId, std::int32_t* enabled) {
+    return GetUserInt32Setting(userId, enabled, &PerUserSettings::monoOutput);
 }
 
 int APS5_VABI sceUserServiceSetNpLoginId(void) {
@@ -3141,9 +3252,8 @@ int APS5_VABI sceUserServiceGetGlsIsCameraHidden(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetMousePointerSpeed(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetMousePointerSpeed(std::int32_t userId, std::int32_t* speed) {
+    return GetUserInt32Setting(userId, speed, &PerUserSettings::mousePointerSpeed);
 }
 
 int APS5_VABI sceUserServiceSetFaceRecognitionRegisterCount(void) {
@@ -3156,9 +3266,25 @@ int APS5_VABI sceUserServiceGetHmd2PlayAreaShape(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetUserName(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetUserName(int userId, const char* name) {
+    if (name == nullptr) {
+        return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    const int index = UserIndex(userId);
+    if (index < 0) {
+        return USER_SERVICE_ERROR_UNKNOWN_USER;
+    }
+    std::string guestName;
+    const int savedErrno = errno;
+    const int copyError = CopyGuestString_nid_no_patch(name, USER_SERVICE_MAX_USER_NAME_LENGTH + 1, guestName);
+    errno = savedErrno;
+    if (copyError != 0 || guestName.empty()) {
+        return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    std::lock_guard lock(userMutex);
+    userSettings[index].userName.fill('\0');
+    std::memcpy(userSettings[index].userName.data(), guestName.data(), guestName.size());
+    return USER_SERVICE_OK;
 }
 
 int APS5_VABI sceUserServiceGetA11yControllerADeviceUniqueIds(void) {
@@ -3225,9 +3351,8 @@ int APS5_VABI sceUserServiceGetFaceRecognitionRegisterCount(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetKeyRepeatStartingTime(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetKeyRepeatStartingTime(std::int32_t userId, std::int32_t startingTime) {
+    return SetUserInt32Setting(userId, startingTime, &PerUserSettings::keyRepeatStartingTime);
 }
 
 int APS5_VABI sceUserServiceGetIsRemotePlayAllowed(void) {
@@ -3275,9 +3400,8 @@ int APS5_VABI sceUserServiceGetIsPersonalizedHrtfEnabled(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetPadSpeakerVolume(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetPadSpeakerVolume(std::int32_t userId, std::int32_t volume) {
+    return SetUserInt32Setting(userId, volume, &PerUserSettings::padSpeakerVolume);
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityKeyremapEnableAston(void) {
@@ -3305,9 +3429,8 @@ int APS5_VABI sceUserServiceSetGlsTtsPitch(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetMouseHandType(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetMouseHandType(std::int32_t userId, std::int32_t* handType) {
+    return GetUserInt32Setting(userId, handType, &PerUserSettings::mouseHandType);
 }
 
 int APS5_VABI sceUserServiceSetEventUiFlag(void) {
@@ -3394,9 +3517,8 @@ int APS5_VABI sceUserServiceGetGlsLanguageFilter(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetVibrationEnabled(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetVibrationEnabled(std::int32_t userId, std::int32_t* enabled) {
+    return GetUserInt32Setting(userId, enabled, &PerUserSettings::vibrationEnabled);
 }
 
 int APS5_VABI sceUserServiceSetSharePlayResolutionHost(void) {
@@ -3414,9 +3536,8 @@ int APS5_VABI sceUserServiceSetNpOfflineAccountAdult(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceSetTriggerEffectEnabled(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceSetTriggerEffectEnabled(std::int32_t userId, std::int32_t enabled) {
+    return SetUserInt32Setting(userId, enabled, &PerUserSettings::triggerEffectEnabled);
 }
 
 int APS5_VABI sceUserServiceSetHearingAssistAdjustmentLevelLeft(void) {
@@ -3424,9 +3545,8 @@ int APS5_VABI sceUserServiceSetHearingAssistAdjustmentLevelLeft(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetLightBarBaseBrightness(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceUserServiceGetLightBarBaseBrightness(std::int32_t userId, std::int32_t* brightness) {
+    return GetUserInt32Setting(userId, brightness, &PerUserSettings::lightBarBaseBrightness);
 }
 
 int APS5_VABI sceUserServiceGetVoiceAgentStatusBitFactory(void) {
