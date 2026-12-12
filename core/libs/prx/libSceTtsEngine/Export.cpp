@@ -6,6 +6,7 @@
 
 namespace {
 
+constexpr int SCE_KERNEL_ERROR_EOPNOTSUPP = static_cast<int>(0x8002002D);
 constexpr int SCE_TTS_ENGINE_ERROR_NOT_INITIALIZED = static_cast<int>(0x81A10004);
 
 }
@@ -13,8 +14,7 @@ constexpr int SCE_TTS_ENGINE_ERROR_NOT_INITIALIZED = static_cast<int>(0x81A10004
 extern "C" {
 
 int APS5_VABI sceTtsEngineInitialize(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return SCE_KERNEL_ERROR_EOPNOTSUPP;
 }
 
 int APS5_VABI sceTtsEngineTerminate(void) {
