@@ -1,0 +1,1126 @@
+/*
+ * (C) 1999 Lars Knoll (knoll@kde.org)
+ * (C) 2000 Gunnstein Lye (gunnstein@netcom.no)
+ * (C) 2000 Frederik Holljen (frederik.holljen@hig.no)
+ * (C) 2001 Peter Kelly (pmk@post.com)
+ * Copyright (C) 2004-2020 Apple Inc. All rights reserved.
+ * Copyright (C) 2011 Motorola Mobility. All rights reserved.
+ *
+ * Derived from Source/WebCore/dom/Range.cpp@c55364d53f971f63a709976f168d932d558b8909
+ * Derived from Source/WebCore/dom/RangeBoundaryPoint.h@c55364d53f971f63a709976f168d932d558b8909
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Library General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Library General Public License for more details.
+ *
+ * You should have received a copy of the GNU Library General Public License
+ * along with this library; see the file COPYING.LIB.  If not, write to
+ * the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+ * Boston, MA 02110-1301, USA.
+ */
+
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceNKWebKit/include/InventoryExports.hpp"
+#include "prx/libSceNKWebKit/include/RangeExports.hpp"
+#include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+using NKWebKit::WebCoreAbi::CharacterData;
+using NKWebKit::WebCoreAbi::ContainerNode;
+using NKWebKit::WebCoreAbi::ExceptionCodeIndexSizeError;
+using NKWebKit::WebCoreAbi::ExceptionCodeInvalidNodeTypeError;
+using NKWebKit::WebCoreAbi::ExceptionCodeNotSupportedError;
+using NKWebKit::WebCoreAbi::ExceptionCodeWrongDocumentError;
+using NKWebKit::WebCoreAbi::ExceptionOrBool;
+using NKWebKit::WebCoreAbi::ExceptionOrInt16;
+using NKWebKit::WebCoreAbi::ExceptionOrVoid;
+using NKWebKit::WebCoreAbi::Node;
+using NKWebKit::WebCoreAbi::NodeFlagIsCommentNode;
+using NKWebKit::WebCoreAbi::NodeFlagIsContainerNode;
+using NKWebKit::WebCoreAbi::NodeFlagIsDocumentNode;
+using NKWebKit::WebCoreAbi::NodeFlagIsElementNode;
+using NKWebKit::WebCoreAbi::NodeFlagIsTextNode;
+using NKWebKit::WebCoreAbi::NodeTypeCdataSection;
+using NKWebKit::WebCoreAbi::NodeTypeComment;
+using NKWebKit::WebCoreAbi::NodeTypeDocument;
+using NKWebKit::WebCoreAbi::NodeTypeDocumentFragment;
+using NKWebKit::WebCoreAbi::NodeTypeDocumentType;
+using NKWebKit::WebCoreAbi::NodeTypeElement;
+using NKWebKit::WebCoreAbi::NodeTypeProcessingInstruction;
+using NKWebKit::WebCoreAbi::NodeTypeText;
+using NKWebKit::WebCoreAbi::NodeVtable;
+using NKWebKit::WebCoreAbi::Range;
+using NKWebKit::WebCoreAbi::RangeBoundaryPoint;
+using NKWebKit::WebCoreAbi::RangeCompareEndToEnd;
+using NKWebKit::WebCoreAbi::RangeCompareEndToStart;
+using NKWebKit::WebCoreAbi::RangeCompareNodeAfter;
+using NKWebKit::WebCoreAbi::RangeCompareNodeBefore;
+using NKWebKit::WebCoreAbi::RangeCompareNodeBeforeAndAfter;
+using NKWebKit::WebCoreAbi::RangeCompareNodeInside;
+using NKWebKit::WebCoreAbi::RangeCompareStartToEnd;
+using NKWebKit::WebCoreAbi::RangeCompareStartToStart;
+using NKWebKit::WtfAbi::CreateUninitialized;
+using NKWebKit::WtfAbi::EmptyStringImpl;
+using NKWebKit::WtfAbi::StringImpl;
+
+constexpr std::uint32_t RefCountIncrement = 2;
+constexpr std::uint32_t StringFlag8Bit = 1u << 2;
+constexpr std::size_t MaxTreeSteps = 65536;
+constexpr std::size_t MaxToStringCodeUnits = 4u * 1024u * 1024u;
+
+std::mutex& RangeMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_set<const Range*>& LiveRanges() {
+    static std::unordered_set<const Range*> ranges;
+    return ranges;
+}
+
+template<typename T>
+T ReadGuest(const T* pointer, const char* function) {
+    if (!pointer) GuestFault_nid_no_patch(function);
+    T value{};
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+    return value;
+}
+
+void ReadGuestBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (!bytes) return;
+    if (!source) GuestFault_nid_no_patch(function);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+}
+
+void RequireReadableGuest(const void* pointer, std::size_t bytes, const char* function) {
+    if (!pointer) GuestFault_nid_no_patch(function);
+    const int savedErrno = errno;
+    const bool ok = GuestReadable_nid_no_patch(pointer, bytes);
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+}
+
+template<typename T>
+void RequireWritableGuest(T* pointer, const char* function) {
+    if (!pointer) GuestFault_nid_no_patch(function);
+    const int savedErrno = errno;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite guard(pointer, sizeof(T));
+        ok = guard.Open() && GuestWritable_nid_no_patch(pointer, sizeof(T));
+    }
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+}
+
+template<typename T>
+void WriteGuest(T* pointer, const T& value, const char* function) {
+    if (!pointer) GuestFault_nid_no_patch(function);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(pointer, &value, sizeof(T));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+}
+
+std::uint32_t* RefCountField(Node* node) {
+    return reinterpret_cast<std::uint32_t*>(
+        reinterpret_cast<unsigned char*>(node) + offsetof(Node, refCountAndParentBit));
+}
+
+void PreflightRefNode(Node* node, const char* function) {
+    if (!node) return;
+    static_cast<void>(ReadGuest(RefCountField(node), function));
+    RequireWritableGuest(RefCountField(node), function);
+}
+
+void RefNode(Node* node, const char* function) {
+    if (!node) return;
+    std::uint32_t* field = RefCountField(node);
+    const std::uint32_t current = ReadGuest(field, function);
+    const std::uint32_t updated = current + RefCountIncrement;
+    WriteGuest(field, updated, function);
+}
+
+void DerefNode(Node* node, const char* function) {
+    if (!node) return;
+    std::uint32_t* field = RefCountField(node);
+    const std::uint32_t current = ReadGuest(field, function);
+    if (current < RefCountIncrement) GuestFault_nid_no_patch(function);
+    const std::uint32_t updated = current - RefCountIncrement;
+    if (updated == 0) {
+        _ZN7WebCore4Node14removedLastRefEv();
+        return;
+    }
+    WriteGuest(field, updated, function);
+}
+
+std::int32_t NodeTypeOf(const Node* node, const char* function) {
+    const Node copy = ReadGuest(node, function);
+    if (copy.vtable) {
+        const NodeVtable vtable = ReadGuest(static_cast<const NodeVtable*>(copy.vtable), function);
+        if (vtable.nodeType) return vtable.nodeType(node);
+    }
+    if (copy.nodeFlags & NodeFlagIsTextNode) return NodeTypeText;
+    if (copy.nodeFlags & NodeFlagIsCommentNode) return NodeTypeComment;
+    if (copy.nodeFlags & NodeFlagIsDocumentNode) return NodeTypeDocument;
+    if (copy.nodeFlags & NodeFlagIsElementNode) return NodeTypeElement;
+    if (copy.nodeFlags & NodeFlagIsContainerNode) return NodeTypeDocumentFragment;
+    return NodeTypeElement;
+}
+
+bool IsCharacterDataType(std::int32_t type) {
+    return type == NodeTypeText || type == NodeTypeCdataSection
+        || type == NodeTypeProcessingInstruction || type == NodeTypeComment;
+}
+
+bool IsTextType(std::int32_t type) {
+    return type == NodeTypeText || type == NodeTypeCdataSection;
+}
+
+Node* FirstChildOf(const Node* node, const char* function) {
+    const Node copy = ReadGuest(node, function);
+    if (!(copy.nodeFlags & NodeFlagIsContainerNode)) return nullptr;
+    return ReadGuest(static_cast<const ContainerNode*>(node), function).firstChild;
+}
+
+std::uint32_t NodeLength(const Node* node, const char* function) {
+    const std::int32_t type = NodeTypeOf(node, function);
+    if (IsCharacterDataType(type)) {
+        const CharacterData data = ReadGuest(static_cast<const CharacterData*>(node), function);
+        if (!data.data) return 0;
+        return ReadGuest(data.data, function).length;
+    }
+    const Node copy = ReadGuest(node, function);
+    if (!(copy.nodeFlags & NodeFlagIsContainerNode)) return 0;
+    const ContainerNode container = ReadGuest(static_cast<const ContainerNode*>(node), function);
+    std::uint32_t count = 0;
+    Node* child = container.firstChild;
+    while (child) {
+        if (count >= MaxTreeSteps) GuestFault_nid_no_patch(function);
+        ++count;
+        child = ReadGuest(child, function).next;
+    }
+    return count;
+}
+
+std::uint32_t NodeIndex(const Node* node, const char* function) {
+    std::uint32_t index = 0;
+    Node* current = ReadGuest(node, function).previous;
+    while (current) {
+        if (index >= MaxTreeSteps) GuestFault_nid_no_patch(function);
+        ++index;
+        current = ReadGuest(current, function).previous;
+    }
+    return index;
+}
+
+Node* ChildAt(const Node* container, std::uint32_t index, const char* function) {
+    Node* child = FirstChildOf(container, function);
+    std::uint32_t step = 0;
+    while (child && step < index) {
+        if (step >= MaxTreeSteps) GuestFault_nid_no_patch(function);
+        child = ReadGuest(child, function).next;
+        ++step;
+    }
+    return child;
+}
+
+const Node* RootOf(const Node* node, const char* function) {
+    const Node* current = node;
+    std::size_t depth = 0;
+    while (true) {
+        const Node copy = ReadGuest(current, function);
+        if (!copy.parentNode) return current;
+        if (++depth > MaxTreeSteps) GuestFault_nid_no_patch(function);
+        current = copy.parentNode;
+    }
+}
+
+std::vector<const Node*> AncestorChain(const Node* node, const char* function) {
+    std::vector<const Node*> chain;
+    const Node* current = node;
+    while (current) {
+        if (chain.size() >= MaxTreeSteps) GuestFault_nid_no_patch(function);
+        chain.push_back(current);
+        current = ReadGuest(current, function).parentNode;
+    }
+    return chain;
+}
+
+Node* NextSkippingChildren(const Node* node, const char* function) {
+    const Node* current = node;
+    std::size_t depth = 0;
+    while (current) {
+        const Node copy = ReadGuest(current, function);
+        if (copy.next) return copy.next;
+        if (++depth > MaxTreeSteps) GuestFault_nid_no_patch(function);
+        current = copy.parentNode;
+    }
+    return nullptr;
+}
+
+Node* NextInTreeOrder(const Node* node, const char* function) {
+    if (Node* first = FirstChildOf(node, function)) return first;
+    return NextSkippingChildren(node, function);
+}
+
+std::uint32_t BoundaryOffset(const RangeBoundaryPoint& point, const char* function) {
+    if (point.offsetInContainer.engaged) return point.offsetInContainer.value;
+    if (point.childBeforeBoundary) return NodeIndex(point.childBeforeBoundary, function) + 1;
+    return 0;
+}
+
+Node* ChildBeforeFor(Node* container, std::uint32_t offset, const char* function) {
+    if (!container || offset == 0) return nullptr;
+    const Node copy = ReadGuest(container, function);
+    if (!(copy.nodeFlags & NodeFlagIsContainerNode)) return nullptr;
+    return ChildAt(container, offset - 1, function);
+}
+
+std::optional<std::int16_t> ComparePositions(
+    const Node* containerA, std::uint32_t offsetA,
+    const Node* containerB, std::uint32_t offsetB,
+    const char* function) {
+    if (!containerA || !containerB) GuestFault_nid_no_patch(function);
+    if (containerA == containerB) {
+        if (offsetA == offsetB) return 0;
+        return offsetA < offsetB ? -1 : 1;
+    }
+
+    const std::vector<const Node*> chainA = AncestorChain(containerA, function);
+    const std::vector<const Node*> chainB = AncestorChain(containerB, function);
+    if (chainA.back() != chainB.back()) return std::nullopt;
+
+    for (std::size_t i = 0; i + 1 < chainA.size(); ++i) {
+        if (chainA[i + 1] == containerB) {
+            const std::uint32_t childIndex = NodeIndex(chainA[i], function);
+            return childIndex < offsetB ? -1 : 1;
+        }
+    }
+
+    for (std::size_t i = 0; i + 1 < chainB.size(); ++i) {
+        if (chainB[i + 1] == containerA) {
+            const std::uint32_t childIndex = NodeIndex(chainB[i], function);
+            return offsetA <= childIndex ? -1 : 1;
+        }
+    }
+
+    std::size_t indexA = chainA.size();
+    std::size_t indexB = chainB.size();
+    while (indexA > 0 && indexB > 0 && chainA[indexA - 1] == chainB[indexB - 1]) {
+        --indexA;
+        --indexB;
+    }
+    const std::uint32_t orderA = NodeIndex(chainA[indexA - 1], function);
+    const std::uint32_t orderB = NodeIndex(chainB[indexB - 1], function);
+    return orderA < orderB ? -1 : 1;
+}
+
+std::optional<std::int32_t> CheckNodeWithOffset(const Node* node, std::uint32_t offset, const char* function) {
+    if (NodeTypeOf(node, function) == NodeTypeDocumentType) return ExceptionCodeInvalidNodeTypeError;
+    if (offset > NodeLength(node, function)) return ExceptionCodeIndexSizeError;
+    return std::nullopt;
+}
+
+Node* CheckNodeBeforeAfter(const Node* node, const char* function) {
+    return ReadGuest(node, function).parentNode;
+}
+
+void WriteVoidSuccess(ExceptionOrVoid* result, const char* function) {
+    ExceptionOrVoid out{};
+    out.hasValue = true;
+    WriteGuest(result, out, function);
+}
+
+void WriteVoidException(ExceptionOrVoid* result, std::int32_t code, const char* function) {
+    ExceptionOrVoid out{};
+    out.exception.code = code;
+    out.exception.message = nullptr;
+    out.hasValue = false;
+    WriteGuest(result, out, function);
+}
+
+void WriteInt16Value(ExceptionOrInt16* result, std::int16_t value, const char* function) {
+    ExceptionOrInt16 out{};
+    out.value = value;
+    out.hasValue = true;
+    WriteGuest(result, out, function);
+}
+
+void WriteInt16Exception(ExceptionOrInt16* result, std::int32_t code, const char* function) {
+    ExceptionOrInt16 out{};
+    out.exception.code = code;
+    out.exception.message = nullptr;
+    out.hasValue = false;
+    WriteGuest(result, out, function);
+}
+
+void WriteBoolValue(ExceptionOrBool* result, bool value, const char* function) {
+    ExceptionOrBool out{};
+    out.value = value;
+    out.hasValue = true;
+    WriteGuest(result, out, function);
+}
+
+void WriteBoolException(ExceptionOrBool* result, std::int32_t code, const char* function) {
+    ExceptionOrBool out{};
+    out.exception.code = code;
+    out.exception.message = nullptr;
+    out.hasValue = false;
+    WriteGuest(result, out, function);
+}
+
+RangeBoundaryPoint MakeBoundaryPoint(Node* container, std::uint32_t offset, Node* childBefore) {
+    RangeBoundaryPoint point{};
+    point.containerNode = container;
+    point.offsetInContainer.engaged = true;
+    point.offsetInContainer.value = offset;
+    point.childBeforeBoundary = childBefore;
+    return point;
+}
+
+void ApplyBoundaryUpdate(
+    Range* self,
+    const Range& previous,
+    const Range& updated,
+    Node* adoptedContainer,
+    Node** adoptedSlot,
+    const char* function) {
+    RequireWritableGuest(self, function);
+    if (adoptedSlot) RequireWritableGuest(adoptedSlot, function);
+
+    std::vector<Node*> toRef;
+    std::vector<Node*> toDeref;
+
+    auto collectBoundary = [](const RangeBoundaryPoint& point, std::vector<Node*>& list) {
+        if (point.containerNode) list.push_back(point.containerNode);
+        if (point.childBeforeBoundary) list.push_back(point.childBeforeBoundary);
+    };
+
+    collectBoundary(updated.start, toRef);
+    collectBoundary(updated.end, toRef);
+    collectBoundary(previous.start, toDeref);
+    collectBoundary(previous.end, toDeref);
+
+    bool skippedAdopted = false;
+    if (adoptedContainer) {
+        for (auto it = toRef.begin(); it != toRef.end(); ++it) {
+            if (*it == adoptedContainer) {
+                toRef.erase(it);
+                skippedAdopted = true;
+                break;
+            }
+        }
+    }
+
+    for (Node* node : toRef) PreflightRefNode(node, function);
+
+    for (Node* node : toDeref) {
+        const std::uint32_t base = ReadGuest(RefCountField(node), function);
+        std::size_t added = 0;
+        std::size_t removed = 0;
+        for (Node* r : toRef) {
+            if (r == node) ++added;
+        }
+        for (Node* d : toDeref) {
+            if (d == node) ++removed;
+        }
+        const std::uint64_t afterRef = static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(added) * RefCountIncrement;
+        const std::uint64_t need = static_cast<std::uint64_t>(removed) * RefCountIncrement;
+        if (afterRef < need) GuestFault_nid_no_patch(function);
+        if (afterRef - need == 0) _ZN7WebCore4Node14removedLastRefEv();
+        RequireWritableGuest(RefCountField(node), function);
+    }
+
+    for (Node* node : toRef) RefNode(node, function);
+    if (adoptedSlot && skippedAdopted) {
+        Node* nullNode = nullptr;
+        WriteGuest(adoptedSlot, nullNode, function);
+    }
+    WriteGuest(self, updated, function);
+    for (Node* node : toDeref) DerefNode(node, function);
+}
+
+void SetStartImpl(
+    ExceptionOrVoid* result, Range* self, Node* container, std::uint32_t offset,
+    Node** adoptedSlot, const char* function) {
+    RequireWritableGuest(result, function);
+    const Range current = ReadGuest(self, function);
+    RequireWritableGuest(self, function);
+    if (adoptedSlot) RequireWritableGuest(adoptedSlot, function);
+
+    if (const auto err = CheckNodeWithOffset(container, offset, function)) {
+        WriteVoidException(result, *err, function);
+        return;
+    }
+
+    Node* childBefore = ChildBeforeFor(container, offset, function);
+    const RangeBoundaryPoint newStart = MakeBoundaryPoint(container, offset, childBefore);
+
+    Range updated = current;
+    updated.start = newStart;
+
+    bool collapseEnd = false;
+    if (!current.end.containerNode) {
+        collapseEnd = true;
+    } else {
+        const std::uint32_t endOffset = BoundaryOffset(current.end, function);
+        const auto cmp = ComparePositions(container, offset, current.end.containerNode, endOffset, function);
+        if (!cmp || *cmp > 0) collapseEnd = true;
+    }
+    if (collapseEnd) updated.end = newStart;
+
+    ApplyBoundaryUpdate(self, current, updated, adoptedSlot ? container : nullptr, adoptedSlot, function);
+    WriteVoidSuccess(result, function);
+}
+
+void SetEndImpl(
+    ExceptionOrVoid* result, Range* self, Node* container, std::uint32_t offset,
+    Node** adoptedSlot, const char* function) {
+    RequireWritableGuest(result, function);
+    const Range current = ReadGuest(self, function);
+    RequireWritableGuest(self, function);
+    if (adoptedSlot) RequireWritableGuest(adoptedSlot, function);
+
+    if (const auto err = CheckNodeWithOffset(container, offset, function)) {
+        WriteVoidException(result, *err, function);
+        return;
+    }
+
+    Node* childBefore = ChildBeforeFor(container, offset, function);
+    const RangeBoundaryPoint newEnd = MakeBoundaryPoint(container, offset, childBefore);
+
+    Range updated = current;
+    updated.end = newEnd;
+
+    bool collapseStart = false;
+    if (!current.start.containerNode) {
+        collapseStart = true;
+    } else {
+        const std::uint32_t startOffset = BoundaryOffset(current.start, function);
+        const auto cmp = ComparePositions(current.start.containerNode, startOffset, container, offset, function);
+        if (!cmp || *cmp > 0) collapseStart = true;
+    }
+    if (collapseStart) updated.start = newEnd;
+
+    ApplyBoundaryUpdate(self, current, updated, adoptedSlot ? container : nullptr, adoptedSlot, function);
+    WriteVoidSuccess(result, function);
+}
+
+Node* FirstNodeOf(const Range& range, const char* function) {
+    Node* startContainer = range.start.containerNode;
+    if (!startContainer) return nullptr;
+    if (IsCharacterDataType(NodeTypeOf(startContainer, function))) return startContainer;
+    const std::uint32_t startOffset = BoundaryOffset(range.start, function);
+    if (Node* child = ChildAt(startContainer, startOffset, function)) return child;
+    if (startOffset == 0) return startContainer;
+    return NextSkippingChildren(startContainer, function);
+}
+
+Node* PastLastNodeOf(const Range& range, const char* function) {
+    Node* endContainer = range.end.containerNode;
+    if (!endContainer) return nullptr;
+    if (IsCharacterDataType(NodeTypeOf(endContainer, function))) return NextSkippingChildren(endContainer, function);
+    const std::uint32_t endOffset = BoundaryOffset(range.end, function);
+    if (Node* child = ChildAt(endContainer, endOffset, function)) return child;
+    return NextSkippingChildren(endContainer, function);
+}
+
+struct FastMallocGuard {
+    void* ptr{nullptr};
+    ~FastMallocGuard() {
+        if (ptr) {
+            try {
+                _ZN3WTF8fastFreeEPv(ptr);
+            } catch (...) {
+            }
+        }
+    }
+};
+
+void CompareBoundaryPointsImpl(
+    ExceptionOrInt16* result,
+    const Range* self,
+    std::uint32_t how,
+    const Range* sourceRange,
+    const char* function) {
+    RequireWritableGuest(result, function);
+    const Range lhs = ReadGuest(self, function);
+    const Range rhs = ReadGuest(sourceRange, function);
+
+    const Node* thisContainer = nullptr;
+    std::uint32_t thisOffset = 0;
+    const Node* sourceContainer = nullptr;
+    std::uint32_t sourceOffset = 0;
+
+    switch (how) {
+    case RangeCompareStartToStart:
+        thisContainer = lhs.start.containerNode;
+        thisOffset = BoundaryOffset(lhs.start, function);
+        sourceContainer = rhs.start.containerNode;
+        sourceOffset = BoundaryOffset(rhs.start, function);
+        break;
+    case RangeCompareStartToEnd:
+        thisContainer = lhs.end.containerNode;
+        thisOffset = BoundaryOffset(lhs.end, function);
+        sourceContainer = rhs.start.containerNode;
+        sourceOffset = BoundaryOffset(rhs.start, function);
+        break;
+    case RangeCompareEndToEnd:
+        thisContainer = lhs.end.containerNode;
+        thisOffset = BoundaryOffset(lhs.end, function);
+        sourceContainer = rhs.end.containerNode;
+        sourceOffset = BoundaryOffset(rhs.end, function);
+        break;
+    case RangeCompareEndToStart:
+        thisContainer = lhs.start.containerNode;
+        thisOffset = BoundaryOffset(lhs.start, function);
+        sourceContainer = rhs.end.containerNode;
+        sourceOffset = BoundaryOffset(rhs.end, function);
+        break;
+    default:
+        WriteInt16Exception(result, ExceptionCodeNotSupportedError, function);
+        return;
+    }
+
+    const auto cmp = ComparePositions(thisContainer, thisOffset, sourceContainer, sourceOffset, function);
+    if (!cmp) {
+        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, function);
+        return;
+    }
+    WriteInt16Value(result, *cmp, function);
+}
+
+void AppendTextSlice(
+    const Node* node,
+    std::uint32_t startOffset,
+    std::uint32_t endOffset,
+    std::vector<char16_t>& out,
+    bool& all8Bit,
+    const char* function) {
+    const CharacterData data = ReadGuest(static_cast<const CharacterData*>(node), function);
+    if (!data.data) return;
+    const StringImpl impl = ReadGuest(data.data, function);
+    if (impl.length == 0 || startOffset >= impl.length) return;
+    const std::uint32_t clampedEnd = std::min(endOffset, impl.length);
+    if (clampedEnd <= startOffset) return;
+    const std::size_t count = clampedEnd - startOffset;
+    if (count > MaxToStringCodeUnits || out.size() > MaxToStringCodeUnits - count) {
+        GuestFault_nid_no_patch(function);
+    }
+    const bool is8Bit = (impl.hashAndFlags & StringFlag8Bit) != 0;
+    if (is8Bit) {
+        std::vector<unsigned char> chunk(count);
+        const auto* src = static_cast<const unsigned char*>(impl.data) + startOffset;
+        ReadGuestBytes(chunk.data(), src, count, function);
+        for (unsigned char ch : chunk) out.push_back(static_cast<char16_t>(ch));
+    } else {
+        all8Bit = false;
+        std::vector<char16_t> chunk(count);
+        const auto* src = static_cast<const char16_t*>(impl.data) + startOffset;
+        ReadGuestBytes(chunk.data(), src, count * sizeof(char16_t), function);
+        out.insert(out.end(), chunk.begin(), chunk.end());
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+Range** APS5_VABI _ZN7WebCore5Range6createERNS_8DocumentE(Range** result, Node* document) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    static_cast<void>(ReadGuest(document, __func__));
+    PreflightRefNode(document, __func__);
+
+    void* memory = _ZN3WTF10fastMallocEm(sizeof(Range));
+    if (!memory) GuestFault_nid_no_patch(__func__);
+    FastMallocGuard guard{memory};
+
+    auto* range = static_cast<Range*>(memory);
+    Range constructed{};
+    constructed.refCount = 1;
+    constructed.ownerDocument = document;
+    constructed.start = MakeBoundaryPoint(document, 0, nullptr);
+    constructed.end = MakeBoundaryPoint(document, 0, nullptr);
+
+    RequireWritableGuest(range, __func__);
+    RefNode(document, __func__);
+    RefNode(document, __func__);
+    RefNode(document, __func__);
+    WriteGuest(range, constructed, __func__);
+    LiveRanges().insert(range);
+    guard.ptr = nullptr;
+
+    WriteGuest(result, range, __func__);
+    return result;
+}
+
+void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    const Range copy = ReadGuest(self, __func__);
+    LiveRanges().erase(self);
+
+    std::vector<Node*> toDeref;
+    if (copy.start.containerNode) toDeref.push_back(copy.start.containerNode);
+    if (copy.start.childBeforeBoundary) toDeref.push_back(copy.start.childBeforeBoundary);
+    if (copy.end.containerNode) toDeref.push_back(copy.end.containerNode);
+    if (copy.end.childBeforeBoundary) toDeref.push_back(copy.end.childBeforeBoundary);
+    if (copy.ownerDocument) toDeref.push_back(copy.ownerDocument);
+
+    for (Node* node : toDeref) {
+        const std::uint32_t base = ReadGuest(RefCountField(node), __func__);
+        std::size_t removed = 0;
+        for (Node* d : toDeref) {
+            if (d == node) ++removed;
+        }
+        const std::uint64_t need = static_cast<std::uint64_t>(removed) * RefCountIncrement;
+        if (base < need) GuestFault_nid_no_patch(__func__);
+        if (base - need == 0) _ZN7WebCore4Node14removedLastRefEv();
+        RequireWritableGuest(RefCountField(node), __func__);
+    }
+    for (Node* node : toDeref) DerefNode(node, __func__);
+}
+
+void APS5_VABI _ZN7WebCore5RangeD1Ev(Range* self) {
+    _ZN7WebCore5RangeD2Ev(self);
+}
+
+ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(
+    ExceptionOrVoid* result, Range* self, Node** refNode, std::uint32_t offset) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    Node* node = ReadGuest(refNode, __func__);
+    if (!node) GuestFault_nid_no_patch(__func__);
+    SetStartImpl(result, self, node, offset, refNode, __func__);
+    return result;
+}
+
+ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(
+    ExceptionOrVoid* result, Range* self, Node** refNode, std::uint32_t offset) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    Node* node = ReadGuest(refNode, __func__);
+    if (!node) GuestFault_nid_no_patch(__func__);
+    SetEndImpl(result, self, node, offset, refNode, __func__);
+    return result;
+}
+
+ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(
+    ExceptionOrVoid* result, Range* self, Node* refNode) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    static_cast<void>(ReadGuest(self, __func__));
+    Node* parent = CheckNodeBeforeAfter(refNode, __func__);
+    if (!parent) {
+        WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
+        return result;
+    }
+    SetStartImpl(result, self, parent, NodeIndex(refNode, __func__), nullptr, __func__);
+    return result;
+}
+
+ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range13setStartAfterERNS_4NodeE(
+    ExceptionOrVoid* result, Range* self, Node* refNode) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    static_cast<void>(ReadGuest(self, __func__));
+    Node* parent = CheckNodeBeforeAfter(refNode, __func__);
+    if (!parent) {
+        WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
+        return result;
+    }
+    SetStartImpl(result, self, parent, NodeIndex(refNode, __func__) + 1, nullptr, __func__);
+    return result;
+}
+
+ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range12setEndBeforeERNS_4NodeE(
+    ExceptionOrVoid* result, Range* self, Node* refNode) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    static_cast<void>(ReadGuest(self, __func__));
+    Node* parent = CheckNodeBeforeAfter(refNode, __func__);
+    if (!parent) {
+        WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
+        return result;
+    }
+    SetEndImpl(result, self, parent, NodeIndex(refNode, __func__), nullptr, __func__);
+    return result;
+}
+
+ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range11setEndAfterERNS_4NodeE(
+    ExceptionOrVoid* result, Range* self, Node* refNode) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    static_cast<void>(ReadGuest(self, __func__));
+    Node* parent = CheckNodeBeforeAfter(refNode, __func__);
+    if (!parent) {
+        WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
+        return result;
+    }
+    SetEndImpl(result, self, parent, NodeIndex(refNode, __func__) + 1, nullptr, __func__);
+    return result;
+}
+
+void APS5_VABI _ZN7WebCore5Range8collapseEb(Range* self, bool toStart) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    const Range current = ReadGuest(self, __func__);
+    Range updated = current;
+    if (toStart) updated.end = current.start;
+    else updated.start = current.end;
+    ApplyBoundaryUpdate(self, current, updated, nullptr, nullptr, __func__);
+}
+
+ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
+    ExceptionOrVoid* result, Range* self, Node* refNode) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    const Range current = ReadGuest(self, __func__);
+    Node* parent = CheckNodeBeforeAfter(refNode, __func__);
+    if (!parent) {
+        WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
+        return result;
+    }
+    const std::uint32_t index = NodeIndex(refNode, __func__);
+    Range updated = current;
+    updated.start = MakeBoundaryPoint(parent, index, ChildBeforeFor(parent, index, __func__));
+    updated.end = MakeBoundaryPoint(parent, index + 1, refNode);
+    ApplyBoundaryUpdate(self, current, updated, nullptr, nullptr, __func__);
+    WriteVoidSuccess(result, __func__);
+    return result;
+}
+
+ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(
+    ExceptionOrVoid* result, Range* self, Node* refNode) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    const Range current = ReadGuest(self, __func__);
+    if (NodeTypeOf(refNode, __func__) == NodeTypeDocumentType) {
+        WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
+        return result;
+    }
+    const std::uint32_t length = NodeLength(refNode, __func__);
+    Range updated = current;
+    updated.start = MakeBoundaryPoint(refNode, 0, nullptr);
+    updated.end = MakeBoundaryPoint(refNode, length, ChildBeforeFor(refNode, length, __func__));
+    ApplyBoundaryUpdate(self, current, updated, nullptr, nullptr, __func__);
+    WriteVoidSuccess(result, __func__);
+    return result;
+}
+
+void APS5_VABI _ZN7WebCore5Range6detachEv(Range* self) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireReadableGuest(self, sizeof(Range), __func__);
+}
+
+Range** APS5_VABI _ZNK7WebCore5Range10cloneRangeEv(Range** result, const Range* self) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    const Range source = ReadGuest(self, __func__);
+
+    std::vector<Node*> toRef;
+    if (source.ownerDocument) toRef.push_back(source.ownerDocument);
+    if (source.start.containerNode) toRef.push_back(source.start.containerNode);
+    if (source.start.childBeforeBoundary) toRef.push_back(source.start.childBeforeBoundary);
+    if (source.end.containerNode) toRef.push_back(source.end.containerNode);
+    if (source.end.childBeforeBoundary) toRef.push_back(source.end.childBeforeBoundary);
+    for (Node* node : toRef) PreflightRefNode(node, __func__);
+
+    void* memory = _ZN3WTF10fastMallocEm(sizeof(Range));
+    if (!memory) GuestFault_nid_no_patch(__func__);
+    FastMallocGuard guard{memory};
+
+    auto* cloned = static_cast<Range*>(memory);
+    Range copy = source;
+    copy.refCount = 1;
+    RequireWritableGuest(cloned, __func__);
+
+    for (Node* node : toRef) RefNode(node, __func__);
+    WriteGuest(cloned, copy, __func__);
+    LiveRanges().insert(cloned);
+    guard.ptr = nullptr;
+
+    WriteGuest(result, cloned, __func__);
+    return result;
+}
+
+bool APS5_VABI _ZNK7WebCore5Range19boundaryPointsValidEv(const Range* self) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    const Range copy = ReadGuest(self, __func__);
+    if (!copy.start.containerNode || !copy.end.containerNode) return false;
+    const std::uint32_t startOffset = BoundaryOffset(copy.start, __func__);
+    const std::uint32_t endOffset = BoundaryOffset(copy.end, __func__);
+    const auto cmp = ComparePositions(copy.start.containerNode, startOffset, copy.end.containerNode, endOffset, __func__);
+    return cmp.has_value() && *cmp <= 0;
+}
+
+Node* APS5_VABI _ZNK7WebCore5Range9firstNodeEv(const Range* self) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    const Range copy = ReadGuest(self, __func__);
+    return FirstNodeOf(copy, __func__);
+}
+
+ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range21compareBoundaryPointsENS0_10CompareHowERKS0_(
+    ExceptionOrInt16* result, const Range* self, std::uint32_t how, const Range* sourceRange) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    CompareBoundaryPointsImpl(result, self, how, sourceRange, __func__);
+    return result;
+}
+
+ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range32compareBoundaryPointsForBindingsEtRKS0_(
+    ExceptionOrInt16* result, const Range* self, std::uint16_t how, const Range* sourceRange) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    CompareBoundaryPointsImpl(result, self, how, sourceRange, __func__);
+    return result;
+}
+
+ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range12comparePointERNS_4NodeEj(
+    ExceptionOrInt16* result, const Range* self, Node* refNode, std::uint32_t offset) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    const Range copy = ReadGuest(self, __func__);
+    if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
+
+    if (RootOf(refNode, __func__) != RootOf(copy.start.containerNode, __func__)) {
+        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, __func__);
+        return result;
+    }
+
+    if (const auto err = CheckNodeWithOffset(refNode, offset, __func__)) {
+        WriteInt16Exception(result, *err, __func__);
+        return result;
+    }
+
+    const auto cmpStart = ComparePositions(
+        refNode, offset, copy.start.containerNode, BoundaryOffset(copy.start, __func__), __func__);
+    if (!cmpStart) {
+        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, __func__);
+        return result;
+    }
+    if (*cmpStart < 0) {
+        WriteInt16Value(result, -1, __func__);
+        return result;
+    }
+
+    const auto cmpEnd = ComparePositions(
+        refNode, offset, copy.end.containerNode, BoundaryOffset(copy.end, __func__), __func__);
+    if (!cmpEnd) {
+        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, __func__);
+        return result;
+    }
+    if (*cmpEnd > 0) {
+        WriteInt16Value(result, 1, __func__);
+        return result;
+    }
+
+    WriteInt16Value(result, 0, __func__);
+    return result;
+}
+
+ExceptionOrBool* APS5_VABI _ZN7WebCore5Range14isPointInRangeERNS_4NodeEj(
+    ExceptionOrBool* result, Range* self, Node* refNode, std::uint32_t offset) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    const Range copy = ReadGuest(self, __func__);
+    if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
+
+    if (RootOf(refNode, __func__) != RootOf(copy.start.containerNode, __func__)) {
+        WriteBoolValue(result, false, __func__);
+        return result;
+    }
+
+    if (const auto err = CheckNodeWithOffset(refNode, offset, __func__)) {
+        WriteBoolException(result, *err, __func__);
+        return result;
+    }
+
+    const auto cmpStart = ComparePositions(
+        refNode, offset, copy.start.containerNode, BoundaryOffset(copy.start, __func__), __func__);
+    if (!cmpStart || *cmpStart < 0) {
+        WriteBoolValue(result, false, __func__);
+        return result;
+    }
+
+    const auto cmpEnd = ComparePositions(
+        refNode, offset, copy.end.containerNode, BoundaryOffset(copy.end, __func__), __func__);
+    if (!cmpEnd || *cmpEnd > 0) {
+        WriteBoolValue(result, false, __func__);
+        return result;
+    }
+
+    WriteBoolValue(result, true, __func__);
+    return result;
+}
+
+ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range11compareNodeERNS_4NodeE(
+    ExceptionOrInt16* result, const Range* self, Node* refNode) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    const Range copy = ReadGuest(self, __func__);
+    if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
+
+    Node* parent = ReadGuest(refNode, __func__).parentNode;
+    if (!parent) {
+        if (RootOf(copy.start.containerNode, __func__) == refNode) {
+            WriteInt16Value(result, RangeCompareNodeBeforeAndAfter, __func__);
+            return result;
+        }
+        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, __func__);
+        return result;
+    }
+
+    const std::uint32_t index = NodeIndex(refNode, __func__);
+    const auto cmpStart = ComparePositions(
+        parent, index, copy.start.containerNode, BoundaryOffset(copy.start, __func__), __func__);
+    if (!cmpStart) {
+        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, __func__);
+        return result;
+    }
+    const auto cmpEnd = ComparePositions(
+        parent, index + 1, copy.end.containerNode, BoundaryOffset(copy.end, __func__), __func__);
+    if (!cmpEnd) {
+        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, __func__);
+        return result;
+    }
+
+    const bool nodeBeforeStart = *cmpStart < 0;
+    const bool nodeAfterEnd = *cmpEnd > 0;
+    if (nodeBeforeStart) {
+        WriteInt16Value(result, nodeAfterEnd ? RangeCompareNodeBeforeAndAfter : RangeCompareNodeBefore, __func__);
+        return result;
+    }
+    WriteInt16Value(result, nodeAfterEnd ? RangeCompareNodeAfter : RangeCompareNodeInside, __func__);
+    return result;
+}
+
+ExceptionOrBool* APS5_VABI _ZNK7WebCore5Range14intersectsNodeERNS_4NodeE(
+    ExceptionOrBool* result, const Range* self, Node* refNode) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    const Range copy = ReadGuest(self, __func__);
+    if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
+
+    if (RootOf(refNode, __func__) != RootOf(copy.start.containerNode, __func__)) {
+        WriteBoolValue(result, false, __func__);
+        return result;
+    }
+
+    Node* parent = ReadGuest(refNode, __func__).parentNode;
+    if (!parent) {
+        WriteBoolValue(result, true, __func__);
+        return result;
+    }
+
+    const std::uint32_t index = NodeIndex(refNode, __func__);
+    const auto cmpEnd = ComparePositions(
+        parent, index, copy.end.containerNode, BoundaryOffset(copy.end, __func__), __func__);
+    const auto cmpStart = ComparePositions(
+        parent, index + 1, copy.start.containerNode, BoundaryOffset(copy.start, __func__), __func__);
+    const bool intersects = cmpEnd.has_value() && *cmpEnd < 0 && cmpStart.has_value() && *cmpStart > 0;
+    WriteBoolValue(result, intersects, __func__);
+    return result;
+}
+
+bool APS5_VABI _ZNK7WebCore5Range8containsERKS0_(const Range* self, const Range* other) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    const Range lhs = ReadGuest(self, __func__);
+    const Range rhs = ReadGuest(other, __func__);
+    if (!lhs.start.containerNode || !lhs.end.containerNode || !rhs.start.containerNode || !rhs.end.containerNode) {
+        return false;
+    }
+    const auto cmpStart = ComparePositions(
+        lhs.start.containerNode, BoundaryOffset(lhs.start, __func__),
+        rhs.start.containerNode, BoundaryOffset(rhs.start, __func__), __func__);
+    if (!cmpStart || *cmpStart > 0) return false;
+    const auto cmpEnd = ComparePositions(
+        lhs.end.containerNode, BoundaryOffset(lhs.end, __func__),
+        rhs.end.containerNode, BoundaryOffset(rhs.end, __func__), __func__);
+    return cmpEnd.has_value() && *cmpEnd >= 0;
+}
+
+StringImpl** APS5_VABI _ZNK7WebCore5Range8toStringEv(StringImpl** result, const Range* self) {
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    RequireWritableGuest(result, __func__);
+    const Range copy = ReadGuest(self, __func__);
+    if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
+
+    const std::uint32_t startOffset = BoundaryOffset(copy.start, __func__);
+    const std::uint32_t endOffset = BoundaryOffset(copy.end, __func__);
+
+    if (copy.start.containerNode == copy.end.containerNode && startOffset == endOffset) {
+        StringImpl* empty = EmptyStringImpl();
+        WriteGuest(result, empty, __func__);
+        return result;
+    }
+
+    std::vector<char16_t> collected;
+    bool all8Bit = true;
+
+    if (copy.start.containerNode == copy.end.containerNode) {
+        if (IsTextType(NodeTypeOf(copy.start.containerNode, __func__))) {
+            AppendTextSlice(copy.start.containerNode, startOffset, endOffset, collected, all8Bit, __func__);
+        } else {
+            Node* pastLast = PastLastNodeOf(copy, __func__);
+            std::size_t steps = 0;
+            for (Node* node = FirstNodeOf(copy, __func__); node && node != pastLast; node = NextInTreeOrder(node, __func__)) {
+                if (++steps > MaxTreeSteps) GuestFault_nid_no_patch(__func__);
+                if (IsTextType(NodeTypeOf(node, __func__))) {
+                    AppendTextSlice(node, 0, UINT32_MAX, collected, all8Bit, __func__);
+                }
+            }
+        }
+    } else {
+        Node* pastLast = PastLastNodeOf(copy, __func__);
+        std::size_t steps = 0;
+        for (Node* node = FirstNodeOf(copy, __func__); node && node != pastLast; node = NextInTreeOrder(node, __func__)) {
+            if (++steps > MaxTreeSteps) GuestFault_nid_no_patch(__func__);
+            if (IsTextType(NodeTypeOf(node, __func__))) {
+                const std::uint32_t sliceStart = (node == copy.start.containerNode) ? startOffset : 0;
+                const std::uint32_t sliceEnd = (node == copy.end.containerNode) ? endOffset : UINT32_MAX;
+                AppendTextSlice(node, sliceStart, sliceEnd, collected, all8Bit, __func__);
+            }
+        }
+    }
+
+    StringImpl* outImpl = nullptr;
+    if (collected.empty()) {
+        outImpl = EmptyStringImpl();
+    } else if (all8Bit) {
+        void* chars = nullptr;
+        outImpl = CreateUninitialized(static_cast<unsigned>(collected.size()), true, chars);
+        auto* dst = static_cast<unsigned char*>(chars);
+        for (std::size_t i = 0; i < collected.size(); ++i) dst[i] = static_cast<unsigned char>(collected[i]);
+    } else {
+        void* chars = nullptr;
+        outImpl = CreateUninitialized(static_cast<unsigned>(collected.size()), false, chars);
+        std::memcpy(chars, collected.data(), collected.size() * sizeof(char16_t));
+    }
+
+    WriteGuest(result, outImpl, __func__);
+    return result;
+}
+
+}
