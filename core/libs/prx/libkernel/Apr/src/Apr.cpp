@@ -435,6 +435,21 @@ bool _hasFreePage(const void* address, std::size_t bytes) {
     }
     return false;
 }
+
+bool _writeDestination(char* destination, const void* source, std::size_t bytes) {
+    return GuestArena::GuestArenaStoreGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(destination), source, bytes);
+}
+
+bool _zeroDestination(char* destination, std::size_t bytes) {
+    alignas(16) static const std::array<char, 4096> zeros{};
+    std::size_t done = 0;
+    while (done < bytes) {
+        const auto chunk = std::min<std::size_t>(bytes - done, zeros.size());
+        if (!_writeDestination(destination + done, zeros.data(), chunk)) return false;
+        done += chunk;
+    }
+    return true;
+}
 #endif
 
 int _readFile(const Apr::ReadFileCommand& command, WorkerIo* io = nullptr) {
@@ -457,14 +472,24 @@ int _readFile(const Apr::ReadFileCommand& command, WorkerIo* io = nullptr) {
         while (read < command.size && command.offset + read < file.node.Size) {
             const auto wanted = std::min<std::uint64_t>(command.size - read, staging.size());
             const auto obtained = AppArchiveRead_nid_no_patch(file.node.Handle, command.offset + read, staging.data(), wanted);
-            if (obtained != 0) std::memcpy(reinterpret_cast<char*>(command.destination) + read, staging.data(), static_cast<std::size_t>(obtained));
+            if (obtained != 0) {
+#ifdef _WIN32
+                if (!_writeDestination(reinterpret_cast<char*>(command.destination) + read, staging.data(), static_cast<std::size_t>(obtained))) return failed(SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory");
+#else
+                std::memcpy(reinterpret_cast<char*>(command.destination) + read, staging.data(), static_cast<std::size_t>(obtained));
+#endif
+            }
             read += obtained;
             if (obtained != wanted) break;
         }
         if (read != command.size) {
             if (command.offset + read < file.node.Size) return failed(SCE_KERNEL_ERROR_EIO, "the archive read came back short before the end of the entry");
             if (trace) std::fprintf(stderr, "[apr] read of file %u SHORT: 0x%llx of 0x%llx at offset 0x%llx (rest zero-filled)\n", command.fileId, static_cast<unsigned long long>(read), static_cast<unsigned long long>(command.size), static_cast<unsigned long long>(command.offset));
+#ifdef _WIN32
+            if (!_zeroDestination(reinterpret_cast<char*>(command.destination) + read, static_cast<std::size_t>(command.size - read))) return failed(SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory");
+#else
             std::memset(reinterpret_cast<char*>(command.destination) + read, 0, static_cast<std::size_t>(command.size - read));
+#endif
         }
         return 0;
     }
@@ -526,7 +551,7 @@ int _readFile(const Apr::ReadFileCommand& command, WorkerIo* io = nullptr) {
             const DWORD err = ::GetLastError();
             if (err == ERROR_HANDLE_EOF) {
                 if (obtained != 0) {
-                    std::memcpy(out + read, staging.data(), obtained);
+                    if (!_writeDestination(out + read, staging.data(), obtained)) return failed(SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory");
                     read += obtained;
                 }
                 break;
@@ -534,14 +559,14 @@ int _readFile(const Apr::ReadFileCommand& command, WorkerIo* io = nullptr) {
             return failed(SCE_KERNEL_ERROR_EIO, "the host read failed");
         }
         if (obtained == 0) break;
-        std::memcpy(out + read, staging.data(), obtained);
+        if (!_writeDestination(out + read, staging.data(), obtained)) return failed(SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory");
         read += obtained;
     }
     if (read != command.size) {
         LARGE_INTEGER fileSize{};
         if (!::GetFileSizeEx(handle, &fileSize) || fileSize.QuadPart < 0 || command.offset + read < static_cast<std::uint64_t>(fileSize.QuadPart)) return failed(SCE_KERNEL_ERROR_EIO, "the read came back short before the end of the file");
         if (trace) std::fprintf(stderr, "[apr] read of file %u SHORT: 0x%llx of 0x%llx at offset 0x%llx (rest zero-filled)\n", command.fileId, static_cast<unsigned long long>(read), static_cast<unsigned long long>(command.size), static_cast<unsigned long long>(command.offset));
-        std::memset(out + read, 0, static_cast<std::size_t>(command.size - read));
+        if (!_zeroDestination(out + read, static_cast<std::size_t>(command.size - read))) return failed(SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory");
     }
 #else
     while (read < command.size) {

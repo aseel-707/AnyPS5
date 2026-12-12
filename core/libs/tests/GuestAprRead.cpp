@@ -292,6 +292,30 @@ void TestErrors(const Fixture& fixture) {
         Require(sceKernelMprotect(storage.Data(), MappingBytes, 0x11) == 0, "cannot protect the direct read buffer");
         Require(fixture.ReadStatus(storage.Data() + 17, 65537, 0) == Efault && storage.Data()[17] == 0xA5, "APR did not reject a read-only guest destination");
     }
+    {
+        void* const readOnly = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(readOnly != nullptr, "cannot allocate a read-only host destination");
+        std::memset(readOnly, 0xA5, 4096);
+        DWORD previous = 0;
+        const bool protectedPage = VirtualProtect(readOnly, 4096, PAGE_READONLY, &previous) != FALSE;
+        const int readStatus = protectedPage ? fixture.ReadStatus(readOnly, 8, 0) : 0;
+        const int eofStatus = protectedPage ? fixture.ReadStatus(readOnly, 64, FileBytes) : 0;
+        const auto* const bytes = static_cast<const std::uint8_t*>(readOnly);
+        const bool untouched = protectedPage && std::all_of(bytes, bytes + 4096, [](std::uint8_t byte) { return byte == 0xA5; });
+        VirtualFree(readOnly, 0, MEM_RELEASE);
+        Require(protectedPage, "cannot mark the host destination read-only");
+        Require(readStatus == Efault && untouched, "APR did not reject a read-only host destination with EFAULT");
+        Require(eofStatus == Efault && untouched, "APR did not reject an EOF zero-fill into a read-only host destination with EFAULT");
+    }
+    {
+        void* const reserved = VirtualAlloc(nullptr, 4096, MEM_RESERVE, PAGE_NOACCESS);
+        Require(reserved != nullptr, "cannot reserve an uncommitted host destination");
+        const int readStatus = fixture.ReadStatus(reserved, 8, 0);
+        const int eofStatus = fixture.ReadStatus(reserved, 64, FileBytes);
+        VirtualFree(reserved, 0, MEM_RELEASE);
+        Require(readStatus == Efault, "APR did not reject an uncommitted reserved host destination with EFAULT");
+        Require(eofStatus == Efault, "APR did not reject an EOF zero-fill into an uncommitted reserved host destination with EFAULT");
+    }
 #endif
     Require(std::filesystem::remove(FilePath), "cannot remove the synthetic APR file");
     data.fill(0xA5);
@@ -875,6 +899,9 @@ int main(int argc, char** argv) {
             const FaultBuffer storage;
             TestRead(fixture, storage.Data());
             Require(committedPages > 2, "APR did not exercise demand-committed destination pages");
+            const auto beforeEof = committedPages;
+            CheckRead(fixture, storage.Data() + (16u << 20u) + 65536, 16384, FileBytes);
+            Require(committedPages > beforeEof, "APR did not demand-commit destination pages on EOF zero-fill");
         } else if (mode == "stack") {
             TestSmallStack(fixture);
         } else if (mode == "longeof") {
