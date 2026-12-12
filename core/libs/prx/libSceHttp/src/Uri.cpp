@@ -244,44 +244,64 @@ static void SweepPathInto(char* dst, const char* src, size_t srcSize) {
     }
 }
 
+int buildUriFromFields(char* out, size_t* requiredSize, size_t capacity, bool opaque, std::uint16_t port,
+                       bool hasSchemePointer, std::string_view scheme, std::string_view username, std::string_view password,
+                       std::string_view hostname, std::string_view path, std::string_view query, std::string_view fragment,
+                       uint32_t option) {
+    std::string uri;
+    if (option & URI_BUILD_WITH_SCHEME && !scheme.empty()) uri.append(scheme).push_back(':');
+    if (!opaque) uri.append("//");
+    uri.append(username);
+    if (!password.empty()) uri.append(":").append(password);
+    if (!username.empty() || !password.empty()) uri.push_back('@');
+    uri.append(hostname);
+    if (option & URI_BUILD_WITH_PORT && port != 0) {
+        std::uint16_t defaultSchemePort = 0;
+        if (scheme.size() >= 5 && equalsIgnoreCase(scheme.substr(0, 5), "https")) defaultSchemePort = 443;
+        else if ((scheme.size() >= 4 && equalsIgnoreCase(scheme.substr(0, 4), "http")) || (scheme.size() >= 3 && equalsIgnoreCase(scheme.substr(0, 3), "ttp"))) defaultSchemePort = 80;
+        if (port != defaultSchemePort) uri.append(":").append(std::to_string(port));
+    }
+    if (option & URI_BUILD_WITH_PATH) uri.append(path);
+    if (option & URI_BUILD_WITH_QUERY) uri.append(query);
+    if (option & URI_BUILD_WITH_FRAGMENT) uri.append(fragment);
+    const size_t size = uri.size() + 1 + ((option & URI_BUILD_WITH_SCHEME) && hasSchemePointer && scheme.empty());
+    if (requiredSize && !HttpGuest::Store(requiredSize, size)) return ERROR_INVALID_VALUE;
+    if (!out) return 0;
+    if (capacity < size) return ERROR_OUT_OF_MEMORY;
+    return HttpGuest::CopyOut(out, uri.c_str(), uri.size() + 1) ? 0 : ERROR_INVALID_VALUE;
+}
+
 extern "C" {
 
 int APS5_VABI sceHttpUriBuild(char* out, size_t* requiredSize, size_t capacity, const SceHttpUriElement* element, uint32_t option) {
     if (!element) return ERROR_INVALID_URL;
     if (!out && !requiredSize) return ERROR_INVALID_VALUE;
 
-    const auto field = [](const char* value, size_t limit) {
-        size_t length = 0;
-        if (value) while (length < limit && value[length] != '\0') ++length;
-        return value ? std::string_view(value, length) : std::string_view();
-    };
-    const auto scheme = option & (URI_BUILD_WITH_SCHEME | URI_BUILD_WITH_PORT) ? field(element->scheme, 32) : std::string_view();
-    const auto username = option & URI_BUILD_WITH_USERNAME ? field(element->username, 256) : std::string_view();
-    const auto password = option & URI_BUILD_WITH_PASSWORD ? field(element->password, 256) : std::string_view();
-    const auto hostname = option & URI_BUILD_WITH_HOSTNAME ? field(element->hostname, 255) : std::string_view();
+    SceHttpUriElement copied{};
+    if (!HttpGuest::Load(element, copied)) return ERROR_INVALID_URL;
 
-    std::string uri;
-    if (option & URI_BUILD_WITH_SCHEME && !scheme.empty()) uri.append(scheme).push_back(':');
-    if (element->opaque != 1) uri.append("//");
-    uri.append(username);
-    if (!password.empty()) uri.append(":").append(password);
-    if (!username.empty() || !password.empty()) uri.push_back('@');
-    uri.append(hostname);
-    if (option & URI_BUILD_WITH_PORT && element->port != 0) {
-        std::uint16_t port = 0;
-        if (scheme.size() >= 5 && equalsIgnoreCase(scheme.substr(0, 5), "https")) port = 443;
-        else if ((scheme.size() >= 4 && equalsIgnoreCase(scheme.substr(0, 4), "http")) || (scheme.size() >= 3 && equalsIgnoreCase(scheme.substr(0, 3), "ttp"))) port = 80;
-        if (element->port != port) uri.append(":").append(std::to_string(element->port));
-    }
-    if (option & URI_BUILD_WITH_PATH) uri.append(field(element->path, URI_MAX_LENGTH));
-    if (option & URI_BUILD_WITH_QUERY) uri.append(field(element->query, URI_MAX_LENGTH));
-    if (option & URI_BUILD_WITH_FRAGMENT) uri.append(field(element->fragment, URI_MAX_LENGTH));
-    const size_t size = uri.size() + 1 + ((option & URI_BUILD_WITH_SCHEME) && element->scheme && scheme.empty());
-    if (requiredSize) *requiredSize = size;
-    if (!out) return 0;
-    if (capacity < size) return ERROR_OUT_OF_MEMORY;
-    std::memcpy(out, uri.c_str(), uri.size() + 1);
-    return 0;
+    const auto copyField = [](const char* value, size_t limit, std::string& destination) {
+        destination.clear();
+        if (!value) return true;
+        return HttpGuest::CopyText(value, limit, destination);
+    };
+    std::string scheme;
+    std::string username;
+    std::string password;
+    std::string hostname;
+    std::string path;
+    std::string query;
+    std::string fragment;
+    if ((option & (URI_BUILD_WITH_SCHEME | URI_BUILD_WITH_PORT)) && !copyField(copied.scheme, 32, scheme)) return ERROR_INVALID_URL;
+    if ((option & URI_BUILD_WITH_USERNAME) && !copyField(copied.username, 256, username)) return ERROR_INVALID_URL;
+    if ((option & URI_BUILD_WITH_PASSWORD) && !copyField(copied.password, 256, password)) return ERROR_INVALID_URL;
+    if ((option & URI_BUILD_WITH_HOSTNAME) && !copyField(copied.hostname, 255, hostname)) return ERROR_INVALID_URL;
+    if ((option & URI_BUILD_WITH_PATH) && !copyField(copied.path, URI_MAX_LENGTH, path)) return ERROR_INVALID_URL;
+    if ((option & URI_BUILD_WITH_QUERY) && !copyField(copied.query, URI_MAX_LENGTH, query)) return ERROR_INVALID_URL;
+    if ((option & URI_BUILD_WITH_FRAGMENT) && !copyField(copied.fragment, URI_MAX_LENGTH, fragment)) return ERROR_INVALID_URL;
+
+    return buildUriFromFields(out, requiredSize, capacity, copied.opaque == 1, copied.port, copied.scheme != nullptr,
+                              scheme, username, password, hostname, path, query, fragment, option);
 }
 
 int APS5_VABI sceHttpUriEscape(char* out, size_t* require, size_t prepare, const char* in) {
@@ -364,24 +384,31 @@ int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacit
 int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* relative_uri, size_t* require, size_t prepare, uint32_t option) {
     if (option != 0 || !url || !relative_uri) return ERROR_INVALID_VALUE;
 
+    std::string copiedUrl;
+    std::string copiedRelative;
+    if (!CopyGuestCString(url, copiedUrl) || !CopyGuestCString(relative_uri, copiedRelative)) return ERROR_INVALID_VALUE;
+
     UriParts base;
-    if (const int result = parseUri(url, base); result != 0) return result;
-    const bool relativeOpaque = isOpaque(relative_uri);
+    if (const int result = parseUri(copiedUrl, base); result != 0) return result;
+    const bool relativeOpaque = isOpaque(copiedRelative);
     if (UriParts relative; !relativeOpaque) {
-        if (const int result = parseUri(relative_uri, relative); result != 0) return result;
+        if (const int result = parseUri(copiedRelative, relative); result != 0) return result;
     }
 
-    const size_t urlLength = strnlen(url, URI_MAX_LENGTH);
-    const size_t relativeLength = strnlen(relative_uri, URI_MAX_LENGTH);
+    const size_t urlLength = std::min(copiedUrl.size(), URI_MAX_LENGTH);
+    const size_t relativeLength = std::min(copiedRelative.size(), URI_MAX_LENGTH);
     const size_t size = poolSize(base) + 2 + (urlLength + relativeLength) * 2;
-    if (require) *require = size;
+    if (require && !HttpGuest::Store(require, size)) return ERROR_INVALID_VALUE;
     if (!merged_url) return 0;
     if (prepare < size) return ERROR_OUT_OF_MEMORY;
 
     if (!relativeOpaque) {
-        std::strncpy(merged_url, relative_uri, size);
-        merged_url[size - 1] = '\0';
-        if (require) *require = relativeLength + 1;
+        std::string output(size, '\0');
+        const size_t copyCount = std::min(copiedRelative.size(), size - 1);
+        std::memcpy(output.data(), copiedRelative.data(), copyCount);
+        if (!HttpGuest::CopyOut(merged_url, output.data(), size)) return ERROR_INVALID_VALUE;
+        const size_t mergedSize = relativeLength + 1;
+        if (require && !HttpGuest::Store(require, mergedSize)) return ERROR_INVALID_VALUE;
         return 0;
     }
 
@@ -389,20 +416,12 @@ int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* rel
     const size_t slash = path.rfind('/');
     if (slash == std::string::npos) path.push_back('/');
     else path.erase(slash + 1);
-    if (relative_uri[0] == '/') path.clear();
-    path.append(relative_uri, std::min(relativeLength, URI_MAX_LENGTH - std::min(path.size(), URI_MAX_LENGTH)));
+    if (!copiedRelative.empty() && copiedRelative[0] == '/') path.clear();
+    path.append(copiedRelative.data(), std::min(relativeLength, URI_MAX_LENGTH - std::min(path.size(), URI_MAX_LENGTH)));
 
-    std::string scheme(base.scheme), username(base.username), password(base.password), hostname(base.hostname);
-    SceHttpUriElement element;
-    element.opaque = base.opaque;
-    element.scheme = scheme.data();
-    element.username = username.data();
-    element.password = password.data();
-    element.hostname = hostname.data();
-    element.path = path.data();
-    element.port = base.port;
-    return sceHttpUriBuild(merged_url, nullptr, prepare - (urlLength + relativeLength + 1), &element,
-        URI_BUILD_WITH_SCHEME | URI_BUILD_WITH_HOSTNAME | URI_BUILD_WITH_PORT | URI_BUILD_WITH_PATH | URI_BUILD_WITH_USERNAME | URI_BUILD_WITH_PASSWORD);
+    return buildUriFromFields(merged_url, nullptr, prepare - (urlLength + relativeLength + 1), base.opaque, base.port, true,
+                              base.scheme, base.username, base.password, base.hostname, path, {}, {},
+                              URI_BUILD_WITH_SCHEME | URI_BUILD_WITH_HOSTNAME | URI_BUILD_WITH_PORT | URI_BUILD_WITH_PATH | URI_BUILD_WITH_USERNAME | URI_BUILD_WITH_PASSWORD);
 }
 
 int APS5_VABI sceHttpUriParse(SceHttpUriElement* out, const char* src_url, void* pool, size_t* require, size_t prepare) {

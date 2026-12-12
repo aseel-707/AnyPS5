@@ -26,6 +26,7 @@ extern "C" {
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -221,6 +222,16 @@ std::atomic<std::uint32_t> g_nextInstance{1};
 std::atomic<std::uint32_t> g_nextBatch{1};
 std::mutex& g_batchLock = *new std::mutex();
 std::map<std::uint32_t, std::uint32_t>& g_batches = *new std::map<std::uint32_t, std::uint32_t>();
+std::set<std::uint32_t>& g_contexts = *new std::set<std::uint32_t>();
+
+bool IsLiveContextLocked(std::uint32_t context) {
+    return context != 0 && g_contexts.contains(context);
+}
+
+bool IsLiveContext(std::uint32_t context) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    return IsLiveContextLocked(context);
+}
 
 enum class JobKind : std::uint32_t {
     Initialize = 1,
@@ -2362,24 +2373,40 @@ int APS5_VABI sceAjmInitialize(int64_t reserved, uint32_t* context) {
         g_nextContext.fetch_sub(1, std::memory_order_relaxed);
         return SCE_AJM_ERROR_INVALID_PARAMETER;
     }
+    g_contexts.insert(id);
     return 0;
 }
 
 int APS5_VABI sceAjmFinalize(uint32_t context) {
-    (void)context;
+    if (context == 0) return 0;
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (g_contexts.erase(context) == 0) return SCE_AJM_ERROR_INVALID_CONTEXT;
+        for (auto it = g_instances.begin(); it != g_instances.end();) {
+            if (it->second->context == context) it = g_instances.erase(it);
+            else ++it;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> batchLock(g_batchLock);
+        for (auto it = g_batches.begin(); it != g_batches.end();) {
+            if (it->second == context) it = g_batches.erase(it);
+            else ++it;
+        }
+    }
     return 0;
 }
 
 int APS5_VABI sceAjmModuleRegister(uint32_t context, uint32_t codec, int64_t reserved) {
-    (void)context;
     (void)codec;
     if (reserved != 0) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    if (!IsLiveContext(context)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     return 0;
 }
 
 int APS5_VABI sceAjmModuleUnregister(uint32_t context, uint32_t codec) {
-    (void)context;
     (void)codec;
+    if (!IsLiveContext(context)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     return 0;
 }
 
@@ -2399,7 +2426,7 @@ int APS5_VABI sceAjmMemoryUnregister(uint32_t context, void* ptr) {
 int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance) {
     if (!instance) return SCE_AJM_ERROR_INVALID_PARAMETER;
     if ((flags & 0x380u) >= 0x180u || (flags & 0x2400u) == 0x2000u || (flags & INSTANCE_RESERVED_FLAGS) != 0) return SCE_AJM_ERROR_INVALID_FLAGS;
-    if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    if (!IsLiveContext(context)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     auto created = std::make_unique<Instance>();
     created->context = context;
     created->codec = codec;
@@ -2410,6 +2437,7 @@ int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t fl
     }
     if (codec == CODEC_M4AAC) CheckAacFlags(flags);
     std::lock_guard lock(g_lock);
+    if (!IsLiveContextLocked(context)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     for (std::uint32_t attempt = 0; attempt < 0x4000; ++attempt) {
         const std::uint32_t id = (codec << 14) | (g_nextInstance.fetch_add(1, std::memory_order_relaxed) & 0x3FFF);
         if (g_instances.contains(id)) continue;
@@ -2423,9 +2451,9 @@ int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t fl
 }
 
 int APS5_VABI sceAjmInstanceDestroy(uint32_t context, uint32_t instance) {
-    if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
-    AJM_TRACE("[ajm] instance %u destroy\n", instance);
     std::lock_guard lock(g_lock);
+    if (!IsLiveContextLocked(context)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    AJM_TRACE("[ajm] instance %u destroy\n", instance);
     const auto found = g_instances.find(instance);
     if (found == g_instances.end() || found->second->context != context) return SCE_AJM_ERROR_INVALID_INSTANCE;
     g_instances.erase(found);
@@ -2624,7 +2652,7 @@ int APS5_VABI sceAjmBatchJobGetStatistics(AjmBatchInfo* info, float interval, vo
 }
 
 int APS5_VABI sceAjmBatchStart(uint32_t context, const AjmBatchInfo* info, int priority, AjmBatchError* error, uint32_t* batch) {
-    if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    if (!IsLiveContext(context)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     if (!info || !batch) return SCE_AJM_ERROR_INVALID_PARAMETER;
     AjmBatchInfo localInfo{};
     if (!CopyGuestIn(&localInfo, info, sizeof(localInfo))) return SCE_AJM_ERROR_INVALID_PARAMETER;
@@ -2675,7 +2703,7 @@ int APS5_VABI sceAjmBatchStart(uint32_t context, const AjmBatchInfo* info, int p
 }
 
 int APS5_VABI sceAjmBatchWait(uint32_t context, uint32_t batch, uint32_t timeout, AjmBatchError* error) {
-    if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    if (!IsLiveContext(context)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     (void)timeout;
     {
         std::lock_guard lock(g_batchLock);
@@ -2691,7 +2719,7 @@ int APS5_VABI sceAjmBatchWait(uint32_t context, uint32_t batch, uint32_t timeout
 }
 
 int APS5_VABI sceAjmBatchCancel(uint32_t context, uint32_t batch) {
-    if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    if (!IsLiveContext(context)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     std::lock_guard lock(g_batchLock);
     const auto found = g_batches.find(batch);
     return found != g_batches.end() && found->second == context ? 0 : SCE_AJM_ERROR_INVALID_BATCH;
@@ -2748,7 +2776,7 @@ void* APS5_VABI sceAjmBatchJobInlineBuffer(void* position, const void* data_inpu
 }
 
 int APS5_VABI sceAjmBatchStartBuffer(uint32_t context, const uint8_t* batch, uint32_t batch_size, int priority, AjmBatchError* error, uint32_t* batch_id) {
-    if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    if (!IsLiveContext(context)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     if (!batch_id || !batch) return SCE_AJM_ERROR_INVALID_PARAMETER;
     AJM_TRACE("[ajm] batch start buffer: context %u, priority %d, %u bytes\n", context, priority, batch_size);
     std::vector<ConsoleJob> jobs;
