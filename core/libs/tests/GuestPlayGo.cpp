@@ -400,8 +400,9 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
         Require(content.find("optional_languages=0xffffffffffffffff\n") != std::string::npos);
         Require(content.find("optional_scenarios=0x1f\n") != std::string::npos);
         Require(content.find("todo_count=0\n") != std::string::npos);
-        Require(content.find("chunk_count=1\n") != std::string::npos);
+        Require(content.find("chunk_count=1000\n") != std::string::npos);
         Require(content.find("chunk=0 locus=3 progress=1/1\n") != std::string::npos);
+        Require(content.find("chunk=999 locus=3 progress=1/1\n") != std::string::npos);
     }
     Require(scePlayGoSetInstallSpeed(handle, 2) == 0);
     Require(scePlayGoSetLanguageMask(handle, ~0ull) == 0);
