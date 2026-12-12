@@ -1061,6 +1061,25 @@ class ChangeClassification(unittest.TestCase):
             patterns(["CMakeLists.txt"]),
             [build_changed_guest_tests.PUBLIC_HEADER_TESTS, build_changed_guest_tests.NID_TESTS])
 
+    def test_guest_pointer_audit_tests_select_registered_prx_audits_only(self):
+        registered = {
+            "guest_pointer_audit_libSceJson": ["python3", "tools/guest_pointer_audit.py", "libSceJson", "--require-zero"],
+            "guest_pointer_audit_libSceVideoOut": ["python3", "tools/guest_pointer_audit.py", "libSceVideoOut", "--require-zero"],
+        }
+        with mock.patch.object(build_changed_guest_tests, "registered_test_commands", return_value=registered):
+            self.assertEqual(
+                build_changed_guest_tests.guest_pointer_audit_tests(Path("build"), ["core/libs/prx/libSceJson/Export.cpp"]),
+                {"guest_pointer_audit_libSceJson"},
+            )
+            self.assertEqual(
+                build_changed_guest_tests.guest_pointer_audit_tests(Path("build"), ["core/libs/prx/libcairo/Export.cpp"]),
+                set(),
+            )
+            self.assertEqual(
+                build_changed_guest_tests.guest_pointer_audit_tests(Path("build"), ["docs/readme.md"]),
+                set(),
+            )
+
     def test_test_owner_of_an_empty_command_is_none(self):
         self.assertIsNone(build_changed_guest_tests.test_owner([], {"guest": "guest"}))
 
