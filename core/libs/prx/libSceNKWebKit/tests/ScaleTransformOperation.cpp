@@ -148,6 +148,35 @@ void TestMatrixScale3d() {
     Require(ThrowsGuestFault([&] { _ZN7WebCore20TransformationMatrix7scale3dEddd(roMat, 1.0, 1.0, 1.0); }));
 }
 
+WebCore::ScaleTransformOperation* CreateScale2(double sx, double sy, OpType type) {
+    WebCore::ScaleTransformOperation* out = nullptr;
+    auto** ret = _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(&out, sx, sy, type);
+    Require(ret == &out && out != nullptr);
+    return out;
+}
+
+WebCore::ScaleTransformOperation* CreateScale3(double sx, double sy, double sz, OpType type) {
+    WebCore::ScaleTransformOperation* out = nullptr;
+    auto** ret = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(&out, sx, sy, sz, type);
+    Require(ret == &out && out != nullptr);
+    return out;
+}
+
+WebCore::ScaleTransformOperation* CloneScale(const WebCore::ScaleTransformOperation* op) {
+    WebCore::TransformOperation* out = nullptr;
+    auto** ret = _ZNK7WebCore23ScaleTransformOperation5cloneEv(&out, op);
+    Require(ret == &out && out != nullptr);
+    return static_cast<WebCore::ScaleTransformOperation*>(out);
+}
+
+WebCore::TransformOperation* BlendScale(
+    WebCore::ScaleTransformOperation* self, const WebCore::TransformOperation* from, double progress, bool blendToIdentity) {
+    WebCore::TransformOperation* out = nullptr;
+    auto** ret = _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(&out, self, from, progress, blendToIdentity);
+    Require(ret == &out && out != nullptr);
+    return out;
+}
+
 void TestConstructorsAndCreate() {
     WebCore::ScaleTransformOperation op{};
     _ZN7WebCore23ScaleTransformOperationC1EdddNS_18TransformOperation13OperationTypeE(&op, 2.0, 3.0, 4.0, OpType::Scale3D);
@@ -165,22 +194,21 @@ void TestConstructorsAndCreate() {
     Require(op2.m_x == 1.5 && op2.m_y == 2.5 && op2.m_z == 1.0);
     _ZN7WebCore23ScaleTransformOperationD2Ev(&op2);
 
-    auto ref2 = _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(2.0, 3.0, OpType::Scale);
-    Require(ref2.m_ptr != nullptr);
-    auto* s2 = static_cast<WebCore::ScaleTransformOperation*>(ref2.m_ptr);
+    auto* s2 = CreateScale2(2.0, 3.0, OpType::Scale);
     Require(s2->m_x == 2.0 && s2->m_y == 3.0 && s2->m_z == 1.0 && s2->m_type == OpType::Scale);
     _ZN7WebCore23ScaleTransformOperationD0Ev(s2);
 
-    auto ref3 = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(2.0, 3.0, 4.0, OpType::Scale3D);
-    auto* s3 = static_cast<WebCore::ScaleTransformOperation*>(ref3.m_ptr);
+    auto* s3 = CreateScale3(2.0, 3.0, 4.0, OpType::Scale3D);
     Require(s3->m_x == 2.0 && s3->m_y == 3.0 && s3->m_z == 4.0 && s3->m_type == OpType::Scale3D);
     _ZN7WebCore23ScaleTransformOperationD0Ev(s3);
 
     Require(ThrowsInvalid([&] {
-        _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(1.0, 1.0, OpType::Translate);
+        WebCore::ScaleTransformOperation* out = nullptr;
+        _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(&out, 1.0, 1.0, OpType::Translate);
     }));
     Require(ThrowsInvalid([&] {
-        _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(1.0, 1.0, 1.0, OpType::Rotate);
+        WebCore::ScaleTransformOperation* out = nullptr;
+        _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(&out, 1.0, 1.0, 1.0, OpType::Rotate);
     }));
     Require(ThrowsInvalid([&] {
         WebCore::ScaleTransformOperation bad{};
@@ -189,15 +217,13 @@ void TestConstructorsAndCreate() {
 }
 
 void TestQueriesAndApply() {
-    auto idRef = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(1.0, 1.0, 1.0, OpType::Scale);
-    auto* id = static_cast<WebCore::ScaleTransformOperation*>(idRef.m_ptr);
+    auto* id = CreateScale3(1.0, 1.0, 1.0, OpType::Scale);
     Require(_ZNK7WebCore23ScaleTransformOperation10isIdentityEv(id));
     Require(!_ZNK7WebCore23ScaleTransformOperation27isAffectedByTransformOriginEv(id));
     Require(_ZNK7WebCore23ScaleTransformOperation19isRepresentableIn2DEv(id));
     _ZN7WebCore23ScaleTransformOperationD0Ev(id);
 
-    auto s3Ref = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(2.0, 3.0, 4.0, OpType::Scale3D);
-    auto* s3 = static_cast<WebCore::ScaleTransformOperation*>(s3Ref.m_ptr);
+    auto* s3 = CreateScale3(2.0, 3.0, 4.0, OpType::Scale3D);
     Require(!_ZNK7WebCore23ScaleTransformOperation10isIdentityEv(s3));
     Require(_ZNK7WebCore23ScaleTransformOperation27isAffectedByTransformOriginEv(s3));
     Require(!_ZNK7WebCore23ScaleTransformOperation19isRepresentableIn2DEv(s3));
@@ -212,27 +238,22 @@ void TestQueriesAndApply() {
 }
 
 void TestCloneEqualityDump() {
-    auto aRef = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(2.0, 3.5, 4.0, OpType::Scale3D);
-    auto* a = static_cast<WebCore::ScaleTransformOperation*>(aRef.m_ptr);
-    auto cloneRef = _ZNK7WebCore23ScaleTransformOperation5cloneEv(a);
-    auto* cloned = static_cast<WebCore::ScaleTransformOperation*>(cloneRef.m_ptr);
+    auto* a = CreateScale3(2.0, 3.5, 4.0, OpType::Scale3D);
+    auto* cloned = CloneScale(a);
     Require(cloned != a);
     Require(_ZNK7WebCore23ScaleTransformOperationeqERKNS_18TransformOperationE(a, *cloned));
 
-    auto diffTypeRef = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(2.0, 3.5, 4.0, OpType::Scale);
-    auto* diffType = static_cast<WebCore::ScaleTransformOperation*>(diffTypeRef.m_ptr);
+    auto* diffType = CreateScale3(2.0, 3.5, 4.0, OpType::Scale);
     Require(!_ZNK7WebCore23ScaleTransformOperationeqERKNS_18TransformOperationE(a, *diffType));
 
-    auto diffValRef = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(2.0, 3.5, 5.0, OpType::Scale3D);
-    auto* diffVal = static_cast<WebCore::ScaleTransformOperation*>(diffValRef.m_ptr);
+    auto* diffVal = CreateScale3(2.0, 3.5, 5.0, OpType::Scale3D);
     Require(!_ZNK7WebCore23ScaleTransformOperationeqERKNS_18TransformOperationE(a, *diffVal));
 
     TextStream stream = NewStream();
     _ZNK7WebCore23ScaleTransformOperation4dumpERN3WTF10TextStreamE(a, stream);
     Require(Release(stream) == "scale3d(2, 3.50, 4)");
 
-    auto zRef = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(1.0, 1.0, 2.0, OpType::ScaleZ);
-    auto* zOp = static_cast<WebCore::ScaleTransformOperation*>(zRef.m_ptr);
+    auto* zOp = CreateScale3(1.0, 1.0, 2.0, OpType::ScaleZ);
     TextStream zStream = NewStream();
     _ZNK7WebCore23ScaleTransformOperation4dumpERN3WTF10TextStreamE(zOp, zStream);
     Require(Release(zStream) == "scaleZ(1, 1, 2)");
@@ -245,23 +266,18 @@ void TestCloneEqualityDump() {
 }
 
 void TestBlendAndVtable() {
-    auto toRef = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(3.0, 5.0, 1.0, OpType::Scale);
-    auto* to = static_cast<WebCore::ScaleTransformOperation*>(toRef.m_ptr);
+    auto* to = CreateScale3(3.0, 5.0, 1.0, OpType::Scale);
 
-    auto toIdRef = _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(to, nullptr, 0.5, true);
-    auto* toId = static_cast<WebCore::ScaleTransformOperation*>(toIdRef.m_ptr);
+    auto* toId = static_cast<WebCore::ScaleTransformOperation*>(BlendScale(to, nullptr, 0.5, true));
     Require(Near(toId->m_x, 2.0) && Near(toId->m_y, 3.0) && Near(toId->m_z, 1.0) && toId->m_type == OpType::Scale);
     _ZN7WebCore23ScaleTransformOperationD0Ev(toId);
 
-    auto fromNullRef = _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(to, nullptr, 0.25, false);
-    auto* fromNull = static_cast<WebCore::ScaleTransformOperation*>(fromNullRef.m_ptr);
+    auto* fromNull = static_cast<WebCore::ScaleTransformOperation*>(BlendScale(to, nullptr, 0.25, false));
     Require(Near(fromNull->m_x, 1.5) && Near(fromNull->m_y, 2.0) && Near(fromNull->m_z, 1.0) && fromNull->m_type == OpType::Scale);
     _ZN7WebCore23ScaleTransformOperationD0Ev(fromNull);
 
-    auto from3dRef = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(1.0, 1.0, 5.0, OpType::Scale3D);
-    auto* from3d = static_cast<WebCore::ScaleTransformOperation*>(from3dRef.m_ptr);
-    auto mixedRef = _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(to, from3d, 0.5, false);
-    auto* mixed = static_cast<WebCore::ScaleTransformOperation*>(mixedRef.m_ptr);
+    auto* from3d = CreateScale3(1.0, 1.0, 5.0, OpType::Scale3D);
+    auto* mixed = static_cast<WebCore::ScaleTransformOperation*>(BlendScale(to, from3d, 0.5, false));
     Require(mixed->m_type == OpType::Scale3D);
     Require(Near(mixed->m_x, 2.0) && Near(mixed->m_y, 3.0) && Near(mixed->m_z, 3.0));
     _ZN7WebCore23ScaleTransformOperationD0Ev(mixed);
@@ -270,20 +286,61 @@ void TestBlendAndVtable() {
     WebCore::TransformOperation foreign{};
     foreign.m_type = OpType::Rotate;
     const auto beforeRef = to->m_refCount;
-    auto sameRef = _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(to, &foreign, 0.5, false);
-    Require(sameRef.m_ptr == to && to->m_refCount == beforeRef + 1);
+    auto* samePtr = BlendScale(to, &foreign, 0.5, false);
+    Require(samePtr == to && to->m_refCount == beforeRef + 1);
     to->deref();
 
     auto vtable = static_cast<const void* const*>(to->m_vptr);
     using PrimitiveTypeFn = OpType (APS5_VABI*)(const WebCore::ScaleTransformOperation*);
-    using SelfOrCopyFn = WebCore::TransformOperationRef (APS5_VABI*)(WebCore::ScaleTransformOperation*, const WebCore::FloatSize&);
+    using SelfOrCopyFn = WebCore::TransformOperation** (APS5_VABI*)(WebCore::TransformOperation**, WebCore::ScaleTransformOperation*, const WebCore::FloatSize&);
     auto primFn = reinterpret_cast<PrimitiveTypeFn>(const_cast<void*>(vtable[8]));
     Require(primFn(to) == OpType::Scale);
     auto selfOrCopyFn = reinterpret_cast<SelfOrCopyFn>(const_cast<void*>(vtable[3]));
-    auto selfCopy = selfOrCopyFn(to, WebCore::FloatSize{10.0f, 10.0f});
-    Require(selfCopy.m_ptr == to && to->m_refCount == 2);
+    WebCore::TransformOperation* selfCopy = nullptr;
+    auto** selfCopyRet = selfOrCopyFn(&selfCopy, to, WebCore::FloatSize{10.0f, 10.0f});
+    Require(selfCopyRet == &selfCopy && selfCopy == to && to->m_refCount == 2);
     to->deref();
     to->deref();
+}
+
+void TestWtfRefSretAbi() {
+    static_assert(!std::is_trivially_destructible_v<WTF::Ref<WebCore::ScaleTransformOperation>>);
+    static_assert(!std::is_trivially_destructible_v<WTF::Ref<WebCore::TransformOperation>>);
+
+    using Create2SretFn = WTF::Ref<WebCore::ScaleTransformOperation> (APS5_VABI*)(double, double, OpType);
+    using Create3SretFn = WTF::Ref<WebCore::ScaleTransformOperation> (APS5_VABI*)(double, double, double, OpType);
+    using CloneSretFn = WTF::Ref<WebCore::TransformOperation> (APS5_VABI*)(const WebCore::ScaleTransformOperation*);
+    using BlendSretFn = WTF::Ref<WebCore::TransformOperation> (APS5_VABI*)(WebCore::ScaleTransformOperation*, const WebCore::TransformOperation*, double, bool);
+    using SelfOrCopySretFn = WTF::Ref<WebCore::TransformOperation> (APS5_VABI*)(WebCore::ScaleTransformOperation*, const WebCore::FloatSize&);
+
+    auto create2 = reinterpret_cast<Create2SretFn>(&_ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE);
+    auto create3 = reinterpret_cast<Create3SretFn>(&_ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE);
+    auto clone = reinterpret_cast<CloneSretFn>(&_ZNK7WebCore23ScaleTransformOperation5cloneEv);
+    auto blend = reinterpret_cast<BlendSretFn>(&_ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb);
+
+    auto ref2 = create2(2.0, 3.0, OpType::Scale);
+    Require(ref2.get() != nullptr && ref2->m_x == 2.0 && ref2->m_y == 3.0 && ref2->m_z == 1.0 && ref2->m_type == OpType::Scale);
+
+    auto ref3 = create3(4.0, 5.0, 6.0, OpType::Scale3D);
+    Require(ref3.get() != nullptr && ref3->m_x == 4.0 && ref3->m_y == 5.0 && ref3->m_z == 6.0 && ref3->m_type == OpType::Scale3D);
+
+    auto clonedRef = clone(ref3.get());
+    Require(clonedRef.get() != nullptr && clonedRef.get() != ref3.get());
+    auto* cloned = static_cast<WebCore::ScaleTransformOperation*>(clonedRef.get());
+    Require(cloned->m_x == 4.0 && cloned->m_y == 5.0 && cloned->m_z == 6.0 && cloned->m_type == OpType::Scale3D);
+
+    auto blendedRef = blend(ref3.get(), ref2.get(), 0.5, false);
+    auto* blended = static_cast<WebCore::ScaleTransformOperation*>(blendedRef.get());
+    Require(blended != nullptr && blended->m_type == OpType::Scale3D);
+    Require(Near(blended->m_x, 3.0) && Near(blended->m_y, 4.0) && Near(blended->m_z, 3.5));
+
+    auto vtable = static_cast<const void* const*>(ref3->m_vptr);
+    auto selfOrCopy = reinterpret_cast<SelfOrCopySretFn>(const_cast<void*>(vtable[3]));
+    {
+        auto selfRef = selfOrCopy(ref3.get(), WebCore::FloatSize{10.0f, 20.0f});
+        Require(selfRef.get() == ref3.get() && ref3->m_refCount == 2);
+    }
+    Require(ref3->m_refCount == 1);
 }
 
 void TestGuestPointers() {
@@ -294,14 +351,24 @@ void TestGuestPointers() {
     auto* roMat = reinterpret_cast<WebCore::TransformationMatrix*>(pages.ReadOnly());
     auto* guardStream = reinterpret_cast<TextStream*>(pages.Guard());
     auto* roStream = reinterpret_cast<TextStream*>(pages.ReadOnly());
+    auto* guardScaleOut = reinterpret_cast<WebCore::ScaleTransformOperation**>(pages.Guard());
+    auto* roScaleOut = reinterpret_cast<WebCore::ScaleTransformOperation**>(pages.ReadOnly());
+    auto* guardOpOut = reinterpret_cast<WebCore::TransformOperation**>(pages.Guard());
+    auto* roOpOut = reinterpret_cast<WebCore::TransformOperation**>(pages.ReadOnly());
 
     WebCore::TransformationMatrix mat;
     const WebCore::FloatSize box{10.0f, 20.0f};
     TextStream stream = NewStream();
 
-    auto validRef = _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(2.0, 3.0, 4.0, OpType::Scale3D);
-    auto* valid = static_cast<WebCore::ScaleTransformOperation*>(validRef.m_ptr);
+    auto* valid = CreateScale3(2.0, 3.0, 4.0, OpType::Scale3D);
+    WebCore::TransformOperation* outOp = nullptr;
 
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(nullptr, 1.0, 1.0, OpType::Scale); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(guardScaleOut, 1.0, 1.0, OpType::Scale); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(roScaleOut, 1.0, 1.0, OpType::Scale); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(nullptr, 1.0, 1.0, 1.0, OpType::Scale3D); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(guardScaleOut, 1.0, 1.0, 1.0, OpType::Scale3D); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(roScaleOut, 1.0, 1.0, 1.0, OpType::Scale3D); }));
     Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperationC1EdddNS_18TransformOperation13OperationTypeE(nullptr, 1.0, 1.0, 1.0, OpType::Scale); }));
     Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperationC1EdddNS_18TransformOperation13OperationTypeE(guardOp, 1.0, 1.0, 1.0, OpType::Scale); }));
     Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperationC1EdddNS_18TransformOperation13OperationTypeE(roOp, 1.0, 1.0, 1.0, OpType::Scale); }));
@@ -314,7 +381,9 @@ void TestGuestPointers() {
     Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation10isIdentityEv(guardOp); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation27isAffectedByTransformOriginEv(guardOp); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation19isRepresentableIn2DEv(guardOp); }));
-    Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation5cloneEv(guardOp); }));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation5cloneEv(nullptr, valid); }));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation5cloneEv(roOpOut, valid); }));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation5cloneEv(&outOp, guardOp); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperationeqERKNS_18TransformOperationE(guardOp, *valid); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperationeqERKNS_18TransformOperationE(valid, *guardOp); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(guardOp, mat, box); }));
@@ -323,12 +392,23 @@ void TestGuestPointers() {
     Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation4dumpERN3WTF10TextStreamE(guardOp, stream); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation4dumpERN3WTF10TextStreamE(valid, *guardStream); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore23ScaleTransformOperation4dumpERN3WTF10TextStreamE(valid, *roStream); }));
-    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(guardOp, valid, 0.5, false); }));
-    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(valid, guardOp, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(nullptr, valid, valid, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(guardOpOut, valid, valid, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(roOpOut, valid, valid, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(&outOp, guardOp, valid, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(&outOp, valid, guardOp, 0.5, false); }));
+
+    auto vtable = static_cast<const void* const*>(valid->m_vptr);
+    using SelfOrCopyFn = WebCore::TransformOperation** (APS5_VABI*)(WebCore::TransformOperation**, WebCore::ScaleTransformOperation*, const WebCore::FloatSize&);
+    auto selfOrCopyFn = reinterpret_cast<SelfOrCopyFn>(const_cast<void*>(vtable[3]));
+    const auto beforeRef = valid->m_refCount;
+    Require(ThrowsGuestFault([&] { selfOrCopyFn(nullptr, valid, box); }));
+    Require(ThrowsGuestFault([&] { selfOrCopyFn(roOpOut, valid, box); }));
+    Require(valid->m_refCount == beforeRef);
 
     WebCore::TransformOperation foreign{};
     foreign.m_type = OpType::Translate;
-    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(roOp, &foreign, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(&outOp, roOp, &foreign, 0.5, false); }));
 
     _ZN7WebCore23ScaleTransformOperationD0Ev(valid);
 }
@@ -341,6 +421,7 @@ int main() {
     TestQueriesAndApply();
     TestCloneEqualityDump();
     TestBlendAndVtable();
+    TestWtfRefSretAbi();
     TestGuestPointers();
     return 0;
 }

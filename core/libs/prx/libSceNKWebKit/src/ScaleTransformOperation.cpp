@@ -14,6 +14,8 @@ using NKWebKit::TransformOpAbi::BlendDouble;
 using NKWebKit::TransformOpAbi::DumpType;
 using NKWebKit::TransformOpAbi::FastMallocGuard;
 using NKWebKit::TransformOpAbi::IncrementGuestRefCount;
+using NKWebKit::TransformOpAbi::PublishGuestResultPtr;
+using NKWebKit::TransformOpAbi::PublishOwnedGuestResult;
 using NKWebKit::TransformOpAbi::ReadGuestValue;
 using NKWebKit::TransformOpAbi::RequireWritableGuestBytes;
 using NKWebKit::TransformOpAbi::RequireWritableGuestValue;
@@ -43,11 +45,12 @@ WebCore::TransformOperation::Type APS5_VABI ScalePrimitiveType(const WebCore::Sc
         : WebCore::TransformOperation::Type::Scale3D;
 }
 
-WebCore::TransformOperationRef APS5_VABI SelfOrCopyWithResolvedCalculatedValues(
-    WebCore::ScaleTransformOperation* self, const WebCore::FloatSize&) {
+WebCore::TransformOperation** APS5_VABI SelfOrCopyWithResolvedCalculatedValues(
+    WebCore::TransformOperation** result, WebCore::ScaleTransformOperation* self, const WebCore::FloatSize&) {
+    RequireWritableGuestValue(result, __func__);
     static_cast<void>(ReadGuestValue(self, __func__));
     IncrementGuestRefCount(self, __func__);
-    return WebCore::TransformOperationRef{self};
+    return PublishGuestResultPtr<WebCore::TransformOperation>(result, self, __func__);
 }
 
 std::optional<WebCore::TransformOperation::Type> SharedPrimitiveType(
@@ -60,25 +63,25 @@ std::optional<WebCore::TransformOperation::Type> SharedPrimitiveType(
     return SharedPrimitiveTypeOfTypes(PrimitiveTypeOf(self), PrimitiveTypeOf(*otherScale));
 }
 
-WebCore::TransformOperationRef Create(double sx, double sy, double sz, WebCore::TransformOperation::Type type) {
+WebCore::ScaleTransformOperation* Create(double sx, double sy, double sz, WebCore::TransformOperation::Type type) {
     if (!IsScaleType(type)) throw std::invalid_argument("WebCore::ScaleTransformOperation: non-scale operation type");
     void* mem = _ZN3WTF10fastMallocEm(sizeof(WebCore::ScaleTransformOperation));
     FastMallocGuard alloc{mem};
     auto* object = static_cast<WebCore::ScaleTransformOperation*>(mem);
     _ZN7WebCore23ScaleTransformOperationC1EdddNS_18TransformOperation13OperationTypeE(object, sx, sy, sz, type);
     alloc.ptr = nullptr;
-    return WebCore::TransformOperationRef{object};
+    return object;
 }
 
 struct ScaleVtable {
     void (APS5_VABI* completeDestructor)(WebCore::ScaleTransformOperation*);
     void (APS5_VABI* deletingDestructor)(WebCore::ScaleTransformOperation*);
-    WebCore::TransformOperationRef (APS5_VABI* clone)(const WebCore::ScaleTransformOperation*);
-    WebCore::TransformOperationRef (APS5_VABI* selfOrCopyWithResolvedCalculatedValues)(WebCore::ScaleTransformOperation*, const WebCore::FloatSize&);
+    WebCore::TransformOperation** (APS5_VABI* clone)(WebCore::TransformOperation**, const WebCore::ScaleTransformOperation*);
+    WebCore::TransformOperation** (APS5_VABI* selfOrCopyWithResolvedCalculatedValues)(WebCore::TransformOperation**, WebCore::ScaleTransformOperation*, const WebCore::FloatSize&);
     bool (APS5_VABI* equal)(const WebCore::ScaleTransformOperation*, const WebCore::TransformOperation&);
     bool (APS5_VABI* isIdentity)(const WebCore::ScaleTransformOperation*);
     bool (APS5_VABI* apply)(const WebCore::ScaleTransformOperation*, WebCore::TransformationMatrix&, const WebCore::FloatSize&);
-    WebCore::TransformOperationRef (APS5_VABI* blend)(WebCore::ScaleTransformOperation*, const WebCore::TransformOperation*, double, bool);
+    WebCore::TransformOperation** (APS5_VABI* blend)(WebCore::TransformOperation**, WebCore::ScaleTransformOperation*, const WebCore::TransformOperation*, double, bool);
     WebCore::TransformOperation::Type (APS5_VABI* primitiveType)(const WebCore::ScaleTransformOperation*);
     bool (APS5_VABI* isAffectedByTransformOrigin)(const WebCore::ScaleTransformOperation*);
     bool (APS5_VABI* isRepresentableIn2D)(const WebCore::ScaleTransformOperation*);
@@ -114,14 +117,16 @@ const ScaleVtableStorage ScaleVtableInstance = {
 
 extern "C" {
 
-WebCore::TransformOperationRef APS5_VABI _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(
-    double sx, double sy, WebCore::TransformOperation::Type type) {
-    return Create(sx, sy, 1.0, type);
+WebCore::ScaleTransformOperation** APS5_VABI _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(
+    WebCore::ScaleTransformOperation** result, double sx, double sy, WebCore::TransformOperation::Type type) {
+    RequireWritableGuestValue(result, __func__);
+    return PublishOwnedGuestResult(result, Create(sx, sy, 1.0, type), __func__);
 }
 
-WebCore::TransformOperationRef APS5_VABI _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(
-    double sx, double sy, double sz, WebCore::TransformOperation::Type type) {
-    return Create(sx, sy, sz, type);
+WebCore::ScaleTransformOperation** APS5_VABI _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(
+    WebCore::ScaleTransformOperation** result, double sx, double sy, double sz, WebCore::TransformOperation::Type type) {
+    RequireWritableGuestValue(result, __func__);
+    return PublishOwnedGuestResult(result, Create(sx, sy, sz, type), __func__);
 }
 
 void APS5_VABI _ZN7WebCore23ScaleTransformOperationC1EdddNS_18TransformOperation13OperationTypeE(
@@ -209,10 +214,11 @@ bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation5applyERNS_20TransformationM
     return false;
 }
 
-WebCore::TransformOperationRef APS5_VABI _ZNK7WebCore23ScaleTransformOperation5cloneEv(
-    const WebCore::ScaleTransformOperation* self) {
+WebCore::TransformOperation** APS5_VABI _ZNK7WebCore23ScaleTransformOperation5cloneEv(
+    WebCore::TransformOperation** result, const WebCore::ScaleTransformOperation* self) {
+    RequireWritableGuestValue(result, __func__);
     const auto local = ReadGuestValue(self, __func__);
-    return Create(local.m_x, local.m_y, local.m_z, local.m_type);
+    return PublishOwnedGuestResult(result, Create(local.m_x, local.m_y, local.m_z, local.m_type), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore23ScaleTransformOperationeqERKNS_18TransformOperationE(
@@ -224,15 +230,19 @@ bool APS5_VABI _ZNK7WebCore23ScaleTransformOperationeqERKNS_18TransformOperation
     return local.m_x == otherScale.m_x && local.m_y == otherScale.m_y && local.m_z == otherScale.m_z;
 }
 
-WebCore::TransformOperationRef APS5_VABI _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(
-    WebCore::ScaleTransformOperation* self, const WebCore::TransformOperation* from, double progress, bool blendToIdentity) {
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb(
+    WebCore::TransformOperation** result, WebCore::ScaleTransformOperation* self, const WebCore::TransformOperation* from, double progress, bool blendToIdentity) {
+    RequireWritableGuestValue(result, __func__);
     const auto local = ReadGuestValue(self, __func__);
     if (blendToIdentity) {
-        return Create(
-            BlendDouble(local.m_x, 1.0, progress),
-            BlendDouble(local.m_y, 1.0, progress),
-            BlendDouble(local.m_z, 1.0, progress),
-            local.m_type);
+        return PublishOwnedGuestResult(
+            result,
+            Create(
+                BlendDouble(local.m_x, 1.0, progress),
+                BlendDouble(local.m_y, 1.0, progress),
+                BlendDouble(local.m_z, 1.0, progress),
+                local.m_type),
+            __func__);
     }
     std::optional<WebCore::TransformOperation> fromBase;
     std::optional<WebCore::ScaleTransformOperation> fromScale;
@@ -245,16 +255,19 @@ WebCore::TransformOperationRef APS5_VABI _ZN7WebCore23ScaleTransformOperation5bl
     const auto outputType = SharedPrimitiveType(local, fromBase ? &*fromBase : nullptr, fromScale ? &*fromScale : nullptr);
     if (!outputType) {
         IncrementGuestRefCount(self, __func__);
-        return WebCore::TransformOperationRef{self};
+        return PublishGuestResultPtr<WebCore::TransformOperation>(result, self, __func__);
     }
     const double fromX = fromScale ? fromScale->m_x : 1.0;
     const double fromY = fromScale ? fromScale->m_y : 1.0;
     const double fromZ = fromScale ? fromScale->m_z : 1.0;
-    return Create(
-        BlendDouble(fromX, local.m_x, progress),
-        BlendDouble(fromY, local.m_y, progress),
-        BlendDouble(fromZ, local.m_z, progress),
-        *outputType);
+    return PublishOwnedGuestResult(
+        result,
+        Create(
+            BlendDouble(fromX, local.m_x, progress),
+            BlendDouble(fromY, local.m_y, progress),
+            BlendDouble(fromZ, local.m_z, progress),
+            *outputType),
+        __func__);
 }
 
 }

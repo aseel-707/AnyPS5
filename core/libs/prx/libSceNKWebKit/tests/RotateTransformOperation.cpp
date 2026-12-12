@@ -161,6 +161,35 @@ void TestMatrixRotate3d() {
     Require(ThrowsGuestFault([&] { _ZN7WebCore20TransformationMatrix8rotate3dEdddd(roMat, 0.0, 0.0, 1.0, 45.0); }));
 }
 
+WebCore::RotateTransformOperation* CreateRotate1(double angle, OpType type) {
+    WebCore::RotateTransformOperation* out = nullptr;
+    auto** ret = _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(&out, angle, type);
+    Require(ret == &out && out != nullptr);
+    return out;
+}
+
+WebCore::RotateTransformOperation* CreateRotate4(double x, double y, double z, double angle, OpType type) {
+    WebCore::RotateTransformOperation* out = nullptr;
+    auto** ret = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(&out, x, y, z, angle, type);
+    Require(ret == &out && out != nullptr);
+    return out;
+}
+
+WebCore::RotateTransformOperation* CloneRotate(const WebCore::RotateTransformOperation* op) {
+    WebCore::TransformOperation* out = nullptr;
+    auto** ret = _ZNK7WebCore24RotateTransformOperation5cloneEv(&out, op);
+    Require(ret == &out && out != nullptr);
+    return static_cast<WebCore::RotateTransformOperation*>(out);
+}
+
+WebCore::TransformOperation* BlendRotate(
+    WebCore::RotateTransformOperation* self, const WebCore::TransformOperation* from, double progress, bool blendToIdentity) {
+    WebCore::TransformOperation* out = nullptr;
+    auto** ret = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(&out, self, from, progress, blendToIdentity);
+    Require(ret == &out && out != nullptr);
+    return out;
+}
+
 void TestConstructorsAndCreate() {
     WebCore::RotateTransformOperation op{};
     _ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE(&op, 1.0, 2.0, 3.0, 45.0, OpType::Rotate3D);
@@ -178,21 +207,21 @@ void TestConstructorsAndCreate() {
     Require(op2.m_type == OpType::Rotate && op2.m_angle == 30.0);
     _ZN7WebCore24RotateTransformOperationD2Ev(&op2);
 
-    auto ref1 = _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(60.0, OpType::Rotate);
-    auto* r1 = static_cast<WebCore::RotateTransformOperation*>(ref1.m_ptr);
+    auto* r1 = CreateRotate1(60.0, OpType::Rotate);
     Require(r1->m_x == 0.0 && r1->m_y == 0.0 && r1->m_z == 1.0 && r1->m_angle == 60.0 && r1->m_type == OpType::Rotate);
     _ZN7WebCore24RotateTransformOperationD0Ev(r1);
 
-    auto ref4 = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(1.0, 0.0, 0.0, 90.0, OpType::RotateX);
-    auto* r4 = static_cast<WebCore::RotateTransformOperation*>(ref4.m_ptr);
+    auto* r4 = CreateRotate4(1.0, 0.0, 0.0, 90.0, OpType::RotateX);
     Require(r4->m_x == 1.0 && r4->m_y == 0.0 && r4->m_z == 0.0 && r4->m_angle == 90.0 && r4->m_type == OpType::RotateX);
     _ZN7WebCore24RotateTransformOperationD0Ev(r4);
 
     Require(ThrowsInvalid([&] {
-        _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(45.0, OpType::Scale);
+        WebCore::RotateTransformOperation* out = nullptr;
+        _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(&out, 45.0, OpType::Scale);
     }));
     Require(ThrowsInvalid([&] {
-        _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(0.0, 0.0, 1.0, 45.0, OpType::Translate);
+        WebCore::RotateTransformOperation* out = nullptr;
+        _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(&out, 0.0, 0.0, 1.0, 45.0, OpType::Translate);
     }));
     Require(ThrowsInvalid([&] {
         WebCore::RotateTransformOperation bad{};
@@ -201,15 +230,13 @@ void TestConstructorsAndCreate() {
 }
 
 void TestQueriesAndApply() {
-    auto idRef = _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(0.0, OpType::Rotate);
-    auto* id = static_cast<WebCore::RotateTransformOperation*>(idRef.m_ptr);
+    auto* id = CreateRotate1(0.0, OpType::Rotate);
     Require(_ZNK7WebCore24RotateTransformOperation10isIdentityEv(id));
     Require(!_ZNK7WebCore24RotateTransformOperation27isAffectedByTransformOriginEv(id));
     Require(_ZNK7WebCore24RotateTransformOperation19isRepresentableIn2DEv(id));
     _ZN7WebCore24RotateTransformOperationD0Ev(id);
 
-    auto r3Ref = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(0.0, 1.0, 0.0, 90.0, OpType::RotateY);
-    auto* r3 = static_cast<WebCore::RotateTransformOperation*>(r3Ref.m_ptr);
+    auto* r3 = CreateRotate4(0.0, 1.0, 0.0, 90.0, OpType::RotateY);
     Require(!_ZNK7WebCore24RotateTransformOperation10isIdentityEv(r3));
     Require(_ZNK7WebCore24RotateTransformOperation27isAffectedByTransformOriginEv(r3));
     Require(!_ZNK7WebCore24RotateTransformOperation19isRepresentableIn2DEv(r3));
@@ -223,19 +250,15 @@ void TestQueriesAndApply() {
 }
 
 void TestCloneEqualityDump() {
-    auto aRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(0.0, 0.0, 1.0, 45.5, OpType::Rotate);
-    auto* a = static_cast<WebCore::RotateTransformOperation*>(aRef.m_ptr);
-    auto cloneRef = _ZNK7WebCore24RotateTransformOperation5cloneEv(a);
-    auto* cloned = static_cast<WebCore::RotateTransformOperation*>(cloneRef.m_ptr);
+    auto* a = CreateRotate4(0.0, 0.0, 1.0, 45.5, OpType::Rotate);
+    auto* cloned = CloneRotate(a);
     Require(cloned != a);
     Require(_ZNK7WebCore24RotateTransformOperationeqERKNS_18TransformOperationE(a, *cloned));
 
-    auto diffTypeRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(0.0, 0.0, 1.0, 45.5, OpType::RotateZ);
-    auto* diffType = static_cast<WebCore::RotateTransformOperation*>(diffTypeRef.m_ptr);
+    auto* diffType = CreateRotate4(0.0, 0.0, 1.0, 45.5, OpType::RotateZ);
     Require(!_ZNK7WebCore24RotateTransformOperationeqERKNS_18TransformOperationE(a, *diffType));
 
-    auto diffAngleRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(0.0, 0.0, 1.0, 90.0, OpType::Rotate);
-    auto* diffAngle = static_cast<WebCore::RotateTransformOperation*>(diffAngleRef.m_ptr);
+    auto* diffAngle = CreateRotate4(0.0, 0.0, 1.0, 90.0, OpType::Rotate);
     Require(!_ZNK7WebCore24RotateTransformOperationeqERKNS_18TransformOperationE(a, *diffAngle));
 
     TextStream stream = NewStream();
@@ -249,41 +272,31 @@ void TestCloneEqualityDump() {
 }
 
 void TestBlendAndVtable() {
-    auto toRef = _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(90.0, OpType::Rotate);
-    auto* to = static_cast<WebCore::RotateTransformOperation*>(toRef.m_ptr);
+    auto* to = CreateRotate1(90.0, OpType::Rotate);
 
-    auto toIdRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(to, nullptr, 0.25, true);
-    auto* toId = static_cast<WebCore::RotateTransformOperation*>(toIdRef.m_ptr);
+    auto* toId = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(to, nullptr, 0.25, true));
     Require(Near(toId->m_angle, 67.5) && toId->m_type == OpType::Rotate);
     _ZN7WebCore24RotateTransformOperationD0Ev(toId);
 
-    auto fromNullRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(to, nullptr, 0.5, false);
-    auto* fromNull = static_cast<WebCore::RotateTransformOperation*>(fromNullRef.m_ptr);
+    auto* fromNull = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(to, nullptr, 0.5, false));
     Require(Near(fromNull->m_angle, 45.0) && fromNull->m_type == OpType::Rotate);
     _ZN7WebCore24RotateTransformOperationD0Ev(fromNull);
 
-    auto fromSameRef = _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(30.0, OpType::Rotate);
-    auto* fromSame = static_cast<WebCore::RotateTransformOperation*>(fromSameRef.m_ptr);
-    auto linearRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(to, fromSame, 0.5, false);
-    auto* linear = static_cast<WebCore::RotateTransformOperation*>(linearRef.m_ptr);
+    auto* fromSame = CreateRotate1(30.0, OpType::Rotate);
+    auto* linear = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(to, fromSame, 0.5, false));
     Require(Near(linear->m_angle, 60.0) && linear->m_type == OpType::Rotate);
     _ZN7WebCore24RotateTransformOperationD0Ev(linear);
     _ZN7WebCore24RotateTransformOperationD0Ev(fromSame);
 
-    auto fromOppRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(-1.0, 0.0, 0.0, 30.0, OpType::Rotate3D);
-    auto toPosRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(1.0, 0.0, 0.0, 90.0, OpType::Rotate3D);
-    auto* fromOpp = static_cast<WebCore::RotateTransformOperation*>(fromOppRef.m_ptr);
-    auto* toPos = static_cast<WebCore::RotateTransformOperation*>(toPosRef.m_ptr);
-    auto oppRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(toPos, fromOpp, 0.5, false);
-    auto* opp = static_cast<WebCore::RotateTransformOperation*>(oppRef.m_ptr);
+    auto* fromOpp = CreateRotate4(-1.0, 0.0, 0.0, 30.0, OpType::Rotate3D);
+    auto* toPos = CreateRotate4(1.0, 0.0, 0.0, 90.0, OpType::Rotate3D);
+    auto* opp = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toPos, fromOpp, 0.5, false));
     Require(Near(opp->m_x, 1.0) && Near(opp->m_angle, 30.0));
     _ZN7WebCore24RotateTransformOperationD0Ev(opp);
     _ZN7WebCore24RotateTransformOperationD0Ev(fromOpp);
 
-    auto fromYRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(0.0, 1.0, 0.0, 90.0, OpType::RotateY);
-    auto* fromY = static_cast<WebCore::RotateTransformOperation*>(fromYRef.m_ptr);
-    auto slerpMidRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(toPos, fromY, 0.5, false);
-    auto* slerpMid = static_cast<WebCore::RotateTransformOperation*>(slerpMidRef.m_ptr);
+    auto* fromY = CreateRotate4(0.0, 1.0, 0.0, 90.0, OpType::RotateY);
+    auto* slerpMid = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toPos, fromY, 0.5, false));
     Require(slerpMid->m_type == OpType::Rotate3D);
     Require(Near(slerpMid->m_x, slerpMid->m_y, 1.0e-5) && Near(slerpMid->m_z, 0.0, 1.0e-5));
     Require(slerpMid->m_angle > 60.0 && slerpMid->m_angle < 80.0);
@@ -291,12 +304,9 @@ void TestBlendAndVtable() {
     _ZN7WebCore24RotateTransformOperationD0Ev(fromY);
     _ZN7WebCore24RotateTransformOperationD0Ev(toPos);
 
-    auto fromPosZRef = _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(30.0, OpType::Rotate);
-    auto toNegZRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(0.0, 0.0, -1.0, 90.0, OpType::Rotate3D);
-    auto* fromPosZ = static_cast<WebCore::RotateTransformOperation*>(fromPosZRef.m_ptr);
-    auto* toNegZ = static_cast<WebCore::RotateTransformOperation*>(toNegZRef.m_ptr);
-    auto negZEndRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(toNegZ, fromPosZ, 1.0, false);
-    auto* negZEnd = static_cast<WebCore::RotateTransformOperation*>(negZEndRef.m_ptr);
+    auto* fromPosZ = CreateRotate1(30.0, OpType::Rotate);
+    auto* toNegZ = CreateRotate4(0.0, 0.0, -1.0, 90.0, OpType::Rotate3D);
+    auto* negZEnd = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toNegZ, fromPosZ, 1.0, false));
     Require(negZEnd->m_type == OpType::Rotate);
     Require(Near(negZEnd->m_x, 0.0) && Near(negZEnd->m_y, 0.0) && Near(negZEnd->m_z, 1.0) && Near(negZEnd->m_angle, -90.0));
     WebCore::TransformationMatrix matBlended;
@@ -309,25 +319,39 @@ void TestBlendAndVtable() {
             Require(Near(matBlended.m_matrix[row][col], matDest.m_matrix[row][col]));
         }
     }
-    auto negZMidRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(toNegZ, fromPosZ, 0.5, false);
-    auto* negZMid = static_cast<WebCore::RotateTransformOperation*>(negZMidRef.m_ptr);
+    auto* negZMid = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toNegZ, fromPosZ, 0.5, false));
     Require(negZMid->m_type == OpType::Rotate && Near(negZMid->m_angle, -30.0));
     _ZN7WebCore24RotateTransformOperationD0Ev(negZMid);
     _ZN7WebCore24RotateTransformOperationD0Ev(negZEnd);
+
+    auto* zeroRot = CreateRotate4(0.0, 0.0, 0.0, 90.0, OpType::Rotate);
+    auto* zeroToPosZ = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(to, zeroRot, 0.5, false));
+    Require(zeroToPosZ->m_type == OpType::Rotate && Near(zeroToPosZ->m_z, 1.0) && Near(zeroToPosZ->m_angle, 45.0));
+    auto* posZToZero = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(zeroRot, to, 0.5, false));
+    Require(posZToZero->m_type == OpType::Rotate && Near(posZToZero->m_z, 1.0) && Near(posZToZero->m_angle, 45.0));
+    auto* zeroToNegZ = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toNegZ, zeroRot, 0.5, false));
+    Require(zeroToNegZ->m_type == OpType::Rotate && Near(zeroToNegZ->m_z, 1.0) && Near(zeroToNegZ->m_angle, -45.0));
+    auto* zeroToZero = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(zeroRot, zeroRot, 0.5, false));
+    Require(zeroToZero->m_type == OpType::Rotate && Near(zeroToZero->m_z, 1.0) && Near(zeroToZero->m_angle, 0.0));
+    auto* toX3d = CreateRotate4(1.0, 0.0, 0.0, 90.0, OpType::Rotate3D);
+    auto* zeroToX3d = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toX3d, zeroRot, 0.5, false));
+    Require(zeroToX3d->m_type == OpType::Rotate3D && Near(zeroToX3d->m_x, 1.0) && Near(zeroToX3d->m_angle, 45.0));
+    _ZN7WebCore24RotateTransformOperationD0Ev(zeroToX3d);
+    _ZN7WebCore24RotateTransformOperationD0Ev(toX3d);
+    _ZN7WebCore24RotateTransformOperationD0Ev(zeroToZero);
+    _ZN7WebCore24RotateTransformOperationD0Ev(zeroToNegZ);
+    _ZN7WebCore24RotateTransformOperationD0Ev(posZToZero);
+    _ZN7WebCore24RotateTransformOperationD0Ev(zeroToPosZ);
+    _ZN7WebCore24RotateTransformOperationD0Ev(zeroRot);
     _ZN7WebCore24RotateTransformOperationD0Ev(toNegZ);
     _ZN7WebCore24RotateTransformOperationD0Ev(fromPosZ);
 
     const double maxFinite = std::numeric_limits<double>::max();
-    auto fromLargeRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(maxFinite, maxFinite, 0.0, 90.0, OpType::Rotate3D);
-    auto fromUnitDiagRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(1.0, 1.0, 0.0, 90.0, OpType::Rotate3D);
-    auto toZ3dRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(0.0, 0.0, 1.0, 90.0, OpType::Rotate3D);
-    auto* fromLarge = static_cast<WebCore::RotateTransformOperation*>(fromLargeRef.m_ptr);
-    auto* fromUnitDiag = static_cast<WebCore::RotateTransformOperation*>(fromUnitDiagRef.m_ptr);
-    auto* toZ3d = static_cast<WebCore::RotateTransformOperation*>(toZ3dRef.m_ptr);
-    auto largeBlendRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(toZ3d, fromLarge, 0.5, false);
-    auto unitBlendRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(toZ3d, fromUnitDiag, 0.5, false);
-    auto* largeBlend = static_cast<WebCore::RotateTransformOperation*>(largeBlendRef.m_ptr);
-    auto* unitBlend = static_cast<WebCore::RotateTransformOperation*>(unitBlendRef.m_ptr);
+    auto* fromLarge = CreateRotate4(maxFinite, maxFinite, 0.0, 90.0, OpType::Rotate3D);
+    auto* fromUnitDiag = CreateRotate4(1.0, 1.0, 0.0, 90.0, OpType::Rotate3D);
+    auto* toZ3d = CreateRotate4(0.0, 0.0, 1.0, 90.0, OpType::Rotate3D);
+    auto* largeBlend = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toZ3d, fromLarge, 0.5, false));
+    auto* unitBlend = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toZ3d, fromUnitDiag, 0.5, false));
     Require(largeBlend->m_x > 0.1 && largeBlend->m_y > 0.1 && largeBlend->m_z > 0.1);
     Require(Near(largeBlend->m_x, unitBlend->m_x) && Near(largeBlend->m_y, unitBlend->m_y) && Near(largeBlend->m_z, unitBlend->m_z));
     Require(Near(largeBlend->m_angle, unitBlend->m_angle));
@@ -337,18 +361,13 @@ void TestBlendAndVtable() {
     _ZN7WebCore24RotateTransformOperationD0Ev(fromUnitDiag);
     _ZN7WebCore24RotateTransformOperationD0Ev(fromLarge);
 
-    auto fromXRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(1.0, 0.0, 0.0, 90.0, OpType::Rotate3D);
-    auto toNearXRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(1.0, 0.001, 0.0, 90.0, OpType::Rotate3D);
-    auto toNearOppXRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(-1.0, 0.001, 0.0, 90.0, OpType::Rotate3D);
-    auto* fromX = static_cast<WebCore::RotateTransformOperation*>(fromXRef.m_ptr);
-    auto* toNearX = static_cast<WebCore::RotateTransformOperation*>(toNearXRef.m_ptr);
-    auto* toNearOppX = static_cast<WebCore::RotateTransformOperation*>(toNearOppXRef.m_ptr);
-    auto nearStartRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(toNearX, fromX, 0.0, false);
-    auto* nearStart = static_cast<WebCore::RotateTransformOperation*>(nearStartRef.m_ptr);
+    auto* fromX = CreateRotate4(1.0, 0.0, 0.0, 90.0, OpType::Rotate3D);
+    auto* toNearX = CreateRotate4(1.0, 0.001, 0.0, 90.0, OpType::Rotate3D);
+    auto* toNearOppX = CreateRotate4(-1.0, 0.001, 0.0, 90.0, OpType::Rotate3D);
+    auto* nearStart = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toNearX, fromX, 0.0, false));
     Require(Near(nearStart->m_x, 1.0, 1.0e-9) && Near(nearStart->m_y, 0.0, 1.0e-9) && Near(nearStart->m_z, 0.0, 1.0e-9));
     Require(Near(nearStart->m_angle, 90.0));
-    auto nearOppStartRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(toNearOppX, fromX, 0.0, false);
-    auto* nearOppStart = static_cast<WebCore::RotateTransformOperation*>(nearOppStartRef.m_ptr);
+    auto* nearOppStart = static_cast<WebCore::RotateTransformOperation*>(BlendRotate(toNearOppX, fromX, 0.0, false));
     Require(Near(nearOppStart->m_x, 1.0, 1.0e-9) && Near(nearOppStart->m_y, 0.0, 1.0e-9) && Near(nearOppStart->m_z, 0.0, 1.0e-9));
     Require(Near(nearOppStart->m_angle, 90.0));
     _ZN7WebCore24RotateTransformOperationD0Ev(nearOppStart);
@@ -360,20 +379,60 @@ void TestBlendAndVtable() {
     WebCore::TransformOperation foreign{};
     foreign.m_type = OpType::Scale;
     const auto beforeRef = to->m_refCount;
-    auto sameRef = _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(to, &foreign, 0.5, false);
-    Require(sameRef.m_ptr == to && to->m_refCount == beforeRef + 1);
+    auto* samePtr = BlendRotate(to, &foreign, 0.5, false);
+    Require(samePtr == to && to->m_refCount == beforeRef + 1);
     to->deref();
 
     auto vtable = static_cast<const void* const*>(to->m_vptr);
     using PrimitiveTypeFn = OpType (APS5_VABI*)(const WebCore::RotateTransformOperation*);
-    using SelfOrCopyFn = WebCore::TransformOperationRef (APS5_VABI*)(WebCore::RotateTransformOperation*, const WebCore::FloatSize&);
+    using SelfOrCopyFn = WebCore::TransformOperation** (APS5_VABI*)(WebCore::TransformOperation**, WebCore::RotateTransformOperation*, const WebCore::FloatSize&);
     auto primFn = reinterpret_cast<PrimitiveTypeFn>(const_cast<void*>(vtable[8]));
     Require(primFn(to) == OpType::Rotate);
     auto selfOrCopyFn = reinterpret_cast<SelfOrCopyFn>(const_cast<void*>(vtable[3]));
-    auto selfCopy = selfOrCopyFn(to, WebCore::FloatSize{10.0f, 10.0f});
-    Require(selfCopy.m_ptr == to && to->m_refCount == 2);
+    WebCore::TransformOperation* selfCopy = nullptr;
+    auto** selfCopyRet = selfOrCopyFn(&selfCopy, to, WebCore::FloatSize{10.0f, 10.0f});
+    Require(selfCopyRet == &selfCopy && selfCopy == to && to->m_refCount == 2);
     to->deref();
     to->deref();
+}
+
+void TestWtfRefSretAbi() {
+    static_assert(!std::is_trivially_destructible_v<WTF::Ref<WebCore::RotateTransformOperation>>);
+    static_assert(!std::is_trivially_destructible_v<WTF::Ref<WebCore::TransformOperation>>);
+
+    using Create1SretFn = WTF::Ref<WebCore::RotateTransformOperation> (APS5_VABI*)(double, OpType);
+    using Create4SretFn = WTF::Ref<WebCore::RotateTransformOperation> (APS5_VABI*)(double, double, double, double, OpType);
+    using CloneSretFn = WTF::Ref<WebCore::TransformOperation> (APS5_VABI*)(const WebCore::RotateTransformOperation*);
+    using BlendSretFn = WTF::Ref<WebCore::TransformOperation> (APS5_VABI*)(WebCore::RotateTransformOperation*, const WebCore::TransformOperation*, double, bool);
+    using SelfOrCopySretFn = WTF::Ref<WebCore::TransformOperation> (APS5_VABI*)(WebCore::RotateTransformOperation*, const WebCore::FloatSize&);
+
+    auto create1 = reinterpret_cast<Create1SretFn>(&_ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE);
+    auto create4 = reinterpret_cast<Create4SretFn>(&_ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE);
+    auto clone = reinterpret_cast<CloneSretFn>(&_ZNK7WebCore24RotateTransformOperation5cloneEv);
+    auto blend = reinterpret_cast<BlendSretFn>(&_ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb);
+
+    auto ref1 = create1(30.0, OpType::Rotate);
+    Require(ref1.get() != nullptr && ref1->m_x == 0.0 && ref1->m_y == 0.0 && ref1->m_z == 1.0 && ref1->m_angle == 30.0 && ref1->m_type == OpType::Rotate);
+
+    auto ref4 = create4(0.0, 0.0, 1.0, 90.0, OpType::Rotate);
+    Require(ref4.get() != nullptr && ref4->m_angle == 90.0 && ref4->m_type == OpType::Rotate);
+
+    auto clonedRef = clone(ref4.get());
+    Require(clonedRef.get() != nullptr && clonedRef.get() != ref4.get());
+    auto* cloned = static_cast<WebCore::RotateTransformOperation*>(clonedRef.get());
+    Require(cloned->m_z == 1.0 && cloned->m_angle == 90.0 && cloned->m_type == OpType::Rotate);
+
+    auto blendedRef = blend(ref4.get(), ref1.get(), 0.5, false);
+    auto* blended = static_cast<WebCore::RotateTransformOperation*>(blendedRef.get());
+    Require(blended != nullptr && blended->m_type == OpType::Rotate && Near(blended->m_angle, 60.0));
+
+    auto vtable = static_cast<const void* const*>(ref4->m_vptr);
+    auto selfOrCopy = reinterpret_cast<SelfOrCopySretFn>(const_cast<void*>(vtable[3]));
+    {
+        auto selfRef = selfOrCopy(ref4.get(), WebCore::FloatSize{10.0f, 20.0f});
+        Require(selfRef.get() == ref4.get() && ref4->m_refCount == 2);
+    }
+    Require(ref4->m_refCount == 1);
 }
 
 void TestGuestPointers() {
@@ -384,14 +443,24 @@ void TestGuestPointers() {
     auto* roMat = reinterpret_cast<WebCore::TransformationMatrix*>(pages.ReadOnly());
     auto* guardStream = reinterpret_cast<TextStream*>(pages.Guard());
     auto* roStream = reinterpret_cast<TextStream*>(pages.ReadOnly());
+    auto* guardRotOut = reinterpret_cast<WebCore::RotateTransformOperation**>(pages.Guard());
+    auto* roRotOut = reinterpret_cast<WebCore::RotateTransformOperation**>(pages.ReadOnly());
+    auto* guardOpOut = reinterpret_cast<WebCore::TransformOperation**>(pages.Guard());
+    auto* roOpOut = reinterpret_cast<WebCore::TransformOperation**>(pages.ReadOnly());
 
     WebCore::TransformationMatrix mat;
     const WebCore::FloatSize box{10.0f, 20.0f};
     TextStream stream = NewStream();
 
-    auto validRef = _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(0.0, 0.0, 1.0, 45.0, OpType::Rotate);
-    auto* valid = static_cast<WebCore::RotateTransformOperation*>(validRef.m_ptr);
+    auto* valid = CreateRotate4(0.0, 0.0, 1.0, 45.0, OpType::Rotate);
+    WebCore::TransformOperation* outOp = nullptr;
 
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(nullptr, 45.0, OpType::Rotate); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(guardRotOut, 45.0, OpType::Rotate); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(roRotOut, 45.0, OpType::Rotate); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(nullptr, 0.0, 0.0, 1.0, 45.0, OpType::Rotate); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(guardRotOut, 0.0, 0.0, 1.0, 45.0, OpType::Rotate); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(roRotOut, 0.0, 0.0, 1.0, 45.0, OpType::Rotate); }));
     Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE(nullptr, 0.0, 0.0, 1.0, 45.0, OpType::Rotate); }));
     Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE(guardOp, 0.0, 0.0, 1.0, 45.0, OpType::Rotate); }));
     Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE(roOp, 0.0, 0.0, 1.0, 45.0, OpType::Rotate); }));
@@ -405,7 +474,9 @@ void TestGuestPointers() {
     Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation10isIdentityEv(guardOp); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation27isAffectedByTransformOriginEv(guardOp); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation19isRepresentableIn2DEv(guardOp); }));
-    Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation5cloneEv(guardOp); }));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation5cloneEv(nullptr, valid); }));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation5cloneEv(roOpOut, valid); }));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation5cloneEv(&outOp, guardOp); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperationeqERKNS_18TransformOperationE(guardOp, *valid); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperationeqERKNS_18TransformOperationE(valid, *guardOp); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(guardOp, mat, box); }));
@@ -414,12 +485,23 @@ void TestGuestPointers() {
     Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation4dumpERN3WTF10TextStreamE(guardOp, stream); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation4dumpERN3WTF10TextStreamE(valid, *guardStream); }));
     Require(ThrowsGuestFault([&] { _ZNK7WebCore24RotateTransformOperation4dumpERN3WTF10TextStreamE(valid, *roStream); }));
-    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(guardOp, valid, 0.5, false); }));
-    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(valid, guardOp, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(nullptr, valid, valid, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(guardOpOut, valid, valid, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(roOpOut, valid, valid, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(&outOp, guardOp, valid, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(&outOp, valid, guardOp, 0.5, false); }));
+
+    auto vtable = static_cast<const void* const*>(valid->m_vptr);
+    using SelfOrCopyFn = WebCore::TransformOperation** (APS5_VABI*)(WebCore::TransformOperation**, WebCore::RotateTransformOperation*, const WebCore::FloatSize&);
+    auto selfOrCopyFn = reinterpret_cast<SelfOrCopyFn>(const_cast<void*>(vtable[3]));
+    const auto beforeRef = valid->m_refCount;
+    Require(ThrowsGuestFault([&] { selfOrCopyFn(nullptr, valid, box); }));
+    Require(ThrowsGuestFault([&] { selfOrCopyFn(roOpOut, valid, box); }));
+    Require(valid->m_refCount == beforeRef);
 
     WebCore::TransformOperation foreign{};
     foreign.m_type = OpType::Translate;
-    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(roOp, &foreign, 0.5, false); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(&outOp, roOp, &foreign, 0.5, false); }));
 
     _ZN7WebCore24RotateTransformOperationD0Ev(valid);
 }
@@ -432,6 +514,7 @@ int main() {
     TestQueriesAndApply();
     TestCloneEqualityDump();
     TestBlendAndVtable();
+    TestWtfRefSretAbi();
     TestGuestPointers();
     return 0;
 }

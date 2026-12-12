@@ -69,6 +69,23 @@ struct FastMallocGuard {
     }
 };
 
+template<typename T>
+inline T** PublishGuestResultPtr(T** result, T* value, const char* function) {
+    RequireWritableGuestValue(result, function);
+    if (!GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    return result;
+}
+
+template<typename OutT, typename ObjT>
+inline OutT** PublishOwnedGuestResult(OutT** result, ObjT* object, const char* function) {
+    FastMallocGuard alloc{object};
+    OutT* outPtr = object;
+    PublishGuestResultPtr(result, outPtr, function);
+    alloc.ptr = nullptr;
+    return result;
+}
+
 inline std::optional<WebCore::TransformOperation::Type> SharedPrimitiveTypeOfTypes(
     WebCore::TransformOperation::Type type, WebCore::TransformOperation::Type other) {
     if (type == other) return type;

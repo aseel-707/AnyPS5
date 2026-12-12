@@ -16,6 +16,8 @@ using NKWebKit::TransformOpAbi::BlendDouble;
 using NKWebKit::TransformOpAbi::DumpType;
 using NKWebKit::TransformOpAbi::FastMallocGuard;
 using NKWebKit::TransformOpAbi::IncrementGuestRefCount;
+using NKWebKit::TransformOpAbi::PublishGuestResultPtr;
+using NKWebKit::TransformOpAbi::PublishOwnedGuestResult;
 using NKWebKit::TransformOpAbi::ReadGuestValue;
 using NKWebKit::TransformOpAbi::RequireWritableGuestBytes;
 using NKWebKit::TransformOpAbi::RequireWritableGuestValue;
@@ -52,6 +54,7 @@ std::optional<Axis> NormalizeAxis(double x, double y, double z) {
 }
 
 double SignedZAngle(const WebCore::RotateTransformOperation& op) {
+    if (!std::isfinite(op.m_z)) return 0.0;
     if (op.m_z < 0.0) return -op.m_angle;
     if (op.m_z > 0.0) return op.m_angle;
     return 0.0;
@@ -85,11 +88,12 @@ WebCore::TransformOperation::Type APS5_VABI RotatePrimitiveType(const WebCore::R
         : WebCore::TransformOperation::Type::Rotate3D;
 }
 
-WebCore::TransformOperationRef APS5_VABI SelfOrCopyWithResolvedCalculatedValues(
-    WebCore::RotateTransformOperation* self, const WebCore::FloatSize&) {
+WebCore::TransformOperation** APS5_VABI SelfOrCopyWithResolvedCalculatedValues(
+    WebCore::TransformOperation** result, WebCore::RotateTransformOperation* self, const WebCore::FloatSize&) {
+    RequireWritableGuestValue(result, __func__);
     static_cast<void>(ReadGuestValue(self, __func__));
     IncrementGuestRefCount(self, __func__);
-    return WebCore::TransformOperationRef{self};
+    return PublishGuestResultPtr<WebCore::TransformOperation>(result, self, __func__);
 }
 
 std::optional<WebCore::TransformOperation::Type> SharedPrimitiveType(
@@ -102,7 +106,7 @@ std::optional<WebCore::TransformOperation::Type> SharedPrimitiveType(
     return SharedPrimitiveTypeOfTypes(PrimitiveTypeOf(self), PrimitiveTypeOf(*otherRotate));
 }
 
-WebCore::TransformOperationRef Create(
+WebCore::RotateTransformOperation* Create(
     double x, double y, double z, double angle, WebCore::TransformOperation::Type type) {
     if (!IsRotateType(type)) throw std::invalid_argument("WebCore::RotateTransformOperation: non-rotate operation type");
     void* mem = _ZN3WTF10fastMallocEm(sizeof(WebCore::RotateTransformOperation));
@@ -110,7 +114,7 @@ WebCore::TransformOperationRef Create(
     auto* object = static_cast<WebCore::RotateTransformOperation*>(mem);
     _ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE(object, x, y, z, angle, type);
     alloc.ptr = nullptr;
-    return WebCore::TransformOperationRef{object};
+    return object;
 }
 
 struct Quaternion {
@@ -126,7 +130,7 @@ Quaternion AxisAngleToQuaternion(double ax, double ay, double az, double angleDe
     return Quaternion{ax * s, ay * s, az * s, std::cos(half)};
 }
 
-WebCore::TransformOperationRef BlendDifferentAxes(
+WebCore::RotateTransformOperation* BlendDifferentAxes(
     double fx, double fy, double fz, double fromAngle,
     double tx, double ty, double tz, double toAngle,
     double progress, WebCore::TransformOperation::Type outputType) {
@@ -180,12 +184,12 @@ WebCore::TransformOperationRef BlendDifferentAxes(
 struct RotateVtable {
     void (APS5_VABI* completeDestructor)(WebCore::RotateTransformOperation*);
     void (APS5_VABI* deletingDestructor)(WebCore::RotateTransformOperation*);
-    WebCore::TransformOperationRef (APS5_VABI* clone)(const WebCore::RotateTransformOperation*);
-    WebCore::TransformOperationRef (APS5_VABI* selfOrCopyWithResolvedCalculatedValues)(WebCore::RotateTransformOperation*, const WebCore::FloatSize&);
+    WebCore::TransformOperation** (APS5_VABI* clone)(WebCore::TransformOperation**, const WebCore::RotateTransformOperation*);
+    WebCore::TransformOperation** (APS5_VABI* selfOrCopyWithResolvedCalculatedValues)(WebCore::TransformOperation**, WebCore::RotateTransformOperation*, const WebCore::FloatSize&);
     bool (APS5_VABI* equal)(const WebCore::RotateTransformOperation*, const WebCore::TransformOperation&);
     bool (APS5_VABI* isIdentity)(const WebCore::RotateTransformOperation*);
     bool (APS5_VABI* apply)(const WebCore::RotateTransformOperation*, WebCore::TransformationMatrix&, const WebCore::FloatSize&);
-    WebCore::TransformOperationRef (APS5_VABI* blend)(WebCore::RotateTransformOperation*, const WebCore::TransformOperation*, double, bool);
+    WebCore::TransformOperation** (APS5_VABI* blend)(WebCore::TransformOperation**, WebCore::RotateTransformOperation*, const WebCore::TransformOperation*, double, bool);
     WebCore::TransformOperation::Type (APS5_VABI* primitiveType)(const WebCore::RotateTransformOperation*);
     bool (APS5_VABI* isAffectedByTransformOrigin)(const WebCore::RotateTransformOperation*);
     bool (APS5_VABI* isRepresentableIn2D)(const WebCore::RotateTransformOperation*);
@@ -221,14 +225,16 @@ const RotateVtableStorage RotateVtableInstance = {
 
 extern "C" {
 
-WebCore::TransformOperationRef APS5_VABI _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(
-    double angle, WebCore::TransformOperation::Type type) {
-    return Create(0.0, 0.0, 1.0, angle, type);
+WebCore::RotateTransformOperation** APS5_VABI _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(
+    WebCore::RotateTransformOperation** result, double angle, WebCore::TransformOperation::Type type) {
+    RequireWritableGuestValue(result, __func__);
+    return PublishOwnedGuestResult(result, Create(0.0, 0.0, 1.0, angle, type), __func__);
 }
 
-WebCore::TransformOperationRef APS5_VABI _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(
-    double x, double y, double z, double angle, WebCore::TransformOperation::Type type) {
-    return Create(x, y, z, angle, type);
+WebCore::RotateTransformOperation** APS5_VABI _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(
+    WebCore::RotateTransformOperation** result, double x, double y, double z, double angle, WebCore::TransformOperation::Type type) {
+    RequireWritableGuestValue(result, __func__);
+    return PublishOwnedGuestResult(result, Create(x, y, z, angle, type), __func__);
 }
 
 void APS5_VABI _ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE(
@@ -323,10 +329,11 @@ bool APS5_VABI _ZNK7WebCore24RotateTransformOperation5applyERNS_20Transformation
     return false;
 }
 
-WebCore::TransformOperationRef APS5_VABI _ZNK7WebCore24RotateTransformOperation5cloneEv(
-    const WebCore::RotateTransformOperation* self) {
+WebCore::TransformOperation** APS5_VABI _ZNK7WebCore24RotateTransformOperation5cloneEv(
+    WebCore::TransformOperation** result, const WebCore::RotateTransformOperation* self) {
+    RequireWritableGuestValue(result, __func__);
     const auto local = ReadGuestValue(self, __func__);
-    return Create(local.m_x, local.m_y, local.m_z, local.m_angle, local.m_type);
+    return PublishOwnedGuestResult(result, Create(local.m_x, local.m_y, local.m_z, local.m_angle, local.m_type), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore24RotateTransformOperationeqERKNS_18TransformOperationE(
@@ -341,11 +348,15 @@ bool APS5_VABI _ZNK7WebCore24RotateTransformOperationeqERKNS_18TransformOperatio
         && local.m_angle == otherRotate.m_angle;
 }
 
-WebCore::TransformOperationRef APS5_VABI _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(
-    WebCore::RotateTransformOperation* self, const WebCore::TransformOperation* from, double progress, bool blendToIdentity) {
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore24RotateTransformOperation5blendEPKNS_18TransformOperationEdb(
+    WebCore::TransformOperation** result, WebCore::RotateTransformOperation* self, const WebCore::TransformOperation* from, double progress, bool blendToIdentity) {
+    RequireWritableGuestValue(result, __func__);
     const auto local = ReadGuestValue(self, __func__);
     if (blendToIdentity) {
-        return Create(local.m_x, local.m_y, local.m_z, local.m_angle - local.m_angle * progress, local.m_type);
+        return PublishOwnedGuestResult(
+            result,
+            Create(local.m_x, local.m_y, local.m_z, local.m_angle - local.m_angle * progress, local.m_type),
+            __func__);
     }
     std::optional<WebCore::TransformOperation> fromBase;
     std::optional<WebCore::RotateTransformOperation> fromRotate;
@@ -358,26 +369,38 @@ WebCore::TransformOperationRef APS5_VABI _ZN7WebCore24RotateTransformOperation5b
     const auto outputType = SharedPrimitiveType(local, fromBase ? &*fromBase : nullptr, fromRotate ? &*fromRotate : nullptr);
     if (!outputType) {
         IncrementGuestRefCount(self, __func__);
-        return WebCore::TransformOperationRef{self};
+        return PublishGuestResultPtr<WebCore::TransformOperation>(result, self, __func__);
     }
     if (!fromRotate) {
-        return Create(local.m_x, local.m_y, local.m_z, local.m_angle * progress, *outputType);
+        return PublishOwnedGuestResult(
+            result,
+            Create(local.m_x, local.m_y, local.m_z, local.m_angle * progress, *outputType),
+            __func__);
     }
     if (*outputType == WebCore::TransformOperation::Type::Rotate) {
         const double fromAngle = SignedZAngle(*fromRotate);
         const double toAngle = SignedZAngle(local);
-        return Create(0.0, 0.0, 1.0, BlendDouble(fromAngle, toAngle, progress), *outputType);
+        return PublishOwnedGuestResult(
+            result,
+            Create(0.0, 0.0, 1.0, BlendDouble(fromAngle, toAngle, progress), *outputType),
+            __func__);
     }
     const auto fromAxis = NormalizeAxis(fromRotate->m_x, fromRotate->m_y, fromRotate->m_z);
     const auto toAxis = NormalizeAxis(local.m_x, local.m_y, local.m_z);
     if (!fromAxis && !toAxis) {
-        return Create(0.0, 0.0, 1.0, 0.0, *outputType);
+        return PublishOwnedGuestResult(result, Create(0.0, 0.0, 1.0, 0.0, *outputType), __func__);
     }
     if (!fromAxis) {
-        return Create(local.m_x, local.m_y, local.m_z, BlendDouble(0.0, local.m_angle, progress), *outputType);
+        return PublishOwnedGuestResult(
+            result,
+            Create(local.m_x, local.m_y, local.m_z, BlendDouble(0.0, local.m_angle, progress), *outputType),
+            __func__);
     }
     if (!toAxis) {
-        return Create(fromRotate->m_x, fromRotate->m_y, fromRotate->m_z, BlendDouble(fromRotate->m_angle, 0.0, progress), *outputType);
+        return PublishOwnedGuestResult(
+            result,
+            Create(fromRotate->m_x, fromRotate->m_y, fromRotate->m_z, BlendDouble(fromRotate->m_angle, 0.0, progress), *outputType),
+            __func__);
     }
     const double cx = fromAxis->y * toAxis->z - fromAxis->z * toAxis->y;
     const double cy = fromAxis->z * toAxis->x - fromAxis->x * toAxis->z;
@@ -385,12 +408,18 @@ WebCore::TransformOperationRef APS5_VABI _ZN7WebCore24RotateTransformOperation5b
     if (cx == 0.0 && cy == 0.0 && cz == 0.0) {
         const double dot = fromAxis->x * toAxis->x + fromAxis->y * toAxis->y + fromAxis->z * toAxis->z;
         const double fromAngle = dot < 0.0 ? -fromRotate->m_angle : fromRotate->m_angle;
-        return Create(local.m_x, local.m_y, local.m_z, BlendDouble(fromAngle, local.m_angle, progress), *outputType);
+        return PublishOwnedGuestResult(
+            result,
+            Create(local.m_x, local.m_y, local.m_z, BlendDouble(fromAngle, local.m_angle, progress), *outputType),
+            __func__);
     }
-    return BlendDifferentAxes(
-        fromAxis->x, fromAxis->y, fromAxis->z, fromRotate->m_angle,
-        toAxis->x, toAxis->y, toAxis->z, local.m_angle,
-        progress, *outputType);
+    return PublishOwnedGuestResult(
+        result,
+        BlendDifferentAxes(
+            fromAxis->x, fromAxis->y, fromAxis->z, fromRotate->m_angle,
+            toAxis->x, toAxis->y, toAxis->z, local.m_angle,
+            progress, *outputType),
+        __func__);
 }
 
 }
