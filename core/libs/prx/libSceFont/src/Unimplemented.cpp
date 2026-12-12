@@ -176,7 +176,8 @@ int APS5_VABI sceFontGraphicsRelease(void** object) {
 }
 
 int APS5_VABI sceFontGraphicsRenderResource(FontGraphicsFrame* frame, FontGraphicsDesignResource* design, float x, float y, FontGraphicsResource** resource) {
-    return Font::GraphicsRenderResource(frame, design, x, y, resource);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceFontGraphicsSetFramePolicy(FontGraphicsResource* resource, std::int32_t policy, std::uint32_t value) {

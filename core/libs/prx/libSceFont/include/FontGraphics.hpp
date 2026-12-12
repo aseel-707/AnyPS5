@@ -39,7 +39,6 @@ int GraphicsEndFrame(FontGraphicsFrame* frame);
 int GraphicsDrawingCancel(FontGraphicsFrame** frame);
 int GraphicsDrawingFinish(FontGraphicsFrame** frame, FontGraphicsDevice* device);
 int GraphicsExchangeResource(FontGraphicsResource* resource, FontGraphicsDesignResource* replacement, FontGraphicsDesignResource** previous);
-int GraphicsRenderResource(FontGraphicsFrame* frame, FontGraphicsDesignResource* design, float x, float y, FontGraphicsResource** resource);
 int GraphicsSetFramePolicy(FontGraphicsResource* resource, std::int32_t policy, std::uint32_t value);
 int GraphicsSetupClipping(FontGraphicsResource* resource, const FontGraphicsRegion* region);
 int GraphicsSetupColorRates(FontGraphicsResource* resource, float red, float green, float blue, float alpha);

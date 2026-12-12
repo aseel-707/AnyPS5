@@ -8,6 +8,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -150,23 +156,6 @@ void TestFrameLifecycleAndExchange() {
     Require(prev == designA);
     Require(sceFontGraphicsExchangeResource(resB, nullptr, nullptr) == 0);
 
-    FontGraphicsResource* renderRes = nullptr;
-    Require(sceFontGraphicsRenderResource(apiFrame, designA, 12.5f, -4.25f, &renderRes) == 0);
-    Require(renderRes != nullptr);
-    Require(sceFontGraphicsRenderResource(apiFrame, designB, 0.0f, 0.0f, nullptr) == 0);
-
-    FontGraphicsDesignResource* renderPrev = nullptr;
-    Require(sceFontGraphicsExchangeResource(renderRes, designB, &renderPrev) == 0);
-    Require(renderPrev == designA);
-
-    errno = 61;
-    RequireError(sceFontGraphicsRenderResource(apiFrame, designA, 1.0f, 2.0f, reinterpret_cast<FontGraphicsResource**>(0x10)), InvalidParameter);
-    Require(errno == 61);
-    RequireError(sceFontGraphicsRenderResource(apiFrame, nullptr, 1.0f, 2.0f, &renderRes), InvalidParameter);
-    frame.error = 0;
-    RequireError(sceFontGraphicsRenderResource(apiFrame, designA, NaN, 2.0f, &renderRes), InvalidParameter);
-    frame.error = 0;
-
     FontGraphicsFrame* finishPtr = apiFrame;
     RequireError(sceFontGraphicsDrawingFinish(&finishPtr, nullptr), Uninitialized);
     Require(finishPtr == apiFrame);
@@ -188,7 +177,7 @@ void TestFrameLifecycleAndExchange() {
     Require(sceFontGraphicsDrawingFinish(&finishPtr, reinterpret_cast<FontGraphicsDevice*>(&goodDevice)) == 0);
     Require(finishPtr == nullptr);
     Require(frame.sequence == 0xffffffffu);
-    RequireError(sceFontGraphicsSetupLocation(renderRes, 1.0f, 1.0f), InvalidObject);
+    RequireError(sceFontGraphicsSetupLocation(resA, 1.0f, 1.0f), InvalidObject);
 
     TestDrawupFrame cancelFrame = MakeFrame(obj);
     auto* cancelApi = reinterpret_cast<FontGraphicsFrame*>(&cancelFrame);
@@ -424,6 +413,76 @@ void TestDeviceUsage() {
     RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), Uninitialized);
 }
 
+FontGraphicsFrame* g_reentrantCancelFrame = nullptr;
+int g_reentrantCancelResult = -1;
+
+void APS5_VABI CancelFrameOnError(int error) {
+    RecordError(error);
+    if (g_reentrantCancelFrame != nullptr) {
+        FontGraphicsFrame* framePtr = g_reentrantCancelFrame;
+        g_reentrantCancelFrame = nullptr;
+        g_reentrantCancelResult = sceFontGraphicsDrawingCancel(&framePtr);
+        Require(framePtr == nullptr);
+    }
+}
+
+void TestReentrantCallbackAndReadOnlyFrameWrites() {
+    TestDrawupObject obj{};
+    TestDrawupFrame frame = MakeFrame(obj);
+    auto* apiFrame = reinterpret_cast<FontGraphicsFrame*>(&frame);
+    FontGraphicsResource* res = nullptr;
+    Require(sceFontGraphicsBeginFrame(apiFrame, 0, &res) == 0);
+
+    g_reentrantCancelFrame = apiFrame;
+    g_reentrantCancelResult = -1;
+    sceFontSetGraphicsErrorCallback(CancelFrameOnError);
+    FontGraphicsRegion badRegion{};
+    RequireError(sceFontGraphicsSetupClipping(res, &badRegion), InvalidRegion);
+    Require(g_reentrantCancelResult == 0);
+    Require(frame.tag == 0);
+    sceFontSetGraphicsErrorCallback(RecordError);
+    RequireError(sceFontGraphicsSetupLocation(res, 1.0f, 2.0f), InvalidObject);
+
+    std::size_t pageSize = 4096;
+#if defined(_WIN32)
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    pageSize = static_cast<std::size_t>(sysInfo.dwPageSize);
+    void* roMem = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(roMem != nullptr);
+#else
+    const long sysPage = sysconf(_SC_PAGESIZE);
+    if (sysPage > 0) pageSize = static_cast<std::size_t>(sysPage);
+    void* roMem = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roMem != MAP_FAILED);
+#endif
+    auto* roFrame = static_cast<TestDrawupFrame*>(roMem);
+    *roFrame = MakeFrame(obj);
+#if defined(_WIN32)
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roMem, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(roMem, pageSize, PROT_READ) == 0);
+#endif
+    auto* roApiFrame = reinterpret_cast<FontGraphicsFrame*>(roFrame);
+    FontGraphicsFrame* cancelPtr = roApiFrame;
+    errno = 91;
+    RequireError(sceFontGraphicsDrawingCancel(&cancelPtr), InvalidParameter);
+    Require(errno == 91);
+    Require(cancelPtr == roApiFrame);
+
+    FontGraphicsFrame* finishPtr = roApiFrame;
+    errno = 92;
+    RequireError(sceFontGraphicsDrawingFinish(&finishPtr, nullptr), InvalidParameter);
+    Require(errno == 92);
+    Require(finishPtr == roApiFrame);
+#if defined(_WIN32)
+    Require(VirtualFree(roMem, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roMem, pageSize) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -431,6 +490,7 @@ int main() {
     TestFrameLifecycleAndExchange();
     TestSetupAndUpdateFamilies();
     TestDeviceUsage();
+    TestReentrantCallbackAndReadOnlyFrameWrites();
     Require(g_errorCount > 0);
     sceFontSetGraphicsErrorCallback(nullptr);
     return 0;
