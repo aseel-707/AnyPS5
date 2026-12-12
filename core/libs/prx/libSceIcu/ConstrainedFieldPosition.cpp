@@ -6,9 +6,11 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <new>
-#include <unordered_set>
+#include <unordered_map>
+#include <utility>
 
 namespace {
 
@@ -26,15 +28,17 @@ struct Position {
     std::int32_t category = CategoryUndefined;
     Icu::ConstrainedFieldConstraint constraint = Icu::ConstrainedFieldConstraint::None;
     std::int64_t context = 0;
+    std::mutex mutex;
 };
 
 std::mutex g_positionsMutex;
-std::unordered_set<const Position*> g_openPositions;
+std::unordered_map<const Position*, std::shared_ptr<Position>> g_openPositions;
 
-bool IsRegisteredPosition(const Position* position) {
-    if (!position) return false;
+std::shared_ptr<Position> AcquirePosition(const Position* position) {
+    if (!position) return nullptr;
     std::lock_guard lock(g_positionsMutex);
-    return g_openPositions.contains(position);
+    const auto it = g_openPositions.find(position);
+    return it == g_openPositions.end() ? nullptr : it->second;
 }
 
 template <typename T>
@@ -58,7 +62,7 @@ bool GuestWritable(void* destination, std::size_t bytes) {
     return writable;
 }
 
-Position* Validate(const UConstrainedFieldPosition* handle, std::int32_t* error, const char* caller) {
+std::shared_ptr<Position> Validate(const UConstrainedFieldPosition* handle, std::int32_t* error, const char* caller) {
     if (!error) APS5_INVALID_ARG_EX;
     std::int32_t currentError = 0;
     if (!GuestCopyIn(currentError, error)) GuestFault_nid_no_patch(caller);
@@ -69,8 +73,9 @@ Position* Validate(const UConstrainedFieldPosition* handle, std::int32_t* error,
     }
     std::int32_t magic = 0;
     if (!GuestCopyIn(magic, handle)) GuestFault_nid_no_patch(caller);
-    auto* position = reinterpret_cast<Position*>(const_cast<UConstrainedFieldPosition*>(handle));
-    if (magic != Magic || !IsRegisteredPosition(position)) {
+    const auto* raw = reinterpret_cast<const Position*>(handle);
+    auto position = AcquirePosition(raw);
+    if (magic != Magic || !position) {
         if (!GuestCopyOut(error, InvalidFormatError)) GuestFault_nid_no_patch(caller);
         return nullptr;
     }
@@ -81,31 +86,33 @@ Position* Validate(const UConstrainedFieldPosition* handle, std::int32_t* error,
 
 namespace Icu {
 
-bool ReadConstrainedFieldPosition(const UConstrainedFieldPosition* handle, ConstrainedFieldPositionState& out) {
+bool AcquireConstrainedFieldPosition(UConstrainedFieldPosition* handle, ConstrainedFieldPositionHandle& out,
+                                     ConstrainedFieldPositionState& state) {
     if (!handle) return false;
-    const auto* position = reinterpret_cast<const Position*>(handle);
-    std::lock_guard lock(g_positionsMutex);
-    if (!g_openPositions.contains(position) || position->magic != Magic) return false;
-    out.category = position->category;
-    out.field = position->field;
-    out.start = position->start;
-    out.limit = position->limit;
-    out.context = position->context;
-    out.constraint = position->constraint;
+    auto slot = AcquirePosition(reinterpret_cast<const Position*>(handle));
+    if (!slot) return false;
+    std::unique_lock<std::mutex> slotLock(slot->mutex);
+    if (slot->magic != Magic) return false;
+    state.category = slot->category;
+    state.field = slot->field;
+    state.start = slot->start;
+    state.limit = slot->limit;
+    state.context = slot->context;
+    state.constraint = slot->constraint;
+    out.owner = slot;
+    out.lock = std::move(slotLock);
+    out.slot = slot.get();
     return true;
 }
 
-bool WriteConstrainedFieldPosition(UConstrainedFieldPosition* handle, const ConstrainedFieldPositionState& in) {
-    if (!handle) return false;
-    auto* position = reinterpret_cast<Position*>(handle);
-    std::lock_guard lock(g_positionsMutex);
-    if (!g_openPositions.contains(position) || position->magic != Magic) return false;
-    position->category = in.category;
-    position->field = in.field;
-    position->start = in.start;
-    position->limit = in.limit;
-    position->context = in.context;
-    return true;
+void CommitConstrainedFieldPosition(ConstrainedFieldPositionHandle& handle, const ConstrainedFieldPositionState& state) {
+    if (!handle.slot) return;
+    auto* position = static_cast<Position*>(handle.slot);
+    position->category = state.category;
+    position->field = state.field;
+    position->start = state.start;
+    position->limit = state.limit;
+    position->context = state.context;
 }
 
 }
@@ -113,68 +120,84 @@ bool WriteConstrainedFieldPosition(UConstrainedFieldPosition* handle, const Cons
 extern "C" {
 
 UConstrainedFieldPosition* APS5_VABI ucfpos_open_nid_postfix(std::int32_t* error) {
-    auto* position = new (std::nothrow) Position();
-    if (!position) {
+    std::shared_ptr<Position> position;
+    try {
+        position = std::make_shared<Position>();
+    } catch (const std::bad_alloc&) {
         if (!error) APS5_INVALID_ARG_EX;
         if (!GuestCopyOut(error, MemoryAllocationError)) {
             GuestFault_nid_no_patch(__func__);
         }
         return nullptr;
     }
+    auto* raw = position.get();
     {
         std::lock_guard lock(g_positionsMutex);
-        g_openPositions.insert(position);
+        g_openPositions.emplace(raw, std::move(position));
     }
-    return reinterpret_cast<UConstrainedFieldPosition*>(position);
+    return reinterpret_cast<UConstrainedFieldPosition*>(raw);
 }
 
 void APS5_VABI ucfpos_close_nid_postfix(UConstrainedFieldPosition* handle) {
     std::int32_t error = 0;
-    auto* position = Validate(handle, &error, __func__);
+    auto position = Validate(handle, &error, __func__);
     if (!position) return;
     {
         std::lock_guard lock(g_positionsMutex);
-        if (g_openPositions.erase(position) == 0) return;
+        if (g_openPositions.erase(position.get()) == 0) return;
     }
+    std::lock_guard slotLock(position->mutex);
     position->magic = 0;
-    delete position;
 }
 
 void APS5_VABI ucfpos_constrainCategory_nid_postfix(UConstrainedFieldPosition* handle, std::int32_t category, std::int32_t* error) {
-    auto* position = Validate(handle, error, __func__);
+    auto position = Validate(handle, error, __func__);
     if (!position) return;
+    std::lock_guard slotLock(position->mutex);
     position->constraint = Icu::ConstrainedFieldConstraint::Category;
     position->category = category;
 }
 
 void APS5_VABI ucfpos_constrainField_nid_postfix(UConstrainedFieldPosition* handle, std::int32_t category, std::int32_t field, std::int32_t* error) {
-    auto* position = Validate(handle, error, __func__);
+    auto position = Validate(handle, error, __func__);
     if (!position) return;
+    std::lock_guard slotLock(position->mutex);
     position->constraint = Icu::ConstrainedFieldConstraint::Field;
     position->category = category;
     position->field = field;
 }
 
 std::int32_t APS5_VABI ucfpos_getCategory_nid_postfix(const UConstrainedFieldPosition* handle, std::int32_t* error) {
-    const auto* position = Validate(handle, error, __func__);
-    return position ? position->category : CategoryUndefined;
+    auto position = Validate(handle, error, __func__);
+    if (!position) return CategoryUndefined;
+    std::lock_guard slotLock(position->mutex);
+    return position->category;
 }
 
 std::int32_t APS5_VABI ucfpos_getField_nid_postfix(const UConstrainedFieldPosition* handle, std::int32_t* error) {
-    const auto* position = Validate(handle, error, __func__);
-    return position ? position->field : 0;
+    auto position = Validate(handle, error, __func__);
+    if (!position) return 0;
+    std::lock_guard slotLock(position->mutex);
+    return position->field;
 }
 
 void APS5_VABI ucfpos_getIndexes_nid_postfix(const UConstrainedFieldPosition* handle, std::int32_t* start, std::int32_t* limit, std::int32_t* error) {
-    const auto* position = Validate(handle, error, __func__);
+    auto position = Validate(handle, error, __func__);
     if (!position) return;
     if (!start || !limit) APS5_INVALID_ARG_EX;
     if (!GuestWritable(start, sizeof(*start)) ||
         !GuestWritable(limit, sizeof(*limit))) {
         GuestFault_nid_no_patch(__func__);
     }
-    if (!GuestCopyOut(start, position->start) ||
-        !GuestCopyOut(limit, position->limit)) {
+    std::int32_t startValue = 0;
+    std::int32_t limitValue = 0;
+    {
+        std::lock_guard slotLock(position->mutex);
+        startValue = position->start;
+        limitValue = position->limit;
+    }
+    if (!GuestCopyOut(start, startValue) ||
+        !GuestCopyOut(limit, limitValue)) {
         GuestFault_nid_no_patch(__func__);
     }
 }

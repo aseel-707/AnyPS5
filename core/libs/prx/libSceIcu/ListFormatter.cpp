@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/FormattedValueInternal.hpp"
 #include "prx/libSceIcu/ListFormatterBackend.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
@@ -7,52 +8,84 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
 
+struct RawFormatterDeleter {
+    void operator()(void* ptr) const {
+        if (ptr) Icu::ListFormatterBackend::Close(ptr);
+    }
+};
+
+struct RawResultDeleter {
+    void operator()(void* ptr) const {
+        if (ptr) Icu::ListFormatterBackend::CloseResult(ptr);
+    }
+};
+
+struct FormatterSlot {
+    void* handle;
+    std::mutex mutex;
+    explicit FormatterSlot(void* fmt) : handle(fmt) {}
+    ~FormatterSlot() {
+        if (handle) Icu::ListFormatterBackend::Close(handle);
+    }
+};
+
+struct ResultSlot {
+    void* handle;
+    const void* valueHandle = nullptr;
+    std::mutex mutex;
+    explicit ResultSlot(void* res) : handle(res) {}
+    ~ResultSlot() {
+        if (valueHandle) Icu::UnregisterFormattedValue(valueHandle);
+        if (handle) Icu::ListFormatterBackend::CloseResult(handle);
+    }
+};
+
 std::mutex g_listFormattersMutex;
-std::unordered_set<const void*> g_openListFormatters;
-std::unordered_set<const void*> g_openFormattedLists;
+std::unordered_map<const void*, std::shared_ptr<FormatterSlot>> g_openListFormatters;
+std::unordered_map<const void*, std::shared_ptr<ResultSlot>> g_openFormattedLists;
 
-void RegisterFormatter(const void* formatter) {
-    if (!formatter) return;
+std::shared_ptr<FormatterSlot> AcquireFormatter(const void* formatter) {
+    if (!formatter) return nullptr;
     std::lock_guard lock(g_listFormattersMutex);
-    g_openListFormatters.insert(formatter);
+    const auto it = g_openListFormatters.find(formatter);
+    return it == g_openListFormatters.end() ? nullptr : it->second;
 }
 
-bool IsRegisteredFormatter(const void* formatter) {
-    if (!formatter) return false;
+std::shared_ptr<FormatterSlot> UnregisterFormatter(const void* formatter) {
+    if (!formatter) return nullptr;
     std::lock_guard lock(g_listFormattersMutex);
-    return g_openListFormatters.contains(formatter);
+    const auto it = g_openListFormatters.find(formatter);
+    if (it == g_openListFormatters.end()) return nullptr;
+    auto slot = std::move(it->second);
+    g_openListFormatters.erase(it);
+    return slot;
 }
 
-bool UnregisterFormatter(const void* formatter) {
-    if (!formatter) return false;
+std::shared_ptr<ResultSlot> AcquireResult(const void* result) {
+    if (!result) return nullptr;
     std::lock_guard lock(g_listFormattersMutex);
-    return g_openListFormatters.erase(formatter) > 0;
+    const auto it = g_openFormattedLists.find(result);
+    return it == g_openFormattedLists.end() ? nullptr : it->second;
 }
 
-void RegisterResult(const void* result) {
-    if (!result) return;
+std::shared_ptr<ResultSlot> UnregisterResult(const void* result) {
+    if (!result) return nullptr;
     std::lock_guard lock(g_listFormattersMutex);
-    g_openFormattedLists.insert(result);
-}
-
-bool IsRegisteredResult(const void* result) {
-    if (!result) return false;
-    std::lock_guard lock(g_listFormattersMutex);
-    return g_openFormattedLists.contains(result);
-}
-
-bool UnregisterResult(const void* result) {
-    if (!result) return false;
-    std::lock_guard lock(g_listFormattersMutex);
-    return g_openFormattedLists.erase(result) > 0;
+    const auto it = g_openFormattedLists.find(result);
+    if (it == g_openFormattedLists.end()) return nullptr;
+    auto slot = std::move(it->second);
+    g_openFormattedLists.erase(it);
+    return slot;
 }
 
 std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
@@ -157,14 +190,19 @@ extern "C" {
 
 void APS5_VABI ulistfmt_close_nid_postfix(UListFormatter* listfmt) {
     if (!listfmt) return;
-    if (!UnregisterFormatter(listfmt)) NotImplemented_nid_no_patch(__func__);
-    Icu::ListFormatterBackend::Close(listfmt);
+    auto slot = UnregisterFormatter(listfmt);
+    if (!slot) NotImplemented_nid_no_patch(__func__);
 }
 
 void APS5_VABI ulistfmt_closeResult_nid_postfix(UFormattedList* result) {
     if (!result) return;
-    if (!UnregisterResult(result)) NotImplemented_nid_no_patch(__func__);
-    Icu::ListFormatterBackend::CloseResult(result);
+    auto slot = UnregisterResult(result);
+    if (!slot) NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(slot->mutex);
+    if (slot->valueHandle) {
+        Icu::UnregisterFormattedValue(slot->valueHandle);
+        slot->valueHandle = nullptr;
+    }
 }
 
 std::int32_t APS5_VABI ulistfmt_format_nid_postfix(const UListFormatter* listfmt, const char16_t* const strings[],
@@ -181,14 +219,19 @@ std::int32_t APS5_VABI ulistfmt_format_nid_postfix(const UListFormatter* listfmt
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return -1;
     }
-    if (!listfmt || !IsRegisteredFormatter(listfmt)) throw std::invalid_argument("ulistfmt_format: invalid formatter");
+    auto formatterSlot = AcquireFormatter(listfmt);
+    if (!formatterSlot) throw std::invalid_argument("ulistfmt_format: invalid formatter");
     const HostStrings host = ReadGuestStrings(strings, stringLengths, stringCount, __func__);
-    std::vector<char16_t> buffer(resultCapacity > 0 ? static_cast<std::size_t>(resultCapacity) : 0u);
+    std::vector<char16_t> buffer(resultCapacity > 0 ? static_cast<std::size_t>(resultCapacity) : 0u, 0);
     auto local = incoming;
-    const std::int32_t length = Icu::ListFormatterBackend::Format(
-        listfmt, host.pointers.empty() ? nullptr : host.pointers.data(),
-        host.lengths.empty() ? nullptr : host.lengths.data(), stringCount,
-        resultCapacity > 0 ? buffer.data() : nullptr, resultCapacity, &local);
+    std::int32_t length = 0;
+    {
+        std::lock_guard lock(formatterSlot->mutex);
+        length = Icu::ListFormatterBackend::Format(
+            formatterSlot->handle, host.pointers.empty() ? nullptr : host.pointers.data(),
+            host.lengths.empty() ? nullptr : host.lengths.data(), stringCount,
+            resultCapacity > 0 ? buffer.data() : nullptr, resultCapacity, &local);
+    }
     if (resultCapacity > 0 && local <= 0 && length >= 0 && length <= resultCapacity) {
         const std::size_t count = static_cast<std::size_t>(length) + (length < resultCapacity ? 1u : 0u);
         const int savedErrno = errno;
@@ -213,14 +256,19 @@ void APS5_VABI ulistfmt_formatStringsToResult_nid_postfix(const UListFormatter* 
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return;
     }
-    if (!listfmt || !IsRegisteredFormatter(listfmt) || !IsRegisteredResult(uresult)) {
+    auto formatterSlot = AcquireFormatter(listfmt);
+    auto resultSlot = AcquireResult(uresult);
+    if (!formatterSlot || !resultSlot) {
         throw std::invalid_argument("ulistfmt_formatStringsToResult: invalid handle");
     }
     const HostStrings host = ReadGuestStrings(strings, stringLengths, stringCount, __func__);
     auto local = incoming;
-    Icu::ListFormatterBackend::FormatStringsToResult(
-        listfmt, host.pointers.empty() ? nullptr : host.pointers.data(),
-        host.lengths.empty() ? nullptr : host.lengths.data(), stringCount, uresult, &local);
+    {
+        std::scoped_lock lock(formatterSlot->mutex, resultSlot->mutex);
+        Icu::ListFormatterBackend::FormatStringsToResult(
+            formatterSlot->handle, host.pointers.empty() ? nullptr : host.pointers.data(),
+            host.lengths.empty() ? nullptr : host.lengths.data(), stringCount, resultSlot->handle, &local);
+    }
     WriteStatus(status, incoming, local, __func__);
 }
 
@@ -231,20 +279,45 @@ UListFormatter* APS5_VABI ulistfmt_openForType_nid_postfix(const char* locale, U
     std::string hostLocale;
     const char* localePtr = locale ? (hostLocale = ReadGuestCString(locale, __func__), hostLocale.c_str()) : uloc_getDefault();
     auto local = incoming;
-    void* formatter = Icu::ListFormatterBackend::OpenForType(localePtr, type, width, &local);
-    WriteStatus(status, incoming, local, __func__);
-    if (local <= 0 && formatter) RegisterFormatter(formatter);
-    return static_cast<UListFormatter*>(formatter);
+    std::unique_ptr<void, RawFormatterDeleter> guard(
+        Icu::ListFormatterBackend::OpenForType(localePtr, type, width, &local));
+    void* raw = guard.get();
+    std::shared_ptr<FormatterSlot> slot;
+    if (raw && local <= 0) {
+        slot = std::make_shared<FormatterSlot>(raw);
+        guard.release();
+        std::lock_guard lock(g_listFormattersMutex);
+        g_openListFormatters.emplace(raw, slot);
+    }
+    try {
+        WriteStatus(status, incoming, local, __func__);
+    } catch (...) {
+        if (slot) UnregisterFormatter(raw);
+        throw;
+    }
+    return local > 0 ? nullptr : static_cast<UListFormatter*>(raw);
 }
 
 UFormattedList* APS5_VABI ulistfmt_openResult_nid_postfix(std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
     auto local = incoming;
-    void* result = Icu::ListFormatterBackend::OpenResult(&local);
-    WriteStatus(status, incoming, local, __func__);
-    if (local <= 0 && result) RegisterResult(result);
-    return static_cast<UFormattedList*>(result);
+    std::unique_ptr<void, RawResultDeleter> guard(Icu::ListFormatterBackend::OpenResult(&local));
+    void* raw = guard.get();
+    std::shared_ptr<ResultSlot> slot;
+    if (raw && local <= 0) {
+        slot = std::make_shared<ResultSlot>(raw);
+        guard.release();
+        std::lock_guard lock(g_listFormattersMutex);
+        g_openFormattedLists.emplace(raw, slot);
+    }
+    try {
+        WriteStatus(status, incoming, local, __func__);
+    } catch (...) {
+        if (slot) UnregisterResult(raw);
+        throw;
+    }
+    return local > 0 ? nullptr : static_cast<UFormattedList*>(raw);
 }
 
 const UFormattedValue* APS5_VABI ulistfmt_resultAsValue_nid_postfix(const UFormattedList* result, std::int32_t* status) {
@@ -254,11 +327,20 @@ const UFormattedValue* APS5_VABI ulistfmt_resultAsValue_nid_postfix(const UForma
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return nullptr;
     }
-    if (!IsRegisteredResult(result)) throw std::invalid_argument("ulistfmt_resultAsValue: invalid result");
+    auto slot = AcquireResult(result);
+    if (!slot) throw std::invalid_argument("ulistfmt_resultAsValue: invalid result");
     auto local = incoming;
-    const void* value = Icu::ListFormatterBackend::ResultAsValue(result, &local);
+    const void* value = nullptr;
+    {
+        std::lock_guard lock(slot->mutex);
+        value = Icu::ListFormatterBackend::ResultAsValue(slot->handle, &local);
+        if (value && local <= 0) {
+            slot->valueHandle = value;
+            Icu::RegisterFormattedValue(value, slot, &slot->mutex);
+        }
+    }
     WriteStatus(status, incoming, local, __func__);
-    return static_cast<const UFormattedValue*>(value);
+    return local > 0 ? nullptr : static_cast<const UFormattedValue*>(value);
 }
 
 }

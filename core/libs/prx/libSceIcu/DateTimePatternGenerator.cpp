@@ -25,6 +25,12 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
+struct RawGeneratorDeleter {
+    void operator()(void* ptr) const {
+        if (ptr) Icu::DateTimePatternGeneratorBackend::Close(ptr);
+    }
+};
+
 struct GeneratorSlot {
     void* handle;
     std::mutex mutex;
@@ -101,9 +107,9 @@ std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, c
 void CopyOutputToGuest(char16_t* destination, std::int32_t capacity, const char16_t* hostBuffer,
                        std::int32_t length, std::int32_t outgoingStatus, const char* caller) {
     if (!destination || capacity <= 0) return;
-    if (outgoingStatus > 0 && outgoingStatus != BufferOverflowError) return;
+    if (outgoingStatus > 0) return;
     std::int32_t toCopy = 0;
-    if (outgoingStatus == BufferOverflowError || outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
+    if (outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
         toCopy = capacity;
     } else if (length >= 0) {
         toCopy = length + 1;
@@ -119,26 +125,36 @@ void CopyOutputToGuest(char16_t* destination, std::int32_t capacity, const char1
 template <typename Fn>
 std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std::int32_t* status,
                                std::int32_t incoming, const char* caller, Fn&& fn) {
-    if (destination && capacity > 0) {
-        const auto units = static_cast<std::size_t>(capacity);
-        if (units > MaxGuestU16Units) GuestFault_nid_no_patch(caller);
-        ErrnoGuard guard;
-        if (!GuestWritable_nid_no_patch(destination, units * sizeof(char16_t))) GuestFault_nid_no_patch(caller);
+    if (!destination) {
+        auto local = incoming;
+        const std::int32_t length = fn(nullptr, 0, &local);
+        WriteStatus(status, incoming, local, caller);
+        return length;
     }
-    char16_t stackBuffer[StackBufferCapacity];
-    std::vector<char16_t> heapBuffer;
-    char16_t* hostBuffer = nullptr;
-    if (destination && capacity > 0) {
-        if (capacity <= StackBufferCapacity) {
-            hostBuffer = stackBuffer;
-        } else {
-            heapBuffer.resize(static_cast<std::size_t>(capacity));
-            hostBuffer = heapBuffer.data();
-        }
+    if (capacity == 0) {
+        char16_t placeholder = 0;
+        auto local = incoming;
+        const std::int32_t length = fn(&placeholder, 0, &local);
+        WriteStatus(status, incoming, local, caller);
+        return length;
     }
+    char16_t stackBuffer[StackBufferCapacity]{};
+    const std::int32_t initialCap = capacity < StackBufferCapacity ? capacity : StackBufferCapacity;
     auto local = incoming;
-    const std::int32_t length = fn(hostBuffer, capacity, &local);
-    CopyOutputToGuest(destination, capacity, hostBuffer, length, local, caller);
+    std::int32_t length = fn(stackBuffer, initialCap, &local);
+    if (initialCap < capacity &&
+        ((local == BufferOverflowError && length > initialCap && length <= capacity) ||
+         (local == StringNotTerminatedWarning && length == initialCap))) {
+        const std::int32_t neededCap = length < capacity ? (length + 1) : capacity;
+        if (static_cast<std::size_t>(neededCap) > MaxGuestU16Units) GuestFault_nid_no_patch(caller);
+        std::vector<char16_t> heapBuffer(static_cast<std::size_t>(neededCap), 0);
+        local = incoming;
+        length = fn(heapBuffer.data(), neededCap, &local);
+        CopyOutputToGuest(destination, capacity, heapBuffer.data(), length, local, caller);
+        WriteStatus(status, incoming, local, caller);
+        return length;
+    }
+    CopyOutputToGuest(destination, capacity, stackBuffer, length, local, caller);
     WriteStatus(status, incoming, local, caller);
     return length;
 }
@@ -278,10 +294,13 @@ UDateTimePatternGenerator* APS5_VABI udatpg_open_nid_postfix(const char* locale,
     const char* localePtr = locale ? (hostLocale = ReadGuestCString(locale, __func__), hostLocale.c_str())
                                    : Icu::DefaultLocaleName();
     auto local = incoming;
-    void* raw = Icu::DateTimePatternGeneratorBackend::Open(localePtr, &local);
+    std::unique_ptr<void, RawGeneratorDeleter> guard(
+        Icu::DateTimePatternGeneratorBackend::Open(localePtr, &local));
+    void* raw = guard.get();
     std::shared_ptr<GeneratorSlot> slot;
     if (raw) {
         slot = std::make_shared<GeneratorSlot>(raw);
+        guard.release();
         std::lock_guard lock(g_generatorsMutex);
         g_openGenerators.emplace(raw, slot);
     }

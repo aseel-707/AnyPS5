@@ -212,7 +212,43 @@ void TestDateIntervalAndFormattedValue(void* unmapped, void* readOnly) {
     RequireThrows([&] { udtitvfmt_closeResult_nid_postfix(reinterpret_cast<UFormattedDateInterval*>(readOnly)); });
 
     udtitvfmt_closeResult_nid_postfix(result);
+    status = ZeroError;
+    RequireThrows([&] { ufmtval_getString_nid_postfix(value, &length, &status); });
     udtitvfmt_close_nid_postfix(fmt);
+
+    status = ZeroError;
+    UListFormatter* listFmt = ulistfmt_openForType_nid_postfix("en", 0, 0, &status);
+    Require(listFmt != nullptr && status <= 0, "ulistfmt_openForType failed");
+    status = ZeroError;
+    UFormattedList* listResult = ulistfmt_openResult_nid_postfix(&status);
+    Require(listResult != nullptr && status == ZeroError, "ulistfmt_openResult failed");
+    const char16_t* items[2] = {u"A", u"B"};
+    const std::int32_t itemLengths[2] = {1, 1};
+    status = ZeroError;
+    ulistfmt_formatStringsToResult_nid_postfix(listFmt, items, itemLengths, 2, listResult, &status);
+    Require(status <= 0, "ulistfmt_formatStringsToResult failed");
+    status = ZeroError;
+    const UFormattedValue* listValue = ulistfmt_resultAsValue_nid_postfix(listResult, &status);
+    Require(listValue != nullptr && status == ZeroError, "ulistfmt_resultAsValue failed");
+    status = ZeroError;
+    std::int32_t listLen = -1;
+    const char16_t* listText = ufmtval_getString_nid_postfix(listValue, &listLen, &status);
+    Require(listText != nullptr && listLen > 0 && status == ZeroError, "ufmtval_getString on list value failed");
+    status = ZeroError;
+    UConstrainedFieldPosition* listCfpos = ucfpos_open_nid_postfix(&status);
+    Require(listCfpos != nullptr && status == ZeroError, "ucfpos_open for list value failed");
+    std::int32_t listPosCount = 0;
+    while (ufmtval_nextPosition_nid_postfix(listValue, listCfpos, &status) != 0) {
+        Require(status == ZeroError, "ufmtval_nextPosition on list value failed");
+        ++listPosCount;
+        Require(listPosCount < 64, "list field position iteration did not terminate");
+    }
+    Require(status == ZeroError && listPosCount > 0, "ufmtval_nextPosition on list value yielded no positions");
+    ucfpos_close_nid_postfix(listCfpos);
+    ulistfmt_closeResult_nid_postfix(listResult);
+    status = ZeroError;
+    RequireThrows([&] { ufmtval_getString_nid_postfix(listValue, &listLen, &status); });
+    ulistfmt_close_nid_postfix(listFmt);
     Require(errno == 42, "DateIntervalFormat/FormattedValue modified errno");
 }
 
@@ -225,6 +261,20 @@ void TestDateTimePatternGenerator(void* unmapped, void* readOnly) {
     status = ZeroError;
     const std::int32_t needed = udatpg_getBestPattern_nid_postfix(dtpg, u"yMMMd", -1, nullptr, 0, &status);
     Require(needed > 0 && status == BufferOverflow, "udatpg_getBestPattern preflight failed");
+
+    std::array<char16_t, 4> smallPattern{u'X', u'Y', u'Z', u'W'};
+    status = ZeroError;
+    const std::int32_t overflowLen = udatpg_getBestPattern_nid_postfix(
+        dtpg, u"yMMMd", -1, smallPattern.data(), 2, &status);
+    Require(overflowLen == needed && status == BufferOverflow, "udatpg_getBestPattern overflow failed");
+    Require(smallPattern[0] == u'X' && smallPattern[1] == u'Y', "udatpg_getBestPattern modified buffer on overflow");
+
+    std::vector<char16_t> largePattern(70000, 0);
+    status = ZeroError;
+    const std::int32_t largeWritten = udatpg_getBestPattern_nid_postfix(
+        dtpg, u"yMMMd", -1, largePattern.data(), static_cast<std::int32_t>(largePattern.size()), &status);
+    Require(largeWritten == needed && status == ZeroError && largePattern[static_cast<std::size_t>(largeWritten)] == 0,
+            "udatpg_getBestPattern with large capacity failed");
 
     std::array<char16_t, 64> pattern{};
     status = ZeroError;
@@ -253,7 +303,31 @@ void TestDateTimePatternGenerator(void* unmapped, void* readOnly) {
     status = ZeroError;
     const std::int32_t fieldLen = udatpg_getFieldDisplayName_nid_postfix(
         dtpg, 1, 0, fieldName.data(), static_cast<std::int32_t>(fieldName.size()), &status);
-    Require(fieldLen >= 0 && status <= 0, "udatpg_getFieldDisplayName failed");
+    Require(fieldLen > 0 && status <= 0, "udatpg_getFieldDisplayName failed");
+
+    status = ZeroError;
+    const std::int32_t fieldNullPreflight = udatpg_getFieldDisplayName_nid_postfix(dtpg, 1, 0, nullptr, 0, &status);
+    Require(fieldNullPreflight == fieldLen && status == ZeroError,
+            "udatpg_getFieldDisplayName null preflight should preserve ZeroError");
+
+    status = ZeroError;
+    const std::int32_t fieldNonNullZeroCap = udatpg_getFieldDisplayName_nid_postfix(
+        dtpg, 1, 0, static_cast<char16_t*>(readOnly), 0, &status);
+    Require(fieldNonNullZeroCap == fieldLen && status == BufferOverflow,
+            "udatpg_getFieldDisplayName non-null zero capacity should report BufferOverflow");
+
+    status = ZeroError;
+    Require(udatpg_getFieldDisplayName_nid_postfix(dtpg, -1, 0, fieldName.data(), 64, &status) == -1 && status == IllegalArgument,
+            "udatpg_getFieldDisplayName negative field should fail");
+    status = ZeroError;
+    Require(udatpg_getFieldDisplayName_nid_postfix(dtpg, 100, 0, fieldName.data(), 64, &status) == -1 && status == IllegalArgument,
+            "udatpg_getFieldDisplayName OOB field should fail");
+    status = ZeroError;
+    Require(udatpg_getFieldDisplayName_nid_postfix(dtpg, 1, -1, fieldName.data(), 64, &status) == -1 && status == IllegalArgument,
+            "udatpg_getFieldDisplayName negative width should fail");
+    status = ZeroError;
+    Require(udatpg_getFieldDisplayName_nid_postfix(dtpg, 1, 3, fieldName.data(), 64, &status) == -1 && status == IllegalArgument,
+            "udatpg_getFieldDisplayName OOB width should fail");
 
     status = ZeroError;
     RequireThrows([&] { udatpg_open_nid_postfix(static_cast<const char*>(unmapped), &status); });
@@ -278,6 +352,13 @@ void TestPluralRulesSelectWithFormat(void* readOnly) {
     status = ZeroError;
     const std::int32_t needed = uplrules_selectWithFormat_nid_postfix(rules, 1.0, fmt, nullptr, 0, &status);
     Require(needed > 0 && status == BufferOverflow, "uplrules_selectWithFormat preflight failed");
+
+    std::array<char16_t, 4> smallKeyword{u'A', u'B', u'C', u'D'};
+    status = ZeroError;
+    const std::int32_t overflowLen = uplrules_selectWithFormat_nid_postfix(
+        rules, 1.0, fmt, smallKeyword.data(), 1, &status);
+    Require(overflowLen == needed && status == BufferOverflow, "uplrules_selectWithFormat overflow failed");
+    Require(smallKeyword[0] == u'A', "uplrules_selectWithFormat modified buffer on overflow");
 
     std::array<char16_t, 32> keyword{};
     status = ZeroError;
@@ -322,8 +403,8 @@ void TestLocaleTestHelpersAndNormalization(void* unmapped, void* readOnly) {
     Require(nfc != nullptr && status == ZeroError, "unorm2_getInstance nfc failed");
 
     status = ZeroError;
-    const Icu::Normalizer2* missing = unorm2_getInstance_nid_postfix("missing_pkg", "missing_name", 0, &status);
-    Require(missing == nullptr && status == FileAccessError, "unorm2_getInstance missing data should return FileAccessError");
+    RequireThrows([&] { unorm2_getInstance_nid_postfix("missing_pkg", "missing_name", 0, &status); });
+    RequireThrows([&] { unorm2_getInstance_nid_postfix(nullptr, "custom", 0, &status); });
 
     status = ZeroError;
     RequireThrows([&] { unorm2_getInstance_nid_postfix(static_cast<const char*>(unmapped), "nfc", 0, &status); });

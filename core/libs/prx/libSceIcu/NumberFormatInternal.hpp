@@ -6,8 +6,8 @@ namespace Icu {
 
 struct NumberFormatHandle {
     void* handle = nullptr;
-    std::unique_lock<std::mutex> lock;
     std::shared_ptr<void> owner;
+    std::unique_lock<std::mutex> lock;
 };
 
 bool AcquireNumberFormat(const void* fmt, NumberFormatHandle& out);

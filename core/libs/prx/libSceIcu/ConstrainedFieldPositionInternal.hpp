@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <memory>
+#include <mutex>
 
 struct UConstrainedFieldPosition;
 
@@ -20,7 +22,14 @@ struct ConstrainedFieldPositionState {
     ConstrainedFieldConstraint constraint = ConstrainedFieldConstraint::None;
 };
 
-bool ReadConstrainedFieldPosition(const UConstrainedFieldPosition* handle, ConstrainedFieldPositionState& out);
-bool WriteConstrainedFieldPosition(UConstrainedFieldPosition* handle, const ConstrainedFieldPositionState& in);
+struct ConstrainedFieldPositionHandle {
+    std::shared_ptr<void> owner;
+    std::unique_lock<std::mutex> lock;
+    void* slot = nullptr;
+};
+
+bool AcquireConstrainedFieldPosition(UConstrainedFieldPosition* handle, ConstrainedFieldPositionHandle& out,
+                                     ConstrainedFieldPositionState& state);
+void CommitConstrainedFieldPosition(ConstrainedFieldPositionHandle& handle, const ConstrainedFieldPositionState& state);
 
 }

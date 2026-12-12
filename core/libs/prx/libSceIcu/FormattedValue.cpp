@@ -6,8 +6,10 @@
 #include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include <cstdint>
+#include <memory>
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
+#include <utility>
 
 namespace {
 
@@ -16,8 +18,13 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
+struct FormattedValueEntry {
+    std::weak_ptr<void> owner;
+    std::mutex* mutex = nullptr;
+};
+
 std::mutex g_formattedValuesMutex;
-std::unordered_set<const void*> g_openFormattedValues;
+std::unordered_map<const void*, FormattedValueEntry> g_openFormattedValues;
 
 std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
     Icu::RequireStatus(status);
@@ -37,10 +44,10 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
 
 namespace Icu {
 
-void RegisterFormattedValue(const void* value) {
-    if (!value) return;
+void RegisterFormattedValue(const void* value, std::weak_ptr<void> owner, std::mutex* mutex) {
+    if (!value || !mutex) return;
     std::lock_guard lock(g_formattedValuesMutex);
-    g_openFormattedValues.insert(value);
+    g_openFormattedValues[value] = FormattedValueEntry{std::move(owner), mutex};
 }
 
 void UnregisterFormattedValue(const void* value) {
@@ -49,10 +56,25 @@ void UnregisterFormattedValue(const void* value) {
     g_openFormattedValues.erase(value);
 }
 
-bool IsRegisteredFormattedValue(const void* value) {
+bool AcquireFormattedValue(const void* value, FormattedValueHandle& out) {
     if (!value) return false;
-    std::lock_guard lock(g_formattedValuesMutex);
-    return g_openFormattedValues.contains(value);
+    std::shared_ptr<void> owner;
+    std::mutex* mutex = nullptr;
+    {
+        std::lock_guard lock(g_formattedValuesMutex);
+        const auto it = g_openFormattedValues.find(value);
+        if (it == g_openFormattedValues.end()) return false;
+        owner = it->second.owner.lock();
+        mutex = it->second.mutex;
+        if (!owner || !mutex) {
+            g_openFormattedValues.erase(it);
+            return false;
+        }
+    }
+    out.owner = std::move(owner);
+    out.lock = std::unique_lock<std::mutex>(*mutex);
+    out.value = value;
+    return true;
 }
 
 }
@@ -66,14 +88,15 @@ const char16_t* APS5_VABI ufmtval_getString_nid_postfix(const UFormattedValue* u
         WriteStatus(ec, incoming, Icu::IllegalArgument, __func__);
         return nullptr;
     }
-    if (!Icu::IsRegisteredFormattedValue(ufmtval)) GuestFault_nid_no_patch(__func__);
+    Icu::FormattedValueHandle valueHandle;
+    if (!Icu::AcquireFormattedValue(ufmtval, valueHandle)) GuestFault_nid_no_patch(__func__);
     if (pLength) {
         ErrnoGuard guard;
         if (!GuestWritable_nid_no_patch(pLength, sizeof(*pLength))) GuestFault_nid_no_patch(__func__);
     }
     std::int32_t length = 0;
     auto local = incoming;
-    const char16_t* text = Icu::FormattedValueBackend::GetString(ufmtval, pLength ? &length : nullptr, &local);
+    const char16_t* text = Icu::FormattedValueBackend::GetString(valueHandle.value, pLength ? &length : nullptr, &local);
     if (pLength && local <= 0) {
         ErrnoGuard guard;
         if (!GuestCopyOut_nid_no_patch(pLength, &length, sizeof(length))) GuestFault_nid_no_patch(__func__);
@@ -89,13 +112,15 @@ std::int8_t APS5_VABI ufmtval_nextPosition_nid_postfix(const UFormattedValue* uf
         WriteStatus(ec, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
-    if (!Icu::IsRegisteredFormattedValue(ufmtval)) GuestFault_nid_no_patch(__func__);
+    Icu::FormattedValueHandle valueHandle;
+    if (!Icu::AcquireFormattedValue(ufmtval, valueHandle)) GuestFault_nid_no_patch(__func__);
+    Icu::ConstrainedFieldPositionHandle posHandle;
     Icu::ConstrainedFieldPositionState state;
-    if (!Icu::ReadConstrainedFieldPosition(ucfpos, state)) GuestFault_nid_no_patch(__func__);
+    if (!Icu::AcquireConstrainedFieldPosition(ucfpos, posHandle, state)) GuestFault_nid_no_patch(__func__);
     auto local = incoming;
-    const bool hasMore = Icu::FormattedValueBackend::NextPosition(ufmtval, state, &local);
+    const bool hasMore = Icu::FormattedValueBackend::NextPosition(valueHandle.value, state, &local);
     if (local <= 0) {
-        if (!Icu::WriteConstrainedFieldPosition(ucfpos, state)) GuestFault_nid_no_patch(__func__);
+        Icu::CommitConstrainedFieldPosition(posHandle, state);
     }
     WriteStatus(ec, incoming, local, __func__);
     return local > 0 ? 0 : (hasMore ? 1 : 0);

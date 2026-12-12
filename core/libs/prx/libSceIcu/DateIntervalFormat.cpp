@@ -23,6 +23,18 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
+struct RawFormatterDeleter {
+    void operator()(void* ptr) const {
+        if (ptr) Icu::DateIntervalFormatBackend::Close(ptr);
+    }
+};
+
+struct RawResultDeleter {
+    void operator()(void* ptr) const {
+        if (ptr) Icu::DateIntervalFormatBackend::CloseResult(ptr);
+    }
+};
+
 struct FormatterSlot {
     void* handle;
     std::mutex mutex;
@@ -141,6 +153,11 @@ void APS5_VABI udtitvfmt_closeResult_nid_postfix(UFormattedDateInterval* result)
     if (!result) return;
     auto slot = UnregisterResult(result);
     if (!slot) GuestFault_nid_no_patch(__func__);
+    std::lock_guard lock(slot->mutex);
+    if (slot->valueHandle) {
+        Icu::UnregisterFormattedValue(slot->valueHandle);
+        slot->valueHandle = nullptr;
+    }
 }
 
 void APS5_VABI udtitvfmt_formatCalendarToResult_nid_postfix(const UDateIntervalFormat* formatter, UCalendar* fromCalendar,
@@ -160,7 +177,7 @@ void APS5_VABI udtitvfmt_formatCalendarToResult_nid_postfix(const UDateIntervalF
     }
     auto formatterSlot = AcquireFormatter(formatter);
     if (!formatterSlot) GuestFault_nid_no_patch(__func__);
-    GuestFault_nid_no_patch(__func__);
+    NotImplemented_nid_no_patch(__func__);
 }
 
 void APS5_VABI udtitvfmt_formatToResult_nid_postfix(const UDateIntervalFormat* formatter, double fromDate, double toDate,
@@ -216,10 +233,13 @@ UDateIntervalFormat* APS5_VABI udtitvfmt_open_nid_postfix(const char* locale, co
         hostTzLen = static_cast<std::int32_t>(hostTz.size());
     }
     auto local = incoming;
-    void* raw = Icu::DateIntervalFormatBackend::Open(localePtr, skeletonPtr, hostSkeletonLen, tzPtr, hostTzLen, &local);
+    std::unique_ptr<void, RawFormatterDeleter> guard(
+        Icu::DateIntervalFormatBackend::Open(localePtr, skeletonPtr, hostSkeletonLen, tzPtr, hostTzLen, &local));
+    void* raw = guard.get();
     std::shared_ptr<FormatterSlot> slot;
     if (raw) {
         slot = std::make_shared<FormatterSlot>(raw);
+        guard.release();
         std::lock_guard lock(g_formattersMutex);
         g_openFormatters.emplace(raw, slot);
     }
@@ -240,10 +260,12 @@ UFormattedDateInterval* APS5_VABI udtitvfmt_openResult_nid_postfix(std::int32_t*
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
     auto local = incoming;
-    void* raw = Icu::DateIntervalFormatBackend::OpenResult(&local);
+    std::unique_ptr<void, RawResultDeleter> guard(Icu::DateIntervalFormatBackend::OpenResult(&local));
+    void* raw = guard.get();
     std::shared_ptr<ResultSlot> slot;
     if (raw) {
         slot = std::make_shared<ResultSlot>(raw);
+        guard.release();
         std::lock_guard lock(g_resultsMutex);
         g_openResults.emplace(raw, slot);
     }
@@ -276,7 +298,7 @@ const UFormattedValue* APS5_VABI udtitvfmt_resultAsValue_nid_postfix(const UForm
         value = Icu::DateIntervalFormatBackend::ResultAsValue(slot->handle, &local);
         if (value && local <= 0) {
             slot->valueHandle = value;
-            Icu::RegisterFormattedValue(value);
+            Icu::RegisterFormattedValue(value, slot, &slot->mutex);
         }
     }
     WriteStatus(status, incoming, local, __func__);

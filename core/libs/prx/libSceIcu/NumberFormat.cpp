@@ -62,9 +62,9 @@ namespace Icu {
 bool AcquireNumberFormat(const void* fmt, NumberFormatHandle& out) {
     auto slot = AcquireFormat(fmt);
     if (!slot) return false;
+    out.owner = slot;
     out.lock = std::unique_lock<std::mutex>(slot->mutex);
     out.handle = slot->handle;
-    out.owner = std::move(slot);
     return true;
 }
 

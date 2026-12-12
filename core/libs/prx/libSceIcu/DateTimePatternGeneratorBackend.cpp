@@ -43,6 +43,11 @@ std::int32_t GetBestPatternWithOptions(void* generator, const char16_t* skeleton
 std::int32_t GetFieldDisplayName(const void* generator, std::int32_t field, std::int32_t width,
                                  char16_t* fieldName, std::int32_t capacity, std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
+    if (U_FAILURE(local)) return -1;
+    if (field < 0 || field >= UDATPG_FIELD_COUNT || width < UDATPG_WIDE || width > UDATPG_NARROW) {
+        *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
+        return -1;
+    }
     const std::int32_t result = udatpg_getFieldDisplayName(
         static_cast<const UDateTimePatternGenerator*>(generator),
         static_cast<UDateTimePatternField>(field),

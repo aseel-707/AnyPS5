@@ -149,6 +149,11 @@ const Icu::Normalizer2* APS5_VABI unorm2_getInstance_nid_postfix(const char* pac
     const std::string text = U_SUCCESS(status) && name ? ReadName(name, __func__) : std::string();
     const char* packagePtr = package ? hostPackage.c_str() : nullptr;
     const char* hostName = name ? text.c_str() : nullptr;
+    if (U_SUCCESS(status) && hostName && *hostName &&
+        (packagePtr || (std::strcmp(hostName, "nfc") != 0 && std::strcmp(hostName, "nfkc") != 0 &&
+                        std::strcmp(hostName, "nfkc_cf") != 0))) {
+        NotImplemented_nid_no_patch("unorm2_getInstance: normalization data file");
+    }
     return Guest(unorm2_getInstance(packagePtr, hostName, static_cast<UNormalization2Mode>(mode), &status));
 }
 

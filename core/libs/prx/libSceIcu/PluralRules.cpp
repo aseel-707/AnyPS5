@@ -8,9 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -18,28 +20,41 @@ namespace {
 constexpr std::int32_t PluralTypeCount = 2;
 constexpr std::int32_t StackBufferCapacity = 64;
 constexpr std::size_t MaxGuestU16Units = 0x10000;
-constexpr std::int32_t BufferOverflowError = 15;
 constexpr std::int32_t StringNotTerminatedWarning = -124;
 
+struct RawPluralRulesDeleter {
+    void operator()(void* ptr) const {
+        if (ptr) Icu::PluralRulesBackend::Close(ptr);
+    }
+};
+
+struct PluralRulesSlot {
+    void* handle;
+    std::mutex mutex;
+    explicit PluralRulesSlot(void* rules) : handle(rules) {}
+    ~PluralRulesSlot() {
+        if (handle) Icu::PluralRulesBackend::Close(handle);
+    }
+};
+
 std::mutex g_pluralRulesMutex;
-std::unordered_set<const void*> g_openPluralRules;
+std::unordered_map<const void*, std::shared_ptr<PluralRulesSlot>> g_openPluralRules;
 
-void RegisterPluralRules(const void* rules) {
-    if (!rules) return;
+std::shared_ptr<PluralRulesSlot> AcquirePluralRules(const void* rules) {
+    if (!rules) return nullptr;
     std::lock_guard lock(g_pluralRulesMutex);
-    g_openPluralRules.insert(rules);
+    const auto it = g_openPluralRules.find(rules);
+    return it == g_openPluralRules.end() ? nullptr : it->second;
 }
 
-bool IsRegisteredPluralRules(const void* rules) {
-    if (!rules) return false;
+std::shared_ptr<PluralRulesSlot> UnregisterPluralRules(const void* rules) {
+    if (!rules) return nullptr;
     std::lock_guard lock(g_pluralRulesMutex);
-    return g_openPluralRules.contains(rules);
-}
-
-bool UnregisterPluralRules(const void* rules) {
-    if (!rules) return false;
-    std::lock_guard lock(g_pluralRulesMutex);
-    return g_openPluralRules.erase(rules) > 0;
+    const auto it = g_openPluralRules.find(rules);
+    if (it == g_openPluralRules.end()) return nullptr;
+    auto slot = std::move(it->second);
+    g_openPluralRules.erase(it);
+    return slot;
 }
 
 std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
@@ -79,9 +94,9 @@ std::string ReadGuestCString(const char* source, const char* caller) {
 void CopyOutputToGuest(char16_t* destination, std::int32_t capacity, const char16_t* hostBuffer,
                        std::int32_t length, std::int32_t outgoingStatus, const char* caller) {
     if (!destination || capacity <= 0) return;
-    if (outgoingStatus > 0 && outgoingStatus != BufferOverflowError) return;
+    if (outgoingStatus > 0) return;
     std::int32_t toCopy = 0;
-    if (outgoingStatus == BufferOverflowError || outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
+    if (outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
         toCopy = capacity;
     } else if (length >= 0) {
         toCopy = length + 1;
@@ -102,8 +117,8 @@ void APS5_VABI uplrules_close_nid_postfix(UPluralRules* uplrules) {
     if (!uplrules) {
         return;
     }
-    if (!UnregisterPluralRules(uplrules)) GuestFault_nid_no_patch(__func__);
-    Icu::PluralRulesBackend::Close(uplrules);
+    auto slot = UnregisterPluralRules(uplrules);
+    if (!slot) GuestFault_nid_no_patch(__func__);
 }
 
 UEnumeration* APS5_VABI uplrules_getKeywords_nid_postfix(const UPluralRules* uplrules, std::int32_t* status) {
@@ -113,8 +128,10 @@ UEnumeration* APS5_VABI uplrules_getKeywords_nid_postfix(const UPluralRules* upl
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return nullptr;
     }
-    if (!IsRegisteredPluralRules(uplrules)) GuestFault_nid_no_patch(__func__);
-    return Icu::PluralRulesBackend::GetKeywords(uplrules, status);
+    auto slot = AcquirePluralRules(uplrules);
+    if (!slot) GuestFault_nid_no_patch(__func__);
+    std::lock_guard lock(slot->mutex);
+    return Icu::PluralRulesBackend::GetKeywords(slot->handle, status);
 }
 
 UPluralRules* APS5_VABI uplrules_openForType_nid_postfix(const char* locale, std::int32_t type, std::int32_t* status) {
@@ -127,10 +144,23 @@ UPluralRules* APS5_VABI uplrules_openForType_nid_postfix(const char* locale, std
     std::string hostLocale;
     const char* localePtr = locale ? (hostLocale = ReadGuestCString(locale, __func__), hostLocale.c_str()) : uloc_getDefault();
     auto local = incoming;
-    void* rules = Icu::PluralRulesBackend::OpenForType(localePtr, type, &local);
-    WriteStatus(status, incoming, local, __func__);
-    if (rules) RegisterPluralRules(rules);
-    return static_cast<UPluralRules*>(rules);
+    std::unique_ptr<void, RawPluralRulesDeleter> guard(
+        Icu::PluralRulesBackend::OpenForType(localePtr, type, &local));
+    void* raw = guard.get();
+    std::shared_ptr<PluralRulesSlot> slot;
+    if (raw) {
+        slot = std::make_shared<PluralRulesSlot>(raw);
+        guard.release();
+        std::lock_guard lock(g_pluralRulesMutex);
+        g_openPluralRules.emplace(raw, slot);
+    }
+    try {
+        WriteStatus(status, incoming, local, __func__);
+    } catch (...) {
+        if (slot) UnregisterPluralRules(raw);
+        throw;
+    }
+    return static_cast<UPluralRules*>(raw);
 }
 
 std::int32_t APS5_VABI uplrules_selectWithFormat_nid_postfix(const UPluralRules* uplrules, double number,
@@ -142,7 +172,8 @@ std::int32_t APS5_VABI uplrules_selectWithFormat_nid_postfix(const UPluralRules*
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
-    if (!IsRegisteredPluralRules(uplrules)) GuestFault_nid_no_patch(__func__);
+    auto slot = AcquirePluralRules(uplrules);
+    if (!slot) GuestFault_nid_no_patch(__func__);
     Icu::NumberFormatHandle numberFormat;
     if (!Icu::AcquireNumberFormat(fmt, numberFormat)) GuestFault_nid_no_patch(__func__);
     if (keyword && capacity > 0) {
@@ -153,20 +184,24 @@ std::int32_t APS5_VABI uplrules_selectWithFormat_nid_postfix(const UPluralRules*
         errno = savedErrno;
         if (!writable) GuestFault_nid_no_patch(__func__);
     }
-    char16_t stackBuffer[StackBufferCapacity];
+    char16_t stackBuffer[StackBufferCapacity]{};
     std::vector<char16_t> heapBuffer;
     char16_t* hostBuffer = nullptr;
     if (keyword && capacity > 0) {
         if (capacity <= StackBufferCapacity) {
             hostBuffer = stackBuffer;
         } else {
-            heapBuffer.resize(static_cast<std::size_t>(capacity));
+            heapBuffer.assign(static_cast<std::size_t>(capacity), 0);
             hostBuffer = heapBuffer.data();
         }
     }
     auto local = incoming;
-    const std::int32_t length = Icu::PluralRulesBackend::SelectWithFormat(
-        uplrules, number, numberFormat.handle, hostBuffer, capacity, &local);
+    std::int32_t length = 0;
+    {
+        std::lock_guard lock(slot->mutex);
+        length = Icu::PluralRulesBackend::SelectWithFormat(
+            slot->handle, number, numberFormat.handle, hostBuffer, capacity, &local);
+    }
     CopyOutputToGuest(keyword, capacity, hostBuffer, length, local, __func__);
     WriteStatus(status, incoming, local, __func__);
     return length;
