@@ -1,9 +1,15 @@
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
@@ -277,11 +283,29 @@ bool IsObject(const void* pointer) {
     return reinterpret_cast<std::uintptr_t>(pointer) + 1 >= 2;
 }
 
+template <typename T>
+bool SafeCopyIn(T& dst, const T* src) {
+    if (!src) return false;
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&dst, src, sizeof(T));
+    errno = savedErrno;
+    return ok;
+}
+
+template <typename T>
+bool SafeCopyOut(T* dst, const T& src) {
+    if (!dst) return false;
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(dst, &src, sizeof(T));
+    errno = savedErrno;
+    return ok;
+}
+
 bool IsValidFill(const FontGraphicsFill* fill) {
     const auto value = reinterpret_cast<std::intptr_t>(fill);
     if (value >= -1 && value < 3) return true;
     std::uint8_t mode{};
-    const bool copied = GuestCopyIn_nid_no_patch(&mode, fill, sizeof(mode));
+    const bool copied = SafeCopyIn(mode, reinterpret_cast<const std::uint8_t*>(fill));
     return copied && (mode & 0xf) == 0 && mode >= 0x10 && mode <= 0x50;
 }
 
@@ -1333,6 +1357,723 @@ int GraphicsRelease(void** object) {
     default:
         return Fail(FONT_GRAPHICS_ERROR_INVALID_PARAMETER);
     }
+}
+
+}
+
+namespace {
+
+constexpr std::uint32_t StateFlagClipping = 1u << 0;
+constexpr std::uint32_t StateFlagColorRates = 1u << 1;
+constexpr std::uint32_t StateFlagFillMethod = 1u << 2;
+constexpr std::uint32_t StateFlagFillRates = 1u << 3;
+constexpr std::uint32_t StateFlagGlyphFill = 1u << 4;
+constexpr std::uint32_t StateFlagGlyphFillPlot = 1u << 5;
+constexpr std::uint32_t StateFlagLocation = 1u << 6;
+constexpr std::uint32_t StateFlagPositioning = 1u << 7;
+constexpr std::uint32_t StateFlagRotation = 1u << 8;
+constexpr std::uint32_t StateFlagScaling = 1u << 9;
+constexpr std::uint32_t StateFlagShapeFill = 1u << 10;
+constexpr std::uint32_t StateFlagShapeFillPlot = 1u << 11;
+constexpr std::uint32_t StateFlagAll = (1u << 12) - 1u;
+
+struct GraphicsResourceState {
+    FontDrawupFrame* ownerFrame = nullptr;
+    std::uint64_t flags = 0;
+    FontGraphicsDesignResource* designResource = nullptr;
+    bool ended = false;
+    bool hasClipping = false;
+    FontGraphicsRegion clipping{};
+    std::array<float, 4> colorRates{1.0f, 1.0f, 1.0f, 1.0f};
+    bool hasFillMethod = false;
+    FontGraphicsFillMethod fillMethod{};
+    bool hasFillRates = false;
+    FontGraphicsFillRates fillRates{};
+    const FontGraphicsFill* glyphFill = nullptr;
+    bool hasGlyphFillPlot = false;
+    FontGraphicsFillPlot glyphFillPlot{};
+    const FontGraphicsFill* shapeFill = nullptr;
+    bool hasShapeFillPlot = false;
+    FontGraphicsFillPlot shapeFillPlot{};
+    float locationX = 0.0f;
+    float locationY = 0.0f;
+    std::uint32_t positioningFlags = 0;
+    float positioningX = 0.0f;
+    float positioningY = 0.0f;
+    float rotationAngle = 0.0f;
+    float rotationPivotX = 0.0f;
+    float rotationPivotY = 0.0f;
+    float scaleX = 1.0f;
+    float scaleY = 1.0f;
+    float scalePivotX = 0.0f;
+    float scalePivotY = 0.0f;
+    std::array<std::uint32_t, 4> policies{};
+    std::uint32_t setupMask = 0;
+    std::uint32_t updatedMask = 0;
+    std::uint32_t updateCount = 0;
+};
+
+struct GraphicsFrameState {
+    std::vector<FontGraphicsResource*> activeStack;
+    std::vector<FontGraphicsResource*> ownedResources;
+};
+
+struct GraphicsStateRegistry {
+    std::mutex mutex;
+    std::unordered_map<FontGraphicsResource*, std::unique_ptr<GraphicsResourceState>> resources;
+    std::unordered_map<FontDrawupFrame*, GraphicsFrameState> frames;
+};
+
+GraphicsStateRegistry& GetGraphicsRegistry() {
+    static GraphicsStateRegistry registry;
+    return registry;
+}
+
+bool IsValidFillMethodDescriptor(const FontGraphicsFillMethod& method) {
+    if (method.tag != FillMethodTag) return false;
+    const auto modeBits = static_cast<std::uint32_t>(method.mode);
+    const bool modeValid = (modeBits & 0xf) == 0 && (modeBits >> 4) < 6;
+    const bool typeValid = static_cast<std::uint32_t>(method.type) - 1 < 7 || method.type == 12;
+    return modeValid && typeValid;
+}
+
+int ValidateOpenFrame(FontGraphicsFrame* graphicsFrame, FontDrawupFrame*& outFrame, FontDrawupFrame& outCopy) {
+    outFrame = reinterpret_cast<FontDrawupFrame*>(graphicsFrame);
+    if (!IsObject(outFrame) || !SafeCopyIn(outCopy, outFrame) || outCopy.tag != DrawupFrameTag) {
+        return Fail(FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+    }
+    if (outCopy.error != 0) {
+        outCopy.error = FONT_GRAPHICS_ERROR_STICKY;
+        SafeCopyOut(&outFrame->error, outCopy.error);
+        return Fail(FONT_GRAPHICS_ERROR_STICKY);
+    }
+    if (outCopy.object == nullptr) {
+        outCopy.error = FONT_GRAPHICS_ERROR_UNINITIALIZED;
+        SafeCopyOut(&outFrame->error, outCopy.error);
+        return Fail(FONT_GRAPHICS_ERROR_UNINITIALIZED);
+    }
+    if (outCopy.sequence == DrawupPoolSealed) {
+        outCopy.error = FONT_GRAPHICS_ERROR_SEALED;
+        SafeCopyOut(&outFrame->error, outCopy.error);
+        return Fail(FONT_GRAPHICS_ERROR_SEALED);
+    }
+    return SCE_FONT_OK;
+}
+
+int RecordFrameErrorSafe(FontDrawupFrame* frame, int error) {
+    if (IsObject(frame)) SafeCopyOut(&frame->error, error);
+    return Fail(error);
+}
+
+int ValidateLiveResourceLocked(GraphicsStateRegistry& registry, FontGraphicsResource* resource, GraphicsResourceState*& state) {
+    if (!IsObject(resource)) return Fail(FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+    const auto it = registry.resources.find(resource);
+    if (it == registry.resources.end() || it->second == nullptr || it->second->ended) {
+        return Fail(FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+    }
+    state = it->second.get();
+    FontDrawupFrame frameCopy{};
+    if (!IsObject(state->ownerFrame) || !SafeCopyIn(frameCopy, state->ownerFrame) || frameCopy.tag != DrawupFrameTag) {
+        return Fail(FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+    }
+    if (frameCopy.error != 0) return RecordFrameErrorSafe(state->ownerFrame, FONT_GRAPHICS_ERROR_STICKY);
+    if (frameCopy.object == nullptr) return RecordFrameErrorSafe(state->ownerFrame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+    if (frameCopy.sequence == DrawupPoolSealed) return RecordFrameErrorSafe(state->ownerFrame, FONT_GRAPHICS_ERROR_SEALED);
+    return SCE_FONT_OK;
+}
+
+void MarkStateMutation(GraphicsResourceState& state, std::uint32_t flag, bool isUpdate) {
+    if (isUpdate) {
+        state.updatedMask |= flag;
+        ++state.updateCount;
+    } else {
+        state.setupMask |= flag;
+    }
+}
+
+void EraseFrameResourcesLocked(GraphicsStateRegistry& registry, FontDrawupFrame* frame) {
+    const auto fit = registry.frames.find(frame);
+    if (fit == registry.frames.end()) return;
+    for (FontGraphicsResource* handle : fit->second.ownedResources) {
+        registry.resources.erase(handle);
+    }
+    registry.frames.erase(fit);
+}
+
+int ApplyClipping(FontGraphicsResource* resource, const FontGraphicsRegion* region, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (!IsObject(region)) {
+        state->hasClipping = false;
+        state->clipping = FontGraphicsRegion{};
+        MarkStateMutation(*state, StateFlagClipping, isUpdate);
+        return SCE_FONT_OK;
+    }
+    FontGraphicsRegion guestRegion{};
+    if (!SafeCopyIn(guestRegion, region) || !IsUsableRegion(guestRegion)) {
+        return RecordFrameErrorSafe(state->ownerFrame, FONT_GRAPHICS_ERROR_INVALID_REGION);
+    }
+    state->hasClipping = true;
+    state->clipping = guestRegion;
+    MarkStateMutation(*state, StateFlagClipping, isUpdate);
+    return SCE_FONT_OK;
+}
+
+int ApplyColorRates(FontGraphicsResource* resource, float red, float green, float blue, float alpha, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    const float colors[4] = {red, green, blue, alpha};
+    if (!std::isfinite(red) || !std::isfinite(green) || !std::isfinite(blue) || !std::isfinite(alpha) || !Font::DrawupColorValid(colors)) {
+        return RecordFrameErrorSafe(state->ownerFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    state->colorRates = {red, green, blue, alpha};
+    MarkStateMutation(*state, StateFlagColorRates, isUpdate);
+    return SCE_FONT_OK;
+}
+
+int ApplyFillMethod(FontGraphicsResource* resource, const FontGraphicsFillMethod* method, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (method == nullptr) {
+        state->hasFillMethod = false;
+        state->fillMethod = FontGraphicsFillMethod{};
+        MarkStateMutation(*state, StateFlagFillMethod, isUpdate);
+        return SCE_FONT_OK;
+    }
+    FontGraphicsFillMethod guestMethod{};
+    if (!IsObject(method) || !SafeCopyIn(guestMethod, method) || !IsValidFillMethodDescriptor(guestMethod)) {
+        return RecordFrameErrorSafe(state->ownerFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    state->hasFillMethod = true;
+    state->fillMethod = guestMethod;
+    MarkStateMutation(*state, StateFlagFillMethod, isUpdate);
+    return SCE_FONT_OK;
+}
+
+int ApplyFillRates(FontGraphicsResource* resource, const FontGraphicsFillRates* rates, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (rates == nullptr) {
+        state->hasFillRates = false;
+        state->fillRates = FontGraphicsFillRates{};
+        MarkStateMutation(*state, StateFlagFillRates, isUpdate);
+        return SCE_FONT_OK;
+    }
+    FontGraphicsFillRates guestRates{};
+    if (!IsObject(rates) || !SafeCopyIn(guestRates, rates) || guestRates.tag != FillRatesTag) {
+        return RecordFrameErrorSafe(state->ownerFrame, FONT_GRAPHICS_ERROR_INVALID_FILL_RATES);
+    }
+    if (!IsValidFill(guestRates.fill)) {
+        return RecordFrameErrorSafe(state->ownerFrame, FONT_GRAPHICS_ERROR_INVALID_FILL);
+    }
+    if (!IsValidEffect(guestRates.effect)) {
+        return RecordFrameErrorSafe(state->ownerFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    state->hasFillRates = true;
+    state->fillRates = guestRates;
+    MarkStateMutation(*state, StateFlagFillRates, isUpdate);
+    return SCE_FONT_OK;
+}
+
+int ApplyFill(FontGraphicsResource* resource, const FontGraphicsFill* fill, bool isShape, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (!IsValidFill(fill)) {
+        return RecordFrameErrorSafe(state->ownerFrame, FONT_GRAPHICS_ERROR_INVALID_FILL);
+    }
+    if (isShape) {
+        state->shapeFill = fill;
+        MarkStateMutation(*state, StateFlagShapeFill, isUpdate);
+    } else {
+        state->glyphFill = fill;
+        MarkStateMutation(*state, StateFlagGlyphFill, isUpdate);
+    }
+    return SCE_FONT_OK;
+}
+
+int ApplyFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot, bool isShape, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (plot == nullptr) {
+        if (isShape) {
+            state->hasShapeFillPlot = false;
+            state->shapeFillPlot = FontGraphicsFillPlot{};
+            MarkStateMutation(*state, StateFlagShapeFillPlot, isUpdate);
+        } else {
+            state->hasGlyphFillPlot = false;
+            state->glyphFillPlot = FontGraphicsFillPlot{};
+            MarkStateMutation(*state, StateFlagGlyphFillPlot, isUpdate);
+        }
+        return SCE_FONT_OK;
+    }
+    FontGraphicsFillPlot guestPlot{};
+    if (!IsObject(plot) || !SafeCopyIn(guestPlot, plot) || guestPlot.tag != FillPlotTag) {
+        return RecordFrameErrorSafe(state->ownerFrame, FONT_GRAPHICS_ERROR_INVALID_FILL_PLOT);
+    }
+    if (isShape) {
+        state->hasShapeFillPlot = true;
+        state->shapeFillPlot = guestPlot;
+        MarkStateMutation(*state, StateFlagShapeFillPlot, isUpdate);
+    } else {
+        state->hasGlyphFillPlot = true;
+        state->glyphFillPlot = guestPlot;
+        MarkStateMutation(*state, StateFlagGlyphFillPlot, isUpdate);
+    }
+    return SCE_FONT_OK;
+}
+
+int ApplyLocation(FontGraphicsResource* resource, float x, float y, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        return RecordFrameErrorSafe(state->ownerFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    state->locationX = x;
+    state->locationY = y;
+    MarkStateMutation(*state, StateFlagLocation, isUpdate);
+    return SCE_FONT_OK;
+}
+
+int ApplyPositioning(FontGraphicsResource* resource, std::uint32_t flags, float x, float y, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        return RecordFrameErrorSafe(state->ownerFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    state->positioningFlags = flags;
+    state->positioningX = x;
+    state->positioningY = y;
+    MarkStateMutation(*state, StateFlagPositioning, isUpdate);
+    return SCE_FONT_OK;
+}
+
+int ApplyRotation(FontGraphicsResource* resource, float angle, float pivotX, float pivotY, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (!std::isfinite(angle) || !std::isfinite(pivotX) || !std::isfinite(pivotY)) {
+        return RecordFrameErrorSafe(state->ownerFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    state->rotationAngle = angle;
+    state->rotationPivotX = pivotX;
+    state->rotationPivotY = pivotY;
+    MarkStateMutation(*state, StateFlagRotation, isUpdate);
+    return SCE_FONT_OK;
+}
+
+int ApplyScaling(FontGraphicsResource* resource, float scaleX, float scaleY, float pivotX, float pivotY, bool isUpdate) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (!std::isfinite(scaleX) || !std::isfinite(scaleY) || !std::isfinite(pivotX) || !std::isfinite(pivotY)) {
+        return RecordFrameErrorSafe(state->ownerFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    state->scaleX = scaleX;
+    state->scaleY = scaleY;
+    state->scalePivotX = pivotX;
+    state->scalePivotY = pivotY;
+    MarkStateMutation(*state, StateFlagScaling, isUpdate);
+    return SCE_FONT_OK;
+}
+
+struct FontDrawupPoolHeader {
+    PthreadMutex* mutex;
+    std::uint32_t span;
+    std::uint32_t entryCount;
+    std::uint32_t used;
+    std::uint32_t maximum;
+    std::uint8_t* limit;
+};
+
+static_assert(sizeof(FontDrawupPoolHeader) == offsetof(FontDrawupPool, entries));
+
+void PopulatePoolUsage(FontDrawupPool* pool, FontGraphicsMemoryUsage& out) {
+    out = FontGraphicsMemoryUsage{};
+    if (!IsObject(pool)) return;
+    FontDrawupPoolHeader header{};
+    if (!SafeCopyIn(header, reinterpret_cast<const FontDrawupPoolHeader*>(pool))) return;
+    const bool locked = header.mutex != nullptr && scePthreadMutexLock(header.mutex) == 0;
+    std::uint64_t totalBytes = 0;
+    std::uint64_t usedBytes = 0;
+    std::uint64_t totalSlots = 0;
+    std::uint64_t usedSlots = 0;
+    std::uint32_t firstSlotSize = 0;
+    void* firstAddress = nullptr;
+    const std::uint32_t count = header.entryCount > 256 ? 256 : header.entryCount;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        FontDrawupPoolEntry entry{};
+        if (!SafeCopyIn(entry, pool->entries + i)) break;
+        if (i == 0) {
+            firstAddress = entry.memory;
+            firstSlotSize = entry.slotSize;
+        }
+        totalSlots += entry.total;
+        usedSlots += entry.used;
+        totalBytes += static_cast<std::uint64_t>(entry.total) * entry.slotSize;
+        usedBytes += static_cast<std::uint64_t>(entry.used) * entry.slotSize;
+    }
+    const std::uint64_t peakSlots = header.maximum > usedSlots ? header.maximum : usedSlots;
+    const std::uint64_t peakBytes = firstSlotSize != 0 ? peakSlots * firstSlotSize : usedBytes;
+    if (locked) scePthreadMutexUnlock(header.mutex);
+    out.storage.capacity = static_cast<std::uint32_t>(totalBytes > UINT32_MAX ? UINT32_MAX : totalBytes);
+    out.storage.used = static_cast<std::uint32_t>(usedBytes > UINT32_MAX ? UINT32_MAX : usedBytes);
+    out.storage.available = out.storage.capacity >= out.storage.used ? out.storage.capacity - out.storage.used : 0;
+    out.storage.peak = static_cast<std::uint32_t>(peakBytes > UINT32_MAX ? UINT32_MAX : peakBytes);
+    out.storage.change = 0;
+    out.allocations.capacity = static_cast<std::uint32_t>(totalSlots > UINT32_MAX ? UINT32_MAX : totalSlots);
+    out.allocations.used = static_cast<std::uint32_t>(usedSlots > UINT32_MAX ? UINT32_MAX : usedSlots);
+    out.allocations.available = out.allocations.capacity >= out.allocations.used ? out.allocations.capacity - out.allocations.used : 0;
+    out.allocations.peak = static_cast<std::uint32_t>(peakSlots > UINT32_MAX ? UINT32_MAX : peakSlots);
+    out.allocations.change = 0;
+    out.address = firstAddress;
+}
+
+}
+
+namespace Font {
+
+int GraphicsGetDeviceUsage(FontGraphicsDevice* device, FontGraphicsDeviceUsage* usage) {
+    if (!IsObject(usage) || !SafeCopyOut(usage, FontGraphicsDeviceUsage{})) {
+        return Fail(FONT_GRAPHICS_ERROR_INVALID_PARAMETER);
+    }
+    FontGraphicsDeviceData data{};
+    if (!IsObject(device) || !SafeCopyIn(data, reinterpret_cast<const FontGraphicsDeviceData*>(device)) || data.tag != DeviceTag) {
+        return Fail(FONT_GRAPHICS_ERROR_INVALID_DEVICE);
+    }
+    FontGraphicsServiceData serviceData{};
+    if (!IsObject(data.service) || !SafeCopyIn(serviceData, data.service) || serviceData.tag != ServiceTag || serviceData.instanceSlot == nullptr) {
+        return Fail(FONT_GRAPHICS_ERROR_INVALID_DEVICE);
+    }
+    FontGraphicsInstance* instance = LockInstanceSlot(serviceData.instanceSlot);
+    UnlockInstanceSlot(serviceData.instanceSlot, instance);
+    if (instance == nullptr) return Fail(FONT_GRAPHICS_ERROR_UNINITIALIZED);
+    FontGraphicsDeviceUsage localUsage{};
+    PopulatePoolUsage(data.pool, localUsage.first);
+    PopulatePoolUsage(data.payloadPool, localUsage.second);
+    if (!SafeCopyOut(usage, localUsage)) return Fail(FONT_GRAPHICS_ERROR_INVALID_PARAMETER);
+    return SCE_FONT_OK;
+}
+
+int GraphicsBeginFrame(FontGraphicsFrame* frame, std::uint64_t flags, FontGraphicsResource** resource) {
+    if (resource != nullptr && !SafeCopyOut(resource, static_cast<FontGraphicsResource*>(nullptr))) {
+        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    FontDrawupFrame* nativeFrame = nullptr;
+    FontDrawupFrame frameCopy{};
+    if (const int err = ValidateOpenFrame(frame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
+    if (resource == nullptr) return RecordFrameErrorSafe(nativeFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    auto state = std::make_unique<GraphicsResourceState>();
+    state->ownerFrame = nativeFrame;
+    state->flags = flags;
+    auto* const handle = reinterpret_cast<FontGraphicsResource*>(state.get());
+    auto& registry = GetGraphicsRegistry();
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.resources.emplace(handle, std::move(state));
+        auto& frameState = registry.frames[nativeFrame];
+        frameState.activeStack.push_back(handle);
+        frameState.ownedResources.push_back(handle);
+    }
+    if (!SafeCopyOut(resource, handle)) {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto& frameState = registry.frames[nativeFrame];
+        if (!frameState.activeStack.empty() && frameState.activeStack.back() == handle) frameState.activeStack.pop_back();
+        if (!frameState.ownedResources.empty() && frameState.ownedResources.back() == handle) frameState.ownedResources.pop_back();
+        registry.resources.erase(handle);
+        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    return SCE_FONT_OK;
+}
+
+int GraphicsEndFrame(FontGraphicsFrame* frame) {
+    FontDrawupFrame* nativeFrame = nullptr;
+    FontDrawupFrame frameCopy{};
+    if (const int err = ValidateOpenFrame(frame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto fit = registry.frames.find(nativeFrame);
+    if (fit == registry.frames.end() || fit->second.activeStack.empty()) {
+        return RecordFrameErrorSafe(nativeFrame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+    }
+    FontGraphicsResource* const top = fit->second.activeStack.back();
+    fit->second.activeStack.pop_back();
+    if (const auto rit = registry.resources.find(top); rit != registry.resources.end() && rit->second != nullptr) {
+        rit->second->ended = true;
+    }
+    return SCE_FONT_OK;
+}
+
+int GraphicsDrawingCancel(FontGraphicsFrame** frame) {
+    FontGraphicsFrame* guestFrame = nullptr;
+    if (!IsObject(frame) || !SafeCopyIn(guestFrame, frame)) return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    auto* const nativeFrame = reinterpret_cast<FontDrawupFrame*>(guestFrame);
+    FontDrawupFrame frameCopy{};
+    if (!IsObject(nativeFrame) || !SafeCopyIn(frameCopy, nativeFrame) || frameCopy.tag != DrawupFrameTag) {
+        return Fail(FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+    }
+    {
+        auto& registry = GetGraphicsRegistry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        EraseFrameResourcesLocked(registry, nativeFrame);
+    }
+    const std::uint16_t clearedTag = 0;
+    SafeCopyOut(&nativeFrame->tag, clearedTag);
+    if (!SafeCopyOut(frame, static_cast<FontGraphicsFrame*>(nullptr))) {
+        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    return SCE_FONT_OK;
+}
+
+int GraphicsDrawingFinish(FontGraphicsFrame** frame, FontGraphicsDevice* device) {
+    FontGraphicsFrame* guestFrame = nullptr;
+    if (!IsObject(frame) || !SafeCopyIn(guestFrame, frame)) return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    FontDrawupFrame* nativeFrame = nullptr;
+    FontDrawupFrame frameCopy{};
+    if (const int err = ValidateOpenFrame(guestFrame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
+    if (device != nullptr) {
+        FontGraphicsDeviceData deviceData{};
+        if (!IsObject(device) || !SafeCopyIn(deviceData, reinterpret_cast<const FontGraphicsDeviceData*>(device)) || deviceData.tag != DeviceTag) {
+            return Fail(FONT_GRAPHICS_ERROR_INVALID_DEVICE);
+        }
+    }
+    {
+        auto& registry = GetGraphicsRegistry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        if (const auto fit = registry.frames.find(nativeFrame); fit != registry.frames.end() && !fit->second.activeStack.empty()) {
+            return RecordFrameErrorSafe(nativeFrame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+        }
+        EraseFrameResourcesLocked(registry, nativeFrame);
+    }
+    SafeCopyOut(&nativeFrame->sequence, DrawupPoolSealed);
+    if (!SafeCopyOut(frame, static_cast<FontGraphicsFrame*>(nullptr))) {
+        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    return SCE_FONT_OK;
+}
+
+int GraphicsSetFramePolicy(FontGraphicsResource* resource, std::int32_t policy, std::uint32_t value) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (policy < 0 || static_cast<std::size_t>(policy) >= state->policies.size()) {
+        return RecordFrameErrorSafe(state->ownerFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    state->policies[static_cast<std::size_t>(policy)] = value;
+    return SCE_FONT_OK;
+}
+
+int GraphicsExchangeResource(FontGraphicsResource* resource, FontGraphicsDesignResource* replacement, FontGraphicsDesignResource** previous) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    if (previous != nullptr && !SafeCopyOut(previous, state->designResource)) {
+        return RecordFrameErrorSafe(state->ownerFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    state->designResource = replacement;
+    return SCE_FONT_OK;
+}
+
+int GraphicsRenderResource(FontGraphicsFrame* frame, FontGraphicsDesignResource* design, float x, float y, FontGraphicsResource** resource) {
+    if (resource != nullptr && !SafeCopyOut(resource, static_cast<FontGraphicsResource*>(nullptr))) {
+        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    FontDrawupFrame* nativeFrame = nullptr;
+    FontDrawupFrame frameCopy{};
+    if (const int err = ValidateOpenFrame(frame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
+    if (!IsObject(design) || !std::isfinite(x) || !std::isfinite(y)) {
+        return RecordFrameErrorSafe(nativeFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    auto state = std::make_unique<GraphicsResourceState>();
+    state->ownerFrame = nativeFrame;
+    state->designResource = design;
+    state->locationX = x;
+    state->locationY = y;
+    state->setupMask = StateFlagLocation;
+    auto* const handle = reinterpret_cast<FontGraphicsResource*>(state.get());
+    auto& registry = GetGraphicsRegistry();
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.resources.emplace(handle, std::move(state));
+        registry.frames[nativeFrame].ownedResources.push_back(handle);
+    }
+    if (resource != nullptr && !SafeCopyOut(resource, handle)) {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto& owned = registry.frames[nativeFrame].ownedResources;
+        if (!owned.empty() && owned.back() == handle) owned.pop_back();
+        registry.resources.erase(handle);
+        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
+    return SCE_FONT_OK;
+}
+
+int GraphicsSetupHandleDefault(FontGraphicsResource* resource, std::uint64_t flags) {
+    auto& registry = GetGraphicsRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    GraphicsResourceState* state = nullptr;
+    if (const int err = ValidateLiveResourceLocked(registry, resource, state); err != SCE_FONT_OK) return err;
+    const std::uint32_t mask = flags == 0 ? StateFlagAll : static_cast<std::uint32_t>(flags & StateFlagAll);
+    if (mask & StateFlagClipping) {
+        state->hasClipping = false;
+        state->clipping = FontGraphicsRegion{};
+    }
+    if (mask & StateFlagColorRates) state->colorRates = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (mask & StateFlagFillMethod) {
+        state->hasFillMethod = false;
+        state->fillMethod = FontGraphicsFillMethod{};
+    }
+    if (mask & StateFlagFillRates) {
+        state->hasFillRates = false;
+        state->fillRates = FontGraphicsFillRates{};
+    }
+    if (mask & StateFlagGlyphFill) state->glyphFill = nullptr;
+    if (mask & StateFlagGlyphFillPlot) {
+        state->hasGlyphFillPlot = false;
+        state->glyphFillPlot = FontGraphicsFillPlot{};
+    }
+    if (mask & StateFlagLocation) {
+        state->locationX = 0.0f;
+        state->locationY = 0.0f;
+    }
+    if (mask & StateFlagPositioning) {
+        state->positioningFlags = 0;
+        state->positioningX = 0.0f;
+        state->positioningY = 0.0f;
+    }
+    if (mask & StateFlagRotation) {
+        state->rotationAngle = 0.0f;
+        state->rotationPivotX = 0.0f;
+        state->rotationPivotY = 0.0f;
+    }
+    if (mask & StateFlagScaling) {
+        state->scaleX = 1.0f;
+        state->scaleY = 1.0f;
+        state->scalePivotX = 0.0f;
+        state->scalePivotY = 0.0f;
+    }
+    if (mask & StateFlagShapeFill) state->shapeFill = nullptr;
+    if (mask & StateFlagShapeFillPlot) {
+        state->hasShapeFillPlot = false;
+        state->shapeFillPlot = FontGraphicsFillPlot{};
+    }
+    state->setupMask &= ~mask;
+    state->updatedMask &= ~mask;
+    return SCE_FONT_OK;
+}
+
+int GraphicsSetupClipping(FontGraphicsResource* resource, const FontGraphicsRegion* region) {
+    return ApplyClipping(resource, region, false);
+}
+
+int GraphicsSetupColorRates(FontGraphicsResource* resource, float red, float green, float blue, float alpha) {
+    return ApplyColorRates(resource, red, green, blue, alpha, false);
+}
+
+int GraphicsSetupFillMethod(FontGraphicsResource* resource, const FontGraphicsFillMethod* method) {
+    return ApplyFillMethod(resource, method, false);
+}
+
+int GraphicsSetupFillRates(FontGraphicsResource* resource, const FontGraphicsFillRates* rates) {
+    return ApplyFillRates(resource, rates, false);
+}
+
+int GraphicsSetupGlyphFill(FontGraphicsResource* resource, const FontGraphicsFill* fill) {
+    return ApplyFill(resource, fill, false, false);
+}
+
+int GraphicsSetupGlyphFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot) {
+    return ApplyFillPlot(resource, plot, false, false);
+}
+
+int GraphicsSetupLocation(FontGraphicsResource* resource, float x, float y) {
+    return ApplyLocation(resource, x, y, false);
+}
+
+int GraphicsSetupPositioning(FontGraphicsResource* resource, std::uint32_t flags, float x, float y) {
+    return ApplyPositioning(resource, flags, x, y, false);
+}
+
+int GraphicsSetupRotation(FontGraphicsResource* resource, float angle, float pivotX, float pivotY) {
+    return ApplyRotation(resource, angle, pivotX, pivotY, false);
+}
+
+int GraphicsSetupScaling(FontGraphicsResource* resource, float scaleX, float scaleY, float pivotX, float pivotY) {
+    return ApplyScaling(resource, scaleX, scaleY, pivotX, pivotY, false);
+}
+
+int GraphicsSetupShapeFill(FontGraphicsResource* resource, const FontGraphicsFill* fill) {
+    return ApplyFill(resource, fill, true, false);
+}
+
+int GraphicsSetupShapeFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot) {
+    return ApplyFillPlot(resource, plot, true, false);
+}
+
+int GraphicsUpdateClipping(FontGraphicsResource* resource, const FontGraphicsRegion* region) {
+    return ApplyClipping(resource, region, true);
+}
+
+int GraphicsUpdateColorRates(FontGraphicsResource* resource, float red, float green, float blue, float alpha) {
+    return ApplyColorRates(resource, red, green, blue, alpha, true);
+}
+
+int GraphicsUpdateFillMethod(FontGraphicsResource* resource, const FontGraphicsFillMethod* method) {
+    return ApplyFillMethod(resource, method, true);
+}
+
+int GraphicsUpdateFillRates(FontGraphicsResource* resource, const FontGraphicsFillRates* rates) {
+    return ApplyFillRates(resource, rates, true);
+}
+
+int GraphicsUpdateGlyphFill(FontGraphicsResource* resource, const FontGraphicsFill* fill) {
+    return ApplyFill(resource, fill, false, true);
+}
+
+int GraphicsUpdateGlyphFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot) {
+    return ApplyFillPlot(resource, plot, false, true);
+}
+
+int GraphicsUpdateLocation(FontGraphicsResource* resource, float x, float y) {
+    return ApplyLocation(resource, x, y, true);
+}
+
+int GraphicsUpdatePositioning(FontGraphicsResource* resource, std::uint32_t flags, float x, float y) {
+    return ApplyPositioning(resource, flags, x, y, true);
+}
+
+int GraphicsUpdateRotation(FontGraphicsResource* resource, float angle, float pivotX, float pivotY) {
+    return ApplyRotation(resource, angle, pivotX, pivotY, true);
+}
+
+int GraphicsUpdateScaling(FontGraphicsResource* resource, float scaleX, float scaleY, float pivotX, float pivotY) {
+    return ApplyScaling(resource, scaleX, scaleY, pivotX, pivotY, true);
+}
+
+int GraphicsUpdateShapeFill(FontGraphicsResource* resource, const FontGraphicsFill* fill) {
+    return ApplyFill(resource, fill, true, true);
+}
+
+int GraphicsUpdateShapeFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot) {
+    return ApplyFillPlot(resource, plot, true, true);
 }
 
 }
