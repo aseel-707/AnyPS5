@@ -1,31 +1,108 @@
+#include "prx/libSceIcu/BreakIteratorInternal.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
+#include "prx/libSceIcu/StringSearchBackend.hpp"
 #include "prx/libc/include/General.hpp"
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 namespace {
-
-template <typename T>
-T CopyIn(const void* guest, const char* caller) {
-    T value{};
-    if (!GuestCopyIn_nid_no_patch(&value, guest, sizeof(value)))
-        NotImplemented_nid_no_patch(caller);
-    return value;
-}
-
-template <typename T>
-void CopyOut(void* guest, const T& value, const char* caller) {
-    if (!GuestCopyOut_nid_no_patch(guest, &value, sizeof(value)))
-        NotImplemented_nid_no_patch(caller);
-}
 
 constexpr std::int32_t Done = -1;
 constexpr std::int32_t AttributeCount = 3;
 constexpr std::int32_t AttributeValueCount = 5;
 
-bool Succeeded(const std::int32_t* status, const char* caller) {
-    Icu::RequireStatus(status);
-    return CopyIn<std::int32_t>(status, caller) <= 0;
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+bool CopyIn(void* destination, const void* source, std::size_t bytes) {
+    const ErrnoGuard guard;
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t bytes) {
+    const ErrnoGuard guard;
+    return GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
+    if (!status) GuestFault_nid_no_patch(caller);
+    std::int32_t value = 0;
+    if (!CopyIn(&value, status, sizeof(value))) GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgoing, const char* caller) {
+    if (outgoing == incoming) return;
+    if (!CopyOut(status, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(caller);
+}
+
+std::string ReadGuestCString(const char* source, const char* caller) {
+    std::string text;
+    for (;;) {
+        char chunk[0x1000];
+        const auto address = reinterpret_cast<std::uintptr_t>(source) + text.size();
+        const std::size_t count = sizeof(chunk) - (address % sizeof(chunk));
+        if (!CopyIn(chunk, source + text.size(), count)) GuestFault_nid_no_patch(caller);
+        const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count));
+        text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : count);
+        if (end) return text;
+    }
+}
+
+std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, const char* caller) {
+    std::u16string text;
+    if (length >= 0) {
+        if (length == 0) return text;
+        const auto count = static_cast<std::size_t>(length);
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) GuestFault_nid_no_patch(caller);
+        text.resize(count);
+        if (!CopyIn(text.data(), source, count * sizeof(char16_t))) GuestFault_nid_no_patch(caller);
+        return text;
+    }
+    for (;;) {
+        char16_t unit = 0;
+        if (!CopyIn(&unit, source + text.size(), sizeof(unit))) GuestFault_nid_no_patch(caller);
+        if (unit == 0) return text;
+        text.push_back(unit);
+    }
+}
+
+struct SearchSlot {
+    void* handle = nullptr;
+    std::mutex mutex;
+    std::shared_ptr<std::u16string> patternStorage;
+    std::shared_ptr<std::u16string> textStorage;
+    std::shared_ptr<void> breakIteratorKeepAlive;
+
+    ~SearchSlot() {
+        if (handle) Icu::StringSearchBackend::Close(handle);
+    }
+};
+
+std::mutex g_searchesMutex;
+std::unordered_map<const void*, std::shared_ptr<SearchSlot>> g_openSearches;
+
+void RegisterSlot(void* handle, std::shared_ptr<SearchSlot> slot) {
+    if (!handle || !slot) return;
+    std::lock_guard lock(g_searchesMutex);
+    g_openSearches.emplace(handle, std::move(slot));
+}
+
+std::shared_ptr<SearchSlot> RequireSlot(const void* search, const char* caller) {
+    std::lock_guard lock(g_searchesMutex);
+    const auto it = g_openSearches.find(search);
+    if (it == g_openSearches.end()) GuestFault_nid_no_patch(caller);
+    return it->second;
 }
 
 }
@@ -34,67 +111,180 @@ extern "C" {
 
 UCollator* APS5_VABI usearch_getCollator_nid_postfix(const UStringSearch* search) {
     if (search == nullptr) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
+    auto slot = RequireSlot(search, __func__);
+    std::lock_guard lock(slot->mutex);
+    return static_cast<UCollator*>(Icu::StringSearchBackend::GetCollator(slot->handle));
 }
 
 std::int32_t APS5_VABI usearch_getMatchedLength_nid_postfix(const UStringSearch* search) {
     if (search == nullptr) return Done;
-    NotImplemented_nid_no_patch(__func__);
+    auto slot = RequireSlot(search, __func__);
+    std::lock_guard lock(slot->mutex);
+    return Icu::StringSearchBackend::GetMatchedLength(slot->handle);
 }
 
 std::int32_t APS5_VABI usearch_next_nid_postfix(UStringSearch* search, std::int32_t* status) {
-    if (!Succeeded(status, __func__) || search == nullptr) return Done;
-    NotImplemented_nid_no_patch(__func__);
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0 || search == nullptr) return Done;
+    auto slot = RequireSlot(search, __func__);
+    auto local = incoming;
+    std::int32_t pos = Done;
+    {
+        std::lock_guard lock(slot->mutex);
+        pos = Icu::StringSearchBackend::Next(slot->handle, &local);
+    }
+    WriteStatus(status, incoming, local, __func__);
+    return pos;
 }
 
-UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t*, std::int32_t, const char16_t*, std::int32_t, const char* locale, UBreakIterator*, std::int32_t* status) {
-    Icu::RequireStatus(status);
-    if (CopyIn<std::int32_t>(status, __func__) > 0) return nullptr;
+UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t* pattern, std::int32_t patternLength,
+                                                  const char16_t* text, std::int32_t textLength,
+                                                  const char* locale, UBreakIterator* breakIterator,
+                                                  std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
     if (locale == nullptr) {
-        CopyOut(status, Icu::IllegalArgument, __func__);
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return nullptr;
     }
-    NotImplemented_nid_no_patch(__func__);
+    const std::string hostLocale = ReadGuestCString(locale, __func__);
+    void* nativeBreakIterator = nullptr;
+    std::shared_ptr<void> breakIteratorKeepAlive;
+    if (breakIterator != nullptr) {
+        auto resolved = Icu::BreakIteratorInternal::Resolve(breakIterator);
+        if (!resolved.nativeHandle) GuestFault_nid_no_patch(__func__);
+        nativeBreakIterator = resolved.nativeHandle;
+        breakIteratorKeepAlive = std::move(resolved.keepAlive);
+    }
+    auto slot = std::make_shared<SearchSlot>();
+    slot->breakIteratorKeepAlive = std::move(breakIteratorKeepAlive);
+    const char16_t* patternPtr = nullptr;
+    std::int32_t hostPatternLength = patternLength;
+    if (pattern != nullptr) {
+        if (patternLength < -1) {
+            slot->patternStorage = std::make_shared<std::u16string>();
+            patternPtr = slot->patternStorage->c_str();
+        } else {
+            slot->patternStorage = std::make_shared<std::u16string>(
+                ReadGuestU16String(pattern, patternLength, __func__));
+            patternPtr = slot->patternStorage->c_str();
+            hostPatternLength = static_cast<std::int32_t>(slot->patternStorage->size());
+        }
+    }
+    const char16_t* textPtr = nullptr;
+    std::int32_t hostTextLength = textLength;
+    if (text != nullptr) {
+        if (textLength < -1) {
+            slot->textStorage = std::make_shared<std::u16string>();
+            textPtr = slot->textStorage->c_str();
+        } else {
+            slot->textStorage = std::make_shared<std::u16string>(
+                ReadGuestU16String(text, textLength, __func__));
+            textPtr = slot->textStorage->c_str();
+            hostTextLength = static_cast<std::int32_t>(slot->textStorage->size());
+        }
+    }
+    auto local = incoming;
+    void* handle = Icu::StringSearchBackend::Open(patternPtr, hostPatternLength, textPtr, hostTextLength,
+                                                  hostLocale.c_str(), nativeBreakIterator, &local);
+    if (local <= 0 && handle) {
+        slot->handle = handle;
+        RegisterSlot(handle, std::move(slot));
+    }
+    WriteStatus(status, incoming, local, __func__);
+    return static_cast<UStringSearch*>(handle);
 }
 
 void APS5_VABI usearch_reset_nid_postfix(UStringSearch* search) {
     if (search == nullptr) return;
-    NotImplemented_nid_no_patch(__func__);
+    auto slot = RequireSlot(search, __func__);
+    std::lock_guard lock(slot->mutex);
+    Icu::StringSearchBackend::Reset(slot->handle);
 }
 
-void APS5_VABI usearch_setAttribute_nid_postfix(UStringSearch* search, std::int32_t attribute, std::int32_t value, std::int32_t* status) {
-    if (Succeeded(status, __func__) && search != nullptr) {
-        if (attribute >= 0 && attribute < AttributeCount) NotImplemented_nid_no_patch(__func__);
-        CopyOut(status, Icu::IllegalArgument, __func__);
+void APS5_VABI usearch_setAttribute_nid_postfix(UStringSearch* search, std::int32_t attribute,
+                                                std::int32_t value, std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    auto local = incoming;
+    if (local <= 0 && search != nullptr) {
+        if (attribute < 0 || attribute >= AttributeCount) {
+            local = Icu::IllegalArgument;
+        } else {
+            auto slot = RequireSlot(search, __func__);
+            std::lock_guard lock(slot->mutex);
+            Icu::StringSearchBackend::SetAttribute(slot->handle, attribute, value, &local);
+        }
     }
-    if (value == AttributeValueCount) CopyOut(status, Icu::IllegalArgument, __func__);
-}
-
-void APS5_VABI usearch_setOffset_nid_postfix(UStringSearch* search, std::int32_t, std::int32_t* status) {
-    if (!Succeeded(status, __func__) || search == nullptr) return;
-    NotImplemented_nid_no_patch(__func__);
-}
-
-void APS5_VABI usearch_setPattern_nid_postfix(UStringSearch* search, const char16_t* pattern, std::int32_t patternLength, std::int32_t* status) {
-    if (!Succeeded(status, __func__)) return;
-    if (search == nullptr || pattern == nullptr) {
-        CopyOut(status, Icu::IllegalArgument, __func__);
+    if (value == AttributeValueCount) {
+        local = Icu::IllegalArgument;
+        if (!CopyOut(status, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
         return;
     }
-    if (patternLength == -1 ? CopyIn<char16_t>(pattern, __func__) == 0 : patternLength == 0) {
-        CopyOut(status, Icu::IllegalArgument, __func__);
-        return;
-    }
-    NotImplemented_nid_no_patch(__func__);
+    WriteStatus(status, incoming, local, __func__);
 }
 
-void APS5_VABI usearch_setText_nid_postfix(UStringSearch* search, const char16_t* text, std::int32_t textLength, std::int32_t* status) {
-    if (!Succeeded(status, __func__)) return;
+void APS5_VABI usearch_setOffset_nid_postfix(UStringSearch* search, std::int32_t position, std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0 || search == nullptr) return;
+    auto slot = RequireSlot(search, __func__);
+    auto local = incoming;
+    {
+        std::lock_guard lock(slot->mutex);
+        Icu::StringSearchBackend::SetOffset(slot->handle, position, &local);
+    }
+    WriteStatus(status, incoming, local, __func__);
+}
+
+void APS5_VABI usearch_setPattern_nid_postfix(UStringSearch* search, const char16_t* pattern,
+                                              std::int32_t patternLength, std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return;
+    if (search == nullptr || pattern == nullptr || patternLength == 0) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+        return;
+    }
+    if (patternLength == -1) {
+        char16_t firstUnit = 0;
+        if (!CopyIn(&firstUnit, pattern, sizeof(firstUnit))) GuestFault_nid_no_patch(__func__);
+        if (firstUnit == 0) {
+            WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+            return;
+        }
+    }
+    auto slot = RequireSlot(search, __func__);
+    if (patternLength < -1) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+        return;
+    }
+    auto newPattern = std::make_shared<std::u16string>(ReadGuestU16String(pattern, patternLength, __func__));
+    auto local = incoming;
+    {
+        std::lock_guard lock(slot->mutex);
+        Icu::StringSearchBackend::SetPattern(slot->handle, newPattern->c_str(),
+                                             static_cast<std::int32_t>(newPattern->size()), &local);
+        if (local <= 0) slot->patternStorage = std::move(newPattern);
+    }
+    WriteStatus(status, incoming, local, __func__);
+}
+
+void APS5_VABI usearch_setText_nid_postfix(UStringSearch* search, const char16_t* text,
+                                           std::int32_t textLength, std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return;
     if (search == nullptr || text == nullptr || textLength < -1 || textLength == 0) {
-        CopyOut(status, Icu::IllegalArgument, __func__);
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return;
     }
-    NotImplemented_nid_no_patch(__func__);
+    auto slot = RequireSlot(search, __func__);
+    auto newText = std::make_shared<std::u16string>(ReadGuestU16String(text, textLength, __func__));
+    auto local = incoming;
+    {
+        std::lock_guard lock(slot->mutex);
+        Icu::StringSearchBackend::SetText(slot->handle, newText->c_str(),
+                                          textLength == -1 ? -1 : static_cast<std::int32_t>(newText->size()), &local);
+        if (local <= 0) slot->textStorage = std::move(newText);
+    }
+    WriteStatus(status, incoming, local, __func__);
 }
 
 }

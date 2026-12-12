@@ -1,0 +1,624 @@
+#define U_DISABLE_RENAMING 1
+#include "prx/libSceIcu/libSceIcu.hpp"
+#include "ucmndata.h"
+#include "unicode/udata.h"
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+static_assert(std::is_same_v<decltype(&ubrk_open), UBreakIterator* (APS5_VABI*)(std::int32_t, const char*, const char16_t*, std::int32_t, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ubrk_close), void (APS5_VABI*)(UBreakIterator*)>);
+static_assert(std::is_same_v<decltype(&ubrk_countAvailable), std::int32_t (APS5_VABI*)()>);
+static_assert(std::is_same_v<decltype(&ubrk_getAvailable), const char* (APS5_VABI*)(std::int32_t)>);
+static_assert(std::is_same_v<decltype(&ubrk_setText), void (APS5_VABI*)(UBreakIterator*, const char16_t*, std::int32_t, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ubrk_setUText), void (APS5_VABI*)(UBreakIterator*, UText*, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ubrk_current), std::int32_t (APS5_VABI*)(const UBreakIterator*)>);
+static_assert(std::is_same_v<decltype(&ubrk_first), std::int32_t (APS5_VABI*)(UBreakIterator*)>);
+static_assert(std::is_same_v<decltype(&ubrk_last), std::int32_t (APS5_VABI*)(UBreakIterator*)>);
+static_assert(std::is_same_v<decltype(&ubrk_next), std::int32_t (APS5_VABI*)(UBreakIterator*)>);
+static_assert(std::is_same_v<decltype(&ubrk_previous), std::int32_t (APS5_VABI*)(UBreakIterator*)>);
+static_assert(std::is_same_v<decltype(&ubrk_following), std::int32_t (APS5_VABI*)(UBreakIterator*, std::int32_t)>);
+static_assert(std::is_same_v<decltype(&ubrk_preceding), std::int32_t (APS5_VABI*)(UBreakIterator*, std::int32_t)>);
+static_assert(std::is_same_v<decltype(&ubrk_isBoundary), std::int8_t (APS5_VABI*)(UBreakIterator*, std::int32_t)>);
+static_assert(std::is_same_v<decltype(&ubrk_getRuleStatus), std::int32_t (APS5_VABI*)(UBreakIterator*)>);
+static_assert(std::is_same_v<decltype(&ubrk_openRules_nid_postfix), UBreakIterator* (APS5_VABI*)(const char16_t*, std::int32_t, const char16_t*, std::int32_t, UParseError*, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ubrk_openBinaryRules_nid_postfix), UBreakIterator* (APS5_VABI*)(const std::uint8_t*, std::int32_t, const char16_t*, std::int32_t, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ubrk_getBinaryRules_nid_postfix), std::int32_t (APS5_VABI*)(UBreakIterator*, std::uint8_t*, std::int32_t, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ubrk_safeClone_nid_postfix), UBreakIterator* (APS5_VABI*)(const UBreakIterator*, void*, std::int32_t*, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ubrk_getRuleStatusVec_nid_postfix), std::int32_t (APS5_VABI*)(UBreakIterator*, std::int32_t*, std::int32_t, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ubrk_getLocaleByType_nid_postfix), const char* (APS5_VABI*)(const UBreakIterator*, std::int32_t, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ubrk_refreshUText_nid_postfix), void (APS5_VABI*)(UBreakIterator*, UText*, std::int32_t*)>);
+
+namespace {
+
+constexpr std::int32_t Done = -1;
+constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t BufferOverflow = 15;
+constexpr std::int32_t SafeCloneAllocatedWarning = -126;
+constexpr std::size_t HeaderWords = 7;
+
+struct ParseErrorBuf {
+    std::int32_t line;
+    std::int32_t offset;
+    char16_t preContext[16];
+    char16_t postContext[16];
+};
+
+void Require(bool condition, const char* message) {
+    if (condition) return;
+    std::fprintf(stderr, "ICU BreakIterator test failed: %s\n", message);
+    std::abort();
+}
+
+template <typename Fn>
+void RequireFault(Fn fn, const char* message) {
+    errno = EINVAL;
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw, message);
+    Require(errno == EINVAL, "errno preserved on fault");
+}
+
+class ReadOnlyPage {
+public:
+    ReadOnlyPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(data != nullptr, "VirtualAlloc");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "sysconf page size");
+        bytes = static_cast<std::size_t>(page);
+        data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(data != nullptr && data != MAP_FAILED, "mmap");
+#endif
+    }
+
+    ~ReadOnlyPage() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, bytes);
+#endif
+    }
+
+    template <typename T>
+    T* Set(const T& value) {
+        std::memcpy(data, &value, sizeof(value));
+        return static_cast<T*>(data);
+    }
+
+    void Protect() {
+#ifdef _WIN32
+        DWORD prev{};
+        Require(VirtualProtect(data, bytes, PAGE_READONLY, &prev) != 0, "VirtualProtect");
+#else
+        Require(mprotect(data, bytes, PROT_READ) == 0, "mprotect");
+#endif
+    }
+
+private:
+    void* data = nullptr;
+    std::size_t bytes = 0;
+};
+
+struct GuestUTextFuncs {
+    std::int32_t tableSize;
+    std::int32_t reserved1;
+    std::int32_t reserved2;
+    std::int32_t reserved3;
+    void* (APS5_VABI* clone)(void*, const void*, std::int8_t, std::int32_t*);
+    std::int64_t (APS5_VABI* nativeLength)(void*);
+    std::int8_t (APS5_VABI* access)(void*, std::int64_t, std::int8_t);
+    std::int32_t (APS5_VABI* extract)(void*, std::int64_t, std::int64_t, char16_t*, std::int32_t, std::int32_t*);
+    std::int32_t (APS5_VABI* replace)(void*, std::int64_t, std::int64_t, const char16_t*, std::int32_t, std::int32_t*);
+    void (APS5_VABI* copy)(void*, std::int64_t, std::int64_t, std::int64_t, std::int8_t, std::int32_t*);
+    std::int64_t (APS5_VABI* mapOffsetToNative)(const void*);
+    std::int32_t (APS5_VABI* mapNativeIndexToUTF16)(const void*, std::int64_t);
+    void (APS5_VABI* close)(void*);
+    void (APS5_VABI* spare1)(void*);
+    void (APS5_VABI* spare2)(void*);
+    void (APS5_VABI* spare3)(void*);
+};
+
+constexpr std::uint32_t GuestUTextMagic = 0x345ad82cu;
+
+struct GuestUTextLayout {
+    std::uint32_t magic;
+    std::int32_t flags;
+    std::int32_t providerProperties;
+    std::int32_t sizeOfStruct;
+    std::int64_t chunkNativeLimit;
+    std::int32_t extraSize;
+    std::int32_t nativeIndexingLimit;
+    std::int64_t chunkNativeStart;
+    std::int32_t chunkOffset;
+    std::int32_t chunkLength;
+    const char16_t* chunkContents;
+    const GuestUTextFuncs* pFuncs;
+    void* pExtra;
+    const void* context;
+    const void* p;
+    const void* q;
+    const void* r;
+    void* privP;
+    std::int64_t a;
+    std::int32_t b;
+    std::int32_t c;
+    std::int64_t privA;
+    std::int32_t privB;
+    std::int32_t privC;
+};
+
+std::int64_t APS5_VABI GuestNativeLength(void* utPtr) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    return ut->a;
+}
+
+std::int8_t APS5_VABI GuestAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
+    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+    const std::int64_t length = ut->a;
+    ut->chunkContents = static_cast<const char16_t*>(ut->context);
+    ut->chunkNativeStart = 0;
+    ut->chunkNativeLimit = length;
+    ut->chunkLength = static_cast<std::int32_t>(length);
+    ut->nativeIndexingLimit = static_cast<std::int32_t>(length);
+    if (forward) {
+        if (index < 0) index = 0;
+        if (index >= length) {
+            ut->chunkOffset = static_cast<std::int32_t>(length);
+            return 0;
+        }
+        ut->chunkOffset = static_cast<std::int32_t>(index);
+        return 1;
+    }
+    if (index <= 0) {
+        ut->chunkOffset = 0;
+        return 0;
+    }
+    if (index > length) index = length;
+    ut->chunkOffset = static_cast<std::int32_t>(index);
+    return 1;
+}
+
+std::int32_t APS5_VABI GuestExtract(void* utPtr, std::int64_t start, std::int64_t limit, char16_t* dest,
+                                    std::int32_t destCapacity, std::int32_t* status) {
+    if (*status > 0) return 0;
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    const std::int64_t length = ut->a;
+    if (start < 0) start = 0;
+    if (limit > length) limit = length;
+    if (limit < start) limit = start;
+    const auto count = static_cast<std::int32_t>(limit - start);
+    if (dest && destCapacity > 0 && count > 0) {
+        const auto toCopy = count < destCapacity ? count : destCapacity;
+        std::memcpy(dest, static_cast<const char16_t*>(ut->context) + start,
+                    static_cast<std::size_t>(toCopy) * sizeof(char16_t));
+    }
+    if (count > destCapacity) *status = BufferOverflow;
+    return count;
+}
+
+std::int64_t APS5_VABI GuestMapOffsetToNative(const void* utPtr) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    return ut->chunkNativeStart + ut->chunkOffset;
+}
+
+std::int32_t APS5_VABI GuestMapNativeIndexToUTF16(const void* utPtr, std::int64_t nativeIndex) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    return static_cast<std::int32_t>(nativeIndex - ut->chunkNativeStart);
+}
+
+const GuestUTextFuncs g_guestUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+GuestUTextLayout MakeGuestUText(std::u16string_view text) {
+    GuestUTextLayout ut{};
+    ut.magic = GuestUTextMagic;
+    ut.flags = 4;
+    ut.sizeOfStruct = static_cast<std::int32_t>(sizeof(GuestUTextLayout));
+    ut.context = text.data();
+    ut.a = static_cast<std::int64_t>(text.size());
+    ut.chunkContents = text.data();
+    ut.chunkNativeStart = 0;
+    ut.chunkNativeLimit = static_cast<std::int64_t>(text.size());
+    ut.chunkLength = static_cast<std::int32_t>(text.size());
+    ut.nativeIndexingLimit = static_cast<std::int32_t>(text.size());
+    ut.chunkOffset = 0;
+    ut.pFuncs = &g_guestUTextFuncs;
+    return ut;
+}
+
+std::vector<std::int32_t> CollectBreaks(UBreakIterator* bi) {
+    std::vector<std::int32_t> breaks;
+    std::int32_t pos = ubrk_first(bi);
+    while (pos != Done) {
+        breaks.push_back(pos);
+        pos = ubrk_next(bi);
+    }
+    return breaks;
+}
+
+void TestRulesAndIteration() {
+    const char16_t rules[] = u"[A-Za-z]+ {200};\n[0-9]+ {100};\n";
+    const char16_t text[] = u"abc 123 def";
+    std::int32_t status = 0;
+    ParseErrorBuf parseErr{};
+    UBreakIterator* bi = ubrk_openRules_nid_postfix(
+        rules, -1, text, -1, reinterpret_cast<UParseError*>(&parseErr), &status);
+    Require(status == 0 && bi != nullptr, "ubrk_openRules succeeded");
+
+    const auto breaks = CollectBreaks(bi);
+    const std::vector<std::int32_t> expected{0, 3, 4, 7, 8, 11};
+    Require(breaks == expected, "rule breaks match expected positions");
+
+    Require(ubrk_first(bi) == 0, "ubrk_first");
+    Require(ubrk_current(bi) == 0, "ubrk_current at start");
+    Require(ubrk_next(bi) == 3, "ubrk_next to 3");
+    Require(ubrk_getRuleStatus(bi) == 200, "word rule status 200");
+
+    std::int32_t statusVec[4]{};
+    status = 0;
+    const std::int32_t vecCount = ubrk_getRuleStatusVec_nid_postfix(bi, statusVec, 4, &status);
+    Require(status == 0 && vecCount == 1 && statusVec[0] == 200, "getRuleStatusVec returns 200");
+
+    status = 0;
+    const std::int32_t overflowCount = ubrk_getRuleStatusVec_nid_postfix(bi, statusVec, 0, &status);
+    Require(status == BufferOverflow && overflowCount == 1, "getRuleStatusVec overflow");
+
+    Require(ubrk_next(bi) == 4, "ubrk_next to 4");
+    Require(ubrk_next(bi) == 7, "ubrk_next to 7");
+    Require(ubrk_getRuleStatus(bi) == 100, "number rule status 100");
+    Require(ubrk_previous(bi) == 4, "ubrk_previous to 4");
+    Require(ubrk_last(bi) == 11, "ubrk_last to 11");
+    Require(ubrk_following(bi, 4) == 7, "ubrk_following(4) == 7");
+    Require(ubrk_preceding(bi, 7) == 4, "ubrk_preceding(7) == 4");
+    Require(ubrk_isBoundary(bi, 3) != 0, "isBoundary(3) true");
+    Require(ubrk_isBoundary(bi, 1) == 0, "isBoundary(1) false");
+
+    const char16_t text2[] = u"99 hi";
+    status = 0;
+    ubrk_setText(bi, text2, 5, &status);
+    Require(status == 0, "ubrk_setText succeeded");
+    const std::vector<std::int32_t> expected2{0, 2, 3, 5};
+    Require(CollectBreaks(bi) == expected2, "setText breaks match");
+
+    status = 0;
+    const std::int32_t binLen = ubrk_getBinaryRules_nid_postfix(bi, nullptr, 0, &status);
+    Require(status == 0 && binLen > 0, "getBinaryRules preflight");
+
+    std::vector<std::uint8_t> smallBuf(4);
+    status = 0;
+    const std::int32_t binOverflow = ubrk_getBinaryRules_nid_postfix(bi, smallBuf.data(), 4, &status);
+    Require(status == BufferOverflow && binOverflow == binLen, "getBinaryRules overflow");
+
+    std::vector<std::uint8_t> binBuf(static_cast<std::size_t>(binLen));
+    status = 0;
+    const std::int32_t binWritten = ubrk_getBinaryRules_nid_postfix(bi, binBuf.data(), binLen, &status);
+    Require(status == 0 && binWritten == binLen, "getBinaryRules copy");
+
+    status = 0;
+    UBreakIterator* fromBin = ubrk_openBinaryRules_nid_postfix(binBuf.data(), binLen, text, -1, &status);
+    Require(status == 0 && fromBin != nullptr, "openBinaryRules succeeded");
+    Require(CollectBreaks(fromBin) == expected, "binary rules breaks match original");
+
+    std::int32_t cloneSize = 0;
+    status = 0;
+    Require(ubrk_safeClone_nid_postfix(fromBin, nullptr, &cloneSize, &status) == nullptr, "safeClone preflight null");
+    Require(status == 0 && cloneSize == 1, "safeClone preflight size");
+
+    cloneSize = 64;
+    status = 0;
+    UBreakIterator* cloned = ubrk_safeClone_nid_postfix(fromBin, nullptr, &cloneSize, &status);
+    Require(cloned != nullptr && status == SafeCloneAllocatedWarning && cloneSize == 1, "safeClone with bufferSize");
+
+    status = 0;
+    UBreakIterator* cloned2 = ubrk_safeClone_nid_postfix(fromBin, nullptr, nullptr, &status);
+    Require(cloned2 != nullptr && status == 0, "safeClone without bufferSize");
+
+    ubrk_close(fromBin);
+    Require(CollectBreaks(cloned) == expected, "cloned survives closing original");
+    Require(CollectBreaks(cloned2) == expected, "cloned2 survives closing original");
+
+    ubrk_close(cloned);
+    ubrk_close(cloned2);
+    ubrk_close(bi);
+    ubrk_close(nullptr);
+}
+
+void TestUTextBridge() {
+    const char16_t rules[] = u"[A-Za-z]+ {200};\n[0-9]+ {100};\n";
+    std::int32_t status = 0;
+    UBreakIterator* bi = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+    Require(status == 0 && bi != nullptr, "openRules for UText test");
+
+    const std::u16string textA = u"foo 42";
+    GuestUTextLayout utA = MakeGuestUText(textA);
+    status = 0;
+    ubrk_setUText(bi, reinterpret_cast<UText*>(&utA), &status);
+    Require(status == 0, "ubrk_setUText succeeded");
+    Require(ubrk_first(bi) == 0, "UText first == 0");
+    Require(ubrk_next(bi) == 3, "UText next == 3");
+    Require(ubrk_getRuleStatus(bi) == 200, "UText rule status 200");
+
+    const std::u16string textB = u"foo 42";
+    GuestUTextLayout utB = MakeGuestUText(textB);
+    status = 0;
+    ubrk_refreshUText_nid_postfix(bi, reinterpret_cast<UText*>(&utB), &status);
+    Require(status == 0, "ubrk_refreshUText succeeded");
+    Require(ubrk_current(bi) == 3, "refreshUText preserves position");
+    Require(ubrk_next(bi) == 4, "UText next after refresh == 4");
+    Require(ubrk_next(bi) == 6, "UText next after refresh == 6");
+    Require(ubrk_getRuleStatus(bi) == 100, "UText rule status 100");
+
+    status = 0;
+    ubrk_refreshUText_nid_postfix(bi, nullptr, &status);
+    Require(status == IllegalArgument, "refreshUText null sets IllegalArgument");
+
+    ubrk_close(bi);
+}
+
+void TestErrorsAndGuestPointers() {
+    const char16_t badRules[] = u"[[unterminated";
+    ParseErrorBuf parseErr{};
+    std::int32_t status = 0;
+    Require(ubrk_openRules_nid_postfix(badRules, -1, nullptr, 0, reinterpret_cast<UParseError*>(&parseErr), &status) == nullptr,
+            "invalid rules returns null");
+    Require(status > 0, "invalid rules sets error status");
+
+    Require(ubrk_openRules_nid_postfix(u"[a-z]+;", -1, nullptr, 0, nullptr, nullptr) == nullptr,
+            "openRules null status returns null");
+    Require(ubrk_safeClone_nid_postfix(nullptr, nullptr, nullptr, nullptr) == nullptr,
+            "safeClone null status returns null");
+
+    status = 0;
+    Require(ubrk_open(99, "en", nullptr, 0, &status) == nullptr && status == IllegalArgument,
+            "ubrk_open invalid type");
+
+    status = 0;
+    Require(ubrk_openBinaryRules_nid_postfix(nullptr, 10, nullptr, 0, &status) == nullptr && status == IllegalArgument,
+            "openBinaryRules null ptr");
+
+    status = 0;
+    Require(ubrk_openBinaryRules_nid_postfix(reinterpret_cast<const std::uint8_t*>("abc"), -1, nullptr, 0, &status) == nullptr
+                && status == IllegalArgument,
+            "openBinaryRules negative len");
+
+    status = 0;
+    Require(ubrk_getLocaleByType_nid_postfix(nullptr, 0, &status) == nullptr && status == IllegalArgument,
+            "getLocaleByType null bi");
+
+    status = 0;
+    Require(ubrk_getBinaryRules_nid_postfix(nullptr, nullptr, 0, &status) == 0 && status == IllegalArgument,
+            "getBinaryRules null bi");
+
+    status = 0;
+    UBreakIterator* bi = ubrk_openRules_nid_postfix(u"[a-z]+;", -1, u"abc", 3, nullptr, &status);
+    Require(status == 0 && bi != nullptr, "openRules for pointer checks");
+
+    auto* badStatus = reinterpret_cast<std::int32_t*>(0x10);
+    RequireFault([&] { ubrk_open(0, "en", nullptr, 0, nullptr); }, "ubrk_open null status faults");
+    RequireFault([&] { ubrk_open(0, "en", nullptr, 0, badStatus); }, "ubrk_open bad status faults");
+    RequireFault([&] { ubrk_open(0, reinterpret_cast<const char*>(0x10), nullptr, 0, &status); }, "ubrk_open bad locale faults");
+    RequireFault([&] { ubrk_setText(bi, reinterpret_cast<const char16_t*>(0x10), 4, &status); }, "ubrk_setText bad text faults");
+    RequireFault([&] { ubrk_setUText(bi, nullptr, &status); }, "ubrk_setUText null text faults");
+    RequireFault([&] { ubrk_setUText(bi, reinterpret_cast<UText*>(0x10), &status); }, "ubrk_setUText bad text faults");
+    RequireFault([&] { ubrk_refreshUText_nid_postfix(bi, reinterpret_cast<UText*>(0x10), &status); }, "ubrk_refreshUText bad text faults");
+    RequireFault([&] { ubrk_openBinaryRules_nid_postfix(reinterpret_cast<const std::uint8_t*>(0x10), 8, nullptr, 0, &status); },
+                 "ubrk_openBinaryRules bad ptr faults");
+    RequireFault([&] { ubrk_getRuleStatusVec_nid_postfix(bi, reinterpret_cast<std::int32_t*>(0x10), 4, &status); },
+                 "ubrk_getRuleStatusVec bad out faults");
+    status = 0;
+    const std::int32_t binLen = ubrk_getBinaryRules_nid_postfix(bi, nullptr, 0, &status);
+    Require(status == 0 && binLen > 0, "preflight binary rules len for bad out");
+    RequireFault([&] { ubrk_getBinaryRules_nid_postfix(bi, reinterpret_cast<std::uint8_t*>(0x10), binLen, &status); },
+                 "ubrk_getBinaryRules bad out faults");
+
+    auto* fakeBi = reinterpret_cast<UBreakIterator*>(0x10);
+    RequireFault([&] { ubrk_close(fakeBi); }, "ubrk_close fake handle faults");
+    RequireFault([&] { ubrk_current(fakeBi); }, "ubrk_current fake handle faults");
+    RequireFault([&] { ubrk_first(fakeBi); }, "ubrk_first fake handle faults");
+    RequireFault([&] { ubrk_last(fakeBi); }, "ubrk_last fake handle faults");
+    RequireFault([&] { ubrk_next(fakeBi); }, "ubrk_next fake handle faults");
+    RequireFault([&] { ubrk_previous(fakeBi); }, "ubrk_previous fake handle faults");
+    RequireFault([&] { ubrk_following(fakeBi, 0); }, "ubrk_following fake handle faults");
+    RequireFault([&] { ubrk_preceding(fakeBi, 0); }, "ubrk_preceding fake handle faults");
+    RequireFault([&] { ubrk_isBoundary(fakeBi, 0); }, "ubrk_isBoundary fake handle faults");
+    RequireFault([&] { ubrk_getRuleStatus(fakeBi); }, "ubrk_getRuleStatus fake handle faults");
+
+    {
+        ReadOnlyPage page;
+        auto* roStatus = page.Set<std::int32_t>(0);
+        page.Protect();
+        RequireFault([&] { ubrk_open(99, "en", nullptr, 0, roStatus); }, "ubrk_open read-only status faults");
+        Require(*roStatus == 0, "ro status unchanged");
+    }
+
+    ubrk_close(bi);
+    RequireFault([&] { ubrk_close(bi); }, "double close faults");
+}
+
+extern "C" {
+struct UDataSwapper;
+UDataSwapper* udata_openSwapperForInputData_78(const void* data, std::int32_t length, std::int8_t outIsBigEndian,
+                                               std::uint8_t outCharset, UErrorCode* pErrorCode);
+void udata_closeSwapper_78(UDataSwapper* ds);
+std::int32_t ures_swap_78(const UDataSwapper* ds, const void* inData, std::int32_t length, void* outData,
+                          UErrorCode* pErrorCode);
+std::int32_t ubrk_swap_78(const UDataSwapper* ds, const void* inData, std::int32_t length, void* outData,
+                          UErrorCode* pErrorCode);
+}
+
+std::vector<std::uint8_t> ReadFileBytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    Require(in.good(), "open brk data file");
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+std::vector<std::uint8_t> SwapDataFile(const std::string& path, bool isBrk) {
+    auto bytes = ReadFileBytes(path);
+    UErrorCode err = U_ZERO_ERROR;
+    UDataSwapper* ds = udata_openSwapperForInputData_78(
+        bytes.data(), static_cast<std::int32_t>(bytes.size()), U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, &err);
+    Require(U_SUCCESS(err) && ds != nullptr, "open swapper for ICU data file");
+    std::vector<std::uint8_t> out(bytes.size());
+    const std::int32_t swapped = isBrk
+        ? ubrk_swap_78(ds, bytes.data(), static_cast<std::int32_t>(bytes.size()), out.data(), &err)
+        : ures_swap_78(ds, bytes.data(), static_cast<std::int32_t>(bytes.size()), out.data(), &err);
+    udata_closeSwapper_78(ds);
+    Require(U_SUCCESS(err) && swapped > 0 && swapped <= static_cast<std::int32_t>(bytes.size()), "swap ICU data file");
+    return out;
+}
+
+std::vector<std::uint8_t> BuildCommonData(const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& files) {
+    auto sorted = files;
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    constexpr std::size_t headerSize = 32;
+    const std::size_t tocOffset = headerSize;
+    std::size_t cursor = tocOffset + 4 + 8 * sorted.size();
+    std::vector<std::size_t> nameOffsets;
+    for (const auto& f : sorted) {
+        nameOffsets.push_back(cursor - tocOffset);
+        cursor += f.first.size() + 1;
+    }
+    std::vector<std::size_t> dataOffsets;
+    for (const auto& f : sorted) {
+        cursor = (cursor + 15) & ~std::size_t{15};
+        dataOffsets.push_back(cursor - tocOffset);
+        cursor += f.second.size();
+    }
+    std::vector<std::uint8_t> pkg(cursor, 0);
+    DataHeader dh{};
+    dh.dataHeader.headerSize = 32;
+    dh.dataHeader.magic1 = 0xda;
+    dh.dataHeader.magic2 = 0x27;
+    dh.info.size = sizeof(UDataInfo);
+    dh.info.isBigEndian = U_IS_BIG_ENDIAN;
+    dh.info.charsetFamily = U_CHARSET_FAMILY;
+    dh.info.sizeofUChar = sizeof(char16_t);
+    dh.info.dataFormat[0] = 'C';
+    dh.info.dataFormat[1] = 'm';
+    dh.info.dataFormat[2] = 'n';
+    dh.info.dataFormat[3] = 'D';
+    dh.info.formatVersion[0] = 1;
+    std::memcpy(pkg.data(), &dh, sizeof(dh));
+    const auto count = static_cast<std::uint32_t>(sorted.size());
+    std::memcpy(pkg.data() + tocOffset, &count, sizeof(count));
+    for (std::size_t i = 0; i < sorted.size(); ++i) {
+        const auto nOff = static_cast<std::uint32_t>(nameOffsets[i]);
+        const auto dOff = static_cast<std::uint32_t>(dataOffsets[i]);
+        std::memcpy(pkg.data() + tocOffset + 4 + 8 * i, &nOff, sizeof(nOff));
+        std::memcpy(pkg.data() + tocOffset + 8 + 8 * i, &dOff, sizeof(dOff));
+        std::memcpy(pkg.data() + tocOffset + nOff, sorted[i].first.c_str(), sorted[i].first.size() + 1);
+        std::memcpy(pkg.data() + tocOffset + dOff, sorted[i].second.data(), sorted[i].second.size());
+    }
+    return pkg;
+}
+
+void TestLocaleOpenWithData() {
+    const std::string dir = ANYPS5_ICU_BRKITR_DATA_DIR;
+    const std::string prefix = std::string(U_ICUDATA_NAME) + "/";
+    static const std::vector<std::uint8_t> commonData = BuildCommonData({
+        {prefix + "brkitr/root.res", SwapDataFile(dir + "/root.res", false)},
+        {prefix + "brkitr/en.res", SwapDataFile(dir + "/en.res", false)},
+        {prefix + "brkitr/res_index.res", SwapDataFile(dir + "/res_index.res", false)},
+        {prefix + "brkitr/char.brk", SwapDataFile(dir + "/char.brk", true)},
+        {prefix + "brkitr/word.brk", SwapDataFile(dir + "/word.brk", true)},
+        {prefix + "brkitr/line.brk", SwapDataFile(dir + "/line.brk", true)},
+        {prefix + "brkitr/sent.brk", SwapDataFile(dir + "/sent.brk", true)},
+        {prefix + "brkitr/title.brk", SwapDataFile(dir + "/title.brk", true)},
+    });
+
+    std::int32_t status = 0;
+    udata_setCommonData_nid_postfix(commonData.data(), &status);
+    Require(status == 0, "udata_setCommonData succeeded");
+
+    const char16_t wordText[] = u"Hello, world!";
+    status = 0;
+    UBreakIterator* wordBi = ubrk_open(1, "en", wordText, -1, &status);
+    Require(status <= 0 && wordBi != nullptr, "ubrk_open word succeeded");
+    const std::vector<std::int32_t> expectedWord{0, 5, 6, 7, 12, 13};
+    Require(CollectBreaks(wordBi) == expectedWord, "word breaks match");
+
+    status = 0;
+    const char* validLocale = ubrk_getLocaleByType_nid_postfix(wordBi, 1, &status);
+    Require(status <= 0 && validLocale != nullptr, "getLocaleByType valid");
+    ubrk_close(wordBi);
+
+    const char16_t charText[] = u"e\u0301x";
+    status = 0;
+    UBreakIterator* charBi = ubrk_open(0, nullptr, charText, -1, &status);
+    Require(status <= 0 && charBi != nullptr, "ubrk_open char with null locale succeeded");
+    const std::vector<std::int32_t> expectedChar{0, 2, 3};
+    Require(CollectBreaks(charBi) == expectedChar, "combining mark grapheme cluster");
+    ubrk_close(charBi);
+
+    const char16_t sentText[] = u"Hi. Bye!";
+    status = 0;
+    UBreakIterator* sentBi = ubrk_open(3, "en", sentText, -1, &status);
+    Require(status <= 0 && sentBi != nullptr, "ubrk_open sentence succeeded");
+    const std::vector<std::int32_t> expectedSent{0, 4, 8};
+    Require(CollectBreaks(sentBi) == expectedSent, "sentence breaks match");
+    ubrk_close(sentBi);
+
+    const std::int32_t availCount = ubrk_countAvailable();
+    Require(availCount >= 0, "ubrk_countAvailable non-negative");
+    Require(ubrk_getAvailable(-1) == nullptr, "ubrk_getAvailable(-1) is null");
+    Require(ubrk_getAvailable(availCount) == nullptr, "ubrk_getAvailable(count) is null");
+}
+
+}
+
+int main() {
+    TestRulesAndIteration();
+    TestUTextBridge();
+    TestErrorsAndGuestPointers();
+    TestLocaleOpenWithData();
+    std::puts("ICU BreakIterator tests passed");
+    return 0;
+}
