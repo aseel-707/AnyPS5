@@ -113,6 +113,18 @@ void StoreGuest(T* destination, const T& value, const char* function) {
     if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(T))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
+template <typename T>
+T LoadGuestFault(const T* source, const char* function) {
+    T value;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(T))) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    return value;
+}
+
+template <typename T>
+void StoreGuestFault(T* destination, const T& value, const char* function) {
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(T))) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
 AffineTransform MultiplyAffine(const AffineTransform& self, const AffineTransform& other) {
     AffineTransform trans;
     trans.m_transform[0] = other.m_transform[0] * self.m_transform[0] + other.m_transform[1] * self.m_transform[2];
@@ -562,6 +574,27 @@ WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix5scale
     return _ZN7WebCore20TransformationMatrix15scaleNonUniformEdd(self, s, s);
 }
 
+WebCore::TransformationMatrix* APS5_VABI _ZN7WebCore20TransformationMatrix7scale3dEddd(
+    WebCore::TransformationMatrix* self, double sx, double sy, double sz) {
+    auto m = WebCore::LoadGuestFault(self, __func__);
+    m.m_matrix[0][0] *= sx;
+    m.m_matrix[0][1] *= sx;
+    m.m_matrix[0][2] *= sx;
+    m.m_matrix[0][3] *= sx;
+
+    m.m_matrix[1][0] *= sy;
+    m.m_matrix[1][1] *= sy;
+    m.m_matrix[1][2] *= sy;
+    m.m_matrix[1][3] *= sy;
+
+    m.m_matrix[2][0] *= sz;
+    m.m_matrix[2][1] *= sz;
+    m.m_matrix[2][2] *= sz;
+    m.m_matrix[2][3] *= sz;
+    WebCore::StoreGuestFault(self, m, __func__);
+    return self;
+}
+
 WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix6rotateEd(
     WebCore::TransformationMatrix* self, double a) {
     if (std::fmod(a, 360.0) == 0.0) return *self;
@@ -617,6 +650,60 @@ WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix8rotat
 
     WebCore::StoreGuest(self, WebCore::MultiplyMatrix(WebCore::LoadGuest(self, __func__), rmat), __func__);
     return *self;
+}
+
+WebCore::TransformationMatrix* APS5_VABI _ZN7WebCore20TransformationMatrix8rotate3dEdddd(
+    WebCore::TransformationMatrix* self, double x, double y, double z, double angle) {
+    const auto current = WebCore::LoadGuestFault(self, __func__);
+    const double length = std::hypot(x, y, z);
+    if (!(length > 0.0)) return self;
+    if (length != 1.0) {
+        x /= length;
+        y /= length;
+        z /= length;
+    }
+    const double rad = WebCore::Deg2Rad(angle);
+    const double sinTheta = std::sin(rad);
+    const double cosTheta = std::cos(rad);
+    WebCore::TransformationMatrix mat;
+    if (x == 1.0 && y == 0.0 && z == 0.0) {
+        mat.m_matrix[1][1] = cosTheta;
+        mat.m_matrix[1][2] = sinTheta;
+        mat.m_matrix[2][1] = -sinTheta;
+        mat.m_matrix[2][2] = cosTheta;
+    } else if (x == 0.0 && y == 1.0 && z == 0.0) {
+        mat.m_matrix[0][0] = cosTheta;
+        mat.m_matrix[0][2] = -sinTheta;
+        mat.m_matrix[2][0] = sinTheta;
+        mat.m_matrix[2][2] = cosTheta;
+    } else if (x == 0.0 && y == 0.0 && z == 1.0) {
+        mat.m_matrix[0][0] = cosTheta;
+        mat.m_matrix[0][1] = sinTheta;
+        mat.m_matrix[1][0] = -sinTheta;
+        mat.m_matrix[1][1] = cosTheta;
+    } else {
+        const double oneMinusCos = 1.0 - cosTheta;
+        const double xx = x * x;
+        const double yy = y * y;
+        const double zz = z * z;
+        const double xy = x * y;
+        const double yz = y * z;
+        const double zx = z * x;
+        const double xs = x * sinTheta;
+        const double ys = y * sinTheta;
+        const double zs = z * sinTheta;
+        mat.m_matrix[0][0] = oneMinusCos * xx + cosTheta;
+        mat.m_matrix[0][1] = oneMinusCos * xy + zs;
+        mat.m_matrix[0][2] = oneMinusCos * zx - ys;
+        mat.m_matrix[1][0] = oneMinusCos * xy - zs;
+        mat.m_matrix[1][1] = oneMinusCos * yy + cosTheta;
+        mat.m_matrix[1][2] = oneMinusCos * yz + xs;
+        mat.m_matrix[2][0] = oneMinusCos * zx + ys;
+        mat.m_matrix[2][1] = oneMinusCos * yz - xs;
+        mat.m_matrix[2][2] = oneMinusCos * zz + cosTheta;
+    }
+    WebCore::StoreGuestFault(self, WebCore::MultiplyMatrix(current, mat), __func__);
+    return self;
 }
 
 WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix9translateEdd(
