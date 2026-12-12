@@ -81,6 +81,8 @@ public:
     void Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip = false);
     void SubmitFlip(const FlipInfo& info);
     void SuspendPoint();
+    int SetSubmitMode(std::uint32_t mode);
+    std::uint32_t SubmitFlags() const;
     void WaitDeviceIdle();
     void ResetReplayQueueState();
     std::uint32_t ReserveEopFlip(const FlipInfo& info);
@@ -598,6 +600,7 @@ private:
 
     std::atomic<bool> failed{false};
     std::atomic<bool> stopping{false};
+    std::atomic<std::uint32_t> submitFlags{0};
     bool stopped = false;
     bool resetGraphics = false;
 
