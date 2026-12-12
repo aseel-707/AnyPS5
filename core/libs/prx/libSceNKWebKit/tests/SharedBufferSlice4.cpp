@@ -1,0 +1,452 @@
+#include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+using NKWebKit::WebCoreAbi::KeyedDecoderPtr;
+using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
+using WebCore::SharedBuffer;
+using WebCore::SharedBufferByteVector;
+using WebCore::SharedBufferCharVector;
+using WebCore::SharedBufferDataSegment;
+using WebCore::SharedBufferDataSegmentVectorEntry;
+using WebCore::SharedBufferDataView;
+
+void Check(bool condition, int line) {
+    if (!condition) {
+        std::fprintf(stderr, "SharedBufferSlice4 check failed at line %d\n", line);
+        std::abort();
+    }
+}
+#define Require(value) Check((value), __LINE__)
+
+template<typename TFunction>
+bool ThrowsAny(TFunction&& function) {
+    try {
+        function();
+    } catch (...) {
+        return true;
+    }
+    return false;
+}
+
+template<typename TFunction>
+bool ThrowsRuntimeError(TFunction&& function) {
+    try {
+        function();
+    } catch (const std::runtime_error&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+void DestroyBuffer(SharedBuffer* buffer) {
+    if (!buffer) return;
+    _ZN7WebCore12SharedBufferD1Ev(buffer);
+    _ZN3WTF8fastFreeEPv(buffer);
+}
+
+String MakeString(const std::string& text) {
+    return _ZN3WTF6String8fromUTF8EPKhm(reinterpret_cast<const unsigned char*>(text.data()), text.size());
+}
+
+std::string StringToStd(const String& s) {
+    if (!s.impl) return {};
+    const auto view = NKWebKit::WtfAbi::ViewOf(s.impl);
+    std::string out;
+    out.reserve(view.length);
+    for (unsigned i = 0; i < view.length; ++i) {
+        out.push_back(static_cast<char>(NKWebKit::WtfAbi::CodeUnitAt(view, i)));
+    }
+    return out;
+}
+
+void TestCreateAndSretAbi() {
+    using CreateEmptyFn = SharedBuffer**(APS5_VABI*)(SharedBuffer**);
+    using CreateCharFn = SharedBuffer**(APS5_VABI*)(SharedBuffer**, const char*, std::size_t);
+    using CreateU8Fn = SharedBuffer**(APS5_VABI*)(SharedBuffer**, const unsigned char*, std::size_t);
+    using CopyFn = SharedBuffer**(APS5_VABI*)(SharedBuffer**, const SharedBuffer*);
+    using GetSomeDataFn = SharedBufferDataView*(APS5_VABI*)(SharedBufferDataView*, const SharedBuffer*, std::size_t);
+
+    const CreateEmptyFn createEmpty = &_ZN7WebCore12SharedBuffer6createEv;
+    const CreateCharFn createChar = &_ZN7WebCore12SharedBuffer6createEPKcm;
+    const CreateU8Fn createU8 = &_ZN7WebCore12SharedBuffer6createEPKhm;
+    const CopyFn copyFn = &_ZNK7WebCore12SharedBuffer4copyEv;
+    const GetSomeDataFn getSomeDataFn = &_ZNK7WebCore12SharedBuffer11getSomeDataEm;
+
+    SharedBuffer* empty = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+    Require(createEmpty(&empty) == &empty);
+    Require(empty != nullptr);
+    Require(_ZN3WTF14fastMallocSizeEPKv(empty) == sizeof(SharedBuffer));
+    Require(empty->m_refCount == 1u);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(empty) == 0u);
+    Require(_ZNK7WebCore12SharedBuffer7isEmptyEv(empty));
+    Require(_ZNK7WebCore12SharedBuffer4dataEv(empty) == nullptr);
+    Require(_ZNK7WebCore12SharedBuffer14dataAsUInt8PtrEv(empty) == nullptr);
+    Require(_ZNK7WebCore12SharedBuffer5beginEv(empty) == _ZNK7WebCore12SharedBuffer3endEv(empty));
+    DestroyBuffer(empty);
+
+    const char* hello = "Hello, WebKit!";
+    SharedBuffer* fromChars = nullptr;
+    Require(createChar(&fromChars, hello, std::strlen(hello)) == &fromChars);
+    Require(fromChars != nullptr);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(fromChars) == std::strlen(hello));
+    Require(!_ZNK7WebCore12SharedBuffer7isEmptyEv(fromChars));
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(fromChars), hello, std::strlen(hello)) == 0);
+
+    const unsigned char rawBytes[] = {0x00, 0xAB, 0xCD, 0xEF, 0x42};
+    SharedBuffer* fromU8 = nullptr;
+    Require(createU8(&fromU8, rawBytes, sizeof(rawBytes)) == &fromU8);
+    Require(fromU8 != nullptr);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(fromU8) == sizeof(rawBytes));
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer14dataAsUInt8PtrEv(fromU8), rawBytes, sizeof(rawBytes)) == 0);
+
+    SharedBuffer* copied = nullptr;
+    Require(copyFn(&copied, fromChars) == &copied);
+    Require(copied != nullptr && copied != fromChars);
+    Require(_ZNK7WebCore12SharedBuffereqERKS0_(copied, fromChars));
+    Require(!_ZNK7WebCore12SharedBufferneERKS0_(copied, fromChars));
+    Require(_ZNK7WebCore12SharedBufferneERKS0_(copied, fromU8));
+
+    SharedBufferDataView view{};
+    Require(getSomeDataFn(&view, fromChars, 7) == &view);
+    Require(_ZNK7WebCore20SharedBufferDataView4sizeEv(&view) == 7u);
+    Require(std::memcmp(_ZNK7WebCore20SharedBufferDataView4dataEv(&view), "WebKit!", 7) == 0);
+    _ZN7WebCore20SharedBufferDataViewD1Ev(&view);
+
+    SharedBuffer* zeroLen = nullptr;
+    Require(createChar(&zeroLen, nullptr, 0) == &zeroLen);
+    Require(zeroLen != nullptr && _ZNK7WebCore12SharedBuffer7isEmptyEv(zeroLen));
+    DestroyBuffer(zeroLen);
+
+    DestroyBuffer(copied);
+    DestroyBuffer(fromU8);
+    DestroyBuffer(fromChars);
+}
+
+void TestVectorCreateAndConstructors() {
+    auto* charRaw = static_cast<char*>(_ZN3WTF10fastMallocEm(5));
+    std::memcpy(charRaw, "abcde", 5);
+    SharedBufferCharVector cvec{charRaw, 5u, 5u};
+    SharedBuffer* fromCharVec = nullptr;
+    Require(_ZN7WebCore12SharedBuffer6createEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&fromCharVec, &cvec) == &fromCharVec);
+    Require(cvec.buffer == nullptr && cvec.capacity == 0u && cvec.size == 0u);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(fromCharVec) == 5u);
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(fromCharVec), "abcde", 5) == 0);
+    DestroyBuffer(fromCharVec);
+
+    auto* byteRaw = static_cast<std::uint8_t*>(_ZN3WTF10fastMallocEm(4));
+    byteRaw[0] = 0x10;
+    byteRaw[1] = 0x20;
+    byteRaw[2] = 0x30;
+    byteRaw[3] = 0x40;
+    SharedBufferByteVector bvec{byteRaw, 4u, 4u};
+    SharedBuffer* fromByteVec = nullptr;
+    Require(_ZN7WebCore12SharedBuffer6createEON3WTF6VectorIhLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&fromByteVec, &bvec) == &fromByteVec);
+    Require(bvec.buffer == nullptr && bvec.capacity == 0u && bvec.size == 0u);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(fromByteVec) == 4u);
+    const std::uint8_t* ptr = _ZNK7WebCore12SharedBuffer14dataAsUInt8PtrEv(fromByteVec);
+    Require(ptr[0] == 0x10 && ptr[1] == 0x20 && ptr[2] == 0x30 && ptr[3] == 0x40);
+    DestroyBuffer(fromByteVec);
+
+    alignas(8) unsigned char storage[sizeof(SharedBuffer)];
+    auto* buf = reinterpret_cast<SharedBuffer*>(storage);
+
+    std::memset(storage, 0xA5, sizeof(storage));
+    _ZN7WebCore12SharedBufferC1Ev(buf);
+    Require(_ZNK7WebCore12SharedBuffer7isEmptyEv(buf));
+    _ZN7WebCore12SharedBufferD1Ev(buf);
+
+    std::memset(storage, 0xA5, sizeof(storage));
+    _ZN7WebCore12SharedBufferC2Ev(buf);
+    Require(_ZNK7WebCore12SharedBuffer7isEmptyEv(buf));
+    _ZN7WebCore12SharedBufferD2Ev(buf);
+
+    _ZN7WebCore12SharedBufferC1EPKcm(buf, "xy", 2);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(buf) == 2u);
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(buf), "xy", 2) == 0);
+    _ZN7WebCore12SharedBufferD1Ev(buf);
+
+    _ZN7WebCore12SharedBufferC2EPKcm(buf, "zw", 2);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(buf) == 2u);
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(buf), "zw", 2) == 0);
+    _ZN7WebCore12SharedBufferD2Ev(buf);
+
+    const unsigned char u8Data[] = {1, 2, 3};
+    _ZN7WebCore12SharedBufferC1EPKhm(buf, u8Data, 3);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(buf) == 3u);
+    _ZN7WebCore12SharedBufferD1Ev(buf);
+
+    _ZN7WebCore12SharedBufferC2EPKhm(buf, u8Data, 3);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(buf) == 3u);
+    _ZN7WebCore12SharedBufferD2Ev(buf);
+
+    auto* v1Raw = static_cast<char*>(_ZN3WTF10fastMallocEm(3));
+    std::memcpy(v1Raw, "123", 3);
+    SharedBufferCharVector v1{v1Raw, 3u, 3u};
+    _ZN7WebCore12SharedBufferC1EON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(buf, &v1);
+    Require(v1.buffer == nullptr && _ZNK7WebCore12SharedBuffer4sizeEv(buf) == 3u);
+    _ZN7WebCore12SharedBufferD1Ev(buf);
+
+    auto* v2Raw = static_cast<char*>(_ZN3WTF10fastMallocEm(3));
+    std::memcpy(v2Raw, "456", 3);
+    SharedBufferCharVector v2{v2Raw, 3u, 3u};
+    _ZN7WebCore12SharedBufferC2EON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(buf, &v2);
+    Require(v2.buffer == nullptr && _ZNK7WebCore12SharedBuffer4sizeEv(buf) == 3u);
+    _ZN7WebCore12SharedBufferD2Ev(buf);
+}
+
+void TestMultiSegmentAppendCombineCompareAndViews() {
+    SharedBuffer* a = nullptr;
+    SharedBuffer* b = nullptr;
+    _ZN7WebCore12SharedBuffer6createEv(&a);
+    _ZN7WebCore12SharedBuffer6createEv(&b);
+
+    _ZN7WebCore12SharedBuffer6appendEPKcm(a, "foo", 3);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(a, "bar", 3);
+    auto* bazRaw = static_cast<char*>(_ZN3WTF10fastMallocEm(3));
+    std::memcpy(bazRaw, "baz", 3);
+    SharedBufferCharVector bazVec{bazRaw, 3u, 3u};
+    _ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(a, &bazVec);
+    Require(bazVec.buffer == nullptr);
+
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(a) == 9u);
+    const auto* beginIt = _ZNK7WebCore12SharedBuffer5beginEv(a);
+    const auto* endIt = _ZNK7WebCore12SharedBuffer3endEv(a);
+    Require(endIt - beginIt == 3);
+    Require(beginIt[0].beginPosition == 0u && _ZNK7WebCore12SharedBuffer11DataSegment4sizeEv(beginIt[0].segment) == 3u);
+    Require(beginIt[1].beginPosition == 3u && std::memcmp(_ZNK7WebCore12SharedBuffer11DataSegment4dataEv(beginIt[1].segment), "bar", 3) == 0);
+    Require(beginIt[2].beginPosition == 6u && std::memcmp(_ZNK7WebCore12SharedBuffer11DataSegment4dataEv(beginIt[2].segment), "baz", 3) == 0);
+
+    _ZN7WebCore12SharedBuffer6appendEPKcm(b, "fo", 2);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(b, "obarb", 5);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(b, "az", 2);
+    Require(_ZNK7WebCore12SharedBuffereqERKS0_(a, b));
+    Require(!_ZNK7WebCore12SharedBufferneERKS0_(a, b));
+    Require(_ZNK7WebCore12SharedBuffer3endEv(a) - _ZNK7WebCore12SharedBuffer5beginEv(a) == 3);
+    Require(_ZNK7WebCore12SharedBuffer3endEv(b) - _ZNK7WebCore12SharedBuffer5beginEv(b) == 3);
+
+    SharedBufferDataView v0{};
+    _ZNK7WebCore12SharedBuffer11getSomeDataEm(&v0, a, 0);
+    Require(_ZNK7WebCore20SharedBufferDataView4sizeEv(&v0) == 3u);
+    Require(std::memcmp(_ZNK7WebCore20SharedBufferDataView4dataEv(&v0), "foo", 3) == 0);
+
+    SharedBufferDataView v4{};
+    _ZNK7WebCore12SharedBuffer11getSomeDataEm(&v4, a, 4);
+    Require(_ZNK7WebCore20SharedBufferDataView4sizeEv(&v4) == 2u);
+    Require(std::memcmp(_ZNK7WebCore20SharedBufferDataView4dataEv(&v4), "ar", 2) == 0);
+
+    SharedBufferDataView vCopy1{};
+    _ZN7WebCore20SharedBufferDataViewC1ERKS0_(&vCopy1, &v4);
+    Require(_ZNK7WebCore20SharedBufferDataView4sizeEv(&vCopy1) == 2u);
+    SharedBufferDataView vCopy2{};
+    _ZN7WebCore20SharedBufferDataViewC2ERKS0_(&vCopy2, &v0);
+    Require(_ZN7WebCore20SharedBufferDataViewaSERKS0_(&vCopy2, &v4) == &vCopy2);
+    Require(_ZNK7WebCore20SharedBufferDataView4sizeEv(&vCopy2) == 2u);
+    Require(_ZN7WebCore20SharedBufferDataViewaSERKS0_(&vCopy2, &vCopy2) == &vCopy2);
+
+    SharedBufferDataSegment* segMove1 = v0.m_segment;
+    segMove1->m_refCount += 1u;
+    SharedBufferDataView constructed1{};
+    _ZN7WebCore20SharedBufferDataViewC1EON3WTF3RefINS_12SharedBuffer11DataSegmentENS1_13DumbPtrTraitsIS4_EEEEm(&constructed1, &segMove1, 1);
+    Require(segMove1 == nullptr);
+    Require(_ZNK7WebCore20SharedBufferDataView4sizeEv(&constructed1) == 2u);
+    Require(std::memcmp(_ZNK7WebCore20SharedBufferDataView4dataEv(&constructed1), "oo", 2) == 0);
+    _ZN7WebCore20SharedBufferDataViewD1Ev(&constructed1);
+
+    SharedBufferDataSegment* segMove2 = v0.m_segment;
+    segMove2->m_refCount += 1u;
+    SharedBufferDataView constructed2{};
+    _ZN7WebCore20SharedBufferDataViewC2EON3WTF3RefINS_12SharedBuffer11DataSegmentENS1_13DumbPtrTraitsIS4_EEEEm(&constructed2, &segMove2, 2);
+    Require(segMove2 == nullptr);
+    Require(_ZNK7WebCore20SharedBufferDataView4sizeEv(&constructed2) == 1u);
+    Require(_ZNK7WebCore20SharedBufferDataView4dataEv(&constructed2)[0] == 'o');
+    _ZN7WebCore20SharedBufferDataViewD2Ev(&constructed2);
+
+    _ZN7WebCore20SharedBufferDataViewD1Ev(&vCopy2);
+    _ZN7WebCore20SharedBufferDataViewD2Ev(&vCopy1);
+    _ZN7WebCore20SharedBufferDataViewD1Ev(&v4);
+    _ZN7WebCore20SharedBufferDataViewD1Ev(&v0);
+
+    _ZN7WebCore12SharedBuffer6appendERKS0_(a, a);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(a) == 18u);
+    _ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv(a);
+    Require(_ZNK7WebCore12SharedBuffer3endEv(a) - _ZNK7WebCore12SharedBuffer5beginEv(a) == 1);
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(a), "foobarbazfoobarbaz", 18) == 0);
+
+    _ZNK7WebCore12SharedBuffer23hintMemoryNotNeededSoonEv(a);
+
+    _ZN7WebCore12SharedBuffer5clearEv(a);
+    Require(_ZNK7WebCore12SharedBuffer7isEmptyEv(a));
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(a) == 0u);
+    Require(_ZNK7WebCore12SharedBuffer4dataEv(a) == nullptr);
+
+    DestroyBuffer(b);
+    DestroyBuffer(a);
+}
+
+void TestHexAndDecoderAndTryCreateArrayBuffer() {
+    const unsigned char bytes[] = {0x00, 0x0F, 0xA5, 0xFF};
+    SharedBuffer* buf = nullptr;
+    _ZN7WebCore12SharedBuffer6createEPKhm(&buf, bytes, sizeof(bytes));
+    const String hex = _ZNK7WebCore12SharedBuffer11toHexStringEv(buf);
+    Require(StringToStd(hex) == "000FA5FF");
+
+    SharedBuffer* empty = nullptr;
+    _ZN7WebCore12SharedBuffer6createEv(&empty);
+    const String emptyHex = _ZNK7WebCore12SharedBuffer11toHexStringEv(empty);
+    Require(emptyHex.impl != nullptr && emptyHex.impl->length == 0u);
+
+    KeyedDecoderPtr decoder = _ZNK7WebCore12SharedBuffer7decoderEv(empty);
+    Require(decoder.ptr != nullptr);
+
+    Require(ThrowsRuntimeError([&] { _ZNK7WebCore12SharedBuffer20tryCreateArrayBufferEv(); }));
+
+    DestroyBuffer(empty);
+    DestroyBuffer(buf);
+}
+
+void TestFileFactoriesAndMappedFileData() {
+    std::error_code ec;
+    const auto base = std::filesystem::temp_directory_path(ec);
+    Require(!ec);
+#ifdef _WIN32
+    const auto dir = base / ("nkwebkit-sb4-" + std::to_string(GetCurrentProcessId()));
+#else
+    const auto dir = base / ("nkwebkit-sb4-" + std::to_string(getpid()));
+#endif
+    std::filesystem::create_directories(dir, ec);
+    Require(!ec);
+    const auto dirUtf8 = dir.u8string();
+    AddPathAlias_nid_no_patch("/sb4tmp", reinterpret_cast<const char*>(dirUtf8.c_str()));
+
+    const std::string payload = "SharedBuffer file payload 0123456789";
+    {
+        std::ofstream out(dir / "sample.bin", std::ios::binary);
+        out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+    {
+        std::ofstream out(dir / "empty.bin", std::ios::binary);
+    }
+
+    const String samplePath = MakeString("/sb4tmp/sample.bin");
+    const String emptyPath = MakeString("/sb4tmp/empty.bin");
+    const String missingPath = MakeString("/sb4tmp/does-not-exist.bin");
+
+    SharedBuffer* readBuf = nullptr;
+    Require(_ZN7WebCore12SharedBuffer21createFromReadingFileERKN3WTF6StringE(&readBuf, &samplePath) == &readBuf);
+    Require(readBuf != nullptr);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(readBuf) == payload.size());
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(readBuf), payload.data(), payload.size()) == 0);
+    DestroyBuffer(readBuf);
+
+    SharedBuffer* readEmpty = nullptr;
+    Require(_ZN7WebCore12SharedBuffer21createFromReadingFileERKN3WTF6StringE(&readEmpty, &emptyPath) == &readEmpty);
+    Require(readEmpty != nullptr && _ZNK7WebCore12SharedBuffer7isEmptyEv(readEmpty));
+    DestroyBuffer(readEmpty);
+
+    SharedBuffer* readMissing = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+    Require(_ZN7WebCore12SharedBuffer21createFromReadingFileERKN3WTF6StringE(&readMissing, &missingPath) == &readMissing);
+    Require(readMissing == nullptr);
+
+    SharedBuffer* mappedBuf = nullptr;
+    Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedBuf, &samplePath) == &mappedBuf);
+    Require(mappedBuf != nullptr);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(mappedBuf) == payload.size());
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(mappedBuf), payload.data(), payload.size()) == 0);
+    DestroyBuffer(mappedBuf);
+
+    SharedBuffer* mappedMissing = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+    Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedMissing, &missingPath) == &mappedMissing);
+    Require(mappedMissing == nullptr);
+
+    WTF::MappedFileData mapped1{};
+    bool ok1 = false;
+    _ZN3WTF14FileSystemImpl14MappedFileDataC1ERKNS_6StringENS0_14MappedFileModeERb(&mapped1, samplePath, 0, ok1);
+    Require(ok1 && mapped1.size == payload.size());
+    SharedBuffer stackMapped1{};
+    _ZN7WebCore12SharedBufferC1EON3WTF14FileSystemImpl14MappedFileDataE(&stackMapped1, &mapped1);
+    Require(mapped1.data == nullptr && mapped1.size == 0u);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(&stackMapped1) == payload.size());
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(&stackMapped1), payload.data(), payload.size()) == 0);
+    _ZN7WebCore12SharedBufferD1Ev(&stackMapped1);
+
+    WTF::MappedFileData mapped2{};
+    bool ok2 = false;
+    _ZN3WTF14FileSystemImpl14MappedFileDataC1ERKNS_6StringENS0_14MappedFileModeERb(&mapped2, samplePath, 0, ok2);
+    Require(ok2 && mapped2.size == payload.size());
+    SharedBuffer stackMapped2{};
+    _ZN7WebCore12SharedBufferC2EON3WTF14FileSystemImpl14MappedFileDataE(&stackMapped2, &mapped2);
+    Require(mapped2.data == nullptr && mapped2.size == 0u);
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(&stackMapped2) == payload.size());
+    _ZN7WebCore12SharedBufferD2Ev(&stackMapped2);
+
+    std::filesystem::remove_all(dir, ec);
+}
+
+void TestInvalidGuestPointers() {
+    auto* invalidPtr = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1000});
+    SharedBuffer* out = nullptr;
+
+    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6createEv(nullptr); }));
+    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6createEv(reinterpret_cast<SharedBuffer**>(std::uintptr_t{0x1000})); }));
+    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6createEPKcm(&out, nullptr, 4); }));
+    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6createEPKcm(&out, reinterpret_cast<const char*>(std::uintptr_t{0x1000}), 4); }));
+    Require(ThrowsAny([&] { _ZN7WebCore12SharedBufferC1Ev(nullptr); }));
+    Require(ThrowsAny([&] { _ZN7WebCore12SharedBufferC1Ev(invalidPtr); }));
+    Require(ThrowsAny([&] { _ZN7WebCore12SharedBufferD1Ev(nullptr); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer4sizeEv(nullptr); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer4sizeEv(invalidPtr); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer4dataEv(nullptr); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11toHexStringEv(nullptr); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer23hintMemoryNotNeededSoonEv(nullptr); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11DataSegment4dataEv(nullptr); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11DataSegment4sizeEv(nullptr); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore20SharedBufferDataView4dataEv(nullptr); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore20SharedBufferDataView4sizeEv(nullptr); }));
+
+    SharedBuffer* valid = nullptr;
+    _ZN7WebCore12SharedBuffer6createEPKcm(&valid, "hi", 2);
+    SharedBufferDataView view{};
+    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11getSomeDataEm(&view, valid, 2); }));
+    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11getSomeDataEm(nullptr, valid, 0); }));
+    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6appendEPKcm(valid, nullptr, 5); }));
+    DestroyBuffer(valid);
+}
+
+}  // namespace
+
+int main() {
+    ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+    TestCreateAndSretAbi();
+    TestVectorCreateAndConstructors();
+    TestMultiSegmentAppendCombineCompareAndViews();
+    TestHexAndDecoderAndTryCreateArrayBuffer();
+    TestFileFactoriesAndMappedFileData();
+    TestInvalidGuestPointers();
+    return 0;
+}
