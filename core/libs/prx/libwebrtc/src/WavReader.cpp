@@ -158,6 +158,8 @@ void APS5_VABI _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11cha
             throw std::invalid_argument(message);
         offset += chunk;
     }
+    if (path.find('\0') != std::string::npos)
+        throw std::runtime_error("WavReader: Failed to open WAV file");
     FileStream* const stream = fopen_nid_postfix(path.c_str(), "rb");
     if (!stream)
         throw std::runtime_error("WavReader: Failed to open WAV file");
@@ -172,6 +174,10 @@ void APS5_VABI _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11cha
         fail("WavReader: Failed to read WAV RIFF header");
     if (std::memcmp(riffHeader, "RIFF", 4) != 0 || std::memcmp(riffHeader + 8, "WAVE", 4) != 0)
         fail("WavReader: Invalid WAV RIFF/WAVE header");
+    const std::uint32_t riffSize = ReadLe32(riffHeader + 4);
+    if (riffSize < 36)
+        fail("WavReader: Invalid WAV RIFF chunk size");
+    const std::uint64_t riffEnd = static_cast<std::uint64_t>(riffSize) + 8;
 
     std::int64_t filePos = 12;
     bool hasFmt = false;
@@ -184,6 +190,8 @@ void APS5_VABI _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11cha
     std::int64_t dataStartPos = 0;
 
     while (!hasData) {
+        if (static_cast<std::uint64_t>(filePos) + 8 > riffEnd)
+            fail("WavReader: WAV chunk exceeds RIFF size");
         unsigned char chunkHeader[8]{};
         if (fread_nid_postfix(chunkHeader, 1, sizeof(chunkHeader), stream) != sizeof(chunkHeader))
             fail("WavReader: Unexpected EOF while reading WAV chunks");
@@ -192,6 +200,9 @@ void APS5_VABI _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11cha
         if (std::memcmp(chunkHeader, "fmt ", 4) == 0) {
             if (chunkSize < 16)
                 fail("WavReader: Invalid fmt chunk size");
+            const std::uint64_t fmtExtent = static_cast<std::uint64_t>(chunkSize) + static_cast<std::uint64_t>(chunkSize & 1u);
+            if (static_cast<std::uint64_t>(filePos) + fmtExtent > riffEnd)
+                fail("WavReader: fmt chunk exceeds RIFF size");
             unsigned char fmt[16]{};
             if (fread_nid_postfix(fmt, 1, sizeof(fmt), stream) != sizeof(fmt))
                 fail("WavReader: Failed to read fmt chunk");
@@ -226,11 +237,21 @@ void APS5_VABI _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11cha
         } else if (std::memcmp(chunkHeader, "data", 4) == 0) {
             if (!hasFmt)
                 fail("WavReader: data chunk encountered before fmt chunk");
+            if (static_cast<std::uint64_t>(filePos) + static_cast<std::uint64_t>(chunkSize) > riffEnd)
+                fail("WavReader: data chunk exceeds RIFF size");
+            if (chunkSize % bytesPerSample != 0)
+                fail("WavReader: data chunk size is not a multiple of sample size");
+            const std::size_t sampleCount = chunkSize / bytesPerSample;
+            if (sampleCount % numChannels != 0)
+                fail("WavReader: data chunk contains incomplete channel frame");
             dataStartPos = filePos;
-            numSamplesInFile = chunkSize / bytesPerSample;
+            numSamplesInFile = sampleCount;
             hasData = true;
         } else {
-            const std::int64_t skip = static_cast<std::int64_t>(chunkSize) + static_cast<std::int64_t>(chunkSize & 1u);
+            const std::uint64_t skipExtent = static_cast<std::uint64_t>(chunkSize) + static_cast<std::uint64_t>(chunkSize & 1u);
+            if (static_cast<std::uint64_t>(filePos) + skipExtent > riffEnd)
+                fail("WavReader: WAV chunk exceeds RIFF size");
+            const std::int64_t skip = static_cast<std::int64_t>(skipExtent);
             if (skip > 0) {
                 if (fseek_nid_postfix(stream, skip, SeekCur) != 0)
                     fail("WavReader: Failed to skip WAV chunk");

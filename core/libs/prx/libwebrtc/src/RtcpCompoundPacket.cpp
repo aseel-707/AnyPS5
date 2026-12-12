@@ -50,6 +50,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -180,26 +182,39 @@ void APS5_VABI _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrIN
     void* appended = nullptr;
     if (!GuestPtr<void*>(packet).CopyIn(appended) || !appended)
         throw std::invalid_argument(message);
+    void** const oldBuffer = host.appendedBegin;
+    const std::size_t oldCapacity = static_cast<std::size_t>(host.appendedCapacity - host.appendedBegin);
+    void** newBuffer = nullptr;
+    std::size_t newCapacity = 0;
     if (host.appendedEnd == host.appendedCapacity) {
         const std::size_t count = static_cast<std::size_t>(host.appendedEnd - host.appendedBegin);
-        const std::size_t oldCapacity = static_cast<std::size_t>(host.appendedCapacity - host.appendedBegin);
-        const std::size_t newCapacity = oldCapacity == 0 ? 1 : oldCapacity * 2;
-        auto* newBuffer = static_cast<void**>(WebRtcModuleStorage::Allocate(newCapacity * sizeof(void*)));
-        if (count > 0 && !GuestPtr<void*>(host.appendedBegin).CopyIn(newBuffer, count)) {
+        newCapacity = oldCapacity == 0 ? 1 : oldCapacity * 2;
+        if (newCapacity > std::numeric_limits<std::size_t>::max() / sizeof(void*))
+            throw std::bad_alloc();
+        newBuffer = static_cast<void**>(WebRtcModuleStorage::Allocate(newCapacity * sizeof(void*)));
+        if (count > 0 && !GuestPtr<void*>(oldBuffer).CopyIn(newBuffer, count)) {
             WebRtcModuleStorage::Free(newBuffer, newCapacity * sizeof(void*));
             throw std::invalid_argument(message);
         }
-        if (host.appendedBegin)
-            WebRtcModuleStorage::Free(host.appendedBegin, oldCapacity * sizeof(void*));
         host.appendedBegin = newBuffer;
         host.appendedEnd = newBuffer + count;
         host.appendedCapacity = newBuffer + newCapacity;
     }
-    if (!GuestPtr<void*>(host.appendedEnd).CopyOut(appended))
+    if (!GuestPtr<void*>(host.appendedEnd).CopyOut(appended)) {
+        if (newBuffer)
+            WebRtcModuleStorage::Free(newBuffer, newCapacity * sizeof(void*));
         throw std::invalid_argument(message);
+    }
     ++host.appendedEnd;
+    if (!GuestPtr<WebRtcRtcpCompoundPacket>(compound).CopyOut(host)) {
+        if (newBuffer)
+            WebRtcModuleStorage::Free(newBuffer, newCapacity * sizeof(void*));
+        throw std::invalid_argument(message);
+    }
+    if (newBuffer && oldBuffer)
+        WebRtcModuleStorage::Free(oldBuffer, oldCapacity * sizeof(void*));
     void* const cleared = nullptr;
-    if (!GuestPtr<WebRtcRtcpCompoundPacket>(compound).CopyOut(host) || !GuestPtr<void*>(packet).CopyOut(cleared))
+    if (!GuestPtr<void*>(packet).CopyOut(cleared))
         throw std::invalid_argument(message);
 }
 

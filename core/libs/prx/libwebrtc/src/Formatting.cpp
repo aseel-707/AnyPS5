@@ -284,7 +284,7 @@ WebRtcGuestString* APS5_VABI _ZNK6webrtc22VideoBitrateAllocation8ToStringB8__sce
             if (host.bitrates[si][ti].engaged)
                 layerSum += host.bitrates[si][ti].storage.value;
         }
-        if (layerSum == host.sum) {
+        if (layerSum == host.sum && si == 0) {
             out += " [";
         } else {
             if (si > 0)
@@ -304,8 +304,6 @@ WebRtcGuestString* APS5_VABI _ZNK6webrtc22VideoBitrateAllocation8ToStringB8__sce
         }
         out += ']';
     }
-    if (host.isBwLimited)
-        out += " bw_limited";
     out += " ]";
     return WriteGuestStringResult(result, out, message);
 }

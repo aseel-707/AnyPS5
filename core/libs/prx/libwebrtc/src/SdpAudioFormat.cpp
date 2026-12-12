@@ -437,14 +437,24 @@ void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1
     result.numChannels = numChannels;
     if (sourceParams.size == 0) {
         ResetMap(result.parameters, GuestEndNode(format));
+        CopyOutChecked(format, &result, sizeof(result), message);
     } else {
+        WebRtcStringMap clearedParams{};
+        ResetMap(clearedParams, MapEndNode(parameters));
         result.parameters = sourceParams;
-        WebRtcStringMapNode* const end = GuestEndNode(format);
-        CopyOutChecked(&result.parameters.root->links.parent, &end, sizeof(end), message);
-        ResetMap(sourceParams, MapEndNode(parameters));
+        WebRtcStringMapNode* const destEnd = GuestEndNode(format);
+        WebRtcStringMapNode* const sourceEnd = MapEndNode(parameters);
+        CopyOutChecked(format, &result, sizeof(result), message);
+        try {
+            CopyOutChecked(parameters, &clearedParams, sizeof(clearedParams), message);
+            CopyOutChecked(&result.parameters.root->links.parent, &destEnd, sizeof(destEnd), message);
+        } catch (...) {
+            ErrnoGuard rollbackGuard;
+            GuestCopyOut_nid_no_patch(&result.parameters.root->links.parent, &sourceEnd, sizeof(sourceEnd));
+            GuestCopyOut_nid_no_patch(parameters, &sourceParams, sizeof(sourceParams));
+            throw;
+        }
     }
-    CopyOutChecked(format, &result, sizeof(result), message);
-    CopyOutChecked(parameters, &sourceParams, sizeof(sourceParams), message);
     nameGuard.active = false;
 }
 

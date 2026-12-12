@@ -142,11 +142,11 @@ void TestLogSinkOverloads() {
 
     WebRtcGuestString msg = MakeGuestString("hello-from-slot-2");
     _ZN3rtc7LogSink12OnLogMessageERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEENS_15LoggingSeverityEPKc_nid_postfix(&sink.base, &msg, 2, "tag");
-    Require(sink.slot3Hits == 1 && sink.lastSeverity == 2 && sink.lastMessage == "hello-from-slot-2");
+    Require(sink.slot3Hits == 1 && sink.lastSeverity == 2 && sink.lastMessage == "tag: hello-from-slot-2");
     ReleaseGuest(msg);
 
     _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEENS_15LoggingSeverityEPKc_nid_postfix(&sink.base, View("view-sev-tag"), 3, "tag");
-    Require(sink.slot6Hits == 1 && sink.lastSeverity == 3 && sink.lastMessage == "view-sev-tag");
+    Require(sink.slot3Hits == 2 && sink.slot6Hits == 0 && sink.lastSeverity == 3 && sink.lastMessage == "tag: view-sev-tag");
 
     _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEENS_15LoggingSeverityE_nid_postfix(&sink.base, View("view-sev"), 1);
     Require(sink.slot7Hits == 1 && sink.lastMessage == "view-sev");
@@ -306,33 +306,54 @@ void TestFileWrapperAndWavReaderCtor() {
     _ZN6webrtc11FileWrapper13OpenWriteOnlyENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPi_nid_postfix(&badFw, View("/nonexistent-dir-anyps5/file.bin"), &badErr);
     Require(badFw.file == nullptr && badErr != 0);
 
-    std::vector<unsigned char> wav;
-    const auto pushTag = [&](const char* t) {
-        for (int i = 0; i < 4; ++i)
-            wav.push_back(static_cast<unsigned char>(t[i]));
+    WebRtcFileWrapper nulFw{};
+    int nulErr = 0;
+    std::string nulOutPath = outPath;
+    nulOutPath.push_back('\0');
+    nulOutPath += "suffix";
+    _ZN6webrtc11FileWrapper13OpenWriteOnlyENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPi_nid_postfix(&nulFw, View(nulOutPath), &nulErr);
+    Require(nulFw.file == nullptr && nulErr == EINVAL);
+    Require(std::filesystem::file_size(outPath) == 5);
+
+    const auto makeStereoWav = [&](const std::vector<unsigned char>& payload, bool zeroRiffSize) {
+        std::vector<unsigned char> wav;
+        const auto pushTag = [&](const char* t) {
+            for (int i = 0; i < 4; ++i)
+                wav.push_back(static_cast<unsigned char>(t[i]));
+        };
+        pushTag("RIFF");
+        WriteLe32(wav, 0);
+        pushTag("WAVE");
+        pushTag("JUNK");
+        WriteLe32(wav, 3);
+        wav.push_back(1);
+        wav.push_back(2);
+        wav.push_back(3);
+        wav.push_back(0);
+        pushTag("fmt ");
+        WriteLe32(wav, 16);
+        WriteLe16(wav, 1);
+        WriteLe16(wav, 2);
+        WriteLe32(wav, 48000);
+        WriteLe32(wav, 48000 * 4);
+        WriteLe16(wav, 4);
+        WriteLe16(wav, 16);
+        pushTag("data");
+        WriteLe32(wav, static_cast<std::uint32_t>(payload.size()));
+        wav.insert(wav.end(), payload.begin(), payload.end());
+        if (!zeroRiffSize) {
+            const std::uint32_t riffSize = static_cast<std::uint32_t>(wav.size() - 8);
+            wav[4] = static_cast<unsigned char>(riffSize & 0xFF);
+            wav[5] = static_cast<unsigned char>((riffSize >> 8) & 0xFF);
+            wav[6] = static_cast<unsigned char>((riffSize >> 16) & 0xFF);
+            wav[7] = static_cast<unsigned char>((riffSize >> 24) & 0xFF);
+        }
+        return wav;
     };
-    pushTag("RIFF");
-    WriteLe32(wav, 0);
-    pushTag("WAVE");
-    pushTag("JUNK");
-    WriteLe32(wav, 3);
-    wav.push_back(1);
-    wav.push_back(2);
-    wav.push_back(3);
-    wav.push_back(0);
-    pushTag("fmt ");
-    WriteLe32(wav, 16);
-    WriteLe16(wav, 1);
-    WriteLe16(wav, 2);
-    WriteLe32(wav, 48000);
-    WriteLe32(wav, 48000 * 4);
-    WriteLe16(wav, 4);
-    WriteLe16(wav, 16);
-    pushTag("data");
+
     const std::int16_t pcm[4] = {100, -200, 300, -400};
-    WriteLe32(wav, sizeof(pcm));
     const auto* pcmBytes = reinterpret_cast<const unsigned char*>(pcm);
-    wav.insert(wav.end(), pcmBytes, pcmBytes + sizeof(pcm));
+    const std::vector<unsigned char> wav = makeStereoWav(std::vector<unsigned char>(pcmBytes, pcmBytes + sizeof(pcm)), false);
 
     const std::string wavPath = "anyps5-slice1-wav-" + tag + ".wav";
     {
@@ -348,6 +369,47 @@ void TestFileWrapperAndWavReaderCtor() {
     Require(std::memcmp(readBack, pcm, sizeof(pcm)) == 0);
     _ZN6webrtc9WavReader5CloseEv_nid_postfix(&reader);
 
+    std::string nulWavPath = wavPath;
+    nulWavPath.push_back('\0');
+    nulWavPath += "suffix";
+    RequireThrows<std::runtime_error>([&] {
+        WebRtcWavReader badReader{};
+        _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&badReader, View(nulWavPath));
+    });
+
+    const std::string badRiffPath = "anyps5-slice1-badriff-" + tag + ".wav";
+    {
+        const std::vector<unsigned char> badRiff = makeStereoWav(std::vector<unsigned char>(pcmBytes, pcmBytes + sizeof(pcm)), true);
+        std::ofstream file(badRiffPath, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(badRiff.data()), static_cast<std::streamsize>(badRiff.size()));
+    }
+    RequireThrows<std::runtime_error>([&] {
+        WebRtcWavReader badReader{};
+        _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&badReader, View(badRiffPath));
+    });
+
+    const std::string partialFramePath = "anyps5-slice1-partial-" + tag + ".wav";
+    {
+        const std::vector<unsigned char> partial = makeStereoWav(std::vector<unsigned char>(pcmBytes, pcmBytes + 2), false);
+        std::ofstream file(partialFramePath, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(partial.data()), static_cast<std::streamsize>(partial.size()));
+    }
+    RequireThrows<std::runtime_error>([&] {
+        WebRtcWavReader badReader{};
+        _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&badReader, View(partialFramePath));
+    });
+
+    const std::string oneFramePath = "anyps5-slice1-oneframe-" + tag + ".wav";
+    {
+        const std::vector<unsigned char> oneFrame = makeStereoWav(std::vector<unsigned char>(pcmBytes, pcmBytes + 4), false);
+        std::ofstream file(oneFramePath, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(oneFrame.data()), static_cast<std::streamsize>(oneFrame.size()));
+    }
+    WebRtcWavReader oneFrameReader{};
+    _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&oneFrameReader, View(oneFramePath));
+    Require(oneFrameReader.numSamplesInFile == 2 && oneFrameReader.numChannels == 2);
+    _ZN6webrtc9WavReader5CloseEv_nid_postfix(&oneFrameReader);
+
     RequireThrows<std::runtime_error>([&] {
         WebRtcWavReader badReader{};
         _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&badReader, View(outPath));
@@ -356,6 +418,9 @@ void TestFileWrapperAndWavReaderCtor() {
     std::error_code ec;
     std::filesystem::remove(outPath, ec);
     std::filesystem::remove(wavPath, ec);
+    std::filesystem::remove(badRiffPath, ec);
+    std::filesystem::remove(partialFramePath, ec);
+    std::filesystem::remove(oneFramePath, ec);
 }
 
 }

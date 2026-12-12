@@ -109,7 +109,11 @@ void TestParseFloat() {
     f = _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(View("-1.5e2"));
     Require(f.engaged && std::fabs(f.storage.value + 150.0f) < 1e-4f);
 
-    f = _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(View(" 1.0"));
+    f = _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(View(" 1.5"));
+    Require(f.engaged && std::fabs(f.storage.value - 1.5f) < 1e-6f);
+
+    const std::string withNul("1.5\0extra", 9);
+    f = _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(View(withNul));
     Require(!f.engaged);
 
     f = _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(View("1.0abc"));

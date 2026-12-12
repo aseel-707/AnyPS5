@@ -123,9 +123,16 @@ WebRtcFileWrapper* APS5_VABI _ZN6webrtc11FileWrapper13OpenWriteOnlyENSt8__sce_v2
             throw std::invalid_argument(message);
         offset += chunk;
     }
-    FileStream* const stream = fopen_nid_postfix(path.c_str(), "wb");
+    FileStream* stream = nullptr;
+    int openErrno = 0;
+    if (path.find('\0') != std::string::npos) {
+        openErrno = EINVAL;
+    } else {
+        stream = fopen_nid_postfix(path.c_str(), "wb");
+        if (!stream)
+            openErrno = errno;
+    }
     if (!stream && error) {
-        const int openErrno = errno;
         ErrnoGuard errnoGuard;
         if (!GuestPtr<int>(error).CopyOut(openErrno))
             throw std::invalid_argument(message);

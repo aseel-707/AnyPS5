@@ -253,8 +253,6 @@ WebRtcOptionalFloat APS5_VABI _ZN3rtc25string_to_number_internal18ParseFloatingP
         return empty;
     if (text.find('\0') != std::string::npos)
         return empty;
-    if (std::isspace(static_cast<unsigned char>(text[0])))
-        return empty;
     ErrnoGuard guard;
     errno = 0;
     char* end = nullptr;
@@ -304,22 +302,18 @@ std::size_t APS5_VABI _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11ch
     WebRtcGuestString* targetCapEnd = vec.capacityEnd;
     WebRtcGuestString* newStorage = nullptr;
     std::size_t newBytes = 0;
-    if (guard.strings.size() > currentCap) {
+    if (!guard.strings.empty()) {
         if (guard.strings.size() > std::numeric_limits<std::size_t>::max() / sizeof(WebRtcGuestString))
             throw std::bad_alloc();
         newBytes = guard.strings.size() * sizeof(WebRtcGuestString);
         newStorage = static_cast<WebRtcGuestString*>(WebRtcModuleStorage::Allocate(newBytes));
-        targetStorage = newStorage;
-        targetCapEnd = newStorage + guard.strings.size();
-    }
-
-    if (!guard.strings.empty()) {
         ErrnoGuard errnoGuard;
-        if (!GuestCopyOut_nid_no_patch(targetStorage, guard.strings.data(), guard.strings.size() * sizeof(WebRtcGuestString))) {
-            if (newStorage)
-                WebRtcModuleStorage::Free(newStorage, newBytes);
+        if (!GuestCopyOut_nid_no_patch(newStorage, guard.strings.data(), newBytes)) {
+            WebRtcModuleStorage::Free(newStorage, newBytes);
             throw std::invalid_argument(message);
         }
+        targetStorage = newStorage;
+        targetCapEnd = newStorage + guard.strings.size();
     }
 
     WebRtcGuestStringVector updated{targetStorage, targetStorage + guard.strings.size(), targetCapEnd};

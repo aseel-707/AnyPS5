@@ -42,9 +42,7 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
-#include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestPtr.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -70,44 +68,6 @@ const void* Slot(const WebRtcVideoFrameBuffer* buffer, std::size_t slot, const c
     if (!entry)
         throw std::invalid_argument(function);
     return entry;
-}
-
-const void* CheckedSlot(const WebRtcVideoFrameBuffer* buffer, std::size_t slot, const char* function) {
-    if (!buffer)
-        throw std::invalid_argument(function);
-    const void* const* vtable = nullptr;
-    const void* entry = nullptr;
-    {
-        ErrnoGuard guard;
-        if (!GuestPtr<const void* const*>(buffer).CopyIn(vtable) || !vtable || !GuestPtr<const void*>(vtable + slot).CopyIn(entry) || !entry)
-            throw std::invalid_argument(function);
-    }
-    return entry;
-}
-
-std::string_view BufferTypeName(std::int32_t type) {
-    switch (type) {
-    case 0:
-        return "native";
-    case 1:
-        return "I420";
-    case 2:
-        return "I420A";
-    case 3:
-        return "I422";
-    case 4:
-        return "I444";
-    case 5:
-        return "I010";
-    case 6:
-        return "I210";
-    case 7:
-        return "I410";
-    case 8:
-        return "NV12";
-    default:
-        throw std::invalid_argument("VideoFrameBuffer::storage_representation unknown buffer type");
-    }
 }
 
 void WriteGuestString(WebRtcGuestString* result, std::string_view text, const char* message) {
@@ -162,9 +122,9 @@ void** APS5_VABI _ZN6webrtc16VideoFrameBuffer20GetMappedFrameBufferEN3rtc9ArrayV
 
 WebRtcGuestString* APS5_VABI _ZNK6webrtc16VideoFrameBuffer22storage_representationB8__sce_v2Ev_nid_postfix(WebRtcGuestString* result, const WebRtcVideoFrameBuffer* buffer) {
     constexpr const char* message = "VideoFrameBuffer::storage_representation requires a valid buffer and result";
-    using GetType = std::int32_t(APS5_VABI*)(const WebRtcVideoFrameBuffer*);
-    const std::int32_t type = reinterpret_cast<GetType>(const_cast<void*>(CheckedSlot(buffer, TypeSlot, message)))(buffer);
-    WriteGuestString(result, BufferTypeName(type), message);
+    if (!buffer)
+        throw std::invalid_argument(message);
+    WriteGuestString(result, "?", message);
     return result;
 }
 

@@ -164,6 +164,8 @@ std::string FormatIp(const WebRtcIpAddress& ip) {
         }
         if (isV4Mapped && bytes[10] == 0xFF && bytes[11] == 0xFF)
             return "::ffff:" + FormatIpv4(bytes + 12);
+        if (isV4Mapped && bytes[10] == 0 && bytes[11] == 0 && (bytes[12] != 0 || bytes[13] != 0))
+            return "::" + FormatIpv4(bytes + 12);
         std::uint16_t groups[8];
         for (int i = 0; i < 8; ++i)
             groups[i] = static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[2 * i]) << 8) | bytes[2 * i + 1]);

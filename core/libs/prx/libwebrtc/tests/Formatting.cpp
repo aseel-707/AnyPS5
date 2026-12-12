@@ -116,8 +116,19 @@ void TestVideoBitrateAllocation() {
     alloc.bitrates[1][0].engaged = true;
     alloc.sum = 800000;
     alloc.isBwLimited = true;
+    const std::string multiLayerExpected = "VideoBitrateAllocation [\n  [100000, 200000],\n  [500000] ]";
     Require(ConsumeGuest(*_ZNK6webrtc22VideoBitrateAllocation8ToStringB8__sce_v2Ev_nid_postfix(&out, &alloc)) ==
-            "VideoBitrateAllocation [\n  [100000, 200000],\n  [500000] bw_limited ]");
+            multiLayerExpected);
+    alloc.isBwLimited = false;
+    Require(ConsumeGuest(*_ZNK6webrtc22VideoBitrateAllocation8ToStringB8__sce_v2Ev_nid_postfix(&out, &alloc)) ==
+            multiLayerExpected);
+
+    WebRtcVideoBitrateAllocation layerOneOnly{};
+    layerOneOnly.bitrates[1][0].storage.value = 100;
+    layerOneOnly.bitrates[1][0].engaged = true;
+    layerOneOnly.sum = 100;
+    Require(ConsumeGuest(*_ZNK6webrtc22VideoBitrateAllocation8ToStringB8__sce_v2Ev_nid_postfix(&out, &layerOneOnly)) ==
+            "VideoBitrateAllocation [\n  [],\n  [100] ]");
 }
 
 void TestFieldTrialFindFullName() {
@@ -152,6 +163,11 @@ void TestIpAndSocketFormatting() {
     const WebRtcIpAddress v6Mapped = MakeIpv6(mapped6);
     Require(ConsumeGuest(*_ZNK3rtc9IPAddress8ToStringB8__sce_v2Ev_nid_postfix(&out, &v6Mapped)) == "::ffff:192.0.2.1");
 
+    const std::uint8_t compat6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1};
+    const WebRtcIpAddress v6Compat = MakeIpv6(compat6);
+    Require(ConsumeGuest(*_ZNK3rtc9IPAddress8ToStringB8__sce_v2Ev_nid_postfix(&out, &v6Compat)) == "::192.0.2.1");
+    Require(ConsumeGuest(*_ZN3rtc14MakeNetworkKeyENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEERKNS_9IPAddressEi_nid_postfix(&out, View("eth0"), &v6Compat, 96)) == "eth0%::192.0.2.1/96");
+
     Require(ConsumeGuest(*_ZN3rtc14MakeNetworkKeyENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEERKNS_9IPAddressEi_nid_postfix(&out, View("eth0"), &v4, 24)) == "eth0%192.168.1.42/24");
 
     WebRtcSocketAddress sock4{};
@@ -172,34 +188,15 @@ void TestIpAndSocketFormatting() {
     Require(ConsumeGuest(*_ZNK3rtc13SocketAddress17ToSensitiveStringB8__sce_v2Ev_nid_postfix(&out, &sockHost)) == "host.local:5000");
 }
 
-struct FakeBuffer {
-    const void* vtable;
-    std::int32_t typeValue;
-};
-
-std::int32_t APS5_VABI FakeBufferType(const WebRtcVideoFrameBuffer* buffer) {
-    return reinterpret_cast<const FakeBuffer*>(buffer)->typeValue;
-}
-
-void* const FakeBufferVtable[] = {
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    reinterpret_cast<void*>(&FakeBufferType),
-};
-
 void TestVideoFrameBufferStorageRepresentation() {
-    const char* expected[] = {"native", "I420", "I420A", "I422", "I444", "I010", "I210", "I410", "NV12"};
-    for (std::int32_t i = 0; i < 9; ++i) {
-        FakeBuffer fake{FakeBufferVtable, i};
-        WebRtcGuestString out{};
-        Require(ConsumeGuest(*_ZNK6webrtc16VideoFrameBuffer22storage_representationB8__sce_v2Ev_nid_postfix(&out, reinterpret_cast<const WebRtcVideoFrameBuffer*>(&fake))) == expected[i]);
-    }
-    FakeBuffer bad{FakeBufferVtable, 99};
+    WebRtcVideoFrameBuffer buffer{};
     WebRtcGuestString out{};
+    Require(ConsumeGuest(*_ZNK6webrtc16VideoFrameBuffer22storage_representationB8__sce_v2Ev_nid_postfix(&out, &buffer)) == "?");
     RequireThrows<std::invalid_argument>([&] {
-        _ZNK6webrtc16VideoFrameBuffer22storage_representationB8__sce_v2Ev_nid_postfix(&out, reinterpret_cast<const WebRtcVideoFrameBuffer*>(&bad));
+        _ZNK6webrtc16VideoFrameBuffer22storage_representationB8__sce_v2Ev_nid_postfix(&out, nullptr);
+    });
+    RequireThrows<std::invalid_argument>([&] {
+        _ZNK6webrtc16VideoFrameBuffer22storage_representationB8__sce_v2Ev_nid_postfix(nullptr, &buffer);
     });
 }
 
