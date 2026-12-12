@@ -1204,9 +1204,9 @@ char* APS5_VABI curl_pushheader_byname_nid_postfix(struct curl_pushheaders* h, c
 }
 
 std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** httppost, struct guest_curl_httppost** last_post, ...) {
-    if (!httppost || !last_post) NotImplemented_nid_no_patch(__func__);
+    if (!httppost || !last_post) throw std::runtime_error(__func__);
     guest_curl_httppost* last = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) throw std::runtime_error(__func__);
     std::vector<curl_forms> options;
     bool nullArray = false;
     bool unreadableArray = false;
@@ -1241,7 +1241,7 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         }
     }
     CURL_ARGS_END();
-    if (unreadableArray) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (unreadableArray) throw std::runtime_error(__func__);
     options.push_back({CURLFORM_END, nullptr});
 
     curl_httppost* hostHead = nullptr;
@@ -1255,7 +1255,7 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
     guest_curl_httppost** const link = last ? &last->next : httppost;
     if (!GuestWritable_nid_no_patch(link, sizeof(*link)) || !GuestWritable_nid_no_patch(last_post, sizeof(*last_post))) {
         ::curl_formfree(hostHead);
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     }
     auto* const guest = GuestFormFromHost(hostHead);
     if (!guest) {
@@ -1263,8 +1263,11 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         return CURL_FORMADD_MEMORY;
     }
     FreeHostFormNodes(hostHead);
-    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest))) {
+        FreeGuestFormNodes(guest);
+        throw std::runtime_error(__func__);
+    }
+    if (!GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest))) throw std::runtime_error(__func__);
     return result;
 }
 
@@ -1330,46 +1333,6 @@ void APS5_VABI curl_mime_free_nid_postfix(curl_mime* mime) {
 
 
 
-
-int APS5_VABI curl_mvfprintf_nid_postfix(std::FILE* whereto, const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI curl_mfprintf_nid_postfix(std::FILE* whereto, const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI curl_mvsprintf_nid_postfix(char* buffer, const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI curl_msprintf_nid_postfix(char* buffer, const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI curl_mvsnprintf_nid_postfix(char* buffer, size_t maxlength, const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI curl_msnprintf_nid_postfix(char* buffer, size_t maxlength, const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI curl_mvprintf_nid_postfix(const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI curl_mprintf_nid_postfix(const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-char* APS5_VABI curl_mvaprintf_nid_postfix(const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-char* APS5_VABI curl_maprintf_nid_postfix(const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 std::int32_t APS5_VABI curl_share_cleanup_nid_postfix(CURLSH* share_handle) {
     auto context = FindShare(share_handle);
