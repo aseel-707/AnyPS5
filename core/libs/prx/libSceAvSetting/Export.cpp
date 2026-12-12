@@ -623,7 +623,7 @@ int APS5_VABI sceAvSettingSet2dVrMode(std::uint32_t mode) {
 
 void APS5_VABI sceAvSettingSetAudioOutModeAny_(void* out, std::int32_t value) {
     if (out == nullptr) return;
-    if (value < 0) NotImplemented_nid_no_patch(__func__);
+    if (value < 0) GuestFault_nid_no_patch(__func__);
     const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
     std::vector<std::uint8_t> buffer(totalBytes, 0xff);
     std::memcpy(buffer.data(), &value, sizeof(value));
@@ -632,7 +632,7 @@ void APS5_VABI sceAvSettingSetAudioOutModeAny_(void* out, std::int32_t value) {
 
 void APS5_VABI sceAvSettingSetAudioOutModeInvalid_(void* out, std::int32_t value) {
     if (out == nullptr) return;
-    if (value < 0) NotImplemented_nid_no_patch(__func__);
+    if (value < 0) GuestFault_nid_no_patch(__func__);
     const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
     std::vector<std::uint8_t> buffer(totalBytes, 0x00);
     std::memcpy(buffer.data(), &value, sizeof(value));
@@ -668,7 +668,7 @@ int APS5_VABI sceAvSettingSetHdmiGamutMetadata_() {
 
 void APS5_VABI sceAvSettingSetVideoOutModeAny_(void* out, std::int32_t value) {
     if (out == nullptr) return;
-    if (value < 0) NotImplemented_nid_no_patch(__func__);
+    if (value < 0) GuestFault_nid_no_patch(__func__);
     const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
     std::vector<std::uint8_t> buffer(totalBytes, 0xff);
     std::memcpy(buffer.data(), &value, sizeof(value));
@@ -677,7 +677,7 @@ void APS5_VABI sceAvSettingSetVideoOutModeAny_(void* out, std::int32_t value) {
 
 void APS5_VABI sceAvSettingSetVideoOutModeInvalid_(void* out, std::int32_t value) {
     if (out == nullptr) return;
-    if (value < 0) NotImplemented_nid_no_patch(__func__);
+    if (value < 0) GuestFault_nid_no_patch(__func__);
     const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
     std::vector<std::uint8_t> buffer(totalBytes, 0x00);
     std::memcpy(buffer.data(), &value, sizeof(value));
