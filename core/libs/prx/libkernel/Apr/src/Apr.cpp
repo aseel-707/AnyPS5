@@ -1014,59 +1014,58 @@ void _readResolved(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor&
     read = {true, command.fileId, command.destination + command.size, command.offset + command.size};
 }
 
-bool _validateCommands(const std::uint8_t* base, std::uint32_t bytes, std::uintptr_t origin) {
-    const Apr::CommandBufferObject view{Apr::BufferType::Generic, 0, bytes, 0, bytes, const_cast<std::uint8_t*>(base)};
+bool _validateCommands(const Apr::CommandBufferObject& buffer, std::uintptr_t origin) {
     bool hasFileRead = false;
     std::uint32_t cursor = 0;
-    while (cursor < bytes) {
-        if (bytes - cursor < Apr::NopHeaderBytes) _reject(view, origin, cursor, "APR: truncated command buffer");
-        std::uint32_t first;
-        std::memcpy(&first, base + cursor, sizeof(first));
+    while (cursor < buffer.offset) {
+        if (buffer.offset - cursor < Apr::NopHeaderBytes) _reject(buffer, origin, cursor, "APR: truncated command buffer");
+        std::uint32_t first = 0;
+        std::memcpy(&first, buffer.base + cursor, sizeof(first));
         if (Apr::IsNopHeader(first)) {
             const std::uint32_t nopBytes = Apr::NopDwords(first) * Apr::NopHeaderBytes;
-            if (nopBytes > bytes - cursor) _reject(view, origin, cursor, "APR: malformed command");
+            if (nopBytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: malformed command");
             cursor += nopBytes;
             continue;
         }
         if ((first & 0xffu) == 0x28u) {
             const auto format = first & 0xc0000fffu;
-            if (format != 0x428u && format != 0x528u) _reject(view, origin, cursor, "APR: unsupported native read header");
+            if (format != 0x428u && format != 0x528u) _reject(buffer, origin, cursor, "APR: unsupported native read header");
             const std::uint32_t packetBytes = format == 0x528u ? 24u : 20u;
-            if (packetBytes > bytes - cursor) _reject(view, origin, cursor, "APR: truncated native read command");
+            if (packetBytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated native read command");
             std::array<std::uint32_t, 6> words{};
-            std::memcpy(words.data(), base + cursor, packetBytes);
+            std::memcpy(words.data(), buffer.base + cursor, packetBytes);
             if ((words[2] & 0x80000000u) != 0u || (words[4] & 0x30000u) != 0u || words[5] > 0xffu)
-                _reject(view, origin, cursor, "APR: unsupported native read flags");
+                _reject(buffer, origin, cursor, "APR: unsupported native read flags");
             const auto destination = (static_cast<std::uint64_t>(words[4] & 0xffffu) << 32u) | words[3];
             const auto size = static_cast<std::uint64_t>(words[1]) + 1u;
             constexpr std::uint64_t userLimit = 0xf00000000000ull;
-            if (destination > userLimit || size > userLimit - destination) _reject(view, origin, cursor, "APR: malformed native read range");
+            if (destination > userLimit || size > userLimit - destination) _reject(buffer, origin, cursor, "APR: malformed native read range");
             hasFileRead = true;
             cursor += packetBytes;
             continue;
         }
         if ((first & 0xfffu) == 0x205u) {
             constexpr std::uint32_t writeBytes = 12u;
-            if (writeBytes > bytes - cursor) _reject(view, origin, cursor, "APR: truncated compact write-address command");
+            if (writeBytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated compact write-address command");
             cursor += writeBytes;
             continue;
         }
-        if (cursor + sizeof(Apr::CommandHeader) > bytes) _reject(view, origin, cursor, "APR: truncated command buffer");
-        Apr::CommandHeader header;
-        std::memcpy(&header, base + cursor, sizeof(header));
+        if (cursor + sizeof(Apr::CommandHeader) > buffer.offset) _reject(buffer, origin, cursor, "APR: truncated command buffer");
+        Apr::CommandHeader header{};
+        std::memcpy(&header, buffer.base + cursor, sizeof(header));
         if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
-            if (sizeof(Apr::CompactReadFileGatherCommand) > bytes - cursor) _reject(view, origin, cursor, "APR: truncated compact gather command");
-            Apr::CompactReadFileGatherCommand command;
-            std::memcpy(&command, base + cursor, sizeof(command));
+            if (sizeof(Apr::CompactReadFileGatherCommand) > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated compact gather command");
+            Apr::CompactReadFileGatherCommand command{};
+            std::memcpy(&command, buffer.base + cursor, sizeof(command));
             const auto offset = static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
-            if (offset >= 0x10000000000ull) _reject(view, origin, cursor, "APR: malformed compact gather offset");
+            if (offset >= 0x10000000000ull) _reject(buffer, origin, cursor, "APR: malformed compact gather offset");
             hasFileRead = true;
             cursor += sizeof(command);
             continue;
         }
-        if (header.bytes < sizeof(header) || header.bytes > bytes - cursor) _reject(view, origin, cursor, "APR: malformed command");
+        if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: malformed command");
         const auto checkPayload = [&](std::size_t needed) {
-            if (header.bytes < needed) _reject(view, origin, cursor, "APR: truncated command payload (opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)) + ", has " + std::to_string(header.bytes) + ", needs " + std::to_string(needed) + ")");
+            if (header.bytes < needed) _reject(buffer, origin, cursor, "APR: truncated command payload (opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)) + ", has " + std::to_string(header.bytes) + ", needs " + std::to_string(needed) + ")");
         };
         switch (header.opcode) {
         case Apr::Opcode::PushMarker:
@@ -1120,7 +1119,7 @@ bool _validateCommands(const std::uint8_t* base, std::uint32_t bytes, std::uintp
             checkPayload(sizeof(Apr::WriteAddressFromCounterCommand));
             break;
         default:
-            _reject(view, origin, cursor, "APR: unknown opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)));
+            _reject(buffer, origin, cursor, "APR: unknown opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)));
         }
         cursor += header.bytes;
     }
@@ -1440,7 +1439,8 @@ AprQueue& _queue(bool amm, std::uint32_t priority) {
 
 std::optional<std::uint32_t> _submit(std::vector<std::uint8_t> commands, std::uintptr_t origin, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
     const auto bytes = static_cast<std::uint32_t>(commands.size());
-    const bool hasFileRead = _validateCommands(commands.data(), bytes, origin);
+    const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 0, bytes, commands.data()};
+    const bool hasFileRead = _validateCommands(buffer, origin);
     auto& queue = _queue(amm, priority);
     auto& completion = _completion(amm);
     std::lock_guard submitLock(queue.submit);
@@ -1469,7 +1469,7 @@ std::optional<std::uint32_t> _submit(std::vector<std::uint8_t> commands, std::ui
         return id;
     }
     int status = 0;
-    if (const auto deferred = _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, commands.data()}, origin, status, 0, {}, true)) {
+    if (const auto deferred = _execute(buffer, origin, status, 0, {}, true)) {
         {
             std::lock_guard lock(queue.mutex);
             queue.pending.push_back({std::move(commands), *deferred, id, origin});
