@@ -235,7 +235,7 @@ void TestLongEof() {
     CloseHandle(handle);
     std::array<std::uint8_t, 2 * payloadBytes + 2> storage{};
     storage.fill(0xCC);
-    const auto text = file.string();
+    const auto text = "/" + file.lexically_relative(std::filesystem::current_path()).generic_string();
     const char* path = text.c_str();
     std::uint32_t id = 0;
     std::uint32_t failed = 0;
@@ -703,7 +703,7 @@ void TestNativeReads() {
     reject(malformed, 20);
 }
 
-void TestCompactWriteAddress() {
+void TestCompactWriteAddress(const Fixture& fixture) {
     const DirectBuffer storage;
     auto* target = reinterpret_cast<std::uint64_t*>(storage.Data() + 0x100);
     const auto address = reinterpret_cast<std::uint64_t>(target);
@@ -722,6 +722,43 @@ void TestCompactWriteAddress() {
         const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
         Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR rejected a compact write-address command buffer");
         Require(LoadValue(target) == value, "APR compact write-address wrote the wrong value or none at all");
+    }
+    {
+        std::array<std::uint8_t, 16> data{};
+        data.fill(0xCC);
+        std::atomic_ref<std::uint64_t>(*target).store(0xCCCCCCCCCCCCCCCCull, std::memory_order_release);
+        const std::array<std::uint32_t, 3> record{
+            0x205u | (9u << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u),
+            static_cast<std::uint32_t>(address), 0u};
+        std::vector<std::uint8_t> memory;
+        Append(memory, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+            fixture.Id(), 0, reinterpret_cast<std::uint64_t>(data.data()), data.size(), 19});
+        Append(memory, record);
+        const auto bytes = static_cast<std::uint32_t>(memory.size());
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 2, bytes, memory.data()};
+        std::uint32_t submitId = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &submitId) == 0 && submitId != 0,
+            "APR rejected a file read followed by a compact write-address command");
+        Require(sceKernelAprWaitCommandBuffer(submitId) == 0, "APR file read with compact write-address did not complete");
+        for (std::size_t index = 0; index < data.size(); ++index) {
+            Require(data[index] == FileByte(19 + index), "APR file read with compact write-address returned incorrect bytes");
+        }
+        Require(LoadValue(target) == 9u, "APR async file read followed by compact write-address did not write the completion value");
+    }
+    {
+        const std::array<std::uint32_t, 2> truncated{
+            0x205u | (1u << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u),
+            static_cast<std::uint32_t>(address)};
+        alignas(8) std::array<std::uint8_t, sizeof(truncated)> memory{};
+        std::memcpy(memory.data(), truncated.data(), sizeof(truncated));
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
+        bool rejected = false;
+        try {
+            sceKernelAprSubmitCommandBuffer(&buffer, 0);
+        } catch (const std::runtime_error& error) {
+            rejected = std::string(error.what()).starts_with("APR: truncated compact write-address command");
+        }
+        Require(rejected, "APR accepted a truncated compact write-address command");
     }
 }
 
@@ -832,7 +869,7 @@ int main(int argc, char** argv) {
         } else if (mode == "native") {
             TestNativeReadFailures(fixture);
             TestNativeReads();
-            TestCompactWriteAddress();
+            TestCompactWriteAddress(fixture);
 #ifdef _WIN32
         } else if (mode == "fault") {
             const FaultBuffer storage;
