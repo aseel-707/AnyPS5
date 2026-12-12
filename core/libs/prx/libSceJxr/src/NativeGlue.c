@@ -36,6 +36,9 @@ _Static_assert(offsetof(PKImageEncode, uWidth) == 19 * sizeof(void*), "encoder w
 _Static_assert(offsetof(PKImageEncode, bWMP) == 520, "encoder WMP flag offset");
 _Static_assert(offsetof(PKFormatConverter, pDecoder) == 9 * sizeof(void*), "converter decoder offset");
 _Static_assert(offsetof(PKImageDecode, WMP) == 19 * sizeof(void*), "decoder WMP offset");
+_Static_assert(offsetof(PKImageDecode, Release) == 10 * sizeof(void*), "decoder release offset");
+_Static_assert(offsetof(PKImageDecode, fStreamOwner) == 96, "decoder stream owner offset");
+_Static_assert(sizeof(((PKImageDecode*)0)->fStreamOwner) == 4, "decoder stream owner width");
 _Static_assert(offsetof(PKImageDecode, WMP.wmiI.cROILeftX) == 288, "decoder ROI left offset");
 _Static_assert(offsetof(PKImageDecode, WMP.wmiI.cROITopY) == 304, "decoder ROI top offset");
 _Static_assert(offsetof(PKImageDecode, WMP.wmiI.cROIWidth) == 296, "decoder ROI width offset");
@@ -284,7 +287,6 @@ int64_t JxrConvertNative_nid_no_patch(void* converter, const void* rectangle, ui
         return WMP_errUnsupportedFormat;
     }
 }
-
 
 int64_t JxrFormatConverterInitialize_nid_no_patch(void* converter, void* decoder, const void* sourceFormat,
                                                    const char* extension, const void* targetFormat,
