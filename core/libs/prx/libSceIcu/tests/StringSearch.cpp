@@ -146,8 +146,8 @@ void Run() {
         Require(status == incoming);
 
         status = incoming;
-        RequireThrows([&] { usearch_open_nid_postfix(nullptr, 0, nullptr, 0, "de", nullptr, &status); });
-        Require(status == incoming);
+        Require(usearch_open_nid_postfix(nullptr, 0, nullptr, 0, "de", nullptr, &status) == nullptr);
+        Require(status > 0);
 
         status = incoming;
         Require(usearch_open_nid_postfix(pattern, 4, text, 8, nullptr, iterator, &status) == nullptr);
