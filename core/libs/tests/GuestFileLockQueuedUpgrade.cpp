@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -14,34 +15,40 @@ static void Require(bool condition) {
     if (!condition) std::abort();
 }
 
-static std::string Path(const char* suffix) {
+struct TestPath {
+    std::filesystem::path native;
+    std::string guest;
+};
+
+static TestPath Path(const char* suffix) {
     const auto native = std::filesystem::temp_directory_path() /
         ("anyps5-flock-queued-upgrade-" + std::to_string(::GetCurrentProcessId()) + "-" + suffix + ".bin");
-    return native.string();
+    return {native, "/flock-temp/" + native.filename().string()};
 }
 
-static int Create(const std::string& path) {
-    return open_nid_postfix(path.c_str(), 0x602, 0644);
+static int Create(const TestPath& path) {
+    return open_nid_postfix(path.guest.c_str(), 0x602, 0644);
 }
 
-static int Open(const std::string& path) {
-    return open_nid_postfix(path.c_str(), 2, 0);
+static int Open(const TestPath& path) {
+    return open_nid_postfix(path.guest.c_str(), 2, 0);
 }
 
 static void Close(int descriptor) {
     Require(close_nid_postfix(descriptor) == 0);
 }
 
-static void Remove(const std::string& path) {
-    Require(std::filesystem::remove(path));
+static void Remove(const TestPath& path) {
+    Require(std::filesystem::remove(path.native));
 }
 
 static constexpr DWORD GateByteLow = 0xFFFFFFFD;
 static constexpr DWORD WaiterByteLow = 0xFFFFFFFC;
 static constexpr DWORD LockByteHigh = 0x7FFFFFFF;
 
-static HANDLE RawOpen(const std::string& path) {
-    const HANDLE handle = ::CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+static HANDLE RawOpen(const TestPath& path) {
+    const std::string native = path.native.string();
+    const HANDLE handle = ::CreateFileA(native.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     Require(handle != INVALID_HANDLE_VALUE);
     return handle;
@@ -80,7 +87,7 @@ static std::pair<int, int> NonblockingUpgrade(int descriptor) {
 }
 
 static void SoleHolderPriority() {
-    const std::string path = Path("sole");
+    const TestPath path = Path("sole");
     const int holder = Create(path);
     const int waiting = Open(path);
     Require(holder >= 0 && waiting >= 0);
@@ -105,7 +112,7 @@ static void NonblockingProtocolContention() {
              std::tuple{"stalled-gate", GateByteLow, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY},
              std::tuple{"stalled-waiter", WaiterByteLow, LOCKFILE_FAIL_IMMEDIATELY},
          }) {
-        const std::string path = Path(suffix);
+        const TestPath path = Path(suffix);
         const int holder = Create(path);
         Require(holder >= 0);
         Require(flock_nid_postfix(holder, 1 | 4) == 0);
@@ -125,7 +132,7 @@ static void NonblockingProtocolContention() {
 }
 
 static void NonblockingUpgradeWithPeer() {
-    const std::string path = Path("nonblocking-peer");
+    const TestPath path = Path("nonblocking-peer");
     const int first = Create(path);
     const int second = Open(path);
     const int waiting = Open(path);
@@ -153,7 +160,7 @@ static void NonblockingUpgradeWithPeer() {
 }
 
 static void BlockingUpgradersWithWaiter() {
-    const std::string path = Path("blocking-peers");
+    const TestPath path = Path("blocking-peers");
     const int first = Create(path);
     const int second = Open(path);
     const int waiting = Open(path);
@@ -195,6 +202,10 @@ static void BlockingUpgradersWithWaiter() {
 }
 
 int main() {
+    struct TempAlias {
+        TempAlias() { AddPathAlias_nid_no_patch("/flock-temp", std::filesystem::temp_directory_path().string().c_str()); }
+        ~TempAlias() { RemovePathAlias_nid_no_patch("/flock-temp"); }
+    } tempAlias;
     SoleHolderPriority();
     NonblockingProtocolContention();
     NonblockingUpgradeWithPeer();

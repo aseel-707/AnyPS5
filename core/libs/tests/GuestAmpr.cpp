@@ -1121,6 +1121,16 @@ void TestMalformedCommandSizes() {
     std::array<std::uint32_t, 6> unknown{Apr::NopHeader(0), 0x2fu, 0x14u, 0x11223344u, 0x55667788u, 0x99aabbccu};
     auto* const unknownBase = reinterpret_cast<std::uint8_t*>(unknown.data());
     Require(rejection(unknownBase, sizeof(unknown), 2) == at(unknownBase, "APR: unknown opcode 47 at offset 0x4 of the 0x18-byte command buffer at 0x%llx: 0x0000002f 0x00000014 0x11223344 0x55667788"));
+
+    std::array<std::uint32_t, 2> truncatedCompactWrite{0x205u, 0x12345678u};
+    auto* const compactWriteBase = reinterpret_cast<std::uint8_t*>(truncatedCompactWrite.data());
+    Require(rejection(compactWriteBase, sizeof(truncatedCompactWrite), 1) == at(compactWriteBase, "APR: truncated compact write-address command at offset 0x0 of the 0x8-byte command buffer at 0x%llx: 0x00000205 0x12345678"));
+
+    std::array<std::uint8_t, sizeof(Apr::ReadFileCommand) + sizeof(Apr::CommandHeader)> readThenMalformed{};
+    const Apr::ReadFileCommand validRead{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, 0, 0, 0, 0, 0};
+    std::memcpy(readThenMalformed.data(), &validRead, sizeof(validRead));
+    std::memcpy(readThenMalformed.data() + sizeof(validRead), &overflowing, sizeof(overflowing));
+    Require(rejection(readThenMalformed.data(), sizeof(readThenMalformed), 2) == at(readThenMalformed.data(), "APR: malformed command at offset 0x28 of the 0x30-byte command buffer at 0x%llx: 0x0000000b 0xffffffff"));
 }
 
 void TestResolveSymbolicLink() {
