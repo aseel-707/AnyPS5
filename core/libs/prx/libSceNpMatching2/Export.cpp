@@ -232,7 +232,7 @@ int APS5_VABI sceNpMatching2GetRoomDataExternalList() {
 
 int APS5_VABI sceNpMatching2GetRoomDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
     (void)requestOpt;
-    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
+    return StartRequest(__func__, ctxId, request, requestId, Leading::RoomId);
 }
 
 int APS5_VABI sceNpMatching2GetRoomMemberDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
@@ -361,12 +361,12 @@ int APS5_VABI sceNpMatching2SetDefaultRequestOptParam(std::uint16_t ctxId, const
 
 int APS5_VABI sceNpMatching2SetRoomDataExternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
     (void)requestOpt;
-    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
+    return StartRequest(__func__, ctxId, request, requestId, Leading::RoomId);
 }
 
 int APS5_VABI sceNpMatching2SetRoomDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
     (void)requestOpt;
-    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
+    return StartRequest(__func__, ctxId, request, requestId, Leading::RoomId);
 }
 
 int APS5_VABI sceNpMatching2SetRoomMemberDataInternal(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
@@ -666,7 +666,7 @@ int APS5_VABI sceNpMatching2SignalingGetPeerNetInfoResult(std::uint16_t ctxId, s
 
 int APS5_VABI sceNpMatching2SignalingGetPingInfo(std::uint16_t ctxId, const void* request, const void* requestOpt, std::uint32_t* requestId) {
     (void)requestOpt;
-    return OfflineRequest(ctxId, request, requestId, Leading::RoomId, SCE_NP_MATCHING2_ERROR_SESSION_NOT_FOUND);
+    return StartRequest(__func__, ctxId, request, requestId, Leading::RoomId);
 }
 
 int APS5_VABI sceNpMatching2SignalingGetPort(std::uint16_t* port) {

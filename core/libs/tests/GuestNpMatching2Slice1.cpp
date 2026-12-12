@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -36,6 +38,15 @@ void Require(bool condition, const char* name, const char* detail) {
 }
 
 using RequestFn = int (APS5_VABI*)(std::uint16_t, const void*, const void*, std::uint32_t*);
+
+bool RequestThrowsNotImplemented(RequestFn fn, std::uint16_t ctxId, const void* request, std::uint32_t* requestId) {
+    try {
+        fn(ctxId, request, nullptr, requestId);
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("not implemented") != std::string::npos;
+    }
+    return false;
+}
 
 void TestMemoryInfo() {
     NpMatching2MemoryInfo mem{};
@@ -169,9 +180,6 @@ void TestRoomSessionRequests(std::uint16_t ctxId, std::uint16_t ctxAId) {
     const auto* const unmapped = reinterpret_cast<const void*>(std::uintptr_t{0x10});
 
     const std::initializer_list<RequestFn> roomSessionFns = {
-        sceNpMatching2GetRoomDataInternal,
-        sceNpMatching2SetRoomDataExternal,
-        sceNpMatching2SetRoomDataInternal,
         sceNpMatching2SetRoomDataInternalExt,
         sceNpMatching2GetRoomMemberDataInternal,
         sceNpMatching2SetRoomMemberDataInternal,
@@ -180,7 +188,6 @@ void TestRoomSessionRequests(std::uint16_t ctxId, std::uint16_t ctxAId) {
         sceNpMatching2SendRoomChatMessage,
         sceNpMatching2SendRoomMessage,
         sceNpMatching2SetSignalingOptParam,
-        sceNpMatching2SignalingGetPingInfo,
     };
 
     for (const RequestFn fn : roomSessionFns) {
@@ -193,6 +200,25 @@ void TestRoomSessionRequests(std::uint16_t ctxId, std::uint16_t ctxAId) {
         Require(fn(99, validRoomReq, nullptr, &requestId) == ContextNotFound, "room session request", "unknown context did not return CONTEXT_NOT_FOUND");
         Require(fn(ctxId, validRoomReq, nullptr, &requestId) == SessionNotFound, "room session request", "valid context did not return SESSION_NOT_FOUND");
         Require(fn(ctxAId, highRoomByte, nullptr, &requestId) == SessionNotFound, "room session request", "A context with high room byte did not return SESSION_NOT_FOUND");
+    }
+
+    const std::initializer_list<RequestFn> startRequestRoomFns = {
+        sceNpMatching2GetRoomDataInternal,
+        sceNpMatching2SetRoomDataExternal,
+        sceNpMatching2SetRoomDataInternal,
+        sceNpMatching2SignalingGetPingInfo,
+    };
+
+    for (const RequestFn fn : startRequestRoomFns) {
+        Require(fn(ctxId, nullptr, nullptr, &requestId) == InvalidArgument, "start room request", "null request accepted");
+        Require(fn(ctxId, validRoomReq, nullptr, nullptr) == InvalidArgument, "start room request", "null requestId accepted");
+        errno = 71;
+        Require(fn(ctxId, unmapped, nullptr, &requestId) == InvalidArgument && errno == 71, "start room request", "unreadable request accepted or errno clobbered");
+        Require(fn(ctxId, zeroReq, nullptr, &requestId) == InvalidRoomId, "start room request", "room 0 did not return INVALID_ROOM_ID");
+        Require(fn(99, zeroReq, nullptr, &requestId) == InvalidRoomId, "start room request", "room 0 not checked before context");
+        Require(fn(99, validRoomReq, nullptr, &requestId) == ContextNotFound, "start room request", "unknown context did not return CONTEXT_NOT_FOUND");
+        Require(RequestThrowsNotImplemented(fn, ctxId, validRoomReq, &requestId), "start room request", "valid context did not throw not implemented");
+        Require(RequestThrowsNotImplemented(fn, ctxAId, highRoomByte, &requestId), "start room request", "A context with high room byte did not throw not implemented");
     }
     Require(requestId == 99, "room session request", "refused request modified requestId");
 }
