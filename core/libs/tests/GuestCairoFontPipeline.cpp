@@ -144,8 +144,10 @@ void Creation() {
     Font faceBeforeNull(cairo_scaled_font_create(cairo_scaled_font_get_font_face(bad.get()), nullptr, nullptr,
         options), cairo_scaled_font_destroy);
     Check(cairo_scaled_font_status(faceBeforeNull.get()) == 1, "face status precedes null arguments");
-    Rejects([&] { cairo_scaled_font_create(face, reinterpret_cast<const CairoMatrix*>(1), &ctm, options); });
-    Rejects([&] { cairo_scaled_font_create(face, &matrix, reinterpret_cast<const CairoMatrix*>(1), options); });
+    Faults([&] { cairo_scaled_font_create(face, reinterpret_cast<const CairoMatrix*>(1), &ctm, options); },
+        "unreadable font matrix is a guest fault");
+    Faults([&] { cairo_scaled_font_create(face, &matrix, reinterpret_cast<const CairoMatrix*>(1), options); },
+        "unreadable ctm is a guest fault");
     cairo_font_options_destroy(options);
 }
 
@@ -458,6 +460,11 @@ void Errors() {
 
     Faults([&] { cairo_scaled_font_glyph_extents(font.get(), reinterpret_cast<const CairoGlyph*>(1), 1,
         reinterpret_cast<CairoTextExtents*>(1)); }, "an unreadable or unwritable argument is a guest fault");
+    Faults([&] { cairo_scaled_font_glyph_extents(font.get(), nullptr, 0, nullptr); },
+        "null extents is a guest fault");
+    CairoTextExtents probeExtents{};
+    Faults([&] { cairo_scaled_font_glyph_extents(font.get(), reinterpret_cast<const CairoGlyph*>(1), 0x7fffffff,
+        &probeExtents); }, "huge unreadable glyph array is a guest fault");
     auto failed = Create(CairoMatrix{std::numeric_limits<double>::infinity(), 0, 0, 1, 0, 0});
     glyphCount = 17;
     Check(cairo_scaled_font_text_to_glyphs(failed.get(), 0, 0, reinterpret_cast<const char*>(1), -1,
