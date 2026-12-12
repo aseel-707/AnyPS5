@@ -1499,3 +1499,18 @@ if(BUILD_TESTING)
         endif()
     endforeach()
 endif()
+
+target_sources(libSceIcu PRIVATE Converter.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_converter_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Converter.cpp)
+    target_include_directories(guest_icu_converter_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_converter_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_converter_tests)
+    add_test(NAME guest_icu_converter COMMAND guest_icu_converter_tests)
+    set_tests_properties(guest_icu_converter PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_converter PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
