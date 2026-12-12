@@ -685,28 +685,24 @@ struct AmmState : AmmPool::Records {
 };
 
 void _updateAmmPageTablePoolOccupancy(AmmState& state) {
+    constexpr std::uintptr_t maxRegion = std::numeric_limits<std::uintptr_t>::max() >> AmmPageTableRegionShift;
     std::uint32_t regions = 0;
     auto pageIt = state.pages.begin();
     auto prtIt = state.prt.begin();
     const auto pageEnd = state.pages.end();
     const auto prtEnd = state.prt.end();
-    bool hasRegion = false;
-    std::uintptr_t lastRegion = 0;
     while (pageIt != pageEnd || prtIt != prtEnd) {
-        std::uintptr_t address = 0;
-        if (prtIt == prtEnd || (pageIt != pageEnd && pageIt->first <= *prtIt)) {
-            address = pageIt->first;
-            ++pageIt;
-        } else {
-            address = *prtIt;
-            ++prtIt;
-        }
+        const std::uintptr_t address =
+            (prtIt == prtEnd || (pageIt != pageEnd && pageIt->first <= *prtIt)) ? pageIt->first : *prtIt;
         const std::uintptr_t region = address >> AmmPageTableRegionShift;
-        if (!hasRegion || region != lastRegion) {
-            hasRegion = true;
-            lastRegion = region;
-            ++regions;
-            if (regions >= AmmPageTablePoolEntries) break;
+        ++regions;
+        if (regions >= AmmPageTablePoolEntries || region == maxRegion) break;
+        const std::uintptr_t nextRegionAddress = (region + 1u) << AmmPageTableRegionShift;
+        if (pageIt != pageEnd && pageIt->first < nextRegionAddress) {
+            pageIt = state.pages.lower_bound(nextRegionAddress);
+        }
+        if (prtIt != prtEnd && *prtIt < nextRegionAddress) {
+            prtIt = state.prt.lower_bound(nextRegionAddress);
         }
     }
     const auto allocated = static_cast<std::uint16_t>(std::min<std::uint32_t>(regions, AmmPageTablePoolEntries));

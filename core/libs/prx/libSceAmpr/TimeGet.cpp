@@ -463,6 +463,7 @@ GuestLocale::InputIterator DoGetFmt(const GuestLocale::Facet* self, GuestLocale:
                 break;
             }
             first = LoadTimeGetSlot(vtable, &GuestLocale::TimeGetVtable::get, caller)(self, first, last, stream, state, time, fmtfirst[index], '\0');
+            if ((Load<std::int32_t>(state, caller, "state") & IosFailBit) != 0) break;
         } else if (character == ' ') {
             while (!Equal(first, last) && CtypeIs(ctype, CtypeSpaceMask, Peek(first))) Inc(first);
         } else if (CtypeNarrow(ctype, Peek(first), '\0') != character) {

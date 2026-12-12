@@ -351,6 +351,18 @@ void TestGetParsing() {
     }
 
     {
+        TestStreambuf stream("99:12:34");
+        std::int32_t state = GoodBit;
+        GuestTm tm{};
+        tm.tm_hour = 7;
+        tm.tm_min = 8;
+        tm.tm_sec = 9;
+        RunGet(facet, stream, ios, state, tm, "%T");
+        Require((state & FailBit) != 0);
+        Require(tm.tm_hour == 7);
+    }
+
+    {
         TestStreambuf stream("2026");
         std::int32_t state = GoodBit;
         GuestTm tm{};
