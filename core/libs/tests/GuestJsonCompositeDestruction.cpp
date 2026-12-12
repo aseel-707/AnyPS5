@@ -165,8 +165,13 @@ static void Check(unsigned shape, unsigned target, unsigned alias, bool reinitia
     trace.reinitialize = reinitialize; trace.parameter = domain ? &replacement : &parameter; trace.replacementDomain = unsigned(domain != 0);
     const bool terminated = target != 0;
     trace.target = target; trace.observing = true;
-    if (expectedFault) Require(Faults([&] { DestroyAlias(value, alias); }), "Missing recovery mutex during legacy auxiliary cleanup must raise GuestFault_nid_no_patch");
-    else DestroyAlias(value, alias);
+    if (expectedFault) {
+        Require(Faults([&] { DestroyAlias(value, alias); }), "Missing recovery mutex during legacy auxiliary cleanup must raise GuestFault_nid_no_patch");
+        Require(trace.terminations == 1 && initializer == 0 && trace.releases.size() == target &&
+                value.type == 0 && !value.parent && !value.payload && !value.auxiliary &&
+                trace.live.size() == order.size() - target,
+                "Legacy auxiliary-cleanup fault must leave module inactive, auxiliary cleared, and exact unreleased payload prefix");
+    } else DestroyAlias(value, alias);
     const unsigned released = terminated && !reinitialize ? target : static_cast<unsigned>(order.size());
     Require(trace.releases == std::vector<std::size_t>(order.begin(), order.begin() + released), "Composite destruction must preserve the exact native release-generation prefix before callback termination");
     std::vector<unsigned> expectedDomains(released, 0);

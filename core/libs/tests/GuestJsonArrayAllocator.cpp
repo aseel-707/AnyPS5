@@ -134,6 +134,8 @@ int main() {
                 faulted = std::string_view(error.what()).find(" called with an input the console module faults on") != std::string_view::npos && NotImplementedCalls_nid_no_patch() == before;
             }
             Require(faulted, "Array::front on a partial header with no sentinel must raise GuestFault_nid_no_patch");
+            Require(_ZNK3sce4Json5Array4backEv(&partial) == reinterpret_cast<const Value*>(16) && NotImplementedCalls_nid_no_patch() == before,
+                    "Array::back on a partial header with no sentinel retains its offset-16 pointer return");
         }
         if (partial.items) trace.headers.insert(partial.items);
         trace.budget = -1; _ZN3sce4Json5ArrayD1Ev(&partial);
