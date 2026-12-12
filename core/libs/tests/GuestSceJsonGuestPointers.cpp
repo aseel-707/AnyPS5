@@ -1013,6 +1013,112 @@ void TestAssignObjectPublicationFaultCleanup() {
     }
 }
 
+struct DualRegionRollbackAllocatorContext {
+    GuardedRegion* headerRegion;
+    GuardedRegion* sentinelRegion;
+    long live;
+    bool returnHeaderOnce;
+    bool returnSentinelOnce;
+    bool flipHeaderOnAllocate;
+    bool flipSentinelOnDeallocate;
+    bool sentinelFlippedOnDeallocate;
+};
+
+void* APS5_VABI DualRegionRollbackAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<DualRegionRollbackAllocatorContext*>(userData);
+    if (ctx->returnHeaderOnce && size == sizeof(Object)) {
+        ctx->returnHeaderOnce = false;
+        ++ctx->live;
+        return ctx->headerRegion->base;
+    }
+    if (ctx->returnSentinelOnce && size == sizeof(TreeNode)) {
+        ctx->returnSentinelOnce = false;
+        ++ctx->live;
+        return ctx->sentinelRegion->base;
+    }
+    if (ctx->flipHeaderOnAllocate && ctx->headerRegion != nullptr) {
+        ctx->headerRegion->MakeReadOnly();
+    }
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI DualRegionRollbackDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<DualRegionRollbackAllocatorContext*>(userData);
+    if (pointer == nullptr) return;
+    if (ctx->flipSentinelOnDeallocate && ctx->sentinelRegion != nullptr) {
+        ctx->sentinelRegion->MakeReadOnly();
+        ctx->sentinelFlippedOnDeallocate = true;
+    }
+    --ctx->live;
+    if (ctx->headerRegion != nullptr && pointer == ctx->headerRegion->base) return;
+    if (ctx->sentinelRegion != nullptr && pointer == ctx->sentinelRegion->base) return;
+    std::free(pointer);
+}
+
+void* const dualRegionRollbackAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&DualRegionRollbackAllocate),
+    reinterpret_cast<void*>(&DualRegionRollbackDeallocate),
+};
+
+void TestAssignObjectRollbackSentinelReadOnly() {
+    GuardedRegion headerRegion;
+    GuardedRegion sentinelRegion;
+    DualRegionRollbackAllocatorContext ctx {&headerRegion, &sentinelRegion, 0, false, false, false, false, false};
+    MemAllocator alloc {dualRegionRollbackAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&alloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize AssignObject rollback sentinel read-only test");
+
+    Value dst {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&dst);
+    ctx.returnHeaderOnce = true;
+    ctx.returnSentinelOnce = true;
+    _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(&dst, TypeObject);
+    Require(!ctx.returnHeaderOnce && !ctx.returnSentinelOnce,
+            "destination Object header and sentinel placed in separate guarded regions");
+
+    Value src {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&src);
+    const char* srcJson = "{\"a\":1,\"b\":\"01234567890123456789\",\"c\":3}";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&src, srcJson, std::strlen(srcJson)) == 0,
+            "parse source object for AssignObject rollback sentinel read-only test");
+
+    const long baseline = ctx.live;
+    ctx.flipHeaderOnAllocate = true;
+    ctx.flipSentinelOnDeallocate = true;
+    RequireGuestFault(
+        [&] {
+            _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(
+                &dst, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(&src));
+        },
+        "_ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch",
+        "AssignObject faults on header write while deallocator makes sentinel read-only during rollback");
+    ctx.flipHeaderOnAllocate = false;
+    ctx.flipSentinelOnDeallocate = false;
+    Require(ctx.sentinelFlippedOnDeallocate, "rollback deallocator made sentinel read-only");
+    Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 0,
+            "AssignObject rollback leaves destination count zero before restoring writability");
+
+    headerRegion.MakeReadWrite();
+    sentinelRegion.MakeReadWrite();
+    Require(ctx.live == baseline, "AssignObject rollback reclaims copied subtree after detaching sentinel");
+    Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 0, "AssignObject rollback leaves destination empty");
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "a")) == TypeNull,
+            "AssignObject rollback leaves no dangling links for lookup");
+
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&src);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&dst);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0,
+            "terminate AssignObject rollback sentinel read-only test");
+    Require(ctx.live == 0, "zero leaked allocations in AssignObject rollback sentinel read-only test");
+}
+
 struct MutatingBufferAllocatorContext {
     char* target;
     bool mutated;
@@ -1683,6 +1789,7 @@ int main() {
     TestReservePublicationFaultCleanup();
     TestInsertBeforeDeepCopyFaultCleanup();
     TestAssignObjectPublicationFaultCleanup();
+    TestAssignObjectRollbackSentinelReadOnly();
     TestCopySubtreeUnwritableNodeFaultCleanup();
     TestEraseLiveArrayCount();
     TestAssignObjectLiveSourceCount();

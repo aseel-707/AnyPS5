@@ -1282,6 +1282,7 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
     (void)RequireGuestRead(source, caller);
     ClearObject(object, caller);
     TreeNode* root = dstLocal.head;
+    bool sentinelLinked = false;
     bool published = false;
     try {
         std::size_t copiedCount = 0;
@@ -1292,6 +1293,8 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
             leftMost = Minimum(root, caller);
             rightMost = Maximum(root, caller);
         }
+        RequireGuestWritable(dstLocal.head, caller);
+        sentinelLinked = true;
         WriteNodeParent(dstLocal.head, root, caller);
         WriteNodeLeft(dstLocal.head, leftMost, caller);
         WriteNodeRight(dstLocal.head, rightMost, caller);
@@ -1299,22 +1302,26 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
         RequireGuestWrite(object, dstLocal, caller);
         published = true;
     } catch (...) {
-        if (!published && root != dstLocal.head) {
+        bool detached = !sentinelLinked;
+        if (sentinelLinked) {
             try {
-                EraseSubtree(root, caller);
+                WriteNodeParent(dstLocal.head, dstLocal.head, caller);
+                WriteNodeLeft(dstLocal.head, dstLocal.head, caller);
+                WriteNodeRight(dstLocal.head, dstLocal.head, caller);
+                detached = true;
             } catch (...) {
             }
-        }
-        try {
-            WriteNodeParent(dstLocal.head, dstLocal.head, caller);
-            WriteNodeLeft(dstLocal.head, dstLocal.head, caller);
-            WriteNodeRight(dstLocal.head, dstLocal.head, caller);
-        } catch (...) {
         }
         try {
             dstLocal.size = 0;
             RequireGuestWrite(object, dstLocal, caller);
         } catch (...) {
+        }
+        if (!published && detached && root != dstLocal.head) {
+            try {
+                EraseSubtree(root, caller);
+            } catch (...) {
+            }
         }
         throw;
     }
