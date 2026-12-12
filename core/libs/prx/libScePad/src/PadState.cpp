@@ -294,7 +294,7 @@ PadData BuildData(PadSlot& slot, const PadInputState& state, std::uint64_t chang
         if (!tp.active) { slot.prevTouchActive[i] = false; continue; }
         if (!slot.prevTouchActive[i]) slot.touchIds[i] = static_cast<std::uint8_t>(slot.nextTouchId++ & 0x7F);
         slot.prevTouchActive[i] = true;
-        if (injectedContact) continue;
+        if (injectedContact || intercepted) continue;
         if (touchNum == 0) {
             data.touch_data_touch0_x = tp.x; data.touch_data_touch0_y = tp.y; data.touch_data_touch0_id = slot.touchIds[i];
         } else {

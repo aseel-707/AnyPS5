@@ -98,12 +98,16 @@ void TestForceIntercepted(int handle0) {
     active.buttons = kCross | kR2;
     active.analogButtonsR2 = 220;
     active.touchLeft = true;
+    active.touch[0] = PadTouchPoint{true, 400, 300, 0};
     PadPublishInputForPort_nid_postfix(0, active);
 
     PadData before{};
     Require(scePadReadState(handle0, &before) == PAD_OK);
     Require((before.buttons & kCross) != 0);
     Require(before.analog_buttons_r2 == 220);
+    Require(before.touch_data_touch_num == 1);
+    Require(before.touch_data_touch0_x == 400 && before.touch_data_touch0_y == 300);
+    const std::uint8_t contactIdBefore = before.touch_data_touch0_id;
 
     Require(scePadSetForceIntercepted(true) == PAD_OK);
     Require(Pad::IsForceIntercepted());
@@ -113,13 +117,27 @@ void TestForceIntercepted(int handle0) {
     Require(whileIntercepted.buttons == kIntercepted);
     Require(whileIntercepted.analog_buttons_r2 == 0);
     Require(whileIntercepted.touch_data_touch_num == 0);
+    Require(whileIntercepted.touch_data_touch0_x == 0 && whileIntercepted.touch_data_touch0_y == 0);
 
     PadData readSamples[4]{};
     Require(scePadRead_nid_postfix(handle0, readSamples, 4) == 1);
     Require(readSamples[0].buttons == kIntercepted);
     Require(readSamples[0].analog_buttons_r2 == 0);
     Require(readSamples[0].touch_data_touch_num == 0);
+    Require(readSamples[0].touch_data_touch0_x == 0 && readSamples[0].touch_data_touch0_y == 0);
 
+    Require(scePadSetForceIntercepted(false) == PAD_OK);
+    Require(!Pad::IsForceIntercepted());
+
+    PadData afterResume{};
+    Require(scePadReadState(handle0, &afterResume) == PAD_OK);
+    Require((afterResume.buttons & kCross) != 0);
+    Require(afterResume.analog_buttons_r2 == 220);
+    Require(afterResume.touch_data_touch_num == 1);
+    Require(afterResume.touch_data_touch0_x == 400 && afterResume.touch_data_touch0_y == 300);
+    Require(afterResume.touch_data_touch0_id == contactIdBefore);
+
+    Require(scePadSetForceIntercepted(true) == PAD_OK);
     PadInputState released{};
     PadPublishInputForPort_nid_postfix(0, released);
     Require(scePadSetForceIntercepted(false) == PAD_OK);
@@ -129,6 +147,7 @@ void TestForceIntercepted(int handle0) {
     Require(scePadReadState(handle0, &after) == PAD_OK);
     Require(after.buttons == 0);
     Require(after.analog_buttons_r2 == 0);
+    Require(after.touch_data_touch_num == 0);
 
     PadPublishInputForPort_nid_postfix(0, active);
     Require(scePadReadState(handle0, &after) == PAD_OK);
