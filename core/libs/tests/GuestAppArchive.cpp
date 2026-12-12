@@ -119,6 +119,13 @@ void Present(const std::filesystem::path& root) {
     errno = 0;
     Require(fread_nid_postfix(streamed.data(), 1, 1, dirStreamFiopen) == 0 && errno == 21 && ferror_nid_postfix(dirStreamFiopen) != 0, "fread of _Fiopen archived directory did not fail with EISDIR");
     Require(fclose_nid_postfix(dirStreamFiopen) == 0, "fclose of _Fiopen archived directory failed");
+    FileStream* dirStreamReopen = fopen_nid_postfix("/app0/Data", "r");
+    Require(dirStreamReopen != nullptr, "fopen of an archived directory before freopen failed");
+    FileStream* reopenedFromDir = freopen_nid_postfix("/app0/eboot.bin", "rb", dirStreamReopen);
+    Require(reopenedFromDir == dirStreamReopen, "freopen of an archived directory onto a file failed");
+    char reopenedBytes[4] = {};
+    Require(fread_nid_postfix(reopenedBytes, 1, 3, reopenedFromDir) == 3 && std::memcmp(reopenedBytes, "elf", 3) == 0, "freopen from an archived directory did not read the replacement file");
+    Require(fclose_nid_postfix(reopenedFromDir) == 0, "fclose after freopen from an archived directory failed");
     errno = 0;
     Require(fopen_nid_postfix("/app0/Data", "w") == nullptr && errno == 30, "fopen for writing an archived directory did not report EROFS");
     errno = 0;
