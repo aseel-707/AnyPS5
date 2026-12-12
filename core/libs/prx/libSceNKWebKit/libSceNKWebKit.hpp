@@ -37,6 +37,7 @@
 
 #include "prx/libSceNKWebKit/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/AuthenticationChallengeExports.hpp"
+#include "prx/libSceNKWebKit/include/ScrollableAreaExports.hpp"
 #include "prx/libSceNKWebKit/include/ScrollbarValueExports.hpp"
 #include "prx/libSceNKWebKit/include/SessionCookieExports.hpp"
 #include "prx/libSceNKWebKit/include/ContentTypeExports.hpp"
