@@ -430,6 +430,64 @@ void TestParserFaults() {
     Require(liveAllocations == baseline, "Parser fault tests leak no memory");
 }
 
+struct MutatingStreamContext {
+    InputStream* stream;
+    const char* text;
+    std::size_t index;
+    void* sentinel;
+};
+
+int APS5_VABI MutatingRead(char& character, void* context) {
+    auto* ctx = static_cast<MutatingStreamContext*>(context);
+    if (ctx->index == 0) {
+        ctx->stream->context = ctx->sentinel;
+    }
+    if (ctx->text[ctx->index] == '\0') {
+        character = '\0';
+        return 0;
+    }
+    character = ctx->text[ctx->index++];
+    return 0;
+}
+
+void TestStreamCallbackMutationAndLargeStrings() {
+    const long baseline = liveAllocations;
+    int sentinelValue = 0;
+    InputStream guestStream {MutatingRead, nullptr, -1, 0, false};
+    MutatingStreamContext ctx {&guestStream, "\"hello\\nworld\"", 0, &sentinelValue};
+    guestStream.context = &ctx;
+
+    Value parsed {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&parsed);
+    Require(_ZN3sce4Json6Parser10parseValueERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(&parsed, &guestStream, nullptr),
+            "parseValue with mutating callback succeeds");
+    Require(guestStream.context == &sentinelValue, "callback mutation to InputStream::context preserved");
+    Require(guestStream.character == '"' && guestStream.status == 0 && !guestStream.pushedBack,
+            "InputStream character/status/pushedBack committed");
+    const String* parsedStr = _ZNK3sce4Json5Value9getStringEv_nid_no_patch(&parsed);
+    const char* parsedData = parsedStr->capacity > 15 ? parsedStr->storage.pointer : parsedStr->storage.buffer;
+    Require(std::string(parsedData, parsedStr->size) == "hello\nworld", "parsed string matches");
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&parsed);
+
+    std::string largePayload = "{\"long_key_exceeding_inline_capacity\":\"";
+    for (int i = 0; i < 400; ++i) {
+        largePayload.append("ab\\\"\\n");
+    }
+    largePayload.append("\"}");
+    Value doc {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&doc);
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&doc, largePayload.data(), largePayload.size()) == 0,
+            "parse large escaped document");
+    String out = MakeInlineString("");
+    Require(_ZN3sce4Json5Value9serializeERSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(&doc, &out) == 0,
+            "serialize large escaped document");
+    const char* outData = out.capacity > 15 ? out.storage.pointer : out.storage.buffer;
+    Require(std::string(outData, out.size) == largePayload, "large escaped round-trip matches");
+    if (out.capacity > 15) _ZN3sce4Json4FreeEPv_nid_no_patch(out.storage.pointer);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&doc);
+    Require(liveAllocations == baseline, "stream mutation and large string tests leak no memory");
+}
+
 }
 
 int main() {
@@ -443,6 +501,7 @@ int main() {
     TestRootParamFaults();
     TestValueFaults();
     TestParserFaults();
+    TestStreamCallbackMutationAndLargeStrings();
 
     Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&initializer) == 0, "terminate");
     Require(liveAllocations == 0, "zero leaked allocations at exit");
