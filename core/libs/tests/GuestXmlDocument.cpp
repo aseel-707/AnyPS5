@@ -870,6 +870,221 @@ void TestSerialize() {
     }
 }
 
+void TestImportNode() {
+    Fixture f;
+    Require(f.Parse("<?xml version=\"1.0\"?><srcRoot><item k=\"1\" m=\"two\"><sub a=\"x\">hello</sub><empty/></item><sibling/></srcRoot>") == 0, "parse source for importNode");
+    XmlHandle srcRo{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&srcRo, &f.builder);
+    const XmlNodeId srcRoRoot = Root(&srcRo);
+    const XmlNodeId srcRoItem = FirstChild(&srcRo, srcRoRoot);
+
+    XmlHandle dst{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&dst);
+    Require(_ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(&dst, &f.initializer) == 0, "init dst doc");
+    XmlNodeId dstDocRoot{};
+    _ZNK3sce3Xml3Dom8Document10getDocRootEv(&dstDocRoot, &dst);
+    const XmlString rootName = Str("dstRoot");
+    const XmlString firstName = Str("first");
+    XmlNodeId dstRoot{};
+    _ZN3sce3Xml3Dom8Document15addElementChildENS1_6NodeIdEPKNS0_6StringEPKNS0_13AttributeListES6_(&dstRoot, &dst, dstDocRoot, &rootName, nullptr, nullptr);
+    XmlNodeId dstFirst{};
+    _ZN3sce3Xml3Dom8Document15addElementChildENS1_6NodeIdEPKNS0_6StringEPKNS0_13AttributeListES6_(&dstFirst, &dst, dstRoot, &firstName, nullptr, nullptr);
+
+    XmlNodeId importedFromRo{};
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&importedFromRo, &dst, dstRoot, dstFirst, &srcRo, srcRoItem);
+    Require(!IsNullId(importedFromRo) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == 0, "importNode from read-only doc succeeds");
+    Require(importedFromRo.first == dstRoot.first, "imported node belongs to dst generation");
+    Require(Name(&dst, importedFromRo) == "item", "imported element name");
+    Require(Attribute(&dst, importedFromRo, "k", 1) == "1" && Attribute(&dst, importedFromRo, "m", 1) == "two", "imported attributes");
+    const XmlNodeId importedSub = FirstChild(&dst, importedFromRo);
+    Require(Name(&dst, importedSub) == "sub" && Attribute(&dst, importedSub, "a", 1) == "x", "imported child element and attribute");
+    Require(TextOf(&dst, FirstChild(&dst, importedSub)) == "hello", "imported descendant text");
+    const XmlNodeId importedEmpty = Sibling(&dst, importedSub);
+    Require(Name(&dst, importedEmpty) == "empty" && IsNullId(Sibling(&dst, importedEmpty)), "imported sibling preserved without source sibling");
+    Require(IsNullId(Sibling(&dst, importedFromRo)), "importNode does not import source node following sibling");
+    Require(Serialized(&dst, false) == "<dstRoot><first/><item k=\"1\" m=\"two\"><sub a=\"x\">hello</sub><empty/></item></dstRoot>", "serialized order after importNode after refChild");
+
+    XmlHandle srcW{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&srcW);
+    Require(_ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(&srcW, &f.initializer) == 0, "init writable src doc");
+    XmlNodeId srcWDocRoot{};
+    _ZNK3sce3Xml3Dom8Document10getDocRootEv(&srcWDocRoot, &srcW);
+    const XmlString wName = Str("wNode");
+    const XmlString wText = Str("wVal");
+    XmlNodeId srcWRoot{};
+    _ZN3sce3Xml3Dom8Document15addElementChildENS1_6NodeIdEPKNS0_6StringEPKNS0_13AttributeListES6_(&srcWRoot, &srcW, srcWDocRoot, &wName, nullptr, &wText);
+    const XmlString attrKey = Str("p");
+    const XmlString attrVal = Str("9");
+    Require(_ZN3sce3Xml3Dom8Document12setAttributeENS1_6NodeIdEPKNS0_6StringES6_(&srcW, srcWRoot, &attrKey, &attrVal) == 0, "set attr on writable src");
+
+    XmlNodeId importedFirst{};
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&importedFirst, &dst, dstRoot, XmlNodeId{}, &srcW, srcWRoot);
+    Require(!IsNullId(importedFirst) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == 0, "importNode from writable doc with null refChild inserts first");
+    Require(SameId(FirstChild(&dst, dstRoot), importedFirst), "null refChild inserts as first child");
+    Require(Name(&dst, importedFirst) == "wNode" && Attribute(&dst, importedFirst, "p", 1) == "9" && TextOf(&dst, FirstChild(&dst, importedFirst)) == "wVal", "deep clone from writable doc");
+
+    const XmlString updatedVal = Str("mutated");
+    Require(_ZN3sce3Xml3Dom8Document7setTextENS1_6NodeIdEPKNS0_6StringE(&srcW, srcWRoot, &updatedVal) == 0, "mutate source after import");
+    Require(TextOf(&dst, FirstChild(&dst, importedFirst)) == "wVal", "imported copy is independent of source mutations");
+
+    XmlNodeId selfImported{};
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&selfImported, &dst, dstRoot, importedFirst, &dst, importedFirst);
+    Require(!IsNullId(selfImported) && !SameId(selfImported, importedFirst), "self-import creates a distinct clone");
+    Require(SameId(Sibling(&dst, importedFirst), selfImported) && Name(&dst, selfImported) == "wNode", "self-import inserted after refChild");
+
+    XmlNodeId rejected{};
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &srcRo, srcRoRoot, XmlNodeId{}, &srcW, srcWRoot);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&srcRo) == static_cast<int>(0x80850202), "importNode into read-only doc returns DomReadOnlyError");
+
+    XmlHandle emptyDoc{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&emptyDoc);
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &emptyDoc, dstRoot, XmlNodeId{}, &srcW, srcWRoot);
+    Require(IsNullId(rejected), "importNode into empty doc returns null NodeId");
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, XmlNodeId{}, nullptr, srcWRoot);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x80850003), "importNode with null srcDoc rejected");
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, XmlNodeId{}, &emptyDoc, srcWRoot);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x80850002), "importNode with uninitialized srcDoc rejected");
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, XmlNodeId{}, &srcW, XmlNodeId{});
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x80850003), "importNode with null srcNode rejected");
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, XmlNodeId{}, &srcW, srcRoItem);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x80850201), "importNode with foreign srcNode rejected");
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, XmlNodeId{}, &srcW, srcWDocRoot);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x8085020a), "importNode of docRoot rejected");
+    const XmlNodeId srcWAttr = FirstAttr(&srcW, srcWRoot);
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, XmlNodeId{}, &srcW, srcWAttr);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x8085020a), "importNode of attribute rejected");
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstDocRoot, XmlNodeId{}, &srcW, srcWRoot);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x80850003), "importNode second root under docRoot rejected");
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, srcWRoot, &srcW, srcWRoot);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x80850201), "importNode with foreign refChild rejected");
+
+    GuardedPage page;
+    bool refused = false;
+    try {
+        _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(reinterpret_cast<XmlNodeId*>(page.data + page.size), &dst, dstRoot, XmlNodeId{}, &srcW, srcWRoot);
+    } catch (const std::logic_error&) {
+        refused = true;
+    }
+    Require(refused, "importNode with unwritable result throws without faulting");
+
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&srcW);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&dst);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&srcRo);
+}
+
+void TestImportParent() {
+    Fixture f;
+    Require(f.Parse("<pack v=\"3\"><entry>alpha</entry><entry>beta</entry></pack>") == 0, "parse source for importParent");
+    XmlHandle srcRo{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&srcRo, &f.builder);
+    const XmlNodeId srcRoRoot = Root(&srcRo);
+
+    XmlHandle dst{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&dst);
+    Require(_ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(&dst, &f.initializer) == 0, "init dst for importParent");
+
+    XmlNodeId importedRoot{};
+    _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE(&importedRoot, &dst, &srcRo, srcRoRoot);
+    Require(!IsNullId(importedRoot) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == 0, "importParent from read-only doc succeeds");
+    Require(SameId(Root(&dst), importedRoot), "imported parent becomes document root");
+    Require(Serialized(&dst, false) == "<pack v=\"3\"><entry>alpha</entry><entry>beta</entry></pack>", "imported parent serializes identically");
+
+    XmlNodeId rejected{};
+    _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE(&rejected, &dst, &srcRo, srcRoRoot);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x80850003), "importParent when root already exists rejected");
+
+    XmlHandle dst2{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&dst2);
+    Require(_ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(&dst2, &f.initializer) == 0, "init dst2 for importParent");
+    const XmlNodeId entry = FirstChild(&dst, importedRoot);
+    const XmlNodeId textNode = FirstChild(&dst, entry);
+    _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE(&rejected, &dst2, &dst, textNode);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst2) == static_cast<int>(0x8085020a), "importParent of text node rejected");
+    _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE(&rejected, &dst2, nullptr, entry);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst2) == static_cast<int>(0x80850003), "importParent with null srcDoc rejected");
+    _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE(&rejected, &srcRo, &dst, entry);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&srcRo) == static_cast<int>(0x80850202), "importParent into read-only doc rejected");
+
+    XmlNodeId fromWritable{};
+    _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE(&fromWritable, &dst2, &dst, entry);
+    Require(!IsNullId(fromWritable) && Serialized(&dst2, false) == "<entry>alpha</entry>", "importParent from writable element succeeds");
+
+    GuardedPage page;
+    XmlHandle dst3{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&dst3);
+    Require(_ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(&dst3, &f.initializer) == 0, "init dst3");
+    bool refused = false;
+    try {
+        _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE(reinterpret_cast<XmlNodeId*>(page.data + page.size), &dst3, &dst, entry);
+    } catch (const std::logic_error&) {
+        refused = true;
+    }
+    Require(refused && IsNullId(Root(&dst3)), "importParent with unwritable result throws without mutating document");
+
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&dst3);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&dst2);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&dst);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&srcRo);
+}
+
+void TestGetXmlMeta() {
+    Fixture f;
+    Require(f.Parse("<?xml version=\"1.0\" encoding=\"UTF-8\"?><root/>") == 0, "parse with xml declaration");
+    XmlHandle withDecl{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&withDecl, &f.builder);
+    XmlNodeId meta{};
+    Require(_ZNK3sce3Xml3Dom8Document10getXmlMetaEv(&meta, &withDecl) == &meta, "getXmlMeta returns result pointer");
+    Require(!IsNullId(meta), "parsed document with xml declaration has meta node");
+    Require(_ZNK3sce3Xml3Dom8Document11getNodeTypeENS1_6NodeIdE(&withDecl, meta) == 0x17, "xml meta node type is 0x17");
+    Require(SkippedTextOf(&withDecl, meta) == "xml version=\"1.0\" encoding=\"UTF-8\"?>", "xml meta skipped text matches declaration");
+
+    XmlNodeId wDocRoot{};
+    _ZN3sce3Xml3Dom8Document11setWritableEv(&wDocRoot, &withDecl);
+    Require(!IsNullId(wDocRoot), "setWritable succeeds");
+    XmlNodeId writableMeta{};
+    _ZNK3sce3Xml3Dom8Document10getXmlMetaEv(&writableMeta, &withDecl);
+    Require(!IsNullId(writableMeta) && _ZNK3sce3Xml3Dom8Document11getNodeTypeENS1_6NodeIdE(&withDecl, writableMeta) == 0x17, "writable converted document preserves xml meta");
+    Require(SkippedTextOf(&withDecl, writableMeta) == "xml version=\"1.0\" encoding=\"UTF-8\"?>", "writable xml meta skipped text preserved");
+
+    Require(f.Parse("<root/>") == 0, "parse without declaration");
+    XmlHandle noDecl{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&noDecl, &f.builder);
+    XmlNodeId noMeta{reinterpret_cast<void*>(1), reinterpret_cast<void*>(1), 1};
+    _ZNK3sce3Xml3Dom8Document10getXmlMetaEv(&noMeta, &noDecl);
+    Require(IsNullId(noMeta), "document without xml declaration returns null NodeId");
+
+    Require(f.Parse("<?pi other?><root/>") == 0, "parse with non-xml PI");
+    XmlHandle piOnly{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&piOnly, &f.builder);
+    _ZNK3sce3Xml3Dom8Document10getXmlMetaEv(&noMeta, &piOnly);
+    Require(IsNullId(noMeta), "non-xml processing instruction is not returned as xml meta");
+
+    XmlHandle freshWritable{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&freshWritable);
+    Require(_ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(&freshWritable, &f.initializer) == 0, "init fresh writable doc");
+    _ZNK3sce3Xml3Dom8Document10getXmlMetaEv(&noMeta, &freshWritable);
+    Require(IsNullId(noMeta), "fresh writable document has no xml meta");
+
+    XmlHandle empty{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&empty);
+    _ZNK3sce3Xml3Dom8Document10getXmlMetaEv(&noMeta, &empty);
+    Require(IsNullId(noMeta), "empty document returns null NodeId for getXmlMeta");
+
+    GuardedPage page;
+    bool refused = false;
+    try {
+        _ZNK3sce3Xml3Dom8Document10getXmlMetaEv(reinterpret_cast<XmlNodeId*>(page.data + page.size), &withDecl);
+    } catch (const std::logic_error&) {
+        refused = true;
+    }
+    Require(refused, "getXmlMeta with unwritable result throws");
+
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&freshWritable);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&piOnly);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&noDecl);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&withDecl);
+}
+
 }
 
 int main() {
@@ -883,6 +1098,9 @@ int main() {
     TestSetWritableFromParsedDocument();
     TestWritableErrorsAndSafety();
     TestSerialize();
+    TestImportNode();
+    TestImportParent();
+    TestGetXmlMeta();
     std::puts("guest_xml_document: all checks passed");
     return 0;
 }
