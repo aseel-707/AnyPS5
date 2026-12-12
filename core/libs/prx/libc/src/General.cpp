@@ -427,8 +427,7 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
             std::wstring linkTarget;
             const bool extracted = relative
                 ? extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, false, linkTarget)
-                : (extractName(sizeof(header), header.printNameOffset, header.printNameLength, false, linkTarget) ||
-                   extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, true, linkTarget));
+                : extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, true, linkTarget);
             if (!extracted) return false;
             target = StripVerbatimPrefix(std::filesystem::path(std::move(linkTarget)));
             isSymlink = true;
