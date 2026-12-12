@@ -73,6 +73,7 @@ constexpr int GuestIpReceiveInterface = 20;
 constexpr int GuestIpReceiveTimeToLive = 65;
 constexpr std::uint32_t MulticastRequestWithIndex = 12;
 constexpr int GuestLocalPeerCredentials = 1;
+constexpr int GuestLocalCredentials = 2;
 constexpr int GuestLocalConnectWait = 4;
 constexpr int ErrorNotSupported = 45;
 constexpr int ErrorAddressInUse = 48;
@@ -88,9 +89,6 @@ constexpr int ErrorNotConnected = 57;
 constexpr int MaximumReservation = 5592405;
 constexpr int MaximumBuffer = 524288;
 constexpr int MaximumLinger = 65535;
-#ifdef __APPLE__
-constexpr int LongestHostLinger = 327;
-#endif
 constexpr std::int64_t LongestTimeout = 0x7fffffffffffffffLL;
 
 static_assert(sizeof(LingerValue) == 8);
@@ -227,7 +225,6 @@ int SetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         request.l_linger = guest.seconds;
 #endif
 #ifdef __APPLE__
-        if (guest.seconds > LongestHostLinger) NotImplemented_nid_no_patch("setsockopt: SO_LINGER above 327 seconds on macOS");
         if (::setsockopt(handle, SOL_SOCKET, SO_LINGER_SEC, &request, sizeof(request))) return HostError();
 #else
         if (::setsockopt(handle, SOL_SOCKET, SO_LINGER, reinterpret_cast<NativeOptionValue>(&request), sizeof(request))) return HostError();
@@ -599,12 +596,12 @@ int SetIpv6LevelOption(std::uintptr_t native, bool ipv6, int option, const void*
     return 0;
 }
 
-int GetLocalLevelOption(const LocalCredentials* credentials, bool stream, bool connectWait, int option, void* value, std::uint32_t* length) {
+int GetLocalLevelOption(const LocalCredentials* credentials, bool stream, bool connectWait, bool localCreds, int option, void* value, std::uint32_t* length) {
     if (option == GuestLocalPeerCredentials) {
         if (credentials == nullptr) return stream ? ErrorNotConnected : ErrorInvalid;
         return Copy(value, length, credentials, sizeof(*credentials));
     }
-    const int enabled = option == GuestLocalConnectWait && connectWait ? 1 : 0;
+    const int enabled = (option == GuestLocalConnectWait && connectWait) || (option == GuestLocalCredentials && localCreds) ? 1 : 0;
     return Copy(value, length, &enabled, sizeof(enabled));
 }
 

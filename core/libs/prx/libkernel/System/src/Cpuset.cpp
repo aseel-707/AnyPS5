@@ -8,7 +8,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
 
-extern "C" [[noreturn]] void (NotImplemented_nid_no_patch)(const char* funcName);
 extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 
 namespace {
@@ -103,8 +102,8 @@ int APS5_VABI cpuset_getid_nid_postfix(int level, int which, std::int64_t id, in
     if (which < WhichThread || which > WhichDomain || which == WhichIrq || which == WhichDomain) {
         return Fail(GuestEinval);
     }
-    if (which != WhichProcess && which != WhichCpuset && which != WhichThread) {
-        NotImplemented_nid_no_patch("cpuset_getid other than process, thread or cpuset");
+    if (which == WhichJail) {
+        return Fail(GuestEsrch);
     }
     int resultId = 0;
     if (which == WhichProcess) {

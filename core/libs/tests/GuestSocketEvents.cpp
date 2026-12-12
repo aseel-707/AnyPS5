@@ -19,15 +19,6 @@ static constexpr std::uint16_t EV_EOF = 0x8000;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
-static bool Rejects(int (APS5_VABI *add)(KernelEqueue, int, std::size_t, void*), KernelEqueue eq, int fd, std::size_t size) {
-    try {
-        add(eq, fd, size, nullptr);
-    } catch (const std::exception&) {
-        return true;
-    }
-    return false;
-}
-
 static void PipeReadEvents() {
     KernelEqueue eq = 0;
     Require(sceKernelCreateEqueue(&eq, "pipe") == SCE_OK);
@@ -123,8 +114,10 @@ static void RegularFileEvents() {
     Require(sceKernelWaitEqueue(eq, events.data(), events.size(), &count, &timeout) == SCE_OK);
     Require(count == 1 && events[0].filter == EVFILT_WRITE && events[0].data == 0);
     Require(sceKernelDeleteWriteEvent(eq, file) == SCE_OK);
-    Require(Rejects(sceKernelAddReadEvent, eq, file, 64));
-    Require(Rejects(sceKernelAddWriteEvent, eq, file, 64));
+    Require(sceKernelAddReadEvent(eq, file, 64, nullptr) == SCE_OK);
+    Require(sceKernelDeleteReadEvent(eq, file) == SCE_OK);
+    Require(sceKernelAddWriteEvent(eq, file, 64, nullptr) == SCE_OK);
+    Require(sceKernelDeleteWriteEvent(eq, file) == SCE_OK);
     Require(sceKernelAddReadEvent(eq, file, 0, nullptr) == SCE_OK);
     Require(close_nid_postfix(file) == 0);
     Require(sceKernelDeleteReadEvent(eq, file) == SCE_KERNEL_ERROR_ENOENT);
@@ -383,7 +376,7 @@ int main() {
     Require(sceKernelDeleteEqueue(blocking) == SCE_OK);
 
     Require(sceKernelAddReadEvent(eq, client, 1, nullptr) == SCE_KERNEL_ERROR_EBADF);
-    Require(Rejects(sceKernelAddReadEvent, eq, 0, 1));
+    Require(sceKernelAddReadEvent(eq, 0, 1, nullptr) == SCE_KERNEL_ERROR_EINVAL);
 
     Require(close_nid_postfix(accepted) == 0);
     Require(close_nid_postfix(listener) == 0);

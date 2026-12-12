@@ -1,4 +1,5 @@
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
+#include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
 #include "prx/libc/include/AppArchive.hpp"
@@ -49,7 +50,10 @@ std::optional<int> OpenArchivedFile(const std::filesystem::path& native, int fla
     if (!AppArchiveLookup_nid_no_patch(native, &node)) throw std::logic_error("OpenArchivedFile: " + native.string() + " left app0.zar while opening");
     if ((flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) == (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) return -EEXIST;
     if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY || (flags & SCE_KERNEL_O_TRUNC) != 0) return -EROFS;
-    if (node.Directory) NotImplemented_nid_no_patch(("opening the app0.zar directory " + native.string()).c_str());
+    if (node.Directory) {
+        const int fd = File::OpenDirectoryDescriptor(native);
+        return fd < 0 ? -errno : fd;
+    }
     if ((flags & SCE_KERNEL_O_DIRECTORY) != 0) return -ENOTDIR;
     const int fd = OpenPlaceholder();
     if (fd < 0) return -errno;
@@ -84,6 +88,15 @@ std::optional<std::int64_t> ReadArchivedIovecs(int fd, const void* iov, int iovc
 }
 
 std::optional<std::int64_t> SeekArchivedFile(int fd, std::int64_t offset, int whence) {
+    if (whence == 3 || whence == 4) {
+        AppArchiveNode node{};
+        if (!AppArchiveDescriptor_nid_no_patch(fd, &node, nullptr)) return std::nullopt;
+        if (offset < 0 || static_cast<std::uint64_t>(offset) >= node.Size) return -ENXIO;
+        const auto target = whence == 3 ? offset : static_cast<std::int64_t>(node.Size);
+        std::int64_t position = 0;
+        if (!AppArchiveDescriptorSeek_nid_no_patch(fd, target, 0, &position)) return std::nullopt;
+        return position < 0 ? -EINVAL : position;
+    }
     std::int64_t position = 0;
     if (!AppArchiveDescriptorSeek_nid_no_patch(fd, offset, whence, &position)) return std::nullopt;
     return position < 0 ? -EINVAL : position;
