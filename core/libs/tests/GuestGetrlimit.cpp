@@ -12,9 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
-#ifdef _WIN32
-#include <windows.h>
-#else
+#ifndef _WIN32
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -70,19 +68,18 @@ static void RequireDescriptorsEndAt(const GuestResourceLimit& limit) {
 }
 #endif
 
-#ifdef _WIN32
 static void RequireStreamsOpen() {
-    const auto path = (std::filesystem::temp_directory_path() / ("aps5-open-streams-" + std::to_string(GetCurrentProcessId()))).string();
+    const std::string name = "aps5-open-streams-" + std::to_string(getpid_nid_postfix());
+    const auto hostPath = std::filesystem::current_path() / name;
     std::vector<FileStream*> streams;
     for (int index = 0; index < 1024; ++index) {
-        FileStream* stream = fopen_nid_postfix(path.c_str(), "ab");
+        FileStream* stream = fopen_nid_postfix(name.c_str(), "ab");
         Require(stream != nullptr);
         streams.push_back(stream);
     }
     for (FileStream* stream : streams) Require(fclose_nid_postfix(stream) == 0);
-    std::filesystem::remove(path);
+    Require(std::filesystem::remove(hostPath));
 }
-#endif
 
 static void CheckOpenFileLimit() {
     const GuestResourceLimit limit = GuestLimit(GUEST_RLIMIT_NOFILE);
@@ -97,6 +94,7 @@ static void CheckOpenFileLimit() {
     Require(getrlimit(RLIMIT_NOFILE, &host) == 0);
     Require(host.rlim_cur == host.rlim_max);
     Require(host.rlim_cur == RLIM_INFINITY ? limit.rlim_cur == GUEST_RLIM_INFINITY : limit.rlim_cur == static_cast<std::int64_t>(host.rlim_cur));
+    if (limit.rlim_cur == GUEST_RLIM_INFINITY || limit.rlim_cur >= 2048) RequireStreamsOpen();
 #endif
 #ifdef __linux__
     if (std::FILE* nrOpenFile = std::fopen("/proc/sys/fs/nr_open", "r")) {
