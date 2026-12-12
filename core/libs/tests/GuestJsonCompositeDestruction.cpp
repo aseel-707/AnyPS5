@@ -1,4 +1,5 @@
 #include "prx/libSceJson2/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 using namespace SceJson2;
@@ -35,6 +37,16 @@ static constexpr unsigned ShapeCount = 4;
 static constexpr unsigned ModuleFreeCalls = 12;
 static void Require(bool condition, const char* message) {
     if (!condition) { std::fprintf(stderr, "%s\n", message); std::abort(); }
+}
+template <class F>
+static bool Faults(F call) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find(" called with an input the console module faults on") != std::string_view::npos && NotImplementedCalls_nid_no_patch() == before;
+    }
+    return false;
 }
 struct DestructionTrace;
 struct DestructionDomain { DestructionTrace* trace; void* receiver; unsigned index; };
@@ -125,7 +137,7 @@ static void DestroyAlias(Value& value, unsigned alias) {
     else _ZN3sce4Json5ValueD1Ev(&value);
 }
 static void Check(unsigned shape, unsigned target, unsigned alias, bool reinitialize, unsigned domain = 0) {
-    if (LegacySdk && shape != 0 && target > 18 && !reinitialize) return;
+    const bool expectedFault = LegacySdk && shape != 0 && target > 18 && !reinitialize;
     DestructionTrace trace; DestructionAllocator allocator, replacementAllocator;
     DestructionDomain first{&trace, &allocator, 0}, second{&trace, domain == 2 ? &replacementAllocator : &allocator, 1};
     Parameter parameter{&allocator, &first, 8192, 2, {}}, replacement{second.receiver, &second, 4096, 2, {}};
@@ -153,7 +165,8 @@ static void Check(unsigned shape, unsigned target, unsigned alias, bool reinitia
     trace.reinitialize = reinitialize; trace.parameter = domain ? &replacement : &parameter; trace.replacementDomain = unsigned(domain != 0);
     const bool terminated = target != 0;
     trace.target = target; trace.observing = true;
-    DestroyAlias(value, alias);
+    if (expectedFault) Require(Faults([&] { DestroyAlias(value, alias); }), "Missing recovery mutex during legacy auxiliary cleanup must raise GuestFault_nid_no_patch");
+    else DestroyAlias(value, alias);
     const unsigned released = terminated && !reinitialize ? target : static_cast<unsigned>(order.size());
     Require(trace.releases == std::vector<std::size_t>(order.begin(), order.begin() + released), "Composite destruction must preserve the exact native release-generation prefix before callback termination");
     std::vector<unsigned> expectedDomains(released, 0);
