@@ -117,8 +117,8 @@ extern "C" {
 int APS5_VABI sceVideoOutGetBufferLabelAddress(int handle, uintptr_t* address) try {
     if (address == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
+    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     std::lock_guard lock(cfg->mutex);
     cfg->CheckAlive();
     if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
@@ -141,13 +141,12 @@ int APS5_VABI sceVideoOutDriverGetBufferLabelAddress(int handle, std::uintptr_t*
 
 int APS5_VABI sceVideoOutDriverIncrementBufferLabel(int handle, int index) try {
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_INDEX;
     std::lock_guard lock(cfg->mutex);
     cfg->CheckAlive();
     if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_INDEX;
     std::atomic_ref<std::uint64_t>(cfg->bufferLabels[static_cast<std::size_t>(index)]).fetch_add(1, std::memory_order_acq_rel);
     return 0;
 } catch (const ProcessShutdown&) {
@@ -156,13 +155,12 @@ int APS5_VABI sceVideoOutDriverIncrementBufferLabel(int handle, int index) try {
 
 int APS5_VABI sceVideoOutDriverDecrementBufferLabel(int handle, int index) try {
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_INDEX;
     std::lock_guard lock(cfg->mutex);
     cfg->CheckAlive();
     if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_INDEX;
     std::atomic_ref<std::uint64_t> label(cfg->bufferLabels[static_cast<std::size_t>(index)]);
     std::uint64_t current = label.load(std::memory_order_acquire);
     while (current > 0 && !label.compare_exchange_weak(current, current - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {}
@@ -173,13 +171,12 @@ int APS5_VABI sceVideoOutDriverDecrementBufferLabel(int handle, int index) try {
 
 int APS5_VABI sceVideoOutDriverResetBufferLabel(int handle, int index) try {
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_INDEX;
     std::lock_guard lock(cfg->mutex);
     cfg->CheckAlive();
     if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_INDEX;
     std::atomic_ref<std::uint64_t>(cfg->bufferLabels[static_cast<std::size_t>(index)]).store(0, std::memory_order_release);
     return 0;
 } catch (const ProcessShutdown&) {

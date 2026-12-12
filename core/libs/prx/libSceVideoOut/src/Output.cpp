@@ -116,9 +116,24 @@ int VideoOutOutputSupport_nid_no_patch(uint64_t mode, const VideoOutOutputOption
 
 static int validateOutputConfig(int handle, uint64_t mode, const VideoOutOutputOptions* options, void* reservedPtr, uint64_t reserved) {
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle) || !driver->IsOpen(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
+    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    {
+        std::lock_guard lock(cfg->mutex);
+        cfg->CheckAlive();
+        if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
     if (reservedPtr != nullptr || reserved != 0) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    return VideoOutOutputSupport_nid_no_patch(mode, options, driver->GetDisplayRefreshRate());
+    VideoOutOutputOptions localOptions{};
+    const VideoOutOutputOptions* validatedOptions = nullptr;
+    if (options != nullptr) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&localOptions, options, sizeof(localOptions));
+        errno = savedErrno;
+        if (!copied) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+        validatedOptions = &localOptions;
+    }
+    return VideoOutOutputSupport_nid_no_patch(mode, validatedOptions, driver->GetDisplayRefreshRate());
 }
 
 static void validateOpenParam(const void* param) {
@@ -231,10 +246,11 @@ int APS5_VABI sceVideoOutSetFlipRate(int handle, int rate) try {
 int APS5_VABI sceVideoOutGetFlipStatus(int handle, VideoOutFlipStatus* status) try {
     if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
+    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     std::unique_lock lock(cfg->mutex);
-    cfg->Check();
+    cfg->CheckAlive();
+    if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (cfg->ps4 || sceKernelIsPs4Process()) {
         const auto& current = cfg->flipStatus;
         const VideoOutFlipStatusPs4 legacy{current.count, current.processTime, 0, current.flipArg, 0, 0, current.gcQueueNum, current.flipPendingNum, current.currentBuffer, 0};
@@ -272,11 +288,11 @@ int APS5_VABI sceVideoOutGetVblankStatus(int handle, VideoOutVblankStatus* statu
 int APS5_VABI sceVideoOutGetOutputStatus(int handle, VideoOutOutputStatus* status) try {
     if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle) || !driver->IsOpen(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     std::unique_lock lock(cfg->mutex);
-    cfg->Check();
+    cfg->CheckAlive();
+    if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (!GuestPtr<VideoOutOutputStatus>(status).CopyOut(outputStatus(*cfg))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
 } catch (const ProcessShutdown&) {
@@ -358,9 +374,13 @@ int APS5_VABI sceVideoOutClearFlipMaster(std::int32_t handle) try {
 
 static int cursorConfig(int handle, int index, std::shared_ptr<VideoOutConfig>& outCfg) {
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    {
+        std::lock_guard lock(cfg->mutex);
+        cfg->CheckAlive();
+        if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
     if (index < 0 || index >= VIDEO_OUT_CURSOR_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_INDEX;
     outCfg = std::move(cfg);
     return 0;
@@ -374,18 +394,18 @@ static bool isCursorImageReadable(const void* address) {
     return readable;
 }
 
-int APS5_VABI sceVideoOutCursorEnable(int32_t handle, int32_t index, const void* address) try {
+static int cursorEnableUnrendered(const char* function, int32_t handle, int32_t index, const void* address) {
     std::shared_ptr<VideoOutConfig> cfg;
     if (const int error = cursorConfig(handle, index, cfg)) return error;
     if (!isCursorImageReadable(address)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     std::lock_guard lock(cfg->mutex);
     cfg->CheckAlive();
     if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto& cursor = cfg->cursors[static_cast<std::size_t>(index)];
-    cursor.imageAddress = reinterpret_cast<std::uintptr_t>(address);
-    cursor.enabled = true;
-    cursor.updatePending = true;
-    return 0;
+    NotImplemented_nid_no_patch(function);
+}
+
+int APS5_VABI sceVideoOutCursorEnable(int32_t handle, int32_t index, const void* address) try {
+    return cursorEnableUnrendered(__func__, handle, index, address);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -405,16 +425,7 @@ int APS5_VABI sceVideoOutCursorDisable(int32_t handle, int32_t index) try {
 }
 
 int APS5_VABI sceVideoOutCursorSetImageAddress(int32_t handle, int32_t index, const void* address) try {
-    std::shared_ptr<VideoOutConfig> cfg;
-    if (const int error = cursorConfig(handle, index, cfg)) return error;
-    if (!isCursorImageReadable(address)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    std::lock_guard lock(cfg->mutex);
-    cfg->CheckAlive();
-    if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto& cursor = cfg->cursors[static_cast<std::size_t>(index)];
-    cursor.imageAddress = reinterpret_cast<std::uintptr_t>(address);
-    cursor.updatePending = true;
-    return 0;
+    return cursorEnableUnrendered(__func__, handle, index, address);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -474,8 +485,10 @@ int APS5_VABI sceVideoOutCursorIsUpdatePending(std::int32_t handle, std::int32_t
     LibcAwaitExit_nid_postfix();
 }
 
-int APS5_VABI sceVideoOutSysCursorEnable(std::int32_t handle, std::int32_t index, const void* address) {
-    return sceVideoOutCursorEnable(handle, index, address);
+int APS5_VABI sceVideoOutSysCursorEnable(std::int32_t handle, std::int32_t index, const void* address) try {
+    return cursorEnableUnrendered(__func__, handle, index, address);
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutSysCursorDisable(std::int32_t handle, std::int32_t index) {
@@ -501,8 +514,7 @@ int APS5_VABI sceVideoOutSysGetFlipStatus(int handle, VideoOutFlipStatus* status
 int APS5_VABI sceVideoOutSysGetVblankStatus(int handle, VideoOutVblankStatus* status) try {
     if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle) || !driver->IsOpen(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     std::unique_lock lock(cfg->mutex);
     cfg->CheckAlive();
@@ -531,8 +543,7 @@ int APS5_VABI sceVideoOutSysGetVblankStatus2(int index, VideoOutVblankStatus* st
 int APS5_VABI sceVideoOutSysGetResolutionStatus(int handle, VideoOutResolutionStatus* status) try {
     if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle) || !driver->IsOpen(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     std::unique_lock lock(cfg->mutex);
     cfg->CheckAlive();
@@ -608,12 +619,12 @@ int APS5_VABI sceVideoOutConfigureOutput(int handle, uint64_t mode, const VideoO
     }
     if (mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ && (GetAppAttribute3_nid_no_patch() & 0x40u) == 0) return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
     if (supported == 0) return VIDEO_OUT_ERROR_UNAVAILABLE_OUTPUT_MODE;
-    auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
+    auto* driver = VideoOutDriver::TryGet();
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
+    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     std::unique_lock lock(cfg->mutex);
-    cfg->Check();
+    cfg->CheckAlive();
+    if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     cfg->outputMode = mode;
     return 0;
 } catch (const ProcessShutdown&) {

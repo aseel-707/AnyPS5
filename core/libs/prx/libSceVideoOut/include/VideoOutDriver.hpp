@@ -137,7 +137,6 @@ struct VideoOutCursorState {
     bool enabled = false;
     bool magnify2x = false;
     bool updatePending = false;
-    std::uintptr_t imageAddress = 0;
     std::uint32_t posX = 0;
     std::uint32_t posY = 0;
     std::uint32_t hotSpotX = 0;
@@ -252,6 +251,7 @@ public:
     int Open(int busType);
     bool Close(int handle);
     std::shared_ptr<VideoOutConfig> GetConfig(int handle);
+    std::shared_ptr<VideoOutConfig> TryGetConfig(int handle);
     bool IsOpen(int handle);
     bool HasConfig(int handle);
     int GetBusType(int handle);

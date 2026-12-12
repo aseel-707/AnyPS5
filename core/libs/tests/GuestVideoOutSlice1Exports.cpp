@@ -91,6 +91,7 @@ void TestCursorExportsInvalidHandles() {
         Require(sceVideoOutCursorDisable(handle, 0) == InvalidHandle, "CursorDisable did not reject invalid handle");
         Require(sceVideoOutCursorDisable(handle, -1) == InvalidHandle, "CursorDisable did not reject invalid handle before index");
         Require(sceVideoOutCursorSetImageAddress(handle, 0, nullptr) == InvalidHandle, "CursorSetImageAddress did not reject invalid handle");
+        Require(sceVideoOutCursorSetImageAddress(handle, 0, unmapped) == InvalidHandle, "CursorSetImageAddress did not reject invalid handle before unmapped address");
         Require(sceVideoOutCursorSetImageAddress(handle, 0, image.data()) == InvalidHandle, "CursorSetImageAddress accepted invalid handle");
         Require(sceVideoOutCursorSetPosition(handle, 0, 100, 200) == InvalidHandle, "CursorSetPosition did not reject invalid handle");
         Require(sceVideoOutCursorSetHotSpot(handle, 0, 4, 8) == InvalidHandle, "CursorSetHotSpot did not reject invalid handle");
@@ -98,6 +99,7 @@ void TestCursorExportsInvalidHandles() {
         Require(sceVideoOutCursorIsUpdatePending(handle, 0) == InvalidHandle, "CursorIsUpdatePending did not reject invalid handle");
 
         Require(sceVideoOutSysCursorEnable(handle, 0, nullptr) == InvalidHandle, "SysCursorEnable did not reject invalid handle");
+        Require(sceVideoOutSysCursorEnable(handle, 0, unmapped) == InvalidHandle, "SysCursorEnable did not reject invalid handle before unmapped address");
         Require(sceVideoOutSysCursorEnable(handle, 0, image.data()) == InvalidHandle, "SysCursorEnable accepted invalid handle");
         Require(sceVideoOutSysCursorDisable(handle, 0) == InvalidHandle, "SysCursorDisable did not reject invalid handle");
         Require(sceVideoOutSysCursorSetPosition(handle, 0, 10, 20) == InvalidHandle, "SysCursorSetPosition did not reject invalid handle");
@@ -181,8 +183,11 @@ void TestSysOutputAndStatusExports() {
     Require(sceVideoOutSysGetOutputStatus(-1, nullptr) == InvalidAddress, "SysGetOutputStatus did not reject nullptr");
     Require(sceVideoOutSysGetOutputStatus(-1, &outputStatus) == InvalidHandle, "SysGetOutputStatus accepted invalid handle");
 
+    auto* const unmappedOptions = reinterpret_cast<const VideoOutOutputOptions*>(Unmapped);
     Require(sceVideoOutSysIsOutputSupported(-1, 0u, &options, nullptr, 0) == InvalidHandle, "SysIsOutputSupported accepted invalid handle");
+    Require(sceVideoOutSysIsOutputSupported(-1, 1u, unmappedOptions, nullptr, 0) == InvalidHandle, "SysIsOutputSupported accepted invalid handle with unmapped options");
     Require(sceVideoOutSysConfigureOutput(-1, 0u, &options, nullptr, 0) == InvalidHandle, "SysConfigureOutput accepted invalid handle");
+    Require(sceVideoOutSysConfigureOutput(-1, 1u, unmappedOptions, nullptr, 0) == InvalidHandle, "SysConfigureOutput accepted invalid handle with unmapped options");
 }
 
 void TestDriverBufferLabelExports() {

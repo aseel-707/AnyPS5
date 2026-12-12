@@ -105,7 +105,9 @@ static int deleteVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind, b
         std::unique_lock lock(cfg->mutex);
         cfg->Check();
         auto* events = getEventList(*cfg, eventKind);
-        events->erase(std::remove_if(events->begin(), events->end(), [eq](const EventRegistration& r) { return r.eq == eq; }), events->end());
+        const auto registered = std::find_if(events->begin(), events->end(), [eq](const EventRegistration& r) { return r.eq == eq; });
+        if (registered == events->end()) return firmwareCodes ? VIDEO_OUT_ERROR_INVALID_EVENT : 0;
+        events->erase(registered);
     }
     const int result = EqueueDeleteEvent_nid_postfix(eq, static_cast<uintptr_t>(eventKind), EVFILT_VIDEO_OUT);
     if (result == SCE_KERNEL_ERROR_EBADF) {
