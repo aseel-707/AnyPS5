@@ -719,7 +719,7 @@ WorkingDirectory& Directories() {
 std::vector<std::filesystem::path> AllowedRootsForHostPath(const std::filesystem::path&) {
     return AllAllowedRoots(Directories().normalizedRoot);
 }
-std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state, const std::vector<std::string>& names) {
+std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state, const std::vector<std::string>& names, bool followFinal = true) {
     const auto relative = TrimSlashes(JoinNames(names).c_str());
     PathProvider provide = nullptr;
     {
@@ -730,9 +730,24 @@ std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state,
         }
     }
     if (provide == nullptr) return std::nullopt;
-    const auto supplied = ResolveHostPath(state.root, names, AllAllowedRoots(state.normalizedRoot));
+    const auto supplied = ResolveHostPath(state.root, names, AllAllowedRoots(state.normalizedRoot), ModuleLookup::None, followFinal).make_preferred();
     std::error_code error;
-    if (std::filesystem::exists(supplied, error) || error) return supplied;
+    if (!followFinal) {
+#ifdef _WIN32
+        std::error_code verbatimError;
+        const auto verbatim = NativeVerbatimPath_nid_no_patch(supplied, verbatimError);
+        const auto& target = verbatimError ? supplied : verbatim;
+        const DWORD attributes = GetFileAttributesW(target.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES) return supplied;
+        const DWORD lastError = GetLastError();
+        if (lastError != ERROR_FILE_NOT_FOUND && lastError != ERROR_PATH_NOT_FOUND) return supplied;
+#else
+        const auto status = std::filesystem::symlink_status(supplied, error);
+        if (std::filesystem::exists(status) || (error && status.type() != std::filesystem::file_type::not_found)) return supplied;
+#endif
+    } else if (std::filesystem::exists(supplied, error) || error) {
+        return supplied;
+    }
     auto provided = provide(state.root);
     if (provided.empty()) return std::nullopt;
     return provided.make_preferred();
@@ -751,7 +766,7 @@ std::filesystem::path ShortHostPath(const WorkingDirectory& state, const std::fi
 }
 std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::string>& names, ModuleLookup module = ModuleLookup::None, bool followFinal = true) {
     if (auto aliased = ResolveAlias(state.normalizedRoot, JoinNames(names), module, followFinal)) return *aliased;
-    if (auto provided = ProvidedPath(state, names)) return *provided;
+    if (auto provided = ProvidedPath(state, names, followFinal)) return *provided;
     const auto allowedRoots = AllAllowedRoots(state.normalizedRoot);
     if (!FitsHostPath(Child(state.root, JoinNames(names)))) return ResolveHostPath({}, names, allowedRoots, module, followFinal);
     return ResolveHostPath(state.root, names, allowedRoots, module, followFinal).make_preferred();

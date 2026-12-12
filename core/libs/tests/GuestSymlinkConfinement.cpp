@@ -64,6 +64,17 @@ static bool HostEntryExists(const std::filesystem::path& path) {
 #endif
 }
 
+static bool CreateHostFileSymlink(const std::filesystem::path& target, const std::filesystem::path& link) {
+    std::error_code error;
+#ifdef _WIN32
+    const DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    return CreateSymbolicLinkW(link.c_str(), target.c_str(), flags) != FALSE;
+#else
+    std::filesystem::create_symlink(target, link, error);
+    return !error;
+#endif
+}
+
 static bool CreateHostDirectorySymlink(const std::filesystem::path& target, const std::filesystem::path& link) {
     std::error_code error;
 #ifdef _WIN32
@@ -200,7 +211,7 @@ int main() {
     const auto aliasRoot2 = work / "alias_root2";
     std::filesystem::create_directories(aliasRoot2);
     AddPathAlias_nid_no_patch("/savedata1", aliasRoot2.string().c_str());
-    Require(CreateHostDirectorySymlink(aliasRoot, aliasRoot2 / "to_savedata0"));
+    Require(CreateHostDirectorySymlink(std::filesystem::canonical(aliasRoot), aliasRoot2 / "to_savedata0"));
     Require(ResolvePathError_nid_no_patch("/savedata1/to_savedata0/inside.txt", resolved, false, true) == 0);
     Require(CreateHostDirectorySymlink(work, aliasRoot2 / "to_outside"));
     Require(ResolvePathError_nid_no_patch("/savedata1/to_outside", resolved, false, true) == 13);
@@ -222,6 +233,38 @@ int main() {
 
     Require(symlink_nid_postfix("../missing.txt", "/ok/dir/dangling") == 0);
     Require(ResolvePathError_nid_no_patch("/ok/dir/dangling", resolved, false, true) == 0);
+
+    std::filesystem::create_directories(sandbox / "provided");
+    AddPathProvider_nid_no_patch("/provided/entry.txt", [](const std::filesystem::path& root) {
+        return root / "ok" / "dir" / "file.txt";
+    });
+    Require(ResolvePathError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 0);
+    Require(resolved == (std::filesystem::canonical(sandbox) / "ok" / "dir" / "file.txt").make_preferred());
+    Require(ResolvePathNoFollowError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 0);
+    Require(resolved == (std::filesystem::canonical(sandbox) / "ok" / "dir" / "file.txt").make_preferred());
+
+    Require(CreateHostFileSymlink("missing.txt", sandbox / "provided" / "entry.txt"));
+    Require(ResolvePathNoFollowError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 0);
+    Require(resolved == (std::filesystem::canonical(sandbox) / "provided" / "entry.txt").make_preferred());
+    FileStat providedStat{};
+    Require(lstat_nid_postfix("/provided/entry.txt", &providedStat) == 0);
+    Require((providedStat.st_mode & 0170000) == 0120000);
+    char providedTarget[64]{};
+    const auto providedLength = readlink_nid_postfix("/provided/entry.txt", providedTarget, sizeof(providedTarget));
+    Require(providedLength == 11 && std::string_view(providedTarget, static_cast<std::size_t>(providedLength)) == "missing.txt");
+    RemoveSymlink(sandbox / "provided" / "entry.txt");
+
+    Require(CreateHostDirectorySymlink("../../..", sandbox / "provided" / "entry.txt"));
+    Require(ResolvePathError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 13);
+    Require(ResolvePathNoFollowError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 0);
+    Require(resolved == (std::filesystem::canonical(sandbox) / "provided" / "entry.txt").make_preferred());
+    providedStat = {};
+    Require(lstat_nid_postfix("/provided/entry.txt", &providedStat) == 0);
+    Require((providedStat.st_mode & 0170000) == 0120000);
+    char providedEscapeTarget[64]{};
+    const auto providedEscapeLength = readlink_nid_postfix("/provided/entry.txt", providedEscapeTarget, sizeof(providedEscapeTarget));
+    Require(providedEscapeLength == 8 && std::string_view(providedEscapeTarget, static_cast<std::size_t>(providedEscapeLength)) == "../../..");
+    RemoveSymlink(sandbox / "provided" / "entry.txt");
 
     Require(sceKernelClose(dirDFd) == 0);
     Require(sceKernelClose(dirAFd) == 0);

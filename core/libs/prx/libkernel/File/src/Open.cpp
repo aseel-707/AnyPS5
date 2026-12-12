@@ -802,12 +802,20 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
             return SceErrorFromErrno(S_ISDIR(st.st_mode) ? EISDIR : ENOTDIR);
         }
         const bool wantsLock = (flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0;
-        const int openFlags = wantsLock ? (flags & ~SCE_KERNEL_O_TRUNC) : flags;
+#ifdef __APPLE__
+        const bool lockedAtOpen = wantsLock;
+#else
+        const bool lockedAtOpen = false;
+#endif
+        const int openFlags = wantsLock && !lockedAtOpen ? (flags & ~SCE_KERNEL_O_TRUNC) : flags;
         int nativeFlags = MapFlags(openFlags) | O_NOFOLLOW;
         if (hasTrailingSlash && leaf != ".") nativeFlags |= O_DIRECTORY;
         int fd = ::openat(curFd.fd, leaf.c_str(), nativeFlags, static_cast<mode_t>(mode));
         if (fd < 0) {
             const int openErr = errno;
+#ifdef __APPLE__
+            if (lockedAtOpen && openErr == EWOULDBLOCK) return SCE_KERNEL_ERROR_EWOULDBLOCK;
+#endif
             if (openErr == ELOOP || openErr == EMLINK) {
                 if ((flags & SCE_KERNEL_O_NOFOLLOW) != 0) return SceErrorFromErrno(31);
                 pending.push_front(std::move(leaf));
@@ -827,7 +835,7 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY || (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC)))
             RecordWrittenPath_nid_no_patch(curPath / leaf);
         File::RememberDescriptor(fd, flags);
-        if (wantsLock) return ApplyOpenLock(fd, flags);
+        if (wantsLock && !lockedAtOpen) return ApplyOpenLock(fd, flags);
         return fd;
     }
 #endif
