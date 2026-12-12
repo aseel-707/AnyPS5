@@ -45,10 +45,16 @@ constexpr int NP_TROPHY_ERROR_TITLE_CONF_NOT_INSTALLED = static_cast<int>(0x8055
 constexpr int NP_TROPHY_INVALID_ID = -1;
 
 constexpr int NP_TROPHY_GRADE_UNKNOWN = 0;
+constexpr int NP_TROPHY_GRADE_PLATINUM = 1;
+constexpr int NP_TROPHY_GRADE_GOLD = 2;
+constexpr int NP_TROPHY_GRADE_SILVER = 3;
+constexpr int NP_TROPHY_GRADE_BRONZE = 4;
 constexpr int NP_TROPHY_BASE_GAME_GROUP_ID = -1;
 constexpr std::uint32_t TrpMagic = 0xdca24d00u;
 constexpr std::size_t TrpHeaderBytes = 0x60;
 constexpr std::size_t TrpEntryBytes = 0x40;
+
+static_assert(sizeof(ScreenshotTarget) == 8);
 
 static_assert(sizeof(GameDetails) == 0x4a0);
 
@@ -67,11 +73,33 @@ struct TrpEntry {
     std::uint64_t size;
 };
 
+struct GroupConfig {
+    bool present = false;
+    std::string title;
+    std::string description;
+};
+
+struct TrophyConfig {
+    bool present = false;
+    int grade = NP_TROPHY_GRADE_UNKNOWN;
+    int groupId = NP_TROPHY_BASE_GAME_GROUP_ID;
+    int platinumId = NP_TROPHY_INVALID_ID;
+    bool hidden = false;
+    std::string name;
+    std::string description;
+};
+
 struct PackageIndex {
     bool nonEmpty = false;
+    bool hasConf = false;
     std::optional<TrpEntry> gameIcon;
     std::array<std::optional<TrpEntry>, NP_TROPHY_NUM_MAX> groupIcons{};
     std::array<std::optional<TrpEntry>, NP_TROPHY_NUM_MAX> trophyIcons{};
+    std::string title;
+    std::string description;
+    GroupConfig baseGroup;
+    std::array<GroupConfig, NP_TROPHY_NUM_MAX> groupConfigs{};
+    std::array<TrophyConfig, NP_TROPHY_NUM_MAX> trophyConfigs{};
     int trophies = 0;
     int groups = 0;
 };
@@ -80,10 +108,16 @@ struct Context {
     int userId;
     std::uint32_t serviceLabel;
     bool registered = false;
+    bool hasConf = false;
     std::filesystem::path package;
     std::optional<TrpEntry> gameIcon;
     std::array<std::optional<TrpEntry>, NP_TROPHY_NUM_MAX> groupIcons{};
     std::array<std::optional<TrpEntry>, NP_TROPHY_NUM_MAX> trophyIcons{};
+    std::string title;
+    std::string description;
+    GroupConfig baseGroup;
+    std::array<GroupConfig, NP_TROPHY_NUM_MAX> groupConfigs{};
+    std::array<TrophyConfig, NP_TROPHY_NUM_MAX> trophyConfigs{};
     int trophies = 0;
     int groups = 0;
     std::filesystem::path state;
@@ -118,6 +152,192 @@ bool ParseNumberedPng(std::string_view name, std::string_view prefix, int& index
     return value >= 0 && value < NP_TROPHY_NUM_MAX;
 }
 
+std::string DecodeXmlEntities(std::string_view text) {
+    std::string decoded;
+    decoded.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '&') {
+            if (text.substr(i).starts_with("&amp;")) {
+                decoded.push_back('&');
+                i += 4;
+                continue;
+            }
+            if (text.substr(i).starts_with("&lt;")) {
+                decoded.push_back('<');
+                i += 3;
+                continue;
+            }
+            if (text.substr(i).starts_with("&gt;")) {
+                decoded.push_back('>');
+                i += 3;
+                continue;
+            }
+            if (text.substr(i).starts_with("&quot;")) {
+                decoded.push_back('"');
+                i += 5;
+                continue;
+            }
+            if (text.substr(i).starts_with("&apos;")) {
+                decoded.push_back('\'');
+                i += 5;
+                continue;
+            }
+        }
+        decoded.push_back(text[i]);
+    }
+    return decoded;
+}
+
+std::optional<std::string_view> ExtractAttribute(std::string_view tag, std::string_view attr) {
+    std::size_t pos = 0;
+    while (pos < tag.size()) {
+        const auto found = tag.find(attr, pos);
+        if (found == std::string_view::npos) return std::nullopt;
+        const bool boundaryBefore = found == 0 || tag[found - 1] == ' ' || tag[found - 1] == '\t' || tag[found - 1] == '\r' || tag[found - 1] == '\n';
+        const auto after = found + attr.size();
+        if (boundaryBefore && after < tag.size() && tag[after] == '=') {
+            const auto quotePos = after + 1;
+            if (quotePos < tag.size() && (tag[quotePos] == '"' || tag[quotePos] == '\'')) {
+                const char quote = tag[quotePos];
+                const auto endQuote = tag.find(quote, quotePos + 1);
+                if (endQuote != std::string_view::npos) {
+                    return tag.substr(quotePos + 1, endQuote - quotePos - 1);
+                }
+            }
+        }
+        pos = after;
+    }
+    return std::nullopt;
+}
+
+std::optional<int> ParseDecimalInt(std::string_view text) {
+    if (text.empty()) return std::nullopt;
+    std::size_t i = 0;
+    bool negative = false;
+    if (text[0] == '-') {
+        negative = true;
+        i = 1;
+    } else if (text[0] == '+') {
+        i = 1;
+    }
+    if (i >= text.size()) return std::nullopt;
+    int value = 0;
+    for (; i < text.size(); ++i) {
+        if (text[i] < '0' || text[i] > '9') return std::nullopt;
+        if (value > 1000000) return std::nullopt;
+        value = value * 10 + (text[i] - '0');
+    }
+    return negative ? -value : value;
+}
+
+std::string ExtractChildText(std::string_view body, std::string_view childTag) {
+    const std::string open = "<" + std::string(childTag) + ">";
+    const std::string close = "</" + std::string(childTag) + ">";
+    const auto start = body.find(open);
+    if (start == std::string_view::npos) return {};
+    const auto contentStart = start + open.size();
+    const auto end = body.find(close, contentStart);
+    if (end == std::string_view::npos) return {};
+    return DecodeXmlEntities(body.substr(contentStart, end - contentStart));
+}
+
+int ParseGrade(std::string_view value) {
+    if (value == "P" || value == "p") return NP_TROPHY_GRADE_PLATINUM;
+    if (value == "G" || value == "g") return NP_TROPHY_GRADE_GOLD;
+    if (value == "S" || value == "s") return NP_TROPHY_GRADE_SILVER;
+    if (value == "B" || value == "b") return NP_TROPHY_GRADE_BRONZE;
+    return NP_TROPHY_GRADE_UNKNOWN;
+}
+
+bool ParseTrophyConfXml(std::string_view xml, PackageIndex& index) {
+    if (xml.find("<trophyconf") == std::string_view::npos) return false;
+    index.title = ExtractChildText(xml, "title-name");
+    index.description = ExtractChildText(xml, "title-detail");
+
+    int maxGroup = 0;
+    std::size_t pos = 0;
+    while (pos < xml.size()) {
+        const auto open = xml.find("<group", pos);
+        if (open == std::string_view::npos) break;
+        const auto tagEnd = xml.find('>', open);
+        if (tagEnd == std::string_view::npos) break;
+        const auto close = xml.find("</group>", tagEnd + 1);
+        if (close == std::string_view::npos) break;
+        const std::string_view tagHeader = xml.substr(open, tagEnd - open + 1);
+        const std::string_view body = xml.substr(tagEnd + 1, close - tagEnd - 1);
+        if (const auto idAttr = ExtractAttribute(tagHeader, "id")) {
+            if (const auto parsedId = ParseDecimalInt(*idAttr)) {
+                GroupConfig group;
+                group.present = true;
+                group.title = ExtractChildText(body, "name");
+                group.description = ExtractChildText(body, "detail");
+                if (*parsedId == 0) {
+                    index.baseGroup = std::move(group);
+                } else if (*parsedId > 0 && *parsedId <= NP_TROPHY_NUM_MAX) {
+                    index.groupConfigs[*parsedId - 1] = std::move(group);
+                    maxGroup = std::max(maxGroup, *parsedId);
+                }
+            }
+        }
+        pos = close + 8;
+    }
+
+    int maxTrophy = 0;
+    pos = 0;
+    while (pos < xml.size()) {
+        const auto open = xml.find("<trophy", pos);
+        if (open == std::string_view::npos) break;
+        if (open + 7 < xml.size() && xml[open + 7] != ' ' && xml[open + 7] != '\t' && xml[open + 7] != '\r' && xml[open + 7] != '\n' && xml[open + 7] != '>') {
+            pos = open + 7;
+            continue;
+        }
+        const auto tagEnd = xml.find('>', open);
+        if (tagEnd == std::string_view::npos) break;
+        const auto close = xml.find("</trophy>", tagEnd + 1);
+        if (close == std::string_view::npos) break;
+        const std::string_view tagHeader = xml.substr(open, tagEnd - open + 1);
+        const std::string_view body = xml.substr(tagEnd + 1, close - tagEnd - 1);
+        if (const auto idAttr = ExtractAttribute(tagHeader, "id")) {
+            if (const auto parsedId = ParseDecimalInt(*idAttr); parsedId && *parsedId >= 0 && *parsedId < NP_TROPHY_NUM_MAX) {
+                TrophyConfig trophy;
+                trophy.present = true;
+                if (const auto ttype = ExtractAttribute(tagHeader, "ttype")) trophy.grade = ParseGrade(*ttype);
+                if (const auto hidden = ExtractAttribute(tagHeader, "hidden")) trophy.hidden = (*hidden == "yes");
+                if (const auto gid = ExtractAttribute(tagHeader, "gid")) {
+                    if (const auto parsedGid = ParseDecimalInt(*gid)) {
+                        if (*parsedGid > 0 && *parsedGid <= NP_TROPHY_NUM_MAX) {
+                            trophy.groupId = *parsedGid - 1;
+                            maxGroup = std::max(maxGroup, *parsedGid);
+                        }
+                    }
+                }
+                if (const auto pid = ExtractAttribute(tagHeader, "pid")) {
+                    if (const auto parsedPid = ParseDecimalInt(*pid)) {
+                        if (*parsedPid >= 0 && *parsedPid < NP_TROPHY_NUM_MAX) trophy.platinumId = *parsedPid;
+                    }
+                }
+                trophy.name = ExtractChildText(body, "name");
+                trophy.description = ExtractChildText(body, "detail");
+                index.trophyConfigs[*parsedId] = std::move(trophy);
+                maxTrophy = std::max(maxTrophy, *parsedId + 1);
+            }
+        }
+        pos = close + 9;
+    }
+
+    index.hasConf = true;
+    index.trophies = std::max(index.trophies, maxTrophy);
+    index.groups = std::max(index.groups, maxGroup);
+    return true;
+}
+
+template <std::size_t TSize>
+void CopyText(char (&destination)[TSize], const std::string& source) {
+    const std::size_t length = std::min(source.size(), TSize - 1);
+    std::memcpy(destination, source.data(), length);
+    destination[length] = '\0';
+}
+
 std::optional<PackageIndex> ReadPackage(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return std::nullopt;
@@ -131,6 +351,7 @@ std::optional<PackageIndex> ReadPackage(const std::filesystem::path& path) {
     if (BigEndian32(header.data() + 0x14) != TrpEntryBytes) return PackageIndex{};
     if (count > (fileSize - TrpHeaderBytes) / TrpEntryBytes) return PackageIndex{};
     PackageIndex index;
+    std::optional<TrpEntry> confEntry;
     for (std::uint32_t i = 0; i < count; ++i) {
         std::array<std::uint8_t, TrpEntryBytes> entry{};
         if (!file.read(reinterpret_cast<char*>(entry.data()), entry.size())) return PackageIndex{};
@@ -140,12 +361,20 @@ std::optional<PackageIndex> ReadPackage(const std::filesystem::path& path) {
         if (contents.offset > fileSize || contents.size > fileSize - contents.offset) return PackageIndex{};
         index.nonEmpty = true;
         int parsed = 0;
-        if (name == "ICON0.PNG") index.gameIcon = contents;
+        if (name == "TROPCONF.SFM") confEntry = contents;
+        else if (name == "ICON0.PNG") index.gameIcon = contents;
         else if (ParseNumberedPng(name, "GR", parsed)) index.groupIcons[parsed] = contents;
         else if (ParseNumberedPng(name, "TROP", parsed)) index.trophyIcons[parsed] = contents;
     }
     while (index.trophies < NP_TROPHY_NUM_MAX && index.trophyIcons[index.trophies]) ++index.trophies;
     while (index.groups < NP_TROPHY_NUM_MAX && index.groupIcons[index.groups]) ++index.groups;
+    if (confEntry && confEntry->size <= 1024u * 1024u) {
+        std::string xml(static_cast<std::size_t>(confEntry->size), '\0');
+        file.seekg(static_cast<std::streamoff>(confEntry->offset));
+        if (file.read(xml.data(), static_cast<std::streamsize>(xml.size()))) {
+            ParseTrophyConfXml(xml, index);
+        }
+    }
     return index;
 }
 
@@ -217,8 +446,88 @@ int Groups(const Context& context) {
     return context.groups;
 }
 
+std::uint32_t GradeWeight(int grade) {
+    switch (grade) {
+        case NP_TROPHY_GRADE_GOLD: return 90u;
+        case NP_TROPHY_GRADE_SILVER: return 30u;
+        case NP_TROPHY_GRADE_BRONZE: return 15u;
+        default: return 0u;
+    }
+}
+
+struct GradeSummary {
+    std::uint32_t total = 0;
+    std::uint32_t platinum = 0;
+    std::uint32_t gold = 0;
+    std::uint32_t silver = 0;
+    std::uint32_t bronze = 0;
+    std::uint32_t totalWeight = 0;
+    std::uint32_t unlocked = 0;
+    std::uint32_t unlockedPlatinum = 0;
+    std::uint32_t unlockedGold = 0;
+    std::uint32_t unlockedSilver = 0;
+    std::uint32_t unlockedBronze = 0;
+    std::uint32_t unlockedWeight = 0;
+};
+
+GradeSummary Summarize(const Context& context, std::optional<int> filterGroupId) {
+    GradeSummary summary{};
+    for (int id = 0; id < context.trophies; ++id) {
+        const auto& trophy = context.trophyConfigs[id];
+        if (filterGroupId && trophy.groupId != *filterGroupId) continue;
+        ++summary.total;
+        const std::uint32_t weight = GradeWeight(trophy.grade);
+        summary.totalWeight += weight;
+        const bool unlocked = IsUnlocked(context.unlockedFlags, id);
+        if (unlocked) {
+            ++summary.unlocked;
+            summary.unlockedWeight += weight;
+        }
+        switch (trophy.grade) {
+            case NP_TROPHY_GRADE_PLATINUM:
+                ++summary.platinum;
+                if (unlocked) ++summary.unlockedPlatinum;
+                break;
+            case NP_TROPHY_GRADE_GOLD:
+                ++summary.gold;
+                if (unlocked) ++summary.unlockedGold;
+                break;
+            case NP_TROPHY_GRADE_SILVER:
+                ++summary.silver;
+                if (unlocked) ++summary.unlockedSilver;
+                break;
+            case NP_TROPHY_GRADE_BRONZE:
+                ++summary.bronze;
+                if (unlocked) ++summary.unlockedBronze;
+                break;
+            default:
+                break;
+        }
+    }
+    return summary;
+}
+
 std::uint32_t Progress(const Context& context) {
     return context.trophies == 0 ? 0u : static_cast<std::uint32_t>(static_cast<std::size_t>(context.unlockedCount) * 100 / static_cast<std::size_t>(context.trophies));
+}
+
+std::uint32_t SummaryProgress(const GradeSummary& summary) {
+    if (summary.totalWeight != 0) {
+        return static_cast<std::uint32_t>(static_cast<std::size_t>(summary.unlockedWeight) * 100 / static_cast<std::size_t>(summary.totalWeight));
+    }
+    return summary.total == 0 ? 0u : static_cast<std::uint32_t>(static_cast<std::size_t>(summary.unlocked) * 100 / static_cast<std::size_t>(summary.total));
+}
+
+int FindEarnedPlatinum(const Context& context, const TrophyFlagArray& flags, int unlockedId) {
+    if (!context.hasConf) return NP_TROPHY_INVALID_ID;
+    const int platId = context.trophyConfigs[unlockedId].platinumId;
+    if (platId < 0 || platId >= context.trophies || platId == unlockedId || IsUnlocked(flags, platId)) return NP_TROPHY_INVALID_ID;
+    for (int id = 0; id < context.trophies; ++id) {
+        if (id != platId && context.trophyConfigs[id].platinumId == platId && !IsUnlocked(flags, id)) {
+            return NP_TROPHY_INVALID_ID;
+        }
+    }
+    return platId;
 }
 
 int CopyIcon(const Context& context, const std::optional<TrpEntry>& entry, void* buffer, std::uint64_t* size) {
@@ -305,9 +614,15 @@ int APS5_VABI sceNpTrophyRegisterContext(int contextId, int handle, std::uint64_
     const auto entries = ReadPackage(context->package);
     if (!entries) return NP_TROPHY_ERROR_TITLE_CONF_NOT_INSTALLED;
     if (!entries->nonEmpty) return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
+    context->hasConf = entries->hasConf;
     context->gameIcon = entries->gameIcon;
     context->groupIcons = entries->groupIcons;
     context->trophyIcons = entries->trophyIcons;
+    context->title = entries->title;
+    context->description = entries->description;
+    context->baseGroup = entries->baseGroup;
+    context->groupConfigs = entries->groupConfigs;
+    context->trophyConfigs = entries->trophyConfigs;
     context->trophies = entries->trophies;
     context->groups = entries->groups;
     std::snprintf(name, sizeof(name), "trophy%02u.%d", context->serviceLabel, context->userId);
@@ -343,13 +658,19 @@ int APS5_VABI sceNpTrophyUnlockTrophy(int contextId, int handle, int trophyId, i
     if (!context->registered) return NP_TROPHY_ERROR_NOT_REGISTERED;
     if (trophyId < 0 || trophyId >= context->trophies) return NP_TROPHY_ERROR_INVALID_TROPHY_ID;
     if (IsUnlocked(context->unlockedFlags, trophyId)) return NP_TROPHY_ERROR_TROPHY_ALREADY_UNLOCKED;
-    const int platinum = NP_TROPHY_INVALID_ID;
-    if (!GuestCopyOut_nid_no_patch(platinumId, &platinum, sizeof(platinum))) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     TrophyFlagArray updated = context->unlockedFlags;
     updated.bits[trophyId >> 5] |= 1u << (trophyId & 31);
+    const int platinum = FindEarnedPlatinum(*context, updated, trophyId);
+    if (platinum != NP_TROPHY_INVALID_ID) {
+        updated.bits[platinum >> 5] |= 1u << (platinum & 31);
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(platinumId, &platinum, sizeof(platinum));
+    errno = savedErrno;
+    if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     SaveState(*context, updated);
     context->unlockedFlags = updated;
-    ++context->unlockedCount;
+    context->unlockedCount += platinum != NP_TROPHY_INVALID_ID ? 2u : 1u;
     return 0;
 }
 
@@ -408,6 +729,15 @@ int APS5_VABI sceNpTrophyGetGameInfo(int contextId, int handle, GameDetails* det
         localDetails.size = sizeof(GameDetails);
         localDetails.numGroups = static_cast<std::uint32_t>(Groups(*context));
         localDetails.numTrophies = static_cast<std::uint32_t>(context->trophies);
+        if (context->hasConf) {
+            const GradeSummary summary = Summarize(*context, std::nullopt);
+            localDetails.numPlatinum = summary.platinum;
+            localDetails.numGold = summary.gold;
+            localDetails.numSilver = summary.silver;
+            localDetails.numBronze = summary.bronze;
+            CopyText(localDetails.title, context->title);
+            CopyText(localDetails.description, context->description);
+        }
         const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails));
         errno = savedErrno;
@@ -416,9 +746,21 @@ int APS5_VABI sceNpTrophyGetGameInfo(int contextId, int handle, GameDetails* det
     if (data) {
         GameData localData{};
         localData.size = sizeof(GameData);
-        localData.unlockedTrophies = context->unlockedCount;
-        localData.progressPercentage = Progress(*context);
+        if (context->hasConf) {
+            const GradeSummary summary = Summarize(*context, std::nullopt);
+            localData.unlockedTrophies = summary.unlocked;
+            localData.unlockedPlatinum = summary.unlockedPlatinum;
+            localData.unlockedGold = summary.unlockedGold;
+            localData.unlockedSilver = summary.unlockedSilver;
+            localData.unlockedBronze = summary.unlockedBronze;
+            localData.progressPercentage = SummaryProgress(summary);
+        } else {
+            localData.unlockedTrophies = context->unlockedCount;
+            localData.progressPercentage = Progress(*context);
+        }
+        const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData));
+        errno = savedErrno;
         if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
     return 0;
@@ -446,13 +788,25 @@ int APS5_VABI sceNpTrophyGetGroupInfo(int contextId, int handle, int groupId, Gr
     if (!context->registered) return NP_TROPHY_ERROR_NOT_REGISTERED;
     if (groupId != NP_TROPHY_BASE_GAME_GROUP_ID) {
         if (groupId < 0 || groupId >= Groups(*context)) return NP_TROPHY_ERROR_INVALID_GROUP_ID;
-        NotImplemented_nid_no_patch(__func__);
+        if (!context->hasConf) NotImplemented_nid_no_patch(__func__);
     }
     if (details) {
         GroupDetails localDetails{};
         localDetails.size = sizeof(GroupDetails);
         localDetails.groupId = groupId;
-        localDetails.numTrophies = static_cast<std::uint32_t>(context->trophies);
+        if (context->hasConf) {
+            const GradeSummary summary = Summarize(*context, groupId);
+            localDetails.numTrophies = summary.total;
+            localDetails.numPlatinum = summary.platinum;
+            localDetails.numGold = summary.gold;
+            localDetails.numSilver = summary.silver;
+            localDetails.numBronze = summary.bronze;
+            const GroupConfig& group = groupId == NP_TROPHY_BASE_GAME_GROUP_ID ? context->baseGroup : context->groupConfigs[groupId];
+            CopyText(localDetails.title, group.present ? group.title : (groupId == NP_TROPHY_BASE_GAME_GROUP_ID ? context->title : std::string{}));
+            CopyText(localDetails.description, group.present ? group.description : (groupId == NP_TROPHY_BASE_GAME_GROUP_ID ? context->description : std::string{}));
+        } else {
+            localDetails.numTrophies = static_cast<std::uint32_t>(context->trophies);
+        }
         const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails));
         errno = savedErrno;
@@ -462,9 +816,21 @@ int APS5_VABI sceNpTrophyGetGroupInfo(int contextId, int handle, int groupId, Gr
         GroupData localData{};
         localData.size = sizeof(GroupData);
         localData.groupId = groupId;
-        localData.unlockedTrophies = context->unlockedCount;
-        localData.progressPercentage = Progress(*context);
+        if (context->hasConf) {
+            const GradeSummary summary = Summarize(*context, groupId);
+            localData.unlockedTrophies = summary.unlocked;
+            localData.unlockedPlatinum = summary.unlockedPlatinum;
+            localData.unlockedGold = summary.unlockedGold;
+            localData.unlockedSilver = summary.unlockedSilver;
+            localData.unlockedBronze = summary.unlockedBronze;
+            localData.progressPercentage = SummaryProgress(summary);
+        } else {
+            localData.unlockedTrophies = context->unlockedCount;
+            localData.progressPercentage = Progress(*context);
+        }
+        const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData));
+        errno = savedErrno;
         if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
     return 0;
@@ -491,13 +857,22 @@ int APS5_VABI sceNpTrophyGetTrophyInfo(int contextId, int handle, int trophyId, 
     if (const int error = LookupLive(contextId, handle, context)) return error;
     if (!context->registered) return NP_TROPHY_ERROR_NOT_REGISTERED;
     if (trophyId < 0 || trophyId >= context->trophies) return NP_TROPHY_ERROR_INVALID_TROPHY_ID;
-    if (Groups(*context) != 0) NotImplemented_nid_no_patch(__func__);
+    if (!context->hasConf && Groups(*context) != 0) NotImplemented_nid_no_patch(__func__);
     if (details) {
         TrophyDetails localDetails{};
         localDetails.size = sizeof(TrophyDetails);
         localDetails.trophyId = trophyId;
-        localDetails.trophyGrade = NP_TROPHY_GRADE_UNKNOWN;
-        localDetails.groupId = NP_TROPHY_BASE_GAME_GROUP_ID;
+        if (context->hasConf) {
+            const TrophyConfig& trophy = context->trophyConfigs[trophyId];
+            localDetails.trophyGrade = trophy.grade;
+            localDetails.groupId = trophy.groupId;
+            localDetails.hidden = trophy.hidden;
+            CopyText(localDetails.name, trophy.name);
+            CopyText(localDetails.description, trophy.description);
+        } else {
+            localDetails.trophyGrade = NP_TROPHY_GRADE_UNKNOWN;
+            localDetails.groupId = NP_TROPHY_BASE_GAME_GROUP_ID;
+        }
         const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails));
         errno = savedErrno;
@@ -508,14 +883,32 @@ int APS5_VABI sceNpTrophyGetTrophyInfo(int contextId, int handle, int trophyId, 
         localData.size = sizeof(TrophyData);
         localData.trophyId = trophyId;
         localData.unlocked = IsUnlocked(context->unlockedFlags, trophyId);
+        const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData));
+        errno = savedErrno;
         if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
     return 0;
 }
 
-int APS5_VABI sceNpTrophyCaptureScreenshot(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpTrophyCaptureScreenshot(int handle, const ScreenshotTarget* targets, std::uint32_t numTargets) {
+    if (!targets || numTargets == 0 || numTargets > NP_TROPHY_SCREENSHOT_TARGET_NUM_MAX) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
+    std::array<ScreenshotTarget, NP_TROPHY_SCREENSHOT_TARGET_NUM_MAX> localTargets{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(localTargets.data(), targets, sizeof(ScreenshotTarget) * numTargets);
+    errno = savedErrno;
+    if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(g_mutex);
+    if (handle == NP_TROPHY_INVALID_ID || !g_handles.contains(handle)) return NP_TROPHY_ERROR_INVALID_HANDLE;
+    if (g_abortedHandles.contains(handle)) return NP_TROPHY_ERROR_ABORT;
+    for (std::uint32_t i = 0; i < numTargets; ++i) {
+        if (localTargets[i].context == NP_TROPHY_INVALID_ID) return NP_TROPHY_ERROR_INVALID_CONTEXT;
+        const auto found = g_contexts.find(localTargets[i].context);
+        if (found == g_contexts.end()) return NP_TROPHY_ERROR_INVALID_CONTEXT;
+        const Context& context = found->second;
+        if (!context.registered) return NP_TROPHY_ERROR_NOT_REGISTERED;
+        if (localTargets[i].trophyId < 0 || localTargets[i].trophyId >= context.trophies) return NP_TROPHY_ERROR_INVALID_TROPHY_ID;
+    }
     return 0;
 }
 
@@ -639,7 +1032,7 @@ int APS5_VABI sceNpTrophySetInfoGetTrophyFlagArray(const std::uint8_t* setInfo, 
     const int savedErrno = errno;
     const bool read = GuestCopyIn_nid_no_patch(localInput.data(), setInfo, localInput.size());
     errno = savedErrno;
-    if (!read) NotImplemented_nid_no_patch(__func__);
+    if (!read) GuestFault_nid_no_patch(__func__);
     std::array<std::uint8_t, 16> localFlags{};
     int count = 0;
     for (std::size_t index = 0; index < 16; ++index) {
@@ -648,7 +1041,7 @@ int APS5_VABI sceNpTrophySetInfoGetTrophyFlagArray(const std::uint8_t* setInfo, 
     }
     const bool written = GuestCopyOut_nid_no_patch(flagArray, localFlags.data(), localFlags.size());
     errno = savedErrno;
-    if (!written) NotImplemented_nid_no_patch(__func__);
+    if (!written) GuestFault_nid_no_patch(__func__);
     return count;
 }
 
