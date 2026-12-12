@@ -632,6 +632,7 @@ class ScriptRegistrationTests(unittest.TestCase):
             tools.mkdir()
             checker = tools / "check_test_registration.py"
             shutil.copyfile(check_test_registration.__file__, checker)
+            shutil.copyfile(Path(check_test_registration.__file__).with_name("cpp_lexer.py"), tools / "cpp_lexer.py")
             name = "caf\u00e9"
             test_dir = root / os.fsdecode(name.encode("utf-8"))
             test_dir.mkdir()
@@ -824,6 +825,8 @@ class DisabledScriptRegistrationTests(unittest.TestCase):
         (self.source / self.script).write_text('print("registration-probe-ran")\n', encoding="utf-8")
         self.tool = self.source / "tools/check_test_registration.py"
         self.tool.write_bytes(Path(check_test_registration.__file__).read_bytes())
+        (self.source / "tools/cpp_lexer.py").write_bytes(
+            Path(check_test_registration.__file__).with_name("cpp_lexer.py").read_bytes())
         subprocess.run(["git", "init", "-q", str(self.source)], check=True, capture_output=True)
 
     def run_project(self, registrations, workflow=None):
