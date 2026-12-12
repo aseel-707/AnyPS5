@@ -5,16 +5,21 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #if defined(__linux__) || defined(__APPLE__)
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -25,71 +30,94 @@ void Require(bool condition) {
 }
 
 template<typename TAction>
-void ExpectFault(TAction action) {
+void ExpectFault(const char* expectedExport, TAction action) {
     bool faulted = false;
     try {
         action();
-    } catch (const std::exception&) {
+    } catch (const std::runtime_error& error) {
+        const std::string what = error.what();
+        const std::string expectedPrefix = std::string(expectedExport) + " called with an input the console module faults on";
+        Require(what.rfind(expectedPrefix, 0) == 0);
+        Require(what.find("not implemented") == std::string::npos);
         faulted = true;
     }
     Require(faulted);
 }
 
-void APS5_VABI DummyDeathCallback() {}
+template<typename TAction>
+void ExpectNotImplemented(const char* expectedExport, TAction action) {
+    bool threw = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const std::string what = error.what();
+        Require(what == std::string(expectedExport) + " not implemented");
+        threw = true;
+    }
+    Require(threw);
+}
 
 int gSymbolizeTargetGlobal = 42;
 
 void SymbolizeTargetFunction() {}
 
-#if defined(__linux__) || defined(__APPLE__)
-class PipeCapture {
+class MountedReportCapture {
 public:
-    PipeCapture() {
-        Require(::pipe(fds) == 0);
-        __sanitizer_set_report_fd(reinterpret_cast<void*>(static_cast<std::intptr_t>(fds[1])));
+    explicit MountedReportCapture(const std::string& filename) {
+        const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        hostRoot = std::filesystem::temp_directory_path() / ("anyps5_asan_slice7_" + stamp);
+        hostMount = hostRoot / "mount";
+        Require(std::filesystem::create_directories(hostMount));
+        guestMount = "/asan-slice7-" + stamp;
+        guestFile = guestMount + "/" + filename;
+        hostFile = hostMount / filename;
+        AddPathAlias_nid_no_patch(guestMount.c_str(), hostMount.string().c_str());
+        __sanitizer_set_report_path(guestFile.c_str());
     }
 
-    ~PipeCapture() {
-        __sanitizer_set_report_fd(reinterpret_cast<void*>(static_cast<std::intptr_t>(-1)));
-        if (fds[1] >= 0) ::close(fds[1]);
-        if (fds[0] >= 0) ::close(fds[0]);
+    ~MountedReportCapture() {
+        __sanitizer_set_report_path(nullptr);
+        RemovePathAlias_nid_no_patch(guestMount.c_str());
+        std::error_code ec;
+        std::filesystem::remove_all(hostRoot, ec);
     }
 
-    std::string ReadAll() {
-        if (fds[1] >= 0) {
-            ::close(fds[1]);
-            fds[1] = -1;
-        }
-        std::string output;
-        char buffer[512] = {};
-        for (;;) {
-            const ssize_t count = ::read(fds[0], buffer, sizeof(buffer));
-            if (count <= 0) break;
-            output.append(buffer, static_cast<std::size_t>(count));
-        }
-        return output;
+    std::string ReadAll() const {
+        std::ifstream input(hostFile, std::ios::binary);
+        if (!input) return {};
+        std::ostringstream buffer;
+        buffer << input.rdbuf();
+        return buffer.str();
     }
+
+    const std::string& GuestMount() const { return guestMount; }
+    const std::string& GuestFile() const { return guestFile; }
+    const std::filesystem::path& HostRoot() const { return hostRoot; }
+    const std::filesystem::path& HostFile() const { return hostFile; }
 
 private:
-    int fds[2]{-1, -1};
+    std::filesystem::path hostRoot;
+    std::filesystem::path hostMount;
+    std::filesystem::path hostFile;
+    std::string guestMount;
+    std::string guestFile;
 };
-#endif
 
-void TestErrnoPreserved() {
+void TestErrnoPreservedAndRevertedExports() {
     errno = 17;
     Require(__sancov_default_options() != nullptr);
     Require(std::strcmp(__sancov_default_options(), "") == 0);
     Require(errno == 17);
 
-    __sanitizer_set_death_callback(&DummyDeathCallback);
-    Require(errno == 17);
-
-    __sanitizer_set_death_callback(nullptr);
-    Require(errno == 17);
-
     const char* defaultPath = __sanitizer_get_report_path();
     Require(defaultPath != nullptr && std::strcmp(defaultPath, "stderr") == 0);
     Require(errno == 17);
+
+    ExpectNotImplemented("__asan_poison_cxx_array_cookie", [] { __asan_poison_cxx_array_cookie(); });
+    ExpectNotImplemented("__sanitizer_purge_allocator", [] { __sanitizer_purge_allocator(); });
+    ExpectNotImplemented("__sanitizer_sandbox_on_notify", [] { __sanitizer_sandbox_on_notify(); });
+    ExpectNotImplemented("__sanitizer_set_death_callback", [] { __sanitizer_set_death_callback(); });
+    ExpectNotImplemented("__sanitizer_set_report_fd", [] { __sanitizer_set_report_fd(); });
 }
 
 void TestOptionDataExport() {
@@ -125,9 +153,9 @@ void TestFiberSwitching() {
     Require(errno == 23);
 
     auto* badPtr = reinterpret_cast<void**>(0x1000);
-    ExpectFault([&] { __sanitizer_start_switch_fiber(badPtr, fiberStackA.data(), fiberStackA.size()); });
-    ExpectFault([&] { __sanitizer_finish_switch_fiber(nullptr, reinterpret_cast<const void**>(0x1000), &oldSize); });
-    ExpectFault([&] { __sanitizer_finish_switch_fiber(nullptr, &oldBottom, reinterpret_cast<std::size_t*>(0x1000)); });
+    ExpectFault("__sanitizer_start_switch_fiber", [&] { __sanitizer_start_switch_fiber(badPtr, fiberStackA.data(), fiberStackA.size()); });
+    ExpectFault("__sanitizer_finish_switch_fiber", [&] { __sanitizer_finish_switch_fiber(nullptr, reinterpret_cast<const void**>(0x1000), &oldSize); });
+    ExpectFault("__sanitizer_finish_switch_fiber", [&] { __sanitizer_finish_switch_fiber(nullptr, &oldBottom, reinterpret_cast<std::size_t*>(0x1000)); });
     Require(errno == 23);
 }
 
@@ -147,28 +175,29 @@ void TestCoverageExports() {
 
     __sanitizer_cov_trace_pc_guard_init(guards.data(), guards.data());
 
-    __sanitizer_cov_trace_pc_guard(&guards[0]);
+    for (std::size_t i = 0; i < 70000; ++i) {
+        __sanitizer_cov_trace_pc_guard(&guards[0]);
+    }
     __sanitizer_cov_trace_pc_guard(&guards[2]);
     std::uint32_t zeroGuard = 0;
     __sanitizer_cov_trace_pc_guard(&zeroGuard);
     Require(errno == 29);
 
-#if defined(__linux__) || defined(__APPLE__)
     {
-        PipeCapture capture;
+        MountedReportCapture capture("cov_guard.log");
         __sanitizer_dump_trace_pc_guard_coverage();
         const std::string output = capture.ReadAll();
         Require(output.find("SanitizerCoverage: dump") != std::string::npos);
-        Require(output.find("2 PCs") != std::string::npos);
+        Require(output.find(": 2 PCs\n") != std::string::npos);
     }
     {
-        PipeCapture capture;
+        MountedReportCapture capture("cov_dump.log");
         __sanitizer_cov_dump();
         const std::string output = capture.ReadAll();
         Require(output.find("SanitizerCoverage: dump") != std::string::npos);
     }
     {
-        PipeCapture capture;
+        MountedReportCapture capture("cov_explicit.log");
         std::array<std::uintptr_t, 3> pcs{0x1000, 0, 0x2000};
         __sanitizer_dump_coverage(pcs.data(), pcs.size());
         const std::string output = capture.ReadAll();
@@ -177,85 +206,104 @@ void TestCoverageExports() {
         Require(output.find("0x1000") != std::string::npos);
         Require(output.find("0x2000") != std::string::npos);
     }
-#else
-    __sanitizer_dump_trace_pc_guard_coverage();
-    __sanitizer_cov_dump();
-    std::array<std::uintptr_t, 2> pcs{0x1000, 0x2000};
-    __sanitizer_dump_coverage(pcs.data(), pcs.size());
-#endif
     __sanitizer_dump_coverage(nullptr, 0);
 
-    ExpectFault([&] { __sanitizer_cov_trace_pc_guard(nullptr); });
-    ExpectFault([&] { __sanitizer_cov_trace_pc_guard(reinterpret_cast<std::uint32_t*>(0x1000)); });
-    ExpectFault([&] {
+#if defined(__linux__) || defined(__APPLE__)
+    {
+        const long pageSizeRaw = ::sysconf(_SC_PAGESIZE);
+        Require(pageSizeRaw > 0);
+        const auto pageSize = static_cast<std::size_t>(pageSizeRaw);
+        void* region = ::mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(region != MAP_FAILED);
+        std::memset(region, 0, pageSize * 2);
+        auto* partialGuards = static_cast<std::uint32_t*>(region);
+        const std::size_t guardCount = (pageSize * 2) / sizeof(std::uint32_t);
+        Require(::mprotect(static_cast<std::uint8_t*>(region) + pageSize, pageSize, PROT_READ) == 0);
+        ExpectFault("__sanitizer_cov_trace_pc_guard_init", [&] {
+            __sanitizer_cov_trace_pc_guard_init(partialGuards, partialGuards + guardCount);
+        });
+        Require(partialGuards[0] == 0);
+        Require(::mprotect(static_cast<std::uint8_t*>(region) + pageSize, pageSize, PROT_READ | PROT_WRITE) == 0);
+        __sanitizer_cov_trace_pc_guard_init(partialGuards, partialGuards + guardCount);
+        Require(partialGuards[0] != 0);
+        Require(partialGuards[guardCount - 1] != 0);
+        const std::uint32_t retryFirst = partialGuards[0];
+        __sanitizer_cov_trace_pc_guard_init(partialGuards, partialGuards + guardCount);
+        Require(partialGuards[0] == retryFirst);
+        ::munmap(region, pageSize * 2);
+    }
+#endif
+
+    errno = 29;
+    ExpectFault("__sanitizer_cov_trace_pc_guard", [&] { __sanitizer_cov_trace_pc_guard(nullptr); });
+    ExpectFault("__sanitizer_cov_trace_pc_guard", [&] { __sanitizer_cov_trace_pc_guard(reinterpret_cast<std::uint32_t*>(0x1000)); });
+    ExpectFault("__sanitizer_cov_trace_pc_guard_init", [&] {
         __sanitizer_cov_trace_pc_guard_init(reinterpret_cast<std::uint32_t*>(0x1000),
                                             reinterpret_cast<std::uint32_t*>(0x1010));
     });
-    ExpectFault([&] { __sanitizer_cov_trace_pc_guard_init(guards.data() + 2, guards.data()); });
-    ExpectFault([&] { __sanitizer_dump_coverage(nullptr, 4); });
-    ExpectFault([&] { __sanitizer_dump_coverage(reinterpret_cast<const std::uintptr_t*>(0x1000), 2); });
+    ExpectFault("__sanitizer_cov_trace_pc_guard_init", [&] { __sanitizer_cov_trace_pc_guard_init(guards.data() + 2, guards.data()); });
+    ExpectFault("__sanitizer_dump_coverage", [&] { __sanitizer_dump_coverage(nullptr, 4); });
+    ExpectFault("__sanitizer_dump_coverage", [&] { __sanitizer_dump_coverage(reinterpret_cast<const std::uintptr_t*>(0x1000), 2); });
     Require(errno == 29);
 }
 
-void TestHooksStacksCookiesAndPointerPairs() {
+void TestHooksStacksAndPointerPairs() {
     errno = 31;
-    std::array<std::uint8_t, 64> blockA{};
-    std::array<std::uint8_t, 64> blockB{};
+    std::array<std::uint8_t, 64> adjacentBlocks{};
+    std::uint8_t* blockA = adjacentBlocks.data();
+    std::uint8_t* blockB = adjacentBlocks.data() + 32;
+    std::array<std::uint8_t, 32> isolatedBlock{};
 
-    __sanitizer_malloc_hook(blockA.data(), blockA.size());
-    __sanitizer_malloc_hook(blockB.data(), blockB.size());
+    __sanitizer_malloc_hook(blockA, 32);
+    __sanitizer_malloc_hook(blockB, 32);
+    __sanitizer_malloc_hook(isolatedBlock.data(), isolatedBlock.size());
     Require(errno == 31);
 
     Require(__asan_update_allocation_context(nullptr) == 0);
     Require(__asan_update_allocation_context(reinterpret_cast<void*>(0x1000)) == 0);
-    Require(__asan_update_allocation_context(blockA.data()) == 1);
+    Require(__asan_update_allocation_context(blockA) == 1);
     Require(errno == 31);
 
     std::array<void*, 16> trace{};
     std::int32_t tid = 0;
-    const std::size_t allocFrames = __asan_get_alloc_stack(blockA.data(), trace.data(), trace.size(), &tid);
+    const std::size_t allocFrames = __asan_get_alloc_stack(blockA, trace.data(), trace.size(), &tid);
     Require(allocFrames > 0);
     Require(tid > 0);
-    Require(__asan_get_alloc_stack(blockB.data(), trace.data(), trace.size(), &tid) == 0);
+    Require(__asan_get_alloc_stack(blockB, trace.data(), trace.size(), &tid) == 0);
     Require(errno == 31);
 
-    std::size_t cookie = 0x12345678u;
-    __asan_poison_cxx_array_cookie(nullptr);
-    __asan_poison_cxx_array_cookie(&cookie);
-    Require(cookie == 0x12345678u);
-    ExpectFault([&] { __asan_poison_cxx_array_cookie(reinterpret_cast<void*>(0x1000)); });
-
-    __sanitizer_ptr_cmp(blockA.data(), blockA.data() + 16);
-    __sanitizer_ptr_sub(blockA.data() + 32, blockA.data());
-#if defined(__linux__) || defined(__APPLE__)
     {
-        PipeCapture capture;
-        __sanitizer_ptr_cmp(blockA.data(), blockB.data());
-        __sanitizer_ptr_sub(blockA.data(), blockB.data());
+        MountedReportCapture capture("ptr_valid.log");
+        __sanitizer_ptr_cmp(blockA, blockA + 16);
+        __sanitizer_ptr_sub(blockA + 16, blockA);
+        __sanitizer_ptr_cmp(isolatedBlock.data(), isolatedBlock.data() + isolatedBlock.size());
+        const std::string output = capture.ReadAll();
+        Require(output.empty());
+    }
+    {
+        MountedReportCapture capture("ptr_adjacent_mismatch.log");
+        __sanitizer_ptr_cmp(blockA + 8, blockB);
+        __sanitizer_ptr_sub(blockA + 8, blockB);
         const std::string output = capture.ReadAll();
         Require(output.find("invalid-pointer-pair") != std::string::npos);
     }
-#else
-    __sanitizer_ptr_cmp(blockA.data(), blockB.data());
-    __sanitizer_ptr_sub(blockA.data(), blockB.data());
-#endif
 
-    __sanitizer_free_hook(blockA.data());
+    errno = 31;
+    __sanitizer_free_hook(blockA);
+    __sanitizer_free_hook(blockB);
+    __sanitizer_free_hook(isolatedBlock.data());
     std::int32_t freeTid = 0;
-    const std::size_t freeFrames = __asan_get_free_stack(blockA.data(), trace.data(), trace.size(), &freeTid);
+    const std::size_t freeFrames = __asan_get_free_stack(blockA, trace.data(), trace.size(), &freeTid);
     Require(freeFrames > 0);
     Require(freeTid > 0);
-    Require(__asan_get_alloc_stack(blockA.data(), trace.data(), trace.size(), &tid) == 0);
+    Require(__asan_get_alloc_stack(blockA, trace.data(), trace.size(), &tid) == 0);
 
-    __sanitizer_purge_allocator();
-    Require(__asan_get_free_stack(blockA.data(), trace.data(), trace.size(), &freeTid) == 0);
-
-    ExpectFault([&] { __asan_get_alloc_stack(blockA.data(), nullptr, 4, &tid); });
-    ExpectFault([&] { __asan_get_alloc_stack(blockA.data(), reinterpret_cast<void**>(0x1000), 4, &tid); });
-    ExpectFault([&] { __asan_get_alloc_stack(blockA.data(), trace.data(), 4, reinterpret_cast<std::int32_t*>(0x1000)); });
-    ExpectFault([&] { __asan_get_free_stack(blockA.data(), nullptr, 4, &freeTid); });
-    ExpectFault([&] { __asan_get_free_stack(blockA.data(), reinterpret_cast<void**>(0x1000), 4, &freeTid); });
-    ExpectFault([&] { __asan_get_free_stack(blockA.data(), trace.data(), 4, reinterpret_cast<std::int32_t*>(0x1000)); });
+    ExpectFault("__asan_get_alloc_stack", [&] { __asan_get_alloc_stack(blockA, nullptr, 4, &tid); });
+    ExpectFault("__asan_get_alloc_stack", [&] { __asan_get_alloc_stack(blockA, reinterpret_cast<void**>(0x1000), 4, &tid); });
+    ExpectFault("__asan_get_alloc_stack", [&] { __asan_get_alloc_stack(blockA, trace.data(), 4, reinterpret_cast<std::int32_t*>(0x1000)); });
+    ExpectFault("__asan_get_free_stack", [&] { __asan_get_free_stack(blockA, nullptr, 4, &freeTid); });
+    ExpectFault("__asan_get_free_stack", [&] { __asan_get_free_stack(blockA, reinterpret_cast<void**>(0x1000), 4, &freeTid); });
+    ExpectFault("__asan_get_free_stack", [&] { __asan_get_free_stack(blockA, trace.data(), 4, reinterpret_cast<std::int32_t*>(0x1000)); });
     Require(errno == 31);
 }
 
@@ -273,60 +321,79 @@ void TestHeapStatsAndUnmappedBytes() {
     Require(stats.maxSystemSize >= stats.currentSystemSize);
     Require(errno == 37);
 
+    MallocManagedSize badVersion{};
+    badVersion.size = sizeof(MallocManagedSize);
+    badVersion.version = 2;
+    Require(__asan_malloc_stats(&badVersion) == 1);
+
+#if defined(__linux__) || defined(__APPLE__)
+    {
+        const long pageSizeRaw = ::sysconf(_SC_PAGESIZE);
+        Require(pageSizeRaw > 0);
+        const auto pageSize = static_cast<std::size_t>(pageSizeRaw);
+        void* region = ::mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(region != MAP_FAILED);
+        Require(::mprotect(static_cast<std::uint8_t*>(region) + pageSize, pageSize, PROT_NONE) == 0);
+        auto* boundaryHeader = reinterpret_cast<std::uint16_t*>(static_cast<std::uint8_t*>(region) + pageSize - 4);
+        boundaryHeader[0] = 4;
+        boundaryHeader[1] = 1;
+        Require(::mprotect(region, pageSize, PROT_READ) == 0);
+        Require(__asan_malloc_stats(boundaryHeader) == 1);
+        ::munmap(region, pageSize * 2);
+    }
+#endif
+
+    errno = 37;
     const std::size_t unmapped = __sanitizer_get_unmapped_bytes();
     Require(unmapped <= stats.maxSystemSize);
     Require(errno == 37);
 
-#if defined(__linux__) || defined(__APPLE__)
     {
-        PipeCapture capture;
+        MountedReportCapture capture("stats.log");
         __asan_print_accumulated_stats();
         const std::string output = capture.ReadAll();
         Require(output.find("Stats:") != std::string::npos);
         Require(output.find("hooks:") != std::string::npos);
     }
-#else
-    __asan_print_accumulated_stats();
-#endif
 
     ApplicationHeapFree_nid_no_patch(alloc);
 
-    ExpectFault([&] { __asan_malloc_stats(nullptr); });
-    ExpectFault([&] { __asan_malloc_stats(reinterpret_cast<void*>(0x1000)); });
+    errno = 37;
+    ExpectFault("__asan_malloc_stats", [&] { __asan_malloc_stats(nullptr); });
+    ExpectFault("__asan_malloc_stats", [&] { __asan_malloc_stats(reinterpret_cast<void*>(0x1000)); });
     Require(errno == 37);
 }
 
-void TestReportPathSandboxStackAndSymbolize() {
+void TestReportPathStackAndSymbolize() {
     errno = 41;
-    __sanitizer_set_report_path("/tmp/anyps5_asan_slice7_test.log");
-    Require(std::strcmp(__sanitizer_get_report_path(), "/tmp/anyps5_asan_slice7_test.log") == 0);
-    __sanitizer_set_report_path(nullptr);
-    Require(std::strcmp(__sanitizer_get_report_path(), "stderr") == 0);
-    ExpectFault([&] { __sanitizer_set_report_path(reinterpret_cast<const char*>(0x1000)); });
-    Require(errno == 41);
-
-    int dummy = 7;
-    __sanitizer_sandbox_on_notify(nullptr);
-    __sanitizer_sandbox_on_notify(&dummy);
-    ExpectFault([&] { __sanitizer_sandbox_on_notify(reinterpret_cast<void*>(0x1000)); });
-    Require(errno == 41);
-
-#if defined(__linux__) || defined(__APPLE__)
     {
-        PipeCapture capture;
+        MountedReportCapture capture("mounted.log");
+        const char* snapshot = __sanitizer_get_report_path();
+        Require(snapshot != nullptr && std::strcmp(snapshot, capture.GuestFile().c_str()) == 0);
         __sanitizer_print_stack_trace();
         const std::string output = capture.ReadAll();
         Require(output.find("#0 ") != std::string::npos);
+
+        const std::string traversalPath = capture.GuestMount() + "/../escaped.log";
+        __sanitizer_set_report_path(traversalPath.c_str());
+        __sanitizer_print_stack_trace();
+        Require(!std::filesystem::exists(capture.HostRoot() / "escaped.log"));
     }
-#else
-    __sanitizer_print_stack_trace();
-#endif
+
+    errno = 41;
+    Require(std::strcmp(__sanitizer_get_report_path(), "stderr") == 0);
+    ExpectFault("__sanitizer_set_report_path", [&] { __sanitizer_set_report_path(reinterpret_cast<const char*>(0x1000)); });
+    Require(errno == 41);
 
     std::array<char, 256> outBuf{};
     __sanitizer_symbolize_pc(reinterpret_cast<void*>(&SymbolizeTargetFunction), "%p %m %o %%", outBuf.data(), outBuf.size());
     Require(std::strstr(outBuf.data(), "0x") != nullptr);
     Require(std::strchr(outBuf.data(), '%') != nullptr);
     Require(errno == 41);
+
+    __sanitizer_symbolize_pc(reinterpret_cast<void*>(&SymbolizeTargetFunction), "%m", outBuf.data(), outBuf.size());
+    Require(std::strchr(outBuf.data(), '/') == nullptr);
+    Require(std::strchr(outBuf.data(), '\\') == nullptr);
 
     __sanitizer_symbolize_global(&gSymbolizeTargetGlobal, "%g %p %m %%", outBuf.data(), outBuf.size());
     Require(std::strstr(outBuf.data(), "0x") != nullptr);
@@ -339,14 +406,14 @@ void TestReportPathSandboxStackAndSymbolize() {
     __sanitizer_symbolize_pc(reinterpret_cast<void*>(&SymbolizeTargetFunction), "%p", nullptr, 0);
     __sanitizer_symbolize_global(&gSymbolizeTargetGlobal, "%p", nullptr, 0);
 
-    ExpectFault([&] { __sanitizer_symbolize_pc(nullptr, nullptr, outBuf.data(), outBuf.size()); });
-    ExpectFault([&] { __sanitizer_symbolize_pc(nullptr, reinterpret_cast<const char*>(0x1000), outBuf.data(), outBuf.size()); });
-    ExpectFault([&] { __sanitizer_symbolize_pc(nullptr, "%p", nullptr, 16); });
-    ExpectFault([&] { __sanitizer_symbolize_pc(nullptr, "%p", reinterpret_cast<char*>(0x1000), 16); });
-    ExpectFault([&] { __sanitizer_symbolize_global(nullptr, nullptr, outBuf.data(), outBuf.size()); });
-    ExpectFault([&] { __sanitizer_symbolize_global(nullptr, reinterpret_cast<const char*>(0x1000), outBuf.data(), outBuf.size()); });
-    ExpectFault([&] { __sanitizer_symbolize_global(nullptr, "%p", nullptr, 16); });
-    ExpectFault([&] { __sanitizer_symbolize_global(nullptr, "%p", reinterpret_cast<char*>(0x1000), 16); });
+    ExpectFault("__sanitizer_symbolize_pc", [&] { __sanitizer_symbolize_pc(nullptr, nullptr, outBuf.data(), outBuf.size()); });
+    ExpectFault("__sanitizer_symbolize_pc", [&] { __sanitizer_symbolize_pc(nullptr, reinterpret_cast<const char*>(0x1000), outBuf.data(), outBuf.size()); });
+    ExpectFault("__sanitizer_symbolize_pc", [&] { __sanitizer_symbolize_pc(nullptr, "%p", nullptr, 16); });
+    ExpectFault("__sanitizer_symbolize_pc", [&] { __sanitizer_symbolize_pc(nullptr, "%p", reinterpret_cast<char*>(0x1000), 16); });
+    ExpectFault("__sanitizer_symbolize_global", [&] { __sanitizer_symbolize_global(nullptr, nullptr, outBuf.data(), outBuf.size()); });
+    ExpectFault("__sanitizer_symbolize_global", [&] { __sanitizer_symbolize_global(nullptr, reinterpret_cast<const char*>(0x1000), outBuf.data(), outBuf.size()); });
+    ExpectFault("__sanitizer_symbolize_global", [&] { __sanitizer_symbolize_global(nullptr, "%p", nullptr, 16); });
+    ExpectFault("__sanitizer_symbolize_global", [&] { __sanitizer_symbolize_global(nullptr, "%p", reinterpret_cast<char*>(0x1000), 16); });
     Require(errno == 41);
 }
 
@@ -354,12 +421,12 @@ void TestReportPathSandboxStackAndSymbolize() {
 
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
-    TestErrnoPreserved();
+    TestErrnoPreservedAndRevertedExports();
     TestOptionDataExport();
     TestFiberSwitching();
     TestCoverageExports();
-    TestHooksStacksCookiesAndPointerPairs();
+    TestHooksStacksAndPointerPairs();
     TestHeapStatsAndUnmappedBytes();
-    TestReportPathSandboxStackAndSymbolize();
+    TestReportPathStackAndSymbolize();
     return 0;
 }

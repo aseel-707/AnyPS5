@@ -7,27 +7,28 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
 #include <execinfo.h>
-#include <unistd.h>
 #elif defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <io.h>
 #include <windows.h>
 #endif
 
@@ -37,13 +38,18 @@ constexpr std::size_t MaxBacktraceFrames = 64;
 constexpr std::size_t MaxAllocContexts = 4096;
 constexpr std::size_t MaxFreeContexts = 4096;
 constexpr std::size_t MaxHookedAllocations = 16384;
-constexpr std::size_t MaxPoisonedCookies = 4096;
 constexpr std::size_t MaxCoveragePcs = 65536;
 constexpr std::size_t MaxGuardsPerInit = 1u << 20;
 constexpr std::size_t MaxDumpPcs = 1u << 20;
 constexpr std::size_t MaxReportPathLength = 4096;
 constexpr std::size_t MaxFormatLength = 4096;
 constexpr std::size_t ChunkElements = 256;
+
+struct MallocManagedSizeHeader {
+    std::uint16_t size;
+    std::uint16_t version;
+};
+static_assert(sizeof(MallocManagedSizeHeader) == 4);
 
 class ErrnoGuard {
 public:
@@ -59,11 +65,6 @@ private:
 struct StackRecord {
     std::vector<void*> frames;
     std::int32_t threadId = 0;
-};
-
-struct CoverageGuardRange {
-    std::uintptr_t start = 0;
-    std::uintptr_t stop = 0;
 };
 
 struct ResolvedAddress {
@@ -90,27 +91,18 @@ struct SanitizerRuntimeState {
     std::unordered_map<std::uintptr_t, StackRecord> allocStacks;
     std::unordered_map<std::uintptr_t, StackRecord> freeStacks;
     std::unordered_map<std::uintptr_t, std::size_t> hookedAllocations;
-    std::unordered_set<std::uintptr_t> poisonedCookies;
-    std::vector<CoverageGuardRange> guardRanges;
+    std::unordered_set<std::uint32_t> tracedGuardIds;
     std::vector<std::uintptr_t> tracedPcs;
     std::uint32_t nextGuardId = 1;
     std::uint64_t mallocHookCount = 0;
     std::uint64_t freeHookCount = 0;
-    std::uint64_t purgeCount = 0;
     std::uint64_t coverageDumpCount = 0;
     std::uint64_t ptrCompareCount = 0;
     std::uint64_t ptrCompareMismatchCount = 0;
     std::uint64_t ptrSubCount = 0;
     std::uint64_t ptrSubMismatchCount = 0;
-    bool sandboxNotified = false;
-    void (APS5_VABI* deathCallback)() = nullptr;
-    int reportFd = -1;
-    std::array<char, MaxReportPathLength + 1> reportPathBuffer{};
+    std::uint64_t reportWriteFailureCount = 0;
     std::string reportPath{"stderr"};
-
-    SanitizerRuntimeState() {
-        std::memcpy(reportPathBuffer.data(), "stderr", 7);
-    }
 };
 
 SanitizerRuntimeState& RuntimeState() {
@@ -148,6 +140,14 @@ std::vector<void*> CaptureCurrentStack(std::size_t skipFrames) {
     return frames;
 }
 
+std::string ModuleBasename(const char* path) {
+    if (path == nullptr || *path == '\0') return {};
+    const std::string_view view(path);
+    const std::size_t slash = view.find_last_of("/\\");
+    if (slash == std::string_view::npos) return std::string(view);
+    return std::string(view.substr(slash + 1));
+}
+
 ResolvedAddress ResolveHostAddress(const void* address) {
     ResolvedAddress resolved{};
     resolved.address = reinterpret_cast<std::uintptr_t>(address);
@@ -156,9 +156,9 @@ ResolvedAddress ResolveHostAddress(const void* address) {
     Dl_info info{};
     if (dladdr(address, &info) != 0) {
         if (info.dli_fname != nullptr) {
-            resolved.moduleName = info.dli_fname;
+            resolved.moduleName = ModuleBasename(info.dli_fname);
             resolved.moduleBase = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
-            resolved.hasModule = true;
+            resolved.hasModule = !resolved.moduleName.empty();
         }
         if (info.dli_sname != nullptr) {
             resolved.symbolName = info.dli_sname;
@@ -173,56 +173,80 @@ ResolvedAddress ResolveHostAddress(const void* address) {
         char pathBuffer[MAX_PATH] = {};
         const DWORD length = GetModuleFileNameA(module, pathBuffer, MAX_PATH);
         if (length > 0 && length < MAX_PATH) {
-            resolved.moduleName.assign(pathBuffer, length);
+            pathBuffer[length] = '\0';
+            resolved.moduleName = ModuleBasename(pathBuffer);
             resolved.moduleBase = reinterpret_cast<std::uintptr_t>(module);
-            resolved.hasModule = true;
+            resolved.hasModule = !resolved.moduleName.empty();
         }
     }
 #endif
     return resolved;
 }
 
-void WriteAllFd(int fd, const char* data, std::size_t length) {
-    std::size_t written = 0;
-    while (written < length) {
-#if defined(_WIN32)
-        const int chunk = static_cast<int>(std::min<std::size_t>(length - written, 65536));
-        const int result = _write(fd, data + written, static_cast<unsigned int>(chunk));
-#else
-        const ssize_t result = ::write(fd, data + written, length - written);
-#endif
-        if (result <= 0) break;
-        written += static_cast<std::size_t>(result);
-    }
+void ReportOutputFailure(const char* detail, const std::string& target) {
+    std::fprintf(stderr, "libSceAddressSanitizer: report output failed (%s): %s\n", detail, target.c_str());
+    std::fflush(stderr);
 }
 
 void WriteReportOutput(const std::string& text) {
     if (text.empty()) return;
-    int fd = -1;
     std::string path;
     {
         std::lock_guard<std::mutex> lock(RuntimeState().mutex);
-        fd = RuntimeState().reportFd;
         path = RuntimeState().reportPath;
     }
-    if (fd >= 0) {
-        WriteAllFd(fd, text.data(), text.size());
-        return;
-    }
     if (path == "stdout") {
-        std::fwrite(text.data(), 1, text.size(), stdout);
-        std::fflush(stdout);
+        const bool writeOk = std::fwrite(text.data(), 1, text.size(), stdout) == text.size();
+        const bool flushOk = std::fflush(stdout) == 0;
+        if (!writeOk || !flushOk) {
+            {
+                std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+                ++RuntimeState().reportWriteFailureCount;
+            }
+            ReportOutputFailure("stdout write/flush", path);
+        }
         return;
     }
     if (path.empty() || path == "stderr") {
-        std::fwrite(text.data(), 1, text.size(), stderr);
-        std::fflush(stderr);
+        const bool writeOk = std::fwrite(text.data(), 1, text.size(), stderr) == text.size();
+        const bool flushOk = std::fflush(stderr) == 0;
+        if (!writeOk || !flushOk) {
+            std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+            ++RuntimeState().reportWriteFailureCount;
+        }
         return;
     }
-    std::FILE* file = std::fopen(path.c_str(), "ab");
-    if (file != nullptr) {
-        std::fwrite(text.data(), 1, text.size(), file);
-        std::fclose(file);
+    std::filesystem::path native;
+    if (ResolvePathError_nid_no_patch(path.c_str(), native, false, false) != 0) {
+        {
+            std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+            ++RuntimeState().reportWriteFailureCount;
+        }
+        ReportOutputFailure("resolve guest path", path);
+        return;
+    }
+#if defined(_WIN32)
+    std::FILE* file = _wfopen(native.c_str(), L"ab");
+#else
+    std::FILE* file = std::fopen(native.c_str(), "ab");
+#endif
+    if (file == nullptr) {
+        {
+            std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+            ++RuntimeState().reportWriteFailureCount;
+        }
+        ReportOutputFailure("open", path);
+        return;
+    }
+    const bool writeOk = std::fwrite(text.data(), 1, text.size(), file) == text.size();
+    const bool flushOk = std::fflush(file) == 0;
+    const bool closeOk = std::fclose(file) == 0;
+    if (!writeOk || !flushOk || !closeOk) {
+        {
+            std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+            ++RuntimeState().reportWriteFailureCount;
+        }
+        ReportOutputFailure("write/flush/close", path);
     }
 }
 
@@ -358,13 +382,31 @@ bool TryQueryHeapStatsFast(MallocManagedSize& stats) {
 bool FindTrackedAllocationBase(const std::unordered_map<std::uintptr_t, std::size_t>& allocations,
                                std::uintptr_t address,
                                std::uintptr_t& baseOut) {
+    const auto exact = allocations.find(address);
+    if (exact != allocations.end()) {
+        baseOut = exact->first;
+        return true;
+    }
+    bool hasOnePast = false;
+    std::uintptr_t onePastBase = 0;
     for (const auto& entry : allocations) {
         const std::uintptr_t base = entry.first;
         const std::size_t size = entry.second;
-        if (address >= base && (address - base) <= size) {
-            baseOut = base;
-            return true;
+        if (address >= base) {
+            const std::uintptr_t delta = address - base;
+            if (delta < size) {
+                baseOut = base;
+                return true;
+            }
+            if (delta == size && !hasOnePast) {
+                hasOnePast = true;
+                onePastBase = base;
+            }
         }
+    }
+    if (hasOnePast) {
+        baseOut = onePastBase;
+        return true;
     }
     return false;
 }
@@ -804,12 +846,19 @@ int APS5_VABI __asan_malloc() {
 int APS5_VABI __asan_malloc_stats(void* stats) {
     ErrnoGuard errnoGuard;
     if (stats == nullptr) GuestFault_nid_no_patch(__func__);
+    MallocManagedSizeHeader header{};
+    if (!GuestCopyIn_nid_no_patch(&header, stats, sizeof(header))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (header.size != sizeof(MallocManagedSize) || header.version != 1) {
+        return 1;
+    }
     MallocManagedSize localStats{};
     if (!GuestCopyIn_nid_no_patch(&localStats, stats, sizeof(MallocManagedSize))) {
         GuestFault_nid_no_patch(__func__);
     }
     const int result = ApplicationHeapStats_nid_no_patch(&localStats);
-    if (!GuestCopyOut_nid_no_patch(stats, &localStats, sizeof(MallocManagedSize))) {
+    if (result == 0 && !GuestCopyOut_nid_no_patch(stats, &localStats, sizeof(MallocManagedSize))) {
         GuestFault_nid_no_patch(__func__);
     }
     return result;
@@ -842,17 +891,9 @@ int APS5_VABI __asan_memset() {
 
 int __asan_option_detect_stack_use_after_return = 0;
 
-void APS5_VABI __asan_poison_cxx_array_cookie(void* p) {
-    ErrnoGuard errnoGuard;
-    if (p == nullptr) return;
-    if (!GuestReadable_nid_no_patch(p, sizeof(std::size_t))) {
-        GuestFault_nid_no_patch(__func__);
-    }
-    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
-    if (RuntimeState().poisonedCookies.size() >= MaxPoisonedCookies) {
-        RuntimeState().poisonedCookies.clear();
-    }
-    RuntimeState().poisonedCookies.insert(reinterpret_cast<std::uintptr_t>(p));
+int APS5_VABI __asan_poison_cxx_array_cookie() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI __asan_poison_intra_object_redzone() {
@@ -1577,7 +1618,11 @@ void APS5_VABI __sanitizer_cov_trace_pc_guard(std::uint32_t* guard) {
     if (guardId == 0) return;
     const auto callerPc = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
     std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+    if (RuntimeState().tracedGuardIds.find(guardId) != RuntimeState().tracedGuardIds.end()) {
+        return;
+    }
     if (RuntimeState().tracedPcs.size() < MaxCoveragePcs) {
+        RuntimeState().tracedGuardIds.insert(guardId);
         RuntimeState().tracedPcs.push_back(callerPc);
     }
 }
@@ -1608,9 +1653,11 @@ void APS5_VABI __sanitizer_cov_trace_pc_guard_init(std::uint32_t* start, std::ui
         }
         RuntimeState().nextGuardId = nextId;
     }
+    const std::uint32_t firstId = baseGuardId == 0 ? 1u : baseGuardId;
+    std::uint32_t currentId = firstId + 1;
+    if (currentId == 0) currentId = 1;
     std::array<std::uint32_t, ChunkElements> chunk{};
-    std::uint32_t currentId = baseGuardId;
-    std::size_t offset = 0;
+    std::size_t offset = 1;
     while (offset < totalGuards) {
         const std::size_t batch = std::min(ChunkElements, totalGuards - offset);
         for (std::size_t index = 0; index < batch; ++index) {
@@ -1624,8 +1671,9 @@ void APS5_VABI __sanitizer_cov_trace_pc_guard_init(std::uint32_t* start, std::ui
         }
         offset += batch;
     }
-    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
-    RuntimeState().guardRanges.push_back(CoverageGuardRange{startAddr, stopAddr});
+    if (!GuestCopyOut_nid_no_patch(start, &firstId, sizeof(std::uint32_t))) {
+        GuestFault_nid_no_patch(__func__);
+    }
 }
 
 int APS5_VABI __sanitizer_double_ended_contiguous_container_find_bad_address() {
@@ -1775,8 +1823,16 @@ int APS5_VABI __sanitizer_get_ownership() {
 
 const char* APS5_VABI __sanitizer_get_report_path() {
     ErrnoGuard errnoGuard;
-    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
-    return RuntimeState().reportPathBuffer.data();
+    thread_local std::array<char, MaxReportPathLength + 1> snapshot{};
+    std::string currentPath;
+    {
+        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
+        currentPath = RuntimeState().reportPath;
+    }
+    const std::size_t copyLen = std::min(currentPath.size(), MaxReportPathLength);
+    std::memcpy(snapshot.data(), currentPath.data(), copyLen);
+    snapshot[copyLen] = '\0';
+    return snapshot.data();
 }
 
 std::size_t APS5_VABI __sanitizer_get_unmapped_bytes() {
@@ -1830,38 +1886,24 @@ void APS5_VABI __sanitizer_ptr_sub(const volatile void* a, const volatile void* 
     CheckPointerPair(a, b, true);
 }
 
-void APS5_VABI __sanitizer_purge_allocator() {
-    ErrnoGuard errnoGuard;
-    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
-    RuntimeState().freeStacks.clear();
-    RuntimeState().poisonedCookies.clear();
-    ++RuntimeState().purgeCount;
+int APS5_VABI __sanitizer_purge_allocator() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
-void APS5_VABI __sanitizer_sandbox_on_notify(void* reserved) {
-    ErrnoGuard errnoGuard;
-    if (reserved != nullptr && !GuestReadable_nid_no_patch(reserved, 1)) {
-        GuestFault_nid_no_patch(__func__);
-    }
-    {
-        std::lock_guard<std::mutex> lock(RuntimeState().mutex);
-        RuntimeState().sandboxNotified = true;
-    }
-    std::fflush(stderr);
-    std::fflush(stdout);
+int APS5_VABI __sanitizer_sandbox_on_notify() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
-void APS5_VABI __sanitizer_set_death_callback(void (APS5_VABI* callback)()) {
-    ErrnoGuard errnoGuard;
-    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
-    RuntimeState().deathCallback = callback;
+int APS5_VABI __sanitizer_set_death_callback() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
-void APS5_VABI __sanitizer_set_report_fd(void* fd) {
-    ErrnoGuard errnoGuard;
-    const auto descriptor = static_cast<int>(reinterpret_cast<std::intptr_t>(fd));
-    std::lock_guard<std::mutex> lock(RuntimeState().mutex);
-    RuntimeState().reportFd = descriptor;
+int APS5_VABI __sanitizer_set_report_fd() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 void APS5_VABI __sanitizer_set_report_path(const char* path) {
@@ -1875,11 +1917,7 @@ void APS5_VABI __sanitizer_set_report_path(const char* path) {
         nextPath = std::move(copied);
     }
     std::lock_guard<std::mutex> lock(RuntimeState().mutex);
-    RuntimeState().reportPath = nextPath;
-    RuntimeState().reportFd = -1;
-    const std::size_t copyLen = std::min(nextPath.size(), MaxReportPathLength);
-    std::memcpy(RuntimeState().reportPathBuffer.data(), nextPath.data(), copyLen);
-    RuntimeState().reportPathBuffer[copyLen] = '\0';
+    RuntimeState().reportPath = std::move(nextPath);
 }
 
 void APS5_VABI __sanitizer_start_switch_fiber(void** fakeStackSave, const void* bottom, std::size_t size) {
