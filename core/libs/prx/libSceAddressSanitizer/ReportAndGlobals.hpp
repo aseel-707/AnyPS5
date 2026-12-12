@@ -6,9 +6,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -36,6 +38,20 @@ struct AsanGlobal {
     std::uintptr_t odrIndicator;
 };
 
+struct GlobalKey {
+    std::uintptr_t beg = 0;
+    std::uintptr_t size = 0;
+    bool operator==(const GlobalKey& other) const = default;
+};
+
+struct GlobalKeyHash {
+    std::size_t operator()(const GlobalKey& key) const noexcept {
+        const std::size_t h1 = std::hash<std::uintptr_t>{}(key.beg);
+        const std::size_t h2 = std::hash<std::uintptr_t>{}(key.size);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
 struct RegisteredGlobal {
     std::uintptr_t beg = 0;
     std::uintptr_t size = 0;
@@ -47,6 +63,8 @@ struct RegisteredGlobal {
     std::int32_t lineNo = 0;
     std::int32_t columnNo = 0;
     std::uintptr_t odrIndicator = 0;
+    bool hasPlain = false;
+    std::vector<std::uintptr_t> elfFlags;
 };
 
 class ErrnoGuard {
@@ -63,6 +81,8 @@ private:
 inline constexpr std::size_t kMaxGlobalsBatch = 65536;
 inline constexpr std::size_t kMaxRegisteredGlobals = 131072;
 inline constexpr std::size_t kMaxGlobalStringLength = 4096;
+inline constexpr std::size_t kMaxRetainedGlobalStringBytes = 8 * 1024 * 1024;
+inline constexpr std::size_t kMaxDynamicInitDepth = 4096;
 inline constexpr std::size_t kDescriptionCapacity = 128;
 inline constexpr std::size_t kReportCapacity = 4096;
 
@@ -70,34 +90,169 @@ struct DynamicInitFrame {
     std::string moduleName;
 };
 
+struct ReportMeta {
+    bool present = false;
+    std::uintptr_t pc = 0;
+    std::uintptr_t bp = 0;
+    std::uintptr_t sp = 0;
+    std::uintptr_t address = 0;
+    int accessType = 0;
+    std::size_t accessSize = 0;
+    std::uint32_t experimentId = 0;
+    std::size_t reportSize = 0;
+};
+
+struct ReportSnapshot {
+    ReportMeta meta{};
+    char description[kDescriptionCapacity]{};
+    char reportBuffer[kReportCapacity]{};
+};
+
 struct State {
     std::mutex mutex;
 
-    bool reportPresent = false;
-    std::uintptr_t reportPc = 0;
-    std::uintptr_t reportBp = 0;
-    std::uintptr_t reportSp = 0;
-    std::uintptr_t reportAddress = 0;
-    int reportAccessType = 0;
-    std::size_t reportAccessSize = 0;
-    std::uint32_t reportExperimentId = 0;
-    char reportDescription[kDescriptionCapacity]{};
-    char reportBuffer[kReportCapacity]{};
-    std::size_t reportSize = 0;
+    ReportSnapshot latestReport{};
     ErrorReportCallback errorReportCallback = nullptr;
 
     std::vector<RegisteredGlobal> globals;
+    std::unordered_map<GlobalKey, std::size_t, GlobalKeyHash> globalIndex;
+    std::size_t retainedStringBytes = 0;
     std::unordered_set<std::uintptr_t> registeredImageFlags;
-    std::vector<DynamicInitFrame> dynamicInitStack;
 };
 
 inline State& GetState() {
-    static State state;
+    static State& state = *new State();
     return state;
 }
 
-inline thread_local std::size_t threadDynamicInitDepth = 0;
+inline std::vector<DynamicInitFrame>& ThreadDynamicInitStack() {
+    thread_local std::vector<DynamicInitFrame> stack;
+    return stack;
+}
+
+inline std::vector<ReportSnapshot>& ThreadCallbackReportStack() {
+    thread_local std::vector<ReportSnapshot> stack;
+    return stack;
+}
+
 inline thread_local std::uint64_t threadNoReturnCount = 0;
+
+class CallbackReportGuard {
+public:
+    explicit CallbackReportGuard(ReportSnapshot snapshot) {
+        ThreadCallbackReportStack().push_back(std::move(snapshot));
+    }
+    ~CallbackReportGuard() {
+        auto& stack = ThreadCallbackReportStack();
+        if (!stack.empty()) {
+            stack.pop_back();
+        }
+    }
+    CallbackReportGuard(const CallbackReportGuard&) = delete;
+    CallbackReportGuard& operator=(const CallbackReportGuard&) = delete;
+};
+
+inline std::size_t EntryStringBytes(const RegisteredGlobal& entry) {
+    return entry.name.size() + entry.moduleName.size() + entry.filename.size();
+}
+
+inline bool HasElfFlag(const RegisteredGlobal& entry, std::uintptr_t flagAddr) {
+    return std::find(entry.elfFlags.begin(), entry.elfFlags.end(), flagAddr) != entry.elfFlags.end();
+}
+
+inline void AddElfFlag(RegisteredGlobal& entry, std::uintptr_t flagAddr) {
+    if (!HasElfFlag(entry, flagAddr)) {
+        entry.elfFlags.push_back(flagAddr);
+    }
+}
+
+inline bool RemoveElfFlag(RegisteredGlobal& entry, std::uintptr_t flagAddr) {
+    const auto it = std::find(entry.elfFlags.begin(), entry.elfFlags.end(), flagAddr);
+    if (it == entry.elfFlags.end()) return false;
+    entry.elfFlags.erase(it);
+    return true;
+}
+
+inline void EraseGlobalAtLocked(State& state, std::size_t idx) {
+    const std::size_t lastIdx = state.globals.size() - 1;
+    const GlobalKey eraseKey{state.globals[idx].beg, state.globals[idx].size};
+    const std::size_t erasedBytes = EntryStringBytes(state.globals[idx]);
+    state.retainedStringBytes = state.retainedStringBytes >= erasedBytes
+        ? (state.retainedStringBytes - erasedBytes)
+        : 0;
+    state.globalIndex.erase(eraseKey);
+    if (idx != lastIdx) {
+        state.globals[idx] = std::move(state.globals[lastIdx]);
+        const GlobalKey movedKey{state.globals[idx].beg, state.globals[idx].size};
+        state.globalIndex[movedKey] = idx;
+    }
+    state.globals.pop_back();
+}
+
+inline void ReplaceEntryMetadataLocked(State& state, RegisteredGlobal& existing, RegisteredGlobal&& incoming) {
+    const std::size_t oldBytes = EntryStringBytes(existing);
+    const std::size_t newBytes = EntryStringBytes(incoming);
+    state.retainedStringBytes = state.retainedStringBytes >= oldBytes
+        ? (state.retainedStringBytes - oldBytes)
+        : 0;
+    state.retainedStringBytes += newBytes;
+    existing.sizeWithRedzone = incoming.sizeWithRedzone;
+    existing.name = std::move(incoming.name);
+    existing.moduleName = std::move(incoming.moduleName);
+    existing.hasDynamicInit = incoming.hasDynamicInit;
+    existing.filename = std::move(incoming.filename);
+    existing.lineNo = incoming.lineNo;
+    existing.columnNo = incoming.columnNo;
+    existing.odrIndicator = incoming.odrIndicator;
+}
+
+inline std::vector<RegisteredGlobal> CoalesceBatch(std::vector<RegisteredGlobal>&& decoded) {
+    std::vector<RegisteredGlobal> unique;
+    unique.reserve(decoded.size());
+    std::unordered_map<GlobalKey, std::size_t, GlobalKeyHash> seen;
+    seen.reserve(decoded.size());
+    for (auto& entry : decoded) {
+        const GlobalKey key{entry.beg, entry.size};
+        const auto it = seen.find(key);
+        if (it != seen.end()) {
+            unique[it->second] = std::move(entry);
+        } else {
+            seen.emplace(key, unique.size());
+            unique.push_back(std::move(entry));
+        }
+    }
+    return unique;
+}
+
+inline bool CheckBatchBudgetLocked(const State& state, const std::vector<RegisteredGlobal>& batch) {
+    std::size_t newEntries = 0;
+    std::size_t addedBytes = 0;
+    std::size_t removedBytes = 0;
+    for (const auto& entry : batch) {
+        const GlobalKey key{entry.beg, entry.size};
+        const std::size_t entryBytes = EntryStringBytes(entry);
+        if (addedBytes > std::numeric_limits<std::size_t>::max() - entryBytes) {
+            return false;
+        }
+        addedBytes += entryBytes;
+        const auto it = state.globalIndex.find(key);
+        if (it != state.globalIndex.end()) {
+            removedBytes += EntryStringBytes(state.globals[it->second]);
+        } else {
+            ++newEntries;
+        }
+    }
+    if (newEntries > kMaxRegisteredGlobals || state.globals.size() > kMaxRegisteredGlobals - newEntries) {
+        return false;
+    }
+    const std::size_t baseBytes = state.retainedStringBytes >= removedBytes
+        ? (state.retainedStringBytes - removedBytes)
+        : 0;
+    if (addedBytes > kMaxRetainedGlobalStringBytes || baseBytes > kMaxRetainedGlobalStringBytes - addedBytes) {
+        return false;
+    }
+    return true;
+}
 
 inline const RegisteredGlobal* FindGlobalLocked(const State& state, std::uintptr_t address) {
     for (const auto& entry : state.globals) {
@@ -144,6 +299,7 @@ inline std::vector<RegisteredGlobal> DecodeGlobalsFromGuest(const void* globalsP
     }
 
     decoded.reserve(count);
+    std::size_t decodedStringBytes = 0;
     for (const auto& raw : rawGlobals) {
         RegisteredGlobal entry;
         entry.beg = raw.beg;
@@ -162,9 +318,14 @@ inline std::vector<RegisteredGlobal> DecodeGlobalsFromGuest(const void* globalsP
             entry.lineNo = loc.lineNo;
             entry.columnNo = loc.columnNo;
         }
+        const std::size_t entryBytes = EntryStringBytes(entry);
+        if (entryBytes > kMaxRetainedGlobalStringBytes || decodedStringBytes > kMaxRetainedGlobalStringBytes - entryBytes) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        decodedStringBytes += entryBytes;
         decoded.push_back(std::move(entry));
     }
-    return decoded;
+    return CoalesceBatch(std::move(decoded));
 }
 
 inline std::string FormatGlobalLocationLocked(const RegisteredGlobal& entry, std::uintptr_t address) {
@@ -198,6 +359,18 @@ inline std::string FormatGlobalLocationLocked(const RegisteredGlobal& entry, std
     return std::string(buffer);
 }
 
+inline bool ReadActiveOrLatestMeta(ReportMeta& out) {
+    const auto& stack = ThreadCallbackReportStack();
+    if (!stack.empty()) {
+        out = stack.back().meta;
+        return out.present;
+    }
+    State& state = GetState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    out = state.latestReport.meta;
+    return out.present;
+}
+
 inline void RecordExpReport(
     std::uintptr_t address,
     std::size_t accessSize,
@@ -210,7 +383,7 @@ inline void RecordExpReport(
     const char* funcName) {
     ErrnoGuard errnoGuard;
     ErrorReportCallback callback = nullptr;
-    std::string reportSnapshot;
+    ReportSnapshot snapshot{};
 
     {
         State& state = GetState();
@@ -220,30 +393,31 @@ inline void RecordExpReport(
         const char* description = "unknown-crash";
         std::string locationDetail;
         if (global != nullptr) {
+            const auto& initStack = ThreadDynamicInitStack();
             const bool initOrderFiasco =
                 global->hasDynamicInit &&
-                !state.dynamicInitStack.empty() &&
-                state.dynamicInitStack.back().moduleName != global->moduleName;
+                !initStack.empty() &&
+                initStack.back().moduleName != global->moduleName;
             description = initOrderFiasco ? "initialization-order-fiasco" : "global-buffer-overflow";
             locationDetail = FormatGlobalLocationLocked(*global, address);
         }
 
-        state.reportPresent = true;
-        state.reportPc = pc;
-        state.reportBp = bp;
-        state.reportSp = sp;
-        state.reportAddress = address;
-        state.reportAccessType = isWrite ? 1 : 0;
-        state.reportAccessSize = accessSize;
-        state.reportExperimentId = experimentId;
+        snapshot.meta.present = true;
+        snapshot.meta.pc = pc;
+        snapshot.meta.bp = bp;
+        snapshot.meta.sp = sp;
+        snapshot.meta.address = address;
+        snapshot.meta.accessType = isWrite ? 1 : 0;
+        snapshot.meta.accessSize = accessSize;
+        snapshot.meta.experimentId = experimentId;
 
-        std::snprintf(state.reportDescription, sizeof(state.reportDescription), "%s", description);
+        std::snprintf(snapshot.description, sizeof(snapshot.description), "%s", description);
 
         int written = 0;
         if (!locationDetail.empty()) {
             written = std::snprintf(
-                state.reportBuffer,
-                sizeof(state.reportBuffer),
+                snapshot.reportBuffer,
+                sizeof(snapshot.reportBuffer),
                 "ERROR: AddressSanitizer: %s on address 0x%llx (pc 0x%llx bp 0x%llx sp 0x%llx)\n"
                 "%s of size %llu at 0x%llx (experiment %u)\n"
                 "%s\n",
@@ -259,8 +433,8 @@ inline void RecordExpReport(
                 locationDetail.c_str());
         } else {
             written = std::snprintf(
-                state.reportBuffer,
-                sizeof(state.reportBuffer),
+                snapshot.reportBuffer,
+                sizeof(snapshot.reportBuffer),
                 "ERROR: AddressSanitizer: %s on address 0x%llx (pc 0x%llx bp 0x%llx sp 0x%llx)\n"
                 "%s of size %llu at 0x%llx (experiment %u)\n",
                 description,
@@ -275,22 +449,21 @@ inline void RecordExpReport(
         }
 
         if (written < 0) {
-            state.reportBuffer[0] = '\0';
-            state.reportSize = 0;
+            snapshot.reportBuffer[0] = '\0';
+            snapshot.meta.reportSize = 0;
         } else {
-            const std::size_t clamped = std::min(static_cast<std::size_t>(written), sizeof(state.reportBuffer) - 1);
-            state.reportBuffer[clamped] = '\0';
-            state.reportSize = clamped;
+            const std::size_t clamped = std::min(static_cast<std::size_t>(written), sizeof(snapshot.reportBuffer) - 1);
+            snapshot.reportBuffer[clamped] = '\0';
+            snapshot.meta.reportSize = clamped;
         }
 
+        state.latestReport = snapshot;
         callback = state.errorReportCallback;
-        if (callback != nullptr) {
-            reportSnapshot.assign(state.reportBuffer, state.reportSize);
-        }
     }
 
     if (callback != nullptr) {
-        callback(reportSnapshot.c_str());
+        CallbackReportGuard guard(snapshot);
+        callback(ThreadCallbackReportStack().back().reportBuffer);
     }
 
     if (abortOnReport) {
@@ -299,63 +472,77 @@ inline void RecordExpReport(
 }
 
 inline int ReportPresent() {
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? 1 : 0;
+    ReportMeta meta{};
+    return ReadActiveOrLatestMeta(meta) ? 1 : 0;
 }
 
 inline void* GetReportPc() {
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? reinterpret_cast<void*>(state.reportPc) : nullptr;
+    ReportMeta meta{};
+    return ReadActiveOrLatestMeta(meta) ? reinterpret_cast<void*>(meta.pc) : nullptr;
 }
 
 inline void* GetReportBp() {
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? reinterpret_cast<void*>(state.reportBp) : nullptr;
+    ReportMeta meta{};
+    return ReadActiveOrLatestMeta(meta) ? reinterpret_cast<void*>(meta.bp) : nullptr;
 }
 
 inline void* GetReportSp() {
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? reinterpret_cast<void*>(state.reportSp) : nullptr;
+    ReportMeta meta{};
+    return ReadActiveOrLatestMeta(meta) ? reinterpret_cast<void*>(meta.sp) : nullptr;
 }
 
 inline void* GetReportAddress() {
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? reinterpret_cast<void*>(state.reportAddress) : nullptr;
+    ReportMeta meta{};
+    return ReadActiveOrLatestMeta(meta) ? reinterpret_cast<void*>(meta.address) : nullptr;
 }
 
 inline int GetReportAccessType() {
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? state.reportAccessType : 0;
+    ReportMeta meta{};
+    return ReadActiveOrLatestMeta(meta) ? meta.accessType : 0;
 }
 
 inline std::size_t GetReportAccessSize() {
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? state.reportAccessSize : 0;
+    ReportMeta meta{};
+    return ReadActiveOrLatestMeta(meta) ? meta.accessSize : 0;
 }
 
 inline const char* GetReportDescription() {
+    thread_local char tlsDescription[kDescriptionCapacity]{};
+    const auto& stack = ThreadCallbackReportStack();
+    if (!stack.empty()) {
+        if (!stack.back().meta.present) return nullptr;
+        std::memcpy(tlsDescription, stack.back().description, sizeof(tlsDescription));
+        tlsDescription[kDescriptionCapacity - 1] = '\0';
+        return tlsDescription;
+    }
     State& state = GetState();
     std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? state.reportDescription : nullptr;
+    if (!state.latestReport.meta.present) return nullptr;
+    std::memcpy(tlsDescription, state.latestReport.description, sizeof(tlsDescription));
+    tlsDescription[kDescriptionCapacity - 1] = '\0';
+    return tlsDescription;
 }
 
 inline const char* CurrentErrorReport() {
+    thread_local char tlsReportBuffer[kReportCapacity]{};
+    const auto& stack = ThreadCallbackReportStack();
+    if (!stack.empty()) {
+        if (!stack.back().meta.present) return nullptr;
+        std::memcpy(tlsReportBuffer, stack.back().reportBuffer, sizeof(tlsReportBuffer));
+        tlsReportBuffer[kReportCapacity - 1] = '\0';
+        return tlsReportBuffer;
+    }
     State& state = GetState();
     std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? state.reportBuffer : nullptr;
+    if (!state.latestReport.meta.present) return nullptr;
+    std::memcpy(tlsReportBuffer, state.latestReport.reportBuffer, sizeof(tlsReportBuffer));
+    tlsReportBuffer[kReportCapacity - 1] = '\0';
+    return tlsReportBuffer;
 }
 
 inline std::size_t CurrentErrorReportSize() {
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.reportPresent ? state.reportSize : 0;
+    ReportMeta meta{};
+    return ReadActiveOrLatestMeta(meta) ? meta.reportSize : 0;
 }
 
 inline void SetErrorReportCallback(ErrorReportCallback callback) {
@@ -366,23 +553,33 @@ inline void SetErrorReportCallback(ErrorReportCallback callback) {
 
 inline void RegisterGlobals(void* globals, std::size_t count, const char* funcName) {
     ErrnoGuard errnoGuard;
-    auto decoded = DecodeGlobalsFromGuest(globals, count, funcName);
-    if (decoded.empty()) return;
+    auto batch = DecodeGlobalsFromGuest(globals, count, funcName);
+    if (batch.empty()) return;
 
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    for (auto& entry : decoded) {
-        bool updated = false;
-        for (auto& existing : state.globals) {
-            if (existing.beg == entry.beg && existing.size == entry.size) {
-                existing = std::move(entry);
-                updated = true;
-                break;
+    bool fits = false;
+    {
+        State& state = GetState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        fits = CheckBatchBudgetLocked(state, batch);
+        if (fits) {
+            for (auto& entry : batch) {
+                const GlobalKey key{entry.beg, entry.size};
+                const auto it = state.globalIndex.find(key);
+                if (it != state.globalIndex.end()) {
+                    auto& existing = state.globals[it->second];
+                    ReplaceEntryMetadataLocked(state, existing, std::move(entry));
+                    existing.hasPlain = true;
+                } else {
+                    entry.hasPlain = true;
+                    state.retainedStringBytes += EntryStringBytes(entry);
+                    state.globalIndex.emplace(key, state.globals.size());
+                    state.globals.push_back(std::move(entry));
+                }
             }
         }
-        if (!updated && state.globals.size() < kMaxRegisteredGlobals) {
-            state.globals.push_back(std::move(entry));
-        }
+    }
+    if (!fits) {
+        GuestFault_nid_no_patch(funcName);
     }
 }
 
@@ -402,20 +599,39 @@ inline void UnregisterGlobals(void* globals, std::size_t count, const char* func
     State& state = GetState();
     std::lock_guard<std::mutex> lock(state.mutex);
     for (const auto& raw : rawGlobals) {
-        state.globals.erase(
-            std::remove_if(
-                state.globals.begin(),
-                state.globals.end(),
-                [&raw](const RegisteredGlobal& entry) {
-                    return entry.beg == raw.beg && entry.size == raw.size;
-                }),
-            state.globals.end());
+        const GlobalKey key{raw.beg, raw.size};
+        const auto it = state.globalIndex.find(key);
+        if (it != state.globalIndex.end()) {
+            auto& entry = state.globals[it->second];
+            entry.hasPlain = false;
+            if (!entry.hasPlain && entry.elfFlags.empty()) {
+                EraseGlobalAtLocked(state, it->second);
+            }
+        }
     }
 }
+
+struct ElfRegisterUndo {
+    GlobalKey key{};
+    bool wasPresent = false;
+    RegisteredGlobal previous{};
+};
 
 inline void RegisterElfGlobals(std::uintptr_t* flag, void* start, void* stop, const char* funcName) {
     ErrnoGuard errnoGuard;
     if (flag == nullptr) GuestFault_nid_no_patch(funcName);
+
+    std::size_t count = 0;
+    if (start != nullptr && stop != nullptr) {
+        const auto startAddr = reinterpret_cast<std::uintptr_t>(start);
+        const auto stopAddr = reinterpret_cast<std::uintptr_t>(stop);
+        if (stopAddr < startAddr) GuestFault_nid_no_patch(funcName);
+        const std::uintptr_t byteSpan = stopAddr - startAddr;
+        if (byteSpan != 0 && (byteSpan % sizeof(AsanGlobal)) != 0) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        count = static_cast<std::size_t>(byteSpan / sizeof(AsanGlobal));
+    }
 
     std::uintptr_t flagValue = 0;
     if (!GuestCopyIn_nid_no_patch(&flagValue, flag, sizeof(flagValue))) {
@@ -424,37 +640,69 @@ inline void RegisterElfGlobals(std::uintptr_t* flag, void* start, void* stop, co
     if (flagValue != 0) return;
 
     if (start == nullptr || stop == nullptr) return;
-    const auto startAddr = reinterpret_cast<std::uintptr_t>(start);
-    const auto stopAddr = reinterpret_cast<std::uintptr_t>(stop);
-    if (stopAddr < startAddr) GuestFault_nid_no_patch(funcName);
 
-    const std::size_t count = static_cast<std::size_t>(stopAddr - startAddr) / sizeof(AsanGlobal);
-    auto decoded = DecodeGlobalsFromGuest(start, count, funcName);
+    auto batch = DecodeGlobalsFromGuest(start, count, funcName);
 
     if (!GuestWritable_nid_no_patch(flag, sizeof(std::uintptr_t))) {
         GuestFault_nid_no_patch(funcName);
     }
 
+    const auto flagAddr = reinterpret_cast<std::uintptr_t>(flag);
+    std::vector<ElfRegisterUndo> undoLog;
+    bool fits = true;
     {
         State& state = GetState();
         std::lock_guard<std::mutex> lock(state.mutex);
-        for (auto& entry : decoded) {
-            bool updated = false;
-            for (auto& existing : state.globals) {
-                if (existing.beg == entry.beg && existing.size == entry.size) {
-                    existing = std::move(entry);
-                    updated = true;
-                    break;
+        fits = CheckBatchBudgetLocked(state, batch);
+        if (fits) {
+            undoLog.reserve(batch.size());
+            for (auto& entry : batch) {
+                const GlobalKey key{entry.beg, entry.size};
+                const auto it = state.globalIndex.find(key);
+                if (it != state.globalIndex.end()) {
+                    auto& existing = state.globals[it->second];
+                    undoLog.push_back(ElfRegisterUndo{key, true, existing});
+                    ReplaceEntryMetadataLocked(state, existing, std::move(entry));
+                    AddElfFlag(existing, flagAddr);
+                } else {
+                    undoLog.push_back(ElfRegisterUndo{key, false, {}});
+                    entry.hasPlain = false;
+                    entry.elfFlags.push_back(flagAddr);
+                    state.retainedStringBytes += EntryStringBytes(entry);
+                    state.globalIndex.emplace(key, state.globals.size());
+                    state.globals.push_back(std::move(entry));
                 }
             }
-            if (!updated && state.globals.size() < kMaxRegisteredGlobals) {
-                state.globals.push_back(std::move(entry));
-            }
         }
+    }
+    if (!fits) {
+        GuestFault_nid_no_patch(funcName);
     }
 
     const std::uintptr_t one = 1;
     if (!GuestCopyOut_nid_no_patch(flag, &one, sizeof(one))) {
+        State& state = GetState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        for (auto itUndo = undoLog.rbegin(); itUndo != undoLog.rend(); ++itUndo) {
+            const auto it = state.globalIndex.find(itUndo->key);
+            if (it == state.globalIndex.end()) continue;
+            auto& entry = state.globals[it->second];
+            if (!itUndo->wasPresent) {
+                RemoveElfFlag(entry, flagAddr);
+                if (!entry.hasPlain && entry.elfFlags.empty()) {
+                    EraseGlobalAtLocked(state, it->second);
+                }
+            } else {
+                RegisteredGlobal restoreMeta = itUndo->previous;
+                ReplaceEntryMetadataLocked(state, entry, std::move(restoreMeta));
+                if (!HasElfFlag(itUndo->previous, flagAddr)) {
+                    RemoveElfFlag(entry, flagAddr);
+                }
+                if (!entry.hasPlain && entry.elfFlags.empty()) {
+                    EraseGlobalAtLocked(state, it->second);
+                }
+            }
+        }
         GuestFault_nid_no_patch(funcName);
     }
 }
@@ -463,6 +711,18 @@ inline void UnregisterElfGlobals(std::uintptr_t* flag, void* start, void* stop, 
     ErrnoGuard errnoGuard;
     if (flag == nullptr) GuestFault_nid_no_patch(funcName);
 
+    std::size_t count = 0;
+    if (start != nullptr && stop != nullptr) {
+        const auto startAddr = reinterpret_cast<std::uintptr_t>(start);
+        const auto stopAddr = reinterpret_cast<std::uintptr_t>(stop);
+        if (stopAddr < startAddr) GuestFault_nid_no_patch(funcName);
+        const std::uintptr_t byteSpan = stopAddr - startAddr;
+        if (byteSpan != 0 && (byteSpan % sizeof(AsanGlobal)) != 0) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        count = static_cast<std::size_t>(byteSpan / sizeof(AsanGlobal));
+    }
+
     std::uintptr_t flagValue = 0;
     if (!GuestCopyIn_nid_no_patch(&flagValue, flag, sizeof(flagValue))) {
         GuestFault_nid_no_patch(funcName);
@@ -470,19 +730,13 @@ inline void UnregisterElfGlobals(std::uintptr_t* flag, void* start, void* stop, 
     if (flagValue == 0) return;
 
     std::vector<AsanGlobal> rawGlobals;
-    if (start != nullptr && stop != nullptr) {
-        const auto startAddr = reinterpret_cast<std::uintptr_t>(start);
-        const auto stopAddr = reinterpret_cast<std::uintptr_t>(stop);
-        if (stopAddr < startAddr) GuestFault_nid_no_patch(funcName);
-        const std::size_t count = static_cast<std::size_t>(stopAddr - startAddr) / sizeof(AsanGlobal);
+    if (start != nullptr && stop != nullptr && count > 0) {
         if (count > kMaxGlobalsBatch || count > std::numeric_limits<std::size_t>::max() / sizeof(AsanGlobal)) {
             GuestFault_nid_no_patch(funcName);
         }
-        if (count > 0) {
-            rawGlobals.resize(count);
-            if (!GuestCopyIn_nid_no_patch(rawGlobals.data(), start, count * sizeof(AsanGlobal))) {
-                GuestFault_nid_no_patch(funcName);
-            }
+        rawGlobals.resize(count);
+        if (!GuestCopyIn_nid_no_patch(rawGlobals.data(), start, count * sizeof(AsanGlobal))) {
+            GuestFault_nid_no_patch(funcName);
         }
     }
 
@@ -490,23 +744,47 @@ inline void UnregisterElfGlobals(std::uintptr_t* flag, void* start, void* stop, 
         GuestFault_nid_no_patch(funcName);
     }
 
+    const auto flagAddr = reinterpret_cast<std::uintptr_t>(flag);
+    std::vector<RegisteredGlobal> undoRemoved;
     {
         State& state = GetState();
         std::lock_guard<std::mutex> lock(state.mutex);
+        std::unordered_set<GlobalKey, GlobalKeyHash> seenKeys;
+        seenKeys.reserve(rawGlobals.size());
         for (const auto& raw : rawGlobals) {
-            state.globals.erase(
-                std::remove_if(
-                    state.globals.begin(),
-                    state.globals.end(),
-                    [&raw](const RegisteredGlobal& entry) {
-                        return entry.beg == raw.beg && entry.size == raw.size;
-                    }),
-                state.globals.end());
+            const GlobalKey key{raw.beg, raw.size};
+            if (!seenKeys.insert(key).second) continue;
+            const auto it = state.globalIndex.find(key);
+            if (it == state.globalIndex.end()) continue;
+            auto& entry = state.globals[it->second];
+            if (!HasElfFlag(entry, flagAddr)) continue;
+            undoRemoved.push_back(entry);
+            RemoveElfFlag(entry, flagAddr);
+            if (!entry.hasPlain && entry.elfFlags.empty()) {
+                EraseGlobalAtLocked(state, it->second);
+            }
         }
     }
 
     const std::uintptr_t zero = 0;
     if (!GuestCopyOut_nid_no_patch(flag, &zero, sizeof(zero))) {
+        State& state = GetState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        for (auto itUndo = undoRemoved.rbegin(); itUndo != undoRemoved.rend(); ++itUndo) {
+            const GlobalKey key{itUndo->beg, itUndo->size};
+            const auto it = state.globalIndex.find(key);
+            if (it != state.globalIndex.end()) {
+                AddElfFlag(state.globals[it->second], flagAddr);
+            } else {
+                RegisteredGlobal restored = *itUndo;
+                restored.hasPlain = false;
+                restored.elfFlags.clear();
+                restored.elfFlags.push_back(flagAddr);
+                state.retainedStringBytes += EntryStringBytes(restored);
+                state.globalIndex.emplace(key, state.globals.size());
+                state.globals.push_back(std::move(restored));
+            }
+        }
         GuestFault_nid_no_patch(funcName);
     }
 }
@@ -525,16 +803,32 @@ inline void RegisterImageGlobals(std::uintptr_t* flag, const char* funcName) {
         GuestFault_nid_no_patch(funcName);
     }
 
+    const auto flagAddr = reinterpret_cast<std::uintptr_t>(flag);
+    bool inserted = false;
+    bool fits = true;
     {
         State& state = GetState();
         std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.registeredImageFlags.size() < kMaxRegisteredGlobals) {
-            state.registeredImageFlags.insert(reinterpret_cast<std::uintptr_t>(flag));
+        if (state.registeredImageFlags.find(flagAddr) == state.registeredImageFlags.end()) {
+            if (state.registeredImageFlags.size() >= kMaxRegisteredGlobals) {
+                fits = false;
+            } else {
+                state.registeredImageFlags.insert(flagAddr);
+                inserted = true;
+            }
         }
+    }
+    if (!fits) {
+        GuestFault_nid_no_patch(funcName);
     }
 
     const std::uintptr_t one = 1;
     if (!GuestCopyOut_nid_no_patch(flag, &one, sizeof(one))) {
+        if (inserted) {
+            State& state = GetState();
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.registeredImageFlags.erase(flagAddr);
+        }
         GuestFault_nid_no_patch(funcName);
     }
 }
@@ -553,14 +847,21 @@ inline void UnregisterImageGlobals(std::uintptr_t* flag, const char* funcName) {
         GuestFault_nid_no_patch(funcName);
     }
 
+    const auto flagAddr = reinterpret_cast<std::uintptr_t>(flag);
+    bool erased = false;
     {
         State& state = GetState();
         std::lock_guard<std::mutex> lock(state.mutex);
-        state.registeredImageFlags.erase(reinterpret_cast<std::uintptr_t>(flag));
+        erased = state.registeredImageFlags.erase(flagAddr) > 0;
     }
 
     const std::uintptr_t zero = 0;
     if (!GuestCopyOut_nid_no_patch(flag, &zero, sizeof(zero))) {
+        if (erased) {
+            State& state = GetState();
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.registeredImageFlags.insert(flagAddr);
+        }
         GuestFault_nid_no_patch(funcName);
     }
 }
@@ -570,35 +871,23 @@ inline void BeforeDynamicInit(const char* moduleName, const char* funcName) {
     std::string moduleNameCopy;
     ReadOptionalGuestString(moduleName, moduleNameCopy, funcName);
 
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    state.dynamicInitStack.push_back(DynamicInitFrame{std::move(moduleNameCopy)});
-    ++threadDynamicInitDepth;
+    auto& stack = ThreadDynamicInitStack();
+    if (stack.size() >= kMaxDynamicInitDepth) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    stack.push_back(DynamicInitFrame{std::move(moduleNameCopy)});
 }
 
 inline void AfterDynamicInit() {
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    if (!state.dynamicInitStack.empty()) {
-        state.dynamicInitStack.pop_back();
-    }
-    if (threadDynamicInitDepth > 0) {
-        --threadDynamicInitDepth;
+    auto& stack = ThreadDynamicInitStack();
+    if (!stack.empty()) {
+        stack.pop_back();
     }
 }
 
 inline void HandleNoReturn() {
     ++threadNoReturnCount;
-    if (threadDynamicInitDepth == 0) return;
-
-    State& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    while (threadDynamicInitDepth > 0) {
-        if (!state.dynamicInitStack.empty()) {
-            state.dynamicInitStack.pop_back();
-        }
-        --threadDynamicInitDepth;
-    }
+    ThreadDynamicInitStack().clear();
 }
 
 inline const char* LocateAddress(

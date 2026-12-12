@@ -1,7 +1,9 @@
 #include "prx/libSceAddressSanitizer/libSceAddressSanitizer.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +13,8 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -449,6 +453,434 @@ void TestInvalidGuestPointers() {
 #endif
 }
 
+struct ProtectedFlagPage {
+    void* base = nullptr;
+    std::size_t size = 4096;
+
+    ProtectedFlagPage() {
+#ifdef _WIN32
+        base = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base != nullptr, "allocate flag test page");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        size = static_cast<std::size_t>(page > 0 ? page : 4096);
+        base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base != MAP_FAILED, "allocate flag test page");
+#endif
+        std::memset(base, 0, size);
+    }
+
+    ~ProtectedFlagPage() {
+        if (base == nullptr) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+
+    void SetReadOnly() {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base, size, PAGE_READONLY, &oldProtect) != 0, "protect flag page read-only");
+#else
+        Require(mprotect(base, size, PROT_READ) == 0, "protect flag page read-only");
+#endif
+    }
+
+    void SetReadWrite() {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base, size, PAGE_READWRITE, &oldProtect) != 0, "protect flag page read-write");
+#else
+        Require(mprotect(base, size, PROT_READ | PROT_WRITE) == 0, "protect flag page read-write");
+#endif
+    }
+
+    std::uintptr_t* FlagPtr() {
+        return static_cast<std::uintptr_t*>(base);
+    }
+};
+
+ProtectedFlagPage* g_hookFlagPage = nullptr;
+std::uintptr_t g_hookTargetAddr = 0;
+std::atomic<int> g_hookTriggers{0};
+
+void FailFlagWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (g_hookFlagPage != nullptr && address == g_hookTargetAddr && bytes == sizeof(std::uintptr_t)) {
+        g_hookTriggers.fetch_add(1, std::memory_order_relaxed);
+        g_hookFlagPage->SetReadOnly();
+    }
+}
+
+void TestOverlappingPlainAndElfOwnership() {
+    alignas(16) std::array<std::uint8_t, 64> storage{};
+    TestAsanGlobal plainDesc{
+        reinterpret_cast<std::uintptr_t>(storage.data()),
+        32,
+        64,
+        "g_shared_plain",
+        "mod_plain.prx",
+        0,
+        nullptr,
+        0};
+    TestAsanGlobal elfDesc{
+        reinterpret_cast<std::uintptr_t>(storage.data()),
+        32,
+        64,
+        "g_shared_elf",
+        "mod_elf.prx",
+        0,
+        nullptr,
+        0};
+
+    __asan_register_globals(&plainDesc, 1);
+    std::uintptr_t elfFlag = 0;
+    __asan_register_elf_globals(&elfFlag, &elfDesc, &elfDesc + 1);
+    Require(elfFlag == 1, "overlapping elf registration sets flag");
+
+    __asan_unregister_elf_globals(&elfFlag, &elfDesc, &elfDesc + 1);
+    Require(elfFlag == 0, "overlapping elf unregistration clears flag");
+    Require(
+        std::strcmp(__asan_locate_address(storage.data() + 4, nullptr, 0, nullptr, nullptr), "global") == 0,
+        "plain registration must survive elf unregistration");
+
+    __asan_register_elf_globals(&elfFlag, &elfDesc, &elfDesc + 1);
+    Require(elfFlag == 1, "re-registering elf sets flag");
+    __asan_unregister_globals(&plainDesc, 1);
+    Require(
+        std::strcmp(__asan_locate_address(storage.data() + 4, nullptr, 0, nullptr, nullptr), "global") == 0,
+        "elf registration must survive plain unregistration");
+
+    __asan_unregister_elf_globals(&elfFlag, &elfDesc, &elfDesc + 1);
+    Require(elfFlag == 0, "final elf unregistration clears flag");
+    Require(
+        std::strcmp(__asan_locate_address(storage.data() + 4, nullptr, 0, nullptr, nullptr), "unknown") == 0,
+        "entry removed once both plain and elf unregister");
+}
+
+void TestElfRangeAlignmentAndEmptyRange() {
+    alignas(16) std::array<std::uint8_t, 64> storage{};
+    TestAsanGlobal validGlobal{
+        reinterpret_cast<std::uintptr_t>(storage.data()),
+        16,
+        32,
+        "g_align",
+        "mod_align.prx",
+        0,
+        nullptr,
+        0};
+    auto* startBytes = reinterpret_cast<char*>(&validGlobal);
+    auto* misalignedStop = startBytes + sizeof(TestAsanGlobal) - 1;
+    auto* partialSmallStop = startBytes + 1;
+
+    std::uintptr_t regFlag = 0;
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_register_elf_globals(&regFlag, startBytes, misalignedStop); },
+        "__asan_register_elf_globals",
+        "misaligned nonempty register_elf_globals range faults");
+    Require(regFlag == 0, "misaligned register_elf_globals must not mutate flag");
+
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_register_elf_globals(&regFlag, startBytes, partialSmallStop); },
+        "__asan_register_elf_globals",
+        "sub-descriptor nonempty register_elf_globals range faults");
+    Require(regFlag == 0, "sub-descriptor register_elf_globals must not mutate flag");
+
+    auto* unmappedFlag = reinterpret_cast<std::uintptr_t*>(std::uintptr_t{0x10});
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_register_elf_globals(unmappedFlag, startBytes, misalignedStop); },
+        "__asan_register_elf_globals",
+        "misaligned range faults before reading flag");
+
+    std::uintptr_t unregFlag = 1;
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_unregister_elf_globals(&unregFlag, startBytes, misalignedStop); },
+        "__asan_unregister_elf_globals",
+        "misaligned nonempty unregister_elf_globals range faults");
+    Require(unregFlag == 1, "misaligned unregister_elf_globals must not mutate flag");
+
+    std::uintptr_t emptyFlag = 0;
+    __asan_register_elf_globals(&emptyFlag, &validGlobal, &validGlobal);
+    Require(emptyFlag == 1, "empty register_elf_globals range sets flag");
+    __asan_unregister_elf_globals(&emptyFlag, &validGlobal, &validGlobal);
+    Require(emptyFlag == 0, "empty unregister_elf_globals range clears flag");
+}
+
+void TestCopyOutFailureRollback() {
+    alignas(16) std::array<std::uint8_t, 64> storage{};
+    TestAsanGlobal desc{
+        reinterpret_cast<std::uintptr_t>(storage.data()),
+        24,
+        64,
+        "g_rollback",
+        "mod_rollback.prx",
+        0,
+        nullptr,
+        0};
+
+    ProtectedFlagPage flagPage;
+    std::uintptr_t* flag = flagPage.FlagPtr();
+    *flag = 0;
+
+    g_hookFlagPage = &flagPage;
+    g_hookTargetAddr = reinterpret_cast<std::uintptr_t>(flag);
+    g_hookTriggers.store(0, std::memory_order_relaxed);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&FailFlagWriteHook);
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_register_elf_globals(flag, &desc, &desc + 1); },
+        "__asan_register_elf_globals",
+        "copy-out failure during register_elf_globals must fault");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_hookTriggers.load(std::memory_order_relaxed) == 1, "host write hook must fire on register_elf_globals");
+    Require(*flag == 0, "failed register_elf_globals flag must stay 0");
+    Require(
+        std::strcmp(__asan_locate_address(storage.data() + 4, nullptr, 0, nullptr, nullptr), "unknown") == 0,
+        "failed register_elf_globals must roll back global table");
+
+    flagPage.SetReadWrite();
+    __asan_register_elf_globals(flag, &desc, &desc + 1);
+    Require(*flag == 1, "retry register_elf_globals succeeds");
+    Require(
+        std::strcmp(__asan_locate_address(storage.data() + 4, nullptr, 0, nullptr, nullptr), "global") == 0,
+        "registered global visible after retry");
+
+    g_hookTriggers.store(0, std::memory_order_relaxed);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&FailFlagWriteHook);
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_unregister_elf_globals(flag, &desc, &desc + 1); },
+        "__asan_unregister_elf_globals",
+        "copy-out failure during unregister_elf_globals must fault");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_hookTriggers.load(std::memory_order_relaxed) == 1, "host write hook must fire on unregister_elf_globals");
+    Require(*flag == 1, "failed unregister_elf_globals flag must stay 1");
+    Require(
+        std::strcmp(__asan_locate_address(storage.data() + 4, nullptr, 0, nullptr, nullptr), "global") == 0,
+        "failed unregister_elf_globals must roll back global table");
+
+    flagPage.SetReadWrite();
+    __asan_unregister_elf_globals(flag, &desc, &desc + 1);
+    Require(*flag == 0, "retry unregister_elf_globals clears flag");
+    Require(
+        std::strcmp(__asan_locate_address(storage.data() + 4, nullptr, 0, nullptr, nullptr), "unknown") == 0,
+        "global removed after clean unregister");
+
+    *flag = 0;
+    g_hookTriggers.store(0, std::memory_order_relaxed);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&FailFlagWriteHook);
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_register_image_globals(flag); },
+        "__asan_register_image_globals",
+        "copy-out failure during register_image_globals must fault");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_hookTriggers.load(std::memory_order_relaxed) == 1, "host write hook must fire on register_image_globals");
+    Require(*flag == 0, "failed register_image_globals flag must stay 0");
+
+    flagPage.SetReadWrite();
+    __asan_register_image_globals(flag);
+    Require(*flag == 1, "retry register_image_globals succeeds");
+
+    g_hookTriggers.store(0, std::memory_order_relaxed);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&FailFlagWriteHook);
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_unregister_image_globals(flag); },
+        "__asan_unregister_image_globals",
+        "copy-out failure during unregister_image_globals must fault");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_hookTriggers.load(std::memory_order_relaxed) == 1, "host write hook must fire on unregister_image_globals");
+    Require(*flag == 1, "failed unregister_image_globals flag must stay 1");
+
+    flagPage.SetReadWrite();
+    __asan_unregister_image_globals(flag);
+    Require(*flag == 0, "retry unregister_image_globals clears flag");
+    g_hookFlagPage = nullptr;
+    g_hookTargetAddr = 0;
+}
+
+void TestRetainedStringBudgetAndTableCapacity() {
+    const std::string longName(3900, 'A');
+    const std::string longMod(3900, 'B');
+    std::vector<TestAsanGlobal> hugeStrings(1200);
+    for (std::size_t i = 0; i < hugeStrings.size(); ++i) {
+        hugeStrings[i] = TestAsanGlobal{
+            0x20000000ULL + i * 64ULL,
+            16,
+            32,
+            longName.c_str(),
+            longMod.c_str(),
+            0,
+            nullptr,
+            0};
+    }
+
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_register_globals(hugeStrings.data(), hugeStrings.size()); },
+        "__asan_register_globals",
+        "oversized retained string budget must fault");
+    Require(
+        std::strcmp(__asan_locate_address(reinterpret_cast<void*>(0x20000000ULL), nullptr, 0, nullptr, nullptr), "unknown") == 0,
+        "oversized string batch must not insert entries");
+
+    std::uintptr_t hugeElfFlag = 0;
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_register_elf_globals(&hugeElfFlag, hugeStrings.data(), hugeStrings.data() + hugeStrings.size()); },
+        "__asan_register_elf_globals",
+        "oversized elf string budget must fault");
+    Require(hugeElfFlag == 0, "oversized elf string batch must not set flag");
+
+    constexpr std::size_t kBatchSize = 65536;
+    std::vector<TestAsanGlobal> batch1(kBatchSize);
+    std::vector<TestAsanGlobal> batch2(kBatchSize);
+    for (std::size_t i = 0; i < kBatchSize; ++i) {
+        batch1[i] = TestAsanGlobal{0x30000000ULL + i * 16ULL, 8, 16, "g", "m", 0, nullptr, 0};
+        batch2[i] = TestAsanGlobal{0x40000000ULL + i * 16ULL, 8, 16, "g", "m", 0, nullptr, 0};
+    }
+
+    __asan_register_globals(batch1.data(), batch1.size());
+    __asan_register_globals(batch2.data(), batch2.size());
+
+    TestAsanGlobal replacement = batch1[0];
+    replacement.name = "g_replaced";
+    __asan_register_globals(&replacement, 1);
+    std::array<char, 32> nameBuf{};
+    Require(
+        std::strcmp(__asan_locate_address(reinterpret_cast<void*>(batch1[0].beg), nameBuf.data(), nameBuf.size(), nullptr, nullptr), "global") == 0 &&
+            std::strcmp(nameBuf.data(), "g_replaced") == 0,
+        "replacement must succeed at full capacity");
+
+    TestAsanGlobal overflowGlobal{0x50000000ULL, 8, 16, "g_overflow", "m", 0, nullptr, 0};
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_register_globals(&overflowGlobal, 1); },
+        "__asan_register_globals",
+        "new entry at full capacity must fault");
+
+    std::uintptr_t overflowElfFlag = 0;
+    RequireGuestFaultKeepingErrno(
+        [&] { __asan_register_elf_globals(&overflowElfFlag, &overflowGlobal, &overflowGlobal + 1); },
+        "__asan_register_elf_globals",
+        "new elf entry at full capacity must fault");
+    Require(overflowElfFlag == 0, "elf registration at capacity must not set flag");
+
+    __asan_unregister_globals(&batch1[0], 1);
+    __asan_register_elf_globals(&overflowElfFlag, &overflowGlobal, &overflowGlobal + 1);
+    Require(overflowElfFlag == 1, "elf registration retry succeeds after freeing one slot");
+    Require(
+        std::strcmp(__asan_locate_address(reinterpret_cast<void*>(overflowGlobal.beg), nullptr, 0, nullptr, nullptr), "global") == 0,
+        "retried elf global is registered");
+
+    __asan_unregister_elf_globals(&overflowElfFlag, &overflowGlobal, &overflowGlobal + 1);
+    __asan_unregister_globals(batch1.data(), batch1.size());
+    __asan_unregister_globals(batch2.data(), batch2.size());
+}
+
+void TestThreadLocalDynamicInitIsolation() {
+    alignas(16) std::array<std::uint8_t, 64> storage{};
+    TestAsanGlobal dynGlobal{
+        reinterpret_cast<std::uintptr_t>(storage.data()),
+        32,
+        64,
+        "g_dyn",
+        "owner_mod.prx",
+        1,
+        nullptr,
+        0};
+    __asan_register_globals(&dynGlobal, 1);
+
+    __asan_before_dynamic_init("outer_caller.prx");
+    __asan_before_dynamic_init("inner_caller.prx");
+
+    std::thread worker([] {
+        __asan_before_dynamic_init("worker_mod.prx");
+        __asan_after_dynamic_init();
+        __asan_before_dynamic_init("worker_mod_2.prx");
+        __asan_handle_no_return();
+    });
+    worker.join();
+
+    __asan_report_exp_load4_noabort(reinterpret_cast<std::uintptr_t>(storage.data() + 4), 101);
+    VerifyReportState(reinterpret_cast<std::uintptr_t>(storage.data() + 4), 0, 4, 101, "initialization-order-fiasco");
+
+    __asan_after_dynamic_init();
+    __asan_report_exp_load4_noabort(reinterpret_cast<std::uintptr_t>(storage.data() + 4), 102);
+    VerifyReportState(reinterpret_cast<std::uintptr_t>(storage.data() + 4), 0, 4, 102, "initialization-order-fiasco");
+
+    __asan_after_dynamic_init();
+    __asan_report_exp_load4_noabort(reinterpret_cast<std::uintptr_t>(storage.data() + 4), 103);
+    VerifyReportState(reinterpret_cast<std::uintptr_t>(storage.data() + 4), 0, 4, 103, "global-buffer-overflow");
+
+    __asan_unregister_globals(&dynGlobal, 1);
+}
+
+struct NestedCallbackState {
+    std::atomic<int> depth{0};
+    void* outerBeforeAddr = nullptr;
+    void* outerAfterAddr = nullptr;
+    std::size_t outerBeforeSize = 0;
+    std::size_t outerAfterSize = 0;
+    int outerBeforeType = -1;
+    int outerAfterType = -1;
+    std::string outerBeforeReport;
+    std::string outerAfterReport;
+    void* innerAddr = nullptr;
+    std::size_t innerSize = 0;
+    int innerType = -1;
+};
+
+NestedCallbackState g_nestedCallbackState;
+
+void APS5_VABI NestedAndConcurrentCallback(const char* report) {
+    const int currentDepth = g_nestedCallbackState.depth.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (currentDepth == 1) {
+        g_nestedCallbackState.outerBeforeAddr = __asan_get_report_address();
+        g_nestedCallbackState.outerBeforeSize = __asan_get_report_access_size();
+        g_nestedCallbackState.outerBeforeType = __asan_get_report_access_type();
+        g_nestedCallbackState.outerBeforeReport = report != nullptr ? report : "";
+
+        __asan_report_exp_store8_noabort(0x77770008, 202);
+
+        std::thread concurrentReporter([] {
+            __asan_report_exp_store16_noabort(0x88880010, 203);
+        });
+        concurrentReporter.join();
+
+        g_nestedCallbackState.outerAfterAddr = __asan_get_report_address();
+        g_nestedCallbackState.outerAfterSize = __asan_get_report_access_size();
+        g_nestedCallbackState.outerAfterType = __asan_get_report_access_type();
+        const char* afterReport = __asan_current_error_report();
+        g_nestedCallbackState.outerAfterReport = afterReport != nullptr ? afterReport : "";
+    } else if (currentDepth == 2) {
+        g_nestedCallbackState.innerAddr = __asan_get_report_address();
+        g_nestedCallbackState.innerSize = __asan_get_report_access_size();
+        g_nestedCallbackState.innerType = __asan_get_report_access_type();
+    }
+}
+
+void TestCallbackSnapshotIsolation() {
+    g_nestedCallbackState.depth.store(0, std::memory_order_relaxed);
+    g_nestedCallbackState.outerBeforeAddr = nullptr;
+    g_nestedCallbackState.outerAfterAddr = nullptr;
+    g_nestedCallbackState.outerBeforeSize = 0;
+    g_nestedCallbackState.outerAfterSize = 0;
+    g_nestedCallbackState.outerBeforeType = -1;
+    g_nestedCallbackState.outerAfterType = -1;
+    g_nestedCallbackState.outerBeforeReport.clear();
+    g_nestedCallbackState.outerAfterReport.clear();
+    g_nestedCallbackState.innerAddr = nullptr;
+    g_nestedCallbackState.innerSize = 0;
+    g_nestedCallbackState.innerType = -1;
+    __asan_set_error_report_callback(&NestedAndConcurrentCallback);
+    __asan_report_exp_load2_noabort(0x66660002, 201);
+    __asan_set_error_report_callback(nullptr);
+
+    Require(g_nestedCallbackState.outerBeforeAddr == reinterpret_cast<void*>(0x66660002), "outer callback before addr");
+    Require(g_nestedCallbackState.outerBeforeSize == 2 && g_nestedCallbackState.outerBeforeType == 0, "outer callback before meta");
+    Require(g_nestedCallbackState.innerAddr == reinterpret_cast<void*>(0x77770008), "inner callback addr");
+    Require(g_nestedCallbackState.innerSize == 8 && g_nestedCallbackState.innerType == 1, "inner callback meta");
+    Require(g_nestedCallbackState.outerAfterAddr == reinterpret_cast<void*>(0x66660002), "outer callback after addr must stay isolated");
+    Require(g_nestedCallbackState.outerAfterSize == 2 && g_nestedCallbackState.outerAfterType == 0, "outer callback after meta must stay isolated");
+    Require(g_nestedCallbackState.outerAfterReport == g_nestedCallbackState.outerBeforeReport, "outer callback report text must stay isolated");
+}
+
 }
 
 int main() {
@@ -457,5 +889,11 @@ int main() {
     TestAbortingExpReports();
     TestGlobalsDynamicInitAndDescribe();
     TestInvalidGuestPointers();
+    TestOverlappingPlainAndElfOwnership();
+    TestElfRangeAlignmentAndEmptyRange();
+    TestCopyOutFailureRollback();
+    TestRetainedStringBudgetAndTableCapacity();
+    TestThreadLocalDynamicInitIsolation();
+    TestCallbackSnapshotIsolation();
     return 0;
 }
