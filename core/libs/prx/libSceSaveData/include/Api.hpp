@@ -34,7 +34,7 @@ int APS5_VABI sceSaveDataDeleteBackupData(const SaveDataDelete* del);
 int APS5_VABI sceSaveDataDeleteCloudData(void);
 int APS5_VABI sceSaveDataDeleteProspero(void);
 int APS5_VABI sceSaveDataDeleteTitle(const SceSaveDataTitleId* titleId);
-int APS5_VABI sceSaveDataDeleteUser(std::int32_t userId);
+int APS5_VABI sceSaveDataDeleteUser(void);
 int APS5_VABI sceSaveDataDirNameSearchInternal(const SaveDataDirNameSearchCond* cond, SaveDataDirNameSearchResult* result);
 int APS5_VABI sceSaveDataDownload(void);
 int APS5_VABI sceSaveDataGetAllSize(std::int32_t reserved, std::uint64_t* size);

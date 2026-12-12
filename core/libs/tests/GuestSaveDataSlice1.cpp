@@ -20,7 +20,6 @@ constexpr int SaveDataErrorNotInitialized = -2137063423;
 constexpr int SaveDataErrorBusy = -2137063421;
 constexpr int SaveDataErrorNotMounted = -2137063420;
 constexpr int SaveDataErrorNotFound = -2137063416;
-constexpr int SaveDataErrorInvalidLoginUser = -2137063407;
 constexpr std::uint32_t MountReadWrite = 2;
 constexpr std::uint32_t MountCreate = 4;
 constexpr std::uint32_t MountCreate2 = 32;
@@ -73,7 +72,6 @@ void TestUninitializedErrors() {
     Check(sceSaveDataCheckBackupDataInternal(&check) == SaveDataErrorNotInitialized, "CheckBackupDataInternal before init");
     Check(sceSaveDataRestoreBackupDataForCdlg(&restore) == SaveDataErrorNotInitialized, "RestoreBackupDataForCdlg before init");
     Check(sceSaveDataDeleteBackupData(&del) == SaveDataErrorNotInitialized, "DeleteBackupData before init");
-    Check(sceSaveDataDeleteUser(7) == SaveDataErrorNotInitialized, "DeleteUser before init");
     Check(sceSaveDataDeleteTitle(nullptr) == SaveDataErrorNotInitialized, "DeleteTitle before init");
     Check(sceSaveDataDeleteAllUser() == SaveDataErrorNotInitialized, "DeleteAllUser before init");
 }
@@ -253,18 +251,25 @@ void TestBackupVariantsAndDeleteBackup() {
 
     Check(sceSaveDataDeleteBackupData(&del) == SaveDataOk, "DeleteBackupData removes backup");
     Check(std::filesystem::exists(liveData) && ReadText(liveData) == "v1-payload", "DeleteBackupData keeps live save intact");
+
+    errno = 54;
     Check(sceSaveDataCheckBackupDataLight(&check) == SaveDataErrorNotFound, "CheckBackupDataLight reports NOT_FOUND after DeleteBackupData");
+    Check(errno == 54, "CheckBackupDataLight preserves errno on missing backup");
+    Check(sceSaveDataCheckBackupDataForCdlg(&check) == SaveDataErrorNotFound, "CheckBackupDataForCdlg reports NOT_FOUND after DeleteBackupData");
+    Check(errno == 54, "CheckBackupDataForCdlg preserves errno on missing backup");
+    Check(sceSaveDataCheckBackupDataInternal(&check) == SaveDataErrorNotFound, "CheckBackupDataInternal reports NOT_FOUND after DeleteBackupData");
+    Check(errno == 54, "CheckBackupDataInternal preserves errno on missing backup");
+    Check(sceSaveDataRestoreBackupDataForCdlg(&restore) == SaveDataErrorNotFound, "RestoreBackupDataForCdlg reports NOT_FOUND after DeleteBackupData");
+    Check(errno == 54, "RestoreBackupDataForCdlg preserves errno on missing backup");
     Check(sceSaveDataDeleteBackupData(&del) == SaveDataErrorNotFound, "DeleteBackupData second call is NOT_FOUND");
+    Check(errno == 54, "DeleteBackupData preserves errno on missing backup");
 }
 
-void TestDeleteUserTitleAndAllUser() {
+void TestDeleteTitleAndAllUser() {
     Check(sceSaveDataSetupSaveDataMemory(7, 0x1000, nullptr) == SaveDataOk, "setup memory for user 7");
     Check(sceSaveDataSetupSaveDataMemory(8, 0x1000, nullptr) == SaveDataOk, "setup memory for user 8");
     Check(std::filesystem::exists("_sd_mem/u7/slot0.bin"), "user 7 memory file exists");
     Check(std::filesystem::exists("_sd_mem/u8/slot0.bin"), "user 8 memory file exists");
-
-    Check(sceSaveDataDeleteUser(0) == SaveDataErrorInvalidLoginUser, "DeleteUser(0) is INVALID_LOGIN_USER");
-    Check(sceSaveDataDeleteUser(-1) == SaveDataErrorInvalidLoginUser, "DeleteUser(-1) is INVALID_LOGIN_USER");
 
     SceSaveDataDirName dir{};
     std::strcpy(dir.data, "busy-delete");
@@ -274,15 +279,9 @@ void TestDeleteUserTitleAndAllUser() {
     mount.mount_mode = MountReadWrite | MountCreate2;
     SaveDataMountResult mounted{};
     Check(sceSaveDataMountInternal(&mount, &mounted) == SaveDataOk, "mount save for user 7");
-    Check(sceSaveDataDeleteUser(7) == SaveDataErrorBusy, "DeleteUser(7) while mounted is BUSY");
     Check(sceSaveDataDeleteAllUser() == SaveDataErrorBusy, "DeleteAllUser while mounted is BUSY");
     Check(sceSaveDataDeleteTitle(nullptr) == SaveDataErrorBusy, "DeleteTitle while mounted is BUSY");
     Check(sceSaveDataUmountSys(&mounted.mount_point) == SaveDataOk, "unmount save for user 7");
-
-    Check(sceSaveDataDeleteUser(7) == SaveDataOk, "DeleteUser(7) succeeds");
-    Check(!std::filesystem::exists("_sd_mem/u7"), "DeleteUser(7) removes user 7 memory");
-    Check(std::filesystem::exists("_sd_mem/u8/slot0.bin"), "DeleteUser(7) leaves user 8 memory intact");
-    Check(sceSaveDataDeleteUser(7) == SaveDataOk, "DeleteUser(7) on absent user memory succeeds");
 
     errno = 61;
     Check(sceSaveDataDeleteTitle(reinterpret_cast<const SceSaveDataTitleId*>(0x10)) == SaveDataErrorParameter, "DeleteTitle unmapped titleId");
@@ -317,7 +316,7 @@ int main() {
     Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "re-initialize for functional suite");
     TestMountInternalSysPrepareAndSearch();
     TestBackupVariantsAndDeleteBackup();
-    TestDeleteUserTitleAndAllUser();
+    TestDeleteTitleAndAllUser();
     Check(sceSaveDataTerminate() == SaveDataOk, "terminate after functional suite");
     TestUninitializedErrors();
 
