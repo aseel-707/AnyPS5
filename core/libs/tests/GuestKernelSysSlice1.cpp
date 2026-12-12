@@ -95,7 +95,14 @@ void CheckMemoryExports() {
     Require(sceKernelInternalMapNamedDirectMemory(&dmAddr2, dmemSize, GuestProtReadWrite, 0, phys2, dmemSize, "slice1_dmem") == 0,
             "sceKernelInternalMapNamedDirectMemory failed");
     Require(dmAddr2 != nullptr, "sceKernelInternalMapNamedDirectMemory returned null");
+    Require(sceKernelInternalMapNamedDirectMemory(reinterpret_cast<void**>(0x10), dmemSize, GuestProtReadWrite, 0, phys2, dmemSize, "slice1_dmem_bad") == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelInternalMapNamedDirectMemory bad pointer did not return EFAULT");
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(dmAddr2), dmemSize) == 0, "sceKernelMunmap dmAddr2 failed");
+
+    void* dmAddr2NullName = nullptr;
+    Require(sceKernelInternalMapNamedDirectMemory(&dmAddr2NullName, dmemSize, GuestProtReadWrite, 0, phys2, dmemSize, nullptr) == SCE_KERNEL_ERROR_EFAULT && dmAddr2NullName != nullptr,
+            "sceKernelInternalMapNamedDirectMemory null name did not preserve post-map EFAULT");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(dmAddr2NullName), dmemSize) == 0, "sceKernelMunmap dmAddr2NullName failed");
 
     Require(sceKernelReleaseDirectMemory(phys1, dmemSize) == 0, "release phys1 failed");
     Require(sceKernelReleaseDirectMemory(phys2, dmemSize) == 0, "release phys2 failed");
@@ -118,7 +125,19 @@ void CheckMemoryExports() {
     void* fmem4 = nullptr;
     Require(sceKernelMapNamedSystemFlexibleMemory2(&fmem4, PageSize, GuestProtReadWrite, 0, "slice1_sys_fmem") == 0 && fmem4 != nullptr,
             "sceKernelMapNamedSystemFlexibleMemory2 failed");
+    Require(sceKernelMapNamedSystemFlexibleMemory2(reinterpret_cast<void**>(0x10), PageSize, GuestProtReadWrite, 0, "x") == SCE_KERNEL_ERROR_EFAULT,
+            "sceKernelMapNamedSystemFlexibleMemory2 bad pointer did not return EFAULT");
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(fmem4), PageSize) == 0, "unmap fmem4 failed");
+
+    void* fmem4NullName = nullptr;
+    Require(sceKernelMapNamedSystemFlexibleMemory2(&fmem4NullName, PageSize, GuestProtReadWrite, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT && fmem4NullName != nullptr,
+            "sceKernelMapNamedSystemFlexibleMemory2 null name did not preserve post-map EFAULT");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(fmem4NullName), PageSize) == 0, "unmap fmem4NullName failed");
+
+    void* fmem4LongName = nullptr;
+    Require(sceKernelMapNamedSystemFlexibleMemory2(&fmem4LongName, PageSize, GuestProtReadWrite, 0, "01234567890123456789012345678901") == SCE_KERNEL_ERROR_ENAMETOOLONG && fmem4LongName != nullptr,
+            "sceKernelMapNamedSystemFlexibleMemory2 overlong name did not preserve post-map ENAMETOOLONG");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(fmem4LongName), PageSize) == 0, "unmap fmem4LongName failed");
 
     std::uint64_t resident = 0;
     std::uint64_t mappedBytes = 0;
