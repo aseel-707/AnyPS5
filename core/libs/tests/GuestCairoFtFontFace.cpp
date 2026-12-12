@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -23,11 +24,11 @@ void Require(bool condition, const char* message) {
 }
 
 template <class Callback>
-bool Throws(Callback&& callback) {
+bool Faults(Callback&& callback) {
     try {
         callback();
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
     return false;
 }
@@ -184,7 +185,7 @@ int main() {
     const auto name = "anyps5-cairo-ft-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const std::string file = name + ".ttf";
     { std::ofstream output(std::filesystem::current_path() / file, std::ios::binary); output << "font"; }
-    Require(Throws([] { cairo_ft_font_face_create_for_pattern(nullptr); }), "null pattern throws");
+    Require(Faults([] { cairo_ft_font_face_create_for_pattern(nullptr); }), "null pattern faults");
     CheckUnresolvedPattern();
     CheckMissingFile(name + "-missing.ttf");
     CheckReadableFile(file);
