@@ -36,6 +36,7 @@ std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result, std::
 std::int32_t APS5_VABI uloc_forLanguageTag(const char* langtag, char* localeID, std::int32_t capacity, std::int32_t* parsedLength, std::int32_t* status);
 std::int32_t APS5_VABI uloc_getBaseName(const char* locale, char* result, std::int32_t capacity, std::int32_t* status);
 std::int32_t APS5_VABI uloc_getCharacterOrientation(const char* localeId, std::int32_t* status);
+std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId, std::int32_t* status);
 std::int32_t APS5_VABI uloc_getCountry(const char* locale, char* result, std::int32_t capacity, std::int32_t* status);
 const char* APS5_VABI uloc_getDefault();
 const char* APS5_VABI uloc_getISO3Country(const char* locale);
