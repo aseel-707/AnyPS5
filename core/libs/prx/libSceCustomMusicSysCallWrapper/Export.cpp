@@ -6,11 +6,30 @@
 #include "prx/libSceNet/libSceNet.hpp"
 #include "prx/libSceNetCtl/libSceNetCtl.hpp"
 #include "prx/libkernel/libkernel.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cstdlib>
+
+namespace {
+
+struct ErrnoGuard {
+    int saved = errno;
+    ErrnoGuard() = default;
+    ErrnoGuard(const ErrnoGuard&) = delete;
+    ErrnoGuard& operator=(const ErrnoGuard&) = delete;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+bool MutexSlotReadable(const PthreadMutex* mutex) {
+    const ErrnoGuard guard;
+    return GuestReadable_nid_no_patch(mutex, sizeof(PthreadMutex));
+}
+
+}
 
 extern "C" {
 
@@ -308,14 +327,23 @@ int APS5_VABI sceCustomMusicPthreadMutexLock(PthreadMutex* mutex) {
 }
 
 int APS5_VABI sceCustomMusicPthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec) {
+    if (mutex && !MutexSlotReadable(mutex)) {
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     return scePthreadMutexTimedlock(mutex, usec);
 }
 
 int APS5_VABI sceCustomMusicPthreadMutexTrylock(PthreadMutex* mutex) {
+    if (mutex && !MutexSlotReadable(mutex)) {
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     return scePthreadMutexTrylock(mutex);
 }
 
 int APS5_VABI sceCustomMusicPthreadMutexUnlock(PthreadMutex* mutex) {
+    if (mutex && !MutexSlotReadable(mutex)) {
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     return scePthreadMutexUnlock(mutex);
 }
 

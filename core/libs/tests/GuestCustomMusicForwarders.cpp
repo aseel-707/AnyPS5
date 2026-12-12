@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
 #include <array>
 #include <cstdint>
@@ -405,6 +406,9 @@ int main() {
         RequireSameOutcome(sceCustomMusicPthreadMutexTrylock, scePthreadMutexTrylock, __LINE__, static_cast<PthreadMutex*>(nullptr));
         RequireSameOutcome(sceCustomMusicPthreadMutexTimedlock, scePthreadMutexTimedlock, __LINE__, static_cast<PthreadMutex*>(nullptr), 0u);
         RequireSameOutcome(sceCustomMusicPthreadMutexUnlock, scePthreadMutexUnlock, __LINE__, static_cast<PthreadMutex*>(nullptr));
+        Require(sceCustomMusicPthreadMutexTrylock(badPage.as<PthreadMutex>()) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(sceCustomMusicPthreadMutexTimedlock(badPage.as<PthreadMutex>(), 0u) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(sceCustomMusicPthreadMutexUnlock(badPage.as<PthreadMutex>()) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
     }
     {
         PthreadSem sem = nullptr;
