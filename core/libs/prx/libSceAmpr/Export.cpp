@@ -377,8 +377,6 @@ static int RecordWriteAddressFromCounterPair(Apr::CommandBufferObject* buffer, v
 }
 
 static_assert(sizeof(AmmUsageStatsData) == 0x18);
-static constexpr std::uint16_t AmmPageTablePoolEntries = 512;
-static constexpr std::uint32_t AmmRingIdleFlags = 0x7;
 
 extern "C" {
 
@@ -489,10 +487,10 @@ int APS5_VABI sceAmprAprCommandBufferReadFile(Apr::CommandBufferObject* buffer, 
         return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(buffer) + member);
     };
     const auto load = [&](auto& value, std::size_t member) {
-        if (!GuestCopyIn_nid_no_patch(&value, field(member), sizeof(value))) NotImplemented_nid_no_patch(function);
+        if (!GuestCopyIn_nid_no_patch(&value, field(member), sizeof(value))) GuestFault_nid_no_patch(function);
     };
     const auto store = [&](const auto& value, std::size_t member) {
-        if (!GuestCopyOut_nid_no_patch(field(member), &value, sizeof(value))) NotImplemented_nid_no_patch(function);
+        if (!GuestCopyOut_nid_no_patch(field(member), &value, sizeof(value))) GuestFault_nid_no_patch(function);
     };
     std::uintptr_t base;
     load(base, offsetof(Apr::CommandBufferObject, base));
@@ -523,7 +521,7 @@ int APS5_VABI sceAmprAprCommandBufferReadFile(Apr::CommandBufferObject* buffer, 
         (static_cast<std::uint32_t>(offset) & 0xfffc0000u) | static_cast<std::uint32_t>(address >> 32u),
         static_cast<std::uint32_t>(offset >> 32u)
     };
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + current), command.data(), bytes)) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + current), command.data(), bytes)) GuestFault_nid_no_patch(function);
     load(count, offsetof(Apr::CommandBufferObject, numCommands));
     store(count + 1u, offsetof(Apr::CommandBufferObject, numCommands));
     store(current + bytes, offsetof(Apr::CommandBufferObject, offset));
@@ -1083,8 +1081,8 @@ int APS5_VABI sceAmprAmmGetVirtualAddressRanges(std::uint64_t* start, std::uint6
 }
 
 int APS5_VABI sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(int threshold) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    const ErrnoGuard guard;
+    return AmmSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(threshold);
 }
 
 int APS5_VABI sceAmprAmmSubmitCommandBuffer(void* base, std::uint32_t offset, std::uint32_t priority) {
@@ -1116,16 +1114,6 @@ int APS5_VABI sceAmprAmmSubmitCommandBuffer3(void* base, std::uint32_t offset, s
 
 int APS5_VABI sceAmprAmmWaitCommandBufferCompletion(std::uint32_t id) {
     return AmmSubmitted_nid_no_patch(id) ? 0 : SCE_KERNEL_ERROR_ESRCH;
-}
-
-int APS5_VABI _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKcSE__nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 APS5_EXPORT("0hlfW1O4Aa4", sceAmprLocaleconv);
@@ -1200,8 +1188,11 @@ int APS5_VABI sceAmprAmmGetUsageStatsData(AmmUsageStatsData* stats) {
     if (sizeInBytes > sizeof(AmmUsageStatsData)) return SCE_KERNEL_ERROR_EINVAL;
     AmmUsageStatsData out{};
     out.sizeInBytes = sizeInBytes;
-    out.numPageTablePoolEntries = AmmPageTablePoolEntries;
-    out.ringIdleFlags = AmmRingIdleFlags;
+    AmmGetUsageStats_nid_no_patch(
+        &out.numPageTablePoolEntries,
+        &out.allocatedPageTablePoolEntries,
+        &out.highWatermarkAllocatedEntries,
+        &out.ringIdleFlags);
     if (!CopyGuestOutBytes(stats, &out, static_cast<std::size_t>(sizeInBytes))) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
 }

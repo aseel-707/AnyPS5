@@ -262,6 +262,9 @@ void AmmVirtualAddressRanges_nid_no_patch(std::uint64_t* start, std::uint64_t* e
 bool AmmClaimRelease_nid_no_patch(std::int64_t start, std::size_t bytes, bool requireAllocated);
 std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes);
 bool AmmSubmitted_nid_no_patch(std::uint32_t id);
+int AmmSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(int threshold);
+void AmmGetUsageStats_nid_no_patch(std::uint16_t* totalEntries, std::uint16_t* allocatedEntries, std::uint16_t* highWatermark, std::uint32_t* ringIdleFlags);
+void AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(int* threshold, bool* reached, std::uint64_t* notificationCount);
 }
 
 #endif
