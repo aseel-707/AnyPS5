@@ -24,6 +24,7 @@
 namespace {
 
 constexpr int NP_UTIL_INVALID = static_cast<int>(0x80550601);
+constexpr int NP_NOT_INITIALIZED = static_cast<int>(0x80558001);
 constexpr int SENTINEL_ERRNO = 71;
 
 void Require(bool condition, const char* message) {
@@ -296,6 +297,43 @@ void TestTimeAndCalloutFaults(const GuardRegion& region) {
     Require(Faults([&] { sceNpCalloutStartOnCtx64(&ctx, region.ReadOnly<NpCallout>(), 1000, nullptr, nullptr); }), "CalloutStart read-only callout faults");
     Require(Faults([&] { sceNpCalloutStopOnCtx(region.Unmapped<NpCalloutContext>(), nullptr, nullptr); }), "CalloutStop unmapped ctx faults");
     sceNpCalloutTermCtx(&ctx);
+    Require(ctx.initialized == 0, "callout context cleared after termination");
+
+    ctx.initialized = 1;
+    NpCallout staleCallout{};
+    int stalePending = -1;
+    Require(sceNpCalloutStartOnCtx64(&ctx, &staleCallout, 1000, nullptr, nullptr) == NP_NOT_INITIALIZED,
+        "CalloutStart rejects torn-down context with stale initialized flag");
+    Require(sceNpCalloutStopOnCtx(&ctx, &staleCallout, &stalePending) == NP_NOT_INITIALIZED,
+        "CalloutStop rejects torn-down context with stale initialized flag");
+    sceNpCalloutTermCtx(&ctx);
+    Require(ctx.initialized == 0, "CalloutTerm retry clears stale initialized flag without double teardown");
+    Require(sceNpCalloutInitCtx(&ctx, "np-fault-test-reinit", 0x4000, 0, 0) == 0, "callout context reinitializes after retry");
+    sceNpCalloutTermCtx(&ctx);
+
+    NpKernelMemory memA{};
+    void* addrA = nullptr;
+    Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-stale-a", &addrA, &memA) == 0 && addrA != nullptr,
+        "kernel memory A allocates");
+    const NpKernelMemory staleA = memA;
+    Require(sceNpFreeKernelMemory(&memA) == 0 && memA.address == nullptr, "kernel memory A frees");
+
+    NpKernelMemory memB{};
+    void* addrB = nullptr;
+    Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-stale-b", &addrB, &memB) == 0 && addrB != nullptr,
+        "kernel memory B allocates");
+    static_cast<std::uint8_t*>(addrB)[0] = 0x5A;
+
+    memA = staleA;
+    Require(sceNpFreeKernelMemory(&memA) == 0 && memA.address == nullptr,
+        "retrying free on stale kernel memory descriptor clears descriptor without unmapping reused range");
+    Require(static_cast<std::uint8_t*>(addrB)[0] == 0x5A, "kernel memory B remains mapped after stale A retry");
+
+    region.WriteReadOnly(&memB, sizeof(memB));
+    Require(Faults([&] { sceNpFreeKernelMemory(region.ReadOnly<NpKernelMemory>()); }),
+        "freeing read-only kernel memory descriptor faults");
+    Require(static_cast<std::uint8_t*>(addrB)[0] == 0x5A, "kernel memory B remains mapped after read-only free fault");
+    Require(sceNpFreeKernelMemory(&memB) == 0 && memB.address == nullptr, "kernel memory B frees cleanly");
 }
 
 void TestSyncObjectFaults(const GuardRegion& region) {

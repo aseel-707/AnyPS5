@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include "SceTypes.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 #include "prx/libc/include/General.hpp"
@@ -408,6 +410,36 @@ std::uint64_t AlignKernelMemory(std::uint64_t size) {
     return remainder == 0 ? size : size + NP_KERNEL_MEMORY_ALIGNMENT - remainder;
 }
 
+struct LiveKernelMapping {
+    const NpKernelMemory* descriptor = nullptr;
+    std::uint64_t size = 0;
+};
+
+std::mutex g_liveKernelMappingsMutex;
+std::unordered_map<void*, LiveKernelMapping> g_liveKernelMappings;
+
+void TrackLiveKernelMapping(const NpKernelMemory* descriptor, void* address, std::uint64_t size) {
+    if (address == nullptr) return;
+    std::lock_guard lock(g_liveKernelMappingsMutex);
+    g_liveKernelMappings[address] = {descriptor, size};
+}
+
+bool ConsumeLiveKernelMapping(const NpKernelMemory* descriptor, void* address, std::uint64_t size) {
+    if (address == nullptr) return false;
+    std::lock_guard lock(g_liveKernelMappingsMutex);
+    const auto it = g_liveKernelMappings.find(address);
+    if (it == g_liveKernelMappings.end()) return false;
+    if (it->second.descriptor != descriptor || it->second.size != size) return false;
+    g_liveKernelMappings.erase(it);
+    return true;
+}
+
+void UnmapKernelMemory(const NpKernelMemory* descriptor, void* address, std::uint64_t size) {
+    if (ConsumeLiveKernelMapping(descriptor, address, size)) {
+        sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), size);
+    }
+}
+
 int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name, void** mappedAddress = nullptr) {
     RequireGuestWritable(memory, sizeof(*memory), __func__);
     auto local = LoadGuestOrFault<NpKernelMemory>(memory, __func__);
@@ -415,22 +447,19 @@ int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name
     local.reserved = 0;
     const int result = sceKernelMapNamedFlexibleMemory(&local.address, size, NP_KERNEL_MEMORY_PROTECTION, 0, name);
     if (result < 0) return result;
+    TrackLiveKernelMapping(memory, local.address, local.size);
     if (!CopyOut(memory, &local, sizeof(local))) {
-        if (local.address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(local.address), local.size);
+        UnmapKernelMemory(memory, local.address, local.size);
         GuestFault_nid_no_patch(__func__);
     }
     if (mappedAddress != nullptr) *mappedAddress = local.address;
     return result;
 }
 
-void UnmapKernelMemory(void* address, std::uint64_t size) {
-    if (address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), size);
-}
-
 void UnmapKernelMemory(NpKernelMemory* memory) {
     auto local = LoadGuestOrFault<NpKernelMemory>(memory, __func__);
     RequireGuestWritable(memory, sizeof(*memory), __func__);
-    UnmapKernelMemory(local.address, local.size);
+    UnmapKernelMemory(memory, local.address, local.size);
     local.address = nullptr;
     StoreGuestOrFault(memory, &local, sizeof(local), __func__);
 }
@@ -467,7 +496,7 @@ int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
     try {
         result = InitHeap(heapPtr, mapped, alignedSize, name);
     } catch (...) {
-        UnmapKernelMemory(mapped, alignedSize);
+        UnmapKernelMemory(memoryPtr, mapped, alignedSize);
         const NpMemoryHeap empty{};
         CopyOut(heap, &empty, sizeof(empty));
         throw;
@@ -1575,32 +1604,88 @@ static std::uint64_t ClockUsec() {
     return static_cast<std::uint64_t>(usec);
 }
 
+struct CalloutHostState {
+    Pthread thread = nullptr;
+    PthreadMutex mutex = nullptr;
+    PthreadCond cond = nullptr;
+    std::atomic<bool> stopping{false};
+};
+
+std::mutex g_calloutStatesMutex;
+std::unordered_map<const NpCalloutContext*, std::shared_ptr<CalloutHostState>> g_calloutStates;
+
+std::shared_ptr<CalloutHostState> FindCalloutHostState(const NpCalloutContext* context) {
+    std::lock_guard lock(g_calloutStatesMutex);
+    const auto it = g_calloutStates.find(context);
+    return it != g_calloutStates.end() ? it->second : nullptr;
+}
+
+void RegisterCalloutHostState(const NpCalloutContext* context, const std::shared_ptr<CalloutHostState>& state) {
+    std::lock_guard lock(g_calloutStatesMutex);
+    g_calloutStates[context] = state;
+}
+
+std::shared_ptr<CalloutHostState> TakeCalloutHostState(const NpCalloutContext* context) {
+    std::lock_guard lock(g_calloutStatesMutex);
+    const auto it = g_calloutStates.find(context);
+    if (it == g_calloutStates.end()) return nullptr;
+    auto state = std::move(it->second);
+    g_calloutStates.erase(it);
+    return state;
+}
+
+void RemoveCalloutHostState(const NpCalloutContext* context, const std::shared_ptr<CalloutHostState>& state) {
+    std::lock_guard lock(g_calloutStatesMutex);
+    const auto it = g_calloutStates.find(context);
+    if (it != g_calloutStates.end() && it->second == state) g_calloutStates.erase(it);
+}
+
 static thread_local bool calloutContextEnded = false;
 
 static void* APS5_VABI CalloutThread(void* arg) {
+    calloutContextEnded = false;
     auto* context = static_cast<NpCalloutContext*>(arg);
-    sceNpMutexLock(&context->mutex);
+    const auto hostState = FindCalloutHostState(context);
+    if (!hostState) return nullptr;
+    sceNpMutexLock(&hostState->mutex);
 
     for (;;) {
+        if (hostState->stopping.load(std::memory_order_acquire)) break;
         const std::uint64_t now = ClockUsec();
-        NpCallout* head = context->pending;
-        if (head != nullptr && head->deadline <= now) {
-            context->pending = head->next;
-            sceNpMutexUnlock(&context->mutex);
+        NpCallout* head = nullptr;
+        if (!CopyIn(&head, GuestFieldPtr<NpCallout*>(context, offsetof(NpCalloutContext, pending)), sizeof(head))) break;
+        NpCallout headCopy{};
+        bool hasHead = false;
+        if (head != nullptr) {
+            if (!CopyIn(&headCopy, head, sizeof(headCopy))) break;
+            hasHead = true;
+            if (headCopy.deadline <= now) {
+                CopyOut(GuestFieldPtr<NpCallout*>(context, offsetof(NpCalloutContext, pending)), &headCopy.next, sizeof(headCopy.next));
+                sceNpMutexUnlock(&hostState->mutex);
 
-            head->handler(head->arg);
-            if (calloutContextEnded) return nullptr;
-            sceNpMutexLock(&context->mutex);
+                headCopy.handler(headCopy.arg);
+                if (calloutContextEnded || hostState->stopping.load(std::memory_order_acquire)) return nullptr;
+                sceNpMutexLock(&hostState->mutex);
 
-            continue;
+                continue;
+            }
         }
-        if (context->stopping > 0) break;
-        const std::uint64_t wait = head != nullptr ? std::min(head->deadline - now, NP_CALLOUT_MAX_WAIT) : 0;
-        sceNpCondTimedwait(&context->cond, &context->mutex, static_cast<std::uint32_t>(wait));
+        int guestStopping = 0;
+        if (hostState->stopping.load(std::memory_order_acquire) ||
+            (CopyIn(&guestStopping, GuestFieldPtr<int>(context, offsetof(NpCalloutContext, stopping)), sizeof(guestStopping)) &&
+                guestStopping > 0)) {
+            break;
+        }
+        const std::uint64_t wait = hasHead ? std::min(headCopy.deadline - now, NP_CALLOUT_MAX_WAIT) : 0;
+        sceNpCondTimedwait(&hostState->cond, &hostState->mutex, static_cast<std::uint32_t>(wait));
 
-        if (context->stopping > 0) break;
+        if (hostState->stopping.load(std::memory_order_acquire) ||
+            (CopyIn(&guestStopping, GuestFieldPtr<int>(context, offsetof(NpCalloutContext, stopping)), sizeof(guestStopping)) &&
+                guestStopping > 0)) {
+            break;
+        }
     }
-    sceNpMutexUnlock(&context->mutex);
+    sceNpMutexUnlock(&hostState->mutex);
 
     return nullptr;
 }
@@ -1619,35 +1704,51 @@ int APS5_VABI sceNpCalloutInitCtx(NpCalloutContext* context, const char* name, s
     StoreGuestOrFault(GuestFieldPtr<NpCallout*>(context, offsetof(NpCalloutContext, pending)), &pending, sizeof(pending), __func__);
     int result = sceNpMutexInit(mutexPtr, name, 1);
     if (result < 0) return result;
+    PthreadMutex hostMutex = nullptr;
+    if (!CopyIn(&hostMutex, mutexPtr, sizeof(hostMutex))) {
+        sceNpMutexDestroy(mutexPtr);
+        GuestFault_nid_no_patch(__func__);
+    }
     result = sceNpCondInit(condPtr, name, 0);
     if (result >= 0) {
-        result = sceNpCreateThread(threadPtr, CalloutThread, context, priority, stackSize, affinity, name);
+        PthreadCond hostCond = nullptr;
+        if (!CopyIn(&hostCond, condPtr, sizeof(hostCond))) {
+            sceNpCondDestroy(condPtr);
+            if (sceNpMutexDestroy(mutexPtr) != 0) sceNpMutexDestroy(&hostMutex);
+            GuestFault_nid_no_patch(__func__);
+        }
+        auto hostState = std::make_shared<CalloutHostState>();
+        hostState->mutex = hostMutex;
+        hostState->cond = hostCond;
+        RegisterCalloutHostState(context, hostState);
+        Pthread createdThread = nullptr;
+        result = sceNpCreateThread(&createdThread, CalloutThread, context, priority, stackSize, affinity, name);
         if (result >= 0) {
-            Pthread thread = nullptr;
-            CopyIn(&thread, threadPtr, sizeof(thread));
+            hostState->thread = createdThread;
             try {
+                StoreGuestOrFault(threadPtr, &createdThread, sizeof(createdThread), __func__);
                 const int initialized = 1;
                 StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
             } catch (...) {
-                const int stop = 1;
-                bool signaled = false;
-                if (sceNpMutexLock(mutexPtr) == 0) {
-                    MutexUnlockGuard unlock(mutexPtr);
-                    signaled = CopyOut(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, stopping)), &stop, sizeof(stop));
-                    if (signaled) sceNpCondSignal(condPtr);
+                hostState->stopping.store(true, std::memory_order_release);
+                if (sceNpMutexLock(&hostState->mutex) == 0) {
+                    MutexUnlockGuard unlock(&hostState->mutex);
+                    const int stop = 1;
+                    CopyOut(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, stopping)), &stop, sizeof(stop));
+                    sceNpCondSignal(&hostState->cond);
                 }
-                if (signaled && thread != nullptr) {
-                    sceNpJoinThread(thread, nullptr);
-                    sceNpCondDestroy(condPtr);
-                    sceNpMutexDestroy(mutexPtr);
-                }
+                if (hostState->thread != nullptr) sceNpJoinThread(hostState->thread, nullptr);
+                if (sceNpCondDestroy(condPtr) != 0) sceNpCondDestroy(&hostState->cond);
+                if (sceNpMutexDestroy(mutexPtr) != 0) sceNpMutexDestroy(&hostState->mutex);
+                RemoveCalloutHostState(context, hostState);
                 throw;
             }
             return 0;
         }
-        sceNpCondDestroy(condPtr);
+        RemoveCalloutHostState(context, hostState);
+        if (sceNpCondDestroy(condPtr) != 0) sceNpCondDestroy(&hostState->cond);
     }
-    sceNpMutexDestroy(mutexPtr);
+    if (sceNpMutexDestroy(mutexPtr) != 0) sceNpMutexDestroy(&hostMutex);
     return result;
 }
 
@@ -1655,30 +1756,37 @@ void APS5_VABI sceNpCalloutTermCtx(NpCalloutContext* context) {
     const int currentInitialized = LoadGuestOrFault<int>(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), __func__);
     if (currentInitialized == 0) return;
     RequireGuestWritable(context, sizeof(*context), __func__);
-    const auto thread = LoadGuestOrFault<Pthread>(GuestFieldPtr<Pthread>(context, offsetof(NpCalloutContext, thread)), __func__);
-    auto* mutexPtr = GuestFieldPtr<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
-    auto* condPtr = GuestFieldPtr<PthreadCond>(context, offsetof(NpCalloutContext, cond));
     const int initialized = 0;
-    if (scePthreadEqual(scePthreadSelf(), thread) != 0) {
-        sceNpMutexLock(mutexPtr);
-        sceNpMutexUnlock(mutexPtr);
-        sceNpCondDestroy(condPtr);
-        sceNpMutexDestroy(mutexPtr);
-        scePthreadDetach(thread);
+    const auto hostState = TakeCalloutHostState(context);
+    if (!hostState) {
         StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
-        calloutContextEnded = true;
         return;
     }
-    sceNpMutexLock(mutexPtr);
+    auto* mutexPtr = GuestFieldPtr<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
+    auto* condPtr = GuestFieldPtr<PthreadCond>(context, offsetof(NpCalloutContext, cond));
+    const Pthread thread = hostState->thread;
+    if (scePthreadEqual(scePthreadSelf(), thread) != 0) {
+        calloutContextEnded = true;
+        hostState->stopping.store(true, std::memory_order_release);
+        sceNpMutexLock(&hostState->mutex);
+        sceNpMutexUnlock(&hostState->mutex);
+        if (sceNpCondDestroy(condPtr) != 0) sceNpCondDestroy(&hostState->cond);
+        if (sceNpMutexDestroy(mutexPtr) != 0) sceNpMutexDestroy(&hostState->mutex);
+        scePthreadDetach(thread);
+        StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
+        return;
+    }
+    hostState->stopping.store(true, std::memory_order_release);
+    sceNpMutexLock(&hostState->mutex);
     {
-        MutexUnlockGuard unlock(mutexPtr);
+        MutexUnlockGuard unlock(&hostState->mutex);
         const int stopping = 1;
-        StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, stopping)), &stopping, sizeof(stopping), __func__);
-        sceNpCondSignal(condPtr);
+        CopyOut(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, stopping)), &stopping, sizeof(stopping));
+        sceNpCondSignal(&hostState->cond);
     }
     sceNpJoinThread(thread, nullptr);
-    sceNpCondDestroy(condPtr);
-    sceNpMutexDestroy(mutexPtr);
+    if (sceNpCondDestroy(condPtr) != 0) sceNpCondDestroy(&hostState->cond);
+    if (sceNpMutexDestroy(mutexPtr) != 0) sceNpMutexDestroy(&hostState->mutex);
     StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
 }
 
@@ -1686,16 +1794,16 @@ int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* cal
     void (APS5_VABI *handler)(void* arg), void* arg) {
     const int initialized = LoadGuestOrFault<int>(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), __func__);
     if (initialized == 0) return NP_ERROR_NOT_INITIALIZED;
+    const auto hostState = FindCalloutHostState(context);
+    if (!hostState || hostState->stopping.load(std::memory_order_acquire)) return NP_ERROR_NOT_INITIALIZED;
     RequireGuestWritable(context, sizeof(*context), __func__);
     RequireGuestReadable(callout, sizeof(*callout), __func__);
     RequireGuestWritable(callout, sizeof(*callout), __func__);
     const std::uint64_t now = ClockUsec();
     const std::uint64_t deadline = usec > UINT64_MAX - now ? UINT64_MAX : now + usec;
-    auto* mutexPtr = GuestFieldPtr<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
-    auto* condPtr = GuestFieldPtr<PthreadCond>(context, offsetof(NpCalloutContext, cond));
     auto* pendingPtr = GuestFieldPtr<NpCallout*>(context, offsetof(NpCalloutContext, pending));
-    sceNpMutexLock(mutexPtr);
-    MutexUnlockGuard unlock(mutexPtr);
+    sceNpMutexLock(&hostState->mutex);
+    MutexUnlockGuard unlock(&hostState->mutex);
     NpCallout* head = nullptr;
     if (!CopyIn(&head, pendingPtr, sizeof(head))) GuestFault_nid_no_patch(__func__);
     for (NpCallout* entry = head; entry != nullptr;) {
@@ -1718,7 +1826,7 @@ int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* cal
     localCallout.arg = arg;
     StoreGuestOrFault(callout, &localCallout, sizeof(localCallout), __func__);
     StoreGuestOrFault(link, &callout, sizeof(callout), __func__);
-    sceNpCondSignal(condPtr);
+    sceNpCondSignal(&hostState->cond);
     unlock.Release();
     return 0;
 }
@@ -1732,11 +1840,12 @@ int APS5_VABI sceNpCalloutStopOnCtx(NpCalloutContext* context, NpCallout* callou
     const int initialized = LoadGuestOrFault<int>(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), __func__);
     if (initialized == 0) return NP_ERROR_NOT_INITIALIZED;
     if (wasPending != nullptr && !Writable(wasPending, sizeof(*wasPending))) return NP_ERROR_INVALID_ARGUMENT;
+    const auto hostState = FindCalloutHostState(context);
+    if (!hostState || hostState->stopping.load(std::memory_order_acquire)) return NP_ERROR_NOT_INITIALIZED;
     RequireGuestWritable(context, sizeof(*context), __func__);
-    auto* mutexPtr = GuestFieldPtr<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
     auto* pendingPtr = GuestFieldPtr<NpCallout*>(context, offsetof(NpCalloutContext, pending));
-    sceNpMutexLock(mutexPtr);
-    MutexUnlockGuard unlock(mutexPtr);
+    sceNpMutexLock(&hostState->mutex);
+    MutexUnlockGuard unlock(&hostState->mutex);
     int removed = 0;
     NpCallout** link = pendingPtr;
     NpCallout* current = nullptr;
