@@ -577,6 +577,7 @@
  */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
@@ -941,18 +942,8 @@ int Primitive(Bytes& input, int type, bool optional, std::vector<unsigned char>&
     return PrimitiveContent(input, object, type, header, content) ? 1 : 0;
 }
 
-bool ValidObjectEncoding(Bytes content) {
-    if (content.empty()) return false;
-    bool arcStart = true;
-    for (const unsigned char byte : content) {
-        if (arcStart && byte == 0x80) return false;
-        arcStart = (byte & 0x80) == 0;
-    }
-    return arcStart;
-}
-
 bool ObjectContent(Bytes content) {
-    if (ValidObjectEncoding(content)) return true;
+    if (LibreSsl3::IsObjectEncoding(content)) return true;
     PutAsn1Error(InvalidObjectEncoding);
     return false;
 }

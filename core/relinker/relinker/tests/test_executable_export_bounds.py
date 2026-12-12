@@ -20,7 +20,7 @@ NOTYPE, OBJECT, FUNC, TLS = 0, 1, 2, 6
 LOCAL, GLOBAL, WEAK = 0, 1, 2
 SHN_ABS = 0xfff1
 SHN_SPECIAL = 0xff01
-TARGETS = {(): "linux", ("--lazy-binding",): "lazy", ("--windows",): "windows", ("--macos",): "macos"}
+TARGETS = {(): "linux", ("--windows",): "windows", ("--macos",): "macos"}
 SYMBOL_OFFSET = 0x4900 + 24
 TLS_MEMSZ, TLS_ALIGN = 0x24, 16
 
