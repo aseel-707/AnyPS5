@@ -655,7 +655,10 @@ jobs:
           WILD_SHA256: 641265506a7c06cfb03181b8916ab663ec8407855db6d4db7f8450667d105283
         run: |
           tools=$RUNNER_TOOL_CACHE/wild
-          mkdir -p "$tools" 2>/dev/null && test -w "$tools" || { tools=$RUNNER_TEMP/wild; mkdir -p "$tools"; }
+          if ! mkdir -p "$tools" 2>/dev/null || [ ! -w "$tools" ]; then
+            tools=$RUNNER_TEMP/wild
+            mkdir -p "$tools"
+          fi
           dir=$tools/$WILD_VERSION
           tmp=
           probe=$(mktemp -d "$RUNNER_TEMP/wild-probe.XXXXXX")
