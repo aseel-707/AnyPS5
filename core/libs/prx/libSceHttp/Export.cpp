@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #ifdef _WIN32
@@ -10,6 +11,7 @@
 #endif
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceHttp/src/AuthCache.hpp"
 #include "prx/libSceHttp/src/Cookies.hpp"
 #include "prx/libSceHttp/src/GuestAccess.hpp"
 #include "prx/libSceHttp/src/HttpErrors.hpp"
@@ -23,11 +25,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 // No network is emulated: contexts, templates and requests can be created, but any request
 // that would touch the network fails with the library's network error.
@@ -129,6 +133,47 @@ static void MarkDestroyed(HttpEpoll& epoll) {
     epoll.wake.NotifyAll();
 }
 
+static constexpr std::size_t MaxRequestHeaderLength = 16384;
+
+static bool ParseRawRequestHeader(std::string_view raw, std::string& name, std::string& value) {
+    if (raw.ends_with("\r\n")) raw.remove_suffix(2);
+    else if (raw.ends_with('\n')) raw.remove_suffix(1);
+    if (raw.find('\r') != std::string_view::npos || raw.find('\n') != std::string_view::npos) return false;
+    const std::size_t colon = raw.find(':');
+    if (colon == std::string_view::npos || colon == 0) return false;
+    const std::string_view rawName = raw.substr(0, colon);
+    for (const char ch : rawName) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte <= 0x20 || byte >= 0x7f) return false;
+    }
+    std::string_view rawValue = raw.substr(colon + 1);
+    while (!rawValue.empty() && (rawValue.front() == ' ' || rawValue.front() == '\t')) rawValue.remove_prefix(1);
+    while (!rawValue.empty() && (rawValue.back() == ' ' || rawValue.back() == '\t')) rawValue.remove_suffix(1);
+    name.assign(rawName);
+    value.assign(rawValue);
+    return true;
+}
+
+static void PrintMemoryPoolStat() {
+    std::size_t contextCount = 0;
+    std::uint64_t totalPoolSize = 0;
+    {
+        std::lock_guard lock(g_stateMutex);
+        contextCount = g_contextPoolSizes.size();
+        for (const auto& entry : g_contextPoolSizes) totalPoolSize += entry.second;
+    }
+    std::fprintf(stderr, "MEMORY POOL: contexts=%zu pool=%llu current=0 max=0\n",
+                 contextCount, static_cast<unsigned long long>(totalPoolSize));
+}
+
+static void PrintConnectionStat() {
+    std::fprintf(stderr, "active connections: %zu\n", CountHttpObjects(HttpObjectKind::Connection));
+}
+
+static void PrintRequestStat() {
+    std::fprintf(stderr, "current requests: %zu\n", CountHttpObjects(HttpObjectKind::Request));
+}
+
 extern "C" {
 
 int APS5_VABI sceHttpAbortRequest(int request_id) {
@@ -141,10 +186,14 @@ int APS5_VABI sceHttpAbortRequestForce(int request_id) {
 }
 
 int APS5_VABI sceHttpAddRequestHeader(int id, const char* name, const char* value, uint32_t mode) {
-    (void)id;
-    (void)name;
-    (void)value;
-    (void)mode;
+    if (name && value && (mode == 0 || mode == 1)) {
+        std::string headerName;
+        std::string headerValue;
+        if (HttpGuest::CopyCString(name, MaxRequestHeaderLength, headerName) && !headerName.empty() &&
+            HttpGuest::CopyCString(value, MaxRequestHeaderLength, headerValue)) {
+            AddHttpRequestHeaderEntry(id, std::move(headerName), std::move(headerValue), mode == 1);
+        }
+    }
     return 0;
 }
 
@@ -152,6 +201,7 @@ int APS5_VABI sceHttpAuthCacheFlush(int httpCtxId) {
     std::lock_guard lock(g_stateMutex);
     if (g_contexts.empty()) return ERROR_BEFORE_INIT;
     if (!g_contexts.contains(httpCtxId)) return ERROR_INVALID_ID;
+    ClearHttpAuthCache(httpCtxId);
     return 0;
 }
 
@@ -178,7 +228,7 @@ int APS5_VABI sceHttpCreateConnection(int tmpl_id, const char* server_name, cons
     (void)port;
     (void)enable_keep_alive;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, tmpl_id);
+    AddHttpConnection(id, tmpl_id);
     return id;
 }
 
@@ -186,7 +236,7 @@ int APS5_VABI sceHttpCreateConnectionWithURL(int tmpl_id, const char* url, int e
     (void)url;
     (void)enable_keep_alive;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, tmpl_id);
+    AddHttpConnection(id, tmpl_id);
     return id;
 }
 
@@ -208,18 +258,16 @@ int APS5_VABI sceHttpCreateEpoll(int http_ctx_id, HttpEpollHandle* eh) {
 int APS5_VABI sceHttpCreateRequest(int conn_id, int method, const char* path, uint64_t content_length) {
     (void)method;
     (void)path;
-    (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpRequest(id, conn_id, content_length);
     return id;
 }
 
 int APS5_VABI sceHttpCreateRequestWithURL2(int conn_id, const char* method, const char* url, uint64_t content_length) {
     (void)method;
     (void)url;
-    (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpRequest(id, conn_id, content_length);
     return id;
 }
 
@@ -376,8 +424,7 @@ int APS5_VABI sceHttpSetResponseHeaderMaxSize(int id, uint64_t header_size) {
 }
 
 int APS5_VABI sceHttpSetRequestContentLength(int request_id, uint64_t content_length) {
-    (void)request_id;
-    (void)content_length;
+    SetHttpRequestContentLengthValue(request_id, content_length);
     return 0;
 }
 
@@ -456,9 +503,8 @@ int APS5_VABI sceHttpWaitRequest(HttpEpollHandle eh, HttpNBEvent* nbev, int maxe
 int APS5_VABI sceHttpCreateRequestWithURL(int conn_id, int method, const char* url, uint64_t content_length) {
     (void)method;
     (void)url;
-    (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpRequest(id, conn_id, content_length);
     return id;
 }
 
@@ -593,9 +639,8 @@ int APS5_VABI sceHttpParseResponseHeader(const char* header, std::size_t headerL
 int APS5_VABI sceHttpCreateRequest2(int conn_id, const char* method, const char* path, uint64_t content_length) {
     (void)method;
     (void)path;
-    (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpRequest(id, conn_id, content_length);
     return id;
 }
 
@@ -698,13 +743,11 @@ int APS5_VABI sceHttpsFreeCaList(int http_ctx_id, HttpsCaList* ca_list) {
 }
 
 int APS5_VABI sceHttpAuthCacheImport(int contextId, const void* buffer, std::size_t size) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ImportHttpAuthCache(contextId, buffer, size);
 }
 
 int APS5_VABI sceHttpAuthCacheExport(int contextId, void* buffer, std::size_t size, std::size_t* requiredSize) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ExportHttpAuthCache(contextId, buffer, size, requiredSize);
 }
 
 int APS5_VABI sceHttpDbgEnableProfile(void) {
@@ -716,43 +759,62 @@ int APS5_VABI sceHttpDbgSetPrintf(void) {
 }
 
 int APS5_VABI sceHttpDbgShowStat(void) {
-    NotImplemented_nid_no_patch(__func__);
+    std::fprintf(stderr, "**** libhttp debug information ****\n");
+    PrintMemoryPoolStat();
+    PrintConnectionStat();
+    PrintRequestStat();
     return 0;
 }
 
 int APS5_VABI sceHttpDbgShowConnectionStat(void) {
-    NotImplemented_nid_no_patch(__func__);
+    PrintConnectionStat();
     return 0;
 }
 
 int APS5_VABI sceHttpDbgShowRequestStat(void) {
-    NotImplemented_nid_no_patch(__func__);
+    PrintRequestStat();
     return 0;
 }
 
 int APS5_VABI sceHttpDbgShowMemoryPoolStat(void) {
-    NotImplemented_nid_no_patch(__func__);
+    PrintMemoryPoolStat();
     return 0;
 }
 
 int APS5_VABI sceHttpDbgGetConnectionStat(std::int32_t connectionId, HttpConnectionStat* stat) {
-    NotImplemented_nid_no_patch(__func__);
+    static_assert(sizeof(HttpConnectionStat) == 16);
+    if (!IsHttpConnection(connectionId)) return ERROR_INVALID_ID;
+    if (!stat) return ERROR_INVALID_VALUE;
+    if (!HttpGuest::Store(stat, HttpConnectionStat{})) return ERROR_INVALID_VALUE;
     return 0;
 }
 
 int APS5_VABI sceHttpDbgGetRequestStat(std::int32_t requestId, HttpRequestStat* stat) {
-    NotImplemented_nid_no_patch(__func__);
+    static_assert(sizeof(HttpRequestStat) == 16);
+    if (!IsHttpRequest(requestId)) return ERROR_INVALID_ID;
+    if (!stat) return ERROR_INVALID_VALUE;
+    if (!HttpGuest::Store(stat, HttpRequestStat{})) return ERROR_INVALID_VALUE;
     return 0;
 }
 
 int APS5_VABI sceHttpAddRequestHeaderRaw(int id, const char* header, int mode) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (id <= 0 || !header || (mode != 0 && mode != 1)) return ERROR_INVALID_VALUE;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    std::string raw;
+    if (!HttpGuest::CopyCString(header, MaxRequestHeaderLength, raw)) return ERROR_INVALID_VALUE;
+    std::string name;
+    std::string value;
+    if (!ParseRawRequestHeader(raw, name, value)) return ERROR_INVALID_VALUE;
+    return AddHttpRequestHeaderEntry(id, std::move(name), std::move(value), mode == 1) ? 0 : ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpRemoveRequestHeader(int id, const char* name) {
-    (void)id;
-    (void)name;
+    if (name) {
+        std::string headerName;
+        if (HttpGuest::CopyCString(name, MaxRequestHeaderLength, headerName) && !headerName.empty()) {
+            RemoveHttpRequestHeaderEntry(id, headerName);
+        }
+    }
     return 0;
 }
 
@@ -817,7 +879,39 @@ int APS5_VABI sceHttpSetPolicyOption(int id, int policy) {
 }
 
 int APS5_VABI sceHttpRequestGetAllHeaders(int requestId, HttpRequestHeader* headers, std::uint32_t* headerCount, char* contentLength, std::size_t* contentLengthSize) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!IsHttpRequest(requestId)) return ERROR_INVALID_ID;
+    if (!headerCount) return ERROR_INVALID_VALUE;
+    if (contentLength && !contentLengthSize) return ERROR_INVALID_VALUE;
+
+    std::uint32_t headerCapacity = 0;
+    if (headers && !HttpGuest::Load(headerCount, headerCapacity)) return ERROR_INVALID_VALUE;
+    std::size_t contentLengthCapacity = 0;
+    if (contentLength && !HttpGuest::Load(contentLengthSize, contentLengthCapacity)) return ERROR_INVALID_VALUE;
+
+    HttpRequestHeadersSnapshot snapshot;
+    try {
+        if (!GetHttpRequestHeadersSnapshot(requestId, headers != nullptr, headerCapacity, contentLength != nullptr, contentLengthCapacity, snapshot)) {
+            return ERROR_INVALID_ID;
+        }
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUT_OF_MEMORY;
+    }
+
+    const std::string contentLengthText = std::to_string(snapshot.contentLength);
+    const std::size_t contentLengthRequired = contentLengthText.size() + 1;
+
+    if (!HttpGuest::Store(headerCount, snapshot.headerCount)) return ERROR_INVALID_VALUE;
+    if (contentLengthSize && !HttpGuest::Store(contentLengthSize, contentLengthRequired)) return ERROR_INVALID_VALUE;
+
+    if (headers && headerCapacity < snapshot.headerCount) return ERROR_OUT_OF_SIZE;
+    if (contentLength && contentLengthCapacity < contentLengthRequired) return ERROR_OUT_OF_SIZE;
+
+    if (headers && !snapshot.headers.empty() && !HttpGuest::CopyOut(headers, snapshot.headers.data(), snapshot.headers.size() * sizeof(HttpRequestHeader))) {
+        return ERROR_INVALID_VALUE;
+    }
+    if (contentLength && !HttpGuest::CopyOut(contentLength, contentLengthText.c_str(), contentLengthRequired)) {
+        return ERROR_INVALID_VALUE;
+    }
     return 0;
 }
 
