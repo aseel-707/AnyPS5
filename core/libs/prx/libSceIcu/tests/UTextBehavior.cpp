@@ -1,0 +1,857 @@
+#include "prx/libSceIcu/libSceIcu.hpp"
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+constexpr std::uint32_t UtextMagic = 0x345ad82cu;
+constexpr std::int32_t UtextStructSize = 144;
+constexpr std::int32_t UtextHeapAllocated = 1;
+constexpr std::int32_t UtextExtraHeapAllocated = 2;
+constexpr std::int32_t UtextOpen = 4;
+
+constexpr std::int32_t ProviderWritable = 1 << 3;
+constexpr std::int32_t ProviderHasMetaData = 1 << 4;
+
+constexpr std::int32_t UZeroError = 0;
+constexpr std::int32_t UIllegalArgumentError = 1;
+constexpr std::int32_t UMemoryAllocationError = 7;
+constexpr std::int32_t UIndexOutOfBoundsError = 8;
+constexpr std::int32_t UBufferOverflowError = 15;
+constexpr std::int32_t UInvalidStateError = 27;
+constexpr std::int32_t UNoWritePermission = 30;
+constexpr std::int32_t UStringNotTerminatedWarning = -124;
+constexpr std::int32_t USentinel = -1;
+
+constexpr std::int16_t UsIsBogus = 1;
+constexpr std::int16_t UsUsingStackBuffer = 2;
+constexpr std::int16_t UsLengthShift = 5;
+constexpr std::int16_t UsLongLengthFlag = static_cast<std::int16_t>(0x8000);
+
+struct GuestUTextView {
+    std::uint32_t magic;
+    std::int32_t flags;
+    std::int32_t providerProperties;
+    std::int32_t sizeOfStruct;
+    std::int64_t chunkNativeLimit;
+    std::int32_t extraSize;
+    std::int32_t nativeIndexingLimit;
+    std::int64_t chunkNativeStart;
+    std::int32_t chunkOffset;
+    std::int32_t chunkLength;
+    const char16_t* chunkContents;
+    const void* pFuncs;
+    void* pExtra;
+    const void* context;
+    const void* p;
+    const void* q;
+    const void* r;
+    void* privP;
+    std::int64_t a;
+    std::int32_t b;
+    std::int32_t c;
+    std::int64_t privA;
+    std::int32_t privB;
+    std::int32_t privC;
+};
+
+static_assert(sizeof(GuestUTextView) == 144);
+
+struct GuestUnicodeString {
+    std::uint8_t bytes[64]{};
+};
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error("icu utext behavior: " + message);
+}
+
+bool Throws(const std::function<void()>& body) {
+    try {
+        body();
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+GuestUnicodeString MakeShortUnicodeString(const std::u16string& text) {
+    Require(text.size() <= 27, "short unicode string fits stack buffer");
+    GuestUnicodeString s{};
+    const std::int16_t flags = static_cast<std::int16_t>(UsUsingStackBuffer | (static_cast<std::int32_t>(text.size()) << UsLengthShift));
+    std::memcpy(s.bytes + 8, &flags, sizeof(flags));
+    if (!text.empty()) {
+        std::memcpy(s.bytes + 10, text.data(), text.size() * sizeof(char16_t));
+    }
+    return s;
+}
+
+GuestUnicodeString MakeLongUnicodeString(const std::u16string& text) {
+    GuestUnicodeString s{};
+    const std::int16_t flags = UsLongLengthFlag;
+    const std::int32_t length = static_cast<std::int32_t>(text.size());
+    const char16_t* ptr = text.data();
+    std::memcpy(s.bytes + 8, &flags, sizeof(flags));
+    std::memcpy(s.bytes + 12, &length, sizeof(length));
+    std::memcpy(s.bytes + 24, &ptr, sizeof(ptr));
+    return s;
+}
+
+GuestUnicodeString MakeBogusUnicodeString() {
+    GuestUnicodeString s{};
+    const std::int16_t flags = UsIsBogus;
+    std::memcpy(s.bytes + 8, &flags, sizeof(flags));
+    return s;
+}
+
+void* GuestPages = nullptr;
+std::size_t PageSize = 0;
+
+void SetUpPages() {
+#ifdef _WIN32
+    PageSize = 4096;
+    GuestPages = VirtualAlloc(nullptr, PageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(GuestPages != nullptr, "reserve guest pages");
+    DWORD oldProtection = 0;
+    Require(VirtualProtect(static_cast<char*>(GuestPages) + PageSize, PageSize, PAGE_NOACCESS, &oldProtection) != 0, "protect guard page");
+#else
+    PageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+    GuestPages = mmap(nullptr, PageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(GuestPages != MAP_FAILED, "map guest pages");
+    Require(mprotect(static_cast<char*>(GuestPages) + PageSize, PageSize, PROT_NONE) == 0, "protect guard page");
+#endif
+}
+
+void TearDownPages() {
+    if (!GuestPages) return;
+#ifdef _WIN32
+    VirtualFree(GuestPages, 0, MEM_RELEASE);
+#else
+    munmap(GuestPages, PageSize * 2);
+#endif
+    GuestPages = nullptr;
+}
+
+void* GuardAddress() {
+    return static_cast<char*>(GuestPages) + PageSize;
+}
+
+int CustomAllocs = 0;
+int CustomFrees = 0;
+bool FailAllocs = false;
+
+void* APS5_VABI CustomAlloc(const void*, std::size_t size) {
+    ++CustomAllocs;
+    if (FailAllocs) return nullptr;
+    return std::malloc(size);
+}
+
+void* APS5_VABI CustomRealloc(const void*, void* mem, std::size_t size) {
+    if (FailAllocs) return nullptr;
+    return std::realloc(mem, size);
+}
+
+void APS5_VABI CustomFree(const void*, void* mem) {
+    ++CustomFrees;
+    std::free(mem);
+}
+
+void TestSetup() {
+    std::int32_t status = UZeroError;
+    UText* heap = utext_setup(nullptr, 32, &status);
+    Require(status == UZeroError && heap != nullptr, "setup heap utext");
+    const auto* view = reinterpret_cast<const GuestUTextView*>(heap);
+    Require(view->magic == UtextMagic, "setup magic");
+    Require(view->sizeOfStruct == UtextStructSize, "setup struct size");
+    Require((view->flags & UtextHeapAllocated) != 0, "setup heap flag");
+    Require((view->flags & UtextOpen) != 0, "setup open flag");
+    Require(view->extraSize == 32 && view->pExtra != nullptr, "setup extra space");
+    Require(utext_close(heap) == nullptr, "close heap utext");
+
+    GuestUTextView stack{};
+    stack.magic = UtextMagic;
+    stack.sizeOfStruct = UtextStructSize;
+    status = UZeroError;
+    UText* stackUt = utext_setup(reinterpret_cast<UText*>(&stack), 16, &status);
+    Require(status == UZeroError && stackUt == reinterpret_cast<UText*>(&stack), "setup stack utext");
+    Require((stack.flags & UtextHeapAllocated) == 0, "stack not heap allocated");
+    Require((stack.flags & UtextExtraHeapAllocated) != 0, "stack extra heap allocated");
+    Require(stack.extraSize == 16 && stack.pExtra != nullptr, "stack extra space 16");
+    void* firstExtra = stack.pExtra;
+
+    UText* reused = utext_setup(stackUt, 8, &status);
+    Require(status == UZeroError && reused == stackUt && stack.pExtra == firstExtra && stack.extraSize == 16, "reuse existing extra");
+
+    UText* grown = utext_setup(stackUt, 64, &status);
+    Require(status == UZeroError && grown == stackUt && stack.extraSize == 64 && stack.pExtra != nullptr, "grow extra space");
+    Require(utext_close(stackUt) == stackUt, "close stack utext returns stack ptr");
+
+    status = UZeroError;
+    Require(utext_setup(nullptr, -1, &status) == nullptr && status == UIllegalArgumentError, "negative extraSpace fails");
+
+    GuestUTextView badMagic{};
+    badMagic.magic = 0x12345678u;
+    status = UZeroError;
+    Require(utext_setup(reinterpret_cast<UText*>(&badMagic), 0, &status) == reinterpret_cast<UText*>(&badMagic) && status == UIllegalArgumentError, "bad magic fails");
+
+    status = UIllegalArgumentError;
+    Require(utext_setup(nullptr, 0, &status) == nullptr && status == UIllegalArgumentError, "pre-failed status returns null");
+
+    int marker = 0;
+    status = UZeroError;
+    CustomAllocs = 0;
+    CustomFrees = 0;
+    FailAllocs = false;
+    u_cleanup_nid_postfix();
+    u_setMemoryFunctions_nid_postfix(&marker, CustomAlloc, CustomRealloc, CustomFree, &status);
+    Require(status == UZeroError, "set custom memory functions");
+    UText* custom = utext_setup(nullptr, 24, &status);
+    Require(status == UZeroError && custom != nullptr && CustomAllocs >= 1, "setup uses custom allocator");
+    Require(utext_close(custom) == nullptr && CustomFrees >= 1, "close uses custom free");
+    FailAllocs = true;
+    status = UZeroError;
+    Require(utext_setup(nullptr, 0, &status) == nullptr && status == UMemoryAllocationError, "allocation failure sets OOM");
+    FailAllocs = false;
+    u_cleanup_nid_postfix();
+    status = UZeroError;
+    u_setMemoryFunctions_nid_postfix(nullptr, CustomAlloc, CustomRealloc, CustomFree, &status);
+    Require(status == UZeroError, "restore custom memory functions");
+}
+
+void TestUtf8() {
+    const char utf8[] = "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80Z";
+    const std::int64_t utf8Len = static_cast<std::int64_t>(sizeof(utf8) - 1);
+    std::int32_t status = UZeroError;
+
+    UText* ut = utext_openUTF8_nid_postfix(nullptr, utf8, -1, &status);
+    Require(status == UZeroError && ut != nullptr, "open utf8 nul terminated");
+    Require(utext_isLengthExpensive_nid_postfix(ut) == 1, "utf8 nul terminated length initially expensive");
+    Require(utext_nativeLength_nid_postfix(ut) == utf8Len, "utf8 native length");
+    Require(utext_isLengthExpensive_nid_postfix(ut) == 0, "utf8 length no longer expensive after nativeLength");
+    Require(utext_isWritable_nid_postfix(ut) == 0, "utf8 not writable");
+    Require(utext_hasMetaData_nid_postfix(ut) == 0, "utf8 no metadata");
+
+    Require(utext_getNativeIndex_nid_postfix(ut) == 0, "initial native index 0");
+    Require(utext_current32_nid_postfix(ut) == 0x41, "current32 A");
+    Require(utext_next32_nid_postfix(ut) == 0x41 && utext_getNativeIndex_nid_postfix(ut) == 1, "next32 A");
+    Require(utext_next32_nid_postfix(ut) == 0xE9 && utext_getNativeIndex_nid_postfix(ut) == 3, "next32 e-acute");
+    Require(utext_next32_nid_postfix(ut) == 0x20AC && utext_getNativeIndex_nid_postfix(ut) == 6, "next32 euro");
+    Require(utext_next32_nid_postfix(ut) == 0x1F600 && utext_getNativeIndex_nid_postfix(ut) == 10, "next32 grinning face");
+    Require(utext_next32_nid_postfix(ut) == 0x5A && utext_getNativeIndex_nid_postfix(ut) == 11, "next32 Z");
+    Require(utext_next32_nid_postfix(ut) == USentinel, "next32 at end returns sentinel");
+    Require(utext_current32_nid_postfix(ut) == USentinel, "current32 at end returns sentinel");
+
+    Require(utext_getPreviousNativeIndex_nid_postfix(ut) == 10, "getPreviousNativeIndex at end");
+    Require(utext_previous32_nid_postfix(ut) == 0x5A && utext_getNativeIndex_nid_postfix(ut) == 10, "previous32 Z");
+    Require(utext_getPreviousNativeIndex_nid_postfix(ut) == 6, "getPreviousNativeIndex before Z");
+    Require(utext_previous32_nid_postfix(ut) == 0x1F600 && utext_getNativeIndex_nid_postfix(ut) == 6, "previous32 emoji");
+    Require(utext_previous32_nid_postfix(ut) == 0x20AC && utext_getNativeIndex_nid_postfix(ut) == 3, "previous32 euro");
+    Require(utext_previous32_nid_postfix(ut) == 0xE9 && utext_getNativeIndex_nid_postfix(ut) == 1, "previous32 e-acute");
+    Require(utext_previous32_nid_postfix(ut) == 0x41 && utext_getNativeIndex_nid_postfix(ut) == 0, "previous32 A");
+    Require(utext_previous32_nid_postfix(ut) == USentinel, "previous32 at start returns sentinel");
+    Require(utext_getPreviousNativeIndex_nid_postfix(ut) == 0, "getPreviousNativeIndex at start is 0");
+
+    utext_setNativeIndex_nid_postfix(ut, 8);
+    Require(utext_getNativeIndex_nid_postfix(ut) == 6, "setNativeIndex mid-emoji snaps to 6");
+    Require(utext_current32_nid_postfix(ut) == 0x1F600, "current32 after mid-emoji snap");
+    utext_setNativeIndex_nid_postfix(ut, -5);
+    Require(utext_getNativeIndex_nid_postfix(ut) == 0, "setNativeIndex negative clamps to 0");
+    utext_setNativeIndex_nid_postfix(ut, 100);
+    Require(utext_getNativeIndex_nid_postfix(ut) == utf8Len, "setNativeIndex past end clamps to length");
+
+    Require(utext_char32At_nid_postfix(ut, 2) == 0xE9 && utext_getNativeIndex_nid_postfix(ut) == 1, "char32At mid-char snaps");
+    Require(utext_char32At_nid_postfix(ut, -1) == USentinel, "char32At negative sentinel");
+    Require(utext_char32At_nid_postfix(ut, utf8Len) == USentinel, "char32At at limit sentinel");
+
+    Require(utext_next32From_nid_postfix(ut, 3) == 0x20AC && utext_getNativeIndex_nid_postfix(ut) == 6, "next32From euro");
+    Require(utext_previous32From_nid_postfix(ut, 10) == 0x1F600 && utext_getNativeIndex_nid_postfix(ut) == 6, "previous32From emoji");
+
+    utext_setNativeIndex_nid_postfix(ut, 0);
+    Require(utext_moveIndex32_nid_postfix(ut, 3) == 1 && utext_getNativeIndex_nid_postfix(ut) == 6, "moveIndex32 +3");
+    Require(utext_moveIndex32_nid_postfix(ut, -2) == 1 && utext_getNativeIndex_nid_postfix(ut) == 1, "moveIndex32 -2");
+    Require(utext_moveIndex32_nid_postfix(ut, 100) == 0 && utext_getNativeIndex_nid_postfix(ut) == utf8Len, "moveIndex32 past end returns 0");
+    Require(utext_moveIndex32_nid_postfix(ut, -100) == 0 && utext_getNativeIndex_nid_postfix(ut) == 0, "moveIndex32 before start returns 0");
+
+    status = UZeroError;
+    const std::int32_t needed = utext_extract_nid_postfix(ut, 0, utf8Len, nullptr, 0, &status);
+    Require(status == UBufferOverflowError && needed == 6, "extract preflight utf8");
+
+    char16_t exact[6]{};
+    status = UZeroError;
+    const std::int32_t exactCount = utext_extract_nid_postfix(ut, 0, utf8Len, exact, 6, &status);
+    Require(status == UStringNotTerminatedWarning && exactCount == 6, "extract exact capacity warning");
+    Require(exact[0] == 0x0041 && exact[1] == 0x00E9 && exact[2] == 0x20AC && exact[3] == 0xD83D && exact[4] == 0xDE00 && exact[5] == 0x005A, "extract contents match");
+
+    char16_t terminated[8]{};
+    terminated[6] = 0xFFFF;
+    status = UZeroError;
+    const std::int32_t termCount = utext_extract_nid_postfix(ut, 0, utf8Len, terminated, 8, &status);
+    Require(status == UZeroError && termCount == 6 && terminated[6] == 0, "extract nul-terminated");
+
+    status = UZeroError;
+    Require(utext_extract_nid_postfix(ut, 5, 2, terminated, 8, &status) == 0 && status == UIndexOutOfBoundsError, "extract start > limit fails");
+    status = UZeroError;
+    Require(utext_extract_nid_postfix(ut, 0, 1, terminated, -1, &status) == 0 && status == UIllegalArgumentError, "extract negative capacity fails");
+
+    utext_setNativeIndex_nid_postfix(ut, 3);
+    status = UZeroError;
+    UText* shallow = utext_clone_nid_postfix(nullptr, ut, 0, 0, &status);
+    Require(status == UZeroError && shallow != nullptr, "shallow clone utf8");
+    Require(utext_equals_nid_postfix(ut, shallow) == 1, "shallow clone equals source");
+    utext_next32_nid_postfix(shallow);
+    Require(utext_equals_nid_postfix(ut, shallow) == 0, "different cursor not equal");
+    Require(utext_getNativeIndex_nid_postfix(ut) == 3 && utext_getNativeIndex_nid_postfix(shallow) == 6, "independent cursors");
+    Require(utext_close(shallow) == nullptr, "close shallow clone");
+
+    status = UZeroError;
+    UText* deep = utext_clone_nid_postfix(nullptr, ut, 1, 1, &status);
+    Require(status == UZeroError && deep != nullptr, "deep clone utf8");
+    Require(utext_isWritable_nid_postfix(deep) == 0, "readOnly deep clone not writable");
+    Require(utext_current32_nid_postfix(deep) == 0x20AC, "deep clone preserves position");
+    Require(utext_close(deep) == nullptr, "close deep clone");
+
+    status = UZeroError;
+    const char16_t repl[] = {0x0058};
+    Require(utext_replace_nid_postfix(ut, 0, 1, repl, 1, &status) == 0 && status == UNoWritePermission, "utf8 replace no write permission");
+    status = UZeroError;
+    utext_copy_nid_postfix(ut, 0, 1, 1, 0, &status);
+    Require(status == UNoWritePermission, "utf8 copy no write permission");
+    utext_freeze_nid_postfix(ut);
+    Require(utext_isWritable_nid_postfix(ut) == 0, "freeze keeps read-only");
+    Require(utext_close(ut) == nullptr, "close utf8");
+
+    const char invalidUtf8[] = {'a', static_cast<char>(0xFF), 'b'};
+    status = UZeroError;
+    UText* inv = utext_openUTF8_nid_postfix(nullptr, invalidUtf8, 3, &status);
+    Require(status == UZeroError && inv != nullptr, "open invalid utf8");
+    Require(utext_next32_nid_postfix(inv) == 0x61, "invalid utf8 a");
+    Require(utext_next32_nid_postfix(inv) == 0xFFFD, "invalid utf8 replacement char");
+    Require(utext_next32_nid_postfix(inv) == 0x62, "invalid utf8 b");
+    Require(utext_close(inv) == nullptr, "close invalid utf8");
+
+    status = UZeroError;
+    UText* empty = utext_openUTF8_nid_postfix(nullptr, nullptr, 0, &status);
+    Require(status == UZeroError && empty != nullptr && utext_nativeLength_nid_postfix(empty) == 0, "open null+0 utf8");
+    Require(utext_next32_nid_postfix(empty) == USentinel, "empty utf8 next32 sentinel");
+    Require(utext_close(empty) == nullptr, "close empty utf8");
+
+    status = UZeroError;
+    Require(utext_openUTF8_nid_postfix(nullptr, utf8, -2, &status) == nullptr && status == UIllegalArgumentError, "utf8 length -2 fails");
+    status = UZeroError;
+    Require(utext_openUTF8_nid_postfix(nullptr, nullptr, 4, &status) == nullptr && status == UIllegalArgumentError, "utf8 null+positive fails");
+    Require(utext_equals_nid_postfix(nullptr, nullptr) == 0, "equals(null, null) is 0");
+}
+
+void TestUChars() {
+    const char16_t uchars[] = {0x0041, 0xD83D, 0xDE00, 0xD800, 0x0042, 0x0000};
+    std::int32_t status = UZeroError;
+    UText* ut = utext_openUChars(nullptr, uchars, 5, &status);
+    Require(status == UZeroError && ut != nullptr, "open uchars explicit length");
+    Require(utext_isLengthExpensive_nid_postfix(ut) == 0, "uchars explicit length not expensive");
+    Require(utext_nativeLength_nid_postfix(ut) == 5, "uchars length 5");
+    Require(utext_next32_nid_postfix(ut) == 0x0041 && utext_getNativeIndex_nid_postfix(ut) == 1, "uchars A");
+    Require(utext_next32_nid_postfix(ut) == 0x1F600 && utext_getNativeIndex_nid_postfix(ut) == 3, "uchars surrogate pair");
+    Require(utext_next32_nid_postfix(ut) == 0xD800 && utext_getNativeIndex_nid_postfix(ut) == 4, "uchars unpaired lead");
+    Require(utext_next32_nid_postfix(ut) == 0x0042 && utext_getNativeIndex_nid_postfix(ut) == 5, "uchars B");
+    Require(utext_next32_nid_postfix(ut) == USentinel, "uchars end sentinel");
+
+    utext_setNativeIndex_nid_postfix(ut, 2);
+    Require(utext_getNativeIndex_nid_postfix(ut) == 1 && utext_current32_nid_postfix(ut) == 0x1F600, "uchars mid-surrogate snaps to 1");
+    Require(utext_previous32From_nid_postfix(ut, 3) == 0x1F600 && utext_getNativeIndex_nid_postfix(ut) == 1, "uchars previous32From pair");
+
+    char16_t out[6]{};
+    status = UZeroError;
+    const std::int32_t extracted = utext_extract_nid_postfix(ut, 1, 5, out, 6, &status);
+    Require(status == UZeroError && extracted == 4 && out[0] == 0xD83D && out[1] == 0xDE00 && out[2] == 0xD800 && out[3] == 0x0042 && out[4] == 0, "uchars extract");
+    Require(utext_close(ut) == nullptr, "close uchars");
+
+    status = UZeroError;
+    UText* nulUt = utext_openUChars(nullptr, uchars, -1, &status);
+    Require(status == UZeroError && nulUt != nullptr, "open uchars nul terminated");
+    Require(utext_nativeLength_nid_postfix(nulUt) == 5, "uchars nul terminated length 5");
+    Require(utext_close(nulUt) == nullptr, "close nul uchars");
+
+    status = UZeroError;
+    Require(utext_openUChars(nullptr, uchars, -2, &status) == nullptr && status == UIllegalArgumentError, "uchars length -2 fails");
+    status = UZeroError;
+    Require(utext_openUChars(nullptr, nullptr, 3, &status) == nullptr && status == UIllegalArgumentError, "uchars null+positive fails");
+}
+
+void TestConstUnicodeString() {
+    const std::u16string shortText = u"Hello \U0001F600!";
+    const GuestUnicodeString shortStr = MakeShortUnicodeString(shortText);
+    std::int32_t status = UZeroError;
+    UText* ut = utext_openConstUnicodeString(nullptr, &shortStr, &status);
+    Require(status == UZeroError && ut != nullptr, "open short const UnicodeString");
+    Require(utext_nativeLength_nid_postfix(ut) == static_cast<std::int64_t>(shortText.size()), "short UnicodeString length");
+    Require(utext_isWritable_nid_postfix(ut) == 0, "const UnicodeString read-only");
+    Require(utext_char32At_nid_postfix(ut, 6) == 0x1F600, "short UnicodeString emoji");
+
+    status = UZeroError;
+    UText* shallow = utext_clone_nid_postfix(nullptr, ut, 0, 1, &status);
+    Require(status == UZeroError && shallow != nullptr, "shallow clone const UnicodeString");
+    Require(utext_close(ut) == nullptr, "close source before shallow clone");
+    Require(utext_char32At_nid_postfix(shallow, 6) == 0x1F600, "shallow clone outlives source");
+
+    status = UZeroError;
+    UText* writable = utext_clone_nid_postfix(nullptr, shallow, 1, 0, &status);
+    Require(status == UZeroError && writable != nullptr, "deep writable clone");
+    Require(utext_isWritable_nid_postfix(writable) == 1, "deep clone is writable");
+    Require(utext_close(shallow) == nullptr, "close shallow clone");
+
+    const char16_t world[] = {u'W', u'o', u'r', u'l', u'd'};
+    status = UZeroError;
+    const std::int32_t delta = utext_replace_nid_postfix(writable, 6, 8, world, 5, &status);
+    Require(status == UZeroError && delta == 3, "replace emoji with World delta +3");
+
+    char16_t buf[32]{};
+    status = UZeroError;
+    const std::int32_t len1 = utext_extract_nid_postfix(writable, 0, utext_nativeLength_nid_postfix(writable), buf, 32, &status);
+    Require(status == UZeroError && std::u16string(buf, static_cast<std::size_t>(len1)) == u"Hello World!", "replace produced Hello World!");
+
+    status = UZeroError;
+    utext_copy_nid_postfix(writable, 0, 5, 11, 0, &status);
+    Require(status == UZeroError, "copy Hello before !");
+    status = UZeroError;
+    const std::int32_t len2 = utext_extract_nid_postfix(writable, 0, utext_nativeLength_nid_postfix(writable), buf, 32, &status);
+    Require(status == UZeroError && std::u16string(buf, static_cast<std::size_t>(len2)) == u"Hello WorldHello!", "copy produced Hello WorldHello!");
+
+    status = UZeroError;
+    utext_copy_nid_postfix(writable, 11, 16, 0, 1, &status);
+    Require(status == UZeroError, "move Hello to start");
+    status = UZeroError;
+    const std::int32_t len3 = utext_extract_nid_postfix(writable, 0, utext_nativeLength_nid_postfix(writable), buf, 32, &status);
+    Require(status == UZeroError && std::u16string(buf, static_cast<std::size_t>(len3)) == u"HelloHello World!", "move produced HelloHello World!");
+
+    utext_freeze_nid_postfix(writable);
+    Require(utext_isWritable_nid_postfix(writable) == 0, "freeze makes deep clone read-only");
+    status = UZeroError;
+    Require(utext_replace_nid_postfix(writable, 0, 1, world, 1, &status) == 0 && status == UNoWritePermission, "replace after freeze fails");
+    Require(utext_close(writable) == nullptr, "close writable clone");
+
+    const std::u16string longText(40, u'K');
+    const GuestUnicodeString longStr = MakeLongUnicodeString(longText);
+    status = UZeroError;
+    UText* longUt = utext_openConstUnicodeString(nullptr, &longStr, &status);
+    Require(status == UZeroError && longUt != nullptr && utext_nativeLength_nid_postfix(longUt) == 40, "open long heap UnicodeString");
+    Require(utext_char32At_nid_postfix(longUt, 39) == u'K', "long UnicodeString last char");
+    Require(utext_close(longUt) == nullptr, "close long UnicodeString");
+
+    const GuestUnicodeString bogus = MakeBogusUnicodeString();
+    status = UZeroError;
+    Require(utext_openConstUnicodeString(nullptr, &bogus, &status) == nullptr && status == UIllegalArgumentError, "bogus UnicodeString fails");
+    status = UZeroError;
+    Require(Throws([&]() { utext_openConstUnicodeString(nullptr, nullptr, &status); }), "null UnicodeString faults");
+}
+
+struct CustomFuncs {
+    std::int32_t tableSize;
+    std::int32_t reserved1;
+    std::int32_t reserved2;
+    std::int32_t reserved3;
+    UText* (APS5_VABI* clone)(UText*, const UText*, std::int8_t, std::int8_t, std::int32_t*);
+    std::int64_t (APS5_VABI* nativeLength)(UText*);
+    std::int8_t (APS5_VABI* access)(UText*, std::int64_t, std::int8_t);
+    std::int32_t (APS5_VABI* extract)(UText*, std::int64_t, std::int64_t, char16_t*, std::int32_t, std::int32_t*);
+    std::int32_t (APS5_VABI* replace)(UText*, std::int64_t, std::int64_t, const char16_t*, std::int32_t, std::int32_t*);
+    void (APS5_VABI* copy)(UText*, std::int64_t, std::int64_t, std::int64_t, std::int8_t, std::int32_t*);
+    std::int64_t (APS5_VABI* mapOffsetToNative)(const UText*);
+    std::int32_t (APS5_VABI* mapNativeIndexToUTF16)(const UText*, std::int64_t);
+    void (APS5_VABI* close)(UText*);
+    void (APS5_VABI* spare1)(UText*);
+    void (APS5_VABI* spare2)(UText*);
+    void (APS5_VABI* spare3)(UText*);
+};
+
+int CustomReplaceCalls = 0;
+int CustomCopyCalls = 0;
+int CustomCloseCalls = 0;
+
+std::int64_t APS5_VABI CustomNativeLength(UText*) {
+    return 7;
+}
+
+std::int32_t APS5_VABI CustomReplace(UText*, std::int64_t, std::int64_t, const char16_t*, std::int32_t, std::int32_t*) {
+    ++CustomReplaceCalls;
+    return 2;
+}
+
+void APS5_VABI CustomCopy(UText*, std::int64_t, std::int64_t, std::int64_t, std::int8_t, std::int32_t*) {
+    ++CustomCopyCalls;
+}
+
+void APS5_VABI CustomClose(UText*) {
+    ++CustomCloseCalls;
+}
+
+void TestCustomProvider() {
+    CustomFuncs funcs{};
+    funcs.tableSize = static_cast<std::int32_t>(sizeof(CustomFuncs));
+    funcs.nativeLength = &CustomNativeLength;
+    funcs.replace = &CustomReplace;
+    funcs.copy = &CustomCopy;
+    funcs.close = &CustomClose;
+
+    std::int32_t status = UZeroError;
+    UText* ut = utext_setup(nullptr, 0, &status);
+    Require(status == UZeroError && ut != nullptr, "setup custom provider");
+    auto* view = reinterpret_cast<GuestUTextView*>(ut);
+    view->pFuncs = &funcs;
+    view->providerProperties = ProviderWritable | ProviderHasMetaData;
+
+    Require(utext_hasMetaData_nid_postfix(ut) == 1, "custom provider has metadata");
+    Require(utext_isWritable_nid_postfix(ut) == 1, "custom provider is writable");
+    Require(utext_nativeLength_nid_postfix(ut) == 7, "custom provider nativeLength");
+
+    const char16_t ch = u'Q';
+    status = UZeroError;
+    Require(utext_replace_nid_postfix(ut, 0, 1, &ch, 1, &status) == 2 && CustomReplaceCalls == 1, "custom provider replace");
+    utext_copy_nid_postfix(ut, 0, 1, 2, 0, &status);
+    Require(status == UZeroError && CustomCopyCalls == 1, "custom provider copy");
+
+    utext_freeze_nid_postfix(ut);
+    Require(utext_isWritable_nid_postfix(ut) == 0, "custom provider frozen");
+    status = UZeroError;
+    Require(utext_replace_nid_postfix(ut, 0, 1, &ch, 1, &status) == 0 && status == UNoWritePermission, "custom provider frozen replace");
+
+    Require(utext_close(ut) == nullptr && CustomCloseCalls == 1, "custom provider close");
+}
+
+void TestHandleForgeryAndDispatchAuthority() {
+    std::int32_t status = UZeroError;
+    const char textA[] = "Alpha";
+    const char textB[] = "Beta123";
+    UText* a = utext_openUTF8_nid_postfix(nullptr, textA, 5, &status);
+    Require(status == UZeroError && a != nullptr, "open utf8 A for forgery test");
+    UText* b = utext_openUTF8_nid_postfix(nullptr, textB, 7, &status);
+    Require(status == UZeroError && b != nullptr, "open utf8 B for forgery test");
+
+    auto* viewA = reinterpret_cast<GuestUTextView*>(a);
+    auto* viewB = reinterpret_cast<GuestUTextView*>(b);
+    Require(viewA->privP != nullptr && viewB->privP != nullptr && viewA->privP != viewB->privP, "distinct opaque handle tokens");
+
+    GuestUTextView forged = *viewA;
+    forged.flags &= ~UtextHeapAllocated;
+    auto* forgedUt = reinterpret_cast<UText*>(&forged);
+
+    Require(Throws([&]() { utext_nativeLength_nid_postfix(forgedUt); }), "forged struct nativeLength rejected");
+    Require(Throws([&]() { utext_next32_nid_postfix(forgedUt); }), "forged struct next32 rejected");
+    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(forgedUt); }), "forged struct getNativeIndex rejected");
+    char16_t buf[16]{};
+    status = UZeroError;
+    Require(Throws([&]() { utext_extract_nid_postfix(forgedUt, 0, 5, buf, 16, &status); }), "forged struct extract rejected");
+    status = UZeroError;
+    Require(Throws([&]() { utext_clone_nid_postfix(nullptr, forgedUt, 0, 0, &status); }), "forged struct clone rejected");
+    Require(Throws([&]() { utext_close(forgedUt); }), "forged struct close rejected");
+
+    Require(utext_nativeLength_nid_postfix(a) == 5, "original A intact after forged close");
+    Require(utext_next32_nid_postfix(a) == u'A', "original A readable after forged close");
+
+    void* origPrivB = viewB->privP;
+    viewB->privP = viewA->privP;
+    Require(Throws([&]() { utext_nativeLength_nid_postfix(b); }), "copied privP on B nativeLength rejected");
+    Require(Throws([&]() { utext_close(b); }), "copied privP on B close rejected");
+    Require(utext_nativeLength_nid_postfix(a) == 5 && utext_next32_nid_postfix(a) == u'l', "A intact after B copied privP");
+    viewB->privP = origPrivB;
+    Require(utext_nativeLength_nid_postfix(b) == 7, "B works after restoring privP");
+
+    const void* origFuncsA = viewA->pFuncs;
+    CustomFuncs hijackFuncs{};
+    hijackFuncs.tableSize = static_cast<std::int32_t>(sizeof(CustomFuncs));
+    hijackFuncs.nativeLength = &CustomNativeLength;
+    hijackFuncs.close = &CustomClose;
+    const int closeBefore = CustomCloseCalls;
+    viewA->pFuncs = &hijackFuncs;
+    Require(Throws([&]() { utext_nativeLength_nid_postfix(a); }), "tampered pFuncs on builtin rejected");
+    Require(Throws([&]() { utext_close(a); }), "tampered pFuncs on builtin close rejected");
+    Require(CustomCloseCalls == closeBefore, "tampered custom close never called for builtin");
+    viewA->pFuncs = origFuncsA;
+
+    CustomFuncs copiedBuiltinFuncs{};
+    std::memcpy(&copiedBuiltinFuncs, origFuncsA, sizeof(CustomFuncs));
+    status = UZeroError;
+    UText* customStolen = utext_setup(nullptr, 0, &status);
+    Require(status == UZeroError && customStolen != nullptr, "setup custom for stolen builtin callback");
+    auto* stolenView = reinterpret_cast<GuestUTextView*>(customStolen);
+    stolenView->pFuncs = &copiedBuiltinFuncs;
+    Require(Throws([&]() { utext_nativeLength_nid_postfix(customStolen); }), "custom table with stolen builtin callback rejected");
+    stolenView->pFuncs = nullptr;
+    Require(utext_close(customStolen) == nullptr, "close customStolen");
+
+    CustomFuncs nonExecFuncs{};
+    nonExecFuncs.tableSize = static_cast<std::int32_t>(sizeof(CustomFuncs));
+    alignas(16) std::uint8_t dataBuf[32]{};
+    nonExecFuncs.nativeLength = reinterpret_cast<std::int64_t (APS5_VABI*)(UText*)>(dataBuf);
+    nonExecFuncs.close = reinterpret_cast<void (APS5_VABI*)(UText*)>(dataBuf);
+    status = UZeroError;
+    UText* nonExecUt = utext_setup(nullptr, 0, &status);
+    Require(status == UZeroError && nonExecUt != nullptr, "setup custom for non-exec callback");
+    auto* nonExecView = reinterpret_cast<GuestUTextView*>(nonExecUt);
+    nonExecView->pFuncs = &nonExecFuncs;
+    Require(Throws([&]() { utext_nativeLength_nid_postfix(nonExecUt); }), "non-executable custom nativeLength rejected");
+    Require(Throws([&]() { utext_close(nonExecUt); }), "non-executable custom close rejected");
+    nonExecView->pFuncs = nullptr;
+    Require(utext_close(nonExecUt) == nullptr, "close nonExecUt");
+
+    Require(utext_close(a) == nullptr, "close A");
+    Require(utext_close(b) == nullptr, "close B");
+}
+
+void TestTamperedFlagsAndWritePermissions() {
+    const std::u16string text = u"ConstText";
+    const GuestUnicodeString str = MakeShortUnicodeString(text);
+    std::int32_t status = UZeroError;
+    UText* ro = utext_openConstUnicodeString(nullptr, &str, &status);
+    Require(status == UZeroError && ro != nullptr, "open const UnicodeString for tamper test");
+    auto* roView = reinterpret_cast<GuestUTextView*>(ro);
+    roView->providerProperties |= ProviderWritable;
+    Require(utext_isWritable_nid_postfix(ro) == 0, "tampered const UnicodeString stays read-only");
+    const char16_t repl[] = {u'X'};
+    status = UZeroError;
+    Require(utext_replace_nid_postfix(ro, 0, 1, repl, 1, &status) == 0 && status == UNoWritePermission, "tampered const replace rejected");
+    status = UZeroError;
+    utext_copy_nid_postfix(ro, 0, 1, 2, 0, &status);
+    Require(status == UNoWritePermission, "tampered const copy rejected");
+
+    status = UZeroError;
+    UText* rw = utext_clone_nid_postfix(nullptr, ro, 1, 0, &status);
+    Require(status == UZeroError && rw != nullptr && utext_isWritable_nid_postfix(rw) == 1, "deep clone writable");
+    utext_freeze_nid_postfix(rw);
+    auto* rwView = reinterpret_cast<GuestUTextView*>(rw);
+    rwView->providerProperties |= ProviderWritable;
+    Require(utext_isWritable_nid_postfix(rw) == 0, "tampered frozen clone stays read-only");
+    status = UZeroError;
+    Require(utext_replace_nid_postfix(rw, 0, 1, repl, 1, &status) == 0 && status == UNoWritePermission, "tampered frozen replace rejected");
+    status = UZeroError;
+    utext_copy_nid_postfix(rw, 0, 1, 2, 0, &status);
+    Require(status == UNoWritePermission, "tampered frozen copy rejected");
+    Require(utext_char32At_nid_postfix(rw, 0) == u'C', "frozen clone content unchanged");
+    Require(utext_close(rw) == nullptr, "close frozen clone");
+    Require(utext_close(ro) == nullptr, "close const UnicodeString");
+
+    const char stackUtf8[] = "BorrowedStackBuffer";
+    status = UZeroError;
+    UText* borrowed = utext_openUTF8_nid_postfix(nullptr, stackUtf8, 19, &status);
+    Require(status == UZeroError && borrowed != nullptr, "open borrowed stack utf8");
+    auto* borrowedView = reinterpret_cast<GuestUTextView*>(borrowed);
+    borrowedView->providerProperties |= (1 << 2);
+    Require(utext_nativeLength_nid_postfix(borrowed) == 19, "borrowed utf8 nativeLength ignores tampered owns-text bit");
+    Require(utext_close(borrowed) == nullptr, "close borrowed utf8 does not free stack buffer");
+
+    CustomFuncs funcs{};
+    funcs.tableSize = static_cast<std::int32_t>(sizeof(CustomFuncs));
+    funcs.replace = &CustomReplace;
+    funcs.copy = &CustomCopy;
+    status = UZeroError;
+    UText* custom = utext_setup(nullptr, 0, &status);
+    Require(status == UZeroError && custom != nullptr, "setup custom for freeze tamper test");
+    auto* customView = reinterpret_cast<GuestUTextView*>(custom);
+    customView->pFuncs = &funcs;
+    customView->providerProperties = ProviderWritable;
+    utext_freeze_nid_postfix(custom);
+    customView->providerProperties |= ProviderWritable;
+    Require(utext_isWritable_nid_postfix(custom) == 0, "tampered frozen custom stays read-only");
+    status = UZeroError;
+    Require(utext_replace_nid_postfix(custom, 0, 1, repl, 1, &status) == 0 && status == UNoWritePermission, "tampered frozen custom replace rejected");
+    Require(utext_close(custom) == nullptr, "close frozen custom");
+}
+
+void TestOutOfRangeCursorOffsets() {
+    const char utf8[] = "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80Z";
+    std::int32_t status = UZeroError;
+    UText* ut = utext_openUTF8_nid_postfix(nullptr, utf8, 11, &status);
+    Require(status == UZeroError && ut != nullptr, "open utf8 for cursor tamper test");
+    Require(utext_next32_nid_postfix(ut) == 0x41, "advance past A");
+    Require(utext_next32_nid_postfix(ut) == 0xE9, "advance past e-acute");
+
+    auto* view = reinterpret_cast<GuestUTextView*>(ut);
+    const std::int32_t savedOffset = view->chunkOffset;
+    const std::int32_t savedLength = view->chunkLength;
+
+    view->chunkOffset = -1;
+    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(ut); }), "negative chunkOffset getNativeIndex rejected");
+    Require(Throws([&]() { utext_next32_nid_postfix(ut); }), "negative chunkOffset next32 rejected");
+    Require(Throws([&]() { utext_current32_nid_postfix(ut); }), "negative chunkOffset current32 rejected");
+
+    view->chunkOffset = savedLength + 1;
+    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(ut); }), "past-end chunkOffset getNativeIndex rejected");
+    Require(Throws([&]() { utext_next32_nid_postfix(ut); }), "past-end chunkOffset next32 rejected");
+    status = UZeroError;
+    char16_t buf[16]{};
+    Require(Throws([&]() { utext_extract_nid_postfix(ut, 0, 11, buf, 16, &status); }), "past-end chunkOffset extract rejected");
+    status = UZeroError;
+    Require(Throws([&]() { utext_clone_nid_postfix(nullptr, ut, 0, 0, &status); }), "past-end chunkOffset clone rejected");
+
+    view->chunkOffset = 999999;
+    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(ut); }), "huge chunkOffset getNativeIndex rejected");
+
+    view->chunkOffset = savedOffset;
+    view->chunkLength = savedLength + 100;
+    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(ut); }), "tampered chunkLength rejected");
+
+    view->chunkLength = savedLength;
+    Require(utext_getNativeIndex_nid_postfix(ut) == 3, "restored cursor works");
+    Require(utext_current32_nid_postfix(ut) == 0x20AC, "restored cursor reads euro");
+    Require(utext_close(ut) == nullptr, "close utf8 after cursor tamper test");
+}
+
+void TestPageBoundaryUtf8DeepClone() {
+    SetUpPages();
+    const char payload[] = "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80Z";
+    constexpr std::size_t len = sizeof(payload) - 1;
+    char* edge = static_cast<char*>(GuardAddress()) - len;
+    std::memcpy(edge, payload, len);
+
+    std::int32_t status = UZeroError;
+    UText* ut = utext_openUTF8_nid_postfix(nullptr, edge, static_cast<std::int64_t>(len), &status);
+    Require(status == UZeroError && ut != nullptr, "open page-boundary utf8");
+    utext_setNativeIndex_nid_postfix(ut, 3);
+    Require(utext_current32_nid_postfix(ut) == 0x20AC, "page-boundary utf8 current32 euro");
+
+    status = UZeroError;
+    UText* deep = utext_clone_nid_postfix(nullptr, ut, 1, 1, &status);
+    Require(status == UZeroError && deep != nullptr, "page-boundary utf8 deep clone succeeds");
+
+    std::memset(edge, 'X', len);
+    Require(utext_close(ut) == nullptr, "close page-boundary utf8 source");
+
+    Require(utext_getNativeIndex_nid_postfix(deep) == 3, "deep clone preserves native index");
+    Require(utext_next32_nid_postfix(deep) == 0x20AC, "deep clone euro after source mutated");
+    Require(utext_next32_nid_postfix(deep) == 0x1F600, "deep clone emoji after source mutated");
+    Require(utext_next32_nid_postfix(deep) == 0x5A, "deep clone Z after source mutated");
+
+    char16_t out[16]{};
+    status = UZeroError;
+    const std::int32_t extracted = utext_extract_nid_postfix(deep, 0, static_cast<std::int64_t>(len), out, 16, &status);
+    Require(status == UZeroError && extracted == 6, "deep clone extract length");
+    Require(out[0] == 0x0041 && out[1] == 0x00E9 && out[2] == 0x20AC && out[3] == 0xD83D && out[4] == 0xDE00 && out[5] == 0x005A, "deep clone extract matches");
+
+    status = UZeroError;
+    UText* shallowOfDeep = utext_clone_nid_postfix(nullptr, deep, 0, 1, &status);
+    Require(status == UZeroError && shallowOfDeep != nullptr, "shallow clone of deep utf8 clone");
+    Require(utext_close(deep) == nullptr, "close deep utf8 clone");
+    Require(utext_char32At_nid_postfix(shallowOfDeep, 0) == 0x41, "shallow of deep utf8 stays alive");
+    Require(utext_close(shallowOfDeep) == nullptr, "close shallow of deep utf8 clone");
+
+    TearDownPages();
+}
+
+void TestDeepCloneChunkIndependence() {
+    std::vector<char16_t> srcUChars = {u'H', u'e', u'l', u'l', u'o', u'!'};
+    std::int32_t status = UZeroError;
+    UText* ut = utext_openUChars(nullptr, srcUChars.data(), static_cast<std::int64_t>(srcUChars.size()), &status);
+    Require(status == UZeroError && ut != nullptr, "open uchars for deep clone independence");
+
+    status = UZeroError;
+    UText* deepUChars = utext_clone_nid_postfix(nullptr, ut, 1, 1, &status);
+    Require(status == UZeroError && deepUChars != nullptr, "deep clone uchars");
+    const auto* deepUCharsView = reinterpret_cast<const GuestUTextView*>(deepUChars);
+    Require(deepUCharsView->chunkContents != srcUChars.data(), "deep clone uchars uses own chunk pointer");
+    Require(utext_close(ut) == nullptr, "close source uchars");
+
+    std::fill(srcUChars.begin(), srcUChars.end(), u'Z');
+    Require(utext_next32_nid_postfix(deepUChars) == u'H', "deep uchars next32 H after source mutated");
+    Require(utext_next32_nid_postfix(deepUChars) == u'e', "deep uchars next32 e after source mutated");
+    Require(utext_char32At_nid_postfix(deepUChars, 5) == u'!', "deep uchars char32At ! after source mutated");
+    char16_t out[16]{};
+    status = UZeroError;
+    const std::int32_t uLen = utext_extract_nid_postfix(deepUChars, 0, 6, out, 16, &status);
+    Require(status == UZeroError && std::u16string(out, static_cast<std::size_t>(uLen)) == u"Hello!", "deep uchars extract matches");
+    Require(utext_close(deepUChars) == nullptr, "close deep uchars");
+
+    std::u16string longBuf = u"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    GuestUnicodeString longStr = MakeLongUnicodeString(longBuf);
+    status = UZeroError;
+    UText* utStr = utext_openConstUnicodeString(nullptr, &longStr, &status);
+    Require(status == UZeroError && utStr != nullptr, "open long const UnicodeString for deep clone independence");
+    status = UZeroError;
+    UText* deepStr = utext_clone_nid_postfix(nullptr, utStr, 1, 0, &status);
+    Require(status == UZeroError && deepStr != nullptr, "deep clone long const UnicodeString");
+    const auto* deepStrView = reinterpret_cast<const GuestUTextView*>(deepStr);
+    Require(deepStrView->chunkContents != longBuf.data(), "deep clone const UnicodeString uses own chunk pointer");
+    Require(utext_close(utStr) == nullptr, "close source const UnicodeString");
+
+    std::fill(longBuf.begin(), longBuf.end(), u'!');
+    std::memset(&longStr, 0, sizeof(longStr));
+    Require(utext_next32_nid_postfix(deepStr) == u'0', "deep const UnicodeString next32 0 after source mutated");
+    Require(utext_char32At_nid_postfix(deepStr, 10) == u'A', "deep const UnicodeString char32At A after source mutated");
+    char16_t outLong[48]{};
+    status = UZeroError;
+    const std::int32_t lLen = utext_extract_nid_postfix(deepStr, 0, 36, outLong, 48, &status);
+    Require(status == UZeroError && std::u16string(outLong, static_cast<std::size_t>(lLen)) == u"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", "deep const UnicodeString extract matches");
+    Require(utext_close(deepStr) == nullptr, "close deep const UnicodeString");
+}
+
+void TestGuestFaultsAndErrno() {
+    SetUpPages();
+    auto* badPtr = GuardAddress();
+    auto* badStatus = static_cast<std::int32_t*>(badPtr);
+    auto* badUt = static_cast<UText*>(badPtr);
+    auto* badChars = static_cast<const char*>(badPtr);
+    auto* badUChars = static_cast<char16_t*>(badPtr);
+
+    errno = EIO;
+    Require(Throws([&]() { utext_setup(nullptr, 0, badStatus); }), "utext_setup bad status faults");
+    Require(errno == EIO, "errno preserved after setup fault");
+
+    std::int32_t status = UZeroError;
+    Require(Throws([&]() { utext_setup(badUt, 0, &status); }), "utext_setup bad ut faults");
+    Require(Throws([&]() { utext_close(badUt); }), "utext_close bad ut faults");
+    Require(Throws([&]() { utext_openUTF8_nid_postfix(nullptr, badChars, 4, &status); }), "utext_openUTF8 bad src faults");
+    Require(Throws([&]() { utext_openUTF8_nid_postfix(nullptr, "abc", 3, badStatus); }), "utext_openUTF8 bad status faults");
+    Require(Throws([&]() { utext_openUChars(nullptr, badUChars, 2, &status); }), "utext_openUChars bad src faults");
+    Require(Throws([&]() { utext_openConstUnicodeString(nullptr, badPtr, &status); }), "utext_openConstUnicodeString bad s faults");
+    Require(Throws([&]() { utext_nativeLength_nid_postfix(badUt); }), "utext_nativeLength bad ut faults");
+    Require(Throws([&]() { utext_next32_nid_postfix(badUt); }), "utext_next32 bad ut faults");
+    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(badUt); }), "utext_getNativeIndex bad ut faults");
+    Require(Throws([&]() { utext_equals_nid_postfix(badUt, badUt); }), "utext_equals bad ut faults");
+
+    status = UZeroError;
+    UText* ut = utext_openUTF8_nid_postfix(nullptr, "hello", 5, &status);
+    Require(status == UZeroError && ut != nullptr, "open utf8 for extract fault");
+    Require(Throws([&]() { utext_extract_nid_postfix(ut, 0, 5, badUChars, 5, &status); }), "utext_extract bad dest faults");
+    Require(errno == EIO, "errno preserved after extract fault");
+    Require(utext_close(ut) == nullptr, "close utf8 after fault test");
+
+    TearDownPages();
+}
+
+} // namespace
+
+int main() {
+    try {
+        std::int32_t initStatus = UZeroError;
+        u_setMemoryFunctions_nid_postfix(nullptr, CustomAlloc, CustomRealloc, CustomFree, &initStatus);
+        Require(initStatus == UZeroError, "install test memory functions");
+        TestSetup();
+        TestUtf8();
+        TestUChars();
+        TestConstUnicodeString();
+        TestCustomProvider();
+        TestHandleForgeryAndDispatchAuthority();
+        TestTamperedFlagsAndWritePermissions();
+        TestOutOfRangeCursorOffsets();
+        TestPageBoundaryUtf8DeepClone();
+        TestDeepCloneChunkIndependence();
+        TestGuestFaultsAndErrno();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+    return 0;
+}
