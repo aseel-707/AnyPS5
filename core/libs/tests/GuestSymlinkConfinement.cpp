@@ -236,6 +236,7 @@ int main() {
     Require(sceKernelClose(sandboxDirFromAliasFd) == 0);
     Require(openat_nid_postfix(alias2Fd, "to_sandbox_file", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW) == -1 && Error() == 31);
     Require(openat_nid_postfix(alias2Fd, "../level1/sandbox/ok/dir/file.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    Require(ResolvePathInDirectoryError_nid_no_patch(aliasRoot2.string().c_str(), "../level1/sandbox/ok/dir/file.txt", resolved, false, true) == 13);
     RemoveSymlink(aliasRoot2 / "to_sandbox_dir");
     RemoveSymlink(aliasRoot2 / "to_sandbox_file");
 

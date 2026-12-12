@@ -604,6 +604,7 @@ std::error_code CheckContainedUnderRoots(
         }
         if (target.is_absolute() || target.has_root_name() || target.has_root_directory()) {
             current = target.root_path();
+            enteredAllowedRoot = IsWithinAnyRoot(current, allowedRoots);
             std::vector<std::filesystem::path> parts;
             for (const auto& item : target.relative_path()) {
                 if (!item.empty() && item != ".") parts.push_back(item);
@@ -851,6 +852,7 @@ std::string PathToUtf8(const std::filesystem::path& path) {
 struct DirectoryBase {
     std::filesystem::path host;
     std::string guest;
+    std::size_t minGuestDepth = 0;
 };
 bool HasWindowsRootPrefix(std::string_view original, std::string_view normalized) {
     if (original.size() >= 2 && original[0] == '\\' && original[1] == '\\') return true;
@@ -910,13 +912,13 @@ std::filesystem::path ResolveFromBase(WorkingDirectory& state, const std::option
                         stayedWithinBase = false;
                         const auto trimmed = TrimSlashes(base->guest.c_str());
                         if (!trimmed.empty()) guestNames = SplitNames(trimmed);
-                        if (guestNames.empty()) {
+                        if (guestNames.size() <= base->minGuestDepth) {
                             throw std::filesystem::filesystem_error("Guest path escapes root", std::make_error_code(std::errc::permission_denied));
                         }
                         guestNames.pop_back();
                     }
                 } else {
-                    if (guestNames.empty()) {
+                    if (guestNames.size() <= base->minGuestDepth) {
                         throw std::filesystem::filesystem_error("Guest path escapes root", std::make_error_code(std::errc::permission_denied));
                     }
                     if (!(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, guestNames)))) {
@@ -1239,10 +1241,11 @@ std::optional<DirectoryBase> GuestDirectoryForHostBase(const WorkingDirectory& s
     if (!normalizedBase) return std::nullopt;
     if (const auto relative = RelativeWithinRoot(*normalizedBase, state.root)) {
         const std::string guest = *relative == "." ? std::string("/") : "/" + PathToUtf8(*relative);
-        return DirectoryBase{*normalizedBase, guest};
+        return DirectoryBase{*normalizedBase, guest, 0};
     }
     std::optional<std::string> bestAliasGuest;
     std::size_t bestAliasHostLength = 0;
+    std::size_t bestAliasDepth = 0;
     {
         auto& aliases = Aliases();
         std::lock_guard lock(aliases.mutex);
@@ -1254,11 +1257,12 @@ std::optional<DirectoryBase> GuestDirectoryForHostBase(const WorkingDirectory& s
             const auto hostLength = PathToUtf8(*aliasRoot).size();
             if (bestAliasGuest && hostLength <= bestAliasHostLength) continue;
             bestAliasHostLength = hostLength;
+            bestAliasDepth = SplitNames(TrimSlashes(prefix.c_str())).size();
             if (*relative == ".") bestAliasGuest = "/" + prefix;
             else bestAliasGuest = "/" + prefix + "/" + PathToUtf8(*relative);
         }
     }
-    if (bestAliasGuest) return DirectoryBase{*normalizedBase, *bestAliasGuest};
+    if (bestAliasGuest) return DirectoryBase{*normalizedBase, *bestAliasGuest, bestAliasDepth};
     return std::nullopt;
 }
 }

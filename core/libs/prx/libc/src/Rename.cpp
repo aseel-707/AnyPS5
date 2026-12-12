@@ -237,8 +237,9 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to) {
         try {
             destination = ResolvePathNoFollow_nid_no_patch(to, false, false);
         } catch (const std::filesystem::filesystem_error& error) {
+            constexpr int GuestEloop = 62;
             const int destError = FilesystemError(error.code());
-            errno = destError == 13 ? 13 : (sourceError ? sourceError : destError);
+            errno = destError == GuestEloop && sourceError ? sourceError : destError;
             return -1;
         }
         int error = RenamePath_nid_no_patch(source, destination);

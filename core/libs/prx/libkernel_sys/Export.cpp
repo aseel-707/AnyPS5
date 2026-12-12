@@ -391,7 +391,8 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
     std::error_code error;
     const auto sourceStatus = fs::symlink_status(source, error);
     if (error && error != std::errc::no_such_file_or_directory) return FilesystemError(error);
-    if (sourceStatus.type() == fs::file_type::not_found)
+    const bool sourceIsLink = fs::is_symlink(sourceStatus) || IsSymbolicLink(source);
+    if (sourceStatus.type() == fs::file_type::not_found && !sourceIsLink)
         return HasNonDirectoryPrefix(source) ? GuestEnotdir : GuestEnoent;
 
     const auto parent = destination.parent_path().empty() ? fs::path(".") : destination.parent_path();
@@ -405,9 +406,10 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
     error.clear();
     const auto destinationStatus = fs::symlink_status(destination, error);
     if (error && error != std::errc::no_such_file_or_directory) return FilesystemError(error);
-    const bool destinationExists = destinationStatus.type() != fs::file_type::not_found;
-    const bool sourceIsDirectory = fs::is_directory(sourceStatus);
-    const bool destinationIsDirectory = destinationExists && fs::is_directory(destinationStatus);
+    const bool destinationIsLink = fs::is_symlink(destinationStatus) || IsSymbolicLink(destination);
+    const bool destinationExists = destinationStatus.type() != fs::file_type::not_found || destinationIsLink;
+    const bool sourceIsDirectory = fs::is_directory(sourceStatus) && !sourceIsLink;
+    const bool destinationIsDirectory = destinationExists && fs::is_directory(destinationStatus) && !destinationIsLink;
     bool sameFile = false;
     if (destinationExists) {
         error.clear();
@@ -426,7 +428,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         const auto relative = canonicalDestination.lexically_relative(canonicalSource);
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
-    if (!sameFile || fs::is_symlink(sourceStatus) || fs::is_symlink(destinationStatus)) {
+    if (!sameFile || sourceIsLink || destinationIsLink) {
         if (const int symlinkError = ValidateRenameSymlinks_nid_no_patch(source, destination)) return symlinkError;
     }
 #ifdef _WIN32
@@ -1309,7 +1311,7 @@ int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const
     if (IsDotOrDotDot(fromCopy.c_str())) return static_cast<int>(Fail(GuestEinval));
 
     std::filesystem::path source;
-    if (const int error = ResolveAtPath(oldfd, fromCopy.c_str(), source)) return static_cast<int>(Fail(error));
+    if (const int error = ResolveDirectoryPathNoFollowError_nid_no_patch(oldfd, fromCopy.c_str(), source)) return static_cast<int>(Fail(error));
     const std::string_view fromView(fromCopy);
     const bool oldTrailingSlash = !fromView.empty() && fromView.back() == '/';
     while (!source.has_filename() && source.has_relative_path()) source = source.parent_path();
@@ -1318,7 +1320,7 @@ int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const
     const auto sourceStatus = std::filesystem::symlink_status(hostSource, statusError);
     if (statusError && statusError != std::errc::no_such_file_or_directory)
         return static_cast<int>(Fail(FilesystemError(statusError)));
-    if (sourceStatus.type() == std::filesystem::file_type::not_found)
+    if (sourceStatus.type() == std::filesystem::file_type::not_found && !IsSymbolicLink(hostSource))
         return static_cast<int>(Fail(HasNonDirectoryPrefix(hostSource) ? GuestEnotdir : GuestEnoent));
     if (oldTrailingSlash && !std::filesystem::is_directory(sourceStatus)) return static_cast<int>(Fail(GuestEnotdir));
 
@@ -1327,7 +1329,7 @@ int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const
     if (IsDotOrDotDot(toCopy.c_str())) return static_cast<int>(Fail(GuestEinval));
 
     std::filesystem::path destination;
-    if (const int error = ResolveAtPath(newfd, toCopy.c_str(), destination)) return static_cast<int>(Fail(error));
+    if (const int error = ResolveDirectoryPathNoFollowError_nid_no_patch(newfd, toCopy.c_str(), destination)) return static_cast<int>(Fail(error));
 
     const std::string_view toView(toCopy);
     const bool newTrailingSlash = !toView.empty() && toView.back() == '/';
