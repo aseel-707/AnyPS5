@@ -58,12 +58,12 @@ public:
     bool IsAncestor(const DomNode* ancestor, const DomNode* descendant) const;
     bool CanAcceptChild(const DomNode* parent, const DomNode* child) const;
 
-    void Detach(DomNode* node);
+    void Detach(DomNode* node) noexcept;
     bool InsertBefore(DomNode* parent, DomNode* refChild, DomNode* child, int& status);
     bool InsertAfter(DomNode* parent, DomNode* refChild, DomNode* child, int& status);
     bool AppendChild(DomNode* parent, DomNode* child, int& status);
     bool RemoveChild(DomNode* child, DomNode* parent, int& status);
-    void DeleteSubtree(DomNode* node);
+    void DeleteSubtree(DomNode* node) noexcept;
 
     DomNode* FirstChild(const DomNode* node) const;
     DomNode* LastChild(const DomNode* node) const;
@@ -87,8 +87,14 @@ public:
     int RemoveAttributes(DomNode* node);
 
 private:
+    struct NodeRollback;
+
     bool IsSkippedText(const DomNode* node) const;
-    void EraseAttributes(DomNode* node);
+    void EraseAttributes(DomNode* node) noexcept;
+    void EraseOwnedNode(const DomNode* node) noexcept;
+    static DomNode* ConvertSingleNode(NodeRollback& rollback, const class Reader& reader, std::uint64_t current);
+    static DomNode* CloneSingleNode(NodeRollback& rollback, const DomNode* src);
+    static void ConvertSubtree(NodeRollback& rollback, const class Reader& reader, DomNode* parent, std::uint64_t offset, class SeenOffsets& seenNodes);
 
     struct FlatNodeOwnerTable {
         DomNode* Find(const DomNode* key) const noexcept;

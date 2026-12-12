@@ -694,6 +694,56 @@ void TestNodeListByValue() {
     _ZN3sce3Xml3Dom8DocumentD1Ev(&wDoc);
 }
 
+void TestStaleNodeAfterGenerationFreed() {
+    Fixture f;
+    Require(f.Parse("<root a=\"1\"><child/></root>") == 0, "parse for freed generation test");
+    XmlHandle doc{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&doc, &f.builder);
+    const XmlNodeId parsedRootId = Root(&doc);
+    XmlNode staleParsed{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&staleParsed, parsedRootId);
+
+    XmlNodeId writableDocRoot{};
+    _ZN3sce3Xml3Dom8Document11setWritableEv(&writableDocRoot, &doc);
+    Require(_ZN3sce3Xml3Dom15DocumentBuilder9terminateEv(&f.builder) == 0, "terminate builder frees parsed generation");
+
+    auto expectLogicError = [](auto&& fn, const char* what) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, what);
+    };
+
+    XmlHandle listOut{nullptr};
+    expectLogicError([&] { _ZNK3sce3Xml3Dom4Node13getChildNodesEv(&listOut, &staleParsed); }, "stale Node::getChildNodes() after freed generation throws");
+    expectLogicError([&] { _ZNK3sce3Xml3Dom4Node13getAttributesEv(&listOut, &staleParsed); }, "stale Node::getAttributes() after freed generation throws");
+    expectLogicError([&] { (void)_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&staleParsed); }, "stale Node::getNodeType() after freed generation throws");
+    expectLogicError([&] { (void)_ZNK3sce3Xml3Dom4Node13hasChildNodesEv(&staleParsed); }, "stale Node::hasChildNodes() after freed generation throws");
+    expectLogicError([&] { (void)_ZNK3sce3Xml3Dom4Node13hasAttributesEv(&staleParsed); }, "stale Node::hasAttributes() after freed generation throws");
+    XmlNodeId relOut{};
+    expectLogicError([&] { _ZNK3sce3Xml3Dom4Node13getFirstChildEv(&relOut, &staleParsed); }, "stale Node::getFirstChild() after freed generation throws");
+    XmlString strOut{};
+    expectLogicError([&] { _ZNK3sce3Xml3Dom4Node11getNodeNameEv(&strOut, &staleParsed); }, "stale Node::getNodeName() after freed generation throws");
+    expectLogicError([&] { _ZNK3sce3Xml3Dom4Node12getNodeValueEv(&strOut, &staleParsed); }, "stale Node::getNodeValue() after freed generation throws");
+    XmlHandle ownerOut{nullptr};
+    expectLogicError([&] { _ZNK3sce3Xml3Dom4Node16getOwnerDocumentEv(&ownerOut, &staleParsed); }, "stale Node::getOwnerDocument() after freed generation throws");
+
+    XmlNodeId writableRootId{};
+    _ZNK3sce3Xml3Dom8Document7getRootEv(&writableRootId, &doc);
+    XmlNode staleWritable{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&staleWritable, writableRootId);
+    Require(_ZN3sce3Xml3Dom8Document9terminateEv(&doc) == 0, "terminate writable doc frees writable generation");
+
+    expectLogicError([&] { _ZNK3sce3Xml3Dom4Node13getChildNodesEv(&listOut, &staleWritable); }, "stale writable Node::getChildNodes() after doc terminate throws");
+    expectLogicError([&] { _ZNK3sce3Xml3Dom4Node13getAttributesEv(&listOut, &staleWritable); }, "stale writable Node::getAttributes() after doc terminate throws");
+
+    _ZN3sce3Xml3Dom4NodeD1Ev(&staleWritable);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&staleParsed);
+}
+
 int main() {
     TestElement();
     TestUnavailable();
@@ -701,6 +751,7 @@ int main() {
     TestTraversalAndOwnerDocument();
     TestWritableNodeMutations();
     TestNodeListByValue();
+    TestStaleNodeAfterGenerationFreed();
     std::puts("guest_xml_node: all checks passed");
     return 0;
 }

@@ -4,6 +4,7 @@
 #include "prx/libSceXml/src/DomParser.hpp"
 #include "prx/libSceXml/src/WritableTree.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -11,6 +12,7 @@
 namespace XmlDom {
 
 struct Generation : std::enable_shared_from_this<Generation> {
+    std::uintptr_t id = 0;
     Buffers buffers;
     std::vector<Buffers> lentBuffers;
     bool lent = false;
@@ -20,7 +22,16 @@ struct Generation : std::enable_shared_from_this<Generation> {
     std::unique_ptr<WritableTree> tree;
     XmlMemAllocator* allocator = nullptr;
     void* userData = nullptr;
+
+    ~Generation();
+
+    void* Token() const noexcept {
+        return reinterpret_cast<void*>(id);
+    }
 };
+
+std::shared_ptr<Generation> CreateGeneration();
+std::shared_ptr<Generation> RequireLiveGeneration(const void* token, const char* message);
 
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer);
 void DocumentCreate(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std::shared_ptr<Generation> generation);

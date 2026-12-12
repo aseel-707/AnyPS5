@@ -12,9 +12,11 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace XmlDom {
@@ -34,6 +36,32 @@ struct DocumentRef {
     XmlMemAllocator* allocator = nullptr;
     void* userData = nullptr;
     std::string serialized;
+};
+
+struct GenerationRegistry {
+    std::mutex mutex;
+    std::unordered_map<std::uintptr_t, std::weak_ptr<Generation>> entries;
+    std::uintptr_t nextId = 0;
+};
+
+GenerationRegistry& LiveGenerations() {
+    static auto* registry = new GenerationRegistry();
+    return *registry;
+}
+
+struct ClonedSubtreeGuard {
+    WritableTree* tree = nullptr;
+    DomNode* root = nullptr;
+
+    ~ClonedSubtreeGuard() noexcept {
+        if (tree != nullptr && root != nullptr) tree->DeleteSubtree(root);
+    }
+
+    DomNode* Release() noexcept {
+        DomNode* released = root;
+        root = nullptr;
+        return released;
+    }
 };
 
 template <typename T>
@@ -82,7 +110,7 @@ void WriteGuestWritableNode(XmlNodeId* result, const Generation* generation, con
         WriteGuestInvalid(result, function);
         return;
     }
-    WriteGuestNodeId(result, XmlNodeId{const_cast<Generation*>(generation), const_cast<DomNode*>(node), 0}, function);
+    WriteGuestNodeId(result, XmlNodeId{generation->Token(), const_cast<DomNode*>(node), 0}, function);
 }
 
 enum class GuestStringState { Null, Empty, Value };
@@ -156,7 +184,7 @@ bool IsNullNodeId(XmlNodeId node) {
 }
 
 void SetNode(XmlNodeId* result, const Generation* generation, std::uint64_t offset) {
-    result->first = const_cast<Generation*>(generation);
+    result->first = generation->Token();
     result->second = reinterpret_cast<void*>(offset);
     result->flag = 0;
 }
@@ -168,7 +196,7 @@ void SetWritableNode(XmlNodeId* result, const Generation* generation, const DomN
         result->flag = 0;
         return;
     }
-    result->first = const_cast<Generation*>(generation);
+    result->first = generation->Token();
     result->second = const_cast<DomNode*>(node);
     result->flag = 0;
 }
@@ -204,7 +232,7 @@ std::uint64_t OffsetOf(XmlNodeId node) {
 
 DomNode* ResolveWritable(const Generation& generation, XmlNodeId node) {
     if (!generation.writable || generation.tree == nullptr) return nullptr;
-    if (node.first != &generation || node.flag != 0) return nullptr;
+    if (node.first != generation.Token() || node.flag != 0) return nullptr;
     return generation.tree->Resolve(node.second);
 }
 
@@ -260,7 +288,7 @@ int ResolveSourceNode(const Generation& srcGen, XmlNodeId srcNode, const DomNode
     srcOffset = 0;
     srcType = InvalidNodeTypeValue;
     if (IsNullNodeId(srcNode)) return ErrorInvalidParameter;
-    if (srcNode.first != &srcGen || srcNode.flag != 0) return StatusNodeNotFound;
+    if (srcNode.first != srcGen.Token() || srcNode.flag != 0) return StatusNodeNotFound;
     if (srcGen.writable && srcGen.tree != nullptr) {
         srcWritable = ResolveWritable(srcGen, srcNode);
         if (srcWritable == nullptr) return StatusNodeNotFound;
@@ -277,6 +305,37 @@ int ResolveSourceNode(const Generation& srcGen, XmlNodeId srcNode, const DomNode
 
 }
 
+Generation::~Generation() {
+    if (id == 0) return;
+    GenerationRegistry& registry = LiveGenerations();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.entries.erase(id);
+}
+
+std::shared_ptr<Generation> CreateGeneration() {
+    auto generation = std::make_shared<Generation>();
+    GenerationRegistry& registry = LiveGenerations();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const std::uintptr_t assigned = ++registry.nextId;
+    registry.entries.emplace(assigned, generation);
+    generation->id = assigned;
+    return generation;
+}
+
+std::shared_ptr<Generation> RequireLiveGeneration(const void* token, const char* message) {
+    if (token == nullptr) return nullptr;
+    const std::uintptr_t key = reinterpret_cast<std::uintptr_t>(token);
+    std::shared_ptr<Generation> generation;
+    {
+        GenerationRegistry& registry = LiveGenerations();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto it = registry.entries.find(key);
+        if (it != registry.entries.end()) generation = it->second.lock();
+    }
+    if (!generation || !generation->alive) throw std::logic_error(message);
+    return generation;
+}
+
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document::initialize: null object");
     XmlHandle localDoc{};
@@ -288,7 +347,7 @@ int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer) {
     if (localInit.impl == nullptr) return ErrorNotInitialized;
     const auto* parameter = static_cast<const XmlInitParameter*>(localInit.impl);
     if (parameter->allocator == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document::initialize: null allocator");
-    auto generation = std::make_shared<Generation>();
+    auto generation = CreateGeneration();
     generation->writable = true;
     generation->alive = true;
     generation->tree = std::make_unique<WritableTree>();
@@ -392,7 +451,7 @@ XmlNodeId* DocumentSetWritable(XmlNodeId* result, XmlHandle* document) {
         WriteGuestWritableNode(result, ref->generation.get(), ref->generation->tree->DocRoot(), fn);
         return result;
     }
-    auto writable = std::make_shared<Generation>();
+    auto writable = CreateGeneration();
     writable->writable = true;
     writable->alive = true;
     writable->status = 0;
@@ -471,23 +530,25 @@ XmlNodeId* DocumentImportNode(XmlNodeId* result, XmlHandle* document, XmlNodeId 
         WriteGuestInvalid(result, fn);
         return result;
     }
-    DomNode* cloned = srcWritable != nullptr
-            ? generation.tree->CloneSubtreeFromTree(*srcGen.tree, srcWritable)
-            : generation.tree->CloneSubtreeFromBuffers(srcGen.buffers, srcOffset);
-    if (cloned == nullptr) {
+    ClonedSubtreeGuard cloned{
+            generation.tree.get(),
+            srcWritable != nullptr
+                    ? generation.tree->CloneSubtreeFromTree(*srcGen.tree, srcWritable)
+                    : generation.tree->CloneSubtreeFromBuffers(srcGen.buffers, srcOffset)};
+    if (cloned.root == nullptr) {
         generation.status = ErrorInvalidParameter;
         WriteGuestInvalid(result, fn);
         return result;
     }
     int status = 0;
-    if (!generation.tree->InsertAfter(parentNode, refNode, cloned, status)) {
-        generation.tree->DeleteSubtree(cloned);
+    if (!generation.tree->InsertAfter(parentNode, refNode, cloned.root, status)) {
         generation.status = status;
         WriteGuestInvalid(result, fn);
         return result;
     }
+    DomNode* attached = cloned.Release();
     generation.status = 0;
-    WriteGuestWritableNode(result, &generation, cloned, fn);
+    WriteGuestWritableNode(result, &generation, attached, fn);
     return result;
 }
 
@@ -538,23 +599,25 @@ XmlNodeId* DocumentImportParent(XmlNodeId* result, XmlHandle* document, const Xm
         WriteGuestInvalid(result, fn);
         return result;
     }
-    DomNode* cloned = srcWritable != nullptr
-            ? generation.tree->CloneSubtreeFromTree(*srcGen.tree, srcWritable)
-            : generation.tree->CloneSubtreeFromBuffers(srcGen.buffers, srcOffset);
-    if (cloned == nullptr) {
+    ClonedSubtreeGuard cloned{
+            generation.tree.get(),
+            srcWritable != nullptr
+                    ? generation.tree->CloneSubtreeFromTree(*srcGen.tree, srcWritable)
+                    : generation.tree->CloneSubtreeFromBuffers(srcGen.buffers, srcOffset)};
+    if (cloned.root == nullptr) {
         generation.status = ErrorInvalidParameter;
         WriteGuestInvalid(result, fn);
         return result;
     }
     int status = 0;
-    if (!generation.tree->AppendChild(generation.tree->DocRoot(), cloned, status)) {
-        generation.tree->DeleteSubtree(cloned);
+    if (!generation.tree->AppendChild(generation.tree->DocRoot(), cloned.root, status)) {
         generation.status = status;
         WriteGuestInvalid(result, fn);
         return result;
     }
+    DomNode* attached = cloned.Release();
     generation.status = 0;
-    WriteGuestWritableNode(result, &generation, cloned, fn);
+    WriteGuestWritableNode(result, &generation, attached, fn);
     return result;
 }
 
@@ -1294,8 +1357,9 @@ XmlNodeId NodeListFindByName(const XmlHandle* list, const std::string& name) {
     for (std::uint32_t index = 0; index < length; ++index) {
         const XmlNodeId item = NodeListItem(list, index);
         if (item.first == nullptr) continue;
-        const auto* generation = static_cast<const Generation*>(item.first);
-        if (!generation->alive) throw std::logic_error("sce::Xml::Dom::NodeList::findItem: reading a node after its builder parsed again or terminated reads freed memory in 13.42");
+        const std::shared_ptr<Generation> generation = RequireLiveGeneration(
+                item.first,
+                "sce::Xml::Dom::NodeList::findItem: reading a node after its builder parsed again or terminated reads freed memory in 13.42");
         const char* itemName = GenerationNodeName(*generation, item);
         if (itemName != nullptr && name == itemName) return item;
     }
