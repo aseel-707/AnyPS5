@@ -1,4 +1,5 @@
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "prx/libSceFios2/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -6,12 +7,14 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -56,6 +59,7 @@ struct State {
     std::map<SceFiosHandle, std::shared_ptr<Op>> inlineCompletions;
     std::map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
     std::map<SceFiosHandle, std::shared_ptr<DirectoryHandle>> directories;
+    std::set<SceFiosHandle> archives;
     std::deque<SceFiosOp> pending;
     std::map<std::thread::id, std::vector<SceFiosOp>> callbackStackByThread;
     SceFiosHandle lastHandle = 0;
@@ -110,7 +114,7 @@ void StartWorkerLocked(State& state) {
 }
 
 bool HandleInUse(const State& state, SceFiosHandle handle) {
-    return state.ops.count(handle) != 0 || state.files.count(handle) != 0 || state.directories.count(handle) != 0;
+    return state.ops.count(handle) != 0 || state.files.count(handle) != 0 || state.directories.count(handle) != 0 || state.archives.count(handle) != 0;
 }
 
 bool HandleAllocated(const State& state, SceFiosHandle handle) {
@@ -306,7 +310,10 @@ std::int32_t FromKernelError(std::int64_t kernelResult) {
 
 std::int32_t CopyPath(const char* source, std::string& destination) {
     if (source == nullptr) return SCE_FIOS_ERROR_BAD_PTR;
-    switch (CopyGuestString_nid_no_patch(source, SCE_FIOS_PATH_MAX, destination)) {
+    const int savedErrno = errno;
+    const int copyError = CopyGuestString_nid_no_patch(source, SCE_FIOS_PATH_MAX, destination);
+    errno = savedErrno;
+    switch (copyError) {
     case 0: break;
     case 14: return SCE_FIOS_ERROR_BAD_PTR;
     case 63: return SCE_FIOS_ERROR_PATH_TOO_LONG;
@@ -316,11 +323,24 @@ std::int32_t CopyPath(const char* source, std::string& destination) {
 }
 
 bool CopyOut(void* destination, const void* source, std::size_t bytes) {
-    return GuestCopyOut_nid_no_patch(destination, source, bytes);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
 }
 
 bool CopyIn(void* destination, const void* source, std::size_t bytes) {
-    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
+bool Writable(void* destination, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestWritable_nid_no_patch(destination, bytes);
+    errno = savedErrno;
+    return ok;
 }
 
 std::uint64_t TimespecToDate(std::int64_t seconds, std::int64_t nanoseconds) {
@@ -719,6 +739,7 @@ void CloseAllFiles() {
         const std::lock_guard lock(entry.second->mutex);
         if (entry.second->descriptor >= 0) sceKernelClose(entry.second->descriptor);
         entry.second->descriptor = -1;
+        entry.second->archiveFile.reset();
     }
 }
 
@@ -748,6 +769,19 @@ std::shared_ptr<DirectoryHandle> RemoveDirectory(SceFiosDH handle) {
 std::uint32_t ListDirectories(SceFiosDH* out, std::uint32_t capacity) {
     const std::lock_guard lock(Global().mutex);
     return ListKeys(Global().directories, out, capacity);
+}
+
+SceFiosFH AllocateArchiveHandle() {
+    const std::lock_guard lock(Global().mutex);
+    const SceFiosHandle id = NextHandle(Global());
+    if (id == 0) return SCE_FIOS_ERROR_CANT_ALLOCATE_FH;
+    Global().archives.insert(id);
+    return id;
+}
+
+void ReleaseArchiveHandle(SceFiosFH handle) {
+    const std::lock_guard lock(Global().mutex);
+    Global().archives.erase(handle);
 }
 
 bool IsValidHandle(SceFiosHandle handle) {
@@ -839,11 +873,13 @@ void Terminate() {
     }
 
     CloseAllFiles();
+    ClearAllArchives();
 
     {
         const std::lock_guard lock(Global().mutex);
         State& state = Global();
         state.directories.clear();
+        state.archives.clear();
         state.ops.clear();
         state.inlineCompletions.clear();
         state.pending.clear();
@@ -988,6 +1024,10 @@ void FillStat(const FileStat& native, SceFiosStat& stat) {
 } // namespace
 
 std::int32_t StatPath(const std::string& path, SceFiosStat& stat) {
+    if (const ArchiveLookup archived = LookupArchivePath(path); archived.found) {
+        stat = archived.stat;
+        return SCE_FIOS_OK;
+    }
     FileStat native{};
     if (const int result = sceKernelStat(path.c_str(), &native); result < 0) return FromKernelError(result);
     FillStat(native, stat);

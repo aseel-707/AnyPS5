@@ -227,20 +227,23 @@ static bool ThrowsNotImplemented(const char* name, Call call) {
     return false;
 }
 
-static void CheckArchiveExportsThrow(const std::string& directory, const std::string& file) {
+static void CheckArchiveExportsBasicErrors(const std::string& directory, const std::string& file) {
     SceFiosSize mountSize = 0;
     SceFiosFH archive = 0;
-    const std::int32_t completedBefore = g_completed;
     const SceFiosOpAttr attr = CountingAttr();
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSize", [&] { sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSizeSync", [&] { sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMount", [&] { sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountSync", [&] { sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrder", [&] { sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrderSync", [&] { sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmount", [&] { sceFiosArchiveUnmount(&attr, INT32_MAX); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmountSync", [&] { sceFiosArchiveUnmountSync(nullptr, INT32_MAX); }));
-    REQUIRE(mountSize == 0 && archive == 0 && g_completed == completedBefore);
+    SceFiosOp op = sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize);
+    REQUIRE(op > 0 && sceFiosOpSyncWait(op) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    op = sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr);
+    REQUIRE(op > 0 && sceFiosOpSyncWait(op) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    REQUIRE(sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    op = sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0);
+    REQUIRE(op > 0 && sceFiosOpSyncWait(op) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    op = sceFiosArchiveUnmount(&attr, INT32_MAX);
+    REQUIRE(op > 0 && sceFiosOpSyncWait(op) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, INT32_MAX) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(mountSize == 0 && archive == 0);
     SceFiosOp ops[4]{};
     REQUIRE(sceFiosGetAllOps(ops, 4) == 0);
 }
@@ -354,7 +357,7 @@ static void CheckQueries(const std::string& directory, const std::string& file) 
     REQUIRE(sceFiosOverlayGetInfo(overlayId, &overlayInfo) == SCE_FIOS_ERROR_BAD_OVERLAY);
     REQUIRE(sceFiosOverlayRemove(overlayId) == SCE_FIOS_ERROR_BAD_OVERLAY);
     REQUIRE(sceFiosOverlayGetList(overlayIds, 4, &overlayCount) == SCE_FIOS_OK && overlayCount == 0);
-    CheckArchiveExportsThrow(directory, file);
+    CheckArchiveExportsBasicErrors(directory, file);
     sceFiosCacheFlushSync();
     sceFiosCacheFlushFileSync(file.c_str());
     sceFiosCacheFlushFileRangeSync(file.c_str(), 0, 10);

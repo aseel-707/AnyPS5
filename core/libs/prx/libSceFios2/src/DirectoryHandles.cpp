@@ -1,4 +1,5 @@
 #include "prx/libSceFios2/include/Api.hpp"
+#include "Archive.hpp"
 #include "Runtime.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -40,6 +41,13 @@ std::int32_t ListNames(const std::string& path, std::vector<std::string>& names)
     return error;
 }
 
+std::string MakeDirectoryPrefix(const std::string& path) {
+    std::string prefix = path;
+    while (prefix.size() > 1 && prefix.back() == '/') prefix.pop_back();
+    if (prefix.empty() || prefix.back() != '/') prefix += '/';
+    return prefix;
+}
+
 std::uint64_t RequiredBytes(const std::vector<std::string>& names) {
     std::uint64_t bytes = ListingOverheadBytes;
     for (const std::string& name : names) bytes += name.size() + 1;
@@ -69,9 +77,20 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosDH* outDH, const char* pat
         }
         auto directory = std::make_shared<Fios::DirectoryHandle>();
         directory->path = target;
-        if (const std::int32_t error = ListNames(resolved, directory->names)) {
-            completion.error = error;
+        std::vector<std::string> hostNames;
+        const std::int32_t hostError = ListNames(resolved, hostNames);
+        const std::vector<std::string> emptyNames;
+        const bool hasArchiveDir = Fios::ListArchiveDirectory(resolved, hostError == SCE_FIOS_OK ? hostNames : emptyNames, directory->names);
+        if (hostError != SCE_FIOS_OK && !hasArchiveDir) {
+            completion.error = hostError;
             return;
+        }
+        const std::string prefix = MakeDirectoryPrefix(directory->path);
+        for (const std::string& name : directory->names) {
+            if (prefix.size() + name.size() >= SCE_FIOS_PATH_MAX) {
+                completion.error = SCE_FIOS_ERROR_PATH_TOO_LONG;
+                return;
+            }
         }
         const std::uint64_t required = RequiredBytes(directory->names);
         completion.result = static_cast<std::int64_t>(required);
@@ -110,12 +129,11 @@ SceFiosOp StartRead(const SceFiosOpAttr* attr, SceFiosDH handle, SceFiosDirEntry
             completion.error = SCE_FIOS_ERROR_EOF;
             return;
         }
-        std::string prefix = directory->path;
-        while (prefix.size() > 1 && prefix.back() == '/') prefix.pop_back();
-        if (prefix.back() != '/') prefix += '/';
+        const std::string prefix = MakeDirectoryPrefix(directory->path);
         const std::string& name = directory->names[directory->next];
         const std::string full = prefix + name;
         if (full.size() >= SCE_FIOS_PATH_MAX) {
+            ++directory->next;
             completion.error = SCE_FIOS_ERROR_PATH_TOO_LONG;
             return;
         }

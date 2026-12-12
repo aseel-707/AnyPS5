@@ -29,9 +29,13 @@ struct OpInfo {
     void* buffer = nullptr;
 };
 
+struct ArchiveFileRef;
+
 struct FileHandle {
     std::mutex mutex;
     int descriptor = -1;
+    std::shared_ptr<ArchiveFileRef> archiveFile;
+    std::int64_t archivePosition = 0;
     std::string path;
     SceFiosOpenParams params{};
 };
@@ -47,6 +51,7 @@ std::int32_t FromKernelError(std::int64_t kernelResult);
 std::int32_t CopyPath(const char* source, std::string& destination);
 bool CopyOut(void* destination, const void* source, std::size_t bytes);
 bool CopyIn(void* destination, const void* source, std::size_t bytes);
+bool Writable(void* destination, std::size_t bytes);
 std::int32_t SyncStatus(SceFiosOp op);
 std::int64_t SyncCount(SceFiosOp op);
 std::uint64_t TimespecToDate(std::int64_t seconds, std::int64_t nanoseconds);
@@ -79,6 +84,9 @@ SceFiosDH AddDirectory(std::shared_ptr<DirectoryHandle> directory);
 std::shared_ptr<DirectoryHandle> FindDirectory(SceFiosDH handle);
 std::shared_ptr<DirectoryHandle> RemoveDirectory(SceFiosDH handle);
 std::uint32_t ListDirectories(SceFiosDH* out, std::uint32_t capacity);
+
+SceFiosFH AllocateArchiveHandle();
+void ReleaseArchiveHandle(SceFiosFH handle);
 
 bool IsValidHandle(SceFiosHandle handle);
 
