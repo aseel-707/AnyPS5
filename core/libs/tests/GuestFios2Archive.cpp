@@ -622,7 +622,6 @@ void TestDirectoryPathTooLongAndHostDedup(const std::filesystem::path& root, con
 
     const std::filesystem::path csHostDir = root / "cs_dedup";
     std::filesystem::create_directories(csHostDir);
-    WriteBinaryFile(csHostDir / "CaseFile.txt", {'h'});
     WriteBinaryFile(csHostDir / "casefile.txt", {'h'});
     WriteBinaryFile(root / "cs_dedup.psarc", BuildPsarc({{"CaseFile.txt", {'a'}, false}}, 4096, 0));
 
