@@ -22,6 +22,10 @@ EcKey* LibreSslDecodeEcPrivateKeyDer_nid_no_patch(const unsigned char* data, std
 int LibreSslEcKeysMatch_nid_no_patch(const EcKey* first, const EcKey* second);
 int LibreSslCertSlotForPkey_nid_no_patch(const void* pkey);
 int LibreSslCertSlotForX509_nid_no_patch(LibreSslX509* certificate);
+int LibreSslX509StoreAddCertStatus_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
+int LibreSslX509StoreAddCrlStatus_nid_no_patch(LibreSslX509Store* store, void* crlPointer);
+std::size_t LibreSslX509CopyDer_nid_no_patch(const LibreSslX509* certificate, unsigned char* out, std::size_t capacity);
+bool LibreSslValidateX509AuxDer_nid_no_patch(const unsigned char* data, std::size_t length);
 
 }
 

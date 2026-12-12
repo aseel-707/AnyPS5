@@ -469,12 +469,12 @@ int APS5_VABI X509_VERIFY_PARAM_set1_host_nid_postfix(LibreSslX509VerifyParam* p
     return 1;
 }
 
-int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSslX509* certificate) {
+static int AddCertStatusImpl(LibreSslX509Store* store, LibreSslX509* certificate, const char* caller) {
     if (!certificate) return 0;
-    if (!store) GuestFault_nid_no_patch(__func__);
-    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, __func__).objects);
+    if (!store) GuestFault_nid_no_patch(caller);
+    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, caller).objects);
     if (!objects) throw std::invalid_argument("X509_STORE_add_cert: null store objects");
-    CopyGuestRecord(certificate, __func__);
+    CopyGuestRecord(certificate, caller);
     auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
     if (!object) {
         LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
@@ -484,40 +484,52 @@ int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSsl
     object->padding = 0;
     object->data = certificate;
     try {
-        AdjustCertReferences(certificate, 1, __func__);
+        AdjustCertReferences(certificate, 1, caller);
     } catch (...) {
         free_nid_postfix(object);
         throw;
     }
-    bool stored = false;
+    int status = 0;
     try {
         if (FindObject(objects, object)) {
-            LibreSslPutError_nid_no_patch(X509Library, AnyFunction, CertAlreadyInHashTable);
-        } else if (Push(objects, object, __func__)) {
-            stored = true;
+            status = 2;
+        } else if (Push(objects, object, caller)) {
+            status = 1;
         } else {
             LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
         }
     } catch (...) {
-        AdjustCertReferences(certificate, -1, __func__);
+        AdjustCertReferences(certificate, -1, caller);
         free_nid_postfix(object);
         throw;
     }
-    if (!stored) {
-        AdjustCertReferences(certificate, -1, __func__);
+    if (status != 1) {
+        AdjustCertReferences(certificate, -1, caller);
         free_nid_postfix(object);
-        return 0;
     }
-    return 1;
+    return status;
 }
 
-int APS5_VABI X509_STORE_add_crl_nid_postfix(LibreSslX509Store* store, void* crlPointer) {
+int LibreSslX509StoreAddCertStatus_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate) {
+    return AddCertStatusImpl(store, certificate, __func__);
+}
+
+int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSslX509* certificate) {
+    const int status = AddCertStatusImpl(store, certificate, __func__);
+    if (status == 2) {
+        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, CertAlreadyInHashTable);
+        return 0;
+    }
+    return status == 1 ? 1 : 0;
+}
+
+static int AddCrlStatusImpl(LibreSslX509Store* store, void* crlPointer, const char* caller) {
     if (!crlPointer) return 0;
-    if (!store) GuestFault_nid_no_patch(__func__);
-    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, __func__).objects);
+    if (!store) GuestFault_nid_no_patch(caller);
+    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, caller).objects);
     if (!objects) throw std::invalid_argument("X509_STORE_add_crl: null store objects");
     auto* crl = static_cast<LibreSslX509Crl*>(crlPointer);
-    CopyGuestRecord(crl, __func__);
+    CopyGuestRecord(crl, caller);
     auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
     if (!object) {
         LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
@@ -527,31 +539,43 @@ int APS5_VABI X509_STORE_add_crl_nid_postfix(LibreSslX509Store* store, void* crl
     object->padding = 0;
     object->data = crl;
     try {
-        AdjustCrlReferences(crl, 1, __func__);
+        AdjustCrlReferences(crl, 1, caller);
     } catch (...) {
         free_nid_postfix(object);
         throw;
     }
-    bool stored = false;
+    int status = 0;
     try {
         if (FindObject(objects, object)) {
-            LibreSslPutError_nid_no_patch(X509Library, AnyFunction, CertAlreadyInHashTable);
-        } else if (Push(objects, object, __func__)) {
-            stored = true;
+            status = 2;
+        } else if (Push(objects, object, caller)) {
+            status = 1;
         } else {
             LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
         }
     } catch (...) {
-        AdjustCrlReferences(crl, -1, __func__);
+        AdjustCrlReferences(crl, -1, caller);
         free_nid_postfix(object);
         throw;
     }
-    if (!stored) {
-        AdjustCrlReferences(crl, -1, __func__);
+    if (status != 1) {
+        AdjustCrlReferences(crl, -1, caller);
         free_nid_postfix(object);
+    }
+    return status;
+}
+
+int LibreSslX509StoreAddCrlStatus_nid_no_patch(LibreSslX509Store* store, void* crlPointer) {
+    return AddCrlStatusImpl(store, crlPointer, __func__);
+}
+
+int APS5_VABI X509_STORE_add_crl_nid_postfix(LibreSslX509Store* store, void* crlPointer) {
+    const int status = AddCrlStatusImpl(store, crlPointer, __func__);
+    if (status == 2) {
+        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, CertAlreadyInHashTable);
         return 0;
     }
-    return 1;
+    return status == 1 ? 1 : 0;
 }
 
 }

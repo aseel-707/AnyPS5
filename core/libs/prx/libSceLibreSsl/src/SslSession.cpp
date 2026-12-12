@@ -87,11 +87,11 @@ void* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
 int APS5_VABI SSL_set_session_nid_postfix(LibreSslSsl* ssl, LibreSslSession* session) {
     if (!ssl) return 0;
     const LibreSslSsl copy = LoadGuest(ssl, __func__);
-    if (copy.session == session) return 1;
-    if (session) AdjustSessionReferences(session, 1, __func__);
-    if (copy.session) SSL_SESSION_free_nid_postfix(copy.session);
-    void* const sessionPtr = session;
-    StoreGuest(reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, session)), sessionPtr, __func__);
+    if (session) NotImplemented_nid_no_patch(__func__);
+    if (!copy.session) return 1;
+    SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(copy.session));
+    void* const nullSession = nullptr;
+    StoreGuest(reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, session)), nullSession, __func__);
     return 1;
 }
 

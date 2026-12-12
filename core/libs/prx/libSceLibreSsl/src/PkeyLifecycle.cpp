@@ -196,6 +196,21 @@ int APS5_VABI EVP_PKEY_copy_parameters_nid_postfix(void* to, const void* from) {
         return 0;
     }
     if (!source.ameth || source.ameth == &RsaMethod) return 0;
+    if (source.ameth == &EcMethod) {
+        const auto* srcEc = static_cast<const EcKey*>(source.key);
+        const EcGroup* group = srcEc ? EC_KEY_get0_group_nid_postfix(srcEc) : nullptr;
+        if (!group) {
+            LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMissingParameters);
+            return 0;
+        }
+        auto& mutableTarget = *static_cast<Pkey*>(to);
+        if (!mutableTarget.key) {
+            EcKey* created = EC_KEY_new_nid_postfix();
+            if (!created) return 0;
+            mutableTarget.key = created;
+        }
+        return EC_KEY_set_group_nid_postfix(static_cast<EcKey*>(mutableTarget.key), group) ? 1 : 0;
+    }
     const Asn1Method method = ReadAsn1Method(source.ameth, __func__);
     if (method.parameterMissing && method.parameterMissing(from)) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMissingParameters);

@@ -674,6 +674,19 @@ struct LibreSslCert {
     int references;
 };
 
+struct LibreSslX509Pkey {
+    int version;
+    void* encAlgor;
+    Asn1String* encPkey;
+    void* decPkey;
+    int keyLength;
+    char* keyData;
+    int keyFree;
+    const void* cipher;
+    unsigned char iv[16];
+    int references;
+};
+
 struct LibreSslX509Info {
     LibreSslX509* x509;
     void* crl;

@@ -266,6 +266,13 @@ void TestEcPrivateKeyAndEvp() {
     const int lenB = BN_bn2bin_nid_postfix(fetched, b.data());
     Require(lenA == lenB && lenA > 0 && std::memcmp(a.data(), b.data(), static_cast<std::size_t>(lenA)) == 0);
 
+    Require(EC_KEY_generate_key_nid_postfix(ec) == 1);
+    const Bignum* regenerated = EC_KEY_get0_private_key_nid_postfix(ec);
+    Require(regenerated != nullptr);
+    std::array<unsigned char, 64> regenBuf{};
+    const int regenLen = BN_bn2bin_nid_postfix(regenerated, regenBuf.data());
+    Require(regenLen > 0 && (regenLen != lenA || std::memcmp(a.data(), regenBuf.data(), static_cast<std::size_t>(lenA)) != 0));
+
     Require(EC_KEY_set_private_key_nid_postfix(ec, nullptr) == 1);
     Require(EC_KEY_get0_private_key_nid_postfix(ec) == nullptr);
     BN_free_nid_postfix(scalar);
@@ -276,6 +283,14 @@ void TestEcPrivateKeyAndEvp() {
     Require(ecPkey != nullptr);
     EcKey* extractedEc = EVP_PKEY_get1_EC_KEY_nid_postfix(ecPkey);
     Require(extractedEc != nullptr);
+    void* ecTargetPkey = EVP_PKEY_new_nid_postfix();
+    Require(ecTargetPkey != nullptr);
+    EcKey* targetEc = EC_KEY_new_by_curve_name_nid_postfix(415);
+    Require(targetEc != nullptr);
+    Require(LibreSslPkeySet1EcKey_nid_no_patch(ecTargetPkey, targetEc) == 1);
+    EC_KEY_free_nid_postfix(targetEc);
+    Require(EVP_PKEY_copy_parameters_nid_postfix(ecTargetPkey, ecPkey) == 1);
+    EVP_PKEY_free_nid_postfix(ecTargetPkey);
     EC_KEY_free_nid_postfix(extractedEc);
     EVP_PKEY_free_nid_postfix(ecPkey);
     X509_free_nid_postfix(ecCert);
@@ -340,23 +355,87 @@ void TestD2iX509PubkeyAndPem() {
     X509_free_nid_postfix(cert2);
     X509_free_nid_postfix(nullptr);
 
-    const std::string bundle = std::string(CaCertPem) + LeafRsaCertPem + CaCrlPem;
+    const std::string bundle = std::string(CaCertPem) + LeafRsaCertPem + CaCrlPem + LeafRsaKeyPem;
     LibreSsl::Bio* infoBio = BIO_new_mem_buf_nid_postfix(bundle.data(), static_cast<int>(bundle.size()));
     Require(infoBio != nullptr);
     LibreSslStack* infos = PEM_X509_INFO_read_bio_nid_postfix(infoBio, nullptr, nullptr, nullptr);
     BIO_free_nid_postfix(infoBio);
-    Require(infos != nullptr && sk_num_nid_postfix(infos) == 3);
+    Require(infos != nullptr && sk_num_nid_postfix(infos) == 4);
     int certCount = 0;
     int crlCount = 0;
+    int keyCount = 0;
     for (int i = 0; i < sk_num_nid_postfix(infos); ++i) {
         auto* info = static_cast<LibreSslX509Info*>(sk_value_nid_postfix(infos, i));
         Require(info != nullptr);
         if (info->x509) ++certCount;
         if (info->crl) ++crlCount;
+        if (info->xPkey) {
+            auto* xp = static_cast<LibreSslX509Pkey*>(info->xPkey);
+            Require(xp->decPkey != nullptr);
+            ++keyCount;
+        }
     }
-    Require(certCount == 2 && crlCount == 1);
+    Require(certCount == 2 && crlCount == 1 && keyCount == 1);
     sk_pop_free_nid_postfix(infos, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
     X509_INFO_free_nid_postfix(nullptr);
+
+    const std::string truncatedBundle = std::string(CaCertPem) + "-----BEGIN CERTIFICATE-----\nAAAA\n";
+    LibreSsl::Bio* truncBio = BIO_new_mem_buf_nid_postfix(truncatedBundle.data(), static_cast<int>(truncatedBundle.size()));
+    Require(truncBio != nullptr);
+    Require(PEM_X509_INFO_read_bio_nid_postfix(truncBio, nullptr, nullptr, nullptr) == nullptr);
+    BIO_free_nid_postfix(truncBio);
+
+    const auto encodeB64 = [](const std::vector<unsigned char>& bytes) {
+        static constexpr char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        std::size_t col = 0;
+        for (std::size_t i = 0; i < bytes.size(); i += 3) {
+            const std::uint32_t b0 = bytes[i];
+            const std::uint32_t b1 = (i + 1 < bytes.size()) ? bytes[i + 1] : 0;
+            const std::uint32_t b2 = (i + 2 < bytes.size()) ? bytes[i + 2] : 0;
+            const std::uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+            out.push_back(T[(v >> 18) & 63]);
+            out.push_back(T[(v >> 12) & 63]);
+            out.push_back(i + 1 < bytes.size() ? T[(v >> 6) & 63] : '=');
+            out.push_back(i + 2 < bytes.size() ? T[v & 63] : '=');
+            col += 4;
+            if (col == 64 && i + 3 < bytes.size()) {
+                out.push_back('\n');
+                col = 0;
+            }
+        }
+        return out;
+    };
+    std::vector<unsigned char> malformedAuxDer(LeafRsaCertDer, LeafRsaCertDer + sizeof(LeafRsaCertDer));
+    malformedAuxDer.push_back(0x30);
+    malformedAuxDer.push_back(0x05);
+    malformedAuxDer.push_back(0xff);
+    const std::string malformedTrusted = "-----BEGIN TRUSTED CERTIFICATE-----\n" + encodeB64(malformedAuxDer) + "\n-----END TRUSTED CERTIFICATE-----\n";
+    LibreSsl::Bio* badAuxBio = BIO_new_mem_buf_nid_postfix(malformedTrusted.data(), static_cast<int>(malformedTrusted.size()));
+    Require(badAuxBio != nullptr);
+    ERR_clear_error_nid_postfix();
+    Require(PEM_read_bio_X509_AUX_nid_postfix(badAuxBio, nullptr, nullptr, nullptr) == nullptr);
+    Require(ERR_get_error_nid_postfix() != 0);
+    BIO_free_nid_postfix(badAuxBio);
+
+    std::vector<unsigned char> validAuxDer(LeafRsaCertDer, LeafRsaCertDer + sizeof(LeafRsaCertDer));
+    validAuxDer.push_back(0x30);
+    validAuxDer.push_back(0x04);
+    validAuxDer.push_back(0x0c);
+    validAuxDer.push_back(0x02);
+    validAuxDer.push_back('o');
+    validAuxDer.push_back('k');
+    const std::string validTrusted = "-----BEGIN TRUSTED CERTIFICATE-----\n" + encodeB64(validAuxDer) + "\n-----END TRUSTED CERTIFICATE-----\n";
+    LibreSsl::Bio* validAuxBio = BIO_new_mem_buf_nid_postfix(validTrusted.data(), static_cast<int>(validTrusted.size()));
+    Require(validAuxBio != nullptr);
+    bool auxNotImpl = false;
+    try {
+        PEM_read_bio_X509_AUX_nid_postfix(validAuxBio, nullptr, nullptr, nullptr);
+    } catch (const std::exception&) {
+        auxNotImpl = true;
+    }
+    Require(auxNotImpl);
+    BIO_free_nid_postfix(validAuxBio);
 }
 
 void TestX509ExtensionsAndIssued() {
@@ -464,9 +543,35 @@ void TestX509StoreCrlAndVerifyCert(const TempDir& tmp) {
         LibreSslX509StoreContext ctx {};
         ctx.store = store;
         ctx.cert = leafRsa;
+        auto* extraStack = static_cast<LibreSslStack*>(calloc_nid_postfix(1, sizeof(LibreSslStack)));
+        extraStack->data = static_cast<char**>(calloc_nid_postfix(4, sizeof(char*)));
+        extraStack->numAlloc = 4;
+        extraStack->num = 1;
+        extraStack->data[0] = reinterpret_cast<char*>(leafEc);
+        ctx.untrusted = extraStack;
+
+        static int cbDepths[4];
+        static void* cbCerts[4];
+        static int cbCount = 0;
+        cbCount = 0;
+        const auto recordCb = +[](int ok, LibreSslX509StoreContext* verifyCtx) APS5_VABI -> int {
+            if (cbCount < 4) {
+                cbDepths[cbCount] = X509_STORE_CTX_get_error_depth_nid_postfix(verifyCtx);
+                cbCerts[cbCount] = X509_STORE_CTX_get_current_cert_nid_postfix(verifyCtx);
+                ++cbCount;
+            }
+            return ok;
+        };
+        ctx.callbacks[2] = reinterpret_cast<void*>(recordCb);
         Require(X509_verify_cert_nid_postfix(&ctx) == 1);
         Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 0);
-        Require(X509_STORE_CTX_get_chain_nid_postfix(&ctx) != nullptr);
+        auto* verifiedChain = static_cast<LibreSslStack*>(X509_STORE_CTX_get_chain_nid_postfix(&ctx));
+        Require(verifiedChain != nullptr && sk_num_nid_postfix(verifiedChain) == 2);
+        Require(sk_value_nid_postfix(verifiedChain, 0) == leafRsa);
+        Require(sk_value_nid_postfix(verifiedChain, 1) == ca);
+        Require(cbCount == 2 && cbDepths[0] == 1 && cbCerts[0] == ca && cbDepths[1] == 0 && cbCerts[1] == leafRsa);
+        free_nid_postfix(extraStack->data);
+        free_nid_postfix(extraStack);
         FreeStoreCtxChain(ctx);
     }
 
@@ -477,10 +582,39 @@ void TestX509StoreCrlAndVerifyCert(const TempDir& tmp) {
         ctx.param = store->param;
         Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, "example.test", 12) == 1);
         Require(X509_verify_cert_nid_postfix(&ctx) == 1);
+        Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, "sub.example.test", 16) == 1);
+        Require(X509_verify_cert_nid_postfix(&ctx) == 1);
+        X509_VERIFY_PARAM_set_hostflags_nid_postfix(store->param, 0x2);
+        Require(X509_verify_cert_nid_postfix(&ctx) == 0);
+        Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 62);
+        Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, "example.test", 12) == 1);
+        Require(X509_verify_cert_nid_postfix(&ctx) == 1);
+        X509_VERIFY_PARAM_set_hostflags_nid_postfix(store->param, 0);
         Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, "wrong.test", 10) == 1);
         Require(X509_verify_cert_nid_postfix(&ctx) == 0);
         Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 62);
         Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, nullptr, 0) == 1);
+
+        Require(X509_VERIFY_PARAM_set1_ip_asc_nid_postfix(store->param, "127.0.0.1") == 1);
+        Require(X509_verify_cert_nid_postfix(&ctx) == 1);
+        Require(X509_VERIFY_PARAM_set1_ip_asc_nid_postfix(store->param, "10.0.0.1") == 1);
+        Require(X509_verify_cert_nid_postfix(&ctx) == 0);
+        Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 64);
+        free_nid_postfix(store->param->id->ip);
+        store->param->id->ip = nullptr;
+        store->param->id->ipLength = 0;
+        FreeStoreCtxChain(ctx);
+    }
+
+    {
+        LibreSslX509StoreContext ctx {};
+        ctx.store = store;
+        ctx.cert = leafRsa;
+        ctx.param = store->param;
+        Require(X509_STORE_set_flags_nid_postfix(store, 0x4) == 1);
+        Require(X509_verify_cert_nid_postfix(&ctx) == 0);
+        Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 3);
+        store->param->flags = 0;
         FreeStoreCtxChain(ctx);
     }
 
@@ -489,6 +623,15 @@ void TestX509StoreCrlAndVerifyCert(const TempDir& tmp) {
     Require(lookup != nullptr);
     Require(X509_load_crl_file_nid_postfix(lookup, crlPemPath.c_str(), 1) == 1);
 
+    {
+        LibreSslX509StoreContext ctx {};
+        ctx.store = store;
+        ctx.cert = leafRsa;
+        Require(X509_verify_cert_nid_postfix(&ctx) == 1);
+        FreeStoreCtxChain(ctx);
+    }
+
+    Require(X509_STORE_set_flags_nid_postfix(store, 0x4) == 1);
     {
         LibreSslX509StoreContext ctx {};
         ctx.store = store;
@@ -534,10 +677,17 @@ void TestSslCtxAndSslCertAndKey(const TempDir& tmp) {
     Require(SSL_CTX_use_PrivateKey_nid_postfix(ctx, rsaKey) == 1);
     Require(SSL_CTX_check_private_key_nid_postfix(ctx) == 1);
 
-    Require(SSL_CTX_use_PrivateKey_nid_postfix(ctx, caKey) == 1);
-    Require(SSL_CTX_check_private_key_nid_postfix(ctx) == 0);
-    Require(SSL_CTX_use_PrivateKey_nid_postfix(ctx, rsaKey) == 1);
+    ERR_clear_error_nid_postfix();
+    Require(SSL_CTX_use_PrivateKey_nid_postfix(ctx, caKey) == 0);
+    Require(ERR_get_error_nid_postfix() != 0);
     Require(SSL_CTX_check_private_key_nid_postfix(ctx) == 1);
+
+    LibreSslCtx* mismatchCtx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    Require(mismatchCtx != nullptr);
+    Require(SSL_CTX_use_PrivateKey_nid_postfix(mismatchCtx, caKey) == 1);
+    Require(SSL_CTX_use_certificate_nid_postfix(mismatchCtx, rsaCert) == 1);
+    Require(SSL_CTX_check_private_key_nid_postfix(mismatchCtx) == 0);
+    SSL_CTX_free_nid_postfix(mismatchCtx);
 
     Require(SSL_CTX_add_client_CA_nid_postfix(ctx, rsaCert) == 1);
     Require(ctx->internal != nullptr && ctx->internal->clientCa != nullptr &&
@@ -551,6 +701,8 @@ void TestSslCtxAndSslCertAndKey(const TempDir& tmp) {
 
     const std::string caPath = tmp.WriteText("ca.pem", CaCertPem);
     Require(SSL_CTX_load_verify_locations_nid_postfix(ctx, caPath.c_str(), nullptr) == 1);
+    Require(SSL_CTX_load_verify_locations_nid_postfix(ctx, nullptr, tmp.aliasPrefix.c_str()) == 1);
+    Require(SSL_CTX_load_verify_locations_nid_postfix(ctx, nullptr, "/nonexistent_guest_capath") == 0);
 
     const std::string leafPemPath = tmp.WriteText("leaf_rsa.pem", LeafRsaCertPem);
     const std::string leafDerPath = tmp.WriteBytes("leaf_rsa.der", LeafRsaCertDer, sizeof(LeafRsaCertDer));
@@ -626,8 +778,16 @@ void TestSslSessionAndPeerCerts() {
     LibreSslX509UpRef_nid_no_patch(ca);
     sessCert->certChain = chain;
 
-    Require(SSL_set_session_nid_postfix(ssl, session) == 1);
-    Require(session->references == 2);
+    bool setSessionNotImpl = false;
+    try {
+        SSL_set_session_nid_postfix(ssl, session);
+    } catch (const std::exception&) {
+        setSessionNotImpl = true;
+    }
+    Require(setSessionNotImpl);
+
+    ssl->session = session;
+    session->references = 2;
 
     auto* gotSession = static_cast<LibreSslSession*>(SSL_get1_session_nid_postfix(ssl));
     Require(gotSession == session && session->references == 3);
@@ -642,7 +802,7 @@ void TestSslSessionAndPeerCerts() {
     Require(peerChain == chain && sk_num_nid_postfix(peerChain) == 2);
 
     Require(SSL_set_session_nid_postfix(ssl, nullptr) == 1);
-    Require(session->references == 1);
+    Require(ssl->session == nullptr && session->references == 1);
     SSL_SESSION_free_nid_postfix(session);
 
     X509_free_nid_postfix(leaf);

@@ -5,12 +5,12 @@
 #include "prx/libSceLibreSsl/src/PemReadBio.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestDirectory.hpp"
 #include <cerrno>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -258,6 +258,12 @@ int SetPrivateKeyOnCertStruct(LibreSslCert* cert, void* pkey, const char* functi
         return 0;
     }
     LibreSslCert copy = LoadGuest(cert, function);
+    if (copy.keys[slot].x509) {
+        if (!LibreSslX509CheckPrivateKey_nid_no_patch(static_cast<const LibreSslX509*>(copy.keys[slot].x509), pkey)) {
+            LibreSslPutError_nid_no_patch(ErrLibX509, ErrFunctionNone, ErrKeyValuesMismatch, __FILE__, __LINE__);
+            return 0;
+        }
+    }
     LibreSslPkeyUpRef_nid_no_patch(pkey);
     if (copy.keys[slot].privatekey) EVP_PKEY_free_nid_postfix(copy.keys[slot].privatekey);
     copy.keys[slot].privatekey = pkey;
@@ -403,28 +409,19 @@ bool PushToGuestStack(LibreSslStack*& stack, void* item) {
 
 int AddInfosToStore(LibreSslX509Store* store, LibreSslStack* infos) {
     if (!store || !infos) return 0;
-    constexpr int X509AlreadyInHashTable = 101;
     int added = 0;
     for (int i = 0; i < infos->num; ++i) {
         auto* info = reinterpret_cast<LibreSslX509Info*>(infos->data[i]);
         if (!info) continue;
         if (info->x509) {
-            if (X509_STORE_add_cert_nid_postfix(store, info->x509)) {
-                ++added;
-            } else {
-                const std::uint64_t err = ERR_peek_error_nid_postfix();
-                if (((err >> 24) & 0xff) == ErrLibX509 && (err & 0xfff) == X509AlreadyInHashTable) ++added;
-                ERR_clear_error_nid_postfix();
-            }
+            const int status = LibreSslX509StoreAddCertStatus_nid_no_patch(store, info->x509);
+            if (status == 0) return 0;
+            ++added;
         }
         if (info->crl) {
-            if (X509_STORE_add_crl_nid_postfix(store, info->crl)) {
-                ++added;
-            } else {
-                const std::uint64_t err = ERR_peek_error_nid_postfix();
-                if (((err >> 24) & 0xff) == ErrLibX509 && (err & 0xfff) == X509AlreadyInHashTable) ++added;
-                ERR_clear_error_nid_postfix();
-            }
+            const int status = LibreSslX509StoreAddCrlStatus_nid_no_patch(store, info->crl);
+            if (status == 0) return 0;
+            ++added;
         }
     }
     return added;
@@ -711,14 +708,25 @@ int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const 
     }
     if (path) {
         const std::string pathStr = ReadGuestCString(path, __func__);
-        std::error_code ec;
-        if (!std::filesystem::is_directory(pathStr, ec)) {
+        void* dir = opendir_nid_postfix(pathStr.c_str());
+        if (!dir) {
             PutSslError(ErrReasonX509);
             return 0;
         }
-        for (const auto& entry : std::filesystem::directory_iterator(pathStr, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            const std::string entryPath = entry.path().string();
+        struct DirGuard {
+            void* handle;
+            ~DirGuard() { closedir_nid_postfix(handle); }
+        } dirGuard{dir};
+        GuestDirectoryEntry entry {};
+        GuestDirectoryEntry* result = nullptr;
+        while (readdir_r_nid_postfix(dir, &entry, &result) == 0 && result != nullptr) {
+            const std::size_t nameLen = std::min<std::size_t>(entry.nameLength, sizeof(entry.name) - 1);
+            const std::string name(entry.name, nameLen);
+            if (name == "." || name == "..") continue;
+            if (entry.type != 0 && entry.type != 8 && entry.type != 10) continue;
+            std::string entryPath = pathStr;
+            if (!entryPath.empty() && entryPath.back() != '/') entryPath.push_back('/');
+            entryPath += name;
             LoadVerifyFile(store, entryPath.c_str());
             ERR_clear_error_nid_postfix();
         }

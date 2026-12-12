@@ -848,6 +848,7 @@ int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key) {
     if (!key->privateKey) key->privateKey = new EcPrivateKey(group.curve);
     if (!key->publicKey) key->publicKey = new EcPoint(group.curve);
     Check(mbedtls_ecp_gen_keypair(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);
+    ErasePrivateKeyBignum(key->privateKey);
     return 1;
 }
 

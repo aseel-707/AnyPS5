@@ -68,6 +68,7 @@
 #include <string>
 #include <utility>
 #include "prx/libSceLibreSsl/include/Bio.hpp"
+#include "prx/libSceLibreSsl/include/X509Internal.hpp"
 #include "PemReadBio.hpp"
 
 namespace LibreSsl {
@@ -512,7 +513,31 @@ LibreSslX509* ReadPemRecord(Bio* bio, LibreSslX509** certificate, LibreSslPemPas
     PemBuffers record;
     long length = 0;
     if (!ReadPemBytes(bio, name, record, length, function)) return nullptr;
-    const auto* data = reinterpret_cast<const unsigned char*>(record.data->data);
+    const auto* const start = reinterpret_cast<const unsigned char*>(record.data->data);
+    const auto* data = start;
+    if (std::strcmp(record.name->data, "TRUSTED CERTIFICATE") == 0) {
+        LibreSslX509* decoded = d2i_X509_nid_postfix(nullptr, &data, length);
+        if (!decoded) {
+            PutPemError(13);
+            return nullptr;
+        }
+        const std::size_t consumed = static_cast<std::size_t>(data - start);
+        const std::size_t total = static_cast<std::size_t>(length);
+        if (consumed < total) {
+            const bool validAux = LibreSslValidateX509AuxDer_nid_no_patch(data, total - consumed);
+            X509_free_nid_postfix(decoded);
+            if (!validAux) {
+                PutPemError(13);
+                return nullptr;
+            }
+            NotImplemented_nid_no_patch(function);
+        }
+        if (certificate) {
+            if (*certificate) X509_free_nid_postfix(*certificate);
+            *certificate = decoded;
+        }
+        return decoded;
+    }
     LibreSslX509* decoded = d2i_X509_nid_postfix(certificate, &data, length);
     if (!decoded) PutPemError(13);
     return decoded;
