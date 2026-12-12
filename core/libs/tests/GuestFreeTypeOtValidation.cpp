@@ -204,11 +204,38 @@ std::vector<unsigned char> InvalidAppleKernTable() {
     return kern;
 }
 
-int g_debugHookCalls = 0;
+int g_debugHookCallsA = 0;
+int g_debugHookCallsB = 0;
+void* g_debugHookExecA = nullptr;
+void* g_debugHookExecB = nullptr;
 
-std::int32_t APS5_VABI TestDebugHook(void* exec) {
-    if (exec) ++g_debugHookCalls;
+std::int32_t APS5_VABI TestDebugHookA(void* exec) {
+    if (exec) {
+        ++g_debugHookCallsA;
+        g_debugHookExecA = exec;
+    }
     return 0;
+}
+
+std::int32_t APS5_VABI TestDebugHookB(void* exec) {
+    if (exec) {
+        ++g_debugHookCallsB;
+        g_debugHookExecB = exec;
+    }
+    return 0;
+}
+
+bool HasValidatorModule(const char* name) {
+#if defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+    FT_Library probe = nullptr;
+    Require(FT_Init_FreeType(&probe) == 0 && probe, "init probe library");
+    const bool present = FT_Get_Module(probe, name) != nullptr;
+    Require(FT_Done_FreeType(probe) == 0, "done probe library");
+    return present;
+#else
+    (void)name;
+    return true;
+#endif
 }
 
 struct Exports {
@@ -226,6 +253,7 @@ struct Exports {
 };
 
 void TestOpenTypeValidation(const Exports& exports, GuestLibrary* library, const ReadOnlyPage& readOnly) {
+    const bool hasOtValid = HasValidatorModule("otvalid");
     const std::vector<unsigned char> gdef = ValidGdefTable();
     const std::vector<unsigned char> font = BuildFontWithTables({{"GDEF", gdef}});
     GuestFaceRec* face = nullptr;
@@ -257,15 +285,25 @@ void TestOpenTypeValidation(const Exports& exports, GuestLibrary* library, const
     Require(Faults([&] { exports.otValidate(reinterpret_cast<GuestFaceRec*>(0x10), FT_VALIDATE_GDEF, &base, &gdefOut, &gpos, &gsub, &jstf); }),
             "unreadable face faults");
 
-    const int ok = exports.otValidate(face, FT_VALIDATE_OT, &base, &gdefOut, &gpos, &gsub, &jstf);
-    Require(ok == 0, "valid GDEF validates");
-    Require(base == nullptr && gpos == nullptr && gsub == nullptr && jstf == nullptr, "absent OpenType tables are null");
-    Require(gdefOut != nullptr && std::memcmp(gdefOut, gdef.data(), gdef.size()) == 0, "validated GDEF bytes match");
-    exports.otFree(face, gdefOut);
+    const int result = exports.otValidate(face, FT_VALIDATE_OT, &base, &gdefOut, &gpos, &gsub, &jstf);
+    if (hasOtValid) {
+        Require(result == 0, "valid GDEF validates");
+        Require(base == nullptr && gpos == nullptr && gsub == nullptr && jstf == nullptr, "absent OpenType tables are null");
+        Require(gdefOut != nullptr && std::memcmp(gdefOut, gdef.data(), gdef.size()) == 0, "validated GDEF bytes match");
+        exports.otFree(face, gdefOut);
+    } else {
+        Require(result == FT_Err_Unimplemented_Feature, "missing system otvalid returns Unimplemented_Feature");
+        Require(base == reinterpret_cast<const std::uint8_t*>(1) && gdefOut == reinterpret_cast<const std::uint8_t*>(1) &&
+                    gpos == reinterpret_cast<const std::uint8_t*>(1) && gsub == reinterpret_cast<const std::uint8_t*>(1) &&
+                    jstf == reinterpret_cast<const std::uint8_t*>(1),
+                "missing system otvalid leaves outputs untouched");
+    }
     exports.otFree(face, nullptr);
     exports.otFree(nullptr, nullptr);
     Require(Faults([&] { exports.otFree(reinterpret_cast<GuestFaceRec*>(0x10), nullptr); }), "FT_OpenType_Free faults on bad face");
     Require(exports.doneFace(face) == 0, "close valid GDEF face");
+
+    if (!hasOtValid) return;
 
     const std::vector<unsigned char> badFont = BuildFontWithTables({{"GDEF", InvalidGdefTable()}});
     GuestFaceRec* badFace = nullptr;
@@ -279,6 +317,7 @@ void TestOpenTypeValidation(const Exports& exports, GuestLibrary* library, const
 }
 
 void TestTrueTypeGXValidation(const Exports& exports, GuestLibrary* library, const ReadOnlyPage& readOnly) {
+    const bool hasGxValid = HasValidatorModule("gxvalid");
     const std::vector<unsigned char> kern = ValidAppleKernTable();
     const std::vector<unsigned char> font = BuildFontWithTables({{"kern", kern}});
     GuestFaceRec* face = nullptr;
@@ -298,23 +337,37 @@ void TestTrueTypeGXValidation(const Exports& exports, GuestLibrary* library, con
             "GX unreadable face faults");
 
     const int zeroLen = exports.gxValidate(face, FT_VALIDATE_kern, tables.data(), 0);
-    Require(zeroLen == 0 && tables[0] == reinterpret_cast<const std::uint8_t*>(1), "GX zero tableLength leaves array untouched");
+    if (hasGxValid) {
+        Require(zeroLen == 0 && tables[0] == reinterpret_cast<const std::uint8_t*>(1), "GX zero tableLength leaves array untouched");
+    } else {
+        Require(zeroLen == FT_Err_Unimplemented_Feature && tables[0] == reinterpret_cast<const std::uint8_t*>(1),
+                "missing system gxvalid zero tableLength returns Unimplemented_Feature");
+    }
 
-    const int ok = exports.gxValidate(face, FT_VALIDATE_GX, tables.data(), static_cast<std::uint32_t>(tables.size()));
-    Require(ok == 0, "valid Apple kern validates");
-    for (std::size_t index = 0; index < tables.size(); ++index) {
-        if (index == FT_VALIDATE_kern_INDEX) {
-            Require(tables[index] != nullptr && std::memcmp(tables[index], kern.data(), kern.size()) == 0,
-                    "validated kern table bytes match");
-        } else {
-            Require(tables[index] == nullptr, "absent or extra GX table entries are zeroed");
+    const int result = exports.gxValidate(face, FT_VALIDATE_GX, tables.data(), static_cast<std::uint32_t>(tables.size()));
+    if (hasGxValid) {
+        Require(result == 0, "valid Apple kern validates");
+        for (std::size_t index = 0; index < tables.size(); ++index) {
+            if (index == FT_VALIDATE_kern_INDEX) {
+                Require(tables[index] != nullptr && std::memcmp(tables[index], kern.data(), kern.size()) == 0,
+                        "validated kern table bytes match");
+            } else {
+                Require(tables[index] == nullptr, "absent or extra GX table entries are zeroed");
+            }
+        }
+        exports.gxFree(face, tables[FT_VALIDATE_kern_INDEX]);
+    } else {
+        Require(result == FT_Err_Unimplemented_Feature, "missing system gxvalid returns Unimplemented_Feature");
+        for (const std::uint8_t* entry : tables) {
+            Require(entry == reinterpret_cast<const std::uint8_t*>(1), "missing system gxvalid leaves tables untouched");
         }
     }
-    exports.gxFree(face, tables[FT_VALIDATE_kern_INDEX]);
     exports.gxFree(face, nullptr);
     exports.gxFree(nullptr, nullptr);
     Require(Faults([&] { exports.gxFree(reinterpret_cast<GuestFaceRec*>(0x10), nullptr); }), "FT_TrueTypeGX_Free faults on bad face");
     Require(exports.doneFace(face) == 0, "close valid GX face");
+
+    if (!hasGxValid) return;
 
     const std::vector<unsigned char> badFont = BuildFontWithTables({{"kern", InvalidAppleKernTable()}});
     GuestFaceRec* badFace = nullptr;
@@ -327,31 +380,54 @@ void TestTrueTypeGXValidation(const Exports& exports, GuestLibrary* library, con
 }
 
 void TestDebugHookExport(const Exports& exports, GuestLibrary* library) {
-    exports.setDebugHook(nullptr, FT_DEBUG_HOOK_TRUETYPE, TestDebugHook);
+    exports.setDebugHook(nullptr, FT_DEBUG_HOOK_TRUETYPE, TestDebugHookA);
     exports.setDebugHook(library, FT_DEBUG_HOOK_TRUETYPE, nullptr);
-    exports.setDebugHook(library, 4, TestDebugHook);
-    exports.setDebugHook(library, 99, TestDebugHook);
+    exports.setDebugHook(library, 4, TestDebugHookA);
+    exports.setDebugHook(library, 99, TestDebugHookA);
 
-    Require(Faults([&] { exports.setDebugHook(reinterpret_cast<GuestLibrary*>(0x10), FT_DEBUG_HOOK_TRUETYPE, TestDebugHook); }),
+    Require(Faults([&] { exports.setDebugHook(reinterpret_cast<GuestLibrary*>(0x10), FT_DEBUG_HOOK_TRUETYPE, TestDebugHookA); }),
             "unreadable library faults in FT_Set_Debug_Hook");
     alignas(GuestLibrary) std::array<std::uint8_t, sizeof(GuestLibrary)> fakeStorage{};
     std::memcpy(fakeStorage.data(), library, sizeof(fakeStorage));
     auto* fake = reinterpret_cast<GuestLibrary*>(fakeStorage.data());
-    Require(Faults([&] { exports.setDebugHook(fake, FT_DEBUG_HOOK_TRUETYPE, TestDebugHook); }),
+    Require(Faults([&] { exports.setDebugHook(fake, FT_DEBUG_HOOK_TRUETYPE, TestDebugHookA); }),
             "unregistered library faults in FT_Set_Debug_Hook");
 
-    g_debugHookCalls = 0;
-    exports.setDebugHook(library, FT_DEBUG_HOOK_TRUETYPE, TestDebugHook);
-    exports.setDebugHook(library, 1, TestDebugHook);
+    GuestLibrary* secondLibrary = nullptr;
+    Require(exports.init(&secondLibrary) == 0 && secondLibrary && secondLibrary != library, "init second library");
+
+    g_debugHookCallsA = 0;
+    g_debugHookCallsB = 0;
+    g_debugHookExecA = nullptr;
+    g_debugHookExecB = nullptr;
+    exports.setDebugHook(library, FT_DEBUG_HOOK_TRUETYPE, TestDebugHookA);
+    exports.setDebugHook(secondLibrary, FT_DEBUG_HOOK_TRUETYPE, TestDebugHookB);
+    exports.setDebugHook(library, 1, TestDebugHookA);
+    exports.setDebugHook(secondLibrary, 1, TestDebugHookB);
 
     const std::vector<unsigned char> hintedFont = BuildFontWithTables({}, true);
-    GuestFaceRec* face = nullptr;
-    Require(exports.newMemoryFace(library, hintedFont.data(), static_cast<std::int64_t>(hintedFont.size()), 0, &face) == 0 && face,
-            "open hinted font");
-    Require(exports.setPixelSizes(face, 16, 16) == 0, "set pixel sizes");
-    Require(exports.loadGlyph(face, 1, FT_LOAD_NO_AUTOHINT) == 0, "load hinted glyph with debug hook");
-    Require(g_debugHookCalls > 0, "TrueType debug hook was invoked");
-    Require(exports.doneFace(face) == 0, "close hinted font");
+    GuestFaceRec* faceA = nullptr;
+    GuestFaceRec* faceB = nullptr;
+    Require(exports.newMemoryFace(library, hintedFont.data(), static_cast<std::int64_t>(hintedFont.size()), 0, &faceA) == 0 && faceA,
+            "open hinted font on first library");
+    Require(exports.newMemoryFace(secondLibrary, hintedFont.data(), static_cast<std::int64_t>(hintedFont.size()), 0, &faceB) == 0 && faceB,
+            "open hinted font on second library");
+    Require(exports.setPixelSizes(faceA, 16, 16) == 0, "set pixel sizes on first library");
+    Require(exports.setPixelSizes(faceB, 16, 16) == 0, "set pixel sizes on second library");
+
+    Require(exports.loadGlyph(faceA, 1, FT_LOAD_NO_AUTOHINT) == 0, "load hinted glyph on first library");
+    Require(g_debugHookCallsA > 0 && g_debugHookCallsB == 0 && g_debugHookExecA != nullptr,
+            "first library invokes only its own debug hook");
+
+    const int callsAfterFirst = g_debugHookCallsA;
+    Require(exports.loadGlyph(faceB, 1, FT_LOAD_NO_AUTOHINT) == 0, "load hinted glyph on second library");
+    Require(g_debugHookCallsA == callsAfterFirst && g_debugHookCallsB > 0 && g_debugHookExecB != nullptr,
+            "second library invokes only its own debug hook");
+    Require(g_debugHookExecA != g_debugHookExecB, "each library debug hook receives its own TT_ExecContext");
+
+    Require(exports.doneFace(faceA) == 0, "close hinted font on first library");
+    Require(exports.doneFace(faceB) == 0, "close hinted font on second library");
+    Require(exports.finish(secondLibrary) == 0, "done second library");
 }
 
 }

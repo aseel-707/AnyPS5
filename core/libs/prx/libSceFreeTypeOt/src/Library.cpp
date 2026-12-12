@@ -7,11 +7,14 @@
 #include FT_MODULE_H
 #include FT_RENDER_H
 
-#include <array>
 #include <cerrno>
 #include <cstddef>
+#if defined(_WIN32)
+#include <array>
 #include <mutex>
-#include <unordered_map>
+#include <stdexcept>
+#include <utility>
+#endif
 
 namespace {
 
@@ -31,22 +34,56 @@ FT_Library ReadLibrary(FreeType::GuestLibrary* library, const char* function) {
 }
 
 #if defined(_WIN32)
-std::mutex g_debugHookMutex;
-std::unordered_map<FT_Library, std::array<FreeType::GuestDebugHookFunc, MaxDebugHooks>> g_debugHooks;
+constexpr std::size_t MaxDebugHookTrampolines = 256;
 
-template <std::uint32_t Slot>
+struct DebugHookSlot {
+    FreeType::GuestLibrary* guest = nullptr;
+    FT_Library host = nullptr;
+    std::uint32_t hookIndex = 0;
+    FreeType::GuestDebugHookFunc hook = nullptr;
+};
+
+std::mutex g_debugHookMutex;
+std::array<DebugHookSlot, MaxDebugHookTrampolines> g_debugHookSlots{};
+
+template <std::size_t Entry>
 FT_Error InvokeGuestDebugHook(void* argument) {
     FreeType::GuestDebugHookFunc hook = nullptr;
     {
         const std::lock_guard lock(g_debugHookMutex);
-        for (const auto& entry : g_debugHooks) {
-            if (entry.second[Slot]) {
-                hook = entry.second[Slot];
-                break;
-            }
-        }
+        hook = g_debugHookSlots[Entry].hook;
     }
     return hook ? static_cast<FT_Error>(hook(argument)) : FT_Err_Ok;
+}
+
+template <std::size_t... Indices>
+constexpr std::array<FT_DebugHook_Func, sizeof...(Indices)> MakeDebugHookTrampolines(std::index_sequence<Indices...>) {
+    return {InvokeGuestDebugHook<Indices>...};
+}
+
+constexpr auto g_debugHookTrampolines = MakeDebugHookTrampolines(std::make_index_sequence<MaxDebugHookTrampolines>{});
+
+FT_DebugHook_Func RegisterDebugHookTrampoline(FreeType::GuestLibrary* library, FT_Library host, std::uint32_t hookIndex,
+                                              FreeType::GuestDebugHookFunc debugHook) {
+    const std::lock_guard lock(g_debugHookMutex);
+    std::size_t freeIndex = MaxDebugHookTrampolines;
+    for (std::size_t index = 0; index < g_debugHookSlots.size(); ++index) {
+        auto& entry = g_debugHookSlots[index];
+        if (entry.guest == library && entry.host == host && entry.hookIndex == hookIndex) {
+            entry.hook = debugHook;
+            return g_debugHookTrampolines[index];
+        }
+        if (freeIndex == MaxDebugHookTrampolines) {
+            const bool alive = entry.guest && FreeTypeIsRegisteredLibrary_nid_no_patch(entry.guest) &&
+                               entry.guest->host == entry.host;
+            if (!alive) freeIndex = index;
+        }
+    }
+    if (freeIndex == MaxDebugHookTrampolines) {
+        throw std::runtime_error("FT_Set_Debug_Hook: debug hook trampoline table exhausted");
+    }
+    g_debugHookSlots[freeIndex] = DebugHookSlot{library, host, hookIndex, debugHook};
+    return g_debugHookTrampolines[freeIndex];
 }
 #endif
 
@@ -67,13 +104,7 @@ void APS5_VABI FT_Set_Debug_Hook_nid_postfix(FreeType::GuestLibrary* library, st
     if (!FreeTypeIsRegisteredLibrary_nid_no_patch(library)) GuestFault_nid_no_patch(__func__);
     const FT_Library host = ReadLibrary(library, __func__);
 #if defined(_WIN32)
-    {
-        const std::lock_guard lock(g_debugHookMutex);
-        g_debugHooks[host][hookIndex] = debugHook;
-    }
-    static constexpr std::array<FT_DebugHook_Func, MaxDebugHooks> trampolines{
-        InvokeGuestDebugHook<0>, InvokeGuestDebugHook<1>, InvokeGuestDebugHook<2>, InvokeGuestDebugHook<3>};
-    FT_Set_Debug_Hook(host, hookIndex, trampolines[hookIndex]);
+    FT_Set_Debug_Hook(host, hookIndex, RegisterDebugHookTrampoline(library, host, hookIndex, debugHook));
 #else
     FT_Set_Debug_Hook(host, hookIndex, reinterpret_cast<FT_DebugHook_Func>(debugHook));
 #endif
