@@ -105,8 +105,9 @@ StringImpl* Allocate8BitStringImpl(const std::string& text) {
     void* storage = malloc_nid_postfix(size);
     Require(storage != nullptr);
     auto* chars = static_cast<std::uint8_t*>(storage) + charactersOffset;
+    auto* impl = new (storage) StringImpl{2u, static_cast<unsigned>(text.size()), chars, StringImplFlag8Bit};
     if (!text.empty()) std::memcpy(chars, text.data(), text.size());
-    return new (storage) StringImpl{2u, static_cast<unsigned>(text.size()), chars, StringImplFlag8Bit};
+    return impl;
 }
 
 StringImpl* Allocate16BitStringImpl(const std::u16string& text) {
@@ -116,8 +117,9 @@ StringImpl* Allocate16BitStringImpl(const std::u16string& text) {
     void* storage = malloc_nid_postfix(size);
     Require(storage != nullptr);
     auto* chars = static_cast<std::uint8_t*>(storage) + charactersOffset;
+    auto* impl = new (storage) StringImpl{2u, static_cast<unsigned>(text.size()), chars, 0u};
     if (bytes) std::memcpy(chars, text.data(), bytes);
-    return new (storage) StringImpl{2u, static_cast<unsigned>(text.size()), chars, 0u};
+    return impl;
 }
 
 void ReleaseStringImpl(StringImpl* impl) {
@@ -462,6 +464,45 @@ void CustomFastFree(void* ptr) {
 }
 
 constexpr PersistenceAllocator CustomAllocator{&CustomFastMalloc, &CustomFastFree};
+
+void TestTailAllocatedStringImpl() {
+    StringImpl* empty8 = Allocate8BitStringImpl("");
+    Require(empty8 != nullptr);
+    Require(empty8->length == 0u);
+    Require((empty8->hashAndFlags & StringImplFlag8Bit) != 0u);
+    ReleaseStringImpl(empty8);
+
+    StringImpl* short8 = Allocate8BitStringImpl("abcd");
+    Require(short8 != nullptr);
+    Require(short8->length == 4u);
+    Require((short8->hashAndFlags & StringImplFlag8Bit) != 0u);
+    Require(ReadStringImpl(short8) == "abcd");
+    ReleaseStringImpl(short8);
+
+    StringImpl* long8 = Allocate8BitStringImpl("storage disabled failed");
+    Require(long8 != nullptr);
+    Require(long8->length == 23u);
+    Require((long8->hashAndFlags & StringImplFlag8Bit) != 0u);
+    Require(ReadStringImpl(long8) == "storage disabled failed");
+    ReleaseStringImpl(long8);
+
+    StringImpl* empty16 = Allocate16BitStringImpl(u"");
+    Require(empty16 != nullptr);
+    Require(empty16->length == 0u);
+    Require((empty16->hashAndFlags & StringImplFlag8Bit) == 0u);
+    ReleaseStringImpl(empty16);
+
+    const std::u16string expected16{static_cast<char16_t>(0x1234), static_cast<char16_t>(0x5678), u'z'};
+    StringImpl* wide16 = Allocate16BitStringImpl(expected16);
+    Require(wide16 != nullptr);
+    Require(wide16->length == 3u);
+    Require((wide16->hashAndFlags & StringImplFlag8Bit) == 0u);
+    const auto* units = static_cast<const char16_t*>(wide16->data);
+    Require(units[0] == static_cast<char16_t>(0x1234));
+    Require(units[1] == static_cast<char16_t>(0x5678));
+    Require(units[2] == u'z');
+    ReleaseStringImpl(wide16);
+}
 
 void TestEnableAndDisable() {
     DispatcherFixture fixture;
@@ -1078,6 +1119,7 @@ void TestBudgetAndReadabilityPreflights() {
 
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+    TestTailAllocatedStringImpl();
     TestEnableAndDisable();
     TestGetDOMStorageItems();
     TestSetRemoveClearDOMStorageItems();
