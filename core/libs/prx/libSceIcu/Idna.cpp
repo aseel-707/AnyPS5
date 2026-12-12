@@ -53,20 +53,30 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
     if (!GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(caller);
 }
 
+constexpr std::size_t MaxGuestU16Units = 0x100000;
+constexpr std::int32_t InitialDestCapacity = 4096;
+
 std::u16string ReadGuestU16(const char16_t* source, std::int32_t length, const char* caller) {
     if (!source) return {};
     std::u16string text;
     if (length >= 0) {
-        text.resize(static_cast<std::size_t>(length));
         if (length > 0) {
+            const auto count = static_cast<std::size_t>(length);
+            const std::size_t bytes = count * sizeof(char16_t);
+            {
+                const ErrnoGuard guard;
+                if (!GuestReadable_nid_no_patch(source, bytes)) GuestFault_nid_no_patch(caller);
+            }
+            if (count > MaxGuestU16Units) GuestFault_nid_no_patch(caller);
+            text.resize(count);
             const ErrnoGuard guard;
-            if (!GuestCopyIn_nid_no_patch(text.data(), source, static_cast<std::size_t>(length) * sizeof(char16_t))) {
+            if (!GuestCopyIn_nid_no_patch(text.data(), source, bytes)) {
                 GuestFault_nid_no_patch(caller);
             }
         }
         return text;
     }
-    for (;;) {
+    while (text.size() < MaxGuestU16Units) {
         char16_t ch = 0;
         {
             const ErrnoGuard guard;
@@ -75,6 +85,7 @@ std::u16string ReadGuestU16(const char16_t* source, std::int32_t length, const c
         if (ch == 0) return text;
         text.push_back(ch);
     }
+    GuestFault_nid_no_patch(caller);
 }
 
 template <typename TFn>
@@ -115,15 +126,39 @@ std::int32_t ConvertName(const UIDNA* idna, const char16_t* name, std::int32_t l
         const ErrnoGuard guard;
         if (!GuestCopyIn_nid_no_patch(&hostInfo, pInfo, sizeof(hostInfo))) GuestFault_nid_no_patch(caller);
     }
+    hostInfo.size = static_cast<std::int16_t>(sizeof(UIDNAInfo));
+    if (dest && capacity > 0) {
+        const ErrnoGuard guard;
+        if (!GuestWritable_nid_no_patch(dest, sizeof(char16_t))) GuestFault_nid_no_patch(caller);
+    }
     const std::u16string hostName = ReadGuestU16(name, length, caller);
-    std::vector<char16_t> hostDest(capacity > 0 ? static_cast<std::size_t>(capacity) : 0u, 0);
+    std::int32_t hostCap = capacity > 0 ? std::min<std::int32_t>(capacity, InitialDestCapacity) : 0;
+    std::vector<char16_t> hostDest(static_cast<std::size_t>(hostCap), 0);
+    UIDNAInfo callInfo = hostInfo;
     auto local = static_cast<UErrorCode>(incoming);
-    const std::int32_t outLen = fn(idna, name ? hostName.c_str() : nullptr,
-                                   name ? static_cast<std::int32_t>(hostName.size()) : 0,
-                                   capacity > 0 ? hostDest.data() : nullptr, capacity, &hostInfo, &local);
+    std::int32_t outLen = fn(idna, name ? hostName.c_str() : nullptr,
+                             name ? static_cast<std::int32_t>(hostName.size()) : 0,
+                             hostCap > 0 ? hostDest.data() : nullptr, hostCap, &callInfo, &local);
+    if (hostCap < capacity && (local == U_BUFFER_OVERFLOW_ERROR || local == U_STRING_NOT_TERMINATED_WARNING) && outLen >= 0) {
+        const std::int32_t retryCap = (outLen < capacity) ? outLen + 1 : capacity;
+        {
+            const ErrnoGuard guard;
+            if (!GuestWritable_nid_no_patch(dest, static_cast<std::size_t>(retryCap) * sizeof(char16_t))) {
+                GuestFault_nid_no_patch(caller);
+            }
+        }
+        hostCap = retryCap;
+        hostDest.assign(static_cast<std::size_t>(hostCap), 0);
+        callInfo = hostInfo;
+        local = static_cast<UErrorCode>(incoming);
+        outLen = fn(idna, name ? hostName.c_str() : nullptr,
+                    name ? static_cast<std::int32_t>(hostName.size()) : 0,
+                    hostDest.data(), hostCap, &callInfo, &local);
+    }
+    callInfo.size = infoSize;
     {
         const ErrnoGuard guard;
-        if (!GuestCopyOut_nid_no_patch(pInfo, &hostInfo, sizeof(hostInfo))) GuestFault_nid_no_patch(caller);
+        if (!GuestCopyOut_nid_no_patch(pInfo, &callInfo, sizeof(callInfo))) GuestFault_nid_no_patch(caller);
     }
     if (dest && capacity > 0 && (local <= 0 || local == U_BUFFER_OVERFLOW_ERROR) && outLen >= 0) {
         const std::int32_t toCopy = (local == U_BUFFER_OVERFLOW_ERROR || local == U_STRING_NOT_TERMINATED_WARNING || outLen >= capacity)

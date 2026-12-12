@@ -7,10 +7,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <source_location>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace {
 
@@ -50,7 +52,7 @@ void APS5_VABI OnTraceEntry(const void* context, std::int32_t fnNumber) {
     rec->lastFn = fnNumber;
 }
 
-void APS5_VABI OnTraceExit(const void* context, std::int32_t fnNumber, const char* fmt, va_list args) {
+void APS5_VABI OnTraceExit(const void* context, std::int32_t fnNumber, const char* fmt, Icu::TraceVaList args) {
     auto* rec = static_cast<TraceRecorder*>(const_cast<void*>(context));
     ++rec->exits;
     rec->lastFn = fnNumber;
@@ -59,7 +61,7 @@ void APS5_VABI OnTraceExit(const void* context, std::int32_t fnNumber, const cha
     rec->lastFormatted.assign(buf, static_cast<std::size_t>(len < 127 ? len : 127));
 }
 
-void APS5_VABI OnTraceData(const void* context, std::int32_t fnNumber, std::int32_t level, const char* fmt, va_list args) {
+void APS5_VABI OnTraceData(const void* context, std::int32_t fnNumber, std::int32_t level, const char* fmt, Icu::TraceVaList args) {
     auto* rec = static_cast<TraceRecorder*>(const_cast<void*>(context));
     ++rec->dataCalls;
     rec->lastFn = fnNumber;
@@ -67,6 +69,13 @@ void APS5_VABI OnTraceData(const void* context, std::int32_t fnNumber, std::int3
     const auto len = utrace_vformat_nid_postfix(buf, static_cast<std::int32_t>(sizeof(buf)), level, fmt, args);
     rec->lastFormatted.assign(buf, static_cast<std::size_t>(len < 127 ? len : 127));
 }
+
+struct GuestSysVVaList {
+    std::uint32_t gp_offset;
+    std::uint32_t fp_offset;
+    void* overflow_arg_area;
+    void* reg_save_area;
+};
 
 void TestTrace() {
     utrace_setLevel_nid_postfix(-10);
@@ -89,8 +98,8 @@ void TestTrace() {
     utrace_setFunctions_nid_postfix(&rec, &OnTraceEntry, &OnTraceExit, &OnTraceData);
     const void* outCtx = nullptr;
     void (APS5_VABI* outEntry)(const void*, std::int32_t) = nullptr;
-    void (APS5_VABI* outExit)(const void*, std::int32_t, const char*, va_list) = nullptr;
-    void (APS5_VABI* outData)(const void*, std::int32_t, std::int32_t, const char*, va_list) = nullptr;
+    void (APS5_VABI* outExit)(const void*, std::int32_t, const char*, Icu::TraceVaList) = nullptr;
+    void (APS5_VABI* outData)(const void*, std::int32_t, std::int32_t, const char*, Icu::TraceVaList) = nullptr;
     utrace_getFunctions_nid_postfix(&outCtx, &outEntry, &outExit, &outData);
     Require(outCtx == &rec);
     Require(outEntry == &OnTraceEntry);
@@ -109,6 +118,8 @@ void TestTrace() {
     Require(rec.dataCalls == 2 && rec.lastFormatted.find("verbose") != std::string::npos);
     utrace_exit_nid_postfix(0x1000, 0x1, 0x1a2b);
     Require(rec.exits == 1 && rec.lastFormatted.find("00001a2b") != std::string::npos);
+    utrace_exit_nid_postfix(0x1000, 0x12, reinterpret_cast<const void*>(std::uintptr_t{0x0102030405060708ULL}), 0x1a2b);
+    Require(rec.exits == 2 && rec.lastFormatted.find("Returns 0102030405060708.  Status = 00001a2b.") != std::string::npos);
     RequireGuestFault([&] { utrace_exit_nid_postfix(0x1000, 999); }, 39);
 
     char buf[64]{};
@@ -148,6 +159,28 @@ void TestTrace() {
     RequireGuestFault([&] {
         utrace_format_nid_postfix(buf, static_cast<std::int32_t>(sizeof(buf)), 0, reinterpret_cast<const char*>(std::uintptr_t{0x10}));
     }, 43);
+    RequireGuestFault([&] {
+        utrace_vformat_nid_postfix(buf, static_cast<std::int32_t>(sizeof(buf)), 0, "%d",
+                                   reinterpret_cast<std::decay_t<Icu::TraceVaList>>(std::uintptr_t{0x10}));
+    }, 69);
+    RequireGuestFault([&] {
+        GuestSysVVaList badRegSave{0, 48, nullptr, reinterpret_cast<void*>(std::uintptr_t{0x10})};
+        utrace_vformat_nid_postfix(buf, static_cast<std::int32_t>(sizeof(buf)), 0, "%d",
+                                   reinterpret_cast<std::decay_t<Icu::TraceVaList>>(&badRegSave));
+    }, 70);
+    RequireGuestFault([&] {
+        GuestSysVVaList badOverflow{48, 48, reinterpret_cast<void*>(std::uintptr_t{0x10}), nullptr};
+        utrace_vformat_nid_postfix(buf, static_cast<std::int32_t>(sizeof(buf)), 0, "%d",
+                                   reinterpret_cast<std::decay_t<Icu::TraceVaList>>(&badOverflow));
+    }, 71);
+    RequireGuestFault([&] {
+        utrace_format_nid_postfix(reinterpret_cast<char*>(std::uintptr_t{0x10}), std::numeric_limits<std::int32_t>::max(), 0, "ok");
+    }, 72);
+    const auto hugeCapLen = utrace_format_nid_postfix(buf, std::numeric_limits<std::int32_t>::max(), 0, "ok");
+    Require(hugeCapLen == 3 && std::string_view{buf} == "ok");
+    const auto hugeIndentLen = utrace_format_nid_postfix(buf, static_cast<std::int32_t>(sizeof(buf)),
+                                                         std::numeric_limits<std::int32_t>::max(), "x");
+    Require(hugeIndentLen == std::numeric_limits<std::int32_t>::max());
 }
 
 void TestNumberingSystem() {
@@ -227,6 +260,38 @@ void TestIdna() {
     Require(uniLen == static_cast<std::int32_t>(unicodeDomain.size()));
     Require(std::u16string_view(uniBuf.data(), static_cast<std::size_t>(uniLen)) == unicodeDomain);
 
+    GuestUidnaInfo hugeInfo{32767, 0, 0, 0, 0, 0};
+    auto* pHugeInfo = reinterpret_cast<UIDNAInfo*>(&hugeInfo);
+    status = 0;
+    const auto hugeAsciiLen = uidna_nameToASCII_nid_postfix(idna, unicodeDomain.data(),
+                                                            static_cast<std::int32_t>(unicodeDomain.size()),
+                                                            asciiBuf.data(), static_cast<std::int32_t>(asciiBuf.size()),
+                                                            pHugeInfo, &status);
+    Require(status == 0 && hugeInfo.size == 32767 && hugeInfo.errors == 0);
+    Require(hugeAsciiLen == static_cast<std::int32_t>(expectedAscii.size()));
+
+    hugeInfo = GuestUidnaInfo{32767, 0, 0, 0, 0, 0};
+    status = 0;
+    const auto hugeUniLen = uidna_nameToUnicode_nid_postfix(idna, expectedAscii.data(),
+                                                            static_cast<std::int32_t>(expectedAscii.size()),
+                                                            uniBuf.data(), static_cast<std::int32_t>(uniBuf.size()),
+                                                            pHugeInfo, &status);
+    Require(status == 0 && hugeInfo.size == 32767 && hugeInfo.errors == 0);
+    Require(hugeUniLen == static_cast<std::int32_t>(unicodeDomain.size()));
+
+    info = GuestUidnaInfo{16, 0, 0, 0, 0, 0};
+    status = 0;
+    const auto largeCapAsciiLen = uidna_nameToASCII_nid_postfix(idna, unicodeDomain.data(),
+                                                                static_cast<std::int32_t>(unicodeDomain.size()),
+                                                                asciiBuf.data(), std::numeric_limits<std::int32_t>::max(),
+                                                                pInfo, &status);
+    Require(status == 0 && largeCapAsciiLen == static_cast<std::int32_t>(expectedAscii.size()));
+
+    RequireGuestFault([&] {
+        std::int32_t localStatus = 0;
+        uidna_nameToASCII_nid_postfix(idna, unicodeDomain.data(), std::numeric_limits<std::int32_t>::max(),
+                                      asciiBuf.data(), 16, pInfo, &localStatus);
+    }, 73);
     RequireGuestFault([&] {
         std::int32_t localStatus = 0;
         uidna_nameToASCII_nid_postfix(idna, reinterpret_cast<const char16_t*>(std::uintptr_t{0x10}), 3,
@@ -271,6 +336,16 @@ void TestLocaleDisplayNames() {
     const auto preflight = uldn_regionDisplayName_nid_postfix(ldn, "US", nullptr, 0, &status);
     Require(status == 15 && preflight == regionLen);
 
+    status = 0;
+    const auto largeCapRegionLen = uldn_regionDisplayName_nid_postfix(ldn, "US", out.data(),
+                                                                      std::numeric_limits<std::int32_t>::max(), &status);
+    Require(status <= 0 && largeCapRegionLen == regionLen);
+
+    RequireGuestFault([&] {
+        std::int32_t localStatus = 0;
+        uldn_openForContext_nid_postfix("en", reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10}),
+                                        std::numeric_limits<std::int32_t>::max(), &localStatus);
+    }, 74);
     RequireGuestFault([&] {
         std::int32_t localStatus = 0;
         uldn_localeDisplayName_nid_postfix(ldn, reinterpret_cast<const char*>(std::uintptr_t{0x10}), out.data(), 16, &localStatus);

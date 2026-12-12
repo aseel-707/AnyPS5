@@ -4,6 +4,7 @@
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,8 @@
 namespace {
 
 constexpr std::size_t MaxGuestStringBytes = 0x10000;
+constexpr std::int32_t InitialResultCapacity = 4096;
+constexpr std::size_t MaxDisplayContexts = 0x10000;
 
 struct ErrnoGuard {
     int saved = errno;
@@ -74,9 +77,28 @@ std::int32_t RunDisplayName(const ULocaleDisplayNames* names, bool hasCodes, cha
     }
     if (!IsRegisteredLdn(names)) GuestFault_nid_no_patch(caller);
 
-    std::vector<char16_t> hostBuf(maxResultSize > 0 ? static_cast<std::size_t>(maxResultSize) : 0u, 0);
+    if (result && maxResultSize > 0) {
+        const ErrnoGuard guard;
+        if (!GuestWritable_nid_no_patch(result, sizeof(char16_t))) GuestFault_nid_no_patch(caller);
+    }
+
+    std::int32_t hostCap = maxResultSize > 0 ? std::min<std::int32_t>(maxResultSize, InitialResultCapacity) : 0;
+    std::vector<char16_t> hostBuf(static_cast<std::size_t>(hostCap), 0);
     auto local = static_cast<UErrorCode>(incoming);
-    const std::int32_t outLen = fn(maxResultSize > 0 ? hostBuf.data() : nullptr, maxResultSize, &local);
+    std::int32_t outLen = fn(hostCap > 0 ? hostBuf.data() : nullptr, hostCap, &local);
+    if (hostCap < maxResultSize && (local == U_BUFFER_OVERFLOW_ERROR || local == U_STRING_NOT_TERMINATED_WARNING) && outLen >= 0) {
+        const std::int32_t retryCap = (outLen < maxResultSize) ? outLen + 1 : maxResultSize;
+        {
+            const ErrnoGuard guard;
+            if (!GuestWritable_nid_no_patch(result, static_cast<std::size_t>(retryCap) * sizeof(char16_t))) {
+                GuestFault_nid_no_patch(caller);
+            }
+        }
+        hostCap = retryCap;
+        hostBuf.assign(static_cast<std::size_t>(hostCap), 0);
+        local = static_cast<UErrorCode>(incoming);
+        outLen = fn(hostBuf.data(), hostCap, &local);
+    }
     if (result && maxResultSize > 0 && (local <= 0 || local == U_BUFFER_OVERFLOW_ERROR) && outLen >= 0) {
         const std::int32_t toCopy = (local == U_BUFFER_OVERFLOW_ERROR || local == U_STRING_NOT_TERMINATED_WARNING || outLen >= maxResultSize)
                                         ? maxResultSize
@@ -138,11 +160,17 @@ ULocaleDisplayNames* APS5_VABI uldn_openForContext_nid_postfix(const char* local
                                    : Icu::DefaultLocaleName();
     std::vector<UDisplayContext> hostContexts;
     if (length > 0) {
-        std::vector<std::int32_t> rawContexts(static_cast<std::size_t>(length));
+        const auto count = static_cast<std::size_t>(length);
+        const std::size_t contextBytes = count * sizeof(std::int32_t);
         {
             const ErrnoGuard guard;
-            if (!GuestCopyIn_nid_no_patch(rawContexts.data(), contexts,
-                                          static_cast<std::size_t>(length) * sizeof(std::int32_t))) {
+            if (!GuestReadable_nid_no_patch(contexts, contextBytes)) GuestFault_nid_no_patch(__func__);
+        }
+        if (count > MaxDisplayContexts) GuestFault_nid_no_patch(__func__);
+        std::vector<std::int32_t> rawContexts(count);
+        {
+            const ErrnoGuard guard;
+            if (!GuestCopyIn_nid_no_patch(rawContexts.data(), contexts, contextBytes)) {
                 GuestFault_nid_no_patch(__func__);
             }
         }
