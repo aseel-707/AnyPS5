@@ -1133,7 +1133,7 @@ CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext*
         const auto result = value && NamesFile(option)
             ? ::curl_easy_setopt(easy, option, HostFileName(option, static_cast<const char*>(value)).c_str())
             : ::curl_easy_setopt(easy, option, value);
-        if (result == CURLE_OK && (option == CURLOPT_POSTFIELDS || option == CURLOPT_COPYPOSTFIELDS)) {
+        if (option == CURLOPT_COPYPOSTFIELDS || (result == CURLE_OK && option == CURLOPT_POSTFIELDS)) {
             context->httpPostActive = false;
         }
         return result;

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <source_location>
 #include <string>
@@ -733,6 +734,39 @@ static void TestHttpPostStreamTransfer() {
         curl_easy_cleanup_nid_postfix(easy);
         Require(curl_easy_perform_nid_postfix(duplicate) == CURLE_OK);
         Require(server.Request().starts_with("GET / "));
+        curl_easy_cleanup_nid_postfix(duplicate);
+    }
+
+    {
+        streamInput.position = 0;
+        auto* easy = curl_easy_init_nid_postfix();
+        Require(easy != nullptr);
+        Server server;
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
+        std::string responseBody;
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, form) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_READFUNCTION, Read) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_POSTFIELDSIZE_LARGE, std::numeric_limits<std::int64_t>::max()) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_COPYPOSTFIELDS, "x") == CURLE_OUT_OF_MEMORY);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
+
+        auto* duplicate = curl_easy_duphandle_nid_postfix(easy);
+        Require(duplicate != nullptr);
+        curl_easy_cleanup_nid_postfix(easy);
+        Require(curl_easy_setopt_nid_postfix(duplicate, CURLOPT_POSTFIELDSIZE_LARGE, std::int64_t{0}) == CURLE_OK);
+        Require(curl_easy_perform_nid_postfix(duplicate) == CURLE_OK);
+        const std::string& request = server.Request();
+        const std::size_t requestHeaderEnd = request.find("\r\n\r\n");
+        Require(requestHeaderEnd != std::string::npos);
+        Require(request.starts_with("POST / "));
+        Require(request.substr(0, requestHeaderEnd).find("multipart/form-data") == std::string::npos);
+        Require(request.substr(requestHeaderEnd + 4).empty());
+        Require(streamInput.position == 0);
         curl_easy_cleanup_nid_postfix(duplicate);
     }
 
