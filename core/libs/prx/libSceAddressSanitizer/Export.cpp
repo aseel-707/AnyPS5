@@ -8,8 +8,10 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 
 namespace {
 
@@ -153,6 +155,49 @@ RuntimeState& GetState() {
     return state;
 }
 
+bool CheckReadableOnce(std::uintptr_t addr, std::size_t size) {
+    if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) {
+        return true;
+    }
+    struct TrapRange {
+        std::uintptr_t begin;
+        std::uintptr_t end;
+    };
+    std::vector<TrapRange> trappedRuns;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(
+        addr, size,
+        [](void* context, std::uintptr_t runBegin, std::uintptr_t runEnd) {
+            static_cast<std::vector<TrapRange>*>(context)->push_back(TrapRange{runBegin, runEnd});
+        },
+        &trappedRuns);
+    if (trappedRuns.empty()) {
+        return false;
+    }
+    std::sort(trappedRuns.begin(), trappedRuns.end(),
+        [](const TrapRange& lhs, const TrapRange& rhs) { return lhs.begin < rhs.begin; });
+    std::uintptr_t cursor = addr;
+    const std::uintptr_t end = addr + size;
+    for (const auto& run : trappedRuns) {
+        if (run.end <= cursor) continue;
+        if (run.begin >= end) break;
+        if (run.begin > cursor) {
+            if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), run.begin - cursor)) {
+                return false;
+            }
+        }
+        cursor = std::min(end, run.end);
+        if (cursor >= end) return true;
+    }
+    if (cursor < end) {
+        return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), end - cursor);
+    }
+    return true;
+}
+
+bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
+    return CheckReadableOnce(addr, size) || CheckReadableOnce(addr, size);
+}
+
 void CheckMemoryAccess(std::uintptr_t addr, std::size_t size, bool isWrite, bool abortOnError, const char* funcName) {
     if (size == 0) return;
     bool valid = addr != 0 && size <= UINTPTR_MAX - addr && !GetState().IsRangePoisoned(addr, size);
@@ -160,7 +205,7 @@ void CheckMemoryAccess(std::uintptr_t addr, std::size_t size, bool isWrite, bool
         ErrnoGuard guard;
         valid = isWrite
             ? GuestWritable_nid_no_patch(reinterpret_cast<void*>(addr), size)
-            : GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size);
+            : IsGuestRangeReadable(addr, size);
     }
     if (!valid) {
         GetState().RecordAccessError(addr, size, isWrite);
@@ -191,7 +236,7 @@ void SetShadowBytes(std::uintptr_t addr, std::size_t size, unsigned char value, 
     }
 }
 
-} // namespace
+}
 
 extern "C" {
 
