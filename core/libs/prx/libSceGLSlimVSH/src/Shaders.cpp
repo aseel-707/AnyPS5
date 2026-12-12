@@ -133,12 +133,12 @@ bool SafeCopyOut(void* destination, const void* source, std::size_t size) {
     return copied;
 }
 
-bool SafeCopyString(const char* source, std::size_t limit, std::string& output) {
-    if (!source) return false;
+int SafeCopyString(const char* source, std::size_t limit, std::string& output) {
+    if (!source) return 14;
     const int savedErrno = errno;
     const int status = CopyGuestString_nid_no_patch(source, limit, output);
     errno = savedErrno;
-    return status == 0;
+    return status;
 }
 
 std::string TrimLog(const char* raw) {
@@ -152,13 +152,90 @@ EShLanguage StageFor(GLenum type) {
     return type == 0x8b31 ? EShLangVertex : EShLangFragment;
 }
 
-bool ParseEs2Shader(glslang::TShader& shader, const std::string& source) {
-    if (source.find('\0') != std::string::npos) return false;
+bool IsHorizontalSpace(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\f' || ch == '\v';
+}
+
+bool HasUnsupportedVersionDirective(const std::string& source) {
+    const std::size_t n = source.size();
+    std::size_t i = 0;
+    while (i < n) {
+        if (IsHorizontalSpace(source[i]) || source[i] == '\n' || source[i] == '\r') {
+            ++i;
+            continue;
+        }
+        if (source[i] == '\\' && i + 1 < n && source[i + 1] == '\n') {
+            i += 2;
+            continue;
+        }
+        if (source[i] == '\\' && i + 2 < n && source[i + 1] == '\r' && source[i + 2] == '\n') {
+            i += 3;
+            continue;
+        }
+        if (source[i] == '/' && i + 1 < n && source[i + 1] == '/') {
+            i += 2;
+            while (i < n && source[i] != '\n') ++i;
+            continue;
+        }
+        if (source[i] == '/' && i + 1 < n && source[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(source[i] == '*' && source[i + 1] == '/')) ++i;
+            if (i + 1 >= n) return false;
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    if (i >= n || source[i] != '#') return false;
+    ++i;
+    auto skipHorizontal = [&]() {
+        while (i < n) {
+            if (IsHorizontalSpace(source[i])) {
+                ++i;
+            } else if (source[i] == '\\' && i + 1 < n && source[i + 1] == '\n') {
+                i += 2;
+            } else if (source[i] == '\\' && i + 2 < n && source[i + 1] == '\r' && source[i + 2] == '\n') {
+                i += 3;
+            } else if (source[i] == '/' && i + 1 < n && source[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < n && !(source[i] == '*' && source[i + 1] == '/')) ++i;
+                if (i + 1 >= n) { i = n; return; }
+                i += 2;
+            } else {
+                break;
+            }
+        }
+    };
+    skipHorizontal();
+    const std::size_t kwStart = i;
+    while (i < n && ((source[i] >= 'a' && source[i] <= 'z') || (source[i] >= 'A' && source[i] <= 'Z') ||
+                     (source[i] >= '0' && source[i] <= '9') || source[i] == '_')) {
+        ++i;
+    }
+    if (source.compare(kwStart, i - kwStart, "version") != 0) return false;
+    skipHorizontal();
+    const std::size_t verStart = i;
+    while (i < n && source[i] >= '0' && source[i] <= '9') ++i;
+    if (i == verStart) return false;
+    return source.compare(verStart, i - verStart, "100") != 0;
+}
+
+bool ParseEs2Shader(glslang::TShader& shader, const std::string& source, std::string& infoLog) {
+    if (source.find('\0') != std::string::npos) {
+        infoLog = "ERROR: shader source contains NUL character";
+        return false;
+    }
+    if (HasUnsupportedVersionDirective(source)) {
+        infoLog = "ERROR: unsupported shader version; only GLSL ES 1.00 is supported";
+        return false;
+    }
     const char* ptr = source.c_str();
     const int len = static_cast<int>(source.size());
     shader.setStringsWithLengths(&ptr, &len, 1);
     const TBuiltInResource resources = Es2Resources();
-    return shader.parse(&resources, 100, EEsProfile, false, false, EShMsgDefault);
+    const bool ok = shader.parse(&resources, 100, EEsProfile, false, false, EShMsgDefault);
+    infoLog = TrimLog(shader.getInfoLog());
+    return ok;
 }
 
 unsigned AttributeSlots(GLenum type) {
@@ -168,6 +245,49 @@ unsigned AttributeSlots(GLenum type) {
     case 0x8b5c: return 4;
     default: return 1;
     }
+}
+
+bool PlaceUnboundAttributes(std::vector<ActiveAttribute>& attrs, std::vector<std::size_t> unbound, std::uint8_t usedMask) {
+    unsigned freeSlots = 0;
+    for (unsigned bit = 0; bit < 8; ++bit) {
+        if ((usedMask & (1u << bit)) == 0) ++freeSlots;
+    }
+    unsigned neededSlots = 0;
+    for (const std::size_t idx : unbound) neededSlots += AttributeSlots(attrs[idx].type);
+    if (neededSlots > freeSlots) return false;
+    std::stable_sort(unbound.begin(), unbound.end(), [&](std::size_t a, std::size_t b) {
+        return AttributeSlots(attrs[a].type) > AttributeSlots(attrs[b].type);
+    });
+    auto search = [&](auto& self, std::size_t pos, std::uint8_t mask) -> bool {
+        if (pos == unbound.size()) return true;
+        const std::size_t idx = unbound[pos];
+        const unsigned slots = AttributeSlots(attrs[idx].type);
+        if (slots == 1) {
+            std::uint8_t cur = mask;
+            for (std::size_t k = pos; k < unbound.size(); ++k) {
+                bool placed = false;
+                for (unsigned loc = 0; loc < 8; ++loc) {
+                    if ((cur & (1u << loc)) == 0) {
+                        cur = static_cast<std::uint8_t>(cur | (1u << loc));
+                        attrs[unbound[k]].location = loc;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) return false;
+            }
+            return true;
+        }
+        const std::uint8_t span = static_cast<std::uint8_t>((1u << slots) - 1u);
+        for (unsigned loc = 0; loc + slots <= 8; ++loc) {
+            const std::uint8_t shifted = static_cast<std::uint8_t>(span << loc);
+            if ((mask & shifted) != 0) continue;
+            attrs[idx].location = loc;
+            if (self(self, pos + 1, static_cast<std::uint8_t>(mask | shifted))) return true;
+        }
+        return false;
+    };
+    return search(search, 0, usedMask);
 }
 
 std::size_t UniformComponents(GLenum type) {
@@ -232,21 +352,21 @@ GLint FloatToInt(GLfloat value) {
         double(std::numeric_limits<GLint>::max())));
 }
 
-ActiveUniform* ResolveUniform(Program& program, GLint location, GLint& elementOffset) {
-    if (location < 0 || static_cast<std::size_t>(location) >= program.uniformSlots.size()) return nullptr;
-    const auto& slot = program.uniformSlots[static_cast<std::size_t>(location)];
+ActiveUniform* ResolveUniform(ProgramExecutable& exec, GLint location, GLint& elementOffset) {
+    if (location < 0 || static_cast<std::size_t>(location) >= exec.uniformSlots.size()) return nullptr;
+    const auto& slot = exec.uniformSlots[static_cast<std::size_t>(location)];
     elementOffset = slot.elementOffset;
-    return &program.activeUniforms[slot.uniformIndex];
+    return &exec.activeUniforms[slot.uniformIndex];
 }
 
 void SetFloatUniform(GLint location, GLsizei count, unsigned components, const GLfloat* guestValues) {
     std::lock_guard lock(mutex);
     auto& c = Current_nid_no_patch();
-    if (!c.currentProgram || !c.currentProgram->linked) { Error_nid_no_patch(0x0502); return; }
+    if (!c.currentProgram || !c.installedExecutable) { Error_nid_no_patch(0x0502); return; }
     if (count < 0) { Error_nid_no_patch(0x0501); return; }
     if (location == -1) return;
     GLint offset = 0;
-    auto* uniform = ResolveUniform(*c.currentProgram, location, offset);
+    auto* uniform = ResolveUniform(*c.installedExecutable, location, offset);
     if (!uniform || !MatchesFloatSetter(uniform->type, components)) { Error_nid_no_patch(0x0502); return; }
     if (!uniform->isArray && count > 1) { Error_nid_no_patch(0x0502); return; }
     if (count == 0) return;
@@ -272,10 +392,10 @@ void SetFloatUniform(GLint location, GLsizei count, unsigned components, const G
 void SetFloatUniformImmediate(GLint location, unsigned components, const GLfloat* localValues) {
     std::lock_guard lock(mutex);
     auto& c = Current_nid_no_patch();
-    if (!c.currentProgram || !c.currentProgram->linked) { Error_nid_no_patch(0x0502); return; }
+    if (!c.currentProgram || !c.installedExecutable) { Error_nid_no_patch(0x0502); return; }
     if (location == -1) return;
     GLint offset = 0;
-    auto* uniform = ResolveUniform(*c.currentProgram, location, offset);
+    auto* uniform = ResolveUniform(*c.installedExecutable, location, offset);
     if (!uniform || !MatchesFloatSetter(uniform->type, components)) { Error_nid_no_patch(0x0502); return; }
     const std::size_t base = static_cast<std::size_t>(offset) * components;
     if (IsBoolUniformType(uniform->type)) {
@@ -288,11 +408,11 @@ void SetFloatUniformImmediate(GLint location, unsigned components, const GLfloat
 void SetIntUniform(GLint location, GLsizei count, unsigned components, const GLint* guestValues) {
     std::lock_guard lock(mutex);
     auto& c = Current_nid_no_patch();
-    if (!c.currentProgram || !c.currentProgram->linked) { Error_nid_no_patch(0x0502); return; }
+    if (!c.currentProgram || !c.installedExecutable) { Error_nid_no_patch(0x0502); return; }
     if (count < 0) { Error_nid_no_patch(0x0501); return; }
     if (location == -1) return;
     GLint offset = 0;
-    auto* uniform = ResolveUniform(*c.currentProgram, location, offset);
+    auto* uniform = ResolveUniform(*c.installedExecutable, location, offset);
     if (!uniform || !MatchesIntSetter(uniform->type, components)) { Error_nid_no_patch(0x0502); return; }
     if (!uniform->isArray && count > 1) { Error_nid_no_patch(0x0502); return; }
     if (count == 0) return;
@@ -318,10 +438,10 @@ void SetIntUniform(GLint location, GLsizei count, unsigned components, const GLi
 void SetIntUniformImmediate(GLint location, unsigned components, const GLint* localValues) {
     std::lock_guard lock(mutex);
     auto& c = Current_nid_no_patch();
-    if (!c.currentProgram || !c.currentProgram->linked) { Error_nid_no_patch(0x0502); return; }
+    if (!c.currentProgram || !c.installedExecutable) { Error_nid_no_patch(0x0502); return; }
     if (location == -1) return;
     GLint offset = 0;
-    auto* uniform = ResolveUniform(*c.currentProgram, location, offset);
+    auto* uniform = ResolveUniform(*c.installedExecutable, location, offset);
     if (!uniform || !MatchesIntSetter(uniform->type, components)) { Error_nid_no_patch(0x0502); return; }
     const std::size_t base = static_cast<std::size_t>(offset) * components;
     if (IsBoolUniformType(uniform->type)) {
@@ -334,11 +454,11 @@ void SetIntUniformImmediate(GLint location, unsigned components, const GLint* lo
 void SetMatrixUniform(GLint location, GLsizei count, GLboolean transpose, unsigned dim, const GLfloat* guestValues) {
     std::lock_guard lock(mutex);
     auto& c = Current_nid_no_patch();
-    if (!c.currentProgram || !c.currentProgram->linked) { Error_nid_no_patch(0x0502); return; }
+    if (!c.currentProgram || !c.installedExecutable) { Error_nid_no_patch(0x0502); return; }
     if (count < 0 || transpose != 0) { Error_nid_no_patch(0x0501); return; }
     if (location == -1) return;
     GLint offset = 0;
-    auto* uniform = ResolveUniform(*c.currentProgram, location, offset);
+    auto* uniform = ResolveUniform(*c.installedExecutable, location, offset);
     if (!uniform || !MatchesMatrixSetter(uniform->type, dim)) { Error_nid_no_patch(0x0502); return; }
     if (!uniform->isArray && count > 1) { Error_nid_no_patch(0x0502); return; }
     if (count == 0) return;
@@ -368,20 +488,16 @@ void APS5_VABI glCompileShader_nid_postfix(GLuint shader) {
     if (!object) return;
     EnsureGlslang();
     try {
-        if (object->source.find('\0') != std::string::npos) {
-            object->compiled = false;
-            object->compiledSource.clear();
-            object->infoLog = "ERROR: shader source contains NUL character";
-            return;
-        }
         glslang::TShader glShader(StageFor(object->type));
-        const bool ok = ParseEs2Shader(glShader, object->source);
+        std::string infoLog;
+        const bool ok = ParseEs2Shader(glShader, object->source, infoLog);
         object->compiled = ok;
         object->compiledSource = ok ? object->source : std::string{};
-        object->infoLog = TrimLog(glShader.getInfoLog());
+        object->infoLog = std::move(infoLog);
     } catch (const std::bad_alloc&) {
         object->compiled = false;
         object->compiledSource.clear();
+        object->infoLog.clear();
         Error_nid_no_patch(0x0505);
     }
 }
@@ -394,25 +510,23 @@ void APS5_VABI glLinkProgram_nid_postfix(GLuint program) {
     auto fail = [&](std::string log) {
         p->linked = false;
         p->validated = false;
+        p->executable.reset();
         p->infoLog = std::move(log);
-        p->activeAttributes.clear();
-        p->activeUniforms.clear();
-        p->uniformSlots.clear();
-        p->uniformLocations.clear();
     };
-    const Slim::Shader* vertex = nullptr;
-    const Slim::Shader* fragment = nullptr;
-    for (const auto& entry : p->shaders) {
-        if (entry.second->type == 0x8b31) vertex = entry.second.get();
-        else if (entry.second->type == 0x8b30) fragment = entry.second.get();
-    }
-    if (!vertex || !fragment) { fail("ERROR: program requires both vertex and fragment shaders"); return; }
-    if (!vertex->compiled || !fragment->compiled) { fail("ERROR: attached shader is not compiled"); return; }
     try {
+        const Slim::Shader* vertex = nullptr;
+        const Slim::Shader* fragment = nullptr;
+        for (const auto& entry : p->shaders) {
+            if (entry.second->type == 0x8b31) vertex = entry.second.get();
+            else if (entry.second->type == 0x8b30) fragment = entry.second.get();
+        }
+        if (!vertex || !fragment) { fail("ERROR: program requires both vertex and fragment shaders"); return; }
+        if (!vertex->compiled || !fragment->compiled) { fail("ERROR: attached shader is not compiled"); return; }
         glslang::TShader vs(EShLangVertex);
         glslang::TShader fs(EShLangFragment);
-        if (!ParseEs2Shader(vs, vertex->compiledSource)) { fail(TrimLog(vs.getInfoLog())); return; }
-        if (!ParseEs2Shader(fs, fragment->compiledSource)) { fail(TrimLog(fs.getInfoLog())); return; }
+        std::string stageLog;
+        if (!ParseEs2Shader(vs, vertex->compiledSource, stageLog)) { fail(std::move(stageLog)); return; }
+        if (!ParseEs2Shader(fs, fragment->compiledSource, stageLog)) { fail(std::move(stageLog)); return; }
         glslang::TProgram glProgram;
         glProgram.addShader(&vs);
         glProgram.addShader(&fs);
@@ -421,8 +535,8 @@ void APS5_VABI glLinkProgram_nid_postfix(GLuint program) {
             fail("ERROR: failed to build shader reflection");
             return;
         }
-        std::vector<ActiveAttribute> nextAttrs;
-        std::array<bool, 8> usedSlots{};
+        auto nextExec = std::make_shared<ProgramExecutable>();
+        std::uint8_t usedMask = 0;
         std::vector<std::size_t> unboundAttrs;
         const int numInputs = glProgram.getNumPipeInputs();
         for (int i = 0; i < numInputs; ++i) {
@@ -435,47 +549,27 @@ void APS5_VABI glLinkProgram_nid_postfix(GLuint program) {
             const unsigned slots = AttributeSlots(attr.type);
             if (auto it = p->attributes.find(attr.name); it != p->attributes.end()) {
                 const GLuint loc = it->second;
-                if (loc + slots > usedSlots.size()) {
+                if (loc + slots > 8) {
                     fail("ERROR: attribute location exceeds GL_MAX_VERTEX_ATTRIBS");
                     return;
                 }
-                for (unsigned s = 0; s < slots; ++s) {
-                    if (usedSlots[loc + s]) {
-                        fail("ERROR: active attribute location conflict");
-                        return;
-                    }
-                    usedSlots[loc + s] = true;
+                const std::uint8_t span = static_cast<std::uint8_t>(((1u << slots) - 1u) << loc);
+                if ((usedMask & span) != 0) {
+                    fail("ERROR: active attribute location conflict");
+                    return;
                 }
+                usedMask = static_cast<std::uint8_t>(usedMask | span);
                 attr.location = loc;
-                nextAttrs.push_back(std::move(attr));
+                nextExec->activeAttributes.push_back(std::move(attr));
             } else {
-                unboundAttrs.push_back(nextAttrs.size());
-                nextAttrs.push_back(std::move(attr));
+                unboundAttrs.push_back(nextExec->activeAttributes.size());
+                nextExec->activeAttributes.push_back(std::move(attr));
             }
         }
-        for (const std::size_t idx : unboundAttrs) {
-            const unsigned slots = AttributeSlots(nextAttrs[idx].type);
-            bool placed = false;
-            for (unsigned loc = 0; loc + slots <= usedSlots.size(); ++loc) {
-                bool freeRange = true;
-                for (unsigned s = 0; s < slots; ++s) {
-                    if (usedSlots[loc + s]) { freeRange = false; break; }
-                }
-                if (freeRange) {
-                    for (unsigned s = 0; s < slots; ++s) usedSlots[loc + s] = true;
-                    nextAttrs[idx].location = loc;
-                    placed = true;
-                    break;
-                }
-            }
-            if (!placed) {
-                fail("ERROR: active attributes exceed GL_MAX_VERTEX_ATTRIBS");
-                return;
-            }
+        if (!PlaceUnboundAttributes(nextExec->activeAttributes, std::move(unboundAttrs), usedMask)) {
+            fail("ERROR: active attributes exceed GL_MAX_VERTEX_ATTRIBS");
+            return;
         }
-        std::vector<ActiveUniform> nextUniforms;
-        std::vector<UniformSlot> nextSlots;
-        std::map<std::string, GLint> nextLocations;
         const int numUniforms = glProgram.getNumUniformVariables();
         for (int i = 0; i < numUniforms; ++i) {
             const auto& u = glProgram.getUniform(i);
@@ -483,40 +577,50 @@ void APS5_VABI glLinkProgram_nid_postfix(GLuint program) {
             const GLenum glType = static_cast<GLenum>(u.glDefineType);
             const std::size_t comps = UniformComponents(glType);
             if (comps == 0) continue;
+            if (IsSamplerUniformType(glType) && (u.stages & EShLangVertexMask) != 0) {
+                fail("ERROR: vertex shader sampler exceeds GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS");
+                return;
+            }
             ActiveUniform uniform;
             uniform.type = glType;
             uniform.size = std::max(u.size, 1);
             uniform.isArray = uniform.size > 1 || u.name.ends_with("[0]");
             uniform.name = u.name;
             if (uniform.isArray && !uniform.name.ends_with("[0]")) uniform.name += "[0]";
-            uniform.baseLocation = static_cast<GLint>(nextSlots.size());
+            uniform.baseLocation = static_cast<GLint>(nextExec->uniformSlots.size());
             const std::size_t totalComps = static_cast<std::size_t>(uniform.size) * comps;
             if (IsFloatUniformType(glType)) uniform.floatValues.assign(totalComps, 0.0f);
             else uniform.intValues.assign(totalComps, 0);
-            const std::size_t uniformIndex = nextUniforms.size();
+            const std::size_t uniformIndex = nextExec->activeUniforms.size();
             if (uniform.isArray) {
                 const std::string baseName = uniform.name.substr(0, uniform.name.size() - 3);
-                nextLocations[baseName] = uniform.baseLocation;
+                nextExec->uniformLocations[baseName] = uniform.baseLocation;
                 for (GLint elem = 0; elem < uniform.size; ++elem) {
                     const GLint loc = uniform.baseLocation + elem;
-                    nextLocations[baseName + "[" + std::to_string(elem) + "]"] = loc;
-                    nextSlots.push_back({uniformIndex, elem});
+                    nextExec->uniformLocations[baseName + "[" + std::to_string(elem) + "]"] = loc;
+                    nextExec->uniformSlots.push_back({uniformIndex, elem});
                 }
             } else {
-                nextLocations[uniform.name] = uniform.baseLocation;
-                nextSlots.push_back({uniformIndex, 0});
+                nextExec->uniformLocations[uniform.name] = uniform.baseLocation;
+                nextExec->uniformSlots.push_back({uniformIndex, 0});
             }
-            nextUniforms.push_back(std::move(uniform));
+            nextExec->activeUniforms.push_back(std::move(uniform));
         }
-        p->activeAttributes.swap(nextAttrs);
-        p->activeUniforms.swap(nextUniforms);
-        p->uniformSlots.swap(nextSlots);
-        p->uniformLocations.swap(nextLocations);
+        std::string linkLog = TrimLog(glProgram.getInfoLog());
+        p->executable = nextExec;
         p->linked = true;
         p->validated = false;
-        p->infoLog = TrimLog(glProgram.getInfoLog());
+        p->infoLog = std::move(linkLog);
+        for (auto& entry : contexts) {
+            if (entry.second && entry.second->currentProgram.get() == p) {
+                entry.second->installedExecutable = nextExec;
+            }
+        }
     } catch (const std::bad_alloc&) {
-        fail("ERROR: out of memory");
+        p->linked = false;
+        p->validated = false;
+        p->executable.reset();
+        p->infoLog.clear();
         Error_nid_no_patch(0x0505);
     }
 }
@@ -525,13 +629,13 @@ void APS5_VABI glValidateProgram_nid_postfix(GLuint program) {
     std::lock_guard lock(mutex);
     auto* p = FindProgram_nid_no_patch(program);
     if (!p) return;
-    if (!p->linked) {
+    if (!p->linked || !p->executable) {
         p->validated = false;
         p->infoLog = "ERROR: program is not linked";
         return;
     }
     std::array<GLenum, 8> unitTypes{};
-    for (const auto& u : p->activeUniforms) {
+    for (const auto& u : p->executable->activeUniforms) {
         if (!IsSamplerUniformType(u.type)) continue;
         for (GLint elem = 0; elem < u.size; ++elem) {
             const GLint unit = u.intValues[static_cast<std::size_t>(elem)];
@@ -615,11 +719,12 @@ GLint APS5_VABI glGetAttribLocation_nid_postfix(GLuint program, const GLchar* na
     std::lock_guard lock(mutex);
     auto* p = FindProgram_nid_no_patch(program);
     if (!p) return -1;
-    if (!p->linked) { Error_nid_no_patch(0x0502); return -1; }
+    if (!p->linked || !p->executable) { Error_nid_no_patch(0x0502); return -1; }
     std::string localName;
-    if (!SafeCopyString(name, 1024, localName)) { Error_nid_no_patch(0x0501); return -1; }
+    const int copyStatus = SafeCopyString(name, 1024, localName);
+    if (copyStatus != 0) { Error_nid_no_patch(copyStatus == 12 ? 0x0505 : 0x0501); return -1; }
     if (localName.starts_with("gl_")) return -1;
-    for (const auto& attr : p->activeAttributes) {
+    for (const auto& attr : p->executable->activeAttributes) {
         if (attr.name == localName) return static_cast<GLint>(attr.location);
     }
     return -1;
@@ -629,20 +734,21 @@ GLint APS5_VABI glGetUniformLocation_nid_postfix(GLuint program, const GLchar* n
     std::lock_guard lock(mutex);
     auto* p = FindProgram_nid_no_patch(program);
     if (!p) return -1;
-    if (!p->linked) { Error_nid_no_patch(0x0502); return -1; }
+    if (!p->linked || !p->executable) { Error_nid_no_patch(0x0502); return -1; }
     std::string localName;
-    if (!SafeCopyString(name, 1024, localName)) { Error_nid_no_patch(0x0501); return -1; }
+    const int copyStatus = SafeCopyString(name, 1024, localName);
+    if (copyStatus != 0) { Error_nid_no_patch(copyStatus == 12 ? 0x0505 : 0x0501); return -1; }
     if (localName.starts_with("gl_")) return -1;
-    auto it = p->uniformLocations.find(localName);
-    return it != p->uniformLocations.end() ? it->second : -1;
+    auto it = p->executable->uniformLocations.find(localName);
+    return it != p->executable->uniformLocations.end() ? it->second : -1;
 }
 
 void APS5_VABI glGetActiveAttrib_nid_postfix(GLuint program, GLuint index, GLsizei size, GLsizei* length, GLint* count, GLenum* type, GLchar* name) {
     std::lock_guard lock(mutex);
     auto* p = FindProgram_nid_no_patch(program);
     if (!p) return;
-    if (size < 0 || index >= p->activeAttributes.size()) { Error_nid_no_patch(0x0501); return; }
-    const auto& attr = p->activeAttributes[index];
+    if (size < 0 || !p->executable || index >= p->executable->activeAttributes.size()) { Error_nid_no_patch(0x0501); return; }
+    const auto& attr = p->executable->activeAttributes[index];
     if (size > 0 && !name) { Error_nid_no_patch(0x0501); return; }
     if (count && !SafeCopyOut(count, &attr.size, sizeof(attr.size))) { Error_nid_no_patch(0x0501); return; }
     if (type && !SafeCopyOut(type, &attr.type, sizeof(attr.type))) { Error_nid_no_patch(0x0501); return; }
@@ -653,8 +759,8 @@ void APS5_VABI glGetActiveUniform_nid_postfix(GLuint program, GLuint index, GLsi
     std::lock_guard lock(mutex);
     auto* p = FindProgram_nid_no_patch(program);
     if (!p) return;
-    if (size < 0 || index >= p->activeUniforms.size()) { Error_nid_no_patch(0x0501); return; }
-    const auto& uniform = p->activeUniforms[index];
+    if (size < 0 || !p->executable || index >= p->executable->activeUniforms.size()) { Error_nid_no_patch(0x0501); return; }
+    const auto& uniform = p->executable->activeUniforms[index];
     if (size > 0 && !name) { Error_nid_no_patch(0x0501); return; }
     if (count && !SafeCopyOut(count, &uniform.size, sizeof(uniform.size))) { Error_nid_no_patch(0x0501); return; }
     if (type && !SafeCopyOut(type, &uniform.type, sizeof(uniform.type))) { Error_nid_no_patch(0x0501); return; }
@@ -663,11 +769,13 @@ void APS5_VABI glGetActiveUniform_nid_postfix(GLuint program, GLuint index, GLsi
 
 void APS5_VABI glGetUniformfv_nid_postfix(GLuint program, GLint location, GLfloat* params) {
     std::lock_guard lock(mutex);
+    auto& c = Current_nid_no_patch();
     auto* p = FindProgram_nid_no_patch(program);
     if (!p) return;
-    if (!p->linked) { Error_nid_no_patch(0x0502); return; }
+    auto* exec = p->linked ? p->executable.get() : (c.currentProgram.get() == p ? c.installedExecutable.get() : nullptr);
+    if (!exec) { Error_nid_no_patch(0x0502); return; }
     GLint offset = 0;
-    auto* uniform = ResolveUniform(*p, location, offset);
+    auto* uniform = ResolveUniform(*exec, location, offset);
     if (!uniform) { Error_nid_no_patch(0x0502); return; }
     if (!params) { Error_nid_no_patch(0x0501); return; }
     const std::size_t comps = UniformComponents(uniform->type);
@@ -683,11 +791,13 @@ void APS5_VABI glGetUniformfv_nid_postfix(GLuint program, GLint location, GLfloa
 
 void APS5_VABI glGetUniformiv_nid_postfix(GLuint program, GLint location, GLint* params) {
     std::lock_guard lock(mutex);
+    auto& c = Current_nid_no_patch();
     auto* p = FindProgram_nid_no_patch(program);
     if (!p) return;
-    if (!p->linked) { Error_nid_no_patch(0x0502); return; }
+    auto* exec = p->linked ? p->executable.get() : (c.currentProgram.get() == p ? c.installedExecutable.get() : nullptr);
+    if (!exec) { Error_nid_no_patch(0x0502); return; }
     GLint offset = 0;
-    auto* uniform = ResolveUniform(*p, location, offset);
+    auto* uniform = ResolveUniform(*exec, location, offset);
     if (!uniform) { Error_nid_no_patch(0x0502); return; }
     if (!params) { Error_nid_no_patch(0x0501); return; }
     const std::size_t comps = UniformComponents(uniform->type);

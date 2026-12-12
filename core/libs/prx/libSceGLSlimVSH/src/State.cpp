@@ -15,12 +15,22 @@ bool initialized = false;
 int displayToken;
 int configToken;
 
+void CollectEgl_nid_no_patch() {
+    std::erase_if(contexts, [](const auto& item) {
+        if (!item.second->deleted || item.second.use_count() != 1) return false;
+        item.second->currentProgram.reset();
+        item.second->installedExecutable.reset();
+        if (item.second->share) CollectPrograms_nid_no_patch(*item.second->share);
+        return true;
+    });
+    std::erase_if(surfaces, [](const auto& item) { return item.second->deleted && item.second.use_count() == 1; });
+}
+
 ThreadState::~ThreadState() {
     std::lock_guard lock(mutex);
     if (context) context->bound = false;
     context.reset(); draw.reset(); read.reset();
-    std::erase_if(contexts, [](const auto& item) { return item.second->deleted && item.second.use_count() == 1; });
-    std::erase_if(surfaces, [](const auto& item) { return item.second->deleted && item.second.use_count() == 1; });
+    CollectEgl_nid_no_patch();
 }
 
 float Clamp_nid_no_patch(float value) { return std::clamp(value, 0.0f, 1.0f); }

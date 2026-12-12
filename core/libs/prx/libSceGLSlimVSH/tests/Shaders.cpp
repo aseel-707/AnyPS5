@@ -229,6 +229,165 @@ static void CompileAndLinkErrors() {
     glDeleteProgram_nid_postfix(matProg);
     glDeleteShader_nid_postfix(vsM);
     glDeleteShader_nid_postfix(fsM);
+    const GLuint version300 = CompileShader(
+        0x8b31,
+        "#version 300 es\n"
+        "in vec4 aPos;\n"
+        "void main() { gl_Position = aPos; }\n",
+        false);
+    GLint versionLogLen = 0;
+    glGetShaderiv_nid_postfix(version300, 0x8b84, &versionLogLen);
+    Require(versionLogLen > 1);
+    glDeleteShader_nid_postfix(version300);
+
+    const GLuint versionComment300 = CompileShader(
+        0x8b31,
+        "/* header */\n"
+        "  #  version  300  es\n"
+        "in vec4 aPos;\n"
+        "void main() { gl_Position = aPos; }\n",
+        false);
+    glDeleteShader_nid_postfix(versionComment300);
+
+    const GLuint version100 = CompileShader(
+        0x8b31,
+        "#version 100\n"
+        "attribute vec4 aPos;\n"
+        "void main() { gl_Position = aPos; }\n",
+        true);
+    glDeleteShader_nid_postfix(version100);
+
+    const GLuint vsSampler = CompileShader(
+        0x8b31,
+        "attribute vec4 aPos;\n"
+        "uniform sampler2D uVsTex;\n"
+        "void main() { gl_Position = aPos + texture2D(uVsTex, aPos.xy); }\n",
+        true);
+    const GLuint fsForVsSampler = CompileShader(0x8b30, fsSimple, true);
+    const GLuint vsSamplerProg = glCreateProgram_nid_postfix();
+    glAttachShader_nid_postfix(vsSamplerProg, vsSampler);
+    glAttachShader_nid_postfix(vsSamplerProg, fsForVsSampler);
+    glLinkProgram_nid_postfix(vsSamplerProg);
+    glGetProgramiv_nid_postfix(vsSamplerProg, 0x8b82, &linked);
+    Require(linked == 0);
+    GLint vsSamplerLogLen = 0;
+    glGetProgramiv_nid_postfix(vsSamplerProg, 0x8b84, &vsSamplerLogLen);
+    Require(vsSamplerLogLen > 1);
+    glDeleteProgram_nid_postfix(vsSamplerProg);
+    glDeleteShader_nid_postfix(vsSampler);
+    glDeleteShader_nid_postfix(fsForVsSampler);
+
+    const char* vsPack =
+        "attribute vec4 aPin;\n"
+        "attribute mat3 aM3;\n"
+        "attribute mat2 aM2A;\n"
+        "attribute mat2 aM2B;\n"
+        "void main() {\n"
+        "  vec3 p = aM3 * aPin.xyz;\n"
+        "  vec2 q = aM2A * aPin.xy + aM2B * aPin.zw;\n"
+        "  gl_Position = vec4(p.xy + q, p.z, aPin.w);\n"
+        "}\n";
+    const GLuint vsP = CompileShader(0x8b31, vsPack, true);
+    const GLuint fsP = CompileShader(0x8b30, fsSimple, true);
+    const GLuint packProg = glCreateProgram_nid_postfix();
+    glAttachShader_nid_postfix(packProg, vsP);
+    glAttachShader_nid_postfix(packProg, fsP);
+    glBindAttribLocation_nid_postfix(packProg, 4, "aPin");
+    glLinkProgram_nid_postfix(packProg);
+    glGetProgramiv_nid_postfix(packProg, 0x8b82, &linked);
+    Require(linked == 1);
+    const GLint locPin = glGetAttribLocation_nid_postfix(packProg, "aPin");
+    const GLint locM3 = glGetAttribLocation_nid_postfix(packProg, "aM3");
+    const GLint locM2A = glGetAttribLocation_nid_postfix(packProg, "aM2A");
+    const GLint locM2B = glGetAttribLocation_nid_postfix(packProg, "aM2B");
+    Require(locPin == 4);
+    Require(locM3 == 5);
+    Require((locM2A == 0 && locM2B == 2) || (locM2A == 2 && locM2B == 0));
+    glDeleteProgram_nid_postfix(packProg);
+    glDeleteShader_nid_postfix(vsP);
+    glDeleteShader_nid_postfix(fsP);
+
+    const char* vsTooMany =
+        "attribute mat4 aA;\n"
+        "attribute mat4 aB;\n"
+        "attribute vec4 aC;\n"
+        "void main() { gl_Position = aA[0] + aB[0] + aC; }\n";
+    const GLuint tooManyProg = BuildProgram(vsTooMany, fsSimple, false);
+    glDeleteProgram_nid_postfix(tooManyProg);
+    Error(0);
+}
+
+static void RelinkAndSharedContextCollection(EGLDisplay display, EGLConfig config, EGLSurface surface, EGLContext mainContext) {
+    const char* vsSource =
+        "attribute vec4 aPos;\n"
+        "uniform float uScale;\n"
+        "void main() { gl_Position = aPos * uScale; }\n";
+    const char* fsSource =
+        "precision mediump float;\n"
+        "void main() { gl_FragColor = vec4(1.0); }\n";
+    const GLuint vs = CompileShader(0x8b31, vsSource, true);
+    const GLuint fs = CompileShader(0x8b30, fsSource, true);
+    const GLuint prog = glCreateProgram_nid_postfix();
+    glAttachShader_nid_postfix(prog, vs);
+    glAttachShader_nid_postfix(prog, fs);
+    glLinkProgram_nid_postfix(prog);
+    GLint linked = 0;
+    glGetProgramiv_nid_postfix(prog, 0x8b82, &linked);
+    Require(linked == 1);
+    const GLint locScale = glGetUniformLocation_nid_postfix(prog, "uScale");
+    Require(locScale >= 0);
+    glUseProgram_nid_postfix(prog);
+    glUniform1f_nid_postfix(locScale, 3.5f);
+    Error(0);
+
+    glDetachShader_nid_postfix(prog, fs);
+    glLinkProgram_nid_postfix(prog);
+    glGetProgramiv_nid_postfix(prog, 0x8b82, &linked);
+    Require(linked == 0);
+    GLint currentProgram = -1;
+    glGetIntegerv_nid_postfix(0x8b8d, &currentProgram);
+    Require(currentProgram == static_cast<GLint>(prog));
+    GLfloat scaleOut = 0.0f;
+    glGetUniformfv_nid_postfix(prog, locScale, &scaleOut);
+    Require(scaleOut == 3.5f);
+    glUniform1f_nid_postfix(locScale, 7.25f);
+    Error(0);
+    glGetUniformfv_nid_postfix(prog, locScale, &scaleOut);
+    Require(scaleOut == 7.25f);
+
+    glAttachShader_nid_postfix(prog, fs);
+    glLinkProgram_nid_postfix(prog);
+    glGetProgramiv_nid_postfix(prog, 0x8b82, &linked);
+    Require(linked == 1);
+    glGetUniformfv_nid_postfix(prog, locScale, &scaleOut);
+    Require(scaleOut == 0.0f);
+    Error(0);
+
+    glDetachShader_nid_postfix(prog, fs);
+    glLinkProgram_nid_postfix(prog);
+    glGetProgramiv_nid_postfix(prog, 0x8b82, &linked);
+    Require(linked == 0);
+    glUseProgram_nid_postfix(0);
+    glUseProgram_nid_postfix(prog);
+    Error(0x0502);
+    glAttachShader_nid_postfix(prog, fs);
+    glLinkProgram_nid_postfix(prog);
+    glGetProgramiv_nid_postfix(prog, 0x8b82, &linked);
+    Require(linked == 1);
+    Error(0);
+
+    const EGLint ctxAttrs[]{0x3098, 2, 0x3038};
+    EGLContext sharedContext = eglCreateContext_nid_postfix(display, config, mainContext, ctxAttrs);
+    Require(sharedContext != nullptr);
+    Require(eglMakeCurrent_nid_postfix(display, surface, surface, sharedContext));
+    glUseProgram_nid_postfix(prog);
+    glDeleteProgram_nid_postfix(prog);
+    Require(glIsProgram_nid_postfix(prog));
+    Require(eglDestroyContext_nid_postfix(display, sharedContext));
+    Require(eglMakeCurrent_nid_postfix(display, surface, surface, mainContext));
+    Require(!glIsProgram_nid_postfix(prog));
+    glDeleteShader_nid_postfix(vs);
+    glDeleteShader_nid_postfix(fs);
     Error(0);
 }
 
@@ -561,7 +720,8 @@ static void GuestPointerFaults() {
     Require(errno == 71);
 
     errno = 71;
-    glGetActiveUniform_nid_postfix(program, 0, 8, nullptr, static_cast<GLint*>(unmapped), nullptr, nullptr);
+    char activeName[8]{};
+    glGetActiveUniform_nid_postfix(program, 0, sizeof(activeName), nullptr, static_cast<GLint*>(unmapped), nullptr, activeName);
     Error(0x0501);
     Require(errno == 71);
 
@@ -622,6 +782,7 @@ int main() {
 
     QueriesAndBinary();
     CompileAndLinkErrors();
+    RelinkAndSharedContextCollection(display, config, surface, context);
     ReflectionUniformsAndValidation();
     GuestPointerFaults();
 

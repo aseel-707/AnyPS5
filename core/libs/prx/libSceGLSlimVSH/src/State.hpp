@@ -88,6 +88,13 @@ struct UniformSlot {
     GLint elementOffset = 0;
 };
 
+struct ProgramExecutable {
+    std::vector<ActiveAttribute> activeAttributes;
+    std::vector<ActiveUniform> activeUniforms;
+    std::vector<UniformSlot> uniformSlots;
+    std::map<std::string, GLint> uniformLocations;
+};
+
 struct Program {
     GLuint name = 0;
     bool deleted = false;
@@ -96,10 +103,7 @@ struct Program {
     std::string infoLog;
     std::map<GLuint, std::shared_ptr<Shader>> shaders;
     std::map<std::string, GLuint> attributes;
-    std::vector<ActiveAttribute> activeAttributes;
-    std::vector<ActiveUniform> activeUniforms;
-    std::vector<UniformSlot> uniformSlots;
-    std::map<std::string, GLint> uniformLocations;
+    std::shared_ptr<ProgramExecutable> executable;
 };
 
 struct ShareGroup {
@@ -153,6 +157,7 @@ struct Context {
     std::array<std::array<std::shared_ptr<Texture>, 2>, 8> textures;
     std::array<std::shared_ptr<Texture>, 2> defaultTextures;
     std::shared_ptr<Program> currentProgram;
+    std::shared_ptr<ProgramExecutable> installedExecutable;
     unsigned activeTexture = 0;
     Context();
 };
@@ -201,6 +206,7 @@ Shader* FindShader_nid_no_patch(GLuint name);
 Program* FindProgram_nid_no_patch(GLuint name);
 void CopyString_nid_no_patch(const std::string& source, GLsizei size, GLsizei* length, GLchar* output);
 void CollectPrograms_nid_no_patch(ShareGroup& share);
+void CollectEgl_nid_no_patch();
 
 template<class TObject>
 GLuint Name_nid_no_patch(const std::map<GLuint, std::shared_ptr<TObject>>& objects) {

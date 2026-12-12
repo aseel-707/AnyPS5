@@ -320,17 +320,21 @@ void APS5_VABI glGetProgramiv_nid_postfix(GLuint program, GLenum name, GLint* va
     case 0x8b83: result = object->validated; break;
     case 0x8b84: result = object->infoLog.empty() ? 0 : static_cast<GLint>(std::min<std::size_t>(object->infoLog.size() + 1, std::numeric_limits<GLint>::max())); break;
     case 0x8b85: result = static_cast<GLint>(object->shaders.size()); break;
-    case 0x8b86: result = static_cast<GLint>(object->activeUniforms.size()); break;
+    case 0x8b86: result = object->executable ? static_cast<GLint>(object->executable->activeUniforms.size()) : 0; break;
     case 0x8b87: {
         std::size_t maxLength = 0;
-        for (const auto& u : object->activeUniforms) maxLength = std::max(maxLength, u.name.size() + 1);
+        if (object->executable) {
+            for (const auto& u : object->executable->activeUniforms) maxLength = std::max(maxLength, u.name.size() + 1);
+        }
         result = static_cast<GLint>(std::min<std::size_t>(maxLength, std::numeric_limits<GLint>::max()));
         break;
     }
-    case 0x8b89: result = static_cast<GLint>(object->activeAttributes.size()); break;
+    case 0x8b89: result = object->executable ? static_cast<GLint>(object->executable->activeAttributes.size()) : 0; break;
     case 0x8b8a: {
         std::size_t maxLength = 0;
-        for (const auto& a : object->activeAttributes) maxLength = std::max(maxLength, a.name.size() + 1);
+        if (object->executable) {
+            for (const auto& a : object->executable->activeAttributes) maxLength = std::max(maxLength, a.name.size() + 1);
+        }
         result = static_cast<GLint>(std::min<std::size_t>(maxLength, std::numeric_limits<GLint>::max()));
         break;
     }
@@ -392,13 +396,15 @@ void APS5_VABI glUseProgram_nid_postfix(GLuint program) {
     auto& c = Current_nid_no_patch();
     if (!program) {
         c.currentProgram.reset();
+        c.installedExecutable.reset();
         CollectPrograms_nid_no_patch(*c.share);
         return;
     }
     auto* p = FindProgram(program);
     if (!p) return;
-    if (!p->linked) { Error_nid_no_patch(0x0502); return; }
+    if (!p->linked || !p->executable) { Error_nid_no_patch(0x0502); return; }
     c.currentProgram = c.share->programs.at(program);
+    c.installedExecutable = p->executable;
     CollectPrograms_nid_no_patch(*c.share);
 }
 
