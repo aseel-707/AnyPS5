@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -41,32 +42,22 @@ constexpr std::size_t MasterKeyCapacity = sizeof(LibreSsl3SslSession::masterKey)
 constexpr std::size_t SessionIdCapacity = sizeof(LibreSsl3SslSession::sessionId);
 constexpr std::size_t SessionIdContextCapacity = sizeof(LibreSsl3SslSession::sidCtx);
 
-struct Tlv {
-    unsigned char tag;
-    std::span<const unsigned char> content;
+using LibreSsl3::AppendTlv;
+using LibreSsl3::Tlv;
+
+constexpr LibreSsl3::TlvPolicy SessionTlvPolicy{
+    .reportErrors = false,
+    .strictDerLength = true,
+    .rejectReservedLengthCount = true,
+    .capLengthAtInt64Max = false,
+    .checkSequenceNotConstructed = false,
+    .maxLengthBytes = 4,
+    .headerErrorReason = BadObjectHeader,
+    .highTag = LibreSsl3::HighTagPolicy::Reject,
 };
 
 void PutError(int reason) {
     LibreSslPutError_nid_no_patch(Asn1Library, AnyFunction, reason);
-}
-
-void AppendLength(std::vector<unsigned char>& output, std::size_t length) {
-    if (length < 0x80) {
-        output.push_back(static_cast<unsigned char>(length));
-        return;
-    }
-    std::array<unsigned char, sizeof(std::size_t)> bytes{};
-    std::size_t count = 0;
-    for (std::size_t remaining = length; remaining != 0; remaining >>= 8)
-        bytes[count++] = static_cast<unsigned char>(remaining);
-    output.push_back(static_cast<unsigned char>(0x80 | count));
-    while (count != 0) output.push_back(bytes[--count]);
-}
-
-void AppendTlv(std::vector<unsigned char>& output, unsigned char tag, std::span<const unsigned char> content) {
-    output.push_back(tag);
-    AppendLength(output, content.size());
-    output.insert(output.end(), content.begin(), content.end());
 }
 
 void AppendInteger(std::vector<unsigned char>& output, std::uint64_t value) {
@@ -149,39 +140,10 @@ bool EncodeSession(const LibreSsl3SslSession& session, std::vector<unsigned char
     return true;
 }
 
-bool ReadTlv(std::span<const unsigned char>& input, Tlv& value) {
-    if (input.size() < 2) return false;
-    const unsigned char tag = input[0];
-    const unsigned char lengthByte = input[1];
-    if ((tag & 0x1f) == 0x1f) return false;
-    std::size_t header = 2;
-    std::size_t length = lengthByte;
-    if ((lengthByte & 0x80) != 0) {
-        const std::size_t count = lengthByte & 0x7f;
-        if (count == 0 || count == 0x7f || count > 4) return false;
-        if (input.size() < 2 + count) return false;
-        std::size_t longLength = 0;
-        for (std::size_t index = 0; index < count; ++index)
-            longLength = (longLength << 8) | input[2 + index];
-        if (longLength < 0x80 || input[2] == 0) return false;
-        length = longLength;
-        header += count;
-    }
-    if (length > input.size() - header) return false;
-    value.tag = tag;
-    value.content = input.subspan(header, length);
-    input = input.subspan(header + length);
-    return true;
-}
-
-bool ReadTlv(std::span<const unsigned char>& input, unsigned char tag, Tlv& value) {
-    return ReadTlv(input, value) && value.tag == tag;
-}
-
 bool ReadOptional(std::span<const unsigned char>& input, unsigned char tag, Tlv& value, bool& present) {
     present = !input.empty() && input[0] == tag;
     if (!present) return true;
-    return ReadTlv(input, tag, value);
+    return LibreSsl3::Next(input, tag, value, SessionTlvPolicy);
 }
 
 bool ReadIntegerContent(std::span<const unsigned char> content, std::uint64_t& value) {
@@ -198,7 +160,7 @@ bool ReadIntegerContent(std::span<const unsigned char> content, std::uint64_t& v
 
 bool ReadRequiredInteger(std::span<const unsigned char>& input, std::uint64_t& value) {
     Tlv integer;
-    if (!ReadTlv(input, IntegerTag, integer)) return false;
+    if (!LibreSsl3::Next(input, IntegerTag, integer, SessionTlvPolicy)) return false;
     return ReadIntegerContent(integer.content, value);
 }
 
@@ -213,14 +175,14 @@ bool ReadOptionalInteger(std::span<const unsigned char>& input, unsigned char ta
     }
     std::span<const unsigned char> remaining = element.content;
     Tlv integer;
-    if (!ReadTlv(remaining, IntegerTag, integer)) return false;
+    if (!LibreSsl3::Next(remaining, IntegerTag, integer, SessionTlvPolicy)) return false;
     if (!remaining.empty()) return false;
     return ReadIntegerContent(integer.content, value);
 }
 
 bool ReadRequiredOctets(std::span<const unsigned char>& input, std::span<const unsigned char>& value) {
     Tlv octets;
-    if (!ReadTlv(input, OctetStringTag, octets)) return false;
+    if (!LibreSsl3::Next(input, OctetStringTag, octets, SessionTlvPolicy)) return false;
     value = octets.content;
     return true;
 }
@@ -232,7 +194,7 @@ bool ReadOptionalOctets(std::span<const unsigned char>& input, unsigned char tag
     if (!present) return true;
     std::span<const unsigned char> remaining = element.content;
     Tlv octets;
-    if (!ReadTlv(remaining, OctetStringTag, octets)) return false;
+    if (!LibreSsl3::Next(remaining, OctetStringTag, octets, SessionTlvPolicy)) return false;
     if (!remaining.empty()) return false;
     value = octets.content;
     return true;
@@ -247,7 +209,7 @@ bool CopyIntoArray(std::span<const unsigned char> source, unsigned char* destina
 bool DecodeSession(std::span<const unsigned char> input, std::span<const unsigned char>& rest,
     LibreSsl3SslSession& session) {
     Tlv sequence;
-    if (!ReadTlv(input, SequenceTag, sequence)) return false;
+    if (!LibreSsl3::Next(input, SequenceTag, sequence, SessionTlvPolicy)) return false;
     std::span<const unsigned char> content = sequence.content;
 
     std::uint64_t version = 0;

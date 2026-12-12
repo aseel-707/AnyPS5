@@ -45,16 +45,15 @@ def main():
         for name, offset in (("congruent", 0x6800), ("incongruent", 0x7010)):
             source = work / (name + ".elf")
             source.write_bytes(fixture(offset))
-            for mode in ([], ["--lazy-binding"]):
-                output = work / (name + ("-lazy" if mode else "") + ".out.elf")
-                result = subprocess.run([str(relinker), "--skip-sce-module", *mode, str(source), str(output)],
-                                        capture_output=True, text=True, timeout=20)
-                assert result.returncode == 0, (name, mode, result.stdout, result.stderr)
-                if not runs:
-                    continue
-                output.chmod(0o755)
-                executed = run_without_core_dump([str(output)], capture_output=True, timeout=20)
-                assert executed.returncode == -signal.SIGTRAP, (name, mode, executed.returncode, executed.stderr)
+            output = work / (name + ".out.elf")
+            result = subprocess.run([str(relinker), "--skip-sce-module", str(source), str(output)],
+                                    capture_output=True, text=True, timeout=20)
+            assert result.returncode == 0, (name, result.stdout, result.stderr)
+            if not runs:
+                continue
+            output.chmod(0o755)
+            executed = run_without_core_dump([str(output)], capture_output=True, timeout=20)
+            assert executed.returncode == -signal.SIGTRAP, (name, executed.returncode, executed.stderr)
     print("Linux empty load page test passed")
 
 

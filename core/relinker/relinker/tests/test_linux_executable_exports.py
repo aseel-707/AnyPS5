@@ -312,8 +312,6 @@ def check_structural_exports(relinker, work):
                 source = structural / "input.elf"
                 source.write_bytes(image)
                 option_cases = [([], 0x400000), (["--linux-fixed-base", "0x800000"], 0x800000)]
-                if not trace:
-                    option_cases.append((["--lazy-binding"], 0))
                 for options, base in option_cases:
                     cli = [*options, *(["--trace-imports"] if trace else [])]
                     output = structural / "output.elf"

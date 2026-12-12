@@ -133,11 +133,10 @@ def main():
         _, guest_optional = pe_headers(guest_bytes)
         assert struct.unpack_from("<Q", guest_bytes, guest_optional + 24)[0] == 0x140000000
 
-        for lazy in (False, True):
-            output = convert(f"native-import-{lazy}", image, 0x400000, ("--lazy-binding",) if lazy else ())
-            (output.parent / "libs").mkdir()
-            (output.parent / "libs" / "provider.prx").write_bytes(guest_bytes)
-            run(output)
+        output = convert("native-import", image, 0x400000)
+        (output.parent / "libs").mkdir()
+        (output.parent / "libs" / "provider.prx").write_bytes(guest_bytes)
+        run(output)
 
         collision = convert("shared-user-data-collision", fixture(), 0x7ffe0000)
         check_occupied_base(collision)
@@ -169,7 +168,7 @@ def main():
         source.write_bytes(unaligned)
         result = subprocess.run([str(relinker), "--windows", "--skip-sce-module", "--windows-fixed-base", hex(base), str(source), str(output)], capture_output=True, text=True, timeout=5)
         assert result.returncode == 2 and "user address space" in result.stderr and not output.exists(), (hex(base), result)
-    print("Windows fixed base: default, absolute GOT, 64-bit base, TLS, guest/native/lazy imports, collision, bounds and user address limit passed")
+    print("Windows fixed base: default, absolute GOT, 64-bit base, TLS, guest/native imports, collision, bounds and user address limit passed")
 
 
 if __name__ == "__main__":
