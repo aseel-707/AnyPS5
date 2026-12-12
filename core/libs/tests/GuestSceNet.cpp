@@ -771,9 +771,20 @@ static void CheckIfFlags() {
     Require(sceNetConfigUpInterface(0) == 0);
     Require(sceNetConfigGetIfFlags(0, &flags) == 0);
     Require(flags == 0x8049);
-    for (const int interfaceId : {1, 4, 10, -1, std::numeric_limits<int>::min()}) {
-        Require(Throws([interfaceId] { sceNetConfigDownInterface(interfaceId); }));
-        Require(Throws([interfaceId] { sceNetConfigUpInterface(interfaceId); }));
+    for (const int interfaceId : {1, 4}) {
+        std::uint32_t saved = 0;
+        Require(sceNetConfigGetIfFlags(static_cast<std::uint32_t>(interfaceId), &saved) == 0);
+        Require(sceNetConfigDownInterface(interfaceId) == 0);
+        Require(sceNetConfigGetIfFlags(static_cast<std::uint32_t>(interfaceId), &flags) == 0);
+        Require((flags & 0x1u) == 0);
+        Require(sceNetConfigUpInterface(interfaceId) == 0);
+        Require(sceNetConfigGetIfFlags(static_cast<std::uint32_t>(interfaceId), &flags) == 0);
+        Require((flags & 0x1u) == 0x1u);
+        if ((saved & 0x1u) == 0) Require(sceNetConfigDownInterface(interfaceId) == 0);
+    }
+    for (const int interfaceId : {10, -1, std::numeric_limits<int>::min()}) {
+        Require(sceNetConfigDownInterface(interfaceId) == -1);
+        Require(sceNetConfigUpInterface(interfaceId) == -1);
     }
 }
 

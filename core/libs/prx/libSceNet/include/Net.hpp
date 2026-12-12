@@ -116,7 +116,13 @@ struct NetThreadParameter {
     std::uint64_t reserved;
     std::uint32_t flags;
 };
-struct NetIpv4InterfaceAddress;
+struct NetIpv4InterfaceAddress {
+    std::uint32_t address;
+    std::uint32_t broadcast;
+    std::uint32_t destination;
+    std::uint32_t netmask;
+};
+static_assert(sizeof(NetIpv4InterfaceAddress) == 16);
 struct NetStatisticsInfoInternal;
 struct NetInitializeParameter;
 struct NetDhcpStartParameter;
