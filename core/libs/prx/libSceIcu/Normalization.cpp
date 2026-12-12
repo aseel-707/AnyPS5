@@ -145,14 +145,16 @@ const Icu::Normalizer2* APS5_VABI unorm2_getNFDInstance_nid_postfix(std::int32_t
 const Icu::Normalizer2* APS5_VABI unorm2_getInstance_nid_postfix(const char* package, const char* name, std::int32_t mode,
                                                                  std::int32_t* error) {
     auto& status = Status(error);
+    const std::string hostPackage = U_SUCCESS(status) && package ? ReadName(package, __func__) : std::string();
     const std::string text = U_SUCCESS(status) && name ? ReadName(name, __func__) : std::string();
+    const char* packagePtr = package ? hostPackage.c_str() : nullptr;
     const char* hostName = name ? text.c_str() : nullptr;
     if (U_SUCCESS(status) && hostName && *hostName &&
-        (package || (std::strcmp(hostName, "nfc") != 0 && std::strcmp(hostName, "nfkc") != 0 &&
-                     std::strcmp(hostName, "nfkc_cf") != 0))) {
+        (packagePtr || (std::strcmp(hostName, "nfc") != 0 && std::strcmp(hostName, "nfkc") != 0 &&
+                        std::strcmp(hostName, "nfkc_cf") != 0))) {
         NotImplemented_nid_no_patch("unorm2_getInstance: normalization data file");
     }
-    return Guest(unorm2_getInstance(package, hostName, static_cast<UNormalization2Mode>(mode), &status));
+    return Guest(unorm2_getInstance(packagePtr, hostName, static_cast<UNormalization2Mode>(mode), &status));
 }
 
 std::int32_t APS5_VABI unorm2_normalize_nid_postfix(const Icu::Normalizer2* normalizer, const char16_t* source,

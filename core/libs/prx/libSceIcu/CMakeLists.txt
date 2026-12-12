@@ -1471,6 +1471,21 @@ if(BUILD_TESTING)
 endif()
 
 target_sources(libSceIcu PRIVATE DisplayKeywordValue.cpp)
+target_sources(libSceIcu PRIVATE DateIntervalFormatBackend.cpp DateTimePatternGeneratorBackend.cpp FormattedValueBackend.cpp LocaleTestHelpers.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_slice9_capi_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Slice9Capi.cpp)
+    target_include_directories(guest_icu_slice9_capi_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_slice9_capi_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_slice9_capi_tests)
+    add_test(NAME guest_icu_slice9_capi COMMAND guest_icu_slice9_capi_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main")
+    set_tests_properties(guest_icu_slice9_capi PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_slice9_capi PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
 
 if(BUILD_TESTING)
     add_test_executable(guest_icu_display_keyword_value_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/DisplayKeywordValue.cpp)

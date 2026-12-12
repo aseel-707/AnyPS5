@@ -29,7 +29,7 @@ bool CopyIn(void* destination, const void* source, std::size_t bytes) {
 
 icu::UnicodeString ReadGuest(const void* object, const char* caller) {
     unsigned char raw[GuestObjectSize];
-    if (!CopyIn(raw, object, sizeof(raw))) NotImplemented_nid_no_patch(caller);
+    if (!CopyIn(raw, object, sizeof(raw))) GuestFault_nid_no_patch(caller);
     std::int16_t flags = 0;
     std::memcpy(&flags, raw + FlagsOffset, sizeof(flags));
     icu::UnicodeString result;
@@ -39,10 +39,10 @@ icu::UnicodeString ReadGuest(const void* object, const char* caller) {
     }
     std::int32_t length = flags >> LengthShift;
     if (flags < 0) std::memcpy(&length, raw + LongLengthOffset, sizeof(length));
-    if (length < 0) NotImplemented_nid_no_patch(caller);
+    if (length < 0) GuestFault_nid_no_patch(caller);
     if (length == 0) return result;
     if (flags & UsingStackBuffer) {
-        if (length > StackBufferCapacity) NotImplemented_nid_no_patch(caller);
+        if (length > StackBufferCapacity) GuestFault_nid_no_patch(caller);
         char16_t chars[StackBufferCapacity];
         std::memcpy(chars, raw + StackBufferOffset, static_cast<std::size_t>(length) * sizeof(char16_t));
         result.setTo(chars, length);
@@ -53,7 +53,7 @@ icu::UnicodeString ReadGuest(const void* object, const char* caller) {
     char16_t chunk[ChunkSize];
     for (std::int32_t offset = 0; offset < length; offset += ChunkSize) {
         const std::int32_t count = length - offset < ChunkSize ? length - offset : ChunkSize;
-        if (!CopyIn(chunk, array + offset, static_cast<std::size_t>(count) * sizeof(char16_t))) NotImplemented_nid_no_patch(caller);
+        if (!CopyIn(chunk, array + offset, static_cast<std::size_t>(count) * sizeof(char16_t))) GuestFault_nid_no_patch(caller);
         result.append(chunk, count);
     }
     return result;

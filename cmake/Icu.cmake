@@ -31,6 +31,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/cmemory.cpp
     ${ICU_SOURCE_DIR}/common/cstring.cpp
     ${ICU_SOURCE_DIR}/common/dictionarydata.cpp
+    ${ICU_SOURCE_DIR}/common/dtintrv.cpp
     ${ICU_SOURCE_DIR}/common/edits.cpp
     ${ICU_SOURCE_DIR}/common/emojiprops.cpp
     ${ICU_SOURCE_DIR}/common/filterednormalizer2.cpp
@@ -101,6 +102,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/unisetspan.cpp
     ${ICU_SOURCE_DIR}/common/unistr.cpp
     ${ICU_SOURCE_DIR}/common/unistr_case.cpp
+    ${ICU_SOURCE_DIR}/common/unistr_props.cpp
     ${ICU_SOURCE_DIR}/common/unormcmp.cpp
     ${ICU_SOURCE_DIR}/common/uobject.cpp
     ${ICU_SOURCE_DIR}/common/uprops.cpp
@@ -226,6 +228,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/calendar.cpp
     ${ICU_SOURCE_DIR}/i18n/cecal.cpp
     ${ICU_SOURCE_DIR}/i18n/chnsecal.cpp
+    ${ICU_SOURCE_DIR}/i18n/choicfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/compactdecimalformat.cpp
     ${ICU_SOURCE_DIR}/i18n/coptccal.cpp
     ${ICU_SOURCE_DIR}/i18n/curramt.cpp
@@ -233,6 +236,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/currpinf.cpp
     ${ICU_SOURCE_DIR}/i18n/currunit.cpp
     ${ICU_SOURCE_DIR}/i18n/dangical.cpp
+    ${ICU_SOURCE_DIR}/i18n/datefmt.cpp
     ${ICU_SOURCE_DIR}/i18n/dayperiodrules.cpp
     ${ICU_SOURCE_DIR}/i18n/dcfmtsym.cpp
     ${ICU_SOURCE_DIR}/i18n/decContext.cpp
@@ -247,6 +251,9 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/double-conversion-string-to-double.cpp
     ${ICU_SOURCE_DIR}/i18n/double-conversion-strtod.cpp
     ${ICU_SOURCE_DIR}/i18n/dtfmtsym.cpp
+    ${ICU_SOURCE_DIR}/i18n/dtitvfmt.cpp
+    ${ICU_SOURCE_DIR}/i18n/dtitvinf.cpp
+    ${ICU_SOURCE_DIR}/i18n/dtptngen.cpp
     ${ICU_SOURCE_DIR}/i18n/dtrule.cpp
     ${ICU_SOURCE_DIR}/i18n/erarules.cpp
     ${ICU_SOURCE_DIR}/i18n/ethpccal.cpp
@@ -268,6 +275,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/measunit.cpp
     ${ICU_SOURCE_DIR}/i18n/measunit_extra.cpp
     ${ICU_SOURCE_DIR}/i18n/measure.cpp
+    ${ICU_SOURCE_DIR}/i18n/msgfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/nfrule.cpp
     ${ICU_SOURCE_DIR}/i18n/nfsubs.cpp
     ${ICU_SOURCE_DIR}/i18n/nfrs.cpp
@@ -308,7 +316,9 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/numparse_scientific.cpp
     ${ICU_SOURCE_DIR}/i18n/numparse_symbols.cpp
     ${ICU_SOURCE_DIR}/i18n/numparse_validators.cpp
+    ${ICU_SOURCE_DIR}/i18n/numrange_capi.cpp
     ${ICU_SOURCE_DIR}/i18n/numrange_fluent.cpp
+    ${ICU_SOURCE_DIR}/i18n/numrange_impl.cpp
     ${ICU_SOURCE_DIR}/i18n/numsys.cpp
     ${ICU_SOURCE_DIR}/i18n/olsontz.cpp
     ${ICU_SOURCE_DIR}/i18n/persncal.cpp
@@ -320,9 +330,13 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/rbtz.cpp
     ${ICU_SOURCE_DIR}/i18n/region.cpp
     ${ICU_SOURCE_DIR}/i18n/reldatefmt.cpp
+    ${ICU_SOURCE_DIR}/i18n/reldtfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/scientificnumberformatter.cpp
+    ${ICU_SOURCE_DIR}/i18n/selfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/sharedbreakiterator.cpp
     ${ICU_SOURCE_DIR}/i18n/simpletz.cpp
+    ${ICU_SOURCE_DIR}/i18n/smpdtfmt.cpp
+    ${ICU_SOURCE_DIR}/i18n/smpdtfst.cpp
     ${ICU_SOURCE_DIR}/i18n/standardplural.cpp
     ${ICU_SOURCE_DIR}/i18n/string_segment.cpp
     ${ICU_SOURCE_DIR}/i18n/taiwncal.cpp
@@ -334,14 +348,18 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/tzrule.cpp
     ${ICU_SOURCE_DIR}/i18n/tztrans.cpp
     ${ICU_SOURCE_DIR}/i18n/ucal.cpp
+    ${ICU_SOURCE_DIR}/i18n/udateintervalformat.cpp
+    ${ICU_SOURCE_DIR}/i18n/udatpg.cpp
     ${ICU_SOURCE_DIR}/i18n/ulistformatter.cpp
     ${ICU_SOURCE_DIR}/i18n/ufieldpositer.cpp
+    ${ICU_SOURCE_DIR}/i18n/umsg.cpp
     ${ICU_SOURCE_DIR}/i18n/units_complexconverter.cpp
     ${ICU_SOURCE_DIR}/i18n/units_converter.cpp
     ${ICU_SOURCE_DIR}/i18n/units_data.cpp
     ${ICU_SOURCE_DIR}/i18n/units_router.cpp
     ${ICU_SOURCE_DIR}/i18n/unum.cpp
     ${ICU_SOURCE_DIR}/i18n/unumsys.cpp
+    ${ICU_SOURCE_DIR}/i18n/upluralrules.cpp
     ${ICU_SOURCE_DIR}/i18n/vtzone.cpp
     ${ICU_SOURCE_DIR}/i18n/zonemeta.cpp
     ${ICU_SOURCE_DIR}/i18n/fpositer.cpp
