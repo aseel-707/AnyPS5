@@ -2,7 +2,7 @@
 
 ## change `_Locterm`, `_Locvar`, `_Logpoly`
 
-- [Additional imported names](../../../core/libs/prx/libSceLibcInternal/Export.cpp) (libSceLibcInternal) - `_Ldtob`, `_Litob`, `_Lock_spin_lock`, `_Locsum`, `_Locterm`, `_Locvar`
+- [Additional imported names](../../../core/libs/prx/libSceLibcInternal/Export.cpp) (libSceLibcInternal) - `_Lock_spin_lock`, `_Locsum`, `_Locterm`, `_Locvar`
 
 ## add Functional
 

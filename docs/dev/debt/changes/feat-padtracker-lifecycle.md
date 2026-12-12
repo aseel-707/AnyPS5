@@ -6,4 +6,8 @@
 
 ## add Unknown function info
 
-- [scePadTrackerReadState and scePadTrackerUpdate](../../../core/libs/prx/libScePadTracker/Export.cpp) (libScePadTracker) - `ReadState(int32_t handle, void* state)` returns `0x80c40001` before `Init`, then `0x80c40003` for a null `state`, then `0x80c40004`, as no `Update` fills its handle table here ([reading and harness run](https://github.com/boykopovar/AnyPS5/issues/21753#issuecomment-6932874919)); handle 0 throws, since the table's initial contents weren't read. `Update` returns `0x80c40001` before `Init` and otherwise throws: its 0x40-byte record argument and the tracker aren't implemented
+- [scePadTrackerReadState and scePadTrackerUpdate](../../../core/libs/prx/libScePadTracker/Export.cpp) (libScePadTracker) - `ReadState(int32_t handle, void* state)` returns `0x80c40001` before `Init`, `0x80c40003` for a null or unwritable `0x18`-byte `state`, copies the active `0x18`-byte state for `handle > 0` populated by `Update`, and returns `0x80c40004` when absent. `Update(const void* data)` returns `0x80c40001` before `Init`, `0x80c40003` for a null or unreadable `0x40`-byte record, else updates up to 4 positive `int32_t` handles (`0x00..0x0f`) and `0x18`-byte state (`0x10..0x27`) in `trackedHandles`. Closes when: camera tracker fields and console behaviour for unwritable buffers are verified on a PS5
+
+## add Functional
+
+- [scePadTrackerUpdate](../../../core/libs/prx/libScePadTracker/Export.cpp) (libScePadTracker) - populates `trackedHandles` from the `0x40`-byte update record so `scePadTrackerReadState` returns stored state, without live optical camera/light-bar tracking hardware. Closes when: camera-based optical pad tracking is implemented

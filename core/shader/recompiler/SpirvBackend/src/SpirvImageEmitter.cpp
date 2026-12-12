@@ -3346,11 +3346,12 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
         });
         const auto aligned = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u));
         read = Binary(state, spv::OpLogicalAnd, boolean, read, Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), aligned));
-        return EmitValueOrDefaultIfCondition(state, read, uvec2, zeroPair, [&] {
-            const auto value = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, uvec2, value, BindlessPhysicalLoad(state, physical, ConstantU32(state, 0u)), BindlessPhysicalLoad(state, physical, ConstantU32(state, 1u)));
-            return value;
-        });
+        const auto safe = BdaReadAddress(state, physical, read);
+        const auto loaded0 = BindlessPhysicalLoad(state, safe, ConstantU32(state, 0u));
+        const auto loaded1 = BindlessPhysicalLoad(state, safe, Select(state, u32, read, ConstantU32(state, 1u), ConstantU32(state, 0u)));
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, uvec2, value, Select(state, u32, read, loaded0, ConstantU32(state, 0u)), Select(state, u32, read, loaded1, ConstantU32(state, 0u)));
+        return value;
     };
     auto pair = readPointer(Binary(state, spv::OpIAdd, u64, base, aligned));
     const auto part = [&](std::uint32_t index) {
@@ -3688,7 +3689,6 @@ std::uint32_t BindlessPhysicalPointer(SpirvEmitterState& state, std::uint32_t ba
 }
 
 std::uint32_t BindlessPhysicalLoad(SpirvEmitterState& state, std::uint32_t base, std::uint32_t word) {
-    base = BdaReadAddress(state, base, Binary(state, spv::OpINotEqual, TypeBool(state), base, BdaConstant(state, 0u)));
     const auto value = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, TypeU32(state), value, BindlessPhysicalPointer(state, base, word), spv::MemoryAccessAlignedMask, 4u);
     return value;
@@ -3793,7 +3793,9 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         });
         const auto usable = either(negate(present), both(binary(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), binary(spv::OpIEqual, boolean, binary(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u))));
         for (std::uint32_t dword = 0; dword < dwords; ++dword) {
-            words[dword] = EmitValueOrZeroIfCondition(state, both(usable, binary(spv::OpULessThan, boolean, constant(dword), count)), [&] { return BindlessPhysicalLoad(state, physical, constant(dword)); });
+            const auto readable = both(usable, binary(spv::OpULessThan, boolean, constant(dword), count));
+            const auto loaded = BindlessPhysicalLoad(state, BdaReadAddress(state, physical, readable), Select(state, u32, readable, constant(dword), constant(0u)));
+            words[dword] = Select(state, u32, readable, loaded, constant(0u));
         }
         return usable;
     };
