@@ -161,6 +161,8 @@ int main() {
     Require(readlink_nid_postfix("/host_escape", escapeLinkBuf, sizeof(escapeLinkBuf)) > 0);
     Require(fstatat_nid_postfix(rootFd, "host_escape", &linkStat, 0) == -1 && Error() == 13);
     Require(fstatat_nid_postfix(rootFd, "host_escape/child", &linkStat, GuestAtSymlinkNofollow) == -1 && Error() == 13);
+    Require(openat_nid_postfix(rootFd, "host_escape", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW) == -1 && Error() == 31);
+    Require(openat_nid_postfix(rootFd, "host_escape", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW | SCE_KERNEL_O_DIRECTORY) == -1 && (Error() == 31 || Error() == 20));
     RemoveSymlink(sandbox / "host_escape");
 
     std::filesystem::create_directories(work / "level1" / "other");
@@ -262,6 +264,7 @@ int main() {
     char okByte = 0;
     Require(sceKernelRead(okFd, &okByte, 1) == 1 && okByte == 'o');
     Require(sceKernelClose(okFd) == 0);
+    Require(openat_nid_postfix(rootFd, "ok/dir/sub_moved/link_moved", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW) == -1 && Error() == 31);
 
     Require(symlink_nid_postfix("../missing.txt", "/ok/dir/dangling") == 0);
     Require(ResolvePathError_nid_no_patch("/ok/dir/dangling", resolved, false, true) == 0);
