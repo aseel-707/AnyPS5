@@ -7,7 +7,8 @@ add_library(libSceGLSlimVSH SHARED EXCLUDE_FROM_ALL
     src/Images.cpp
     src/Shaders.cpp)
 target_include_directories(libSceGLSlimVSH PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_GLSLANG_INCLUDE_DIRS})
-target_link_libraries(libSceGLSlimVSH PRIVATE libc glslang)
+target_link_libraries(libSceGLSlimVSH PRIVATE libc)
+cmake_language(DEFER DIRECTORY "${LIBS_INCLUDE_DIR}" CALL target_link_libraries libSceGLSlimVSH PRIVATE glslang)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(libSceGLSlimVSH PRIVATE LINKER:--exclude-libs,ALL)
 endif()
