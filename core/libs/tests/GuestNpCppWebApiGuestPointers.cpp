@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -448,9 +449,13 @@ int main() {
         CommonString nearLimit{};
         _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&nearLimit, &libContext);
         Require(_ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(&nearLimit, "x") == 0, "String nearLimit init");
-        nearLimit.bufferSize = 16u * 1024u * 1024u;
+        nearLimit.bufferSize = std::numeric_limits<std::uint64_t>::max();
+        char* const savedBuffer = nearLimit.buffer;
+        const std::uint64_t savedBufferSize = nearLimit.bufferSize;
         Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&nearLimit, "y") == static_cast<int>(0x80553504),
-                "String::append rejects overflow past MaxGuestStringBytes");
+                "String::append rejects overflow past SIZE_MAX");
+        Require(nearLimit.buffer == savedBuffer && nearLimit.bufferSize == savedBufferSize,
+                "String::append preserves buffer and bufferSize on rejected append");
         nearLimit.bufferSize = 2;
         Require(_ZNK3sce2Np9CppWebApi6Common6String4sizeEv(&nearLimit) == 1, "String::size intact after rejected append");
         _ZN3sce2Np9CppWebApi6Common6String5clearEv(&nearLimit);
@@ -592,6 +597,92 @@ int main() {
                 "GetRankingRequestBody::setUsers rollback releases only completed prefix");
         _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V14UserEED1Ev(&validUser);
         _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121GetRankingRequestBodyEED1Ev(&rankingBody);
+    }
+
+    {
+        Require(Faults([&] {
+                    _ZNK3sce2Np9CppWebApi12Leaderboards2V123RecordScoreResponseBody10getTmpRankEv(guarded.Crossing(0x30));
+                }),
+                "RecordScoreResponseBody::getTmpRank faults on guard page");
+        Require(Faults([&] {
+                    _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody11getSortModeEv(guarded.Crossing(0x6c));
+                }),
+                "GetBoardDefinitionResponseBody::getSortMode faults on guard page");
+        Require(Faults([&] {
+                    _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody13getUpdateModeEv(guarded.Crossing(0x74));
+                }),
+                "GetBoardDefinitionResponseBody::getUpdateMode faults on guard page");
+    }
+
+    {
+        unsigned char* truncatedBody = guarded.Crossing(16);
+        const std::uint64_t vectorMagic = 0x434e507056656342ULL;
+        std::memcpy(truncatedBody, &vectorMagic, sizeof(vectorMagic));
+        const IntrusivePtr truncatedHandle{truncatedBody, nullptr, &libContext};
+        IntrusivePtr joinReq{};
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi7Matches2V123JoinMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_11AddedPlayerEEEEEPNS9_INS3_16JoinMatchRequestEEE(
+                        &libContext, &truncatedHandle, &joinReq);
+                }),
+                "CopyMatchesVector faults on guard-page-crossing tagged VectorBody");
+    }
+
+    {
+        std::int32_t oldRefInitial = 2;
+        ProtectedPage readOnlyOldObject(&oldRefInitial, sizeof(oldRefInitial), true);
+        alignas(8) std::int32_t newObjectRef = 1;
+        IntrusivePtr dst{readOnlyOldObject.base, nullptr, &libContext};
+        IntrusivePtr src{&newObjectRef, nullptr, &libContext};
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V113PlayerSessionEEaSERS7_(&dst, &src);
+                }),
+                "AssignIntrusivePtr faults when old object refcount is read-only");
+        Require(dst.object == readOnlyOldObject.base, "AssignIntrusivePtr preserves old handle on old-refcount fault");
+        Require(newObjectRef == 1, "AssignIntrusivePtr rolls back new refcount on old-refcount fault");
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchDetailRequestEE5resetEPS6_(
+                        &dst, &newObjectRef);
+                }),
+                "IntrusivePtr::reset faults when old object refcount is read-only");
+        Require(dst.object == readOnlyOldObject.base, "IntrusivePtr::reset preserves old handle on old-refcount fault");
+        Require(newObjectRef == 1, "IntrusivePtr::reset rolls back new refcount on old-refcount fault");
+    }
+
+    {
+        struct TestVectorBody {
+            std::uint64_t magic;
+            void* libContext;
+            std::uint8_t reserved[0x20];
+            std::int32_t referenceCount;
+            std::int32_t elementKind;
+            void* elements;
+            std::uint64_t size;
+            std::uint64_t capacity;
+        };
+        alignas(8) std::int32_t firstElemRef = 1;
+        std::int32_t secondElemRefInit = 1;
+        ProtectedPage readOnlySecondElem(&secondElemRefInit, sizeof(secondElemRefInit), true);
+        std::array<IntrusivePtr, 2> srcElems{
+            IntrusivePtr{&firstElemRef, nullptr, &libContext},
+            IntrusivePtr{readOnlySecondElem.base, nullptr, &libContext},
+        };
+        TestVectorBody srcBody{};
+        srcBody.magic = 0x434e507056656342ULL;
+        srcBody.libContext = &libContext;
+        srcBody.referenceCount = 1;
+        srcBody.elementKind = 1;
+        srcBody.elements = srcElems.data();
+        srcBody.size = srcElems.size();
+        srcBody.capacity = srcElems.size();
+        const IntrusivePtr srcVec{&srcBody, nullptr, &libContext};
+        IntrusivePtr dstVec{nullptr, nullptr, &libContext};
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEE8copyFromERKS9_(
+                        &dstVec, &srcVec);
+                }),
+                "HostVectorCopyFrom faults on read-only second element refcount");
+        Require(firstElemRef == 1, "HostVectorCopyFrom rolls back first element refcount on later element fault");
+        _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_12Leaderboards2V15EntryEEEEEED1Ev(&dstVec);
     }
 
     Require(errno == 1357, "errno preserved across all guest pointer faults");

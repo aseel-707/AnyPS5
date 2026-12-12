@@ -188,6 +188,49 @@ static bool CopyGuestCString(const char* source, std::string& out, const char* f
     }
 }
 
+template <typename Payload, typename Rollback>
+static void CommitGuestPayload(void* base, const std::size_t offset, const Payload& payload, Rollback& rollback, const char* function) {
+    void* destination = GuestOffsetMutable(base, offset, sizeof(Payload), function);
+    GuestRequireWritable(destination, sizeof(Payload), function);
+    rollback.Dismiss();
+    const ErrnoGuard savedErrno;
+    if (!GuestCopyOut_nid_no_patch(destination, &payload, sizeof(Payload))) {
+        GuestFault_nid_no_patch(function);
+    }
+}
+
+static bool ReadStoredGuestString(const CommonString& state, std::string& out, const char* function, bool* outOfMemory = nullptr) {
+    if (outOfMemory != nullptr) *outOfMemory = false;
+    out.clear();
+    if (state.buffer == nullptr) return true;
+    if (state.bufferSize == 0) return CopyGuestCString(state.buffer, out, function, outOfMemory);
+    if (state.bufferSize > SIZE_MAX) {
+        if (outOfMemory != nullptr) {
+            *outOfMemory = true;
+            return false;
+        }
+        throw std::bad_alloc();
+    }
+    const auto extent = static_cast<std::size_t>(state.bufferSize);
+    GuestRequireReadable(state.buffer, extent, function);
+    try {
+        out.resize(extent);
+    } catch (const std::bad_alloc&) {
+        if (outOfMemory != nullptr) {
+            *outOfMemory = true;
+            return false;
+        }
+        throw;
+    }
+    GuestCopyInChecked(out.data(), state.buffer, extent, function);
+    const std::size_t nul = out.find('\0');
+    if (nul != std::string::npos) {
+        out.resize(nul);
+        return true;
+    }
+    return CopyGuestCString(state.buffer, out, function, outOfMemory);
+}
+
 static void* GuestAtomicTarget(void* object, const std::size_t offset, const char* function) {
     void* target = GuestOffsetMutable(object, offset, sizeof(std::int32_t), function);
     if (reinterpret_cast<std::uintptr_t>(target) % alignof(std::int32_t) != 0) GuestFault_nid_no_patch(function);
@@ -1910,10 +1953,7 @@ static void CopyIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, con
     rollback.Dismiss();
 }
 
-static void ReleaseIntrusivePtrValue(const IntrusivePtr& handle, const std::size_t referenceCountOffset,
-                                     const char* function, IntrusivePtrDestroy destroy) {
-    if (!handle.object) return;
-    if (GuestAtomicSubRef(handle.object, IntrusiveReferenceOffset(handle, referenceCountOffset), function) != 1) return;
+static void DestroyIntrusivePtrObject(const IntrusivePtr& handle, IntrusivePtrDestroy destroy) {
     if (handle.deleter != nullptr) {
         handle.deleter(handle.object);
     } else if (TaggedVectorObject(handle.object)) {
@@ -1936,20 +1976,11 @@ static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceC
         return;
     }
     GuestRequireWritable(self, sizeof(IntrusivePtr), function);
+    const std::size_t refOffset = IntrusiveReferenceOffset(handle, referenceCountOffset);
+    const std::int32_t previous = GuestAtomicSubRef(handle.object, refOffset, function);
     if (VectorReferenceOffset(referenceCountOffset)) ForgetVectorHandle(self);
-    if (GuestAtomicSubRef(handle.object, IntrusiveReferenceOffset(handle, referenceCountOffset), function) != 1) return;
-    if (handle.deleter != nullptr) {
-        handle.deleter(handle.object);
-    } else if (TaggedVectorObject(handle.object)) {
-        DestroyVectorBody(handle.object);
-    } else {
-        LibContextState* state = AcquireLibContext(handle.libContext);
-        if (state != nullptr) {
-            if (destroy != nullptr) destroy(handle.object);
-            sceLibcMspaceFree_nid_postfix(state->mspace, handle.object);
-            ReleaseLibContext(state);
-        }
-    }
+    if (previous != 1) return;
+    DestroyIntrusivePtrObject(handle, destroy);
     handle.object = nullptr;
     handle.deleter = nullptr;
     WriteGuestObject(self, handle, function);
@@ -1961,9 +1992,25 @@ static void AssignIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, c
     const auto sourceValue = ReadGuestObject<IntrusivePtr>(source, function);
     if (selfValue.object == sourceValue.object) return;
     GuestRequireWritable(self, sizeof(IntrusivePtr), function);
+    const std::size_t oldRefOffset = selfValue.object != nullptr ? IntrusiveReferenceOffset(selfValue, referenceCountOffset) : 0;
     const std::size_t newRefOffset = sourceValue.object != nullptr ? IntrusiveReferenceOffset(sourceValue, referenceCountOffset) : 0;
+    if (selfValue.object != nullptr) (void)GuestAtomicTarget(selfValue.object, oldRefOffset, function);
     bool acquired = false;
+    bool oldDecremented = false;
+    bool registrationAttempted = false;
     auto rollback = MakeRollback([&] {
+        if (oldDecremented) {
+            try {
+                GuestAtomicAddRef(selfValue.object, oldRefOffset, function);
+            } catch (...) {
+            }
+        }
+        if (registrationAttempted) {
+            try {
+                RememberVectorHandleValue(self, selfValue);
+            } catch (...) {
+            }
+        }
         if (acquired) {
             try {
                 GuestAtomicSubRef(sourceValue.object, newRefOffset, function);
@@ -1975,15 +2022,57 @@ static void AssignIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, c
         GuestAtomicAddRef(sourceValue.object, newRefOffset, function);
         acquired = true;
     }
-    WriteGuestObject(self, sourceValue, function);
     if (VectorReferenceOffset(referenceCountOffset)) {
-        try {
-            RememberVectorHandleValue(self, sourceValue);
-        } catch (...) {
-        }
+        registrationAttempted = true;
+        RememberVectorHandleValue(self, sourceValue);
     }
+    std::int32_t oldCount = 0;
+    if (selfValue.object != nullptr) {
+        oldCount = GuestAtomicSubRef(selfValue.object, oldRefOffset, function);
+        oldDecremented = true;
+    }
+    WriteGuestObject(self, sourceValue, function);
     rollback.Dismiss();
-    ReleaseIntrusivePtrValue(selfValue, referenceCountOffset, function, destroy);
+    if (oldCount == 1) DestroyIntrusivePtrObject(selfValue, destroy);
+}
+
+static void ResetIntrusivePtrObject(IntrusivePtr* self, void* object, const std::size_t referenceCountOffset,
+                                    const char* function) {
+    const auto current = ReadGuestObject<IntrusivePtr>(self, function);
+    if (current.object == object) return;
+    GuestRequireWritable(self, sizeof(IntrusivePtr), function);
+    const std::size_t oldRefOffset = current.object != nullptr ? IntrusiveReferenceOffset(current, referenceCountOffset) : 0;
+    const std::size_t newRefOffset = object != nullptr ? IntrusiveReferenceOffset(IntrusivePtr{object, nullptr, current.libContext}, referenceCountOffset) : 0;
+    if (current.object != nullptr) (void)GuestAtomicTarget(current.object, oldRefOffset, function);
+    bool acquired = false;
+    bool oldDecremented = false;
+    auto rollback = MakeRollback([&] {
+        if (oldDecremented) {
+            try {
+                GuestAtomicAddRef(current.object, oldRefOffset, function);
+            } catch (...) {
+            }
+        }
+        if (acquired) {
+            try {
+                GuestAtomicSubRef(object, newRefOffset, function);
+            } catch (...) {
+            }
+        }
+    });
+    if (object != nullptr) {
+        GuestAtomicAddRef(object, newRefOffset, function);
+        acquired = true;
+    }
+    std::int32_t oldCount = 0;
+    if (current.object != nullptr) {
+        oldCount = GuestAtomicSubRef(current.object, oldRefOffset, function);
+        oldDecremented = true;
+    }
+    const IntrusivePtr updated{object, nullptr, current.libContext};
+    WriteGuestObject(self, updated, function);
+    rollback.Dismiss();
+    if (oldCount == 1) DestroyIntrusivePtrObject(current, nullptr);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121GetRankingRequestBodyEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -2152,20 +2241,35 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common21DownStreamTransactionINS2_12Intrusive
 static_assert(sizeof(CommonString) == 0x20 && offsetof(CommonString, buffer) == 0x08);
 static_assert(offsetof(CommonString, bufferSize) == 0x10 && offsetof(CommonString, libContext) == 0x18);
 
+struct CommonStringBufferPayload {
+    char* buffer;
+    std::uint64_t bufferSize;
+};
+static_assert(sizeof(CommonStringBufferPayload) == 0x10 &&
+              offsetof(CommonStringBufferPayload, buffer) == 0 &&
+              offsetof(CommonStringBufferPayload, bufferSize) == 8);
+
+struct CommonStringFullPayload {
+    char* buffer;
+    std::uint64_t bufferSize;
+    void* libContext;
+};
+static_assert(sizeof(CommonStringFullPayload) == 0x18 &&
+              offsetof(CommonStringFullPayload, buffer) == 0 &&
+              offsetof(CommonStringFullPayload, bufferSize) == 8 &&
+              offsetof(CommonStringFullPayload, libContext) == 16);
+
 static constexpr int StringInvalidArgument = static_cast<int>(0x80553503);
 static constexpr int StringOutOfMemory = static_cast<int>(0x80553504);
 
 static void ResetString(CommonString* self) {
     const auto state = ReadGuestObject<CommonString>(self, __func__);
-    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
-                                            sizeof(state.buffer) + sizeof(state.bufferSize), __func__),
-                         sizeof(state.buffer) + sizeof(state.bufferSize), __func__);
+    void* destination = GuestOffsetMutable(self, offsetof(CommonString, buffer), sizeof(CommonStringBufferPayload), __func__);
+    GuestRequireWritable(destination, sizeof(CommonStringBufferPayload), __func__);
     char* const oldBuffer = state.buffer;
     void* const context = state.libContext;
-    char* const nullBuffer = nullptr;
-    const std::uint64_t zeroSize = 0;
-    WriteGuestField(self, offsetof(CommonString, buffer), nullBuffer, __func__);
-    WriteGuestField(self, offsetof(CommonString, bufferSize), zeroSize, __func__);
+    const CommonStringBufferPayload payload{nullptr, 0};
+    GuestCopyOutChecked(destination, &payload, sizeof(payload), __func__);
     DeallocateContextOrHost(context, oldBuffer);
 }
 
@@ -2178,8 +2282,8 @@ static int AssignString(CommonString* self, const char* text) {
     const auto state = ReadGuestObject<CommonString>(self, __func__);
     if (text == nullptr) return StringInvalidArgument;
     GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
-                                            sizeof(state.buffer) + sizeof(state.bufferSize), __func__),
-                         sizeof(state.buffer) + sizeof(state.bufferSize), __func__);
+                                            sizeof(CommonStringBufferPayload), __func__),
+                         sizeof(CommonStringBufferPayload), __func__);
     std::string copied;
     bool outOfMemory = false;
     if (!CopyGuestCString(text, copied, __func__, &outOfMemory)) return StringOutOfMemory;
@@ -2189,9 +2293,8 @@ static int AssignString(CommonString* self, const char* text) {
     auto rollback = MakeRollback([context = state.libContext, buffer] { LibContextDeallocate(context, buffer); });
     std::memcpy(buffer, copied.c_str(), length);
     char* const oldBuffer = state.buffer;
-    WriteGuestField(self, offsetof(CommonString, buffer), buffer, __func__);
-    WriteGuestField(self, offsetof(CommonString, bufferSize), static_cast<std::uint64_t>(length), __func__);
-    rollback.Dismiss();
+    const CommonStringBufferPayload payload{buffer, static_cast<std::uint64_t>(length)};
+    CommitGuestPayload(self, offsetof(CommonString, buffer), payload, rollback, __func__);
     LibContextDeallocate(state.libContext, oldBuffer);
     return 0;
 }
@@ -2220,23 +2323,20 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(CommonString* self
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* self, const CommonString* source) {
     const auto selfState = ReadGuestObject<CommonString>(self, __func__);
     const auto sourceState = ReadGuestObject<CommonString>(source, __func__);
-    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
-                                            sizeof(CommonString) - offsetof(CommonString, buffer), __func__),
-                         sizeof(CommonString) - offsetof(CommonString, buffer), __func__);
+    void* destination = GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                           sizeof(CommonStringFullPayload), __func__);
+    GuestRequireWritable(destination, sizeof(CommonStringFullPayload), __func__);
     void* const previousContext = selfState.libContext;
     void* const allocationContext = previousContext != nullptr ? previousContext : sourceState.libContext;
     if (sourceState.bufferSize == 0) {
         char* const oldBuffer = selfState.buffer;
-        char* const nullBuffer = nullptr;
-        const std::uint64_t zeroSize = 0;
-        WriteGuestField(self, offsetof(CommonString, buffer), nullBuffer, __func__);
-        WriteGuestField(self, offsetof(CommonString, bufferSize), zeroSize, __func__);
-        WriteGuestField(self, offsetof(CommonString, libContext), allocationContext, __func__);
+        const CommonStringFullPayload payload{nullptr, 0, allocationContext};
+        GuestCopyOutChecked(destination, &payload, sizeof(payload), __func__);
         DeallocateContextOrHost(previousContext, oldBuffer);
         return 0;
     }
     if (sourceState.buffer == nullptr) return StringInvalidArgument;
-    if (sourceState.bufferSize > MaxGuestStringBytes) return StringOutOfMemory;
+    if (sourceState.bufferSize > SIZE_MAX) return StringOutOfMemory;
     const auto copySize = static_cast<std::size_t>(sourceState.bufferSize);
     GuestRequireReadable(sourceState.buffer, copySize, __func__);
     char* buffer = static_cast<char*>(LibContextAllocate(allocationContext, copySize));
@@ -2244,10 +2344,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* se
     auto rollback = MakeRollback([allocationContext, buffer] { LibContextDeallocate(allocationContext, buffer); });
     GuestCopyInChecked(buffer, sourceState.buffer, copySize, __func__);
     char* const oldBuffer = selfState.buffer;
-    WriteGuestField(self, offsetof(CommonString, buffer), buffer, __func__);
-    WriteGuestField(self, offsetof(CommonString, bufferSize), sourceState.bufferSize, __func__);
-    WriteGuestField(self, offsetof(CommonString, libContext), allocationContext, __func__);
-    rollback.Dismiss();
+    const CommonStringFullPayload payload{buffer, sourceState.bufferSize, allocationContext};
+    CommitGuestPayload(self, offsetof(CommonString, buffer), payload, rollback, __func__);
     LibContextDeallocate(previousContext, oldBuffer);
     return 0;
 }
@@ -2260,7 +2358,7 @@ std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String4sizeEv(const CommonS
     const auto state = ReadGuestObject<CommonString>(self, __func__);
     if (state.buffer == nullptr) return 0;
     std::string text;
-    CopyGuestCString(state.buffer, text, __func__);
+    ReadStoredGuestString(state, text, __func__);
     return static_cast<std::uint64_t>(text.size());
 }
 
@@ -2268,7 +2366,7 @@ std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String6lengthEv(const Commo
     const auto state = ReadGuestObject<CommonString>(self, __func__);
     if (state.buffer == nullptr) return 0;
     std::string text;
-    CopyGuestCString(state.buffer, text, __func__);
+    ReadStoredGuestString(state, text, __func__);
     return static_cast<std::uint64_t>(text.size());
 }
 
@@ -2277,16 +2375,16 @@ bool APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringeqERKS3_(const CommonString* se
     const auto rightState = ReadGuestObject<CommonString>(other, __func__);
     std::string left;
     std::string right;
-    if (leftState.buffer != nullptr) CopyGuestCString(leftState.buffer, left, __func__);
-    if (rightState.buffer != nullptr) CopyGuestCString(rightState.buffer, right, __func__);
+    if (leftState.buffer != nullptr) ReadStoredGuestString(leftState, left, __func__);
+    if (rightState.buffer != nullptr) ReadStoredGuestString(rightState, right, __func__);
     return left == right;
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE(CommonString* self, void* libContext) {
     const auto state = ReadGuestObject<CommonString>(self, __func__);
-    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
-                                            sizeof(CommonString) - offsetof(CommonString, buffer), __func__),
-                         sizeof(CommonString) - offsetof(CommonString, buffer), __func__);
+    void* destination = GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                           sizeof(CommonStringFullPayload), __func__);
+    GuestRequireWritable(destination, sizeof(CommonStringFullPayload), __func__);
     if (state.buffer == nullptr || state.libContext == libContext) {
         WriteGuestField(self, offsetof(CommonString, libContext), libContext, __func__);
         return;
@@ -2294,21 +2392,20 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE
     void* const previousContext = state.libContext;
     char* const oldBuffer = state.buffer;
     if (state.bufferSize == 0) {
-        char* const nullBuffer = nullptr;
-        WriteGuestField(self, offsetof(CommonString, buffer), nullBuffer, __func__);
-        WriteGuestField(self, offsetof(CommonString, libContext), libContext, __func__);
+        const CommonStringFullPayload payload{nullptr, 0, libContext};
+        GuestCopyOutChecked(destination, &payload, sizeof(payload), __func__);
         LibContextDeallocate(previousContext, oldBuffer);
         return;
     }
+    if (state.bufferSize > SIZE_MAX) throw std::bad_alloc();
     const auto copySize = static_cast<std::size_t>(state.bufferSize);
     GuestRequireReadable(oldBuffer, copySize, __func__);
     char* migrated = static_cast<char*>(LibContextAllocate(libContext, copySize));
     if (migrated == nullptr) throw std::bad_alloc();
     auto rollback = MakeRollback([libContext, migrated] { LibContextDeallocate(libContext, migrated); });
     GuestCopyInChecked(migrated, oldBuffer, copySize, __func__);
-    WriteGuestField(self, offsetof(CommonString, buffer), migrated, __func__);
-    WriteGuestField(self, offsetof(CommonString, libContext), libContext, __func__);
-    rollback.Dismiss();
+    const CommonStringFullPayload payload{migrated, state.bufferSize, libContext};
+    CommitGuestPayload(self, offsetof(CommonString, buffer), payload, rollback, __func__);
     LibContextDeallocate(previousContext, oldBuffer);
 }
 
@@ -2349,7 +2446,7 @@ std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V122GetRankingRespon
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V123RecordScoreResponseBody10getTmpRankEv(const void* self) {
-    return static_cast<int>(*reinterpret_cast<const std::int32_t*>(static_cast<const std::uint8_t*>(self) + 0x30));
+    return static_cast<int>(ReadGuestField<std::int32_t>(self, 0x30, __func__));
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V123RecordScoreResponseBody16getTmpSerialRankEv(const void* self) {
@@ -2357,7 +2454,7 @@ std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V123RecordScoreRespo
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody11getSortModeEv(const void* self) {
-    return static_cast<int>(*reinterpret_cast<const std::int32_t*>(static_cast<const std::uint8_t*>(self) + 0x6c));
+    return static_cast<int>(ReadGuestField<std::int32_t>(self, 0x6c, __func__));
 }
 
 std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody13getEntryLimitEv(const void* self) {
@@ -2365,7 +2462,7 @@ std::uint32_t APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefiniti
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody13getUpdateModeEv(const void* self) {
-    return static_cast<int>(*reinterpret_cast<const std::int32_t*>(static_cast<const std::uint8_t*>(self) + 0x74));
+    return static_cast<int>(ReadGuestField<std::int32_t>(self, 0x74, __func__));
 }
 
 bool APS5_VABI _ZNK3sce2Np9CppWebApi12Leaderboards2V130GetBoardDefinitionResponseBody13sortModeIsSetEv(const void* self) {
@@ -2532,24 +2629,29 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrIN
 static constexpr int BinaryInvalidArgument = static_cast<int>(0x80553503);
 static constexpr int BinaryOutOfMemory = static_cast<int>(0x80553504);
 
+struct CommonBinaryBufferPayload {
+    void* buffer;
+    std::uint64_t size;
+};
+static_assert(sizeof(CommonBinaryBufferPayload) == 0x10 &&
+              offsetof(CommonBinaryBufferPayload, buffer) == 0 &&
+              offsetof(CommonBinaryBufferPayload, size) == 8);
+
 static void ResetBinary(CommonBinary* self) {
     const auto state = ReadGuestObject<CommonBinary>(self, __func__);
-    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonBinary, buffer),
-                                            sizeof(state.buffer) + sizeof(state.size), __func__),
-                         sizeof(state.buffer) + sizeof(state.size), __func__);
+    void* destination = GuestOffsetMutable(self, offsetof(CommonBinary, buffer), sizeof(CommonBinaryBufferPayload), __func__);
+    GuestRequireWritable(destination, sizeof(CommonBinaryBufferPayload), __func__);
     void* const oldBuffer = state.buffer;
-    void* const nullBuffer = nullptr;
-    const std::uint64_t zeroSize = 0;
-    WriteGuestField(self, offsetof(CommonBinary, buffer), nullBuffer, __func__);
-    WriteGuestField(self, offsetof(CommonBinary, size), zeroSize, __func__);
+    const CommonBinaryBufferPayload payload{nullptr, 0};
+    GuestCopyOutChecked(destination, &payload, sizeof(payload), __func__);
     std::free(oldBuffer);
 }
 
 static int SetBinary(CommonBinary* self, const void* data, const std::uint64_t size) {
     const auto state = ReadGuestObject<CommonBinary>(self, __func__);
     GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonBinary, buffer),
-                                            sizeof(state.buffer) + sizeof(state.size), __func__),
-                         sizeof(state.buffer) + sizeof(state.size), __func__);
+                                            sizeof(CommonBinaryBufferPayload), __func__),
+                         sizeof(CommonBinaryBufferPayload), __func__);
     if (size == 0) {
         ResetBinary(self);
         return 0;
@@ -2563,9 +2665,8 @@ static int SetBinary(CommonBinary* self, const void* data, const std::uint64_t s
     auto rollback = MakeRollback([buffer] { std::free(buffer); });
     GuestCopyInChecked(buffer, data, byteCount, __func__);
     void* const oldBuffer = state.buffer;
-    WriteGuestField(self, offsetof(CommonBinary, buffer), buffer, __func__);
-    WriteGuestField(self, offsetof(CommonBinary, size), size, __func__);
-    rollback.Dismiss();
+    const CommonBinaryBufferPayload payload{buffer, size};
+    CommitGuestPayload(self, offsetof(CommonBinary, buffer), payload, rollback, __func__);
     std::free(oldBuffer);
     return 0;
 }
@@ -2575,8 +2676,8 @@ static int AppendBinary(CommonBinary* self, const void* data, const std::uint64_
     if (size == 0) return 0;
     if (data == nullptr) return BinaryInvalidArgument;
     GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonBinary, buffer),
-                                            sizeof(state.buffer) + sizeof(state.size), __func__),
-                         sizeof(state.buffer) + sizeof(state.size), __func__);
+                                            sizeof(CommonBinaryBufferPayload), __func__),
+                         sizeof(CommonBinaryBufferPayload), __func__);
     if (size > UINT64_MAX - state.size) return BinaryOutOfMemory;
     const std::uint64_t total = state.size + size;
     if (total > SIZE_MAX) return BinaryOutOfMemory;
@@ -2590,10 +2691,8 @@ static int AppendBinary(CommonBinary* self, const void* data, const std::uint64_
     if (oldCount != 0) GuestCopyInChecked(buffer, state.buffer, oldCount, __func__);
     GuestCopyInChecked(buffer + oldCount, data, addCount, __func__);
     void* const oldBuffer = state.buffer;
-    void* const newBuffer = buffer;
-    WriteGuestField(self, offsetof(CommonBinary, buffer), newBuffer, __func__);
-    WriteGuestField(self, offsetof(CommonBinary, size), total, __func__);
-    rollback.Dismiss();
+    const CommonBinaryBufferPayload payload{buffer, total};
+    CommitGuestPayload(self, offsetof(CommonBinary, buffer), payload, rollback, __func__);
     std::free(oldBuffer);
     return 0;
 }
@@ -2801,7 +2900,7 @@ static int VectorPushBackString(IntrusivePtr* self, const CommonString* element)
     std::string text;
     bool outOfMemory = false;
     if (source.buffer != nullptr) {
-        if (!CopyGuestCString(source.buffer, text, __func__, &outOfMemory)) return StringOutOfMemory;
+        if (!ReadStoredGuestString(source, text, __func__, &outOfMemory)) return StringOutOfMemory;
     }
     VectorBody* body = VectorBodyFor(self, 2, __func__);
     if (body == nullptr) return StringOutOfMemory;
@@ -2956,11 +3055,24 @@ static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, co
     if (!VectorReserve(body, sizeof(IntrusivePtr), count)) return ParameterOutOfMemory;
     elements = static_cast<IntrusivePtr*>(body->elements);
     const auto* sourceElements = static_cast<const IntrusivePtr*>(sourceBody->elements);
+    std::uint64_t copiedCount = 0;
+    auto rollback = MakeRollback([&] {
+        for (std::uint64_t index = 0; index < copiedCount; ++index) {
+            try {
+                ReleaseIntrusivePtr(&elements[index], ReferenceCountOffset, function);
+            } catch (...) {
+            }
+            elements[index] = {};
+        }
+        body->size = 0;
+    });
     for (std::uint64_t index = 0; index < count; ++index) {
         elements[index] = {};
         CopyIntrusivePtr(&elements[index], &sourceElements[index], ReferenceCountOffset);
+        copiedCount = index + 1;
     }
     body->size = count;
+    rollback.Dismiss();
     return 0;
 }
 
@@ -3202,41 +3314,56 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi25joinPl
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
+static int AppendStringBytes(CommonString* self, const CommonString& current, const char* suffixData,
+                             const std::size_t suffixSize, const char* function) {
+    if (suffixSize == 0) return 0;
+    if (current.bufferSize > SIZE_MAX) return StringOutOfMemory;
+    const std::size_t oldLength = current.buffer != nullptr && current.bufferSize != 0
+        ? static_cast<std::size_t>(current.bufferSize - 1) : 0;
+    if (suffixSize > SIZE_MAX - 1 || oldLength > SIZE_MAX - 1 - suffixSize) {
+        return StringOutOfMemory;
+    }
+    if (oldLength != 0) GuestRequireReadable(current.buffer, static_cast<std::size_t>(current.bufferSize), function);
+    const std::size_t newSize = oldLength + suffixSize + 1;
+    char* buffer = static_cast<char*>(LibContextAllocate(current.libContext, newSize));
+    if (buffer == nullptr) return StringOutOfMemory;
+    auto rollback = MakeRollback([context = current.libContext, buffer] { LibContextDeallocate(context, buffer); });
+    if (oldLength != 0) GuestCopyInChecked(buffer, current.buffer, oldLength, function);
+    std::memcpy(buffer + oldLength, suffixData, suffixSize);
+    buffer[oldLength + suffixSize] = '\0';
+    char* const oldBuffer = current.buffer;
+    const CommonStringBufferPayload payload{buffer, static_cast<std::uint64_t>(newSize)};
+    CommitGuestPayload(self, offsetof(CommonString, buffer), payload, rollback, function);
+    LibContextDeallocate(current.libContext, oldBuffer);
+    return 0;
+}
+
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, const char* text) {
     if (text == nullptr) return StringInvalidArgument;
     const auto current = ReadGuestObject<CommonString>(self, __func__);
     GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
-                                            sizeof(current.buffer) + sizeof(current.bufferSize), __func__),
-                         sizeof(current.buffer) + sizeof(current.bufferSize), __func__);
+                                            sizeof(CommonStringBufferPayload), __func__),
+                         sizeof(CommonStringBufferPayload), __func__);
     std::string suffix{};
     bool outOfMemory = false;
     if (!CopyGuestCString(text, suffix, __func__, &outOfMemory)) {
         return outOfMemory ? StringOutOfMemory : StringInvalidArgument;
     }
-    if (suffix.empty()) return 0;
-    const std::size_t oldLength = current.buffer != nullptr && current.bufferSize != 0
-        ? static_cast<std::size_t>(current.bufferSize - 1) : 0;
-    if (oldLength >= MaxGuestStringBytes || suffix.size() >= MaxGuestStringBytes - oldLength) {
-        return StringOutOfMemory;
-    }
-    if (oldLength != 0) GuestRequireReadable(current.buffer, oldLength, __func__);
-    const std::size_t newSize = oldLength + suffix.size() + 1;
-    char* buffer = static_cast<char*>(LibContextAllocate(current.libContext, newSize));
-    if (buffer == nullptr) return StringOutOfMemory;
-    auto rollback = MakeRollback([context = current.libContext, buffer] { LibContextDeallocate(context, buffer); });
-    if (oldLength != 0) GuestCopyInChecked(buffer, current.buffer, oldLength, __func__);
-    std::memcpy(buffer + oldLength, suffix.c_str(), suffix.size() + 1);
-    char* const oldBuffer = current.buffer;
-    WriteGuestField(self, offsetof(CommonString, buffer), buffer, __func__);
-    WriteGuestField(self, offsetof(CommonString, bufferSize), static_cast<std::uint64_t>(newSize), __func__);
-    rollback.Dismiss();
-    LibContextDeallocate(current.libContext, oldBuffer);
-    return 0;
+    return AppendStringBytes(self, current, suffix.data(), suffix.size(), __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendERKS3_(CommonString* self, const CommonString* source) {
+    const auto current = ReadGuestObject<CommonString>(self, __func__);
     const auto src = ReadGuestObject<CommonString>(source, __func__);
-    return _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(self, src.buffer != nullptr ? src.buffer : "");
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                            sizeof(CommonStringBufferPayload), __func__),
+                         sizeof(CommonStringBufferPayload), __func__);
+    std::string suffix{};
+    bool outOfMemory = false;
+    if (!ReadStoredGuestString(src, suffix, __func__, &outOfMemory)) {
+        return outOfMemory ? StringOutOfMemory : StringInvalidArgument;
+    }
+    return AppendStringBytes(self, current, suffix.data(), suffix.size(), __func__);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V132RequestCreatePlayerSessionPlayerEEEE8pushBackERKS8_(IntrusivePtr* self, const void* element) {
@@ -5201,9 +5328,8 @@ static int AssignMatchesString(CommonString* self, const char* text) {
     }
     auto rollback = MakeRollback([buffer] { std::free(buffer); });
     std::memcpy(buffer, copied.c_str(), length + 1);
-    WriteGuestField(self, offsetof(CommonString, buffer), buffer, __func__);
-    WriteGuestField(self, offsetof(CommonString, bufferSize), static_cast<std::uint64_t>(length + 1), __func__);
-    rollback.Dismiss();
+    const CommonStringBufferPayload payload{buffer, static_cast<std::uint64_t>(length + 1)};
+    CommitGuestPayload(self, offsetof(CommonString, buffer), payload, rollback, __func__);
     std::free(oldBuffer);
     return 0;
 }
@@ -5424,10 +5550,10 @@ static int CopyMatchesVector(IntrusivePtr* member, const IntrusivePtr* source, v
     const IntrusivePtr* begin = nullptr;
     const IntrusivePtr* end = nullptr;
     if (TaggedVectorObject(sourceHandle.object)) {
-        const auto* body = static_cast<const VectorBody*>(sourceHandle.object);
-        if (body->elementKind != 1) return ParameterInvalidArgument;
-        begin = static_cast<const IntrusivePtr*>(body->elements);
-        end = begin + body->size;
+        const auto body = ReadGuestObject<VectorBody>(sourceHandle.object, __func__);
+        if (body.elementKind != 1) return ParameterInvalidArgument;
+        begin = static_cast<const IntrusivePtr*>(body.elements);
+        end = body.size != 0 ? begin + body.size : begin;
     } else {
         begin = ReadGuestField<const IntrusivePtr*>(source, 0x18, __func__);
         end = ReadGuestField<const IntrusivePtr*>(source, 0x28, __func__);
@@ -5459,10 +5585,11 @@ static int SetMatchesStringAndFlag(void* self, const std::size_t stringOffset, c
     if (buffer == nullptr) return MatchesOutOfMemory;
     auto rollback = MakeRollback([buffer] { std::free(buffer); });
     std::memcpy(buffer, copied.c_str(), length + 1);
-    WriteGuestField(stringMember, offsetof(CommonString, buffer), buffer, function);
-    WriteGuestField(stringMember, offsetof(CommonString, bufferSize), static_cast<std::uint64_t>(length + 1), function);
+    GuestRequireWritable(GuestOffsetMutable(self, flagOffset, sizeof(std::uint8_t), function),
+                         sizeof(std::uint8_t), function);
+    const CommonStringBufferPayload payload{buffer, static_cast<std::uint64_t>(length + 1)};
+    CommitGuestPayload(stringMember, offsetof(CommonString, buffer), payload, rollback, function);
     WriteGuestField<std::uint8_t>(self, flagOffset, 1, function);
-    rollback.Dismiss();
     std::free(oldBuffer);
     return 0;
 }
@@ -6230,7 +6357,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringeqEPKc(const CommonString* self,
     const auto current = ReadGuestObject<CommonString>(self, __func__);
     if (other == nullptr) return 0;
     std::string lhs{};
-    if (current.buffer != nullptr && !CopyGuestCString(current.buffer, lhs, __func__)) return 0;
+    if (current.buffer != nullptr && !ReadStoredGuestString(current, lhs, __func__)) return 0;
     std::string rhs{};
     if (!CopyGuestCString(other, rhs, __func__)) return 0;
     return lhs == rhs ? 1 : 0;
@@ -7359,23 +7486,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124Reques
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchDetailRequestEE5resetEPS6_(IntrusivePtr* self, void* object) {
-    const auto current = ReadGuestObject<IntrusivePtr>(self, __func__);
-    if (current.object == object) return;
-    GuestRequireWritable(self, sizeof(IntrusivePtr), __func__);
-    void* libContext = current.libContext;
-    if (object != nullptr) GuestAtomicAddRef(object, ReferenceCountOffset, __func__);
-    auto rollback = MakeRollback([object] {
-        if (object != nullptr) {
-            try {
-                GuestAtomicSubRef(object, ReferenceCountOffset, __func__);
-            } catch (...) {
-            }
-        }
-    });
-    const IntrusivePtr updated{object, nullptr, libContext};
-    WriteGuestObject(self, updated, __func__);
-    rollback.Dismiss();
-    ReleaseIntrusivePtrValue(current, ReferenceCountOffset, __func__, nullptr);
+    ResetIntrusivePtrObject(self, object, ReferenceCountOffset, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchDetailRequestEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -7391,23 +7502,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124Update
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchStatusRequestEE5resetEPS6_(IntrusivePtr* self, void* object) {
-    const auto current = ReadGuestObject<IntrusivePtr>(self, __func__);
-    if (current.object == object) return;
-    GuestRequireWritable(self, sizeof(IntrusivePtr), __func__);
-    void* libContext = current.libContext;
-    if (object != nullptr) GuestAtomicAddRef(object, ReferenceCountOffset, __func__);
-    auto rollback = MakeRollback([object] {
-        if (object != nullptr) {
-            try {
-                GuestAtomicSubRef(object, ReferenceCountOffset, __func__);
-            } catch (...) {
-            }
-        }
-    });
-    const IntrusivePtr updated{object, nullptr, libContext};
-    WriteGuestObject(self, updated, __func__);
-    rollback.Dismiss();
-    ReleaseIntrusivePtrValue(current, ReferenceCountOffset, __func__, nullptr);
+    ResetIntrusivePtrObject(self, object, ReferenceCountOffset, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_7Matches2V124UpdateMatchStatusRequestEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
