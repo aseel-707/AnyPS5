@@ -2,6 +2,8 @@
 
 #include "SceTypes.hpp"
 
+struct UResourceBundle;
+
 extern "C" {
 
 int APS5_VABI ubrk_close();
@@ -58,9 +60,11 @@ std::int32_t APS5_VABI uloc_toLanguageTag(const char* localeID, char* langtag, s
 const char* APS5_VABI uprv_getDefaultLocaleID_nid_postfix();
 double APS5_VABI uprv_getRawUTCtime_nid_postfix();
 double APS5_VABI uprv_getUTCtime_nid_postfix();
-int APS5_VABI ures_getByKey();
-int APS5_VABI ures_getStringByKey();
-int APS5_VABI ures_open();
+UResourceBundle* APS5_VABI ures_getByKey(
+    const UResourceBundle* resourceBundle, const char* key, UResourceBundle* fillIn, std::int32_t* status);
+const char16_t* APS5_VABI ures_getStringByKey(
+    const UResourceBundle* resB, const char* key, std::int32_t* len, std::int32_t* status);
+UResourceBundle* APS5_VABI ures_open(const char* packageName, const char* locale, std::int32_t* status);
 int APS5_VABI utext_openConstUnicodeString();
 int APS5_VABI utext_openUChars();
 int APS5_VABI utext_setup();

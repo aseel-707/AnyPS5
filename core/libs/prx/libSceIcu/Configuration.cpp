@@ -7,6 +7,7 @@
 //   Copyright (C) 2002-2015, International Business Machines
 //   Corporation and others.  All Rights Reserved.
 
+#include "prx/libSceIcu/CleanupInternal.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -160,13 +161,18 @@ void APS5_VABI u_setTimeZoneFilesDirectory_nid_postfix(const char* path, std::in
 
 
 void APS5_VABI u_cleanup_nid_postfix() {
-    {
-        const std::lock_guard lock(MemoryLock);
-        Memory = {};
-    }
-    const std::lock_guard lock(DirectoryLock);
-    DataDirectory.clear();
-    TimeZoneDirectory.clear();
+    struct ConfigResetGuard {
+        ~ConfigResetGuard() {
+            {
+                const std::lock_guard lock(MemoryLock);
+                Memory = {};
+            }
+            const std::lock_guard lock(DirectoryLock);
+            DataDirectory.clear();
+            TimeZoneDirectory.clear();
+        }
+    } resetGuard;
+    Icu::RunRegisteredLibraryCleanups();
 }
 
 void IcuReleaseMemory_nid_no_patch(void* memory) {

@@ -1,0 +1,667 @@
+#include "prx/libSceIcu/Identified.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
+#include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+#include "unicode/udata.h"
+#include "unicode/ures.h"
+#include "uresdata.h"
+#include "uresimp.h"
+#include "uset_imp.h"
+
+#undef ures_open
+#undef ures_close
+#undef ures_getByKey
+#undef ures_getStringByKey
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace {
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error("icu slice 8: " + message);
+}
+
+bool Throws(const std::function<void()>& body) {
+    try {
+        body();
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+constexpr std::size_t HeaderSize = 32;
+constexpr std::uint32_t TypeString = 0;
+constexpr std::uint32_t TypeBinary = 1;
+constexpr std::uint32_t TypeTable = 2;
+constexpr std::uint32_t TypeAlias = 3;
+constexpr std::uint32_t TypeArray = 8;
+constexpr std::uint32_t TypeIntVector = 14;
+constexpr std::uint32_t TypeShift = 28;
+
+void Put16(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint16_t value) {
+    std::memcpy(bytes.data() + offset, &value, sizeof(value));
+}
+
+void Put32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
+    std::memcpy(bytes.data() + offset, &value, sizeof(value));
+}
+
+void PutHeader(std::vector<std::uint8_t>& bytes, std::size_t offset, std::string_view format) {
+    Put16(bytes, offset, static_cast<std::uint16_t>(HeaderSize));
+    bytes[offset + 2] = 0xda;
+    bytes[offset + 3] = 0x27;
+    Put16(bytes, offset + 4, 20);
+    bytes[offset + 8] = U_IS_BIG_ENDIAN;
+    bytes[offset + 9] = U_CHARSET_FAMILY;
+    bytes[offset + 10] = U_SIZEOF_UCHAR;
+    std::memcpy(bytes.data() + offset + 12, format.data(), 4);
+    bytes[offset + 16] = 1;
+}
+
+std::size_t Align4(std::size_t value) {
+    return (value + 3u) & ~std::size_t{3u};
+}
+
+std::size_t PutKey(std::vector<std::uint8_t>& bytes, std::size_t root, std::size_t& cursor, std::string_view key) {
+    const auto offset = cursor - root;
+    std::memcpy(bytes.data() + cursor, key.data(), key.size());
+    bytes[cursor + key.size()] = 0;
+    cursor += key.size() + 1;
+    return offset;
+}
+
+std::uint32_t PutStringResource(
+    std::vector<std::uint8_t>& bytes, std::size_t root, std::size_t& cursor, std::string_view text, std::uint32_t type) {
+    cursor = Align4(cursor);
+    const std::size_t start = cursor;
+    Put32(bytes, cursor, static_cast<std::uint32_t>(text.size()));
+    cursor += 4;
+    for (const char ch : text) {
+        Put16(bytes, cursor, static_cast<std::uint16_t>(static_cast<unsigned char>(ch)));
+        cursor += 2;
+    }
+    Put16(bytes, cursor, 0);
+    cursor += 2;
+    cursor = Align4(cursor);
+    return (type << TypeShift) | static_cast<std::uint32_t>((start - root) / 4);
+}
+
+std::vector<std::uint8_t> BuildRichResB() {
+    std::vector<std::uint8_t> bytes(1024, 0);
+    PutHeader(bytes, 0, "ResB");
+    bytes[17] = 1;
+    const std::size_t root = HeaderSize;
+    constexpr std::uint32_t indexCount = 5;
+    std::size_t cursor = root + 4 + indexCount * 4;
+
+    const auto kAlias = PutKey(bytes, root, cursor, "al");
+    const auto kArr = PutKey(bytes, root, cursor, "arr");
+    const auto kBin = PutKey(bytes, root, cursor, "bin");
+    const auto kIvec = PutKey(bytes, root, cursor, "ivec");
+    const auto kStr = PutKey(bytes, root, cursor, "str");
+    cursor = Align4(cursor);
+    const std::uint32_t keysTop = static_cast<std::uint32_t>((cursor - root) / 4);
+
+    const std::uint32_t rAlias = PutStringResource(bytes, root, cursor, "/target/path", TypeAlias);
+    const std::uint32_t rA0 = PutStringResource(bytes, root, cursor, "a0", TypeString);
+    const std::uint32_t rA1 = PutStringResource(bytes, root, cursor, "a1", TypeString);
+    const std::uint32_t rStr = PutStringResource(bytes, root, cursor, "world", TypeString);
+
+    cursor = Align4(cursor);
+    const std::size_t arrStart = cursor;
+    Put32(bytes, cursor, 2);
+    Put32(bytes, cursor + 4, rA0);
+    Put32(bytes, cursor + 8, rA1);
+    cursor += 12;
+    const std::uint32_t rArr = (TypeArray << TypeShift) | static_cast<std::uint32_t>((arrStart - root) / 4);
+
+    cursor = Align4(cursor);
+    const std::size_t binStart = cursor;
+    Put32(bytes, cursor, 4);
+    bytes[cursor + 4] = 0xDE;
+    bytes[cursor + 5] = 0xAD;
+    bytes[cursor + 6] = 0xBE;
+    bytes[cursor + 7] = 0xEF;
+    cursor += 8;
+    const std::uint32_t rBin = (TypeBinary << TypeShift) | static_cast<std::uint32_t>((binStart - root) / 4);
+
+    cursor = Align4(cursor);
+    const std::size_t ivecStart = cursor;
+    Put32(bytes, cursor, 3);
+    Put32(bytes, cursor + 4, 10u);
+    Put32(bytes, cursor + 8, static_cast<std::uint32_t>(-20));
+    Put32(bytes, cursor + 12, 30u);
+    cursor += 16;
+    const std::uint32_t rIvec = (TypeIntVector << TypeShift) | static_cast<std::uint32_t>((ivecStart - root) / 4);
+
+    cursor = Align4(cursor);
+    const std::size_t tableStart = cursor;
+    Put16(bytes, cursor, 5);
+    Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kAlias));
+    Put16(bytes, cursor + 4, static_cast<std::uint16_t>(kArr));
+    Put16(bytes, cursor + 6, static_cast<std::uint16_t>(kBin));
+    Put16(bytes, cursor + 8, static_cast<std::uint16_t>(kIvec));
+    Put16(bytes, cursor + 10, static_cast<std::uint16_t>(kStr));
+    cursor += 12;
+    Put32(bytes, cursor, rAlias);
+    Put32(bytes, cursor + 4, rArr);
+    Put32(bytes, cursor + 8, rBin);
+    Put32(bytes, cursor + 12, rIvec);
+    Put32(bytes, cursor + 16, rStr);
+    cursor += 20;
+    cursor = Align4(cursor);
+
+    const std::uint32_t bundleTop = static_cast<std::uint32_t>((cursor - root) / 4);
+    Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
+    Put32(bytes, root + 4, indexCount);
+    Put32(bytes, root + 8, keysTop);
+    Put32(bytes, root + 12, bundleTop);
+    Put32(bytes, root + 16, bundleTop);
+    Put32(bytes, root + 20, 5);
+    bytes.resize(cursor);
+    return bytes;
+}
+
+std::vector<std::uint8_t> BuildLocaleResB(bool isRoot) {
+    std::vector<std::uint8_t> bytes(1024, 0);
+    PutHeader(bytes, 0, "ResB");
+    const std::size_t root = HeaderSize;
+    std::size_t cursor = root + 4;
+
+    if (isRoot) {
+        const auto kVersion = PutKey(bytes, root, cursor, "Version");
+        const auto kFallback = PutKey(bytes, root, cursor, "fallbackOnly");
+        const auto kItems = PutKey(bytes, root, cursor, "items");
+        cursor = Align4(cursor);
+
+        const std::uint32_t rVersion = PutStringResource(bytes, root, cursor, "1.2.3.4", TypeString);
+        const std::uint32_t rFallback = PutStringResource(bytes, root, cursor, "FromRoot", TypeString);
+        const std::uint32_t rFirst = PutStringResource(bytes, root, cursor, "first", TypeString);
+        const std::uint32_t rSecond = PutStringResource(bytes, root, cursor, "second", TypeString);
+
+        cursor = Align4(cursor);
+        const std::size_t arrStart = cursor;
+        Put32(bytes, cursor, 2);
+        Put32(bytes, cursor + 4, rFirst);
+        Put32(bytes, cursor + 8, rSecond);
+        cursor += 12;
+        const std::uint32_t rItems = (TypeArray << TypeShift) | static_cast<std::uint32_t>((arrStart - root) / 4);
+
+        cursor = Align4(cursor);
+        const std::size_t tableStart = cursor;
+        Put16(bytes, cursor, 3);
+        Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kVersion));
+        Put16(bytes, cursor + 4, static_cast<std::uint16_t>(kFallback));
+        Put16(bytes, cursor + 6, static_cast<std::uint16_t>(kItems));
+        cursor += 8;
+        Put32(bytes, cursor, rVersion);
+        Put32(bytes, cursor + 4, rFallback);
+        Put32(bytes, cursor + 8, rItems);
+        cursor += 12;
+        Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
+    } else {
+        const auto kVersion = PutKey(bytes, root, cursor, "Version");
+        const auto kGreeting = PutKey(bytes, root, cursor, "greeting");
+        const auto kItems = PutKey(bytes, root, cursor, "items");
+        cursor = Align4(cursor);
+
+        const std::uint32_t rVersion = PutStringResource(bytes, root, cursor, "2.5.0.0", TypeString);
+        const std::uint32_t rGreeting = PutStringResource(bytes, root, cursor, "Hello", TypeString);
+        const std::uint32_t rFirst = PutStringResource(bytes, root, cursor, "one", TypeString);
+        const std::uint32_t rSecond = PutStringResource(bytes, root, cursor, "two", TypeString);
+
+        cursor = Align4(cursor);
+        const std::size_t arrStart = cursor;
+        Put32(bytes, cursor, 2);
+        Put32(bytes, cursor + 4, rFirst);
+        Put32(bytes, cursor + 8, rSecond);
+        cursor += 12;
+        const std::uint32_t rItems = (TypeArray << TypeShift) | static_cast<std::uint32_t>((arrStart - root) / 4);
+
+        cursor = Align4(cursor);
+        const std::size_t tableStart = cursor;
+        Put16(bytes, cursor, 3);
+        Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kVersion));
+        Put16(bytes, cursor + 4, static_cast<std::uint16_t>(kGreeting));
+        Put16(bytes, cursor + 6, static_cast<std::uint16_t>(kItems));
+        cursor += 8;
+        Put32(bytes, cursor, rVersion);
+        Put32(bytes, cursor + 4, rGreeting);
+        Put32(bytes, cursor + 8, rItems);
+        cursor += 12;
+        Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
+    }
+
+    bytes.resize(Align4(cursor));
+    return bytes;
+}
+
+std::vector<std::uint8_t> BuildCommonPackage() {
+    const std::string nameEn = "slice8pkg/en.res";
+    const std::string nameRoot = "slice8pkg/root.res";
+    const auto enData = BuildLocaleResB(false);
+    const auto rootData = BuildLocaleResB(true);
+
+    std::vector<std::uint8_t> pkg(4096, 0);
+    PutHeader(pkg, 0, "CmnD");
+    const std::size_t toc = HeaderSize;
+    Put32(pkg, toc, 2);
+    const std::size_t namesStart = toc + 4 + 2 * 8;
+    const std::size_t nameEnOff = namesStart - toc;
+    std::memcpy(pkg.data() + namesStart, nameEn.data(), nameEn.size() + 1);
+    const std::size_t nameRootPos = namesStart + nameEn.size() + 1;
+    const std::size_t nameRootOff = nameRootPos - toc;
+    std::memcpy(pkg.data() + nameRootPos, nameRoot.data(), nameRoot.size() + 1);
+
+    const std::size_t enPos = ((nameRootPos + nameRoot.size() + 1) + 15u) & ~std::size_t{15u};
+    std::memcpy(pkg.data() + enPos, enData.data(), enData.size());
+    const std::size_t rootPos = ((enPos + enData.size()) + 15u) & ~std::size_t{15u};
+    std::memcpy(pkg.data() + rootPos, rootData.data(), rootData.size());
+
+    Put32(pkg, toc + 4, static_cast<std::uint32_t>(nameEnOff));
+    Put32(pkg, toc + 8, static_cast<std::uint32_t>(enPos - toc));
+    Put32(pkg, toc + 12, static_cast<std::uint32_t>(nameRootOff));
+    Put32(pkg, toc + 16, static_cast<std::uint32_t>(rootPos - toc));
+
+    pkg.resize(rootPos + rootData.size());
+    return pkg;
+}
+
+std::string Utf16ToAscii(const char16_t* text, std::int32_t len) {
+    std::string out;
+    for (std::int32_t i = 0; i < len; ++i) out.push_back(static_cast<char>(text[i] & 0xFFu));
+    return out;
+}
+
+void TestResDataExports() {
+    auto resBytes = BuildRichResB();
+    UDataInfo info{};
+    std::memcpy(&info, resBytes.data() + 4, sizeof(info));
+
+    ResourceData resData{};
+    std::int32_t status = 0;
+    res_read_nid_postfix(
+        &resData,
+        &info,
+        resBytes.data() + HeaderSize,
+        static_cast<std::int32_t>(resBytes.size() - HeaderSize),
+        &status);
+    Require(status == 0, "res_read failed");
+
+    const std::uint32_t rootRes = resData.rootRes;
+    Require(res_getResource_nid_postfix(&resData, "str") != RES_BOGUS, "res_getResource str");
+    Require(res_getResource_nid_postfix(&resData, "missing") == RES_BOGUS, "res_getResource missing");
+
+    std::int32_t strLen = -1;
+    const char16_t* strPtr = res_getStringNoTrace_nid_postfix(&resData, res_getResource_nid_postfix(&resData, "str"), &strLen);
+    Require(strPtr != nullptr && strLen == 5 && Utf16ToAscii(strPtr, strLen) == "world", "res_getStringNoTrace");
+
+    const std::uint32_t arrRes = res_getResource_nid_postfix(&resData, "arr");
+    Require(res_countArrayItems_nid_postfix(&resData, arrRes) == 2, "res_countArrayItems");
+    const std::uint32_t item0 = res_getArrayItem_nid_postfix(&resData, arrRes, 0);
+    const std::uint32_t item1 = res_getArrayItem_nid_postfix(&resData, arrRes, 1);
+    Require(res_getArrayItem_nid_postfix(&resData, arrRes, 2) == RES_BOGUS, "res_getArrayItem oob");
+    std::int32_t itemLen = 0;
+    const char16_t* item0Str = res_getStringNoTrace_nid_postfix(&resData, item0, &itemLen);
+    Require(item0Str != nullptr && Utf16ToAscii(item0Str, itemLen) == "a0", "res_getArrayItem[0]");
+    const char16_t* item1Str = res_getStringNoTrace_nid_postfix(&resData, item1, &itemLen);
+    Require(item1Str != nullptr && Utf16ToAscii(item1Str, itemLen) == "a1", "res_getArrayItem[1]");
+
+    const char* outKey = nullptr;
+    const std::uint32_t byIndex = res_getTableItemByIndex_nid_postfix(&resData, rootRes, 4, &outKey);
+    Require(byIndex != RES_BOGUS && outKey != nullptr && std::string_view(outKey) == "str", "res_getTableItemByIndex");
+
+    const char* matchedKey = nullptr;
+    const std::uint32_t byKey = res_getTableItemByKey_nid_postfix(&resData, rootRes, nullptr, &matchedKey);
+    Require(byKey == RES_BOGUS, "res_getTableItemByKey null key");
+    const char* lookupKey = "bin";
+    std::int32_t idx = -1;
+    const std::uint32_t binRes = res_getTableItemByKey_nid_postfix(&resData, rootRes, &idx, &lookupKey);
+    Require(binRes != RES_BOGUS && idx == 2, "res_getTableItemByKey bin");
+
+    std::int32_t binLen = 0;
+    const std::uint8_t* binPtr = res_getBinaryNoTrace_nid_postfix(&resData, binRes, &binLen);
+    Require(binPtr != nullptr && binLen == 4 && binPtr[0] == 0xDE && binPtr[3] == 0xEF, "res_getBinaryNoTrace");
+
+    const std::uint32_t ivecRes = res_getResource_nid_postfix(&resData, "ivec");
+    std::int32_t ivecLen = 0;
+    const std::int32_t* ivecPtr = res_getIntVectorNoTrace_nid_postfix(&resData, ivecRes, &ivecLen);
+    Require(ivecPtr != nullptr && ivecLen == 3 && ivecPtr[0] == 10 && ivecPtr[1] == -20 && ivecPtr[2] == 30, "res_getIntVectorNoTrace");
+
+    const std::uint32_t aliasRes = res_getResource_nid_postfix(&resData, "al");
+    std::int32_t aliasLen = 0;
+    const char16_t* aliasPtr = res_getAlias_nid_postfix(&resData, aliasRes, &aliasLen);
+    Require(aliasPtr != nullptr && aliasLen == 12 && Utf16ToAscii(aliasPtr, aliasLen) == "/target/path", "res_getAlias");
+
+    const char* preservedKey = "keep-me";
+    const std::uint32_t badIndex = res_getTableItemByIndex_nid_postfix(&resData, rootRes, -1, &preservedKey);
+    Require(badIndex == RES_BOGUS && std::string_view(preservedKey) == "keep-me", "res_getTableItemByIndex preserves key on failure");
+
+    ResourceData clearedData = resData;
+    std::int32_t failedStatus = 1;
+    res_read_nid_postfix(&clearedData, &info, resBytes.data() + HeaderSize,
+        static_cast<std::int32_t>(resBytes.size() - HeaderSize), &failedStatus);
+    Require(failedStatus == 1 && clearedData.pRoot == nullptr, "res_read clears ResourceData on incoming error");
+
+    status = 0;
+    Require(Throws([&] { res_read_nid_postfix(&clearedData, &info, nullptr, 0, &status); }), "res_read null inBytes faults");
+    ResourceData forgedData = resData;
+    forgedData.pRoot = reinterpret_cast<const std::int32_t*>(static_cast<std::uintptr_t>(0x1000));
+    Require(Throws([&] { static_cast<void>(res_getResource_nid_postfix(&forgedData, "str")); }), "res_getResource rejects unvalidated ResourceData");
+    Require(Throws([&] { static_cast<void>(res_getArrayItem_nid_postfix(&resData, (TypeArray << TypeShift) | 0x00ffffffu, 0)); }), "res_getArrayItem rejects out-of-bounds offset");
+}
+
+void TestUresExports() {
+    static const auto packageData = BuildCommonPackage();
+    std::int32_t status = 0;
+    udata_setAppData_nid_postfix("slice8pkg", packageData.data(), &status);
+    Require(status == 0, "udata_setAppData failed");
+
+    UResourceBundle* en = ures_open("slice8pkg", "en", &status);
+    Require(en != nullptr && status == 0, "ures_open failed");
+
+    std::int32_t len = 0;
+    const char16_t* greeting = ures_getStringByKey(en, "greeting", &len, &status);
+    Require(greeting != nullptr && status == 0 && Utf16ToAscii(greeting, len) == "Hello", "ures_getStringByKey");
+
+    UResourceBundle* fallback = ures_getByKeyWithFallback_nid_postfix(en, "fallbackOnly", nullptr, &status);
+    Require(fallback != nullptr && U_SUCCESS(static_cast<UErrorCode>(status)),
+        "ures_getByKeyWithFallback status=" + std::to_string(status));
+    ures_close(fallback);
+    status = 0;
+
+    std::uint8_t ver[4]{};
+    ures_getVersion_nid_postfix(en, ver);
+    Require(ver[0] == 2 && ver[1] == 5 && ver[2] == 0 && ver[3] == 0, "ures_getVersion");
+    const char* verStr = ures_getVersionNumber_nid_postfix(en);
+    Require(verStr != nullptr && std::string_view(verStr) == "2.5.0.0", "ures_getVersionNumber");
+
+    UResourceBundle* items = ures_getByKey(en, "items", nullptr, &status);
+    Require(items != nullptr && status == 0, "ures_getByKey items");
+
+    std::array<char, 32> utf8Buf{};
+    std::int32_t utf8Len = static_cast<std::int32_t>(utf8Buf.size());
+    const char* utf8Item = ures_getUTF8StringByIndex_nid_postfix(items, 0, utf8Buf.data(), &utf8Len, 1, &status);
+    Require(utf8Item != nullptr && status == 0 && std::string_view(utf8Item, static_cast<std::size_t>(utf8Len)) == "one",
+        "ures_getUTF8StringByIndex on ures_getByKey result");
+
+    const char* keyOut = nullptr;
+    std::int32_t strLen = 0;
+    const char16_t* s0 = ures_getNextString_nid_postfix(items, &strLen, &keyOut, &status);
+    Require(s0 != nullptr && status == 0 && Utf16ToAscii(s0, strLen) == "one", "ures_getNextString 0");
+    const char16_t* s1 = ures_getNextString_nid_postfix(items, &strLen, &keyOut, &status);
+    Require(s1 != nullptr && status == 0 && Utf16ToAscii(s1, strLen) == "two", "ures_getNextString 1");
+
+    ures_resetIterator_nid_postfix(items);
+    UResourceBundle* child0 = ures_getNextResource_nid_postfix(items, nullptr, &status);
+    Require(child0 != nullptr && status == 0, "ures_getNextResource after reset");
+    ures_close(child0);
+
+    alignas(8) std::array<std::uint8_t, 200> closedFillInStorage{};
+    auto* closedFillIn = reinterpret_cast<UResourceBundle*>(closedFillInStorage.data());
+    ures_initStackObject_nid_postfix(closedFillIn);
+    ures_close(closedFillIn);
+    std::int32_t errStatus = 1;
+    ures_openFillIn_nid_postfix(closedFillIn, "slice8pkg", "en", &errStatus);
+    Require(Throws([&] { ures_close(closedFillIn); }), "failed ures_openFillIn must not re-register bundle");
+    errStatus = 0;
+    static_cast<void>(ures_getByIndex_nid_postfix(items, 999, closedFillIn, &errStatus));
+    Require(errStatus > 0 && Throws([&] { ures_close(closedFillIn); }), "failed ures_getByIndex must not re-register fillIn");
+
+    ures_close(items);
+    ures_close(en);
+
+    Require(Throws([&] { ures_close(en); }), "ures_close double close must throw");
+
+    status = 0;
+    UResourceBundle* direct = ures_openDirect_nid_postfix("slice8pkg", "root", &status);
+    Require(direct != nullptr && status == 0, "ures_openDirect failed");
+    const char* rootVer = ures_getVersionNumber_nid_postfix(direct);
+    Require(rootVer != nullptr && std::string_view(rootVer) == "1.2.3.4", "ures_openDirect version");
+    ures_close(direct);
+
+    const auto origResB = BuildRichResB();
+    std::vector<std::uint8_t> swapped(origResB.size(), 0);
+    std::vector<std::uint8_t> roundTripped(origResB.size(), 0);
+    status = 0;
+    Icu::DataSwapper* toOther = udata_openSwapper_nid_postfix(U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, !U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, &status);
+    Require(toOther != nullptr && status == 0, "udata_openSwapper forward");
+    const std::int32_t preflight = ures_swap_nid_postfix(reinterpret_cast<const UDataSwapper*>(toOther), origResB.data(), -1, nullptr, &status);
+    Require(status == 0 && preflight > 0, "ures_swap preflight");
+    const std::int32_t written = ures_swap_nid_postfix(
+        reinterpret_cast<const UDataSwapper*>(toOther), origResB.data(), static_cast<std::int32_t>(origResB.size()), swapped.data(), &status);
+    Require(status == 0 && written == static_cast<std::int32_t>(origResB.size()), "ures_swap forward");
+    udata_closeSwapper_nid_postfix(toOther);
+
+    Icu::DataSwapper* toNative = udata_openSwapper_nid_postfix(!U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, &status);
+    Require(toNative != nullptr && status == 0, "udata_openSwapper reverse");
+    const std::int32_t writtenBack = ures_swap_nid_postfix(
+        reinterpret_cast<const UDataSwapper*>(toNative), swapped.data(), static_cast<std::int32_t>(swapped.size()), roundTripped.data(), &status);
+    Require(status == 0 && writtenBack == static_cast<std::int32_t>(origResB.size()), "ures_swap reverse");
+    udata_closeSwapper_nid_postfix(toNative);
+    Require(roundTripped == origResB, "ures_swap roundtrip mismatch");
+
+    std::int32_t failedSwapStatus = 1;
+    Require(ures_swap_nid_postfix(reinterpret_cast<const UDataSwapper*>(static_cast<std::uintptr_t>(1)),
+        origResB.data(), static_cast<std::int32_t>(origResB.size()), swapped.data(), &failedSwapStatus) == 0,
+        "ures_swap failed status returns 0 before touching swapper");
+    Require(uprv_ebcdicFromAscii_nid_postfix(reinterpret_cast<const UDataSwapper*>(static_cast<std::uintptr_t>(1)),
+        origResB.data(), 4, swapped.data(), &failedSwapStatus) == 0,
+        "uprv_ebcdicFromAscii failed status returns 0 before touching swapper");
+}
+
+struct KeyValue {
+    std::int32_t key;
+    std::int32_t order;
+};
+
+std::int32_t APS5_VABI CompareKeyValue(const void* context, const void* left, const void* right) {
+    const int sign = context ? *static_cast<const int*>(context) : 1;
+    const auto* a = static_cast<const KeyValue*>(left);
+    const auto* b = static_cast<const KeyValue*>(right);
+    if (a->key < b->key) return -sign;
+    if (a->key > b->key) return sign;
+    return 0;
+}
+
+struct CharNameCollector {
+    int count = 0;
+};
+
+struct GuestUSetAdder {
+    USet* set;
+    void (APS5_VABI* add)(USet*, std::int32_t);
+    void (APS5_VABI* addRange)(USet*, std::int32_t, std::int32_t);
+    void (APS5_VABI* addString)(USet*, const char16_t*, std::int32_t);
+    void (APS5_VABI* remove)(USet*, std::int32_t);
+    void (APS5_VABI* removeRange)(USet*, std::int32_t, std::int32_t);
+};
+
+static_assert(sizeof(GuestUSetAdder) == sizeof(USetAdder));
+
+void APS5_VABI AdderAdd(USet* set, std::int32_t c) {
+    static_cast<void>(c);
+    reinterpret_cast<CharNameCollector*>(set)->count++;
+}
+
+void APS5_VABI AdderAddRange(USet* set, std::int32_t start, std::int32_t end) {
+    reinterpret_cast<CharNameCollector*>(set)->count += static_cast<int>(end - start + 1);
+}
+
+void APS5_VABI AdderAddString(USet* set, const char16_t* s, std::int32_t length) {
+    static_cast<void>(s);
+    static_cast<void>(length);
+    reinterpret_cast<CharNameCollector*>(set)->count++;
+}
+
+void APS5_VABI AdderRemove(USet* set, std::int32_t c) {
+    static_cast<void>(set);
+    static_cast<void>(c);
+}
+
+void APS5_VABI AdderRemoveRange(USet* set, std::int32_t start, std::int32_t end) {
+    static_cast<void>(set);
+    static_cast<void>(start);
+    static_cast<void>(end);
+}
+
+void TestUprvExports() {
+    Require(uprv_compareASCIIPropertyNames_nid_postfix("General_Category", "general-category") == 0, "compareASCIIPropertyNames eq");
+    Require(uprv_compareASCIIPropertyNames_nid_postfix("General Category", "generalcategory") == 0, "compareASCIIPropertyNames space");
+    Require(uprv_compareASCIIPropertyNames_nid_postfix("Alpha", "Beta") < 0, "compareASCIIPropertyNames lt");
+    Require(uprv_compareASCIIPropertyNames_nid_postfix("Beta", "Alpha") > 0, "compareASCIIPropertyNames gt");
+
+    std::int32_t status = 0;
+    Icu::DataSwapper* swapper = udata_openSwapper_nid_postfix(U_IS_BIG_ENDIAN, U_ASCII_FAMILY, U_IS_BIG_ENDIAN, U_EBCDIC_FAMILY, &status);
+    Require(swapper != nullptr && status == 0, "openSwapper ebcdic");
+    const char ascii[] = "Hello-123";
+    std::array<std::uint8_t, 9> ebcdic{};
+    const std::int32_t swappedLen = uprv_ebcdicFromAscii_nid_postfix(reinterpret_cast<const UDataSwapper*>(swapper), ascii, 9, ebcdic.data(), &status);
+    Require(status == 0 && swappedLen == 9, "uprv_ebcdicFromAscii len");
+    const std::array<std::uint8_t, 9> expectedEbcdic{0xC8, 0x85, 0x93, 0x93, 0x96, 0x60, 0xF1, 0xF2, 0xF3};
+    Require(ebcdic == expectedEbcdic, "uprv_ebcdicFromAscii bytes");
+    udata_closeSwapper_nid_postfix(swapper);
+
+    Require(uprv_getMaxCharNameLength_nid_postfix() >= 0, "uprv_getMaxCharNameLength");
+
+    CharNameCollector collector{};
+    GuestUSetAdder adder{};
+    adder.set = reinterpret_cast<USet*>(&collector);
+    adder.add = AdderAdd;
+    adder.addRange = AdderAddRange;
+    adder.addString = AdderAddString;
+    adder.remove = AdderRemove;
+    adder.removeRange = AdderRemoveRange;
+    uprv_getCharNameCharacters_nid_postfix(reinterpret_cast<const USetAdder*>(&adder));
+    Require(collector.count >= 0, "uprv_getCharNameCharacters");
+
+    std::array<char16_t, 16> numBuf{};
+    const std::int32_t decLen = uprv_itou_nid_postfix(numBuf.data(), 16, 42, 10, 5);
+    Require(decLen == 5 && Utf16ToAscii(numBuf.data(), decLen) == "00042", "uprv_itou dec");
+    const std::int32_t hexLen = uprv_itou_nid_postfix(numBuf.data(), 16, 0xBEEFu, 16, 1);
+    Require(hexLen == 4 && Utf16ToAscii(numBuf.data(), hexLen) == "BEEF", "uprv_itou hex");
+
+    Require(uprv_pathIsAbsolute_nid_postfix("/usr/bin") != 0, "uprv_pathIsAbsolute abs");
+    Require(uprv_pathIsAbsolute_nid_postfix("relative/path") == 0, "uprv_pathIsAbsolute rel");
+    Require(uprv_pathIsAbsolute_nid_postfix("") == 0, "uprv_pathIsAbsolute empty");
+    Require(uprv_pathIsAbsolute_nid_postfix(nullptr) == 0, "uprv_pathIsAbsolute null");
+
+    std::array<KeyValue, 6> items{{{3, 0}, {1, 1}, {2, 2}, {1, 3}, {3, 4}, {2, 5}}};
+    int ascending = 1;
+    status = 0;
+    uprv_sortArray_nid_postfix(items.data(), 6, sizeof(KeyValue), CompareKeyValue, &ascending, 1, &status);
+    Require(status == 0, "uprv_sortArray stable status");
+    Require(items[0].key == 1 && items[0].order == 1, "uprv_sortArray stable [0]");
+    Require(items[1].key == 1 && items[1].order == 3, "uprv_sortArray stable [1]");
+    Require(items[2].key == 2 && items[2].order == 2, "uprv_sortArray stable [2]");
+    Require(items[3].key == 2 && items[3].order == 5, "uprv_sortArray stable [3]");
+    Require(items[4].key == 3 && items[4].order == 0, "uprv_sortArray stable [4]");
+    Require(items[5].key == 3 && items[5].order == 4, "uprv_sortArray stable [5]");
+
+    int descending = -1;
+    uprv_sortArray_nid_postfix(items.data(), 6, sizeof(KeyValue), CompareKeyValue, &descending, 0, &status);
+    Require(status == 0 && items[0].key == 3 && items[5].key == 1, "uprv_sortArray unstable desc");
+
+    std::array<KeyValue, 5> sorted{{{10, 0}, {20, 1}, {20, 2}, {30, 3}, {50, 4}}};
+    KeyValue target20{20, 0};
+    KeyValue target10{10, 0};
+    KeyValue target25{25, 0};
+    Require(uprv_stableBinarySearch_nid_postfix(reinterpret_cast<char*>(sorted.data()), 5, &target20, sizeof(KeyValue), CompareKeyValue, &ascending) == 2, "uprv_stableBinarySearch dup");
+    Require(uprv_stableBinarySearch_nid_postfix(reinterpret_cast<char*>(sorted.data()), 5, &target10, sizeof(KeyValue), CompareKeyValue, &ascending) == 0, "uprv_stableBinarySearch first");
+    Require(uprv_stableBinarySearch_nid_postfix(reinterpret_cast<char*>(sorted.data()), 5, &target25, sizeof(KeyValue), CompareKeyValue, &ascending) < 0, "uprv_stableBinarySearch missing");
+    Require(uprv_stableBinarySearch_nid_postfix(reinterpret_cast<char*>(sorted.data()), 0, &target10, sizeof(KeyValue), CompareKeyValue, &ascending) == -1, "uprv_stableBinarySearch empty");
+
+    std::int32_t overflowStatus = 0;
+    uprv_sortArray_nid_postfix(items.data(), 3, 1073741824, CompareKeyValue, &ascending, 0, &overflowStatus);
+    Require(overflowStatus == static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR), "uprv_sortArray rejects int32 overflow");
+    Require(Throws([&] {
+        static_cast<void>(uprv_stableBinarySearch_nid_postfix(
+            reinterpret_cast<char*>(sorted.data()), 131072, &target20, 32768, CompareKeyValue, &ascending));
+    }), "uprv_stableBinarySearch rejects int32 overflow");
+
+    uprv_tzset_nid_postfix();
+    const std::int32_t tz = uprv_timezone_nid_postfix();
+    Require(tz >= -86400 && tz <= 86400, "uprv_timezone range");
+    Require(uprv_tzname_nid_postfix(0) != nullptr, "uprv_tzname(0)");
+    Require(uprv_tzname_nid_postfix(1) != nullptr, "uprv_tzname(1)");
+}
+
+int CleanupCounterA = 0;
+int CleanupCounterB = 0;
+
+std::int8_t APS5_VABI CleanupFuncA() {
+    CleanupCounterA++;
+    return 1;
+}
+
+std::int8_t APS5_VABI CleanupFuncB() {
+    CleanupCounterB++;
+    return 1;
+}
+
+std::int8_t APS5_VABI CleanupFuncThrows() {
+    throw std::runtime_error("simulated cleanup failure");
+}
+
+void TestUclnExports() {
+    CleanupCounterA = 0;
+    CleanupCounterB = 0;
+    ucln_registerCleanup_nid_postfix(4, CleanupFuncA);
+    ucln_registerCleanup_nid_postfix(5, CleanupFuncB);
+
+    ucln_cleanupOne_nid_postfix(5);
+    Require(CleanupCounterB == 1 && CleanupCounterA == 0, "ucln_cleanupOne(5)");
+
+    ucln_cleanupOne_nid_postfix(5);
+    Require(CleanupCounterB == 1, "ucln_cleanupOne(5) idempotent");
+
+    ucln_cleanupOne_nid_postfix(-1);
+    ucln_cleanupOne_nid_postfix(999);
+    ucln_registerCleanup_nid_postfix(-1, CleanupFuncA);
+    ucln_registerCleanup_nid_postfix(999, CleanupFuncA);
+    Require(Throws([&] {
+        ucln_registerCleanup_nid_postfix(4, reinterpret_cast<std::int8_t (APS5_VABI*)()>(static_cast<std::uintptr_t>(1)));
+    }), "ucln_registerCleanup rejects non-executable callback");
+
+    u_setDataDirectory_nid_postfix("/tmp/icu-test-dir");
+    ucln_registerCleanup_nid_postfix(3, CleanupFuncThrows);
+    u_cleanup_nid_postfix();
+    Require(CleanupCounterA == 1, "u_cleanup invokes remaining ucln callbacks despite earlier throw");
+    Require(std::string_view(u_getDataDirectory_nid_postfix()).empty(), "u_cleanup resets data directory despite callback throw");
+}
+
+void* APS5_VABI TestAlloc(const void*, std::size_t size) {
+    return std::malloc(size);
+}
+
+void* APS5_VABI TestRealloc(const void*, void* ptr, std::size_t size) {
+    return std::realloc(ptr, size);
+}
+
+void APS5_VABI TestFree(const void*, void* ptr) {
+    std::free(ptr);
+}
+
+}
+
+int main() {
+    std::int32_t memStatus = 0;
+    u_setMemoryFunctions_nid_postfix(nullptr, TestAlloc, TestRealloc, TestFree, &memStatus);
+    Require(memStatus == 0, "u_setMemoryFunctions");
+    TestResDataExports();
+    TestUresExports();
+    TestUprvExports();
+    TestUclnExports();
+    return 0;
+}
