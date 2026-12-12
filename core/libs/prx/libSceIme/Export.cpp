@@ -150,7 +150,6 @@ struct KeyboardSession {
     KeyboardParam param{};
     EventHandler handler = nullptr;
     uint32_t mode = 0;
-    std::deque<ImeEvent> events;
 };
 
 constexpr std::size_t VshParamSize = 256;
@@ -193,10 +192,11 @@ std::optional<Session> g_session;
 bool g_moduleInitialized = false;
 std::uint32_t g_moduleInitCount = 0;
 std::mutex g_vshMutex;
-std::map<ImeVshContext*, std::unique_ptr<VshSession>> g_vshContexts;
+std::atomic<std::uintptr_t> g_nextVshContextId{1};
+std::map<std::uintptr_t, std::unique_ptr<VshSession>> g_vshContexts;
 
 VshSession* FindVshSessionLocked(ImeVshContext* context) {
-    const auto it = g_vshContexts.find(context);
+    const auto it = g_vshContexts.find(reinterpret_cast<std::uintptr_t>(context));
     return it != g_vshContexts.end() ? it->second.get() : nullptr;
 }
 std::mutex g_dicMutex;
@@ -323,10 +323,14 @@ EditDelta ComputeEditDelta(const std::u16string& before, const std::u16string& a
             static_cast<std::int32_t>(afterTail - prefix) - static_cast<std::int32_t>(beforeTail - prefix)};
 }
 
+bool SplitsSurrogatePair(const std::u16string& text, std::size_t boundary) {
+    return boundary > 0 && boundary < text.size() &&
+           IsHighSurrogate(text[boundary - 1]) && IsLowSurrogate(text[boundary]);
+}
+
 void NormalizeCaretIndex(const std::u16string& text, std::uint32_t& caret) {
     if (caret > text.size()) caret = static_cast<std::uint32_t>(text.size());
-    if (caret > 0 && caret < text.size() &&
-        IsHighSurrogate(text[caret - 1]) && IsLowSurrogate(text[caret])) {
+    if (SplitsSurrogatePair(text, caret)) {
         ++caret;
     }
 }
@@ -367,6 +371,15 @@ int VshNotifyCurrentTextInfoImpl(ImeVshContext* context, const char16_t* text, s
     if (!ReadGuestText(text, MaxTextLength, &localText)) return ErrorInvalidAddress;
     if (!ValidText(localText.data(), localText.size(), true)) return ErrorInvalidText;
     if (static_cast<std::size_t>(caretIndex) > localText.size()) return ErrorInvalidParam;
+    std::u16string localPreedit;
+    if (preeditFirst >= 0 && preeditSecond > 0 && static_cast<std::size_t>(preeditFirst) <= localText.size()) {
+        const std::size_t start = static_cast<std::size_t>(preeditFirst);
+        const std::size_t len = std::min(static_cast<std::size_t>(preeditSecond), localText.size() - start);
+        if (SplitsSurrogatePair(localText, start) || SplitsSurrogatePair(localText, start + len)) {
+            return ErrorInvalidParam;
+        }
+        localPreedit = localText.substr(start, len);
+    }
     std::lock_guard lock(g_vshMutex);
     VshSession* session = FindVshSessionLocked(context);
     if (!session) return ErrorNotOpened;
@@ -377,13 +390,10 @@ int VshNotifyCurrentTextInfoImpl(ImeVshContext* context, const char16_t* text, s
     session->preeditSecond = preeditSecond;
     session->selectionFirst = selectionFirst;
     session->selectionSecond = selectionSecond;
-    if (preeditFirst >= 0 && preeditSecond > 0 && static_cast<std::size_t>(preeditFirst) <= session->text.size()) {
-        const std::size_t start = static_cast<std::size_t>(preeditFirst);
-        const std::size_t len = std::min(static_cast<std::size_t>(preeditSecond), session->text.size() - start);
-        session->preedit = session->text.substr(start, len);
+    session->preedit = std::move(localPreedit);
+    if (!session->preedit.empty()) {
         NormalizeCaretIndex(session->preedit, session->preeditCaretIndex);
     } else {
-        session->preedit.clear();
         session->preeditCaretIndex = 0;
     }
     if (reconvert) {
@@ -1169,39 +1179,18 @@ int APS5_VABI sceImeVshOpen(ImeVshContext** context, const ImeVshParameter* para
     created->rawParam = localParam;
     created->text = std::move(initialText);
     created->caretIndex = static_cast<std::uint32_t>(created->text.size());
-    auto* handle = reinterpret_cast<ImeVshContext*>(created.get());
+    std::uintptr_t id = g_nextVshContextId.fetch_add(1, std::memory_order_relaxed);
+    if (id == 0) id = g_nextVshContextId.fetch_add(1, std::memory_order_relaxed);
+    auto* handle = reinterpret_cast<ImeVshContext*>(id);
     if (!CopyOut(context, &handle, sizeof(handle))) return ErrorInvalidAddress;
     std::lock_guard lock(g_vshMutex);
-    g_vshContexts.emplace(handle, std::move(created));
+    g_vshContexts.emplace(id, std::move(created));
     return 0;
 }
 
 int APS5_VABI sceImeKeyboardUpdate(EventHandler handler) {
-    {
-        std::lock_guard lock(g_keyboardMutex);
-        if (g_openKeyboards.empty()) return ErrorNotOpened;
-    }
-    if (!handler) return ErrorInvalidHandler;
-    for (;;) {
-        ImeEvent event{};
-        void* arg = nullptr;
-        bool deliver = false;
-        {
-            std::lock_guard lock(g_keyboardMutex);
-            for (auto& [userId, session] : g_openKeyboards) {
-                (void)userId;
-                if (session.handler == handler && !session.events.empty()) {
-                    event = session.events.front();
-                    session.events.pop_front();
-                    arg = session.param.arg;
-                    deliver = true;
-                    break;
-                }
-            }
-        }
-        if (!deliver) return 0;
-        handler(arg, &event);
-    }
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceImeVshUpdate(ImeVshContext* context) {
@@ -1325,7 +1314,7 @@ int APS5_VABI sceImeVshClose(ImeVshContext* context) {
     std::unique_ptr<VshSession> removed;
     {
         std::lock_guard lock(g_vshMutex);
-        const auto it = g_vshContexts.find(context);
+        const auto it = g_vshContexts.find(reinterpret_cast<std::uintptr_t>(context));
         if (it == g_vshContexts.end()) return ErrorNotOpened;
         removed = std::move(it->second);
         g_vshContexts.erase(it);
@@ -1683,7 +1672,7 @@ int APS5_VABI sceImeDicDeleteUserDics(std::int32_t userId) {
 }
 
 int APS5_VABI FinalizeImeModule_nid_postfix(void) {
-    std::map<ImeVshContext*, std::unique_ptr<VshSession>> vshToDelete;
+    std::map<std::uintptr_t, std::unique_ptr<VshSession>> vshToDelete;
     {
         std::scoped_lock lock(g_imeMutex, g_keyboardMutex, g_vshMutex);
         if (g_session) {

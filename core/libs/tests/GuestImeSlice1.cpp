@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -21,7 +23,6 @@ constexpr int ErrorInvalidPosX = static_cast<int>(0x80bc0018u);
 constexpr int ErrorInvalidPosY = static_cast<int>(0x80bc0019u);
 constexpr int ErrorInvalidHorizontalAlignment = static_cast<int>(0x80bc001au);
 constexpr int ErrorInvalidVerticalAlignment = static_cast<int>(0x80bc001bu);
-constexpr int ErrorInvalidHandler = static_cast<int>(0x80bc0022u);
 constexpr int ErrorInvalidParam = static_cast<int>(0x80bc0030u);
 constexpr int ErrorInvalidAddress = static_cast<int>(0x80bc0031u);
 
@@ -34,6 +35,17 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "GuestImeSlice1 failed: %s\n", message);
     std::abort();
+}
+
+template <typename TCall>
+void RequireNotImplemented(TCall call, const std::string& name) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        Require(std::string(error.what()) == name + " not implemented", "unexpected exception from NotImplemented");
+        return;
+    }
+    Require(false, "expected NotImplemented exception");
 }
 
 void APS5_VABI DummyHandler(void*, const ImeEvent*) {}
@@ -56,11 +68,18 @@ void CheckModuleLifecycle() {
     Require(sceImeVshClose(ctx) == ErrorNotOpened, "finalize closed vsh context");
     Require(FinalizeImeModule_nid_postfix() == 0, "FinalizeImeModule when already finalized");
     Require(InitializeImeModule_nid_postfix() == 0, "re-initialize module");
+
+    ImeVshContext* ctxAfterFinalize = nullptr;
+    Require(sceImeVshOpen(&ctxAfterFinalize, reinterpret_cast<const ImeVshParameter*>(vshParam.data()), u"after") == 0, "open vsh after finalize");
+    Require(ctxAfterFinalize != nullptr && ctxAfterFinalize != ctx, "vsh handle not reused after finalize");
+    Require(sceImeVshClose(ctx) == ErrorNotOpened, "stale handle before finalize does not close new context");
+    Require(sceImeVshUpdate(ctxAfterFinalize) == 0, "new context remains open after stale close");
+    Require(sceImeVshClose(ctxAfterFinalize) == 0, "close vsh context after finalize");
 }
 
 void CheckKeyboardInternalAndUpdate() {
-    Require(sceImeKeyboardUpdate(DummyHandler) == ErrorNotOpened, "keyboard update when closed");
-    Require(sceImeKeyboardUpdate(nullptr) == ErrorNotOpened, "keyboard update null handler when closed");
+    RequireNotImplemented([] { sceImeKeyboardUpdate(DummyHandler); }, "sceImeKeyboardUpdate");
+    RequireNotImplemented([] { sceImeKeyboardUpdate(nullptr); }, "sceImeKeyboardUpdate");
 
     KeyboardParam param{};
     param.option = 0;
@@ -79,15 +98,14 @@ void CheckKeyboardInternalAndUpdate() {
     Require(sceImeKeyboardOpenInternal(7, DummyHandler, &param) == 0, "open internal valid");
     Require(sceImeKeyboardOpenInternal(7, DummyHandler, &param) == ErrorBusy, "open internal duplicate user");
 
-    Require(sceImeKeyboardUpdate(nullptr) == ErrorInvalidHandler, "keyboard update null handler when open");
-    Require(sceImeKeyboardUpdate(DummyHandler) == 0, "keyboard update valid handler");
+    RequireNotImplemented([] { sceImeKeyboardUpdate(nullptr); }, "sceImeKeyboardUpdate");
+    RequireNotImplemented([] { sceImeKeyboardUpdate(DummyHandler); }, "sceImeKeyboardUpdate");
 
     Require(sceImeKeyboardOpenInternal(8, nullptr, &param) == 0, "open internal fallback to param handler");
-    Require(sceImeKeyboardUpdate(DummyHandler) == 0, "keyboard update with multiple users");
 
     Require(sceImeKeyboardClose(7) == 0, "close keyboard 7");
     Require(sceImeKeyboardClose(8) == 0, "close keyboard 8");
-    Require(sceImeKeyboardUpdate(DummyHandler) == ErrorNotOpened, "keyboard update after close all");
+    RequireNotImplemented([] { sceImeKeyboardUpdate(DummyHandler); }, "sceImeKeyboardUpdate");
 }
 
 void CheckDictionaryApi() {
@@ -277,6 +295,15 @@ void CheckVshApi() {
     Require(sceImeVshCheckAutoReConvertingPreeditText(ctx, u"xyz") == 0, "auto reconverting mismatch");
     Require(sceImeVshCheckAutoReConvertingPreeditText(ctx, nullptr) == ErrorInvalidAddress, "auto reconverting null text");
 
+    const char16_t emojiText[] = {0xd83d, 0xde00, 0};
+    Require(sceImeVshNotifyCurrentTextInfoForReconvertText(ctx, emojiText, 2, 0, 1, 0, 0, 1) == ErrorInvalidParam, "preedit end splits surrogate pair");
+    Require(sceImeVshNotifyCurrentTextInfoForReconvertText(ctx, emojiText, 2, 1, 1, 0, 0, 1) == ErrorInvalidParam, "preedit start splits surrogate pair");
+    Require(sceImeVshCheckAutoReConvertingPreeditText(ctx, u"bcd") == 1, "rejected surrogate split keeps prior preedit");
+    Require(sceImeVshNotifyCurrentTextInfoForReconvertText(ctx, emojiText, 2, 0, 2, 0, 0, 1) == 0, "preedit full surrogate pair valid");
+    Require(sceImeVshCheckAutoReConvertingPreeditText(ctx, emojiText) == 1, "auto reconverting matches full surrogate pair");
+    Require(sceImeVshConfirmPreedit(ctx) == 0, "confirm full surrogate pair preedit");
+    Require(sceImeVshNotifyCurrentTextInfoForReconvertText(ctx, u"abcdef", 4, 1, 3, 0, 0, 1) == 0, "restore preedit for caret test");
+
     Require(sceImeVshSetCaretIndexInPreedit(ctx, -1) == ErrorInvalidParam, "preedit caret negative");
     Require(sceImeVshSetCaretIndexInPreedit(ctx, 4) == ErrorInvalidParam, "preedit caret out of range");
     Require(sceImeVshSetCaretIndexInPreedit(ctx, 2) == 0, "preedit caret valid");
@@ -306,6 +333,13 @@ void CheckVshApi() {
     Require(sceImeVshClose(ctx) == ErrorNotOpened, "vsh close double-close");
     Require(sceImeVshUpdate(ctx) == ErrorNotOpened, "vsh update after close");
     Require(sceImeVshGetPanelPositionAndForm(ctx, &form) == ErrorNotOpened, "vsh get form after close");
+
+    ImeVshContext* reopened = nullptr;
+    Require(sceImeVshOpen(&reopened, param, u"fresh") == 0, "vsh reopen valid");
+    Require(reopened != nullptr && reopened != ctx, "vsh handle not reused after close");
+    Require(sceImeVshClose(ctx) == ErrorNotOpened, "stale closed handle cannot erase reopened context");
+    Require(sceImeVshUpdate(reopened) == 0, "reopened context remains active");
+    Require(sceImeVshClose(reopened) == 0, "close reopened vsh context");
 }
 
 }
