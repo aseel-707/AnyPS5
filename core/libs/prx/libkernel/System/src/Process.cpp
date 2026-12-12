@@ -397,9 +397,11 @@ bool ExecProgramFound(std::string_view name, bool search, int& error, std::strin
 std::filesystem::path ExecConvertedTarget(const std::string& guest) {
     const auto own = HostExecutable::Own("exec");
     if (guest == ExecMainExecutable) return own;
+    const auto fail = [](const std::string& reason) { NotImplemented_nid_no_patch(("exec: " + reason).c_str()); };
     std::error_code error;
-    const auto name = std::filesystem::path(reinterpret_cast<const char8_t*>((HostExecutable::ConvertedName(guest, [](const std::string& reason) { NotImplemented_nid_no_patch(("exec: " + reason).c_str()); }) + own.extension().string()).c_str()));
+    const auto name = std::filesystem::path(reinterpret_cast<const char8_t*>((HostExecutable::ConvertedName(guest, fail) + own.extension().string()).c_str()));
     const auto target = own.parent_path() / name;
+    HostExecutable::RequireBeside(own.parent_path(), target, guest, fail);
     if (!std::filesystem::is_regular_file(target, error))
         NotImplemented_nid_no_patch((std::string("exec: ") + guest + " without its converted executable; relink with --executable " +
                                      std::string(guest.substr(ExecApplicationRoot.size())))
