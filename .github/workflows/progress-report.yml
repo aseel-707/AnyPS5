@@ -5,6 +5,7 @@ on:
     paths:
       - 'core/libs/prx/**'
       - 'core/shader/recompiler/RdnaDecoder/include/RdnaDecoder/RdnaOpcode.hpp'
+      - 'tools/cpp_lexer.py'
       - 'tools/nid_names.py'
       - 'tools/progress.py'
       - 'tools/shader_scan.py'
