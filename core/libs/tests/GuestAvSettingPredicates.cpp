@@ -10,8 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -182,6 +184,48 @@ void TestModeSettersAndCallbacks() {
     errno = EAGAIN;
     sceAvSettingSetVideoOutSource(reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10}), 3);
     Require(errno == EAGAIN, "unmapped sceAvSettingSetVideoOutSource modified errno");
+
+    using ModeSetter = void (APS5_VABI*)(void*, std::int32_t);
+    constexpr std::array<std::pair<ModeSetter, std::uint8_t>, 4> ModeSetters{{
+        {sceAvSettingSetAudioOutModeAny_, 0xff},
+        {sceAvSettingSetAudioOutModeInvalid_, 0x00},
+        {sceAvSettingSetVideoOutModeAny_, 0xff},
+        {sceAvSettingSetVideoOutModeInvalid_, 0x00},
+    }};
+    for (const auto& [setter, fill] : ModeSetters) {
+        errno = EAGAIN;
+        setter(nullptr, -1);
+        Require(errno == EAGAIN, "null mode pointer with negative size modified errno");
+        errno = EAGAIN;
+        setter(nullptr, 16);
+        Require(errno == EAGAIN, "null mode pointer with positive size modified errno");
+
+        alignas(16) std::array<std::uint8_t, 40> guarded{};
+        guarded.fill(0x5a);
+        Require(Faults([&] { setter(guarded.data(), -1); }), "negative mode size -1 did not guest-fault");
+        Require(Faults([&] { setter(guarded.data(), std::numeric_limits<std::int32_t>::min()); }),
+                "negative mode size INT32_MIN did not guest-fault");
+        for (std::uint8_t byte : guarded) {
+            Require(byte == 0x5a, "faulting negative mode size modified destination buffer");
+        }
+
+        for (std::int32_t size : {0, 1, 3, 4, 16, 32}) {
+            guarded.fill(0x5a);
+            errno = EAGAIN;
+            setter(guarded.data(), size);
+            Require(errno == EAGAIN, "mode setter modified errno");
+            std::int32_t header = -1;
+            std::memcpy(&header, guarded.data(), sizeof(header));
+            Require(header == size, "mode setter size header mismatch");
+            const std::size_t written = size > 4 ? static_cast<std::size_t>(size) : sizeof(header);
+            for (std::size_t i = sizeof(header); i < written; ++i) {
+                Require(guarded[i] == fill, "mode setter fill byte mismatch");
+            }
+            for (std::size_t i = written; i < guarded.size(); ++i) {
+                Require(guarded[i] == 0x5a, "mode setter overwrote guard bytes");
+            }
+        }
+    }
 }
 
 }
