@@ -112,6 +112,11 @@ std::string ReadDescriptor(const Descriptor& value) {
     return std::string(data, size);
 }
 
+const char* FilesystemErrorWhat(const FilesystemErrorObject* object) {
+    using What = const char* (APS5_VABI*)(const FilesystemErrorObject*);
+    return reinterpret_cast<What>(const_cast<void*>(object->vtable[2]))(object);
+}
+
 void RequireFilesystemError(const Descriptor& path, const std::string& expectedPath, int expectedErrno, const char* failure) {
     Descriptor result{};
     bool caught = false;
@@ -126,7 +131,9 @@ void RequireFilesystemError(const Descriptor& path, const std::string& expectedP
         Require(object->storage != nullptr && object->control != nullptr, failure);
         Require(ReadDescriptor(object->storage->path1) == expectedPath, failure);
         Require(ReadDescriptor(object->storage->path2).empty(), failure);
-        const std::string whatText = thrown.what();
+        const char* whatPointer = FilesystemErrorWhat(object);
+        Require(whatPointer != nullptr, failure);
+        const std::string whatText = whatPointer;
         Require(whatText.find("in absolute") != std::string::npos, failure);
         if (!expectedPath.empty()) Require(whatText.find(expectedPath) != std::string::npos, failure);
     }
