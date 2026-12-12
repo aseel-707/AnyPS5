@@ -196,6 +196,10 @@ void listedRangeTests() {
     constexpr std::size_t Pieces = 600;
     constexpr std::size_t Bytes = 64;
     std::vector<std::byte> memory(Pieces * Bytes);
+    const auto memoryStart = reinterpret_cast<std::uintptr_t>(memory.data());
+    const auto memoryEnd = memoryStart + memory.size();
+    std::vector<const GuestAllocations::Range*> baseline;
+    for (const auto& range : GuestAllocations::GuestAllocationsAcquire_nid_postfix()) baseline.push_back(range.get());
     const auto at = [&](std::size_t piece) { return memory.data() + piece * Bytes; };
     std::vector<bool> present(Pieces, false);
     {
@@ -268,7 +272,12 @@ void listedRangeTests() {
         GuestAllocations::Mutation().Remove(at(piece));
         if (piece % 17 == 0) requireListMatches("the list differs from the registry while it empties");
     }
-    Require(GuestAllocations::GuestAllocationsAcquire_nid_postfix().empty(), "removed ranges remain listed");
+    requireListMatches("removed ranges remain listed");
+    const auto remaining = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    Require(remaining.size() == baseline.size() &&
+        std::equal(remaining.begin(), remaining.end(), baseline.begin(), [](const auto& range, const GuestAllocations::Range* expected) { return range.get() == expected; }) &&
+        std::none_of(remaining.begin(), remaining.end(), [&](const auto& range) { return range->address < memoryEnd && memoryStart < range->address + range->bytes; }),
+        "removed ranges remain listed");
 }
 
 }
@@ -355,6 +364,7 @@ void RunGuestAllocationTests() {
     GuestHeap::GuestHeapFree_nid_postfix(pointer);
     reject([&] { GuestHeap::GuestHeapUsableSize_nid_postfix(pointer); });
     heapHeaderTests();
+    listedRangeTests();
     std::array<std::byte, 128> mapping{};
     const auto mappingStart = reinterpret_cast<std::uintptr_t>(mapping.data());
     const auto mappingEnd = mappingStart + mapping.size();
