@@ -1822,7 +1822,7 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
         if (verify && pkey) {
             const auto guestKey = CopyIn(pkey, function);
             if (IsLibreSslOnlyPkeyMethod(guestKey.type))
-                throw std::runtime_error("EVP_DigestVerifyInit: unsupported key type");
+                NotImplemented_nid_no_patch("EVP_DigestVerifyInit for non-RSA/EC key type");
         }
         createdGuard.created = EVP_PKEY_CTX_new_nid_postfix(pkey, nullptr);
         keyContext = createdGuard.created;
@@ -1846,7 +1846,7 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
             return 0;
         }
         if (createdGuard.created && !method->verification)
-            throw std::runtime_error("EVP_DigestVerifyInit: key type does not support verification");
+            NotImplemented_nid_no_patch("EVP_DigestVerifyInit creating a context for a key type that cannot verify");
         if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) return 0;
     } else if (method->signatureContextInitialize) {
         if (method->signatureContextInitialize(keyContext, ctx) <= 0) return 0;
@@ -2259,8 +2259,7 @@ LibreSsl3PkeyContext* APS5_VABI EVP_PKEY_CTX_new_id_nid_postfix(int keyType, voi
     if (keyType == -1) return nullptr;
     const auto* method = FindNativePkeyMethod_nid_no_patch(keyType);
     if (!method) {
-        if (IsLibreSslOnlyPkeyMethod(keyType))
-            throw std::runtime_error("EVP_PKEY_CTX_new_id: unsupported key type");
+        if (IsLibreSslOnlyPkeyMethod(keyType)) NotImplemented_nid_no_patch(__func__);
         QueueEvpError(ReasonUnsupportedAlgorithm);
         return nullptr;
     }

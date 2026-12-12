@@ -2189,26 +2189,25 @@ LibreSsl3Rsa* APS5_VABI RSAPublicKey_dup_nid_postfix(const LibreSsl3Rsa* rsa) {
         if (!copied) GuestFault_nid_no_patch(__func__);
     }
     if (!local.n || !local.e) return nullptr;
-    Bignum* const nCopy = BN_dup_nid_postfix(static_cast<const Bignum*>(local.n));
-    if (!nCopy) return nullptr;
-    Bignum* const eCopy = BN_dup_nid_postfix(static_cast<const Bignum*>(local.e));
-    if (!eCopy) {
-        BN_free_nid_postfix(nCopy);
-        return nullptr;
-    }
+    struct BignumGuard {
+        Bignum* value = nullptr;
+        ~BignumGuard() {
+            if (value) BN_free_nid_postfix(value);
+        }
+    };
+    BignumGuard nCopy{BN_dup_nid_postfix(static_cast<const Bignum*>(local.n))};
+    if (!nCopy.value) return nullptr;
+    BignumGuard eCopy{BN_dup_nid_postfix(static_cast<const Bignum*>(local.e))};
+    if (!eCopy.value) return nullptr;
     LibreSsl3Rsa* const copy = RSA_new_nid_disambig1_nid_postfix();
-    if (!copy) {
-        BN_free_nid_postfix(nCopy);
-        BN_free_nid_postfix(eCopy);
-        return nullptr;
-    }
-    if (RSA_set0_key_nid_postfix(copy, reinterpret_cast<LibreSsl3Bignum*>(nCopy),
-            reinterpret_cast<LibreSsl3Bignum*>(eCopy), nullptr) != 1) {
-        BN_free_nid_postfix(nCopy);
-        BN_free_nid_postfix(eCopy);
+    if (!copy) return nullptr;
+    if (RSA_set0_key_nid_postfix(copy, reinterpret_cast<LibreSsl3Bignum*>(nCopy.value),
+            reinterpret_cast<LibreSsl3Bignum*>(eCopy.value), nullptr) != 1) {
         RSA_free_nid_disambig1_nid_postfix(copy);
         return nullptr;
     }
+    nCopy.value = nullptr;
+    eCopy.value = nullptr;
     return copy;
 }
 

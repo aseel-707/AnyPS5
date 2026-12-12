@@ -101,8 +101,8 @@ void ReleasePage(unsigned char* base) {
 bool ThrowsGuestFault(EcGroup* group, EcPoint* point, LibreSsl3Bignum* x, LibreSsl3Bignum* y) {
     try {
         EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, point, x, y, nullptr);
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("console module faults on") != std::string::npos;
     }
     return false;
 }

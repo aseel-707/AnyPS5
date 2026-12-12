@@ -107,14 +107,14 @@ DigestContext* APS5_VABI EVP_MD_CTX_new_nid_postfix() {
 void APS5_VABI EVP_MD_CTX_free_nid_postfix(DigestContext* context) {
     if (!context) return;
     const DigestContext initial = CopyIn(context, __func__);
-    if (initial.engine) GuestFault_nid_no_patch(__func__);
+    if (initial.engine) NotImplemented_nid_no_patch(__func__);
     RequireWritable(context, sizeof(DigestContext), __func__);
     if (initial.digest && !(initial.flags & Cleaned)) {
         const DigestMethod digest = CopyIn(initial.digest, __func__);
         if (digest.cleanup) digest.cleanup(context);
     }
     const DigestContext current = CopyIn(context, __func__);
-    if (current.engine) GuestFault_nid_no_patch(__func__);
+    if (current.engine) NotImplemented_nid_no_patch(__func__);
     const DigestMethod digest = current.digest ? CopyIn(current.digest, __func__) : DigestMethod{};
     if (current.digest && digest.contextSize && current.data && !(current.flags & Reuse)) {
         if (digest.contextSize < 0) GuestFault_nid_no_patch(__func__);
@@ -136,7 +136,7 @@ void APS5_VABI EVP_MD_CTX_free_nid_postfix(DigestContext* context) {
         if (method && FindNativePkeyMethod_nid_no_patch(method->keyType) == method) {
             EVP_PKEY_CTX_free_nid_postfix(static_cast<LibreSsl3PkeyContext*>(current.keyContext));
         } else {
-            GuestFault_nid_no_patch(__func__);
+            NotImplemented_nid_no_patch(__func__);
         }
     }
     CopyOut(context, DigestContext{}, __func__);

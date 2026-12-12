@@ -80,15 +80,6 @@ void ReleaseExisting_nid_no_patch(LibreSsl3EvpPkey* key, LibreSsl3EvpPkey& value
     value.type = 0;
 }
 
-bool PrepareAssign_nid_no_patch(LibreSsl3EvpPkey* key, void* data, LibreSsl3EvpPkey& value, const char* function) {
-    value = ReadKey_nid_no_patch(key, function);
-    if (!data)
-        return false;
-    EnsureWritableKey_nid_no_patch(key, function);
-    ReleaseExisting_nid_no_patch(key, value, function);
-    return true;
-}
-
 }
 
 extern "C" {
@@ -106,13 +97,23 @@ LibreSsl3Rsa* APS5_VABI EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(LibreSsl3Evp
 }
 
 int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3EcKey* ec) {
-    LibreSsl3EvpPkey value{};
-    if (!PrepareAssign_nid_no_patch(key, ec, value, __func__))
+    LibreSsl3EvpPkey value = ReadKey_nid_no_patch(key, __func__);
+    if (!ec)
         return 0;
-    EC_KEY_up_ref_nid_postfix(ec);
+    EnsureWritableKey_nid_no_patch(key, __func__);
+    if (EC_KEY_up_ref_nid_postfix(ec) != 1)
+        return 0;
+    struct EcKeyGuard {
+        LibreSsl3EcKey* ec;
+        ~EcKeyGuard() {
+            if (ec) EC_KEY_free_nid_postfix(reinterpret_cast<EcKey*>(ec));
+        }
+    } ecGuard{ec};
+    ReleaseExisting_nid_no_patch(key, value, __func__);
     value.type = EcType;
     value.key = ec;
     WriteKey_nid_no_patch(key, value, __func__);
+    ecGuard.ec = nullptr;
     return 1;
 }
 

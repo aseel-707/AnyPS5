@@ -267,6 +267,25 @@ int main() {
     Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&assigned, &ec) == 1);
     Require(assigned.type == 408 && assigned.key == &ec && ec.references == 2);
 
+    LibreSsl3EcKey selfEc{};
+    selfEc.references = 1;
+    LibreSsl3EvpPkey selfAssigned{};
+    selfAssigned.references = 1;
+    selfAssigned.type = 408;
+    selfAssigned.key = &selfEc;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&selfAssigned, &selfEc) == 1);
+    Require(selfAssigned.type == 408 && selfAssigned.key == &selfEc && selfEc.references == 1);
+
+    LibreSsl3EcKey overflowEc{};
+    overflowEc.references = std::numeric_limits<std::int32_t>::max();
+    bool ecOverflowed = false;
+    try {
+        EVP_PKEY_set1_EC_KEY_nid_postfix(&selfAssigned, &overflowEc);
+    } catch (const std::overflow_error&) {
+        ecOverflowed = true;
+    }
+    Require(ecOverflowed && selfAssigned.type == 408 && selfAssigned.key == &selfEc && selfEc.references == 1);
+
     LibreSsl3EvpPkey empty{};
     empty.references = 1;
     Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&empty, nullptr) == 0);

@@ -84,8 +84,15 @@ std::vector<unsigned char> BignumBytes(const Bignum* number) {
 }
 
 void TestOpenSslInitSsl() {
-    Require(OPENSSL_init_ssl_nid_postfix(0x2, nullptr) == 1);
+    bool threwNotImplemented = false;
+    try {
+        (void)OPENSSL_init_ssl_nid_postfix(0x2, nullptr);
+    } catch (const std::runtime_error& error) {
+        threwNotImplemented = std::strstr(error.what(), "not implemented") != nullptr;
+    }
+    Require(threwNotImplemented);
     Require(OPENSSL_init_ssl_nid_postfix(0x1, nullptr) == 1);
+    Require(OPENSSL_init_ssl_nid_postfix(0x2, nullptr) == 1);
     Require(OPENSSL_init_ssl_nid_postfix(0x0, nullptr) == 1);
 }
 
