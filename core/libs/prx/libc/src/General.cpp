@@ -515,6 +515,26 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
 #endif
 }
 
+std::optional<std::vector<std::filesystem::path>> StripLexicalPrefix(
+    const std::filesystem::path& base, const std::filesystem::path& candidate) {
+    if (base.empty()) return std::nullopt;
+    auto baseIt = base.begin();
+    auto candIt = candidate.begin();
+    for (; baseIt != base.end(); ++baseIt, ++candIt) {
+        if (candIt == candidate.end()) return std::nullopt;
+#ifdef _WIN32
+        if (!SameName(baseIt->string(), candIt->string())) return std::nullopt;
+#else
+        if (*baseIt != *candIt) return std::nullopt;
+#endif
+    }
+    std::vector<std::filesystem::path> remainder;
+    for (; candIt != candidate.end(); ++candIt) {
+        if (!candIt->empty() && *candIt != ".") remainder.push_back(*candIt);
+    }
+    return remainder;
+}
+
 std::error_code CheckContainedUnderRoots(
     const std::filesystem::path& rawBase,
     const std::filesystem::path& candidate,
@@ -530,12 +550,11 @@ std::error_code CheckContainedUnderRoots(
     std::deque<std::filesystem::path> pending;
     bool enteredAllowedRoot = false;
     const auto strippedBase = StripTrailingSeparators(StripVerbatimPrefix(rawBase));
-    const auto relativeToBase = strippedBase.empty() ? std::filesystem::path() : cleanCandidate.lexically_relative(strippedBase);
-    if (!strippedBase.empty() && !relativeToBase.empty()) {
+    if (const auto relativeToBase = StripLexicalPrefix(strippedBase, cleanCandidate)) {
         current = NormalizeRoot(strippedBase);
         enteredAllowedRoot = IsWithinAnyRoot(current, allowedRoots);
-        for (const auto& part : relativeToBase) {
-            if (!part.empty() && part != ".") pending.push_back(part);
+        for (const auto& part : *relativeToBase) {
+            pending.push_back(part);
         }
     } else {
         std::error_code absError;
@@ -714,7 +733,8 @@ std::vector<std::filesystem::path> AllowedRootsForHostPath(const std::filesystem
     std::vector<std::filesystem::path> roots;
     const auto normalizedBase = NormalizeRoot(base);
     const auto& sandboxRoot = Directories().normalizedRoot;
-    if (IsWithinNormalizedRoot(normalizedBase, sandboxRoot)) {
+    const bool inSandbox = IsWithinNormalizedRoot(normalizedBase, sandboxRoot);
+    if (inSandbox) {
         roots.push_back(sandboxRoot);
     }
     auto& aliases = Aliases();
@@ -724,6 +744,9 @@ std::vector<std::filesystem::path> AllowedRootsForHostPath(const std::filesystem
         if (IsWithinNormalizedRoot(normalizedBase, normalizedAlias)) {
             roots.push_back(normalizedAlias);
         }
+    }
+    if (!inSandbox && !roots.empty()) {
+        roots.push_back(sandboxRoot);
     }
     return roots;
 }

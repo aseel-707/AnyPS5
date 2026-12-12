@@ -219,6 +219,26 @@ int main() {
 
     const int alias2Fd = sceKernelOpen("/savedata1", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(alias2Fd >= 0);
+    const auto canonicalSandbox = std::filesystem::canonical(sandbox);
+    Require(CreateHostFileSymlink(canonicalSandbox / "ok" / "dir" / "file.txt", aliasRoot2 / "to_sandbox_file"));
+    Require(CreateHostDirectorySymlink(canonicalSandbox / "ok" / "dir", aliasRoot2 / "to_sandbox_dir"));
+    Require(ResolvePathError_nid_no_patch("/savedata1/to_sandbox_file", resolved, false, true) == 0);
+    Require(ResolvePathInDirectoryError_nid_no_patch(aliasRoot2.string().c_str(), "to_sandbox_file", resolved, false, true) == 0);
+    const int sandboxFromAliasFd = openat_nid_postfix(alias2Fd, "to_sandbox_file", SCE_KERNEL_O_RDONLY);
+    Require(sandboxFromAliasFd >= 0);
+    char sandboxFromAliasByte = 0;
+    Require(sceKernelRead(sandboxFromAliasFd, &sandboxFromAliasByte, 1) == 1 && sandboxFromAliasByte == 'o');
+    Require(sceKernelClose(sandboxFromAliasFd) == 0);
+    const int sandboxDirFromAliasFd = openat_nid_postfix(alias2Fd, "to_sandbox_dir/file.txt", SCE_KERNEL_O_RDONLY);
+    Require(sandboxDirFromAliasFd >= 0);
+    char sandboxDirFromAliasByte = 0;
+    Require(sceKernelRead(sandboxDirFromAliasFd, &sandboxDirFromAliasByte, 1) == 1 && sandboxDirFromAliasByte == 'o');
+    Require(sceKernelClose(sandboxDirFromAliasFd) == 0);
+    Require(openat_nid_postfix(alias2Fd, "to_sandbox_file", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW) == -1 && Error() == 31);
+    Require(openat_nid_postfix(alias2Fd, "../level1/sandbox/ok/dir/file.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    RemoveSymlink(aliasRoot2 / "to_sandbox_dir");
+    RemoveSymlink(aliasRoot2 / "to_sandbox_file");
+
     Require(openat_nid_postfix(alias2Fd, "to_savedata0/inside.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
     Require(openat_nid_postfix(alias2Fd, "to_savedata0/canary_cross_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
     Require(!std::filesystem::exists(aliasRoot / "canary_cross_alias.txt"));
