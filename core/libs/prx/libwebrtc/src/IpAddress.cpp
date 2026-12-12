@@ -41,13 +41,19 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace {
 
@@ -125,9 +131,154 @@ WebRtcIpAddress Truncated(const WebRtcIpAddress& source, std::int32_t length) {
     return truncated;
 }
 
+std::string FormatDecimal(std::int64_t value) {
+    char buffer[24];
+    const auto [ptr, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    return ec == std::errc() ? std::string(buffer, ptr) : std::string();
+}
+
+std::string FormatHex16(std::uint16_t value) {
+    char buffer[8];
+    const auto [ptr, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value, 16);
+    return ec == std::errc() ? std::string(buffer, ptr) : std::string();
+}
+
+std::string FormatIpv4(const std::uint8_t* bytes) {
+    return FormatDecimal(bytes[0]) + "." + FormatDecimal(bytes[1]) + "." + FormatDecimal(bytes[2]) + "." + FormatDecimal(bytes[3]);
+}
+
+std::string FormatIp(const WebRtcIpAddress& ip) {
+    if (ip.family == WebRtcAfInet) {
+        std::uint8_t bytes[4];
+        std::memcpy(bytes, &ip.address.ip4, sizeof(bytes));
+        return FormatIpv4(bytes);
+    }
+    if (ip.family == WebRtcAfInet6) {
+        const std::uint8_t* bytes = ip.address.ip6.bytes;
+        bool isV4Mapped = true;
+        for (int i = 0; i < 10; ++i) {
+            if (bytes[i] != 0) {
+                isV4Mapped = false;
+                break;
+            }
+        }
+        if (isV4Mapped && bytes[10] == 0xFF && bytes[11] == 0xFF)
+            return "::ffff:" + FormatIpv4(bytes + 12);
+        std::uint16_t groups[8];
+        for (int i = 0; i < 8; ++i)
+            groups[i] = static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[2 * i]) << 8) | bytes[2 * i + 1]);
+        int bestStart = -1;
+        int bestLen = 1;
+        int curStart = -1;
+        int curLen = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (groups[i] == 0) {
+                if (curStart == -1)
+                    curStart = i;
+                ++curLen;
+                if (curLen > bestLen) {
+                    bestStart = curStart;
+                    bestLen = curLen;
+                }
+            } else {
+                curStart = -1;
+                curLen = 0;
+            }
+        }
+        std::string out;
+        for (int i = 0; i < 8;) {
+            if (i == bestStart) {
+                out += "::";
+                i += bestLen;
+                continue;
+            }
+            if (i > 0 && i != bestStart + bestLen)
+                out.push_back(':');
+            out += FormatHex16(groups[i]);
+            ++i;
+        }
+        return out;
+    }
+    return {};
+}
+
+std::string ReadView(WebRtcStringView view, const char* function) {
+    std::string out;
+    if (view.size == 0)
+        return out;
+    if (!view.data)
+        throw std::invalid_argument(function);
+    out.resize(view.size);
+    std::size_t offset = 0;
+    while (offset < view.size) {
+        const std::size_t chunk = std::min<std::size_t>(4096, view.size - offset);
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(out.data() + offset, view.data + offset, chunk);
+        errno = savedErrno;
+        if (!copied)
+            throw std::invalid_argument(function);
+        offset += chunk;
+    }
+    return out;
+}
+
+void WriteGuestString(WebRtcGuestString* result, std::string_view text, const char* function) {
+    if (!result)
+        throw std::invalid_argument(function);
+    {
+        const int savedErrno = errno;
+        const bool writable = GuestWritable_nid_no_patch(result, sizeof(*result));
+        errno = savedErrno;
+        if (!writable)
+            throw std::invalid_argument(function);
+    }
+    WebRtcGuestString host{};
+    host.reserved = 0;
+    host.size = text.size();
+    if (text.size() <= WebRtcGuestStringInlineCapacity) {
+        if (!text.empty())
+            std::memcpy(host.buffer, text.data(), text.size());
+        host.buffer[text.size()] = '\0';
+        host.capacity = WebRtcGuestStringInlineCapacity;
+    } else {
+        const std::size_t capacity = text.size() | WebRtcGuestStringInlineCapacity;
+        if (capacity > std::numeric_limits<std::size_t>::max() - 1)
+            throw std::bad_alloc();
+        auto* storage = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
+        std::memcpy(storage, text.data(), text.size());
+        storage[text.size()] = '\0';
+        host.pointer = storage;
+        host.capacity = capacity;
+    }
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(result, &host, sizeof(host));
+    errno = savedErrno;
+    if (!written) {
+        if (host.capacity > WebRtcGuestStringInlineCapacity)
+            GuestStringStorage::Deallocate(host.pointer, host.capacity + 1);
+        throw std::invalid_argument(function);
+    }
+}
+
 }
 
 extern "C" {
+
+WebRtcGuestString* APS5_VABI _ZNK3rtc9IPAddress8ToStringB8__sce_v2Ev_nid_postfix(WebRtcGuestString* result, const WebRtcIpAddress* address) {
+    constexpr const char* function = "IPAddress::ToString requires valid arguments";
+    const WebRtcIpAddress ip = Checked(address, function);
+    WriteGuestString(result, FormatIp(ip), function);
+    return result;
+}
+
+WebRtcGuestString* APS5_VABI _ZN3rtc14MakeNetworkKeyENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEERKNS_9IPAddressEi_nid_postfix(WebRtcGuestString* result, WebRtcStringView name, const WebRtcIpAddress* prefix, std::int32_t prefixLength) {
+    constexpr const char* function = "MakeNetworkKey requires valid arguments";
+    const std::string nameText = ReadView(name, function);
+    const WebRtcIpAddress ip = Checked(prefix, function);
+    const std::string key = nameText + "%" + FormatIp(ip) + "/" + FormatDecimal(prefixLength);
+    WriteGuestString(result, key, function);
+    return result;
+}
 
 WebRtcInAddr APS5_VABI _ZNK3rtc9IPAddress12ipv4_addressEv_nid_postfix(const WebRtcIpAddress* address) {
     return Checked(address, "IPAddress::ipv4_address requires an address").address.ip4;

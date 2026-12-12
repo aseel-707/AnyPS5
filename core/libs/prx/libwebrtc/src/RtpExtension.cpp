@@ -42,14 +42,28 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <cstring>
+#include <limits>
+#include <new>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
 constexpr std::uint64_t GuestStringInlineCapacity = 15;
 constexpr std::uint64_t GuestStringLargeAllocation = 0x1000;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
 
 void ReleaseGuestString(WebRtcGuestString& string) {
     if (string.capacity <= GuestStringInlineCapacity)
@@ -60,9 +74,65 @@ void ReleaseGuestString(WebRtcGuestString& string) {
     _ZdlPv_nid_postfix(storage);
 }
 
+std::string ReadView(WebRtcStringView view, const char* message) {
+    std::string out;
+    if (view.size == 0)
+        return out;
+    if (!view.data)
+        throw std::invalid_argument(message);
+    out.resize(view.size);
+    std::size_t offset = 0;
+    while (offset < view.size) {
+        const std::size_t chunk = std::min<std::size_t>(4096, view.size - offset);
+        ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(out.data() + offset, view.data + offset, chunk))
+            throw std::invalid_argument(message);
+        offset += chunk;
+    }
+    return out;
+}
+
 }
 
 extern "C" {
+
+void APS5_VABI _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(WebRtcRtpExtension* extension, WebRtcStringView uri, std::int32_t id) {
+    constexpr const char* message = "RtpExtension constructor requires valid arguments";
+    if (!extension)
+        throw std::invalid_argument(message);
+    {
+        ErrnoGuard guard;
+        if (!GuestWritable_nid_no_patch(extension, sizeof(*extension)))
+            throw std::invalid_argument(message);
+    }
+    const std::string uriText = ReadView(uri, message);
+    WebRtcRtpExtension host{};
+    host.uri.reserved = 0;
+    host.uri.size = uriText.size();
+    if (uriText.size() <= WebRtcGuestStringInlineCapacity) {
+        if (!uriText.empty())
+            std::memcpy(host.uri.buffer, uriText.data(), uriText.size());
+        host.uri.buffer[uriText.size()] = '\0';
+        host.uri.capacity = WebRtcGuestStringInlineCapacity;
+    } else {
+        const std::size_t capacity = uriText.size() | WebRtcGuestStringInlineCapacity;
+        if (capacity > std::numeric_limits<std::size_t>::max() - 1)
+            throw std::bad_alloc();
+        auto* storage = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
+        std::memcpy(storage, uriText.data(), uriText.size());
+        storage[uriText.size()] = '\0';
+        host.uri.pointer = storage;
+        host.uri.capacity = capacity;
+    }
+    host.id = id;
+    host.encrypt = false;
+    ErrnoGuard guard;
+    if (!GuestCopyOut_nid_no_patch(extension, &host, sizeof(host))) {
+        if (host.uri.capacity > WebRtcGuestStringInlineCapacity)
+            GuestStringStorage::Deallocate(host.uri.pointer, host.uri.capacity + 1);
+        throw std::invalid_argument(message);
+    }
+}
 
 void APS5_VABI _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(WebRtcRtpExtension* extension) {
     if (!extension)

@@ -94,6 +94,27 @@ int APS5_VABI _ZN6webrtc12AudioDecoder9ErrorCodeEv_nid_postfix(WebRtcAudioDecode
     return 0;
 }
 
+void APS5_VABI _ZN6webrtc12AudioDecoder11ParseResultC1EjiNSt8__sce_v210unique_ptrINS0_17EncodedAudioFrameENS2_14default_deleteIS4_EEEE_nid_postfix(WebRtcAudioDecoderParseResult* result, std::uint32_t timestamp, std::int32_t priority, void** frame) {
+    if (!result || !frame)
+        throw std::invalid_argument("AudioDecoder::ParseResult constructor requires valid arguments");
+    void* framePtr = nullptr;
+    {
+        ErrnoGuard guard;
+        if (!GuestPtr<void*>(frame).CopyIn(framePtr))
+            throw std::invalid_argument("AudioDecoder::ParseResult constructor requires a readable frame");
+        const GuestArena::HostWrite frameWrite(frame, sizeof(*frame));
+        if (!frameWrite.Open() || !GuestWritable_nid_no_patch(frame, sizeof(*frame)))
+            throw std::invalid_argument("AudioDecoder::ParseResult constructor requires a writable frame");
+    }
+    if (!WritableParseResult(result))
+        throw std::invalid_argument("AudioDecoder::ParseResult constructor requires a writable result");
+    const WebRtcAudioDecoderParseResult host{timestamp, priority, framePtr};
+    void* const cleared = nullptr;
+    ErrnoGuard guard;
+    if (!GuestPtr<void*>(frame).CopyOut(cleared) || !GuestPtr<WebRtcAudioDecoderParseResult>(result).CopyOut(host))
+        throw std::invalid_argument("AudioDecoder::ParseResult constructor requires writable objects");
+}
+
 void APS5_VABI _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(WebRtcAudioDecoderParseResult* result, WebRtcAudioDecoderParseResult* other) {
     if (!result)
         throw std::invalid_argument("AudioDecoder::ParseResult move constructor requires a result");

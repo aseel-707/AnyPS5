@@ -43,12 +43,20 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace {
 
@@ -87,9 +95,115 @@ bool IsAny(const WebRtcIpAddress& ip) {
     return false;
 }
 
+std::string FormatDecimal(std::int64_t value) {
+    char buffer[24];
+    const auto [ptr, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    return ec == std::errc() ? std::string(buffer, ptr) : std::string();
+}
+
+std::string FormatHex16(std::uint16_t value) {
+    char buffer[8];
+    const auto [ptr, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value, 16);
+    return ec == std::errc() ? std::string(buffer, ptr) : std::string();
+}
+
+std::string ReadGuestString(const WebRtcGuestString& text, const char* function) {
+    if (text.size == 0)
+        return {};
+    if (text.capacity <= WebRtcGuestStringInlineCapacity) {
+        if (text.size > WebRtcGuestStringInlineCapacity)
+            throw std::invalid_argument(function);
+        return std::string(text.buffer, text.size);
+    }
+    if (!text.pointer || text.size > text.capacity)
+        throw std::invalid_argument(function);
+    std::string out(text.size, '\0');
+    std::size_t offset = 0;
+    while (offset < text.size) {
+        const std::size_t chunk = std::min<std::size_t>(4096, text.size - offset);
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(out.data() + offset, text.pointer + offset, chunk);
+        errno = savedErrno;
+        if (!copied)
+            throw std::invalid_argument(function);
+        offset += chunk;
+    }
+    return out;
+}
+
+std::string SensitiveIp(const WebRtcIpAddress& ip) {
+    if (ip.family == WebRtcAfInet) {
+        std::uint8_t bytes[4];
+        std::memcpy(bytes, &ip.address.ip4, sizeof(bytes));
+        return FormatDecimal(bytes[0]) + "." + FormatDecimal(bytes[1]) + "." + FormatDecimal(bytes[2]) + ".x";
+    }
+    if (ip.family == WebRtcAfInet6) {
+        const std::uint8_t* bytes = ip.address.ip6.bytes;
+        const std::uint16_t g0 = static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[0]) << 8) | bytes[1]);
+        const std::uint16_t g1 = static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[2]) << 8) | bytes[3]);
+        const std::uint16_t g2 = static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[4]) << 8) | bytes[5]);
+        return FormatHex16(g0) + ":" + FormatHex16(g1) + ":" + FormatHex16(g2) + ":x:x:x:x:x";
+    }
+    return {};
+}
+
+void WriteGuestString(WebRtcGuestString* result, std::string_view text, const char* function) {
+    if (!result)
+        throw std::invalid_argument(function);
+    {
+        const int savedErrno = errno;
+        const bool writable = GuestWritable_nid_no_patch(result, sizeof(*result));
+        errno = savedErrno;
+        if (!writable)
+            throw std::invalid_argument(function);
+    }
+    WebRtcGuestString host{};
+    host.reserved = 0;
+    host.size = text.size();
+    if (text.size() <= WebRtcGuestStringInlineCapacity) {
+        if (!text.empty())
+            std::memcpy(host.buffer, text.data(), text.size());
+        host.buffer[text.size()] = '\0';
+        host.capacity = WebRtcGuestStringInlineCapacity;
+    } else {
+        const std::size_t capacity = text.size() | WebRtcGuestStringInlineCapacity;
+        if (capacity > std::numeric_limits<std::size_t>::max() - 1)
+            throw std::bad_alloc();
+        auto* storage = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
+        std::memcpy(storage, text.data(), text.size());
+        storage[text.size()] = '\0';
+        host.pointer = storage;
+        host.capacity = capacity;
+    }
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(result, &host, sizeof(host));
+    errno = savedErrno;
+    if (!written) {
+        if (host.capacity > WebRtcGuestStringInlineCapacity)
+            GuestStringStorage::Deallocate(host.pointer, host.capacity + 1);
+        throw std::invalid_argument(function);
+    }
+}
+
 }
 
 extern "C" {
+
+WebRtcGuestString* APS5_VABI _ZNK3rtc13SocketAddress17ToSensitiveStringB8__sce_v2Ev_nid_postfix(WebRtcGuestString* result, const WebRtcSocketAddress* address) {
+    constexpr const char* function = "SocketAddress::ToSensitiveString requires valid arguments";
+    const WebRtcSocketAddress host = Read(address, function);
+    std::string hostPart;
+    if (!host.literal && host.hostname.size != 0) {
+        hostPart = ReadGuestString(host.hostname, function);
+    } else if (host.ip.family == WebRtcAfInet6) {
+        hostPart = "[" + SensitiveIp(host.ip) + "]";
+    } else {
+        hostPart = SensitiveIp(host.ip);
+    }
+    const std::string output = hostPart + ":" + FormatDecimal(host.port);
+    WriteGuestString(result, output, function);
+    return result;
+}
 
 std::uint16_t APS5_VABI _ZNK3rtc13SocketAddress4portEv_nid_postfix(const WebRtcSocketAddress* address) {
     return Read(address, "SocketAddress::port requires an address").port;

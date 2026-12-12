@@ -172,4 +172,35 @@ void APS5_VABI _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(WebRtcRtcpCompoun
         throw std::invalid_argument(message);
 }
 
+void APS5_VABI _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrINS0_10RtcpPacketENS2_14default_deleteIS4_EEEE_nid_postfix(WebRtcRtcpCompoundPacket* compound, void** packet) {
+    constexpr const char* message = "CompoundPacket::Append requires a valid compound packet and packet";
+    if (!compound || !packet || !GuestWritable_nid_no_patch(compound, sizeof(*compound)) || !GuestWritable_nid_no_patch(packet, sizeof(*packet)))
+        throw std::invalid_argument(message);
+    WebRtcRtcpCompoundPacket host = ReadCompound(compound, message);
+    void* appended = nullptr;
+    if (!GuestPtr<void*>(packet).CopyIn(appended) || !appended)
+        throw std::invalid_argument(message);
+    if (host.appendedEnd == host.appendedCapacity) {
+        const std::size_t count = static_cast<std::size_t>(host.appendedEnd - host.appendedBegin);
+        const std::size_t oldCapacity = static_cast<std::size_t>(host.appendedCapacity - host.appendedBegin);
+        const std::size_t newCapacity = oldCapacity == 0 ? 1 : oldCapacity * 2;
+        auto* newBuffer = static_cast<void**>(WebRtcModuleStorage::Allocate(newCapacity * sizeof(void*)));
+        if (count > 0 && !GuestPtr<void*>(host.appendedBegin).CopyIn(newBuffer, count)) {
+            WebRtcModuleStorage::Free(newBuffer, newCapacity * sizeof(void*));
+            throw std::invalid_argument(message);
+        }
+        if (host.appendedBegin)
+            WebRtcModuleStorage::Free(host.appendedBegin, oldCapacity * sizeof(void*));
+        host.appendedBegin = newBuffer;
+        host.appendedEnd = newBuffer + count;
+        host.appendedCapacity = newBuffer + newCapacity;
+    }
+    if (!GuestPtr<void*>(host.appendedEnd).CopyOut(appended))
+        throw std::invalid_argument(message);
+    ++host.appendedEnd;
+    void* const cleared = nullptr;
+    if (!GuestPtr<WebRtcRtcpCompoundPacket>(compound).CopyOut(host) || !GuestPtr<void*>(packet).CopyOut(cleared))
+        throw std::invalid_argument(message);
+}
+
 }
