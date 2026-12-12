@@ -1,4 +1,5 @@
 #include "prx/libSceNpEulaDialog/include/Api.hpp"
+#include "prx/libSceUserService/UserService.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <atomic>
 #include <cerrno>
@@ -19,8 +20,15 @@ constexpr int kErrNotFinished = static_cast<int>(0x80B80005);
 constexpr int kErrArgNull = static_cast<int>(0x80B8000D);
 constexpr int kErrCheckBusy = static_cast<int>(0x80B80006);
 constexpr int kErrCheckArgument = static_cast<int>(0x8055A800);
+constexpr int kErrNpSignedOut = static_cast<int>(0x80550006);
 constexpr int kResultUserCanceled = 1;
 constexpr int kRaceRounds = 200000;
+
+std::atomic<int> g_checkVersionCallbackCalls{0};
+
+void APS5_VABI TestCheckVersionCallback(std::int32_t, std::int32_t, void*) {
+    g_checkVersionCallbackCalls.fetch_add(1);
+}
 
 template <typename Finish>
 void RequireTerminateWins(Finish finish) {
@@ -68,6 +76,18 @@ int main() {
     Require(sceNpEulaDialogCheckVersion(1, -1, &callbackTarget, nullptr) == kErrCheckArgument);
     Require(sceNpEulaDialogCheckVersion(1, 1, nullptr, nullptr) == kErrCheckArgument);
     Require(sceNpEulaDialogCheckVersion(-1, 0, nullptr, nullptr) == kErrCheckArgument);
+    errno = 71;
+    Require(sceNpEulaDialogCheckVersion(USER_SERVICE_INITIAL_USER_ID, 1, reinterpret_cast<void*>(0x10), nullptr) == kErrCheckArgument);
+    Require(errno == 71);
+    Require(sceNpEulaDialogCheckVersion(USER_SERVICE_INITIAL_USER_ID, 1, reinterpret_cast<void*>(&TestCheckVersionCallback), nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
+    Require(sceNpEulaDialogCheckVersion(USER_SERVICE_USER_ID_INVALID, 1, reinterpret_cast<void*>(&TestCheckVersionCallback), nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+    Require(sceNpEulaDialogCheckVersion(42, 1, reinterpret_cast<void*>(&TestCheckVersionCallback), nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+    Require(sceNpEulaDialogCheckVersion(USER_SERVICE_INITIAL_USER_ID, 1, reinterpret_cast<void*>(&TestCheckVersionCallback), nullptr) == kErrNpSignedOut);
+    Require(sceNpEulaDialogCheckVersion(USER_SERVICE_INITIAL_USER_ID, 2, reinterpret_cast<void*>(&TestCheckVersionCallback), reinterpret_cast<void*>(0x10)) == kErrNpSignedOut);
+    Require(g_checkVersionCallbackCalls.load() == 0);
+    Require(sceUserServiceTerminate() == USER_SERVICE_OK);
+    Require(sceNpEulaDialogCheckVersion(USER_SERVICE_INITIAL_USER_ID, 1, reinterpret_cast<void*>(&TestCheckVersionCallback), nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
     Require(sceNpEulaDialogCheckVersionAbort() == kErrCheckBusy);
     Require(sceNpEulaDialogGetStatus() == kStatusInitialized);
     Require(sceNpEulaDialogUpdateStatus() == kStatusInitialized);
