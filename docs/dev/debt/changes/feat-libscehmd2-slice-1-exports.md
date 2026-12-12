@@ -1,0 +1,6 @@
+# libSceHmd2
+
+## add Functional
+
+- [Reprojection session controls and events](../../../core/libs/prx/libSceHmd2/Export.cpp) (libSceHmd2) - `sceHmd2ReprojectionBeginFrame`, `EnableMirroring`, `DisableMirroring`, `SetMirroringOption`, `DisableVrMode`, `SetRenderConfig`, `SetUserEventStart`, `SetUserEventEnd`, `ClearUserEventStart`, `ClearUserEventEnd`, `SetEventGpuStart` and `SetEventGpuEnd` record host-side session bookkeeping and validate guest inputs (`CopyGuestIn` returning `0x8a720008` on unreadable pointers as a host-safety fallback) without a PS VR2 hardware compositor or kernel event triggering. Closes when: PS VR2 reprojection rendering and event delivery are implemented.
+- [Offline gaze, device config and VR2D queries](../../../core/libs/prx/libSceHmd2/Export.cpp) (libSceHmd2) - `sceHmd2SetFieldOfView` and `sceHmd2SetIpdOffset` record host-side configuration (`CopyGuestIn` returning `0x8a720008` on unreadable FOV pointers); `sceHmd2Gaze*` status, calibration, eye-selection, raw-data and result exports validate guest pointers and handles and report `0x8a720004` (device disconnected) without a PS VR2 headset; `sceHmd2InternalIs*Vr2d` queries report `0` while offline. Closes when: a PS VR2 headset and gaze runtime are connected.
