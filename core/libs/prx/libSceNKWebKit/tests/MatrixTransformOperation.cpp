@@ -241,6 +241,20 @@ void TestMatrix2DBlend() {
         to.get(), reinterpret_cast<const TransformOperation*>(singular.get()), 0.75, false);
     auto* discHiMat = reinterpret_cast<MatrixTransformOperation*>(discHi.get());
     Require(discHiMat->m_a == 3.0 && discHiMat->m_e == 30.0 && discHiMat->m_f == 60.0);
+
+    auto sheared = _ZN7WebCore24MatrixTransformOperation6createEdddddd(0.0, 1.0, -3.0, 4.0, 12.5, -7.25);
+    auto shearedSelf = _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+        sheared.get(), reinterpret_cast<const TransformOperation*>(sheared.get()), 0.5, false);
+    auto* shearedSelfMat = reinterpret_cast<MatrixTransformOperation*>(shearedSelf.get());
+    Require(Near(shearedSelfMat->m_a, 0.0) && Near(shearedSelfMat->m_b, 1.0)
+        && Near(shearedSelfMat->m_c, -3.0) && Near(shearedSelfMat->m_d, 4.0)
+        && Near(shearedSelfMat->m_e, 12.5) && Near(shearedSelfMat->m_f, -7.25));
+
+    auto tinyScale = _ZN7WebCore24MatrixTransformOperation6createEdddddd(1e-13, 0.0, 0.0, 1.0, 0.0, 0.0);
+    auto tinyBlend = _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+        tinyScale.get(), nullptr, 0.25, false);
+    auto* tinyBlendMat = reinterpret_cast<MatrixTransformOperation*>(tinyBlend.get());
+    Require(Near(tinyBlendMat->m_a, 0.75) && Near(tinyBlendMat->m_d, 1.0));
 }
 
 void TestMatrix3DLifecycleAndQueries() {
@@ -372,6 +386,16 @@ void TestMatrix3DBlend() {
         toOp.get(), singOp.get(), 0.75, false);
     Require(MatrixNear(_ZNK7WebCore26Matrix3DTransformOperation6matrixEv(
         static_cast<const Matrix3DTransformOperation*>(discHi.get())), tTo));
+
+    TransformationMatrix tiny3d;
+    tiny3d.m_matrix[0][0] = 1e-13;
+    tiny3d.m_matrix[3][2] = 20.0;
+    auto tiny3dOp = _ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE(tiny3d);
+    auto tiny3dBlend = _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(
+        tiny3dOp.get(), nullptr, 0.25, false);
+    TransformationMatrix tiny3dOut = _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(
+        static_cast<const Matrix3DTransformOperation*>(tiny3dBlend.get()));
+    Require(Near(tiny3dOut.m_matrix[0][0], 0.75) && Near(tiny3dOut.m_matrix[3][2], 5.0));
 }
 
 void TestSretAbiAndVtables() {
@@ -423,9 +447,14 @@ void TestGuestPointerFaults() {
     TextStream stream;
     InitTextStream(stream);
 
+    using Create2DFromPtr = MatrixTransformOperationRef<MatrixTransformOperation> (APS5_VABI*)(const TransformationMatrix*);
+    using Create3DFromPtr = MatrixTransformOperationRef<Matrix3DTransformOperation> (APS5_VABI*)(const TransformationMatrix*);
+    auto create2DFromPtr = reinterpret_cast<Create2DFromPtr>(&_ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE);
+    auto create3DFromPtr = reinterpret_cast<Create3DFromPtr>(&_ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE);
+
     Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationC1Edddddd(nullptr, 1, 0, 0, 1, 0, 0); }));
     Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationC1ERKNS_20TransformationMatrixE(nullptr, id); }));
-    Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE(*static_cast<const TransformationMatrix*>(nullptr)); }));
+    Require(ThrowsFault([&] { static_cast<void>(create2DFromPtr(nullptr)); }));
     Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD1Ev(nullptr); }));
     Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD0Ev(nullptr); }));
     Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation10isIdentityEv(nullptr); }));
@@ -434,7 +463,7 @@ void TestGuestPointerFaults() {
     Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation4dumpERN3WTF10TextStreamE(nullptr, stream); }));
 
     Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(nullptr, id); }));
-    Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE(*static_cast<const TransformationMatrix*>(nullptr)); }));
+    Require(ThrowsFault([&] { static_cast<void>(create3DFromPtr(nullptr)); }));
     Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD1Ev(nullptr); }));
     Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD0Ev(nullptr); }));
     Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(nullptr); }));

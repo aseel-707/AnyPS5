@@ -24,8 +24,33 @@
  * Derived from Source/WebCore/platform/graphics/transforms/MatrixTransformOperation.h@c55364d53f971f63a709976f168d932d558b8909
  * Derived from Source/WebCore/platform/graphics/transforms/MatrixTransformOperation.cpp@c55364d53f971f63a709976f168d932d558b8909
  * Derived from Source/WebCore/platform/graphics/transforms/Matrix3DTransformOperation.h@c55364d53f971f63a709976f168d932d558b8909
- * Derived from Source/WebCore/platform/graphics/transforms/Matrix3DTransformOperation.cpp@c55364d53f971f63a709976f168d932d558b8909
  * Derived from Source/WebCore/platform/graphics/transforms/TransformationMatrix.cpp@c55364d53f971f63a709976f168d932d558b8909
+ */
+/*
+ * Copyright (C) 2016 Apple Inc.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ * Derived from Source/WebCore/platform/graphics/transforms/Matrix3DTransformOperation.cpp@c55364d53f971f63a709976f168d932d558b8909
  */
 
 #include "prx/libSceNKWebKit/include/MatrixTransformOperationExports.hpp"
@@ -62,7 +87,6 @@ static_assert(std::is_trivially_copyable_v<TransformationMatrix>);
 constexpr std::uint8_t kNumberRespectingIntegers = 1u << 1;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kSmallNumber = 1.0e-8;
-constexpr double kDeterminantEpsilon = 1.0e-12;
 
 template<typename T>
 T ReadGuestValue(const T* pointer, const char* function) {
@@ -202,7 +226,7 @@ double Det4x4(const TransformationMatrix& m) {
 
 bool Invert4x4(const TransformationMatrix& m, TransformationMatrix& out) {
     const double det = Det4x4(m);
-    if (!std::isfinite(det) || std::fabs(det) < kDeterminantEpsilon)
+    if (!std::isfinite(det) || det == 0.0)
         return false;
 
     const double a1 = m.m_matrix[0][0], b1 = m.m_matrix[0][1], c1 = m.m_matrix[0][2], d1 = m.m_matrix[0][3];
@@ -229,6 +253,12 @@ bool Invert4x4(const TransformationMatrix& m, TransformationMatrix& out) {
     out.m_matrix[1][3] =  Det3x3(a1, a2, a3, c1, c2, c3, d1, d2, d3) / det;
     out.m_matrix[2][3] = -Det3x3(a1, a2, a3, b1, b2, b3, d1, d2, d3) / det;
     out.m_matrix[3][3] =  Det3x3(a1, a2, a3, b1, b2, b3, c1, c2, c3) / det;
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            if (!std::isfinite(out.m_matrix[i][j]))
+                return false;
+        }
+    }
     return true;
 }
 
@@ -251,7 +281,7 @@ bool Decompose2(const TransformationMatrix& m, Decomposed2& result) {
     double row1y = m.m_matrix[1][1];
 
     const double det = row0x * row1y - row0y * row1x;
-    if (!std::isfinite(det) || std::fabs(det) < kDeterminantEpsilon)
+    if (!std::isfinite(det) || det == 0.0)
         return false;
 
     result.translateX = m.m_matrix[3][0];
@@ -289,13 +319,15 @@ bool Decompose2(const TransformationMatrix& m, Decomposed2& result) {
 }
 
 TransformationMatrix Recompose2(const Decomposed2& d) {
-    TransformationMatrix out = Make2DMatrix(d.m11, d.m12, d.m21, d.m22, d.translateX, d.translateY);
+    TransformationMatrix out = Make2DMatrix(d.m11, d.m12, d.m21, d.m22, 0.0, 0.0);
     const double sn = std::sin(d.angle);
     const double cs = std::cos(d.angle);
     const TransformationMatrix rot = Make2DMatrix(cs, sn, -sn, cs, 0.0, 0.0);
-    out = MultiplyMatrices(out, rot);
+    out = MultiplyMatrices(rot, out);
     const TransformationMatrix scale = Make2DMatrix(d.scaleX, 0.0, 0.0, d.scaleY, 0.0, 0.0);
     out = MultiplyMatrices(out, scale);
+    out.m_matrix[3][0] = d.translateX;
+    out.m_matrix[3][1] = d.translateY;
     return out;
 }
 
@@ -389,7 +421,7 @@ struct Decomposed4 {
 
 bool Decompose4(const TransformationMatrix& input, Decomposed4& result) {
     TransformationMatrix local = input;
-    if (local.m_matrix[3][3] == 0.0)
+    if (local.m_matrix[3][3] == 0.0 || !std::isfinite(local.m_matrix[3][3]))
         return false;
 
     const double w = local.m_matrix[3][3];
@@ -404,7 +436,8 @@ bool Decompose4(const TransformationMatrix& input, Decomposed4& result) {
     perspectiveMatrix.m_matrix[2][3] = 0.0;
     perspectiveMatrix.m_matrix[3][3] = 1.0;
 
-    if (std::fabs(Det4x4(perspectiveMatrix)) < kDeterminantEpsilon)
+    const double perspectiveDet = Det4x4(perspectiveMatrix);
+    if (!std::isfinite(perspectiveDet) || perspectiveDet == 0.0)
         return false;
 
     if (local.m_matrix[0][3] != 0.0 || local.m_matrix[1][3] != 0.0 || local.m_matrix[2][3] != 0.0) {
