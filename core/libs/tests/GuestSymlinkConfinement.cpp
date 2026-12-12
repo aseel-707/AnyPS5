@@ -42,6 +42,28 @@ static void RemoveSymlink(const std::filesystem::path& path) {
 #endif
 }
 
+static bool IsHostSymlink(const std::filesystem::path& path) {
+#ifdef _WIN32
+    WIN32_FIND_DATAW data{};
+    const HANDLE find = FindFirstFileW(path.c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return false;
+    FindClose(find);
+    return (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && data.dwReserved0 == IO_REPARSE_TAG_SYMLINK;
+#else
+    std::error_code error;
+    return std::filesystem::is_symlink(path, error);
+#endif
+}
+
+static bool HostEntryExists(const std::filesystem::path& path) {
+#ifdef _WIN32
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
+    std::error_code error;
+    return std::filesystem::exists(std::filesystem::symlink_status(path, error));
+#endif
+}
+
 static bool CreateHostDirectorySymlink(const std::filesystem::path& target, const std::filesystem::path& link) {
     std::error_code error;
 #ifdef _WIN32
@@ -83,8 +105,8 @@ int main() {
     Require(created == 0);
 
     Require(rename_nid_postfix("/a/b/escape", "/escape") == -1 && Error() == 13);
-    Require(std::filesystem::is_symlink(sandbox / "a" / "b" / "escape"));
-    Require(!std::filesystem::exists(std::filesystem::symlink_status(sandbox / "escape")));
+    Require(IsHostSymlink(sandbox / "a" / "b" / "escape"));
+    Require(!HostEntryExists(sandbox / "escape"));
 
     std::filesystem::path resolved;
     Require(sceKernelOpen("/escape/canary_symlink_rename.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) < 0);
@@ -107,7 +129,7 @@ int main() {
     Require(openat_nid_postfix(rootFd, "../../canary_dotdot.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
     Require(!std::filesystem::exists(work / "canary_dotdot.txt"));
     Require(symlinkat_nid_postfix("x", rootFd, "../../canary_symlinkat") == -1 && Error() == 13);
-    Require(!std::filesystem::exists(std::filesystem::symlink_status(work / "canary_symlinkat")));
+    Require(!HostEntryExists(work / "canary_symlinkat"));
     Require(renameat_nid_postfix(rootFd, "a", rootFd, "../../canary_renameat") == -1 && Error() == 13);
     Require(!std::filesystem::exists(work / "canary_renameat"));
 
@@ -122,6 +144,10 @@ int main() {
     FileStat linkStat{};
     Require(fstatat_nid_postfix(rootFd, "host_escape", &linkStat, GuestAtSymlinkNofollow) == 0);
     Require((linkStat.st_mode & 0170000) == 0120000);
+    Require(lstat_nid_postfix("/host_escape", &linkStat) == 0);
+    Require((linkStat.st_mode & 0170000) == 0120000);
+    char escapeLinkBuf[64]{};
+    Require(readlink_nid_postfix("/host_escape", escapeLinkBuf, sizeof(escapeLinkBuf)) > 0);
     Require(fstatat_nid_postfix(rootFd, "host_escape", &linkStat, 0) == -1 && Error() == 13);
     Require(fstatat_nid_postfix(rootFd, "host_escape/child", &linkStat, GuestAtSymlinkNofollow) == -1 && Error() == 13);
     RemoveSymlink(sandbox / "host_escape");
@@ -141,7 +167,7 @@ int main() {
     Require(std::filesystem::equivalent(sandbox / "eq" / "sub" / "src_link", sandbox / "dst_link"));
     Require(rename_nid_postfix("/eq/sub/src_link", "/dst_link") == -1 && Error() == 13);
     Require(renameat_nid_postfix(rootFd, "eq/sub/src_link", rootFd, "dst_link") == -1 && Error() == 13);
-    Require(std::filesystem::is_symlink(sandbox / "eq" / "sub" / "src_link"));
+    Require(IsHostSymlink(sandbox / "eq" / "sub" / "src_link"));
     RemoveSymlink(sandbox / "eq" / "sub" / "src_link");
     RemoveSymlink(sandbox / "dst_link");
 
@@ -171,6 +197,16 @@ int main() {
     Require(ResolvePathError_nid_no_patch("/savedata0/sub/bad/canary_alias.txt", resolved, false, true) == 13);
     Require(sceKernelOpen("/savedata0/sub/bad/canary_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == static_cast<int>(0x8002000du));
     Require(!std::filesystem::exists(work / "canary_alias.txt"));
+    const auto aliasRoot2 = work / "alias_root2";
+    std::filesystem::create_directories(aliasRoot2);
+    AddPathAlias_nid_no_patch("/savedata1", aliasRoot2.string().c_str());
+    Require(CreateHostDirectorySymlink(aliasRoot, aliasRoot2 / "to_savedata0"));
+    Require(ResolvePathError_nid_no_patch("/savedata1/to_savedata0/inside.txt", resolved, false, true) == 0);
+    Require(CreateHostDirectorySymlink(work, aliasRoot2 / "to_outside"));
+    Require(ResolvePathError_nid_no_patch("/savedata1/to_outside", resolved, false, true) == 13);
+    RemoveSymlink(aliasRoot2 / "to_outside");
+    RemoveSymlink(aliasRoot2 / "to_savedata0");
+    RemovePathAlias_nid_no_patch("/savedata1");
     RemoveSymlink(aliasRoot / "sub" / "bad");
     RemoveSymlink(aliasRoot / "sub" / "ok");
     RemovePathAlias_nid_no_patch("/savedata0");

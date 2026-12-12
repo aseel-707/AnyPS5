@@ -655,7 +655,7 @@ std::int64_t APS5_VABI readlink_nid_postfix(const char* path, char* buffer, std:
     std::string copy;
     if (const int error = CopyPath(path, copy)) return Fail(error);
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native)) return Fail(error);
+    if (const int error = ResolvePathNoFollowError_nid_no_patch(path, native)) return Fail(error);
     return ReadNativeLink(native, buffer, size);
 }
 
@@ -666,7 +666,7 @@ std::int64_t APS5_VABI readlinkat_nid_postfix(int fd, const char* path, char* bu
     if (HasWindowsRootPrefix_nid_no_patch(copy)) return Fail(GuestEinval);
     if (fd == GuestAtFdcwd || copy[0] == '/') return readlink_nid_postfix(copy.c_str(), buffer, size);
     std::filesystem::path native;
-    if (const int error = ResolveDirectoryPathError_nid_no_patch(fd, copy.c_str(), native)) return Fail(error);
+    if (const int error = ResolveDirectoryPathNoFollowError_nid_no_patch(fd, copy.c_str(), native)) return Fail(error);
     return ReadNativeLink(native, buffer, size);
 }
 
