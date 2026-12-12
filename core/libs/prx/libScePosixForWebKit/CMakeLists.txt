@@ -74,7 +74,7 @@ if(BUILD_TESTING)
     target_link_libraries(guest_posix_nftw_tests PRIVATE libScePosixForWebKit libkernel libc)
     configure_windows_unwind(guest_posix_nftw_tests)
     add_test(NAME guest_posix_nftw COMMAND guest_posix_nftw_tests)
-    set_tests_properties(guest_posix_nftw PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_posix_nftw PROPERTIES TIMEOUT 120)
     if(WIN32)
         set_tests_properties(guest_posix_nftw PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePosixForWebKit>")

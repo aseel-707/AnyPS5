@@ -158,8 +158,60 @@ void TestMsetnameSchedAndMmapNp() {
     *__error_nid_postfix() = 0;
     Require(mmap_np(nullptr, 16384, 3, (5 << 24) | 0x1002, -1, 0, nullptr) == reinterpret_cast<void*>(-1));
     Require(*__error_nid_postfix() == Einval);
-    Require(Throws<std::runtime_error>([] { mmap_np(nullptr, 16384, 3, 0x1002, -1, 0, nullptr); }));
     Require(mmap_np(nullptr, 16384, 3, 1, -1, 0, nullptr) == reinterpret_cast<void*>(-1));
+
+    void* anon = mmap_np(nullptr, 16384, 3, 0x1002, -1, 0, nullptr);
+    Require(anon != reinterpret_cast<void*>(-1) && anon != nullptr);
+    *static_cast<std::uint32_t*>(anon) = 0x12345678u;
+    Require(*static_cast<std::uint32_t*>(anon) == 0x12345678u);
+    Require(sceKernelVirtualQuery(anon, 0, &query, sizeof(query)) == 0);
+    Require(std::strcmp(query.name, "SceNKUnknown") == 0);
+    Require(munmap_nid_postfix(anon, 16384) == 0);
+
+    void* named = mmap_np(nullptr, 4096, 3, 0x1002, -1, 0, "CustomArea");
+    Require(named != reinterpret_cast<void*>(-1) && named != nullptr);
+    Require(sceKernelVirtualQuery(named, 0, &query, sizeof(query)) == 0);
+    Require(std::strcmp(query.name, "SceNKCustomArea") == 0);
+    Require(munmap_nid_postfix(named, 16384) == 0);
+
+    const int fastMallocTag = static_cast<int>(1u ^ 0xdb609b7au);
+    void* tagged = mmap_np(nullptr, 16384, 3, 0x1002, fastMallocTag, 0, nullptr);
+    Require(tagged != reinterpret_cast<void*>(-1) && tagged != nullptr);
+    Require(sceKernelVirtualQuery(tagged, 0, &query, sizeof(query)) == 0);
+    Require(std::strcmp(query.name, "SceNKFastMalloc") == 0);
+    Require(munmap_nid_postfix(tagged, 16384) == 0);
+
+    const int invalidTag = static_cast<int>(99u ^ 0xdb609b7au);
+    void* badTag = mmap_np(nullptr, 16384, 3, 0x1002, invalidTag, 0, nullptr);
+    Require(badTag != reinterpret_cast<void*>(-1) && badTag != nullptr);
+    Require(sceKernelVirtualQuery(badTag, 0, &query, sizeof(query)) == 0);
+    Require(std::strcmp(query.name, "SceNKInvalidVMTag") == 0);
+    Require(munmap_nid_postfix(badTag, 16384) == 0);
+
+    void* namedWithTag = mmap_np(nullptr, 16384, 3, 0x1002, fastMallocTag, 0, "SceNKExplicit");
+    Require(namedWithTag != reinterpret_cast<void*>(-1) && namedWithTag != nullptr);
+    Require(sceKernelVirtualQuery(namedWithTag, 0, &query, sizeof(query)) == 0);
+    Require(std::strcmp(query.name, "SceNKExplicit") == 0);
+    Require(munmap_nid_postfix(namedWithTag, 16384) == 0);
+
+    void* aligned = mmap_np(nullptr, 16384, 3, (16 << 24) | 0x1002, -1, 0, "Aligned");
+    Require(aligned != reinterpret_cast<void*>(-1) && aligned != nullptr);
+    Require((reinterpret_cast<std::uintptr_t>(aligned) & ((1u << 16) - 1u)) == 0);
+    void* remapped = mmap_np(aligned, 16384, 3, 0x1012, -1, 0, "Fixed");
+    Require(remapped == aligned);
+    Require(sceKernelVirtualQuery(remapped, 0, &query, sizeof(query)) == 0);
+    Require(std::strcmp(query.name, "SceNKFixed") == 0);
+    Require(munmap_nid_postfix(remapped, 16384) == 0);
+
+    *__error_nid_postfix() = 0;
+    Require(mmap_np(nullptr, 16384, 3, (60 << 24) | 0x1002, -1, 0, nullptr) == reinterpret_cast<void*>(-1));
+    Require(*__error_nid_postfix() == 12);
+
+    errno = 73;
+    Require(Throws<std::invalid_argument>([] {
+        mmap_np(nullptr, 16384, 3, 0x1002, -1, 0, reinterpret_cast<const char*>(std::uintptr_t{0x10}));
+    }));
+    Require(errno == 73);
 }
 
 void TestMmapNpEnomem(const std::string& path) {
