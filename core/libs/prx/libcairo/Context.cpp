@@ -436,4 +436,57 @@ void APS5_VABI cairo_pop_group_to_source(CairoContext* context) {
     aps5_cairo_pop_group_to_source(Backend(context));
 }
 
+CairoContext* CairoCreate_nid_no_patch(CairoSurface* target) {
+    return Guest(aps5_cairo_create(reinterpret_cast<cairo_surface_t*>(target)));
+}
+
+void CairoDestroy_nid_no_patch(CairoContext* context) {
+    aps5_cairo_destroy(Backend(context));
+}
+
+void CairoRectangle_nid_no_patch(CairoContext* context, double x, double y, double width, double height) {
+    aps5_cairo_rectangle(Backend(context), x, y, width, height);
+}
+
+void CairoNewPath_nid_no_patch(CairoContext* context) {
+    aps5_cairo_new_path(Backend(context));
+}
+
+void CairoMoveTo_nid_no_patch(CairoContext* context, double x, double y) {
+    aps5_cairo_move_to(Backend(context), x, y);
+}
+
+void CairoLineTo_nid_no_patch(CairoContext* context, double x, double y) {
+    aps5_cairo_line_to(Backend(context), x, y);
+}
+
+void CairoCurveTo_nid_no_patch(CairoContext* context, double x1, double y1,
+                               double x2, double y2, double x3, double y3) {
+    aps5_cairo_curve_to(Backend(context), x1, y1, x2, y2, x3, y3);
+}
+
+void CairoClosePath_nid_no_patch(CairoContext* context) {
+    aps5_cairo_close_path(Backend(context));
+}
+
+void CairoGetCurrentPoint_nid_no_patch(CairoContext* context, double* x, double* y) {
+    aps5_cairo_get_current_point(Backend(context), x, y);
+}
+
+CairoPath* CairoCopyPath_nid_no_patch(CairoContext* context) {
+    return reinterpret_cast<CairoPath*>(aps5_cairo_copy_path(Backend(context)));
+}
+
+void CairoPathExtents_nid_no_patch(CairoContext* context, double* x1, double* y1, double* x2, double* y2) {
+    aps5_cairo_path_extents(Backend(context), x1, y1, x2, y2);
+}
+
+void CairoAppendPath_nid_no_patch(CairoContext* context, const CairoPath* path) {
+    aps5_cairo_append_path(Backend(context), reinterpret_cast<const cairo_path_t*>(path));
+}
+
+void CairoPathDestroy_nid_no_patch(CairoPath* path) {
+    aps5_cairo_path_destroy(reinterpret_cast<cairo_path_t*>(path));
+}
+
 }

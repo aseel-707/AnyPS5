@@ -38,6 +38,10 @@ CairoSurface* APS5_VABI cairo_image_surface_create(int format, int width, int he
     return Guest(aps5_cairo_image_surface_create(static_cast<cairo_format_t>(format), width, height));
 }
 
+CairoSurface* CairoImageSurfaceCreate_nid_no_patch(int format, int width, int height) {
+    return Guest(aps5_cairo_image_surface_create(static_cast<cairo_format_t>(format), width, height));
+}
+
 CairoSurface* APS5_VABI cairo_image_surface_create_for_data(unsigned char* data, int format,
                                                             int width, int height, int stride) {
     return Guest(aps5_cairo_image_surface_create_for_data(data, static_cast<cairo_format_t>(format),
