@@ -330,6 +330,18 @@ if(BUILD_TESTING)
         set_tests_properties(guest_metadata_reader_writer PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMetadataReaderWriter>")
     endif()
+
+    if(TARGET libSceAddressSanitizer)
+        add_test_executable(guest_address_sanitizer_slice4_tests tests/GuestAddressSanitizerSlice4.cpp)
+        target_include_directories(guest_address_sanitizer_slice4_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(guest_address_sanitizer_slice4_tests PRIVATE libSceAddressSanitizer libc)
+        configure_windows_unwind(guest_address_sanitizer_slice4_tests)
+        add_test(NAME guest_address_sanitizer_slice4 COMMAND guest_address_sanitizer_slice4_tests)
+        if(WIN32)
+            set_tests_properties(guest_address_sanitizer_slice4 PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAddressSanitizer>")
+        endif()
+    endif()
 endif()
 
 include(prx/libSceFreeType/PostScriptInfo.cmake)

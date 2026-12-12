@@ -1,4 +1,5 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
+#include "prx/libSceAddressSanitizer/FakeStackInternal.hpp"
 #include <cstdint>
 #include <cstddef>
 #include "SceTypes.hpp"
@@ -6,9 +7,8 @@
 
 extern "C" {
 
-int APS5_VABI __asan_addr_is_in_fake_stack() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_addr_is_in_fake_stack(void* fake_stack, void* addr, void** beg, void** end) {
+    return AsanFakeStack::AddrIsInFakeStack(fake_stack, addr, beg, end, __func__);
 }
 
 int APS5_VABI __asan_address_is_poisoned() {
@@ -61,9 +61,8 @@ int APS5_VABI __asan_describe_address() {
     return 0;
 }
 
-int APS5_VABI __asan_destroy_fake_stack() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_destroy_fake_stack() {
+    AsanFakeStack::DestroyCurrentFakeStack();
 }
 
 int APS5_VABI __asan_exp_load1() {
@@ -196,9 +195,8 @@ int APS5_VABI __asan_get_alloc_stack() {
     return 0;
 }
 
-int APS5_VABI __asan_get_current_fake_stack() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_get_current_fake_stack() {
+    return AsanFakeStack::GetCurrentFakeStack();
 }
 
 int APS5_VABI __asan_get_free_stack() {
@@ -751,169 +749,136 @@ int APS5_VABI __asan_set_shadow_f8() {
     return 0;
 }
 
-int APS5_VABI __asan_stack_free_0() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_0(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(0, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_1(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(1, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_10() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_10(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(10, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_2(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(2, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_3() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_3(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(3, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_4(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(4, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_5(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(5, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_6() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_6(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(6, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_7() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_7(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(7, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_8(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(8, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_9() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_9(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(9, ptr, size);
 }
 
-int APS5_VABI __asan_stack_malloc_0() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_0(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(0, size);
 }
 
-int APS5_VABI __asan_stack_malloc_1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_1(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(1, size);
 }
 
-int APS5_VABI __asan_stack_malloc_10() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_10(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(10, size);
 }
 
-int APS5_VABI __asan_stack_malloc_2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_2(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(2, size);
 }
 
-int APS5_VABI __asan_stack_malloc_3() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_3(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(3, size);
 }
 
-int APS5_VABI __asan_stack_malloc_4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_4(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(4, size);
 }
 
-int APS5_VABI __asan_stack_malloc_5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_5(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(5, size);
 }
 
-int APS5_VABI __asan_stack_malloc_6() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_6(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(6, size);
 }
 
-int APS5_VABI __asan_stack_malloc_7() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_7(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(7, size);
 }
 
-int APS5_VABI __asan_stack_malloc_8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_8(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(8, size);
 }
 
-int APS5_VABI __asan_stack_malloc_9() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_9(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(9, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_0() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_0(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(0, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_1(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(1, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_10() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_10(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(10, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_2(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(2, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_3() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_3(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(3, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_4(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(4, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_5(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(5, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_6() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_6(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(6, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_7() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_7(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(7, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_8(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(8, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_9() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_9(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(9, size);
 }
 
 int APS5_VABI __asan_store1() {
