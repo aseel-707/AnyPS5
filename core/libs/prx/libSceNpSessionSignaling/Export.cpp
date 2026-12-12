@@ -88,11 +88,8 @@ static int OpenManualUdpContext(const void* param) {
     std::uint64_t accountId = 0;
     int status = sceNpManagerIntGetNpId(userId, &npId);
     if (status >= 0) status = sceNpManagerIntGetAccountId(userId, &accountId);
-    if (status < 0) {
-        ReleaseSlot(g_contexts[slot], slot);
-        return status;
-    }
-    NotImplemented_nid_no_patch("sceNpSessionSignalingManualUdp registration with the signaling core");
+    ReleaseSlot(g_contexts[slot], slot);
+    return status < 0 ? status : SCE_NP_SESSION_SIGNALING_ERROR_UNAVAILABLE;
 }
 
 static SessionSignalingContext* FindContext(std::uint32_t contextId) {
