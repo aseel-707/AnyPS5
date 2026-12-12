@@ -6,6 +6,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_LCD_FILTER_H
 #include FT_MODULE_H
 #include <freetype/internal/ftobjs.h>
 
@@ -718,6 +719,47 @@ int main() {
     REQUIRE(renderFace->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_LCD_V && renderFace->glyph->bitmap.rows > 0);
     REQUIRE(FT_Done_Face_nid_postfix(renderFace) == 0);
     REQUIRE(FT_Done_FreeType_nid_postfix(renderLib) == 0);
+
+#ifndef FT_CONFIG_OPTION_SUBPIXEL_RENDERING
+    {
+        GuestLibrary* lcdLib = nullptr;
+        REQUIRE(FT_Init_FreeType_nid_postfix(&lcdLib) == 0);
+        REQUIRE(lcdLib != nullptr && lcdLib->host != nullptr);
+        FT_Vector bgr[3] = {{21, 0}, {0, 0}, {-21, 0}};
+        REQUIRE(FT_Library_SetLcdGeometry(lcdLib->host, bgr) == 0);
+        REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix(lcdLib) == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[0].x == 21 && lcdLib->host->lcd_geometry[0].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[1].x == 0 && lcdLib->host->lcd_geometry[1].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[2].x == -21 && lcdLib->host->lcd_geometry[2].y == 0);
+        REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix(lcdLib) == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[0].x == 21 && lcdLib->host->lcd_geometry[0].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[1].x == 0 && lcdLib->host->lcd_geometry[1].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[2].x == -21 && lcdLib->host->lcd_geometry[2].y == 0);
+        REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_postfix(lcdLib) == 0);
+        REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_postfix(lcdLib) == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[0].x == 21 && lcdLib->host->lcd_geometry[0].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[1].x == 0 && lcdLib->host->lcd_geometry[1].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[2].x == -21 && lcdLib->host->lcd_geometry[2].y == 0);
+        REQUIRE(FT_Done_FreeType_nid_postfix(lcdLib) == 0);
+
+        FT_Library freshNative = nullptr;
+        REQUIRE(FT_New_Library(native->memory, &freshNative) == 0);
+        REQUIRE(freshNative != nullptr);
+        GuestLibrary freshLib{};
+        freshLib.host = freshNative;
+        REQUIRE(freshNative->lcd_geometry[0].x == 0 && freshNative->lcd_geometry[2].x == 0);
+        REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix(&freshLib) == 0);
+        REQUIRE(freshNative->lcd_geometry[0].x == -21 && freshNative->lcd_geometry[0].y == 0);
+        REQUIRE(freshNative->lcd_geometry[1].x == 0 && freshNative->lcd_geometry[1].y == 0);
+        REQUIRE(freshNative->lcd_geometry[2].x == 21 && freshNative->lcd_geometry[2].y == 0);
+        REQUIRE(FT_Library_SetLcdGeometry(freshNative, bgr) == 0);
+        REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix(&freshLib) == 0);
+        REQUIRE(freshNative->lcd_geometry[0].x == 21 && freshNative->lcd_geometry[0].y == 0);
+        REQUIRE(freshNative->lcd_geometry[1].x == 0 && freshNative->lcd_geometry[1].y == 0);
+        REQUIRE(freshNative->lcd_geometry[2].x == -21 && freshNative->lcd_geometry[2].y == 0);
+        REQUIRE(FT_Done_Library(freshNative) == 0);
+    }
+#endif
 
     GuestMemoryRec* allocatedMemory = FT_New_Memory_nid_postfix();
     REQUIRE(allocatedMemory != nullptr && allocatedMemory->alloc != nullptr && allocatedMemory->free != nullptr);

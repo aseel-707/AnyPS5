@@ -192,10 +192,46 @@ const FT_Renderer_Class& Raster5RendererClass() {
     return value;
 }
 
+FT_Error InitSmoothLcdModule(FT_Module module) {
+    auto* renderer = reinterpret_cast<FT_Renderer>(module);
+    FT_Library library = renderer->root.library;
+    const bool hasSmooth = FT_Get_Module(library, "smooth") != nullptr ||
+                           FT_Get_Module(library, "smooth-lcd") != nullptr ||
+                           FT_Get_Module(library, "smooth-lcdv") != nullptr;
+#ifdef FT_CONFIG_OPTION_SUBPIXEL_RENDERING
+    if (hasSmooth) {
+        FT_LcdFiveTapFilter saved{};
+        std::memcpy(saved, library->lcd_weights, sizeof(saved));
+        const FT_Error error = ft_smooth_renderer_class.root.module_init(module);
+        std::memcpy(library->lcd_weights, saved, sizeof(saved));
+        return error;
+    }
+#else
+    const bool hasCustomGeometry =
+        library->lcd_geometry[0].x != 0 || library->lcd_geometry[0].y != 0 ||
+        library->lcd_geometry[1].x != 0 || library->lcd_geometry[1].y != 0 ||
+        library->lcd_geometry[2].x != 0 || library->lcd_geometry[2].y != 0;
+    if (hasSmooth || hasCustomGeometry) {
+        const FT_Vector saved[3] = {
+            library->lcd_geometry[0],
+            library->lcd_geometry[1],
+            library->lcd_geometry[2],
+        };
+        const FT_Error error = ft_smooth_renderer_class.root.module_init(module);
+        library->lcd_geometry[0] = saved[0];
+        library->lcd_geometry[1] = saved[1];
+        library->lcd_geometry[2] = saved[2];
+        return error;
+    }
+#endif
+    return ft_smooth_renderer_class.root.module_init(module);
+}
+
 const FT_Renderer_Class& SmoothLcdRendererClass() {
     static const FT_Renderer_Class value = [] {
         FT_Renderer_Class copy = ft_smooth_renderer_class;
         copy.root.module_name = "smooth-lcd";
+        copy.root.module_init = InitSmoothLcdModule;
         copy.render_glyph = RenderSmoothLcd;
         return copy;
     }();
@@ -206,6 +242,7 @@ const FT_Renderer_Class& SmoothLcdvRendererClass() {
     static const FT_Renderer_Class value = [] {
         FT_Renderer_Class copy = ft_smooth_renderer_class;
         copy.root.module_name = "smooth-lcdv";
+        copy.root.module_init = InitSmoothLcdModule;
         copy.render_glyph = RenderSmoothLcdv;
         return copy;
     }();
