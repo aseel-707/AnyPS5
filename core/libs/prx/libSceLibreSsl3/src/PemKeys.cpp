@@ -223,11 +223,11 @@ void PutPemError(int reason) {
 }
 
 [[noreturn]] void EncryptedPrivateKeyUnsupported() {
-    NotImplemented_nid_no_patch(__func__);
+    throw std::runtime_error("PEM encrypted private keys are unsupported");
 }
 
 [[noreturn]] void OldPrivateKeyDecodeUnsupported() {
-    NotImplemented_nid_no_patch(__func__);
+    throw std::runtime_error("PEM old private key format is unsupported");
 }
 
 void ClearBytes(void* data, std::size_t length) {

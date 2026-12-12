@@ -467,7 +467,18 @@ int APS5_VABI EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(LibreSsl3EvpPke
         return 0;
     }
     if (toCopy.type == NoneType || toCopy.type == RsaType || toCopy.type == Rsa2Type || toCopy.type == RsaPssType) return 0;
-    if (toCopy.type != EcType) NotImplemented_nid_no_patch("EVP_PKEY_copy_parameters for non-EC key types");
+    if (toCopy.type != EcType) {
+        if (fromCopy.method) {
+            const auto* method = static_cast<const LibreSsl3PkeyAsn1Method*>(fromCopy.method);
+            void* const parameterCopy = IsNativePkeyMethod_nid_no_patch(method)
+                ? method->parameterCopy
+                : ReadGuestValue(method, __func__, "unreadable source key method").parameterCopy;
+            if (parameterCopy) {
+                return reinterpret_cast<int (APS5_VABI*)(LibreSsl3EvpPkey*, const LibreSsl3EvpPkey*)>(parameterCopy)(to, from);
+            }
+        }
+        return 0;
+    }
     const auto* sourceKey = static_cast<const EcKey*>(fromCopy.key);
     auto* destinationKey = static_cast<EcKey*>(toCopy.key);
     if (!sourceKey) {

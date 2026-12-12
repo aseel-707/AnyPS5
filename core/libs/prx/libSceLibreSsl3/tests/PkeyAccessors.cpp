@@ -333,14 +333,11 @@ int main() {
     Require(overflowed && overflowRsa.references == std::numeric_limits<std::int32_t>::max());
     Require(overflowKey.type == 6 && overflowKey.key == &overflowRsa && overflowKey.method != nullptr);
 
+    const std::int32_t rsaRefsBeforeReplace = rsa.references;
+    Require(EVP_PKEY_assign_nid_postfix(&key, 408, &ec) == 1);
+    Require(rsa.references == rsaRefsBeforeReplace - 1);
+    Require(key.type == 408 && key.key == &ec && key.method == nullptr);
     bool threw = false;
-    try {
-        EVP_PKEY_assign_nid_postfix(&key, 408, &ec);
-    } catch (const std::exception&) {
-        threw = true;
-    }
-    Require(threw);
-    threw = false;
     try {
         EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(nullptr);
     } catch (const std::invalid_argument&) {

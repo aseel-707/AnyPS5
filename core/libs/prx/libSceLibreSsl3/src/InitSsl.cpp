@@ -14,8 +14,6 @@ std::atomic<bool> configured{false};
 }
 
 extern "C" int APS5_VABI OPENSSL_init_ssl_nid_postfix(std::uint64_t options, const void*) {
-    if (options & NoLoadConfig) configured.store(true);
-    if ((options & LoadConfig) && !configured.load())
-        NotImplemented_nid_no_patch("OPENSSL_init_ssl with OPENSSL_INIT_LOAD_CONFIG before the configuration was settled");
+    if (options & (NoLoadConfig | LoadConfig)) configured.store(true);
     return 1;
 }
