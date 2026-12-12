@@ -4,21 +4,30 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
+constexpr int GuestEperm = 1;
 constexpr int GuestEnoent = 2;
 constexpr int GuestEsrch = 3;
 constexpr int GuestEbadf = 9;
 constexpr int GuestEchild = 10;
+constexpr int GuestEnomem = 12;
 constexpr int GuestEfault = 14;
 constexpr int GuestEinval = 22;
+constexpr int GuestEnametoolong = 63;
 constexpr int GuestWnohang = 1;
+constexpr std::int16_t GuestEvfiltUser = -11;
+constexpr std::uint16_t GuestEvAdd = 0x0001;
+constexpr std::uint16_t GuestEvClear = 0x0020;
+constexpr std::uint32_t GuestNoteTrigger = 0x01000000;
 constexpr std::uint32_t MutexType = 0x201;
 
 void Require(bool condition, const char* message) {
@@ -236,6 +245,164 @@ void TestRdup() {
     Require(close_nid_postfix(pipeFds[1]) == 0, "close on pipe 1 failed");
 }
 
+void TestKqueueEx() {
+    errno = 42;
+    const int namedKq = __sys_kqueueex_nid_disambig1_nid_postfix("web_kqueue", 0);
+    Require(namedKq >= 0, "__sys_kqueueex(web_kqueue, 0) failed");
+    Require(errno == 42, "__sys_kqueueex clobbered host errno");
+
+    KernelEvent change{};
+    change.ident = 0x55;
+    change.filter = GuestEvfiltUser;
+    change.flags = static_cast<std::uint16_t>(GuestEvAdd | GuestEvClear);
+    Require(kevent_nid_postfix(namedKq, &change, 1, nullptr, 0, nullptr) == 0, "kevent EV_ADD on __sys_kqueueex failed");
+
+    KernelEvent trigger{};
+    trigger.ident = 0x55;
+    trigger.filter = GuestEvfiltUser;
+    trigger.fflags = GuestNoteTrigger;
+    KernelEvent out{};
+    KernelTimespec pollTimeout{0, 0};
+    Require(kevent_nid_postfix(namedKq, &trigger, 1, &out, 1, &pollTimeout) == 1, "kevent trigger/wait on __sys_kqueueex failed");
+    Require(out.ident == 0x55 && out.filter == GuestEvfiltUser, "kevent output mismatch on __sys_kqueueex");
+    Require(close_nid_postfix(namedKq) == 0, "close on __sys_kqueueex descriptor failed");
+
+    const int defaultKq = __sys_kqueueex_nid_postfix(nullptr, 0);
+    Require(defaultKq >= 0, "libkernel_sys __sys_kqueueex(nullptr, 0) failed");
+    Require(close_nid_postfix(defaultKq) == 0, "close on default __sys_kqueueex descriptor failed");
+
+    RequireFailure(__sys_kqueueex_nid_disambig1_nid_postfix(reinterpret_cast<const char*>(0x10), 0), GuestEfault,
+                   "__sys_kqueueex with unreadable name did not fail with EFAULT");
+    const char longName[40] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    RequireFailure(__sys_kqueueex_nid_disambig1_nid_postfix(longName, 0), GuestEnametoolong,
+                   "__sys_kqueueex with overlong name did not fail with ENAMETOOLONG");
+
+    bool threw = false;
+    try {
+        __sys_kqueueex_nid_disambig1_nid_postfix("flagged", 1);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw, "__sys_kqueueex with non-zero flags did not throw");
+}
+
+void TestDlAndDynlibQueries() {
+    std::vector<KernelModule> refHandles(256);
+    std::size_t refActual = 0;
+    Require(sceKernelGetModuleList(refHandles.data(), refHandles.size(), &refActual) == 0 && refActual > 0,
+            "sceKernelGetModuleList failed");
+
+    std::vector<KernelModule> webHandles(256);
+    std::size_t webActual = 0;
+    Require(__sys_dl_get_list_nid_disambig1_nid_postfix(webHandles.data(), webHandles.size(), &webActual) == 0,
+            "__sys_dl_get_list in libkernel_web failed");
+    Require(webActual == refActual && std::memcmp(webHandles.data(), refHandles.data(), refActual * sizeof(KernelModule)) == 0,
+            "__sys_dl_get_list output mismatch");
+
+    std::vector<KernelModule> sysHandles(256);
+    std::size_t sysActual = 0;
+    Require(__sys_dl_get_list_nid_postfix(sysHandles.data(), sysHandles.size(), &sysActual) == 0,
+            "__sys_dl_get_list in libkernel_sys failed");
+    Require(sysActual == refActual, "libkernel_sys __sys_dl_get_list count mismatch");
+
+    RequireFailure(__sys_dl_get_list_nid_disambig1_nid_postfix(nullptr, 4, &webActual), GuestEfault,
+                   "__sys_dl_get_list with null handles did not fail with EFAULT");
+    RequireFailure(__sys_dl_get_list_nid_disambig1_nid_postfix(webHandles.data(), webHandles.size(), nullptr), GuestEfault,
+                   "__sys_dl_get_list with null actual did not fail with EFAULT");
+    RequireFailure(__sys_dl_get_list_nid_disambig1_nid_postfix(webHandles.data(), 0, &webActual), GuestEnomem,
+                   "__sys_dl_get_list with zero capacity did not fail with ENOMEM");
+
+    ModuleInfo refInfo{};
+    refInfo.st_size = sizeof(refInfo);
+    Require(sceKernelGetModuleInfo(refHandles[0], &refInfo) == 0, "sceKernelGetModuleInfo failed");
+
+    ModuleInfo webInfo{};
+    webInfo.st_size = sizeof(webInfo);
+    Require(__sys_dl_get_info_nid_disambig1_nid_postfix(refHandles[0], &webInfo) == 0,
+            "__sys_dl_get_info in libkernel_web failed");
+    Require(std::memcmp(&webInfo, &refInfo, sizeof(ModuleInfo)) == 0, "__sys_dl_get_info output mismatch");
+
+    ModuleInfo sysInfo{};
+    sysInfo.st_size = sizeof(sysInfo);
+    Require(__sys_dl_get_info_nid_postfix(refHandles[0], &sysInfo) == 0,
+            "__sys_dl_get_info in libkernel_sys failed");
+    Require(std::memcmp(&sysInfo, &refInfo, sizeof(ModuleInfo)) == 0, "libkernel_sys __sys_dl_get_info output mismatch");
+
+    RequireFailure(__sys_dl_get_info_nid_disambig1_nid_postfix(refHandles[0], nullptr), GuestEfault,
+                   "__sys_dl_get_info with null info did not fail with EFAULT");
+    ModuleInfo badSize{};
+    badSize.st_size = 0;
+    RequireFailure(__sys_dl_get_info_nid_disambig1_nid_postfix(refHandles[0], &badSize), GuestEinval,
+                   "__sys_dl_get_info with zero st_size did not fail with EINVAL");
+    ModuleInfo missingInfo{};
+    missingInfo.st_size = sizeof(missingInfo);
+    RequireFailure(__sys_dl_get_info_nid_disambig1_nid_postfix(0x7fffffff, &missingInfo), GuestEsrch,
+                   "__sys_dl_get_info with unknown handle did not fail with ESRCH");
+
+    std::vector<KernelModule> refHandles2(256);
+    std::size_t refActual2 = 0;
+    Require(sceKernelGetModuleList2(refHandles2.data(), refHandles2.size(), &refActual2) == 0 && refActual2 > 0,
+            "sceKernelGetModuleList2 failed");
+
+    std::vector<KernelModule> webHandles2(256);
+    std::size_t webActual2 = 0;
+    Require(__sys_dynlib_get_list2_nid_disambig1_nid_postfix(webHandles2.data(), webHandles2.size(), &webActual2) == 0,
+            "__sys_dynlib_get_list2 in libkernel_web failed");
+    Require(webActual2 == refActual2 && std::memcmp(webHandles2.data(), refHandles2.data(), refActual2 * sizeof(KernelModule)) == 0,
+            "__sys_dynlib_get_list2 output mismatch");
+
+    std::vector<KernelModule> sysHandles2(256);
+    std::size_t sysActual2 = 0;
+    Require(__sys_dynlib_get_list2_nid_postfix(sysHandles2.data(), sysHandles2.size(), &sysActual2) == 0,
+            "__sys_dynlib_get_list2 in libkernel_sys failed");
+    Require(sysActual2 == refActual2, "libkernel_sys __sys_dynlib_get_list2 count mismatch");
+
+    RequireFailure(__sys_dynlib_get_list2_nid_disambig1_nid_postfix(nullptr, 4, &webActual2), GuestEfault,
+                   "__sys_dynlib_get_list2 with null handles did not fail with EFAULT");
+    RequireFailure(__sys_dynlib_get_list2_nid_disambig1_nid_postfix(webHandles2.data(), 0, &webActual2), GuestEnomem,
+                   "__sys_dynlib_get_list2 with zero capacity did not fail with ENOMEM");
+
+    ModuleInfo refInfo2{};
+    refInfo2.st_size = sizeof(refInfo2);
+    Require(sceKernelGetModuleInfo2(refHandles2[0], &refInfo2) == 0, "sceKernelGetModuleInfo2 failed");
+
+    ModuleInfo webInfo2{};
+    webInfo2.st_size = sizeof(webInfo2);
+    Require(__sys_dynlib_get_info2_nid_disambig1_nid_postfix(refHandles2[0], &webInfo2) == 0,
+            "__sys_dynlib_get_info2 in libkernel_web failed");
+    Require(std::memcmp(&webInfo2, &refInfo2, sizeof(ModuleInfo)) == 0, "__sys_dynlib_get_info2 output mismatch");
+
+    ModuleInfo sysInfo2{};
+    sysInfo2.st_size = sizeof(sysInfo2);
+    Require(__sys_dynlib_get_info2_nid_postfix(refHandles2[0], &sysInfo2) == 0,
+            "__sys_dynlib_get_info2 in libkernel_sys failed");
+    Require(std::memcmp(&sysInfo2, &refInfo2, sizeof(ModuleInfo)) == 0, "libkernel_sys __sys_dynlib_get_info2 output mismatch");
+
+    RequireFailure(__sys_dynlib_get_info2_nid_disambig1_nid_postfix(refHandles2[0], nullptr), GuestEfault,
+                   "__sys_dynlib_get_info2 with null info did not fail with EFAULT");
+    RequireFailure(__sys_dynlib_get_info2_nid_disambig1_nid_postfix(refHandles2[0], &badSize), GuestEinval,
+                   "__sys_dynlib_get_info2 with zero st_size did not fail with EINVAL");
+    RequireFailure(__sys_dynlib_get_info2_nid_disambig1_nid_postfix(0x7fffffff, &missingInfo), GuestEsrch,
+                   "__sys_dynlib_get_info2 with unknown handle did not fail with ESRCH");
+
+    for (std::size_t i = 0; i < refActual; ++i) {
+        bool inTitleList = false;
+        for (std::size_t j = 0; j < refActual2; ++j) {
+            if (refHandles[i] == refHandles2[j]) {
+                inTitleList = true;
+                break;
+            }
+        }
+        if (!inTitleList) {
+            ModuleInfo blocked{};
+            blocked.st_size = sizeof(blocked);
+            RequireFailure(__sys_dynlib_get_info2_nid_disambig1_nid_postfix(refHandles[i], &blocked), GuestEperm,
+                           "__sys_dynlib_get_info2 on a system module did not fail with EPERM");
+            break;
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -248,5 +415,7 @@ int main() {
     TestRandomizedPath();
     TestWait4();
     TestRdup();
+    TestKqueueEx();
+    TestDlAndDynlibQueries();
     return 0;
 }
