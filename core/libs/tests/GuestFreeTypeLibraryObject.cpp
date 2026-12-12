@@ -236,6 +236,12 @@ void ReferenceLibrary() {
     Require(FT_New_Memory_Face_nid_postfix(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &second) == 0);
     Require(FT_Done_Face_nid_postfix(second) == 0);
     Require(FT_Done_FreeType_nid_postfix(library) == 0);
+    errno = 59;
+    Require(FT_Done_FreeType_nid_postfix(library) == FT_Err_Invalid_Library_Handle && errno == 59);
+    Require(FT_Done_FreeType_nid_postfix(reinterpret_cast<GuestLibrary*>(static_cast<std::uintptr_t>(0x10))) ==
+            FT_Err_Invalid_Library_Handle && errno == 59);
+    GuestLibrary unregistered{};
+    Require(FT_Done_FreeType_nid_postfix(&unregistered) == FT_Err_Invalid_Library_Handle && errno == 59);
     Require(FT_Done_FreeType_nid_postfix(nullptr) == FT_Done_FreeType(nullptr));
 }
 

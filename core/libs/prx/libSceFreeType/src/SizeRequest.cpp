@@ -5,15 +5,26 @@
 #include <cerrno>
 #include <cstddef>
 #include <limits>
+#include <stdexcept>
 
 using namespace FreeType;
 
 namespace {
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() noexcept { errno = saved; }
+};
+
 GuestFace* ReadGuestFace(GuestFaceRec* face, const char* caller) {
     if (!face) return nullptr;
     void* internal = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&internal, &face->internal, sizeof(internal))) GuestFault_nid_no_patch(caller);
+    bool copied = false;
+    {
+        const ErrnoGuard savedErrno;
+        copied = GuestCopyIn_nid_no_patch(&internal, &face->internal, sizeof(internal));
+    }
+    if (!copied) GuestFault_nid_no_patch(caller);
     return static_cast<GuestFace*>(internal);
 }
 
@@ -25,10 +36,15 @@ int APS5_VABI FT_Request_Size_nid_postfix(GuestFaceRec* face, const GuestSizeReq
     GuestFace* owner = ReadGuestFace(face, __func__);
     if (!owner || !owner->host->size || !request) return FT_Request_Size(owner ? owner->host : nullptr, nullptr);
     GuestSizeRequestRec guestRequest{};
-    if (!GuestCopyIn_nid_no_patch(&guestRequest, request, sizeof(guestRequest))) GuestFault_nid_no_patch(__func__);
+    bool copied = false;
+    {
+        const ErrnoGuard savedErrno;
+        copied = GuestCopyIn_nid_no_patch(&guestRequest, request, sizeof(guestRequest));
+    }
+    if (!copied) GuestFault_nid_no_patch(__func__);
     if (guestRequest.width < 0 || guestRequest.height < 0 || guestRequest.type >= FT_SIZE_REQUEST_TYPE_MAX) return FT_Err_Invalid_Argument;
     if (guestRequest.width > std::numeric_limits<FT_Long>::max() || guestRequest.height > std::numeric_limits<FT_Long>::max()) {
-        NotImplemented_nid_no_patch(__func__);
+        throw std::runtime_error("FT_Request_Size: a requested dimension outside the host FT_Long range is not implemented");
     }
     FT_Size_RequestRec hostRequest{static_cast<FT_Size_Request_Type>(guestRequest.type), static_cast<FT_Long>(guestRequest.width),
         static_cast<FT_Long>(guestRequest.height), guestRequest.horiResolution, guestRequest.vertResolution};

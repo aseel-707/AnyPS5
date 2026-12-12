@@ -841,9 +841,12 @@ static void GuardedGuestPointers() {
     Require(EqualBox(box, {}));
     FT_Glyph_Get_CBox_nid_postfix(validGlyph, 0, guardBox);
     FT_Glyph_Get_CBox_nid_postfix(validGlyph, 0, readOnlyBox);
+    Require(Throws([&] { FT_Done_Glyph_nid_postfix(guardGlyph); }, "FT_Done_Glyph"));
 
     Require(errno == 59);
     FT_Done_Glyph_nid_postfix(validGlyph);
+    Require(Throws([&] { FT_Done_Glyph_nid_postfix(validGlyph); }, "FT_Done_Glyph"));
+    Require(errno == 59);
 }
 
 int main() {

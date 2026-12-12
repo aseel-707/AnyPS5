@@ -31,6 +31,8 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -87,8 +89,12 @@ const GuestFace* FindRegisteredFace(const GuestLibrary* library, const GuestGlyp
     return nullptr;
 }
 
+[[noreturn]] void Unsupported(const char* function, const char* reason) {
+    throw std::runtime_error(std::string(function) + ": " + reason);
+}
+
 template <typename TTarget, typename TSource> TTarget Count(TSource value, const char* function) {
-    if (!std::in_range<TTarget>(value)) NotImplemented_nid_no_patch(function);
+    if (!std::in_range<TTarget>(value)) Unsupported(function, "a value outside the host range is not implemented");
     return static_cast<TTarget>(value);
 }
 
@@ -104,13 +110,13 @@ struct Glyph {
 
     void Sync(const char* function) {
         auto* root = Root();
-        if (root->format != static_cast<std::uint32_t>(host->format)) NotImplemented_nid_no_patch(function);
+        if (root->format != static_cast<std::uint32_t>(host->format)) Unsupported(function, "changing a glyph format is not implemented");
         host->advance.x = Count<FT_Pos>(root->advance.x, function);
         host->advance.y = Count<FT_Pos>(root->advance.y, function);
         if (isBitmap) {
             auto* native = reinterpret_cast<FT_BitmapGlyph>(host.get());
             auto& guest = bitmap;
-            if (guest.bitmap.buffer != native->bitmap.buffer) NotImplemented_nid_no_patch(function);
+            if (guest.bitmap.buffer != native->bitmap.buffer) Unsupported(function, "replacing a bitmap glyph buffer is not implemented");
             native->left = guest.left;
             native->top = guest.top;
             native->bitmap = {guest.bitmap.rows, guest.bitmap.width, guest.bitmap.pitch, guest.bitmap.buffer,
@@ -125,9 +131,9 @@ struct Glyph {
             static_cast<const void*>(guest.tags) != static_cast<const void*>(native.tags) ||
             static_cast<const void*>(guest.contours) != static_cast<const void*>(native.contours) ||
             (guest.flags & FT_OUTLINE_OWNER) != (native.flags & FT_OUTLINE_OWNER)) {
-            NotImplemented_nid_no_patch(function);
+            Unsupported(function, "replacing outline glyph storage is not implemented");
         }
-        if (native.n_points && (!native.points || !guest.points)) NotImplemented_nid_no_patch(function);
+        if (native.n_points && (!native.points || !guest.points)) Unsupported(function, "missing outline points are not implemented");
         for (std::size_t index = 0; index < points.size(); ++index) {
             native.points[index] = {Count<FT_Pos>(guest.points[index].x, function), Count<FT_Pos>(guest.points[index].y, function)};
         }
@@ -145,8 +151,8 @@ struct Glyph {
         } else {
             const auto& native = reinterpret_cast<FT_OutlineGlyph>(host.get())->outline;
             points.resize(native.n_points);
-            if (native.n_points && !native.points) NotImplemented_nid_no_patch(function);
-            if (sourcePoints && sourcePoints->size() < points.size()) NotImplemented_nid_no_patch(function);
+            if (native.n_points && !native.points) Unsupported(function, "missing native outline points");
+            if (sourcePoints && sourcePoints->size() < points.size()) Unsupported(function, "insufficient source outline points");
             for (std::size_t index = 0; index < points.size(); ++index) {
                 points[index] = sourcePoints ? (*sourcePoints)[index]
                                              : GuestVector{static_cast<std::int64_t>(native.points[index].x), static_cast<std::int64_t>(native.points[index].y)};
@@ -189,7 +195,7 @@ struct Outline {
             valid = false;
             return;
         }
-        if (outline.n_points && !outline.points) NotImplemented_nid_no_patch(function);
+        if (outline.n_points && !outline.points) Unsupported(function, "an outline with nonzero points and null points array is not implemented");
         if (outline.n_points) {
             if (!outline.tags) {
                 valid = false;
@@ -229,9 +235,11 @@ struct Outline {
 
 Glyph& Find(GuestGlyphRec* glyph, const char* function, bool requireLibrary = true) {
     const auto found = glyphs.find(glyph);
-    if (found == glyphs.end()) NotImplemented_nid_no_patch(function);
+    if (found == glyphs.end()) Unsupported(function, "a foreign or unregistered glyph is not implemented");
     auto& owner = *found->second;
-    if ((requireLibrary && glyph->library != owner.library) || glyph->clazz != owner.host->clazz) NotImplemented_nid_no_patch(function);
+    if ((requireLibrary && glyph->library != owner.library) || glyph->clazz != owner.host->clazz) {
+        Unsupported(function, "a glyph with a modified library or class pointer is not implemented");
+    }
     return owner;
 }
 
@@ -264,15 +272,15 @@ template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool dest
     FT_Glyph result = oldHost;
     const FT_Error error = operation(&result, nativeDestroy);
     if (error) {
-        if (result && result != oldHost) NotImplemented_nid_no_patch(function);
+        if (result && result != oldHost) Unsupported(function, "unexpected replacement glyph on error");
         oldOwner.Publish(function);
         if (!result) {
             GuestGlyphRec* cleared = nullptr;
-            if (!GuestCopyOut_nid_no_patch(glyph, &cleared, sizeof(cleared))) NotImplemented_nid_no_patch(function);
+            if (!GuestCopyOut_nid_no_patch(glyph, &cleared, sizeof(cleared))) Unsupported(function, "failed to clear replaced glyph pointer");
         }
         return error;
     }
-    if (!result) NotImplemented_nid_no_patch(function);
+    if (!result) Unsupported(function, "missing replacement glyph");
     if (result == oldHost) {
         oldOwner.Publish(function);
         return error;
@@ -285,7 +293,9 @@ template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool dest
     auto replacement = std::make_unique<Glyph>();
     replacement->library = oldLibrary;
     replacement->isBitmap = result->format == FT_GLYPH_FORMAT_BITMAP;
-    if (result->format != FT_GLYPH_FORMAT_BITMAP && result->format != FT_GLYPH_FORMAT_OUTLINE) NotImplemented_nid_no_patch(function);
+    if (result->format != FT_GLYPH_FORMAT_BITMAP && result->format != FT_GLYPH_FORMAT_OUTLINE) {
+        Unsupported(function, "unsupported replacement glyph format is not implemented");
+    }
     replacement->host.reset(resultOwner.release());
     if (!replacement->isBitmap) {
         const auto& outline = reinterpret_cast<FT_OutlineGlyph>(result)->outline;
@@ -294,10 +304,10 @@ template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool dest
     replacement->Publish(function);
     auto* newRoot = replacement->Root();
     const bool inserted = glyphs.emplace(newRoot, std::move(replacement)).second;
-    if (!inserted) NotImplemented_nid_no_patch(function);
+    if (!inserted) Unsupported(function, "duplicate glyph registration");
     if (!GuestCopyOut_nid_no_patch(glyph, &newRoot, sizeof(newRoot))) {
         glyphs.erase(newRoot);
-        if (destroy) NotImplemented_nid_no_patch(function);
+        if (destroy) Unsupported(function, "failed to publish replacement glyph after destroying original");
         return FT_Err_Invalid_Argument;
     }
     return error;
@@ -316,7 +326,7 @@ int FreeType::FreeTypeNewGlyph_nid_no_patch(GuestLibrary* library, std::uint32_t
         const FT_Error error = FT_New_Glyph(hostLib, nativeFormat, &probe);
         if (error == FT_Err_Invalid_Glyph_Format || error == FT_Err_Invalid_Argument) return error;
         if (probe) FT_Done_Glyph(probe);
-        NotImplemented_nid_no_patch(__func__);
+        Unsupported(__func__, "unsupported glyph format is not implemented");
     }
     GuestWriteScope targetWrite(target, sizeof(*target));
     if (!targetWrite.Valid()) return FT_Err_Invalid_Argument;
@@ -370,7 +380,7 @@ int APS5_VABI FT_Get_Glyph_nid_postfix(GuestGlyphSlotRec* slot, GuestGlyphRec** 
         const FT_Error error = FT_New_Glyph(native.library, native.format, &probe);
         if (error) return error;
         FT_Done_Glyph(probe);
-        NotImplemented_nid_no_patch(__func__);
+        Unsupported(__func__, "unsupported glyph format is not implemented");
     }
     Outline outline(native.format == FT_GLYPH_FORMAT_OUTLINE ? slotCopy.outline : GuestOutline{}, __func__);
     if (!outline.valid) {
@@ -384,9 +394,9 @@ int APS5_VABI FT_Get_Glyph_nid_postfix(GuestGlyphSlotRec* slot, GuestGlyphRec** 
     native.bitmap_top = slotCopy.bitmap_top;
     if (native.format == FT_GLYPH_FORMAT_BITMAP) {
         const auto* face = FindRegisteredFace(library, slot, slotCopy.internal);
-        if (!face || !face->host->glyph) NotImplemented_nid_no_patch(__func__);
+        if (!face || !face->host->glyph) Unsupported(__func__, "a foreign bitmap glyph slot is not implemented");
         const auto host = face->host->glyph;
-        if (slotCopy.bitmap.buffer != host->bitmap.buffer) NotImplemented_nid_no_patch(__func__);
+        if (slotCopy.bitmap.buffer != host->bitmap.buffer) Unsupported(__func__, "a bitmap glyph slot with a replaced buffer is not implemented");
         native.internal = host->internal;
     }
     std::lock_guard lock(glyphMutex);
@@ -421,7 +431,9 @@ int APS5_VABI FT_Glyph_Copy_nid_postfix(GuestGlyphRec* source, GuestGlyphRec** t
     auto& original = Find(source, __func__);
     GuestGlyphRec* cleared = nullptr;
     if (!GuestCopyOut_nid_no_patch(target, &cleared, sizeof(cleared))) return FT_Err_Invalid_Argument;
-    if (sourceCopy.library != original.library || sourceCopy.clazz != original.host->clazz) NotImplemented_nid_no_patch(__func__);
+    if (sourceCopy.library != original.library || sourceCopy.clazz != original.host->clazz) {
+        Unsupported(__func__, "a glyph with a modified library or class pointer is not implemented");
+    }
     const GuestVector advance = sourceCopy.advance;
     FT_OutlineGlyphRec nativeOutline{};
     FT_BitmapGlyphRec nativeBitmap{};
@@ -468,7 +480,7 @@ void APS5_VABI FreeTypeGlyphGetCBox_nid_no_patch(GuestGlyphRec* glyph, std::uint
         const auto fits = [](std::int32_t bearing) {
             return bearing >= std::numeric_limits<std::int32_t>::min() / 64 && bearing <= std::numeric_limits<std::int32_t>::max() / 64;
         };
-        if (!fits(image.left) || !fits(image.top)) NotImplemented_nid_no_patch("FT_Glyph_Get_CBox_nid_postfix");
+        if (!fits(image.left) || !fits(image.top)) Unsupported("FT_Glyph_Get_CBox_nid_postfix", "bitmap bearing overflow is not implemented");
         result.xMin = static_cast<std::int64_t>(image.left) * 64;
         result.xMax = result.xMin + static_cast<std::int64_t>(image.bitmap.width * std::uint32_t{64});
         result.yMax = static_cast<std::int64_t>(image.top) * 64;
