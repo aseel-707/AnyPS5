@@ -117,7 +117,7 @@ void APS5_VABI EVP_MD_CTX_free_nid_postfix(DigestContext* context) {
     if (current.engine) NotImplemented_nid_no_patch(__func__);
     const DigestMethod digest = current.digest ? CopyIn(current.digest, __func__) : DigestMethod{};
     if (current.digest && digest.contextSize && current.data && !(current.flags & Reuse)) {
-        if (digest.contextSize < 0) NotImplemented_nid_no_patch(__func__);
+        if (digest.contextSize < 0) GuestFault_nid_no_patch(__func__);
         const auto dataSize = static_cast<std::size_t>(digest.contextSize);
         const int savedErrno = errno;
         bool writable = false;

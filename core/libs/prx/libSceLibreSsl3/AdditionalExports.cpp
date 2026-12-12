@@ -46,10 +46,6 @@ void APS5_VABI SSL_set_quic_use_legacy_codepoint_nid_postfix(void* ssl, int useL
     (void)useLegacy;
 }
 
-int APS5_VABI RSAPublicKey_dup_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI Unknown_PBYz0kpXwg8_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -78,10 +74,6 @@ void APS5_VABI EC_POINT_clear_free_nid_postfix(EcPoint* point) {
 
 
 int APS5_VABI SSL_provide_quic_data_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ECDSA_do_verify_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 

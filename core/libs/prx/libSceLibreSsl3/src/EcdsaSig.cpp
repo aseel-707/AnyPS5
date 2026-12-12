@@ -146,6 +146,59 @@ void FreeObject(LibreSslAsn1Object* object) {
     if (object->flags & 0x01) free_nid_postfix(object);
 }
 
+void AppendDerLength(std::vector<unsigned char>& out, std::size_t length) {
+    if (length < 0x80) {
+        out.push_back(static_cast<unsigned char>(length));
+    } else if (length <= 0xff) {
+        out.push_back(0x81);
+        out.push_back(static_cast<unsigned char>(length));
+    } else {
+        out.push_back(0x82);
+        out.push_back(static_cast<unsigned char>((length >> 8) & 0xff));
+        out.push_back(static_cast<unsigned char>(length & 0xff));
+    }
+}
+
+bool AppendDerPositiveInteger(const void* bignumPtr, std::vector<unsigned char>& out, const char* caller) {
+    if (!bignumPtr) return false;
+    LibreSsl3Bignum record{};
+    {
+        const RestoreErrno restore;
+        if (!GuestCopyIn_nid_no_patch(&record, bignumPtr, sizeof(record))) GuestFault_nid_no_patch(caller);
+    }
+    if (record.negative != 0 || record.top <= 0 || record.top > 1024 || !record.data) return false;
+    const auto limbCount = static_cast<std::size_t>(record.top);
+    std::vector<std::uint64_t> limbs(limbCount);
+    {
+        const RestoreErrno restore;
+        if (!GuestCopyIn_nid_no_patch(limbs.data(), record.data, limbCount * sizeof(std::uint64_t)))
+            GuestFault_nid_no_patch(caller);
+    }
+    std::size_t top = limbCount;
+    while (top > 0 && limbs[top - 1] == 0) --top;
+    if (top == 0) return false;
+    std::vector<unsigned char> magnitude;
+    magnitude.reserve(top * sizeof(std::uint64_t) + 1);
+    bool started = false;
+    for (std::size_t i = top; i > 0; --i) {
+        const std::uint64_t word = limbs[i - 1];
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            const auto byte = static_cast<unsigned char>((word >> shift) & 0xff);
+            if (!started) {
+                if (byte == 0) continue;
+                started = true;
+                if (byte & 0x80) magnitude.push_back(0x00);
+            }
+            magnitude.push_back(byte);
+        }
+    }
+    if (magnitude.empty() || magnitude.size() > 0xffff) return false;
+    out.push_back(0x02);
+    AppendDerLength(out, magnitude.size());
+    out.insert(out.end(), magnitude.begin(), magnitude.end());
+    return true;
+}
+
 }
 
 extern "C" {
@@ -233,12 +286,12 @@ LibreSsl3EcdsaSig* APS5_VABI ECDSA_do_sign_nid_postfix(const unsigned char* dige
     std::vector<unsigned char> encoded(static_cast<std::size_t>(size));
     unsigned int length = 0;
     if (ECDSA_sign_nid_postfix(0, digest, digestLength, encoded.data(), &length, key) != 1) return nullptr;
-    if (length > encoded.size()) NotImplemented_nid_no_patch(__func__);
+    if (length > encoded.size()) return nullptr;
     const unsigned char* cursor = encoded.data();
     const unsigned char* end = cursor + length;
     std::size_t sequenceLength = 0;
     if (cursor == end || *cursor++ != 0x30 || !ReadDerLength(cursor, end, sequenceLength) || sequenceLength != static_cast<std::size_t>(end - cursor))
-        NotImplemented_nid_no_patch(__func__);
+        return nullptr;
     std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> r(ReadDerInteger(cursor, end), &BN_free_nid_postfix);
     if (!r) return nullptr;
     std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> s(ReadDerInteger(cursor, end), &BN_free_nid_postfix);
@@ -252,6 +305,37 @@ LibreSsl3EcdsaSig* APS5_VABI ECDSA_do_sign_nid_postfix(const unsigned char* dige
     r.release();
     s.release();
     return signature;
+}
+
+int APS5_VABI ECDSA_do_verify_nid_postfix(const unsigned char* digest, int digestLength,
+    const LibreSsl3EcdsaSig* signature, EcKey* key) {
+    constexpr int EcdsaLibrary = 42;
+    constexpr int EcdsaMissingParameters = 103;
+    if (!key || !signature) {
+        LibreSslPutError_nid_no_patch(EcdsaLibrary, AnyFunction, EcdsaMissingParameters);
+        return -1;
+    }
+    if (digestLength < 0 || (digestLength > 0 && !digest)) return -1;
+    LibreSsl3EcdsaSig sigLocal{};
+    std::vector<unsigned char> digestCopy(static_cast<std::size_t>(digestLength));
+    {
+        const RestoreErrno restore;
+        if (!GuestCopyIn_nid_no_patch(&sigLocal, signature, sizeof(sigLocal))) GuestFault_nid_no_patch(__func__);
+        if (digestLength > 0 && !GuestCopyIn_nid_no_patch(digestCopy.data(), digest, digestCopy.size()))
+            GuestFault_nid_no_patch(__func__);
+    }
+    if (!sigLocal.r || !sigLocal.s) return 0;
+    std::vector<unsigned char> body;
+    if (!AppendDerPositiveInteger(sigLocal.r, body, __func__)) return 0;
+    if (!AppendDerPositiveInteger(sigLocal.s, body, __func__)) return 0;
+    if (body.size() > 0xffff) return 0;
+    std::vector<unsigned char> der;
+    der.reserve(4 + body.size());
+    der.push_back(0x30);
+    AppendDerLength(der, body.size());
+    der.insert(der.end(), body.begin(), body.end());
+    return ECDSA_verify_nid_postfix(0, digestCopy.empty() ? digest : digestCopy.data(), digestLength,
+        der.data(), static_cast<int>(der.size()), key);
 }
 
 void APS5_VABI ECDSA_SIG_free_nid_postfix(LibreSsl3EcdsaSig* signature) {

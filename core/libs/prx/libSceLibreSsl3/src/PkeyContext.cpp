@@ -1788,9 +1788,15 @@ const DigestMethod* DefaultDigestForKey(LibreSsl3EvpPkey* pkey, const char* func
         QueueEvpError(ReasonNoDefaultDigest);
         return nullptr;
     }
-    if (nid == Sha256Type) return reinterpret_cast<const DigestMethod*>(EVP_sha256_nid_postfix());
+    if (nid == Md5Type) return reinterpret_cast<const DigestMethod*>(EVP_md5_nid_postfix());
     if (nid == Sha1Type) return reinterpret_cast<const DigestMethod*>(EVP_sha1_nid_postfix());
-    NotImplemented_nid_no_patch((std::string(function) + " default digest lookup for non-SHA1/SHA256").c_str());
+    if (nid == Sha224Type) return reinterpret_cast<const DigestMethod*>(EVP_sha224_nid_postfix());
+    if (nid == Sha256Type) return reinterpret_cast<const DigestMethod*>(EVP_sha256_nid_postfix());
+    if (nid == Sha384Type) return reinterpret_cast<const DigestMethod*>(EVP_sha384_nid_postfix());
+    if (nid == Sha512Type) return reinterpret_cast<const DigestMethod*>(EVP_sha512_nid_postfix());
+    if (nid == Sha512_256Type) return reinterpret_cast<const DigestMethod*>(EVP_sha512_256_nid_postfix());
+    QueueEvpError(ReasonNoDefaultDigest);
+    return nullptr;
 }
 
 int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pctx,
@@ -1826,7 +1832,7 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
     const auto guestKeyContext = CopyIn(keyContext, function);
     const auto* method = MethodOf(&guestKeyContext);
     if (!method || FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
-        NotImplemented_nid_no_patch((std::string(function) + " with a foreign EVP_PKEY_CTX").c_str());
+        Reject(std::string(function) + " with a foreign EVP_PKEY_CTX");
 
     const bool hasSigCtxCustom = (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom) != 0;
     if (!hasSigCtxCustom && type == nullptr) {
@@ -1835,8 +1841,10 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
     }
 
     if (verify) {
-        if (method->digestVerification)
-            NotImplemented_nid_no_patch("EVP_DigestVerifyInit with a digestverify method");
+        if (method->digestVerification) {
+            QueueEvpError(ReasonOperationNotSupported);
+            return 0;
+        }
         if (createdGuard.created && !method->verification)
             NotImplemented_nid_no_patch("EVP_DigestVerifyInit creating a context for a key type that cannot verify");
         if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) return 0;
@@ -1844,8 +1852,10 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
         if (method->signatureContextInitialize(keyContext, ctx) <= 0) return 0;
         SetOperation(keyContext, LibreSsl3PkeyOperationSignContext, function);
     } else {
-        if (method->digestSignature)
-            NotImplemented_nid_no_patch("EVP_DigestSignInit with a digestsign method");
+        if (method->digestSignature) {
+            QueueEvpError(ReasonOperationNotSupported);
+            return 0;
+        }
         if (EVP_PKEY_sign_init_nid_postfix(keyContext) <= 0) return 0;
     }
 
@@ -2521,11 +2531,22 @@ int APS5_VABI EVP_DigestSignFinal_nid_postfix(LibreSsl3::DigestContext* ctx,
     if (!pctx) GuestFault_nid_no_patch(__func__);
     const auto keyContext = CopyIn(pctx, __func__);
     const auto* method = MethodOf(&keyContext);
-    if (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom)
-        NotImplemented_nid_no_patch("EVP_DigestSignFinal with a custom signature context");
+    if (!method) {
+        QueueEvpError(ReasonOperationNotSupported);
+        return 0;
+    }
+    if (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom) {
+        if (FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
+            Reject("EVP_DigestSignFinal with a foreign EVP_PKEY_CTX");
+        if (!method->signatureContext) {
+            QueueEvpError(ReasonOperationNotSupported);
+            return 0;
+        }
+        return method->signatureContext(pctx, sigret, siglen, ctx) > 0 ? 1 : 0;
+    }
     if (method->signatureContext) {
         if (FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
-            NotImplemented_nid_no_patch("EVP_DigestSignFinal with a foreign EVP_PKEY_CTX");
+            Reject("EVP_DigestSignFinal with a foreign EVP_PKEY_CTX");
         if (!sigret) return method->signatureContext(pctx, nullptr, siglen, ctx) > 0 ? 1 : 0;
         return SignContextFinal(ctx, pctx, sigret, siglen);
     }
@@ -2560,15 +2581,15 @@ int APS5_VABI EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(LibreSsl3::DigestC
     if (!ctx) Reject("EVP_DigestVerifyFinal requires a digest context");
     const auto guest = CopyIn(ctx, __func__);
     auto* pctx = static_cast<LibreSsl3PkeyContext*>(guest.keyContext);
-    if (!pctx) NotImplemented_nid_no_patch("EVP_DigestVerifyFinal without an EVP_PKEY_CTX");
+    if (!pctx) GuestFault_nid_no_patch(__func__);
     const auto keyContext = CopyIn(pctx, __func__);
     const auto* method = MethodOf(&keyContext);
     if (!method || FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
-        NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with a foreign EVP_PKEY_CTX");
-    if (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom)
-        NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with a custom signature context");
-    if (method->digestVerification)
-        NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with a digestverify method");
+        Reject("EVP_DigestVerifyFinal with a foreign EVP_PKEY_CTX");
+    if ((method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom) || method->digestVerification) {
+        QueueEvpError(ReasonOperationNotSupported);
+        return 0;
+    }
     unsigned char digest[LibreSsl3MaximumDigestSize] {};
     unsigned int digestLength = 0;
     const int status = FinalizeDigestCopy(ctx, digest, digestLength, -1);
