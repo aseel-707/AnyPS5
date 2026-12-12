@@ -6,8 +6,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -32,7 +32,9 @@ constexpr std::size_t SCE_REG_MGR_MAX_BINARY_SIZE = 1024 * 1024;
 constexpr std::size_t SCE_REG_MGR_MAX_BACKUP_SIZE = 16 * 1024 * 1024;
 constexpr std::uint32_t SCE_REG_MGR_MAX_BACKUP_ENTRIES = 65536;
 constexpr std::size_t SCE_REG_MGR_MAX_DRV_HANDLES = 64;
+constexpr std::size_t SCE_REG_MGR_MAX_DRV_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 constexpr std::size_t SCE_REG_MGR_MAX_LOG_ENTRIES = 256;
+constexpr std::size_t SCE_REG_MGR_MAX_LOG_LINE_BYTES = 96;
 constexpr std::uint32_t SCE_REG_MGR_VERSION = 0x01140001u;
 constexpr std::uint32_t SCE_REG_MGR_BACKUP_MAGIC = 0x4D475241u;
 constexpr std::uint32_t SCE_REG_MGR_BACKUP_FORMAT_VERSION = 1u;
@@ -63,6 +65,16 @@ struct SnapshotEntry {
     std::int32_t intVal = 0;
     std::string strVal;
     std::vector<std::uint8_t> binVal;
+};
+
+struct DriverSnapshot {
+    std::vector<SnapshotEntry> entries;
+    std::size_t approxBytes = 0;
+};
+
+struct LogRecord {
+    std::array<char, SCE_REG_MGR_MAX_LOG_LINE_BYTES> text{};
+    std::size_t length = 0;
 };
 
 struct RegionMapping {
@@ -238,6 +250,7 @@ public:
         entry.present = true;
         if (changed) {
             entry.changedMask = 0xff;
+            invalidateDrvSnapshotCacheLocked();
             recordMutationLocked("SET_INT", key);
         }
         return 0;
@@ -293,6 +306,7 @@ public:
             entry.changedMask = 0xff;
             entry.present = true;
             entries_.emplace(key, std::move(entry));
+            invalidateDrvSnapshotCacheLocked();
             recordMutationLocked("SET_STR", key);
             return 0;
         }
@@ -303,6 +317,7 @@ public:
         if (changed) {
             entry.strVal = std::move(text);
             entry.changedMask = 0xff;
+            invalidateDrvSnapshotCacheLocked();
             recordMutationLocked("SET_STR", key);
         }
         entry.binVal.clear();
@@ -332,6 +347,7 @@ public:
             entry.changedMask = 0xff;
             entry.present = true;
             entries_.emplace(key, std::move(entry));
+            invalidateDrvSnapshotCacheLocked();
             recordMutationLocked("SET_BIN", key);
             return 0;
         }
@@ -345,6 +361,7 @@ public:
             if (!heapBytes.empty()) entry.binVal = std::move(heapBytes);
             else entry.binVal.assign(data, data + size);
             entry.changedMask = 0xff;
+            invalidateDrvSnapshotCacheLocked();
             recordMutationLocked("SET_BIN", key);
         }
         entry.present = true;
@@ -359,6 +376,7 @@ public:
             std::string().swap(it->second.strVal);
             std::vector<uint8_t>().swap(it->second.binVal);
             it->second.changedMask = 0xff;
+            invalidateDrvSnapshotCacheLocked();
             recordMutationLocked("RESET_VAL", key);
         }
         return 0;
@@ -506,6 +524,7 @@ public:
 
         std::lock_guard<std::mutex> lock(mutex_);
         entries_ = std::move(restored);
+        invalidateDrvSnapshotCacheLocked();
         recordMutationLocked("BACKUP_PUSH", 0);
         return 0;
     }
@@ -524,28 +543,63 @@ public:
         if (outHandle == nullptr) return SCE_REG_MGR_ERROR_INVALID_PARAM;
         std::lock_guard<std::mutex> lock(mutex_);
         if (drvSnapshots_.size() >= SCE_REG_MGR_MAX_DRV_HANDLES) return SCE_REG_MGR_ERROR_OUT_OF_MEMORY;
-        std::vector<SnapshotEntry> snapshot;
-        snapshot.reserve(presentEntryCountLocked());
-        for (const auto& [key, entry] : entries_) {
-            if (!entry.present) continue;
-            SnapshotEntry item;
-            item.key = key;
-            item.type = entry.type;
-            item.intVal = entry.intVal;
-            item.strVal = entry.strVal;
-            item.binVal = entry.binVal;
-            snapshot.push_back(std::move(item));
+        std::shared_ptr<const DriverSnapshot> snapshot;
+        bool isNewSnapshot = false;
+        if (cachedDrvSnapshotGen_ == entriesGeneration_) {
+            snapshot = cachedDrvSnapshot_.lock();
         }
-        std::sort(snapshot.begin(), snapshot.end(), [](const SnapshotEntry& lhs, const SnapshotEntry& rhs) {
-            return lhs.key < rhs.key;
-        });
+        if (!snapshot) {
+            std::size_t neededBytes = 0;
+            if (!computeDrvSnapshotBytesLocked(neededBytes) ||
+                neededBytes > SCE_REG_MGR_MAX_DRV_SNAPSHOT_BYTES ||
+                retainedDrvSnapshotBytes_ > SCE_REG_MGR_MAX_DRV_SNAPSHOT_BYTES - neededBytes) {
+                return SCE_REG_MGR_ERROR_OUT_OF_MEMORY;
+            }
+            auto built = std::make_shared<DriverSnapshot>();
+            built->entries.reserve(presentEntryCountLocked());
+            for (const auto& [key, entry] : entries_) {
+                if (!entry.present) continue;
+                SnapshotEntry item;
+                item.key = key;
+                item.type = entry.type;
+                item.intVal = entry.intVal;
+                item.strVal = entry.strVal;
+                item.binVal = entry.binVal;
+                built->entries.push_back(std::move(item));
+            }
+            std::sort(built->entries.begin(), built->entries.end(),
+                [](const SnapshotEntry& lhs, const SnapshotEntry& rhs) {
+                    return lhs.key < rhs.key;
+                });
+            built->approxBytes = neededBytes;
+            snapshot = std::move(built);
+            isNewSnapshot = true;
+        }
         std::int32_t handle = nextDrvHandle_;
         while (handle <= 0 || drvSnapshots_.find(handle) != drvSnapshots_.end()) {
             handle = (handle == std::numeric_limits<std::int32_t>::max()) ? 1 : handle + 1;
         }
-        if (!CopyOutReg(outHandle, &handle, sizeof(handle))) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+        auto [insertedIt, inserted] = drvSnapshots_.emplace(handle, snapshot);
+        if (!inserted) return SCE_REG_MGR_ERROR_OUT_OF_MEMORY;
+        bool committed = false;
+        struct SnapshotRollback {
+            std::unordered_map<std::int32_t, std::shared_ptr<const DriverSnapshot>>& map;
+            std::unordered_map<std::int32_t, std::shared_ptr<const DriverSnapshot>>::iterator it;
+            bool& committed;
+            ~SnapshotRollback() {
+                if (!committed) map.erase(it);
+            }
+        } rollback{drvSnapshots_, insertedIt, committed};
+        if (!CopyOutReg(outHandle, &handle, sizeof(handle))) {
+            return SCE_REG_MGR_ERROR_INVALID_PARAM;
+        }
+        committed = true;
+        if (isNewSnapshot) {
+            retainedDrvSnapshotBytes_ += snapshot->approxBytes;
+            cachedDrvSnapshot_ = snapshot;
+            cachedDrvSnapshotGen_ = entriesGeneration_;
+        }
         nextDrvHandle_ = (handle == std::numeric_limits<std::int32_t>::max()) ? 1 : handle + 1;
-        drvSnapshots_.emplace(handle, std::move(snapshot));
         return 0;
     }
 
@@ -554,9 +608,9 @@ public:
         if (handle <= 0 || index < 0) return SCE_REG_MGR_ERROR_INVALID_PARAM;
         std::lock_guard<std::mutex> lock(mutex_);
         const auto it = drvSnapshots_.find(handle);
-        if (it == drvSnapshots_.end()) return SCE_REG_MGR_ERROR_INVALID_PARAM;
-        if (static_cast<std::size_t>(index) >= it->second.size()) return SCE_REG_MGR_ERROR_NOT_FOUND;
-        const SnapshotEntry& item = it->second[static_cast<std::size_t>(index)];
+        if (it == drvSnapshots_.end() || !it->second) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+        if (static_cast<std::size_t>(index) >= it->second->entries.size()) return SCE_REG_MGR_ERROR_NOT_FOUND;
+        const SnapshotEntry& item = it->second->entries[static_cast<std::size_t>(index)];
         const std::size_t payloadSize = snapshotPayloadSize(item);
         if (outData != nullptr && size < payloadSize) return SCE_REG_MGR_ERROR_BUFFER_TOO_SMALL;
         if (outKey != nullptr && !CopyOutReg(outKey, &item.key, sizeof(item.key))) {
@@ -580,7 +634,15 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         const auto it = drvSnapshots_.find(handle);
         if (it == drvSnapshots_.end()) return SCE_REG_MGR_ERROR_INVALID_PARAM;
+        std::shared_ptr<const DriverSnapshot> released = std::move(it->second);
         drvSnapshots_.erase(it);
+        if (released && released.use_count() == 1) {
+            if (retainedDrvSnapshotBytes_ >= released->approxBytes) {
+                retainedDrvSnapshotBytes_ -= released->approxBytes;
+            } else {
+                retainedDrvSnapshotBytes_ = 0;
+            }
+        }
         return 0;
     }
 
@@ -617,7 +679,7 @@ public:
             info.hddStopped = hddStopped_ ? 1u : 0u;
             info.initReinst = initReinst_ ? 1u : 0u;
             info.loggingEnabled = loggingEnabled_ ? 1u : 0u;
-            info.logCount = static_cast<std::uint32_t>(logQueue_.size());
+            info.logCount = static_cast<std::uint32_t>(logCount_);
         }
         return CopyOutReg(outInfo, &info, sizeof(info)) ? 0 : SCE_REG_MGR_ERROR_INVALID_PARAM;
     }
@@ -625,7 +687,7 @@ public:
     int logStart() {
         std::lock_guard<std::mutex> lock(mutex_);
         loggingEnabled_ = true;
-        appendLogLocked("LOG_START");
+        appendLogLocked("LOG_START", 9);
         return 0;
     }
 
@@ -634,13 +696,14 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         std::string combined;
         std::size_t drained = 0;
-        for (const std::string& line : logQueue_) {
-            const std::size_t addLen = line.size() + 1;
+        for (std::size_t index = 0; index < logCount_; ++index) {
+            const LogRecord& record = logRing_[(logHead_ + index) % SCE_REG_MGR_MAX_LOG_ENTRIES];
+            const std::size_t addLen = record.length + 1;
             if (combined.size() + addLen >= size) {
                 if (drained == 0) return SCE_REG_MGR_ERROR_BUFFER_TOO_SMALL;
                 break;
             }
-            combined.append(line);
+            combined.append(record.text.data(), record.length);
             combined.push_back('\n');
             ++drained;
         }
@@ -653,9 +716,8 @@ public:
                 return SCE_REG_MGR_ERROR_INVALID_PARAM;
             }
         }
-        for (std::size_t index = 0; index < drained; ++index) {
-            logQueue_.pop_front();
-        }
+        logHead_ = (logHead_ + drained) % SCE_REG_MGR_MAX_LOG_ENTRIES;
+        logCount_ -= drained;
         return 0;
     }
 
@@ -702,18 +764,18 @@ public:
 
     int cntlStart() {
         std::lock_guard<std::mutex> lock(mutex_);
-        hddStopped_ = false;
         if (!hasNvsSnapshot_) {
             captureNvsSnapshotLocked();
         }
+        hddStopped_ = false;
         recordMutationLocked("CNTL_START", 0);
         return 0;
     }
 
     int cntlStopHdd() {
         std::lock_guard<std::mutex> lock(mutex_);
-        hddStopped_ = true;
         captureNvsSnapshotLocked();
+        hddStopped_ = true;
         recordMutationLocked("CNTL_STOP_HDD", 0);
         return 0;
     }
@@ -721,6 +783,7 @@ public:
     int cntlDeleteReg() {
         std::lock_guard<std::mutex> lock(mutex_);
         entries_.clear();
+        invalidateDrvSnapshotCacheLocked();
         recordMutationLocked("CNTL_DELETE_REG", 0);
         return 0;
     }
@@ -736,11 +799,13 @@ public:
     int recoverRegNvs() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!hasNvsSnapshot_) return SCE_REG_MGR_ERROR_NOT_FOUND;
-        entries_ = nvsSnapshot_;
-        for (auto& [key, entry] : entries_) {
+        std::unordered_map<int64_t, RegEntry> staged = nvsSnapshot_;
+        for (auto& [key, entry] : staged) {
             (void)key;
             if (entry.present) entry.changedMask = 0xff;
         }
+        entries_.swap(staged);
+        invalidateDrvSnapshotCacheLocked();
         hddStopped_ = false;
         recordMutationLocked("RECOVER_REG_NVS", 0);
         return 0;
@@ -849,36 +914,77 @@ private:
         return true;
     }
 
-    void captureNvsSnapshotLocked() {
-        nvsSnapshot_.clear();
+    void invalidateDrvSnapshotCacheLocked() noexcept {
+        ++entriesGeneration_;
+        cachedDrvSnapshot_.reset();
+    }
+
+    bool computeDrvSnapshotBytesLocked(std::size_t& outBytes) const noexcept {
+        std::size_t total = 0;
         for (const auto& [key, entry] : entries_) {
-            if (entry.present) nvsSnapshot_.emplace(key, entry);
+            (void)key;
+            if (!entry.present) continue;
+            const std::size_t payload =
+                (entry.type == TypeStr) ? entry.strVal.size() :
+                (entry.type == TypeBin) ? entry.binVal.size() : 0u;
+            const std::size_t itemBytes = sizeof(SnapshotEntry) + payload;
+            if (itemBytes > std::numeric_limits<std::size_t>::max() - total) return false;
+            total += itemBytes;
         }
+        outBytes = total;
+        return true;
+    }
+
+    void captureNvsSnapshotLocked() {
+        std::unordered_map<int64_t, RegEntry> staged;
+        staged.reserve(presentEntryCountLocked());
+        for (const auto& [key, entry] : entries_) {
+            if (entry.present) staged.emplace(key, entry);
+        }
+        nvsSnapshot_.swap(staged);
         hasNvsSnapshot_ = true;
     }
 
-    void appendLogLocked(const std::string& message) {
-        if (!loggingEnabled_) return;
-        if (logQueue_.size() >= SCE_REG_MGR_MAX_LOG_ENTRIES) {
-            logQueue_.pop_front();
+    void appendLogLocked(const char* message, std::size_t length) noexcept {
+        if (!loggingEnabled_ || message == nullptr) return;
+        const std::size_t clamped = std::min(length, logRing_[0].text.size() - 1);
+        std::size_t slot = 0;
+        if (logCount_ >= SCE_REG_MGR_MAX_LOG_ENTRIES) {
+            slot = logHead_;
+            logHead_ = (logHead_ + 1) % SCE_REG_MGR_MAX_LOG_ENTRIES;
+        } else {
+            slot = (logHead_ + logCount_) % SCE_REG_MGR_MAX_LOG_ENTRIES;
+            ++logCount_;
         }
-        logQueue_.push_back(message);
+        LogRecord& record = logRing_[slot];
+        std::memcpy(record.text.data(), message, clamped);
+        record.text[clamped] = '\0';
+        record.length = clamped;
     }
 
-    void recordMutationLocked(const char* op, std::int64_t key) {
+    void recordMutationLocked(const char* op, std::int64_t key) noexcept {
         ++updateCount_;
         if (!loggingEnabled_) return;
-        char buffer[96]{};
+        char buffer[SCE_REG_MGR_MAX_LOG_LINE_BYTES]{};
         const int written = std::snprintf(buffer, sizeof(buffer), "%s:0x%llx",
             op, static_cast<unsigned long long>(static_cast<std::uint64_t>(key)));
-        if (written > 0) appendLogLocked(std::string(buffer, static_cast<std::size_t>(written)));
+        if (written > 0) {
+            const std::size_t len = std::min(static_cast<std::size_t>(written), sizeof(buffer) - 1);
+            appendLogLocked(buffer, len);
+        }
     }
 
     std::mutex mutex_;
     std::unordered_map<int64_t, RegEntry> entries_;
-    std::unordered_map<std::int32_t, std::vector<SnapshotEntry>> drvSnapshots_;
+    std::unordered_map<std::int32_t, std::shared_ptr<const DriverSnapshot>> drvSnapshots_;
+    std::weak_ptr<const DriverSnapshot> cachedDrvSnapshot_;
+    std::uint64_t entriesGeneration_ = 0;
+    std::uint64_t cachedDrvSnapshotGen_ = 0;
+    std::size_t retainedDrvSnapshotBytes_ = 0;
     std::unordered_map<int64_t, RegEntry> nvsSnapshot_;
-    std::deque<std::string> logQueue_;
+    std::array<LogRecord, SCE_REG_MGR_MAX_LOG_ENTRIES> logRing_{};
+    std::size_t logHead_ = 0;
+    std::size_t logCount_ = 0;
     std::uint32_t updateCount_ = 0;
     std::int32_t nextDrvHandle_ = 1;
     std::int32_t initLevel_ = 0;

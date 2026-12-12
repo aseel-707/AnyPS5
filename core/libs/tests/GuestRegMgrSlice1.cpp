@@ -329,6 +329,55 @@ static void CheckDriverAndToolInspection() {
         Require(sceRegMgrDrvDataClose(h) == 0);
     }
 
+    std::int32_t beforeFailHandle = 0;
+    Require(sceRegMgrDrvDataOpen(&beforeFailHandle) == 0 && beforeFailHandle > 0);
+    Require(sceRegMgrDrvDataClose(beforeFailHandle) == 0);
+    errno = 65;
+    Require(sceRegMgrDrvDataOpen(reinterpret_cast<std::int32_t*>(0x10)) == kErrInvalidParam);
+    Require(errno == 65);
+    std::int32_t afterFailHandle = 0;
+    Require(sceRegMgrDrvDataOpen(&afterFailHandle) == 0 && afterFailHandle == beforeFailHandle + 1);
+    Require(sceRegMgrDrvDataClose(afterFailHandle) == 0);
+
+    Require(sceRegMgrCntlDeleteReg() == 0);
+    std::vector<std::uint8_t> oneMiB(1024 * 1024, 0x5au);
+    for (std::uint32_t index = 0; index < 12; ++index) {
+        oneMiB[0] = static_cast<std::uint8_t>(index);
+        Require(sceRegMgrSetBin(0x5000u + index, oneMiB.data(), oneMiB.size()) == 0);
+    }
+    std::vector<std::int32_t> sharedHandles;
+    for (int index = 0; index < 64; ++index) {
+        std::int32_t h = 0;
+        Require(sceRegMgrDrvDataOpen(&h) == 0 && h > 0);
+        sharedHandles.push_back(h);
+    }
+    for (std::size_t index = 1; index < sharedHandles.size(); ++index) {
+        Require(sceRegMgrDrvDataClose(sharedHandles[index]) == 0);
+    }
+    const std::int32_t snap1 = sharedHandles[0];
+    Require(sceRegMgrSetInt(0x5100, 1) == 0);
+    std::int32_t snap2 = 0;
+    Require(sceRegMgrDrvDataOpen(&snap2) == 0 && snap2 > 0);
+    Require(sceRegMgrDrvDataCheckGet(snap1, 12, &key, &type, nullptr, 0, &outSize) == kErrNotFound);
+    Require(sceRegMgrDrvDataCheckGet(snap2, 12, &key, &type, &intOut, sizeof(intOut), &outSize) == 0);
+    Require(key == 0x5100 && type == 0 && intOut == 1);
+
+    Require(sceRegMgrSetInt(0x5100, 2) == 0);
+    std::int32_t snap3 = 0;
+    Require(sceRegMgrDrvDataOpen(&snap3) == kErrOutOfMemory);
+    Require(sceRegMgrDrvDataClose(snap1) == 0);
+    Require(sceRegMgrDrvDataOpen(&snap3) == 0 && snap3 > 0);
+    Require(sceRegMgrDrvDataCheckGet(snap3, 12, &key, &type, &intOut, sizeof(intOut), &outSize) == 0);
+    Require(key == 0x5100 && intOut == 2);
+    Require(sceRegMgrDrvDataClose(snap2) == 0);
+    Require(sceRegMgrDrvDataClose(snap3) == 0);
+
+    Require(sceRegMgrCntlDeleteReg() == 0);
+    Require(sceRegMgrSetInt(0x4402, 555) == 0);
+    Require(sceRegMgrSetStr(0x4400, "first", 6) == 0);
+    Require(sceRegMgrSetBin(0x4401, bytes, sizeof(bytes)) == 0);
+    const int restoredUpdates = sceRegMgrDrvGetUpdateCnt();
+
     type = -1;
     intOut = 0;
     outSize = 0;
@@ -347,7 +396,7 @@ static void CheckDriverAndToolInspection() {
     Require(sceRegMgrToolGetInfo(reinterpret_cast<void*>(0x10), sizeof(info)) == kErrInvalidParam);
     Require(errno == 65);
     Require(sceRegMgrToolGetInfo(&info, sizeof(info)) == 0);
-    Require(info.entryCount == 3u && info.updateCount == static_cast<std::uint32_t>(baseUpdates + 3));
+    Require(info.entryCount == 3u && info.updateCount == static_cast<std::uint32_t>(restoredUpdates));
 }
 
 static void CheckLoggingAndPrintInfo() {
@@ -373,6 +422,27 @@ static void CheckLoggingAndPrintInfo() {
     Require(logText.find("SET_STR:0x4501\n") != std::string::npos);
 
     Require(sceRegMgrLogPull(logBuf, sizeof(logBuf), &written) == 0 && written == 0 && logBuf[0] == '\0');
+
+    for (std::int32_t index = 0; index < 300; ++index) {
+        Require(sceRegMgrSetInt(0x4600, index) == 0);
+    }
+    SceRegMgrToolInfo logInfo{};
+    Require(sceRegMgrToolGetInfo(&logInfo, sizeof(logInfo)) == 0 && logInfo.logCount == 256u);
+    std::string drainedLogs;
+    while (true) {
+        char chunkBuf[256]{};
+        std::size_t chunkWritten = 0;
+        Require(sceRegMgrLogPull(chunkBuf, sizeof(chunkBuf), &chunkWritten) == 0);
+        if (chunkWritten == 0) break;
+        drainedLogs.append(chunkBuf, chunkWritten);
+    }
+    std::size_t lineCount = 0;
+    for (char c : drainedLogs) {
+        if (c == '\n') ++lineCount;
+    }
+    Require(lineCount == 256u);
+    Require(sceRegMgrToolGetInfo(&logInfo, sizeof(logInfo)) == 0 && logInfo.logCount == 0u);
+    Require(sceRegMgrResetVal(0x4600, 0) == 0);
 
     std::size_t infoNeeded = 0;
     Require(sceRegMgrPrintInfo(nullptr, 0, nullptr) == kErrInvalidParam);
