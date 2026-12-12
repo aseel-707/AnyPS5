@@ -19,10 +19,20 @@ constexpr bool SubpixelRendering = true;
 constexpr bool SubpixelRendering = false;
 #endif
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() noexcept { errno = saved; }
+};
+
 FT_Library ReadGuestLibrary(GuestLibrary* library, const char* func) {
     if (!library) return nullptr;
     FT_Library host = nullptr;
-    if (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) != 0 || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) NotImplemented_nid_no_patch(func);
+    bool copied = false;
+    if (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) == 0) {
+        const ErrnoGuard savedErrno;
+        copied = GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host));
+    }
+    if (!copied) GuestFault_nid_no_patch(func);
     return host;
 }
 
@@ -40,7 +50,12 @@ int APS5_VABI FT_Library_SetLcdFilterWeights_nid_postfix(GuestLibrary* library, 
     const FT_Library host = ReadGuestLibrary(library, __func__);
     if (!weights) return FT_Library_SetLcdFilterWeights(host, nullptr);
     std::array<unsigned char, FT_LCD_FILTER_FIVE_TAPS> copy{};
-    if (!GuestCopyIn_nid_no_patch(copy.data(), weights, copy.size())) NotImplemented_nid_no_patch(__func__);
+    bool copied = false;
+    {
+        const ErrnoGuard savedErrno;
+        copied = GuestCopyIn_nid_no_patch(copy.data(), weights, copy.size());
+    }
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return FT_Library_SetLcdFilterWeights(host, copy.data());
 }
 
