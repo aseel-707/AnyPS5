@@ -882,10 +882,6 @@ int APS5_VABI _ZN7WebCore6Chrome16setStatusbarTextERNS_5FrameERKN3WTF6StringE() 
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Settings46setAuthorAndUserStylesEnabledInspectorOverrideEN3WTF8OptionalIbEE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore10WheelEvent20initWebKitWheelEventEiiON3WTF6RefPtrINS_11WindowProxyENS1_13DumbPtrTraitsIS3_EEEEiiiibbbb() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -1110,10 +1106,6 @@ int APS5_VABI _ZNK7WebCore17FrameLoaderClient29overrideContentSecurityPolicyEv()
 }
 
 int APS5_VABI _ZN7WebCore22StorageEventDispatcher26dispatchLocalStorageEventsERKN3WTF6StringES4_S4_RKNS_18SecurityOriginDataEPNS_5FrameE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Settings33setImagesEnabledInspectorOverrideEN3WTF8OptionalIbEE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1555,10 +1547,6 @@ int APS5_VABI _ZN7WebCore18ImageBufferBackend12putImageDataENS_22AlphaPremultipl
 }
 
 int APS5_VABI _ZN7WebCore12DOMTokenList8setValueERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Settings36setShowDebugBordersInspectorOverrideEN3WTF8OptionalIbEE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -3397,10 +3385,6 @@ int APS5_VABI _ZN7WebCore9FrameView13setNodeToDrawEPNS_4NodeE() {
 }
 
 int APS5_VABI WKBundleSetAllowFileAccessFromFileURLs() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Settings38setShowRepaintCounterInspectorOverrideEN3WTF8OptionalIbEE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -7139,10 +7123,6 @@ int APS5_VABI _ZN7WebCore22ScriptExecutionContext2vmEv() {
 }
 
 int APS5_VABI _ZN7WebCore26UserTypingGestureIndicatorC1ERNS_5FrameE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Settings48setICECandidateFilteringEnabledInspectorOverrideEN3WTF8OptionalIbEE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20626,19 +20606,11 @@ int APS5_VABI _ZN7WebCore8SVGNames4initEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Settings16setImagesEnabledEb() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Settings17setPluginsEnabledEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZN7WebCore8Settings18setFrameFlatteningENS_15FrameFlatteningE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Settings19setShowDebugBordersEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20651,10 +20623,6 @@ int APS5_VABI _ZN7WebCore8Settings20setMediaTypeOverrideERKN3WTF6StringE() {
 }
 
 int APS5_VABI _ZN7WebCore8Settings21setColorFilterEnabledEb() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Settings21setShowRepaintCounterEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20682,15 +20650,7 @@ int APS5_VABI _ZN7WebCore8Settings29setAsyncFrameScrollingEnabledEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Settings29setAuthorAndUserStylesEnabledEb() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Settings30setResourceUsageOverlayVisibleEb() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Settings31setICECandidateFilteringEnabledEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -25883,31 +25843,11 @@ int APS5_VABI _ZNK7WebCore8Settings15isScriptEnabledEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Settings16areImagesEnabledEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings16showDebugBordersEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings18showRepaintCounterEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Settings18webSecurityEnabledEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZNK7WebCore8Settings23needsSiteSpecificQuirksEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings26authorAndUserStylesEnabledEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings28iceCandidateFilteringEnabledEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
