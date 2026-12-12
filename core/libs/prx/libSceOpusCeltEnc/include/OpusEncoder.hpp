@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEOPUSCELTENC_INCLUDE_OPUSENCODER_HPP
 
 #include "prx/libc/include/General.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -131,6 +132,49 @@ public:
         return bytes;
     }
 
+    int EncodeChecked(void* state, const std::int16_t* samples, int frameSize, std::uint8_t* data, int maxDataBytes) {
+        if (!state) return error(codes.nullErrorOffset);
+        if (!samples) return error(codes.nullSamplesErrorOffset);
+        if (!data) return error(codes.nullDataErrorOffset);
+        if (maxDataBytes == 0) return error(codes.sizeErrorOffset);
+        std::lock_guard lock(mutex);
+        std::uint32_t magic = 0;
+        std::uint32_t rateWord = 0;
+        std::uint32_t instanceId = 0;
+        if (!copyGuestStateWord(state, codes.stateMagicOffset, magic)) fail("unreadable state");
+        if (magic != codes.stateMagic) return error(codes.destroyStateErrorOffset);
+        if (!copyGuestStateWord(state, codes.stateRateOffset, rateWord)) fail("unreadable state");
+        if (!acceptedFrame(static_cast<int>(rateWord), frameSize)) return error(codes.frameErrorOffset);
+        if (!copyGuestStateWord(state, codes.stateInstanceOffset, instanceId)) fail("unreadable state");
+        const auto found = encoders.find(instanceId);
+        if (found == encoders.end()) fail("state does not reference a live encoder");
+        return encodeGuestBuffers(*found->second, samples, frameSize, data, maxDataBytes, opus_encode);
+    }
+
+    int EncodeFloatChecked(void* state, const float* samples, int frameSize, std::uint8_t* data, int maxDataBytes) {
+        if (!state) return error(codes.nullErrorOffset);
+        if (!samples) return error(codes.nullSamplesErrorOffset);
+        if (frameSize == 0) return error(codes.frameErrorOffset);
+        std::lock_guard lock(mutex);
+        std::uint32_t magic = 0;
+        std::uint32_t channelsWord = 0;
+        std::uint32_t rateWord = 0;
+        std::uint32_t instanceId = 0;
+        if (!copyGuestStateWord(state, codes.stateMagicOffset, magic)) fail("unreadable state");
+        if (magic != codes.stateMagic) return error(codes.destroyStateErrorOffset);
+        if (frameSize < 0) fail("the converted frame reservation does not fit the stack");
+        if (!copyGuestStateWord(state, codes.stateChannelsOffset, channelsWord)) fail("unreadable state");
+        if (static_cast<std::uint64_t>(frameSize) * channelsWord * 4 > 0x800000) fail("the converted frame reservation does not fit the stack");
+        if (!data) return error(codes.nullDataErrorOffset);
+        if (maxDataBytes == 0) return error(codes.sizeErrorOffset);
+        if (!copyGuestStateWord(state, codes.stateRateOffset, rateWord)) fail("unreadable state");
+        if (!acceptedFrame(static_cast<int>(rateWord), frameSize)) return error(codes.frameErrorOffset);
+        if (!copyGuestStateWord(state, codes.stateInstanceOffset, instanceId)) fail("unreadable state");
+        const auto found = encoders.find(instanceId);
+        if (found == encoders.end()) fail("state does not reference a live encoder");
+        return encodeGuestBuffers(*found->second, samples, frameSize, data, maxDataBytes, opus_encode_float);
+    }
+
     enum class CtlArgument { None, Value, Unsupported };
 
     static CtlArgument CtlArgumentKind(int request) {
@@ -242,6 +286,51 @@ private:
 
     bool hasMarker(void* state) const {
         return stateWord(state, codes.stateMagicOffset) == codes.stateMagic;
+    }
+
+    bool copyGuestStateWord(const void* state, std::size_t offset, std::uint32_t& word) const {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&word, static_cast<const std::uint8_t*>(state) + offset, sizeof word);
+        errno = savedErrno;
+        return copied;
+    }
+
+    template <typename TSample, typename TCall>
+    int encodeGuestBuffers(const Encoder& encoder, const TSample* samples, int frameSize, std::uint8_t* data, int maxDataBytes, TCall call) {
+        if (encoder.channels != 1 && encoder.channels != 2) fail("invalid live encoder channel count");
+        if (!acceptedFrame(encoder.sampleRate, frameSize)) fail("libopus rejected the frame");
+        if (maxDataBytes > 0) {
+            const int savedErrno = errno;
+            const bool writable = GuestWritable_nid_no_patch(data, static_cast<std::size_t>(maxDataBytes));
+            errno = savedErrno;
+            if (!writable) fail("unwritable data");
+        }
+        const std::size_t sampleCount = static_cast<std::size_t>(frameSize) * static_cast<std::size_t>(encoder.channels);
+        std::vector<TSample> hostSamples(sampleCount);
+        {
+            const int savedErrno = errno;
+            const bool copied = GuestCopyIn_nid_no_patch(hostSamples.data(), samples, sampleCount * sizeof(TSample));
+            errno = savedErrno;
+            if (!copied) fail("unreadable samples");
+        }
+        if (maxDataBytes < 0) {
+            std::uint8_t dummy = 0;
+            const int bytes = call(encoder.codec.get(), hostSamples.data(), frameSize, &dummy, maxDataBytes);
+            if (bytes < 0) fail("libopus rejected the frame");
+            return bytes;
+        }
+        constexpr int maxHostPacketBytes = 65536;
+        const int hostCapacity = std::min(maxDataBytes, maxHostPacketBytes);
+        std::vector<std::uint8_t> hostPacket(static_cast<std::size_t>(hostCapacity));
+        const int bytes = call(encoder.codec.get(), hostSamples.data(), frameSize, hostPacket.data(), hostCapacity);
+        if (bytes < 0) fail("libopus rejected the frame");
+        if (bytes > 0) {
+            const int savedErrno = errno;
+            const bool copied = GuestCopyOut_nid_no_patch(data, hostPacket.data(), static_cast<std::size_t>(bytes));
+            errno = savedErrno;
+            if (!copied) fail("unwritable data");
+        }
+        return bytes;
     }
 
     const char* name;
