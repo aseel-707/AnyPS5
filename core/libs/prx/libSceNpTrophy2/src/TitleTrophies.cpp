@@ -124,6 +124,34 @@ const TrophyPackage* Package(std::uint32_t serviceLabel) {
     return title.package ? &*title.package : nullptr;
 }
 
+std::optional<std::string> ReadPackageEntry(std::uint32_t serviceLabel, std::string_view entryName) {
+    const auto bytes = readTitleFile(PackagePath(serviceLabel));
+    if (!bytes) return std::nullopt;
+    const auto files = ReadUcp(*bytes);
+    const auto found = files.find(entryName);
+    if (found == files.end()) return std::nullopt;
+    return std::string(found->second);
+}
+
+std::vector<std::uint32_t> InstalledServiceLabels() {
+    std::vector<std::uint32_t> labels;
+    const auto directory = ResolvePath_nid_no_patch("/app0/sce_sys/trophy2");
+    std::error_code error;
+    if (!std::filesystem::exists(directory, error) || error || !std::filesystem::is_directory(directory, error) || error) return labels;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+        if (error) break;
+        const auto name = entry.path().filename().string();
+        if (name.size() != 12 || !name.starts_with("trophy") || !name.ends_with(".ucp")) continue;
+        std::uint32_t label = 0;
+        const auto digits = std::string_view(name).substr(6, 2);
+        const auto [stop, parseError] = std::from_chars(digits.data(), digits.data() + digits.size(), label);
+        if (parseError == std::errc{} && stop == digits.data() + digits.size()) labels.push_back(label);
+    }
+    std::sort(labels.begin(), labels.end());
+    labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
+    return labels;
+}
+
 void CopyText(char* destination, std::size_t size, std::string_view text) {
     if (size == 0) throw std::invalid_argument("text cannot be copied into an empty buffer");
     auto length = std::min(text.size(), size - 1);

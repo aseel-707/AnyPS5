@@ -8,6 +8,7 @@ add_library(libSceNpTrophy2 SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/src/TrophyStore.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/TrophyPackage.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/TitleTrophies.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/SystemApi.cpp
 )
 
 target_include_directories(libSceNpTrophy2 PRIVATE
@@ -56,6 +57,19 @@ if(BUILD_TESTING)
     add_test(NAME np_trophy2_package COMMAND np_trophy2_package_tests)
     if(WIN32)
         set_tests_properties(np_trophy2_package PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpTrophy2>")
+    endif()
+endif()
+
+add_test_executable(np_trophy2_system_tests EXCLUDE_FROM_ALL tests/SystemApi.cpp)
+target_include_directories(np_trophy2_system_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(np_trophy2_system_tests PRIVATE libSceNpTrophy2 libc)
+configure_windows_unwind(np_trophy2_system_tests)
+if(BUILD_TESTING)
+    set_target_properties(np_trophy2_system_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    add_test(NAME np_trophy2_system COMMAND np_trophy2_system_tests)
+    if(WIN32)
+        set_tests_properties(np_trophy2_system PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpTrophy2>")
     endif()
 endif()
