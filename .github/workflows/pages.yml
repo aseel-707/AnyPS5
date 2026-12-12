@@ -12,6 +12,7 @@ on:
       - tools/build_web.py
       - tools/input-mapper/**
       - tools/package_release.py
+      - tools/cpp_lexer.py
       - tools/nid_names.py
       - tools/progress.py
       - tools/progress_prs.py
@@ -40,7 +41,7 @@ concurrency:
 
 jobs:
   build:
-    if: ${{ !github.event.repository.fork && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
+    if: ${{ (github.repository == 'aseel-707/AnyPS5' || !github.event.repository.fork) && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

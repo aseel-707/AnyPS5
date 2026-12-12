@@ -8,6 +8,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -17,6 +20,8 @@ constexpr int ErrorInvalidArgument = static_cast<int>(0x803b3001);
 constexpr int ErrorNotInitialized = static_cast<int>(0x803b3002);
 constexpr std::uint64_t MaximumUpdateChunk = 0x7fd5;
 constexpr std::uint64_t UpdateImageSize = 0x40;
+constexpr std::uint32_t MaximumRevokeListSize = 0x10000;
+constexpr std::size_t MaximumRevokeListKeys = 64;
 constexpr std::uint32_t QueryCommand = 0xc0184852;
 constexpr std::uint32_t StateCommand = 0xc0184853;
 constexpr std::uint32_t SettingCommand = 0x80104850;
@@ -146,6 +151,8 @@ struct AuthRequest {
 
 std::atomic<int> g_descriptor{-1};
 std::atomic<bool> g_initialized{false};
+std::mutex g_revokeListMutex;
+std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> g_revokeLists;
 
 bool Initialized() {
     return g_initialized.load(std::memory_order_acquire);
@@ -570,8 +577,23 @@ int APS5_VABI libSceHidControlUnknown_AjBZjowWaFI_nid_no_patch(std::uint32_t dev
 }
 APS5_EXPORT("AjBZjowWaFI", libSceHidControlUnknown_AjBZjowWaFI_nid_no_patch);
 
-int APS5_VABI sceHidControlSetRevokeList(std::uint32_t, std::int32_t, std::int64_t) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceHidControlSetRevokeList(std::uint32_t first, std::uint32_t count, const void* list) {
+    if (!Initialized()) return ErrorNotInitialized;
+    if (count == 0) {
+        std::lock_guard<std::mutex> lock(g_revokeListMutex);
+        g_revokeLists.erase(first);
+        return 0;
+    }
+    if (list == nullptr || count > MaximumRevokeListSize) return ErrorInvalidArgument;
+    if (!GuestReadable_nid_no_patch(list, count)) return ErrorInvalidArgument;
+    std::vector<std::uint8_t> entries(count);
+    if (!GuestCopyIn_nid_no_patch(entries.data(), list, entries.size())) return ErrorInvalidArgument;
+    std::lock_guard<std::mutex> lock(g_revokeListMutex);
+    const auto existing = g_revokeLists.find(first);
+    if (existing == g_revokeLists.end() && g_revokeLists.size() >= MaximumRevokeListKeys) {
+        return ErrorInvalidArgument;
+    }
+    g_revokeLists[first] = std::move(entries);
     return 0;
 }
 
