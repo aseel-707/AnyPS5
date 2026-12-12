@@ -998,7 +998,7 @@ int File::DuplicateFrom(int fd, int start) {
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(fd, duplicate);
     File::DuplicateDirectoryDescriptor(fd, duplicate);
-    if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate);
+    File::DuplicateRandomDevice(fd, duplicate);
     File::ShareDescriptor(fd, duplicate);
     return duplicate;
 #endif
@@ -1298,7 +1298,7 @@ int APS5_VABI dup_nid_postfix(int d) {
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(d, duplicate);
     File::DuplicateDirectoryDescriptor(d, duplicate);
-    if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate);
+    File::DuplicateRandomDevice(d, duplicate);
     File::ShareDescriptor(d, duplicate);
     DuplicateJitSharedMemory(d, duplicate);
     return duplicate;
@@ -1329,7 +1329,6 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
 #endif
         return to;
     }
-    const bool sourceIsRandom = File::IsRandomDevice(from);
     if (from != to && IsKqueueDescriptor_nid_no_patch(from)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
 #ifdef _WIN32
     if (WithoutParameterHandler([from] { return ::_get_osfhandle(from) == -1 ? -1 : 0; }) != 0) return PosixFailure(GUEST_EBADF);
@@ -1347,10 +1346,9 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ForgetDirectoryDescriptor(to);
     File::DuplicateDirectoryDescriptor(from, to);
     File::ForgetFileLock(to);
-    File::ForgetRandomDevice(to);
+    File::DuplicateRandomDevice(from, to);
     File::ForgetSharedMemoryDescriptor_nid_no_patch(to);
     File::DuplicateSharedMemoryDescriptor_nid_no_patch(from, to);
-    if (sourceIsRandom) File::RememberRandomDevice(to);
     positioned.unlock();
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
@@ -1369,8 +1367,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::DuplicateDirectoryDescriptor(from, to);
     EqueueDescriptorClosed(to);
     GuestSockets::Forget(to);
-    File::ForgetRandomDevice(to);
-    if (sourceIsRandom) File::RememberRandomDevice(to);
+    File::DuplicateRandomDevice(from, to);
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
@@ -1408,6 +1405,9 @@ int APS5_VABI flock_nid_postfix(int d, int operation) {
 #endif
     const int type = operation & 8 ? 8 : operation & 2 ? 2 : operation & 1 ? 1 : 0;
     if (type == 0) return PosixFailure(GUEST_EBADF);
+    const int deviceLock = File::FlockDevice(d, type | (operation & 4));
+    if (deviceLock == 0) return 0;
+    if (deviceLock > 0) return PosixFailure(GUEST_EWOULDBLOCK);
 #ifdef __linux__
     std::unique_lock serial(g_flockTransitions, std::defer_lock);
     if ((operation & 4) || type == 8) serial.lock();
@@ -1526,9 +1526,8 @@ int APS5_VABI sceKernelFtruncate(int d, int64_t length) {
 
 int64_t APS5_VABI lseek_nid_postfix(int d, int64_t offset, int whence) {
     if (!GuestSockets::IsOpen(d) && !DescriptorIsOpen_nid_no_patch(d)) return PosixFailure(GUEST_EBADF);
-    if (whence < 0 || whence > 2) {
+    if (whence < 0 || whence > 4) {
         if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return PosixResult(error);
-        if ((whence == 3 || whence == 4) && (File::IsRandomDevice(d) || File::IsNullDevice(d))) return PosixResult(SCE_KERNEL_ERROR_ENOTTY);
         return PosixFailure(GUEST_EINVAL);
     }
     return PosixResult(sceKernelLseek(d, offset, whence));

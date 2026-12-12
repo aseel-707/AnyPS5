@@ -985,13 +985,10 @@ static int AddDescriptorEvent(KernelEqueue eq, int fd, std::size_t size, void* u
     bool writable = false;
     const bool isPipe = !isSocket && !File::IsHostStream(fd) && (filter == EVFILT_READ ? GuestSockets::PipeReadState(fd, &available, &eof) : GuestSockets::PipeWriteState(fd, &available, &eof, &writable));
     const bool isFile = !isSocket && !isPipe && RegularFile(fd);
-    if (!isSocket && !isPipe && !isFile && DescriptorIsOpen_nid_no_patch(fd)) {
-        NotImplemented_nid_no_patch(filter == EVFILT_READ ? "sceKernelAddReadEvent: descriptor that is neither a socket, the read end of a pipe nor a regular file" : "sceKernelAddWriteEvent: descriptor that is neither a socket, the write end of a pipe nor a regular file");
-    }
-    if (size > 1 && isFile) {
-        NotImplemented_nid_no_patch(filter == EVFILT_READ ? "sceKernelAddReadEvent: low watermark on a regular file" : "sceKernelAddWriteEvent: low watermark on a regular file");
-    }
     if (!isSocket && !isPipe && !isFile) {
+        if (DescriptorIsOpen_nid_no_patch(fd)) {
+            return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_EINVAL : SCE_KERNEL_ERROR_EBADF;
+        }
         return SCE_KERNEL_ERROR_EBADF;
     }
     if (isPipe && filter == EVFILT_WRITE && eof) {
@@ -1006,15 +1003,13 @@ static int AddDescriptorEvent(KernelEqueue eq, int fd, std::size_t size, void* u
     if (isSocket && size > 1 && GuestSockets::Type(fd) != 1) {
         NotImplemented_nid_no_patch(filter == EVFILT_READ ? "sceKernelAddReadEvent: low watermark above 1 on a socket that is not a stream" : "sceKernelAddWriteEvent: low watermark above 1 on a socket that is not a stream");
     }
-    if (isSocket && size > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
-        NotImplemented_nid_no_patch(filter == EVFILT_READ ? "sceKernelAddReadEvent: low watermark above INT64_MAX on a socket" : "sceKernelAddWriteEvent: low watermark above INT64_MAX on a socket");
-    }
     if (isFile) {
         return EqueueAddEvent_nid_postfix(eq, FileEvent(fd, filter, EV_ADD, udata));
     }
     auto event = EqueueDescriptorEvent(fd, filter, EV_ADD, udata);
     if (isSocket) {
-        event.lowWater = size > 1 ? static_cast<std::int64_t>(size) : 0;
+        constexpr auto maxLowWater = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+        event.lowWater = size > 1 ? static_cast<std::int64_t>(size > maxLowWater ? maxLowWater : size) : 0;
     }
     return EqueueAddEvent_nid_postfix(eq, event);
 }

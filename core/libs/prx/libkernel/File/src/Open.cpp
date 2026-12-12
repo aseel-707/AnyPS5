@@ -472,14 +472,42 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
     try {
         if (truncate && (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDONLY) {
             FileStat opened{};
-            if (File::IsDirectoryDescriptor(fd) || (sceKernelFstat(fd, &opened) == 0 && (opened.st_mode & 0170000) == 0040000))
+            if (File::IsDirectoryDescriptor(fd) || (sceKernelFstat(fd, &opened) == 0 && (opened.st_mode & 0170000) == 0040000)) {
                 error = GuestEisdir;
-            else if (flock_nid_postfix(fd, operation) != 0)
+            } else if (flock_nid_postfix(fd, operation) != 0) {
                 error = *__error_nid_postfix();
-            else
+            } else {
+#ifdef _WIN32
+                const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+                if (handle == INVALID_HANDLE_VALUE) {
+                    error = SceErrorFromErrno(EBADF) & 0xffff;
+                } else {
+                    const HANDLE writer = ReOpenFile(handle, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+                    if (writer == INVALID_HANDLE_VALUE) {
+                        error = SceErrorFromErrno(WindowsOpenError_nid_no_patch(GetLastError())) & 0xffff;
+                    } else {
+                        FILE_END_OF_FILE_INFO end{};
+                        end.EndOfFile.QuadPart = 0;
+                        if (!SetFileInformationByHandle(writer, FileEndOfFileInfo, &end, sizeof(end))) {
+                            error = SceErrorFromErrno(WindowsOpenError_nid_no_patch(GetLastError())) & 0xffff;
+                        }
+                        CloseHandle(writer);
+                    }
+                }
+#elif defined(__linux__)
+                const std::string procPath = "/proc/self/fd/" + std::to_string(fd);
+                const int writer = ::open(procPath.c_str(), O_WRONLY | O_CLOEXEC);
+                if (writer < 0) {
+                    error = SceErrorFromErrno(errno) & 0xffff;
+                } else {
+                    if (::ftruncate(writer, 0) != 0) error = SceErrorFromErrno(errno) & 0xffff;
+                    ::close(writer);
+                }
+#else
                 NotImplemented_nid_no_patch("open with O_RDONLY, O_TRUNC and O_SHLOCK or O_EXLOCK");
+#endif
+            }
         } else {
-            if (File::IsVirtualDirectoryDescriptor(fd)) NotImplemented_nid_no_patch("open with O_SHLOCK or O_EXLOCK on a directory read from app0.zar");
             if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) error = *__error_nid_postfix();
         }
     } catch (...) {
@@ -548,9 +576,16 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     }
     if (path != nullptr && File::IsRandomDevicePath(path)) {
         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY) throw std::runtime_error(std::string(__func__) + ": writing to " + path + " is not implemented");
-        if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0) NotImplemented_nid_no_patch("sceKernelOpen with O_SHLOCK or O_EXLOCK on the random device");
         const int fd = File::OpenRandomDevice();
         if (fd < 0) return File::KernelFileResult(savedErrno, SceErrorFromErrno(errno));
+        if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0) {
+            const int operation = ((flags & SCE_KERNEL_O_EXLOCK) != 0 ? 2 : 1) | ((flags & SCE_KERNEL_O_NONBLOCK) != 0 ? 4 : 0);
+            if (flock_nid_postfix(fd, operation) != 0) {
+                const int lockError = *__error_nid_postfix();
+                sceKernelClose(fd);
+                return File::KernelFileResult(savedErrno, SceKernelError(lockError));
+            }
+        }
         File::RememberDescriptor(fd, flags);
         return File::KernelFileResult(savedErrno, fd);
     }
@@ -925,8 +960,26 @@ std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
         if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
         if (whence < 0 || whence > 2) {
             if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return error;
-            if ((whence == 3 || whence == 4) && (File::IsRandomDevice(d) || File::IsNullDevice(d))) return SCE_KERNEL_ERROR_ENOTTY;
-            if (whence == 3 || whence == 4) NotImplemented_nid_no_patch("sceKernelLseek: SEEK_DATA or SEEK_HOLE");
+            if (whence == 3 || whence == 4) {
+                if (File::IsRandomDevice(d) || File::IsNullDevice(d) || File::IsDirectoryDescriptor(d)) return SCE_KERNEL_ERROR_ENOTTY;
+                if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;
+#ifdef _WIN32
+                const std::int64_t size = ::_filelengthi64(d);
+                if (size < 0) return SceIoErrorFromErrno(errno);
+                if (offset < 0 || offset >= size) return SCE_KERNEL_ERROR_ENXIO;
+                const std::int64_t target = whence == 3 ? offset : size;
+                const std::int64_t positioned = NativeLseek(d, target, 0);
+                return positioned < 0 ? SceIoErrorFromErrno(errno) : positioned;
+#else
+                struct stat status{};
+                if (::fstat(d, &status) != 0) return SceIoErrorFromErrno(errno);
+                if (!S_ISREG(status.st_mode)) return SCE_KERNEL_ERROR_ENOTTY;
+                if (offset < 0) return SCE_KERNEL_ERROR_ENXIO;
+                const int nativeWhence = whence == 3 ? SEEK_DATA : SEEK_HOLE;
+                const off_t positioned = ::lseek(d, static_cast<off_t>(offset), nativeWhence);
+                return positioned < 0 ? SceIoErrorFromErrno(errno) : static_cast<std::int64_t>(positioned);
+#endif
+            }
             return SCE_KERNEL_ERROR_EINVAL;
         }
         if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;

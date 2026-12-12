@@ -2236,7 +2236,7 @@ int APS5_VABI setsockopt_nid_postfix(int descriptor, int level, int option,
     }
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
-    if (socket->family == GuestUnix && socket->pairCreated && level == 0 && option == GuestLocalConnectWait) {
+    if (socket->family == GuestUnix && level == 0 && option == GuestLocalConnectWait) {
         if (length < sizeof(int)) return Fail(22);
         int enable = 0;
         if (!GuestCopyIn_nid_no_patch(&enable, value, sizeof(enable))) return Fail(14);
@@ -2271,7 +2271,7 @@ int APS5_VABI getsockopt_nid_postfix(int descriptor, int level, int option,
     }
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
-    if (socket->family == GuestUnix && socket->pairCreated && level == 0 && (option == GuestLocalPeerCredentials || option == GuestLocalCredentials || option == GuestLocalConnectWait)) {
+    if (socket->family == GuestUnix && level == 0 && (option == GuestLocalPeerCredentials || option == GuestLocalCredentials || option == GuestLocalConnectWait)) {
         bool connectWait = false;
         {
             std::lock_guard lock(socket->modeMutex);
@@ -3183,7 +3183,39 @@ std::shared_ptr<Socket> PassedSocket(int native) {
     auto socket = std::make_shared<Socket>(native, family, guestType);
     sockaddr_storage peer{};
     socklen_t peerLength = sizeof(peer);
-    socket->connectStarted = guestType != 1 || ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
+    const bool connected = ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
+    socket->connectStarted = guestType != 1 || connected;
+    if (family == GuestUnix && guestType != 2 && connected) {
+#ifdef __linux__
+        ucred credentials{};
+        socklen_t credentialsLength = sizeof(credentials);
+        if (::getsockopt(native, SOL_SOCKET, SO_PEERCRED, &credentials, &credentialsLength) == 0) {
+            if (credentials.pid == ::getpid()) {
+                socket->peerCredentials = CurrentCredentials();
+            } else {
+                GuestSockets::LocalCredentials resolved{};
+                resolved.user = static_cast<std::uint32_t>(credentials.uid);
+                resolved.groupCount = 1;
+                resolved.groups[0] = static_cast<std::uint32_t>(credentials.gid);
+                socket->peerCredentials = resolved;
+            }
+        }
+#elif defined(__APPLE__)
+        uid_t euid = 0;
+        gid_t egid = 0;
+        if (::getpeereid(native, &euid, &egid) == 0) {
+            if (euid == ::geteuid()) {
+                socket->peerCredentials = CurrentCredentials();
+            } else {
+                GuestSockets::LocalCredentials resolved{};
+                resolved.user = static_cast<std::uint32_t>(euid);
+                resolved.groupCount = 1;
+                resolved.groups[0] = static_cast<std::uint32_t>(egid);
+                socket->peerCredentials = resolved;
+            }
+        }
+#endif
+    }
     return socket;
 }
 class ReceivedRights {
