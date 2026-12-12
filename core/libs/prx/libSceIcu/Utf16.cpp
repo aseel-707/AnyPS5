@@ -12,7 +12,9 @@
 namespace {
 
 void CopyUnits(std::uint16_t* destination, const std::uint16_t* source, std::size_t count, const char* caller) {
+    const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(destination, source, count * sizeof(std::uint16_t));
+    errno = savedErrno;
     if (!copied) throw std::invalid_argument(std::string(caller) + ": unreadable text");
 }
 
@@ -104,7 +106,7 @@ std::int32_t APS5_VABI u_countChar32_nid_postfix(const std::uint16_t* guestText,
     for (std::size_t offset = 0; length < 0 || offset < static_cast<std::size_t>(length); ++count) {
         const auto unit = text[offset];
         if (length < 0 && unit == 0) break;
-        if (count == std::numeric_limits<std::int32_t>::max()) NotImplemented_nid_no_patch(__func__);
+        if (count == std::numeric_limits<std::int32_t>::max()) GuestFault_nid_no_patch(__func__);
         ++offset;
         if (IsLead_nid_no_patch(unit) && (length < 0 || offset < static_cast<std::size_t>(length)) && IsTrail_nid_no_patch(text[offset])) ++offset;
     }

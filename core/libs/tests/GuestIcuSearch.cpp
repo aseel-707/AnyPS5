@@ -1,9 +1,11 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "unicode/utypes.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -63,8 +65,14 @@ void Require(bool condition, std::source_location location = std::source_locatio
 
 template<typename TCall>
 void Throws(TCall call) {
+    const auto beforeNotImpl = NotImplementedCalls_nid_no_patch();
+    errno = EINVAL;
     try { call(); }
-    catch (const std::exception&) { return; }
+    catch (const std::exception&) {
+        Require(errno == EINVAL);
+        Require(NotImplementedCalls_nid_no_patch() == beforeNotImpl);
+        return;
+    }
     Require(false);
 }
 
@@ -171,6 +179,16 @@ void InaccessibleMemory() {
     Throws([&] { u_memmove_nid_postfix(data + 4, data + unitsPerPage - 2, 4); });
     Throws([&] { u_memmove_nid_postfix(data + unitsPerPage, data + 4, 4); });
     Throws([&] { u_memset_nid_postfix(data + unitsPerPage, 0xffff, 4); });
+    Throws([&] { u_memchr_nid_postfix(data + unitsPerPage, u'a', 4); });
+    Throws([&] { u_memchr_nid_postfix(data + unitsPerPage - 2, u'a', 4); });
+    Throws([&] { u_memrchr_nid_postfix(data + unitsPerPage, u'a', 4); });
+    Throws([&] { u_memrchr_nid_postfix(data + unitsPerPage - 2, u'a', 4); });
+    Throws([&] { u_strchr_nid_postfix(data + unitsPerPage, u'a'); });
+    Throws([&] { u_strrchr_nid_postfix(data + unitsPerPage, u'a'); });
+    Throws([&] { u_strcmpCodePointOrder_nid_postfix(data + unitsPerPage, u"a"); });
+    Throws([&] { u_strcmpCodePointOrder_nid_postfix(u"a", data + unitsPerPage); });
+    Throws([&] { u_strncmpCodePointOrder_nid_postfix(data + unitsPerPage, u"a", 4); });
+    Throws([&] { u_strncmpCodePointOrder_nid_postfix(u"a", data + unitsPerPage, 4); });
     Require(std::equal(expected.begin(), expected.begin() + unitsPerPage, data));
     Require(u_memmove_nid_postfix(data + 1, data + unitsPerPage - 4, 4) == data + 1);
     std::copy_n(expected.data() + unitsPerPage - 4, 4, expected.data() + 1);

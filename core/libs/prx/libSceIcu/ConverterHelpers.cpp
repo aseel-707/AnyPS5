@@ -95,7 +95,7 @@ std::u16string CopyConverterInput(const char16_t* source, std::size_t maxUnits, 
     const auto base = reinterpret_cast<std::uintptr_t>(source);
     while (input.size() < maxUnits) {
         if (input.size() > (std::numeric_limits<std::uintptr_t>::max() - base) / sizeof(char16_t))
-            NotImplemented_nid_no_patch(caller);
+            GuestFault_nid_no_patch(caller);
         const auto address = base + input.size() * sizeof(char16_t);
         const auto pageUnits = std::max<std::size_t>(1, (pageBytes - address % pageBytes) / sizeof(char16_t));
         const auto units = std::min(maxUnits - input.size(), pageUnits);
@@ -129,7 +129,7 @@ std::string EncodeDefault(const std::u16string& input, std::optional<std::size_t
         ucnv_fromUnicode(converter.get(), &next, chunk.data() + available, &current, end, nullptr, true, &status);
         output.append(chunk.data(), static_cast<std::size_t>(next - chunk.data()));
     } while (status == U_BUFFER_OVERFLOW_ERROR && output.size() < capacity);
-    if (!count && output.size() == capacity) NotImplemented_nid_no_patch(caller);
+    if (!count && output.size() == capacity) GuestFault_nid_no_patch(caller);
     if (output.size() < capacity) output.push_back('\0');
     if (count && U_FAILURE(status) && status != U_BUFFER_OVERFLOW_ERROR) output.front() = '\0';
     return output;
@@ -264,7 +264,7 @@ char* APS5_VABI u_austrcpy_nid_postfix(char* destination, const char16_t* source
     if (!destination || !source) APS5_INVALID_ARG_EX;
     constexpr auto maxUnits = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
     const auto input = CopyConverterInput(source, maxUnits, __func__);
-    if (input.size() == maxUnits) NotImplemented_nid_no_patch(__func__);
+    if (input.size() == maxUnits) GuestFault_nid_no_patch(__func__);
     const auto output = EncodeDefault(input, std::nullopt, __func__);
     RequireWritable(destination, output.size(), __func__);
     CopyOut(destination, output.data(), output.size(), __func__);
