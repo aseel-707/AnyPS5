@@ -6,6 +6,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -276,6 +284,17 @@ static bool ThrowsNotImplemented(F function) {
     return false;
 }
 
+static NKWebKit::WtfAbi::TextStream NewStream() {
+    NKWebKit::WtfAbi::StringBuilder builder{};
+    builder.shouldCrashOnOverflow = true;
+    builder.is8Bit = true;
+    NKWebKit::WtfAbi::TextStream stream{builder};
+    stream.formattingFlags = 0;
+    stream.multiLineMode = false;
+    stream.indent = 0;
+    return stream;
+}
+
 static void TestLifecycle() {
     const WebCore::LegacyLength fixed = Legacy(500, WebCore::LegacyLengthType::Fixed, true);
     WebCore::PerspectiveTransformOperation* created = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(std::uintptr_t{0x1234});
@@ -310,8 +329,18 @@ static void TestLifecycle() {
     SlotsOf(reinterpret_cast<WebCore::PerspectiveTransformOperation*>(second)).deletingDestructor(reinterpret_cast<WebCore::PerspectiveTransformOperation*>(second));
 
     WebCore::LegacyTransformOperation* blended = nullptr;
-    Require(ThrowsNotImplemented([&] { slots.blend(&blended, created, nullptr, 0.5, false); }));
-    Require(ThrowsNotImplemented([&] { slots.dump(created, nullptr); }));
+    Require(slots.blend(&blended, created, nullptr, 0.5, false) == &blended);
+    Require(blended != nullptr && blended != &created->m_base);
+    auto* blendedPerspective = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(blended);
+    Require(blendedPerspective->m_p.m_type == WebCore::LegacyLengthType::Fixed && !blendedPerspective->m_p.m_isFloat && blendedPerspective->m_p.m_intValue == 1000);
+    SlotsOf(blendedPerspective).deletingDestructor(blendedPerspective);
+
+    NKWebKit::WtfAbi::TextStream vtableStream = NewStream();
+    slots.dump(created, &vtableStream);
+    NKWebKit::WtfAbi::String vtableDumped = _ZN3WTF10TextStream7releaseEv(&vtableStream);
+    Require(vtableDumped.impl != nullptr && (vtableDumped.impl->hashAndFlags & 4) != 0);
+    const std::string vtableText(static_cast<const char*>(vtableDumped.impl->data), vtableDumped.impl->length);
+    Require(vtableText == "perspective(500px has-quirk)");
 
     slots.completeDestructor(copy);
     Require(copy->m_base.m_type == PerspectiveType && std::memcmp(&copy->m_p, &fixed, sizeof(fixed)) == 0);
@@ -361,6 +390,102 @@ static void TestLifecycle() {
     Require(ThrowsInvalidArgument([&] { _ZNK7WebCore29PerspectiveTransformOperation5cloneEv(&none, nullptr); }));
 }
 
+static std::string DumpText(const WebCore::PerspectiveTransformOperation& op) {
+    NKWebKit::WtfAbi::TextStream stream = NewStream();
+    _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&op, stream);
+    NKWebKit::WtfAbi::String released = _ZN3WTF10TextStream7releaseEv(&stream);
+    if (!released.impl)
+        return {};
+    Require((released.impl->hashAndFlags & 4) != 0);
+    return std::string(static_cast<const char*>(released.impl->data), released.impl->length);
+}
+
+static void TestBlendAndDump() {
+    WebCore::PerspectiveTransformOperation from = Make(Legacy(400, WebCore::LegacyLengthType::Fixed));
+    WebCore::PerspectiveTransformOperation to = Make(Legacy(200, WebCore::LegacyLengthType::Fixed));
+
+    WebCore::LegacyTransformOperation* mid = nullptr;
+    Require(_ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&mid, &to, &from.m_base, 0.5, false) == &mid);
+    auto* midOp = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(mid);
+    Require(midOp->m_base.m_type == PerspectiveType && midOp->m_base.m_refCount == 1);
+    Require(midOp->m_p.m_type == WebCore::LegacyLengthType::Fixed && !midOp->m_p.m_isFloat && midOp->m_p.m_intValue == 266);
+    _ZN7WebCore29PerspectiveTransformOperationD0Ev(midOp);
+
+    WebCore::LegacyTransformOperation* atStart = nullptr;
+    _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&atStart, &to, &from.m_base, 0.0, false);
+    auto* startOp = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(atStart);
+    Require(startOp->m_p.m_intValue == 400);
+    _ZN7WebCore29PerspectiveTransformOperationD0Ev(startOp);
+
+    WebCore::LegacyTransformOperation* atEnd = nullptr;
+    _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&atEnd, &to, &from.m_base, 1.0, false);
+    auto* endOp = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(atEnd);
+    Require(endOp->m_p.m_intValue == 200);
+    _ZN7WebCore29PerspectiveTransformOperationD0Ev(endOp);
+
+    WebCore::LegacyTransformOperation* fromNull = nullptr;
+    _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&fromNull, &to, nullptr, 0.5, false);
+    auto* fromNullOp = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(fromNull);
+    Require(fromNullOp->m_p.m_intValue == 400);
+    _ZN7WebCore29PerspectiveTransformOperationD0Ev(fromNullOp);
+
+    WebCore::LegacyTransformOperation* toIdentityMid = nullptr;
+    _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&toIdentityMid, &to, &from.m_base, 0.5, true);
+    auto* toIdentityMidOp = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(toIdentityMid);
+    Require(toIdentityMidOp->m_p.m_intValue == 400);
+    _ZN7WebCore29PerspectiveTransformOperationD0Ev(toIdentityMidOp);
+
+    WebCore::LegacyTransformOperation* toIdentityEnd = nullptr;
+    _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&toIdentityEnd, &to, &from.m_base, 1.0, true);
+    auto* toIdentityEndOp = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(toIdentityEnd);
+    Require(toIdentityEndOp->m_p.m_intValue == 0 && IsIdentity(*toIdentityEndOp));
+    _ZN7WebCore29PerspectiveTransformOperationD0Ev(toIdentityEndOp);
+
+    WebCore::LegacyTransformOperation* clamped = nullptr;
+    _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&clamped, &to, &from.m_base, -2.0, false);
+    auto* clampedOp = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(clamped);
+    Require(clampedOp->m_p.m_intValue == 0);
+    _ZN7WebCore29PerspectiveTransformOperationD0Ev(clampedOp);
+
+    WebCore::PerspectiveTransformOperation differentType = Make(Legacy(100, WebCore::LegacyLengthType::Fixed), 11);
+    to.m_base.m_refCount = 3;
+    WebCore::LegacyTransformOperation* mismatch = nullptr;
+    _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&mismatch, &to, &differentType.m_base, 0.5, false);
+    Require(mismatch == &to.m_base && to.m_base.m_refCount == 4);
+
+    WebCore::PerspectiveTransformOperation calculated = Make(Legacy(1, WebCore::LegacyLengthType::Calculated));
+    WebCore::LegacyTransformOperation* unused = nullptr;
+    Require(ThrowsCalculatedLength([&] {
+        _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&unused, &calculated, nullptr, 0.5, false);
+    }));
+
+    Require(DumpText(Make(Legacy(500, WebCore::LegacyLengthType::Fixed))) == "perspective(500px)");
+    Require(DumpText(Make(FloatLength(12.5f, WebCore::LegacyLengthType::Fixed))) == "perspective(12.50px)");
+    Require(DumpText(Make(Legacy(50, WebCore::LegacyLengthType::Percent))) == "perspective(50%)");
+    Require(DumpText(Make(Legacy(0, WebCore::LegacyLengthType::Auto))) == "perspective(auto)");
+    Require(DumpText(Make(Legacy(0, WebCore::LegacyLengthType::Undefined))) == "perspective(undefined)");
+    Require(DumpText(Make(Legacy(250, WebCore::LegacyLengthType::Fixed, true))) == "perspective(250px has-quirk)");
+
+    NKWebKit::WtfAbi::TextStream untouchedStream{};
+    Require(ThrowsNotImplemented([&] {
+        _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&calculated, untouchedStream);
+    }));
+    Require(untouchedStream.text.length == 0);
+
+    Require(ThrowsNotImplemented([&] {
+        _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(nullptr, &to, nullptr, 0.5, false);
+    }));
+    Require(ThrowsNotImplemented([&] {
+        _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&unused, nullptr, nullptr, 0.5, false);
+    }));
+    Require(ThrowsNotImplemented([&] {
+        _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(nullptr, untouchedStream);
+    }));
+    Require(ThrowsNotImplemented([&] {
+        _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&to, *static_cast<NKWebKit::WtfAbi::TextStream*>(nullptr));
+    }));
+}
+
 int main() {
     TestIdentityQueries();
     TestPerspective();
@@ -368,5 +493,6 @@ int main() {
     TestEquality();
     TestLegacyByteLayout();
     TestLifecycle();
+    TestBlendAndDump();
     return 0;
 }
