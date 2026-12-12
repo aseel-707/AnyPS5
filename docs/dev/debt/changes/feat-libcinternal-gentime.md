@@ -2,7 +2,7 @@
 
 ## change `_Genld`, `_Gentime`
 
-- [Additional imported names](../../../core/libs/prx/libSceLibcInternal/Export.cpp) (libSceLibcInternal) - `_Fwprep`, `_Getcloc`, `_Getctyptab`, `_Getdst`, `_Getfld`, `_Getfloat`, `_Getgloballocale`
+- [Additional imported names](../../../core/libs/prx/libSceLibcInternal/Export.cpp) (libSceLibcInternal) - `_Fwprep`, `_Getcloc`, `_Getctyptab`, `_Getdst`, `_Getgloballocale`
 
 ## add Functional
 

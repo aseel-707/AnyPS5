@@ -992,26 +992,6 @@ const char* APS5_VABI _Getdst_nid_postfix(const char* s) {
     return buf;
 }
 
-int APS5_VABI _Getfld_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Getfloat_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Getint_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Getstr_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 const char* APS5_VABI _Gettime_nid_postfix(const char* s, int n, int* len) {
     if (s == nullptr) {
         if (len != nullptr) *len = 0;
