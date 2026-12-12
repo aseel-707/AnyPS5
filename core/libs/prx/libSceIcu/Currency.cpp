@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_set>
 
@@ -19,8 +20,20 @@ namespace {
 constexpr std::int32_t StringNotTerminatedWarning = -124;
 constexpr std::int32_t StackCurrencyCapacity = 64;
 
-std::mutex g_registryMutex;
+std::shared_mutex g_registryMutex;
 std::unordered_set<const void*> g_registeredKeys;
+
+struct RegisteredKeyGuard {
+    const void* key = nullptr;
+    bool inserted = false;
+    ~RegisteredKeyGuard() {
+        if (!key) return;
+        std::unique_lock lock(g_registryMutex);
+        if (inserted) g_registeredKeys.erase(key);
+        std::int32_t cleanupStatus = 0;
+        Icu::CurrencyBackend::Unregister(key, &cleanupStatus);
+    }
+};
 
 bool CopyIn(void* destination, const void* source, std::size_t bytes) {
     const int savedErrno = errno;
@@ -101,7 +114,7 @@ std::int32_t APS5_VABI ucurr_countCurrencies_nid_postfix(const char* locale, dou
         resolvedLocale = Icu::DefaultLocaleName();
     }
     std::int32_t outgoing = incoming;
-    const std::int32_t count = Icu::CurrencyBackend::CountCurrencies(resolvedLocale, date, &outgoing);
+    const std::int32_t count = Icu::CurrencyBackend::CountCurrencies(resolvedLocale, date, &outgoing, __func__);
     WriteStatus(ec, incoming, outgoing, __func__);
     return count;
 }
@@ -125,8 +138,12 @@ std::int32_t APS5_VABI ucurr_forLocale_nid_postfix(const char* locale, char16_t*
     std::int32_t outgoing = incoming;
     char16_t hostBuffer[StackCurrencyCapacity]{};
     const std::int32_t hostCapacity = buffCapacity == 0 ? 0 : std::min(buffCapacity, StackCurrencyCapacity);
-    const std::int32_t len = Icu::CurrencyBackend::ForLocale(
-        resolvedLocale, hostCapacity > 0 ? hostBuffer : nullptr, hostCapacity, &outgoing);
+    std::int32_t len = 0;
+    {
+        std::shared_lock lock(g_registryMutex);
+        len = Icu::CurrencyBackend::ForLocale(
+            resolvedLocale, hostCapacity > 0 ? hostBuffer : nullptr, hostCapacity, &outgoing);
+    }
     if (buffCapacity > 0) {
         CopyCurrencyOutput(buff, buffCapacity, hostBuffer, len, outgoing, __func__);
     }
@@ -156,7 +173,7 @@ std::int32_t APS5_VABI ucurr_forLocaleAndDate_nid_postfix(const char* locale, do
     char16_t hostBuffer[StackCurrencyCapacity]{};
     const std::int32_t hostCapacity = buffCapacity == 0 ? 0 : std::min(buffCapacity, StackCurrencyCapacity);
     const std::int32_t len = Icu::CurrencyBackend::ForLocaleAndDate(
-        resolvedLocale, date, index, hostCapacity > 0 ? hostBuffer : nullptr, hostCapacity, &outgoing);
+        resolvedLocale, date, index, hostCapacity > 0 ? hostBuffer : nullptr, hostCapacity, &outgoing, __func__);
     if (buffCapacity > 0 && len > 0) {
         CopyCurrencyOutput(buff, buffCapacity, hostBuffer, len, outgoing, __func__);
     }
@@ -361,37 +378,42 @@ const void* APS5_VABI ucurr_register_nid_postfix(const char16_t* isoCode, const 
         resolvedLocale = Icu::DefaultLocaleName();
     }
     std::int32_t outgoing = incoming;
-    const void* key = Icu::CurrencyBackend::Register(
-        isoCode ? isoCopy.c_str() : nullptr, resolvedLocale, &outgoing);
-    if (key) {
-        std::lock_guard lock(g_registryMutex);
-        g_registeredKeys.insert(key);
-    }
-    try {
-        WriteStatus(status, incoming, outgoing, __func__);
-    } catch (...) {
-        if (key) {
-            std::int32_t cleanupStatus = 0;
-            Icu::CurrencyBackend::Unregister(key, &cleanupStatus);
-            std::lock_guard lock(g_registryMutex);
-            g_registeredKeys.erase(key);
+    RegisteredKeyGuard guard;
+    {
+        std::unique_lock lock(g_registryMutex);
+        guard.key = Icu::CurrencyBackend::Register(
+            isoCode ? isoCopy.c_str() : nullptr, resolvedLocale, &outgoing);
+        if (guard.key) {
+            try {
+                g_registeredKeys.insert(guard.key);
+                guard.inserted = true;
+            } catch (...) {
+                std::int32_t cleanupStatus = 0;
+                Icu::CurrencyBackend::Unregister(guard.key, &cleanupStatus);
+                guard.key = nullptr;
+                throw;
+            }
         }
-        throw;
     }
-    return key;
+    WriteStatus(status, incoming, outgoing, __func__);
+    const void* result = guard.key;
+    guard.key = nullptr;
+    return result;
 }
 
 std::int8_t APS5_VABI ucurr_unregister_nid_postfix(const void* key, std::int32_t* status) {
     if (!status) return 0;
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0 || !key) return 0;
-    {
-        std::lock_guard lock(g_registryMutex);
-        if (g_registeredKeys.find(key) == g_registeredKeys.end()) return 0;
-        g_registeredKeys.erase(key);
-    }
     std::int32_t outgoing = incoming;
-    const bool ok = Icu::CurrencyBackend::Unregister(key, &outgoing);
+    bool ok = false;
+    {
+        std::unique_lock lock(g_registryMutex);
+        const auto it = g_registeredKeys.find(key);
+        if (it == g_registeredKeys.end()) return 0;
+        g_registeredKeys.erase(it);
+        ok = Icu::CurrencyBackend::Unregister(key, &outgoing);
+    }
     WriteStatus(status, incoming, outgoing, __func__);
     return ok ? 1 : 0;
 }

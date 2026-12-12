@@ -14,7 +14,9 @@ using HostCharIteratorOrigin = ::UCharIteratorOrigin;
 
 template<typename Fn>
 Fn RequireCallback(Fn fn) {
-    if (!fn) GuestFault_nid_no_patch("ucol_strcollIter_nid_postfix");
+    if (!fn || !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(fn))) {
+        GuestFault_nid_no_patch("ucol_strcollIter_nid_postfix");
+    }
     return fn;
 }
 
@@ -152,8 +154,13 @@ std::int32_t StrcollUTF8(const void* coll, const char* source, std::int32_t sour
 std::int32_t StrcollIter(const void* coll, GuestIteratorBridge* source, GuestIteratorBridge* target,
                          std::int32_t* status) {
     auto hostSource = MakeHostIterator(source);
-    auto hostTarget = MakeHostIterator(target);
     auto local = static_cast<UErrorCode>(*status);
+    if (source->guest == target->guest) {
+        const auto result = ucol_strcollIter(static_cast<const UCollator*>(coll), &hostSource, &hostSource, &local);
+        *status = static_cast<std::int32_t>(local);
+        return static_cast<std::int32_t>(result);
+    }
+    auto hostTarget = MakeHostIterator(target);
     const auto result = ucol_strcollIter(static_cast<const UCollator*>(coll), &hostSource, &hostTarget, &local);
     *status = static_cast<std::int32_t>(local);
     return static_cast<std::int32_t>(result);

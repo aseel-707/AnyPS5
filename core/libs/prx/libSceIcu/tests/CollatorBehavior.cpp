@@ -140,6 +140,94 @@ std::vector<std::string> CollectEnumeration(UEnumeration* en) {
     return result;
 }
 
+struct ReentrantIterContext {
+    const UCollator* collator = nullptr;
+    const char16_t* text = nullptr;
+    std::int32_t length = 0;
+    std::int32_t index = 0;
+    std::int32_t observedStrength = UCOL_DEFAULT;
+    std::int32_t observedAttr = UCOL_DEFAULT;
+    std::int32_t callbackHits = 0;
+    bool attemptMutate = false;
+};
+
+std::int32_t APS5_VABI ReentrantGetIndex(UCharIterator* iter, UCharIteratorOrigin origin) {
+    auto* ctx = static_cast<ReentrantIterContext*>(const_cast<void*>(iter->context));
+    if (origin == UITER_START) return 0;
+    if (origin == UITER_CURRENT) return ctx->index;
+    return ctx->length;
+}
+
+std::int32_t APS5_VABI ReentrantMove(UCharIterator* iter, std::int32_t delta, UCharIteratorOrigin origin) {
+    auto* ctx = static_cast<ReentrantIterContext*>(const_cast<void*>(iter->context));
+    std::int32_t pos = 0;
+    if (origin == UITER_CURRENT) pos = ctx->index;
+    else if (origin == UITER_LIMIT || origin == UITER_LENGTH) pos = ctx->length;
+    pos += delta;
+    if (pos < 0) pos = 0;
+    if (pos > ctx->length) pos = ctx->length;
+    ctx->index = pos;
+    iter->index = pos;
+    return pos;
+}
+
+std::int8_t APS5_VABI ReentrantHasNext(UCharIterator* iter) {
+    auto* ctx = static_cast<ReentrantIterContext*>(const_cast<void*>(iter->context));
+    return ctx->index < ctx->length ? 1 : 0;
+}
+
+std::int8_t APS5_VABI ReentrantHasPrevious(UCharIterator* iter) {
+    auto* ctx = static_cast<ReentrantIterContext*>(const_cast<void*>(iter->context));
+    return ctx->index > 0 ? 1 : 0;
+}
+
+std::int32_t APS5_VABI ReentrantCurrent(UCharIterator* iter) {
+    auto* ctx = static_cast<ReentrantIterContext*>(const_cast<void*>(iter->context));
+    return ctx->index < ctx->length ? static_cast<std::int32_t>(ctx->text[ctx->index]) : -1;
+}
+
+std::int32_t APS5_VABI ReentrantNext(UCharIterator* iter) {
+    auto* ctx = static_cast<ReentrantIterContext*>(const_cast<void*>(iter->context));
+    ++ctx->callbackHits;
+    if (ctx->collator) {
+        ctx->observedStrength = ucol_getStrength_nid_postfix(ctx->collator);
+        std::int32_t attrStatus = 0;
+        ctx->observedAttr = ucol_getAttribute_nid_postfix(ctx->collator, UCOL_STRENGTH, &attrStatus);
+        if (ctx->attemptMutate) {
+            ucol_setStrength_nid_postfix(const_cast<UCollator*>(ctx->collator), UCOL_PRIMARY);
+        }
+    }
+    if (ctx->index >= ctx->length) return -1;
+    const std::int32_t unit = static_cast<std::int32_t>(ctx->text[ctx->index++]);
+    iter->index = ctx->index;
+    return unit;
+}
+
+std::int32_t APS5_VABI ReentrantPrevious(UCharIterator* iter) {
+    auto* ctx = static_cast<ReentrantIterContext*>(const_cast<void*>(iter->context));
+    if (ctx->index <= 0) return -1;
+    const std::int32_t unit = static_cast<std::int32_t>(ctx->text[--ctx->index]);
+    iter->index = ctx->index;
+    return unit;
+}
+
+UCharIterator MakeReentrantIterator(ReentrantIterContext* ctx) {
+    UCharIterator iter{};
+    iter.context = ctx;
+    iter.length = ctx->length;
+    iter.start = 0;
+    iter.index = ctx->index;
+    iter.limit = ctx->length;
+    iter.getIndex = ReentrantGetIndex;
+    iter.move = ReentrantMove;
+    iter.hasNext = ReentrantHasNext;
+    iter.hasPrevious = ReentrantHasPrevious;
+    iter.current = ReentrantCurrent;
+    iter.next = ReentrantNext;
+    iter.previous = ReentrantPrevious;
+    return iter;
+}
+
 void RunOpenStrengthAttributesAndCompare() {
     std::int32_t status = 0;
     UCollator* en = ucol_open_nid_postfix("en", &status);
@@ -239,6 +327,42 @@ void RunOpenStrengthAttributesAndCompare() {
     Require(ucol_strcollIter_nid_postfix(en, &utf8Left, &utf8Right, &status) < 0 && status == 0,
             "en utf8 iter: o-umlaut < z");
 
+    UCharIterator sameIter{};
+    const char16_t singleA[] = u"a";
+    uiter_setString_nid_postfix(&sameIter, singleA, 1);
+    status = 0;
+    Require(ucol_strcollIter_nid_postfix(en, &sameIter, &sameIter, &status) == 0 && status == 0,
+            "same iterator should compare equal");
+    Require(sameIter.index == 0, "same iterator should not advance");
+
+    ReentrantIterContext reentrantLeftCtx{en, u"alpha", 5, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
+    ReentrantIterContext reentrantRightCtx{en, u"beta", 4, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
+    UCharIterator reentrantLeft = MakeReentrantIterator(&reentrantLeftCtx);
+    UCharIterator reentrantRight = MakeReentrantIterator(&reentrantRightCtx);
+    status = 0;
+    Require(ucol_strcollIter_nid_postfix(en, &reentrantLeft, &reentrantRight, &status) < 0 && status == 0,
+            "reentrant read-only iterator comparison should succeed");
+    Require(reentrantLeftCtx.callbackHits > 0 && reentrantLeftCtx.observedStrength == UCOL_TERTIARY &&
+                reentrantLeftCtx.observedAttr == UCOL_TERTIARY,
+            "reentrant callback should observe collator strength without deadlocking");
+
+    ReentrantIterContext mutateLeftCtx{en, u"alpha", 5, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, true};
+    ReentrantIterContext mutateRightCtx{en, u"beta", 4, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
+    UCharIterator mutateLeft = MakeReentrantIterator(&mutateLeftCtx);
+    UCharIterator mutateRight = MakeReentrantIterator(&mutateRightCtx);
+    status = 0;
+    RequireFaultPreservingErrno([&] { ucol_strcollIter_nid_postfix(en, &mutateLeft, &mutateRight, &status); },
+                                "reentrant mutation during strcollIter should fault");
+
+    UCharIterator badCallbackLeft = MakeReentrantIterator(&reentrantLeftCtx);
+    int nonExecTarget = 0;
+    badCallbackLeft.next = reinterpret_cast<UCharIterator::NextFn>(&nonExecTarget);
+    UCharIterator validRight{};
+    uiter_setString_nid_postfix(&validRight, singleA, 1);
+    status = 0;
+    RequireFaultPreservingErrno([&] { ucol_strcollIter_nid_postfix(en, &badCallbackLeft, &validRight, &status); },
+                                "non-executable iterator callback should fault");
+
     ucol_close_nid_postfix(dePhone);
     ucol_close_nid_postfix(sv);
     ucol_close_nid_postfix(en);
@@ -327,7 +451,17 @@ void RunRulesReorderSetsKeywordsAndAvailability() {
     RequireFaultPreservingErrno([&] { ucol_getKeywordValuesForLocale_nid_postfix("collation", static_cast<const char*>(badPtr), 1, &status); },
                                 "ucol_getKeywordValuesForLocale with bad locale should fault");
     RequireFaultPreservingErrno([&] { ucol_getContractionsAndExpansions_nid_postfix(sv, static_cast<USet*>(badPtr), nullptr, 0, &status); },
-                                "ucol_getContractionsAndExpansions with forged set should fault");
+                                "ucol_getContractionsAndExpansions with unmapped set should fault");
+
+    alignas(16) std::array<std::int32_t, 32> forgedSet{};
+    forgedSet[0] = 0x55534554;
+    RequireFaultPreservingErrno([&] {
+        ucol_getContractionsAndExpansions_nid_postfix(sv, reinterpret_cast<USet*>(forgedSet.data()), nullptr, 0, &status);
+    }, "ucol_getContractionsAndExpansions with forged magic set should fault");
+
+    RequireFaultPreservingErrno([&] {
+        ucol_getContractionsAndExpansions_nid_postfix(sv, contractions, nullptr, 0, &status);
+    }, "ucol_getContractionsAndExpansions with closed set should fault");
 
     ucol_close_nid_postfix(dePhone);
     ucol_close_nid_postfix(sv);

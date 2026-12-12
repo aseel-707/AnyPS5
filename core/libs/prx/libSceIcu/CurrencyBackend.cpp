@@ -1,9 +1,61 @@
 #include "prx/libSceIcu/CurrencyBackend.hpp"
 #include "prx/libSceIcu/HostEnumeration.hpp"
+#include "prx/libc/include/General.hpp"
+#include "charstr.h"
+#include "ulocimp.h"
 #include "unicode/ucurr.h"
+#include "unicode/ures.h"
+#include "ureslocs.h"
 #include <cstdint>
+#include <cstring>
 
 namespace Icu::CurrencyBackend {
+
+namespace {
+
+void GuardCurrencyMapDates(const char* locale, const char* caller) {
+    UErrorCode regionStatus = U_ZERO_ERROR;
+    icu::CharString id = ulocimp_getRegionForSupplementalData(locale, false, regionStatus);
+    if (U_FAILURE(regionStatus) || id.isEmpty()) return;
+    if (char* delim = std::strchr(id.data(), '_')) {
+        id.truncate(static_cast<std::int32_t>(delim - id.data()));
+    }
+    UErrorCode localStatus = U_ZERO_ERROR;
+    icu::LocalUResourceBundlePointer rb(ures_openDirect(U_ICUDATA_CURR, "supplementalData", &localStatus));
+    if (U_FAILURE(localStatus)) return;
+    icu::LocalUResourceBundlePointer cm(ures_getByKey(rb.getAlias(), "CurrencyMap", nullptr, &localStatus));
+    if (U_FAILURE(localStatus)) return;
+    icu::LocalUResourceBundlePointer countryArray(ures_getByKey(cm.getAlias(), id.data(), nullptr, &localStatus));
+    if (U_FAILURE(localStatus)) return;
+    const std::int32_t size = ures_getSize(countryArray.getAlias());
+    for (std::int32_t i = 0; i < size; ++i) {
+        UErrorCode entryStatus = U_ZERO_ERROR;
+        icu::LocalUResourceBundlePointer currencyRes(ures_getByIndex(countryArray.getAlias(), i, nullptr, &entryStatus));
+        if (U_FAILURE(entryStatus)) continue;
+        UErrorCode fromStatus = U_ZERO_ERROR;
+        std::int32_t fromLength = 0;
+        icu::LocalUResourceBundlePointer fromRes(ures_getByKey(currencyRes.getAlias(), "from", nullptr, &fromStatus));
+        const std::int32_t* fromArray = U_SUCCESS(fromStatus)
+            ? ures_getIntVector(fromRes.getAlias(), &fromLength, &fromStatus)
+            : nullptr;
+        if (U_FAILURE(fromStatus) || !fromArray || fromLength < 2) {
+            NotImplemented_nid_no_patch(caller);
+        }
+        if (ures_getSize(currencyRes.getAlias()) > 2) {
+            UErrorCode toStatus = U_ZERO_ERROR;
+            std::int32_t toLength = 0;
+            icu::LocalUResourceBundlePointer toRes(ures_getByKey(currencyRes.getAlias(), "to", nullptr, &toStatus));
+            const std::int32_t* toArray = U_SUCCESS(toStatus)
+                ? ures_getIntVector(toRes.getAlias(), &toLength, &toStatus)
+                : nullptr;
+            if (U_FAILURE(toStatus) || !toArray || toLength < 2) {
+                NotImplemented_nid_no_patch(caller);
+            }
+        }
+    }
+}
+
+} // namespace
 
 std::int32_t ForLocale(const char* locale, char16_t* buff, std::int32_t buffCapacity, std::int32_t* ec) {
     auto local = static_cast<UErrorCode>(*ec);
@@ -13,15 +65,17 @@ std::int32_t ForLocale(const char* locale, char16_t* buff, std::int32_t buffCapa
 }
 
 std::int32_t ForLocaleAndDate(const char* locale, double date, std::int32_t index,
-                              char16_t* buff, std::int32_t buffCapacity, std::int32_t* ec) {
+                              char16_t* buff, std::int32_t buffCapacity, std::int32_t* ec, const char* caller) {
     auto local = static_cast<UErrorCode>(*ec);
+    if (U_SUCCESS(local)) GuardCurrencyMapDates(locale, caller);
     const auto len = ucurr_forLocaleAndDate(locale, date, index, buff, buffCapacity, &local);
     *ec = static_cast<std::int32_t>(local);
     return len;
 }
 
-std::int32_t CountCurrencies(const char* locale, double date, std::int32_t* ec) {
+std::int32_t CountCurrencies(const char* locale, double date, std::int32_t* ec, const char* caller) {
     auto local = static_cast<UErrorCode>(*ec);
+    if (U_SUCCESS(local)) GuardCurrencyMapDates(locale, caller);
     const auto count = ucurr_countCurrencies(locale, date, &local);
     *ec = static_cast<std::int32_t>(local);
     return count;

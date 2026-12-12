@@ -287,6 +287,17 @@ void RunLocaleDateEnumerationsAndRegistration() {
     status = 0;
     Require(ucurr_countCurrencies_nid_postfix("ja_JP", Date2025, &status) >= 1 && status <= 0,
             "countCurrencies(ja_JP, 2025) >= 1");
+    status = 0;
+    RequireFaultPreservingErrno([&] { ucurr_countCurrencies_nid_postfix("en_US", Date2025, &status); },
+                                "countCurrencies(en_US, 2025) should throw on missing USN from date");
+    status = 0;
+    RequireFaultPreservingErrno([&] {
+        ucurr_forLocaleAndDate_nid_postfix("en_US", Date2025, 1, buf.data(), static_cast<std::int32_t>(buf.size()), &status);
+    }, "forLocaleAndDate(en_US, 2025, 1) should throw on missing USN from date");
+    status = 0;
+    RequireFaultPreservingErrno([&] {
+        ucurr_forLocaleAndDate_nid_postfix("en_US", Date2025, 2, buf.data(), static_cast<std::int32_t>(buf.size()), &status);
+    }, "forLocaleAndDate(en_US, 2025, 2) should throw on missing USN from date");
 
     status = 0;
     Require(ucurr_isAvailable_nid_postfix(u"USD", Date1995, Date2025, &status) == 1 && status == 0,

@@ -7,8 +7,8 @@ namespace Icu::CurrencyBackend {
 
 std::int32_t ForLocale(const char* locale, char16_t* buff, std::int32_t buffCapacity, std::int32_t* ec);
 std::int32_t ForLocaleAndDate(const char* locale, double date, std::int32_t index,
-                              char16_t* buff, std::int32_t buffCapacity, std::int32_t* ec);
-std::int32_t CountCurrencies(const char* locale, double date, std::int32_t* ec);
+                              char16_t* buff, std::int32_t buffCapacity, std::int32_t* ec, const char* caller);
+std::int32_t CountCurrencies(const char* locale, double date, std::int32_t* ec, const char* caller);
 const char16_t* GetName(const char16_t* currency, const char* locale, std::int32_t nameStyle,
                         std::int8_t* isChoiceFormat, std::int32_t* len, std::int32_t* ec);
 const char16_t* GetPluralName(const char16_t* currency, const char* locale, std::int8_t* isChoiceFormat,
