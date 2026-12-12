@@ -64,6 +64,8 @@ constexpr std::uint8_t kSegmentVectorIndex = 0;
 constexpr std::uint8_t kSegmentMappedFileIndex = 1;
 constexpr int kGuestEintr = 4;
 constexpr std::size_t kFileReadChunkSize = 65536;
+constexpr std::size_t kMaxInitialFileReserve = 16u * 1024u * 1024u;
+constexpr std::size_t kMaxWtfStringLength = std::numeric_limits<std::int32_t>::max();
 
 struct ErrnoGuard {
     int saved = errno;
@@ -172,6 +174,65 @@ void DerefSegment(SharedBufferDataSegment* segment, const char* function) {
     _ZN3WTF8fastFreeEPv(segment);
 }
 
+template<typename T>
+struct FastMallocGuard {
+    T* ptr = nullptr;
+    explicit FastMallocGuard(T* pointer = nullptr) noexcept : ptr(pointer) {}
+    FastMallocGuard(const FastMallocGuard&) = delete;
+    FastMallocGuard& operator=(const FastMallocGuard&) = delete;
+    ~FastMallocGuard() noexcept {
+        if (ptr) _ZN3WTF8fastFreeEPv(ptr);
+    }
+    T* get() const noexcept { return ptr; }
+    T* release() noexcept {
+        T* out = ptr;
+        ptr = nullptr;
+        return out;
+    }
+};
+
+struct SegmentRefGuard {
+    SharedBufferDataSegment* segment = nullptr;
+    const char* function = nullptr;
+    SegmentRefGuard(SharedBufferDataSegment* seg, const char* fn) noexcept : segment(seg), function(fn) {}
+    SegmentRefGuard(const SegmentRefGuard&) = delete;
+    SegmentRefGuard& operator=(const SegmentRefGuard&) = delete;
+    ~SegmentRefGuard() noexcept {
+        if (segment) {
+            try {
+                DerefSegment(segment, function);
+            } catch (...) {
+            }
+        }
+    }
+    SharedBufferDataSegment* get() const noexcept { return segment; }
+    SharedBufferDataSegment* release() noexcept {
+        SharedBufferDataSegment* out = segment;
+        segment = nullptr;
+        return out;
+    }
+};
+
+struct MappedFileGuard {
+    WTF::MappedFileData mapped{};
+    bool active = false;
+    explicit MappedFileGuard(WTF::MappedFileData data) noexcept : mapped(data), active(data.data != nullptr) {}
+    MappedFileGuard(const MappedFileGuard&) = delete;
+    MappedFileGuard& operator=(const MappedFileGuard&) = delete;
+    ~MappedFileGuard() noexcept {
+        if (active && mapped.data) {
+            try {
+                _ZN3WTF14FileSystemImpl14MappedFileDataD1Ev(&mapped);
+            } catch (...) {
+            }
+        }
+    }
+    WTF::MappedFileData release() noexcept {
+        active = false;
+        return mapped;
+    }
+};
+
 SharedBufferDataSegment* CreateVectorSegment(SharedBufferCharVector vector) {
     auto* segment = static_cast<SharedBufferDataSegment*>(_ZN3WTF10fastMallocEm(sizeof(SharedBufferDataSegment)));
     std::memset(segment, 0, sizeof(SharedBufferDataSegment));
@@ -235,37 +296,34 @@ void InitEmptySharedBuffer(SharedBuffer* self, const char* function) {
     WriteGuestValue(self, local, function);
 }
 
-void AppendSegmentEntry(SharedBuffer* self, SharedBufferDataSegment* segment, std::size_t segmentSize, const char* function) {
+void AppendSegmentEntry(SharedBuffer* self, SegmentRefGuard& segmentGuard, std::size_t segmentSize, const char* function) {
     SharedBuffer local = ReadGuestValue(self, function);
     ValidateBufferState(self, local, function);
-    if (local.m_size > std::numeric_limits<std::size_t>::max() - segmentSize) {
-        DerefSegment(segment, function);
-        GuestFault_nid_no_patch(function);
-    }
-    if (local.m_segments.size == std::numeric_limits<std::uint32_t>::max()) {
-        DerefSegment(segment, function);
-        GuestFault_nid_no_patch(function);
-    }
+    if (local.m_size > std::numeric_limits<std::size_t>::max() - segmentSize) GuestFault_nid_no_patch(function);
+    if (local.m_segments.size == std::numeric_limits<std::uint32_t>::max()) GuestFault_nid_no_patch(function);
 
-    const SharedBufferDataSegmentVectorEntry entry{local.m_size, segment};
+    const SharedBufferDataSegmentVectorEntry entry{local.m_size, segmentGuard.get()};
     if (local.m_segments.size == local.m_segments.capacity) {
         const std::uint32_t currentCap = local.m_segments.capacity;
         const std::uint32_t nextCap = currentCap == 0 ? 1u
             : (currentCap > std::numeric_limits<std::uint32_t>::max() / 2u ? std::numeric_limits<std::uint32_t>::max() : currentCap * 2u);
         const std::size_t allocBytes = static_cast<std::size_t>(nextCap) * sizeof(SharedBufferDataSegmentVectorEntry);
-        auto* newBuffer = static_cast<SharedBufferDataSegmentVectorEntry*>(_ZN3WTF10fastMallocEm(allocBytes));
+        FastMallocGuard<SharedBufferDataSegmentVectorEntry> newBuffer(
+            static_cast<SharedBufferDataSegmentVectorEntry*>(_ZN3WTF10fastMallocEm(allocBytes)));
         if (local.m_segments.size > 0) {
-            CopyInGuestBytes(newBuffer, local.m_segments.buffer,
+            CopyInGuestBytes(newBuffer.get(), local.m_segments.buffer,
                 static_cast<std::size_t>(local.m_segments.size) * sizeof(SharedBufferDataSegmentVectorEntry), function);
         }
-        newBuffer[local.m_segments.size] = entry;
+        newBuffer.get()[local.m_segments.size] = entry;
         SharedBufferDataSegmentVectorEntry* const oldBuffer = local.m_segments.buffer;
         const bool oldInline = IsUsingInlineBuffer(self, local);
-        local.m_segments.buffer = newBuffer;
+        local.m_segments.buffer = newBuffer.get();
         local.m_segments.capacity = nextCap;
         local.m_segments.size += 1u;
         local.m_size += segmentSize;
         WriteGuestValue(self, local, function);
+        newBuffer.release();
+        segmentGuard.release();
         if (oldBuffer && !oldInline) _ZN3WTF8fastFreeEPv(oldBuffer);
         return;
     }
@@ -275,6 +333,7 @@ void AppendSegmentEntry(SharedBuffer* self, SharedBufferDataSegment* segment, st
         local.m_segments.size += 1u;
         local.m_size += segmentSize;
         WriteGuestValue(self, local, function);
+        segmentGuard.release();
         return;
     }
 
@@ -282,6 +341,7 @@ void AppendSegmentEntry(SharedBuffer* self, SharedBufferDataSegment* segment, st
     local.m_segments.size += 1u;
     local.m_size += segmentSize;
     WriteGuestValue(self, local, function);
+    segmentGuard.release();
 }
 
 void AppendRawBytes(SharedBuffer* self, const void* data, std::size_t length, const char* function) {
@@ -289,14 +349,11 @@ void AppendRawBytes(SharedBuffer* self, const void* data, std::size_t length, co
     if (!length) return;
     if (length > std::numeric_limits<std::uint32_t>::max()) GuestFault_nid_no_patch(function);
     RequireReadableGuestBytes(data, length, function);
-    auto* copy = static_cast<char*>(_ZN3WTF10fastMallocEm(length));
-    const ErrnoGuard guard;
-    if (!GuestCopyIn_nid_no_patch(copy, data, length)) {
-        _ZN3WTF8fastFreeEPv(copy);
-        GuestFault_nid_no_patch(function);
-    }
-    const SharedBufferCharVector vec{copy, static_cast<std::uint32_t>(length), static_cast<std::uint32_t>(length)};
-    SharedBufferDataSegment* segment = CreateVectorSegment(vec);
+    FastMallocGuard<char> copy(static_cast<char*>(_ZN3WTF10fastMallocEm(length)));
+    CopyInGuestBytes(copy.get(), data, length, function);
+    const SharedBufferCharVector vec{copy.get(), static_cast<std::uint32_t>(length), static_cast<std::uint32_t>(length)};
+    SegmentRefGuard segment(CreateVectorSegment(vec), function);
+    copy.release();
     AppendSegmentEntry(self, segment, length, function);
 }
 
@@ -306,11 +363,10 @@ void AppendMovedCharVector(SharedBuffer* self, SharedBufferCharVector* vectorPtr
     if (vec.size > vec.capacity || (vec.size > 0 && !vec.buffer)) GuestFault_nid_no_patch(function);
     const SharedBufferCharVector cleared{nullptr, 0u, 0u};
     WriteGuestValue(vectorPtr, cleared, function);
-    if (vec.size == 0) {
-        if (vec.buffer) _ZN3WTF8fastFreeEPv(vec.buffer);
-        return;
-    }
-    SharedBufferDataSegment* segment = CreateVectorSegment(vec);
+    FastMallocGuard<char> ownedBuffer(vec.buffer);
+    if (vec.size == 0) return;
+    SegmentRefGuard segment(CreateVectorSegment(vec), function);
+    ownedBuffer.release();
     AppendSegmentEntry(self, segment, vec.size, function);
 }
 
@@ -359,7 +415,8 @@ void AppendSharedBuffer(SharedBuffer* self, const SharedBuffer* other, const cha
         const SharedBufferDataSegment segLocal = ReadGuestValue(entry.segment, function);
         const std::size_t segSize = SegmentSize(segLocal, function);
         RefSegment(entry.segment, function);
-        AppendSegmentEntry(self, entry.segment, segSize, function);
+        SegmentRefGuard segment(entry.segment, function);
+        AppendSegmentEntry(self, segment, segSize, function);
     }
 }
 
@@ -369,32 +426,26 @@ void CombineIntoOneSegmentImpl(const SharedBuffer* self, const char* function) {
     if (entries.size() <= 1u) return;
     if (local.m_size > std::numeric_limits<std::uint32_t>::max()) GuestFault_nid_no_patch(function);
 
-    auto* combinedBuffer = static_cast<char*>(_ZN3WTF10fastMallocEm(local.m_size));
+    FastMallocGuard<char> combinedBuffer(
+        local.m_size > 0 ? static_cast<char*>(_ZN3WTF10fastMallocEm(local.m_size)) : nullptr);
     std::size_t offset = 0;
     for (const auto& entry : entries) {
-        if (!entry.segment) {
-            _ZN3WTF8fastFreeEPv(combinedBuffer);
-            GuestFault_nid_no_patch(function);
-        }
+        if (!entry.segment) GuestFault_nid_no_patch(function);
         const SharedBufferDataSegment segLocal = ReadGuestValue(entry.segment, function);
         const std::size_t segSize = SegmentSize(segLocal, function);
         const char* segData = SegmentData(segLocal, function);
-        if (segSize > local.m_size - offset) {
-            _ZN3WTF8fastFreeEPv(combinedBuffer);
-            GuestFault_nid_no_patch(function);
-        }
+        if (segSize > local.m_size - offset) GuestFault_nid_no_patch(function);
         if (segSize > 0) {
-            const ErrnoGuard guard;
-            if (!segData || !GuestCopyIn_nid_no_patch(combinedBuffer + offset, segData, segSize)) {
-                _ZN3WTF8fastFreeEPv(combinedBuffer);
-                GuestFault_nid_no_patch(function);
-            }
+            if (!segData) GuestFault_nid_no_patch(function);
+            CopyInGuestBytes(combinedBuffer.get() + offset, segData, segSize, function);
             offset += segSize;
         }
     }
+    if (offset != local.m_size) GuestFault_nid_no_patch(function);
 
-    const SharedBufferCharVector vec{combinedBuffer, static_cast<std::uint32_t>(local.m_size), static_cast<std::uint32_t>(local.m_size)};
-    SharedBufferDataSegment* combinedSegment = CreateVectorSegment(vec);
+    const SharedBufferCharVector vec{combinedBuffer.get(), static_cast<std::uint32_t>(local.m_size), static_cast<std::uint32_t>(local.m_size)};
+    SegmentRefGuard combinedSegment(CreateVectorSegment(vec), function);
+    combinedBuffer.release();
 
     auto* mutableSelf = const_cast<SharedBuffer*>(self);
     SharedBuffer updated = local;
@@ -403,8 +454,9 @@ void CombineIntoOneSegmentImpl(const SharedBuffer* self, const char* function) {
     updated.m_segments.buffer = InlineBufferPtr(mutableSelf);
     updated.m_segments.capacity = 1u;
     updated.m_segments.size = 1u;
-    updated.m_segments.inlineBuffer[0] = SharedBufferDataSegmentVectorEntry{0, combinedSegment};
+    updated.m_segments.inlineBuffer[0] = SharedBufferDataSegmentVectorEntry{0, combinedSegment.get()};
     WriteGuestValue(mutableSelf, updated, function);
+    combinedSegment.release();
 
     for (const auto& entry : entries) {
         DerefSegment(entry.segment, function);
@@ -418,6 +470,75 @@ struct FileHandleGuard {
         if (handle != -1) _ZN3WTF14FileSystemImpl9closeFileERi(handle);
     }
 };
+
+SharedBuffer** CreateFromReadingFileHostPath(SharedBuffer** result, const String& hostPath, const char* function) {
+    if (!hostPath.impl || hostPath.impl->length == 0) {
+        SharedBuffer* empty = nullptr;
+        WriteGuestValue(result, empty, function);
+        return result;
+    }
+    FileHandleGuard file{_ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(hostPath, 0, true, false)};
+    if (file.handle == -1) {
+        SharedBuffer* empty = nullptr;
+        WriteGuestValue(result, empty, function);
+        return result;
+    }
+    FileStat status{};
+    if (_fstat_nid_postfix(file.handle, &status) != 0 ||
+        GuestFilesystem::TypeOfMode(status.st_mode) != GuestFilesystem::TypeRegular ||
+        status.st_size < 0 ||
+        static_cast<std::uint64_t>(status.st_size) > std::numeric_limits<std::uint32_t>::max()) {
+        SharedBuffer* empty = nullptr;
+        WriteGuestValue(result, empty, function);
+        return result;
+    }
+
+    const auto expectedSize = static_cast<std::size_t>(status.st_size);
+    std::vector<char> contents;
+    if (expectedSize > 0) {
+        contents.reserve(std::min<std::size_t>(expectedSize, kMaxInitialFileReserve));
+    }
+    std::vector<char> chunk(kFileReadChunkSize);
+    for (;;) {
+        const auto bytesRead = read_nid_postfix(file.handle, chunk.data(), static_cast<std::uint64_t>(chunk.size()));
+        if (bytesRead < 0) {
+            if (*__error_nid_postfix() == kGuestEintr) continue;
+            SharedBuffer* empty = nullptr;
+            WriteGuestValue(result, empty, function);
+            return result;
+        }
+        if (bytesRead == 0) break;
+        const auto count = static_cast<std::size_t>(bytesRead);
+        if (contents.size() > std::numeric_limits<std::uint32_t>::max() - count) {
+            SharedBuffer* empty = nullptr;
+            WriteGuestValue(result, empty, function);
+            return result;
+        }
+        contents.insert(contents.end(), chunk.data(), chunk.data() + count);
+    }
+    if (contents.size() < expectedSize) {
+        SharedBuffer* empty = nullptr;
+        WriteGuestValue(result, empty, function);
+        return result;
+    }
+
+    auto* buffer = static_cast<SharedBuffer*>(_ZN3WTF10fastMallocEm(sizeof(SharedBuffer)));
+    InitEmptySharedBuffer(buffer, function);
+    if (!contents.empty()) {
+        try {
+            FastMallocGuard<char> raw(static_cast<char*>(_ZN3WTF10fastMallocEm(contents.size())));
+            std::memcpy(raw.get(), contents.data(), contents.size());
+            const SharedBufferCharVector vec{raw.get(), static_cast<std::uint32_t>(contents.size()), static_cast<std::uint32_t>(contents.size())};
+            SegmentRefGuard segment(CreateVectorSegment(vec), function);
+            raw.release();
+            AppendSegmentEntry(buffer, segment, contents.size(), function);
+        } catch (...) {
+            DestroyAndFreeSharedBuffer(buffer, function);
+            throw;
+        }
+    }
+    return PublishSharedBufferResult(result, buffer, function);
+}
 
 }  // namespace
 
@@ -468,57 +589,7 @@ SharedBuffer** APS5_VABI _ZN7WebCore12SharedBuffer6createEON3WTF6VectorIhLm0ENS1
 SharedBuffer** APS5_VABI _ZN7WebCore12SharedBuffer21createFromReadingFileERKN3WTF6StringE(SharedBuffer** result, const String* filePath) {
     RequireWritableGuestBytes(result, sizeof(SharedBuffer*), __func__);
     const String hostPath = CopyGuestStringToHost(filePath, __func__);
-    if (!hostPath.impl || hostPath.impl->length == 0) {
-        SharedBuffer* empty = nullptr;
-        WriteGuestValue(result, empty, __func__);
-        return result;
-    }
-    FileHandleGuard file{_ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(hostPath, 0, true, false)};
-    if (file.handle == -1) {
-        SharedBuffer* empty = nullptr;
-        WriteGuestValue(result, empty, __func__);
-        return result;
-    }
-    FileStat status{};
-    if (_fstat_nid_postfix(file.handle, &status) != 0 || GuestFilesystem::TypeOfMode(status.st_mode) == GuestFilesystem::TypeDirectory) {
-        SharedBuffer* empty = nullptr;
-        WriteGuestValue(result, empty, __func__);
-        return result;
-    }
-
-    std::vector<char> contents;
-    if (status.st_size > 0 && static_cast<std::uint64_t>(status.st_size) <= std::numeric_limits<std::uint32_t>::max()) {
-        contents.reserve(static_cast<std::size_t>(status.st_size));
-    }
-    std::vector<char> chunk(kFileReadChunkSize);
-    for (;;) {
-        const auto bytesRead = read_nid_postfix(file.handle, chunk.data(), static_cast<std::uint64_t>(chunk.size()));
-        if (bytesRead < 0) {
-            if (*__error_nid_postfix() == kGuestEintr) continue;
-            SharedBuffer* empty = nullptr;
-            WriteGuestValue(result, empty, __func__);
-            return result;
-        }
-        if (bytesRead == 0) break;
-        const auto count = static_cast<std::size_t>(bytesRead);
-        if (contents.size() > std::numeric_limits<std::uint32_t>::max() - count) {
-            SharedBuffer* empty = nullptr;
-            WriteGuestValue(result, empty, __func__);
-            return result;
-        }
-        contents.insert(contents.end(), chunk.data(), chunk.data() + count);
-    }
-
-    auto* buffer = static_cast<SharedBuffer*>(_ZN3WTF10fastMallocEm(sizeof(SharedBuffer)));
-    InitEmptySharedBuffer(buffer, __func__);
-    if (!contents.empty()) {
-        auto* raw = static_cast<char*>(_ZN3WTF10fastMallocEm(contents.size()));
-        std::memcpy(raw, contents.data(), contents.size());
-        const SharedBufferCharVector vec{raw, static_cast<std::uint32_t>(contents.size()), static_cast<std::uint32_t>(contents.size())};
-        SharedBufferDataSegment* segment = CreateVectorSegment(vec);
-        AppendSegmentEntry(buffer, segment, contents.size(), __func__);
-    }
-    return PublishSharedBufferResult(result, buffer, __func__);
+    return CreateFromReadingFileHostPath(result, hostPath, __func__);
 }
 
 SharedBuffer** APS5_VABI _ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(SharedBuffer** result, const String* filePath) {
@@ -533,12 +604,16 @@ SharedBuffer** APS5_VABI _ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN
     bool success = false;
     _ZN3WTF14FileSystemImpl14MappedFileDataC1ERKNS_6StringENS0_14MappedFileModeERb(&mapped, hostPath, 0, success);
     if (!success) {
-        SharedBuffer* empty = nullptr;
-        WriteGuestValue(result, empty, __func__);
-        return result;
+        return CreateFromReadingFileHostPath(result, hostPath, __func__);
     }
     auto* buffer = static_cast<SharedBuffer*>(_ZN3WTF10fastMallocEm(sizeof(SharedBuffer)));
-    _ZN7WebCore12SharedBufferC1EON3WTF14FileSystemImpl14MappedFileDataE(buffer, &mapped);
+    try {
+        _ZN7WebCore12SharedBufferC1EON3WTF14FileSystemImpl14MappedFileDataE(buffer, &mapped);
+    } catch (...) {
+        if (mapped.data) _ZN3WTF14FileSystemImpl14MappedFileDataD1Ev(&mapped);
+        DestroyAndFreeSharedBuffer(buffer, __func__);
+        throw;
+    }
     return PublishSharedBufferResult(result, buffer, __func__);
 }
 
@@ -580,15 +655,14 @@ void APS5_VABI _ZN7WebCore12SharedBufferC2EON3WTF6VectorIcLm0ENS1_15CrashOnOverf
 
 void APS5_VABI _ZN7WebCore12SharedBufferC1EON3WTF14FileSystemImpl14MappedFileDataE(SharedBuffer* self, WTF::MappedFileData* mappedFileData) {
     InitEmptySharedBuffer(self, __func__);
-    WTF::MappedFileData mapped = ReadGuestValue(mappedFileData, __func__);
+    const WTF::MappedFileData mapped = ReadGuestValue(mappedFileData, __func__);
     const WTF::MappedFileData cleared{nullptr, 0u};
     WriteGuestValue(mappedFileData, cleared, __func__);
-    if (mapped.size == 0) {
-        if (mapped.data) _ZN3WTF14FileSystemImpl14MappedFileDataD1Ev(&mapped);
-        return;
-    }
+    MappedFileGuard mappedGuard(mapped);
+    if (mapped.size == 0) return;
     if (!mapped.data) GuestFault_nid_no_patch(__func__);
-    SharedBufferDataSegment* segment = CreateMappedFileSegment(mapped);
+    SegmentRefGuard segment(CreateMappedFileSegment(mapped), __func__);
+    mappedGuard.release();
     AppendSegmentEntry(self, segment, mapped.size, __func__);
 }
 
@@ -665,28 +739,33 @@ SharedBufferDataView* APS5_VABI _ZNK7WebCore12SharedBuffer11getSomeDataEm(Shared
     RequireWritableGuestBytes(result, sizeof(SharedBufferDataView), __func__);
     const SharedBuffer local = ReadGuestValue(self, __func__);
     if (position >= local.m_size) GuestFault_nid_no_patch(__func__);
-    const auto entries = ReadSegmentEntries(self, local, __func__);
-    if (entries.empty()) GuestFault_nid_no_patch(__func__);
+    ValidateBufferState(self, local, __func__);
+    if (local.m_segments.size == 0) GuestFault_nid_no_patch(__func__);
 
-    auto it = std::upper_bound(entries.begin(), entries.end(), position,
-        [](std::size_t pos, const SharedBufferDataSegmentVectorEntry& entry) {
-            return pos < entry.beginPosition;
-        });
-    if (it == entries.begin()) GuestFault_nid_no_patch(__func__);
-    --it;
-    if (!it->segment) GuestFault_nid_no_patch(__func__);
-    const SharedBufferDataSegment segLocal = ReadGuestValue(it->segment, __func__);
+    std::size_t low = 0;
+    std::size_t high = local.m_segments.size;
+    while (low < high) {
+        const std::size_t mid = low + (high - low) / 2u;
+        const SharedBufferDataSegmentVectorEntry probe = ReadGuestValue(local.m_segments.buffer + mid, __func__);
+        if (position < probe.beginPosition) {
+            high = mid;
+        } else {
+            low = mid + 1u;
+        }
+    }
+    if (low == 0) GuestFault_nid_no_patch(__func__);
+    const SharedBufferDataSegmentVectorEntry found = ReadGuestValue(local.m_segments.buffer + (low - 1u), __func__);
+    if (!found.segment || position < found.beginPosition) GuestFault_nid_no_patch(__func__);
+    const SharedBufferDataSegment segLocal = ReadGuestValue(found.segment, __func__);
     const std::size_t segSize = SegmentSize(segLocal, __func__);
-    const std::size_t offsetWithinSegment = position - it->beginPosition;
+    const std::size_t offsetWithinSegment = position - found.beginPosition;
     if (offsetWithinSegment >= segSize) GuestFault_nid_no_patch(__func__);
 
-    RefSegment(it->segment, __func__);
-    const SharedBufferDataView view{offsetWithinSegment, it->segment};
-    const ErrnoGuard guard;
-    if (!GuestCopyOut_nid_no_patch(result, &view, sizeof(view))) {
-        DerefSegment(it->segment, __func__);
-        GuestFault_nid_no_patch(__func__);
-    }
+    RefSegment(found.segment, __func__);
+    SegmentRefGuard segmentGuard(found.segment, __func__);
+    const SharedBufferDataView view{offsetWithinSegment, found.segment};
+    WriteGuestValue(result, view, __func__);
+    segmentGuard.release();
     return result;
 }
 
@@ -760,7 +839,7 @@ String APS5_VABI _ZNK7WebCore12SharedBuffer11toHexStringEv(const SharedBuffer* s
     static constexpr unsigned char kHexDigits[] = "0123456789ABCDEF";
     const SharedBuffer local = ReadGuestValue(self, __func__);
     if (local.m_size == 0) return String(NKWebKit::WtfAbi::EmptyStringImpl());
-    if (local.m_size > std::numeric_limits<unsigned>::max() / 2u) GuestFault_nid_no_patch(__func__);
+    if (local.m_size > kMaxWtfStringLength / 2u) GuestFault_nid_no_patch(__func__);
     const auto entries = ReadSegmentEntries(self, local, __func__);
     const unsigned hexLength = static_cast<unsigned>(local.m_size * 2u);
     unsigned char* output = nullptr;
@@ -783,13 +862,28 @@ String APS5_VABI _ZNK7WebCore12SharedBuffer11toHexStringEv(const SharedBuffer* s
         }
         written += segSize;
     }
+    if (written != local.m_size) GuestFault_nid_no_patch(__func__);
     return result;
 }
 
 KeyedDecoderPtr APS5_VABI _ZNK7WebCore12SharedBuffer7decoderEv(const SharedBuffer* self) {
-    const std::uint8_t* data = _ZNK7WebCore12SharedBuffer14dataAsUInt8PtrEv(self);
-    const std::size_t size = _ZNK7WebCore12SharedBuffer4sizeEv(self);
-    return _ZN7WebCore12KeyedDecoder7decoderEPKhm(data, size);
+    const SharedBuffer local = ReadGuestValue(self, __func__);
+    if (local.m_size == 0) return _ZN7WebCore12KeyedDecoder7decoderEPKhm(nullptr, 0);
+    CombineIntoOneSegmentImpl(self, __func__);
+    const SharedBuffer combined = ReadGuestValue(self, __func__);
+    if (combined.m_size == 0) return _ZN7WebCore12KeyedDecoder7decoderEPKhm(nullptr, 0);
+    const auto entries = ReadSegmentEntries(self, combined, __func__);
+    if (entries.size() != 1u || !entries[0].segment) GuestFault_nid_no_patch(__func__);
+    RefSegment(entries[0].segment, __func__);
+    SegmentRefGuard segmentGuard(entries[0].segment, __func__);
+    const SharedBufferDataSegment segLocal = ReadGuestValue(entries[0].segment, __func__);
+    const std::size_t segSize = SegmentSize(segLocal, __func__);
+    const char* segData = SegmentData(segLocal, __func__);
+    if (segSize != combined.m_size || !segData) GuestFault_nid_no_patch(__func__);
+    RequireReadableGuestBytes(segData, segSize, __func__);
+    std::vector<std::uint8_t> bytes(segSize);
+    CopyInGuestBytes(bytes.data(), segData, segSize, __func__);
+    return _ZN7WebCore12KeyedDecoder7decoderEPKhm(bytes.data(), bytes.size());
 }
 
 void APS5_VABI _ZNK7WebCore12SharedBuffer23hintMemoryNotNeededSoonEv(const SharedBuffer* self) {

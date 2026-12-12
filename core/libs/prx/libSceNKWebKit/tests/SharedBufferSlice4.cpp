@@ -11,8 +11,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -43,21 +45,30 @@ void Check(bool condition, int line) {
 #define Require(value) Check((value), __LINE__)
 
 template<typename TFunction>
-bool ThrowsAny(TFunction&& function) {
+bool ThrowsGuestFault(TFunction&& function, const char* expectedExport) {
+    const auto notImplementedBefore = NotImplementedCalls_nid_no_patch();
     try {
         function();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message(error.what());
+        const std::string expected = std::string(expectedExport) + " called with an input the console module faults on";
+        return NotImplementedCalls_nid_no_patch() == notImplementedBefore &&
+            message.find(expected) != std::string_view::npos;
     } catch (...) {
-        return true;
+        return false;
     }
     return false;
 }
 
 template<typename TFunction>
-bool ThrowsRuntimeError(TFunction&& function) {
+bool ThrowsNotImplemented(TFunction&& function, const char* expectedExport) {
+    const auto notImplementedBefore = NotImplementedCalls_nid_no_patch();
     try {
         function();
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        const std::string_view message(error.what());
+        return NotImplementedCalls_nid_no_patch() == notImplementedBefore + 1 &&
+            message.find(expectedExport) != std::string_view::npos;
     } catch (...) {
         return false;
     }
@@ -324,7 +335,11 @@ void TestHexAndDecoderAndTryCreateArrayBuffer() {
     KeyedDecoderPtr decoder = _ZNK7WebCore12SharedBuffer7decoderEv(empty);
     Require(decoder.ptr != nullptr);
 
-    Require(ThrowsRuntimeError([&] { _ZNK7WebCore12SharedBuffer20tryCreateArrayBufferEv(); }));
+    KeyedDecoderPtr nonEmptyDecoder = _ZNK7WebCore12SharedBuffer7decoderEv(buf);
+    Require(nonEmptyDecoder.ptr != nullptr);
+
+    Require(ThrowsNotImplemented([&] { _ZNK7WebCore12SharedBuffer20tryCreateArrayBufferEv(); },
+        "_ZNK7WebCore12SharedBuffer20tryCreateArrayBufferEv"));
 
     DestroyBuffer(empty);
     DestroyBuffer(buf);
@@ -384,6 +399,43 @@ void TestFileFactoriesAndMappedFileData() {
     Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedMissing, &missingPath) == &mappedMissing);
     Require(mappedMissing == nullptr);
 
+    SharedBuffer* mappedEmpty = nullptr;
+    Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedEmpty, &emptyPath) == &mappedEmpty);
+    Require(mappedEmpty != nullptr && _ZNK7WebCore12SharedBuffer7isEmptyEv(mappedEmpty));
+    DestroyBuffer(mappedEmpty);
+
+    const String dirPath = MakeString("/sb4tmp");
+    SharedBuffer* readDir = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+    Require(_ZN7WebCore12SharedBuffer21createFromReadingFileERKN3WTF6StringE(&readDir, &dirPath) == &readDir);
+    Require(readDir == nullptr);
+
+    SharedBuffer* mappedDir = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+    Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedDir, &dirPath) == &mappedDir);
+    Require(mappedDir == nullptr);
+
+    {
+        std::ofstream out(dir / "oversized.bin", std::ios::binary);
+    }
+    std::filesystem::resize_file(dir / "oversized.bin", static_cast<std::uintmax_t>(std::numeric_limits<std::uint32_t>::max()) + 1u, ec);
+    if (!ec) {
+        const String oversizedPath = MakeString("/sb4tmp/oversized.bin");
+        SharedBuffer* readOversized = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+        Require(_ZN7WebCore12SharedBuffer21createFromReadingFileERKN3WTF6StringE(&readOversized, &oversizedPath) == &readOversized);
+        Require(readOversized == nullptr);
+
+        SharedBuffer* mappedOversized = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+        Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedOversized, &oversizedPath) == &mappedOversized);
+        Require(mappedOversized == nullptr);
+    }
+
+#ifndef _WIN32
+    AddPathAlias_nid_no_patch("/sb4dev", "/dev");
+    const String devZeroPath = MakeString("/sb4dev/zero");
+    SharedBuffer* readDevZero = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+    Require(_ZN7WebCore12SharedBuffer21createFromReadingFileERKN3WTF6StringE(&readDevZero, &devZeroPath) == &readDevZero);
+    Require(readDevZero == nullptr);
+#endif
+
     WTF::MappedFileData mapped1{};
     bool ok1 = false;
     _ZN3WTF14FileSystemImpl14MappedFileDataC1ERKNS_6StringENS0_14MappedFileModeERb(&mapped1, samplePath, 0, ok1);
@@ -412,30 +464,98 @@ void TestInvalidGuestPointers() {
     auto* invalidPtr = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1000});
     SharedBuffer* out = nullptr;
 
-    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6createEv(nullptr); }));
-    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6createEv(reinterpret_cast<SharedBuffer**>(std::uintptr_t{0x1000})); }));
-    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6createEPKcm(&out, nullptr, 4); }));
-    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6createEPKcm(&out, reinterpret_cast<const char*>(std::uintptr_t{0x1000}), 4); }));
-    Require(ThrowsAny([&] { _ZN7WebCore12SharedBufferC1Ev(nullptr); }));
-    Require(ThrowsAny([&] { _ZN7WebCore12SharedBufferC1Ev(invalidPtr); }));
-    Require(ThrowsAny([&] { _ZN7WebCore12SharedBufferD1Ev(nullptr); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer4sizeEv(nullptr); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer4sizeEv(invalidPtr); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer4dataEv(nullptr); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11toHexStringEv(nullptr); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer23hintMemoryNotNeededSoonEv(nullptr); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11DataSegment4dataEv(nullptr); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11DataSegment4sizeEv(nullptr); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore20SharedBufferDataView4dataEv(nullptr); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore20SharedBufferDataView4sizeEv(nullptr); }));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6createEv(nullptr); },
+        "_ZN7WebCore12SharedBuffer6createEv"));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6createEv(reinterpret_cast<SharedBuffer**>(std::uintptr_t{0x1000})); },
+        "_ZN7WebCore12SharedBuffer6createEv"));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6createEPKcm(&out, nullptr, 4); },
+        "_ZN7WebCore12SharedBuffer6createEPKcm"));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6createEPKcm(&out, reinterpret_cast<const char*>(std::uintptr_t{0x1000}), 4); },
+        "_ZN7WebCore12SharedBuffer6createEPKcm"));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBufferC1Ev(nullptr); },
+        "_ZN7WebCore12SharedBufferC1Ev"));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBufferC1Ev(invalidPtr); },
+        "_ZN7WebCore12SharedBufferC1Ev"));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBufferD1Ev(nullptr); },
+        "_ZN7WebCore12SharedBufferD1Ev"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer4sizeEv(nullptr); },
+        "_ZNK7WebCore12SharedBuffer4sizeEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer4sizeEv(invalidPtr); },
+        "_ZNK7WebCore12SharedBuffer4sizeEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer4dataEv(nullptr); },
+        "_ZNK7WebCore12SharedBuffer4dataEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer11toHexStringEv(nullptr); },
+        "_ZNK7WebCore12SharedBuffer11toHexStringEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer23hintMemoryNotNeededSoonEv(nullptr); },
+        "_ZNK7WebCore12SharedBuffer23hintMemoryNotNeededSoonEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer11DataSegment4dataEv(nullptr); },
+        "_ZNK7WebCore12SharedBuffer11DataSegment4dataEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer11DataSegment4sizeEv(nullptr); },
+        "_ZNK7WebCore12SharedBuffer11DataSegment4sizeEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore20SharedBufferDataView4dataEv(nullptr); },
+        "_ZNK7WebCore20SharedBufferDataView4dataEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore20SharedBufferDataView4sizeEv(nullptr); },
+        "_ZNK7WebCore20SharedBufferDataView4sizeEv"));
 
     SharedBuffer* valid = nullptr;
     _ZN7WebCore12SharedBuffer6createEPKcm(&valid, "hi", 2);
     SharedBufferDataView view{};
-    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11getSomeDataEm(&view, valid, 2); }));
-    Require(ThrowsAny([&] { _ZNK7WebCore12SharedBuffer11getSomeDataEm(nullptr, valid, 0); }));
-    Require(ThrowsAny([&] { _ZN7WebCore12SharedBuffer6appendEPKcm(valid, nullptr, 5); }));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer11getSomeDataEm(&view, valid, 2); },
+        "_ZNK7WebCore12SharedBuffer11getSomeDataEm"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer11getSomeDataEm(nullptr, valid, 0); },
+        "_ZNK7WebCore12SharedBuffer11getSomeDataEm"));
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6appendEPKcm(valid, nullptr, 5); },
+        "_ZN7WebCore12SharedBuffer6appendEPKcm"));
     DestroyBuffer(valid);
+}
+
+void TestConsistencyAndBoundaryEdgeCases() {
+    SharedBuffer* multi = nullptr;
+    _ZN7WebCore12SharedBuffer6createEv(&multi);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(multi, "abc", 3);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(multi, "def", 3);
+    Require(multi->m_size == 6u && multi->m_segments.size == 2u);
+
+    multi->m_size = 10u;
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv(multi); },
+        "_ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv"));
+    Require(multi->m_segments.size == 2u);
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer11toHexStringEv(multi); },
+        "_ZNK7WebCore12SharedBuffer11toHexStringEv"));
+    multi->m_size = 6u;
+    _ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv(multi);
+    Require(multi->m_segments.size == 1u);
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(multi), "abcdef", 6) == 0);
+
+    multi->m_size = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) / 2u + 1u;
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer11toHexStringEv(multi); },
+        "_ZNK7WebCore12SharedBuffer11toHexStringEv"));
+
+    multi->m_size = 64u;
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer7decoderEv(multi); },
+        "_ZNK7WebCore12SharedBuffer7decoderEv"));
+    multi->m_size = 6u;
+    DestroyBuffer(multi);
+
+    SharedBuffer* many = nullptr;
+    _ZN7WebCore12SharedBuffer6createEv(&many);
+    for (int i = 0; i < 16; ++i) {
+        const char chunk[2] = {static_cast<char>('A' + i), static_cast<char>('a' + i)};
+        _ZN7WebCore12SharedBuffer6appendEPKcm(many, chunk, 2);
+    }
+    Require(_ZNK7WebCore12SharedBuffer4sizeEv(many) == 32u);
+    for (std::size_t pos = 0; pos < 32u; ++pos) {
+        SharedBufferDataView v{};
+        _ZNK7WebCore12SharedBuffer11getSomeDataEm(&v, many, pos);
+        const char expected = (pos % 2u == 0u) ? static_cast<char>('A' + pos / 2u) : static_cast<char>('a' + pos / 2u);
+        Require(_ZNK7WebCore20SharedBufferDataView4sizeEv(&v) == (2u - (pos % 2u)));
+        Require(_ZNK7WebCore20SharedBufferDataView4dataEv(&v)[0] == expected);
+        _ZN7WebCore20SharedBufferDataViewD1Ev(&v);
+    }
+    SharedBufferDataView oob{};
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer11getSomeDataEm(&oob, many, 32u); },
+        "_ZNK7WebCore12SharedBuffer11getSomeDataEm"));
+    DestroyBuffer(many);
 }
 
 }  // namespace
@@ -448,5 +568,6 @@ int main() {
     TestHexAndDecoderAndTryCreateArrayBuffer();
     TestFileFactoriesAndMappedFileData();
     TestInvalidGuestPointers();
+    TestConsistencyAndBoundaryEdgeCases();
     return 0;
 }
