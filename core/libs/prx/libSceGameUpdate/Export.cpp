@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <cstddef>
 #include <mutex>
+#include <new>
 #include <stdexcept>
+#include <string>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -20,6 +22,8 @@ static constexpr int SCE_GAME_UPDATE_ERROR_TOO_MANY_REQUESTS = static_cast<int>(
 static constexpr int SCE_GAME_UPDATE_ERROR_ABORTED = static_cast<int>(0x80412807);
 static constexpr int FIRST_REQUEST_ID = 0x20000000;
 static constexpr int LAST_REQUEST_ID = 0x2FFFFFFF;
+static constexpr std::size_t MAX_TITLE_ID_BUFFER_SIZE = 13;
+static constexpr int GUEST_ENOMEM = 12;
 
 static_assert(sizeof(GameUpdateCheckParam) == 0x30);
 static_assert(sizeof(GameUpdateCheckResult) == 0x30);
@@ -79,20 +83,7 @@ static bool hasNonZeroReserved(const GameUpdateCheckParam* param) {
     return false;
 }
 
-extern "C" {
-
-int APS5_VABI sceGameUpdateAbortRequest(int requestId) {
-    std::lock_guard lock(stateMutex);
-    Request* request = nullptr;
-    if (int error = checkRequestId(requestId, &request); error != 0) {
-        return error;
-    }
-    request->aborted = true;
-    return 0;
-}
-
-int APS5_VABI sceGameUpdateCheck(int requestId, const GameUpdateCheckParam* param, GameUpdateCheckResult* result) {
-    const int savedErrno = errno;
+static int checkUpdate(int requestId, const GameUpdateCheckParam* param, GameUpdateCheckResult* result, int savedErrno) {
     if (requestId <= 0) {
         return SCE_GAME_UPDATE_ERROR_REQUEST_NOT_FOUND;
     }
@@ -132,6 +123,23 @@ int APS5_VABI sceGameUpdateCheck(int requestId, const GameUpdateCheckParam* para
     errno = savedErrno;
     if (!copied) return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
     return 0;
+}
+
+extern "C" {
+
+int APS5_VABI sceGameUpdateAbortRequest(int requestId) {
+    std::lock_guard lock(stateMutex);
+    Request* request = nullptr;
+    if (int error = checkRequestId(requestId, &request); error != 0) {
+        return error;
+    }
+    request->aborted = true;
+    return 0;
+}
+
+int APS5_VABI sceGameUpdateCheck(int requestId, const GameUpdateCheckParam* param, GameUpdateCheckResult* result) {
+    const int savedErrno = errno;
+    return checkUpdate(requestId, param, result, savedErrno);
 }
 
 int APS5_VABI sceGameUpdateCreateRequest(void) {
@@ -205,8 +213,25 @@ int APS5_VABI sceGameUpdateTerminate(void) {
     return 0;
 }
 
-int APS5_VABI sceGameUpdateCheckTitle() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceGameUpdateCheckTitle(int requestId, const char* titleId, const GameUpdateCheckParam* param, GameUpdateCheckResult* result) {
+    const int savedErrno = errno;
+    if (requestId <= 0) {
+        return SCE_GAME_UPDATE_ERROR_REQUEST_NOT_FOUND;
+    }
+    if (titleId == nullptr || param == nullptr || result == nullptr) {
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
+    }
+    std::string localTitleId;
+    const int copyError = CopyGuestString_nid_no_patch(titleId, MAX_TITLE_ID_BUFFER_SIZE, localTitleId);
+    if (copyError == GUEST_ENOMEM) {
+        errno = savedErrno;
+        throw std::bad_alloc();
+    }
+    if (copyError != 0 || localTitleId.empty()) {
+        errno = savedErrno;
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
+    }
+    return checkUpdate(requestId, param, result, savedErrno);
 }
 
 }
