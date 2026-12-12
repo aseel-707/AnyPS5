@@ -23,7 +23,6 @@ namespace Elfpatcher::Linux {
 namespace {
 
 constexpr std::uint64_t kLinuxUserAddressEnd = 0x800000000000;
-constexpr std::uint64_t kLazyPltGotBytes = 24;
 constexpr std::uint64_t kPltGotEntryBytes = 8;
 
 std::uint32_t GnuHash(std::string_view name) {
@@ -493,7 +492,6 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     const Domain::SysVDynamicSection& sourceDynSection,
     const std::uint64_t originalPltGotVaddr,
     const std::string& runPath,
-    const bool lazyBinding,
     const bool dependencyDiagnostics,
     const std::vector<Codegen::TrampolineSite>& trampolines)
 {
@@ -502,10 +500,6 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
         throw Domain::RelinkerException("Empty Linux run path component is not supported");
     if (dependencyDiagnostics)
         throw Domain::RelinkerException("Linux target does not support --windows-diagnostics");
-    if (_fixedBase && lazyBinding)
-        throw Domain::RelinkerException("A fixed Linux base requires eager binding; --lazy-binding is incompatible");
-    if (_traceImports && lazyBinding)
-        throw Domain::RelinkerException("--trace-imports conflicts with --lazy-binding");
     if (_traceImports && std::find(dynSection.NeededLibraries.begin(), dynSection.NeededLibraries.end(), "libc.prx") == dynSection.NeededLibraries.end())
         throw Domain::RelinkerException("--trace-imports requires libc.prx among the libraries");
     RequireZeroImportSlotAddends(dynSection.RelaData);
@@ -518,7 +512,7 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
         for (std::size_t entry = 0; entry < relocationTable->size(); entry += kRelaEntrySize)
             RequireLoaded(originalHeaders, Io::ReadU64(*relocationTable, entry), RelocationWidth(*relocationTable, entry), PF_W, name);
     if (!dynSection.RelaPltData.empty())
-        RequireLoaded(originalHeaders, originalPltGotVaddr, lazyBinding ? kLazyPltGotBytes : kPltGotEntryBytes, lazyBinding ? PF_W : 0U, "DT_PLTGOT");
+        RequireLoaded(originalHeaders, originalPltGotVaddr, kPltGotEntryBytes, 0U, "DT_PLTGOT");
     const auto traced = _traceImports ? TracedImports(dynSection) : std::vector<TracedImport>{};
     const std::uint64_t base = _fixedBase.value_or(0);
     const auto address = [this, base](const std::uint64_t vaddr) {
@@ -770,8 +764,7 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
         _appendDynEntry(dynSegBuf, DT_PLTREL, static_cast<std::uint64_t>(DT_RELA));
         _appendDynEntry(dynSegBuf, DT_PLTGOT, address(originalPltGotVaddr));
     }
-    if (!lazyBinding)
-        _appendDynEntry(dynSegBuf, DT_FLAGS, DF_BIND_NOW);
+    _appendDynEntry(dynSegBuf, DT_FLAGS, DF_BIND_NOW);
     _appendDynEntry(dynSegBuf, DT_RUNPATH, runPathStrOff);
     _appendDynEntry(dynSegBuf, DT_NULL, 0);
 

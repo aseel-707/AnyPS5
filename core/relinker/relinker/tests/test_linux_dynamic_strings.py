@@ -72,14 +72,13 @@ def main():
             if dynstr_section_size(elf) != tags[DT_STRSZ]:
                 raise AssertionError((name, ".dynstr size differs from DT_STRSZ", dynstr_section_size(elf), tags[DT_STRSZ]))
         for index, run_path in enumerate(("", ":$ORIGIN/libs", "$ORIGIN/libs:", "/opt/a::/opt/b")):
-            for target in ([], ["--lazy-binding"]):
-                output = Path(directory) / f"empty-{index}-{len(target)}.elf"
-                result = subprocess.run([str(relinker), "--skip-sce-module", *target, "--rpath", run_path, str(source), str(output)],
-                                        capture_output=True, text=True, timeout=20)
-                if result.returncode != 2 or "Empty Linux run path component" not in result.stderr:
-                    raise AssertionError((run_path, target, result.returncode, result.stdout, result.stderr))
-                if output.exists():
-                    raise AssertionError((run_path, target, "an empty run path component created an output"))
+            output = Path(directory) / f"empty-{index}.elf"
+            result = subprocess.run([str(relinker), "--skip-sce-module", "--rpath", run_path, str(source), str(output)],
+                                    capture_output=True, text=True, timeout=20)
+            if result.returncode != 2 or "Empty Linux run path component" not in result.stderr:
+                raise AssertionError((run_path, result.returncode, result.stdout, result.stderr))
+            if output.exists():
+                raise AssertionError((run_path, "an empty run path component created an output"))
     print("Linux dynamic string tests passed")
 
 

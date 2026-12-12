@@ -91,7 +91,7 @@ def main():
                                     capture_output=True, text=True, timeout=20)
             return result, output
 
-        targets = ([], ["--lazy-binding"], ["--windows"], ["--macos"])
+        targets = ([], ["--windows"], ["--macos"])
         for name, tag, slot, first, second in (("DT_RELASZ", 8, 0x450, 0, 24), ("DT_RELASZ", 8, 0x450, 24, 0),
                                                ("DT_OS_RELASZ", 0x61000031, 0x450, 0, 24),
                                                ("DT_STRTAB", 5, 0x400, 0x600, 0x700)):
@@ -105,7 +105,7 @@ def main():
                 if result.returncode != 2 or lines != [f"FAIL: Conflicting duplicate {name} tags"] or output.exists():
                     failures.append((case, result.returncode, result.stdout, result.stderr))
 
-        magics = (b"\x7fELF", b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe")
+        magics = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe")
         for name, entries in (("same-relasz", ((8, 24),)), ("same-flags", ((30, 8), (30, 8))),
                               ("same-debug", ((21, 0), (21, 0)))):
             same = with_entries(fixture(), *entries)
