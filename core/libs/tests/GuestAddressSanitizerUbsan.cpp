@@ -8,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -134,6 +135,42 @@ struct TestDynamicTypeCacheMissData {
     std::uint8_t typeCheckKind;
 };
 
+struct TestItaniumTypeInfo {
+    std::uintptr_t vptr;
+    const char* name;
+};
+
+struct TestSiClassTypeInfo {
+    std::uintptr_t vptr;
+    const char* name;
+    std::uintptr_t baseType;
+};
+
+struct TestItaniumVtable {
+    std::ptrdiff_t offsetToTop;
+    std::uintptr_t typeInfo;
+    std::uintptr_t firstMethod;
+};
+
+struct TestPolymorphicObject {
+    std::uintptr_t vptr;
+};
+
+#if !defined(_WIN32)
+struct RealBase {
+    virtual ~RealBase() = default;
+    virtual int Value() const { return 1; }
+};
+
+struct RealDerived : RealBase {
+    int Value() const override { return 2; }
+};
+
+struct RealUnrelated {
+    virtual ~RealUnrelated() = default;
+};
+#endif
+
 void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "UBSan test failure: %s\n", message);
@@ -215,8 +252,12 @@ void TestInitialState() {
 void TestRecoverableHandlers() {
     const TestTypeDescriptor<4> intType{0, (5u << 1u) | 1u, "int"};
     const TestTypeDescriptor<13> uintType{0, (5u << 1u) | 0u, "unsigned int"};
+    const TestTypeDescriptor<6> floatType{1, 32u, "float"};
     const TestTypeDescriptor<7> doubleType{1, 64u, "double"};
     const TestTypeDescriptor<5> boolType{0, (3u << 1u) | 0u, "bool"};
+    const TestTypeDescriptor<7> quotedBoolType{0, (3u << 1u) | 0u, "'bool'"};
+    const TestTypeDescriptor<8> quotedCBoolType{0, (3u << 1u) | 0u, "'_Bool'"};
+    const TestTypeDescriptor<9> enumType{0, (5u << 1u) | 1u, "'MyEnum'"};
     const TestTypeDescriptor<8> arrType{0xffff, 0, "int [4]"};
     const TestTypeDescriptor<11> fnType{0xffff, 0, "void (int)"};
     const TestTypeDescriptor<5> baseType{0xffff, 0, "Base"};
@@ -247,6 +288,40 @@ void TestRecoverableHandlers() {
         __ubsan_handle_divrem_overflow(&data, static_cast<std::uintptr_t>(-2147483648LL), static_cast<std::uintptr_t>(-1LL));
         Require(errno == 22, "divrem_overflow min/-1 keeps errno");
         VerifyCurrentReport("signed-integer-overflow", "division of -2147483648 by -1", "math.cpp", 10, 5, 0, "divrem_overflow min/-1 report");
+
+        TestOverflowData floatDivData{{"math.cpp", 11, 5}, &floatType};
+        const float fOne = 1.0f;
+        const float fPosZero = 0.0f;
+        const float fNegZero = -0.0f;
+        std::uint32_t fOneBits = 0;
+        std::uint32_t fPosZeroBits = 0;
+        std::uint32_t fNegZeroBits = 0;
+        std::memcpy(&fOneBits, &fOne, sizeof(fOneBits));
+        std::memcpy(&fPosZeroBits, &fPosZero, sizeof(fPosZeroBits));
+        std::memcpy(&fNegZeroBits, &fNegZero, sizeof(fNegZeroBits));
+        __ubsan_handle_divrem_overflow(&floatDivData, fOneBits, fPosZeroBits);
+        Require(errno == 22, "divrem_overflow float +0.0 keeps errno");
+        VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 11, 5, 0, "divrem_overflow float +0.0 report");
+        __ubsan_handle_divrem_overflow(&floatDivData, fOneBits, fNegZeroBits);
+        Require(errno == 22, "divrem_overflow float -0.0 keeps errno");
+        VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 11, 5, 0, "divrem_overflow float -0.0 report");
+
+        TestOverflowData doubleDivData{{"math.cpp", 12, 5}, &doubleType};
+        const double dOne = 1.0;
+        const double dPosZero = 0.0;
+        const double dNegZero = -0.0;
+        std::uintptr_t dOneBits = 0;
+        std::uintptr_t dPosZeroBits = 0;
+        std::uintptr_t dNegZeroBits = 0;
+        std::memcpy(&dOneBits, &dOne, sizeof(dOneBits));
+        std::memcpy(&dPosZeroBits, &dPosZero, sizeof(dPosZeroBits));
+        std::memcpy(&dNegZeroBits, &dNegZero, sizeof(dNegZeroBits));
+        __ubsan_handle_divrem_overflow(&doubleDivData, dOneBits, dPosZeroBits);
+        Require(errno == 22, "divrem_overflow double +0.0 keeps errno");
+        VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 12, 5, 0, "divrem_overflow double +0.0 report");
+        __ubsan_handle_divrem_overflow(&doubleDivData, dOneBits, dNegZeroBits);
+        Require(errno == 22, "divrem_overflow double -0.0 keeps errno");
+        VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 12, 5, 0, "divrem_overflow double -0.0 report");
     }
 
     {
@@ -254,7 +329,19 @@ void TestRecoverableHandlers() {
         errno = 23;
         __ubsan_handle_shift_out_of_bounds(&data, 1u, 33u);
         Require(errno == 23, "shift_out_of_bounds keeps errno");
-        VerifyCurrentReport("shift-out-of-bounds", "shift exponent 33 is too large", "shift.cpp", 20, 3, 0, "shift_out_of_bounds report");
+        VerifyCurrentReport("shift-out-of-bounds", "shift exponent 33 is too large for 32-bit type 'int'", "shift.cpp", 20, 3, 0, "shift_out_of_bounds oversized report");
+
+        __ubsan_handle_shift_out_of_bounds(&data, 1u, static_cast<std::uintptr_t>(-2LL));
+        Require(errno == 23, "shift_out_of_bounds negative exponent keeps errno");
+        VerifyCurrentReport("shift-out-of-bounds", "shift exponent -2 is negative", "shift.cpp", 20, 3, 0, "shift_out_of_bounds negative exponent report");
+
+        __ubsan_handle_shift_out_of_bounds(&data, static_cast<std::uintptr_t>(-1LL), 1u);
+        Require(errno == 23, "shift_out_of_bounds negative lhs keeps errno");
+        VerifyCurrentReport("shift-out-of-bounds", "left shift of negative value -1", "shift.cpp", 20, 3, 0, "shift_out_of_bounds negative lhs report");
+
+        __ubsan_handle_shift_out_of_bounds(&data, 1u, 31u);
+        Require(errno == 23, "shift_out_of_bounds unrepresentable keeps errno");
+        VerifyCurrentReport("shift-out-of-bounds", "left shift of 1 by 31 places cannot be represented in type 'int'", "shift.cpp", 20, 3, 0, "shift_out_of_bounds unrepresentable report");
     }
 
     {
@@ -293,11 +380,26 @@ void TestRecoverableHandlers() {
     }
 
     {
-        TestInvalidValueData data{{"bool.cpp", 70, 1}, &boolType};
+        TestInvalidValueData data{{"bool.cpp", 70, 1}, &quotedBoolType};
         errno = 28;
         __ubsan_handle_load_invalid_value(&data, 42u);
-        Require(errno == 28, "load_invalid_value keeps errno");
-        VerifyCurrentReport("invalid-bool-load", "load of value 42", "bool.cpp", 70, 1, 0, "load_invalid_value report");
+        Require(errno == 28, "load_invalid_value quoted bool keeps errno");
+        VerifyCurrentReport("invalid-bool-load", "load of value 42", "bool.cpp", 70, 1, 0, "load_invalid_value quoted bool report");
+
+        TestInvalidValueData cBoolData{{"bool.cpp", 71, 1}, &quotedCBoolType};
+        __ubsan_handle_load_invalid_value(&cBoolData, 7u);
+        Require(errno == 28, "load_invalid_value quoted _Bool keeps errno");
+        VerifyCurrentReport("invalid-bool-load", "load of value 7", "bool.cpp", 71, 1, 0, "load_invalid_value quoted _Bool report");
+
+        TestInvalidValueData plainBoolData{{"bool.cpp", 72, 1}, &boolType};
+        __ubsan_handle_load_invalid_value(&plainBoolData, 3u);
+        Require(errno == 28, "load_invalid_value plain bool keeps errno");
+        VerifyCurrentReport("invalid-bool-load", "load of value 3", "bool.cpp", 72, 1, 0, "load_invalid_value plain bool report");
+
+        TestInvalidValueData enumData{{"enum.cpp", 73, 1}, &enumType};
+        __ubsan_handle_load_invalid_value(&enumData, 99u);
+        Require(errno == 28, "load_invalid_value enum keeps errno");
+        VerifyCurrentReport("invalid-enum-load", "load of value 99", "enum.cpp", 73, 1, 0, "load_invalid_value enum report");
     }
 
     {
@@ -380,9 +482,40 @@ void TestRecoverableHandlers() {
         Require(errno == 37, "function_type_mismatch keeps errno");
         VerifyCurrentReport("function-type-mismatch", "0x401000", "fn.cpp", 140, 3, 0x401000u, "function_type_mismatch report");
 
-        __ubsan_handle_function_type_mismatch_v1(&data, 0x402000u, 0x10u, 0x20u);
+        const TestItaniumTypeInfo calleeRttiA{0, "FviE"};
+        const TestItaniumTypeInfo fnRttiSameName{0, "FviE"};
+        const TestItaniumTypeInfo fnRttiDifferentName{0, "FvdE"};
+        const TestItaniumTypeInfo internalRttiA{0, "*FviE"};
+        const TestItaniumTypeInfo internalRttiB{0, "*FviE"};
+
+        TestFunctionTypeMismatchData shouldNotReport{{"fn_match.cpp", 141, 1}, &fnType};
+        __ubsan_handle_function_type_mismatch_v1(&shouldNotReport, 0x401500u,
+                                                 reinterpret_cast<std::uintptr_t>(&calleeRttiA),
+                                                 reinterpret_cast<std::uintptr_t>(&fnRttiSameName));
+        Require(errno == 37, "function_type_mismatch_v1 matching RTTI names keeps errno");
+        VerifyCurrentReport("function-type-mismatch", "0x401000", "fn.cpp", 140, 3, 0x401000u, "function_type_mismatch_v1 matching RTTI names produces no report");
+
+        __ubsan_handle_function_type_mismatch_v1_abort(&shouldNotReport, 0x401600u,
+                                                       reinterpret_cast<std::uintptr_t>(&calleeRttiA),
+                                                       reinterpret_cast<std::uintptr_t>(&fnRttiSameName));
+        Require(errno == 37, "function_type_mismatch_v1_abort matching RTTI names does not abort and keeps errno");
+        VerifyCurrentReport("function-type-mismatch", "0x401000", "fn.cpp", 140, 3, 0x401000u, "function_type_mismatch_v1_abort matching RTTI names produces no report");
+
+        __ubsan_handle_function_type_mismatch_v1(&shouldNotReport, 0x401700u,
+                                                 reinterpret_cast<std::uintptr_t>(&internalRttiA),
+                                                 reinterpret_cast<std::uintptr_t>(&internalRttiA));
+        VerifyCurrentReport("function-type-mismatch", "0x401000", "fn.cpp", 140, 3, 0x401000u, "function_type_mismatch_v1 identical pointer matches even with leading star");
+
+        __ubsan_handle_function_type_mismatch_v1(&data, 0x401800u,
+                                                 reinterpret_cast<std::uintptr_t>(&internalRttiA),
+                                                 reinterpret_cast<std::uintptr_t>(&internalRttiB));
+        VerifyCurrentReport("function-type-mismatch", "0x401800", "fn.cpp", 140, 3, 0x401800u, "function_type_mismatch_v1 leading star different addresses reports mismatch");
+
+        __ubsan_handle_function_type_mismatch_v1(&data, 0x402000u,
+                                                 reinterpret_cast<std::uintptr_t>(&calleeRttiA),
+                                                 reinterpret_cast<std::uintptr_t>(&fnRttiDifferentName));
         Require(errno == 37, "function_type_mismatch_v1 keeps errno");
-        VerifyCurrentReport("function-type-mismatch", "0x402000", "fn.cpp", 140, 3, 0x402000u, "function_type_mismatch_v1 report");
+        VerifyCurrentReport("function-type-mismatch", "0x402000", "fn.cpp", 140, 3, 0x402000u, "function_type_mismatch_v1 mismatch report");
     }
 
     {
@@ -391,6 +524,58 @@ void TestRecoverableHandlers() {
         __ubsan_handle_dynamic_type_cache_miss(&data, 0x500000u, 0x1234u);
         Require(errno == 38, "dynamic_type_cache_miss keeps errno");
         VerifyCurrentReport("dynamic-type-mismatch", "member call on address 0x500000", "vptr.cpp", 150, 7, 0x500000u, "dynamic_type_cache_miss report");
+
+        const TestItaniumTypeInfo siMetaTypeInfo{0, "N10__cxxabiv120__si_class_type_infoE"};
+        const TestItaniumVtable siMetaVtable{0, reinterpret_cast<std::uintptr_t>(&siMetaTypeInfo), 0};
+        const std::uintptr_t siMetaVptr = reinterpret_cast<std::uintptr_t>(&siMetaVtable.firstMethod);
+
+        const TestItaniumTypeInfo baseRtti{0, "4Base"};
+        const TestItaniumTypeInfo baseRttiCopy{0, "4Base"};
+        const TestSiClassTypeInfo derivedRtti{siMetaVptr, "7Derived", reinterpret_cast<std::uintptr_t>(&baseRtti)};
+        const TestItaniumTypeInfo unrelatedRtti{0, "9Unrelated"};
+
+        const TestItaniumVtable baseVtable{0, reinterpret_cast<std::uintptr_t>(&baseRtti), 0};
+        const TestItaniumVtable derivedVtable{0, reinterpret_cast<std::uintptr_t>(&derivedRtti), 0};
+        const TestItaniumVtable unrelatedVtable{0, reinterpret_cast<std::uintptr_t>(&unrelatedRtti), 0};
+
+        TestPolymorphicObject baseObj{reinterpret_cast<std::uintptr_t>(&baseVtable.firstMethod)};
+        TestPolymorphicObject derivedObj{reinterpret_cast<std::uintptr_t>(&derivedVtable.firstMethod)};
+        TestPolymorphicObject unrelatedObj{reinterpret_cast<std::uintptr_t>(&unrelatedVtable.firstMethod)};
+
+        TestDynamicTypeCacheMissData validData{{"vptr_valid.cpp", 151, 1}, &baseType, &baseRtti, 4};
+        TestDynamicTypeCacheMissData validCopyData{{"vptr_valid.cpp", 152, 1}, &baseType, &baseRttiCopy, 4};
+
+        __ubsan_handle_dynamic_type_cache_miss(&validData, reinterpret_cast<std::uintptr_t>(&baseObj), 0x1111u);
+        Require(errno == 38, "dynamic_type_cache_miss valid exact object keeps errno");
+        VerifyCurrentReport("dynamic-type-mismatch", "member call on address 0x500000", "vptr.cpp", 150, 7, 0x500000u, "valid exact object produces no report");
+
+        __ubsan_handle_dynamic_type_cache_miss_abort(&validCopyData, reinterpret_cast<std::uintptr_t>(&baseObj), 0x2222u);
+        Require(errno == 38, "dynamic_type_cache_miss_abort valid name-matched object does not abort");
+        VerifyCurrentReport("dynamic-type-mismatch", "member call on address 0x500000", "vptr.cpp", 150, 7, 0x500000u, "valid name-matched object produces no report");
+
+        __ubsan_handle_dynamic_type_cache_miss(&validData, reinterpret_cast<std::uintptr_t>(&derivedObj), 0x3333u);
+        __ubsan_handle_dynamic_type_cache_miss_abort(&validData, reinterpret_cast<std::uintptr_t>(&derivedObj), 0x3333u);
+        Require(errno == 38, "dynamic_type_cache_miss_abort valid derived object does not abort");
+        VerifyCurrentReport("dynamic-type-mismatch", "member call on address 0x500000", "vptr.cpp", 150, 7, 0x500000u, "valid derived object produces no report");
+
+        __ubsan_handle_dynamic_type_cache_miss(&validData, reinterpret_cast<std::uintptr_t>(&unrelatedObj), 0x4444u);
+        Require(errno == 38, "dynamic_type_cache_miss mismatched object keeps errno");
+        VerifyCurrentReport("dynamic-type-mismatch", "which does not point to an object of type 'Base'", "vptr_valid.cpp", 151, 1,
+                            reinterpret_cast<std::uintptr_t>(&unrelatedObj), "mismatched dynamic type reports");
+
+        RequireGuestFaultKeepingErrno([&] {
+            __ubsan_handle_dynamic_type_cache_miss_abort(&validData, reinterpret_cast<std::uintptr_t>(&unrelatedObj), 0x4444u);
+        }, "dynamic_type_cache_miss_abort mismatched object faults");
+
+#if !defined(_WIN32)
+        RealDerived realDerived;
+        RealUnrelated realUnrelated;
+        TestDynamicTypeCacheMissData realData{{"vptr_real.cpp", 160, 1}, &baseType, &typeid(RealBase), 4};
+        __ubsan_handle_dynamic_type_cache_miss_abort(&realData, reinterpret_cast<std::uintptr_t>(&realDerived), 0x5555u);
+        RequireGuestFaultKeepingErrno([&] {
+            __ubsan_handle_dynamic_type_cache_miss_abort(&realData, reinterpret_cast<std::uintptr_t>(&realUnrelated), 0x6666u);
+        }, "dynamic_type_cache_miss_abort real unrelated object faults");
+#endif
     }
 }
 

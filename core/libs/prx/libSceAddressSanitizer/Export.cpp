@@ -1364,16 +1364,12 @@ void APS5_VABI __ubsan_handle_function_type_mismatch_abort(void* data, std::uint
 
 void APS5_VABI __ubsan_handle_function_type_mismatch_v1(void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti) {
     const UbsanRuntime::ErrnoGuard errnoGuard;
-    (void)calleeRtti;
-    (void)fnRtti;
-    UbsanRuntime::HandleFunctionTypeMismatch(data, function, false, __func__);
+    UbsanRuntime::HandleFunctionTypeMismatchV1(data, function, calleeRtti, fnRtti, false, __func__);
 }
 
 void APS5_VABI __ubsan_handle_function_type_mismatch_v1_abort(void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti) {
     const UbsanRuntime::ErrnoGuard errnoGuard;
-    (void)calleeRtti;
-    (void)fnRtti;
-    UbsanRuntime::HandleFunctionTypeMismatch(data, function, true, __func__);
+    UbsanRuntime::HandleFunctionTypeMismatchV1(data, function, calleeRtti, fnRtti, true, __func__);
 }
 
 void APS5_VABI __ubsan_handle_implicit_conversion(void* data, std::uintptr_t src, std::uintptr_t dst) {

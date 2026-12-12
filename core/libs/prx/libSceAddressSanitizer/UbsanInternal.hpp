@@ -130,6 +130,22 @@ struct GuestDynamicTypeCacheMissData {
     std::uint8_t typeCheckKind;
 };
 
+struct GuestVtablePrefix {
+    std::ptrdiff_t offsetToTop;
+    std::uintptr_t typeInfo;
+};
+
+struct GuestItaniumTypeInfo {
+    std::uintptr_t vptr;
+    const char* name;
+};
+
+struct GuestSiClassTypeInfo {
+    std::uintptr_t vptr;
+    const char* name;
+    std::uintptr_t baseType;
+};
+
 struct ParsedLocation {
     std::string filename;
     unsigned line = 0;
@@ -388,19 +404,23 @@ inline void HandleDivremOverflow(void* data, std::uintptr_t lhs, std::uintptr_t 
     ReadGuestStructOrFault(desc, data, funcName);
     const auto loc = ParseLocation(desc.loc, funcName);
     const auto type = ParseType(desc.type, funcName);
-    bool isZero = false;
-    if (type.IsInteger()) {
-        std::uint64_t uval = 0;
-        if (ExtractUnsignedInt(type, rhs, uval)) isZero = (uval == 0);
-    } else if (rhs == 0) {
-        isZero = true;
-    }
-    if (isZero) {
-        RecordReport(loc, "integer-divide-by-zero", "division by zero", 0);
+    if (type.IsFloat()) {
+        RecordReport(loc, "float-divide-by-zero", "division by zero", 0);
     } else {
-        const std::string msg = "division of " + FormatValue(type, lhs, funcName) + " by " +
-                                FormatValue(type, rhs, funcName) + " cannot be represented in type '" + type.name + "'";
-        RecordReport(loc, "signed-integer-overflow", msg, 0);
+        bool isZero = false;
+        if (type.IsInteger()) {
+            std::uint64_t uval = 0;
+            if (ExtractUnsignedInt(type, rhs, uval)) isZero = (uval == 0);
+        } else if (rhs == 0) {
+            isZero = true;
+        }
+        if (isZero) {
+            RecordReport(loc, "integer-divide-by-zero", "division by zero", 0);
+        } else {
+            const std::string msg = "division of " + FormatValue(type, lhs, funcName) + " by " +
+                                    FormatValue(type, rhs, funcName) + " cannot be represented in type '" + type.name + "'";
+            RecordReport(loc, "signed-integer-overflow", msg, 0);
+        }
     }
     FinishHandler(aborting, funcName);
 }
@@ -412,14 +432,24 @@ inline void HandleShiftOutOfBounds(void* data, std::uintptr_t lhs, std::uintptr_
     const auto loc = ParseLocation(desc.loc, funcName);
     const auto lhsType = ParseType(desc.lhsType, funcName);
     const auto rhsType = ParseType(desc.rhsType, funcName);
+    const unsigned lhsBitWidth = lhsType.IntegerBitWidth();
     std::string msg;
     std::int64_t rhsSigned = 0;
-    if (rhsType.IsSignedInteger() && ExtractSignedInt(rhsType, rhs, rhsSigned) && rhsSigned < 0) {
+    std::uint64_t rhsUnsigned = 0;
+    std::int64_t lhsSigned = 0;
+    const bool rhsIsNegative = rhsType.IsSignedInteger() && ExtractSignedInt(rhsType, rhs, rhsSigned) && rhsSigned < 0;
+    const bool hasRhsUnsigned = ExtractUnsignedInt(rhsType, rhs, rhsUnsigned);
+    if (rhsIsNegative) {
         msg = "shift exponent " + std::to_string(rhsSigned) + " is negative";
-    } else {
+    } else if (!hasRhsUnsigned || rhsUnsigned >= lhsBitWidth) {
         msg = "shift exponent " + FormatValue(rhsType, rhs, funcName) + " is too large for " +
-              std::to_string(lhsType.IntegerBitWidth()) + "-bit type '" + lhsType.name + "' (lhs=" +
-              FormatValue(lhsType, lhs, funcName) + ")";
+              std::to_string(lhsBitWidth) + "-bit type '" + lhsType.name + "'";
+    } else if (lhsType.IsSignedInteger() && ExtractSignedInt(lhsType, lhs, lhsSigned) && lhsSigned < 0) {
+        msg = "left shift of negative value " + std::to_string(lhsSigned);
+    } else {
+        msg = "left shift of " + FormatValue(lhsType, lhs, funcName) + " by " +
+              FormatValue(rhsType, rhs, funcName) + " places cannot be represented in type '" +
+              lhsType.name + "'";
     }
     RecordReport(loc, "shift-out-of-bounds", msg, 0);
     FinishHandler(aborting, funcName);
@@ -496,7 +526,8 @@ inline void HandleLoadInvalidValue(void* data, std::uintptr_t val, bool aborting
     ReadGuestStructOrFault(desc, data, funcName);
     const auto loc = ParseLocation(desc.loc, funcName);
     const auto type = ParseType(desc.type, funcName);
-    const bool isBool = (type.name == "bool" || type.name == "_Bool");
+    const bool isBool = (type.name == "bool" || type.name == "_Bool" ||
+                         type.name == "'bool'" || type.name == "'_Bool'");
     const std::string kind = isBool ? "invalid-bool-load" : "invalid-enum-load";
     const std::string msg = "load of value " + FormatValue(type, val, funcName) +
                             ", which is not a valid value for type '" + type.name + "'";
@@ -615,6 +646,65 @@ inline void HandleNonNullReturnV1(void* data, void* locPtr, bool aborting, const
     FinishHandler(aborting, funcName);
 }
 
+inline bool TryReadGuestTypeInfoName(std::uintptr_t typeInfoAddr, std::string& outName) {
+    if (typeInfoAddr == 0) return false;
+    GuestItaniumTypeInfo info{};
+    if (!GuestCopyIn_nid_no_patch(&info, reinterpret_cast<const void*>(typeInfoAddr), sizeof(info))) {
+        return false;
+    }
+    if (info.name == nullptr) return false;
+    std::string name;
+    if (CopyGuestString_nid_no_patch(info.name, 512, name) != 0) return false;
+    if (name.empty()) return false;
+    outName = std::move(name);
+    return true;
+}
+
+inline bool TypeInfoMatches(std::uintptr_t lhsTypeInfo, std::uintptr_t rhsTypeInfo) {
+    if (lhsTypeInfo == 0 || rhsTypeInfo == 0) return false;
+    if (lhsTypeInfo == rhsTypeInfo) return true;
+    std::string lhsName;
+    std::string rhsName;
+    if (!TryReadGuestTypeInfoName(lhsTypeInfo, lhsName)) return false;
+    if (!TryReadGuestTypeInfoName(rhsTypeInfo, rhsName)) return false;
+    if (lhsName[0] == '*' || rhsName[0] == '*') return false;
+    return lhsName == rhsName;
+}
+
+inline bool TryReadVtablePrefix(std::uintptr_t vptr, GuestVtablePrefix& outPrefix) {
+    if (vptr < 2 * sizeof(std::uintptr_t)) return false;
+    const std::uintptr_t prefixAddr = vptr - 2 * sizeof(std::uintptr_t);
+    return GuestCopyIn_nid_no_patch(&outPrefix, reinterpret_cast<const void*>(prefixAddr), sizeof(outPrefix));
+}
+
+inline bool IsSiClassTypeInfo(std::uintptr_t typeInfoVptr) {
+    GuestVtablePrefix metaPrefix{};
+    if (!TryReadVtablePrefix(typeInfoVptr, metaPrefix)) return false;
+    std::string metaName;
+    if (!TryReadGuestTypeInfoName(metaPrefix.typeInfo, metaName)) return false;
+    return metaName == "N10__cxxabiv120__si_class_type_infoE";
+}
+
+inline bool DynamicTypeMatchesOrDerivesFrom(std::uintptr_t dynamicTypeInfo, std::uintptr_t expectedTypeInfo) {
+    if (dynamicTypeInfo == 0 || expectedTypeInfo == 0) return false;
+    std::uintptr_t current = dynamicTypeInfo;
+    for (unsigned depth = 0; depth < 64 && current != 0; ++depth) {
+        if (TypeInfoMatches(current, expectedTypeInfo)) return true;
+        GuestItaniumTypeInfo info{};
+        if (!GuestCopyIn_nid_no_patch(&info, reinterpret_cast<const void*>(current), sizeof(info))) {
+            return false;
+        }
+        if (!IsSiClassTypeInfo(info.vptr)) return false;
+        GuestSiClassTypeInfo siInfo{};
+        if (!GuestCopyIn_nid_no_patch(&siInfo, reinterpret_cast<const void*>(current), sizeof(siInfo))) {
+            return false;
+        }
+        if (siInfo.baseType == current) return false;
+        current = siInfo.baseType;
+    }
+    return false;
+}
+
 inline void HandleFunctionTypeMismatch(void* data, std::uintptr_t function, bool aborting, const char* funcName) {
     GuestFunctionTypeMismatchData desc{};
     ReadGuestStructOrFault(desc, data, funcName);
@@ -626,11 +716,29 @@ inline void HandleFunctionTypeMismatch(void* data, std::uintptr_t function, bool
     FinishHandler(aborting, funcName);
 }
 
+inline void HandleFunctionTypeMismatchV1(void* data, std::uintptr_t function,
+                                         std::uintptr_t calleeRtti, std::uintptr_t fnRtti,
+                                         bool aborting, const char* funcName) {
+    if (TypeInfoMatches(calleeRtti, fnRtti)) return;
+    HandleFunctionTypeMismatch(data, function, aborting, funcName);
+}
+
 inline void HandleDynamicTypeCacheMiss(void* data, std::uintptr_t pointer, std::uintptr_t hash,
                                        bool aborting, const char* funcName) {
     (void)hash;
     GuestDynamicTypeCacheMissData desc{};
     ReadGuestStructOrFault(desc, data, funcName);
+    if (pointer != 0 && desc.typeInfo != nullptr) {
+        std::uintptr_t vptr = 0;
+        if (GuestCopyIn_nid_no_patch(&vptr, reinterpret_cast<const void*>(pointer), sizeof(vptr))) {
+            GuestVtablePrefix prefix{};
+            if (TryReadVtablePrefix(vptr, prefix) &&
+                prefix.offsetToTop <= 0 &&
+                DynamicTypeMatchesOrDerivesFrom(prefix.typeInfo, reinterpret_cast<std::uintptr_t>(desc.typeInfo))) {
+                return;
+            }
+        }
+    }
     const auto loc = ParseLocation(desc.loc, funcName);
     const auto type = ParseType(desc.type, funcName);
     const std::string msg = std::string(TypeCheckKindName(desc.typeCheckKind)) + " address " +
