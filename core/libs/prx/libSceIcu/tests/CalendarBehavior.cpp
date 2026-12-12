@@ -126,10 +126,11 @@ void TestTimeZoneQueriesAndEnumerations() {
             "default tz copy failed");
 
     if (defaultLen > 1) {
-        std::array<char16_t, 2> tiny{};
+        std::array<char16_t, 2> tiny{u'z', u'w'};
         status = ZeroError;
         const std::int32_t overflowLen = ucal_getDefaultTimeZone_nid_postfix(tiny.data(), 1, &status);
-        Require(status == BufferOverflow && overflowLen == defaultLen, "default tz overflow failed");
+        Require(status == BufferOverflow && overflowLen == defaultLen && tiny[0] == u'z' && tiny[1] == u'w',
+                "default tz overflow failed");
     }
 
     char16_t canonBuf[32]{};

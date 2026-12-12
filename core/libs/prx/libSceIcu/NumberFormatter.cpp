@@ -110,9 +110,16 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
 std::string ReadGuestCString(const char* source, std::int32_t length, const char* caller) {
     std::string text;
     if (length >= 0) {
-        if (length == 0) return text;
-        text.resize(static_cast<std::size_t>(length));
-        if (!CopyIn(text.data(), source, static_cast<std::size_t>(length))) GuestFault_nid_no_patch(caller);
+        std::size_t remaining = static_cast<std::size_t>(length);
+        std::size_t copied = 0;
+        char chunk[0x1000];
+        while (remaining > 0) {
+            const std::size_t count = std::min(remaining, sizeof(chunk));
+            if (!CopyIn(chunk, source + copied, count)) GuestFault_nid_no_patch(caller);
+            text.append(chunk, count);
+            copied += count;
+            remaining -= count;
+        }
         return text;
     }
     for (;;) {
@@ -129,10 +136,17 @@ std::string ReadGuestCString(const char* source, std::int32_t length, const char
 std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, const char* caller) {
     std::u16string text;
     if (length >= 0) {
-        if (length == 0) return text;
-        text.resize(static_cast<std::size_t>(length));
-        if (!CopyIn(text.data(), source, static_cast<std::size_t>(length) * sizeof(char16_t))) {
-            GuestFault_nid_no_patch(caller);
+        std::size_t remaining = static_cast<std::size_t>(length);
+        std::size_t copied = 0;
+        char16_t chunk[0x800];
+        while (remaining > 0) {
+            const std::size_t units = std::min(remaining, sizeof(chunk) / sizeof(chunk[0]));
+            if (!CopyIn(chunk, source + copied, units * sizeof(char16_t))) {
+                GuestFault_nid_no_patch(caller);
+            }
+            text.append(chunk, units);
+            copied += units;
+            remaining -= units;
         }
         return text;
     }
@@ -147,9 +161,9 @@ std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, c
 void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const char16_t* hostBuffer,
                          std::int32_t length, std::int32_t outgoingStatus, const char* caller) {
     if (!destination || capacity <= 0) return;
-    if (outgoingStatus > 0 && outgoingStatus != BufferOverflowError) return;
+    if (outgoingStatus > 0) return;
     std::int32_t toCopy = 0;
-    if (outgoingStatus == BufferOverflowError || outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
+    if (outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
         toCopy = capacity;
     } else if (length >= 0) {
         toCopy = length + 1;

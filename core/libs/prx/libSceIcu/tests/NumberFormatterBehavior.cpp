@@ -236,6 +236,12 @@ void TestFormatDoubleDecimalAndFields() {
     Require(status == StringNotTerminated && exactLen == len && exactBuf == formatted,
             "unumf_resultToString exact cap warning failed");
 
+    std::u16string shortBuf(4, u'x');
+    status = ZeroError;
+    const std::int32_t shortLen = unumf_resultToString_nid_postfix(res, shortBuf.data(), 4, &status);
+    Require(status == BufferOverflow && shortLen == len && shortBuf == u"xxxx",
+            "unumf_resultToString overflow must leave buffer unchanged");
+
     status = ZeroError;
     UFieldPositionIterator* fpos = ufieldpositer_open_nid_postfix(&status);
     Require(status == ZeroError && fpos != nullptr, "ufieldpositer_open failed");

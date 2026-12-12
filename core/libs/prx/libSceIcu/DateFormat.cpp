@@ -34,6 +34,7 @@ struct ErrnoGuard {
 struct DateFormatSlot {
     void* handle;
     const void* borrowedCalendar = nullptr;
+    bool closed = false;
     std::mutex mutex;
 
     explicit DateFormatSlot(void* fmt) : handle(fmt) {}
@@ -102,10 +103,17 @@ std::string ReadGuestCString(const char* source, const char* caller) {
 std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, const char* caller) {
     std::u16string text;
     if (length >= 0) {
-        if (length == 0) return text;
-        text.resize(static_cast<std::size_t>(length));
-        if (!CopyIn(text.data(), source, static_cast<std::size_t>(length) * sizeof(char16_t))) {
-            GuestFault_nid_no_patch(caller);
+        std::size_t remaining = static_cast<std::size_t>(length);
+        std::size_t copied = 0;
+        char16_t chunk[0x800];
+        while (remaining > 0) {
+            const std::size_t units = std::min(remaining, sizeof(chunk) / sizeof(chunk[0]));
+            if (!CopyIn(chunk, source + copied, units * sizeof(char16_t))) {
+                GuestFault_nid_no_patch(caller);
+            }
+            text.append(chunk, units);
+            copied += units;
+            remaining -= units;
         }
         return text;
     }
@@ -186,6 +194,7 @@ void APS5_VABI udat_close_nid_postfix(UDateFormat* format) {
     auto slot = UnregisterDateFormat(format);
     if (!slot) GuestFault_nid_no_patch(__func__);
     std::lock_guard slotLock(slot->mutex);
+    slot->closed = true;
     if (slot->borrowedCalendar) {
         Icu::CalendarInternal::UnregisterBorrowedCalendar(slot->borrowedCalendar);
         slot->borrowedCalendar = nullptr;
@@ -290,6 +299,7 @@ const UCalendar* APS5_VABI udat_getCalendar_nid_postfix(const UDateFormat* fmt) 
     const auto slot = AcquireDateFormat(fmt);
     if (!slot) GuestFault_nid_no_patch(__func__);
     std::lock_guard slotLock(slot->mutex);
+    if (slot->closed) GuestFault_nid_no_patch(__func__);
     const void* cal = Icu::DateFormatBackend::GetCalendar(slot->handle);
     if (cal) {
         if (slot->borrowedCalendar && slot->borrowedCalendar != cal) {
