@@ -299,6 +299,10 @@ WpeLoaderState& LoaderState() {
     return state;
 }
 
+void CloseLoadedLibrary(void* handle) {
+    if (handle) dlclose_nid_postfix(handle);
+}
+
 void* LoadWpeObject(const char* objectName, const char* caller) {
     void* library = nullptr;
     NKWebKit::WpeLoaderInterface* loaderInterface = nullptr;
@@ -425,7 +429,7 @@ void APS5_VABI wpe_pasteboard_string_vector_free(NKWebKit::WpePasteboardStringVe
 
 bool APS5_VABI wpe_loader_init(const char* implLibraryName) {
     const PreservedErrno guard;
-    const std::string requestedName = ReadGuestCString(implLibraryName, __func__);
+    std::string requestedName = ReadGuestCString(implLibraryName, __func__);
     auto& state = LoaderState();
     {
         std::lock_guard lock(state.mutex);
@@ -433,29 +437,25 @@ bool APS5_VABI wpe_loader_init(const char* implLibraryName) {
             return state.libraryName == requestedName;
         }
     }
-    void* const handle = dlopen_nid_postfix(requestedName.c_str(), kRtldNow);
+    std::unique_ptr<void, decltype(&CloseLoadedLibrary)> handle(
+        dlopen_nid_postfix(requestedName.c_str(), kRtldNow), CloseLoadedLibrary);
     if (!handle) return false;
     auto* const loaderInterface =
-        static_cast<NKWebKit::WpeLoaderInterface*>(dlsym_nid_postfix(handle, "_wpe_loader_interface"));
-    bool duplicate = false;
+        static_cast<NKWebKit::WpeLoaderInterface*>(dlsym_nid_postfix(handle.get(), "_wpe_loader_interface"));
     bool sameName = false;
     {
         std::lock_guard lock(state.mutex);
         if (state.library) {
-            duplicate = true;
             sameName = state.libraryName == requestedName;
         } else {
-            state.library = handle;
+            state.libraryName.swap(requestedName);
             state.loaderInterface = loaderInterface;
-            state.libraryName = requestedName;
+            state.library = handle.release();
             state.publishedLibraryName.store(state.libraryName.c_str(), std::memory_order_release);
+            return true;
         }
     }
-    if (duplicate) {
-        dlclose_nid_postfix(handle);
-        return sameName;
-    }
-    return true;
+    return sameName;
 }
 
 const char* APS5_VABI wpe_loader_get_loaded_implementation_library_name() {
