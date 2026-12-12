@@ -1,0 +1,241 @@
+#include "prx/libSceIcu/ResourceBundleRegistry.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "unicode/ures.h"
+#include "uresimp.h"
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+constexpr auto& IcuUresOpen = ures_open;
+constexpr auto& IcuUresOpenDirect = ures_openDirect;
+constexpr auto& IcuUresGetByKey = ures_getByKey;
+constexpr auto& IcuUresGetStringByKey = ures_getStringByKey;
+constexpr auto& IcuUresGetByKeyWithFallback = ures_getByKeyWithFallback;
+constexpr auto& IcuUresGetNextResource = ures_getNextResource;
+constexpr auto& IcuUresGetNextString = ures_getNextString;
+constexpr auto& IcuUresResetIterator = ures_resetIterator;
+constexpr auto& IcuUresGetVersion = ures_getVersion;
+constexpr auto& IcuUresGetVersionNumber = ures_getVersionNumber;
+
+constexpr std::size_t MaximumGuestStringLength = 0x10000;
+
+void ReadGuest(void* destination, const void* source, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!readable) throw std::invalid_argument(std::string(caller) + ": unreadable guest memory");
+}
+
+void WriteGuest(void* destination, const void* source, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const bool writable = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument(std::string(caller) + ": unwritable guest memory");
+}
+
+void RequireWritable(void* address, std::size_t bytes, const char* caller) {
+    if (!address) return;
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(address, bytes);
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument(std::string(caller) + ": unwritable guest output");
+}
+
+void RequireBundleReadable(const UResourceBundle* bundle, const char* caller) {
+    if (!bundle) return;
+    std::array<std::uint8_t, sizeof(UResourceBundle)> scratch{};
+    ReadGuest(scratch.data(), bundle, scratch.size(), caller);
+}
+
+std::string CopyOptionalString(const char* source, const char* caller) {
+    if (!source) return {};
+    std::string copy;
+    const int savedErrno = errno;
+    const int error = CopyGuestString_nid_no_patch(source, MaximumGuestStringLength, copy);
+    errno = savedErrno;
+    if (error != 0) throw std::invalid_argument(std::string(caller) + ": unreadable guest string");
+    return copy;
+}
+
+bool ReadStatusAndCheckSuccess(const std::int32_t* status, std::int32_t& incoming, const char* caller) {
+    if (!status) return false;
+    ReadGuest(&incoming, status, sizeof(incoming), caller);
+    return incoming <= 0;
+}
+
+}
+
+#undef ures_open
+#undef ures_getByKey
+#undef ures_getStringByKey
+
+#include "prx/libSceIcu/include/LegacyExports.hpp"
+
+extern "C" {
+
+UResourceBundle* APS5_VABI ures_open(const char* packageName, const char* locale, std::int32_t* status) {
+    std::int32_t incoming = 0;
+    if (!ReadStatusAndCheckSuccess(status, incoming, __func__)) return nullptr;
+    const std::string hostPackage = CopyOptionalString(packageName, __func__);
+    const std::string hostLocale = CopyOptionalString(locale, __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    UResourceBundle* result = IcuUresOpen(
+        packageName ? hostPackage.c_str() : nullptr,
+        locale ? hostLocale.c_str() : nullptr,
+        &localStatus);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
+    if (result) Icu::RegisterResourceBundleHandle(result, false);
+    return result;
+}
+
+UResourceBundle* APS5_VABI ures_openDirect_nid_postfix(
+    const char* packageName, const char* locale, std::int32_t* status) {
+    std::int32_t incoming = 0;
+    if (!ReadStatusAndCheckSuccess(status, incoming, __func__)) return nullptr;
+    const std::string hostPackage = CopyOptionalString(packageName, __func__);
+    const std::string hostLocale = CopyOptionalString(locale, __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    UResourceBundle* result = IcuUresOpenDirect(
+        packageName ? hostPackage.c_str() : nullptr,
+        locale ? hostLocale.c_str() : nullptr,
+        &localStatus);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
+    if (result) Icu::RegisterResourceBundleHandle(result, false);
+    return result;
+}
+
+UResourceBundle* APS5_VABI ures_getByKey(
+    const UResourceBundle* resourceBundle, const char* key, UResourceBundle* fillIn, std::int32_t* status) {
+    std::int32_t incoming = 0;
+    if (!ReadStatusAndCheckSuccess(status, incoming, __func__)) return nullptr;
+    RequireBundleReadable(resourceBundle, __func__);
+    RequireBundleReadable(fillIn, __func__);
+    RequireWritable(fillIn, sizeof(UResourceBundle), __func__);
+    const std::string hostKey = CopyOptionalString(key, __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
+    UResourceBundle* result = IcuUresGetByKey(
+        resourceBundle,
+        key ? hostKey.c_str() : nullptr,
+        fillIn,
+        &localStatus);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
+    if (result) Icu::RegisterResourceBundleHandle(result, result == fillIn);
+    return result;
+}
+
+const char16_t* APS5_VABI ures_getStringByKey(
+    const UResourceBundle* resB, const char* key, std::int32_t* len, std::int32_t* status) {
+    std::int32_t incoming = 0;
+    if (!ReadStatusAndCheckSuccess(status, incoming, __func__)) return nullptr;
+    RequireBundleReadable(resB, __func__);
+    const std::string hostKey = CopyOptionalString(key, __func__);
+    std::int32_t localLen = 0;
+    if (len) ReadGuest(&localLen, len, sizeof(localLen), __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    const char16_t* result = reinterpret_cast<const char16_t*>(IcuUresGetStringByKey(
+        resB,
+        key ? hostKey.c_str() : nullptr,
+        len ? &localLen : nullptr,
+        &localStatus));
+    if (len) WriteGuest(len, &localLen, sizeof(localLen), __func__);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
+    return result;
+}
+
+UResourceBundle* APS5_VABI ures_getByKeyWithFallback_nid_postfix(
+    const UResourceBundle* resB, const char* inKey, UResourceBundle* fillIn, std::int32_t* status) {
+    std::int32_t incoming = 0;
+    if (!ReadStatusAndCheckSuccess(status, incoming, __func__)) return nullptr;
+    RequireBundleReadable(resB, __func__);
+    RequireBundleReadable(fillIn, __func__);
+    RequireWritable(fillIn, sizeof(UResourceBundle), __func__);
+    const std::string hostKey = CopyOptionalString(inKey, __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
+    UResourceBundle* result = IcuUresGetByKeyWithFallback(
+        resB,
+        inKey ? hostKey.c_str() : nullptr,
+        fillIn,
+        &localStatus);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
+    if (result) Icu::RegisterResourceBundleHandle(result, result == fillIn);
+    return result;
+}
+
+UResourceBundle* APS5_VABI ures_getNextResource_nid_postfix(
+    UResourceBundle* resourceBundle, UResourceBundle* fillIn, std::int32_t* status) {
+    std::int32_t incoming = 0;
+    if (!ReadStatusAndCheckSuccess(status, incoming, __func__)) return nullptr;
+    RequireBundleReadable(resourceBundle, __func__);
+    RequireWritable(resourceBundle, sizeof(UResourceBundle), __func__);
+    RequireBundleReadable(fillIn, __func__);
+    RequireWritable(fillIn, sizeof(UResourceBundle), __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    const GuestArena::HostWrite bundleWrite(resourceBundle, resourceBundle ? sizeof(UResourceBundle) : 0u);
+    const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
+    UResourceBundle* result = IcuUresGetNextResource(resourceBundle, fillIn, &localStatus);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
+    if (result) Icu::RegisterResourceBundleHandle(result, result == fillIn);
+    return result;
+}
+
+const char16_t* APS5_VABI ures_getNextString_nid_postfix(
+    UResourceBundle* resourceBundle, std::int32_t* len, const char** key, std::int32_t* status) {
+    std::int32_t incoming = 0;
+    if (!ReadStatusAndCheckSuccess(status, incoming, __func__)) return nullptr;
+    RequireBundleReadable(resourceBundle, __func__);
+    RequireWritable(resourceBundle, sizeof(UResourceBundle), __func__);
+    std::int32_t localLen = 0;
+    if (len) ReadGuest(&localLen, len, sizeof(localLen), __func__);
+    const char* localKey = nullptr;
+    if (key) ReadGuest(&localKey, key, sizeof(localKey), __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    const GuestArena::HostWrite bundleWrite(resourceBundle, resourceBundle ? sizeof(UResourceBundle) : 0u);
+    const char16_t* result = reinterpret_cast<const char16_t*>(IcuUresGetNextString(
+        resourceBundle,
+        len ? &localLen : nullptr,
+        key ? &localKey : nullptr,
+        &localStatus));
+    if (len) WriteGuest(len, &localLen, sizeof(localLen), __func__);
+    if (key) WriteGuest(key, &localKey, sizeof(localKey), __func__);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
+    return result;
+}
+
+void APS5_VABI ures_resetIterator_nid_postfix(UResourceBundle* resourceBundle) {
+    if (!resourceBundle) return;
+    RequireBundleReadable(resourceBundle, __func__);
+    RequireWritable(resourceBundle, sizeof(UResourceBundle), __func__);
+    const GuestArena::HostWrite bundleWrite(resourceBundle, sizeof(UResourceBundle));
+    IcuUresResetIterator(resourceBundle);
+}
+
+void APS5_VABI ures_getVersion_nid_postfix(const UResourceBundle* resB, std::uint8_t* versionInfo) {
+    RequireBundleReadable(resB, __func__);
+    if (!resB || !versionInfo) return;
+    UVersionInfo localVersion{};
+    IcuUresGetVersion(resB, localVersion);
+    WriteGuest(versionInfo, localVersion, sizeof(localVersion), __func__);
+}
+
+const char* APS5_VABI ures_getVersionNumber_nid_postfix(const UResourceBundle* resourceBundle) {
+    if (!resourceBundle) return nullptr;
+    RequireBundleReadable(resourceBundle, __func__);
+    return IcuUresGetVersionNumber(resourceBundle);
+}
+
+}
