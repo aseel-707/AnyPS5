@@ -1,0 +1,314 @@
+#include "prx/libSceNpCommon/include/Api.hpp"
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+constexpr int NP_UTIL_INVALID = static_cast<int>(0x80550601);
+constexpr int SENTINEL_ERRNO = 71;
+
+void Require(bool condition, const char* message) {
+    if (condition) return;
+    std::fprintf(stderr, "NP common pointer fault test failed: %s\n", message);
+    std::abort();
+}
+
+template <typename Call>
+bool Faults(Call call) {
+    errno = SENTINEL_ERRNO;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr && errno == SENTINEL_ERRNO;
+    }
+    return false;
+}
+
+std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    Require(info.dwPageSize >= 4096, "Windows page size");
+    return static_cast<std::size_t>(info.dwPageSize);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size >= 4096, "POSIX page size");
+    return static_cast<std::size_t>(size);
+#endif
+}
+
+struct GuardRegion {
+    std::uint8_t* base = nullptr;
+    std::size_t pageSize = 0;
+
+    GuardRegion() : pageSize(PageSize()) {
+#ifdef _WIN32
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr, "Windows VirtualAlloc");
+        DWORD previous = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0, "Windows guard page");
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_READONLY, &previous) != 0, "Windows read-only page");
+#else
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "POSIX mmap");
+        base = static_cast<std::uint8_t*>(mapped);
+        Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0, "POSIX guard page");
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_READ) == 0, "POSIX read-only page");
+#endif
+    }
+
+    ~GuardRegion() {
+        if (base == nullptr) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    template <typename T>
+    T* Unmapped() const {
+        return reinterpret_cast<T*>(base + pageSize);
+    }
+
+    template <typename T>
+    T* GuardCrossing() const {
+        const std::size_t overlap = sizeof(T) > 1 ? sizeof(T) / 2 : 0;
+        return reinterpret_cast<T*>(base + pageSize - overlap);
+    }
+
+    template <typename T>
+    T* ReadOnly() const {
+        return reinterpret_cast<T*>(base + pageSize * 2);
+    }
+
+    void WriteReadOnly(const void* data, std::size_t bytes) const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_READWRITE, &previous) != 0, "Windows unprotect ro");
+        std::memcpy(base + pageSize * 2, data, bytes);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_READONLY, &previous) != 0, "Windows reprotect ro");
+#else
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_READ | PROT_WRITE) == 0, "POSIX unprotect ro");
+        std::memcpy(base + pageSize * 2, data, bytes);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_READ) == 0, "POSIX reprotect ro");
+#endif
+    }
+};
+
+struct TrackingAllocator {
+    int live = 0;
+    int allocations = 0;
+    int releases = 0;
+    void* forcedReturn = nullptr;
+};
+
+void* APS5_VABI TrackAllocate(std::size_t size, void* context) {
+    auto* state = static_cast<TrackingAllocator*>(context);
+    ++state->allocations;
+    ++state->live;
+    if (state->forcedReturn != nullptr) return state->forcedReturn;
+    return std::malloc(size == 0 ? 1 : size);
+}
+
+void* APS5_VABI TrackReallocate(void* pointer, std::size_t size, void* context) {
+    auto* state = static_cast<TrackingAllocator*>(context);
+    if (state->forcedReturn != nullptr) return state->forcedReturn;
+    return std::realloc(pointer, size == 0 ? 1 : size);
+}
+
+void APS5_VABI TrackRelease(void* pointer, void* context) {
+    auto* state = static_cast<TrackingAllocator*>(context);
+    if (pointer == nullptr) return;
+    ++state->releases;
+    --state->live;
+    if (pointer != state->forcedReturn) std::free(pointer);
+}
+
+void TestAtomicsFaults(const GuardRegion& region) {
+    Require(Faults([&] { sceNpAtomicCas32(nullptr, 0, 1); }), "CAS null faults");
+    Require(Faults([&] { sceNpAtomicCas32(region.Unmapped<std::int32_t>(), 0, 1); }), "CAS unmapped faults");
+    Require(Faults([&] { sceNpAtomicCas32(region.GuardCrossing<std::int32_t>(), 0, 1); }), "CAS guard crossing faults");
+    Require(Faults([&] { sceNpAtomicCas32(region.ReadOnly<std::int32_t>(), 0, 1); }), "CAS read-only faults");
+
+    Require(Faults([&] { sceNpAtomicInc32(nullptr); }), "Inc null faults");
+    Require(Faults([&] { sceNpAtomicInc32(region.Unmapped<std::int32_t>()); }), "Inc unmapped faults");
+    Require(Faults([&] { sceNpAtomicInc32(region.GuardCrossing<std::int32_t>()); }), "Inc guard crossing faults");
+    Require(Faults([&] { sceNpAtomicInc32(region.ReadOnly<std::int32_t>()); }), "Inc read-only faults");
+
+    Require(Faults([&] { sceNpAtomicDec32(nullptr); }), "Dec null faults");
+    Require(Faults([&] { sceNpAtomicDec32(region.Unmapped<std::int32_t>()); }), "Dec unmapped faults");
+    Require(Faults([&] { sceNpAtomicDec32(region.GuardCrossing<std::int32_t>()); }), "Dec guard crossing faults");
+    Require(Faults([&] { sceNpAtomicDec32(region.ReadOnly<std::int32_t>()); }), "Dec read-only faults");
+}
+
+void TestHeapAndAllocatorFaults(const GuardRegion& region) {
+    Require(_sceNpAllocatorExConvertAllocator(nullptr) == nullptr, "convert null allocator returns null");
+
+    Require(Faults([&] { _sceNpHeapMalloc(nullptr, 16); }), "heap malloc null faults");
+    Require(Faults([&] { _sceNpHeapMalloc(region.Unmapped<NpHeap>(), 16); }), "heap malloc unmapped faults");
+    Require(Faults([&] { _sceNpHeapMalloc(region.GuardCrossing<NpHeap>(), 16); }), "heap malloc guard crossing faults");
+    Require(Faults([&] { _sceNpHeapRealloc(region.Unmapped<NpHeap>(), nullptr, 16); }), "heap realloc unmapped faults");
+    Require(Faults([&] { _sceNpHeapFree(region.Unmapped<NpHeap>(), nullptr); }), "heap free unmapped faults");
+    Require(Faults([&] { _sceNpHeapStrdup(region.Unmapped<NpHeap>(), "abc"); }), "heap strdup unmapped faults");
+    Require(Faults([&] { _sceNpHeapStrndup(region.Unmapped<NpHeap>(), "abc", 3); }), "heap strndup unmapped faults");
+
+    Require(Faults([&] { _sceNpAllocatorMalloc(nullptr, 16); }), "allocator malloc null faults");
+    Require(Faults([&] { _sceNpAllocatorMalloc(region.Unmapped<NpAllocator>(), 16); }), "allocator malloc unmapped faults");
+    Require(Faults([&] { _sceNpAllocatorRealloc(region.Unmapped<NpAllocator>(), nullptr, 16); }), "allocator realloc unmapped faults");
+    Require(Faults([&] { _sceNpAllocatorFree(region.Unmapped<NpAllocator>(), nullptr); }), "allocator free unmapped faults");
+    Require(Faults([&] { _sceNpAllocatorStrdup(region.Unmapped<NpAllocator>(), "abc"); }), "allocator strdup unmapped faults");
+    Require(Faults([&] { _sceNpAllocatorStrndup(region.Unmapped<NpAllocator>(), "abc", 3); }), "allocator strndup unmapped faults");
+    Require(Faults([&] { _ZN3sce2np6ObjectnwEmR16SceNpAllocatorEx(16, region.Unmapped<NpAllocatorEx>()); }), "Object new unmapped allocator faults");
+    Require(Faults([&] { _ZN3sce2np6ObjectnaEmR16SceNpAllocatorEx(16, region.GuardCrossing<NpAllocatorEx>()); }), "Object new[] guard crossing allocator faults");
+
+    TrackingAllocator tracker{};
+    tracker.forcedReturn = region.ReadOnly<void>();
+    NpAllocator readOnlyAlloc{TrackAllocate, TrackReallocate, TrackRelease, &tracker};
+    errno = SENTINEL_ERRNO;
+    Require(_sceNpAllocatorStrdup(&readOnlyAlloc, "hello") == nullptr && errno == SENTINEL_ERRNO, "strdup with read-only buffer returns null");
+    Require(tracker.live == 0 && tracker.allocations == 1 && tracker.releases == 1, "strdup releases read-only buffer without leaking");
+
+    Require(_sceNpAllocatorStrndup(&readOnlyAlloc, "hello", 3) == nullptr && errno == SENTINEL_ERRNO, "strndup with read-only buffer returns null");
+    Require(tracker.live == 0 && tracker.allocations == 2 && tracker.releases == 2, "strndup releases read-only buffer without leaking");
+
+    NpAllocatorEx readOnlyAllocEx{readOnlyAlloc, 0};
+    Require(Faults([&] { _ZN3sce2np6ObjectnwEmR16SceNpAllocatorEx(16, &readOnlyAllocEx); }), "Object new into read-only buffer faults");
+    Require(tracker.live == 0 && tracker.allocations == 3 && tracker.releases == 3, "Object new releases read-only buffer without leaking");
+}
+
+void TestTimeAndCalloutFaults(const GuardRegion& region) {
+    NpTime valid{1000};
+    Require(Faults([&] { _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_lPl(nullptr, &valid, 100, nullptr); }), "Time IsTimedout lPl null self faults");
+    Require(Faults([&] { _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_lPl(&valid, region.Unmapped<NpTime>(), 100, nullptr); }), "Time IsTimedout lPl unmapped since faults");
+    Require(Faults([&] { _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_jPj(region.GuardCrossing<NpTime>(), &valid, 100, nullptr); }), "Time IsTimedout jPj guard crossing faults");
+    Require(Faults([&] { _ZNK3sce2np4Time22IsTimedoutSinceSecondsERKS1_lPl(&valid, region.GuardCrossing<NpTime>(), 1, nullptr); }), "Time IsTimedoutSeconds guard crossing faults");
+
+    NpCalloutContext zeroCtx{};
+    region.WriteReadOnly(&zeroCtx, sizeof(zeroCtx));
+    Require(Faults([&] { sceNpCalloutInitCtx(nullptr, "np", 0x4000, 0, 0); }), "CalloutInit null faults");
+    Require(Faults([&] { sceNpCalloutInitCtx(region.Unmapped<NpCalloutContext>(), "np", 0x4000, 0, 0); }), "CalloutInit unmapped faults");
+    Require(Faults([&] { sceNpCalloutInitCtx(region.ReadOnly<NpCalloutContext>(), "np", 0x4000, 0, 0); }), "CalloutInit read-only faults");
+    Require(Faults([&] { sceNpCalloutTermCtx(region.Unmapped<NpCalloutContext>()); }), "CalloutTerm unmapped faults");
+
+    NpCalloutContext ctx{};
+    Require(sceNpCalloutInitCtx(&ctx, "np-fault-test", 0x4000, 0, 0) == 0, "valid callout context initializes");
+    Require(Faults([&] { sceNpCalloutStartOnCtx64(&ctx, nullptr, 1000, nullptr, nullptr); }), "CalloutStart null callout faults");
+    Require(Faults([&] { sceNpCalloutStartOnCtx64(&ctx, region.Unmapped<NpCallout>(), 1000, nullptr, nullptr); }), "CalloutStart unmapped callout faults");
+    Require(Faults([&] { sceNpCalloutStartOnCtx64(&ctx, region.ReadOnly<NpCallout>(), 1000, nullptr, nullptr); }), "CalloutStart read-only callout faults");
+    Require(Faults([&] { sceNpCalloutStopOnCtx(region.Unmapped<NpCalloutContext>(), nullptr, nullptr); }), "CalloutStop unmapped ctx faults");
+    sceNpCalloutTermCtx(&ctx);
+}
+
+void TestSyncObjectFaults(const GuardRegion& region) {
+    NpSemaphoreObject zeroSema{};
+    region.WriteReadOnly(&zeroSema, sizeof(zeroSema));
+    Require(Faults([&] { _ZN3sce2np9SemaphoreC1Ev(nullptr); }), "Semaphore C1 null faults");
+    Require(Faults([&] { _ZN3sce2np9SemaphoreC1Ev(region.ReadOnly<NpSemaphoreObject>()); }), "Semaphore C1 read-only faults");
+    Require(Faults([&] { _ZNK3sce2np9Semaphore6IsInitEv(region.Unmapped<NpSemaphoreObject>()); }), "Semaphore IsInit unmapped faults");
+    Require(Faults([&] { _ZN3sce2np9Semaphore6CreateEiiPKc(region.ReadOnly<NpSemaphoreObject>(), 0, 1, "s"); }), "Semaphore Create read-only faults");
+    Require(Faults([&] { _ZN3sce2np9Semaphore7DestroyEv(region.ReadOnly<NpSemaphoreObject>()); }), "Semaphore Destroy read-only faults");
+    Require(Faults([&] { _ZN3sce2np9Semaphore4WaitEj(region.Unmapped<NpSemaphoreObject>(), 0); }), "Semaphore Wait unmapped faults");
+    Require(Faults([&] { _ZN3sce2np9Semaphore6SignalEv(region.Unmapped<NpSemaphoreObject>()); }), "Semaphore Signal unmapped faults");
+
+    NpMutexObject zeroMutex{};
+    region.WriteReadOnly(&zeroMutex, sizeof(zeroMutex));
+    Require(Faults([&] { _ZN3sce2np5MutexC1Ev(nullptr); }), "Mutex C1 null faults");
+    Require(Faults([&] { _ZN3sce2np5MutexC1Ev(region.ReadOnly<NpMutexObject>()); }), "Mutex C1 read-only faults");
+    Require(Faults([&] { _ZN3sce2np5Mutex4InitEPKcj(region.ReadOnly<NpMutexObject>(), "m", 0); }), "Mutex Init read-only faults");
+    Require(Faults([&] { _ZN3sce2np5Mutex7DestroyEv(region.ReadOnly<NpMutexObject>()); }), "Mutex Destroy read-only faults");
+    Require(Faults([&] { _ZN3sce2np5Mutex4LockEv(region.Unmapped<NpMutexObject>()); }), "Mutex Lock unmapped faults");
+    Require(Faults([&] { _ZN3sce2np5Mutex6UnlockEv(region.Unmapped<NpMutexObject>()); }), "Mutex Unlock unmapped faults");
+    Require(Faults([&] { _ZN3sce2np5Mutex7TryLockEv(region.Unmapped<NpMutexObject>()); }), "Mutex TryLock unmapped faults");
+
+    NpCondObject zeroCond{};
+    region.WriteReadOnly(&zeroCond, sizeof(zeroCond));
+    Require(Faults([&] { _ZN3sce2np4CondC1Ev(nullptr); }), "Cond C1 null faults");
+    Require(Faults([&] { _ZN3sce2np4CondC1Ev(region.ReadOnly<NpCondObject>()); }), "Cond C1 read-only faults");
+    Require(Faults([&] { _ZNK3sce2np4Cond6IsInitEv(region.Unmapped<NpCondObject>()); }), "Cond IsInit unmapped faults");
+    Require(Faults([&] { _ZN3sce2np4Cond4InitEPKcPNS0_5MutexE(region.ReadOnly<NpCondObject>(), "c", nullptr); }), "Cond Init read-only faults");
+    Require(Faults([&] { _ZN3sce2np4Cond7DestroyEv(region.ReadOnly<NpCondObject>()); }), "Cond Destroy read-only faults");
+    Require(Faults([&] { _ZN3sce2np4Cond6SignalEv(region.Unmapped<NpCondObject>()); }), "Cond Signal unmapped faults");
+
+    NpEventFlagObject zeroFlag{};
+    region.WriteReadOnly(&zeroFlag, sizeof(zeroFlag));
+    Require(Faults([&] { _ZN3sce2np9EventFlagC1Ev(nullptr); }), "EventFlag C1 null faults");
+    Require(Faults([&] { _ZN3sce2np9EventFlagC1Ev(region.ReadOnly<NpEventFlagObject>()); }), "EventFlag C1 read-only faults");
+    Require(Faults([&] { _ZN3sce2np9EventFlag6CreateEPKcj(region.ReadOnly<NpEventFlagObject>(), "f", 0); }), "EventFlag Create read-only faults");
+    Require(Faults([&] { _ZN3sce2np9EventFlag4OpenEPKc(region.ReadOnly<NpEventFlagObject>(), "f"); }), "EventFlag Open read-only faults");
+    Require(Faults([&] { _ZN3sce2np9EventFlag7DestroyEv(region.ReadOnly<NpEventFlagObject>()); }), "EventFlag Destroy read-only faults");
+    Require(Faults([&] { _ZN3sce2np9EventFlag3SetEm(region.Unmapped<NpEventFlagObject>(), 1); }), "EventFlag Set unmapped faults");
+    Require(Faults([&] { _ZN3sce2np9EventFlag5ClearEm(region.Unmapped<NpEventFlagObject>(), 1); }), "EventFlag Clear unmapped faults");
+}
+
+void TestValueObjectAndStringsFaults(const GuardRegion& region) {
+    Require(Faults([&] { _ZN3sce2np9RefObjectC1Ev(region.ReadOnly<NpRefObject>()); }), "RefObject C1 read-only faults");
+    Require(Faults([&] { _ZN3sce2np9RefObject6AddRefEv(region.ReadOnly<NpRefObject>()); }), "RefObject AddRef read-only faults");
+    Require(Faults([&] { _ZN3sce2np9RefObject7ReleaseEv(region.Unmapped<NpRefObject>()); }), "RefObject Release unmapped faults");
+
+    NpRefObject badVtable{region.Unmapped<const void*>(), 1};
+    Require(Faults([&] { _ZN3sce2np9RefObject7ReleaseEv(&badVtable); }), "RefObject Release with unmapped vtable faults");
+
+    NpTitleIdObject validTitleId{};
+    _ZN3sce2np9NpTitleIdC1Ev(&validTitleId);
+    Require(Faults([&] { _ZN3sce2np9NpTitleIdC1ERKS1_(&validTitleId, region.Unmapped<NpTitleIdObject>()); }), "NpTitleId copy unmapped faults");
+    Require(Faults([&] { _ZN3sce2np9NpTitleIdaSERKS1_(region.ReadOnly<NpTitleIdObject>(), &validTitleId); }), "NpTitleId assign read-only faults");
+    Require(Faults([&] { _ZN3sce2np9NpTitleId5ClearEv(region.ReadOnly<NpTitleIdObject>()); }), "NpTitleId clear read-only faults");
+    Require(Faults([&] { _ZNK3sce2np9NpTitleId7IsEmptyEv(region.GuardCrossing<NpTitleIdObject>()); }), "NpTitleId IsEmpty guard crossing faults");
+    Require(Faults([&] { _ZN3sce2np9NpTitleId5ParseEPS1_PKcm(region.ReadOnly<NpTitleIdObject>(), "ABCD12345_00", 12); }), "NpTitleId Parse read-only out faults");
+    Require(Faults([&] { _ZN3sce2npeqERKNS0_9NpTitleIdES3_(region.Unmapped<NpTitleIdObject>(), &validTitleId); }), "NpTitleId == unmapped faults");
+
+    NpTitleSecretObject validSecret{};
+    _ZN3sce2np13NpTitleSecretC1Ev(&validSecret);
+    Require(Faults([&] { _ZN3sce2np13NpTitleSecretC1ERKS1_(&validSecret, region.Unmapped<NpTitleSecretObject>()); }), "NpTitleSecret copy unmapped faults");
+    Require(Faults([&] { _ZN3sce2np13NpTitleSecretaSERKS1_(region.ReadOnly<NpTitleSecretObject>(), &validSecret); }), "NpTitleSecret assign read-only faults");
+    Require(Faults([&] { _ZNK3sce2np13NpTitleSecret7IsEmptyEv(region.GuardCrossing<NpTitleSecretObject>()); }), "NpTitleSecret IsEmpty guard crossing faults");
+
+    NpCommIdObject validCommId{};
+    _ZN3sce2np8NpCommIdC1Ev(&validCommId);
+    Require(Faults([&] { _ZN3sce2np8NpCommIdC1ERKS1_(&validCommId, region.Unmapped<NpCommIdObject>()); }), "NpCommId copy unmapped faults");
+    Require(Faults([&] { _ZN3sce2np8NpCommId5ClearEv(region.ReadOnly<NpCommIdObject>()); }), "NpCommId clear read-only faults");
+    Require(Faults([&] { _ZNK3sce2np8NpCommId7IsEmptyEv(region.GuardCrossing<NpCommIdObject>()); }), "NpCommId IsEmpty guard crossing faults");
+
+    char dst[8]{};
+    std::memset(dst, 'X', sizeof(dst));
+    std::size_t dstLen = 99;
+    errno = SENTINEL_ERRNO;
+    Require(sceNpUtilJsonGetOneChar(dst, sizeof(dst), region.Unmapped<const char>(), 4, &dstLen, nullptr) == NP_UTIL_INVALID && errno == SENTINEL_ERRNO,
+        "JsonGetOneChar unmapped src returns invalid argument and keeps errno");
+    Require(sceNpUtilJsonGetOneChar(dst, sizeof(dst), "a", 1, &dstLen, region.ReadOnly<std::size_t>()) == NP_UTIL_INVALID && errno == SENTINEL_ERRNO,
+        "JsonGetOneChar read-only consumed returns invalid argument and keeps errno");
+    Require(dst[0] == 'X' && dstLen == 99, "JsonGetOneChar avoids partial writes when consumed is read-only");
+}
+
+}
+
+int main() {
+    GuardRegion region;
+    TestAtomicsFaults(region);
+    TestHeapAndAllocatorFaults(region);
+    TestTimeAndCalloutFaults(region);
+    TestSyncObjectFaults(region);
+    TestValueObjectAndStringsFaults(region);
+    std::puts("NP common pointer fault tests passed");
+    return 0;
+}
