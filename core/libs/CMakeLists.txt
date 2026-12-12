@@ -593,6 +593,17 @@ if(BUILD_TESTING)
         set_tests_properties(guest_kernel_sys_named_object PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
     endif()
+
+    add_test_executable(guest_kernel_sys_slice1_tests tests/GuestKernelSysSlice1.cpp)
+    target_include_directories(guest_kernel_sys_slice1_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_kernel_sys_slice1_tests PRIVATE libkernel_sys libkernel libc)
+    configure_windows_unwind(guest_kernel_sys_slice1_tests)
+    add_test(NAME guest_kernel_sys_slice1 COMMAND guest_kernel_sys_slice1_tests)
+    set_tests_properties(guest_kernel_sys_slice1 PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_kernel_sys_slice1 PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
+    endif()
     add_test_executable(nid_buffer_validation_tests nid/tests/BufferValidation.cpp)
     target_include_directories(nid_buffer_validation_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/nid/include)
     target_compile_features(nid_buffer_validation_tests PRIVATE cxx_std_20)
