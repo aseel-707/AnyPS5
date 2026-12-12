@@ -117,6 +117,22 @@ void ReleaseDescriptor(int descriptor) {
 #endif
 }
 
+struct ReservedDescriptorGuard {
+    int descriptor;
+
+    explicit ReservedDescriptorGuard(int fd) noexcept : descriptor(fd) {}
+    ~ReservedDescriptorGuard() {
+        if (descriptor >= 0) {
+            ReleaseDescriptor(descriptor);
+        }
+    }
+
+    ReservedDescriptorGuard(const ReservedDescriptorGuard&) = delete;
+    ReservedDescriptorGuard& operator=(const ReservedDescriptorGuard&) = delete;
+
+    void Disarm() noexcept { descriptor = -1; }
+};
+
 std::optional<std::uint64_t> TimerPeriodNanos(std::int64_t data, std::uint32_t fflags) {
     std::uint64_t unit = 0;
     switch (fflags & NOTE_TIMER_PRECMASK) {
@@ -822,6 +838,37 @@ void KqueueDescriptorReadShut(int descriptor) {
 }
 
 extern "C" {
+
+int KernelKqueueEx_nid_no_patch(const char* name, int flags) {
+    if (flags != 0) {
+        NotImplemented_nid_no_patch("__sys_kqueueex: non-zero flags");
+    }
+    std::string queueName = "kqueue";
+    if (name != nullptr) {
+        const int savedErrno = errno;
+        const int error = CopyGuestString_nid_no_patch(name, 32, queueName);
+        errno = savedErrno;
+        if (error != 0) {
+            return PosixFailure(error);
+        }
+    }
+    const int savedErrno = errno;
+    const int descriptor = ReserveDescriptor();
+    const int reserveErrno = errno;
+    errno = savedErrno;
+    if (descriptor < 0) {
+        if (reserveErrno == EMFILE) return PosixFailure(GUEST_EMFILE);
+        if (reserveErrno == ENFILE) return PosixFailure(GUEST_ENFILE);
+        throw std::runtime_error(std::string(__func__) + ": reserving a descriptor failed, errno=" + std::to_string(reserveErrno));
+    }
+    ReservedDescriptorGuard descriptorGuard(descriptor);
+    auto queue = std::make_shared<KernelEqueuePrivate>(static_cast<KernelEqueue>(descriptor), true);
+    queue->SetName(std::move(queueName));
+    std::lock_guard lock(Kqueues().mutex);
+    Kqueues().queues[descriptor] = std::move(queue);
+    descriptorGuard.Disarm();
+    return descriptor;
+}
 
 int APS5_VABI kqueue_nid_postfix() {
     const int descriptor = ReserveDescriptor();

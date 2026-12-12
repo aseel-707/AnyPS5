@@ -812,6 +812,7 @@ constexpr int SignalSendUnblocked = 2;
 int KqueueAddAio_nid_no_patch(int descriptor, std::uintptr_t ident, std::uint16_t flags, void* udata, std::uint64_t token);
 void KqueueAioDone_nid_no_patch(std::uintptr_t ident, std::uint64_t token, std::int64_t error);
 void KqueueAioFree_nid_no_patch(std::uintptr_t ident, std::uint64_t token);
+int KernelKqueueEx_nid_no_patch(const char* name, int flags);
 int SendValueSignal_nid_no_patch(int guest, std::int32_t code, std::int64_t value, std::int64_t thread, bool directed, std::uint64_t* ticket);
 void TakeValueSignal_nid_no_patch(int guest, std::uint64_t ticket);
 int APS5_VABI sigprocmask_nid_postfix(int how, const void* set, void* previousSet);
