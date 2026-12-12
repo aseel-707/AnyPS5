@@ -410,72 +410,7 @@ std::uint64_t AlignKernelMemory(std::uint64_t size) {
     return remainder == 0 ? size : size + NP_KERNEL_MEMORY_ALIGNMENT - remainder;
 }
 
-struct LiveKernelMapping {
-    const NpKernelMemory* descriptor = nullptr;
-    std::uint64_t size = 0;
-};
-
-struct StaleKernelDescriptor {
-    void* address = nullptr;
-    std::uint64_t size = 0;
-};
-
-constexpr std::size_t NP_MAX_STALE_DESCRIPTORS = 1024;
-
-std::mutex g_liveKernelMappingsMutex;
-std::unordered_map<void*, LiveKernelMapping> g_liveKernelMappings;
-std::unordered_map<const NpKernelMemory*, StaleKernelDescriptor> g_staleKernelDescriptors;
-
-void RecordStaleKernelDescriptorLocked(const NpKernelMemory* descriptor, void* address, std::uint64_t size) {
-    if (descriptor == nullptr) return;
-    if (g_staleKernelDescriptors.size() >= NP_MAX_STALE_DESCRIPTORS &&
-        g_staleKernelDescriptors.find(descriptor) == g_staleKernelDescriptors.end()) {
-        g_staleKernelDescriptors.erase(g_staleKernelDescriptors.begin());
-    }
-    g_staleKernelDescriptors[descriptor] = {address, size};
-}
-
-void TrackLiveKernelMapping(const NpKernelMemory* descriptor, void* address, std::uint64_t size) {
-    if (address == nullptr) return;
-    std::lock_guard lock(g_liveKernelMappingsMutex);
-    g_staleKernelDescriptors.erase(descriptor);
-    g_liveKernelMappings[address] = {descriptor, size};
-}
-
-bool ConsumeLiveKernelMapping(const NpKernelMemory* descriptor, void* address, std::uint64_t size) {
-    if (address == nullptr) return false;
-    std::lock_guard lock(g_liveKernelMappingsMutex);
-    const auto it = g_liveKernelMappings.find(address);
-    if (it == g_liveKernelMappings.end() || it->second.size != size) return false;
-    if (it->second.descriptor != descriptor) {
-        const auto staleIt = g_staleKernelDescriptors.find(descriptor);
-        if (staleIt != g_staleKernelDescriptors.end() &&
-            staleIt->second.address == address &&
-            staleIt->second.size == size) {
-            return false;
-        }
-    }
-    const NpKernelMemory* originalDescriptor = it->second.descriptor;
-    g_liveKernelMappings.erase(it);
-    RecordStaleKernelDescriptorLocked(descriptor, address, size);
-    if (originalDescriptor != descriptor) RecordStaleKernelDescriptorLocked(originalDescriptor, address, size);
-    return true;
-}
-
-void RollbackLiveKernelMapping(const NpKernelMemory* descriptor, void* address, std::uint64_t size) {
-    if (address == nullptr) return;
-    {
-        std::lock_guard lock(g_liveKernelMappingsMutex);
-        const auto it = g_liveKernelMappings.find(address);
-        if (it != g_liveKernelMappings.end() && it->second.descriptor == descriptor && it->second.size == size) {
-            g_liveKernelMappings.erase(it);
-        }
-    }
-    sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), size);
-}
-
 struct KernelMappingRollbackGuard {
-    const NpKernelMemory* descriptor = nullptr;
     void* address = nullptr;
     std::uint64_t size = 0;
     bool active = true;
@@ -486,15 +421,9 @@ struct KernelMappingRollbackGuard {
 
     ~KernelMappingRollbackGuard() {
         if (!active || address == nullptr) return;
-        RollbackLiveKernelMapping(descriptor, address, size);
-    }
-};
-
-void UnmapKernelMemory(const NpKernelMemory* descriptor, void* address, std::uint64_t size) {
-    if (ConsumeLiveKernelMapping(descriptor, address, size)) {
         sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), size);
     }
-}
+};
 
 int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name, void** mappedAddress = nullptr) {
     RequireGuestWritable(memory, sizeof(*memory), __func__);
@@ -503,8 +432,7 @@ int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name
     local.reserved = 0;
     const int result = sceKernelMapNamedFlexibleMemory(&local.address, size, NP_KERNEL_MEMORY_PROTECTION, 0, name);
     if (result < 0) return result;
-    KernelMappingRollbackGuard rollback{memory, local.address, local.size};
-    TrackLiveKernelMapping(memory, local.address, local.size);
+    KernelMappingRollbackGuard rollback{local.address, local.size};
     StoreGuestOrFault(memory, &local, sizeof(local), __func__);
     rollback.Release();
     if (mappedAddress != nullptr) *mappedAddress = local.address;
@@ -513,60 +441,18 @@ int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name
 
 void UnmapKernelMemory(NpKernelMemory* memory) {
     auto local = LoadGuestOrFault<NpKernelMemory>(memory, __func__);
-    RequireGuestWritable(memory, sizeof(*memory), __func__);
-    UnmapKernelMemory(memory, local.address, local.size);
-    local.address = nullptr;
-    StoreGuestOrFault(memory, &local, sizeof(local), __func__);
-}
-
-std::mutex g_liveHeapArenasMutex;
-std::unordered_map<void*, const NpHeap*> g_liveHeapArenas;
-std::unordered_map<const NpHeap*, void*> g_staleHeapDescriptors;
-
-void RecordStaleHeapDescriptorLocked(const NpHeap* descriptor, void* mspace) {
-    if (descriptor == nullptr) return;
-    if (g_staleHeapDescriptors.size() >= NP_MAX_STALE_DESCRIPTORS &&
-        g_staleHeapDescriptors.find(descriptor) == g_staleHeapDescriptors.end()) {
-        g_staleHeapDescriptors.erase(g_staleHeapDescriptors.begin());
+    if (local.address == nullptr) return;
+    void* const address = local.address;
+    const std::uint64_t size = local.size;
+    NpKernelMemory cleared = local;
+    cleared.address = nullptr;
+    StoreGuestOrFault(memory, &cleared, sizeof(cleared), __func__);
+    if (sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), size) != 0) {
+        CopyOut(memory, &local, sizeof(local));
     }
-    g_staleHeapDescriptors[descriptor] = mspace;
-}
-
-void TrackLiveHeapArena(const NpHeap* descriptor, void* mspace) {
-    if (mspace == nullptr) return;
-    std::lock_guard lock(g_liveHeapArenasMutex);
-    g_staleHeapDescriptors.erase(descriptor);
-    g_liveHeapArenas[mspace] = descriptor;
-}
-
-bool ConsumeLiveHeapArena(const NpHeap* descriptor, void* mspace) {
-    if (mspace == nullptr) return false;
-    std::lock_guard lock(g_liveHeapArenasMutex);
-    const auto it = g_liveHeapArenas.find(mspace);
-    if (it == g_liveHeapArenas.end()) return false;
-    if (it->second != descriptor) {
-        const auto staleIt = g_staleHeapDescriptors.find(descriptor);
-        if (staleIt != g_staleHeapDescriptors.end() && staleIt->second == mspace) return false;
-    }
-    const NpHeap* originalDescriptor = it->second;
-    g_liveHeapArenas.erase(it);
-    RecordStaleHeapDescriptorLocked(descriptor, mspace);
-    if (originalDescriptor != descriptor) RecordStaleHeapDescriptorLocked(originalDescriptor, mspace);
-    return true;
-}
-
-void RollbackLiveHeapArena(const NpHeap* descriptor, void* mspace) {
-    if (mspace == nullptr) return;
-    {
-        std::lock_guard lock(g_liveHeapArenasMutex);
-        const auto it = g_liveHeapArenas.find(mspace);
-        if (it != g_liveHeapArenas.end() && it->second == descriptor) g_liveHeapArenas.erase(it);
-    }
-    sceLibcMspaceDestroy_nid_postfix(mspace);
 }
 
 struct HeapRollbackGuard {
-    const NpHeap* descriptor = nullptr;
     void* mspace = nullptr;
     bool active = true;
 
@@ -576,7 +462,7 @@ struct HeapRollbackGuard {
 
     ~HeapRollbackGuard() {
         if (!active || mspace == nullptr) return;
-        RollbackLiveHeapArena(descriptor, mspace);
+        sceLibcMspaceDestroy_nid_postfix(mspace);
     }
 };
 
@@ -584,8 +470,7 @@ int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
     RequireGuestWritable(heap, sizeof(*heap), __func__);
     NpHeap local{};
     local.mspace = sceLibcMspaceCreate_nid_postfix(name, base, size, 0);
-    HeapRollbackGuard rollback{heap, local.mspace};
-    if (local.mspace != nullptr) TrackLiveHeapArena(heap, local.mspace);
+    HeapRollbackGuard rollback{local.mspace};
     StoreGuestOrFault(heap, &local, sizeof(local), __func__);
     rollback.Release();
     return local.mspace != nullptr ? 0 : NP_ERROR_HEAP_CREATE;
@@ -594,12 +479,13 @@ int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
 void DestroyHeap(NpHeap* heap) {
     auto local = LoadGuestOrFault<NpHeap>(heap, __func__);
     if (local.mspace == nullptr) return;
-    RequireGuestWritable(heap, sizeof(*heap), __func__);
-    if (ConsumeLiveHeapArena(heap, local.mspace)) {
-        sceLibcMspaceDestroy_nid_postfix(local.mspace);
+    void* const mspace = local.mspace;
+    NpHeap cleared = local;
+    cleared.mspace = nullptr;
+    StoreGuestOrFault(heap, &cleared, sizeof(cleared), __func__);
+    if (sceLibcMspaceDestroy_nid_postfix(mspace) != 0) {
+        CopyOut(heap, &local, sizeof(local));
     }
-    local.mspace = nullptr;
-    StoreGuestOrFault(heap, &local, sizeof(local), __func__);
 }
 
 int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
@@ -614,9 +500,9 @@ int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
     try {
         result = InitHeap(heapPtr, mapped, alignedSize, name);
     } catch (...) {
-        UnmapKernelMemory(memoryPtr, mapped, alignedSize);
         const NpMemoryHeap empty{};
         CopyOut(heap, &empty, sizeof(empty));
+        sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), alignedSize);
         throw;
     }
     if (result >= 0) return result;
