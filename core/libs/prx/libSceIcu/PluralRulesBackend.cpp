@@ -3,6 +3,8 @@
 #include "unicode/locid.h"
 #include "unicode/plurrule.h"
 #include "unicode/strenum.h"
+#include "unicode/unum.h"
+#include "unicode/upluralrules.h"
 #include "ustrenum.h"
 #include <cstdint>
 
@@ -32,6 +34,20 @@ UEnumeration* GetKeywords(const void* rules, std::int32_t* status) {
             return uenum_openFromStringEnumeration(senum, local);
         },
         "uplrules_getKeywords_nid_postfix");
+}
+
+std::int32_t SelectWithFormat(const void* rules, double number, const void* numberFormat,
+                              char16_t* keyword, std::int32_t capacity, std::int32_t* status) {
+    auto local = static_cast<UErrorCode>(*status);
+    const std::int32_t length = uplrules_selectWithFormat(
+        static_cast<const UPluralRules*>(rules),
+        number,
+        static_cast<const UNumberFormat*>(numberFormat),
+        keyword,
+        capacity,
+        &local);
+    *status = static_cast<std::int32_t>(local);
+    return length;
 }
 
 }

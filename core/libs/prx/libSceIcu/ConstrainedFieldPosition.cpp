@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/ConstrainedFieldPositionInternal.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
@@ -5,7 +6,9 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <new>
+#include <unordered_set>
 
 namespace {
 
@@ -15,20 +18,24 @@ constexpr std::int32_t InvalidFormatError = 3;
 constexpr std::int32_t MemoryAllocationError = 7;
 constexpr std::int32_t CategoryUndefined = 0;
 
-enum class Constraint : std::int8_t {
-    None,
-    Category,
-    Field
-};
-
 struct Position {
     std::int32_t magic = Magic;
     std::int32_t field = 0;
     std::int32_t start = 0;
     std::int32_t limit = 0;
     std::int32_t category = CategoryUndefined;
-    Constraint constraint = Constraint::None;
+    Icu::ConstrainedFieldConstraint constraint = Icu::ConstrainedFieldConstraint::None;
+    std::int64_t context = 0;
 };
+
+std::mutex g_positionsMutex;
+std::unordered_set<const Position*> g_openPositions;
+
+bool IsRegisteredPosition(const Position* position) {
+    if (!position) return false;
+    std::lock_guard lock(g_positionsMutex);
+    return g_openPositions.contains(position);
+}
 
 template <typename T>
 bool GuestCopyIn(T& out, const void* source) {
@@ -62,11 +69,43 @@ Position* Validate(const UConstrainedFieldPosition* handle, std::int32_t* error,
     }
     std::int32_t magic = 0;
     if (!GuestCopyIn(magic, handle)) GuestFault_nid_no_patch(caller);
-    if (magic != Magic) {
+    auto* position = reinterpret_cast<Position*>(const_cast<UConstrainedFieldPosition*>(handle));
+    if (magic != Magic || !IsRegisteredPosition(position)) {
         if (!GuestCopyOut(error, InvalidFormatError)) GuestFault_nid_no_patch(caller);
         return nullptr;
     }
-    return reinterpret_cast<Position*>(const_cast<UConstrainedFieldPosition*>(handle));
+    return position;
+}
+
+}
+
+namespace Icu {
+
+bool ReadConstrainedFieldPosition(const UConstrainedFieldPosition* handle, ConstrainedFieldPositionState& out) {
+    if (!handle) return false;
+    const auto* position = reinterpret_cast<const Position*>(handle);
+    std::lock_guard lock(g_positionsMutex);
+    if (!g_openPositions.contains(position) || position->magic != Magic) return false;
+    out.category = position->category;
+    out.field = position->field;
+    out.start = position->start;
+    out.limit = position->limit;
+    out.context = position->context;
+    out.constraint = position->constraint;
+    return true;
+}
+
+bool WriteConstrainedFieldPosition(UConstrainedFieldPosition* handle, const ConstrainedFieldPositionState& in) {
+    if (!handle) return false;
+    auto* position = reinterpret_cast<Position*>(handle);
+    std::lock_guard lock(g_positionsMutex);
+    if (!g_openPositions.contains(position) || position->magic != Magic) return false;
+    position->category = in.category;
+    position->field = in.field;
+    position->start = in.start;
+    position->limit = in.limit;
+    position->context = in.context;
+    return true;
 }
 
 }
@@ -82,6 +121,10 @@ UConstrainedFieldPosition* APS5_VABI ucfpos_open_nid_postfix(std::int32_t* error
         }
         return nullptr;
     }
+    {
+        std::lock_guard lock(g_positionsMutex);
+        g_openPositions.insert(position);
+    }
     return reinterpret_cast<UConstrainedFieldPosition*>(position);
 }
 
@@ -89,6 +132,10 @@ void APS5_VABI ucfpos_close_nid_postfix(UConstrainedFieldPosition* handle) {
     std::int32_t error = 0;
     auto* position = Validate(handle, &error, __func__);
     if (!position) return;
+    {
+        std::lock_guard lock(g_positionsMutex);
+        if (g_openPositions.erase(position) == 0) return;
+    }
     position->magic = 0;
     delete position;
 }
@@ -96,14 +143,14 @@ void APS5_VABI ucfpos_close_nid_postfix(UConstrainedFieldPosition* handle) {
 void APS5_VABI ucfpos_constrainCategory_nid_postfix(UConstrainedFieldPosition* handle, std::int32_t category, std::int32_t* error) {
     auto* position = Validate(handle, error, __func__);
     if (!position) return;
-    position->constraint = Constraint::Category;
+    position->constraint = Icu::ConstrainedFieldConstraint::Category;
     position->category = category;
 }
 
 void APS5_VABI ucfpos_constrainField_nid_postfix(UConstrainedFieldPosition* handle, std::int32_t category, std::int32_t field, std::int32_t* error) {
     auto* position = Validate(handle, error, __func__);
     if (!position) return;
-    position->constraint = Constraint::Field;
+    position->constraint = Icu::ConstrainedFieldConstraint::Field;
     position->category = category;
     position->field = field;
 }

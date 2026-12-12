@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/FieldPositionIteratorInternal.hpp"
 #include "prx/libSceIcu/NumberFormatBackend.hpp"
+#include "prx/libSceIcu/NumberFormatInternal.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
@@ -53,6 +54,23 @@ std::shared_ptr<FormatSlot> AcquireFormat(const void* fmt) {
     const auto it = g_openFormats.find(fmt);
     return it == g_openFormats.end() ? nullptr : it->second;
 }
+
+}
+
+namespace Icu {
+
+bool AcquireNumberFormat(const void* fmt, NumberFormatHandle& out) {
+    auto slot = AcquireFormat(fmt);
+    if (!slot) return false;
+    out.lock = std::unique_lock<std::mutex>(slot->mutex);
+    out.handle = slot->handle;
+    out.owner = std::move(slot);
+    return true;
+}
+
+}
+
+namespace {
 
 std::shared_ptr<FormatSlot> UnregisterFormat(const void* fmt) {
     if (!fmt) return nullptr;

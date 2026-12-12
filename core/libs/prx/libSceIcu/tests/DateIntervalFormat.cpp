@@ -314,8 +314,10 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { udtitvfmt_openResult_nid_postfix(&status); });
+        UFormattedDateInterval* result = udtitvfmt_openResult_nid_postfix(&status);
+        Require(result != nullptr);
         Require(status == incoming);
+        udtitvfmt_closeResult_nid_postfix(result);
     }
 
     RequireThrows([&] { udtitvfmt_openResult_nid_postfix(nullptr); });

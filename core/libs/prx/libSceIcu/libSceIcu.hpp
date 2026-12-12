@@ -33,6 +33,7 @@
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "Space.hpp"
 #include "LocaleMap.hpp"
+#include "LocaleTestHelpers.hpp"
 #include "Unescape.hpp"
 #include "Properties.hpp"
 #include "CodePointTrie.hpp"

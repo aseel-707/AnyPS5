@@ -24,7 +24,7 @@ inline const char* CopyDataName(const char* source, std::string& text, UErrorCod
             status = U_MEMORY_ALLOCATION_ERROR;
             return nullptr;
         }
-        if (error != GuestNameTooLong) NotImplemented_nid_no_patch(caller);
+        if (error != GuestNameTooLong) GuestFault_nid_no_patch(caller);
         if (size == maxSize) {
             status = U_ILLEGAL_ARGUMENT_ERROR;
             return nullptr;
