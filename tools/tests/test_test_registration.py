@@ -632,6 +632,7 @@ class ScriptRegistrationTests(unittest.TestCase):
             tools.mkdir()
             checker = tools / "check_test_registration.py"
             shutil.copyfile(check_test_registration.__file__, checker)
+            shutil.copyfile(Path(check_test_registration.__file__).parent / "cpp_lexer.py", tools / "cpp_lexer.py")
             name = "caf\u00e9"
             test_dir = root / os.fsdecode(name.encode("utf-8"))
             test_dir.mkdir()
