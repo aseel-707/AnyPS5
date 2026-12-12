@@ -1,4 +1,5 @@
 #include "prx/libSceJson2/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +9,8 @@
 #include <map>
 #include <initializer_list>
 #include <set>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 using namespace SceJson2;
@@ -122,6 +125,16 @@ int main() {
         Require(budget ? partial.items && trace.live.at(partial.items) == 32 && !*reinterpret_cast<void**>(partial.items) : !partial.items,
                 "Header and sentinel failures retain distinct partial array ownership");
         Require(_ZNK3sce4Json5Array4sizeEv(&partial) == 0, "Partial arrays remain empty");
+        if (budget) {
+            const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+            bool faulted = false;
+            try {
+                (void)_ZNK3sce4Json5Array5frontEv(&partial);
+            } catch (const std::runtime_error& error) {
+                faulted = std::string_view(error.what()).find(" called with an input the console module faults on") != std::string_view::npos && NotImplementedCalls_nid_no_patch() == before;
+            }
+            Require(faulted, "Array::front on a partial header with no sentinel must raise GuestFault_nid_no_patch");
+        }
         if (partial.items) trace.headers.insert(partial.items);
         trace.budget = -1; _ZN3sce4Json5ArrayD1Ev(&partial);
         Require(!partial.items && trace.live.size() == baseline, "Partial arrays must be destructible without leaks");
