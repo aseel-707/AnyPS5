@@ -1,6 +1,7 @@
 #include "prx/libSceVideodec2/include/Api.hpp"
 #include "prx/libSceVideodec2/include/PictureMetadata.hpp"
 #include "prx/libSceVideodec/include/Api.hpp"
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
@@ -47,10 +48,16 @@ struct RestoreErrno {
     ~RestoreErrno() { errno = value; }
 };
 
+struct MappedMemory {
+    std::uint64_t size = 0;
+    std::array<std::uint8_t, 0x48> data{};
+};
+
 struct Decoder {
     std::mutex mutex;
     std::uint64_t handle = 0;
     std::vector<std::uint8_t> picture;
+    std::vector<MappedMemory> mappedMemories;
 };
 
 std::mutex decodersMutex;
@@ -305,6 +312,7 @@ int APS5_VABI sceVideodecDeleteDecoder(Ctrl* ctrl) {
     if (decoder->handle == 0) return VideodecErrorHandle;
     const auto handle = decoder->handle;
     decoder->handle = 0;
+    decoder->mappedMemories.clear();
     try {
         sceVideodec2DeleteDecoder_nid_postfix(handle);
 
@@ -372,6 +380,7 @@ int APS5_VABI sceVideodecReset(Ctrl* ctrl) {
     return 0;
 }
 int APS5_VABI sceVideodecMapMemory(Ctrl* ctrl, const void* memory) {
+    const RestoreErrno restore;
     if (ctrl == nullptr || memory == nullptr) return VideodecErrorArgumentPointer;
     std::uint64_t ctrlSize = 0;
     if (!GuestCopyIn_nid_no_patch(&ctrlSize, ctrl, sizeof(ctrlSize))) return VideodecErrorArgumentPointer;
@@ -379,9 +388,9 @@ int APS5_VABI sceVideodecMapMemory(Ctrl* ctrl, const void* memory) {
     std::uint64_t memorySize = 0;
     if (!GuestCopyIn_nid_no_patch(&memorySize, memory, sizeof(memorySize))) return VideodecErrorArgumentPointer;
     if (memorySize != 0x20 && memorySize != 0x28 && memorySize != 0x48) return VideodecErrorStructSize;
-    void* handle = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&handle, &ctrl->handle, sizeof(handle))) return VideodecErrorArgumentPointer;
-    if (handle == nullptr) return VideodecErrorHandle;
+    Ctrl localCtrl{};
+    if (!GuestCopyIn_nid_no_patch(&localCtrl, ctrl, sizeof(localCtrl))) return VideodecErrorArgumentPointer;
+    if (localCtrl.handle == nullptr) return VideodecErrorHandle;
     if (memorySize != 0x20) {
         unsigned char fields[0x1c]{};
         if (!GuestCopyIn_nid_no_patch(fields, static_cast<const unsigned char*>(memory) + 0x8, sizeof(fields))) return VideodecErrorArgumentPointer;
@@ -389,7 +398,13 @@ int APS5_VABI sceVideodecMapMemory(Ctrl* ctrl, const void* memory) {
         std::memcpy(&flags, fields + 0x18, sizeof(flags));
         if (flags != 0) return VideodecErrorApiFail;
     }
-    NotImplemented_nid_no_patch(__func__);
+    std::array<std::uint8_t, 0x48> localMemory{};
+    if (!GuestCopyIn_nid_no_patch(localMemory.data(), memory, static_cast<std::size_t>(memorySize))) GuestFault_nid_no_patch(__func__);
+    auto decoder = FindDecoder(localCtrl.handle);
+    if (!decoder) return VideodecErrorHandle;
+    std::lock_guard decoderLock(decoder->mutex);
+    if (decoder->handle == 0) return VideodecErrorHandle;
+    decoder->mappedMemories.push_back(MappedMemory{memorySize, localMemory});
     return 0;
 }
 

@@ -5,11 +5,13 @@
 #include <charconv>
 #include <mutex>
 #include "SceTypes.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -21,6 +23,7 @@
 #include <libxml/parser.h>
 
 // The game is fully installed on the host, so every chunk is local and nothing is pending.
+static constexpr int SCE_PLAYGO_ERROR_NOMEM = static_cast<int>(0x80B20001);
 static constexpr int SCE_PLAYGO_ERROR_BAD_POINTER = static_cast<int>(0x80B2000A);
 static constexpr int SCE_PLAYGO_ERROR_BAD_HANDLE = static_cast<int>(0x80B20009);
 static constexpr int PLAYGO_HANDLE = 1;
@@ -39,6 +42,7 @@ static uint64_t g_languageMask = PLAYGO_LANGUAGE_MASK_ALL;
 static constexpr int SCE_PLAYGO_ERROR_BAD_CHUNK_ID = static_cast<int>(0x80B2000C);
 static constexpr int SCE_PLAYGO_ERROR_BAD_SIZE = static_cast<int>(0x80B2000B);
 static constexpr int SCE_PLAYGO_ERROR_BAD_LOCUS = static_cast<int>(0x80B20010);
+static constexpr int SCE_PLAYGO_ERROR_EIO = static_cast<int>(0x80B20011);
 static constexpr int SCE_PLAYGO_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80B20004);
 static constexpr int SCE_PLAYGO_ERROR_NOT_INITIALIZED = static_cast<int>(0x80B20005);
 static constexpr int SCE_PLAYGO_ERROR_BAD_SPEED = static_cast<int>(0x80B2000D);
@@ -429,9 +433,52 @@ int APS5_VABI scePlayGoSetLanguageMask(int handle, uint64_t language_mask) {
 }
 
 int APS5_VABI scePlayGoSnapshot(int handle, const char* filename) {
-    static_cast<void>(handle);
-    static_cast<void>(filename);
-    NotImplemented_nid_no_patch(__func__);
+    const ErrnoGuard errnoGuard;
+    if (handle != PLAYGO_HANDLE) return SCE_PLAYGO_ERROR_BAD_HANDLE;
+    if (!filename) return SCE_PLAYGO_ERROR_BAD_POINTER;
+    std::string guestPath;
+    const int copyError = CopyGuestPath_nid_no_patch(filename, guestPath);
+    if (copyError == 14) return SCE_PLAYGO_ERROR_BAD_POINTER;
+    if (copyError == 12) return SCE_PLAYGO_ERROR_NOMEM;
+    if (copyError != 0 || guestPath.empty()) return SCE_PLAYGO_ERROR_INVALID_ARGUMENT;
+    std::filesystem::path resolved;
+    const int resolveError = ResolvePathInDirectoryError_nid_no_patch(nullptr, guestPath.c_str(), resolved, false, true);
+    if (resolveError == 12) return SCE_PLAYGO_ERROR_NOMEM;
+    if (resolveError == 14) return SCE_PLAYGO_ERROR_BAD_POINTER;
+    if (resolveError != 0) return SCE_PLAYGO_ERROR_EIO;
+    if (AppArchiveOnly_nid_no_patch(resolved) || AppArchiveCreateError_nid_no_patch(resolved) != 0) return SCE_PLAYGO_ERROR_EIO;
+    std::error_code statusError;
+    if (std::filesystem::is_directory(resolved, statusError)) return SCE_PLAYGO_ERROR_INVALID_ARGUMENT;
+    bool initialized = false;
+    int32_t installSpeed = PLAYGO_INSTALL_SPEED_FULL;
+    uint64_t languageMask = PLAYGO_LANGUAGE_MASK_ALL;
+    {
+        std::lock_guard lock(g_settingsMutex);
+        initialized = g_initialized;
+        installSpeed = g_installSpeed;
+        languageMask = g_languageMask;
+    }
+    const auto& chunks = Chunks();
+    std::ofstream output(resolved, std::ios::binary | std::ios::trunc);
+    if (!output) return SCE_PLAYGO_ERROR_EIO;
+    RecordWrittenPath_nid_no_patch(resolved);
+    output << "handle=" << handle << '\n'
+           << "initialized=" << (initialized ? 1 : 0) << '\n'
+           << "install_speed=" << installSpeed << '\n'
+           << "language_mask=0x" << std::hex << languageMask << '\n'
+           << "optional_languages=0x" << SupportedOptionalChunkMask(0) << '\n'
+           << "optional_scenarios=0x" << SupportedOptionalChunkMask(PLAYGO_OPTIONAL_CHUNK_TYPE_SCENARIO) << '\n'
+           << "optional_type2=0x" << SupportedOptionalChunkMask(PLAYGO_OPTIONAL_CHUNK_TYPE_LAST) << '\n'
+           << std::dec
+           << "todo_count=0\n"
+           << "chunk_count=" << chunks.ids.size() << '\n';
+    for (const uint16_t id : chunks.ids) {
+        output << "chunk=" << id << " locus=" << static_cast<int>(PLAYGO_LOCUS_LOCAL_FAST) << " progress=1/1\n";
+    }
+    output.flush();
+    output.close();
+    if (!output.good()) return SCE_PLAYGO_ERROR_EIO;
+    return 0;
 }
 
 }
