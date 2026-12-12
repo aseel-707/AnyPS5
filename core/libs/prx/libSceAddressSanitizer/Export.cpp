@@ -1,8 +1,394 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
-#include <cstdint>
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <optional>
 #include "SceTypes.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/MallocManagedSize.hpp"
+
+namespace {
+
+class ErrnoGuard {
+public:
+    ErrnoGuard() noexcept : savedErrno(errno) {}
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+    ErrnoGuard(const ErrnoGuard&) = delete;
+    ErrnoGuard& operator=(const ErrnoGuard&) = delete;
+
+private:
+    int savedErrno;
+};
+
+struct AllocationRecord {
+    std::size_t requestedSize;
+    std::size_t usableSize;
+};
+
+class PoisonMap {
+public:
+    void Poison(std::uintptr_t start, std::size_t size) {
+        if (size == 0) return;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return;
+        std::uintptr_t mergedStart = start;
+        std::uintptr_t mergedEnd = end;
+        auto it = intervals.lower_bound(start);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second >= start) it = prev;
+        }
+        while (it != intervals.end() && it->first <= mergedEnd) {
+            mergedStart = std::min(mergedStart, it->first);
+            mergedEnd = std::max(mergedEnd, it->second);
+            it = intervals.erase(it);
+        }
+        intervals.emplace(mergedStart, mergedEnd);
+    }
+
+    void Unpoison(std::uintptr_t start, std::size_t size) {
+        if (size == 0) return;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return;
+        auto it = intervals.lower_bound(start);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second > start) it = prev;
+        }
+        while (it != intervals.end() && it->first < end) {
+            const std::uintptr_t curStart = it->first;
+            const std::uintptr_t curEnd = it->second;
+            it = intervals.erase(it);
+            if (curStart < start) intervals.emplace(curStart, start);
+            if (curEnd > end) {
+                intervals.emplace(end, curEnd);
+                break;
+            }
+        }
+    }
+
+    bool IsPoisoned(std::uintptr_t addr) const {
+        auto it = intervals.upper_bound(addr);
+        if (it == intervals.begin()) return false;
+        auto prev = std::prev(it);
+        return prev->second > addr;
+    }
+
+    std::optional<std::uintptr_t> FirstPoisoned(std::uintptr_t start, std::size_t size) const {
+        if (size == 0) return std::nullopt;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return std::nullopt;
+        auto it = intervals.upper_bound(start);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second > start) return start;
+        }
+        if (it != intervals.end() && it->first < end) return it->first;
+        return std::nullopt;
+    }
+
+    std::optional<std::uintptr_t> FirstUnpoisoned(std::uintptr_t start, std::size_t size) const {
+        if (size == 0) return std::nullopt;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return std::nullopt;
+        auto it = intervals.upper_bound(start);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second >= end) return std::nullopt;
+            if (prev->second > start) return prev->second;
+        }
+        return start;
+    }
+
+private:
+    std::map<std::uintptr_t, std::uintptr_t> intervals;
+};
+
+class SanitizerState {
+public:
+    void RegisterAllocation(void* ptr, std::size_t requestedSize, std::size_t usableSize) {
+        if (ptr == nullptr) return;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        const std::size_t clearSize = std::max<std::size_t>(std::max(requestedSize, usableSize), 1);
+        poisonMap.Unpoison(addr, clearSize);
+        auto it = allocations.find(addr);
+        if (it != allocations.end()) {
+            currentAllocatedBytes -= it->second.requestedSize;
+            it->second = AllocationRecord{requestedSize, usableSize};
+        } else {
+            allocations.emplace(addr, AllocationRecord{requestedSize, usableSize});
+        }
+        currentAllocatedBytes += requestedSize;
+    }
+
+    void UnregisterAllocation(void* ptr, bool poisonFreed) {
+        if (ptr == nullptr) return;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        auto it = allocations.find(addr);
+        if (it == allocations.end()) return;
+        const std::size_t oldRequested = it->second.requestedSize;
+        currentAllocatedBytes -= oldRequested;
+        allocations.erase(it);
+        if (poisonFreed) {
+            poisonMap.Poison(addr, std::max<std::size_t>(oldRequested, 1));
+        }
+    }
+
+    void UpdateAllocation(void* oldPtr, void* newPtr, std::size_t newRequestedSize, std::size_t newUsableSize) {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (newPtr == oldPtr) {
+            if (newPtr == nullptr) return;
+            const auto addr = reinterpret_cast<std::uintptr_t>(newPtr);
+            std::size_t oldRequested = 0;
+            bool hadOld = false;
+            auto it = allocations.find(addr);
+            if (it != allocations.end()) {
+                hadOld = true;
+                oldRequested = it->second.requestedSize;
+                currentAllocatedBytes -= oldRequested;
+                it->second = AllocationRecord{newRequestedSize, newUsableSize};
+            } else {
+                allocations.emplace(addr, AllocationRecord{newRequestedSize, newUsableSize});
+            }
+            currentAllocatedBytes += newRequestedSize;
+            const std::size_t clearSize = std::max<std::size_t>(std::max(newRequestedSize, newUsableSize), 1);
+            poisonMap.Unpoison(addr, clearSize);
+            if (hadOld && newRequestedSize < oldRequested) {
+                poisonMap.Poison(addr + newRequestedSize, oldRequested - newRequestedSize);
+            }
+            return;
+        }
+        if (oldPtr != nullptr) {
+            const auto oldAddr = reinterpret_cast<std::uintptr_t>(oldPtr);
+            auto it = allocations.find(oldAddr);
+            if (it != allocations.end()) {
+                const std::size_t oldRequested = it->second.requestedSize;
+                currentAllocatedBytes -= oldRequested;
+                allocations.erase(it);
+                poisonMap.Poison(oldAddr, std::max<std::size_t>(oldRequested, 1));
+            }
+        }
+        if (newPtr != nullptr) {
+            const auto newAddr = reinterpret_cast<std::uintptr_t>(newPtr);
+            const std::size_t clearSize = std::max<std::size_t>(std::max(newRequestedSize, newUsableSize), 1);
+            poisonMap.Unpoison(newAddr, clearSize);
+            auto it = allocations.find(newAddr);
+            if (it != allocations.end()) {
+                currentAllocatedBytes -= it->second.requestedSize;
+                it->second = AllocationRecord{newRequestedSize, newUsableSize};
+            } else {
+                allocations.emplace(newAddr, AllocationRecord{newRequestedSize, newUsableSize});
+            }
+            currentAllocatedBytes += newRequestedSize;
+        }
+    }
+
+    bool HasOwnership(const void* ptr) const {
+        if (ptr == nullptr) return false;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        return allocations.find(reinterpret_cast<std::uintptr_t>(ptr)) != allocations.end();
+    }
+
+    std::size_t GetAllocatedSize(const void* ptr) const {
+        if (ptr == nullptr) return 0;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = allocations.find(reinterpret_cast<std::uintptr_t>(ptr));
+        if (it == allocations.end()) return 0;
+        return it->second.requestedSize;
+    }
+
+    const void* GetAllocatedBegin(const void* ptr) const {
+        if (ptr == nullptr) return nullptr;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        auto it = allocations.upper_bound(addr);
+        if (it == allocations.begin()) return nullptr;
+        auto prev = std::prev(it);
+        const std::size_t span = std::max<std::size_t>(prev->second.requestedSize, 1);
+        if (addr - prev->first < span) {
+            return reinterpret_cast<const void*>(prev->first);
+        }
+        return nullptr;
+    }
+
+    std::size_t GetCurrentAllocatedBytes() const {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        return currentAllocatedBytes;
+    }
+
+    void Poison(std::uintptr_t start, std::size_t size) {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        poisonMap.Poison(start, size);
+    }
+
+    void Unpoison(std::uintptr_t start, std::size_t size) {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        poisonMap.Unpoison(start, size);
+    }
+
+    bool IsPoisoned(std::uintptr_t addr) const {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        return poisonMap.IsPoisoned(addr);
+    }
+
+    std::optional<std::uintptr_t> FirstPoisoned(std::uintptr_t start, std::size_t size) const {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        return poisonMap.FirstPoisoned(start, size);
+    }
+
+    void AnnotateContiguous(std::uintptr_t beg, std::uintptr_t end, std::uintptr_t newMid) {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        poisonMap.Unpoison(beg, newMid - beg);
+        poisonMap.Poison(newMid, end - newMid);
+    }
+
+    void AnnotateDoubleEnded(std::uintptr_t storageBeg, std::uintptr_t storageEnd, std::uintptr_t newBeg, std::uintptr_t newEnd) {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        poisonMap.Poison(storageBeg, newBeg - storageBeg);
+        poisonMap.Unpoison(newBeg, newEnd - newBeg);
+        poisonMap.Poison(newEnd, storageEnd - newEnd);
+    }
+
+    std::optional<std::uintptr_t> FindBadContiguous(std::uintptr_t beg, std::uintptr_t mid, std::uintptr_t end) const {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto bad = poisonMap.FirstPoisoned(beg, mid - beg); bad.has_value()) return bad;
+        return poisonMap.FirstUnpoisoned(mid, end - mid);
+    }
+
+    std::optional<std::uintptr_t> FindBadDoubleEnded(std::uintptr_t storageBeg, std::uintptr_t containerBeg, std::uintptr_t containerEnd, std::uintptr_t storageEnd) const {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto bad = poisonMap.FirstUnpoisoned(storageBeg, containerBeg - storageBeg); bad.has_value()) return bad;
+        if (auto bad = poisonMap.FirstPoisoned(containerBeg, containerEnd - containerBeg); bad.has_value()) return bad;
+        return poisonMap.FirstUnpoisoned(containerEnd, storageEnd - containerEnd);
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::map<std::uintptr_t, AllocationRecord> allocations;
+    std::size_t currentAllocatedBytes = 0;
+    PoisonMap poisonMap;
+};
+
+SanitizerState& GetState() {
+    static SanitizerState state;
+    return state;
+}
+
+std::size_t SafeUsableSize(void* ptr, std::size_t requestedSize) {
+    if (ptr == nullptr) return 0;
+    ErrnoGuard guard;
+    try {
+        return std::max(requestedSize, malloc_usable_size_nid_postfix(ptr));
+    } catch (...) {
+        return requestedSize;
+    }
+}
+
+bool TryQueryHeapStats(MallocManagedSize& stats) {
+    ErrnoGuard guard;
+    stats = {};
+    stats.size = static_cast<std::uint16_t>(sizeof(MallocManagedSize));
+    stats.version = 1;
+    try {
+        return ApplicationHeapStatsFast_nid_no_patch(&stats) == 0;
+    } catch (...) {
+        return false;
+    }
+}
+
+void CheckRangeNotPoisoned(const void* ptr, std::size_t size, const char* funcName) {
+    if (size == 0) return;
+    if (ptr == nullptr) GuestFault_nid_no_patch(funcName);
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    if (size > UINTPTR_MAX - addr) GuestFault_nid_no_patch(funcName);
+    if (GetState().FirstPoisoned(addr, size).has_value()) {
+        GuestFault_nid_no_patch(funcName);
+    }
+}
+
+void CopyGuestMemoryForward(void* dst, const void* src, std::size_t size, const char* funcName) {
+    ErrnoGuard guard;
+    const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
+    const auto srcAddr = reinterpret_cast<std::uintptr_t>(src);
+    std::array<unsigned char, 4096> buffer{};
+    std::size_t offset = 0;
+    while (offset < size) {
+        const std::size_t step = std::min<std::size_t>(buffer.size(), size - offset);
+        if (!GuestCopyIn_nid_no_patch(buffer.data(), reinterpret_cast<const void*>(srcAddr + offset), step)) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(dstAddr + offset), buffer.data(), step)) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        offset += step;
+    }
+}
+
+void CopyGuestMemoryBackward(void* dst, const void* src, std::size_t size, const char* funcName) {
+    ErrnoGuard guard;
+    const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
+    const auto srcAddr = reinterpret_cast<std::uintptr_t>(src);
+    std::array<unsigned char, 4096> buffer{};
+    std::size_t remaining = size;
+    while (remaining > 0) {
+        const std::size_t step = std::min<std::size_t>(buffer.size(), remaining);
+        const std::size_t offset = remaining - step;
+        if (!GuestCopyIn_nid_no_patch(buffer.data(), reinterpret_cast<const void*>(srcAddr + offset), step)) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(dstAddr + offset), buffer.data(), step)) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        remaining = offset;
+    }
+}
+
+template <typename TValue>
+TValue UnalignedLoad(const void* ptr, const char* funcName) {
+    if (ptr == nullptr) GuestFault_nid_no_patch(funcName);
+    ErrnoGuard guard;
+    TValue value{};
+    if (!GuestCopyIn_nid_no_patch(&value, ptr, sizeof(TValue))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    return value;
+}
+
+template <typename TValue>
+void UnalignedStore(void* ptr, TValue value, const char* funcName) {
+    if (ptr == nullptr) GuestFault_nid_no_patch(funcName);
+    ErrnoGuard guard;
+    if (!GuestCopyOut_nid_no_patch(ptr, &value, sizeof(TValue))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+}
+
+} // namespace
 
 extern "C" {
 
@@ -11,9 +397,8 @@ int APS5_VABI __asan_addr_is_in_fake_stack() {
     return 0;
 }
 
-int APS5_VABI __asan_address_is_poisoned() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __asan_address_is_poisoned(const volatile void* addr) {
+    return GetState().IsPoisoned(reinterpret_cast<std::uintptr_t>(addr)) ? 1 : 0;
 }
 
 int APS5_VABI __asan_after_dynamic_init() {
@@ -21,9 +406,12 @@ int APS5_VABI __asan_after_dynamic_init() {
     return 0;
 }
 
-int APS5_VABI __asan_aligned_alloc() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_aligned_alloc(std::size_t alignment, std::size_t size) {
+    void* result = aligned_alloc_nid_postfix(alignment, size);
+    if (result != nullptr) {
+        GetState().RegisterAllocation(result, size, SafeUsableSize(result, size));
+    }
+    return result;
 }
 
 int APS5_VABI __asan_alloca_poison() {
@@ -41,9 +429,17 @@ int APS5_VABI __asan_before_dynamic_init() {
     return 0;
 }
 
-int APS5_VABI __asan_calloc() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_calloc(std::size_t nmemb, std::size_t size) {
+    if (size != 0 && nmemb > std::numeric_limits<std::size_t>::max() / size) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    void* result = calloc_nid_postfix(nmemb, size);
+    if (result != nullptr) {
+        const std::size_t totalBytes = nmemb * size;
+        GetState().RegisterAllocation(result, totalBytes, SafeUsableSize(result, totalBytes));
+    }
+    return result;
 }
 
 int APS5_VABI __asan_current_error_report() {
@@ -186,9 +582,10 @@ int APS5_VABI __asan_exp_storeN_noabort() {
     return 0;
 }
 
-int APS5_VABI __asan_free() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_free(void* ptr) {
+    if (ptr == nullptr) return;
+    GetState().UnregisterAllocation(ptr, true);
+    free_nid_postfix(ptr);
 }
 
 int APS5_VABI __asan_get_alloc_stack() {
@@ -331,9 +728,12 @@ int APS5_VABI __asan_locate_address() {
     return 0;
 }
 
-int APS5_VABI __asan_malloc() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_malloc(std::size_t size) {
+    void* result = malloc_nid_postfix(size);
+    if (result != nullptr) {
+        GetState().RegisterAllocation(result, size, SafeUsableSize(result, size));
+    }
+    return result;
 }
 
 int APS5_VABI __asan_malloc_stats() {
@@ -341,29 +741,63 @@ int APS5_VABI __asan_malloc_stats() {
     return 0;
 }
 
-int APS5_VABI __asan_malloc_usable_size() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI __asan_malloc_usable_size(const void* ptr) {
+    return GetState().GetAllocatedSize(ptr);
 }
 
-int APS5_VABI __asan_memalign() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_memalign(std::size_t alignment, std::size_t size) {
+    void* result = memalign_nid_postfix(alignment, size);
+    if (result != nullptr) {
+        GetState().RegisterAllocation(result, size, SafeUsableSize(result, size));
+    }
+    return result;
 }
 
-int APS5_VABI __asan_memcpy() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_memcpy(void* dst, const void* src, std::size_t size) {
+    if (size == 0) return dst;
+    CheckRangeNotPoisoned(src, size, __func__);
+    CheckRangeNotPoisoned(dst, size, __func__);
+    CopyGuestMemoryForward(dst, src, size, __func__);
+    return dst;
 }
 
-int APS5_VABI __asan_memmove() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_memmove(void* dst, const void* src, std::size_t size) {
+    if (size == 0) return dst;
+    CheckRangeNotPoisoned(src, size, __func__);
+    CheckRangeNotPoisoned(dst, size, __func__);
+    const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
+    const auto srcAddr = reinterpret_cast<std::uintptr_t>(src);
+    if (dstAddr == srcAddr) {
+        ErrnoGuard guard;
+        if (!GuestReadable_nid_no_patch(src, size) || !GuestWritable_nid_no_patch(dst, size)) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        return dst;
+    }
+    if (dstAddr > srcAddr && dstAddr - srcAddr < size) {
+        CopyGuestMemoryBackward(dst, src, size, __func__);
+    } else {
+        CopyGuestMemoryForward(dst, src, size, __func__);
+    }
+    return dst;
 }
 
-int APS5_VABI __asan_memset() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_memset(void* dst, int value, std::size_t size) {
+    if (size == 0) return dst;
+    CheckRangeNotPoisoned(dst, size, __func__);
+    ErrnoGuard guard;
+    const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
+    std::array<unsigned char, 4096> buffer{};
+    buffer.fill(static_cast<unsigned char>(value));
+    std::size_t offset = 0;
+    while (offset < size) {
+        const std::size_t step = std::min<std::size_t>(buffer.size(), size - offset);
+        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(dstAddr + offset), buffer.data(), step)) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        offset += step;
+    }
+    return dst;
 }
 
 int APS5_VABI __asan_option_detect_stack_use_after_return() {
@@ -376,23 +810,42 @@ int APS5_VABI __asan_poison_cxx_array_cookie() {
     return 0;
 }
 
-int APS5_VABI __asan_poison_intra_object_redzone() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_poison_intra_object_redzone(std::uintptr_t ptr, std::size_t size) {
+    GetState().Poison(ptr, size);
 }
 
-int APS5_VABI __asan_poison_memory_region() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_poison_memory_region(const volatile void* addr, std::size_t size) {
+    GetState().Poison(reinterpret_cast<std::uintptr_t>(addr), size);
 }
 
-int APS5_VABI __asan_poison_stack_memory() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_poison_stack_memory(std::uintptr_t addr, std::size_t size) {
+    GetState().Poison(addr, size);
 }
 
-int APS5_VABI __asan_posix_memalign() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI __asan_posix_memalign(void** memptr, std::size_t alignment, std::size_t size) {
+    if (memptr == nullptr || alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0) {
+        return EINVAL;
+    }
+    {
+        ErrnoGuard guard;
+        if (!GuestWritable_nid_no_patch(memptr, sizeof(void*))) {
+            GuestFault_nid_no_patch(__func__);
+        }
+    }
+    void* allocated = nullptr;
+    const int result = posix_memalign_nid_postfix(&allocated, alignment, size);
+    if (result != 0) return result;
+    GetState().RegisterAllocation(allocated, size, SafeUsableSize(allocated, size));
+    bool copied = false;
+    {
+        ErrnoGuard guard;
+        copied = GuestCopyOut_nid_no_patch(memptr, &allocated, sizeof(allocated));
+    }
+    if (!copied) {
+        GetState().UnregisterAllocation(allocated, false);
+        free_nid_postfix(allocated);
+        GuestFault_nid_no_patch(__func__);
+    }
     return 0;
 }
 
@@ -401,19 +854,32 @@ int APS5_VABI __asan_print_accumulated_stats() {
     return 0;
 }
 
-int APS5_VABI __asan_realloc() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_realloc(void* ptr, std::size_t size) {
+    if (ptr == nullptr) return __asan_malloc(size);
+    void* result = realloc_nid_postfix(ptr, size);
+    if (result != nullptr) {
+        GetState().UpdateAllocation(ptr, result, size, SafeUsableSize(result, size));
+    } else if (size == 0) {
+        GetState().UnregisterAllocation(ptr, true);
+    }
+    return result;
 }
 
-int APS5_VABI __asan_reallocalign() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_reallocalign(void* ptr, std::size_t size, std::size_t alignment) {
+    void* result = reallocalign_nid_postfix(ptr, size, alignment);
+    if (result != nullptr) {
+        GetState().UpdateAllocation(ptr, result, size, SafeUsableSize(result, size));
+    } else if (ptr != nullptr && size == 0) {
+        GetState().UnregisterAllocation(ptr, true);
+    }
+    return result;
 }
 
-int APS5_VABI __asan_region_is_poisoned() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_region_is_poisoned(void* beg, std::size_t size) {
+    if (size == 0) return nullptr;
+    const auto found = GetState().FirstPoisoned(reinterpret_cast<std::uintptr_t>(beg), size);
+    if (!found.has_value()) return nullptr;
+    return reinterpret_cast<void*>(*found);
 }
 
 int APS5_VABI __asan_register_elf_globals() {
@@ -976,19 +1442,16 @@ int APS5_VABI __asan_storeN_noabort() {
     return 0;
 }
 
-int APS5_VABI __asan_unpoison_intra_object_redzone() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_unpoison_intra_object_redzone(std::uintptr_t ptr, std::size_t size) {
+    GetState().Unpoison(ptr, size);
 }
 
-int APS5_VABI __asan_unpoison_memory_region() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_unpoison_memory_region(const volatile void* addr, std::size_t size) {
+    GetState().Unpoison(reinterpret_cast<std::uintptr_t>(addr), size);
 }
 
-int APS5_VABI __asan_unpoison_stack_memory() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_unpoison_stack_memory(std::uintptr_t addr, std::size_t size) {
+    GetState().Unpoison(addr, size);
 }
 
 int APS5_VABI __asan_unregister_elf_globals() {
@@ -1031,19 +1494,39 @@ int APS5_VABI __sancov_default_options() {
     return 0;
 }
 
-int APS5_VABI __sanitizer_annotate_contiguous_container() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_annotate_contiguous_container(const void* beg, const void* end, const void* oldMid, const void* newMid) {
+    const auto begAddr = reinterpret_cast<std::uintptr_t>(beg);
+    const auto endAddr = reinterpret_cast<std::uintptr_t>(end);
+    const auto oldMidAddr = reinterpret_cast<std::uintptr_t>(oldMid);
+    const auto newMidAddr = reinterpret_cast<std::uintptr_t>(newMid);
+    if (begAddr > oldMidAddr || oldMidAddr > endAddr || begAddr > newMidAddr || newMidAddr > endAddr) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    GetState().AnnotateContiguous(begAddr, endAddr, newMidAddr);
 }
 
-int APS5_VABI __sanitizer_annotate_double_ended_contiguous_container() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_annotate_double_ended_contiguous_container(const void* storageBeg, const void* storageEnd, const void* oldContainerBeg, const void* oldContainerEnd, const void* newContainerBeg, const void* newContainerEnd) {
+    const auto sBeg = reinterpret_cast<std::uintptr_t>(storageBeg);
+    const auto sEnd = reinterpret_cast<std::uintptr_t>(storageEnd);
+    const auto oBeg = reinterpret_cast<std::uintptr_t>(oldContainerBeg);
+    const auto oEnd = reinterpret_cast<std::uintptr_t>(oldContainerEnd);
+    const auto nBeg = reinterpret_cast<std::uintptr_t>(newContainerBeg);
+    const auto nEnd = reinterpret_cast<std::uintptr_t>(newContainerEnd);
+    if (sBeg > oBeg || oBeg > oEnd || oEnd > sEnd || sBeg > nBeg || nBeg > nEnd || nEnd > sEnd) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    GetState().AnnotateDoubleEnded(sBeg, sEnd, nBeg, nEnd);
 }
 
-int APS5_VABI __sanitizer_contiguous_container_find_bad_address() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+const void* APS5_VABI __sanitizer_contiguous_container_find_bad_address(const void* beg, const void* mid, const void* end) {
+    const auto begAddr = reinterpret_cast<std::uintptr_t>(beg);
+    const auto midAddr = reinterpret_cast<std::uintptr_t>(mid);
+    const auto endAddr = reinterpret_cast<std::uintptr_t>(end);
+    if (begAddr > midAddr) return beg;
+    if (midAddr > endAddr) return mid;
+    const auto bad = GetState().FindBadContiguous(begAddr, midAddr, endAddr);
+    if (!bad.has_value()) return nullptr;
+    return reinterpret_cast<const void*>(*bad);
 }
 
 int APS5_VABI __sanitizer_cov_dump() {
@@ -1061,9 +1544,17 @@ int APS5_VABI __sanitizer_cov_trace_pc_guard_init() {
     return 0;
 }
 
-int APS5_VABI __sanitizer_double_ended_contiguous_container_find_bad_address() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+const void* APS5_VABI __sanitizer_double_ended_contiguous_container_find_bad_address(const void* storageBeg, const void* containerBeg, const void* containerEnd, const void* storageEnd) {
+    const auto sBeg = reinterpret_cast<std::uintptr_t>(storageBeg);
+    const auto cBeg = reinterpret_cast<std::uintptr_t>(containerBeg);
+    const auto cEnd = reinterpret_cast<std::uintptr_t>(containerEnd);
+    const auto sEnd = reinterpret_cast<std::uintptr_t>(storageEnd);
+    if (sBeg > cBeg) return storageBeg;
+    if (cBeg > cEnd) return containerBeg;
+    if (cEnd > sEnd) return containerEnd;
+    const auto bad = GetState().FindBadDoubleEnded(sBeg, cBeg, cEnd, sEnd);
+    if (!bad.has_value()) return nullptr;
+    return reinterpret_cast<const void*>(*bad);
 }
 
 int APS5_VABI __sanitizer_dump_coverage() {
@@ -1086,44 +1577,50 @@ int APS5_VABI __sanitizer_free_hook() {
     return 0;
 }
 
-int APS5_VABI __sanitizer_get_allocated_begin() {
-    NotImplemented_nid_no_patch(__func__);
+const void* APS5_VABI __sanitizer_get_allocated_begin(const void* ptr) {
+    return GetState().GetAllocatedBegin(ptr);
+}
+
+std::size_t APS5_VABI __sanitizer_get_allocated_size(const void* ptr) {
+    return GetState().GetAllocatedSize(ptr);
+}
+
+std::size_t APS5_VABI __sanitizer_get_allocated_size_fast(const void* ptr) {
+    return GetState().GetAllocatedSize(ptr);
+}
+
+std::size_t APS5_VABI __sanitizer_get_current_allocated_bytes() {
+    return GetState().GetCurrentAllocatedBytes();
+}
+
+std::size_t APS5_VABI __sanitizer_get_estimated_allocated_size(std::size_t size) {
+    if (size == 0) return 16;
+    constexpr std::size_t alignment = 16;
+    if (size > std::numeric_limits<std::size_t>::max() - (alignment - 1)) {
+        return size;
+    }
+    return (size + (alignment - 1)) & ~(alignment - 1);
+}
+
+std::size_t APS5_VABI __sanitizer_get_free_bytes() {
+    MallocManagedSize stats{};
+    if (TryQueryHeapStats(stats) && stats.currentSystemSize > stats.currentInuseSize) {
+        return stats.currentSystemSize - stats.currentInuseSize;
+    }
     return 0;
 }
 
-int APS5_VABI __sanitizer_get_allocated_size() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI __sanitizer_get_heap_size() {
+    const std::size_t currentAllocated = GetState().GetCurrentAllocatedBytes();
+    MallocManagedSize stats{};
+    if (TryQueryHeapStats(stats) && stats.currentSystemSize >= currentAllocated) {
+        return stats.currentSystemSize;
+    }
+    return currentAllocated;
 }
 
-int APS5_VABI __sanitizer_get_allocated_size_fast() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __sanitizer_get_current_allocated_bytes() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __sanitizer_get_estimated_allocated_size() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __sanitizer_get_free_bytes() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __sanitizer_get_heap_size() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __sanitizer_get_ownership() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __sanitizer_get_ownership(const void* ptr) {
+    return GetState().HasOwnership(ptr) ? 1 : 0;
 }
 
 int APS5_VABI __sanitizer_get_report_path() {
@@ -1196,44 +1693,36 @@ int APS5_VABI __sanitizer_symbolize_pc() {
     return 0;
 }
 
-int APS5_VABI __sanitizer_unaligned_load16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uint16_t APS5_VABI __sanitizer_unaligned_load16(const void* ptr) {
+    return UnalignedLoad<std::uint16_t>(ptr, __func__);
 }
 
-int APS5_VABI __sanitizer_unaligned_load32() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uint32_t APS5_VABI __sanitizer_unaligned_load32(const void* ptr) {
+    return UnalignedLoad<std::uint32_t>(ptr, __func__);
 }
 
-int APS5_VABI __sanitizer_unaligned_load64() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uint64_t APS5_VABI __sanitizer_unaligned_load64(const void* ptr) {
+    return UnalignedLoad<std::uint64_t>(ptr, __func__);
 }
 
-int APS5_VABI __sanitizer_unaligned_store16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_unaligned_store16(void* ptr, std::uint16_t value) {
+    UnalignedStore<std::uint16_t>(ptr, value, __func__);
 }
 
-int APS5_VABI __sanitizer_unaligned_store32() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_unaligned_store32(void* ptr, std::uint32_t value) {
+    UnalignedStore<std::uint32_t>(ptr, value, __func__);
 }
 
-int APS5_VABI __sanitizer_unaligned_store64() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __sanitizer_unaligned_store64(void* ptr, std::uint64_t value) {
+    UnalignedStore<std::uint64_t>(ptr, value, __func__);
 }
 
-int APS5_VABI __sanitizer_verify_contiguous_container() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __sanitizer_verify_contiguous_container(const void* beg, const void* mid, const void* end) {
+    return __sanitizer_contiguous_container_find_bad_address(beg, mid, end) == nullptr ? 1 : 0;
 }
 
-int APS5_VABI __sanitizer_verify_double_ended_contiguous_container() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __sanitizer_verify_double_ended_contiguous_container(const void* storageBeg, const void* containerBeg, const void* containerEnd, const void* storageEnd) {
+    return __sanitizer_double_ended_contiguous_container_find_bad_address(storageBeg, containerBeg, containerEnd, storageEnd) == nullptr ? 1 : 0;
 }
 
 int APS5_VABI __ubsan_current_error_report() {
