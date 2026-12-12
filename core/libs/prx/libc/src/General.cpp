@@ -667,12 +667,6 @@ std::vector<std::filesystem::path> AllAllowedRootsLocked(const std::filesystem::
     return roots;
 }
 
-std::vector<std::filesystem::path> AllAllowedRoots(const std::filesystem::path& normalizedSandboxRoot) {
-    auto& aliases = Aliases();
-    std::lock_guard lock(aliases.mutex);
-    return AllAllowedRootsLocked(normalizedSandboxRoot, aliases);
-}
-
 std::optional<std::filesystem::path> ResolveAlias(const std::filesystem::path& normalizedSandboxRoot, const std::string& guestPath, ModuleLookup module, bool followFinal = true) {
     const auto relative = TrimSlashes(guestPath.c_str());
     auto& aliases = Aliases();
@@ -716,8 +710,22 @@ WorkingDirectory& Directories() {
     static auto* state = new WorkingDirectory;
     return *state;
 }
-std::vector<std::filesystem::path> AllowedRootsForHostPath(const std::filesystem::path&) {
-    return AllAllowedRoots(Directories().normalizedRoot);
+std::vector<std::filesystem::path> AllowedRootsForHostPath(const std::filesystem::path& base) {
+    std::vector<std::filesystem::path> roots;
+    const auto normalizedBase = NormalizeRoot(base);
+    const auto& sandboxRoot = Directories().normalizedRoot;
+    if (IsWithinNormalizedRoot(normalizedBase, sandboxRoot)) {
+        roots.push_back(sandboxRoot);
+    }
+    auto& aliases = Aliases();
+    std::lock_guard lock(aliases.mutex);
+    for (const auto& [prefix, host] : aliases.entries) {
+        const auto normalizedAlias = NormalizeRoot(host);
+        if (IsWithinNormalizedRoot(normalizedBase, normalizedAlias)) {
+            roots.push_back(normalizedAlias);
+        }
+    }
+    return roots;
 }
 std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state, const std::vector<std::string>& names, bool followFinal = true) {
     const auto relative = TrimSlashes(JoinNames(names).c_str());
@@ -730,7 +738,7 @@ std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state,
         }
     }
     if (provide == nullptr) return std::nullopt;
-    const auto supplied = ResolveHostPath(state.root, names, AllAllowedRoots(state.normalizedRoot), ModuleLookup::None, followFinal).make_preferred();
+    const auto supplied = ResolveHostPath(state.root, names, {state.normalizedRoot}, ModuleLookup::None, followFinal).make_preferred();
     std::error_code error;
     if (!followFinal) {
 #ifdef _WIN32
@@ -767,7 +775,7 @@ std::filesystem::path ShortHostPath(const WorkingDirectory& state, const std::fi
 std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::string>& names, ModuleLookup module = ModuleLookup::None, bool followFinal = true) {
     if (auto aliased = ResolveAlias(state.normalizedRoot, JoinNames(names), module, followFinal)) return *aliased;
     if (auto provided = ProvidedPath(state, names, followFinal)) return *provided;
-    const auto allowedRoots = AllAllowedRoots(state.normalizedRoot);
+    const std::vector<std::filesystem::path> allowedRoots{state.normalizedRoot};
     if (!FitsHostPath(Child(state.root, JoinNames(names)))) return ResolveHostPath({}, names, allowedRoots, module, followFinal);
     return ResolveHostPath(state.root, names, allowedRoots, module, followFinal).make_preferred();
 }

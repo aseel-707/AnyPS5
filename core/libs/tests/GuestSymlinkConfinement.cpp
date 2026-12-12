@@ -211,8 +211,40 @@ int main() {
     const auto aliasRoot2 = work / "alias_root2";
     std::filesystem::create_directories(aliasRoot2);
     AddPathAlias_nid_no_patch("/savedata1", aliasRoot2.string().c_str());
-    Require(CreateHostDirectorySymlink(std::filesystem::canonical(aliasRoot), aliasRoot2 / "to_savedata0"));
+    const auto canonicalAliasRoot = std::filesystem::canonical(aliasRoot);
+    Require(CreateHostDirectorySymlink(canonicalAliasRoot, aliasRoot2 / "to_savedata0"));
     Require(ResolvePathError_nid_no_patch("/savedata1/to_savedata0/inside.txt", resolved, false, true) == 0);
+
+    const int alias2Fd = sceKernelOpen("/savedata1", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(alias2Fd >= 0);
+    Require(openat_nid_postfix(alias2Fd, "to_savedata0/inside.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    Require(openat_nid_postfix(alias2Fd, "to_savedata0/canary_cross_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
+    Require(!std::filesystem::exists(aliasRoot / "canary_cross_alias.txt"));
+    Require(ResolvePathInDirectoryError_nid_no_patch(aliasRoot2.string().c_str(), "to_savedata0/inside.txt", resolved, false, true) == 13);
+
+    Require(rename_nid_postfix("/savedata1/to_savedata0", "/savedata1/to_savedata0_moved") == -1 && Error() == 13);
+    Require(renameat_nid_postfix(alias2Fd, "to_savedata0", alias2Fd, "to_savedata0_moved") == -1 && Error() == 13);
+    Require(IsHostSymlink(aliasRoot2 / "to_savedata0"));
+    Require(!HostEntryExists(aliasRoot2 / "to_savedata0_moved"));
+
+    std::filesystem::create_directories(aliasRoot2 / "tree");
+    Require(CreateHostDirectorySymlink(canonicalAliasRoot, aliasRoot2 / "tree" / "to_savedata0"));
+    Require(rename_nid_postfix("/savedata1/tree", "/savedata1/tree_moved") == -1 && Error() == 13);
+    Require(renameat_nid_postfix(alias2Fd, "tree", alias2Fd, "tree_moved") == -1 && Error() == 13);
+    Require(std::filesystem::is_directory(aliasRoot2 / "tree"));
+    Require(!std::filesystem::exists(aliasRoot2 / "tree_moved"));
+    RemoveSymlink(aliasRoot2 / "tree" / "to_savedata0");
+    std::filesystem::remove(aliasRoot2 / "tree");
+    Require(sceKernelClose(alias2Fd) == 0);
+
+    Require(CreateHostDirectorySymlink(canonicalAliasRoot, sandbox / "to_savedata0"));
+    Require(openat_nid_postfix(rootFd, "to_savedata0/canary_sandbox_to_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
+    Require(!std::filesystem::exists(aliasRoot / "canary_sandbox_to_alias.txt"));
+    Require(ResolvePathInDirectoryError_nid_no_patch(sandbox.string().c_str(), "to_savedata0/inside.txt", resolved, false, true) == 13);
+    Require(rename_nid_postfix("/to_savedata0", "/to_savedata0_moved") == -1 && Error() == 13);
+    Require(!HostEntryExists(sandbox / "to_savedata0_moved"));
+    RemoveSymlink(sandbox / "to_savedata0");
+
     Require(CreateHostDirectorySymlink(work, aliasRoot2 / "to_outside"));
     Require(ResolvePathError_nid_no_patch("/savedata1/to_outside", resolved, false, true) == 13);
     RemoveSymlink(aliasRoot2 / "to_outside");
