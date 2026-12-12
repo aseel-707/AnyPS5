@@ -8,6 +8,7 @@
 #include "prx/libSceJsc/include/CallFrameExports.hpp"
 #include "prx/libSceJsc/include/HandleSetExports.hpp"
 #include "prx/libSceJsc/include/InspectorAccessorsExports.hpp"
+#include "prx/libSceJsc/include/InspectorDOMStorageBackendDispatcherExports.hpp"
 #include "prx/libSceJsc/include/JsCellCallDataExports.hpp"
 #include "prx/libSceJsc/include/JsCellDestroyExports.hpp"
 #include "prx/libSceJsc/include/InspectorEnumParsingExports.hpp"
