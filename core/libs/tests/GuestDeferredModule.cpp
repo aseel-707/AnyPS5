@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include "GuestDeferredModule.hpp"
 #include "tests/CommandLineArgument.hpp"
@@ -84,7 +85,8 @@ static void APS5_VABI NestedLoad(const char* path) {
 int main(int argc, char** argv) {
     Require(argc == 3 || (argc == 4 && (std::string(argv[2]).starts_with("dependency") || std::string(argv[2]) == "sweep" || std::string(argv[2]) == "sweep-no-arguments")) || (argc == 5 && std::string(argv[2]) == "sweep-failed"), "fixture and mode required");
     const auto file = std::filesystem::absolute(ArgumentPath(argv, 1));
-    const auto path = file.string();
+    AddPathAlias_nid_no_patch("/deferred-module", file.parent_path().string().c_str());
+    const auto path = "/deferred-module/" + file.filename().string();
     const std::string mode = argv[2];
     if (mode == "reload") {
         HMODULE firstBase = nullptr;
@@ -155,7 +157,9 @@ int main(int argc, char** argv) {
         Close(id);
     } else if (mode == "dependency" || mode == "dependency-nested" || mode == "sweep" || mode == "sweep-failed") {
         const auto provider = std::filesystem::absolute(ArgumentPath(argv, 3));
-        const auto providerPath = provider.string();
+        const auto providerHostPath = provider.string();
+        AddPathAlias_nid_no_patch("/deferred-provider", provider.parent_path().string().c_str());
+        const auto providerGuestPath = "/deferred-provider/" + provider.filename().string();
         HMODULE mapped = LoadLibraryW(provider.c_str());
         if (mode == "sweep-failed") {
             const auto failed = std::filesystem::absolute(ArgumentPath(argv, 4));
@@ -166,18 +170,19 @@ int main(int argc, char** argv) {
         GuestDeferredModuleArgs args;
         args.Mode = mode == "dependency-nested" ? 4 : 3;
         args.Reenter = mode == "dependency-nested" ? NestedLoad : ProviderStartedFirst;
-        args.Path = providerPath.c_str();
+        args.Path = mode == "dependency-nested" ? providerGuestPath.c_str() : providerHostPath.c_str();
         const int dependent = Open(path, &args);
         Counts(dependent, 1, 1);
         Require(NativeCounter(mapped, "DeferredStarts_nid_no_patch") == 1 && NativeCounter(mapped, "DeferredConstructors_nid_no_patch") == 1, "the dependency started once");
         Require(NativeCounter(mapped, "DeferredLastArgumentBytes_nid_no_patch") == static_cast<int>(sizeof(args)), "the dependency received the title's start arguments");
         const auto native = Native(dependent);
         Require(NativeCounter(native, "DeferredLastArgumentBytes_nid_no_patch") == static_cast<int>(sizeof(args)), "the module received its start arguments after its dependency");
-        const int again = Open(providerPath, nullptr, false);
+        const int again = Open(providerGuestPath, nullptr, false);
         Counts(again, 1, 1);
         MetadataProtected(again);
         Close(again);
         Close(dependent);
+        RemovePathAlias_nid_no_patch("/deferred-provider");
         Require(FreeLibrary(mapped), "release the provider");
     } else if (mode == "sweep-no-arguments") {
         const auto provider = std::filesystem::absolute(ArgumentPath(argv, 3));
@@ -195,4 +200,5 @@ int main(int argc, char** argv) {
         Close(first);
         Require(FreeLibrary(mapped), "release the provider");
     } else Require(false, "unknown fixture mode");
+    RemovePathAlias_nid_no_patch("/deferred-module");
 }
