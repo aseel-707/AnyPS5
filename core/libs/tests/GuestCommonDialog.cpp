@@ -3,6 +3,7 @@
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
 #include "prx/libSceCommonDialog/include/DialogUse.hpp"
 #include "prx/libSceCommonDialog/include/Exports.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <cerrno>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -48,6 +50,18 @@ bool ThrowsRuntimeError(Fn&& fn) {
         return false;
     } catch (const std::runtime_error&) {
         return true;
+    }
+}
+
+template <typename Fn>
+bool ThrowsGuestFault(Fn&& fn) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    try {
+        fn();
+        return false;
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find(" called with an input the console module faults on") != std::string_view::npos &&
+            NotImplementedCalls_nid_no_patch() == before;
     }
 }
 
@@ -212,8 +226,13 @@ int main() {
     Require(ThrowsInvalidArgument([] { _ZN3sce16CommonDialogUtil6ClientD2Ev(nullptr); }) && errno == 71);
     errno = 71;
     Require(ThrowsInvalidArgument([] { _ZN3sce16CommonDialogUtil6ClientD2Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }) && errno == 71);
-    Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }));
+    errno = 71;
+    Require(ThrowsGuestFault([&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }) && errno == 71);
+    errno = 71;
+    Require(ThrowsGuestFault([] { _ZN3sce16CommonDialogUtil6ClientD0Ev(nullptr); }) && errno == 71);
     client[1] = 1;
+    errno = 71;
+    Require(ThrowsGuestFault([&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }) && errno == 71);
     Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD1Ev(client.data()); }));
     Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD2Ev(client.data()); }));
     client[1] = 0;
