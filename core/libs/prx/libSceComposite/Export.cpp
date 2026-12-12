@@ -1,16 +1,113 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceComposite/include/InventoryExports.hpp"
 #include "prx/libSceComposite/include/Api.hpp"
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <mutex>
+#include <new>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
 namespace {
 
+constexpr int CompositorOk = 0;
+constexpr int CompositorErrorInvalidArgument = static_cast<int>(0x80d40001);
+constexpr int CompositorErrorInvalidState = static_cast<int>(0x80d40002);
+constexpr int CompositorErrorOutOfMemory = static_cast<int>(0x80d40003);
+constexpr int CompositorErrorNotSupported = static_cast<int>(0x80d40006);
+
+constexpr std::size_t CompositorDummySize = 0x400;
+constexpr std::size_t CompositorMaxAllocationSize = 256u * 1024u * 1024u;
+constexpr std::uint32_t CompositorCommandBufferCapacity = 256;
+constexpr std::uint32_t CompositorMaxWidth = 7680;
+constexpr std::uint32_t CompositorMaxHeight = 4320;
+constexpr std::uint32_t CompositorDefaultWidth = 1920;
+constexpr std::uint32_t CompositorDefaultHeight = 1080;
+constexpr std::uint32_t CompositorCanvasSlotCount = 16;
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct CompositorState {
+    bool initialized = false;
+    std::uint32_t processOrder = 0;
+    void* systemAddress = nullptr;
+    std::size_t systemSize = 0;
+    void* videoAddress = nullptr;
+    std::size_t videoSize = 0;
+    std::int64_t dmemOffset = 0;
+    std::vector<std::uint8_t> dummyBuffer;
+    std::vector<std::uint8_t> memoryPool;
+    std::vector<std::uint8_t> memoryPoolCommitted;
+    std::vector<std::uint8_t> permanentMemory;
+    std::vector<std::uint8_t> secondaryMemory;
+    bool commandBufferLocked = false;
+    std::uint32_t commandBufferUsed = 0;
+    std::uint32_t commandBufferReserved = 0;
+    std::uint32_t commandBufferPendingLock = 0;
+    std::uint64_t flushCount = 0;
+    std::uint32_t lastRepeatCount = 0;
+    bool gpuWorking = false;
+    std::uint32_t renderTargetWidth = CompositorDefaultWidth;
+    std::uint32_t renderTargetHeight = CompositorDefaultHeight;
+    std::array<std::uint32_t, CompositorCanvasSlotCount> canvasHandles{};
+};
+
 std::mutex g_indexMutex;
 std::uint32_t g_indexBits = 0;
+std::mutex g_stateMutex;
+CompositorState g_state;
+
+std::uint32_t BuildCanvasHandle(std::uint32_t pid, std::uint32_t canvasId) {
+    if (canvasId > 0xffu) return 0;
+    const std::uint32_t tag = (pid & 0x7fu) + 1u;
+    return (canvasId & 0xffu) | (tag << 8) | ((pid & 0xffffu) << 16);
+}
+
+int InitializeCompositor(void* systemMem, std::size_t systemMemSize, void* videoMem, std::size_t videoMemSize, std::uint32_t processOrder) {
+    if ((systemMem == nullptr) != (systemMemSize == 0)) return CompositorErrorInvalidArgument;
+    if ((videoMem == nullptr) != (videoMemSize == 0)) return CompositorErrorInvalidArgument;
+
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (g_state.initialized) return CompositorErrorInvalidState;
+
+    try {
+        g_state.dummyBuffer.assign(CompositorDummySize, 0);
+    } catch (const std::bad_alloc&) {
+        return CompositorErrorOutOfMemory;
+    }
+
+    g_state.initialized = true;
+    g_state.processOrder = processOrder;
+    g_state.systemAddress = systemMem;
+    g_state.systemSize = systemMemSize;
+    g_state.videoAddress = videoMem;
+    g_state.videoSize = videoMemSize;
+    g_state.dmemOffset = videoMem != nullptr ? static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(videoMem)) : 0;
+    g_state.memoryPool.clear();
+    g_state.memoryPoolCommitted.clear();
+    g_state.permanentMemory.clear();
+    g_state.secondaryMemory.clear();
+    g_state.commandBufferLocked = false;
+    g_state.commandBufferUsed = 0;
+    g_state.commandBufferReserved = 0;
+    g_state.commandBufferPendingLock = 0;
+    g_state.flushCount = 0;
+    g_state.lastRepeatCount = 0;
+    g_state.gpuWorking = false;
+    g_state.renderTargetWidth = CompositorDefaultWidth;
+    g_state.renderTargetHeight = CompositorDefaultHeight;
+    for (std::uint32_t i = 0; i < CompositorCanvasSlotCount; ++i) {
+        g_state.canvasHandles[i] = BuildCanvasHandle(1, i);
+    }
+    return CompositorOk;
+}
 
 }
 
@@ -29,8 +126,9 @@ int APS5_VABI sceCompositorAllocateIndex() {
 }
 
 int APS5_VABI sceCompositorCheckCrash() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return CompositorErrorInvalidState;
+    return CompositorOk;
 }
 
 int APS5_VABI sceCompositorCommandGpuPerfBegin() {
@@ -44,21 +142,34 @@ int APS5_VABI sceCompositorCommandGpuPerfEnd() {
 }
 
 int APS5_VABI sceCompositorCreateIndirectRenderTarget() {
-    return static_cast<int>(0x80d40006);
+    return CompositorErrorNotSupported;
 }
 
 int APS5_VABI sceCompositorDeleteIndirectRenderTarget() {
-    return static_cast<int>(0x80d40006);
+    return CompositorErrorNotSupported;
 }
 
 int APS5_VABI sceCompositorFlush() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || g_state.commandBufferLocked) return CompositorErrorInvalidState;
+    g_state.commandBufferUsed = 0;
+    g_state.commandBufferReserved = 0;
+    ++g_state.flushCount;
+    g_state.lastRepeatCount = 1;
+    g_state.gpuWorking = true;
+    return CompositorOk;
 }
 
-int APS5_VABI sceCompositorFlushWithRepeat() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceCompositorFlushWithRepeat(std::uint32_t repeatCount) {
+    if (repeatCount == 0) return CompositorErrorInvalidArgument;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || g_state.commandBufferLocked) return CompositorErrorInvalidState;
+    g_state.commandBufferUsed = 0;
+    g_state.commandBufferReserved = 0;
+    ++g_state.flushCount;
+    g_state.lastRepeatCount = repeatCount;
+    g_state.gpuWorking = true;
+    return CompositorOk;
 }
 
 int APS5_VABI sceCompositorGetAnotherProcessSystemAddress() {
@@ -81,9 +192,10 @@ int APS5_VABI sceCompositorGetAnotherProcessVideoSize() {
     return 0;
 }
 
-int APS5_VABI sceCompositorGetCanvasHandle() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uint32_t APS5_VABI sceCompositorGetCanvasHandle(std::uint32_t index) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || index >= CompositorCanvasSlotCount) return 0;
+    return g_state.canvasHandles[index];
 }
 
 int APS5_VABI sceCompositorGetClientList() {
@@ -91,48 +203,70 @@ int APS5_VABI sceCompositorGetClientList() {
     return 0;
 }
 
-int APS5_VABI sceCompositorGetDmemOffset() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::int64_t APS5_VABI sceCompositorGetDmemOffset() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return 0;
+    return g_state.dmemOffset;
 }
 
-int APS5_VABI sceCompositorGetDummyAddress() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI sceCompositorGetDummyAddress() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || g_state.dummyBuffer.empty()) return nullptr;
+    return g_state.dummyBuffer.data();
 }
 
 int APS5_VABI sceCompositorGetDummySize() {
-    return 0x400;
+    return static_cast<int>(CompositorDummySize);
 }
 
-int APS5_VABI sceCompositorGetRemainedCommandNum() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uint32_t APS5_VABI sceCompositorGetRemainedCommandNum() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return 0;
+    const std::uint32_t occupied = g_state.commandBufferUsed + g_state.commandBufferPendingLock;
+    return occupied >= CompositorCommandBufferCapacity ? 0 : CompositorCommandBufferCapacity - occupied;
 }
 
-int APS5_VABI sceCompositorGetRenderTargetResolution() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceCompositorGetRenderTargetResolution(std::uint32_t* width, std::uint32_t* height) {
+    if (width == nullptr || height == nullptr) return CompositorErrorInvalidArgument;
+    std::uint32_t currentWidth = 0;
+    std::uint32_t currentHeight = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        if (!g_state.initialized) return CompositorErrorInvalidState;
+        currentWidth = g_state.renderTargetWidth;
+        currentHeight = g_state.renderTargetHeight;
+    }
+    ErrnoGuard errnoGuard;
+    if (!GuestWritable_nid_no_patch(width, sizeof(currentWidth)) || !GuestWritable_nid_no_patch(height, sizeof(currentHeight))) {
+        return CompositorErrorInvalidArgument;
+    }
+    if (!GuestCopyOut_nid_no_patch(width, &currentWidth, sizeof(currentWidth))) return CompositorErrorInvalidArgument;
+    if (!GuestCopyOut_nid_no_patch(height, &currentHeight, sizeof(currentHeight))) return CompositorErrorInvalidArgument;
+    return CompositorOk;
 }
 
-int APS5_VABI sceCompositorGetSystemAddress() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI sceCompositorGetSystemAddress() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return nullptr;
+    return g_state.systemAddress;
 }
 
-int APS5_VABI sceCompositorGetSystemSize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI sceCompositorGetSystemSize() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return 0;
+    return g_state.systemSize;
 }
 
-int APS5_VABI sceCompositorGetVideoAddress() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI sceCompositorGetVideoAddress() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return nullptr;
+    return g_state.videoAddress;
 }
 
-int APS5_VABI sceCompositorGetVideoSize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI sceCompositorGetVideoSize() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return 0;
+    return g_state.videoSize;
 }
 
 int APS5_VABI sceCompositorHandleProcessEvents() {
@@ -140,14 +274,12 @@ int APS5_VABI sceCompositorHandleProcessEvents() {
     return 0;
 }
 
-int APS5_VABI sceCompositorInit() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceCompositorInit(void* systemMem, std::size_t systemMemSize, void* videoMem, std::size_t videoMemSize) {
+    return InitializeCompositor(systemMem, systemMemSize, videoMem, videoMemSize, 0);
 }
 
-int APS5_VABI sceCompositorInitWithProcessOrder() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceCompositorInitWithProcessOrder(void* systemMem, std::size_t systemMemSize, void* videoMem, std::size_t videoMemSize, std::uint32_t processOrder) {
+    return InitializeCompositor(systemMem, systemMemSize, videoMem, videoMemSize, processOrder);
 }
 
 int APS5_VABI sceCompositorInsertThreadTraceMarker() {
@@ -161,18 +293,26 @@ int APS5_VABI sceCompositorIsDebugCaptureEnabled() {
 }
 
 int APS5_VABI sceCompositorIsReady4K() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return 0;
+    return (g_state.renderTargetWidth >= 3840 && g_state.renderTargetHeight >= 2160) ? 1 : 0;
 }
 
-int APS5_VABI sceCompositorLockCommandBuffer() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceCompositorLockCommandBuffer(std::uint32_t commandNum) {
+    if (commandNum == 0) return CompositorErrorInvalidArgument;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || g_state.commandBufferLocked) return CompositorErrorInvalidState;
+    const std::uint32_t occupied = g_state.commandBufferUsed + g_state.commandBufferPendingLock;
+    if (occupied >= CompositorCommandBufferCapacity || commandNum > CompositorCommandBufferCapacity - occupied) {
+        return CompositorErrorOutOfMemory;
+    }
+    g_state.commandBufferLocked = true;
+    g_state.commandBufferPendingLock = commandNum;
+    return CompositorOk;
 }
 
-int APS5_VABI sceCompositorMakeCanvasHandle() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uint32_t APS5_VABI sceCompositorMakeCanvasHandle(std::uint32_t pid, std::uint32_t canvasId) {
+    return BuildCanvasHandle(pid, canvasId);
 }
 
 int APS5_VABI sceCompositorMapAnotherProcess() {
@@ -180,9 +320,14 @@ int APS5_VABI sceCompositorMapAnotherProcess() {
     return 0;
 }
 
-int APS5_VABI sceCompositorMemoryPoolDecommit() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceCompositorMemoryPoolDecommit(std::size_t offset, std::size_t size) {
+    if (size == 0) return CompositorErrorInvalidArgument;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || g_state.memoryPool.empty()) return CompositorErrorInvalidState;
+    if (offset > g_state.memoryPool.size() || size > g_state.memoryPool.size() - offset) return CompositorErrorInvalidArgument;
+    std::fill_n(g_state.memoryPool.data() + offset, size, std::uint8_t{0});
+    std::fill_n(g_state.memoryPoolCommitted.data() + offset, size, std::uint8_t{0});
+    return CompositorOk;
 }
 
 int APS5_VABI sceCompositorPrivacyMaskPushArea() {
@@ -191,13 +336,22 @@ int APS5_VABI sceCompositorPrivacyMaskPushArea() {
 }
 
 int APS5_VABI sceCompositorQuit() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return CompositorErrorInvalidState;
+    g_state = CompositorState{};
+    return CompositorOk;
 }
 
 int APS5_VABI sceCompositorReleaseCommandBuffer() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || !g_state.commandBufferLocked) return CompositorErrorInvalidState;
+    if (g_state.commandBufferPendingLock > CompositorCommandBufferCapacity - g_state.commandBufferUsed) {
+        return CompositorErrorOutOfMemory;
+    }
+    g_state.commandBufferUsed += g_state.commandBufferPendingLock;
+    g_state.commandBufferPendingLock = 0;
+    g_state.commandBufferLocked = false;
+    return CompositorOk;
 }
 
 void APS5_VABI sceCompositorReleaseIndex(std::uint32_t index) {
@@ -211,9 +365,16 @@ int APS5_VABI sceCompositorReleaseLocalStall() {
     return 0;
 }
 
-int APS5_VABI sceCompositorReserveCommandBuffer() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceCompositorReserveCommandBuffer(std::uint32_t commandNum) {
+    if (commandNum == 0) return CompositorErrorInvalidArgument;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return CompositorErrorInvalidState;
+    const std::uint32_t occupied = g_state.commandBufferUsed + g_state.commandBufferPendingLock;
+    if (occupied >= CompositorCommandBufferCapacity || commandNum > CompositorCommandBufferCapacity - occupied) {
+        return CompositorErrorOutOfMemory;
+    }
+    g_state.commandBufferReserved = commandNum;
+    return CompositorOk;
 }
 
 int APS5_VABI sceCompositorResetZoomCommand() {
@@ -323,9 +484,19 @@ int APS5_VABI sceCompositorSetRepeatCommand() {
     return 0;
 }
 
-int APS5_VABI sceCompositorSetResolutionCommand() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceCompositorSetResolutionCommand(std::uint32_t width, std::uint32_t height) {
+    if (width == 0 || height == 0 || width > CompositorMaxWidth || height > CompositorMaxHeight) {
+        return CompositorErrorInvalidArgument;
+    }
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return CompositorErrorInvalidState;
+    if (g_state.commandBufferUsed + g_state.commandBufferPendingLock >= CompositorCommandBufferCapacity) {
+        return CompositorErrorOutOfMemory;
+    }
+    ++g_state.commandBufferUsed;
+    g_state.renderTargetWidth = width;
+    g_state.renderTargetHeight = height;
+    return CompositorOk;
 }
 
 int APS5_VABI sceCompositorSetScalingLayoutInfo() {
@@ -379,8 +550,10 @@ int APS5_VABI sceCompositorSystemConfig() {
 }
 
 int APS5_VABI sceCompositorWaitEndOfRendering() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return CompositorErrorInvalidState;
+    g_state.gpuWorking = false;
+    return CompositorOk;
 }
 
 int APS5_VABI sceCompositorWaitEvent() {
@@ -408,56 +581,109 @@ int APS5_VABI sceCompsoitorGetRenderingTime() {
     return 0;
 }
 
-int APS5_VABI sceCompositorGetMemoryPoolAddress() {
-    return 0;
+void* APS5_VABI sceCompositorGetMemoryPoolAddress() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || g_state.memoryPool.empty()) return nullptr;
+    return g_state.memoryPool.data();
 }
 
-int APS5_VABI sceCompositorGetMemoryPoolSize() {
-    return 0;
+std::size_t APS5_VABI sceCompositorGetMemoryPoolSize() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return 0;
+    return g_state.memoryPool.size();
 }
 
 int APS5_VABI sceCompositorGetNullCanvasHandle() {
     return 0;
 }
 
-int APS5_VABI sceCompositorGetSecondaryMemoryAddress() {
-    return 0;
+void* APS5_VABI sceCompositorGetSecondaryMemoryAddress() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || g_state.secondaryMemory.empty()) return nullptr;
+    return g_state.secondaryMemory.data();
 }
 
-int APS5_VABI sceCompositorGetSecondaryMemorySize() {
-    return 0;
+std::size_t APS5_VABI sceCompositorGetSecondaryMemorySize() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return 0;
+    return g_state.secondaryMemory.size();
 }
 
 int APS5_VABI sceCompositorGetTFRing() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceCompositorGetVirtualCanvasHandle() {
-    NotImplemented_nid_no_patch(__func__);
+std::uint32_t APS5_VABI sceCompositorGetVirtualCanvasHandle(std::uint32_t index) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || index > 0xffu) return 0;
+    return 0xff00u | (index & 0xffu);
 }
 
 bool APS5_VABI sceCompositorIsVirtualCanvasHandle(std::uint32_t handle) {
     return (handle & 0xff00) == 0xff00;
 }
 
-int APS5_VABI sceCompositorMemoryPoolCommit() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceCompositorMemoryPoolCommit(std::size_t offset, std::size_t size) {
+    if (size == 0) return CompositorErrorInvalidArgument;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || g_state.memoryPool.empty()) return CompositorErrorInvalidState;
+    if (offset > g_state.memoryPool.size() || size > g_state.memoryPool.size() - offset) return CompositorErrorInvalidArgument;
+    std::fill_n(g_state.memoryPoolCommitted.data() + offset, size, std::uint8_t{1});
+    return CompositorOk;
 }
 
-int APS5_VABI sceCompositorMemoryPoolCreate() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceCompositorMemoryPoolCreate(std::size_t size) {
+    if (size == 0) return CompositorErrorInvalidArgument;
+    if (size > CompositorMaxAllocationSize) return CompositorErrorOutOfMemory;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || !g_state.memoryPool.empty()) return CompositorErrorInvalidState;
+    try {
+        std::vector<std::uint8_t> pool(size, 0);
+        std::vector<std::uint8_t> committed(size, 0);
+        g_state.memoryPool = std::move(pool);
+        g_state.memoryPoolCommitted = std::move(committed);
+    } catch (const std::bad_alloc&) {
+        return CompositorErrorOutOfMemory;
+    }
+    return CompositorOk;
 }
 
-int APS5_VABI sceCompositorPermanentMemoryCreate() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceCompositorPermanentMemoryCreate(std::size_t size) {
+    if (size == 0) return CompositorErrorInvalidArgument;
+    if (size > CompositorMaxAllocationSize) return CompositorErrorOutOfMemory;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || !g_state.permanentMemory.empty()) return CompositorErrorInvalidState;
+    try {
+        std::vector<std::uint8_t> permanent(size, 0);
+        g_state.permanentMemory = std::move(permanent);
+    } catch (const std::bad_alloc&) {
+        return CompositorErrorOutOfMemory;
+    }
+    return CompositorOk;
 }
 
-int APS5_VABI sceCompositorSecondaryMemoryCreate() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceCompositorSecondaryMemoryCreate(std::size_t size) {
+    if (size == 0) return CompositorErrorInvalidArgument;
+    if (size > CompositorMaxAllocationSize) return CompositorErrorOutOfMemory;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || !g_state.secondaryMemory.empty()) return CompositorErrorInvalidState;
+    try {
+        std::vector<std::uint8_t> secondary(size, 0);
+        g_state.secondaryMemory = std::move(secondary);
+    } catch (const std::bad_alloc&) {
+        return CompositorErrorOutOfMemory;
+    }
+    return CompositorOk;
 }
 
-int APS5_VABI sceCompositorSetCanvasIdToCanvasHandle() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceCompositorSetCanvasIdToCanvasHandle(std::uint32_t* handle, std::uint32_t canvasId) {
+    if (handle == nullptr || canvasId > 0xffu) return CompositorErrorInvalidArgument;
+    ErrnoGuard errnoGuard;
+    std::uint32_t value = 0;
+    if (!GuestCopyIn_nid_no_patch(&value, handle, sizeof(value))) return CompositorErrorInvalidArgument;
+    value = (value & ~0xffu) | (canvasId & 0xffu);
+    if (!GuestCopyOut_nid_no_patch(handle, &value, sizeof(value))) return CompositorErrorInvalidArgument;
+    return CompositorOk;
 }
 
 int APS5_VABI sceCompositorSetFlipCommand3() {
@@ -472,8 +698,14 @@ int APS5_VABI sceCompositorSetMainPortPixelFormat() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceCompositorSetMetaIdToCanvasHandle() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceCompositorSetMetaIdToCanvasHandle(std::uint32_t* handle, std::uint32_t metaId) {
+    if (handle == nullptr || metaId > 0xffffu) return CompositorErrorInvalidArgument;
+    ErrnoGuard errnoGuard;
+    std::uint32_t value = 0;
+    if (!GuestCopyIn_nid_no_patch(&value, handle, sizeof(value))) return CompositorErrorInvalidArgument;
+    value = (value & 0xffffu) | ((metaId & 0xffffu) << 16);
+    if (!GuestCopyOut_nid_no_patch(handle, &value, sizeof(value))) return CompositorErrorInvalidArgument;
+    return CompositorOk;
 }
 
 int APS5_VABI sceCompositorSetNativeVrVideoOutMode() {
@@ -497,7 +729,10 @@ int APS5_VABI sceCompositorStopSeeThroughBuffer() {
 }
 
 int APS5_VABI sceCompositorWaitEndOfRenderingIfGpuWorking() {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized) return CompositorErrorInvalidState;
+    g_state.gpuWorking = false;
+    return CompositorOk;
 }
 
 }
@@ -505,7 +740,10 @@ int APS5_VABI sceCompositorWaitEndOfRenderingIfGpuWorking() {
 extern "C" {
 
 int APS5_VABI sceCompositorSecondaryMemoryRelease() {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_state.initialized || g_state.secondaryMemory.empty()) return CompositorErrorInvalidState;
+    std::vector<std::uint8_t>{}.swap(g_state.secondaryMemory);
+    return CompositorOk;
 }
 
 int APS5_VABI libSceCompositeUnknown__plus_A5zYfomrKo_nid_no_patch() {
