@@ -78,6 +78,26 @@ std::int64_t APS5_VABI sceCustomMusicFileRead(int d, void* buf, std::size_t nbyt
     return sceKernelRead(d, buf, nbytes);
 }
 
+int APS5_VABI sceCustomMusicKernelClockGetres(KernelClockid clockId, KernelTimespec* tp) {
+    return sceKernelClockGetres(clockId, tp);
+}
+
+int APS5_VABI sceCustomMusicKernelClockGettime(KernelClockid clockId, KernelTimespec* tp) {
+    return sceKernelClockGettime(clockId, tp);
+}
+
+std::uint64_t APS5_VABI sceCustomMusicKernelGetProcessTime() {
+    return sceKernelGetProcessTime();
+}
+
+std::uint64_t APS5_VABI sceCustomMusicKernelGetProcessTimeCounter() {
+    return sceKernelGetProcessTimeCounter();
+}
+
+std::uint64_t APS5_VABI sceCustomMusicKernelGetProcessTimeCounterFrequency() {
+    return sceKernelGetProcessTimeCounterFrequency();
+}
+
 int APS5_VABI sceCustomMusicKernelGettimeofday(KernelTimeval* tp) {
     return sceKernelGettimeofday(tp);
 }
@@ -96,6 +116,10 @@ int APS5_VABI sceCustomMusicNetBind(int s, const void* addr, uint32_t addrlen) {
 
 int APS5_VABI sceCustomMusicNetConnect(int s, const void* addr, uint32_t addrlen) {
     return sceNetConnect(s, addr, addrlen);
+}
+
+int APS5_VABI sceCustomMusicNetCtlGetInfo(int code, NetCtlInfo* info) {
+    return sceNetCtlGetInfo(code, info);
 }
 
 int APS5_VABI sceCustomMusicNetCtlInit() {
@@ -130,6 +154,14 @@ int* APS5_VABI sceCustomMusicNetErrnoLoc() {
     return sceNetErrnoLoc();
 }
 
+int APS5_VABI sceCustomMusicNetGetpeername(int s, void* addr, uint32_t* addrlen) {
+    return sceNetGetpeername(s, addr, addrlen);
+}
+
+int APS5_VABI sceCustomMusicNetGetsockname(int s, void* addr, uint32_t* addrlen) {
+    return sceNetGetsockname(s, addr, addrlen);
+}
+
 int APS5_VABI sceCustomMusicNetInetPton(int af, const char* src, void* dst) {
     return sceNetInetPton(af, src, dst);
 }
@@ -162,6 +194,26 @@ int APS5_VABI sceCustomMusicNetResolverDestroy(int rid) {
     return sceNetResolverDestroy(rid);
 }
 
+int APS5_VABI sceCustomMusicNetResolverGetError(int rid, int* status) {
+    return sceNetResolverGetError(rid, status);
+}
+
+int APS5_VABI sceCustomMusicNetResolverStartAton(int rid, const void* addr, char* hostname, int len, int timeout, int retry, int flags) {
+    return sceNetResolverStartAton(rid, addr, hostname, len, timeout, retry, flags);
+}
+
+int APS5_VABI sceCustomMusicNetResolverStartAton6(int rid, const void* addr, char* hostname, int len, int timeout, int retry, int flags) {
+    return sceNetResolverStartAton6(rid, addr, hostname, len, timeout, retry, flags);
+}
+
+int APS5_VABI sceCustomMusicNetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
+    return sceNetResolverStartNtoa(rid, hostname, addr, timeout, retry, flags);
+}
+
+int APS5_VABI sceCustomMusicNetResolverStartNtoa6(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
+    return sceNetResolverStartNtoa6(rid, hostname, addr, timeout, retry, flags);
+}
+
 std::int64_t APS5_VABI sceCustomMusicNetSend(int s, const void* buf, size_t len, int flags) {
     return sceNetSend(s, buf, len, flags);
 }
@@ -186,6 +238,22 @@ int APS5_VABI sceCustomMusicPthreadAttrInit(PthreadAttr* attr) {
     return scePthreadAttrInit(attr);
 }
 
+int APS5_VABI sceCustomMusicPthreadAttrSetinheritsched(PthreadAttr* attr, int inheritSched) {
+    return scePthreadAttrSetinheritsched(attr, inheritSched);
+}
+
+int APS5_VABI sceCustomMusicPthreadAttrSetschedparam(PthreadAttr* attr, const KernelSchedParam* param) {
+    return scePthreadAttrSetschedparam(attr, param);
+}
+
+int APS5_VABI sceCustomMusicPthreadAttrSetschedpolicy(PthreadAttr* attr, int policy) {
+    return scePthreadAttrSetschedpolicy(attr, policy);
+}
+
+int APS5_VABI sceCustomMusicPthreadAttrSetstacksize(PthreadAttr* attr, std::size_t stacksize) {
+    return scePthreadAttrSetstacksize(attr, stacksize);
+}
+
 int APS5_VABI sceCustomMusicPthreadCondDestroy(PthreadCond* cond) {
     return scePthreadCondDestroy(cond);
 }
@@ -194,8 +262,20 @@ int APS5_VABI sceCustomMusicPthreadCondInit(PthreadCond* cond, const PthreadCond
     return scePthreadCondInit(cond, attr, name);
 }
 
+int APS5_VABI sceCustomMusicPthreadCondSignal(PthreadCond* cond) {
+    return scePthreadCondSignal(cond);
+}
+
 int APS5_VABI sceCustomMusicPthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
     return scePthreadCondWait(cond, mutex);
+}
+
+int APS5_VABI sceCustomMusicPthreadCondattrDestroy(PthreadCondattr* attr) {
+    return scePthreadCondattrDestroy(attr);
+}
+
+int APS5_VABI sceCustomMusicPthreadCondattrInit(PthreadCondattr* attr) {
+    return scePthreadCondattrInit(attr);
 }
 
 int APS5_VABI sceCustomMusicPthreadCreate(Pthread* thread, const PthreadAttr* attr, PthreadEntry entry, void* arg, const char* name) {
@@ -227,6 +307,62 @@ int APS5_VABI sceCustomMusicPthreadMutexLock(PthreadMutex* mutex) {
     return scePthreadMutexLock(mutex);
 }
 
+int APS5_VABI sceCustomMusicPthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec) {
+    return scePthreadMutexTimedlock(mutex, usec);
+}
+
+int APS5_VABI sceCustomMusicPthreadMutexTrylock(PthreadMutex* mutex) {
+    return scePthreadMutexTrylock(mutex);
+}
+
+int APS5_VABI sceCustomMusicPthreadMutexUnlock(PthreadMutex* mutex) {
+    return scePthreadMutexUnlock(mutex);
+}
+
+int APS5_VABI sceCustomMusicPthreadMutexattrDestroy(PthreadMutexattr* attr) {
+    return scePthreadMutexattrDestroy(attr);
+}
+
+int APS5_VABI sceCustomMusicPthreadMutexattrInit(PthreadMutexattr* attr) {
+    return scePthreadMutexattrInit(attr);
+}
+
+int APS5_VABI sceCustomMusicPthreadMutexattrSetprioceiling(PthreadMutexattr* attr, int prioceiling) {
+    return scePthreadMutexattrSetprioceiling(attr, prioceiling);
+}
+
+int APS5_VABI sceCustomMusicPthreadMutexattrSetprotocol(PthreadMutexattr* attr, int protocol) {
+    return scePthreadMutexattrSetprotocol(attr, protocol);
+}
+
+int APS5_VABI sceCustomMusicPthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
+    return scePthreadMutexattrSettype(attr, type);
+}
+
+int APS5_VABI sceCustomMusicPthreadSemDestroy(PthreadSem* sem) {
+    return scePthreadSemDestroy(sem);
+}
+
+int APS5_VABI sceCustomMusicPthreadSemInit(PthreadSem* sem, int flag, unsigned int value, const char* name) {
+    return scePthreadSemInit(sem, flag, value, name);
+}
+
+int APS5_VABI sceCustomMusicPthreadSemPost(PthreadSem* sem) {
+    return scePthreadSemPost(sem);
+}
+
+int APS5_VABI sceCustomMusicPthreadSemTimedwait(PthreadSem* sem, KernelUseconds usec) {
+    return scePthreadSemTimedwait(sem, usec);
+}
+
+int APS5_VABI sceCustomMusicPthreadSemTrywait(PthreadSem* sem) {
+    return scePthreadSemTrywait(sem);
+}
+
+int APS5_VABI sceCustomMusicPthreadSemWait(PthreadSem* sem) {
+    return scePthreadSemWait(sem);
+}
+
 int APS5_VABI sceCustomMusicPthreadSetprio(Pthread thread, int prio) {
     const int error = scePthreadSetprio(
         thread, static_cast<int>(static_cast<std::uint32_t>(prio) + 254u));
@@ -237,85 +373,25 @@ void APS5_VABI sceCustomMusicPthreadYield() {
     scePthreadYield();
 }
 
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown__plus_LdekyVYugM_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("+LdekyVYugM", libSceCustomMusicSysCallWrapperUnknown__plus_LdekyVYugM_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown__minus_f8PcMdF8L0_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("-f8PcMdF8L0", libSceCustomMusicSysCallWrapperUnknown__minus_f8PcMdF8L0_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_0WBrHbI33Ec_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("0WBrHbI33Ec", libSceCustomMusicSysCallWrapperUnknown_0WBrHbI33Ec_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_0d4Aw8u3xzE_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("0d4Aw8u3xzE", libSceCustomMusicSysCallWrapperUnknown_0d4Aw8u3xzE_nid_no_patch);
-
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_1auNQHxva3I_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("1auNQHxva3I", libSceCustomMusicSysCallWrapperUnknown_1auNQHxva3I_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_24ZHuc5b0RA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("24ZHuc5b0RA", libSceCustomMusicSysCallWrapperUnknown_24ZHuc5b0RA_nid_no_patch);
 
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_2yE7PehS6iI_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("2yE7PehS6iI", libSceCustomMusicSysCallWrapperUnknown_2yE7PehS6iI_nid_no_patch);
 
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_3DyCYcJudI4_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("3DyCYcJudI4", libSceCustomMusicSysCallWrapperUnknown_3DyCYcJudI4_nid_no_patch);
-
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_5I2IqwB0Hes_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("5I2IqwB0Hes", libSceCustomMusicSysCallWrapperUnknown_5I2IqwB0Hes_nid_no_patch);
 
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_5p7ZpbyUKuo_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("5p7ZpbyUKuo", libSceCustomMusicSysCallWrapperUnknown_5p7ZpbyUKuo_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_6PNhaGAw6Ho_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("6PNhaGAw6Ho", libSceCustomMusicSysCallWrapperUnknown_6PNhaGAw6Ho_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_70NNIr_minus_nfFo_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("70NNIr-nfFo", libSceCustomMusicSysCallWrapperUnknown_70NNIr_minus_nfFo_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_7uOVo0lL97g_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("7uOVo0lL97g", libSceCustomMusicSysCallWrapperUnknown_7uOVo0lL97g_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_8t8UK2XkJ1Y_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("8t8UK2XkJ1Y", libSceCustomMusicSysCallWrapperUnknown_8t8UK2XkJ1Y_nid_no_patch);
-
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_CQv51NIK3i4_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("CQv51NIK3i4", libSceCustomMusicSysCallWrapperUnknown_CQv51NIK3i4_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_DABJz_plus_GrAWg_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("DABJz+GrAWg", libSceCustomMusicSysCallWrapperUnknown_DABJz_plus_GrAWg_nid_no_patch);
 
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_EaC0JWOBvy4_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -327,60 +403,10 @@ int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_HNx_minus_bHhat18_nid_no_pa
 }
 APS5_EXPORT("HNx-bHhat18", libSceCustomMusicSysCallWrapperUnknown_HNx_minus_bHhat18_nid_no_patch);
 
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_J4_plus_14VzlTHM_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("J4+14VzlTHM", libSceCustomMusicSysCallWrapperUnknown_J4_plus_14VzlTHM_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_JSZXadyt_minus_nk_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("JSZXadyt-nk", libSceCustomMusicSysCallWrapperUnknown_JSZXadyt_minus_nk_nid_no_patch);
-
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_Kxq7i4lQjGg_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("Kxq7i4lQjGg", libSceCustomMusicSysCallWrapperUnknown_Kxq7i4lQjGg_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_L0MmfM0N_minus_y8_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("L0MmfM0N-y8", libSceCustomMusicSysCallWrapperUnknown_L0MmfM0N_minus_y8_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_Mk6mbbOvaBM_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("Mk6mbbOvaBM", libSceCustomMusicSysCallWrapperUnknown_Mk6mbbOvaBM_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_NbAJfB19zUk_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("NbAJfB19zUk", libSceCustomMusicSysCallWrapperUnknown_NbAJfB19zUk_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_QEVVJH35Fis_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("QEVVJH35Fis", libSceCustomMusicSysCallWrapperUnknown_QEVVJH35Fis_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_ROnMWfJ56t8_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("ROnMWfJ56t8", libSceCustomMusicSysCallWrapperUnknown_ROnMWfJ56t8_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_SneVIJUdrLw_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("SneVIJUdrLw", libSceCustomMusicSysCallWrapperUnknown_SneVIJUdrLw_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_Tr_minus_kghWgcoI_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("Tr-kghWgcoI", libSceCustomMusicSysCallWrapperUnknown_Tr_minus_kghWgcoI_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_VDAd516qud8_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("VDAd516qud8", libSceCustomMusicSysCallWrapperUnknown_VDAd516qud8_nid_no_patch);
 
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_VTS_plus_zlRk_minus_wo_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -402,11 +428,6 @@ int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_ZiO9aSV1ZKc_nid_no_patch() 
 }
 APS5_EXPORT("ZiO9aSV1ZKc", libSceCustomMusicSysCallWrapperUnknown_ZiO9aSV1ZKc_nid_no_patch);
 
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_bzddXxOnr30_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("bzddXxOnr30", libSceCustomMusicSysCallWrapperUnknown_bzddXxOnr30_nid_no_patch);
-
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_eTHTXNt0B2k_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -416,11 +437,6 @@ int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_fsQhNY_plus_RJf8_nid_no_pat
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("fsQhNY+RJf8", libSceCustomMusicSysCallWrapperUnknown_fsQhNY_plus_RJf8_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_gxew9cxe_plus_xk_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("gxew9cxe+xk", libSceCustomMusicSysCallWrapperUnknown_gxew9cxe_plus_xk_nid_no_patch);
 
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_hd0MG4ZvfRA_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -432,70 +448,20 @@ int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_jETJjJLQtas_nid_no_patch() 
 }
 APS5_EXPORT("jETJjJLQtas", libSceCustomMusicSysCallWrapperUnknown_jETJjJLQtas_nid_no_patch);
 
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_jVD2jFJAQ28_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("jVD2jFJAQ28", libSceCustomMusicSysCallWrapperUnknown_jVD2jFJAQ28_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_kso0cI0kq1U_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("kso0cI0kq1U", libSceCustomMusicSysCallWrapperUnknown_kso0cI0kq1U_nid_no_patch);
-
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_lgRL6Oblmyg_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("lgRL6Oblmyg", libSceCustomMusicSysCallWrapperUnknown_lgRL6Oblmyg_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_mgSEL99WSwA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("mgSEL99WSwA", libSceCustomMusicSysCallWrapperUnknown_mgSEL99WSwA_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_n0aVoomYuOM_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("n0aVoomYuOM", libSceCustomMusicSysCallWrapperUnknown_n0aVoomYuOM_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_n4jZ2HjzXUo_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("n4jZ2HjzXUo", libSceCustomMusicSysCallWrapperUnknown_n4jZ2HjzXUo_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_oaaW7CuQLV0_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("oaaW7CuQLV0", libSceCustomMusicSysCallWrapperUnknown_oaaW7CuQLV0_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_qqNVevi1LlY_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("qqNVevi1LlY", libSceCustomMusicSysCallWrapperUnknown_qqNVevi1LlY_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_sWVPeXELNss_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("sWVPeXELNss", libSceCustomMusicSysCallWrapperUnknown_sWVPeXELNss_nid_no_patch);
 
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_sak_plus_IpFmBkk_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("sak+IpFmBkk", libSceCustomMusicSysCallWrapperUnknown_sak_plus_IpFmBkk_nid_no_patch);
 
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_y2Fu_plus_vFwEXo_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("y2Fu+vFwEXo", libSceCustomMusicSysCallWrapperUnknown_y2Fu_plus_vFwEXo_nid_no_patch);
-
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_yM_minus_etuyf_minus_2M_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("yM-etuyf-2M", libSceCustomMusicSysCallWrapperUnknown_yM_minus_etuyf_minus_2M_nid_no_patch);
-
-int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_zRDEHOFDvzQ_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("zRDEHOFDvzQ", libSceCustomMusicSysCallWrapperUnknown_zRDEHOFDvzQ_nid_no_patch);
 
 int APS5_VABI libSceCustomMusicSysCallWrapperUnknown_zUgaEYLIysQ_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
