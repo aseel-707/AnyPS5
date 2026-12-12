@@ -5,7 +5,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <limits>
-#include <stdexcept>
 
 using namespace FreeType;
 
@@ -44,7 +43,7 @@ int APS5_VABI FT_Request_Size_nid_postfix(GuestFaceRec* face, const GuestSizeReq
     if (!copied) GuestFault_nid_no_patch(__func__);
     if (guestRequest.width < 0 || guestRequest.height < 0 || guestRequest.type >= FT_SIZE_REQUEST_TYPE_MAX) return FT_Err_Invalid_Argument;
     if (guestRequest.width > std::numeric_limits<FT_Long>::max() || guestRequest.height > std::numeric_limits<FT_Long>::max()) {
-        throw std::runtime_error("FT_Request_Size: a requested dimension outside the host FT_Long range is not implemented");
+        NotImplemented_nid_no_patch(__func__);
     }
     FT_Size_RequestRec hostRequest{static_cast<FT_Size_Request_Type>(guestRequest.type), static_cast<FT_Long>(guestRequest.width),
         static_cast<FT_Long>(guestRequest.height), guestRequest.horiResolution, guestRequest.vertResolution};

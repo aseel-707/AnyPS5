@@ -163,9 +163,7 @@ extern "C" int APS5_VABI FT_Property_Set_nid_postfix(GuestLibrary* library, cons
         case PropertyType::Darkening: return Write<DarkeningParameters>(host, moduleName, propertyName, value);
         case PropertyType::IncreaseXHeight: return WriteIncreaseXHeight(host, moduleName, propertyName, value);
         case PropertyType::RendererHooks:
-            if (InstallsRendererHooks(host, moduleName, propertyName, value)) {
-                throw std::runtime_error("FT_Property_Set: installing ot-svg renderer hooks is not implemented");
-            }
+            if (InstallsRendererHooks(host, moduleName, propertyName, value)) NotImplemented_nid_no_patch(__func__);
             return Write<HookTable>(host, moduleName, propertyName, value);
         case PropertyType::Forwarded: break;
     }

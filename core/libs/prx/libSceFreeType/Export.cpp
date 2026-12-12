@@ -231,9 +231,7 @@ int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
         if (error == 0) --registered->references;
         return error;
     }
-    if (registered->guestMemory) {
-        throw std::runtime_error("FT_Done_FreeType: disposing a library created with FT_New_Library is not implemented");
-    }
+    if (registered->guestMemory) NotImplemented_nid_no_patch("FT_Done_FreeType");
     if (!DestroyCacheManagers_nid_no_patch(registered)) return FT_Err_Invalid_Library_Handle;
     const FT_Error error = FT_Done_FreeType(registered->host);
     if (error == 0) delete registered;
