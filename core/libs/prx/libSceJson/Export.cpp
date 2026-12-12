@@ -77,6 +77,11 @@ struct GuestFaultSignal {
 };
 
 thread_local int parseCatchDepth = 0;
+thread_local std::uint64_t allocatorCallbackEpoch = 0;
+
+struct AllocatorCallbackEpochBump {
+    ~AllocatorCallbackEpochBump() { ++allocatorCallbackEpoch; }
+};
 
 struct ParseCatchScope {
     ParseCatchScope() { ++parseCatchDepth; }
@@ -173,6 +178,7 @@ void* AllocateFrom(const InitParameter& parameter, std::size_t size, const char*
         RaiseGuestFault(caller, __FILE__, __LINE__);
     }
     const auto allocate = reinterpret_cast<AllocateFunction>(slot);
+    AllocatorCallbackEpochBump epochBump;
     return allocate(parameter.allocator, size, parameter.userData);
 }
 
@@ -201,6 +207,7 @@ void ReleaseFrom(const InitParameter& parameter, void* pointer, const char* call
         RaiseGuestFault(caller, __FILE__, __LINE__);
     }
     const auto deallocate = reinterpret_cast<DeallocateFunction>(slot);
+    AllocatorCallbackEpochBump epochBump;
     deallocate(parameter.allocator, pointer, parameter.userData);
 }
 
@@ -294,21 +301,24 @@ void Reserve(String* text, String& local, std::size_t required, const char* call
     } else if (local.capacity / 2 > capacity / 3) {
         capacity = local.capacity <= MaxStringSize - local.capacity / 2 ? local.capacity + local.capacity / 2 : MaxStringSize;
     }
+    char* const oldPointer = local.capacity > InlineCapacity ? local.storage.pointer : nullptr;
     auto* fresh = static_cast<char*>(AllocateRequired(capacity + 1, caller));
+    String updated = local;
+    updated.storage.pointer = fresh;
+    updated.capacity = capacity;
     try {
         if (!ProbeGuestWritable(fresh, capacity + 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
         const char* oldData = StringDataAddress(text, local);
         CopyBetweenGuestBuffers(fresh, oldData, local.size, caller, true);
         const char nul = '\0';
         if (!WriteGuestBytes(fresh + local.size, &nul, 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
+        RequireGuestWrite(text, updated, caller);
     } catch (...) {
         Release(fresh, caller);
         throw;
     }
-    if (local.capacity > InlineCapacity) Release(local.storage.pointer, caller);
-    local.storage.pointer = fresh;
-    local.capacity = capacity;
-    RequireGuestWrite(text, local, caller);
+    local = updated;
+    if (oldPointer != nullptr) Release(oldPointer, caller);
 }
 
 void AppendHost(String* text, const char* source, std::size_t count, const char* caller, bool textVerified = false) {
@@ -569,7 +579,15 @@ void CopyValue(Value* value, const Value* source, const char* caller, bool value
     const Value srcCheck = RequireGuestRead(source, caller);
     (void)srcCheck;
     InitValue(value, caller);
-    SetValue(value, source, caller, true);
+    try {
+        SetValue(value, source, caller, true);
+    } catch (...) {
+        try {
+            DestroyValue(value, caller);
+        } catch (...) {
+        }
+        throw;
+    }
 }
 
 struct ListNodeGuard {
@@ -595,9 +613,9 @@ ListNode* InsertBefore(Array* array, ListNode* where, const Value* value, const 
     ListNodeGuard guard {node, valueConstructed, linked, caller};
     RequireGuestWritable(node, caller);
     Value* nodeValue = MemberAddress<Value>(node, offsetof(ListNode, value));
-    if (value == nullptr) InitValue(nodeValue, caller);
-    else CopyValue(nodeValue, value, caller, true);
+    InitValue(nodeValue, caller);
     valueConstructed = true;
+    if (value != nullptr) SetValue(nodeValue, value, caller, true);
     Array arrayLocal = RequireGuestRead(array, caller);
     RequireGuestWritable(array, caller);
     ListNode whereLocal = RequireGuestRead(where, caller);
@@ -1119,24 +1137,39 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
     Object dstLocal = RequireGuestRead(object, caller);
     const Object srcLocal = RequireGuestRead(source, caller);
     ClearObject(object, caller);
+    TreeNode* root = dstLocal.head;
+    bool published = false;
     try {
-        TreeNode* root = CopySubtree(object, Root(source, caller), dstLocal.head, caller);
+        root = CopySubtree(object, Root(source, caller), dstLocal.head, caller);
+        TreeNode* leftMost = dstLocal.head;
+        TreeNode* rightMost = dstLocal.head;
+        if (!RequireGuestRead(root, caller).isNil) {
+            leftMost = Minimum(root, caller);
+            rightMost = Maximum(root, caller);
+        }
+        RequireGuestWritable(object, caller);
+        RequireGuestWritable(dstLocal.head, caller);
         WriteNodeParent(dstLocal.head, root, caller);
+        WriteNodeLeft(dstLocal.head, leftMost, caller);
+        WriteNodeRight(dstLocal.head, rightMost, caller);
         dstLocal.size = srcLocal.size;
         RequireGuestWrite(object, dstLocal, caller);
-        if (!RequireGuestRead(root, caller).isNil) {
-            WriteNodeLeft(dstLocal.head, Minimum(root, caller), caller);
-            WriteNodeRight(dstLocal.head, Maximum(root, caller), caller);
-        } else {
+        published = true;
+    } catch (...) {
+        if (!published && root != dstLocal.head) {
+            try {
+                EraseSubtree(root, caller);
+            } catch (...) {
+            }
+        }
+        try {
+            WriteNodeParent(dstLocal.head, dstLocal.head, caller);
             WriteNodeLeft(dstLocal.head, dstLocal.head, caller);
             WriteNodeRight(dstLocal.head, dstLocal.head, caller);
+            dstLocal.size = 0;
+            RequireGuestWrite(object, dstLocal, caller);
+        } catch (...) {
         }
-    } catch (...) {
-        WriteNodeParent(dstLocal.head, dstLocal.head, caller);
-        WriteNodeLeft(dstLocal.head, dstLocal.head, caller);
-        WriteNodeRight(dstLocal.head, dstLocal.head, caller);
-        dstLocal.size = 0;
-        RequireGuestWrite(object, dstLocal, caller);
         throw;
     }
 }
@@ -1688,15 +1721,18 @@ struct BufferReader {
     char cache[CopyChunkSize];
     std::size_t cachePosition;
     std::size_t cacheFilled;
+    std::uint64_t cacheEpoch;
 };
 
 int APS5_VABI ReadBuffer(char& character, void* context) {
     auto* reader = static_cast<BufferReader*>(context);
-    if (reader->cachePosition < reader->cacheFilled) {
+    if (reader->cacheEpoch == allocatorCallbackEpoch && reader->cachePosition < reader->cacheFilled) {
         character = reader->cache[reader->cachePosition++];
         ++reader->offset;
         return 0;
     }
+    reader->cachePosition = 0;
+    reader->cacheFilled = 0;
     if (reader->offset == reader->size) return 0;
     const auto base = reinterpret_cast<std::uintptr_t>(reader->base);
     if (reader->offset > std::numeric_limits<std::uintptr_t>::max() - base) {
@@ -1705,6 +1741,7 @@ int APS5_VABI ReadBuffer(char& character, void* context) {
     const std::size_t remaining = reader->size - reader->offset;
     const std::size_t step = std::min(remaining, sizeof(reader->cache));
     if (ReadGuestBytes(reader->cache, reinterpret_cast<const void*>(base + reader->offset), step)) {
+        reader->cacheEpoch = allocatorCallbackEpoch;
         reader->cacheFilled = step;
         reader->cachePosition = 1;
         character = reader->cache[0];
@@ -3035,7 +3072,7 @@ int APS5_VABI _ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(Value* val
     (void)RequireGuestRead(value, __func__);
     RequireGuestWritable(value, __func__);
     if (size > 0 && text == nullptr) RaiseGuestFault(__func__, __FILE__, __LINE__);
-    BufferReader reader {text, 0, size, __func__, {}, 0, 0};
+    BufferReader reader {text, 0, size, __func__, {}, 0, 0, 0};
     return Parse(value, ReadBuffer, &reader, __func__, true);
 }
 APS5_EXPORT("S5JxQnoGF3E", _ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch);

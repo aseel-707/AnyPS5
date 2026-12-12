@@ -802,6 +802,270 @@ void TestSetTypeFinalWriteFaultCleanup() {
     Require(ctx.live == 0, "zero leaked allocations in SetType final write fault test");
 }
 
+void TestReservePublicationFaultCleanup() {
+    GuardedRegion region;
+    FlipReadOnlyAllocatorContext ctx {&region, 0, false};
+    MemAllocator flipAlloc {flipReadOnlyAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&flipAlloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize reserve publication fault test");
+
+    auto* out = reinterpret_cast<String*>(region.base);
+    *out = MakeInlineString("");
+    Value initial {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&initial);
+    const std::string initialJson = "\"01234567890123456789\"";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&initial, initialJson.data(), initialJson.size()) == 0,
+            "parse initial string for reserve fault test");
+    Require(_ZN3sce4Json5Value9serializeERSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(&initial, out) == 0,
+            "serialize initial heap-backed string");
+    Require(out->capacity > 15 && out->storage.pointer != nullptr, "initial serialized string uses heap storage");
+    char* const oldPtr = out->storage.pointer;
+    const std::size_t oldSize = out->size;
+    const std::size_t oldCap = out->capacity;
+
+    Value bigger {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&bigger);
+    const std::string biggerJson = "\"" + std::string(96, 'x') + "\"";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&bigger, biggerJson.data(), biggerJson.size()) == 0,
+            "parse larger string for reserve fault test");
+
+    const long baseline = ctx.live;
+    ctx.armed = true;
+    RequireGuestFault(
+        [&] { (void)_ZN3sce4Json5Value9serializeERSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(&bigger, out); },
+        "_ZN3sce4Json5Value9serializeERSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch",
+        "Reserve faults when destination String header becomes read-only during allocation");
+    ctx.armed = false;
+    region.MakeReadWrite();
+    Require(ctx.live == baseline, "Reserve publication fault releases fresh buffer and keeps old buffer live");
+    Require(out->storage.pointer == oldPtr && out->size == oldSize && out->capacity == oldCap,
+            "Reserve publication fault leaves guest String header pointing to intact old buffer");
+    Require(std::memcmp(out->storage.pointer, initialJson.data(), oldSize) == 0,
+            "Reserve publication fault preserves old buffer contents");
+
+    _ZN3sce4Json4FreeEPv_nid_no_patch(out->storage.pointer);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&bigger);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&initial);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0, "terminate reserve fault test");
+    Require(ctx.live == 0, "zero leaked allocations in Reserve publication fault test");
+}
+
+struct FailOnNthAllocatorContext {
+    int failOnCall;
+    int callCount;
+    long live;
+    bool armed;
+};
+
+void* APS5_VABI FailOnNthAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<FailOnNthAllocatorContext*>(userData);
+    if (ctx->armed) {
+        ++ctx->callCount;
+        if (ctx->callCount == ctx->failOnCall) return nullptr;
+    }
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI FailOnNthDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<FailOnNthAllocatorContext*>(userData);
+    if (pointer != nullptr) --ctx->live;
+    std::free(pointer);
+}
+
+void* const failOnNthAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&FailOnNthAllocate),
+    reinterpret_cast<void*>(&FailOnNthDeallocate),
+};
+
+void TestInsertBeforeDeepCopyFaultCleanup() {
+    FailOnNthAllocatorContext ctx {0, 0, 0, false};
+    MemAllocator failAlloc {failOnNthAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&failAlloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize InsertBefore deep copy OOM test");
+
+    Value src {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&src);
+    const char* srcJson = "[{\"a\":1,\"b\":\"01234567890123456789\",\"c\":[1,2]}]";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&src, srcJson, std::strlen(srcJson)) == 0,
+            "parse nested array source for InsertBefore OOM test");
+    const long srcBaseline = ctx.live;
+
+    int observedFailures = 0;
+    for (int failAt = 1; failAt <= 12; ++failAt) {
+        Value dst {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&dst);
+        _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(&dst, TypeArray);
+        ctx.failOnCall = failAt;
+        ctx.callCount = 0;
+        ctx.armed = true;
+        bool threw = false;
+        try {
+            _ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(&dst, _ZNK3sce4Json5Value8getArrayEv_nid_no_patch(&src));
+        } catch (int code) {
+            Require(code == -1, "InsertBefore deep copy OOM throws allocation failure code");
+            threw = true;
+            ++observedFailures;
+        }
+        ctx.armed = false;
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&dst);
+        Require(ctx.live == srcBaseline, "InsertBefore deep copy OOM leaks zero allocations");
+        if (!threw) break;
+    }
+    Require(observedFailures >= 5, "InsertBefore deep copy OOM exercised partial copy failures");
+
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&src);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0, "terminate InsertBefore OOM test");
+    Require(ctx.live == 0, "zero leaked allocations in InsertBefore deep copy OOM test");
+}
+
+struct RegionObjectAllocatorContext {
+    GuardedRegion* region;
+    long live;
+    bool returnRegionOnce;
+    bool flipOnAllocate;
+};
+
+void* APS5_VABI RegionObjectAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<RegionObjectAllocatorContext*>(userData);
+    if (ctx->returnRegionOnce && size == sizeof(Object)) {
+        ctx->returnRegionOnce = false;
+        ++ctx->live;
+        return ctx->region->base;
+    }
+    if (ctx->flipOnAllocate && ctx->region != nullptr) {
+        ctx->region->MakeReadOnly();
+    }
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI RegionObjectDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<RegionObjectAllocatorContext*>(userData);
+    if (pointer == nullptr) return;
+    --ctx->live;
+    if (ctx->region != nullptr && pointer == ctx->region->base) return;
+    std::free(pointer);
+}
+
+void* const regionObjectAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&RegionObjectAllocate),
+    reinterpret_cast<void*>(&RegionObjectDeallocate),
+};
+
+void TestAssignObjectPublicationFaultCleanup() {
+    GuardedRegion region;
+    RegionObjectAllocatorContext ctx {&region, 0, false, false};
+    MemAllocator objAlloc {regionObjectAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&objAlloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize AssignObject publication fault test");
+
+    Value dst {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&dst);
+    ctx.returnRegionOnce = true;
+    _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(&dst, TypeObject);
+    Require(!ctx.returnRegionOnce, "destination Object header placed in guarded region");
+
+    Value src {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&src);
+    const char* srcJson = "{\"a\":1,\"b\":\"01234567890123456789\",\"c\":3}";
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&src, srcJson, std::strlen(srcJson)) == 0,
+            "parse source object for AssignObject publication fault test");
+
+    const long baseline = ctx.live;
+    ctx.flipOnAllocate = true;
+    RequireGuestFault(
+        [&] {
+            _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(
+                &dst, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(&src));
+        },
+        "_ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch",
+        "AssignObject faults when destination header becomes read-only while sentinel stays writable");
+    ctx.flipOnAllocate = false;
+    region.MakeReadWrite();
+    Require(ctx.live == baseline, "AssignObject publication fault reclaims copied subtree with zero leaks");
+    Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 0, "AssignObject fault leaves destination empty");
+
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&src);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&dst);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0, "terminate AssignObject fault test");
+    Require(ctx.live == 0, "zero leaked allocations in AssignObject publication fault test");
+}
+
+struct MutatingBufferAllocatorContext {
+    char* target;
+    bool mutated;
+    long live;
+};
+
+void* APS5_VABI MutatingBufferAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<MutatingBufferAllocatorContext*>(userData);
+    if (!ctx->mutated && ctx->target != nullptr) {
+        ctx->target[0] = '2';
+        ctx->target[1] = '2';
+        ctx->target[2] = '2';
+        ctx->mutated = true;
+    }
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI MutatingBufferDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<MutatingBufferAllocatorContext*>(userData);
+    if (pointer != nullptr) --ctx->live;
+    std::free(pointer);
+}
+
+void* const mutatingBufferAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&MutatingBufferAllocate),
+    reinterpret_cast<void*>(&MutatingBufferDeallocate),
+};
+
+void TestBufferParseMutatedByAllocator() {
+    std::string json = "{\"a\":\"hello\",\"b\":111}";
+    const std::size_t pos = json.find("111");
+    Require(pos != std::string::npos, "locate target digits in mutable buffer");
+    MutatingBufferAllocatorContext ctx {json.data() + pos, false, 0};
+    MemAllocator mutAlloc {mutatingBufferAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&mutAlloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize buffer mutation test");
+
+    Value val {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&val);
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&val, json.data(), json.size()) == 0,
+            "parse mutable buffer across allocator callback");
+    Require(ctx.mutated, "allocator callback mutated unconsumed buffer bytes");
+    const Value* bVal = _ZNK3sce4Json5ValueixEPKc_nid_no_patch(&val, "b");
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(bVal) == TypeUInteger, "mutated field has TypeUInteger");
+    Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(bVal) == 222,
+            "buffer parse observes bytes mutated synchronously by allocator callback");
+
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&val);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0, "terminate buffer mutation test");
+    Require(ctx.live == 0, "zero leaked allocations in buffer mutation test");
+}
+
 void TestParseRealOpposingExponents() {
     const long baseline = liveAllocations;
 
@@ -850,6 +1114,10 @@ int main() {
     TestInitializerFaults();
     TestBudgetCappedAllocator();
     TestSetTypeFinalWriteFaultCleanup();
+    TestReservePublicationFaultCleanup();
+    TestInsertBeforeDeepCopyFaultCleanup();
+    TestAssignObjectPublicationFaultCleanup();
+    TestBufferParseMutatedByAllocator();
 
     Initializer initializer {};
     _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&initializer);
