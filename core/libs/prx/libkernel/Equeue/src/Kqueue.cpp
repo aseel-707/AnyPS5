@@ -117,6 +117,22 @@ void ReleaseDescriptor(int descriptor) {
 #endif
 }
 
+struct ReservedDescriptorGuard {
+    int descriptor;
+
+    explicit ReservedDescriptorGuard(int fd) noexcept : descriptor(fd) {}
+    ~ReservedDescriptorGuard() {
+        if (descriptor >= 0) {
+            ReleaseDescriptor(descriptor);
+        }
+    }
+
+    ReservedDescriptorGuard(const ReservedDescriptorGuard&) = delete;
+    ReservedDescriptorGuard& operator=(const ReservedDescriptorGuard&) = delete;
+
+    void Disarm() noexcept { descriptor = -1; }
+};
+
 std::optional<std::uint64_t> TimerPeriodNanos(std::int64_t data, std::uint32_t fflags) {
     std::uint64_t unit = 0;
     switch (fflags & NOTE_TIMER_PRECMASK) {
@@ -845,10 +861,12 @@ int KernelKqueueEx_nid_no_patch(const char* name, int flags) {
         if (reserveErrno == ENFILE) return PosixFailure(GUEST_ENFILE);
         throw std::runtime_error(std::string(__func__) + ": reserving a descriptor failed, errno=" + std::to_string(reserveErrno));
     }
+    ReservedDescriptorGuard descriptorGuard(descriptor);
     auto queue = std::make_shared<KernelEqueuePrivate>(static_cast<KernelEqueue>(descriptor), true);
     queue->SetName(std::move(queueName));
     std::lock_guard lock(Kqueues().mutex);
     Kqueues().queues[descriptor] = std::move(queue);
+    descriptorGuard.Disarm();
     return descriptor;
 }
 
