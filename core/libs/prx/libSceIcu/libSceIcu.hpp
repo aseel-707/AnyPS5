@@ -63,6 +63,7 @@
 #include "Compare.hpp"
 #include "Search.hpp"
 #include "Character.hpp"
+#include "CharNames.hpp"
 #include "Configuration.hpp"
 #include "DataInfo.hpp"
 #include "DataSwapper.hpp"

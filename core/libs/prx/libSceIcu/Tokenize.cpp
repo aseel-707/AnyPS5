@@ -2,12 +2,18 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
 
 namespace {
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() noexcept { errno = saved; }
+};
 
 struct Character {
     std::uint32_t value;
@@ -32,7 +38,8 @@ private:
         const auto* address = source + units.size();
         const auto offset = reinterpret_cast<std::uintptr_t>(address) % 0x1000;
         const std::size_t count = (std::max)(std::size_t{1}, (0x1000 - offset) / sizeof(char16_t));
-        if (!GuestCopyIn_nid_no_patch(chunk, address, count * sizeof(char16_t))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        const ErrnoGuard saved;
+        if (!GuestCopyIn_nid_no_patch(chunk, address, count * sizeof(char16_t))) GuestFault_nid_no_patch(function);
         const auto used = static_cast<std::size_t>(std::find(chunk, chunk + count, char16_t{0}) - chunk);
         units.append(chunk, (std::min)(count, used + 1));
     }
@@ -82,54 +89,65 @@ std::size_t FindSet(const char16_t* text, const char16_t* set, bool matches, con
 extern "C" {
 
 std::int32_t APS5_VABI u_strspn_nid_postfix(const char16_t* text, const char16_t* set) {
-    if (!text || !set) NotImplemented_nid_no_patch(__func__);
+    if (!text || !set) GuestFault_nid_no_patch(__func__);
     const auto position = FindSet(text, set, false, __func__);
-    if (position > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) NotImplemented_nid_no_patch(__func__);
+    if (position > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) GuestFault_nid_no_patch(__func__);
     return static_cast<std::int32_t>(position);
 }
 
 std::int32_t APS5_VABI u_strcspn_nid_postfix(const char16_t* text, const char16_t* set) {
-    if (!text || !set) NotImplemented_nid_no_patch(__func__);
+    if (!text || !set) GuestFault_nid_no_patch(__func__);
     const auto position = FindSet(text, set, true, __func__);
-    if (position > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) NotImplemented_nid_no_patch(__func__);
+    if (position > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) GuestFault_nid_no_patch(__func__);
     return static_cast<std::int32_t>(position);
 }
 
 char16_t* APS5_VABI u_strpbrk_nid_postfix(const char16_t* text, const char16_t* set) {
-    if (!text || !set) NotImplemented_nid_no_patch(__func__);
+    if (!text || !set) GuestFault_nid_no_patch(__func__);
     GuestText setText(set, __func__);
     GuestText guestText(text, __func__);
     const auto position = FindSet(guestText, 0, setText, true);
-    if (position > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) NotImplemented_nid_no_patch(__func__);
+    if (position > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) GuestFault_nid_no_patch(__func__);
     return guestText[position] != 0 ? const_cast<char16_t*>(text + position) : nullptr;
 }
 
 char16_t* APS5_VABI u_strtok_r_nid_postfix(char16_t* source, const char16_t* delimiters, char16_t** state) {
-    if (!state) NotImplemented_nid_no_patch(__func__);
+    if (!state) GuestFault_nid_no_patch(__func__);
     const GuestPtr<char16_t*> continuation(state);
     auto* text = source;
-    if (!text && !continuation.CopyIn(text)) NotImplemented_nid_no_patch(__func__);
+    {
+        const ErrnoGuard saved;
+        if (!text && !continuation.CopyIn(text)) GuestFault_nid_no_patch(__func__);
+    }
     if (!text) return nullptr;
-    if (!delimiters) NotImplemented_nid_no_patch(__func__);
-    if (!continuation.CopyOut(text)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!delimiters) GuestFault_nid_no_patch(__func__);
+    {
+        const ErrnoGuard saved;
+        if (!continuation.CopyOut(text)) GuestFault_nid_no_patch(__func__);
+    }
     GuestText delimiterText(delimiters, __func__);
     GuestText guestText(text, __func__);
     const auto skipped = FindSet(guestText, 0, delimiterText, false);
-    if (skipped > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) NotImplemented_nid_no_patch(__func__);
+    if (skipped > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) GuestFault_nid_no_patch(__func__);
     if (guestText[skipped] == 0) {
-        if (!continuation.CopyOut(nullptr)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        const ErrnoGuard saved;
+        if (!continuation.CopyOut(nullptr)) GuestFault_nid_no_patch(__func__);
         return nullptr;
     }
     const auto length = FindSet(guestText, skipped, delimiterText, true);
-    if (length > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) NotImplemented_nid_no_patch(__func__);
+    if (length > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) GuestFault_nid_no_patch(__func__);
     auto* token = text + skipped;
     char16_t* next = nullptr;
     if (guestText[skipped + length] != 0) {
         constexpr char16_t terminator = 0;
-        if (!GuestCopyOut_nid_no_patch(token + length, &terminator, sizeof(terminator))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        const ErrnoGuard saved;
+        if (!GuestCopyOut_nid_no_patch(token + length, &terminator, sizeof(terminator))) GuestFault_nid_no_patch(__func__);
         next = token + length + 1;
     }
-    if (!continuation.CopyOut(next)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    {
+        const ErrnoGuard saved;
+        if (!continuation.CopyOut(next)) GuestFault_nid_no_patch(__func__);
+    }
     return token;
 }
 

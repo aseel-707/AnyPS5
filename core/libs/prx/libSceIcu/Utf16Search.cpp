@@ -64,21 +64,59 @@ char16_t* Find(const char16_t* text, std::int32_t count, const char16_t* needle,
     return found ? const_cast<char16_t*>(text) + (found - units.data()) : nullptr;
 }
 
-bool Paired(const char16_t* text, std::size_t position, std::int32_t count) {
-    return (Lead(text[position]) && (count < 0 || position + 1 < static_cast<std::size_t>(count)) && Trail(text[position + 1])) ||
-           (Trail(text[position]) && position != 0 && Lead(text[position - 1]));
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() noexcept { errno = saved; }
+};
+
+class GuestUnitReader {
+public:
+    GuestUnitReader(const char16_t* guest, const char* caller) : guest_(guest), caller_(caller) {}
+
+    char16_t operator[](std::size_t index) {
+        if (index < base_ || index - base_ >= count_) Load(index);
+        return chunk_[index - base_];
+    }
+
+private:
+    void Load(std::size_t index) {
+        const auto origin = reinterpret_cast<std::uintptr_t>(guest_);
+        if (index > (std::numeric_limits<std::uintptr_t>::max() - origin) / sizeof(char16_t))
+            GuestFault_nid_no_patch(caller_);
+        const auto address = origin + index * sizeof(char16_t);
+        const std::size_t count = (std::max)(std::size_t{1}, static_cast<std::size_t>((0x1000 - address % 0x1000) / sizeof(char16_t)));
+        const ErrnoGuard saved;
+        if (!GuestCopyIn_nid_no_patch(chunk_, reinterpret_cast<const void*>(address), count * sizeof(char16_t)))
+            GuestFault_nid_no_patch(caller_);
+        base_ = index;
+        count_ = count;
+    }
+
+    const char16_t* guest_;
+    const char* caller_;
+    char16_t chunk_[0x800]{};
+    std::size_t base_ = 0;
+    std::size_t count_ = 0;
+};
+
+bool Paired(GuestUnitReader& text, std::size_t position, std::int32_t count) {
+    const auto unit = text[position];
+    return (Lead(unit) && (count < 0 || position + 1 < static_cast<std::size_t>(count)) && Trail(text[position + 1])) ||
+           (Trail(unit) && position != 0 && Lead(text[position - 1]));
 }
 
 std::int32_t Compare(const char16_t* first, const char16_t* second, std::int32_t count, const char* function) {
     if (first == second || count == 0) return 0;
-    if (!first || !second) NotImplemented_nid_no_patch(function);
+    if (!first || !second) GuestFault_nid_no_patch(function);
+    GuestUnitReader leftText(first, function);
+    GuestUnitReader rightText(second, function);
     for (std::size_t position = 0; count < 0 || position < static_cast<std::size_t>(count); ++position) {
-        std::int32_t left = first[position];
-        std::int32_t right = second[position];
+        std::int32_t left = leftText[position];
+        std::int32_t right = rightText[position];
         if (left != right) {
             if (left >= 0xd800 && right >= 0xd800) {
-                if (!Paired(first, position, count)) left -= 0x2800;
-                if (!Paired(second, position, count)) right -= 0x2800;
+                if (!Paired(leftText, position, count)) left -= 0x2800;
+                if (!Paired(rightText, position, count)) right -= 0x2800;
             }
             return left - right;
         }
@@ -94,15 +132,16 @@ namespace Icu {
 void MoveGuestUnits(char16_t* destination, const char16_t* source, std::size_t count, const char* function) {
     const auto to = reinterpret_cast<std::uintptr_t>(destination);
     const auto from = reinterpret_cast<std::uintptr_t>(source);
-    if (count > (UINTPTR_MAX - (std::max)(to, from)) / sizeof(char16_t)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (count > (UINTPTR_MAX - (std::max)(to, from)) / sizeof(char16_t)) GuestFault_nid_no_patch(function);
     const bool backward = to > from && to - from < count * sizeof(char16_t);
     char16_t chunk[GuestChunkUnits];
     for (std::size_t done = 0; done < count;) {
         const auto units = (std::min)(count - done, GuestChunkUnits);
         const auto offset = backward ? count - done - units : done;
+        const ErrnoGuard saved;
         if (!GuestCopyIn_nid_no_patch(chunk, source + offset, units * sizeof(char16_t)) ||
             !GuestCopyOut_nid_no_patch(destination + offset, chunk, units * sizeof(char16_t)))
-            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+            GuestFault_nid_no_patch(function);
         done += units;
     }
 }
@@ -113,20 +152,24 @@ extern "C" {
 
 char16_t* APS5_VABI u_memmove_nid_postfix(char16_t* destination, const char16_t* source, std::int32_t count) {
     if (count <= 0) return destination;
-    if (!destination || !source) NotImplemented_nid_no_patch(__func__);
+    if (!destination || !source) GuestFault_nid_no_patch(__func__);
     Icu::MoveGuestUnits(destination, source, static_cast<std::size_t>(count), __func__);
     return destination;
 }
 
 char16_t* APS5_VABI u_memset_nid_postfix(char16_t* destination, char16_t value, std::int32_t count) {
     if (count <= 0) return destination;
-    if (!destination) NotImplemented_nid_no_patch(__func__);
+    if (!destination) GuestFault_nid_no_patch(__func__);
     const auto total = static_cast<std::size_t>(count);
+    const auto base = reinterpret_cast<std::uintptr_t>(destination);
+    if (total > (UINTPTR_MAX - base) / sizeof(char16_t)) GuestFault_nid_no_patch(__func__);
     char16_t chunk[Icu::GuestChunkUnits];
     std::fill_n(chunk, (std::min)(total, Icu::GuestChunkUnits), value);
     for (std::size_t done = 0; done < total;) {
         const auto units = (std::min)(total - done, Icu::GuestChunkUnits);
-        if (!GuestCopyOut_nid_no_patch(destination + done, chunk, units * sizeof(char16_t))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        const ErrnoGuard saved;
+        if (!GuestCopyOut_nid_no_patch(destination + done, chunk, units * sizeof(char16_t)))
+            GuestFault_nid_no_patch(__func__);
         done += units;
     }
     return destination;
@@ -134,26 +177,86 @@ char16_t* APS5_VABI u_memset_nid_postfix(char16_t* destination, char16_t value, 
 
 char16_t* APS5_VABI u_memchr_nid_postfix(const char16_t* text, char16_t value, std::int32_t count) {
     if (count <= 0 || (!text && Surrogate(value))) return nullptr;
-    if (!text) NotImplemented_nid_no_patch(__func__);
-    return u_memchr(text, value, count);
+    if (!text) GuestFault_nid_no_patch(__func__);
+    const auto total = static_cast<std::size_t>(count);
+    GuestUnitReader reader(text, __func__);
+    char16_t previous = 0;
+    for (std::size_t index = 0; index < total; ++index) {
+        const auto current = reader[index];
+        if (current == value &&
+            !(Lead(value) && index + 1 < total && Trail(reader[index + 1])) &&
+            !(Trail(value) && index > 0 && Lead(previous)))
+            return const_cast<char16_t*>(text + index);
+        previous = current;
+    }
+    return nullptr;
 }
 
 char16_t* APS5_VABI u_memrchr_nid_postfix(const char16_t* text, char16_t value, std::int32_t count) {
     if (count <= 0 || (!text && Surrogate(value))) return nullptr;
-    if (!text) NotImplemented_nid_no_patch(__func__);
-    return u_memrchr(text, value, count);
+    if (!text) GuestFault_nid_no_patch(__func__);
+    const auto base = reinterpret_cast<std::uintptr_t>(text);
+    const auto total = static_cast<std::size_t>(count);
+    if (total > (UINTPTR_MAX - base) / sizeof(char16_t)) GuestFault_nid_no_patch(__func__);
+    constexpr auto chunkBytes = Icu::GuestChunkUnits * sizeof(char16_t);
+    char16_t chunk[Icu::GuestChunkUnits];
+    std::size_t start = total;
+    const auto unit = [&](std::size_t index) {
+        if (index < start) {
+            const auto address = base + index * sizeof(char16_t);
+            const auto unitsInPage = (address % chunkBytes) / sizeof(char16_t) + 1;
+            const auto units = (std::min)(index + 1, unitsInPage);
+            start = index + 1 - units;
+            const auto* source = reinterpret_cast<const void*>(base + start * sizeof(char16_t));
+            const ErrnoGuard saved;
+            if (!GuestCopyIn_nid_no_patch(chunk, source, units * sizeof(char16_t)))
+                GuestFault_nid_no_patch("u_memrchr");
+        }
+        return chunk[index - start];
+    };
+    char16_t following = 0;
+    for (auto position = total; position != 0;) {
+        const auto current = unit(--position);
+        if (current == value &&
+            !(Lead(value) && Trail(following)) &&
+            !(Trail(value) && position != 0 && Lead(unit(position - 1))))
+            return const_cast<char16_t*>(text + position);
+        following = current;
+    }
+    return nullptr;
 }
 
 char16_t* APS5_VABI u_strchr_nid_postfix(const char16_t* text, char16_t value) {
     if (!text && Surrogate(value)) return nullptr;
-    if (!text) NotImplemented_nid_no_patch(__func__);
-    return u_strchr(text, value);
+    if (!text) GuestFault_nid_no_patch(__func__);
+    GuestUnitReader reader(text, __func__);
+    char16_t previous = 0;
+    for (std::size_t index = 0;; ++index) {
+        const auto current = reader[index];
+        if (current == value &&
+            !(Lead(value) && Trail(reader[index + 1])) &&
+            !(Trail(value) && index > 0 && Lead(previous)))
+            return const_cast<char16_t*>(text + index);
+        if (current == 0) return nullptr;
+        previous = current;
+    }
 }
 
 char16_t* APS5_VABI u_strrchr_nid_postfix(const char16_t* text, char16_t value) {
     if (!text && Surrogate(value)) return nullptr;
-    if (!text) NotImplemented_nid_no_patch(__func__);
-    return u_strrchr(text, value);
+    if (!text) GuestFault_nid_no_patch(__func__);
+    GuestUnitReader reader(text, __func__);
+    char16_t* found = nullptr;
+    char16_t previous = 0;
+    for (std::size_t index = 0;; ++index) {
+        const auto current = reader[index];
+        if (current == value &&
+            !(Lead(value) && Trail(reader[index + 1])) &&
+            !(Trail(value) && index > 0 && Lead(previous)))
+            found = const_cast<char16_t*>(text + index);
+        if (current == 0) return found;
+        previous = current;
+    }
 }
 
 char16_t* APS5_VABI u_strFindFirst_nid_postfix(const char16_t* text, std::int32_t count, const char16_t* needle, std::int32_t needleCount) {
