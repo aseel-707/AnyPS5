@@ -2,6 +2,8 @@
 
 #include "SceTypes.hpp"
 
+struct UConverter;
+
 extern "C" {
 
 int APS5_VABI ubrk_close();
@@ -19,17 +21,25 @@ int APS5_VABI ubrk_preceding();
 int APS5_VABI ubrk_previous();
 int APS5_VABI ubrk_setText();
 int APS5_VABI ubrk_setUText();
-int APS5_VABI ucnv_close();
-int APS5_VABI ucnv_convertEx();
-int APS5_VABI ucnv_fromUnicode();
+void APS5_VABI ucnv_close(UConverter* converter);
+void APS5_VABI ucnv_convertEx(UConverter* targetCnv, UConverter* sourceCnv, char** target, const char* targetLimit,
+                              const char** source, const char* sourceLimit, char16_t* pivotStart,
+                              char16_t** pivotSource, char16_t** pivotTarget, const char16_t* pivotLimit,
+                              std::int8_t reset, std::int8_t flush, std::int32_t* pErrorCode);
+void APS5_VABI ucnv_fromUnicode(UConverter* converter, char** target, const char* targetLimit,
+                                const char16_t** source, const char16_t* sourceLimit, std::int32_t* offsets,
+                                std::int8_t flush, std::int32_t* err);
 const char* APS5_VABI ucnv_getCanonicalName(const char* alias, const char* standard, std::int32_t* status);
-int APS5_VABI ucnv_getName();
-int APS5_VABI ucnv_open();
-int APS5_VABI ucnv_reset();
-int APS5_VABI ucnv_setFallback();
-int APS5_VABI ucnv_setSubstChars();
-int APS5_VABI ucnv_toUChars();
-int APS5_VABI ucnv_toUnicode();
+const char* APS5_VABI ucnv_getName(const UConverter* converter, std::int32_t* err);
+UConverter* APS5_VABI ucnv_open(const char* converterName, std::int32_t* err);
+void APS5_VABI ucnv_reset(UConverter* converter);
+void APS5_VABI ucnv_setFallback(UConverter* cnv, std::int8_t usesFallback);
+void APS5_VABI ucnv_setSubstChars(UConverter* converter, const char* subChars, std::int8_t len, std::int32_t* err);
+std::int32_t APS5_VABI ucnv_toUChars(UConverter* cnv, char16_t* dest, std::int32_t destCapacity,
+                                     const char* src, std::int32_t srcLength, std::int32_t* pErrorCode);
+void APS5_VABI ucnv_toUnicode(UConverter* converter, char16_t** target, const char16_t* targetLimit,
+                              const char** source, const char* sourceLimit, std::int32_t* offsets,
+                              std::int8_t flush, std::int32_t* err);
 int APS5_VABI ucurr_getName();
 int APS5_VABI ucurr_openISOCurrencies();
 std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result, std::int32_t capacity, std::int32_t* status);
