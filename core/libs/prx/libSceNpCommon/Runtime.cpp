@@ -440,15 +440,21 @@ int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name
 }
 
 void UnmapKernelMemory(NpKernelMemory* memory) {
-    auto local = LoadGuestOrFault<NpKernelMemory>(memory, __func__);
+    const auto local = LoadGuestOrFault<NpKernelMemory>(memory, __func__);
+    auto* addressPtr = GuestFieldPtr<void*>(memory, offsetof(NpKernelMemory, address));
+    RequireGuestWritable(addressPtr, sizeof(local.address), __func__);
     if (local.address == nullptr) return;
     void* const address = local.address;
     const std::uint64_t size = local.size;
-    NpKernelMemory cleared = local;
-    cleared.address = nullptr;
-    StoreGuestOrFault(memory, &cleared, sizeof(cleared), __func__);
-    if (sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), size) != 0) {
-        CopyOut(memory, &local, sizeof(local));
+    void* const nullAddress = nullptr;
+    StoreGuestOrFault(addressPtr, &nullAddress, sizeof(nullAddress), __func__);
+    try {
+        if (sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), size) != 0) {
+            CopyOut(addressPtr, &address, sizeof(address));
+        }
+    } catch (...) {
+        CopyOut(addressPtr, &address, sizeof(address));
+        throw;
     }
 }
 
@@ -477,15 +483,13 @@ int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
 }
 
 void DestroyHeap(NpHeap* heap) {
-    auto local = LoadGuestOrFault<NpHeap>(heap, __func__);
+    const auto local = LoadGuestOrFault<NpHeap>(heap, __func__);
+    RequireGuestWritable(heap, sizeof(*heap), __func__);
     if (local.mspace == nullptr) return;
     void* const mspace = local.mspace;
-    NpHeap cleared = local;
-    cleared.mspace = nullptr;
+    NpHeap cleared{};
     StoreGuestOrFault(heap, &cleared, sizeof(cleared), __func__);
-    if (sceLibcMspaceDestroy_nid_postfix(mspace) != 0) {
-        CopyOut(heap, &local, sizeof(local));
-    }
+    sceLibcMspaceDestroy_nid_postfix(mspace);
 }
 
 int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {

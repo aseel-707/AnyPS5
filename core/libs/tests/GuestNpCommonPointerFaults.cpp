@@ -4,11 +4,13 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -173,6 +175,21 @@ struct ProtectablePage {
 void APS5_VABI CountCalloutHandler(void* arg) {
     auto* counter = static_cast<std::atomic<int>*>(arg);
     counter->fetch_add(1, std::memory_order_relaxed);
+}
+
+struct CalloutBarrier {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+};
+
+void APS5_VABI BarrierCalloutHandler(void* arg) {
+    auto* barrier = static_cast<CalloutBarrier*>(arg);
+    std::unique_lock lock(barrier->mutex);
+    barrier->entered = true;
+    barrier->cv.notify_all();
+    barrier->cv.wait_for(lock, std::chrono::seconds(5), [&] { return barrier->release; });
 }
 
 struct TrackingAllocator {
@@ -365,15 +382,29 @@ void TestTimeAndCalloutFaults(const GuardRegion& region) {
     auto* roCtx = calloutPage.As<NpCalloutContext>();
     *roCtx = {};
     Require(sceNpCalloutInitCtx(roCtx, "np-worker-dequeue", 0x4000, 0, 0) == 0, "worker dequeue callout context initializes");
+    CalloutBarrier barrier{};
+    NpCallout gateTask{};
+    Require(sceNpCalloutStartOnCtx64(roCtx, &gateTask, 0, &BarrierCalloutHandler, &barrier) == 0,
+        "worker gate callout starts");
+    {
+        std::unique_lock lock(barrier.mutex);
+        Require(barrier.cv.wait_for(lock, std::chrono::seconds(5), [&] { return barrier.entered; }),
+            "callout worker entered barrier callback");
+    }
     std::atomic<int> dequeueCalls{0};
     NpCallout dequeueTask{};
-    Require(sceNpCalloutStartOnCtx64(roCtx, &dequeueTask, 500000, &CountCalloutHandler, &dequeueCalls) == 0,
+    Require(sceNpCalloutStartOnCtx64(roCtx, &dequeueTask, 0, &CountCalloutHandler, &dequeueCalls) == 0,
         "worker dequeue callout starts");
     calloutPage.SetWritable(false);
+    {
+        std::lock_guard lock(barrier.mutex);
+        barrier.release = true;
+    }
+    barrier.cv.notify_all();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     bool workerStopped = false;
     while (std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
         try {
             if (sceNpCalloutStartOnCtx64(roCtx, &dequeueTask, 1000, &CountCalloutHandler, &dequeueCalls) == NP_NOT_INITIALIZED) {
                 workerStopped = true;
@@ -391,6 +422,13 @@ void TestTimeAndCalloutFaults(const GuardRegion& region) {
     roCtx->mutex = nullptr;
     sceNpCalloutTermCtx(roCtx);
     Require(roCtx->initialized == 0, "CalloutTerm cleans up stopped worker using saved handles");
+
+    NpKernelMemory emptyKernelMem{};
+    region.WriteReadOnly(&emptyKernelMem, sizeof(emptyKernelMem));
+    Require(Faults([&] { sceNpFreeKernelMemory(region.ReadOnly<NpKernelMemory>()); }),
+        "freeing empty read-only kernel memory descriptor faults");
+    Require(sceNpFreeKernelMemory(&emptyKernelMem) == 0 && emptyKernelMem.address == nullptr,
+        "freeing empty writable kernel memory descriptor succeeds");
 
     ProtectablePage descriptorPageA;
     auto* memA = descriptorPageA.As<NpKernelMemory>();
@@ -453,8 +491,11 @@ void TestTimeAndCalloutFaults(const GuardRegion& region) {
     _sceNpHeapFree(heapA, blockA);
 
     heapPageA.SetWritable(true);
+    NpHeap heapACopy = *heapA;
     sceNpHeapDestroy(heapA);
     Require(heapA->mspace == nullptr, "heap A destroys cleanly after descriptor becomes writable");
+    sceNpHeapDestroy(&heapACopy);
+    Require(heapACopy.mspace == nullptr, "destroying already-destroyed heap descriptor leaves it cleared");
 
     NpHeap heapB{};
     Require(sceNpHeapInit(&heapB, heapStorage.data(), heapStorage.size(), "np-heap-b") == 0 && heapB.mspace != nullptr,
