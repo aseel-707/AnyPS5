@@ -55,6 +55,50 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKitRequirements>")
     endif()
 
+    add_library(wpe_loader_test_backend_interface SHARED EXCLUDE_FROM_ALL tests/WpeLoaderBackend.cpp)
+    target_include_directories(wpe_loader_test_backend_interface PRIVATE ${LIBS_INCLUDE_DIR})
+    target_compile_definitions(wpe_loader_test_backend_interface PRIVATE WPE_TEST_BACKEND_LOADER_INTERFACE)
+    configure_windows_unwind(wpe_loader_test_backend_interface)
+
+    add_library(wpe_loader_test_backend_direct SHARED EXCLUDE_FROM_ALL tests/WpeLoaderBackend.cpp)
+    target_include_directories(wpe_loader_test_backend_direct PRIVATE ${LIBS_INCLUDE_DIR})
+    target_compile_definitions(wpe_loader_test_backend_direct PRIVATE WPE_TEST_BACKEND_DIRECT_SYMBOL)
+    configure_windows_unwind(wpe_loader_test_backend_direct)
+
+    add_library(wpe_loader_test_backend_empty SHARED EXCLUDE_FROM_ALL tests/WpeLoaderBackend.cpp)
+    target_include_directories(wpe_loader_test_backend_empty PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_windows_unwind(wpe_loader_test_backend_empty)
+
+    add_test_executable(guest_nk_req_wpe_loader_tests tests/WpeLoader.cpp)
+    target_include_directories(guest_nk_req_wpe_loader_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_nk_req_wpe_loader_tests PRIVATE libSceNKWebKitRequirements libc)
+    add_dependencies(guest_nk_req_wpe_loader_tests
+        wpe_loader_test_backend_interface wpe_loader_test_backend_direct wpe_loader_test_backend_empty)
+    configure_windows_unwind(guest_nk_req_wpe_loader_tests)
+    add_test(NAME guest_nk_req_wpe_loader_basic
+        COMMAND guest_nk_req_wpe_loader_tests basic $<TARGET_FILE_NAME:wpe_loader_test_backend_empty>)
+    add_test(NAME guest_nk_req_wpe_loader_interface
+        COMMAND guest_nk_req_wpe_loader_tests loader_interface $<TARGET_FILE_NAME:wpe_loader_test_backend_interface>)
+    add_test(NAME guest_nk_req_wpe_loader_direct_symbol
+        COMMAND guest_nk_req_wpe_loader_tests direct_symbol $<TARGET_FILE_NAME:wpe_loader_test_backend_direct>)
+    add_test(NAME guest_nk_req_wpe_loader_fallback
+        COMMAND guest_nk_req_wpe_loader_tests fallback $<TARGET_FILE_NAME:wpe_loader_test_backend_empty>)
+    set_tests_properties(
+        guest_nk_req_wpe_loader_basic
+        guest_nk_req_wpe_loader_interface
+        guest_nk_req_wpe_loader_direct_symbol
+        guest_nk_req_wpe_loader_fallback
+        PROPERTIES TIMEOUT 30 WORKING_DIRECTORY $<TARGET_FILE_DIR:wpe_loader_test_backend_empty>)
+    if(WIN32)
+        set_tests_properties(
+            guest_nk_req_wpe_loader_basic
+            guest_nk_req_wpe_loader_interface
+            guest_nk_req_wpe_loader_direct_symbol
+            guest_nk_req_wpe_loader_fallback
+            PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKitRequirements>")
+    endif()
+
     add_test_executable(guest_webkit_zlib_tests ${LIBS_INCLUDE_DIR}/tests/GuestWebKitZlib.cpp)
     target_include_directories(guest_webkit_zlib_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_webkit_zlib_tests PRIVATE libSceNKWebKitRequirements libc)
