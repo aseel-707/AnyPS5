@@ -507,13 +507,15 @@ bool ReadPemBytes(Bio* bio, const char* name, PemBuffers& record, long& length, 
 
 LibreSslX509* ReadPemRecord(Bio* bio, LibreSslX509** certificate, LibreSslPemPasswordCallback callback,
                             void* userData, const char* name, const char* function) {
-    static_cast<void>(certificate);
     static_cast<void>(callback);
     static_cast<void>(userData);
     PemBuffers record;
     long length = 0;
     if (!ReadPemBytes(bio, name, record, length, function)) return nullptr;
-    NotImplemented_nid_no_patch(function);
+    const auto* data = reinterpret_cast<const unsigned char*>(record.data->data);
+    LibreSslX509* decoded = d2i_X509_nid_postfix(certificate, &data, length);
+    if (!decoded) PutPemError(13);
+    return decoded;
 }
 
 }

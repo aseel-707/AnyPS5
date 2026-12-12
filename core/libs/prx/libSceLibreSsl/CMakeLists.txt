@@ -24,7 +24,7 @@ endif()
 
 target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Asn1.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/ExData.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/X509NamePrintEx.cpp)
 target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/RsaKeygen.cpp)
-target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/PemReadBioX509.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/PemPrivateKey.cpp)
+target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/PemReadBioX509.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/PemPrivateKey.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/X509Cert.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/SslCert.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_libressl_bn_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibreSslBn.cpp)
@@ -988,6 +988,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl_hostwrite_guards PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_libressl_hostwrite_guards PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
+    endif()
+
+    add_test_executable(guest_libressl_x509_cert_and_ssl_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/X509CertAndSsl.cpp)
+    target_include_directories(guest_libressl_x509_cert_and_ssl_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl_x509_cert_and_ssl_tests PRIVATE libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl_x509_cert_and_ssl_tests)
+    add_test(NAME guest_libressl_x509_cert_and_ssl COMMAND guest_libressl_x509_cert_and_ssl_tests)
+    set_tests_properties(guest_libressl_x509_cert_and_ssl PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_libressl_x509_cert_and_ssl PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
     endif()
 endif()
