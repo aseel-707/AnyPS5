@@ -663,6 +663,197 @@ bool g_dnsOverridden = false;
 NetDnsInfo g_dnsOverride{};
 NetDns6Info g_dns6Override{};
 
+struct NetConfigIpv6Entry {
+    NetIpv6Address address{};
+    std::uint8_t prefixLength = 0;
+    std::uint32_t flags = 0;
+};
+
+struct NetConfigIpv4Route {
+    std::int32_t interfaceId = -1;
+    std::uint32_t destination = 0;
+    std::uint32_t gateway = 0;
+    std::uint32_t netmask = 0;
+    bool hostRoute = false;
+};
+
+struct NetConfigIpv6Route {
+    std::int32_t interfaceId = -1;
+    NetIpv6Address destination{};
+    NetIpv6Address gateway{};
+    std::uint8_t prefixLength = 0;
+};
+
+struct NetInterfaceConfig {
+    std::uint32_t flags = 0;
+    bool mtuOverridden = false;
+    std::uint32_t mtu = 1500;
+    bool ipv4Overridden = false;
+    std::vector<NetIpv4InterfaceAddress> ipv4Addresses;
+    bool ipv6Overridden = false;
+    std::vector<NetConfigIpv6Entry> ipv6Addresses;
+    int etherLinkMode = 0;
+};
+
+enum class DefaultRouteState {
+    HostFallback,
+    Overridden,
+    Deleted,
+};
+
+struct NetConfigStore {
+    std::array<NetInterfaceConfig, NET_INTERFACE_NAMES.size()> interfaces{};
+    DefaultRouteState defaultRouteState = DefaultRouteState::HostFallback;
+    std::uint32_t defaultRouteGateway = 0;
+    bool defaultRouteDevSet = false;
+    std::uint32_t defaultRouteDevGateway = 0;
+    std::vector<NetConfigIpv4Route> ipv4Routes;
+    std::vector<std::uint32_t> ipv4Mroutes;
+    bool defaultRoute6Set = false;
+    std::int32_t defaultRoute6InterfaceId = -1;
+    NetIpv6Address defaultRoute6Gateway{};
+    std::vector<NetConfigIpv6Route> ipv6Routes;
+
+    NetConfigStore() {
+        interfaces[NET_IF_LO0].flags = NET_IFF_LO0_DEFAULT;
+        interfaces[NET_IF_LO0].mtu = 16384;
+        interfaces[1].flags = NET_IFF_UP | NET_IFF_BROADCAST | NET_IFF_RUNNING | NET_IFF_MULTICAST;
+    }
+};
+
+std::mutex g_netConfigLock;
+NetConfigStore g_netConfig;
+
+int fail(int err);
+
+bool CopyInPreservingErrno(void* destination, const void* source, std::size_t size) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    return copied;
+}
+
+bool CopyOutPreservingErrno(void* destination, const void* source, std::size_t size) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    return copied;
+}
+
+bool ValidConfigInterfaceId(std::uint32_t interfaceId) {
+    return interfaceId < NET_INTERFACE_NAMES.size();
+}
+
+bool ValidConfigInterfaceIdSigned(int interfaceId) {
+    return interfaceId >= 0 && static_cast<std::size_t>(interfaceId) < NET_INTERFACE_NAMES.size();
+}
+
+bool EqualIpv6Address(const NetIpv6Address& a, const NetIpv6Address& b) {
+    return std::memcmp(a.bytes, b.bytes, sizeof(a.bytes)) == 0;
+}
+
+NetIpv4InterfaceAddress DefaultLoopbackIpv4Address() {
+    NetIpv4InterfaceAddress entry{};
+    const std::uint8_t loopbackOctets[4] = {127, 0, 0, 1};
+    const std::uint8_t loopbackMask[4] = {255, 0, 0, 0};
+    std::memcpy(&entry.address, loopbackOctets, sizeof(loopbackOctets));
+    std::memcpy(&entry.broadcast, loopbackOctets, sizeof(loopbackOctets));
+    std::memcpy(&entry.destination, loopbackOctets, sizeof(loopbackOctets));
+    std::memcpy(&entry.netmask, loopbackMask, sizeof(loopbackMask));
+    return entry;
+}
+
+NetConfigIpv6Entry DefaultLoopbackIpv6Address() {
+    NetConfigIpv6Entry entry{};
+    entry.address.bytes[15] = 1;
+    entry.prefixLength = 128;
+    return entry;
+}
+
+int ConfigureIpv4Address(int interfaceId, const std::uint32_t* address, const std::uint32_t* broadcastAddress,
+                         const std::uint32_t* netmask, bool append) {
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    if (address == nullptr) return fail(NET_EINVAL);
+    std::uint32_t addrValue = 0;
+    if (!CopyInPreservingErrno(&addrValue, address, sizeof(addrValue))) return fail(NET_EFAULT);
+    std::uint32_t maskValue = 0x00FFFFFFu;
+    if (netmask != nullptr) {
+        if (!CopyInPreservingErrno(&maskValue, netmask, sizeof(maskValue))) return fail(NET_EFAULT);
+    }
+    std::uint32_t bcastValue = addrValue | ~maskValue;
+    if (broadcastAddress != nullptr) {
+        if (!CopyInPreservingErrno(&bcastValue, broadcastAddress, sizeof(bcastValue))) return fail(NET_EFAULT);
+    }
+    const NetIpv4InterfaceAddress entry{addrValue, bcastValue, bcastValue, maskValue};
+    std::lock_guard lock(g_netConfigLock);
+    auto& iface = g_netConfig.interfaces[static_cast<std::size_t>(interfaceId)];
+    iface.ipv4Overridden = true;
+    if (!append) {
+        iface.ipv4Addresses.clear();
+        iface.ipv4Addresses.push_back(entry);
+    } else {
+        auto existing = std::find_if(iface.ipv4Addresses.begin(), iface.ipv4Addresses.end(),
+                                     [addrValue](const NetIpv4InterfaceAddress& item) { return item.address == addrValue; });
+        if (existing != iface.ipv4Addresses.end()) {
+            *existing = entry;
+        } else if (iface.ipv4Addresses.size() < 2) {
+            iface.ipv4Addresses.push_back(entry);
+        } else {
+            iface.ipv4Addresses.back() = entry;
+        }
+    }
+    return 0;
+}
+
+int ConfigureIpv6Address(int interfaceId, const NetIpv6Address* address, std::uint8_t prefixLength,
+                         std::uint32_t flags, bool append) {
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    if (address == nullptr || prefixLength > 128) return fail(NET_EINVAL);
+    NetIpv6Address parsed{};
+    if (!CopyInPreservingErrno(&parsed, address, sizeof(parsed))) return fail(NET_EFAULT);
+    const NetConfigIpv6Entry entry{parsed, prefixLength, flags};
+    std::lock_guard lock(g_netConfigLock);
+    auto& iface = g_netConfig.interfaces[static_cast<std::size_t>(interfaceId)];
+    iface.ipv6Overridden = true;
+    if (!append) {
+        iface.ipv6Addresses.clear();
+        iface.ipv6Addresses.push_back(entry);
+    } else {
+        auto existing = std::find_if(iface.ipv6Addresses.begin(), iface.ipv6Addresses.end(),
+                                     [&parsed](const NetConfigIpv6Entry& item) { return EqualIpv6Address(item.address, parsed); });
+        if (existing != iface.ipv6Addresses.end()) {
+            *existing = entry;
+        } else {
+            iface.ipv6Addresses.push_back(entry);
+        }
+    }
+    return 0;
+}
+
+int AddIpv4RouteImpl(int interfaceId, const std::uint32_t* destination, const std::uint32_t* gateway,
+                     const std::uint32_t* netmask, int hostRoute) {
+    if (interfaceId != -1 && !ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    if (destination == nullptr || gateway == nullptr || (netmask == nullptr && hostRoute == 0)) return fail(NET_EINVAL);
+    std::uint32_t dstValue = 0;
+    std::uint32_t gwValue = 0;
+    std::uint32_t maskValue = 0xFFFFFFFFu;
+    if (!CopyInPreservingErrno(&dstValue, destination, sizeof(dstValue))) return fail(NET_EFAULT);
+    if (!CopyInPreservingErrno(&gwValue, gateway, sizeof(gwValue))) return fail(NET_EFAULT);
+    if (netmask != nullptr && !CopyInPreservingErrno(&maskValue, netmask, sizeof(maskValue))) return fail(NET_EFAULT);
+    const NetConfigIpv4Route route{interfaceId, dstValue, gwValue, maskValue, hostRoute != 0};
+    std::lock_guard lock(g_netConfigLock);
+    auto existing = std::find_if(g_netConfig.ipv4Routes.begin(), g_netConfig.ipv4Routes.end(),
+                                 [&](const NetConfigIpv4Route& item) {
+                                     return item.destination == dstValue && item.netmask == maskValue && item.interfaceId == interfaceId;
+                                 });
+    if (existing != g_netConfig.ipv4Routes.end()) {
+        *existing = route;
+    } else {
+        g_netConfig.ipv4Routes.push_back(route);
+    }
+    return 0;
+}
+
 bool IsZeroAddress(const NetIpv6Address& address) {
     return std::all_of(std::begin(address.bytes), std::end(address.bytes), [](std::uint8_t byte) { return byte == 0; });
 }
@@ -4465,38 +4656,60 @@ int APS5_VABI sceNetGetIfList(std::int32_t interfaceId, NetInterfaceInfo* interf
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (interfaceId != -1 && (interfaces != nullptr || capacity != 0) && (interfaces == nullptr || capacity != 1)) return fail(NET_EINVAL);
     std::vector<NetInterfaceInfo> records;
+    NetInterfaceConfig ethConfig;
+    NetInterfaceConfig loConfig;
+    {
+        std::lock_guard lock(g_netConfigLock);
+        ethConfig = g_netConfig.interfaces[1];
+        loConfig = g_netConfig.interfaces[NET_IF_LO0];
+    }
     std::uint32_t address = 0;
     std::uint32_t netmask = 0;
     std::uint32_t mtu = 0;
-    if (NetCtlHostIpv4Address_nid_no_patch(&address, &netmask, &mtu)) {
+    const bool hasHostEth = NetCtlHostIpv4Address_nid_no_patch(&address, &netmask, &mtu);
+    if (hasHostEth || (ethConfig.ipv4Overridden && !ethConfig.ipv4Addresses.empty())) {
         NetInterfaceInfo eth{};
         std::strncpy(eth.name, "eth0", sizeof(eth.name) - 1);
         eth.interfaceId = 1;
-        eth.address = address;
-        eth.broadcast = address | ~netmask;
-        eth.destination = eth.broadcast;
-        eth.netmask = netmask;
-        eth.flags = static_cast<std::uint16_t>(NET_IFF_UP | NET_IFF_BROADCAST | NET_IFF_RUNNING | NET_IFF_MULTICAST);
+        if (ethConfig.ipv4Overridden && !ethConfig.ipv4Addresses.empty()) {
+            eth.address = ethConfig.ipv4Addresses.front().address;
+            eth.broadcast = ethConfig.ipv4Addresses.front().broadcast;
+            eth.destination = ethConfig.ipv4Addresses.front().destination;
+            eth.netmask = ethConfig.ipv4Addresses.front().netmask;
+        } else {
+            eth.address = address;
+            eth.broadcast = address | ~netmask;
+            eth.destination = eth.broadcast;
+            eth.netmask = netmask;
+        }
+        eth.flags = static_cast<std::uint16_t>(ethConfig.flags);
         eth.mediaLink = 1;
         NetEtherAddr mac{};
         sceNetGetMacAddress(&mac, 0);
         std::memcpy(eth.mac, mac.data, sizeof(eth.mac));
-        eth.mtu = mtu;
-        eth.metric = mtu;
+        const std::uint32_t effectiveMtu = ethConfig.mtuOverridden ? ethConfig.mtu : (hasHostEth ? mtu : ethConfig.mtu);
+        eth.mtu = effectiveMtu;
+        eth.metric = effectiveMtu;
         records.push_back(eth);
     }
     NetInterfaceInfo lo{};
     std::strncpy(lo.name, "lo0", sizeof(lo.name) - 1);
     lo.interfaceId = 2;
-    const std::uint8_t loopbackOctets[4] = {127, 0, 0, 1};
-    const std::uint8_t loopbackMask[4] = {255, 0, 0, 0};
-    std::memcpy(&lo.address, loopbackOctets, sizeof(loopbackOctets));
-    std::memcpy(&lo.broadcast, loopbackOctets, sizeof(loopbackOctets));
-    std::memcpy(&lo.destination, loopbackOctets, sizeof(loopbackOctets));
-    std::memcpy(&lo.netmask, loopbackMask, sizeof(loopbackMask));
-    lo.flags = static_cast<std::uint16_t>(NET_IFF_UP | NET_IFF_LOOPBACK | NET_IFF_MULTICAST);
-    lo.mtu = 16384;
-    lo.metric = 16384;
+    if (loConfig.ipv4Overridden && !loConfig.ipv4Addresses.empty()) {
+        lo.address = loConfig.ipv4Addresses.front().address;
+        lo.broadcast = loConfig.ipv4Addresses.front().broadcast;
+        lo.destination = loConfig.ipv4Addresses.front().destination;
+        lo.netmask = loConfig.ipv4Addresses.front().netmask;
+    } else {
+        const NetIpv4InterfaceAddress defLo = DefaultLoopbackIpv4Address();
+        lo.address = defLo.address;
+        lo.broadcast = defLo.broadcast;
+        lo.destination = defLo.destination;
+        lo.netmask = defLo.netmask;
+    }
+    lo.flags = static_cast<std::uint16_t>(loConfig.flags & ~NET_IFF_RUNNING);
+    lo.mtu = loConfig.mtu;
+    lo.metric = loConfig.mtu;
     records.push_back(lo);
     std::uint32_t written = 0;
     for (const auto& record : records) {
@@ -4973,91 +5186,238 @@ int APS5_VABI sceNetShowRoute6ForBuffer(char* buffer, std::int32_t bufferSize, s
 
 int APS5_VABI sceNetConfigGetIfFlags(std::uint32_t interfaceId, std::uint32_t* flags) {
     if (flags == nullptr) return NET_CONFIG_ERROR_INVALID_ADDRESS;
-    if (interfaceId >= 10) return -1;
-    if (interfaceId != NET_IF_LO0) throw std::runtime_error("sceNetConfigGetIfFlags: interface " + std::to_string(interfaceId) + " is not implemented");
-    const std::uint32_t result = g_lo0_flags.load(std::memory_order_relaxed);
-    return GuestCopyOut_nid_no_patch(flags, &result, sizeof(result)) ? 0 : NET_CONFIG_ERROR_INVALID_ADDRESS;
+    if (!ValidConfigInterfaceId(interfaceId)) return -1;
+    std::uint32_t result = 0;
+    {
+        std::lock_guard lock(g_netConfigLock);
+        result = g_netConfig.interfaces[interfaceId].flags;
+    }
+    return CopyOutPreservingErrno(flags, &result, sizeof(result)) ? 0 : NET_CONFIG_ERROR_INVALID_ADDRESS;
 }
 
 int APS5_VABI sceNetConfigSetIfFlags(std::uint32_t interfaceId, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceId(interfaceId)) return -1;
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.interfaces[interfaceId].flags |= flags;
+    if (interfaceId == NET_IF_LO0) g_lo0_flags.store(g_netConfig.interfaces[NET_IF_LO0].flags, std::memory_order_relaxed);
     return 0;
 }
 
 int APS5_VABI sceNetConfigUnsetIfFlags(std::uint32_t interfaceId, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceId(interfaceId)) return -1;
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.interfaces[interfaceId].flags &= ~flags;
+    if (interfaceId == NET_IF_LO0) g_lo0_flags.store(g_netConfig.interfaces[NET_IF_LO0].flags, std::memory_order_relaxed);
     return 0;
 }
 
 int APS5_VABI sceNetConfigDelIfaddr(int interfaceId) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    std::lock_guard lock(g_netConfigLock);
+    auto& iface = g_netConfig.interfaces[static_cast<std::size_t>(interfaceId)];
+    iface.ipv4Overridden = true;
+    iface.ipv4Addresses.clear();
     return 0;
 }
 
 int APS5_VABI sceNetConfigDownInterface(int interfaceId) {
-    if (interfaceId != static_cast<int>(NET_IF_LO0)) NotImplemented_nid_no_patch(__func__);
-    g_lo0_flags.fetch_and(~NET_IFF_UP, std::memory_order_relaxed);
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.interfaces[static_cast<std::size_t>(interfaceId)].flags &= ~NET_IFF_UP;
+    if (interfaceId == static_cast<int>(NET_IF_LO0)) g_lo0_flags.store(g_netConfig.interfaces[NET_IF_LO0].flags, std::memory_order_relaxed);
     return 0;
 }
 
 int APS5_VABI sceNetConfigSetDefaultRoute(const std::uint32_t* gateway) {
-    NotImplemented_nid_no_patch(__func__);
+    if (gateway == nullptr) return fail(NET_EINVAL);
+    std::uint32_t value = 0;
+    if (!CopyInPreservingErrno(&value, gateway, sizeof(value))) return fail(NET_EFAULT);
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.defaultRouteState = DefaultRouteState::Overridden;
+    g_netConfig.defaultRouteGateway = value;
     return 0;
 }
 
 int APS5_VABI sceNetConfigSetDefaultRouteDev(const std::uint32_t* gateway) {
-    NotImplemented_nid_no_patch(__func__);
+    if (gateway == nullptr) return fail(NET_EINVAL);
+    std::uint32_t value = 0;
+    if (!CopyInPreservingErrno(&value, gateway, sizeof(value))) return fail(NET_EFAULT);
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.defaultRouteDevSet = true;
+    g_netConfig.defaultRouteDevGateway = value;
     return 0;
 }
 
 int APS5_VABI sceNetConfigSetIfaddr(int interfaceId, const std::uint32_t* address, const std::uint32_t* broadcastAddress, const std::uint32_t* netmask) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ConfigureIpv4Address(interfaceId, address, broadcastAddress, netmask, false);
 }
 
 int APS5_VABI sceNetConfigSetIfLinkLocalAddr6(std::uint32_t interfaceId) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceId(interfaceId)) return -1;
+    NetEtherAddr mac{};
+    sceNetGetMacAddress(&mac, 0);
+    NetIpv6Address linkLocal{};
+    linkLocal.bytes[0] = 0xFE;
+    linkLocal.bytes[1] = 0x80;
+    linkLocal.bytes[8] = static_cast<std::uint8_t>(mac.data[0] ^ 0x02);
+    linkLocal.bytes[9] = mac.data[1];
+    linkLocal.bytes[10] = mac.data[2];
+    linkLocal.bytes[11] = 0xFF;
+    linkLocal.bytes[12] = 0xFE;
+    linkLocal.bytes[13] = mac.data[3];
+    linkLocal.bytes[14] = mac.data[4];
+    linkLocal.bytes[15] = static_cast<std::uint8_t>(mac.data[5] + interfaceId);
+    const NetConfigIpv6Entry entry{linkLocal, 64, 0};
+    std::lock_guard lock(g_netConfigLock);
+    auto& iface = g_netConfig.interfaces[interfaceId];
+    iface.ipv6Overridden = true;
+    auto existing = std::find_if(iface.ipv6Addresses.begin(), iface.ipv6Addresses.end(),
+                                 [](const NetConfigIpv6Entry& item) {
+                                     return item.address.bytes[0] == 0xFE && (item.address.bytes[1] & 0xC0) == 0x80;
+                                 });
+    if (existing != iface.ipv6Addresses.end()) {
+        *existing = entry;
+    } else {
+        iface.ipv6Addresses.push_back(entry);
+    }
     return 0;
 }
 
 int APS5_VABI sceNetConfigUpInterface(int interfaceId) {
-    if (interfaceId != static_cast<int>(NET_IF_LO0)) NotImplemented_nid_no_patch(__func__);
-    g_lo0_flags.fetch_or(NET_IFF_UP, std::memory_order_relaxed);
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.interfaces[static_cast<std::size_t>(interfaceId)].flags |= NET_IFF_UP;
+    if (interfaceId == static_cast<int>(NET_IF_LO0)) g_lo0_flags.store(g_netConfig.interfaces[NET_IF_LO0].flags, std::memory_order_relaxed);
     return 0;
 }
 
 int APS5_VABI sceNetConfigUpInterfaceWithFlags(std::uint32_t interfaceId, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceId(interfaceId)) return -1;
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.interfaces[interfaceId].flags |= NET_IFF_UP | flags;
+    if (interfaceId == NET_IF_LO0) g_lo0_flags.store(g_netConfig.interfaces[NET_IF_LO0].flags, std::memory_order_relaxed);
     return 0;
 }
 
 int APS5_VABI sceNetConfigCleanUpAllInterfaces(void) {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(g_netConfigLock);
+    for (std::size_t i = 0; i < g_netConfig.interfaces.size(); ++i) {
+        auto& iface = g_netConfig.interfaces[i];
+        if (i == NET_IF_LO0) {
+            iface.flags = NET_IFF_LO0_DEFAULT;
+            iface.mtuOverridden = false;
+            iface.mtu = 16384;
+        } else {
+            iface.flags &= ~NET_IFF_UP;
+            iface.mtuOverridden = false;
+            iface.mtu = 1500;
+        }
+        iface.ipv4Overridden = true;
+        iface.ipv4Addresses.clear();
+        iface.ipv6Overridden = true;
+        iface.ipv6Addresses.clear();
+        iface.etherLinkMode = 0;
+    }
+    g_lo0_flags.store(g_netConfig.interfaces[NET_IF_LO0].flags, std::memory_order_relaxed);
+    g_netConfig.defaultRouteState = DefaultRouteState::Deleted;
+    g_netConfig.defaultRouteGateway = 0;
+    g_netConfig.defaultRouteDevSet = false;
+    g_netConfig.defaultRouteDevGateway = 0;
+    g_netConfig.ipv4Routes.clear();
+    g_netConfig.ipv4Mroutes.clear();
+    g_netConfig.defaultRoute6Set = false;
+    g_netConfig.defaultRoute6InterfaceId = -1;
+    g_netConfig.defaultRoute6Gateway = {};
+    g_netConfig.ipv6Routes.clear();
     return 0;
 }
 
 int APS5_VABI sceNetConfigFlushRoute(std::uint32_t interfaceId) {
-    NotImplemented_nid_no_patch(__func__);
+    if (interfaceId != NET_ANY_INTERFACE && !ValidConfigInterfaceId(interfaceId)) return -1;
+    std::lock_guard lock(g_netConfigLock);
+    if (interfaceId == NET_ANY_INTERFACE) {
+        g_netConfig.ipv4Routes.clear();
+        g_netConfig.defaultRouteState = DefaultRouteState::Deleted;
+        g_netConfig.defaultRouteGateway = 0;
+        g_netConfig.defaultRouteDevSet = false;
+        g_netConfig.defaultRouteDevGateway = 0;
+    } else {
+        const auto target = static_cast<std::int32_t>(interfaceId);
+        g_netConfig.ipv4Routes.erase(
+            std::remove_if(g_netConfig.ipv4Routes.begin(), g_netConfig.ipv4Routes.end(),
+                           [target](const NetConfigIpv4Route& route) { return route.interfaceId == target; }),
+            g_netConfig.ipv4Routes.end());
+    }
     return 0;
 }
 
 int APS5_VABI sceNetConfigFlushRoute6(std::uint32_t interfaceId) {
-    NotImplemented_nid_no_patch(__func__);
+    if (interfaceId != NET_ANY_INTERFACE && !ValidConfigInterfaceId(interfaceId)) return -1;
+    std::lock_guard lock(g_netConfigLock);
+    if (interfaceId == NET_ANY_INTERFACE) {
+        g_netConfig.ipv6Routes.clear();
+        g_netConfig.defaultRoute6Set = false;
+        g_netConfig.defaultRoute6InterfaceId = -1;
+        g_netConfig.defaultRoute6Gateway = {};
+    } else {
+        const auto target = static_cast<std::int32_t>(interfaceId);
+        g_netConfig.ipv6Routes.erase(
+            std::remove_if(g_netConfig.ipv6Routes.begin(), g_netConfig.ipv6Routes.end(),
+                           [target](const NetConfigIpv6Route& route) { return route.interfaceId == target; }),
+            g_netConfig.ipv6Routes.end());
+        if (g_netConfig.defaultRoute6Set && g_netConfig.defaultRoute6InterfaceId == target) {
+            g_netConfig.defaultRoute6Set = false;
+            g_netConfig.defaultRoute6InterfaceId = -1;
+            g_netConfig.defaultRoute6Gateway = {};
+        }
+    }
     return 0;
 }
 
 int APS5_VABI sceNetConfigAddIfaddr(int interfaceId, const std::uint32_t* address, const std::uint32_t* broadcastAddress, const std::uint32_t* netmask) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ConfigureIpv4Address(interfaceId, address, broadcastAddress, netmask, true);
 }
 
 int APS5_VABI sceNetConfigGetIfaddr(std::int32_t interfaceId, NetIpv4InterfaceAddress* addresses, std::int32_t capacity) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    if (capacity < 0 || (capacity > 0 && addresses == nullptr)) return fail(NET_EINVAL);
+    std::vector<NetIpv4InterfaceAddress> records;
+    bool overridden = false;
+    {
+        std::lock_guard lock(g_netConfigLock);
+        const auto& iface = g_netConfig.interfaces[static_cast<std::size_t>(interfaceId)];
+        overridden = iface.ipv4Overridden;
+        records = iface.ipv4Addresses;
+    }
+    if (!overridden) {
+        if (interfaceId == static_cast<std::int32_t>(NET_IF_LO0)) {
+            records.push_back(DefaultLoopbackIpv4Address());
+        } else if (interfaceId == 1) {
+            std::uint32_t address = 0;
+            std::uint32_t netmask = 0;
+            std::uint32_t mtu = 0;
+            if (NetCtlHostIpv4Address_nid_no_patch(&address, &netmask, &mtu)) {
+                const std::uint32_t broadcast = address | ~netmask;
+                records.push_back({address, broadcast, broadcast, netmask});
+            }
+        }
+    }
+    const std::int32_t total = static_cast<std::int32_t>(std::min<std::size_t>(records.size(), 2));
+    if (capacity == 0) return total;
+    const std::int32_t count = std::min(total, capacity);
+    if (count > 0 && !CopyOutPreservingErrno(addresses, records.data(), static_cast<std::size_t>(count) * sizeof(NetIpv4InterfaceAddress))) {
+        return fail(NET_EFAULT);
+    }
+    return count;
 }
 
 int APS5_VABI sceNetConfigSetIfmtu(std::uint32_t interfaceId, int mtu) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceId(interfaceId)) return -1;
+    if (mtu <= 0 || mtu > 65535) return fail(NET_EINVAL);
+    std::lock_guard lock(g_netConfigLock);
+    auto& iface = g_netConfig.interfaces[interfaceId];
+    iface.mtuOverridden = true;
+    iface.mtu = static_cast<std::uint32_t>(mtu);
     return 0;
 }
 
@@ -5072,18 +5432,23 @@ int APS5_VABI sceNetConfigAddArpWithInterface(int interfaceId, const NetEtherAdd
 }
 
 int APS5_VABI sceNetConfigAddMRoute(const std::uint32_t* address) {
-    NotImplemented_nid_no_patch(__func__);
+    if (address == nullptr) return fail(NET_EINVAL);
+    std::uint32_t addrValue = 0;
+    if (!CopyInPreservingErrno(&addrValue, address, sizeof(addrValue))) return fail(NET_EFAULT);
+    std::lock_guard lock(g_netConfigLock);
+    if (std::find(g_netConfig.ipv4Mroutes.begin(), g_netConfig.ipv4Mroutes.end(), addrValue) == g_netConfig.ipv4Mroutes.end()) {
+        g_netConfig.ipv4Mroutes.push_back(addrValue);
+    }
     return 0;
 }
 
 int APS5_VABI sceNetConfigAddRoute(const std::uint32_t* destination, const std::uint32_t* gateway, const std::uint32_t* netmask, int hostRoute) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return AddIpv4RouteImpl(-1, destination, gateway, netmask, hostRoute);
 }
 
 int APS5_VABI sceNetConfigAddRouteWithInterface(int interfaceId, const std::uint32_t* destination, const std::uint32_t* gateway, const std::uint32_t* netmask, int hostRoute) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    return AddIpv4RouteImpl(interfaceId, destination, gateway, netmask, hostRoute);
 }
 
 int APS5_VABI sceNetConfigDelArp(const NetEtherAddr* etherAddress, const std::uint32_t* address) {
@@ -5097,34 +5462,81 @@ int APS5_VABI sceNetConfigDelArpWithInterface(int interfaceId, const NetEtherAdd
 }
 
 int APS5_VABI sceNetConfigDelDefaultRoute(void) {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.defaultRouteState = DefaultRouteState::Deleted;
+    g_netConfig.defaultRouteGateway = 0;
     return 0;
 }
 
 int APS5_VABI sceNetConfigDelDefaultRouteDev(void) {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.defaultRouteDevSet = false;
+    g_netConfig.defaultRouteDevGateway = 0;
     return 0;
 }
 
 int APS5_VABI sceNetConfigDelMRoute(const std::uint32_t* address) {
-    NotImplemented_nid_no_patch(__func__);
+    if (address == nullptr) return fail(NET_EINVAL);
+    std::uint32_t addrValue = 0;
+    if (!CopyInPreservingErrno(&addrValue, address, sizeof(addrValue))) return fail(NET_EFAULT);
+    std::lock_guard lock(g_netConfigLock);
+    auto it = std::find(g_netConfig.ipv4Mroutes.begin(), g_netConfig.ipv4Mroutes.end(), addrValue);
+    if (it == g_netConfig.ipv4Mroutes.end()) return NET_CONFIG_ERROR_NO_ROUTE;
+    g_netConfig.ipv4Mroutes.erase(it);
     return 0;
 }
 
 int APS5_VABI sceNetConfigDelRoute(const std::uint32_t* destination, const std::uint32_t* gateway, const std::uint32_t* netmask) {
-    NotImplemented_nid_no_patch(__func__);
+    if (destination == nullptr) return fail(NET_EINVAL);
+    std::uint32_t dstValue = 0;
+    if (!CopyInPreservingErrno(&dstValue, destination, sizeof(dstValue))) return fail(NET_EFAULT);
+    bool hasGateway = false;
+    std::uint32_t gwValue = 0;
+    if (gateway != nullptr) {
+        if (!CopyInPreservingErrno(&gwValue, gateway, sizeof(gwValue))) return fail(NET_EFAULT);
+        hasGateway = true;
+    }
+    bool hasNetmask = false;
+    std::uint32_t maskValue = 0;
+    if (netmask != nullptr) {
+        if (!CopyInPreservingErrno(&maskValue, netmask, sizeof(maskValue))) return fail(NET_EFAULT);
+        hasNetmask = true;
+    }
+    std::lock_guard lock(g_netConfigLock);
+    auto it = std::find_if(g_netConfig.ipv4Routes.begin(), g_netConfig.ipv4Routes.end(),
+                           [&](const NetConfigIpv4Route& route) {
+                               if (route.destination != dstValue) return false;
+                               if (hasGateway && route.gateway != gwValue) return false;
+                               if (hasNetmask && route.netmask != maskValue) return false;
+                               return true;
+                           });
+    if (it == g_netConfig.ipv4Routes.end()) return NET_CONFIG_ERROR_NO_ROUTE;
+    g_netConfig.ipv4Routes.erase(it);
     return 0;
 }
 
 int APS5_VABI sceNetConfigGetDefaultRoute(std::uint32_t* gateway) {
     if (!g_net_inited) return fail(NET_ENOTINIT);
     std::uint32_t found = 0;
-    if (!NetCtlHostIpv4Gateway_nid_no_patch(&found)) return NET_CONFIG_ERROR_NO_ROUTE;
+    bool hasRoute = false;
+    DefaultRouteState routeState = DefaultRouteState::HostFallback;
+    {
+        std::lock_guard lock(g_netConfigLock);
+        routeState = g_netConfig.defaultRouteState;
+        if (routeState == DefaultRouteState::Overridden) {
+            found = g_netConfig.defaultRouteGateway;
+            hasRoute = true;
+        } else if (g_netConfig.defaultRouteDevSet) {
+            found = g_netConfig.defaultRouteDevGateway;
+            hasRoute = true;
+        }
+    }
+    if (!hasRoute && routeState == DefaultRouteState::HostFallback) {
+        hasRoute = NetCtlHostIpv4Gateway_nid_no_patch(&found);
+    }
+    if (!hasRoute) return NET_CONFIG_ERROR_NO_ROUTE;
     if (gateway == nullptr) throw std::invalid_argument("sceNetConfigGetDefaultRoute: null gateway");
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(gateway, &found, sizeof(found));
-    errno = savedErrno;
-    if (!copied) return fail(NET_EFAULT);
+    if (!CopyOutPreservingErrno(gateway, &found, sizeof(found))) return fail(NET_EFAULT);
     return 1;
 }
 
@@ -5150,52 +5562,136 @@ int APS5_VABI sceNetDhcpStop(int interfaceId) {
 }
 
 int APS5_VABI sceNetConfigAddIfaddr6(int interfaceId, const NetIpv6Address* address, std::uint8_t prefixLength) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ConfigureIpv6Address(interfaceId, address, prefixLength, 0, true);
 }
 
 int APS5_VABI sceNetConfigDelIfaddr6(int interfaceId, const NetIpv6Address* address) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    NetIpv6Address parsed{};
+    const bool hasAddress = address != nullptr;
+    if (hasAddress && !CopyInPreservingErrno(&parsed, address, sizeof(parsed))) return fail(NET_EFAULT);
+    std::lock_guard lock(g_netConfigLock);
+    auto& iface = g_netConfig.interfaces[static_cast<std::size_t>(interfaceId)];
+    if (!iface.ipv6Overridden && interfaceId == static_cast<int>(NET_IF_LO0)) {
+        iface.ipv6Addresses.push_back(DefaultLoopbackIpv6Address());
+    }
+    iface.ipv6Overridden = true;
+    if (!hasAddress) {
+        iface.ipv6Addresses.clear();
+        return 0;
+    }
+    auto it = std::find_if(iface.ipv6Addresses.begin(), iface.ipv6Addresses.end(),
+                           [&parsed](const NetConfigIpv6Entry& item) { return EqualIpv6Address(item.address, parsed); });
+    if (it == iface.ipv6Addresses.end()) return fail(NET_EADDRNOTAVAIL);
+    iface.ipv6Addresses.erase(it);
     return 0;
 }
 
 int APS5_VABI sceNetConfigDelDefaultRoute6(void) {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.defaultRoute6Set = false;
+    g_netConfig.defaultRoute6InterfaceId = -1;
+    g_netConfig.defaultRoute6Gateway = {};
     return 0;
 }
 
 int APS5_VABI sceNetConfigSetIfaddr6(int interfaceId, const NetIpv6Address* address, std::uint8_t prefixLength) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ConfigureIpv6Address(interfaceId, address, prefixLength, 0, false);
 }
 
 int APS5_VABI sceNetConfigSetIfaddr6WithFlags(int interfaceId, const NetIpv6Address* address, std::uint8_t prefixLength, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ConfigureIpv6Address(interfaceId, address, prefixLength, flags, false);
 }
 
 int APS5_VABI sceNetConfigSetDefaultRoute6(int interfaceId, const NetIpv6Address* gateway) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    if (gateway == nullptr) return fail(NET_EINVAL);
+    NetIpv6Address parsed{};
+    if (!CopyInPreservingErrno(&parsed, gateway, sizeof(parsed))) return fail(NET_EFAULT);
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.defaultRoute6Set = true;
+    g_netConfig.defaultRoute6InterfaceId = interfaceId;
+    g_netConfig.defaultRoute6Gateway = parsed;
     return 0;
 }
 
 int APS5_VABI sceNetConfigGetIfaddr6(int interfaceId, NetIpv6InterfaceAddress* addresses, std::uint32_t count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!ValidConfigInterfaceIdSigned(interfaceId)) return -1;
+    if (count > 0 && addresses == nullptr) return fail(NET_EINVAL);
+    std::vector<NetIpv6InterfaceAddress> records;
+    {
+        std::lock_guard lock(g_netConfigLock);
+        const auto& iface = g_netConfig.interfaces[static_cast<std::size_t>(interfaceId)];
+        if (iface.ipv6Overridden) {
+            records.reserve(iface.ipv6Addresses.size());
+            for (const auto& item : iface.ipv6Addresses) {
+                NetIpv6InterfaceAddress out{};
+                out.address = item.address;
+                out.prefixLength = item.prefixLength;
+                records.push_back(out);
+            }
+        } else if (interfaceId == static_cast<int>(NET_IF_LO0)) {
+            const NetConfigIpv6Entry defLo = DefaultLoopbackIpv6Address();
+            NetIpv6InterfaceAddress out{};
+            out.address = defLo.address;
+            out.prefixLength = defLo.prefixLength;
+            records.push_back(out);
+        }
+    }
+    if (count == 0) return static_cast<int>(records.size());
+    const std::uint32_t written = static_cast<std::uint32_t>(std::min<std::size_t>(records.size(), count));
+    if (written > 0 && !CopyOutPreservingErrno(addresses, records.data(), written * sizeof(NetIpv6InterfaceAddress))) {
+        return fail(NET_EFAULT);
+    }
+    return static_cast<int>(written);
 }
 
 int APS5_VABI sceNetConfigGetDefaultRoute6(NetIpv6Address* gateway) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!g_net_inited) return fail(NET_ENOTINIT);
+    bool hasRoute = false;
+    NetIpv6Address found{};
+    {
+        std::lock_guard lock(g_netConfigLock);
+        hasRoute = g_netConfig.defaultRoute6Set;
+        found = g_netConfig.defaultRoute6Gateway;
+    }
+    if (!hasRoute) return NET_CONFIG_ERROR_NO_ROUTE;
+    if (gateway == nullptr) return fail(NET_EINVAL);
+    if (!CopyOutPreservingErrno(gateway, &found, sizeof(found))) return fail(NET_EFAULT);
+    return 1;
 }
 
 int APS5_VABI sceNetConfigDelRoute6(const NetIpv6Address* destination, std::uint8_t prefixLength) {
-    NotImplemented_nid_no_patch(__func__);
+    if (destination == nullptr || prefixLength > 128) return fail(NET_EINVAL);
+    NetIpv6Address parsed{};
+    if (!CopyInPreservingErrno(&parsed, destination, sizeof(parsed))) return fail(NET_EFAULT);
+    std::lock_guard lock(g_netConfigLock);
+    auto it = std::find_if(g_netConfig.ipv6Routes.begin(), g_netConfig.ipv6Routes.end(),
+                           [&](const NetConfigIpv6Route& route) {
+                               return route.prefixLength == prefixLength && EqualIpv6Address(route.destination, parsed);
+                           });
+    if (it == g_netConfig.ipv6Routes.end()) return NET_CONFIG_ERROR_NO_ROUTE;
+    g_netConfig.ipv6Routes.erase(it);
     return 0;
 }
 
 int APS5_VABI sceNetConfigAddRoute6(const NetIpv6Address* destination, const NetIpv6Address* gateway, std::uint8_t prefixLength) {
-    NotImplemented_nid_no_patch(__func__);
+    if (destination == nullptr || gateway == nullptr || prefixLength > 128) return fail(NET_EINVAL);
+    NetIpv6Address dstValue{};
+    NetIpv6Address gwValue{};
+    if (!CopyInPreservingErrno(&dstValue, destination, sizeof(dstValue))) return fail(NET_EFAULT);
+    if (!CopyInPreservingErrno(&gwValue, gateway, sizeof(gwValue))) return fail(NET_EFAULT);
+    const NetConfigIpv6Route route{-1, dstValue, gwValue, prefixLength};
+    std::lock_guard lock(g_netConfigLock);
+    auto existing = std::find_if(g_netConfig.ipv6Routes.begin(), g_netConfig.ipv6Routes.end(),
+                                 [&](const NetConfigIpv6Route& item) {
+                                     return item.prefixLength == prefixLength && EqualIpv6Address(item.destination, dstValue);
+                                 });
+    if (existing != g_netConfig.ipv6Routes.end()) {
+        *existing = route;
+    } else {
+        g_netConfig.ipv6Routes.push_back(route);
+    }
     return 0;
 }
 
@@ -5365,7 +5861,14 @@ int APS5_VABI sceNetConfigWlanSetDeviceConfig(std::int32_t interfaceId, NetWlanD
 }
 
 int APS5_VABI sceNetConfigEtherGetLinkMode(std::uint32_t interfaceId, int* mode) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceId(interfaceId)) return -1;
+    if (mode == nullptr) return fail(NET_EINVAL);
+    int result = 0;
+    {
+        std::lock_guard lock(g_netConfigLock);
+        result = g_netConfig.interfaces[interfaceId].etherLinkMode;
+    }
+    if (!CopyOutPreservingErrno(mode, &result, sizeof(result))) return fail(NET_EFAULT);
     return 0;
 }
 
@@ -5375,7 +5878,10 @@ int APS5_VABI sceNetConfigEtherPostPlugInOutEvent(std::uint32_t interfaceId) {
 }
 
 int APS5_VABI sceNetConfigEtherSetLinkMode(std::uint32_t interfaceId, int mode) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!ValidConfigInterfaceId(interfaceId)) return -1;
+    if (mode < 0) return fail(NET_EINVAL);
+    std::lock_guard lock(g_netConfigLock);
+    g_netConfig.interfaces[interfaceId].etherLinkMode = mode;
     return 0;
 }
 
