@@ -32,6 +32,7 @@ struct FakeFrame {
     std::uintptr_t end;
     std::size_t classId;
     void* rawAllocation;
+    std::unique_ptr<std::uint8_t> releaseFlag;
 };
 
 struct FakeStack {
@@ -77,23 +78,29 @@ struct FakeStackRegistry {
     }
 };
 
+inline void SafeFreeGuest(void* ptr) noexcept {
+    if (ptr == nullptr) return;
+    try {
+        free_nid_postfix(ptr);
+    } catch (...) {
+    }
+}
+
 inline void ReleaseFakeStack(const std::shared_ptr<FakeStack>& stack) {
     if (!stack) return;
-    FakeStackRegistry::Instance().Unregister(stack->handle);
+    void* handle = nullptr;
     std::map<std::uintptr_t, FakeFrame> toFree;
     {
         std::lock_guard lock(stack->mutex);
+        handle = stack->handle;
+        stack->handle = nullptr;
         toFree.swap(stack->frames);
     }
+    FakeStackRegistry::Instance().Unregister(handle);
     for (const auto& entry : toFree) {
-        if (entry.second.rawAllocation != nullptr) {
-            free_nid_postfix(entry.second.rawAllocation);
-        }
+        SafeFreeGuest(entry.second.rawAllocation);
     }
-    if (stack->handle != nullptr) {
-        free_nid_postfix(stack->handle);
-        stack->handle = nullptr;
-    }
+    SafeFreeGuest(handle);
 }
 
 struct ThreadFakeStackSlot {
@@ -138,33 +145,40 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
     if (size > frameSize) return 0;
 
     void* raw = aligned_alloc_nid_postfix(frameSize, frameSize);
-    if (raw == nullptr) raw = malloc_nid_postfix(frameSize);
     if (raw == nullptr) return 0;
 
     auto stack = EnsureCurrentFakeStack();
     if (!stack) {
-        free_nid_postfix(raw);
+        SafeFreeGuest(raw);
         return 0;
     }
 
     const auto begin = reinterpret_cast<std::uintptr_t>(raw);
     const auto end = begin + frameSize;
     try {
+        auto releaseFlag = std::make_unique<std::uint8_t>(1);
+        const auto flagAddr = reinterpret_cast<std::uintptr_t>(releaseFlag.get());
+        void* const flagSlot = reinterpret_cast<void*>(end - sizeof(std::uintptr_t));
+        if (!GuestCopyOut_nid_no_patch(flagSlot, &flagAddr, sizeof(flagAddr))) {
+            SafeFreeGuest(raw);
+            return 0;
+        }
         std::lock_guard lock(stack->mutex);
-        stack->frames.insert_or_assign(begin, FakeFrame{begin, end, classId, raw});
+        stack->frames.insert_or_assign(begin, FakeFrame{begin, end, classId, raw, std::move(releaseFlag)});
     } catch (...) {
-        free_nid_postfix(raw);
+        SafeFreeGuest(raw);
         return 0;
     }
     return begin;
 }
 
-inline bool TryRemoveFrame(const std::shared_ptr<FakeStack>& stack, std::size_t classId, std::uintptr_t ptr, void*& rawOut) {
+inline bool TryRemoveFrame(const std::shared_ptr<FakeStack>& stack, std::size_t classId, std::uintptr_t ptr, void*& rawOut, std::unique_ptr<std::uint8_t>& flagOut) {
     if (!stack) return false;
     std::lock_guard lock(stack->mutex);
     const auto it = stack->frames.find(ptr);
     if (it == stack->frames.end() || it->second.classId != classId) return false;
     rawOut = it->second.rawAllocation;
+    flagOut = std::move(it->second.releaseFlag);
     stack->frames.erase(it);
     return true;
 }
@@ -174,14 +188,15 @@ inline void FreeFrame(std::size_t classId, std::uintptr_t ptr, std::size_t) {
     if (ptr == 0 || classId >= NumSizeClasses) return;
 
     void* rawToFree = nullptr;
-    if (TryRemoveFrame(CurrentSlot().stack, classId, ptr, rawToFree)) {
+    std::unique_ptr<std::uint8_t> flagToFree;
+    if (TryRemoveFrame(CurrentSlot().stack, classId, ptr, rawToFree, flagToFree)) {
         if (rawToFree != nullptr) free_nid_postfix(rawToFree);
         return;
     }
 
     const auto allStacks = FakeStackRegistry::Instance().Snapshot();
     for (const auto& stack : allStacks) {
-        if (TryRemoveFrame(stack, classId, ptr, rawToFree)) {
+        if (TryRemoveFrame(stack, classId, ptr, rawToFree, flagToFree)) {
             if (rawToFree != nullptr) free_nid_postfix(rawToFree);
             return;
         }
@@ -191,7 +206,9 @@ inline void FreeFrame(std::size_t classId, std::uintptr_t ptr, std::size_t) {
 inline void* GetCurrentFakeStack() {
     const ErrnoGuard errnoGuard;
     const auto& stack = CurrentSlot().stack;
-    return stack ? stack->handle : nullptr;
+    if (!stack) return nullptr;
+    std::lock_guard lock(stack->mutex);
+    return stack->handle;
 }
 
 inline void* AddrIsInFakeStack(void* fakeStack, void* addr, void** beg, void** end, const char* funcName) {

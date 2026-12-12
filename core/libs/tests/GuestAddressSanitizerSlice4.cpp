@@ -307,6 +307,49 @@ void TestMultiThreadedIsolation() {
     __asan_destroy_fake_stack();
 }
 
+void TestReleaseFlagSlot(const std::array<StackMallocFn, 11>& allocators) {
+    std::array<std::uintptr_t, 11> liveFrames{};
+    std::array<std::uintptr_t, 11> liveFlags{};
+    for (std::size_t classId = 0; classId < 11; ++classId) {
+        const std::size_t frameSize = std::size_t{64} << classId;
+        const std::size_t payloadSize = frameSize - sizeof(std::uintptr_t);
+        const std::uintptr_t frame = allocators[classId](payloadSize);
+        Require(frame != 0);
+        Require(frame % frameSize == 0);
+
+        std::uintptr_t flagAddr = 0;
+        std::memcpy(&flagAddr, reinterpret_cast<const void*>(frame + frameSize - sizeof(std::uintptr_t)), sizeof(flagAddr));
+        Require(flagAddr != 0);
+
+        auto* flagPtr = reinterpret_cast<std::uint8_t*>(flagAddr);
+        Require(*flagPtr == 1);
+        *flagPtr = 0;
+        Require(*flagPtr == 0);
+
+        for (std::size_t prev = 0; prev < classId; ++prev) {
+            Require(liveFlags[prev] != flagAddr);
+        }
+        liveFrames[classId] = frame;
+        liveFlags[classId] = flagAddr;
+    }
+
+    for (std::size_t classId = 0; classId < 11; ++classId) {
+        const std::size_t frameSize = std::size_t{64} << classId;
+        kStackFree[classId](liveFrames[classId], frameSize - sizeof(std::uintptr_t));
+    }
+
+    const std::uintptr_t destroyedFrame = allocators[0](32);
+    Require(destroyedFrame != 0);
+    std::uintptr_t destroyedFlagAddr = 0;
+    std::memcpy(&destroyedFlagAddr, reinterpret_cast<const void*>(destroyedFrame + 64 - sizeof(std::uintptr_t)), sizeof(destroyedFlagAddr));
+    Require(destroyedFlagAddr != 0);
+    auto* destroyedFlagPtr = reinterpret_cast<std::uint8_t*>(destroyedFlagAddr);
+    Require(*destroyedFlagPtr == 1);
+    *destroyedFlagPtr = 0;
+    Require(*destroyedFlagPtr == 0);
+    __asan_destroy_fake_stack();
+}
+
 }
 
 int main() {
@@ -320,6 +363,8 @@ int main() {
 
     TestSizeClasses(kStackMalloc);
     TestSizeClasses(kStackMallocAlways);
+    TestReleaseFlagSlot(kStackMalloc);
+    TestReleaseFlagSlot(kStackMallocAlways);
     TestIntrospectionAndFaults();
     TestDestroyAndRecreate();
     TestMultiThreadedIsolation();
