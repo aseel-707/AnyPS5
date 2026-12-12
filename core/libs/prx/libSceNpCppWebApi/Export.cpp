@@ -191,12 +191,83 @@ static bool CopyGuestCString(const char* source, std::string& out, const char* f
 template <typename Payload, typename Rollback>
 static void CommitGuestPayload(void* base, const std::size_t offset, const Payload& payload, Rollback& rollback, const char* function) {
     void* destination = GuestOffsetMutable(base, offset, sizeof(Payload), function);
-    GuestRequireWritable(destination, sizeof(Payload), function);
+    GuestCopyOutChecked(destination, &payload, sizeof(Payload), function);
     rollback.Dismiss();
-    const ErrnoGuard savedErrno;
-    if (!GuestCopyOut_nid_no_patch(destination, &payload, sizeof(Payload))) {
-        GuestFault_nid_no_patch(function);
+}
+
+static std::size_t StoredStringScanLimit(const std::uint64_t bufferSize) {
+    if (bufferSize == 0 || bufferSize > std::numeric_limits<std::size_t>::max()) return MaxGuestStringBytes;
+    const auto extent = static_cast<std::size_t>(bufferSize);
+    return extent > MaxGuestStringBytes ? extent : MaxGuestStringBytes;
+}
+
+static std::uint64_t MeasureStoredGuestString(const CommonString& state, const char* function) {
+    if (state.buffer == nullptr) return 0;
+    constexpr std::size_t ChunkBytes = 4096;
+    std::array<char, ChunkBytes> chunk{};
+    const auto baseAddress = reinterpret_cast<std::uintptr_t>(state.buffer);
+    const std::size_t maxScan = StoredStringScanLimit(state.bufferSize);
+    std::size_t offset = 0;
+    while (offset < maxScan) {
+        if (baseAddress > std::numeric_limits<std::uintptr_t>::max() - offset) GuestFault_nid_no_patch(function);
+        const auto current = baseAddress + offset;
+        const std::size_t pageRemaining = ChunkBytes - (current % ChunkBytes);
+        const std::size_t remaining = maxScan - offset;
+        const std::size_t count = pageRemaining < remaining ? pageRemaining : remaining;
+        GuestCopyInChecked(chunk.data(), reinterpret_cast<const void*>(current), count, function);
+        if (const void* nul = std::memchr(chunk.data(), '\0', count)) {
+            return static_cast<std::uint64_t>(offset + static_cast<std::size_t>(static_cast<const char*>(nul) - chunk.data()));
+        }
+        offset += count;
     }
+    GuestFault_nid_no_patch(function);
+    return 0;
+}
+
+static bool CompareGuestStringsEqual(const char* leftBuffer, const std::uint64_t leftBufferSize,
+                                     const char* rightBuffer, const std::uint64_t rightBufferSize,
+                                     const char* function) {
+    if (leftBuffer == nullptr && rightBuffer == nullptr) return true;
+    if (leftBuffer == nullptr) return ReadGuestObject<char>(rightBuffer, function) == '\0';
+    if (rightBuffer == nullptr) return ReadGuestObject<char>(leftBuffer, function) == '\0';
+    constexpr std::size_t ChunkBytes = 4096;
+    std::array<char, ChunkBytes> leftChunk{};
+    std::array<char, ChunkBytes> rightChunk{};
+    const auto leftAddress = reinterpret_cast<std::uintptr_t>(leftBuffer);
+    const auto rightAddress = reinterpret_cast<std::uintptr_t>(rightBuffer);
+    const std::size_t leftLimit = StoredStringScanLimit(leftBufferSize);
+    const std::size_t rightLimit = StoredStringScanLimit(rightBufferSize);
+    const std::size_t scanLimit = leftLimit < rightLimit ? leftLimit : rightLimit;
+    std::size_t offset = 0;
+    while (offset < scanLimit) {
+        if (leftAddress > std::numeric_limits<std::uintptr_t>::max() - offset ||
+            rightAddress > std::numeric_limits<std::uintptr_t>::max() - offset) {
+            GuestFault_nid_no_patch(function);
+        }
+        const auto leftCurrent = leftAddress + offset;
+        const auto rightCurrent = rightAddress + offset;
+        const std::size_t leftPageRemaining = ChunkBytes - (leftCurrent % ChunkBytes);
+        const std::size_t rightPageRemaining = ChunkBytes - (rightCurrent % ChunkBytes);
+        std::size_t count = leftPageRemaining < rightPageRemaining ? leftPageRemaining : rightPageRemaining;
+        const std::size_t remaining = scanLimit - offset;
+        if (count > remaining) count = remaining;
+        GuestCopyInChecked(leftChunk.data(), reinterpret_cast<const void*>(leftCurrent), count, function);
+        GuestCopyInChecked(rightChunk.data(), reinterpret_cast<const void*>(rightCurrent), count, function);
+        const void* leftNul = std::memchr(leftChunk.data(), '\0', count);
+        const void* rightNul = std::memchr(rightChunk.data(), '\0', count);
+        const std::size_t leftLen = leftNul != nullptr
+            ? static_cast<std::size_t>(static_cast<const char*>(leftNul) - leftChunk.data())
+            : count;
+        const std::size_t rightLen = rightNul != nullptr
+            ? static_cast<std::size_t>(static_cast<const char*>(rightNul) - rightChunk.data())
+            : count;
+        if (leftLen != rightLen) return false;
+        if (leftLen != 0 && std::memcmp(leftChunk.data(), rightChunk.data(), leftLen) != 0) return false;
+        if (leftNul != nullptr) return true;
+        offset += count;
+    }
+    GuestFault_nid_no_patch(function);
+    return false;
 }
 
 static bool ReadStoredGuestString(const CommonString& state, std::string& out, const char* function, bool* outOfMemory = nullptr) {
@@ -1978,9 +2049,19 @@ static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceC
     GuestRequireWritable(self, sizeof(IntrusivePtr), function);
     const std::size_t refOffset = IntrusiveReferenceOffset(handle, referenceCountOffset);
     const std::int32_t previous = GuestAtomicSubRef(handle.object, refOffset, function);
-    if (VectorReferenceOffset(referenceCountOffset)) ForgetVectorHandle(self);
-    if (previous != 1) return;
+    if (previous != 1) {
+        if (VectorReferenceOffset(referenceCountOffset)) ForgetVectorHandle(self);
+        return;
+    }
+    auto rollback = MakeRollback([&] {
+        try {
+            GuestAtomicAddRef(handle.object, refOffset, function);
+        } catch (...) {
+        }
+    });
     DestroyIntrusivePtrObject(handle, destroy);
+    rollback.Dismiss();
+    if (VectorReferenceOffset(referenceCountOffset)) ForgetVectorHandle(self);
     handle.object = nullptr;
     handle.deleter = nullptr;
     WriteGuestObject(self, handle, function);
@@ -1997,6 +2078,7 @@ static void AssignIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, c
     if (selfValue.object != nullptr) (void)GuestAtomicTarget(selfValue.object, oldRefOffset, function);
     bool acquired = false;
     bool oldDecremented = false;
+    bool oldDestroyed = false;
     bool registrationAttempted = false;
     auto rollback = MakeRollback([&] {
         if (oldDecremented) {
@@ -2007,7 +2089,11 @@ static void AssignIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, c
         }
         if (registrationAttempted) {
             try {
-                RememberVectorHandleValue(self, selfValue);
+                if (oldDestroyed) {
+                    ForgetVectorHandle(self);
+                } else {
+                    RememberVectorHandleValue(self, selfValue);
+                }
             } catch (...) {
             }
         }
@@ -2031,9 +2117,13 @@ static void AssignIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, c
         oldCount = GuestAtomicSubRef(selfValue.object, oldRefOffset, function);
         oldDecremented = true;
     }
+    if (oldCount == 1) {
+        DestroyIntrusivePtrObject(selfValue, destroy);
+        oldDecremented = false;
+        oldDestroyed = true;
+    }
     WriteGuestObject(self, sourceValue, function);
     rollback.Dismiss();
-    if (oldCount == 1) DestroyIntrusivePtrObject(selfValue, destroy);
 }
 
 static void ResetIntrusivePtrObject(IntrusivePtr* self, void* object, const std::size_t referenceCountOffset,
@@ -2069,10 +2159,13 @@ static void ResetIntrusivePtrObject(IntrusivePtr* self, void* object, const std:
         oldCount = GuestAtomicSubRef(current.object, oldRefOffset, function);
         oldDecremented = true;
     }
+    if (oldCount == 1) {
+        DestroyIntrusivePtrObject(current, nullptr);
+        oldDecremented = false;
+    }
     const IntrusivePtr updated{object, nullptr, current.libContext};
     WriteGuestObject(self, updated, function);
     rollback.Dismiss();
-    if (oldCount == 1) DestroyIntrusivePtrObject(current, nullptr);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_12Leaderboards2V121GetRankingRequestBodyEEC1ERS7_(IntrusivePtr* self, const IntrusivePtr* source) {
@@ -2356,28 +2449,19 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String5clearEv(CommonString* self) {
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String4sizeEv(const CommonString* self) {
     const auto state = ReadGuestObject<CommonString>(self, __func__);
-    if (state.buffer == nullptr) return 0;
-    std::string text;
-    ReadStoredGuestString(state, text, __func__);
-    return static_cast<std::uint64_t>(text.size());
+    return MeasureStoredGuestString(state, __func__);
 }
 
 std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String6lengthEv(const CommonString* self) {
     const auto state = ReadGuestObject<CommonString>(self, __func__);
-    if (state.buffer == nullptr) return 0;
-    std::string text;
-    ReadStoredGuestString(state, text, __func__);
-    return static_cast<std::uint64_t>(text.size());
+    return MeasureStoredGuestString(state, __func__);
 }
 
 bool APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringeqERKS3_(const CommonString* self, const CommonString* other) {
     const auto leftState = ReadGuestObject<CommonString>(self, __func__);
     const auto rightState = ReadGuestObject<CommonString>(other, __func__);
-    std::string left;
-    std::string right;
-    if (leftState.buffer != nullptr) ReadStoredGuestString(leftState, left, __func__);
-    if (rightState.buffer != nullptr) ReadStoredGuestString(rightState, right, __func__);
-    return left == right;
+    return CompareGuestStringsEqual(leftState.buffer, leftState.bufferSize,
+                                    rightState.buffer, rightState.bufferSize, __func__);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE(CommonString* self, void* libContext) {
@@ -2775,16 +2859,23 @@ static void APS5_VABI DestroyVectorBody(void* object) {
     auto* body = static_cast<VectorBody*>(object);
     if (body->elementKind == 1) {
         auto* elements = static_cast<IntrusivePtr*>(body->elements);
-        for (std::uint64_t index = 0; index < body->size; ++index) {
-            ReleaseIntrusivePtr(&elements[index], 0x00, __func__);
+        while (body->size > 0) {
+            const std::uint64_t last = body->size - 1;
+            ReleaseIntrusivePtr(&elements[last], 0x00, __func__);
+            elements[last] = {};
+            body->size = last;
         }
     } else if (body->elementKind == 2) {
         auto* elements = static_cast<CommonString*>(body->elements);
-        for (std::uint64_t index = 0; index < body->size; ++index) {
-            ResetString(&elements[index]);
+        while (body->size > 0) {
+            const std::uint64_t last = body->size - 1;
+            ResetString(&elements[last]);
+            body->size = last;
         }
     }
     LibContextDeallocate(body->libContext, body->elements);
+    body->elements = nullptr;
+    body->capacity = 0;
     ForgetVectorObject(body);
     LibContextDeallocate(body->libContext, body);
 }
@@ -3046,10 +3137,12 @@ static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, co
     }
     if (sourceBody != nullptr && body == sourceBody) return 0;
     auto* elements = static_cast<IntrusivePtr*>(body->elements);
-    for (std::uint64_t index = 0; index < body->size; ++index) {
-        ReleaseIntrusivePtr(&elements[index], ReferenceCountOffset, function);
+    while (body->size > 0) {
+        const std::uint64_t last = body->size - 1;
+        ReleaseIntrusivePtr(&elements[last], ReferenceCountOffset, function);
+        elements[last] = {};
+        body->size = last;
     }
-    body->size = 0;
     const std::uint64_t count = sourceBody != nullptr ? sourceBody->size : 0;
     if (count == 0) return 0;
     if (!VectorReserve(body, sizeof(IntrusivePtr), count)) return ParameterOutOfMemory;
@@ -3057,12 +3150,14 @@ static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, co
     const auto* sourceElements = static_cast<const IntrusivePtr*>(sourceBody->elements);
     std::uint64_t copiedCount = 0;
     auto rollback = MakeRollback([&] {
-        for (std::uint64_t index = 0; index < copiedCount; ++index) {
+        while (copiedCount > 0) {
+            const std::uint64_t last = copiedCount - 1;
             try {
-                ReleaseIntrusivePtr(&elements[index], ReferenceCountOffset, function);
+                ReleaseIntrusivePtr(&elements[last], ReferenceCountOffset, function);
             } catch (...) {
             }
-            elements[index] = {};
+            elements[last] = {};
+            copiedCount = last;
         }
         body->size = 0;
     });
@@ -3133,8 +3228,11 @@ static int HostVectorCopyFromStrings(IntrusivePtr* self, const IntrusivePtr* sou
     }
     if (sourceBody != nullptr && body == sourceBody) return 0;
     auto* elements = static_cast<CommonString*>(body->elements);
-    for (std::uint64_t index = 0; index < body->size; ++index) ResetString(&elements[index]);
-    body->size = 0;
+    while (body->size > 0) {
+        const std::uint64_t last = body->size - 1;
+        ResetString(&elements[last]);
+        body->size = last;
+    }
     const std::uint64_t count = sourceBody != nullptr ? sourceBody->size : 0;
     if (count == 0) return 0;
     if (!VectorReserve(body, sizeof(CommonString), count)) return ParameterOutOfMemory;
@@ -6356,11 +6454,7 @@ CommonIterator* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE3endEv
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringeqEPKc(const CommonString* self, const char* other) {
     const auto current = ReadGuestObject<CommonString>(self, __func__);
     if (other == nullptr) return 0;
-    std::string lhs{};
-    if (current.buffer != nullptr && !ReadStoredGuestString(current, lhs, __func__)) return 0;
-    std::string rhs{};
-    if (!CopyGuestCString(other, rhs, __func__)) return 0;
-    return lhs == rhs ? 1 : 0;
+    return CompareGuestStringsEqual(current.buffer, current.bufferSize, other, 0, __func__) ? 1 : 0;
 }
 
 std::int64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE5getIdEv() {
@@ -8288,9 +8382,21 @@ static void DestroyRankingVector(RankingUserVector* vector) {
     auto state = ReadGuestObject<RankingUserVector>(vector, __func__);
     auto* inlineSlot = reinterpret_cast<IntrusivePtr*>(
         GuestOffsetMutable(vector, offsetof(RankingUserVector, inlineElement), sizeof(IntrusivePtr), __func__));
-    for (auto* element = state.begin; element != state.end; ++element)
-        ReleaseIntrusivePtr(element, ReferenceCountOffset, __func__);
-    if (state.begin != inlineSlot) std::free(state.begin);
+    while (state.end != state.begin) {
+        auto* last = state.end - 1;
+        ReleaseIntrusivePtr(last, ReferenceCountOffset, __func__);
+        WriteGuestObject(last, IntrusivePtr{}, __func__);
+        state.end = last;
+        WriteGuestField(vector, offsetof(RankingUserVector, end), state.end, __func__);
+    }
+    if (state.begin != inlineSlot) {
+        void* heap = state.begin;
+        state.begin = inlineSlot;
+        state.end = inlineSlot;
+        state.capacityEnd = inlineSlot;
+        WriteGuestObject(vector, state, __func__);
+        std::free(heap);
+    }
 }
 
 static bool ReserveRankingUsers(RankingUserVector* vector, std::size_t capacity) {
@@ -8314,12 +8420,19 @@ static void ReleaseRankingUsers(IntrusivePtr* member) {
     const auto handle = ReadGuestObject<IntrusivePtr>(member, __func__);
     auto* vector = static_cast<RankingUserVector*>(handle.object);
     if (!vector || GuestAtomicSubRef(vector, offsetof(RankingUserVector, references), __func__) != 1) return;
+    auto rollback = MakeRollback([vector] {
+        try {
+            GuestAtomicAddRef(vector, offsetof(RankingUserVector, references), __func__);
+        } catch (...) {
+        }
+    });
     if (handle.deleter) {
         handle.deleter(vector);
     } else {
         DestroyRankingVector(vector);
         std::free(vector);
     }
+    rollback.Dismiss();
 }
 
 static void APS5_VABI DestroyRankingRequest(void* object) {
@@ -8416,12 +8529,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V121GetRankingRequestBody8setUs
         ++copy->end;
     }
     copy->references = 1;
+    IntrusivePtr prevCopy = previous;
+    ReleaseRankingUsers(&prevCopy);
     const IntrusivePtr updated{copy, nullptr, context};
     WriteGuestObject(member, updated, __func__);
     WriteGuestField<std::uint8_t>(self, 0x78, 1, __func__);
     rollback.Dismiss();
-    IntrusivePtr prevCopy = previous;
-    ReleaseRankingUsers(&prevCopy);
     return 0;
 }
 

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -114,7 +115,20 @@ struct ProtectedPage {
         munmap(base, pageSize);
 #endif
     }
+
+    void SetWritable(bool writable) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0,
+                "VirtualProtect SetWritable");
+#else
+        Require(mprotect(base, pageSize, writable ? (PROT_READ | PROT_WRITE) : PROT_READ) == 0,
+                "mprotect SetWritable");
+#endif
+    }
 };
+
+void APS5_VABI NoopDeleter(void*) {}
 
 }
 
@@ -167,7 +181,7 @@ int main() {
     Require(_ZN3sce2Np9CppWebApi6Common6StringeqEPKc(&validString, "hello_world") == 1, "String::eq valid");
 
     ProtectedPage readOnlyString(&validString, sizeof(validString), true);
-    std::memcpy(guarded.Crossing(4), "abcd", 4);
+    std::memcpy(guarded.Crossing(4), "hell", 4);
 
     Require(Faults([&] { _ZN3sce2Np9CppWebApi6Common6StringC1Ev(nullptr); }), "String::C1 null");
     Require(Faults([&] { _ZN3sce2Np9CppWebApi6Common6StringC1Ev(reinterpret_cast<CommonString*>(readOnlyString.base)); }),
@@ -683,6 +697,173 @@ int main() {
                 "HostVectorCopyFrom faults on read-only second element refcount");
         Require(firstElemRef == 1, "HostVectorCopyFrom rolls back first element refcount on later element fault");
         _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_12Leaderboards2V15EntryEEEEEED1Ev(&dstVec);
+    }
+
+    {
+        struct TestVectorBody {
+            std::uint64_t magic;
+            void* libContext;
+            std::uint8_t reserved[0x20];
+            std::int32_t referenceCount;
+            std::int32_t elementKind;
+            void* elements;
+            std::uint64_t size;
+            std::uint64_t capacity;
+        };
+        std::int32_t elem0RefInit = 1;
+        ProtectedPage elem0Page(&elem0RefInit, sizeof(elem0RefInit), true);
+        elem0Page.SetWritable(true);
+        alignas(8) std::int32_t elem1Ref = 2;
+        std::array<IntrusivePtr, 2> seedElems{
+            IntrusivePtr{elem0Page.base, &NoopDeleter, &libContext},
+            IntrusivePtr{&elem1Ref, &NoopDeleter, &libContext},
+        };
+        TestVectorBody seedBody{};
+        seedBody.magic = 0x434e507056656342ULL;
+        seedBody.libContext = &libContext;
+        seedBody.referenceCount = 1;
+        seedBody.elementKind = 1;
+        seedBody.elements = seedElems.data();
+        seedBody.size = seedElems.size();
+        seedBody.capacity = seedElems.size();
+        const IntrusivePtr seedVec{&seedBody, nullptr, &libContext};
+        IntrusivePtr dstVec{nullptr, nullptr, &libContext};
+        Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEE8copyFromERKS9_(
+                    &dstVec, &seedVec) == 0,
+                "HostVectorCopyFrom populates destination for retirement test");
+        Require(*reinterpret_cast<std::int32_t*>(elem0Page.base) == 2 && elem1Ref == 3,
+                "HostVectorCopyFrom incremented both element refcounts");
+        elem0Page.SetWritable(false);
+        const IntrusivePtr emptyVec{nullptr, nullptr, &libContext};
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEE8copyFromERKS9_(
+                        &dstVec, &emptyVec);
+                }),
+                "HostVectorCopyFrom faults on read-only destination element during retirement");
+        Require(elem1Ref == 2, "HostVectorCopyFrom retired elem1 once before faulting on elem0");
+        auto* dstBody = static_cast<TestVectorBody*>(dstVec.object);
+        Require(dstBody != nullptr && dstBody->size == 1, "HostVectorCopyFrom recorded retirement progress");
+        elem0Page.SetWritable(true);
+        Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEE8copyFromERKS9_(
+                    &dstVec, &emptyVec) == 0,
+                "HostVectorCopyFrom retry completes after restoring writability");
+        Require(elem1Ref == 2, "HostVectorCopyFrom retry does not double-release elem1");
+        Require(*reinterpret_cast<std::int32_t*>(elem0Page.base) == 1, "HostVectorCopyFrom retry releases elem0 once");
+        _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_12Leaderboards2V15EntryEEEEEED1Ev(&dstVec);
+        Require(elem1Ref == 2 && *reinterpret_cast<std::int32_t*>(elem0Page.base) == 1,
+                "Destroying retired vector does not double-release elements");
+    }
+
+    {
+        struct TestVectorBody {
+            std::uint64_t magic;
+            void* libContext;
+            std::uint8_t reserved[0x20];
+            std::int32_t referenceCount;
+            std::int32_t elementKind;
+            void* elements;
+            std::uint64_t size;
+            std::uint64_t capacity;
+        };
+        std::int32_t elem0RefInit = 1;
+        ProtectedPage elem0Page(&elem0RefInit, sizeof(elem0RefInit), true);
+        elem0Page.SetWritable(true);
+        alignas(8) std::int32_t elem1Ref = 2;
+        std::array<IntrusivePtr, 2> seedElems{
+            IntrusivePtr{elem0Page.base, &NoopDeleter, &libContext},
+            IntrusivePtr{&elem1Ref, &NoopDeleter, &libContext},
+        };
+        TestVectorBody seedBody{};
+        seedBody.magic = 0x434e507056656342ULL;
+        seedBody.libContext = &libContext;
+        seedBody.referenceCount = 1;
+        seedBody.elementKind = 1;
+        seedBody.elements = seedElems.data();
+        seedBody.size = seedElems.size();
+        seedBody.capacity = seedElems.size();
+        const IntrusivePtr seedVec{&seedBody, nullptr, &libContext};
+        IntrusivePtr oldVec{nullptr, nullptr, &libContext};
+        Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEE8copyFromERKS9_(
+                    &oldVec, &seedVec) == 0,
+                "Populate oldVec for AssignIntrusivePtr destruction fault test");
+        void* const oldVecObject = oldVec.object;
+        auto* oldBody = static_cast<TestVectorBody*>(oldVecObject);
+        TestVectorBody replacementBody{};
+        replacementBody.magic = 0x434e507056656342ULL;
+        replacementBody.libContext = &libContext;
+        replacementBody.referenceCount = 1;
+        replacementBody.elementKind = 1;
+        const IntrusivePtr replacementVec{&replacementBody, &NoopDeleter, &libContext};
+        alignas(16) std::array<std::uint8_t, 128> rosterStorage{};
+        std::memcpy(rosterStorage.data() + 16, &oldVec, sizeof(oldVec));
+        elem0Page.SetWritable(false);
+        Require(Faults([&] {
+                    _ZN3sce2Np9CppWebApi7Matches2V119RequestInGameRoster10setPlayersERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_18RequestMatchPlayerEEEEE(
+                        rosterStorage.data(), &replacementVec);
+                }),
+                "RequestInGameRoster::setPlayers faults when destroying old vector hits read-only element");
+        IntrusivePtr observedMember{};
+        std::memcpy(&observedMember, rosterStorage.data() + 16, sizeof(observedMember));
+        Require(observedMember.object == oldVecObject,
+                "AssignIntrusivePtr preserves old handle when old-vector destruction faults");
+        Require(rosterStorage[40] == 0,
+                "Matches setter leaves presence flag unset when old-vector destruction faults");
+        Require(oldBody->referenceCount == 1,
+                "AssignIntrusivePtr restores old vector refcount when destruction faults");
+        Require(replacementBody.referenceCount == 1,
+                "AssignIntrusivePtr rolls back replacement refcount when old-vector destruction faults");
+        Require(elem1Ref == 2 && oldBody->size == 1,
+                "Old vector recorded partial element retirement before faulting");
+        elem0Page.SetWritable(true);
+        Require(_ZN3sce2Np9CppWebApi7Matches2V119RequestInGameRoster10setPlayersERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_18RequestMatchPlayerEEEEE(
+                    rosterStorage.data(), &replacementVec) == 0,
+                "RequestInGameRoster::setPlayers retry succeeds after restoring writability");
+        std::memcpy(&observedMember, rosterStorage.data() + 16, sizeof(observedMember));
+        Require(observedMember.object == &replacementBody && rosterStorage[40] == 1,
+                "RequestInGameRoster::setPlayers publishes replacement and flag on retry");
+        Require(replacementBody.referenceCount == 2, "Replacement vector refcount incremented on retry");
+        Require(elem1Ref == 2 && *reinterpret_cast<std::int32_t*>(elem0Page.base) == 1,
+                "Retry finished old vector cleanup without double-releasing elem1");
+        _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_12Leaderboards2V15EntryEEEEEED1Ev(
+            reinterpret_cast<IntrusivePtr*>(rosterStorage.data() + 16));
+        Require(replacementBody.referenceCount == 1, "Releasing member drops replacement refcount back to 1");
+    }
+
+    {
+        std::string largeA(10240, 'a');
+        std::string largeB = largeA;
+        largeB.back() = 'b';
+        CommonString strA{};
+        CommonString strB{};
+        CommonString strA2{};
+        _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&strA, &libContext);
+        _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&strB, &libContext);
+        _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&strA2, &libContext);
+        Require(_ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(&strA, largeA.c_str()) == 0, "copyFrom largeA");
+        Require(_ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(&strB, largeB.c_str()) == 0, "copyFrom largeB");
+        Require(_ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(&strA2, largeA.c_str()) == 0, "copyFrom largeA2");
+        Require(_ZNK3sce2Np9CppWebApi6Common6String4sizeEv(&strA) == 10240, "String::size multi-chunk");
+        Require(_ZNK3sce2Np9CppWebApi6Common6String6lengthEv(&strA) == 10240, "String::length multi-chunk");
+        Require(_ZN3sce2Np9CppWebApi6Common6StringeqERKS3_(&strA, &strA2), "String::operator== equal multi-chunk");
+        Require(!_ZN3sce2Np9CppWebApi6Common6StringeqERKS3_(&strA, &strB), "String::operator== unequal multi-chunk");
+        Require(_ZN3sce2Np9CppWebApi6Common6StringeqEPKc(&strA, largeA.c_str()) == 1,
+                "String::operator==(const char*) equal multi-chunk");
+        Require(_ZN3sce2Np9CppWebApi6Common6StringeqEPKc(&strA, largeB.c_str()) == 0,
+                "String::operator==(const char*) unequal multi-chunk");
+        unsigned char* nearGuard = guarded.Crossing(3);
+        nearGuard[0] = 'o';
+        nearGuard[1] = 'k';
+        nearGuard[2] = '\0';
+        CommonString edgeStr{};
+        edgeStr.buffer = reinterpret_cast<char*>(nearGuard);
+        edgeStr.bufferSize = 3;
+        Require(_ZNK3sce2Np9CppWebApi6Common6String4sizeEv(&edgeStr) == 2, "String::size guard-adjacent");
+        Require(_ZNK3sce2Np9CppWebApi6Common6String6lengthEv(&edgeStr) == 2, "String::length guard-adjacent");
+        Require(_ZN3sce2Np9CppWebApi6Common6StringeqEPKc(&edgeStr, reinterpret_cast<const char*>(nearGuard)) == 1,
+                "String::operator==(const char*) guard-adjacent");
+        _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&strA);
+        _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&strB);
+        _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&strA2);
     }
 
     Require(errno == 1357, "errno preserved across all guest pointer faults");
