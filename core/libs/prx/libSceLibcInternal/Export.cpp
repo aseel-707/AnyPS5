@@ -724,11 +724,6 @@ int APS5_VABI _Fwprep_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Genld_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 const char* APS5_VABI _Gentime_nid_postfix(const void* time, const void* info, char qualifier, char code, int* length, char* buffer) {
     (void)qualifier;
     static constexpr char Empty[] = "";
@@ -1061,16 +1056,6 @@ long double APS5_VABI _LErfc_nid_postfix(long double x) {
     return ErfcTail(x, erfcl_nid_postfix, __func__);
 }
 
-int APS5_VABI _Ldtob_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Litob_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 void APS5_VABI _Lock_spin_lock_nid_postfix(volatile char* lock, int mode) {
     if (lock == nullptr) return;
     while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) != 0) {
@@ -1111,26 +1096,6 @@ int APS5_VABI _Makewct_nid_postfix() {
 }
 
 int APS5_VABI _Nnl_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Printf_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Putfld_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Putstr_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Puttxt_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
