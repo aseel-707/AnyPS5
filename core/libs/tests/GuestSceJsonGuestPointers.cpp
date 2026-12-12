@@ -1512,6 +1512,117 @@ void TestConstructArrayAndObjectFinalWriteFaultCleanup() {
     Require(ctx.live == 0, "zero leaked allocations in ConstructArray/ConstructObject final write fault test");
 }
 
+struct HandoffStageContext {
+    InputStream* stream;
+    const char* text;
+    std::size_t index;
+    int calls;
+    ParserReadCallback nextRead;
+    void* nextContext;
+};
+
+int APS5_VABI HandoffStageRead(char& character, void* context) {
+    auto* ctx = static_cast<HandoffStageContext*>(context);
+    ++ctx->calls;
+    if (ctx->text[ctx->index] == '\0') {
+        character = '\0';
+        return 0;
+    }
+    character = ctx->text[ctx->index++];
+    if (ctx->text[ctx->index] == '\0') {
+        ctx->stream->read = ctx->nextRead;
+        ctx->stream->context = ctx->nextContext;
+    }
+    return 0;
+}
+
+void TestCallbackHandoffAndLargeTree() {
+    const long baseline = liveAllocations;
+
+    {
+        InputStream stream {HandoffStageRead, nullptr, -1, 0, false};
+        HandoffStageContext stage3 {&stream, ",3]}", 0, 0, nullptr, nullptr};
+        HandoffStageContext stage2 {&stream, "\"b\":[2", 0, 0, HandoffStageRead, &stage3};
+        HandoffStageContext stage1 {&stream, "{\"a\":1,", 0, 0, HandoffStageRead, &stage2};
+        stream.context = &stage1;
+
+        Value parsed {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&parsed);
+        Require(_ZN3sce4Json6Parser10parseValueERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(&parsed, &stream, nullptr),
+                "parseValue with multi-stage mid-parse callback handoff succeeds");
+        Require(stage1.calls == 7 && stage2.calls == 6 && stage3.calls == 4,
+                "each handoff stage served its exact segment");
+        Require(stream.read == nullptr && stream.context == nullptr,
+                "final callback swap preserved on guest InputStream");
+        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&parsed) == TypeObject &&
+                    _ZNK3sce4Json5Value5countEv_nid_no_patch(&parsed) == 2,
+                "multi-stage handoff produced expected object");
+        const Value* aVal = _ZNK3sce4Json5ValueixEPKc_nid_no_patch(&parsed, "a");
+        const Value* bVal = _ZNK3sce4Json5ValueixEPKc_nid_no_patch(&parsed, "b");
+        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(aVal) == TypeUInteger &&
+                    *_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(aVal) == 1,
+                "stage 1 key/value parsed");
+        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(bVal) == TypeArray &&
+                    _ZNK3sce4Json5Value5countEv_nid_no_patch(bVal) == 2 &&
+                    *_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEm_nid_no_patch(bVal, 0)) == 2 &&
+                    *_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEm_nid_no_patch(bVal, 1)) == 3,
+                "stage 2 and stage 3 array elements parsed");
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&parsed);
+    }
+
+    {
+        InputStream stream {HandoffStageRead, nullptr, -1, 0, false};
+        HandoffStageContext stage1 {&stream, "[1,", 0, 0, nullptr, nullptr};
+        stream.context = &stage1;
+        Value parsed {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&parsed);
+        RequireGuestFault(
+            [&] { _ZN3sce4Json6Parser10parseValueERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(&parsed, &stream, nullptr); },
+            "_ZN3sce4Json6Parser10parseValueERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch",
+            "parseValue faults cleanly when callback swaps read pointer to nullptr mid-parse");
+        Require(stage1.calls == 3 && stream.read == nullptr,
+                "mid-parse swap to nullptr observed before next refill fault");
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&parsed);
+    }
+
+    {
+        std::string payload = "{\"items\":[";
+        for (int i = 0; i < 200; ++i) {
+            if (i != 0) payload.push_back(',');
+            payload.append("{\"id\":");
+            payload.append(std::to_string(i));
+            payload.append(",\"name\":\"entry_");
+            payload.append(std::to_string(i));
+            payload.append("\"}");
+        }
+        payload.append("]}");
+
+        Value doc {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&doc);
+        Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&doc, payload.data(), payload.size()) == 0,
+                "parse 200-object array document");
+
+        Value copy {};
+        _ZN3sce4Json5ValueC1ERKS1__nid_no_patch(&copy, &doc);
+        const Value* items = _ZNK3sce4Json5ValueixEPKc_nid_no_patch(&copy, "items");
+        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(items) == TypeArray &&
+                    _ZNK3sce4Json5Value5countEv_nid_no_patch(items) == 200,
+                "copied document has 200 items");
+
+        String serialized = MakeInlineString("");
+        Require(_ZN3sce4Json5Value9serializeERSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(&copy, &serialized) == 0,
+                "serialize 200-object array document");
+        const char* outData = serialized.capacity > 15 ? serialized.storage.pointer : serialized.storage.buffer;
+        Require(std::string(outData, serialized.size) == payload,
+                "serialized 200-object array document matches input");
+        if (serialized.capacity > 15) _ZN3sce4Json4FreeEPv_nid_no_patch(serialized.storage.pointer);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&copy);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&doc);
+    }
+
+    Require(liveAllocations == baseline, "callback handoff and large tree tests leak no memory");
+}
+
 }
 
 int main() {
@@ -1539,6 +1650,7 @@ int main() {
     TestStreamCallbackMutationAndLargeStrings();
     TestLiveInputStreamProgress();
     TestParseRealOpposingExponents();
+    TestCallbackHandoffAndLargeTree();
 
     Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&initializer) == 0, "terminate");
     Require(liveAllocations == 0, "zero leaked allocations at exit");

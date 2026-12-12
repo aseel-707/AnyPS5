@@ -254,12 +254,12 @@ void ConstructString(String* text, const char* caller) {
 
 void DestroyString(String* text, const char* caller) {
     String local = RequireGuestRead(text, caller);
-    RequireGuestWritable(text, caller);
-    if (local.capacity > InlineCapacity) Release(local.storage.pointer, caller);
+    char* const oldPointer = local.capacity > InlineCapacity ? local.storage.pointer : nullptr;
     local.capacity = InlineCapacity;
     local.size = 0;
     local.storage.buffer[0] = '\0';
     RequireGuestWrite(text, local, caller);
+    if (oldPointer != nullptr) Release(oldPointer, caller);
 }
 
 void CopyBetweenGuestBuffers(char* destination, const char* source, std::size_t count, const char* caller, bool destinationVerified = false, bool sourceVerified = false) {
@@ -334,10 +334,11 @@ void AppendHost(String* text, const char* source, std::size_t count, const char*
     if (reserved) Reserve(text, local, size, caller, true);
     if (local.capacity > InlineCapacity) {
         char* dest = local.storage.pointer;
-        if (!reserved && !ProbeGuestWritable(dest + local.size, count + 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
-        if (!WriteGuestBytes(dest + local.size, source, count)) RaiseGuestFault(caller, __FILE__, __LINE__);
         const char nul = '\0';
-        if (!WriteGuestBytes(dest + size, &nul, 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
+        if (!WriteGuestBytes(dest + local.size, source, count) || !WriteGuestBytes(dest + size, &nul, 1)) {
+            (void)WriteGuestBytes(dest + local.size, &nul, 1);
+            RaiseGuestFault(caller, __FILE__, __LINE__);
+        }
     } else {
         std::memcpy(local.storage.buffer + local.size, source, count);
         local.storage.buffer[size] = '\0';
@@ -607,69 +608,89 @@ struct ListNodeGuard {
     }
 };
 
+void WriteListNext(ListNode* node, ListNode* next, const char* caller) {
+    RequireGuestWrite(MemberAddress<ListNode*>(node, offsetof(ListNode, next)), next, caller);
+}
+
+void WriteListPrevious(ListNode* node, ListNode* previous, const char* caller) {
+    RequireGuestWrite(MemberAddress<ListNode*>(node, offsetof(ListNode, previous)), previous, caller);
+}
+
 ListNode* InsertBefore(Array* array, ListNode* where, const Value* value, const char* caller) {
     auto* node = static_cast<ListNode*>(AllocateRequired(sizeof(ListNode), caller));
     bool valueConstructed = false;
     bool linked = false;
     ListNodeGuard guard {node, valueConstructed, linked, caller};
-    RequireGuestWritable(node, caller);
-    Value* nodeValue = MemberAddress<Value>(node, offsetof(ListNode, value));
-    InitValue(nodeValue, caller);
+    ListNode initNode {};
+    initNode.value.type = TypeNull;
+    RequireGuestWrite(node, initNode, caller);
     valueConstructed = true;
+    Value* nodeValue = MemberAddress<Value>(node, offsetof(ListNode, value));
     if (value != nullptr) SetValue(nodeValue, value, caller, true);
     Array arrayLocal = RequireGuestRead(array, caller);
-    RequireGuestWritable(array, caller);
     ListNode whereLocal = RequireGuestRead(where, caller);
-    RequireGuestWritable(where, caller);
     ListNode* prevPtr = whereLocal.previous;
     ListNode prevLocal {};
     if (prevPtr != where) {
         prevLocal = RequireGuestRead(prevPtr, caller);
-        RequireGuestWritable(prevPtr, caller);
     }
-    ListNode nodeLocal = RequireGuestRead(node, caller);
-    nodeLocal.next = where;
-    nodeLocal.previous = prevPtr;
-    RequireGuestWrite(node, nodeLocal, caller);
-    if (prevPtr == where) {
-        whereLocal.previous = node;
-        whereLocal.next = node;
-        RequireGuestWrite(where, whereLocal, caller);
+    WriteListNext(node, where, caller);
+    WriteListPrevious(node, prevPtr, caller);
+    bool wherePrevWritten = false;
+    bool whereNextWritten = false;
+    bool prevNextWritten = false;
+    try {
+        if (prevPtr == where) {
+            WriteListPrevious(where, node, caller);
+            wherePrevWritten = true;
+            WriteListNext(where, node, caller);
+            whereNextWritten = true;
+        } else {
+            WriteListPrevious(where, node, caller);
+            wherePrevWritten = true;
+            WriteListNext(prevPtr, node, caller);
+            prevNextWritten = true;
+        }
+        ++arrayLocal.size;
+        RequireGuestWrite(array, arrayLocal, caller);
         linked = true;
-    } else {
-        whereLocal.previous = node;
-        RequireGuestWrite(where, whereLocal, caller);
-        linked = true;
-        prevLocal.next = node;
-        RequireGuestWrite(prevPtr, prevLocal, caller);
+    } catch (...) {
+        if (prevNextWritten) {
+            (void)WriteGuestBytes(MemberAddress<ListNode*>(prevPtr, offsetof(ListNode, next)), &prevLocal.next, sizeof(ListNode*));
+        }
+        if (whereNextWritten) {
+            (void)WriteGuestBytes(MemberAddress<ListNode*>(where, offsetof(ListNode, next)), &whereLocal.next, sizeof(ListNode*));
+        }
+        if (wherePrevWritten) {
+            (void)WriteGuestBytes(MemberAddress<ListNode*>(where, offsetof(ListNode, previous)), &whereLocal.previous, sizeof(ListNode*));
+        }
+        throw;
     }
-    ++arrayLocal.size;
-    RequireGuestWrite(array, arrayLocal, caller);
     return node;
 }
 
-ListNode* Erase(Array* array, ListNode* node, const char* caller) {
+ListNode* Erase(Array* array, ListNode* node, const char* caller, bool arrayVerified = false) {
     (void)RequireGuestRead(array, caller);
-    RequireGuestWritable(array, caller);
+    if (!arrayVerified) RequireGuestWritable(array, caller);
     ListNode nodeLocal = RequireGuestRead(node, caller);
     ListNode* next = nodeLocal.next;
     ListNode* prev = nodeLocal.previous;
     ListNode prevLocal = RequireGuestRead(prev, caller);
-    RequireGuestWritable(prev, caller);
-    ListNode nextLocal {};
     if (next != prev) {
-        nextLocal = RequireGuestRead(next, caller);
-        RequireGuestWritable(next, caller);
+        (void)RequireGuestRead(next, caller);
     }
     if (prev == next) {
         prevLocal.next = next;
         prevLocal.previous = prev;
         RequireGuestWrite(prev, prevLocal, caller);
     } else {
-        prevLocal.next = next;
-        RequireGuestWrite(prev, prevLocal, caller);
-        nextLocal.previous = prev;
-        RequireGuestWrite(next, nextLocal, caller);
+        WriteListNext(prev, next, caller);
+        try {
+            WriteListPrevious(next, prev, caller);
+        } catch (...) {
+            (void)WriteGuestBytes(MemberAddress<ListNode*>(prev, offsetof(ListNode, next)), &prevLocal.next, sizeof(ListNode*));
+            throw;
+        }
     }
     DestroyValue(MemberAddress<Value>(node, offsetof(ListNode, value)), caller);
     Release(node, caller);
@@ -680,7 +701,6 @@ ListNode* Erase(Array* array, ListNode* node, const char* caller) {
 }
 
 void ConstructArray(Array* array, const char* caller) {
-    RequireGuestWritable(array, caller);
     Array local {};
     local.head = nullptr;
     local.size = 0;
@@ -701,15 +721,19 @@ void ConstructArray(Array* array, const char* caller) {
 
 void ClearArray(Array* array, const char* caller) {
     Array arrayLocal = RequireGuestRead(array, caller);
-    RequireGuestWritable(array, caller);
     ListNode headLocal = RequireGuestRead(arrayLocal.head, caller);
-    RequireGuestWritable(arrayLocal.head, caller);
+    const ListNode savedHead = headLocal;
     ListNode* node = headLocal.next;
     headLocal.next = arrayLocal.head;
     headLocal.previous = arrayLocal.head;
     RequireGuestWrite(arrayLocal.head, headLocal, caller);
-    arrayLocal.size = 0;
-    RequireGuestWrite(array, arrayLocal, caller);
+    try {
+        arrayLocal.size = 0;
+        RequireGuestWrite(array, arrayLocal, caller);
+    } catch (...) {
+        (void)WriteGuestBytes(arrayLocal.head, &savedHead, sizeof(savedHead));
+        throw;
+    }
     while (node != arrayLocal.head) {
         const ListNode nodeLocal = RequireGuestRead(node, caller);
         ListNode* next = nodeLocal.next;
@@ -745,7 +769,8 @@ void AssignArray(Array* array, const Array* source, const char* caller) {
         target = targetLocal.next;
     }
     if (item == srcLocal.head) {
-        while (target != dstLocal.head) target = Erase(array, target, caller);
+        if (target != dstLocal.head) RequireGuestWritable(array, caller);
+        while (target != dstLocal.head) target = Erase(array, target, caller, true);
     } else {
         for (; item != srcLocal.head;) {
             const ListNode itemLocal = RequireGuestRead(item, caller);
@@ -806,7 +831,6 @@ TreeNode* ObjectAt(const Object* object, std::size_t index, const char* caller) 
 }
 
 void ConstructObject(Object* object, const char* caller) {
-    RequireGuestWritable(object, caller);
     Object local {};
     local.head = nullptr;
     local.size = 0;
@@ -918,26 +942,58 @@ void Link(Object* object, bool addLeft, TreeNode* where, TreeNode* node, bool& l
     Object objectLocal = RequireGuestRead(object, caller);
     TreeNode* head = objectLocal.head;
     const TreeNode headLocal = RequireGuestRead(head, caller);
-    RequireGuestWritable(object, caller);
-    RequireGuestWritable(head, caller);
-    if (where != head) RequireGuestWritable(where, caller);
     WriteNodeParent(node, where, caller);
-    if (where == head) {
-        WriteNodeParent(head, node, caller);
-        linked = true;
-        WriteNodeLeft(head, node, caller);
-        WriteNodeRight(head, node, caller);
-    } else if (addLeft) {
-        WriteNodeLeft(where, node, caller);
-        linked = true;
-        if (where == headLocal.left) WriteNodeLeft(head, node, caller);
-    } else {
-        WriteNodeRight(where, node, caller);
-        linked = true;
-        if (where == headLocal.right) WriteNodeRight(head, node, caller);
+    const std::size_t oldSize = objectLocal.size;
+    bool objectUpdated = false;
+    bool whereUpdated = false;
+    bool headParentUpdated = false;
+    bool headLeftUpdated = false;
+    bool headRightUpdated = false;
+    try {
+        ++objectLocal.size;
+        RequireGuestWrite(object, objectLocal, caller);
+        objectUpdated = true;
+        if (where == head) {
+            WriteNodeParent(head, node, caller);
+            headParentUpdated = true;
+            WriteNodeLeft(head, node, caller);
+            headLeftUpdated = true;
+            WriteNodeRight(head, node, caller);
+            headRightUpdated = true;
+            linked = true;
+        } else if (addLeft) {
+            WriteNodeLeft(where, node, caller);
+            whereUpdated = true;
+            if (where == headLocal.left) {
+                WriteNodeLeft(head, node, caller);
+                headLeftUpdated = true;
+            }
+            linked = true;
+        } else {
+            WriteNodeRight(where, node, caller);
+            whereUpdated = true;
+            if (where == headLocal.right) {
+                WriteNodeRight(head, node, caller);
+                headRightUpdated = true;
+            }
+            linked = true;
+        }
+    } catch (...) {
+        if (!linked) {
+            if (headRightUpdated) (void)WriteGuestBytes(MemberAddress<TreeNode*>(head, offsetof(TreeNode, right)), &headLocal.right, sizeof(TreeNode*));
+            if (headLeftUpdated) (void)WriteGuestBytes(MemberAddress<TreeNode*>(head, offsetof(TreeNode, left)), &headLocal.left, sizeof(TreeNode*));
+            if (headParentUpdated) (void)WriteGuestBytes(MemberAddress<TreeNode*>(head, offsetof(TreeNode, parent)), &headLocal.parent, sizeof(TreeNode*));
+            if (whereUpdated) {
+                const std::size_t childOffset = addLeft ? offsetof(TreeNode, left) : offsetof(TreeNode, right);
+                (void)WriteGuestBytes(MemberAddress<TreeNode*>(where, childOffset), &head, sizeof(TreeNode*));
+            }
+            if (objectUpdated) {
+                objectLocal.size = oldSize;
+                (void)WriteGuestBytes(object, &objectLocal, sizeof(objectLocal));
+            }
+        }
+        throw;
     }
-    ++objectLocal.size;
-    RequireGuestWrite(object, objectLocal, caller);
     TreeNode* current = node;
     for (;;) {
         TreeNode* parent = RequireGuestRead(current, caller).parent;
@@ -1092,13 +1148,28 @@ void EraseSubtree(TreeNode* node, const char* caller) {
 
 void ClearObject(Object* object, const char* caller) {
     Object objectLocal = RequireGuestRead(object, caller);
-    RequireGuestWritable(object, caller);
-    EraseSubtree(Root(object, caller), caller);
-    WriteNodeParent(objectLocal.head, objectLocal.head, caller);
-    WriteNodeLeft(objectLocal.head, objectLocal.head, caller);
-    WriteNodeRight(objectLocal.head, objectLocal.head, caller);
-    objectLocal.size = 0;
-    RequireGuestWrite(object, objectLocal, caller);
+    TreeNode* const head = objectLocal.head;
+    const TreeNode headLocal = RequireGuestRead(head, caller);
+    TreeNode* const root = headLocal.parent;
+    bool headParentUpdated = false;
+    bool headLeftUpdated = false;
+    bool headRightUpdated = false;
+    try {
+        WriteNodeParent(head, head, caller);
+        headParentUpdated = true;
+        WriteNodeLeft(head, head, caller);
+        headLeftUpdated = true;
+        WriteNodeRight(head, head, caller);
+        headRightUpdated = true;
+        objectLocal.size = 0;
+        RequireGuestWrite(object, objectLocal, caller);
+    } catch (...) {
+        if (headRightUpdated) (void)WriteGuestBytes(MemberAddress<TreeNode*>(head, offsetof(TreeNode, right)), &headLocal.right, sizeof(TreeNode*));
+        if (headLeftUpdated) (void)WriteGuestBytes(MemberAddress<TreeNode*>(head, offsetof(TreeNode, left)), &headLocal.left, sizeof(TreeNode*));
+        if (headParentUpdated) (void)WriteGuestBytes(MemberAddress<TreeNode*>(head, offsetof(TreeNode, parent)), &headLocal.parent, sizeof(TreeNode*));
+        throw;
+    }
+    EraseSubtree(root, caller);
 }
 
 void DestroyObject(Object* object, const char* caller) {
@@ -1219,13 +1290,11 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
             leftMost = Minimum(root, caller);
             rightMost = Maximum(root, caller);
         }
-        RequireGuestWritable(object, caller);
-        RequireGuestWritable(dstLocal.head, caller);
+        dstLocal.size = copiedCount;
+        RequireGuestWrite(object, dstLocal, caller);
         WriteNodeParent(dstLocal.head, root, caller);
         WriteNodeLeft(dstLocal.head, leftMost, caller);
         WriteNodeRight(dstLocal.head, rightMost, caller);
-        dstLocal.size = copiedCount;
-        RequireGuestWrite(object, dstLocal, caller);
         published = true;
     } catch (...) {
         if (!published && root != dstLocal.head) {
@@ -1247,22 +1316,26 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
 }
 
 void SetType(Value* value, ValueType type, const char* caller, bool valueVerified = false) {
+    (void)valueVerified;
     Value local = RequireGuestRead(value, caller);
     if (local.type == type) return;
-    if (!valueVerified) RequireGuestWritable(value, caller);
-    if (local.type == TypeString && local.payload.string != nullptr) {
-        DestroyString(local.payload.string, caller);
-        Release(local.payload.string, caller);
-    } else if (local.type == TypeArray && local.payload.array != nullptr) {
-        DestroyArray(local.payload.array, caller);
-        Release(local.payload.array, caller);
-    } else if (local.type == TypeObject && local.payload.object != nullptr) {
-        DestroyObject(local.payload.object, caller);
-        Release(local.payload.object, caller);
-    }
+    const ValueType oldType = local.type;
+    String* const oldString = oldType == TypeString ? local.payload.string : nullptr;
+    Array* const oldArray = oldType == TypeArray ? local.payload.array : nullptr;
+    Object* const oldObject = oldType == TypeObject ? local.payload.object : nullptr;
     local.type = TypeNull;
     local.payload.uinteger = 0;
     RequireGuestWrite(value, local, caller);
+    if (oldString != nullptr) {
+        DestroyString(oldString, caller);
+        Release(oldString, caller);
+    } else if (oldArray != nullptr) {
+        DestroyArray(oldArray, caller);
+        Release(oldArray, caller);
+    } else if (oldObject != nullptr) {
+        DestroyObject(oldObject, caller);
+        Release(oldObject, caller);
+    }
     switch (type) {
     case TypeBoolean:
         local.payload.boolean = false;
@@ -1460,31 +1533,28 @@ void ConstructRootParam(RootParam* root, const char* caller) {
 void DestroyRootParam(RootParam* root, const char* caller) {
     RootParam local = RequireGuestRead(root, caller);
     if (local.nullValue == nullptr) return;
-    RequireGuestWritable(root, caller);
-    DestroyValue(local.nullValue, caller);
-    Release(local.nullValue, caller);
+    Value* const oldNullValue = local.nullValue;
     local.nullValue = nullptr;
     RequireGuestWrite(root, local, caller);
+    DestroyValue(oldNullValue, caller);
+    Release(oldNullValue, caller);
 }
 
 void DestroyValue(Value* value, const char* caller) {
     Value local = RequireGuestRead(value, caller);
-    const bool needsWrite = local.type != TypeNull || local.root != nullptr;
-    if (needsWrite) {
-        RequireGuestWritable(value, caller);
-    }
-    SetType(value, TypeNull, caller, needsWrite);
+    SetType(value, TypeNull, caller);
     local = RequireGuestRead(value, caller);
     if (local.root == nullptr) return;
-    DestroyRootParam(local.root, caller);
-    Release(local.root, caller);
+    RootParam* const oldRoot = local.root;
     local.root = nullptr;
     RequireGuestWrite(value, local, caller);
+    DestroyRootParam(oldRoot, caller);
+    Release(oldRoot, caller);
 }
 
 void SetParent(Value* value, const Value* parent, const char* caller, bool valueVerified) {
+    (void)valueVerified;
     Value local = RequireGuestRead(value, caller);
-    if (!valueVerified) RequireGuestWritable(value, caller);
     local.parent = parent;
     RequireGuestWrite(value, local, caller);
     if (parent == nullptr) {
@@ -1506,10 +1576,11 @@ void SetParent(Value* value, const Value* parent, const char* caller, bool value
         rootLocal.callback = nullptr;
         RequireGuestWrite(local.root, rootLocal, caller);
     } else if (local.root != nullptr) {
-        DestroyRootParam(local.root, caller);
-        Release(local.root, caller);
+        RootParam* const oldRoot = local.root;
         local.root = nullptr;
         RequireGuestWrite(value, local, caller);
+        DestroyRootParam(oldRoot, caller);
+        Release(oldRoot, caller);
     }
 }
 
@@ -1721,11 +1792,13 @@ int APS5_VABI DiscardSerialized(String&, void*) {
     return 0;
 }
 
-int Serialize(Value* value, String* out, SerializeCallback callback, void* context, Value* parent, const char* caller) {
-    (void)RequireGuestRead(out, caller);
-    RequireGuestWritable(out, caller);
+int Serialize(Value* value, String* out, SerializeCallback callback, void* context, Value* parent, const char* caller, bool outVerified = false) {
+    if (!outVerified) {
+        (void)RequireGuestRead(out, caller);
+        RequireGuestWritable(out, caller);
+    }
     if (callback == nullptr) RaiseGuestFault(caller, __FILE__, __LINE__);
-    SetParent(value, parent, caller);
+    SetParent(value, parent, caller, true);
     const Value local = RequireGuestRead(value, caller);
     int result = 0;
     switch (local.type) {
@@ -1750,13 +1823,13 @@ int Serialize(Value* value, String* out, SerializeCallback callback, void* conte
         ListNode* first = RequireGuestRead(arrayLocal.head, caller).next;
         for (ListNode* node = first; node != arrayLocal.head;) {
             const ListNode nodeLocal = RequireGuestRead(node, caller);
-            if (node != first) AppendHostChar(out, ',', caller);
-            result = Serialize(MemberAddress<Value>(node, offsetof(ListNode, value)), out, callback, context, value, caller);
+            if (node != first) AppendHostChar(out, ',', caller, true);
+            result = Serialize(MemberAddress<Value>(node, offsetof(ListNode, value)), out, callback, context, value, caller, true);
             if (result < 0) break;
             node = nodeLocal.next;
         }
         if (result < 0) break;
-        AppendHostChar(out, ']', caller);
+        AppendHostChar(out, ']', caller, true);
         result = callback(*out, context);
         break;
     }
@@ -1768,14 +1841,14 @@ int Serialize(Value* value, String* out, SerializeCallback callback, void* conte
         const Object objectLocal = RequireGuestRead(object, caller);
         TreeNode* first = RequireGuestRead(objectLocal.head, caller).left;
         for (TreeNode* node = first; node != objectLocal.head; node = Next(node, caller)) {
-            if (node != first) AppendHostChar(out, ',', caller);
-            AppendQuoted(out, MemberAddress<const String>(node, offsetof(TreeNode, key)), caller);
-            AppendHostChar(out, ':', caller);
-            result = Serialize(MemberAddress<Value>(node, offsetof(TreeNode, value)), out, callback, context, value, caller);
+            if (node != first) AppendHostChar(out, ',', caller, true);
+            AppendQuoted(out, MemberAddress<const String>(node, offsetof(TreeNode, key)), caller, true);
+            AppendHostChar(out, ':', caller, true);
+            result = Serialize(MemberAddress<Value>(node, offsetof(TreeNode, value)), out, callback, context, value, caller, true);
             if (result < 0) break;
         }
         if (result < 0) break;
-        AppendHostChar(out, '}', caller);
+        AppendHostChar(out, '}', caller, true);
         result = callback(*out, context);
         break;
     }
@@ -1902,9 +1975,7 @@ struct GuestInputStreamScope {
     ~GuestInputStreamScope() {
         if (committed) return;
         try {
-            if (ProbeGuestWritable(MemberAddress<char>(guest, StateOffset), StateSize)) {
-                (void)WriteGuestBytes(MemberAddress<char>(guest, StateOffset), MemberAddress<const char>(&local, StateOffset), StateSize);
-            }
+            (void)WriteGuestBytes(MemberAddress<char>(guest, StateOffset), MemberAddress<const char>(&local, StateOffset), StateSize);
         } catch (...) {
         }
     }
@@ -2161,7 +2232,7 @@ bool ParseObject(Value* value, InputStream& stream, Value* parent, std::size_t d
     for (;;) {
         if (!Expect(stream, '"', caller) || !ParseString(&key.value, stream, caller, true) || !Expect(stream, ':', caller)) return false;
         Value* member = Subscript(Required(object), &key.value, caller);
-        if (!ParseValue(member, stream, value, depth, caller)) return false;
+        if (!ParseValue(member, stream, value, depth, caller, true)) return false;
         key.Clear();
         if (!Expect(stream, ',', caller)) return Expect(stream, '}', caller);
     }
