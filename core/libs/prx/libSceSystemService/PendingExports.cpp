@@ -765,9 +765,19 @@ int APS5_VABI sceShellCoreUtilGetCrashReportUploadStatus() {
 
 int APS5_VABI sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(std::uint64_t* size) {
     if (size == nullptr) return ShellCoreInvalidArgument;
-    const std::filesystem::space_info space = HostSpace();
-    const std::uint64_t localTotal = space.capacity;
     const int savedErrno = errno;
+    std::error_code error;
+    const std::filesystem::path directory = std::filesystem::current_path(error);
+    if (error) {
+        errno = savedErrno;
+        throw std::runtime_error("sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition: current directory unavailable");
+    }
+    const std::filesystem::space_info space = std::filesystem::space(directory, error);
+    if (error) {
+        errno = savedErrno;
+        throw std::runtime_error("sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition: host capacity unavailable");
+    }
+    const std::uint64_t localTotal = space.capacity;
     const bool copied = GuestCopyOut_nid_no_patch(size, &localTotal, sizeof(localTotal));
     errno = savedErrno;
     return copied ? 0 : ShellCoreInvalidArgument;

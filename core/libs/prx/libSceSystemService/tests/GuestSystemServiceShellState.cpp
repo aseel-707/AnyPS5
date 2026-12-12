@@ -8,12 +8,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -229,13 +233,35 @@ void TestDeviceIndexPowerLockPartitionAndLncTerminate(std::uint8_t* readOnlyPage
     Require(sceShellCoreUtilLeavePowerLockSection() == SCE_KERNEL_ERROR_EBUSY);
 
     std::uint64_t effectiveTotal = 0;
+    errno = 67;
     Require(sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(&effectiveTotal) == SYSTEM_SERVICE_OK);
     Require(effectiveTotal != 0);
-    errno = 67;
     Require(sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(nullptr) == static_cast<int>(0x80e30005u));
     Require(sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(reinterpret_cast<std::uint64_t*>(readOnlyPage)) == static_cast<int>(0x80e30005u));
     Require(sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(reinterpret_cast<std::uint64_t*>(readOnlyPage - 4)) == static_cast<int>(0x80e30005u));
     Require(errno == 67);
+
+#ifndef _WIN32
+    const std::filesystem::path originalDir = std::filesystem::current_path();
+    std::string tempDirTemplate = (std::filesystem::temp_directory_path() / "anyps5-sysservice-cwd-XXXXXX").string();
+    char* createdDir = mkdtemp(tempDirTemplate.data());
+    Require(createdDir != nullptr);
+    Require(chdir(createdDir) == 0);
+    Require(rmdir(createdDir) == 0);
+    std::uint64_t failedTotal = 0x12345678ULL;
+    bool threwOnMissingCwd = false;
+    errno = 71;
+    try {
+        (void)sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(&failedTotal);
+    } catch (const std::runtime_error&) {
+        threwOnMissingCwd = true;
+    }
+    const int errnoAfterFailure = errno;
+    Require(chdir(originalDir.c_str()) == 0);
+    Require(threwOnMissingCwd);
+    Require(errnoAfterFailure == 71);
+    Require(failedTotal == 0x12345678ULL);
+#endif
 
     Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
     Require(sceLncUtilTerminate() == SYSTEM_SERVICE_OK);
