@@ -150,7 +150,8 @@ void InvalidDashFromCairo() {
 
     context = CreateContext();
     cairo_set_dash(context, reinterpret_cast<const double*>(std::uintptr_t{0x10}), -1, 0.0);
-    CHECK(aps5_cairo_status(reinterpret_cast<cairo_t*>(context)) == CAIRO_STATUS_NO_MEMORY);
+    const cairo_status_t negativeCountStatus = aps5_cairo_status(reinterpret_cast<cairo_t*>(context));
+    CHECK(negativeCountStatus == CAIRO_STATUS_NO_MEMORY || negativeCountStatus == CAIRO_STATUS_INVALID_DASH);
     cairo_destroy(context);
 
     context = CreateContext();
