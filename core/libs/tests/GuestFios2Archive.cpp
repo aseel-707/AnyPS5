@@ -441,6 +441,205 @@ void TestGuestPointerSafety(const std::filesystem::path& root, const std::string
 #endif
 }
 
+std::vector<std::string> ReadAllDirNames(const std::string& path) {
+    std::vector<char> dirBuf(16384);
+    SceFiosDH dh = 0;
+    Require(sceFiosDHOpenSync(nullptr, &dh, path.c_str(), SceFiosBuffer{dirBuf.data(), dirBuf.size()}) == SCE_FIOS_OK);
+    std::vector<std::string> listed;
+    SceFiosDirEntry entry{};
+    while (sceFiosDHReadSync(nullptr, dh, &entry) == SCE_FIOS_OK) {
+        listed.emplace_back(entry.fullPath + entry.offsetToName, entry.nameLength);
+    }
+    Require(sceFiosDHCloseSync(nullptr, dh) == SCE_FIOS_OK);
+    return listed;
+}
+
+std::string ReadHostFile(const std::filesystem::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    Require(stream.good());
+    return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+}
+
+void TestHigherPriorityDirectoryPrecedence(const std::filesystem::path& root, const std::string& guestRoot) {
+    const std::string insideText = "INSIDE_DIR";
+    const std::string lowerFileText = "LOWER_FILE";
+    WriteBinaryFile(root / "hi_dir.psarc", BuildPsarc({{"conflict/inside.txt", std::vector<std::uint8_t>(insideText.begin(), insideText.end()), false}}));
+    WriteBinaryFile(root / "lo_file.psarc", BuildPsarc({{"conflict", std::vector<std::uint8_t>(lowerFileText.begin(), lowerFileText.end()), false}}));
+
+    const std::string guestHi = guestRoot + "/hi_dir.psarc";
+    const std::string guestLo = guestRoot + "/lo_file.psarc";
+    const std::string guestMount = guestRoot + "/dir_vs_file";
+
+    const SceFiosSize hiSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, guestHi.c_str(), nullptr);
+    const SceFiosSize loSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, guestLo.c_str(), nullptr);
+    Require(hiSize > 0 && loSize > 0);
+    std::vector<std::uint8_t> hiBuf(static_cast<std::size_t>(hiSize));
+    std::vector<std::uint8_t> loBuf(static_cast<std::size_t>(loSize));
+
+    SceFiosFH hiHandle = 0;
+    SceFiosFH loHandle = 0;
+    Require(sceFiosArchiveMountWithOrderSync(nullptr, &hiHandle, guestHi.c_str(), guestMount.c_str(), hiBuf.data(), hiBuf.size(), nullptr, 0x10) == SCE_FIOS_OK);
+    Require(sceFiosArchiveMountWithOrderSync(nullptr, &loHandle, guestLo.c_str(), guestMount.c_str(), loBuf.data(), loBuf.size(), nullptr, 0x60) == SCE_FIOS_OK);
+
+    const std::string conflictPath = guestMount + "/conflict";
+    Require(sceFiosDirectoryExistsSync(nullptr, conflictPath.c_str()));
+    Require(!sceFiosFileExistsSync(nullptr, conflictPath.c_str()));
+    SceFiosStat st{};
+    Require(sceFiosStatSync(nullptr, conflictPath.c_str(), &st) == SCE_FIOS_OK);
+    Require((st.statFlags & SCE_FIOS_STAT_DIRECTORY) != 0);
+    char buf[32]{};
+    Require(sceFiosFileReadSync(nullptr, conflictPath.c_str(), buf, sizeof(buf), 0) == SCE_FIOS_ERROR_NOT_A_FILE);
+    const std::vector<std::string> entries = ReadAllDirNames(conflictPath);
+    Require(entries.size() == 1 && entries[0] == "inside.txt");
+
+    Require(sceFiosArchiveUnmountSync(nullptr, hiHandle) == SCE_FIOS_OK);
+    Require(sceFiosFileExistsSync(nullptr, conflictPath.c_str()));
+    Require(!sceFiosDirectoryExistsSync(nullptr, conflictPath.c_str()));
+    const SceFiosSize n = sceFiosFileReadSync(nullptr, conflictPath.c_str(), buf, sizeof(buf), 0);
+    Require(n == static_cast<SceFiosSize>(lowerFileText.size()));
+    Require(std::string(buf, static_cast<std::size_t>(n)) == lowerFileText);
+
+    Require(sceFiosArchiveUnmountSync(nullptr, loHandle) == SCE_FIOS_OK);
+}
+
+void TestReadOnlyBeforeKernelMutation(const std::filesystem::path& root, const std::string& guestRoot) {
+    const std::filesystem::path hostDir = root / "ro_layered";
+    std::filesystem::create_directories(hostDir);
+    const std::string hostOriginal = "ORIGINAL_HOST_CONTENT";
+    WriteBinaryFile(hostDir / "config.txt", std::vector<std::uint8_t>(hostOriginal.begin(), hostOriginal.end()));
+    const std::string otherOriginal = "OTHER_HOST";
+    WriteBinaryFile(hostDir / "other.txt", std::vector<std::uint8_t>(otherOriginal.begin(), otherOriginal.end()));
+
+    const std::string archCfg = "ARCHIVE_CFG";
+    const std::string archOnly = "ARCHIVE_ONLY";
+    WriteBinaryFile(root / "ro_layered.psarc", BuildPsarc({
+        {"Config.txt", std::vector<std::uint8_t>(archCfg.begin(), archCfg.end()), false},
+        {"archive_only.txt", std::vector<std::uint8_t>(archOnly.begin(), archOnly.end()), false},
+    }, 4096, 1));
+
+    const std::string guestPsarc = guestRoot + "/ro_layered.psarc";
+    const std::string guestMount = guestRoot + "/ro_layered";
+    const SceFiosSize reqSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, guestPsarc.c_str(), nullptr);
+    Require(reqSize > 0);
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(reqSize));
+    SceFiosFH archive = 0;
+    Require(sceFiosArchiveMountSync(nullptr, &archive, guestPsarc.c_str(), guestMount.c_str(), buf.data(), buf.size(), nullptr) == SCE_FIOS_OK);
+
+    const std::string cfgPath = guestMount + "/config.txt";
+    const std::string onlyPath = guestMount + "/archive_only.txt";
+    const std::string otherPath = guestMount + "/other.txt";
+
+    Require(sceFiosFileWriteSync(nullptr, cfgPath.c_str(), "MUTATED", 7, 0) == SCE_FIOS_ERROR_READ_ONLY);
+    Require(sceFiosFileWriteSync(nullptr, onlyPath.c_str(), "CREATED", 7, 0) == SCE_FIOS_ERROR_READ_ONLY);
+    Require(sceFiosFileTruncateSync(nullptr, cfgPath.c_str(), 0) == SCE_FIOS_ERROR_READ_ONLY);
+    Require(sceFiosFileDeleteSync(nullptr, cfgPath.c_str()) == SCE_FIOS_ERROR_READ_ONLY);
+    Require(sceFiosDeleteSync(nullptr, cfgPath.c_str()) == SCE_FIOS_ERROR_READ_ONLY);
+    Require(sceFiosDirectoryDeleteSync(nullptr, guestMount.c_str()) == SCE_FIOS_ERROR_READ_ONLY);
+    Require(sceFiosDirectoryCreateSync(nullptr, cfgPath.c_str()) == SCE_FIOS_ERROR_READ_ONLY);
+    Require(sceFiosRenameSync(nullptr, cfgPath.c_str(), (guestMount + "/moved.txt").c_str()) == SCE_FIOS_ERROR_READ_ONLY);
+    Require(sceFiosRenameSync(nullptr, otherPath.c_str(), cfgPath.c_str()) == SCE_FIOS_ERROR_READ_ONLY);
+
+    SceFiosOpenParams writeCreateTrunc{};
+    writeCreateTrunc.openFlags = SCE_FIOS_O_WRITE | SCE_FIOS_O_CREAT | SCE_FIOS_O_TRUNC;
+    SceFiosFH fh = 0;
+    Require(sceFiosFHOpenSync(nullptr, &fh, cfgPath.c_str(), &writeCreateTrunc) == SCE_FIOS_ERROR_READ_ONLY);
+    Require(sceFiosFHOpenSync(nullptr, &fh, onlyPath.c_str(), &writeCreateTrunc) == SCE_FIOS_ERROR_READ_ONLY);
+
+    Require(sceFiosArchiveUnmountSync(nullptr, archive) == SCE_FIOS_OK);
+    Require(ReadHostFile(hostDir / "config.txt") == hostOriginal);
+    Require(ReadHostFile(hostDir / "other.txt") == otherOriginal);
+    Require(!std::filesystem::exists(hostDir / "archive_only.txt"));
+}
+
+void TestMultiChunkBlockOffsetAndDedup(const std::filesystem::path& root, const std::string& guestRoot) {
+    std::vector<std::uint8_t> largePayload(300000);
+    for (std::size_t i = 0; i < largePayload.size(); ++i) {
+        largePayload[i] = static_cast<std::uint8_t>(((i * 17) ^ (i / 257)) & 0xffu);
+    }
+    WriteBinaryFile(root / "large.psarc", BuildPsarc({
+        {"big.bin", largePayload, true},
+        {"dir/Item.txt", {'A'}, false},
+        {"dir/item.txt", {'B'}, false},
+    }, 4096, 1));
+
+    const std::string guestPsarc = guestRoot + "/large.psarc";
+    const std::string guestMount = guestRoot + "/largemnt";
+    const SceFiosSize reqSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, guestPsarc.c_str(), nullptr);
+    Require(reqSize > 0);
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(reqSize));
+    SceFiosFH archive = 0;
+    Require(sceFiosArchiveMountSync(nullptr, &archive, guestPsarc.c_str(), guestMount.c_str(), buf.data(), buf.size(), nullptr) == SCE_FIOS_OK);
+
+    std::vector<std::uint8_t> out(largePayload.size());
+    Require(sceFiosFileReadSync(nullptr, (guestMount + "/big.bin").c_str(), out.data(), static_cast<SceFiosSize>(out.size()), 0) == static_cast<SceFiosSize>(largePayload.size()));
+    Require(out == largePayload);
+
+    std::vector<std::uint8_t> tail(5000);
+    Require(sceFiosFileReadSync(nullptr, (guestMount + "/big.bin").c_str(), tail.data(), static_cast<SceFiosSize>(tail.size()), 290000) == static_cast<SceFiosSize>(tail.size()));
+    Require(std::equal(tail.begin(), tail.end(), largePayload.begin() + 290000));
+
+    const std::vector<std::string> dirEntries = ReadAllDirNames(guestMount + "/dir");
+    Require(dirEntries.size() == 1 && dirEntries[0] == "Item.txt");
+
+    Require(sceFiosArchiveUnmountSync(nullptr, archive) == SCE_FIOS_OK);
+}
+
+void TestDirectoryPathTooLongAndHostDedup(const std::filesystem::path& root, const std::string& guestRoot) {
+    const std::string longName(SCE_FIOS_PATH_MAX - 10, 'a');
+    WriteBinaryFile(root / "longname.psarc", BuildPsarc({{longName, {'x'}, false}}));
+    const std::string guestLongPsarc = guestRoot + "/longname.psarc";
+    const std::string guestLongMount = guestRoot + "/longmnt";
+    const SceFiosSize longSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, guestLongPsarc.c_str(), nullptr);
+    Require(longSize > 0);
+    std::vector<std::uint8_t> longBuf(static_cast<std::size_t>(longSize));
+    SceFiosFH longArchive = 0;
+    Require(sceFiosArchiveMountSync(nullptr, &longArchive, guestLongPsarc.c_str(), guestLongMount.c_str(), longBuf.data(), longBuf.size(), nullptr) == SCE_FIOS_OK);
+
+    std::vector<char> dhBuf(4096);
+    SceFiosDH dh = 0;
+    Require(sceFiosDHOpenSync(nullptr, &dh, guestLongMount.c_str(), SceFiosBuffer{dhBuf.data(), dhBuf.size()}) == SCE_FIOS_ERROR_PATH_TOO_LONG);
+    Require(dh == 0);
+    Require(sceFiosArchiveUnmountSync(nullptr, longArchive) == SCE_FIOS_OK);
+
+    const std::filesystem::path ciHostDir = root / "ci_dedup";
+    std::filesystem::create_directories(ciHostDir);
+    WriteBinaryFile(ciHostDir / "config.txt", {'h'});
+    WriteBinaryFile(ciHostDir / "host_only.txt", {'h'});
+    WriteBinaryFile(root / "ci_dedup.psarc", BuildPsarc({{"Config.txt", {'a'}, false}}, 4096, 1));
+
+    const std::string guestCiPsarc = guestRoot + "/ci_dedup.psarc";
+    const std::string guestCiMount = guestRoot + "/ci_dedup";
+    const SceFiosSize ciSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, guestCiPsarc.c_str(), nullptr);
+    Require(ciSize > 0);
+    std::vector<std::uint8_t> ciBuf(static_cast<std::size_t>(ciSize));
+    SceFiosFH ciArchive = 0;
+    Require(sceFiosArchiveMountSync(nullptr, &ciArchive, guestCiPsarc.c_str(), guestCiMount.c_str(), ciBuf.data(), ciBuf.size(), nullptr) == SCE_FIOS_OK);
+
+    std::vector<std::string> ciNames = ReadAllDirNames(guestCiMount);
+    std::sort(ciNames.begin(), ciNames.end());
+    Require(ciNames.size() == 2 && ciNames[0] == "Config.txt" && ciNames[1] == "host_only.txt");
+    Require(sceFiosArchiveUnmountSync(nullptr, ciArchive) == SCE_FIOS_OK);
+
+    const std::filesystem::path csHostDir = root / "cs_dedup";
+    std::filesystem::create_directories(csHostDir);
+    WriteBinaryFile(csHostDir / "CaseFile.txt", {'h'});
+    WriteBinaryFile(csHostDir / "casefile.txt", {'h'});
+    WriteBinaryFile(root / "cs_dedup.psarc", BuildPsarc({{"CaseFile.txt", {'a'}, false}}, 4096, 0));
+
+    const std::string guestCsPsarc = guestRoot + "/cs_dedup.psarc";
+    const std::string guestCsMount = guestRoot + "/cs_dedup";
+    const SceFiosSize csSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, guestCsPsarc.c_str(), nullptr);
+    Require(csSize > 0);
+    std::vector<std::uint8_t> csBuf(static_cast<std::size_t>(csSize));
+    SceFiosFH csArchive = 0;
+    Require(sceFiosArchiveMountSync(nullptr, &csArchive, guestCsPsarc.c_str(), guestCsMount.c_str(), csBuf.data(), csBuf.size(), nullptr) == SCE_FIOS_OK);
+
+    std::vector<std::string> csNames = ReadAllDirNames(guestCsMount);
+    std::sort(csNames.begin(), csNames.end());
+    Require(csNames.size() == 2 && csNames[0] == "CaseFile.txt" && csNames[1] == "casefile.txt");
+    Require(sceFiosArchiveUnmountSync(nullptr, csArchive) == SCE_FIOS_OK);
+}
+
 } // namespace
 
 int main() {
@@ -455,6 +654,10 @@ int main() {
     TestMountOrderAndCaseInsensitive(tempRoot, guestRoot);
     TestCorruptArchives(tempRoot, guestRoot);
     TestGuestPointerSafety(tempRoot, guestRoot);
+    TestHigherPriorityDirectoryPrecedence(tempRoot, guestRoot);
+    TestReadOnlyBeforeKernelMutation(tempRoot, guestRoot);
+    TestMultiChunkBlockOffsetAndDedup(tempRoot, guestRoot);
+    TestDirectoryPathTooLongAndHostDedup(tempRoot, guestRoot);
     sceFiosTerminate();
 
     RemovePathAlias_nid_no_patch(guestRoot.c_str());

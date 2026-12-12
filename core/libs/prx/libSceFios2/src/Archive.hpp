@@ -23,7 +23,7 @@ struct ArchiveLookup {
 };
 
 ArchiveLookup LookupArchivePath(const std::string& path);
-bool ListArchiveDirectory(const std::string& path, std::vector<std::string>& names);
+bool ListArchiveDirectory(const std::string& path, const std::vector<std::string>& hostNames, std::vector<std::string>& names);
 std::int64_t ReadArchiveFile(const ArchiveFileRef& ref, void* guestBuffer, std::uint64_t length, std::int64_t offset);
 SceFiosStat StatArchiveFile(const ArchiveFileRef& ref);
 void ClearAllArchives();

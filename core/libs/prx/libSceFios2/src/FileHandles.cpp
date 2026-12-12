@@ -162,35 +162,36 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosFH* outFH, const char* pat
         const std::uint16_t mode = nativeMode == DefaultNativeMode ? CreateMode : static_cast<std::uint16_t>(nativeMode);
         const std::int32_t intent = (flags & (SCE_FIOS_O_WRITE | SCE_FIOS_O_CREAT | SCE_FIOS_O_TRUNC | SCE_FIOS_O_APPEND)) != 0 ? 1 : 0;
         const std::string resolved = Fios::ResolveOverlay(target, intent);
-        if (intent == 0) {
-            if (const Fios::ArchiveLookup archived = Fios::LookupArchivePath(resolved); archived.found) {
-                if (archived.isDirectory) {
-                    completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
-                    return;
-                }
-                auto file = std::make_shared<Fios::FileHandle>();
-                file->descriptor = -1;
-                file->archiveFile = archived.file;
-                file->archivePosition = 0;
-                file->path = target;
-                file->params = params;
-                file->params.openFlags = (file->params.openFlags & ~SCE_FIOS_O_WRITE) | SCE_FIOS_O_READ;
-                const SceFiosFH handle = Fios::AddFile(file);
-                if (handle < 0) {
-                    completion.error = handle;
-                    return;
-                }
-                if (!Fios::CopyOut(outFH, &handle, sizeof(handle))) {
-                    Fios::RemoveFile(handle);
-                    completion.error = SCE_FIOS_ERROR_BAD_PTR;
-                }
+        if (const Fios::ArchiveLookup archived = Fios::LookupArchivePath(resolved); archived.found) {
+            if (intent != 0) {
+                completion.error = SCE_FIOS_ERROR_READ_ONLY;
                 return;
             }
+            if (archived.isDirectory) {
+                completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
+                return;
+            }
+            auto file = std::make_shared<Fios::FileHandle>();
+            file->descriptor = -1;
+            file->archiveFile = archived.file;
+            file->archivePosition = 0;
+            file->path = target;
+            file->params = params;
+            file->params.openFlags = (file->params.openFlags & ~SCE_FIOS_O_WRITE) | SCE_FIOS_O_READ;
+            const SceFiosFH handle = Fios::AddFile(file);
+            if (handle < 0) {
+                completion.error = handle;
+                return;
+            }
+            if (!Fios::CopyOut(outFH, &handle, sizeof(handle))) {
+                Fios::RemoveFile(handle);
+                completion.error = SCE_FIOS_ERROR_BAD_PTR;
+            }
+            return;
         }
         const int descriptor = sceKernelOpen(resolved.c_str(), native, (flags & SCE_FIOS_O_CREAT) != 0 ? mode : 0);
         if (descriptor < 0) {
-            const std::int32_t openError = Fios::FromKernelError(descriptor);
-            completion.error = (intent != 0 && openError == SCE_FIOS_ERROR_BAD_PATH && Fios::LookupArchivePath(resolved).found) ? SCE_FIOS_ERROR_READ_ONLY : openError;
+            completion.error = Fios::FromKernelError(descriptor);
             return;
         }
         SceFiosStat stat{};

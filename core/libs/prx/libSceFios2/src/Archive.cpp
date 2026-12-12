@@ -11,9 +11,9 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <set>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Fios {
@@ -37,6 +37,7 @@ struct MountedArchive {
     std::uint64_t fileSize = 0;
     std::vector<ArchiveEntry> entries;
     std::vector<std::uint32_t> zLengths;
+    std::vector<std::uint64_t> zPrefixSums;
     std::unordered_map<std::string, std::size_t> fileMap;
     std::unordered_map<std::string, std::vector<std::string>> dirMap;
 
@@ -253,13 +254,11 @@ std::int32_t ReadEntryToHost(const MountedArchive& archive, const ArchiveEntry& 
     const std::uint64_t firstBlock = offset / blockSize;
     const std::uint64_t lastBlock = (offset + available - 1) / blockSize;
 
-    std::uint64_t diskOffset = entry.offset;
-    for (std::uint64_t block = 0; block < firstBlock; ++block) {
-        const std::uint32_t zSize = archive.zLengths[entry.zIndex + block];
-        const std::uint64_t diskBytes = zSize == 0 ? blockSize : zSize;
-        if (diskBytes > archive.fileSize || diskOffset > archive.fileSize - diskBytes) return SCE_FIOS_ERROR_BAD_ARCHIVE;
-        diskOffset += diskBytes;
+    const std::uint64_t prefixBytes = archive.zPrefixSums[entry.zIndex + firstBlock] - archive.zPrefixSums[entry.zIndex];
+    if (prefixBytes > archive.fileSize || entry.offset > archive.fileSize - prefixBytes) {
+        return SCE_FIOS_ERROR_BAD_ARCHIVE;
     }
+    std::uint64_t diskOffset = entry.offset + prefixBytes;
 
     std::vector<std::uint8_t> compressedBuffer;
     std::vector<std::uint8_t> blockBuffer;
@@ -305,7 +304,7 @@ std::string LookupKey(const MountedArchive& archive, std::string_view relativePa
     return (archive.flags & FlagIgnoreCase) != 0 ? LowerAscii(relativePath) : std::string(relativePath);
 }
 
-void RegisterDirectoryTree(MountedArchive& archive, const std::string& normalizedPath) {
+void RegisterDirectoryTree(MountedArchive& archive, std::unordered_map<std::string, std::unordered_set<std::string>>& seenChildren, const std::string& normalizedPath) {
     std::string currentDir;
     std::size_t start = 0;
     while (start < normalizedPath.size()) {
@@ -313,11 +312,10 @@ void RegisterDirectoryTree(MountedArchive& archive, const std::string& normalize
         const bool isLast = (slash == std::string::npos);
         const std::string segment = isLast ? normalizedPath.substr(start) : normalizedPath.substr(start, slash - start);
         const std::string dirKey = LookupKey(archive, currentDir);
-        auto& children = archive.dirMap[dirKey];
-        const bool duplicate = std::any_of(children.begin(), children.end(), [&](const std::string& existing) {
-            return (archive.flags & FlagIgnoreCase) != 0 ? LowerAscii(existing) == LowerAscii(segment) : existing == segment;
-        });
-        if (!duplicate) children.push_back(segment);
+        const std::string childKey = LookupKey(archive, segment);
+        if (seenChildren[dirKey].insert(childKey).second) {
+            archive.dirMap[dirKey].push_back(segment);
+        }
         if (isLast) break;
         if (!currentDir.empty()) currentDir += '/';
         currentDir += segment;
@@ -357,11 +355,15 @@ std::int32_t LoadArchiveToc(MountedArchive& archive, const PsarcHeader& header) 
     if (zBytes % zWidth != 0) return SCE_FIOS_ERROR_BAD_ARCHIVE;
     const std::size_t zCount = zBytes / zWidth;
     archive.zLengths.resize(zCount);
+    archive.zPrefixSums.resize(zCount + 1);
+    archive.zPrefixSums[0] = 0;
     for (std::size_t i = 0; i < zCount; ++i) {
         const std::uint8_t* ptr = tocBody.data() + zOffset + i * zWidth;
         if (zWidth == 2) archive.zLengths[i] = ReadBE16(ptr);
         else if (zWidth == 3) archive.zLengths[i] = ReadBE24(ptr);
         else archive.zLengths[i] = ReadBE32(ptr);
+        const std::uint64_t diskBytes = archive.zLengths[i] == 0 ? archive.blockSize : archive.zLengths[i];
+        archive.zPrefixSums[i + 1] = archive.zPrefixSums[i] + diskBytes;
     }
 
     archive.dirMap[""];
@@ -377,6 +379,7 @@ std::int32_t LoadArchiveToc(MountedArchive& archive, const PsarcHeader& header) 
         }
     }
 
+    std::unordered_map<std::string, std::unordered_set<std::string>> seenChildren;
     std::size_t entryIdx = 1;
     std::size_t pos = 0;
     while (pos < manifest.size() && entryIdx < archive.entries.size()) {
@@ -401,7 +404,7 @@ std::int32_t LoadArchiveToc(MountedArchive& archive, const PsarcHeader& header) 
 
         const std::string key = LookupKey(archive, normalized);
         archive.fileMap[key] = entryIdx;
-        RegisterDirectoryTree(archive, normalized);
+        RegisterDirectoryTree(archive, seenChildren, normalized);
         ++entryIdx;
     }
 
@@ -611,7 +614,6 @@ ArchiveLookup LookupArchivePath(const std::string& path) {
     if (mounts.empty()) return result;
 
     const std::string normalized = NormalizeMountPath(path);
-    std::shared_ptr<MountedArchive> matchedDirectory;
 
     for (const auto& archive : mounts) {
         std::string relative;
@@ -630,26 +632,28 @@ ArchiveLookup LookupArchivePath(const std::string& path) {
                 return result;
             }
         }
-        if (!matchedDirectory && archive->dirMap.find(key) != archive->dirMap.end()) {
-            matchedDirectory = archive;
+        if (archive->dirMap.find(key) != archive->dirMap.end()) {
+            result.found = true;
+            result.isDirectory = true;
+            result.stat = MakeDirectoryStat(*archive);
+            return result;
         }
     }
 
-    if (matchedDirectory) {
-        result.found = true;
-        result.isDirectory = true;
-        result.stat = MakeDirectoryStat(*matchedDirectory);
-    }
     return result;
 }
 
-bool ListArchiveDirectory(const std::string& path, std::vector<std::string>& names) {
+bool ListArchiveDirectory(const std::string& path, const std::vector<std::string>& hostNames, std::vector<std::string>& names) {
     const auto mounts = SnapshotArchives();
-    if (mounts.empty()) return false;
+    if (mounts.empty()) {
+        names.insert(names.end(), hostNames.begin(), hostNames.end());
+        return false;
+    }
 
     const std::string normalized = NormalizeMountPath(path);
     bool foundDirectory = false;
-    std::set<std::string> seen(names.begin(), names.end());
+    std::unordered_set<std::string> seenExact(names.begin(), names.end());
+    std::unordered_set<std::string> seenFolded;
 
     for (const auto& archive : mounts) {
         std::string relative;
@@ -658,10 +662,22 @@ bool ListArchiveDirectory(const std::string& path, std::vector<std::string>& nam
         const auto dirIt = archive->dirMap.find(key);
         if (dirIt == archive->dirMap.end()) continue;
         foundDirectory = true;
+        const bool ignoreCase = (archive->flags & FlagIgnoreCase) != 0;
         for (const std::string& child : dirIt->second) {
-            if (seen.insert(child).second) {
+            std::string folded;
+            if (ignoreCase || !seenFolded.empty()) folded = LowerAscii(child);
+            const bool shadowedByFolded = !seenFolded.empty() && seenFolded.count(folded) != 0;
+            if (!shadowedByFolded && seenExact.insert(child).second) {
                 names.push_back(child);
             }
+            if (ignoreCase) seenFolded.insert(std::move(folded));
+        }
+    }
+
+    for (const std::string& hostName : hostNames) {
+        const bool shadowedByFolded = !seenFolded.empty() && seenFolded.count(LowerAscii(hostName)) != 0;
+        if (!shadowedByFolded && seenExact.insert(hostName).second) {
+            names.push_back(hostName);
         }
     }
 

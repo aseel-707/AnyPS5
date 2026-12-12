@@ -42,26 +42,32 @@ bool IsDirectory(const std::string& path, std::int32_t& error) {
 }
 
 void RemoveFile(const std::string& path, Fios::Completion& completion) {
+    if (const Fios::ArchiveLookup archived = Fios::LookupArchivePath(path); archived.found) {
+        completion.error = archived.isDirectory ? SCE_FIOS_ERROR_NOT_A_FILE : SCE_FIOS_ERROR_READ_ONLY;
+        return;
+    }
     std::int32_t error = SCE_FIOS_OK;
     if (IsDirectory(path, error)) completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
     else if (error != SCE_FIOS_OK) completion.error = error;
-    else {
-        const std::int32_t unlinkError = Fios::FromKernelError(sceKernelUnlink(path.c_str()));
-        completion.error = (unlinkError == SCE_FIOS_ERROR_BAD_PATH && Fios::LookupArchivePath(path).found) ? SCE_FIOS_ERROR_READ_ONLY : unlinkError;
-    }
+    else completion.error = Fios::FromKernelError(sceKernelUnlink(path.c_str()));
 }
 
 void RemoveDirectoryAt(const std::string& path, Fios::Completion& completion) {
+    if (const Fios::ArchiveLookup archived = Fios::LookupArchivePath(path); archived.found) {
+        completion.error = archived.isDirectory ? SCE_FIOS_ERROR_READ_ONLY : SCE_FIOS_ERROR_NOT_A_DIRECTORY;
+        return;
+    }
     std::int32_t error = SCE_FIOS_OK;
     if (!IsDirectory(path, error)) completion.error = error != SCE_FIOS_OK ? error : SCE_FIOS_ERROR_NOT_A_DIRECTORY;
-    else {
-        const std::int32_t rmdirError = Fios::FromKernelError(sceKernelRmdir(path.c_str()));
-        completion.error = (rmdirError == SCE_FIOS_ERROR_BAD_PATH && Fios::LookupArchivePath(path).found) ? SCE_FIOS_ERROR_READ_ONLY : rmdirError;
-    }
+    else completion.error = Fios::FromKernelError(sceKernelRmdir(path.c_str()));
 }
 
 SceFiosOp StartDelete(const SceFiosOpAttr* attr, const char* path, Fios::ExecutionPolicy policy = Fios::Async) {
     return SubmitPath(attr, path, WriteIntent, 0, 0, nullptr, [](const std::string& target, Fios::Completion& completion) {
+        if (Fios::LookupArchivePath(target).found) {
+            completion.error = SCE_FIOS_ERROR_READ_ONLY;
+            return;
+        }
         std::int32_t error = SCE_FIOS_OK;
         if (IsDirectory(target, error)) RemoveDirectoryAt(target, completion);
         else if (error != SCE_FIOS_OK) completion.error = error;
@@ -75,6 +81,10 @@ SceFiosOp StartFileDelete(const SceFiosOpAttr* attr, const char* path, Fios::Exe
 
 SceFiosOp StartDirectoryCreate(const SceFiosOpAttr* attr, const char* path, std::uint16_t mode = DefaultDirectoryMode, Fios::ExecutionPolicy policy = Fios::Async) {
     return SubmitPath(attr, path, WriteIntent, 0, 0, nullptr, [mode](const std::string& target, Fios::Completion& completion) {
+        if (Fios::LookupArchivePath(target).found) {
+            completion.error = SCE_FIOS_ERROR_READ_ONLY;
+            return;
+        }
         completion.error = Fios::FromKernelError(sceKernelMkdir(target.c_str(), mode));
     }, policy);
 }
@@ -89,7 +99,12 @@ SceFiosOp StartRename(const SceFiosOpAttr* attr, const char* oldPath, const char
         return SubmitPath(attr, oldPath, WriteIntent, 0, 0, nullptr, [error](const std::string&, Fios::Completion& completion) { completion.error = error; }, policy);
     }
     return SubmitPath(attr, oldPath, WriteIntent, 0, 0, nullptr, [destination](const std::string& source, Fios::Completion& completion) {
-        completion.error = Fios::FromKernelError(sceKernelRename(source.c_str(), Fios::ResolveOverlay(destination, WriteIntent).c_str()));
+        const std::string resolvedDestination = Fios::ResolveOverlay(destination, WriteIntent);
+        if (Fios::LookupArchivePath(source).found || Fios::LookupArchivePath(resolvedDestination).found) {
+            completion.error = SCE_FIOS_ERROR_READ_ONLY;
+            return;
+        }
+        completion.error = Fios::FromKernelError(sceKernelRename(source.c_str(), resolvedDestination.c_str()));
     }, policy);
 }
 
@@ -135,10 +150,13 @@ SceFiosOp StartFileWrite(const SceFiosOpAttr* attr, const char* path, const void
             completion.error = invalid;
             return;
         }
+        if (Fios::LookupArchivePath(target).found) {
+            completion.error = SCE_FIOS_ERROR_READ_ONLY;
+            return;
+        }
         const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, DefaultFileMode);
         if (descriptor < 0) {
-            const std::int32_t openError = Fios::FromKernelError(descriptor);
-            completion.error = (openError == SCE_FIOS_ERROR_BAD_PATH && Fios::LookupArchivePath(target).found) ? SCE_FIOS_ERROR_READ_ONLY : openError;
+            completion.error = Fios::FromKernelError(descriptor);
             return;
         }
         const std::int64_t count = Fios::WriteFully(descriptor, buffer, static_cast<std::uint64_t>(length), offset, true);
@@ -154,10 +172,13 @@ SceFiosOp StartFileTruncate(const SceFiosOpAttr* attr, const char* path, SceFios
             completion.error = SCE_FIOS_ERROR_BAD_SIZE;
             return;
         }
+        if (Fios::LookupArchivePath(target).found) {
+            completion.error = SCE_FIOS_ERROR_READ_ONLY;
+            return;
+        }
         const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_WRONLY, 0);
         if (descriptor < 0) {
-            const std::int32_t openError = Fios::FromKernelError(descriptor);
-            completion.error = (openError == SCE_FIOS_ERROR_BAD_PATH && Fios::LookupArchivePath(target).found) ? SCE_FIOS_ERROR_READ_ONLY : openError;
+            completion.error = Fios::FromKernelError(descriptor);
             return;
         }
         completion.error = Fios::FromKernelError(sceKernelFtruncate(descriptor, length));
