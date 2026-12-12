@@ -191,10 +191,7 @@ void* AllocateRequired(std::size_t size, const char* caller) {
     return result;
 }
 
-void Release(void* pointer, const char* caller) {
-    const InitParameter* initParam = _ZN3sce4Json11s_initparamE_nid_no_patch;
-    if (initParam == nullptr) AllocationFailed();
-    const InitParameter parameter = RequireGuestRead(initParam, caller);
+void ReleaseFrom(const InitParameter& parameter, void* pointer, const char* caller) {
     if (parameter.allocator == nullptr) AllocationFailed();
     const MemAllocator allocator = RequireGuestRead(parameter.allocator, caller);
     if (allocator.vtable == nullptr) RaiseGuestFault(caller, __FILE__, __LINE__);
@@ -204,6 +201,13 @@ void Release(void* pointer, const char* caller) {
     }
     const auto deallocate = reinterpret_cast<DeallocateFunction>(slot);
     deallocate(parameter.allocator, pointer, parameter.userData);
+}
+
+void Release(void* pointer, const char* caller) {
+    const InitParameter* initParam = _ZN3sce4Json11s_initparamE_nid_no_patch;
+    if (initParam == nullptr) AllocationFailed();
+    const InitParameter parameter = RequireGuestRead(initParam, caller);
+    ReleaseFrom(parameter, pointer, caller);
 }
 
 template <typename T>
@@ -816,24 +820,30 @@ void RotateRight(Object* object, TreeNode* where, const char* caller) {
     WriteNodeParent(where, node, caller);
 }
 
-void Link(Object* object, bool addLeft, TreeNode* where, TreeNode* node, const char* caller) {
+void Link(Object* object, bool addLeft, TreeNode* where, TreeNode* node, bool& linked, const char* caller) {
     Object objectLocal = RequireGuestRead(object, caller);
+    RequireGuestWritable(object, caller);
     TreeNode* head = objectLocal.head;
-    WriteNodeParent(node, where, caller);
-    ++objectLocal.size;
-    RequireGuestWrite(object, objectLocal, caller);
     const TreeNode headLocal = RequireGuestRead(head, caller);
+    RequireGuestWritable(head, caller);
+    RequireGuestWritable(where, caller);
+    WriteNodeParent(node, where, caller);
     if (where == head) {
         WriteNodeParent(head, node, caller);
+        linked = true;
         WriteNodeLeft(head, node, caller);
         WriteNodeRight(head, node, caller);
     } else if (addLeft) {
         WriteNodeLeft(where, node, caller);
+        linked = true;
         if (where == headLocal.left) WriteNodeLeft(head, node, caller);
     } else {
         WriteNodeRight(where, node, caller);
+        linked = true;
         if (where == headLocal.right) WriteNodeRight(head, node, caller);
     }
+    ++objectLocal.size;
+    RequireGuestWrite(object, objectLocal, caller);
     TreeNode* current = node;
     for (;;) {
         TreeNode* parent = RequireGuestRead(current, caller).parent;
@@ -934,13 +944,28 @@ TreeNode* FindHost(const Object* object, const std::string& key, const char* cal
     return where;
 }
 
+struct TreeNodeGuard {
+    TreeNode* node;
+    const bool& linked;
+    const char* caller;
+
+    ~TreeNodeGuard() {
+        if (linked || node == nullptr) return;
+        try {
+            DestroyString(MemberAddress<String>(node, offsetof(TreeNode, key)), caller);
+            DestroyValue(MemberAddress<Value>(node, offsetof(TreeNode, value)), caller);
+            Release(node, caller);
+        } catch (...) {
+        }
+    }
+};
+
 Value* SubscriptHost(Object* object, const std::string& key, const char* caller) {
     const Object objectLocal = RequireGuestRead(object, caller);
     TreeNode* where = LowerBoundHost(object, key, caller);
     if (where != objectLocal.head && CompareGuestHost(MemberAddress<const String>(where, offsetof(TreeNode, key)), key, caller) == 0) {
         return MemberAddress<Value>(where, offsetof(TreeNode, value));
     }
-    TreeNode* node = BuyNodeHost(object, key, Red, caller);
     TreeNode* parent = objectLocal.head;
     TreeNode* current = Root(object, caller);
     bool addLeft = true;
@@ -951,7 +976,13 @@ Value* SubscriptHost(Object* object, const std::string& key, const char* caller)
         addLeft = CompareGuestHost(MemberAddress<const String>(current, offsetof(TreeNode, key)), key, caller) > 0;
         current = addLeft ? currentLocal.left : currentLocal.right;
     }
-    Link(object, addLeft, parent, node, caller);
+    RequireGuestWritable(object, caller);
+    RequireGuestWritable(objectLocal.head, caller);
+    RequireGuestWritable(parent, caller);
+    TreeNode* node = BuyNodeHost(object, key, Red, caller);
+    bool linked = false;
+    TreeNodeGuard guard {node, linked, caller};
+    Link(object, addLeft, parent, node, linked, caller);
     return MemberAddress<Value>(node, offsetof(TreeNode, value));
 }
 
@@ -1615,10 +1646,20 @@ struct GuestInputStreamScope {
     InputStream* guest;
     InputStream local;
     const char* caller;
+    bool committed = false;
+
+    static int APS5_VABI ReadProxy(char& character, void* context) {
+        auto* scope = static_cast<GuestInputStreamScope*>(context);
+        const InputStream snapshot = RequireGuestRead(scope->guest, scope->caller);
+        if (snapshot.read == nullptr) RaiseGuestFault(scope->caller, __FILE__, __LINE__);
+        return snapshot.read(character, snapshot.context);
+    }
 
     GuestInputStreamScope(InputStream* stream, const char* callerName)
         : guest(stream), local(RequireGuestRead(stream, callerName)), caller(callerName) {
         RequireGuestWritable(guest, caller);
+        local.read = ReadProxy;
+        local.context = this;
     }
     GuestInputStreamScope(const GuestInputStreamScope&) = delete;
     GuestInputStreamScope& operator=(const GuestInputStreamScope&) = delete;
@@ -1627,6 +1668,19 @@ struct GuestInputStreamScope {
         RequireGuestWrite(MemberAddress<std::int32_t>(guest, offsetof(InputStream, character)), local.character, caller);
         RequireGuestWrite(MemberAddress<std::int32_t>(guest, offsetof(InputStream, status)), local.status, caller);
         RequireGuestWrite(MemberAddress<bool>(guest, offsetof(InputStream, pushedBack)), local.pushedBack, caller);
+        committed = true;
+    }
+
+    ~GuestInputStreamScope() {
+        if (committed) return;
+        try {
+            if (ProbeGuestWritable(guest, sizeof(InputStream))) {
+                (void)WriteGuestBytes(MemberAddress<std::int32_t>(guest, offsetof(InputStream, character)), &local.character, sizeof(local.character));
+                (void)WriteGuestBytes(MemberAddress<std::int32_t>(guest, offsetof(InputStream, status)), &local.status, sizeof(local.status));
+                (void)WriteGuestBytes(MemberAddress<bool>(guest, offsetof(InputStream, pushedBack)), &local.pushedBack, sizeof(local.pushedBack));
+            }
+        } catch (...) {
+        }
     }
 };
 
@@ -2138,12 +2192,10 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_n
     const InitParameter paramLocal = RequireGuestRead(parameter, __func__);
     auto* stored = static_cast<InitParameter*>(AllocateFrom(paramLocal, sizeof(InitParameter), __func__));
     InitParameter* requiredStored = Required(stored);
-    const InitParameter emptyParam {};
-    RequireGuestWrite(requiredStored, emptyParam, __func__);
-    _ZN3sce4Json11s_initparamE_nid_no_patch = requiredStored;
-    RequireGuestWrite(requiredStored, paramLocal, __func__);
     void* pending = nullptr;
     try {
+        RequireGuestWrite(requiredStored, paramLocal, __func__);
+        _ZN3sce4Json11s_initparamE_nid_no_patch = requiredStored;
         auto* text = static_cast<String*>(pending = AllocateFrom(paramLocal, sizeof(String), __func__));
         ConstructString(Required(text), __func__);
         _ZN3sce4Json5Value12s_nullstringE_nid_no_patch = text;
@@ -2156,13 +2208,20 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_n
         ConstructObject(Required(object), __func__);
         _ZN3sce4Json5Value12s_nullobjectE_nid_no_patch = object;
         pending = nullptr;
+        selfLocal.initialized = true;
+        RequireGuestWrite(self, selfLocal, __func__);
     } catch (...) {
-        if (pending != nullptr) Release(pending, __func__);
-        ReleaseShared(__func__);
+        try {
+            if (pending != nullptr) Release(pending, __func__);
+            if (_ZN3sce4Json11s_initparamE_nid_no_patch != nullptr) {
+                ReleaseShared(__func__);
+            } else {
+                ReleaseFrom(paramLocal, requiredStored, __func__);
+            }
+        } catch (...) {
+        }
         throw;
     }
-    selfLocal.initialized = true;
-    RequireGuestWrite(self, selfLocal, __func__);
     return 0;
 }
 APS5_EXPORT("Cxwy7wHq4J0", _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch);

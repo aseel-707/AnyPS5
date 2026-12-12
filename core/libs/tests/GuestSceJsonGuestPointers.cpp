@@ -152,6 +152,32 @@ String MakeInlineString(const char* text) {
     return out;
 }
 
+struct LateReadOnlyContext {
+    GuardedRegion* region;
+    int allocationsRemaining;
+};
+
+void* APS5_VABI LateReadOnlyAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<LateReadOnlyContext*>(userData);
+    ++liveAllocations;
+    if (ctx->allocationsRemaining > 0 && --ctx->allocationsRemaining == 0) {
+        ctx->region->MakeReadOnly();
+    }
+    return std::malloc(size);
+}
+
+void APS5_VABI LateReadOnlyDeallocate(MemAllocator*, void* pointer, void*) {
+    if (pointer != nullptr) --liveAllocations;
+    std::free(pointer);
+}
+
+void* const lateReadOnlyVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&LateReadOnlyAllocate),
+    reinterpret_cast<void*>(&LateReadOnlyDeallocate),
+};
+
 void TestInitializerFaults() {
     GuardedRegion region;
     auto* roInit = reinterpret_cast<Initializer*>(region.base);
@@ -193,6 +219,18 @@ void TestInitializerFaults() {
                       "_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch", "initialize null vtable");
 
     Require(_ZN3sce4Json11s_initparamE_nid_no_patch == nullptr && liveAllocations == 0, "failed initialize leaves clean state");
+
+    region.MakeReadWrite();
+    roInit->initialized = false;
+    MemAllocator lateReadOnlyAlloc {lateReadOnlyVtable};
+    LateReadOnlyContext lateCtx {&region, 5};
+    InitParameter lateReadOnlyParam {&lateReadOnlyAlloc, &lateCtx, 16};
+    RequireGuestFault([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(roInit, &lateReadOnlyParam); },
+                      "_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch",
+                      "initialize faults cleanly when self becomes read-only before final write");
+    Require(_ZN3sce4Json11s_initparamE_nid_no_patch == nullptr && liveAllocations == 0,
+            "failed final write in initialize rolls back shared state");
+    Require(!roInit->initialized, "failed final write leaves Initializer uninitialized");
 
     Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &validParam) == 0, "valid initialize");
     Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(roInit) == ErrorNotInitialized, "terminate read-only uninitialized");
@@ -430,18 +468,15 @@ void TestParserFaults() {
     Require(liveAllocations == baseline, "Parser fault tests leak no memory");
 }
 
-struct MutatingStreamContext {
-    InputStream* stream;
+struct ReplacementStreamContext {
     const char* text;
     std::size_t index;
-    void* sentinel;
+    int calls;
 };
 
-int APS5_VABI MutatingRead(char& character, void* context) {
-    auto* ctx = static_cast<MutatingStreamContext*>(context);
-    if (ctx->index == 0) {
-        ctx->stream->context = ctx->sentinel;
-    }
+int APS5_VABI ReplacementRead(char& character, void* context) {
+    auto* ctx = static_cast<ReplacementStreamContext*>(context);
+    ++ctx->calls;
     if (ctx->text[ctx->index] == '\0') {
         character = '\0';
         return 0;
@@ -450,24 +485,49 @@ int APS5_VABI MutatingRead(char& character, void* context) {
     return 0;
 }
 
+struct MutatingStreamContext {
+    InputStream* stream;
+    ReplacementStreamContext* replacement;
+    int calls;
+};
+
+int APS5_VABI MutatingRead(char& character, void* context) {
+    auto* ctx = static_cast<MutatingStreamContext*>(context);
+    ++ctx->calls;
+    ctx->stream->read = ReplacementRead;
+    ctx->stream->context = ctx->replacement;
+    character = '"';
+    return 0;
+}
+
 void TestStreamCallbackMutationAndLargeStrings() {
     const long baseline = liveAllocations;
-    int sentinelValue = 0;
+    ReplacementStreamContext replacementCtx {"hello\\nworld\"", 0, 0};
     InputStream guestStream {MutatingRead, nullptr, -1, 0, false};
-    MutatingStreamContext ctx {&guestStream, "\"hello\\nworld\"", 0, &sentinelValue};
+    MutatingStreamContext ctx {&guestStream, &replacementCtx, 0};
     guestStream.context = &ctx;
 
     Value parsed {};
     _ZN3sce4Json5ValueC1Ev_nid_no_patch(&parsed);
     Require(_ZN3sce4Json6Parser10parseValueERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(&parsed, &guestStream, nullptr),
             "parseValue with mutating callback succeeds");
-    Require(guestStream.context == &sentinelValue, "callback mutation to InputStream::context preserved");
+    Require(ctx.calls == 1, "initial callback invoked once before replacement");
+    Require(replacementCtx.calls == 13, "replacement callback invoked for remaining characters");
+    Require(guestStream.read == ReplacementRead && guestStream.context == &replacementCtx,
+            "callback mutation to InputStream::read and context preserved");
     Require(guestStream.character == '"' && guestStream.status == 0 && !guestStream.pushedBack,
             "InputStream character/status/pushedBack committed");
     const String* parsedStr = _ZNK3sce4Json5Value9getStringEv_nid_no_patch(&parsed);
     const char* parsedData = parsedStr->capacity > 15 ? parsedStr->storage.pointer : parsedStr->storage.buffer;
     Require(std::string(parsedData, parsedStr->size) == "hello\nworld", "parsed string matches");
     _ZN3sce4Json5ValueD1Ev_nid_no_patch(&parsed);
+
+    InputStream pushedStream {nullptr, nullptr, 'a', 0, true};
+    RequireGuestFault([&] { _ZN3sce4Json6Parser12parseQuadHexERNS0_11InputStreamE_nid_no_patch(&pushedStream); },
+                      "_ZN3sce4Json6Parser12parseQuadHexERNS0_11InputStreamE_nid_no_patch",
+                      "parseQuadHex faults on null read after consuming pushedBack char");
+    Require(!pushedStream.pushedBack && pushedStream.character == 'a' && pushedStream.status == 0,
+            "parseQuadHex commits consumed pushedBack state on exception path");
 
     std::string largePayload = "{\"long_key_exceeding_inline_capacity\":\"";
     for (int i = 0; i < 400; ++i) {
