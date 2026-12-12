@@ -31,6 +31,7 @@ private:
 struct AllocationRecord {
     std::size_t requestedSize;
     std::size_t usableSize;
+    std::uint64_t generation;
 };
 
 class PoisonMap {
@@ -114,6 +115,15 @@ private:
 
 class SanitizerState {
 public:
+    std::optional<std::uint64_t> GetAllocationGeneration(const void* ptr) const {
+        if (ptr == nullptr) return std::nullopt;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = allocations.find(reinterpret_cast<std::uintptr_t>(ptr));
+        if (it == allocations.end()) return std::nullopt;
+        return it->second.generation;
+    }
+
     void RegisterAllocation(void* ptr, std::size_t requestedSize, std::size_t usableSize) {
         if (ptr == nullptr) return;
         ErrnoGuard guard;
@@ -121,17 +131,18 @@ public:
         const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
         const std::size_t clearSize = std::max<std::size_t>(std::max(requestedSize, usableSize), 1);
         poisonMap.Unpoison(addr, clearSize);
+        const std::uint64_t generation = nextGeneration++;
         auto it = allocations.find(addr);
         if (it != allocations.end()) {
             currentAllocatedBytes -= it->second.requestedSize;
-            it->second = AllocationRecord{requestedSize, usableSize};
+            it->second = AllocationRecord{requestedSize, usableSize, generation};
         } else {
-            allocations.emplace(addr, AllocationRecord{requestedSize, usableSize});
+            allocations.emplace(addr, AllocationRecord{requestedSize, usableSize, generation});
         }
         currentAllocatedBytes += requestedSize;
     }
 
-    void UnregisterAllocation(void* ptr, bool poisonFreed) {
+    void UnregisterAllocation(void* ptr) {
         if (ptr == nullptr) return;
         ErrnoGuard guard;
         std::lock_guard<std::mutex> lock(mutex);
@@ -139,58 +150,76 @@ public:
         auto it = allocations.find(addr);
         if (it == allocations.end()) return;
         const std::size_t oldRequested = it->second.requestedSize;
+        const std::size_t clearSize = std::max<std::size_t>(std::max(oldRequested, it->second.usableSize), 1);
         currentAllocatedBytes -= oldRequested;
         allocations.erase(it);
-        if (poisonFreed) {
-            poisonMap.Poison(addr, std::max<std::size_t>(oldRequested, 1));
-        }
+        poisonMap.Unpoison(addr, clearSize);
     }
 
-    void UpdateAllocation(void* oldPtr, void* newPtr, std::size_t newRequestedSize, std::size_t newUsableSize) {
+    void UnregisterAllocationIfGeneration(void* ptr, std::optional<std::uint64_t> expectedGeneration) {
+        if (ptr == nullptr || !expectedGeneration.has_value()) return;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        auto it = allocations.find(addr);
+        if (it == allocations.end() || it->second.generation != *expectedGeneration) return;
+        const std::size_t oldRequested = it->second.requestedSize;
+        const std::size_t clearSize = std::max<std::size_t>(std::max(oldRequested, it->second.usableSize), 1);
+        currentAllocatedBytes -= oldRequested;
+        allocations.erase(it);
+        poisonMap.Unpoison(addr, clearSize);
+    }
+
+    void UpdateAllocation(void* oldPtr, std::optional<std::uint64_t> oldGeneration, void* newPtr, std::size_t newRequestedSize, std::size_t newUsableSize) {
         ErrnoGuard guard;
         std::lock_guard<std::mutex> lock(mutex);
         if (newPtr == oldPtr) {
             if (newPtr == nullptr) return;
             const auto addr = reinterpret_cast<std::uintptr_t>(newPtr);
             std::size_t oldRequested = 0;
+            std::size_t oldUsable = 0;
             bool hadOld = false;
             auto it = allocations.find(addr);
             if (it != allocations.end()) {
                 hadOld = true;
                 oldRequested = it->second.requestedSize;
+                oldUsable = it->second.usableSize;
                 currentAllocatedBytes -= oldRequested;
-                it->second = AllocationRecord{newRequestedSize, newUsableSize};
+                const std::size_t retainedUsable = std::max(newUsableSize, std::max(oldUsable, oldRequested));
+                it->second = AllocationRecord{newRequestedSize, retainedUsable, it->second.generation};
             } else {
-                allocations.emplace(addr, AllocationRecord{newRequestedSize, newUsableSize});
+                allocations.emplace(addr, AllocationRecord{newRequestedSize, newUsableSize, nextGeneration++});
             }
             currentAllocatedBytes += newRequestedSize;
-            const std::size_t clearSize = std::max<std::size_t>(std::max(newRequestedSize, newUsableSize), 1);
+            const std::size_t clearSize = std::max<std::size_t>(std::max(newRequestedSize, std::max(newUsableSize, std::max(oldUsable, oldRequested))), 1);
             poisonMap.Unpoison(addr, clearSize);
             if (hadOld && newRequestedSize < oldRequested) {
                 poisonMap.Poison(addr + newRequestedSize, oldRequested - newRequestedSize);
             }
             return;
         }
-        if (oldPtr != nullptr) {
+        if (oldPtr != nullptr && oldGeneration.has_value()) {
             const auto oldAddr = reinterpret_cast<std::uintptr_t>(oldPtr);
             auto it = allocations.find(oldAddr);
-            if (it != allocations.end()) {
+            if (it != allocations.end() && it->second.generation == *oldGeneration) {
                 const std::size_t oldRequested = it->second.requestedSize;
+                const std::size_t clearSize = std::max<std::size_t>(std::max(oldRequested, it->second.usableSize), 1);
                 currentAllocatedBytes -= oldRequested;
                 allocations.erase(it);
-                poisonMap.Poison(oldAddr, std::max<std::size_t>(oldRequested, 1));
+                poisonMap.Unpoison(oldAddr, clearSize);
             }
         }
         if (newPtr != nullptr) {
             const auto newAddr = reinterpret_cast<std::uintptr_t>(newPtr);
             const std::size_t clearSize = std::max<std::size_t>(std::max(newRequestedSize, newUsableSize), 1);
             poisonMap.Unpoison(newAddr, clearSize);
+            const std::uint64_t generation = nextGeneration++;
             auto it = allocations.find(newAddr);
             if (it != allocations.end()) {
                 currentAllocatedBytes -= it->second.requestedSize;
-                it->second = AllocationRecord{newRequestedSize, newUsableSize};
+                it->second = AllocationRecord{newRequestedSize, newUsableSize, generation};
             } else {
-                allocations.emplace(newAddr, AllocationRecord{newRequestedSize, newUsableSize});
+                allocations.emplace(newAddr, AllocationRecord{newRequestedSize, newUsableSize, generation});
             }
             currentAllocatedBytes += newRequestedSize;
         }
@@ -291,6 +320,7 @@ private:
     mutable std::mutex mutex;
     std::map<std::uintptr_t, AllocationRecord> allocations;
     std::size_t currentAllocatedBytes = 0;
+    std::uint64_t nextGeneration = 1;
     PoisonMap poisonMap;
 };
 
@@ -298,6 +328,27 @@ SanitizerState& GetState() {
     static SanitizerState state;
     return state;
 }
+
+class AllocationRollbackGuard {
+public:
+    explicit AllocationRollbackGuard(void* ptr) noexcept : ptr(ptr) {}
+    ~AllocationRollbackGuard() noexcept {
+        if (ptr != nullptr) {
+            try {
+                ErrnoGuard guard;
+                GetState().UnregisterAllocation(ptr);
+                free_nid_postfix(ptr);
+            } catch (...) {
+            }
+        }
+    }
+    void Dismiss() noexcept { ptr = nullptr; }
+    AllocationRollbackGuard(const AllocationRollbackGuard&) = delete;
+    AllocationRollbackGuard& operator=(const AllocationRollbackGuard&) = delete;
+
+private:
+    void* ptr;
+};
 
 std::size_t SafeUsableSize(void* ptr, std::size_t requestedSize) {
     if (ptr == nullptr) return 0;
@@ -584,7 +635,7 @@ int APS5_VABI __asan_exp_storeN_noabort() {
 
 void APS5_VABI __asan_free(void* ptr) {
     if (ptr == nullptr) return;
-    GetState().UnregisterAllocation(ptr, true);
+    GetState().UnregisterAllocation(ptr);
     free_nid_postfix(ptr);
 }
 
@@ -768,10 +819,13 @@ void* APS5_VABI __asan_memmove(void* dst, const void* src, std::size_t size) {
     const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
     const auto srcAddr = reinterpret_cast<std::uintptr_t>(src);
     if (dstAddr == srcAddr) {
-        ErrnoGuard guard;
-        if (!GuestReadable_nid_no_patch(src, size) || !GuestWritable_nid_no_patch(dst, size)) {
-            GuestFault_nid_no_patch(__func__);
+        {
+            ErrnoGuard guard;
+            if (!GuestWritable_nid_no_patch(dst, size)) {
+                GuestFault_nid_no_patch(__func__);
+            }
         }
+        CopyGuestMemoryForward(dst, src, size, __func__);
         return dst;
     }
     if (dstAddr > srcAddr && dstAddr - srcAddr < size) {
@@ -835,6 +889,7 @@ int APS5_VABI __asan_posix_memalign(void** memptr, std::size_t alignment, std::s
     void* allocated = nullptr;
     const int result = posix_memalign_nid_postfix(&allocated, alignment, size);
     if (result != 0) return result;
+    AllocationRollbackGuard rollback(allocated);
     GetState().RegisterAllocation(allocated, size, SafeUsableSize(allocated, size));
     bool copied = false;
     {
@@ -842,10 +897,9 @@ int APS5_VABI __asan_posix_memalign(void** memptr, std::size_t alignment, std::s
         copied = GuestCopyOut_nid_no_patch(memptr, &allocated, sizeof(allocated));
     }
     if (!copied) {
-        GetState().UnregisterAllocation(allocated, false);
-        free_nid_postfix(allocated);
         GuestFault_nid_no_patch(__func__);
     }
+    rollback.Dismiss();
     return 0;
 }
 
@@ -856,21 +910,35 @@ int APS5_VABI __asan_print_accumulated_stats() {
 
 void* APS5_VABI __asan_realloc(void* ptr, std::size_t size) {
     if (ptr == nullptr) return __asan_malloc(size);
+    const auto oldGeneration = GetState().GetAllocationGeneration(ptr);
     void* result = realloc_nid_postfix(ptr, size);
     if (result != nullptr) {
-        GetState().UpdateAllocation(ptr, result, size, SafeUsableSize(result, size));
-    } else if (size == 0) {
-        GetState().UnregisterAllocation(ptr, true);
+        GetState().UpdateAllocation(ptr, oldGeneration, result, size, SafeUsableSize(result, size));
+    } else if (size == 0 && !ApplicationHeapDefault_nid_no_patch()) {
+        GetState().UnregisterAllocationIfGeneration(ptr, oldGeneration);
     }
     return result;
 }
 
 void* APS5_VABI __asan_reallocalign(void* ptr, std::size_t size, std::size_t alignment) {
+    if (ptr == nullptr) {
+        void* result = reallocalign_nid_postfix(nullptr, size, alignment);
+        if (result != nullptr) {
+            GetState().RegisterAllocation(result, size, SafeUsableSize(result, size));
+        }
+        return result;
+    }
+    const bool defaultHeap = ApplicationHeapDefault_nid_no_patch();
+    const auto oldGeneration = GetState().GetAllocationGeneration(ptr);
     void* result = reallocalign_nid_postfix(ptr, size, alignment);
     if (result != nullptr) {
-        GetState().UpdateAllocation(ptr, result, size, SafeUsableSize(result, size));
-    } else if (ptr != nullptr && size == 0) {
-        GetState().UnregisterAllocation(ptr, true);
+        if (defaultHeap && size == 0 && result != ptr) {
+            GetState().RegisterAllocation(result, size, SafeUsableSize(result, size));
+        } else {
+            GetState().UpdateAllocation(ptr, oldGeneration, result, size, SafeUsableSize(result, size));
+        }
+    } else if (size == 0 && !defaultHeap) {
+        GetState().UnregisterAllocationIfGeneration(ptr, oldGeneration);
     }
     return result;
 }
