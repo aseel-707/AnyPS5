@@ -423,6 +423,86 @@ void TestTimeAndCalloutFaults(const GuardRegion& region) {
     sceNpCalloutTermCtx(roCtx);
     Require(roCtx->initialized == 0, "CalloutTerm cleans up stopped worker using saved handles");
 
+    NpCalloutContext overlapCtx{};
+    Require(sceNpCalloutInitCtx(&overlapCtx, "np-overlap-term", 0x4000, 0, 0) == 0,
+        "overlapping teardown callout context initializes");
+    CalloutBarrier overlapBarrier{};
+    NpCallout overlapGateTask{};
+    Require(sceNpCalloutStartOnCtx64(&overlapCtx, &overlapGateTask, 0, &BarrierCalloutHandler, &overlapBarrier) == 0,
+        "overlapping teardown gate callout starts");
+    {
+        std::unique_lock lock(overlapBarrier.mutex);
+        Require(overlapBarrier.cv.wait_for(lock, std::chrono::seconds(5), [&] { return overlapBarrier.entered; }),
+            "overlapping teardown worker entered barrier callback");
+    }
+    std::atomic<bool> term1Done{false};
+    std::atomic<bool> term2Done{false};
+    std::thread term1([&] {
+        sceNpCalloutTermCtx(&overlapCtx);
+        term1Done.store(true, std::memory_order_release);
+    });
+    NpCallout overlapProbeTask{};
+    const auto termStartDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool teardownStarted = false;
+    while (std::chrono::steady_clock::now() < termStartDeadline) {
+        if (sceNpCalloutStartOnCtx64(&overlapCtx, &overlapProbeTask, 1000, nullptr, nullptr) == NP_NOT_INITIALIZED) {
+            teardownStarted = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Require(teardownStarted, "first CalloutTerm claimed teardown ownership");
+    std::thread term2([&] {
+        sceNpCalloutTermCtx(&overlapCtx);
+        term2Done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Require(!term1Done.load(std::memory_order_acquire) && !term2Done.load(std::memory_order_acquire) && overlapCtx.initialized == 1,
+        "second CalloutTerm waits for in-flight teardown without clearing initialized");
+    {
+        std::lock_guard lock(overlapBarrier.mutex);
+        overlapBarrier.release = true;
+    }
+    overlapBarrier.cv.notify_all();
+    term1.join();
+    term2.join();
+    Require(term1Done.load(std::memory_order_acquire) && term2Done.load(std::memory_order_acquire) && overlapCtx.initialized == 0,
+        "overlapping CalloutTerm calls complete cleanly");
+    Require(sceNpCalloutInitCtx(&overlapCtx, "np-overlap-reinit", 0x4000, 0, 0) == 0,
+        "callout context reinitializes cleanly after overlapping teardown");
+    Require(overlapCtx.initialized == 1 && overlapCtx.mutex != nullptr && overlapCtx.cond != nullptr,
+        "reinitialized callout context retains valid guest handles");
+    sceNpCalloutTermCtx(&overlapCtx);
+    Require(overlapCtx.initialized == 0, "reinitialized callout context terminates cleanly");
+
+    ProtectablePage stopPage;
+    auto* roStopCtx = stopPage.As<NpCalloutContext>();
+    *roStopCtx = {};
+    Require(sceNpCalloutInitCtx(roStopCtx, "np-ro-stop", 0x4000, 0, 0) == 0,
+        "read-only stop callout context initializes");
+    NpCallout firstStopTask{};
+    NpCallout secondStopTask{};
+    std::atomic<int> stopCalls{0};
+    Require(sceNpCalloutStartOnCtx64(roStopCtx, &firstStopTask, 60000000ULL, &CountCalloutHandler, &stopCalls) == 0,
+        "first stop test callout queues");
+    Require(sceNpCalloutStartOnCtx64(roStopCtx, &secondStopTask, 61000000ULL, &CountCalloutHandler, &stopCalls) == 0,
+        "second stop test callout queues");
+    stopPage.SetWritable(false);
+    int stopWasPending = -1;
+    Require(sceNpCalloutStopOnCtx(roStopCtx, &secondStopTask, &stopWasPending) == 0 && stopWasPending == 1,
+        "CalloutStop unlinks non-head node on read-only context");
+    stopWasPending = -1;
+    Require(sceNpCalloutStopOnCtx(roStopCtx, &secondStopTask, &stopWasPending) == 0 && stopWasPending == 0,
+        "CalloutStop succeeds with wasPending=0 for absent node on read-only context");
+    Require(Faults([&] { sceNpCalloutStopOnCtx(roStopCtx, &firstStopTask, &stopWasPending); }),
+        "CalloutStop faults when unlinking head on read-only context");
+    stopPage.SetWritable(true);
+    stopWasPending = -1;
+    Require(sceNpCalloutStopOnCtx(roStopCtx, &firstStopTask, &stopWasPending) == 0 && stopWasPending == 1,
+        "CalloutStop unlinks head cleanly after context becomes writable");
+    sceNpCalloutTermCtx(roStopCtx);
+    Require(roStopCtx->initialized == 0, "read-only stop callout context terminates cleanly");
+
     NpKernelMemory emptyKernelMem{};
     region.WriteReadOnly(&emptyKernelMem, sizeof(emptyKernelMem));
     Require(Faults([&] { sceNpFreeKernelMemory(region.ReadOnly<NpKernelMemory>()); }),
@@ -515,7 +595,33 @@ void TestTimeAndCalloutFaults(const GuardRegion& region) {
     Require(heapB.mspace == nullptr, "heap B destroys cleanly");
 }
 
+template <typename T>
+void RequireZeroTrailingPadding(const T& object, std::size_t paddingOffset, const char* message) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(&object);
+    for (std::size_t i = paddingOffset; i < sizeof(T); ++i) {
+        Require(bytes[i] == 0, message);
+    }
+}
+
 void TestSyncObjectFaults(const GuardRegion& region) {
+    NpSemaphoreObject semaObj{};
+    std::memset(&semaObj, 0xAA, sizeof(semaObj));
+    _ZN3sce2np9SemaphoreC1Ev(&semaObj);
+    RequireZeroTrailingPadding(semaObj, offsetof(NpSemaphoreObject, state) + sizeof(semaObj.state),
+        "Semaphore C1 zeroes trailing padding bytes");
+
+    NpMutexObject mutexObj{};
+    std::memset(&mutexObj, 0xAA, sizeof(mutexObj));
+    _ZN3sce2np5MutexC1Ev(&mutexObj);
+    RequireZeroTrailingPadding(mutexObj, offsetof(NpMutexObject, isInit) + sizeof(mutexObj.isInit),
+        "Mutex C1 zeroes trailing padding bytes");
+
+    NpEventFlagObject flagObj{};
+    std::memset(&flagObj, 0xAA, sizeof(flagObj));
+    _ZN3sce2np9EventFlagC1Ev(&flagObj);
+    RequireZeroTrailingPadding(flagObj, offsetof(NpEventFlagObject, state) + sizeof(flagObj.state),
+        "EventFlag C1 zeroes trailing padding bytes");
+
     NpSemaphoreObject zeroSema{};
     region.WriteReadOnly(&zeroSema, sizeof(zeroSema));
     Require(Faults([&] { _ZN3sce2np9SemaphoreC1Ev(nullptr); }), "Semaphore C1 null faults");
@@ -557,6 +663,12 @@ void TestSyncObjectFaults(const GuardRegion& region) {
 }
 
 void TestValueObjectAndStringsFaults(const GuardRegion& region) {
+    NpRefObject refObj{};
+    std::memset(&refObj, 0xAA, sizeof(refObj));
+    _ZN3sce2np9RefObjectC1Ev(&refObj);
+    RequireZeroTrailingPadding(refObj, offsetof(NpRefObject, refCount) + sizeof(refObj.refCount),
+        "RefObject C1 zeroes trailing padding bytes");
+
     Require(Faults([&] { _ZN3sce2np9RefObjectC1Ev(region.ReadOnly<NpRefObject>()); }), "RefObject C1 read-only faults");
     Require(Faults([&] { _ZN3sce2np9RefObject6AddRefEv(region.ReadOnly<NpRefObject>()); }), "RefObject AddRef read-only faults");
     Require(Faults([&] { _ZN3sce2np9RefObject7ReleaseEv(region.Unmapped<NpRefObject>()); }), "RefObject Release unmapped faults");

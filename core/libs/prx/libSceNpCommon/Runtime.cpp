@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -1617,9 +1618,19 @@ struct CalloutHostState {
     PthreadMutex mutex = nullptr;
     PthreadCond cond = nullptr;
     std::atomic<bool> stopping{false};
+    bool terminating = false;
+    bool teardownComplete = false;
+};
+
+enum class CalloutTeardownAction {
+    None,
+    Owner,
+    SelfWhileTerminating,
+    WaitedForPeer,
 };
 
 std::mutex g_calloutStatesMutex;
+std::condition_variable g_calloutStatesCv;
 std::unordered_map<const NpCalloutContext*, std::shared_ptr<CalloutHostState>> g_calloutStates;
 
 std::shared_ptr<CalloutHostState> FindCalloutHostState(const NpCalloutContext* context) {
@@ -1628,25 +1639,58 @@ std::shared_ptr<CalloutHostState> FindCalloutHostState(const NpCalloutContext* c
     return it != g_calloutStates.end() ? it->second : nullptr;
 }
 
+void WaitForCalloutTeardown(const NpCalloutContext* context) {
+    std::unique_lock lock(g_calloutStatesMutex);
+    for (;;) {
+        const auto it = g_calloutStates.find(context);
+        if (it == g_calloutStates.end() || !it->second->terminating) return;
+        auto state = it->second;
+        if (state->thread != nullptr && scePthreadEqual(scePthreadSelf(), state->thread) != 0) return;
+        g_calloutStatesCv.wait(lock, [&] { return state->teardownComplete; });
+    }
+}
+
 void RegisterCalloutHostState(const NpCalloutContext* context, const std::shared_ptr<CalloutHostState>& state) {
     std::lock_guard lock(g_calloutStatesMutex);
     g_calloutStates[context] = state;
 }
 
-std::shared_ptr<CalloutHostState> TakeCalloutHostState(const NpCalloutContext* context) {
-    std::lock_guard lock(g_calloutStatesMutex);
+std::pair<CalloutTeardownAction, std::shared_ptr<CalloutHostState>> AcquireCalloutTeardown(const NpCalloutContext* context) {
+    std::unique_lock lock(g_calloutStatesMutex);
     const auto it = g_calloutStates.find(context);
-    if (it == g_calloutStates.end()) return nullptr;
-    auto state = std::move(it->second);
-    g_calloutStates.erase(it);
-    return state;
+    if (it == g_calloutStates.end()) return {CalloutTeardownAction::None, nullptr};
+    auto state = it->second;
+    if (!state->terminating) {
+        state->terminating = true;
+        state->stopping.store(true, std::memory_order_release);
+        return {CalloutTeardownAction::Owner, std::move(state)};
+    }
+    if (state->thread != nullptr && scePthreadEqual(scePthreadSelf(), state->thread) != 0) {
+        return {CalloutTeardownAction::SelfWhileTerminating, std::move(state)};
+    }
+    g_calloutStatesCv.wait(lock, [&] { return state->teardownComplete; });
+    return {CalloutTeardownAction::WaitedForPeer, nullptr};
 }
 
 void RemoveCalloutHostState(const NpCalloutContext* context, const std::shared_ptr<CalloutHostState>& state) {
-    std::lock_guard lock(g_calloutStatesMutex);
-    const auto it = g_calloutStates.find(context);
-    if (it != g_calloutStates.end() && it->second == state) g_calloutStates.erase(it);
+    {
+        std::lock_guard lock(g_calloutStatesMutex);
+        if (state) state->teardownComplete = true;
+        const auto it = g_calloutStates.find(context);
+        if (it != g_calloutStates.end() && it->second == state) g_calloutStates.erase(it);
+    }
+    g_calloutStatesCv.notify_all();
 }
+
+struct CalloutTeardownGuard {
+    const NpCalloutContext* context = nullptr;
+    std::shared_ptr<CalloutHostState> hostState;
+
+    ~CalloutTeardownGuard() {
+        if (!hostState) return;
+        RemoveCalloutHostState(context, hostState);
+    }
+};
 
 static void DestroyCalloutSyncObjects(NpCalloutContext* context, PthreadCond& cond, PthreadMutex& mutex) {
     if (cond != nullptr) {
@@ -1764,6 +1808,7 @@ static void* APS5_VABI CalloutThread(void* arg) {
 
 int APS5_VABI sceNpCalloutInitCtx(NpCalloutContext* context, const char* name, std::size_t stackSize, int priority,
     KernelCpumask affinity) {
+    WaitForCalloutTeardown(context);
     const int existingInitialized = LoadGuestOrFault<int>(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), __func__);
     if (existingInitialized > 0) return NP_ERROR_ALREADY_INITIALIZED;
     RequireGuestWritable(context, sizeof(*context), __func__);
@@ -1802,15 +1847,20 @@ void APS5_VABI sceNpCalloutTermCtx(NpCalloutContext* context) {
     if (currentInitialized == 0) return;
     RequireGuestWritable(context, sizeof(*context), __func__);
     const int initialized = 0;
-    const auto hostState = TakeCalloutHostState(context);
-    if (!hostState) {
+    auto [action, hostState] = AcquireCalloutTeardown(context);
+    if (action == CalloutTeardownAction::WaitedForPeer) return;
+    if (action == CalloutTeardownAction::SelfWhileTerminating) {
+        calloutContextEnded = true;
+        return;
+    }
+    if (action == CalloutTeardownAction::None) {
         StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
         return;
     }
+    CalloutTeardownGuard teardownGuard{context, hostState};
     const Pthread thread = hostState->thread;
     if (scePthreadEqual(scePthreadSelf(), thread) != 0) {
         calloutContextEnded = true;
-        hostState->stopping.store(true, std::memory_order_release);
         sceNpMutexLock(&hostState->mutex);
         sceNpMutexUnlock(&hostState->mutex);
         DestroyCalloutSyncObjects(context, hostState->cond, hostState->mutex);
@@ -1818,7 +1868,6 @@ void APS5_VABI sceNpCalloutTermCtx(NpCalloutContext* context) {
         StoreGuestOrFault(GuestFieldPtr<int>(context, offsetof(NpCalloutContext, initialized)), &initialized, sizeof(initialized), __func__);
         return;
     }
-    hostState->stopping.store(true, std::memory_order_release);
     sceNpMutexLock(&hostState->mutex);
     {
         MutexUnlockGuard unlock(&hostState->mutex);
@@ -1884,7 +1933,6 @@ int APS5_VABI sceNpCalloutStopOnCtx(NpCalloutContext* context, NpCallout* callou
     if (wasPending != nullptr && !Writable(wasPending, sizeof(*wasPending))) return NP_ERROR_INVALID_ARGUMENT;
     const auto hostState = FindCalloutHostState(context);
     if (!hostState || hostState->stopping.load(std::memory_order_acquire)) return NP_ERROR_NOT_INITIALIZED;
-    RequireGuestWritable(context, sizeof(*context), __func__);
     auto* pendingPtr = GuestFieldPtr<NpCallout*>(context, offsetof(NpCalloutContext, pending));
     sceNpMutexLock(&hostState->mutex);
     MutexUnlockGuard unlock(&hostState->mutex);
@@ -2023,7 +2071,11 @@ void APS5_VABI sceNpDbgDumpBinary(const void* data, std::size_t size) {
 }
 
 void APS5_VABI _ZN3sce2np9SemaphoreC1Ev(NpSemaphoreObject* self) {
-    const NpSemaphoreObject local{&NpSemaphoreVtable[2], nullptr, 0};
+    NpSemaphoreObject local;
+    std::memset(&local, 0, sizeof(local));
+    local.vtable = &NpSemaphoreVtable[2];
+    local.sema = nullptr;
+    local.state = 0;
     StoreGuestOrFault(self, &local, sizeof(local), __func__);
 }
 
@@ -2098,7 +2150,11 @@ int APS5_VABI _ZN3sce2np9Semaphore6SignalEv(NpSemaphoreObject* self) {
     return NpResult(sceNpSignalSema(local.sema));
 }
 void APS5_VABI _ZN3sce2np5MutexC1Ev(NpMutexObject* self) {
-    const NpMutexObject local{&NpMutexVtable[2], nullptr, false};
+    NpMutexObject local;
+    std::memset(&local, 0, sizeof(local));
+    local.vtable = &NpMutexVtable[2];
+    local.mutex = nullptr;
+    local.isInit = false;
     StoreGuestOrFault(self, &local, sizeof(local), __func__);
 }
 
@@ -2659,7 +2715,10 @@ int APS5_VABI _ZN3sce2np12StreamWriter9WriteDataEPNS0_6HandleEPNS0_9StreamCtxEPK
 }
 
 void APS5_VABI _ZN3sce2np9RefObjectC1Ev(NpRefObject* self) {
-    const NpRefObject local{&NpRefObjectVtable[2], 0};
+    NpRefObject local;
+    std::memset(&local, 0, sizeof(local));
+    local.vtable = &NpRefObjectVtable[2];
+    local.refCount = 0;
     StoreGuestOrFault(self, &local, sizeof(local), __func__);
 }
 
@@ -2844,7 +2903,11 @@ bool APS5_VABI _ZN3sce2npneERKNS0_8NpCommIdERK20SceNpCommunicationId(const NpCom
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagC1Ev(NpEventFlagObject* self) {
-    const NpEventFlagObject local{&NpEventFlagVtable[2], nullptr, 0};
+    NpEventFlagObject local;
+    std::memset(&local, 0, sizeof(local));
+    local.vtable = &NpEventFlagVtable[2];
+    local.flag = nullptr;
+    local.state = 0;
     StoreGuestOrFault(self, &local, sizeof(local), __func__);
 }
 
