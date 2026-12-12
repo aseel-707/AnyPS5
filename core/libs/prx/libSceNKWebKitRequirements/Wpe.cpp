@@ -3,10 +3,12 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/include/Api.hpp"
 
 #include <wpe/input.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -282,6 +284,42 @@ const NKWebKit::WpePasteboardInterface GenericPasteboardInterface{
     nullptr,
 };
 
+constexpr int kRtldNow = 2;
+
+struct WpeLoaderState {
+    std::mutex mutex;
+    void* library = nullptr;
+    NKWebKit::WpeLoaderInterface* loaderInterface = nullptr;
+    std::string libraryName;
+    std::atomic<const char*> publishedLibraryName{nullptr};
+};
+
+WpeLoaderState& LoaderState() {
+    static WpeLoaderState state;
+    return state;
+}
+
+void* LoadWpeObject(const char* objectName, const char* caller) {
+    void* library = nullptr;
+    NKWebKit::WpeLoaderInterface* loaderInterface = nullptr;
+    {
+        auto& state = LoaderState();
+        std::lock_guard lock(state.mutex);
+        library = state.library;
+        loaderInterface = state.loaderInterface;
+    }
+    if (!library) return nullptr;
+    if (loaderInterface) {
+        NKWebKit::WpeLoaderInterface guestLoader{};
+        if (!CopyInPreservingErrno(&guestLoader, loaderInterface, sizeof(guestLoader)) ||
+            !ExecutableFunctionPreservingErrno(guestLoader.loadObject)) {
+            GuestFault_nid_no_patch(caller);
+        }
+        return guestLoader.loadObject(objectName);
+    }
+    return dlsym_nid_postfix(library, objectName);
+}
+
 template <typename TSlot, typename... TArgs>
 void DispatchPasteboard(NKWebKit::WpePasteboard* pasteboard, TSlot NKWebKit::WpePasteboardInterface::* slotMember,
                         const char* caller, TArgs... args) {
@@ -385,6 +423,45 @@ void APS5_VABI wpe_pasteboard_string_vector_free(NKWebKit::WpePasteboardStringVe
     free_nid_postfix(current.strings);
 }
 
+bool APS5_VABI wpe_loader_init(const char* implLibraryName) {
+    const PreservedErrno guard;
+    const std::string requestedName = ReadGuestCString(implLibraryName, __func__);
+    auto& state = LoaderState();
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.library) {
+            return state.libraryName == requestedName;
+        }
+    }
+    void* const handle = dlopen_nid_postfix(requestedName.c_str(), kRtldNow);
+    if (!handle) return false;
+    auto* const loaderInterface =
+        static_cast<NKWebKit::WpeLoaderInterface*>(dlsym_nid_postfix(handle, "_wpe_loader_interface"));
+    bool duplicate = false;
+    bool sameName = false;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.library) {
+            duplicate = true;
+            sameName = state.libraryName == requestedName;
+        } else {
+            state.library = handle;
+            state.loaderInterface = loaderInterface;
+            state.libraryName = requestedName;
+            state.publishedLibraryName.store(state.libraryName.c_str(), std::memory_order_release);
+        }
+    }
+    if (duplicate) {
+        dlclose_nid_postfix(handle);
+        return sameName;
+    }
+    return true;
+}
+
+const char* APS5_VABI wpe_loader_get_loaded_implementation_library_name() {
+    return LoaderState().publishedLibraryName.load(std::memory_order_acquire);
+}
+
 NKWebKit::WpePasteboard* APS5_VABI wpe_pasteboard_get_singleton() {
     const PreservedErrno guard;
     static std::mutex singletonMutex;
@@ -394,16 +471,30 @@ NKWebKit::WpePasteboard* APS5_VABI wpe_pasteboard_get_singleton() {
     std::unique_ptr<void, decltype(&free_nid_postfix)> allocation(
         calloc_nid_postfix(1, sizeof(NKWebKit::WpePasteboard)), free_nid_postfix);
     if (!allocation) throw std::bad_alloc();
-    OwnedGenericPasteboard data(
-        static_cast<GenericPasteboard*>(GenericPasteboardInterface.initialize(static_cast<NKWebKit::WpePasteboard*>(allocation.get()))),
-        DestroyGenericPasteboard);
-    const NKWebKit::WpePasteboard descriptor{
-        const_cast<NKWebKit::WpePasteboardInterface*>(&GenericPasteboardInterface), data.get()};
+    auto* const guestAllocation = static_cast<NKWebKit::WpePasteboard*>(allocation.get());
+    auto* loadedInterface =
+        static_cast<NKWebKit::WpePasteboardInterface*>(LoadWpeObject("_wpe_pasteboard_interface", __func__));
+    NKWebKit::WpePasteboard descriptor{};
+    OwnedGenericPasteboard ownedGenericData(nullptr, DestroyGenericPasteboard);
+    if (loadedInterface) {
+        NKWebKit::WpePasteboardInterface guestInterface{};
+        if (!CopyInPreservingErrno(&guestInterface, loadedInterface, sizeof(guestInterface)) ||
+            !ExecutableFunctionPreservingErrno(guestInterface.initialize)) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        void* const interfaceData = guestInterface.initialize(guestAllocation);
+        descriptor = {loadedInterface, interfaceData};
+    } else {
+        ownedGenericData.reset(
+            static_cast<GenericPasteboard*>(GenericPasteboardInterface.initialize(guestAllocation)));
+        descriptor = {const_cast<NKWebKit::WpePasteboardInterface*>(&GenericPasteboardInterface),
+                      ownedGenericData.get()};
+    }
     if (!AccessibleSpanPreservingErrno(allocation.get(), sizeof(descriptor)) ||
         !CopyOutPreservingErrno(allocation.get(), &descriptor, sizeof(descriptor))) {
         GuestFault_nid_no_patch(__func__);
     }
-    data.release();
+    ownedGenericData.release();
     singleton = static_cast<NKWebKit::WpePasteboard*>(allocation.release());
     return singleton;
 }
