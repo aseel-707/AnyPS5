@@ -94,6 +94,13 @@ bool CopyOutPreserveErrno(void* dst, const void* src, std::size_t bytes) {
     return ok;
 }
 
+bool WritablePreserveErrno(void* dst, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestWritable_nid_no_patch(dst, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
 bool HandleIsInitialized(const void* handle) {
     if (handle == nullptr) return false;
     std::uint64_t magic = 0;
@@ -293,7 +300,21 @@ int APS5_VABI sceSrcUtilityGetAjmContext(const void* handle, std::uint32_t* cont
 int APS5_VABI sceSrcUtilityGetDelaySamples(const void* handle, std::uint32_t* delaySamples) {
     if (handle == nullptr || !HandleIsInitialized(handle)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
     if (delaySamples == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    NotImplemented_nid_no_patch(__func__);
+    std::uint32_t state = 0;
+    std::uint32_t ajmInstance = 0;
+    std::uint32_t priority = 0;
+    std::uint32_t ajmContext = 0;
+    if (!ReadHandleWord(handle, SRC_UTILITY_STATE_OFFSET, state) ||
+        !ReadHandleWord(handle, SRC_UTILITY_AJM_INSTANCE_OFFSET, ajmInstance) ||
+        !ReadHandleWord(handle, SRC_UTILITY_PRIORITY_OFFSET, priority) ||
+        !ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, ajmContext)) {
+        return SRC_UTILITY_ERROR_INVALID_HANDLE;
+    }
+    std::uint32_t delay = 0;
+    const int status = QueryDelaySamples(ajmContext, ajmInstance, priority, delay);
+    if (status != 0) return status;
+    if (state == SRC_UTILITY_STATE_FLUSHED) delay = 0;
+    if (!CopyOutPreserveErrno(delaySamples, &delay, sizeof(delay))) return SRC_UTILITY_ERROR_INVALID_POINTER;
     return 0;
 }
 
@@ -399,8 +420,17 @@ int APS5_VABI sceSrcUtilitySetPriority(void* handle, std::uint32_t priority) {
     return 0;
 }
 
-int APS5_VABI sceSrcUtilityTerminateEx() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceSrcUtilityTerminateEx(std::uint32_t* context) {
+    if (context == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::uint32_t ajmContext = 0;
+    if (!CopyInPreserveErrno(&ajmContext, context, sizeof(ajmContext))) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (!WritablePreserveErrno(context, sizeof(ajmContext))) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (ajmContext == 0) return SRC_UTILITY_ERROR_AJM;
+    if (sceAjmModuleUnregister(ajmContext, AJM_CODEC_SRC) != 0) return SRC_UTILITY_ERROR_AJM;
+    if (sceAjmFinalize(ajmContext) != 0) return SRC_UTILITY_ERROR_AJM;
+    const std::uint32_t clearedContext = 0;
+    if (!CopyOutPreserveErrno(context, &clearedContext, sizeof(clearedContext))) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    return 0;
 }
 
 }
