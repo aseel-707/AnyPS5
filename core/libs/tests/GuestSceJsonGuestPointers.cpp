@@ -21,6 +21,7 @@ using namespace SceJson;
 
 namespace {
 
+constexpr int ErrorNoMemory = static_cast<int>(0x80848102);
 constexpr int ErrorNotInitialized = static_cast<int>(0x80848110);
 
 void Check(bool value, int line, const char* message) {
@@ -545,13 +546,204 @@ void TestStreamCallbackMutationAndLargeStrings() {
     Require(std::string(outData, out.size) == largePayload, "large escaped round-trip matches");
     if (out.capacity > 15) _ZN3sce4Json4FreeEPv_nid_no_patch(out.storage.pointer);
     _ZN3sce4Json5ValueD1Ev_nid_no_patch(&doc);
+    std::string longKey(700, 'k');
+    std::string longKeyDoc = "{\"" + longKey + "\":42}";
+    Value longKeyVal {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&longKeyVal);
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&longKeyVal, longKeyDoc.data(), longKeyDoc.size()) == 0,
+            "parse long key document");
+    const Value* foundLongKey = _ZNK3sce4Json5ValueixEPKc_nid_no_patch(&longKeyVal, longKey.c_str());
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(foundLongKey) == TypeUInteger &&
+                *_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(foundLongKey) == 42,
+            "operator[](const char*) finds long key via chunked comparison");
+    std::string wrongLongKey = longKey;
+    wrongLongKey.back() = 'z';
+    const Value* missingLongKey = _ZNK3sce4Json5ValueixEPKc_nid_no_patch(&longKeyVal, wrongLongKey.c_str());
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(missingLongKey) == TypeNull,
+            "operator[](const char*) misses non-matching long key");
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&longKeyVal);
+
+    std::string longRealDoc = "0." + std::string(600, '0') + "125e600";
+    Value longRealVal {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&longRealVal);
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&longRealVal, longRealDoc.data(), longRealDoc.size()) == 0,
+            "parse long real number");
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&longRealVal) == TypeReal, "long real has TypeReal");
+    const double parsedReal = *_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&longRealVal);
+    Require(parsedReal > 0.1249 && parsedReal < 0.1251, "long real parses accurately");
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&longRealVal);
+
     Require(liveAllocations == baseline, "stream mutation and large string tests leak no memory");
+}
+
+struct LiveProgressContext {
+    InputStream* stream;
+    const char* text;
+    std::size_t index;
+    int calls;
+    bool allMatched;
+};
+
+int APS5_VABI LiveProgressRead(char& character, void* context) {
+    auto* ctx = static_cast<LiveProgressContext*>(context);
+    const std::int32_t expectedChar = ctx->calls == 0 ? -1 : static_cast<unsigned char>(ctx->text[ctx->index - 1]);
+    const std::int32_t expectedStatus = ctx->calls == 0 ? 0 : ctx->calls;
+    if (ctx->stream->character != expectedChar || ctx->stream->status != expectedStatus || ctx->stream->pushedBack) {
+        ctx->allMatched = false;
+    }
+    ++ctx->calls;
+    if (ctx->text[ctx->index] == '\0') {
+        character = '\0';
+        return ctx->calls;
+    }
+    character = ctx->text[ctx->index++];
+    return ctx->calls;
+}
+
+void TestLiveInputStreamProgress() {
+    const long baseline = liveAllocations;
+    const char* json = "  [12,\"ab\"]";
+    InputStream guestStream {LiveProgressRead, nullptr, -1, 0, false};
+    LiveProgressContext ctx {&guestStream, json, 0, 0, true};
+    guestStream.context = &ctx;
+
+    Value parsed {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&parsed);
+    Require(_ZN3sce4Json6Parser10parseValueERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(&parsed, &guestStream, nullptr),
+            "parseValue with live progress observer succeeds");
+    Require(ctx.allMatched, "guest callback observed live-updated character, status, and pushedBack");
+    Require(ctx.calls == static_cast<int>(std::strlen(json)), "observer called for every input byte");
+    Require(guestStream.character == ']' && guestStream.status == ctx.calls && !guestStream.pushedBack,
+            "final InputStream state committed after parseValue");
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&parsed) == TypeArray &&
+                _ZNK3sce4Json5Value5countEv_nid_no_patch(&parsed) == 2,
+            "parsed array has expected elements");
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&parsed);
+    Require(liveAllocations == baseline, "live progress test leaks no memory");
+}
+
+struct BudgetAllocatorContext {
+    std::size_t maxBytes;
+    std::size_t allocatedBytes;
+    long live;
+    long rejections;
+    bool enforce;
+};
+
+void* APS5_VABI BudgetAllocate(MemAllocator*, std::size_t size, void* userData) {
+    auto* ctx = static_cast<BudgetAllocatorContext*>(userData);
+    if (ctx->enforce && size > ctx->maxBytes - ctx->allocatedBytes) {
+        ++ctx->rejections;
+        return nullptr;
+    }
+    void* ptr = std::malloc(size);
+    if (ptr == nullptr) return nullptr;
+    ctx->allocatedBytes += size;
+    ++ctx->live;
+    return ptr;
+}
+
+void APS5_VABI BudgetDeallocate(MemAllocator*, void* pointer, void* userData) {
+    auto* ctx = static_cast<BudgetAllocatorContext*>(userData);
+    if (pointer != nullptr) --ctx->live;
+    std::free(pointer);
+}
+
+void* const budgetAllocatorVtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&BudgetAllocate),
+    reinterpret_cast<void*>(&BudgetDeallocate),
+};
+
+struct CountingReadContext {
+    const char* data;
+    std::size_t size;
+    std::size_t offset;
+};
+
+int APS5_VABI CountingRead(char& character, void* context) {
+    auto* ctx = static_cast<CountingReadContext*>(context);
+    if (ctx->offset >= ctx->size) {
+        character = '\0';
+        return 0;
+    }
+    character = ctx->data[ctx->offset++];
+    return 0;
+}
+
+void TestBudgetCappedAllocator() {
+    BudgetAllocatorContext ctx {1024, 0, 0, 0, false};
+    MemAllocator budgetAlloc {budgetAllocatorVtable};
+    Initializer init {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
+    InitParameter param {&budgetAlloc, &ctx, 16};
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&init, &param) == 0,
+            "initialize with budget allocator");
+
+    ctx.allocatedBytes = 0;
+    ctx.rejections = 0;
+    ctx.enforce = true;
+
+    const std::string longStringJson = "\"" + std::string(4096, 'a') + "\"";
+    CountingReadContext stringReader {longStringJson.data(), longStringJson.size(), 0};
+    Value value {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&value);
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPFiRcPvES5__nid_no_patch(&value, CountingRead, &stringReader) == ErrorNoMemory,
+            "budget-capped allocator rejects oversized string during chunked flushing");
+    Require(ctx.rejections > 0, "string parse consulted budget allocator");
+    Require(stringReader.offset < 2048, "chunked flushing rejected oversized string before reading full token");
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeNull, "rejected string resets value to null");
+
+    ctx.allocatedBytes = 0;
+    ctx.rejections = 0;
+    const std::string longNumberJson = std::string(4096, '9');
+    CountingReadContext numberReader {longNumberJson.data(), longNumberJson.size(), 0};
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPFiRcPvES5__nid_no_patch(&value, CountingRead, &numberReader) == ErrorNoMemory,
+            "budget-capped allocator rejects oversized number during chunked flushing");
+    Require(ctx.rejections > 0, "number parse consulted budget allocator");
+    Require(numberReader.offset < 2048, "chunked flushing rejected oversized number before reading full token");
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeNull, "rejected number resets value to null");
+
+    ctx.allocatedBytes = 0;
+    ctx.rejections = 0;
+    const std::string longKeyJson = "{\"" + std::string(4096, 'k') + "\":1}";
+    CountingReadContext keyReader {longKeyJson.data(), longKeyJson.size(), 0};
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPFiRcPvES5__nid_no_patch(&value, CountingRead, &keyReader) == ErrorNoMemory,
+            "budget-capped allocator rejects oversized object key during chunked flushing");
+    Require(ctx.rejections > 0, "object key parse consulted budget allocator");
+    Require(keyReader.offset < 2048, "chunked flushing rejected oversized object key before reading full token");
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeNull, "rejected object key resets value to null");
+
+    ctx.enforce = false;
+    std::string serializedInput = "\"";
+    for (int i = 0; i < 600; ++i) serializedInput.append("\\n");
+    serializedInput.push_back('"');
+    Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&value, serializedInput.data(), serializedInput.size()) == 0,
+            "parse escapable string before serialize budget check");
+    ctx.allocatedBytes = 0;
+    ctx.rejections = 0;
+    ctx.enforce = true;
+    String out = MakeInlineString("");
+    bool serializeRejected = false;
+    try {
+        (void)_ZN3sce4Json5Value9serializeERSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(&value, &out);
+    } catch (int code) {
+        serializeRejected = code == -1;
+    }
+    Require(serializeRejected && ctx.rejections > 0, "AppendEscaped chunked flushing consults budget allocator");
+    ctx.enforce = false;
+    if (out.capacity > 15) _ZN3sce4Json4FreeEPv_nid_no_patch(out.storage.pointer);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&init) == 0, "terminate budget allocator");
+    Require(ctx.live == 0, "zero leaked allocations in budget allocator test");
 }
 
 }
 
 int main() {
     TestInitializerFaults();
+    TestBudgetCappedAllocator();
 
     Initializer initializer {};
     _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&initializer);
@@ -562,6 +754,7 @@ int main() {
     TestValueFaults();
     TestParserFaults();
     TestStreamCallbackMutationAndLargeStrings();
+    TestLiveInputStreamProgress();
 
     Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&initializer) == 0, "terminate");
     Require(liveAllocations == 0, "zero leaked allocations at exit");

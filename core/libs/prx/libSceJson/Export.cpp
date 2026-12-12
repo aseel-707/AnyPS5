@@ -52,6 +52,7 @@ constexpr std::size_t InlineCapacity = 15;
 constexpr std::size_t MaxNestingDepth = 512;
 constexpr std::size_t MaxStringSize = std::numeric_limits<std::size_t>::max() - 2;
 constexpr std::size_t CopyChunkSize = 256;
+constexpr std::size_t ScratchChunkSize = 512;
 constexpr char Red = 0;
 constexpr char Black = 1;
 
@@ -254,9 +255,9 @@ void DestroyString(String* text, const char* caller) {
     RequireGuestWrite(text, local, caller);
 }
 
-void CopyBetweenGuestBuffers(char* destination, const char* source, std::size_t count, const char* caller) {
+void CopyBetweenGuestBuffers(char* destination, const char* source, std::size_t count, const char* caller, bool destinationVerified = false, bool sourceVerified = false) {
     if (count == 0 || destination == source) return;
-    if (!ProbeGuestReadable(source, count) || !ProbeGuestWritable(destination, count)) {
+    if ((!sourceVerified && !ProbeGuestReadable(source, count)) || (!destinationVerified && !ProbeGuestWritable(destination, count))) {
         RaiseGuestFault(caller, __FILE__, __LINE__);
     }
     const auto dstAddr = reinterpret_cast<std::uintptr_t>(destination);
@@ -283,10 +284,10 @@ void CopyBetweenGuestBuffers(char* destination, const char* source, std::size_t 
     }
 }
 
-void Reserve(String* text, String& local, std::size_t required, const char* caller) {
+void Reserve(String* text, String& local, std::size_t required, const char* caller, bool textVerified = false) {
     if (required > MaxStringSize) throw std::length_error("sce::Json: string too long");
     ValidateStringSnapshot(local, caller);
-    RequireGuestWritable(text, caller);
+    if (!textVerified) RequireGuestWritable(text, caller);
     std::size_t capacity = required | InlineCapacity;
     if (capacity > MaxStringSize) {
         capacity = required;
@@ -297,7 +298,7 @@ void Reserve(String* text, String& local, std::size_t required, const char* call
     try {
         if (!ProbeGuestWritable(fresh, capacity + 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
         const char* oldData = StringDataAddress(text, local);
-        CopyBetweenGuestBuffers(fresh, oldData, local.size, caller);
+        CopyBetweenGuestBuffers(fresh, oldData, local.size, caller, true);
         const char nul = '\0';
         if (!WriteGuestBytes(fresh + local.size, &nul, 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
     } catch (...) {
@@ -310,17 +311,20 @@ void Reserve(String* text, String& local, std::size_t required, const char* call
     RequireGuestWrite(text, local, caller);
 }
 
-void AppendHost(String* text, const char* source, std::size_t count, const char* caller) {
+void AppendHost(String* text, const char* source, std::size_t count, const char* caller, bool textVerified = false) {
     if (count == 0) return;
     String local = RequireGuestRead(text, caller);
     ValidateStringSnapshot(local, caller);
-    RequireGuestWritable(text, caller);
     if (count > MaxStringSize - local.size) throw std::length_error("sce::Json: string too long");
     const std::size_t size = local.size + count;
-    if (size > local.capacity) Reserve(text, local, size, caller);
+    const bool reserved = size > local.capacity;
+    if (!textVerified && (reserved || local.capacity > InlineCapacity)) {
+        RequireGuestWritable(text, caller);
+    }
+    if (reserved) Reserve(text, local, size, caller, true);
     if (local.capacity > InlineCapacity) {
         char* dest = local.storage.pointer;
-        if (!ProbeGuestWritable(dest + local.size, count + 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
+        if (!reserved && !ProbeGuestWritable(dest + local.size, count + 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
         if (!WriteGuestBytes(dest + local.size, source, count)) RaiseGuestFault(caller, __FILE__, __LINE__);
         const char nul = '\0';
         if (!WriteGuestBytes(dest + size, &nul, 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
@@ -332,31 +336,99 @@ void AppendHost(String* text, const char* source, std::size_t count, const char*
     RequireGuestWrite(text, local, caller);
 }
 
-void AppendHost(String* text, const char* source, const char* caller) {
-    AppendHost(text, source, std::strlen(source), caller);
+void AppendHost(String* text, const char* source, const char* caller, bool textVerified = false) {
+    AppendHost(text, source, std::strlen(source), caller, textVerified);
 }
 
-void AppendHostChar(String* text, char character, const char* caller) {
-    AppendHost(text, &character, 1, caller);
+void AppendHostChar(String* text, char character, const char* caller, bool textVerified = false) {
+    AppendHost(text, &character, 1, caller, textVerified);
 }
 
-void AppendGuestBytes(String* text, const char* source, std::size_t count, const char* caller) {
+struct ChunkedStringWriter {
+    String* target;
+    const char* caller;
+    bool targetVerified;
+    char buffer[ScratchChunkSize];
+    std::size_t length;
+
+    void Flush() {
+        if (length == 0) return;
+        AppendHost(target, buffer, length, caller, targetVerified);
+        targetVerified = true;
+        length = 0;
+    }
+
+    void Append(const char* data, std::size_t count) {
+        if (count == 0) return;
+        if (count > sizeof(buffer) - length) {
+            Flush();
+            if (count >= sizeof(buffer)) {
+                AppendHost(target, data, count, caller, targetVerified);
+                targetVerified = true;
+                return;
+            }
+        }
+        std::memcpy(buffer + length, data, count);
+        length += count;
+    }
+
+    void Push(char character) {
+        if (length == sizeof(buffer)) Flush();
+        buffer[length++] = character;
+    }
+};
+
+struct LocalString {
+    String value {};
+    const char* caller;
+
+    explicit LocalString(const char* callerName) : caller(callerName) {
+        value.capacity = InlineCapacity;
+        value.size = 0;
+        value.storage.buffer[0] = '\0';
+    }
+    LocalString(const LocalString&) = delete;
+    LocalString& operator=(const LocalString&) = delete;
+
+    void Clear() {
+        if (value.capacity > InlineCapacity) {
+            const char nul = '\0';
+            if (!WriteGuestBytes(value.storage.pointer, &nul, 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
+        } else {
+            value.storage.buffer[0] = '\0';
+        }
+        value.size = 0;
+    }
+
+    ~LocalString() {
+        try {
+            if (value.capacity > InlineCapacity) Release(value.storage.pointer, caller);
+        } catch (...) {
+        }
+    }
+};
+
+void AppendGuestBytes(String* text, const char* source, std::size_t count, const char* caller, bool textVerified = false) {
     if (count == 0) return;
     if (!ProbeGuestReadable(source, count)) RaiseGuestFault(caller, __FILE__, __LINE__);
     String local = RequireGuestRead(text, caller);
     ValidateStringSnapshot(local, caller);
-    RequireGuestWritable(text, caller);
     if (count > MaxStringSize - local.size) throw std::length_error("sce::Json: string too long");
     const auto base = reinterpret_cast<std::uintptr_t>(StringDataAddress(text, local));
     const auto address = reinterpret_cast<std::uintptr_t>(source);
     const bool inside = address >= base && address < base + local.size;
     const std::size_t offset = inside ? address - base : 0;
     const std::size_t size = local.size + count;
-    if (size > local.capacity) Reserve(text, local, size, caller);
+    const bool reserved = size > local.capacity;
+    if (!textVerified && (reserved || local.capacity > InlineCapacity)) {
+        RequireGuestWritable(text, caller);
+    }
+    if (reserved) Reserve(text, local, size, caller, true);
     if (inside) source = StringDataAddress(text, local) + offset;
     if (local.capacity > InlineCapacity) {
         char* dest = local.storage.pointer;
-        CopyBetweenGuestBuffers(dest + local.size, source, count, caller);
+        if (!reserved && !ProbeGuestWritable(dest + local.size, count + 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
+        CopyBetweenGuestBuffers(dest + local.size, source, count, caller, true, !inside);
         const char nul = '\0';
         if (!WriteGuestBytes(dest + size, &nul, 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
     } else {
@@ -369,7 +441,7 @@ void AppendGuestBytes(String* text, const char* source, std::size_t count, const
     RequireGuestWrite(text, local, caller);
 }
 
-void ReadGuestCString(std::string& out, const char* source, const char* caller) {
+std::size_t ValidateGuestCString(const char* source, const char* caller) {
     if (source == nullptr) RaiseGuestFault(caller, __FILE__, __LINE__);
     const auto base = reinterpret_cast<std::uintptr_t>(source);
     std::size_t offset = 0;
@@ -383,10 +455,8 @@ void ReadGuestCString(std::string& out, const char* source, const char* caller) 
         const std::size_t step = std::min(sizeof(chunk), pageRemaining);
         if (ReadGuestBytes(chunk, reinterpret_cast<const void*>(current), step)) {
             if (const auto* end = static_cast<const char*>(std::memchr(chunk, '\0', step))) {
-                out.append(chunk, static_cast<std::size_t>(end - chunk));
-                return;
+                return offset + static_cast<std::size_t>(end - chunk);
             }
-            out.append(chunk, step);
             offset += step;
             continue;
         }
@@ -394,13 +464,12 @@ void ReadGuestCString(std::string& out, const char* source, const char* caller) 
         if (!ReadGuestBytes(&byte, reinterpret_cast<const void*>(current), 1)) {
             RaiseGuestFault(caller, __FILE__, __LINE__);
         }
-        if (byte == '\0') return;
-        out.push_back(byte);
+        if (byte == '\0') return offset;
         ++offset;
     }
 }
 
-void Assign(String* text, const String* source, const char* caller) {
+void Assign(String* text, const String* source, const char* caller, bool textVerified = false) {
     if (text == source) {
         const String local = RequireGuestRead(text, caller);
         ValidateStringSnapshot(local, caller);
@@ -408,17 +477,21 @@ void Assign(String* text, const String* source, const char* caller) {
     }
     String dstLocal = RequireGuestRead(text, caller);
     ValidateStringSnapshot(dstLocal, caller);
-    RequireGuestWritable(text, caller);
     const String srcLocal = RequireGuestRead(source, caller);
     ValidateStringSnapshot(srcLocal, caller);
     const std::size_t size = srcLocal.size;
     if (size > MaxStringSize) throw std::length_error("sce::Json: string too long");
     const char* srcData = StringDataAddress(source, srcLocal);
     if (size != 0 && !ProbeGuestReadable(srcData, size)) RaiseGuestFault(caller, __FILE__, __LINE__);
-    if (size > dstLocal.capacity) Reserve(text, dstLocal, size, caller);
+    const bool reserved = size > dstLocal.capacity;
+    if (!textVerified && (reserved || dstLocal.capacity > InlineCapacity)) {
+        RequireGuestWritable(text, caller);
+    }
+    if (reserved) Reserve(text, dstLocal, size, caller, true);
     if (dstLocal.capacity > InlineCapacity) {
         char* dstData = dstLocal.storage.pointer;
-        CopyBetweenGuestBuffers(dstData, srcData, size, caller);
+        if (!reserved && !ProbeGuestWritable(dstData, size + 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
+        CopyBetweenGuestBuffers(dstData, srcData, size, caller, true, true);
         const char nul = '\0';
         if (!WriteGuestBytes(dstData + size, &nul, 1)) RaiseGuestFault(caller, __FILE__, __LINE__);
     } else {
@@ -456,24 +529,25 @@ bool Less(const String* left, const String* right, const char* caller) {
     return leftLocal.size < rightLocal.size;
 }
 
-int CompareGuestHost(const String* left, const std::string& right, const char* caller) {
+int CompareGuestStringWithGuestBytes(const String* left, const char* right, std::size_t rightSize, const char* caller) {
     const String leftLocal = RequireGuestRead(left, caller);
     ValidateStringSnapshot(leftLocal, caller);
-    const std::size_t count = leftLocal.size < right.size() ? leftLocal.size : right.size();
+    const std::size_t count = leftLocal.size < rightSize ? leftLocal.size : rightSize;
     const char* leftData = StringDataAddress(left, leftLocal);
     char leftBuf[CopyChunkSize]{};
+    char rightBuf[CopyChunkSize]{};
     std::size_t offset = 0;
     while (offset < count) {
         const std::size_t step = std::min(count - offset, sizeof(leftBuf));
-        if (!ReadGuestBytes(leftBuf, leftData + offset, step)) {
+        if (!ReadGuestBytes(leftBuf, leftData + offset, step) || !ReadGuestBytes(rightBuf, right + offset, step)) {
             RaiseGuestFault(caller, __FILE__, __LINE__);
         }
-        const int result = std::memcmp(leftBuf, right.data() + offset, step);
+        const int result = std::memcmp(leftBuf, rightBuf, step);
         if (result != 0) return result;
         offset += step;
     }
-    if (leftLocal.size < right.size()) return -1;
-    if (leftLocal.size > right.size()) return 1;
+    if (leftLocal.size < rightSize) return -1;
+    if (leftLocal.size > rightSize) return 1;
     return 0;
 }
 
@@ -487,15 +561,15 @@ void InitValue(Value* value, const char* caller) {
 }
 
 void DestroyValue(Value* value, const char* caller);
-void SetValue(Value* value, const Value* source, const char* caller);
-void SetParent(Value* value, const Value* parent, const char* caller);
+void SetValue(Value* value, const Value* source, const char* caller, bool valueVerified = false);
+void SetParent(Value* value, const Value* parent, const char* caller, bool valueVerified = false);
 
-void CopyValue(Value* value, const Value* source, const char* caller) {
-    RequireGuestWritable(value, caller);
+void CopyValue(Value* value, const Value* source, const char* caller, bool valueVerified = false) {
+    if (!valueVerified) RequireGuestWritable(value, caller);
     const Value srcCheck = RequireGuestRead(source, caller);
     (void)srcCheck;
     InitValue(value, caller);
-    SetValue(value, source, caller);
+    SetValue(value, source, caller, true);
 }
 
 ListNode* InsertBefore(Array* array, ListNode* where, const Value* value, const char* caller) {
@@ -503,12 +577,17 @@ ListNode* InsertBefore(Array* array, ListNode* where, const Value* value, const 
     RequireGuestWritable(array, caller);
     ListNode whereLocal = RequireGuestRead(where, caller);
     RequireGuestWritable(where, caller);
-    ListNode prevLocal = RequireGuestRead(whereLocal.previous, caller);
-    RequireGuestWritable(whereLocal.previous, caller);
+    ListNode prevLocal {};
+    if (whereLocal.previous != where) {
+        prevLocal = RequireGuestRead(whereLocal.previous, caller);
+        RequireGuestWritable(whereLocal.previous, caller);
+    }
     auto* node = static_cast<ListNode*>(AllocateRequired(sizeof(ListNode), caller));
     try {
         RequireGuestWritable(node, caller);
-        CopyValue(MemberAddress<Value>(node, offsetof(ListNode, value)), value, caller);
+        Value* nodeValue = MemberAddress<Value>(node, offsetof(ListNode, value));
+        if (value == nullptr) InitValue(nodeValue, caller);
+        else CopyValue(nodeValue, value, caller, true);
     } catch (...) {
         Release(node, caller);
         throw;
@@ -540,9 +619,12 @@ ListNode* Erase(Array* array, ListNode* node, const char* caller) {
     ListNode* next = nodeLocal.next;
     ListNode* prev = nodeLocal.previous;
     ListNode prevLocal = RequireGuestRead(prev, caller);
-    ListNode nextLocal = RequireGuestRead(next, caller);
     RequireGuestWritable(prev, caller);
-    RequireGuestWritable(next, caller);
+    ListNode nextLocal {};
+    if (next != prev) {
+        nextLocal = RequireGuestRead(next, caller);
+        RequireGuestWritable(next, caller);
+    }
     if (prev == next) {
         prevLocal.next = next;
         prevLocal.previous = prev;
@@ -723,38 +805,10 @@ TreeNode* BuyNode(Object* object, const String* key, const Value* value, char co
         String* nodeKey = MemberAddress<String>(node, offsetof(TreeNode, key));
         Value* nodeValue = MemberAddress<Value>(node, offsetof(TreeNode, value));
         ConstructString(nodeKey, caller);
-        Assign(nodeKey, key, caller);
+        Assign(nodeKey, key, caller, true);
         try {
             if (value == nullptr) InitValue(nodeValue, caller);
-            else CopyValue(nodeValue, value, caller);
-        } catch (...) {
-            DestroyString(nodeKey, caller);
-            throw;
-        }
-    } catch (...) {
-        Release(node, caller);
-        throw;
-    }
-    return node;
-}
-
-TreeNode* BuyNodeHost(Object* object, const std::string& key, char color, const char* caller) {
-    const Object objectLocal = RequireGuestRead(object, caller);
-    auto* node = static_cast<TreeNode*>(AllocateRequired(sizeof(TreeNode), caller));
-    try {
-        TreeNode nodeLocal {};
-        nodeLocal.left = objectLocal.head;
-        nodeLocal.parent = objectLocal.head;
-        nodeLocal.right = objectLocal.head;
-        nodeLocal.color = color;
-        nodeLocal.isNil = 0;
-        RequireGuestWrite(node, nodeLocal, caller);
-        String* nodeKey = MemberAddress<String>(node, offsetof(TreeNode, key));
-        Value* nodeValue = MemberAddress<Value>(node, offsetof(TreeNode, value));
-        ConstructString(nodeKey, caller);
-        try {
-            if (!key.empty()) AppendHost(nodeKey, key.data(), key.size(), caller);
-            InitValue(nodeValue, caller);
+            else CopyValue(nodeValue, value, caller, true);
         } catch (...) {
             DestroyString(nodeKey, caller);
             throw;
@@ -820,13 +874,15 @@ void RotateRight(Object* object, TreeNode* where, const char* caller) {
     WriteNodeParent(where, node, caller);
 }
 
-void Link(Object* object, bool addLeft, TreeNode* where, TreeNode* node, bool& linked, const char* caller) {
+void Link(Object* object, bool addLeft, TreeNode* where, TreeNode* node, bool& linked, const char* caller, bool targetsVerified = false) {
     Object objectLocal = RequireGuestRead(object, caller);
-    RequireGuestWritable(object, caller);
     TreeNode* head = objectLocal.head;
     const TreeNode headLocal = RequireGuestRead(head, caller);
-    RequireGuestWritable(head, caller);
-    RequireGuestWritable(where, caller);
+    if (!targetsVerified) {
+        RequireGuestWritable(object, caller);
+        RequireGuestWritable(head, caller);
+        if (where != head) RequireGuestWritable(where, caller);
+    }
     WriteNodeParent(node, where, caller);
     if (where == head) {
         WriteNodeParent(head, node, caller);
@@ -918,14 +974,14 @@ TreeNode* Find(const Object* object, const String* key, const char* caller) {
     return where;
 }
 
-TreeNode* LowerBoundHost(const Object* object, const std::string& key, const char* caller) {
+TreeNode* LowerBoundGuestBytes(const Object* object, const char* key, std::size_t keySize, const char* caller) {
     const Object objectLocal = RequireGuestRead(object, caller);
     TreeNode* where = objectLocal.head;
     TreeNode* node = Root(object, caller);
     for (;;) {
         const TreeNode nodeLocal = RequireGuestRead(node, caller);
         if (nodeLocal.isNil) break;
-        if (CompareGuestHost(MemberAddress<const String>(node, offsetof(TreeNode, key)), key, caller) < 0) {
+        if (CompareGuestStringWithGuestBytes(MemberAddress<const String>(node, offsetof(TreeNode, key)), key, keySize, caller) < 0) {
             node = nodeLocal.right;
         } else {
             where = node;
@@ -935,10 +991,10 @@ TreeNode* LowerBoundHost(const Object* object, const std::string& key, const cha
     return where;
 }
 
-TreeNode* FindHost(const Object* object, const std::string& key, const char* caller) {
+TreeNode* FindGuestBytes(const Object* object, const char* key, std::size_t keySize, const char* caller) {
     const Object objectLocal = RequireGuestRead(object, caller);
-    TreeNode* where = LowerBoundHost(object, key, caller);
-    if (where == objectLocal.head || CompareGuestHost(MemberAddress<const String>(where, offsetof(TreeNode, key)), key, caller) != 0) {
+    TreeNode* where = LowerBoundGuestBytes(object, key, keySize, caller);
+    if (where == objectLocal.head || CompareGuestStringWithGuestBytes(MemberAddress<const String>(where, offsetof(TreeNode, key)), key, keySize, caller) != 0) {
         return objectLocal.head;
     }
     return where;
@@ -960,10 +1016,10 @@ struct TreeNodeGuard {
     }
 };
 
-Value* SubscriptHost(Object* object, const std::string& key, const char* caller) {
+Value* Subscript(Object* object, const String* key, const char* caller) {
     const Object objectLocal = RequireGuestRead(object, caller);
-    TreeNode* where = LowerBoundHost(object, key, caller);
-    if (where != objectLocal.head && CompareGuestHost(MemberAddress<const String>(where, offsetof(TreeNode, key)), key, caller) == 0) {
+    TreeNode* where = LowerBound(object, key, caller);
+    if (where != objectLocal.head && !Less(key, MemberAddress<const String>(where, offsetof(TreeNode, key)), caller)) {
         return MemberAddress<Value>(where, offsetof(TreeNode, value));
     }
     TreeNode* parent = objectLocal.head;
@@ -973,16 +1029,16 @@ Value* SubscriptHost(Object* object, const std::string& key, const char* caller)
         const TreeNode currentLocal = RequireGuestRead(current, caller);
         if (currentLocal.isNil) break;
         parent = current;
-        addLeft = CompareGuestHost(MemberAddress<const String>(current, offsetof(TreeNode, key)), key, caller) > 0;
+        addLeft = Less(key, MemberAddress<const String>(current, offsetof(TreeNode, key)), caller);
         current = addLeft ? currentLocal.left : currentLocal.right;
     }
     RequireGuestWritable(object, caller);
     RequireGuestWritable(objectLocal.head, caller);
-    RequireGuestWritable(parent, caller);
-    TreeNode* node = BuyNodeHost(object, key, Red, caller);
+    if (parent != objectLocal.head) RequireGuestWritable(parent, caller);
+    TreeNode* node = BuyNode(object, key, nullptr, Red, caller);
     bool linked = false;
     TreeNodeGuard guard {node, linked, caller};
-    Link(object, addLeft, parent, node, linked, caller);
+    Link(object, addLeft, parent, node, linked, caller, true);
     return MemberAddress<Value>(node, offsetof(TreeNode, value));
 }
 
@@ -1070,10 +1126,10 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
     }
 }
 
-void SetType(Value* value, ValueType type, const char* caller) {
+void SetType(Value* value, ValueType type, const char* caller, bool valueVerified = false) {
     Value local = RequireGuestRead(value, caller);
     if (local.type == type) return;
-    RequireGuestWritable(value, caller);
+    if (!valueVerified) RequireGuestWritable(value, caller);
     if (local.type == TypeString && local.payload.string != nullptr) {
         DestroyString(local.payload.string, caller);
         Release(local.payload.string, caller);
@@ -1140,87 +1196,87 @@ void SetType(Value* value, ValueType type, const char* caller) {
     RequireGuestWrite(value, local, caller);
 }
 
-void SetBoolean(Value* value, bool source, const char* caller) {
-    SetType(value, TypeBoolean, caller);
+void SetBoolean(Value* value, bool source, const char* caller, bool valueVerified = false) {
+    SetType(value, TypeBoolean, caller, valueVerified);
     Value local = RequireGuestRead(value, caller);
     local.payload.boolean = source;
     RequireGuestWrite(value, local, caller);
 }
 
-void SetInteger(Value* value, std::int64_t source, const char* caller) {
-    SetType(value, TypeInteger, caller);
+void SetInteger(Value* value, std::int64_t source, const char* caller, bool valueVerified = false) {
+    SetType(value, TypeInteger, caller, valueVerified);
     Value local = RequireGuestRead(value, caller);
     local.payload.integer = source;
     RequireGuestWrite(value, local, caller);
 }
 
-void SetUInteger(Value* value, std::uint64_t source, const char* caller) {
-    SetType(value, TypeUInteger, caller);
+void SetUInteger(Value* value, std::uint64_t source, const char* caller, bool valueVerified = false) {
+    SetType(value, TypeUInteger, caller, valueVerified);
     Value local = RequireGuestRead(value, caller);
     local.payload.uinteger = source;
     RequireGuestWrite(value, local, caller);
 }
 
-void SetReal(Value* value, double source, const char* caller) {
-    SetType(value, TypeReal, caller);
+void SetReal(Value* value, double source, const char* caller, bool valueVerified = false) {
+    SetType(value, TypeReal, caller, valueVerified);
     Value local = RequireGuestRead(value, caller);
     local.payload.real = source;
     RequireGuestWrite(value, local, caller);
 }
 
-void SetString(Value* value, const String* source, const char* caller) {
+void SetString(Value* value, const String* source, const char* caller, bool valueVerified = false) {
     const String srcCheck = RequireGuestRead(source, caller);
     ValidateStringSnapshot(srcCheck, caller);
     if (srcCheck.size != 0 && !ProbeGuestReadable(StringDataAddress(source, srcCheck), srcCheck.size)) {
         RaiseGuestFault(caller, __FILE__, __LINE__);
     }
-    SetType(value, TypeString, caller);
+    SetType(value, TypeString, caller, valueVerified);
     const Value local = RequireGuestRead(value, caller);
     Assign(Required(local.payload.string), source, caller);
 }
 
-void SetArray(Value* value, const Array* source, const char* caller) {
+void SetArray(Value* value, const Array* source, const char* caller, bool valueVerified = false) {
     const Array srcCheck = RequireGuestRead(source, caller);
     (void)RequireGuestRead(srcCheck.head, caller);
-    SetType(value, TypeArray, caller);
+    SetType(value, TypeArray, caller, valueVerified);
     const Value local = RequireGuestRead(value, caller);
     AssignArray(Required(local.payload.array), source, caller);
 }
 
-void SetObject(Value* value, const Object* source, const char* caller) {
+void SetObject(Value* value, const Object* source, const char* caller, bool valueVerified = false) {
     const Object srcCheck = RequireGuestRead(source, caller);
     (void)RequireGuestRead(srcCheck.head, caller);
-    SetType(value, TypeObject, caller);
+    SetType(value, TypeObject, caller, valueVerified);
     const Value local = RequireGuestRead(value, caller);
     AssignObject(Required(local.payload.object), source, caller);
 }
 
-void SetValue(Value* value, const Value* source, const char* caller) {
+void SetValue(Value* value, const Value* source, const char* caller, bool valueVerified) {
     const Value srcLocal = RequireGuestRead(source, caller);
     switch (srcLocal.type) {
     case TypeNull:
-        SetType(value, TypeNull, caller);
+        SetType(value, TypeNull, caller, valueVerified);
         break;
     case TypeBoolean:
-        SetBoolean(value, srcLocal.payload.boolean, caller);
+        SetBoolean(value, srcLocal.payload.boolean, caller, valueVerified);
         break;
     case TypeInteger:
-        SetInteger(value, srcLocal.payload.integer, caller);
+        SetInteger(value, srcLocal.payload.integer, caller, valueVerified);
         break;
     case TypeUInteger:
-        SetUInteger(value, srcLocal.payload.uinteger, caller);
+        SetUInteger(value, srcLocal.payload.uinteger, caller, valueVerified);
         break;
     case TypeReal:
-        SetReal(value, srcLocal.payload.real, caller);
+        SetReal(value, srcLocal.payload.real, caller, valueVerified);
         break;
     case TypeString:
-        SetString(value, Required(srcLocal.payload.string), caller);
+        SetString(value, Required(srcLocal.payload.string), caller, valueVerified);
         break;
     case TypeArray:
-        SetArray(value, Required(srcLocal.payload.array), caller);
+        SetArray(value, Required(srcLocal.payload.array), caller, valueVerified);
         break;
     case TypeObject:
-        SetObject(value, Required(srcLocal.payload.object), caller);
+        SetObject(value, Required(srcLocal.payload.object), caller, valueVerified);
         break;
     default:
         break;
@@ -1232,7 +1288,6 @@ void ConstructRootParam(RootParam* root, const char* caller) {
     auto* value = static_cast<Value*>(AllocateRequired(sizeof(Value), caller));
     try {
         InitValue(value, caller);
-        SetType(value, TypeNull, caller);
     } catch (...) {
         Release(value, caller);
         throw;
@@ -1262,10 +1317,11 @@ void DestroyRootParam(RootParam* root, const char* caller) {
 
 void DestroyValue(Value* value, const char* caller) {
     Value local = RequireGuestRead(value, caller);
-    if (local.type != TypeNull || local.root != nullptr) {
+    const bool needsWrite = local.type != TypeNull || local.root != nullptr;
+    if (needsWrite) {
         RequireGuestWritable(value, caller);
     }
-    SetType(value, TypeNull, caller);
+    SetType(value, TypeNull, caller, needsWrite);
     local = RequireGuestRead(value, caller);
     if (local.root == nullptr) return;
     DestroyRootParam(local.root, caller);
@@ -1274,9 +1330,9 @@ void DestroyValue(Value* value, const char* caller) {
     RequireGuestWrite(value, local, caller);
 }
 
-void SetParent(Value* value, const Value* parent, const char* caller) {
+void SetParent(Value* value, const Value* parent, const char* caller, bool valueVerified) {
     Value local = RequireGuestRead(value, caller);
-    RequireGuestWritable(value, caller);
+    if (!valueVerified) RequireGuestWritable(value, caller);
     local.parent = parent;
     RequireGuestWrite(value, local, caller);
     if (parent == nullptr) {
@@ -1291,7 +1347,7 @@ void SetParent(Value* value, const Value* parent, const char* caller) {
             local.root = root;
             RequireGuestWrite(value, local, caller);
             const RootParam rootLocal = RequireGuestRead(root, caller);
-            SetParent(rootLocal.nullValue, value, caller);
+            SetParent(rootLocal.nullValue, value, caller, true);
         }
         RootParam rootLocal = RequireGuestRead(local.root, caller);
         rootLocal.context = nullptr;
@@ -1366,17 +1422,17 @@ const Value* ValueFor(const Value* value, const String* key, const char* caller)
     return MemberAddress<const Value>(node, offsetof(TreeNode, value));
 }
 
-const Value* ValueForHost(const Value* value, const std::string& key, const char* caller) {
+const Value* ValueForGuestBytes(const Value* value, const char* key, std::size_t keySize, const char* caller) {
     const Value local = RequireGuestRead(value, caller);
     if (local.type != TypeObject) return nullptr;
     const Object* object = Required(local.payload.object);
     const Object objectLocal = RequireGuestRead(object, caller);
-    TreeNode* node = FindHost(object, key, caller);
+    TreeNode* node = FindGuestBytes(object, key, keySize, caller);
     if (node == objectLocal.head) return nullptr;
     return MemberAddress<const Value>(node, offsetof(TreeNode, value));
 }
 
-void AppendReal(String* out, double value, const char* caller) {
+void AppendReal(String* out, double value, const char* caller, bool outVerified = false) {
     char buffer[512]{};
     std::size_t length = 0;
     if (std::isnan(value)) {
@@ -1396,55 +1452,57 @@ void AppendReal(String* out, double value, const char* caller) {
         }
         if (point != nullptr) *point = '\0';
     }
-    AppendHost(out, buffer, caller);
+    AppendHost(out, buffer, caller, outVerified);
 }
 
 template <typename T>
-void AppendInteger(String* out, T value, const char* caller) {
+void AppendInteger(String* out, T value, const char* caller, bool outVerified = false) {
     char buffer[32]{};
     const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
-    AppendHost(out, buffer, static_cast<std::size_t>(result.ptr - buffer), caller);
+    AppendHost(out, buffer, static_cast<std::size_t>(result.ptr - buffer), caller, outVerified);
 }
 
-void ToString(const Value* value, String* out, const char* caller) {
+void ToString(const Value* value, String* out, const char* caller, bool outVerified = false) {
     const Value local = RequireGuestRead(value, caller);
-    (void)RequireGuestRead(out, caller);
-    RequireGuestWritable(out, caller);
+    if (!outVerified) {
+        (void)RequireGuestRead(out, caller);
+        RequireGuestWritable(out, caller);
+    }
     switch (local.type) {
     case TypeNull:
-        AppendHost(out, "null", caller);
+        AppendHost(out, "null", caller, true);
         break;
     case TypeBoolean:
-        AppendHost(out, local.payload.boolean ? "true" : "false", caller);
+        AppendHost(out, local.payload.boolean ? "true" : "false", caller, true);
         break;
     case TypeInteger:
-        AppendInteger(out, local.payload.integer, caller);
+        AppendInteger(out, local.payload.integer, caller, true);
         break;
     case TypeUInteger:
-        AppendInteger(out, local.payload.uinteger, caller);
+        AppendInteger(out, local.payload.uinteger, caller, true);
         break;
     case TypeReal:
-        AppendReal(out, local.payload.real, caller);
+        AppendReal(out, local.payload.real, caller, true);
         break;
     case TypeString: {
         const String* text = Required(local.payload.string);
         const String textLocal = RequireGuestRead(text, caller);
         ValidateStringSnapshot(textLocal, caller);
-        AppendGuestBytes(out, StringDataAddress(text, textLocal), textLocal.size, caller);
+        AppendGuestBytes(out, StringDataAddress(text, textLocal), textLocal.size, caller, true);
         break;
     }
     case TypeArray:
-        AppendHost(out, "array", caller);
+        AppendHost(out, "array", caller, true);
         break;
     case TypeObject:
-        AppendHost(out, "object", caller);
+        AppendHost(out, "object", caller, true);
         break;
     default:
         break;
     }
 }
 
-void AppendEscaped(std::string& out, const String* text, const char* caller) {
+void AppendEscaped(ChunkedStringWriter& writer, const String* text, const char* caller) {
     const String textLocal = RequireGuestRead(text, caller);
     ValidateStringSnapshot(textLocal, caller);
     const char* data = StringDataAddress(text, textLocal);
@@ -1457,36 +1515,36 @@ void AppendEscaped(std::string& out, const String* text, const char* caller) {
             const auto character = static_cast<unsigned char>(chunk[index]);
             switch (character) {
             case '\b':
-                out.append("\\b", 2);
+                writer.Append("\\b", 2);
                 break;
             case '\t':
-                out.append("\\t", 2);
+                writer.Append("\\t", 2);
                 break;
             case '\n':
-                out.append("\\n", 2);
+                writer.Append("\\n", 2);
                 break;
             case '\f':
-                out.append("\\f", 2);
+                writer.Append("\\f", 2);
                 break;
             case '\r':
-                out.append("\\r", 2);
+                writer.Append("\\r", 2);
                 break;
             case '"':
-                out.append("\\\"", 2);
+                writer.Append("\\\"", 2);
                 break;
             case '/':
-                out.append("\\/", 2);
+                writer.Append("\\/", 2);
                 break;
             case '\\':
-                out.append("\\\\", 2);
+                writer.Append("\\\\", 2);
                 break;
             default:
                 if (character < 0x20 || character == 0x7f) {
                     static constexpr char Hex[] = "0123456789abcdef";
                     const char escape[6] = {'\\', 'u', '0', '0', Hex[character >> 4], Hex[character & 0xf]};
-                    out.append(escape, sizeof(escape));
+                    writer.Append(escape, sizeof(escape));
                 } else {
-                    out.push_back(static_cast<char>(character));
+                    writer.Push(static_cast<char>(character));
                 }
                 break;
             }
@@ -1495,12 +1553,16 @@ void AppendEscaped(std::string& out, const String* text, const char* caller) {
     }
 }
 
-void AppendQuoted(String* out, const String* text, const char* caller) {
-    std::string buffer;
-    buffer.push_back('"');
-    AppendEscaped(buffer, text, caller);
-    buffer.push_back('"');
-    AppendHost(out, buffer.data(), buffer.size(), caller);
+void AppendQuoted(String* out, const String* text, const char* caller, bool outVerified = false) {
+    if (!outVerified) {
+        (void)RequireGuestRead(out, caller);
+        RequireGuestWritable(out, caller);
+    }
+    ChunkedStringWriter writer {out, caller, true, {}, 0};
+    writer.Push('"');
+    AppendEscaped(writer, text, caller);
+    writer.Push('"');
+    writer.Flush();
 }
 
 int APS5_VABI DiscardSerialized(String&, void*) {
@@ -1520,15 +1582,15 @@ int Serialize(Value* value, String* out, SerializeCallback callback, void* conte
     case TypeInteger:
     case TypeUInteger:
     case TypeReal:
-        ToString(value, out, caller);
+        ToString(value, out, caller, true);
         result = callback(*out, context);
         break;
     case TypeString:
-        AppendQuoted(out, Required(local.payload.string), caller);
+        AppendQuoted(out, Required(local.payload.string), caller, true);
         result = callback(*out, context);
         break;
     case TypeArray: {
-        AppendHostChar(out, '[', caller);
+        AppendHostChar(out, '[', caller, true);
         result = callback(*out, context);
         if (result < 0) break;
         const Array* array = Required(local.payload.array);
@@ -1547,7 +1609,7 @@ int Serialize(Value* value, String* out, SerializeCallback callback, void* conte
         break;
     }
     case TypeObject: {
-        AppendHostChar(out, '{', caller);
+        AppendHostChar(out, '{', caller, true);
         result = callback(*out, context);
         if (result < 0) break;
         const Object* object = Required(local.payload.object);
@@ -1648,11 +1710,21 @@ struct GuestInputStreamScope {
     const char* caller;
     bool committed = false;
 
+    void SyncToGuest() {
+        RequireGuestWrite(MemberAddress<std::int32_t>(guest, offsetof(InputStream, character)), local.character, caller);
+        RequireGuestWrite(MemberAddress<std::int32_t>(guest, offsetof(InputStream, status)), local.status, caller);
+        RequireGuestWrite(MemberAddress<bool>(guest, offsetof(InputStream, pushedBack)), local.pushedBack, caller);
+    }
+
     static int APS5_VABI ReadProxy(char& character, void* context) {
         auto* scope = static_cast<GuestInputStreamScope*>(context);
-        const InputStream snapshot = RequireGuestRead(scope->guest, scope->caller);
-        if (snapshot.read == nullptr) RaiseGuestFault(scope->caller, __FILE__, __LINE__);
-        return snapshot.read(character, snapshot.context);
+        scope->SyncToGuest();
+        const InputStream before = RequireGuestRead(scope->guest, scope->caller);
+        if (before.read == nullptr) RaiseGuestFault(scope->caller, __FILE__, __LINE__);
+        const int status = before.read(character, before.context);
+        const InputStream after = RequireGuestRead(scope->guest, scope->caller);
+        scope->local.pushedBack = after.pushedBack;
+        return status;
     }
 
     GuestInputStreamScope(InputStream* stream, const char* callerName)
@@ -1665,9 +1737,7 @@ struct GuestInputStreamScope {
     GuestInputStreamScope& operator=(const GuestInputStreamScope&) = delete;
 
     void Commit() {
-        RequireGuestWrite(MemberAddress<std::int32_t>(guest, offsetof(InputStream, character)), local.character, caller);
-        RequireGuestWrite(MemberAddress<std::int32_t>(guest, offsetof(InputStream, status)), local.status, caller);
-        RequireGuestWrite(MemberAddress<bool>(guest, offsetof(InputStream, pushedBack)), local.pushedBack, caller);
+        SyncToGuest();
         committed = true;
     }
 
@@ -1762,7 +1832,7 @@ int ParseQuadHex(InputStream& stream, const char* caller) {
     return result;
 }
 
-bool ParseCodePointHost(std::string& out, InputStream& stream, const char* caller) {
+bool ParseCodePointToWriter(ChunkedStringWriter& writer, InputStream& stream, const char* caller) {
     int codePoint = ParseQuadHex(stream, caller);
     if (codePoint == -1) return false;
     if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
@@ -1776,20 +1846,20 @@ bool ParseCodePointHost(std::string& out, InputStream& stream, const char* calle
         codePoint = ((codePoint & 0x3ff) << 10) + 0x10000 + (low & 0x3ff);
     }
     if (codePoint < 0x80) {
-        out.push_back(static_cast<char>(codePoint));
+        writer.Push(static_cast<char>(codePoint));
     } else if (codePoint < 0x800) {
         const char utf8[2] = {
             static_cast<char>(0xc0 | ((codePoint >> 6) & 0x1f)),
             static_cast<char>(0x80 | (codePoint & 0x3f)),
         };
-        out.append(utf8, sizeof(utf8));
+        writer.Append(utf8, sizeof(utf8));
     } else if (codePoint < 0x10000) {
         const char utf8[3] = {
             static_cast<char>(0xe0 | ((codePoint >> 12) & 0xf)),
             static_cast<char>(0x80 | ((codePoint >> 6) & 0x3f)),
             static_cast<char>(0x80 | (codePoint & 0x3f)),
         };
-        out.append(utf8, sizeof(utf8));
+        writer.Append(utf8, sizeof(utf8));
     } else {
         const char utf8[4] = {
             static_cast<char>(0xf0 | ((codePoint >> 18) & 0x7)),
@@ -1797,7 +1867,7 @@ bool ParseCodePointHost(std::string& out, InputStream& stream, const char* calle
             static_cast<char>(0x80 | ((codePoint >> 6) & 0x3f)),
             static_cast<char>(0x80 | (codePoint & 0x3f)),
         };
-        out.append(utf8, sizeof(utf8));
+        writer.Append(utf8, sizeof(utf8));
     }
     return true;
 }
@@ -1805,191 +1875,369 @@ bool ParseCodePointHost(std::string& out, InputStream& stream, const char* calle
 bool ParseCodePoint(String* out, InputStream& stream, const char* caller) {
     (void)RequireGuestRead(out, caller);
     RequireGuestWritable(out, caller);
-    std::string buffer;
-    if (!ParseCodePointHost(buffer, stream, caller)) return false;
-    AppendHost(out, buffer.data(), buffer.size(), caller);
+    ChunkedStringWriter writer {out, caller, true, {}, 0};
+    if (!ParseCodePointToWriter(writer, stream, caller)) return false;
+    writer.Flush();
     return true;
 }
 
-bool ParseStringHost(std::string& out, InputStream& stream, const char* caller) {
+bool ParseString(String* out, InputStream& stream, const char* caller, bool outVerified = false) {
+    if (!outVerified) {
+        (void)RequireGuestRead(out, caller);
+        RequireGuestWritable(out, caller);
+    }
+    ChunkedStringWriter writer {out, caller, true, {}, 0};
     for (;;) {
         if (BufferExhausted(stream)) AllocationFailed();
         const int character = Get(stream, caller);
-        if (stream.status < 0) return false;
-        if (character < 0x20) {
-            Unget(stream);
+        if (stream.status < 0) {
+            writer.Flush();
             return false;
         }
-        if (character == '"') return true;
+        if (character < 0x20) {
+            Unget(stream);
+            writer.Flush();
+            return false;
+        }
+        if (character == '"') {
+            writer.Flush();
+            return true;
+        }
         if (character != '\\') {
-            out.push_back(static_cast<char>(character));
+            writer.Push(static_cast<char>(character));
             continue;
         }
         const int escape = Get(stream, caller);
-        if (stream.status < 0) return false;
+        if (stream.status < 0) {
+            writer.Flush();
+            return false;
+        }
         switch (escape) {
         case '"':
-            out.push_back('"');
+            writer.Push('"');
             break;
         case '\\':
-            out.push_back('\\');
+            writer.Push('\\');
             break;
         case '/':
-            out.push_back('/');
+            writer.Push('/');
             break;
         case 'b':
-            out.push_back('\b');
+            writer.Push('\b');
             break;
         case 'f':
-            out.push_back('\f');
+            writer.Push('\f');
             break;
         case 'n':
-            out.push_back('\n');
+            writer.Push('\n');
             break;
         case 'r':
-            out.push_back('\r');
+            writer.Push('\r');
             break;
         case 't':
-            out.push_back('\t');
+            writer.Push('\t');
             break;
         case 'u':
-            if (!ParseCodePointHost(out, stream, caller)) return false;
+            if (!ParseCodePointToWriter(writer, stream, caller)) {
+                writer.Flush();
+                return false;
+            }
             break;
         default:
+            writer.Flush();
             return false;
         }
     }
 }
 
-bool ParseString(String* out, InputStream& stream, const char* caller) {
-    (void)RequireGuestRead(out, caller);
-    RequireGuestWritable(out, caller);
-    std::string buffer;
-    const bool ok = ParseStringHost(buffer, stream, caller);
-    if (!buffer.empty()) AppendHost(out, buffer.data(), buffer.size(), caller);
-    return ok;
-}
+bool ParseValue(Value* value, InputStream& stream, Value* parent, std::size_t depth, const char* caller, bool valueVerified = false);
 
-bool ParseValue(Value* value, InputStream& stream, Value* parent, std::size_t depth, const char* caller);
-
-bool ParseStringValue(Value* value, InputStream& stream, Value* parent, const char* caller) {
-    SetType(value, TypeString, caller);
-    SetParent(value, parent, caller);
+bool ParseStringValue(Value* value, InputStream& stream, Value* parent, const char* caller, bool valueVerified = false) {
+    if (!valueVerified) {
+        (void)RequireGuestRead(value, caller);
+        RequireGuestWritable(value, caller);
+    }
+    SetType(value, TypeString, caller, true);
+    SetParent(value, parent, caller, true);
     const Value local = RequireGuestRead(value, caller);
-    return ParseString(Required(local.type == TypeString ? local.payload.string : nullptr), stream, caller);
+    return ParseString(Required(local.type == TypeString ? local.payload.string : nullptr), stream, caller, true);
 }
 
-bool ParseArray(Value* value, InputStream& stream, Value* parent, std::size_t depth, const char* caller) {
-    SetType(value, TypeArray, caller);
-    SetParent(value, parent, caller);
+bool ParseArray(Value* value, InputStream& stream, Value* parent, std::size_t depth, const char* caller, bool valueVerified = false) {
+    if (!valueVerified) {
+        (void)RequireGuestRead(value, caller);
+        RequireGuestWritable(value, caller);
+    }
+    SetType(value, TypeArray, caller, true);
+    SetParent(value, parent, caller, true);
     const Value local = RequireGuestRead(value, caller);
     Array* array = local.type == TypeArray ? local.payload.array : nullptr;
     if (Expect(stream, ']', caller)) return true;
     for (;;) {
-        Value element {};
-        InitValue(&element, caller);
         Array* targetArray = Required(array);
         const Array arrayLocal = RequireGuestRead(targetArray, caller);
-        try {
-            InsertBefore(targetArray, arrayLocal.head, &element, caller);
-        } catch (...) {
-            DestroyValue(&element, caller);
-            throw;
-        }
-        DestroyValue(&element, caller);
-        ListNode* lastNode = RequireGuestRead(arrayLocal.head, caller).previous;
-        if (!ParseValue(MemberAddress<Value>(lastNode, offsetof(ListNode, value)), stream, value, depth, caller)) return false;
+        ListNode* lastNode = InsertBefore(targetArray, arrayLocal.head, nullptr, caller);
+        if (!ParseValue(MemberAddress<Value>(lastNode, offsetof(ListNode, value)), stream, value, depth, caller, true)) return false;
         if (!Expect(stream, ',', caller)) return Expect(stream, ']', caller);
     }
 }
 
-bool ParseObject(Value* value, InputStream& stream, Value* parent, std::size_t depth, const char* caller) {
-    SetType(value, TypeObject, caller);
-    SetParent(value, parent, caller);
+bool ParseObject(Value* value, InputStream& stream, Value* parent, std::size_t depth, const char* caller, bool valueVerified = false) {
+    if (!valueVerified) {
+        (void)RequireGuestRead(value, caller);
+        RequireGuestWritable(value, caller);
+    }
+    SetType(value, TypeObject, caller, true);
+    SetParent(value, parent, caller, true);
     const Value local = RequireGuestRead(value, caller);
     Object* object = local.type == TypeObject ? local.payload.object : nullptr;
     if (Expect(stream, '}', caller)) return true;
-    std::string key;
+    LocalString key(caller);
     for (;;) {
-        if (!Expect(stream, '"', caller) || !ParseStringHost(key, stream, caller) || !Expect(stream, ':', caller)) return false;
-        Value* member = SubscriptHost(Required(object), key, caller);
+        if (!Expect(stream, '"', caller) || !ParseString(&key.value, stream, caller, true) || !Expect(stream, ':', caller)) return false;
+        Value* member = Subscript(Required(object), &key.value, caller);
         if (!ParseValue(member, stream, value, depth, caller)) return false;
-        key.clear();
+        key.Clear();
         if (!Expect(stream, ',', caller)) return Expect(stream, '}', caller);
     }
 }
 
-double ParseReal(const std::string& text) {
+double ParseReal(const LocalString& text, const char* caller) {
     const char* point = std::localeconv()->decimal_point;
+    const bool customPoint = point != nullptr && point[0] != '\0' && (point[0] != '.' || point[1] != '\0');
+    const std::size_t pointLen = customPoint ? std::strlen(point) : 1;
+    const char* data = StringDataAddress(&text.value, text.value);
     const int savedErrno = errno;
     double result = 0.0;
-    if (point != nullptr && point[0] != '\0' && (point[0] != '.' || point[1] != '\0')) {
-        std::string localized;
-        localized.reserve(text.size());
-        for (const char ch : text) {
-            if (ch == '.') localized.append(point);
-            else localized.push_back(ch);
+    if (text.value.size <= ScratchChunkSize) {
+        char raw[ScratchChunkSize + 1]{};
+        if (text.value.size > 0 && !ReadGuestBytes(raw, data, text.value.size)) {
+            RaiseGuestFault(caller, __FILE__, __LINE__);
         }
-        result = std::strtod(localized.c_str(), nullptr);
-    } else {
-        result = std::strtod(text.c_str(), nullptr);
+        raw[text.value.size] = '\0';
+        if (customPoint) {
+            char localized[ScratchChunkSize + 32]{};
+            std::size_t dst = 0;
+            for (std::size_t i = 0; i < text.value.size; ++i) {
+                if (raw[i] == '.') {
+                    if (dst + pointLen >= sizeof(localized)) break;
+                    std::memcpy(localized + dst, point, pointLen);
+                    dst += pointLen;
+                } else {
+                    if (dst + 1 >= sizeof(localized)) break;
+                    localized[dst++] = raw[i];
+                }
+            }
+            localized[dst] = '\0';
+            result = std::strtod(localized, nullptr);
+        } else {
+            result = std::strtod(raw, nullptr);
+        }
+        errno = savedErrno;
+        return result;
     }
+    constexpr std::size_t MaxSigDigits = 780;
+    constexpr std::int64_t ExpClamp = 1000000;
+    char norm[1024]{};
+    std::size_t outLen = 0;
+    auto emitChar = [&](char ch) {
+        if (outLen + 1 < sizeof(norm)) norm[outLen++] = ch;
+    };
+    auto emitPoint = [&]() {
+        if (customPoint) {
+            if (outLen + pointLen < sizeof(norm)) {
+                std::memcpy(norm + outLen, point, pointLen);
+                outLen += pointLen;
+            }
+        } else {
+            emitChar('.');
+        }
+    };
+    bool started = false;
+    bool seenDot = false;
+    bool seenNonZero = false;
+    bool seenAnyDigit = false;
+    bool stickyNonZero = false;
+    bool inExp = false;
+    bool expSignSeen = false;
+    bool expNegative = false;
+    bool expHasDigit = false;
+    bool done = false;
+    std::size_t sigDigits = 0;
+    std::int64_t extraExp = 0;
+    std::int64_t parsedExp = 0;
+    char chunk[CopyChunkSize]{};
+    std::size_t offset = 0;
+    while (offset < text.value.size && !done) {
+        const std::size_t step = std::min(text.value.size - offset, sizeof(chunk));
+        if (!ReadGuestBytes(chunk, data + offset, step)) RaiseGuestFault(caller, __FILE__, __LINE__);
+        for (std::size_t i = 0; i < step; ++i) {
+            const char ch = chunk[i];
+            if (!started) {
+                started = true;
+                if (ch == '-' || ch == '+') {
+                    emitChar(ch);
+                    continue;
+                }
+            }
+            if (inExp) {
+                if (!expSignSeen && !expHasDigit && (ch == '-' || ch == '+')) {
+                    expSignSeen = true;
+                    expNegative = ch == '-';
+                    continue;
+                }
+                if (ch >= '0' && ch <= '9') {
+                    expHasDigit = true;
+                    if (parsedExp < ExpClamp) {
+                        parsedExp = std::min(ExpClamp, parsedExp * 10 + (ch - '0'));
+                    }
+                    continue;
+                }
+                done = true;
+                break;
+            }
+            if (ch >= '0' && ch <= '9') {
+                seenAnyDigit = true;
+                if (!seenNonZero) {
+                    if (ch == '0') {
+                        if (seenDot && extraExp > -ExpClamp) --extraExp;
+                        continue;
+                    }
+                    seenNonZero = true;
+                    if (seenDot && extraExp > -ExpClamp) --extraExp;
+                    emitChar(ch);
+                    sigDigits = 1;
+                    continue;
+                }
+                if (!seenDot && extraExp < ExpClamp) ++extraExp;
+                if (sigDigits < MaxSigDigits) {
+                    if (sigDigits == 1) emitPoint();
+                    emitChar(ch);
+                    ++sigDigits;
+                } else if (ch != '0') {
+                    stickyNonZero = true;
+                }
+            } else if (ch == '.') {
+                if (seenDot) {
+                    done = true;
+                    break;
+                }
+                seenDot = true;
+            } else if (ch == 'e' || ch == 'E') {
+                if (!seenAnyDigit) {
+                    done = true;
+                    break;
+                }
+                inExp = true;
+            } else {
+                done = true;
+                break;
+            }
+        }
+        offset += step;
+    }
+    if (!seenAnyDigit) {
+        errno = savedErrno;
+        return 0.0;
+    }
+    if (!seenNonZero) {
+        emitChar('0');
+    } else {
+        if (stickyNonZero) {
+            if (sigDigits == 1) emitPoint();
+            emitChar('1');
+        }
+        const std::int64_t signedExp = expHasDigit ? (expNegative ? -parsedExp : parsedExp) : 0;
+        const std::int64_t totalExp = std::clamp(extraExp + signedExp, -ExpClamp, ExpClamp);
+        if (totalExp != 0) {
+            emitChar('e');
+            char expBuf[32]{};
+            const auto expRes = std::to_chars(expBuf, expBuf + sizeof(expBuf), totalExp);
+            const std::size_t expLen = static_cast<std::size_t>(expRes.ptr - expBuf);
+            if (outLen + expLen < sizeof(norm)) {
+                std::memcpy(norm + outLen, expBuf, expLen);
+                outLen += expLen;
+            }
+        }
+    }
+    norm[outLen] = '\0';
+    result = std::strtod(norm, nullptr);
     errno = savedErrno;
     return result;
 }
 
-bool ParseNumber(Value* value, InputStream& stream, Value* parent, const char* caller) {
-    (void)RequireGuestRead(value, caller);
-    RequireGuestWritable(value, caller);
-    std::string text;
+bool ParseNumber(Value* value, InputStream& stream, Value* parent, const char* caller, bool valueVerified = false) {
+    if (!valueVerified) {
+        (void)RequireGuestRead(value, caller);
+        RequireGuestWritable(value, caller);
+    }
+    LocalString text(caller);
+    ChunkedStringWriter writer {&text.value, caller, true, {}, 0};
+    bool hasChars = false;
     bool real = false;
     for (;;) {
         const int character = Get(stream, caller);
         if (stream.status < 0) return false;
         if (character >= '0' && character <= '9') {
-            text.push_back(static_cast<char>(character));
+            hasChars = true;
+            writer.Push(static_cast<char>(character));
         } else if (character == '-' || character == '+' || character == '.' || character == 'e' || character == 'E') {
-            if (!text.empty()) real = true;
-            text.push_back(static_cast<char>(character));
+            if (hasChars) real = true;
+            hasChars = true;
+            writer.Push(static_cast<char>(character));
         } else {
             Unget(stream);
             break;
         }
     }
+    writer.Flush();
     if (!real) {
-        const char first = text.empty() ? '\0' : text[0];
+        const char* data = StringDataAddress(&text.value, text.value);
+        char first = '\0';
+        if (text.value.size > 0 && !ReadGuestBytes(&first, data, 1)) {
+            RaiseGuestFault(caller, __FILE__, __LINE__);
+        }
         std::size_t offset = first == '-' ? 1 : 0;
         std::uint64_t magnitude = 0;
-        for (; offset < text.size(); ++offset) {
-            const std::uint64_t next = magnitude * 10 + static_cast<std::uint64_t>(static_cast<std::int64_t>(text[offset] - '0'));
-            if (next < magnitude) {
-                real = true;
-                break;
+        char chunk[CopyChunkSize]{};
+        while (offset < text.value.size) {
+            const std::size_t step = std::min(text.value.size - offset, sizeof(chunk));
+            if (!ReadGuestBytes(chunk, data + offset, step)) RaiseGuestFault(caller, __FILE__, __LINE__);
+            for (std::size_t i = 0; i < step; ++i) {
+                const std::uint64_t next = magnitude * 10 + static_cast<std::uint64_t>(static_cast<std::int64_t>(chunk[i] - '0'));
+                if (next < magnitude) {
+                    real = true;
+                    break;
+                }
+                magnitude = next;
             }
-            magnitude = next;
+            if (real) break;
+            offset += step;
         }
         if (!real) {
             if (first == '-') {
                 if (magnitude < 0x8000000000000000ull) {
-                    SetInteger(value, static_cast<std::int64_t>(0 - magnitude), caller);
-                    SetParent(value, parent, caller);
+                    SetInteger(value, static_cast<std::int64_t>(0 - magnitude), caller, true);
+                    SetParent(value, parent, caller, true);
                     return true;
                 }
             } else {
-                SetUInteger(value, magnitude, caller);
-                SetParent(value, parent, caller);
+                SetUInteger(value, magnitude, caller, true);
+                SetParent(value, parent, caller, true);
                 return true;
             }
         }
     }
-    SetReal(value, ParseReal(text), caller);
-    SetParent(value, parent, caller);
+    SetReal(value, ParseReal(text, caller), caller, true);
+    SetParent(value, parent, caller, true);
     return true;
 }
 
-bool ParseValue(Value* value, InputStream& stream, Value* parent, std::size_t depth, const char* caller) {
-    (void)RequireGuestRead(value, caller);
-    RequireGuestWritable(value, caller);
+bool ParseValue(Value* value, InputStream& stream, Value* parent, std::size_t depth, const char* caller, bool valueVerified) {
+    if (!valueVerified) {
+        (void)RequireGuestRead(value, caller);
+        RequireGuestWritable(value, caller);
+    }
     SkipWhitespace(stream, caller);
     if (stream.status < 0) return false;
     const int character = Get(stream, caller);
@@ -1997,43 +2245,45 @@ bool ParseValue(Value* value, InputStream& stream, Value* parent, std::size_t de
     switch (character) {
     case 'n':
         if (!ExpectLiteral(stream, "ull", caller)) return false;
-        SetType(value, TypeNull, caller);
-        SetParent(value, parent, caller);
+        SetType(value, TypeNull, caller, true);
+        SetParent(value, parent, caller, true);
         return true;
     case 'f':
         if (!ExpectLiteral(stream, "alse", caller)) return false;
-        SetBoolean(value, false, caller);
-        SetParent(value, parent, caller);
+        SetBoolean(value, false, caller, true);
+        SetParent(value, parent, caller, true);
         return true;
     case 't':
         if (!ExpectLiteral(stream, "rue", caller)) return false;
-        SetBoolean(value, true, caller);
-        SetParent(value, parent, caller);
+        SetBoolean(value, true, caller, true);
+        SetParent(value, parent, caller, true);
         return true;
     case '"':
-        return ParseStringValue(value, stream, parent, caller);
+        return ParseStringValue(value, stream, parent, caller, true);
     case '[':
         if (depth >= MaxNestingDepth) return false;
-        return ParseArray(value, stream, parent, depth + 1, caller);
+        return ParseArray(value, stream, parent, depth + 1, caller, true);
     case '{':
         if (depth >= MaxNestingDepth) return false;
-        return ParseObject(value, stream, parent, depth + 1, caller);
+        return ParseObject(value, stream, parent, depth + 1, caller, true);
     default:
         Unget(stream);
-        if ((character >= '0' && character <= '9') || character == '-') return ParseNumber(value, stream, parent, caller);
+        if ((character >= '0' && character <= '9') || character == '-') return ParseNumber(value, stream, parent, caller, true);
         return false;
     }
 }
 
-int Parse(Value* value, ParserReadCallback read, void* context, const char* caller) {
+int Parse(Value* value, ParserReadCallback read, void* context, const char* caller, bool valueVerified = false) {
     if (_ZN3sce4Json11s_initparamE_nid_no_patch == nullptr) return ErrorNotInitialized;
-    (void)RequireGuestRead(value, caller);
-    RequireGuestWritable(value, caller);
+    if (!valueVerified) {
+        (void)RequireGuestRead(value, caller);
+        RequireGuestWritable(value, caller);
+    }
     if (read == nullptr) RaiseGuestFault(caller, __FILE__, __LINE__);
     InputStream stream {read, context, -1, 0, false};
     try {
         ParseCatchScope scope;
-        if (ParseValue(value, stream, nullptr, 0, caller)) return 0;
+        if (ParseValue(value, stream, nullptr, 0, caller, true)) return 0;
         return stream.status < 0 ? stream.status : ErrorParse;
     } catch (const GuestFaultSignal& fault) {
         try {
@@ -2107,7 +2357,7 @@ int ParseFile(Value* value, const char* path, const char* caller) {
         }
         int result = 0;
         try {
-            result = Parse(value, ReadFile, &reader, caller);
+            result = Parse(value, ReadFile, &reader, caller, true);
         } catch (...) {
             if (reader.file != nullptr) fclose_nid_postfix(reader.file);
             Release(reader.buffer, caller);
@@ -2311,7 +2561,7 @@ void APS5_VABI _ZN3sce4Json5ValueC1ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_n
     const String srcCheck = RequireGuestRead(value, __func__);
     ValidateStringSnapshot(srcCheck, __func__);
     InitValue(self, __func__);
-    SetString(self, value, __func__);
+    SetString(self, value, __func__, true);
 }
 APS5_EXPORT("geskGcdamVE", _ZN3sce4Json5ValueC1ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
@@ -2320,7 +2570,7 @@ void APS5_VABI _ZN3sce4Json5ValueC2ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_n
     const String srcCheck = RequireGuestRead(value, __func__);
     ValidateStringSnapshot(srcCheck, __func__);
     InitValue(self, __func__);
-    SetString(self, value, __func__);
+    SetString(self, value, __func__, true);
 }
 APS5_EXPORT("QaLXUjWq5uw", _ZN3sce4Json5ValueC2ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
@@ -2328,7 +2578,7 @@ void APS5_VABI _ZN3sce4Json5ValueC1ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_pat
     RequireGuestWritable(self, __func__);
     (void)RequireGuestRead(value, __func__);
     InitValue(self, __func__);
-    SetArray(self, value, __func__);
+    SetArray(self, value, __func__, true);
 }
 APS5_EXPORT("JGF+59cTHl0", _ZN3sce4Json5ValueC1ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch);
 
@@ -2336,7 +2586,7 @@ void APS5_VABI _ZN3sce4Json5ValueC2ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_pat
     RequireGuestWritable(self, __func__);
     (void)RequireGuestRead(value, __func__);
     InitValue(self, __func__);
-    SetArray(self, value, __func__);
+    SetArray(self, value, __func__, true);
 }
 APS5_EXPORT("qwP9U9HsZ6k", _ZN3sce4Json5ValueC2ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch);
 
@@ -2344,7 +2594,7 @@ void APS5_VABI _ZN3sce4Json5ValueC1ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAlloc
     RequireGuestWritable(self, __func__);
     (void)RequireGuestRead(value, __func__);
     InitValue(self, __func__);
-    SetObject(self, value, __func__);
+    SetObject(self, value, __func__, true);
 }
 APS5_EXPORT("xxZjYrZssiI", _ZN3sce4Json5ValueC1ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch);
 
@@ -2352,7 +2602,7 @@ void APS5_VABI _ZN3sce4Json5ValueC2ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAlloc
     RequireGuestWritable(self, __func__);
     (void)RequireGuestRead(value, __func__);
     InitValue(self, __func__);
-    SetObject(self, value, __func__);
+    SetObject(self, value, __func__, true);
 }
 APS5_EXPORT("iATcGLFMLw4", _ZN3sce4Json5ValueC2ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch);
 
@@ -2442,8 +2692,8 @@ void APS5_VABI _ZN3sce4Json5Value4swapERS1__nid_no_patch(Value* self, Value* oth
     Value selfLocal = RequireGuestRead(self, __func__);
     Value otherLocal = RequireGuestRead(other, __func__);
     RequireGuestWritable(self, __func__);
-    RequireGuestWritable(other, __func__);
     if (self == other) return;
+    RequireGuestWritable(other, __func__);
     const ValueType type = selfLocal.type;
     selfLocal.type = otherLocal.type;
     otherLocal.type = type;
@@ -2643,9 +2893,8 @@ APS5_EXPORT("F-bQmUqmTpI", _ZNK3sce4Json5ValueixERKSbIcSt11char_traitsIcENS0_8St
 
 const Value* APS5_VABI _ZNK3sce4Json5ValueixEPKc_nid_no_patch(const Value* self, const char* key) {
     (void)RequireGuestRead(self, __func__);
-    std::string text;
-    ReadGuestCString(text, key, __func__);
-    if (const Value* found = ValueForHost(self, text, __func__)) return found;
+    const std::size_t keySize = ValidateGuestCString(key, __func__);
+    if (const Value* found = ValueForGuestBytes(self, key, keySize, __func__)) return found;
     return Missing(self, __func__);
 }
 APS5_EXPORT("HwDt5lD9Bfo", _ZNK3sce4Json5ValueixEPKc_nid_no_patch);
@@ -2725,7 +2974,7 @@ int APS5_VABI _ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(Value* val
     RequireGuestWritable(value, __func__);
     if (size > 0 && text == nullptr) RaiseGuestFault(__func__, __FILE__, __LINE__);
     BufferReader reader {text, 0, size, __func__, {}, 0, 0};
-    return Parse(value, ReadBuffer, &reader, __func__);
+    return Parse(value, ReadBuffer, &reader, __func__, true);
 }
 APS5_EXPORT("S5JxQnoGF3E", _ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch);
 
