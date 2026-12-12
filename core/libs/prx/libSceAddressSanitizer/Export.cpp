@@ -47,38 +47,57 @@ void RecordSlice3Error(std::uintptr_t addr, std::size_t size, std::uint32_t exp,
 bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
     if (size == 0) return true;
     if (addr == 0 || size > UINTPTR_MAX - addr) return false;
-    if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) return true;
 
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trappedRuns;
-    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(
-        addr, size,
-        +[](void* context, std::uintptr_t begin, std::uintptr_t end) {
-            if (begin < end) {
-                static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end);
+    constexpr int MaxAttempts = 8;
+    for (int attempt = 0; attempt < MaxAttempts; ++attempt) {
+        const std::uint64_t generationBefore = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+        if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) return true;
+
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trappedRuns;
+        GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(
+            addr, size,
+            +[](void* context, std::uintptr_t begin, std::uintptr_t end) {
+                if (begin < end) {
+                    static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end);
+                }
+            },
+            &trappedRuns);
+
+        if (trappedRuns.empty()) {
+            if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) return true;
+            if (GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() != generationBefore) continue;
+            return false;
+        }
+
+        std::sort(trappedRuns.begin(), trappedRuns.end());
+        const std::uintptr_t limit = addr + size;
+        std::uintptr_t cursor = addr;
+        bool gapFailed = false;
+        for (const auto& [rawBegin, rawEnd] : trappedRuns) {
+            const std::uintptr_t runBegin = std::max(rawBegin, addr);
+            const std::uintptr_t runEnd = std::min(rawEnd, limit);
+            if (runEnd <= cursor) continue;
+            if (runBegin > cursor) {
+                if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), static_cast<std::size_t>(runBegin - cursor))) {
+                    gapFailed = true;
+                    break;
+                }
             }
-        },
-        &trappedRuns);
-    if (trappedRuns.empty()) return false;
-
-    std::sort(trappedRuns.begin(), trappedRuns.end());
-    const std::uintptr_t limit = addr + size;
-    std::uintptr_t cursor = addr;
-    for (const auto& [rawBegin, rawEnd] : trappedRuns) {
-        const std::uintptr_t runBegin = std::max(rawBegin, addr);
-        const std::uintptr_t runEnd = std::min(rawEnd, limit);
-        if (runEnd <= cursor) continue;
-        if (runBegin > cursor) {
-            if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), static_cast<std::size_t>(runBegin - cursor))) {
-                return false;
+            cursor = std::max(cursor, runEnd);
+            if (cursor >= limit) return true;
+        }
+        if (!gapFailed && cursor < limit) {
+            if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), static_cast<std::size_t>(limit - cursor))) {
+                gapFailed = true;
             }
         }
-        cursor = std::max(cursor, runEnd);
-        if (cursor >= limit) return true;
+        if (!gapFailed) return true;
+
+        if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) return true;
+        if (attempt == 0 || GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() != generationBefore) continue;
+        return false;
     }
-    if (cursor < limit) {
-        return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), static_cast<std::size_t>(limit - cursor));
-    }
-    return true;
+    return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size);
 }
 
 bool IsGuestRangeWritable(std::uintptr_t addr, std::size_t size) {
@@ -90,7 +109,13 @@ bool IsGuestRangeWritable(std::uintptr_t addr, std::size_t size) {
 void CheckExperimentalAccess(std::uintptr_t addr, std::size_t size, std::uint32_t exp, bool isWrite, bool abortOnError, const char* funcName) {
     const ErrnoGuard guard;
     if (size == 0) return;
-    const bool accessible = isWrite ? IsGuestRangeWritable(addr, size) : IsGuestRangeReadable(addr, size);
+    bool accessible = false;
+    try {
+        accessible = isWrite ? IsGuestRangeWritable(addr, size) : IsGuestRangeReadable(addr, size);
+    } catch (...) {
+        if (!abortOnError) return;
+        throw;
+    }
     if (accessible) return;
     RecordSlice3Error(addr, size, exp, isWrite, true, abortOnError, funcName, isWrite ? "invalid-write" : "invalid-read");
     if (abortOnError) {
@@ -1569,9 +1594,15 @@ int APS5_VABI __ubsan_vptr_type_cache() {
 
 bool AsanSlice3LastReport_nid_no_patch(AsanSlice3Report_nid_no_patch* out) {
     if (out == nullptr) return false;
-    std::lock_guard<std::mutex> lock(g_slice3ReportMutex);
-    if (g_slice3LastReport.sequence == 0) return false;
-    *out = g_slice3LastReport;
+    AsanSlice3Report_nid_no_patch snapshot{};
+    {
+        std::lock_guard<std::mutex> lock(g_slice3ReportMutex);
+        if (g_slice3LastReport.sequence == 0) return false;
+        snapshot = g_slice3LastReport;
+    }
+    if (!GuestCopyOut_nid_no_patch(out, &snapshot, sizeof(snapshot))) {
+        GuestFault_nid_no_patch(__func__);
+    }
     return true;
 }
 

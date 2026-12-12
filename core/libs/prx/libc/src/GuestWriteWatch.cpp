@@ -671,14 +671,39 @@ public:
 
     void Trapped(std::uintptr_t begin, std::uintptr_t end, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (end <= begin || !_trapping.load(std::memory_order_acquire)) return;
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        const auto first = pageStart(begin);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> raw;
         {
             const std::lock_guard lock(_lock);
-            for (auto page = pageStart(begin); page < pageEnd(end); page += PageBytes) {
-                if (!closed(page)) continue;
-                if (!runs.empty() && runs.back().second == page) runs.back().second = page + PageBytes;
-                else runs.emplace_back(page, page + PageBytes);
+            for (const auto& trap : _traps) {
+                if (trap.last <= first || trap.first >= end) continue;
+                const auto overlapBegin = std::max(trap.first, first);
+                const auto overlapEnd = std::min(trap.last, end);
+                std::uintptr_t runBegin = 0;
+                std::uintptr_t runEnd = 0;
+                for (auto page = overlapBegin; page < overlapEnd; page += PageBytes) {
+                    if (trap.open[(page - trap.first) / PageBytes] == 0) {
+                        if (runEnd == page) runEnd = page + PageBytes;
+                        else {
+                            if (runEnd > runBegin) raw.emplace_back(runBegin, runEnd);
+                            runBegin = page;
+                            runEnd = page + PageBytes;
+                        }
+                    } else if (runEnd > runBegin) {
+                        raw.emplace_back(runBegin, runEnd);
+                        runBegin = runEnd = 0;
+                    }
+                }
+                if (runEnd > runBegin) raw.emplace_back(runBegin, runEnd);
             }
+        }
+        if (raw.empty()) return;
+        std::sort(raw.begin(), raw.end());
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        runs.reserve(raw.size());
+        for (const auto& [runBegin, runEnd] : raw) {
+            if (!runs.empty() && runBegin <= runs.back().second) runs.back().second = std::max(runs.back().second, runEnd);
+            else runs.emplace_back(runBegin, runEnd);
         }
         for (const auto& [runBegin, runEnd] : runs) trapped(context, runBegin, runEnd);
     }
@@ -2003,14 +2028,39 @@ public:
 
     void Trapped(std::uintptr_t begin, std::uintptr_t end, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (end <= begin || !_trapping.load(std::memory_order_acquire)) return;
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        const auto first = pageStart(begin);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> raw;
         {
             const std::lock_guard lock(_lock);
-            for (auto page = pageStart(begin); page < pageEnd(end); page += PageBytes) {
-                if (!closed(page)) continue;
-                if (!runs.empty() && runs.back().second == page) runs.back().second = page + PageBytes;
-                else runs.emplace_back(page, page + PageBytes);
+            for (const auto& trap : _traps) {
+                if (trap.last <= first || trap.first >= end) continue;
+                const auto overlapBegin = std::max(trap.first, first);
+                const auto overlapEnd = std::min(trap.last, end);
+                std::uintptr_t runBegin = 0;
+                std::uintptr_t runEnd = 0;
+                for (auto page = overlapBegin; page < overlapEnd; page += PageBytes) {
+                    if (trap.open[(page - trap.first) / PageBytes] == 0) {
+                        if (runEnd == page) runEnd = page + PageBytes;
+                        else {
+                            if (runEnd > runBegin) raw.emplace_back(runBegin, runEnd);
+                            runBegin = page;
+                            runEnd = page + PageBytes;
+                        }
+                    } else if (runEnd > runBegin) {
+                        raw.emplace_back(runBegin, runEnd);
+                        runBegin = runEnd = 0;
+                    }
+                }
+                if (runEnd > runBegin) raw.emplace_back(runBegin, runEnd);
             }
+        }
+        if (raw.empty()) return;
+        std::sort(raw.begin(), raw.end());
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        runs.reserve(raw.size());
+        for (const auto& [runBegin, runEnd] : raw) {
+            if (!runs.empty() && runBegin <= runs.back().second) runs.back().second = std::max(runs.back().second, runEnd);
+            else runs.emplace_back(runBegin, runEnd);
         }
         for (const auto& [runBegin, runEnd] : runs) trapped(context, runBegin, runEnd);
     }

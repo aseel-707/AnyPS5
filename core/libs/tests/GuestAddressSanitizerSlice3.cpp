@@ -2,7 +2,9 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -10,8 +12,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #ifdef _WIN32
+#include "prx/libc/include/GuestArena.hpp"
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -295,30 +299,91 @@ void TestExperimentalInaccessibleAndBoundary() {
 
     ExpectGuestFault([&] { __asan_exp_storeN(wrapAddr, 8, 524); }, "__asan_exp_storeN");
     CheckReportState(++seq, wrapAddr, 8, 524, true, true, true, "__asan_exp_storeN", "invalid-write");
+
+    constexpr std::size_t HugeOneTiB = std::size_t{1} << 40;
+    constexpr std::size_t HugeSixtyFourGiB = std::size_t{1} << 36;
+    const auto hugeStart = std::chrono::steady_clock::now();
+    __asan_exp_loadN_noabort(inaccessible, HugeOneTiB, 525);
+    CheckReportState(++seq, inaccessible, HugeOneTiB, 525, false, true, false, "__asan_exp_loadN_noabort", "invalid-read");
+    ExpectGuestFault([&] { __asan_exp_loadN(inaccessible, HugeSixtyFourGiB, 526); }, "__asan_exp_loadN");
+    CheckReportState(++seq, inaccessible, HugeSixtyFourGiB, 526, false, true, true, "__asan_exp_loadN", "invalid-read");
+    const auto hugeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - hugeStart).count();
+    Require(hugeElapsedMs < 500, "huge inaccessible range check took too long");
 }
 
+void NoopReadTrapResolver(std::uintptr_t, std::uintptr_t) {}
+
+#ifdef _WIN32
+struct ReadTrapPages {
+    static constexpr std::size_t BlockBytes = 65536;
+    std::uint8_t* base{nullptr};
+    std::size_t size{BlockBytes};
+
+    explicit ReadTrapPages(std::size_t) {
+        base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(size, BlockBytes));
+        Require(base != nullptr, "GuestArenaAllocate failed");
+        GuestArena::GuestArenaCommit_nid_postfix(base, size, PAGE_READWRITE, size);
+        std::memset(base, 0x5a, size);
+    }
+
+    ~ReadTrapPages() {
+        if (base == nullptr) return;
+        GuestArena::GuestArenaReset_nid_postfix(base, size);
+        GuestArena::GuestArenaRelease_nid_postfix(base, size);
+    }
+
+    void ProtectPage(std::size_t pageIndex, bool readable, bool writable) {
+        const std::size_t page = PageSize();
+        std::uint8_t* target = base + pageIndex * page;
+        DWORD protection = PAGE_NOACCESS;
+        if (readable && writable) {
+            protection = PAGE_READWRITE;
+        } else if (readable) {
+            protection = PAGE_READONLY;
+        }
+        DWORD oldProtection = 0;
+        Require(VirtualProtect(target, page, protection, &oldProtection) != 0, "VirtualProtect failed");
+    }
+
+    std::uintptr_t PageAddress(std::size_t pageIndex) const {
+        return reinterpret_cast<std::uintptr_t>(base + pageIndex * PageSize());
+    }
+};
+#else
+using ReadTrapPages = MappedPages;
+#endif
+
 void TestExperimentalArmedReadTraps() {
+#ifndef _WIN32
     if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return;
+#endif
+    if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(NoopReadTrapResolver)) return;
 
     const std::size_t page = PageSize();
-    MappedPages pages(3);
+    ReadTrapPages pages(3);
     pages.ProtectPage(2, false, false);
 
     std::uint8_t* trappedPage = pages.base + page;
     const std::uintptr_t trappedAddr = pages.PageAddress(1);
+    const std::uintptr_t inaccessibleAddr = pages.PageAddress(2);
     const std::uintptr_t straddleReadableToTrapped = trappedAddr - 4;
-    const std::uintptr_t straddleTrappedToInaccessible = pages.PageAddress(2) - 4;
+    const std::uintptr_t straddleTrappedToInaccessible = inaccessibleAddr - 4;
 
+#ifndef _WIN32
     GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(trappedPage, page);
-    if (!GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(trappedAddr, page)) {
+    const bool covered = GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(trappedAddr, page);
+    if (!covered) {
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(trappedPage, page);
-        return;
+        Require(false, "expected GuestWriteWatchCovers_nid_postfix to cover registered page");
     }
+#endif
 
     const bool armed = GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trappedAddr, page);
     if (!armed) {
+#ifndef _WIN32
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(trappedPage, page);
-        return;
+#endif
+        Require(false, "expected GuestWriteWatchTrapReads_nid_postfix to arm read trap");
     }
 
     try {
@@ -355,14 +420,66 @@ void TestExperimentalArmedReadTraps() {
 
         __asan_exp_loadN_noabort(straddleTrappedToInaccessible, 16, 20);
         CheckReportState(2, straddleTrappedToInaccessible, 16, 20, false, true, false, "__asan_exp_loadN_noabort", "invalid-read");
+
+        constexpr std::size_t HugeOneTiB = std::size_t{1} << 40;
+        constexpr std::size_t HugeSixtyFourGiB = std::size_t{1} << 36;
+        const auto hugeStart = std::chrono::steady_clock::now();
+        __asan_exp_loadN_noabort(inaccessibleAddr, HugeOneTiB, 21);
+        ExpectGuestFault([&] { __asan_exp_loadN(inaccessibleAddr, HugeSixtyFourGiB, 22); }, "__asan_exp_loadN");
+        const auto hugeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - hugeStart).count();
+        Require(hugeElapsedMs < 500, "huge inaccessible range check took too long under armed read traps");
+        CheckReportState(4, inaccessibleAddr, HugeSixtyFourGiB, 22, false, true, true, "__asan_exp_loadN", "invalid-read");
+
+        AsanSlice3ResetReport_nid_no_patch();
+        std::atomic<bool> stop{false};
+        std::thread toggler([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, page);
+                GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trappedAddr, page);
+            }
+        });
+        try {
+            for (int iteration = 0; iteration < 500; ++iteration) {
+                __asan_exp_load1(trappedAddr, 31);
+                __asan_exp_load8(straddleReadableToTrapped, 32);
+                __asan_exp_loadN_noabort(trappedAddr, page, 33);
+            }
+        } catch (...) {
+            stop.store(true, std::memory_order_release);
+            toggler.join();
+            throw;
+        }
+        stop.store(true, std::memory_order_release);
+        toggler.join();
+        CheckNoReportRecorded();
     } catch (...) {
         GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, page);
+#ifndef _WIN32
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(trappedPage, page);
+#endif
         throw;
     }
 
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, page);
+#ifndef _WIN32
     GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(trappedPage, page);
+#endif
+}
+
+void TestLastReportOutputValidation() {
+    MappedPages pages(2);
+    pages.ProtectPage(0, true, false);
+    pages.ProtectPage(1, false, false);
+
+    AsanSlice3ResetReport_nid_no_patch();
+    __asan_report_load4_noabort(0x5004);
+
+    Require(!AsanSlice3LastReport_nid_no_patch(nullptr), "expected null output pointer to return false");
+
+    auto* readOnlyOut = reinterpret_cast<AsanSlice3Report_nid_no_patch*>(pages.PageAddress(0));
+    auto* inaccessibleOut = reinterpret_cast<AsanSlice3Report_nid_no_patch*>(pages.PageAddress(1));
+    ExpectGuestFault([&] { static_cast<void>(AsanSlice3LastReport_nid_no_patch(readOnlyOut)); }, "AsanSlice3LastReport_nid_no_patch");
+    ExpectGuestFault([&] { static_cast<void>(AsanSlice3LastReport_nid_no_patch(inaccessibleOut)); }, "AsanSlice3LastReport_nid_no_patch");
 }
 
 void TestReportEntryPoints() {
@@ -462,6 +579,7 @@ int main() {
     TestExperimentalReadOnlyPage();
     TestExperimentalInaccessibleAndBoundary();
     TestExperimentalArmedReadTraps();
+    TestLastReportOutputValidation();
     TestReportEntryPoints();
     TestUntouchedExportsRemainStubs();
     return 0;
