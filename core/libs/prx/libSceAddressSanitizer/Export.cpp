@@ -1,8 +1,242 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
-#include <cstdint>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+
+namespace {
+
+constexpr std::size_t kShadowScale = 3;
+constexpr std::size_t kShadowOffset = 0x00007fff8000ULL;
+constexpr std::size_t kAllocaRedzoneSize = 32;
+
+class ErrnoGuard {
+public:
+    ErrnoGuard() noexcept : savedErrno(errno) {}
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+    ErrnoGuard(const ErrnoGuard&) = delete;
+    ErrnoGuard& operator=(const ErrnoGuard&) = delete;
+
+private:
+    int savedErrno;
+};
+
+struct AccessErrorRecord {
+    std::uintptr_t address;
+    std::size_t size;
+    bool isWrite;
+};
+
+class PoisonMap {
+public:
+    void Poison(std::uintptr_t start, std::size_t size) {
+        if (size == 0) return;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return;
+        std::uintptr_t mergedStart = start;
+        std::uintptr_t mergedEnd = end;
+        auto it = intervals.lower_bound(start);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second >= start) it = prev;
+        }
+        while (it != intervals.end() && it->first <= mergedEnd) {
+            mergedStart = std::min(mergedStart, it->first);
+            mergedEnd = std::max(mergedEnd, it->second);
+            it = intervals.erase(it);
+        }
+        intervals.emplace(mergedStart, mergedEnd);
+    }
+
+    void Unpoison(std::uintptr_t start, std::size_t size) {
+        if (size == 0) return;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return;
+        auto it = intervals.lower_bound(start);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second > start) it = prev;
+        }
+        while (it != intervals.end() && it->first < end) {
+            const std::uintptr_t curStart = it->first;
+            const std::uintptr_t curEnd = it->second;
+            it = intervals.erase(it);
+            if (curStart < start) intervals.emplace(curStart, start);
+            if (curEnd > end) {
+                intervals.emplace(end, curEnd);
+                break;
+            }
+        }
+    }
+
+    std::optional<std::uintptr_t> FirstPoisoned(std::uintptr_t start, std::size_t size) const {
+        if (size == 0) return std::nullopt;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return std::nullopt;
+        auto it = intervals.upper_bound(start);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second > start) return start;
+        }
+        if (it != intervals.end() && it->first < end) return it->first;
+        return std::nullopt;
+    }
+
+private:
+    std::map<std::uintptr_t, std::uintptr_t> intervals;
+};
+
+class RuntimeState {
+public:
+    void MarkInitialized() noexcept {
+        initialized.store(true, std::memory_order_release);
+    }
+
+    void PoisonAlloca(std::uintptr_t addr, std::size_t size, const char* funcName) {
+        if (addr < kAllocaRedzoneSize || size > UINTPTR_MAX - addr) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t end = addr + size;
+        if (end > UINTPTR_MAX - (kAllocaRedzoneSize - 1)) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t alignedEnd =
+            (end + (kAllocaRedzoneSize - 1)) & ~static_cast<std::uintptr_t>(kAllocaRedzoneSize - 1);
+        if (alignedEnd > UINTPTR_MAX - kAllocaRedzoneSize) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t rightEnd = alignedEnd + kAllocaRedzoneSize;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        poisonMap.Poison(addr - kAllocaRedzoneSize, kAllocaRedzoneSize);
+        poisonMap.Unpoison(addr, size);
+        poisonMap.Poison(end, rightEnd - end);
+    }
+
+    void UnpoisonAllocas(std::uintptr_t top, std::uintptr_t bottom) {
+        if (top == 0 || top >= bottom) return;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        poisonMap.Unpoison(top, bottom - top);
+    }
+
+    bool IsRangePoisoned(std::uintptr_t addr, std::size_t size) const {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        return poisonMap.FirstPoisoned(addr, size).has_value();
+    }
+
+    void RecordAccessError(std::uintptr_t addr, std::size_t size, bool isWrite) {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        lastError = AccessErrorRecord{addr, size, isWrite};
+        ++errorCount;
+    }
+
+private:
+    std::atomic<bool> initialized{false};
+    mutable std::mutex mutex;
+    PoisonMap poisonMap;
+    std::optional<AccessErrorRecord> lastError;
+    std::uint64_t errorCount = 0;
+};
+
+RuntimeState& GetState() {
+    static RuntimeState state;
+    return state;
+}
+
+bool CheckReadableOnce(std::uintptr_t addr, std::size_t size) {
+    if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) {
+        return true;
+    }
+    struct TrapRange {
+        std::uintptr_t begin;
+        std::uintptr_t end;
+    };
+    std::vector<TrapRange> trappedRuns;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(
+        addr, size,
+        [](void* context, std::uintptr_t runBegin, std::uintptr_t runEnd) {
+            static_cast<std::vector<TrapRange>*>(context)->push_back(TrapRange{runBegin, runEnd});
+        },
+        &trappedRuns);
+    if (trappedRuns.empty()) {
+        return false;
+    }
+    std::sort(trappedRuns.begin(), trappedRuns.end(),
+        [](const TrapRange& lhs, const TrapRange& rhs) { return lhs.begin < rhs.begin; });
+    std::uintptr_t cursor = addr;
+    const std::uintptr_t end = addr + size;
+    for (const auto& run : trappedRuns) {
+        if (run.end <= cursor) continue;
+        if (run.begin >= end) break;
+        if (run.begin > cursor) {
+            if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), run.begin - cursor)) {
+                return false;
+            }
+        }
+        cursor = std::min(end, run.end);
+        if (cursor >= end) return true;
+    }
+    if (cursor < end) {
+        return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), end - cursor);
+    }
+    return true;
+}
+
+bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
+    return CheckReadableOnce(addr, size) || CheckReadableOnce(addr, size);
+}
+
+void CheckMemoryAccess(std::uintptr_t addr, std::size_t size, bool isWrite, bool abortOnError, const char* funcName) {
+    if (size == 0) return;
+    bool valid = addr != 0 && size <= UINTPTR_MAX - addr && !GetState().IsRangePoisoned(addr, size);
+    if (valid) {
+        ErrnoGuard guard;
+        valid = isWrite
+            ? GuestWritable_nid_no_patch(reinterpret_cast<void*>(addr), size)
+            : IsGuestRangeReadable(addr, size);
+    }
+    if (!valid) {
+        GetState().RecordAccessError(addr, size, isWrite);
+        if (abortOnError) {
+            GuestFault_nid_no_patch(funcName);
+        }
+    }
+}
+
+void SetShadowBytes(std::uintptr_t addr, std::size_t size, unsigned char value, const char* funcName) {
+    if (size == 0) return;
+    if (addr == 0 || size > UINTPTR_MAX - addr) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    ErrnoGuard guard;
+    if (!GuestWritable_nid_no_patch(reinterpret_cast<void*>(addr), size)) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    std::array<unsigned char, 4096> buffer{};
+    buffer.fill(value);
+    std::size_t offset = 0;
+    while (offset < size) {
+        const std::size_t step = std::min<std::size_t>(buffer.size(), size - offset);
+        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(addr + offset), buffer.data(), step)) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        offset += step;
+    }
+}
+
+}
 
 extern "C" {
 
@@ -26,14 +260,12 @@ int APS5_VABI __asan_aligned_alloc() {
     return 0;
 }
 
-int APS5_VABI __asan_alloca_poison() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_alloca_poison(std::uintptr_t addr, std::size_t size) {
+    GetState().PoisonAlloca(addr, size, __func__);
 }
 
-int APS5_VABI __asan_allocas_unpoison() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_allocas_unpoison(std::uintptr_t top, std::uintptr_t bottom) {
+    GetState().UnpoisonAllocas(top, bottom);
 }
 
 int APS5_VABI __asan_before_dynamic_init() {
@@ -241,9 +473,21 @@ int APS5_VABI __asan_get_report_sp() {
     return 0;
 }
 
-int APS5_VABI __asan_get_shadow_mapping() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_get_shadow_mapping(std::size_t* shadowScale, std::size_t* shadowOffset) {
+    if (shadowScale == nullptr || shadowOffset == nullptr) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    ErrnoGuard guard;
+    if (!GuestWritable_nid_no_patch(shadowScale, sizeof(std::size_t)) ||
+        !GuestWritable_nid_no_patch(shadowOffset, sizeof(std::size_t))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const std::size_t scale = kShadowScale;
+    const std::size_t offset = kShadowOffset;
+    if (!GuestCopyOut_nid_no_patch(shadowScale, &scale, sizeof(scale)) ||
+        !GuestCopyOut_nid_no_patch(shadowOffset, &offset, sizeof(offset))) {
+        GuestFault_nid_no_patch(__func__);
+    }
 }
 
 int APS5_VABI __asan_handle_no_return() {
@@ -251,74 +495,60 @@ int APS5_VABI __asan_handle_no_return() {
     return 0;
 }
 
-int APS5_VABI __asan_init() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_init() {
+    GetState().MarkInitialized();
 }
 
-int APS5_VABI __asan_init_v5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_init_v5() {
+    GetState().MarkInitialized();
 }
 
-int APS5_VABI __asan_load1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load1(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 1, false, true, __func__);
 }
 
-int APS5_VABI __asan_load16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load16(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 16, false, true, __func__);
 }
 
-int APS5_VABI __asan_load16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load16_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 16, false, false, __func__);
 }
 
-int APS5_VABI __asan_load1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load1_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 1, false, false, __func__);
 }
 
-int APS5_VABI __asan_load2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load2(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 2, false, true, __func__);
 }
 
-int APS5_VABI __asan_load2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load2_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 2, false, false, __func__);
 }
 
-int APS5_VABI __asan_load4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load4(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 4, false, true, __func__);
 }
 
-int APS5_VABI __asan_load4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load4_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 4, false, false, __func__);
 }
 
-int APS5_VABI __asan_load8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load8(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 8, false, true, __func__);
 }
 
-int APS5_VABI __asan_load8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load8_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 8, false, false, __func__);
 }
 
-int APS5_VABI __asan_loadN() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_loadN(std::uintptr_t addr, std::size_t size) {
+    CheckMemoryAccess(addr, size, false, true, __func__);
 }
 
-int APS5_VABI __asan_loadN_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_loadN_noabort(std::uintptr_t addr, std::size_t size) {
+    CheckMemoryAccess(addr, size, false, false, __func__);
 }
 
 int APS5_VABI __asan_load_cxx_array_cookie() {
@@ -686,69 +916,56 @@ int APS5_VABI __asan_set_error_report_callback() {
     return 0;
 }
 
-int APS5_VABI __asan_set_shadow_00() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_00(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x00, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_01() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_01(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x01, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_02() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_02(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x02, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_03() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_03(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x03, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_04() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_04(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x04, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_05() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_05(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x05, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_06() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_06(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x06, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_07() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_07(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x07, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f1(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf1, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f2(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf2, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f3() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f3(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf3, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f5(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf5, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f8(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf8, __func__);
 }
 
 int APS5_VABI __asan_stack_free_0() {
@@ -916,64 +1133,52 @@ int APS5_VABI __asan_stack_malloc_always_9() {
     return 0;
 }
 
-int APS5_VABI __asan_store1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store1(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 1, true, true, __func__);
 }
 
-int APS5_VABI __asan_store16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store16(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 16, true, true, __func__);
 }
 
-int APS5_VABI __asan_store16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store16_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 16, true, false, __func__);
 }
 
-int APS5_VABI __asan_store1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store1_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 1, true, false, __func__);
 }
 
-int APS5_VABI __asan_store2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store2(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 2, true, true, __func__);
 }
 
-int APS5_VABI __asan_store2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store2_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 2, true, false, __func__);
 }
 
-int APS5_VABI __asan_store4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store4(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 4, true, true, __func__);
 }
 
-int APS5_VABI __asan_store4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store4_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 4, true, false, __func__);
 }
 
-int APS5_VABI __asan_store8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store8(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 8, true, true, __func__);
 }
 
-int APS5_VABI __asan_store8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store8_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 8, true, false, __func__);
 }
 
-int APS5_VABI __asan_storeN() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_storeN(std::uintptr_t addr, std::size_t size) {
+    CheckMemoryAccess(addr, size, true, true, __func__);
 }
 
-int APS5_VABI __asan_storeN_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_storeN_noabort(std::uintptr_t addr, std::size_t size) {
+    CheckMemoryAccess(addr, size, true, false, __func__);
 }
 
 int APS5_VABI __asan_unpoison_intra_object_redzone() {
@@ -1011,19 +1216,16 @@ int APS5_VABI __asan_update_allocation_context() {
     return 0;
 }
 
-int APS5_VABI __asan_version_mismatch_check_v6() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_version_mismatch_check_v6() {
+    GetState().MarkInitialized();
 }
 
-int APS5_VABI __asan_version_mismatch_check_v7() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_version_mismatch_check_v7() {
+    GetState().MarkInitialized();
 }
 
-int APS5_VABI __asan_version_mismatch_check_v8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_version_mismatch_check_v8() {
+    GetState().MarkInitialized();
 }
 
 int APS5_VABI __sancov_default_options() {
