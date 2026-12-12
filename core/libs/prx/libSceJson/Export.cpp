@@ -1235,7 +1235,7 @@ void ReleaseDetachedTreeNode(TreeNode* node, const char* caller) {
     }
 }
 
-TreeNode* CopySubtree(Object* object, const TreeNode* source, TreeNode* where, std::size_t& copiedCount, const char* caller) {
+TreeNode* CopySubtree(Object* object, const TreeNode* source, TreeNode* where, std::size_t& copiedCount, bool& sourceMutated, const char* caller) {
     const Object objectLocal = RequireGuestRead(object, caller);
     TreeNode* result = objectLocal.head;
     const TreeNode srcLocal = RequireGuestRead(source, caller);
@@ -1247,11 +1247,29 @@ TreeNode* CopySubtree(Object* object, const TreeNode* source, TreeNode* where, s
     TreeNode* right = objectLocal.head;
     try {
         WriteNodeParent(node, where, caller);
-        TreeNode* srcLeft = RequireGuestRead(source, caller).left;
-        left = CopySubtree(object, srcLeft, node, copiedCount, caller);
+        const TreeNode srcAfterBuy = RequireGuestRead(source, caller);
+        if (srcAfterBuy.left != srcLocal.left || srcAfterBuy.right != srcLocal.right ||
+            srcAfterBuy.parent != srcLocal.parent || srcAfterBuy.color != srcLocal.color ||
+            srcAfterBuy.isNil != srcLocal.isNil) {
+            sourceMutated = true;
+            ++copiedCount;
+            return result;
+        }
+        left = CopySubtree(object, srcAfterBuy.left, node, copiedCount, sourceMutated, caller);
         WriteNodeLeft(node, left, caller);
-        TreeNode* srcRight = RequireGuestRead(source, caller).right;
-        right = CopySubtree(object, srcRight, node, copiedCount, caller);
+        if (sourceMutated) {
+            ++copiedCount;
+            return result;
+        }
+        const TreeNode srcAfterLeft = RequireGuestRead(source, caller);
+        if (srcAfterLeft.left != srcLocal.left || srcAfterLeft.right != srcLocal.right ||
+            srcAfterLeft.parent != srcLocal.parent || srcAfterLeft.color != srcLocal.color ||
+            srcAfterLeft.isNil != srcLocal.isNil) {
+            sourceMutated = true;
+            ++copiedCount;
+            return result;
+        }
+        right = CopySubtree(object, srcAfterLeft.right, node, copiedCount, sourceMutated, caller);
         WriteNodeRight(node, right, caller);
     } catch (...) {
         if (right != objectLocal.head) {
@@ -1285,8 +1303,33 @@ void AssignObject(Object* object, const Object* source, const char* caller) {
     bool sentinelLinked = false;
     bool published = false;
     try {
+        constexpr std::size_t MaxCopyAttempts = 4;
         std::size_t copiedCount = 0;
-        root = CopySubtree(object, Root(source, caller), dstLocal.head, copiedCount, caller);
+        bool stable = false;
+        for (std::size_t attempt = 0; attempt < MaxCopyAttempts; ++attempt) {
+            const Object srcBefore = RequireGuestRead(source, caller);
+            TreeNode* const srcRootBefore = RequireGuestRead(srcBefore.head, caller).parent;
+            copiedCount = 0;
+            bool sourceMutated = false;
+            root = CopySubtree(object, srcRootBefore, dstLocal.head, copiedCount, sourceMutated, caller);
+            const Object srcAfter = RequireGuestRead(source, caller);
+            TreeNode* const srcRootAfter = RequireGuestRead(srcAfter.head, caller).parent;
+            const bool mutated = sourceMutated || srcAfter.head != srcBefore.head ||
+                                 srcRootAfter != srcRootBefore || srcAfter.size != srcBefore.size ||
+                                 copiedCount != srcAfter.size;
+            if (!mutated) {
+                stable = true;
+                break;
+            }
+            if (root != dstLocal.head) {
+                TreeNode* const staleRoot = root;
+                root = dstLocal.head;
+                EraseSubtree(staleRoot, caller);
+            }
+        }
+        if (!stable) {
+            throw std::runtime_error("sce::Json: source object mutated during assignment");
+        }
         TreeNode* leftMost = dstLocal.head;
         TreeNode* rightMost = dstLocal.head;
         if (!RequireGuestRead(root, caller).isNil) {

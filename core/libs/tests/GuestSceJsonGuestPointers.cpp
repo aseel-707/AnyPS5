@@ -1452,20 +1452,30 @@ struct MidCopyObjectMutatorContext {
     Value* sourceValue;
     const char* payload;
     bool armed;
-    bool triggered;
+    bool continuous;
+    bool inCallback;
+    std::size_t mutationCount;
     long live;
 };
 
 void* APS5_VABI MidCopyObjectMutatorAllocate(MemAllocator*, std::size_t size, void* userData) {
     auto* ctx = static_cast<MidCopyObjectMutatorContext*>(userData);
-    if (ctx->armed && !ctx->triggered) {
+    if (!ctx->inCallback && (ctx->armed || ctx->continuous)) {
+        ctx->inCallback = true;
         ctx->armed = false;
-        ctx->triggered = true;
-        ReplacementStreamContext streamCtx {ctx->payload, 0, 0};
+        char generated[64]{};
+        const char* payload = ctx->payload;
+        if (ctx->continuous) {
+            std::snprintf(generated, sizeof(generated), "\"k%zu\":%zu}", ctx->mutationCount, ctx->mutationCount + 10);
+            payload = generated;
+        }
+        ++ctx->mutationCount;
+        ReplacementStreamContext streamCtx {payload, 0, 0};
         InputStream stream {ReplacementRead, &streamCtx, -1, 0, false};
-        Require(_ZN3sce4Json6Parser11parseObjectERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(
-                    ctx->sourceValue, &stream, nullptr),
-                "mid-copy allocator callback inserts extra key into source object");
+        const bool ok = _ZN3sce4Json6Parser11parseObjectERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(
+            ctx->sourceValue, &stream, nullptr);
+        ctx->inCallback = false;
+        Require(ok, "mid-copy allocator callback inserts extra key into source object");
     }
     void* ptr = std::malloc(size);
     if (ptr != nullptr) ++ctx->live;
@@ -1488,7 +1498,7 @@ void* const midCopyObjectMutatorAllocatorVtable[] = {
 };
 
 void TestAssignObjectMidCopySourceMutation() {
-    MidCopyObjectMutatorContext ctx {nullptr, nullptr, false, false, 0};
+    MidCopyObjectMutatorContext ctx {nullptr, nullptr, false, false, false, 0, 0};
     MemAllocator alloc {midCopyObjectMutatorAllocatorVtable};
     Initializer init {};
     _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&init);
@@ -1511,11 +1521,12 @@ void TestAssignObjectMidCopySourceMutation() {
 
         ctx.sourceValue = &src;
         ctx.payload = "\"f\":6}";
-        ctx.triggered = false;
+        ctx.continuous = false;
+        ctx.mutationCount = 0;
         ctx.armed = true;
         _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(
             &dst, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(&src));
-        Require(ctx.triggered, "AssignObject child-subtree rotation callback fired");
+        Require(ctx.mutationCount == 1, "AssignObject child-subtree rotation callback fired");
         Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&src) == 5,
                 "source object grew to 5 keys during child-subtree rotation");
         Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 5,
@@ -1550,19 +1561,59 @@ void TestAssignObjectMidCopySourceMutation() {
 
         ctx.sourceValue = &src;
         ctx.payload = "\"d\":4}";
-        ctx.triggered = false;
+        ctx.continuous = false;
+        ctx.mutationCount = 0;
         ctx.armed = true;
         _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(
             &dst, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(&src));
-        Require(ctx.triggered, "AssignObject root rotation callback fired");
+        Require(ctx.mutationCount == 1, "AssignObject root rotation callback fired");
         Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&src) == 3,
                 "source object grew to 3 keys during root rotation");
-        Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 1,
-                "AssignObject publishes copied node count matching copied tree on root rotation");
+        Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 3,
+                "AssignObject preserved all members across root rotation");
         Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "b")) == 2,
-                "AssignObject preserved copied key b");
-        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "c")) == TypeNull,
-                "AssignObject destination does not expose uncopied key c");
+                "AssignObject preserved key b");
+        Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "c")) == 3,
+                "AssignObject did not drop pre-existing rotated key c");
+        Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "d")) == 4,
+                "AssignObject copied inserted key d");
+
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&src);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&dst);
+    }
+
+    {
+        Value dst {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&dst);
+        const char* dstJson = "{}";
+        Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&dst, dstJson, std::strlen(dstJson)) == 0,
+                "parse empty dst object for persistent mutation");
+
+        Value src {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&src);
+        const char* srcJson = "{\"b\":2,\"c\":3}";
+        Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&src, srcJson, std::strlen(srcJson)) == 0,
+                "parse 2-key src object for persistent mutation");
+
+        ctx.sourceValue = &src;
+        ctx.payload = nullptr;
+        ctx.armed = false;
+        ctx.mutationCount = 0;
+        ctx.continuous = true;
+        bool threw = false;
+        try {
+            _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(
+                &dst, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(&src));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        ctx.continuous = false;
+        Require(threw, "AssignObject fails cleanly when source mutates on every retry");
+        Require(ctx.mutationCount >= 4, "AssignObject ran bounded retries on persistent source mutation");
+        Require(_ZNK3sce4Json5Value5countEv_nid_no_patch(&dst) == 0,
+                "AssignObject persistent mutation failure leaves destination empty");
+        Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&dst, "b")) == TypeNull,
+                "AssignObject persistent mutation failure publishes no partial keys");
 
         _ZN3sce4Json5ValueD1Ev_nid_no_patch(&src);
         _ZN3sce4Json5ValueD1Ev_nid_no_patch(&dst);
