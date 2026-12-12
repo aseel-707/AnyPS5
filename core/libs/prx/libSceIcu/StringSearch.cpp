@@ -77,12 +77,22 @@ std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, c
     }
 }
 
+struct SearchDeleter {
+    void operator()(void* search) const noexcept {
+        if (search) Icu::StringSearchBackend::Close(search);
+    }
+};
+
+using OwnedSearch = std::unique_ptr<void, SearchDeleter>;
+
 struct SearchSlot {
     void* handle = nullptr;
     std::mutex mutex;
     std::shared_ptr<std::u16string> patternStorage;
+    std::shared_ptr<std::u16string> retainedPatternStorage;
     std::shared_ptr<std::u16string> textStorage;
-    std::shared_ptr<void> breakIteratorKeepAlive;
+    std::shared_ptr<std::u16string> retainedTextStorage;
+    Icu::BreakIteratorInternal::ResolvedBreakIterator breakIterator;
 
     ~SearchSlot() {
         if (handle) Icu::StringSearchBackend::Close(handle);
@@ -131,6 +141,8 @@ std::int32_t APS5_VABI usearch_next_nid_postfix(UStringSearch* search, std::int3
     std::int32_t pos = Done;
     {
         std::lock_guard lock(slot->mutex);
+        std::unique_lock<std::mutex> biLock;
+        if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
         pos = Icu::StringSearchBackend::Next(slot->handle, &local);
     }
     WriteStatus(status, incoming, local, __func__);
@@ -148,16 +160,13 @@ UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t* pattern, std::
         return nullptr;
     }
     const std::string hostLocale = ReadGuestCString(locale, __func__);
-    void* nativeBreakIterator = nullptr;
-    std::shared_ptr<void> breakIteratorKeepAlive;
+    Icu::BreakIteratorInternal::ResolvedBreakIterator resolvedBi;
     if (breakIterator != nullptr) {
-        auto resolved = Icu::BreakIteratorInternal::Resolve(breakIterator);
-        if (!resolved.nativeHandle) GuestFault_nid_no_patch(__func__);
-        nativeBreakIterator = resolved.nativeHandle;
-        breakIteratorKeepAlive = std::move(resolved.keepAlive);
+        resolvedBi = Icu::BreakIteratorInternal::Resolve(breakIterator);
+        if (!resolvedBi.nativeHandle) GuestFault_nid_no_patch(__func__);
     }
     auto slot = std::make_shared<SearchSlot>();
-    slot->breakIteratorKeepAlive = std::move(breakIteratorKeepAlive);
+    slot->breakIterator = resolvedBi;
     const char16_t* patternPtr = nullptr;
     std::int32_t hostPatternLength = patternLength;
     if (pattern != nullptr) {
@@ -185,13 +194,29 @@ UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t* pattern, std::
         }
     }
     auto local = incoming;
-    void* handle = Icu::StringSearchBackend::Open(patternPtr, hostPatternLength, textPtr, hostTextLength,
-                                                  hostLocale.c_str(), nativeBreakIterator, &local);
-    if (local <= 0 && handle) {
-        slot->handle = handle;
-        RegisterSlot(handle, std::move(slot));
+    OwnedSearch owned;
+    {
+        std::unique_lock<std::mutex> biLock;
+        if (resolvedBi.mutex) biLock = std::unique_lock<std::mutex>(*resolvedBi.mutex);
+        owned.reset(Icu::StringSearchBackend::Open(patternPtr, hostPatternLength, textPtr, hostTextLength,
+                                                   hostLocale.c_str(), resolvedBi.nativeHandle, &local));
+        if (resolvedBi.nativeHandle && slot->textStorage) {
+            if (local <= 0 && owned) {
+                resolvedBi.SetTextStorage(slot->textStorage);
+            } else {
+                resolvedBi.RetainTextStorage(slot->textStorage);
+            }
+        }
+    }
+    if (local > 0) {
+        owned.reset();
+    } else if (owned) {
+        slot->handle = owned.release();
     }
     WriteStatus(status, incoming, local, __func__);
+    if (!slot->handle) return nullptr;
+    void* handle = slot->handle;
+    RegisterSlot(handle, std::move(slot));
     return static_cast<UStringSearch*>(handle);
 }
 
@@ -199,6 +224,8 @@ void APS5_VABI usearch_reset_nid_postfix(UStringSearch* search) {
     if (search == nullptr) return;
     auto slot = RequireSlot(search, __func__);
     std::lock_guard lock(slot->mutex);
+    std::unique_lock<std::mutex> biLock;
+    if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
     Icu::StringSearchBackend::Reset(slot->handle);
 }
 
@@ -212,6 +239,8 @@ void APS5_VABI usearch_setAttribute_nid_postfix(UStringSearch* search, std::int3
         } else {
             auto slot = RequireSlot(search, __func__);
             std::lock_guard lock(slot->mutex);
+            std::unique_lock<std::mutex> biLock;
+            if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
             Icu::StringSearchBackend::SetAttribute(slot->handle, attribute, value, &local);
         }
     }
@@ -230,6 +259,8 @@ void APS5_VABI usearch_setOffset_nid_postfix(UStringSearch* search, std::int32_t
     auto local = incoming;
     {
         std::lock_guard lock(slot->mutex);
+        std::unique_lock<std::mutex> biLock;
+        if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
         Icu::StringSearchBackend::SetOffset(slot->handle, position, &local);
     }
     WriteStatus(status, incoming, local, __func__);
@@ -260,9 +291,17 @@ void APS5_VABI usearch_setPattern_nid_postfix(UStringSearch* search, const char1
     auto local = incoming;
     {
         std::lock_guard lock(slot->mutex);
+        std::unique_lock<std::mutex> biLock;
+        if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
         Icu::StringSearchBackend::SetPattern(slot->handle, newPattern->c_str(),
                                              static_cast<std::int32_t>(newPattern->size()), &local);
-        if (local <= 0) slot->patternStorage = std::move(newPattern);
+        if (local <= 0) {
+            slot->patternStorage = std::move(newPattern);
+            slot->retainedPatternStorage.reset();
+        } else {
+            slot->retainedPatternStorage = std::move(slot->patternStorage);
+            slot->patternStorage = std::move(newPattern);
+        }
     }
     WriteStatus(status, incoming, local, __func__);
 }
@@ -280,9 +319,19 @@ void APS5_VABI usearch_setText_nid_postfix(UStringSearch* search, const char16_t
     auto local = incoming;
     {
         std::lock_guard lock(slot->mutex);
+        std::unique_lock<std::mutex> biLock;
+        if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
         Icu::StringSearchBackend::SetText(slot->handle, newText->c_str(),
                                           textLength == -1 ? -1 : static_cast<std::int32_t>(newText->size()), &local);
-        if (local <= 0) slot->textStorage = std::move(newText);
+        if (local <= 0) {
+            slot->textStorage = newText;
+            slot->retainedTextStorage.reset();
+            if (slot->breakIterator.nativeHandle) slot->breakIterator.SetTextStorage(newText);
+        } else {
+            slot->retainedTextStorage = slot->textStorage;
+            slot->textStorage = newText;
+            if (slot->breakIterator.nativeHandle) slot->breakIterator.RetainTextStorage(newText);
+        }
     }
     WriteStatus(status, incoming, local, __func__);
 }

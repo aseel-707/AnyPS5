@@ -55,6 +55,7 @@ namespace {
 
 constexpr std::int32_t Done = -1;
 constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t InvalidFormat = 3;
 constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t SafeCloneAllocatedWarning = -126;
 constexpr std::size_t HeaderWords = 7;
@@ -610,6 +611,221 @@ void TestLocaleOpenWithData() {
     Require(availCount >= 0, "ubrk_countAvailable non-negative");
     Require(ubrk_getAvailable(-1) == nullptr, "ubrk_getAvailable(-1) is null");
     Require(ubrk_getAvailable(availCount) == nullptr, "ubrk_getAvailable(count) is null");
+
+    status = 0;
+    Require(ubrk_open(1, "en", wordText, -2, &status) == nullptr && status == IllegalArgument,
+            "ubrk_open textLength=-2 closes iterator and returns null");
+}
+
+int g_clonedUTextLiveCount = 0;
+
+void* APS5_VABI GuestCloneableClone(void* dest, const void* srcPtr, std::int8_t, std::int32_t* status) {
+    if (*status > 0) return dest;
+    const auto* src = static_cast<const GuestUTextLayout*>(srcPtr);
+    auto* copy = dest ? static_cast<GuestUTextLayout*>(dest) : new GuestUTextLayout();
+    *copy = *src;
+    if (!dest) ++g_clonedUTextLiveCount;
+    return copy;
+}
+
+void APS5_VABI GuestCloneableClose(void* utPtr) {
+    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+    --g_clonedUTextLiveCount;
+    delete ut;
+}
+
+const GuestUTextFuncs g_cloneableUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    GuestCloneableClone,
+    GuestNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    GuestCloneableClose,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+std::int8_t APS5_VABI GuestFailingAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
+    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+    if (index > 0) {
+        ut->chunkContents = reinterpret_cast<const char16_t*>(0x10);
+        ut->chunkLength = 64;
+        ut->chunkOffset = 0;
+        ut->nativeIndexingLimit = 64;
+        ut->chunkNativeStart = 0;
+        ut->chunkNativeLimit = 64;
+        return 1;
+    }
+    return GuestAccess(utPtr, index, forward);
+}
+
+const GuestUTextFuncs g_failingChunkUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestNativeLength,
+    GuestFailingAccess,
+    nullptr,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+void TestAuditRegressions() {
+    const char16_t rules[] = u"[A-Za-z]+ {200};\n[0-9]+ {100};\n";
+    const char16_t text[] = u"abc 123";
+    std::int32_t status = 0;
+
+    Require(ubrk_openRules_nid_postfix(rules, -1, text, -2, nullptr, &status) == nullptr && status == IllegalArgument,
+            "openRules textLength=-2 closes iterator and returns null");
+
+    status = 0;
+    UBreakIterator* validBi = ubrk_openRules_nid_postfix(rules, -1, text, -1, nullptr, &status);
+    Require(status == 0 && validBi != nullptr, "openRules valid for binary rules tests");
+
+    status = 0;
+    const std::int32_t binLen = ubrk_getBinaryRules_nid_postfix(validBi, nullptr, 0, &status);
+    Require(status == 0 && binLen >= 80, "getBinaryRules length for regression tests");
+    std::vector<std::uint8_t> validBin(static_cast<std::size_t>(binLen));
+    status = 0;
+    Require(ubrk_getBinaryRules_nid_postfix(validBi, validBin.data(), binLen, &status) == binLen && status == 0,
+            "getBinaryRules copy for regression tests");
+
+    status = 0;
+    Require(ubrk_openBinaryRules_nid_postfix(validBin.data(), binLen, text, -2, &status) == nullptr
+                && status == IllegalArgument,
+            "openBinaryRules textLength=-2 closes iterator and returns null");
+
+    {
+        std::vector<std::uint8_t> truncated(validBin.begin(), validBin.begin() + 40);
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(truncated.data(), 40, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "truncated binary rules rejected with InvalidFormat");
+    }
+    {
+        auto badLength = validBin;
+        const std::uint32_t oversized = static_cast<std::uint32_t>(binLen) + 64u;
+        std::memcpy(badLength.data() + 8, &oversized, sizeof(oversized));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badLength.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "oversized fLength rejected with InvalidFormat");
+    }
+    {
+        auto badFTable = validBin;
+        const std::uint32_t oobOffset = static_cast<std::uint32_t>(binLen) + 16u;
+        std::memcpy(badFTable.data() + 16, &oobOffset, sizeof(oobOffset));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badFTable.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "OOB fFTable rejected with InvalidFormat");
+    }
+    {
+        auto badTrieOverflow = validBin;
+        const std::uint32_t wrapOffset = 0xfffffff0u;
+        const std::uint32_t wrapLen = 0x40u;
+        std::memcpy(badTrieOverflow.data() + 32, &wrapOffset, sizeof(wrapOffset));
+        std::memcpy(badTrieOverflow.data() + 36, &wrapLen, sizeof(wrapLen));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badTrieOverflow.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "overflowing fTrie rejected with InvalidFormat");
+    }
+    {
+        auto badStatusTable = validBin;
+        const std::uint32_t oobLen = static_cast<std::uint32_t>(binLen) + 100u;
+        std::memcpy(badStatusTable.data() + 52, &oobLen, sizeof(oobLen));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badStatusTable.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "OOB fStatusTable rejected with InvalidFormat");
+    }
+
+    {
+        ReadOnlyPage page;
+        auto* roStatus = page.Set<std::int32_t>(0);
+        page.Protect();
+        std::int32_t bufSize = 1;
+        RequireFault([&] { ubrk_safeClone_nid_postfix(validBi, nullptr, &bufSize, roStatus); },
+                     "ubrk_safeClone read-only status faults cleanly without leaking");
+    }
+
+    {
+        GuestUTextFuncs badFuncs = g_guestUTextFuncs;
+        int notCode = 0;
+        badFuncs.nativeLength = reinterpret_cast<decltype(badFuncs.nativeLength)>(&notCode);
+        const std::u16string sample = u"abc";
+        GuestUTextLayout ut = MakeGuestUText(sample);
+        ut.pFuncs = &badFuncs;
+        status = 0;
+        RequireFault([&] { ubrk_setUText(validBi, reinterpret_cast<UText*>(&ut), &status); },
+                     "non-executable UTextFuncs callback faults");
+    }
+
+    {
+        g_clonedUTextLiveCount = 0;
+        const std::u16string origText = u"hello world";
+        const std::u16string reusedText = u"xy";
+        GuestUTextLayout ut = MakeGuestUText(origText);
+        ut.pFuncs = &g_cloneableUTextFuncs;
+
+        status = 0;
+        ubrk_setUText(validBi, reinterpret_cast<UText*>(&ut), &status);
+        Require(status == 0 && g_clonedUTextLiveCount == 1, "ubrk_setUText cloned guest UText");
+
+        ut.context = reusedText.data();
+        ut.a = static_cast<std::int64_t>(reusedText.size());
+        ut.chunkContents = reusedText.data();
+        ut.chunkNativeLimit = static_cast<std::int64_t>(reusedText.size());
+        ut.chunkLength = static_cast<std::int32_t>(reusedText.size());
+        ut.nativeIndexingLimit = static_cast<std::int32_t>(reusedText.size());
+
+        Require(ubrk_last(validBi) == 11, "reusing source UText does not alter installed length");
+
+        status = 0;
+        UBreakIterator* cloned = ubrk_safeClone_nid_postfix(validBi, nullptr, nullptr, &status);
+        Require(status == 0 && cloned != nullptr && g_clonedUTextLiveCount == 2,
+                "ubrk_safeClone creates independent guest UText clone");
+
+        Require(ubrk_first(validBi) == 0 && ubrk_next(validBi) == 5, "original advances to 5");
+        Require(ubrk_last(cloned) == 11, "clone navigates independently to 11");
+        Require(ubrk_current(validBi) == 5, "original cursor unaffected by clone");
+
+        ubrk_close(cloned);
+        Require(g_clonedUTextLiveCount == 1, "closing clone releases its guest UText clone");
+    }
+
+    {
+        const std::u16string smallText = u"ab cd";
+        GuestUTextLayout badChunkUt = MakeGuestUText(smallText);
+        badChunkUt.chunkNativeLimit = 2;
+        badChunkUt.chunkLength = 2;
+        badChunkUt.nativeIndexingLimit = 2;
+        badChunkUt.pFuncs = &g_failingChunkUTextFuncs;
+        status = 0;
+        ubrk_setUText(validBi, reinterpret_cast<UText*>(&badChunkUt), &status);
+        Require(status == 0, "setUText with initial valid chunk succeeds");
+        RequireFault([&] { ubrk_last(validBi); }, "unreadable chunk during access faults cleanly");
+    }
+
+    ubrk_close(validBi);
+    Require(g_clonedUTextLiveCount == 0, "all cloned guest UText instances released");
 }
 
 }
@@ -619,6 +835,7 @@ int main() {
     TestUTextBridge();
     TestErrorsAndGuestPointers();
     TestLocaleOpenWithData();
+    TestAuditRegressions();
     std::puts("ICU BreakIterator tests passed");
     return 0;
 }

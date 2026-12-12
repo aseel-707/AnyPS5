@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -15,6 +17,8 @@ namespace Icu::BreakIteratorBackend {
 static_assert(sizeof(ParseErrorData) == sizeof(UParseError));
 
 namespace {
+
+constexpr std::int32_t MaxChunkLength = 16 * 1024 * 1024;
 
 using GuestUTextClone = void* (APS5_VABI*)(void* dest, const void* src, std::int8_t deep, std::int32_t* status);
 using GuestUTextNativeLength = std::int64_t (APS5_VABI*)(void* ut);
@@ -65,8 +69,25 @@ bool CopyOut(void* destination, const void* source, std::size_t bytes) {
     return ok;
 }
 
+template <typename Fn>
+void RequireExecutable(Fn fn, const char* caller) {
+    if (!fn || !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(fn))) {
+        GuestFault_nid_no_patch(caller);
+    }
+}
+
+template <typename Fn>
+void RequireOptionalExecutable(Fn fn, const char* caller) {
+    if (fn && !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(fn))) {
+        GuestFault_nid_no_patch(caller);
+    }
+}
+
 struct SharedGuestUText {
     void* guestText = nullptr;
+    UText ownedCopy{};
+    bool usesOwnedCopy = false;
+    bool ownedClone = false;
     GuestUTextFuncs funcs{};
     std::mutex mutex;
     std::atomic<std::int32_t> refCount{1};
@@ -79,56 +100,174 @@ struct HostChunkBuffer {
 void ReleaseShared(SharedGuestUText* shared) {
     if (!shared) return;
     if (shared->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (shared->ownedClone && shared->guestText && shared->funcs.close
+            && GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(shared->funcs.close))) {
+            shared->funcs.close(shared->guestText);
+        }
         delete shared;
     }
+}
+
+struct UTextDeleter {
+    void operator()(UText* ut) const noexcept {
+        if (ut) utext_close(ut);
+    }
+};
+
+using OwnedUText = std::unique_ptr<UText, UTextDeleter>;
+
+struct SharedDeleter {
+    void operator()(SharedGuestUText* shared) const noexcept { ReleaseShared(shared); }
+};
+
+using OwnedShared = std::unique_ptr<SharedGuestUText, SharedDeleter>;
+
+void InvalidateBridge(UText* ut) {
+    if (!ut) return;
+    auto* buffer = const_cast<HostChunkBuffer*>(static_cast<const HostChunkBuffer*>(ut->q));
+    if (buffer) buffer->chars.clear();
+    ut->chunkContents = nullptr;
+    ut->chunkLength = 0;
+    ut->chunkOffset = 0;
+    ut->nativeIndexingLimit = 0;
+    ut->chunkNativeStart = 0;
+    ut->chunkNativeLimit = 0;
+}
+
+void LoadGuestUTextFuncs(const UText& snapshot, GuestUTextFuncs& outFuncs, const char* caller) {
+    if (snapshot.magic != UTEXT_MAGIC || snapshot.pFuncs == nullptr) {
+        GuestFault_nid_no_patch(caller);
+    }
+    if (!CopyIn(&outFuncs, snapshot.pFuncs, sizeof(outFuncs))) {
+        GuestFault_nid_no_patch(caller);
+    }
+    RequireExecutable(outFuncs.nativeLength, caller);
+    RequireExecutable(outFuncs.access, caller);
+    RequireOptionalExecutable(outFuncs.clone, caller);
+    RequireOptionalExecutable(outFuncs.extract, caller);
+    RequireOptionalExecutable(outFuncs.mapOffsetToNative, caller);
+    RequireOptionalExecutable(outFuncs.mapNativeIndexToUTF16, caller);
+    RequireOptionalExecutable(outFuncs.close, caller);
+}
+
+OwnedShared CreateSharedFromGuest(void* guestUText, bool deep, UErrorCode* status, const char* caller) {
+    UText guestSnapshot{};
+    if (!CopyIn(&guestSnapshot, guestUText, sizeof(guestSnapshot))) {
+        GuestFault_nid_no_patch(caller);
+    }
+    GuestUTextFuncs guestFuncs{};
+    LoadGuestUTextFuncs(guestSnapshot, guestFuncs, caller);
+    if (guestFuncs.clone != nullptr) {
+        std::int32_t cloneStatus = 0;
+        void* clonedGuest = guestFuncs.clone(nullptr, guestUText, deep ? 1 : 0, &cloneStatus);
+        if (cloneStatus > 0) {
+            *status = static_cast<UErrorCode>(cloneStatus);
+            return nullptr;
+        }
+        if (!clonedGuest) {
+            *status = U_MEMORY_ALLOCATION_ERROR;
+            return nullptr;
+        }
+        UText clonedSnapshot{};
+        if (!CopyIn(&clonedSnapshot, clonedGuest, sizeof(clonedSnapshot))) {
+            if (guestFuncs.close) guestFuncs.close(clonedGuest);
+            GuestFault_nid_no_patch(caller);
+        }
+        GuestUTextFuncs clonedFuncs{};
+        LoadGuestUTextFuncs(clonedSnapshot, clonedFuncs, caller);
+        OwnedShared shared(new SharedGuestUText());
+        shared->guestText = clonedGuest;
+        shared->ownedClone = true;
+        shared->funcs = clonedFuncs;
+        return shared;
+    }
+    OwnedShared shared(new SharedGuestUText());
+    shared->funcs = guestFuncs;
+    if (guestSnapshot.extraSize == 0) {
+        shared->ownedCopy = guestSnapshot;
+        shared->usesOwnedCopy = true;
+        shared->guestText = &shared->ownedCopy;
+    } else {
+        shared->guestText = guestUText;
+    }
+    return shared;
 }
 
 void SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller) {
     UText snapshot{};
     if (!CopyIn(&snapshot, shared->guestText, sizeof(snapshot))) {
+        InvalidateBridge(ut);
         GuestFault_nid_no_patch(caller);
     }
+    const bool validMeta = snapshot.chunkLength >= 0 && snapshot.chunkLength <= MaxChunkLength
+                           && snapshot.chunkOffset >= 0 && snapshot.chunkOffset <= snapshot.chunkLength
+                           && snapshot.nativeIndexingLimit >= 0 && snapshot.nativeIndexingLimit <= snapshot.chunkLength
+                           && snapshot.chunkNativeStart >= 0 && snapshot.chunkNativeStart <= snapshot.chunkNativeLimit
+                           && (snapshot.chunkLength == 0 || snapshot.chunkContents != nullptr);
+    if (!validMeta) {
+        InvalidateBridge(ut);
+        GuestFault_nid_no_patch(caller);
+    }
+    std::vector<char16_t> staged;
+    if (snapshot.chunkLength > 0) {
+        const auto count = static_cast<std::size_t>(snapshot.chunkLength);
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) {
+            InvalidateBridge(ut);
+            GuestFault_nid_no_patch(caller);
+        }
+        staged.resize(count);
+        if (!CopyIn(staged.data(), snapshot.chunkContents, count * sizeof(char16_t))) {
+            InvalidateBridge(ut);
+            GuestFault_nid_no_patch(caller);
+        }
+    }
     auto* buffer = const_cast<HostChunkBuffer*>(static_cast<const HostChunkBuffer*>(ut->q));
+    buffer->chars.swap(staged);
     ut->chunkNativeStart = snapshot.chunkNativeStart;
     ut->chunkNativeLimit = snapshot.chunkNativeLimit;
     ut->nativeIndexingLimit = snapshot.nativeIndexingLimit;
     ut->chunkOffset = snapshot.chunkOffset;
     ut->chunkLength = snapshot.chunkLength;
     ut->providerProperties = snapshot.providerProperties;
-    if (snapshot.chunkLength > 0 && snapshot.chunkContents != nullptr) {
-        const auto count = static_cast<std::size_t>(snapshot.chunkLength);
-        buffer->chars.resize(count);
-        if (!CopyIn(buffer->chars.data(), snapshot.chunkContents, count * sizeof(char16_t))) {
-            GuestFault_nid_no_patch(caller);
-        }
-        ut->chunkContents = buffer->chars.data();
-    } else {
-        buffer->chars.clear();
-        ut->chunkContents = nullptr;
-    }
+    ut->chunkContents = buffer->chars.empty() ? nullptr : buffer->chars.data();
 }
 
 extern const UTextFuncs g_bridgeFuncs;
 
-UText* U_CALLCONV BridgeClone(UText* dest, const UText* src, UBool, UErrorCode* status) {
+UText* U_CALLCONV BridgeClone(UText* dest, const UText* src, UBool deep, UErrorCode* status) {
     if (U_FAILURE(*status)) return dest;
+    auto* srcShared = const_cast<SharedGuestUText*>(static_cast<const SharedGuestUText*>(src->p));
+    if (!srcShared) {
+        *status = U_ILLEGAL_ARGUMENT_ERROR;
+        return dest;
+    }
+    OwnedShared newShared;
+    {
+        std::lock_guard lock(srcShared->mutex);
+        if (srcShared->funcs.clone != nullptr || srcShared->usesOwnedCopy) {
+            newShared = CreateSharedFromGuest(srcShared->guestText, deep != 0, status, "ubrk_safeClone");
+            if (U_FAILURE(*status) || !newShared) return dest;
+        } else {
+            srcShared->refCount.fetch_add(1, std::memory_order_relaxed);
+            newShared.reset(srcShared);
+        }
+    }
+    auto newBuffer = std::make_unique<HostChunkBuffer>();
+    if (src->q) {
+        newBuffer->chars = static_cast<const HostChunkBuffer*>(src->q)->chars;
+    }
     UText* result = utext_setup(dest, 0, status);
     if (U_FAILURE(*status) || !result) return result;
-    auto* shared = const_cast<SharedGuestUText*>(static_cast<const SharedGuestUText*>(src->p));
-    shared->refCount.fetch_add(1, std::memory_order_relaxed);
-    auto* buffer = new HostChunkBuffer();
-    if (src->q) {
-        buffer->chars = static_cast<const HostChunkBuffer*>(src->q)->chars;
-    }
     result->pFuncs = &g_bridgeFuncs;
-    result->p = shared;
-    result->q = buffer;
+    result->p = newShared.release();
+    result->q = newBuffer.release();
     result->providerProperties = src->providerProperties;
     result->chunkNativeStart = src->chunkNativeStart;
     result->chunkNativeLimit = src->chunkNativeLimit;
     result->nativeIndexingLimit = src->nativeIndexingLimit;
     result->chunkOffset = src->chunkOffset;
     result->chunkLength = src->chunkLength;
+    auto* buffer = static_cast<const HostChunkBuffer*>(result->q);
     result->chunkContents = buffer->chars.empty() ? nullptr : buffer->chars.data();
     return result;
 }
@@ -136,33 +275,98 @@ UText* U_CALLCONV BridgeClone(UText* dest, const UText* src, UBool, UErrorCode* 
 int64_t U_CALLCONV BridgeNativeLength(UText* ut) {
     auto* shared = const_cast<SharedGuestUText*>(static_cast<const SharedGuestUText*>(ut->p));
     if (!shared || !shared->funcs.nativeLength) return 0;
+    RequireExecutable(shared->funcs.nativeLength, "ubrk_setUText");
     std::lock_guard lock(shared->mutex);
-    return shared->funcs.nativeLength(shared->guestText);
+    const std::int64_t length = shared->funcs.nativeLength(shared->guestText);
+    if (length < 0) GuestFault_nid_no_patch("ubrk_setUText");
+    return length;
 }
 
 UBool U_CALLCONV BridgeAccess(UText* ut, int64_t nativeIndex, UBool forward) {
     auto* shared = const_cast<SharedGuestUText*>(static_cast<const SharedGuestUText*>(ut->p));
     if (!shared || !shared->funcs.access) return false;
+    RequireExecutable(shared->funcs.access, "ubrk_setUText");
     std::lock_guard lock(shared->mutex);
     const std::int8_t ok = shared->funcs.access(shared->guestText, nativeIndex, forward ? 1 : 0);
     SyncChunkFromGuest(ut, shared, "ubrk_setUText");
     return ok != 0;
 }
 
+int32_t U_CALLCONV BridgeMapNativeIndexToUTF16(const UText* ut, int64_t nativeIndex) {
+    auto* shared = const_cast<SharedGuestUText*>(static_cast<const SharedGuestUText*>(ut->p));
+    if (!shared || !shared->funcs.mapNativeIndexToUTF16) {
+        const std::int64_t delta = nativeIndex - ut->chunkNativeStart;
+        if (delta < 0 || delta > ut->chunkLength) GuestFault_nid_no_patch("ubrk_setUText");
+        return static_cast<std::int32_t>(delta);
+    }
+    RequireExecutable(shared->funcs.mapNativeIndexToUTF16, "ubrk_setUText");
+    std::lock_guard lock(shared->mutex);
+    const std::int32_t offset = shared->funcs.mapNativeIndexToUTF16(shared->guestText, nativeIndex);
+    if (offset < 0 || offset > ut->chunkLength) GuestFault_nid_no_patch("ubrk_setUText");
+    return offset;
+}
+
 int32_t U_CALLCONV BridgeExtract(UText* ut, int64_t nativeStart, int64_t nativeLimit, char16_t* dest,
                                  int32_t destCapacity, UErrorCode* status) {
     if (U_FAILURE(*status)) return 0;
-    auto* shared = const_cast<SharedGuestUText*>(static_cast<const SharedGuestUText*>(ut->p));
-    if (!shared || !shared->funcs.extract) {
-        *status = U_UNSUPPORTED_ERROR;
+    if (destCapacity < 0 || (dest == nullptr && destCapacity > 0)) {
+        *status = U_ILLEGAL_ARGUMENT_ERROR;
         return 0;
     }
-    std::lock_guard lock(shared->mutex);
-    std::int32_t guestStatus = static_cast<std::int32_t>(*status);
-    const std::int32_t count = shared->funcs.extract(shared->guestText, nativeStart, nativeLimit, dest,
-                                                     destCapacity, &guestStatus);
-    *status = static_cast<UErrorCode>(guestStatus);
-    return count;
+    const std::int64_t length = BridgeNativeLength(ut);
+    if (nativeStart < 0) nativeStart = 0;
+    if (nativeLimit < 0 || nativeLimit > length) nativeLimit = length;
+    if (nativeStart >= nativeLimit) {
+        if (destCapacity > 0) dest[0] = 0;
+        return 0;
+    }
+    std::int32_t total = 0;
+    std::int64_t pos = nativeStart;
+    while (pos < nativeLimit) {
+        if (pos < ut->chunkNativeStart || pos >= ut->chunkNativeLimit) {
+            if (!BridgeAccess(ut, pos, true)) break;
+        }
+        if (ut->chunkLength <= 0 || ut->chunkContents == nullptr) break;
+        std::int32_t startOff = 0;
+        if (pos > ut->chunkNativeStart) {
+            if (pos - ut->chunkNativeStart <= ut->nativeIndexingLimit) {
+                startOff = static_cast<std::int32_t>(pos - ut->chunkNativeStart);
+            } else {
+                startOff = BridgeMapNativeIndexToUTF16(ut, pos);
+            }
+        }
+        std::int32_t endOff = ut->chunkLength;
+        if (nativeLimit < ut->chunkNativeLimit) {
+            if (nativeLimit - ut->chunkNativeStart <= ut->nativeIndexingLimit) {
+                endOff = static_cast<std::int32_t>(nativeLimit - ut->chunkNativeStart);
+            } else {
+                endOff = BridgeMapNativeIndexToUTF16(ut, nativeLimit);
+            }
+        }
+        if (endOff <= startOff) break;
+        const std::int32_t avail = endOff - startOff;
+        if (dest != nullptr && total < destCapacity) {
+            const std::int32_t remaining = destCapacity - total;
+            const std::int32_t toCopy = remaining < avail ? remaining : avail;
+            std::memcpy(dest + total, ut->chunkContents + startOff,
+                        static_cast<std::size_t>(toCopy) * sizeof(char16_t));
+        }
+        if (avail > std::numeric_limits<std::int32_t>::max() - total) {
+            *status = U_BUFFER_OVERFLOW_ERROR;
+            return std::numeric_limits<std::int32_t>::max();
+        }
+        total += avail;
+        if (nativeLimit <= ut->chunkNativeLimit) break;
+        pos = ut->chunkNativeLimit;
+    }
+    if (total < destCapacity) {
+        dest[total] = 0;
+    } else if (total == destCapacity) {
+        *status = U_STRING_NOT_TERMINATED_WARNING;
+    } else {
+        *status = U_BUFFER_OVERFLOW_ERROR;
+    }
+    return total;
 }
 
 int64_t U_CALLCONV BridgeMapOffsetToNative(const UText* ut) {
@@ -170,19 +374,18 @@ int64_t U_CALLCONV BridgeMapOffsetToNative(const UText* ut) {
     if (!shared || !shared->funcs.mapOffsetToNative) {
         return ut->chunkNativeStart + ut->chunkOffset;
     }
+    RequireExecutable(shared->funcs.mapOffsetToNative, "ubrk_setUText");
     std::lock_guard lock(shared->mutex);
     const std::int32_t offset = ut->chunkOffset;
-    CopyOut(static_cast<std::uint8_t*>(shared->guestText) + offsetof(UText, chunkOffset), &offset, sizeof(offset));
-    return shared->funcs.mapOffsetToNative(shared->guestText);
-}
-
-int32_t U_CALLCONV BridgeMapNativeIndexToUTF16(const UText* ut, int64_t nativeIndex) {
-    auto* shared = const_cast<SharedGuestUText*>(static_cast<const SharedGuestUText*>(ut->p));
-    if (!shared || !shared->funcs.mapNativeIndexToUTF16) {
-        return static_cast<std::int32_t>(nativeIndex - ut->chunkNativeStart);
+    if (!CopyOut(static_cast<std::uint8_t*>(shared->guestText) + offsetof(UText, chunkOffset), &offset,
+                 sizeof(offset))) {
+        GuestFault_nid_no_patch("ubrk_setUText");
     }
-    std::lock_guard lock(shared->mutex);
-    return shared->funcs.mapNativeIndexToUTF16(shared->guestText, nativeIndex);
+    const std::int64_t nativeIndex = shared->funcs.mapOffsetToNative(shared->guestText);
+    if (nativeIndex < ut->chunkNativeStart || nativeIndex > ut->chunkNativeLimit) {
+        GuestFault_nid_no_patch("ubrk_setUText");
+    }
+    return nativeIndex;
 }
 
 void U_CALLCONV BridgeClose(UText* ut) {
@@ -212,31 +415,17 @@ const UTextFuncs g_bridgeFuncs = {
     nullptr,
 };
 
-UText* BuildBridgeUText(void* guestUText, UErrorCode* status, const char* caller) {
-    UText guestSnapshot{};
-    if (!CopyIn(&guestSnapshot, guestUText, sizeof(guestSnapshot))) {
-        GuestFault_nid_no_patch(caller);
-    }
-    if (guestSnapshot.magic != UTEXT_MAGIC || guestSnapshot.pFuncs == nullptr) {
-        GuestFault_nid_no_patch(caller);
-    }
-    GuestUTextFuncs guestFuncs{};
-    if (!CopyIn(&guestFuncs, guestSnapshot.pFuncs, sizeof(guestFuncs))) {
-        GuestFault_nid_no_patch(caller);
-    }
-    if (!guestFuncs.nativeLength || !guestFuncs.access) {
-        GuestFault_nid_no_patch(caller);
-    }
-    UText* hostText = utext_setup(nullptr, 0, status);
+OwnedUText BuildBridgeUText(void* guestUText, UErrorCode* status, const char* caller) {
+    OwnedShared shared = CreateSharedFromGuest(guestUText, false, status, caller);
+    if (U_FAILURE(*status) || !shared) return nullptr;
+    auto buffer = std::make_unique<HostChunkBuffer>();
+    OwnedUText hostText(utext_setup(nullptr, 0, status));
     if (U_FAILURE(*status) || !hostText) return nullptr;
-    auto* shared = new SharedGuestUText();
-    shared->guestText = guestUText;
-    shared->funcs = guestFuncs;
-    auto* buffer = new HostChunkBuffer();
+    SharedGuestUText* sharedRaw = shared.get();
     hostText->pFuncs = &g_bridgeFuncs;
-    hostText->p = shared;
-    hostText->q = buffer;
-    SyncChunkFromGuest(hostText, shared, caller);
+    hostText->p = shared.release();
+    hostText->q = buffer.release();
+    SyncChunkFromGuest(hostText.get(), sharedRaw, caller);
     return hostText;
 }
 
@@ -293,10 +482,9 @@ void SetText(void* bi, const char16_t* text, std::int32_t textLength, std::int32
 
 void SetUText(void* bi, void* guestUText, std::int32_t* status, const char* caller) {
     auto local = static_cast<UErrorCode>(*status);
-    UText* bridged = BuildBridgeUText(guestUText, &local, caller);
+    OwnedUText bridged = BuildBridgeUText(guestUText, &local, caller);
     if (bridged) {
-        ubrk_setUText(static_cast<UBreakIterator*>(bi), bridged, &local);
-        utext_close(bridged);
+        ubrk_setUText(static_cast<UBreakIterator*>(bi), bridged.get(), &local);
     }
     *status = static_cast<std::int32_t>(local);
 }
@@ -308,10 +496,9 @@ void RefreshUText(void* bi, void* guestUText, std::int32_t* status, const char* 
         *status = static_cast<std::int32_t>(local);
         return;
     }
-    UText* bridged = BuildBridgeUText(guestUText, &local, caller);
+    OwnedUText bridged = BuildBridgeUText(guestUText, &local, caller);
     if (bridged) {
-        ubrk_refreshUText(static_cast<UBreakIterator*>(bi), bridged, &local);
-        utext_close(bridged);
+        ubrk_refreshUText(static_cast<UBreakIterator*>(bi), bridged.get(), &local);
     }
     *status = static_cast<std::int32_t>(local);
 }

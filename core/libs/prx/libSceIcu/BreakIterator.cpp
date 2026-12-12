@@ -76,10 +76,85 @@ std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, c
     }
 }
 
+struct BreakIteratorDeleter {
+    void operator()(void* bi) const noexcept {
+        if (bi) Icu::BreakIteratorBackend::Close(bi);
+    }
+};
+
+using OwnedBreakIterator = std::unique_ptr<void, BreakIteratorDeleter>;
+
+struct RBBIDataHeaderLayout {
+    std::uint32_t magic;
+    std::uint8_t formatVersion[4];
+    std::uint32_t length;
+    std::uint32_t catCount;
+    std::uint32_t fTable;
+    std::uint32_t fTableLen;
+    std::uint32_t rTable;
+    std::uint32_t rTableLen;
+    std::uint32_t trie;
+    std::uint32_t trieLen;
+    std::uint32_t ruleSource;
+    std::uint32_t ruleSourceLen;
+    std::uint32_t statusTable;
+    std::uint32_t statusTableLen;
+    std::uint32_t reserved[6];
+};
+
+static_assert(sizeof(RBBIDataHeaderLayout) == 80);
+
+struct RBBIStateTableHeaderLayout {
+    std::uint32_t numStates;
+    std::uint32_t rowLen;
+    std::uint32_t dictCategoriesStart;
+    std::uint32_t lookAheadResultsSize;
+    std::uint32_t flags;
+};
+
+static_assert(sizeof(RBBIStateTableHeaderLayout) == 20);
+
+bool SectionInBounds(std::uint32_t offset, std::uint32_t len, std::uint64_t bound, bool required) {
+    if (len == 0) return !required && static_cast<std::uint64_t>(offset) <= bound;
+    if (offset < sizeof(RBBIDataHeaderLayout)) return false;
+    return static_cast<std::uint64_t>(offset) + static_cast<std::uint64_t>(len) <= bound;
+}
+
+bool StateTableValid(const std::uint8_t* data, std::uint32_t offset, std::uint32_t len, std::uint64_t bound,
+                     bool required) {
+    if (!SectionInBounds(offset, len, bound, required)) return false;
+    if (len == 0) return true;
+    if ((offset % 4u) != 0 || len < sizeof(RBBIStateTableHeaderLayout)) return false;
+    RBBIStateTableHeaderLayout table{};
+    std::memcpy(&table, data + offset, sizeof(table));
+    const std::uint64_t rowsBytes =
+        static_cast<std::uint64_t>(table.numStates) * static_cast<std::uint64_t>(table.rowLen);
+    if (rowsBytes > static_cast<std::uint64_t>(len) - sizeof(RBBIStateTableHeaderLayout)) return false;
+    if (table.lookAheadResultsSize > len) return false;
+    return true;
+}
+
+bool ValidateBinaryRules(const std::uint8_t* data, std::size_t length) {
+    if (!data || length < sizeof(RBBIDataHeaderLayout)) return false;
+    RBBIDataHeaderLayout header{};
+    std::memcpy(&header, data, sizeof(header));
+    if (header.magic != 0xb1a0u || header.formatVersion[0] != 6u) return false;
+    if (header.length < sizeof(RBBIDataHeaderLayout) || header.length > length) return false;
+    const std::uint64_t bound = header.length;
+    if (!StateTableValid(data, header.fTable, header.fTableLen, bound, true)) return false;
+    if (!StateTableValid(data, header.rTable, header.rTableLen, bound, false)) return false;
+    if (!SectionInBounds(header.trie, header.trieLen, bound, true)) return false;
+    if (!SectionInBounds(header.ruleSource, header.ruleSourceLen, bound, true)) return false;
+    if (!SectionInBounds(header.statusTable, header.statusTableLen, bound, false)) return false;
+    if (header.statusTableLen > 0 && (header.statusTable % 4u) != 0) return false;
+    return true;
+}
+
 struct BreakIteratorSlot {
     void* handle = nullptr;
     std::mutex mutex;
     std::shared_ptr<std::u16string> textStorage;
+    std::vector<std::shared_ptr<std::u16string>> retainedTextStorage;
     std::shared_ptr<std::vector<std::uint8_t>> binaryRulesStorage;
 
     explicit BreakIteratorSlot(void* bi) : handle(bi) {}
@@ -124,10 +199,23 @@ std::shared_ptr<BreakIteratorSlot> RequireSlot(const void* bi, const char* calle
 
 namespace Icu::BreakIteratorInternal {
 
+void ResolvedBreakIterator::SetTextStorage(std::shared_ptr<std::u16string> textStorage) const {
+    auto* slot = static_cast<BreakIteratorSlot*>(keepAlive.get());
+    if (!slot) return;
+    slot->textStorage = std::move(textStorage);
+    slot->retainedTextStorage.clear();
+}
+
+void ResolvedBreakIterator::RetainTextStorage(std::shared_ptr<std::u16string> textStorage) const {
+    auto* slot = static_cast<BreakIteratorSlot*>(keepAlive.get());
+    if (!slot || !textStorage) return;
+    slot->retainedTextStorage.push_back(std::move(textStorage));
+}
+
 ResolvedBreakIterator Resolve(const UBreakIterator* bi) {
     auto slot = AcquireSlot(bi);
     if (!slot) return {};
-    return {slot->handle, std::move(slot)};
+    return {slot->handle, &slot->mutex, std::move(slot)};
 }
 
 }
@@ -155,13 +243,19 @@ UBreakIterator* APS5_VABI ubrk_open(std::int32_t type, const char* locale, const
         }
     }
     auto local = incoming;
-    void* handle = Icu::BreakIteratorBackend::Open(type, localePtr, textPtr, hostTextLength, &local);
-    if (local <= 0 && handle) {
-        auto slot = std::make_shared<BreakIteratorSlot>(handle);
+    OwnedBreakIterator owned(Icu::BreakIteratorBackend::Open(type, localePtr, textPtr, hostTextLength, &local));
+    std::shared_ptr<BreakIteratorSlot> slot;
+    if (local > 0) {
+        owned.reset();
+    } else if (owned) {
+        slot = std::make_shared<BreakIteratorSlot>(owned.get());
+        owned.release();
         slot->textStorage = std::move(textStorage);
-        RegisterSlot(handle, std::move(slot));
     }
     WriteStatus(status, incoming, local, __func__);
+    if (!slot) return nullptr;
+    void* handle = slot->handle;
+    RegisterSlot(handle, std::move(slot));
     return static_cast<UBreakIterator*>(handle);
 }
 
@@ -203,20 +297,25 @@ UBreakIterator* APS5_VABI ubrk_openRules_nid_postfix(const char16_t* rules, std:
         parseErrorPtr = &hostParseError;
     }
     auto local = incoming;
-    void* handle = Icu::BreakIteratorBackend::OpenRules(rulesPtr, hostRulesLength, textPtr, hostTextLength,
-                                                        parseErrorPtr, &local);
+    OwnedBreakIterator owned(Icu::BreakIteratorBackend::OpenRules(rulesPtr, hostRulesLength, textPtr, hostTextLength,
+                                                                  parseErrorPtr, &local));
+    std::shared_ptr<BreakIteratorSlot> slot;
+    if (local > 0) {
+        owned.reset();
+    } else if (owned) {
+        slot = std::make_shared<BreakIteratorSlot>(owned.get());
+        owned.release();
+        slot->textStorage = std::move(textStorage);
+    }
     if (parseErr != nullptr) {
         if (!CopyOut(parseErr, &hostParseError, sizeof(hostParseError))) {
-            if (handle) Icu::BreakIteratorBackend::Close(handle);
             GuestFault_nid_no_patch(__func__);
         }
     }
-    if (local <= 0 && handle) {
-        auto slot = std::make_shared<BreakIteratorSlot>(handle);
-        slot->textStorage = std::move(textStorage);
-        RegisterSlot(handle, std::move(slot));
-    }
     WriteStatus(status, incoming, local, __func__);
+    if (!slot) return nullptr;
+    void* handle = slot->handle;
+    RegisterSlot(handle, std::move(slot));
     return static_cast<UBreakIterator*>(handle);
 }
 
@@ -233,6 +332,10 @@ UBreakIterator* APS5_VABI ubrk_openBinaryRules_nid_postfix(const std::uint8_t* b
     if (rulesLength > 0 && !CopyIn(rulesStorage->data(), binaryRules, rulesStorage->size())) {
         GuestFault_nid_no_patch(__func__);
     }
+    if (!ValidateBinaryRules(rulesStorage->empty() ? nullptr : rulesStorage->data(), rulesStorage->size())) {
+        WriteStatus(status, incoming, Icu::InvalidFormat, __func__);
+        return nullptr;
+    }
     std::shared_ptr<std::u16string> textStorage;
     const char16_t* textPtr = nullptr;
     std::int32_t hostTextLength = textLength;
@@ -247,15 +350,21 @@ UBreakIterator* APS5_VABI ubrk_openBinaryRules_nid_postfix(const std::uint8_t* b
         }
     }
     auto local = incoming;
-    void* handle = Icu::BreakIteratorBackend::OpenBinaryRules(
-        rulesStorage->empty() ? nullptr : rulesStorage->data(), rulesLength, textPtr, hostTextLength, &local);
-    if (local <= 0 && handle) {
-        auto slot = std::make_shared<BreakIteratorSlot>(handle);
+    OwnedBreakIterator owned(Icu::BreakIteratorBackend::OpenBinaryRules(
+        rulesStorage->empty() ? nullptr : rulesStorage->data(), rulesLength, textPtr, hostTextLength, &local));
+    std::shared_ptr<BreakIteratorSlot> slot;
+    if (local > 0) {
+        owned.reset();
+    } else if (owned) {
+        slot = std::make_shared<BreakIteratorSlot>(owned.get());
+        owned.release();
         slot->textStorage = std::move(textStorage);
         slot->binaryRulesStorage = std::move(rulesStorage);
-        RegisterSlot(handle, std::move(slot));
     }
     WriteStatus(status, incoming, local, __func__);
+    if (!slot) return nullptr;
+    void* handle = slot->handle;
+    RegisterSlot(handle, std::move(slot));
     return static_cast<UBreakIterator*>(handle);
 }
 
@@ -276,29 +385,37 @@ UBreakIterator* APS5_VABI ubrk_safeClone_nid_postfix(const UBreakIterator* bi, v
         bufferSizePtr = &hostBufferSize;
     }
     auto local = incoming;
-    void* cloned = nullptr;
+    OwnedBreakIterator owned;
     std::shared_ptr<std::u16string> textStorage;
+    std::vector<std::shared_ptr<std::u16string>> retainedTextStorage;
     std::shared_ptr<std::vector<std::uint8_t>> binaryRulesStorage;
     {
         std::lock_guard lock(slot->mutex);
-        cloned = Icu::BreakIteratorBackend::SafeClone(slot->handle, bufferSizePtr, &local);
+        owned.reset(Icu::BreakIteratorBackend::SafeClone(slot->handle, bufferSizePtr, &local));
         textStorage = slot->textStorage;
+        retainedTextStorage = slot->retainedTextStorage;
         binaryRulesStorage = slot->binaryRulesStorage;
+    }
+    std::shared_ptr<BreakIteratorSlot> clonedSlot;
+    if (local > 0) {
+        owned.reset();
+    } else if (owned) {
+        clonedSlot = std::make_shared<BreakIteratorSlot>(owned.get());
+        owned.release();
+        clonedSlot->textStorage = std::move(textStorage);
+        clonedSlot->retainedTextStorage = std::move(retainedTextStorage);
+        clonedSlot->binaryRulesStorage = std::move(binaryRulesStorage);
     }
     if (pBufferSize != nullptr) {
         if (!CopyOut(pBufferSize, &hostBufferSize, sizeof(hostBufferSize))) {
-            if (cloned) Icu::BreakIteratorBackend::Close(cloned);
             GuestFault_nid_no_patch(__func__);
         }
     }
-    if (local <= 0 && cloned) {
-        auto clonedSlot = std::make_shared<BreakIteratorSlot>(cloned);
-        clonedSlot->textStorage = std::move(textStorage);
-        clonedSlot->binaryRulesStorage = std::move(binaryRulesStorage);
-        RegisterSlot(cloned, std::move(clonedSlot));
-    }
     WriteStatus(status, incoming, local, __func__);
-    return static_cast<UBreakIterator*>(cloned);
+    if (!clonedSlot) return nullptr;
+    void* handle = clonedSlot->handle;
+    RegisterSlot(handle, std::move(clonedSlot));
+    return static_cast<UBreakIterator*>(handle);
 }
 
 void APS5_VABI ubrk_close(UBreakIterator* bi) {
@@ -328,7 +445,10 @@ void APS5_VABI ubrk_setText(UBreakIterator* bi, const char16_t* text, std::int32
     {
         std::lock_guard lock(slot->mutex);
         Icu::BreakIteratorBackend::SetText(slot->handle, textPtr, hostTextLength, &local);
-        if (local <= 0) slot->textStorage = std::move(textStorage);
+        if (local <= 0) {
+            slot->textStorage = std::move(textStorage);
+            slot->retainedTextStorage.clear();
+        }
     }
     WriteStatus(status, incoming, local, __func__);
 }
@@ -342,7 +462,10 @@ void APS5_VABI ubrk_setUText(UBreakIterator* bi, UText* text, std::int32_t* stat
     {
         std::lock_guard lock(slot->mutex);
         Icu::BreakIteratorBackend::SetUText(slot->handle, text, &local, __func__);
-        if (local <= 0) slot->textStorage.reset();
+        if (local <= 0) {
+            slot->textStorage.reset();
+            slot->retainedTextStorage.clear();
+        }
     }
     WriteStatus(status, incoming, local, __func__);
 }

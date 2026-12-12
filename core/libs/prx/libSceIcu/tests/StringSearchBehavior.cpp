@@ -245,6 +245,37 @@ void TestWithBreakIterator() {
     Require(usearch_next_nid_postfix(search, &status) == 7 && status == 0, "break iterator skips catnip, matches cat at 7");
     Require(usearch_next_nid_postfix(search, &status) == Done && status == 0, "done after word match");
 
+    status = 0;
+    UBreakIterator* clonedBi = ubrk_safeClone_nid_postfix(bi, nullptr, nullptr, &status);
+    Require(status == 0 && clonedBi != nullptr, "safeClone bound break iterator");
+
+    status = 0;
+    usearch_setText_nid_postfix(search, u"dog cat dog", -1, &status);
+    Require(status == 0, "usearch_setText updates bound break iterator text");
+
+    Require(ubrk_first(clonedBi) == 0, "clonedBi first on original text");
+    Require(ubrk_next(clonedBi) == 6, "clonedBi sees catnip length 6 from original text");
+    Require(ubrk_next(clonedBi) == 7, "clonedBi sees space at 7");
+    Require(ubrk_next(clonedBi) == 10, "clonedBi sees cat end at 10");
+
+    status = 0;
+    Require(usearch_next_nid_postfix(search, &status) == 4 && status == 0, "search finds cat at 4 in updated text");
+
+    status = 0;
+    usearch_setPattern_nid_postfix(search, u"", 0, &status);
+    Require(status == IllegalArgument, "empty setPattern sets IllegalArgument");
+    status = 0;
+    usearch_reset_nid_postfix(search);
+    Require(usearch_next_nid_postfix(search, &status) == 4 && status == 0, "search remains usable after setPattern error");
+
+    status = 0;
+    usearch_setText_nid_postfix(search, u"bad", -2, &status);
+    Require(status == IllegalArgument, "negative setText sets IllegalArgument");
+    status = 0;
+    usearch_reset_nid_postfix(search);
+    Require(usearch_next_nid_postfix(search, &status) == 4 && status == 0, "search remains usable after setText error");
+
+    ubrk_close(clonedBi);
     ubrk_close(bi);
 }
 
