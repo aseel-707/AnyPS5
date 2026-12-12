@@ -195,7 +195,7 @@ static void LargeReads(char* region, int file, const std::string&) {
     Require(sceKernelClose(file) == 0);
 }
 
-static void LargeWrites(char* region, int file, const std::string&) {
+static void LargeWritev(char* region, int file, const std::string&) {
     char marks[32] = {};
     KernelIovec pieces[5] = {{region, Gib - 8}, {marks, 16}, {region, Gib - 16}, {marks + 16, 16}, {region, Span - 2 * Gib - 8}};
     std::memcpy(marks, "0123456789ABCDEFghijklmnopqrstuv", sizeof(marks));
@@ -206,7 +206,12 @@ static void LargeWrites(char* region, int file, const std::string&) {
     std::memset(marks, 0, sizeof(marks));
     Require(sceKernelPread(file, marks, 16, Gib - 8) == 16 && sceKernelPread(file, marks + 16, 16, 2 * Gib - 8) == 16);
     Require(std::memcmp(marks, "0123456789ABCDEFghijklmnopqrstuv", sizeof(marks)) == 0);
+    Require(sceKernelFtruncate(file, 0) == 0);
+    Require(sceKernelClose(file) == 0);
+}
 
+static void LargeWrite(char* region, int file, const std::string&) {
+    char marks[32] = {};
     std::memcpy(region + Gib - 8, "write-whole-span", 16);
     Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
     Require(sceKernelWrite(file, region, Span) == static_cast<std::int64_t>(Span));
@@ -214,15 +219,21 @@ static void LargeWrites(char* region, int file, const std::string&) {
     std::memset(marks, 0, sizeof(marks));
     Require(sceKernelPread(file, marks, 16, Gib - 8) == 16 && sceKernelPread(file, marks + 16, 16, 2 * Gib - 8) == 16);
     Require(std::memcmp(marks, "write-whole-spanwrite-whole-span", sizeof(marks)) == 0);
+    Require(sceKernelRead(file, region, Span) == 0);
+    Require(sceKernelFtruncate(file, 0) == 0);
+    Require(sceKernelClose(file) == 0);
+}
+
+static void LargePwrite(char* region, int file, const std::string&) {
+    char marks[32] = {};
     std::memcpy(region + Gib - 16, "pwrite-span-at-8", 16);
+    Require(sceKernelLseek(file, static_cast<std::int64_t>(Span), SEEK_SET) == static_cast<std::int64_t>(Span));
     Require(sceKernelPwrite(file, region, Span, 8) == static_cast<std::int64_t>(Span));
     Require(sceKernelLseek(file, 0, SEEK_CUR) == static_cast<std::int64_t>(Span));
     Require(sceKernelLseek(file, 0, SEEK_END) == static_cast<std::int64_t>(Span + 8));
     std::memset(marks, 0, sizeof(marks));
     Require(sceKernelPread(file, marks, 16, Gib - 8) == 16 && sceKernelPread(file, marks + 16, 16, 2 * Gib - 8) == 16);
     Require(std::memcmp(marks, "pwrite-span-at-8pwrite-span-at-8", sizeof(marks)) == 0);
-
-    Require(sceKernelRead(file, region, Span) == 0);
     Require(sceKernelPread(file, region, Span, static_cast<std::int64_t>(Span + 8)) == 0);
     Require(sceKernelFtruncate(file, 0) == 0);
     Require(sceKernelClose(file) == 0);
@@ -274,8 +285,8 @@ static void LargeWide(char* region, int file, const std::string&) {
 
 using LargePart = void (*)(char*, int, const std::string&);
 
-static constexpr std::array<std::pair<const char*, LargePart>, 4> LargeParts{{
-    {"reads", LargeReads}, {"writes", LargeWrites}, {"limits", LargeLimits}, {"wide", LargeWide}}};
+static constexpr std::array<std::pair<const char*, LargePart>, 6> LargeParts{{
+    {"reads", LargeReads}, {"writev", LargeWritev}, {"write", LargeWrite}, {"pwrite", LargePwrite}, {"limits", LargeLimits}, {"wide", LargeWide}}};
 
 static void LargeTransfers(const std::filesystem::path& root, LargePart part) {
 #ifdef _WIN32
