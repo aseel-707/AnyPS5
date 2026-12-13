@@ -2,7 +2,7 @@
 
 ## change [sceLoginMgrServerInitialize and sceLoginMgrServerIsRequestedCdlgClose]
 
-- [sceLoginMgrServerInitialize and sceLoginMgrServerIsRequestedCdlgClose](../../../core/libs/prx/libSceLoginMgrServer/Export.cpp) (libSceLoginMgrServer) - `sceLoginMgrServerInitialize` tracks mutex-protected lifecycle state (`0x813E0002` on double-init) paired with `sceLoginMgrServerTerminate` (`0x813E0001` when uninitialized), and `sceLoginMgrServerIsRequestedCdlgClose(bool*)` writes the close-request flag via `GuestCopyOut` (`0x813E0003` on null or unwritable pointer) without requiring initialization. The parameterless `sceLoginMgrServerInitialize` prototype is unverified and is not a confirmed ABI claim until its signature is established; the `bool*` ABI and `0x813E0002`/`0x813E0003` codes have also not been measured on a console. Closes when: measured on a PS5
+- [sceLoginMgrServerInitialize and sceLoginMgrServerIsRequestedCdlgClose](../../../core/libs/prx/libSceLoginMgrServer/Export.cpp) (libSceLoginMgrServer) - `sceLoginMgrServerInitialize` tracks mutex-protected lifecycle state (`0x813E0002` on double-init) paired with `sceLoginMgrServerTerminate` (`0x813E0001` when uninitialized), and `sceLoginMgrServerIsRequestedCdlgClose(bool*)` validates guest ownership and writes the close-request flag via `GuestCopyOut` (`0x813E0003` on null, non-guest, or unwritable pointer) without requiring initialization. The parameterless `sceLoginMgrServerInitialize` prototype is unverified and is not a confirmed ABI claim until its signature is established; the `bool*` ABI and `0x813E0002`/`0x813E0003` codes have also not been measured on a console. Closes when: measured on a PS5
 
 ## change [The answers before initialization]
 

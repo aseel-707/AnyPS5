@@ -1,21 +1,16 @@
 #include "prx/libSceLoginMgrServer/libSceLoginMgrServer.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
-
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -27,40 +22,32 @@ constexpr int kErrNotInitialized = static_cast<int>(0x813E0001u);
 constexpr int kErrAlreadyInitialized = static_cast<int>(0x813E0002u);
 constexpr int kErrInvalidArgument = static_cast<int>(0x813E0003u);
 
-class ReadOnlyPage {
+constexpr std::size_t kGuestBlockBytes = 65536u;
+constexpr std::uint32_t kProtectionReadOnly = 0x02u;
+constexpr std::uint32_t kProtectionReadWrite = 0x04u;
+
+class GuestBoolPage {
 public:
-    ReadOnlyPage() {
-#ifdef _WIN32
-        SYSTEM_INFO info{};
-        GetSystemInfo(&info);
-        size_ = static_cast<std::size_t>(info.dwPageSize);
-        ptr_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    explicit GuestBoolPage(bool readOnly) {
+        Require(GuestArena::GuestArenaAvailable_nid_postfix());
+        ptr_ = GuestArena::GuestArenaAllocate_nid_postfix(kGuestBlockBytes, kGuestBlockBytes);
         Require(ptr_ != nullptr);
+        GuestArena::GuestArenaCommit_nid_postfix(ptr_, kGuestBlockBytes, kProtectionReadWrite, kGuestBlockBytes);
         *static_cast<bool*>(ptr_) = true;
-        DWORD oldProtect = 0;
-        Require(VirtualProtect(ptr_, size_, PAGE_READONLY, &oldProtect) != 0);
-#else
-        const long pageSize = sysconf(_SC_PAGESIZE);
-        Require(pageSize > 0);
-        size_ = static_cast<std::size_t>(pageSize);
-        ptr_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        Require(ptr_ != MAP_FAILED);
-        *static_cast<bool*>(ptr_) = true;
-        Require(mprotect(ptr_, size_, PROT_READ) == 0);
-#endif
+        if (readOnly) {
+            GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(ptr_), kGuestBlockBytes, kProtectionReadOnly);
+        }
     }
 
-    ~ReadOnlyPage() {
-#ifdef _WIN32
+    ~GuestBoolPage() {
         if (ptr_ != nullptr) {
-            VirtualFree(ptr_, 0, MEM_RELEASE);
+            GuestArena::GuestArenaReset_nid_postfix(ptr_, kGuestBlockBytes);
+            GuestArena::GuestArenaRelease_nid_postfix(ptr_, kGuestBlockBytes);
         }
-#else
-        if (ptr_ != nullptr && ptr_ != MAP_FAILED) {
-            munmap(ptr_, size_);
-        }
-#endif
     }
+
+    GuestBoolPage(const GuestBoolPage&) = delete;
+    GuestBoolPage& operator=(const GuestBoolPage&) = delete;
 
     bool* Pointer() const {
         return static_cast<bool*>(ptr_);
@@ -68,10 +55,9 @@ public:
 
 private:
     void* ptr_ = nullptr;
-    std::size_t size_ = 0;
 };
 
-void CheckIsRequestedCdlgClose(const ReadOnlyPage& readOnlyPage) {
+void CheckIsRequestedCdlgClose(const GuestBoolPage& writablePage, const GuestBoolPage& readOnlyPage) {
     bool* unmappedLow = reinterpret_cast<bool*>(static_cast<std::uintptr_t>(0x10));
     bool* unmappedHigh = reinterpret_cast<bool*>(~std::uintptr_t{0});
 
@@ -87,16 +73,28 @@ void CheckIsRequestedCdlgClose(const ReadOnlyPage& readOnlyPage) {
     Require(sceLoginMgrServerIsRequestedCdlgClose(unmappedHigh) == kErrInvalidArgument);
     Require(errno == EAGAIN);
 
+    bool hostStackValue = true;
+    errno = EAGAIN;
+    Require(sceLoginMgrServerIsRequestedCdlgClose(&hostStackValue) == kErrInvalidArgument);
+    Require(errno == EAGAIN);
+    Require(hostStackValue == true);
+
+    auto hostHeapValue = std::make_unique<bool>(true);
+    errno = EAGAIN;
+    Require(sceLoginMgrServerIsRequestedCdlgClose(hostHeapValue.get()) == kErrInvalidArgument);
+    Require(errno == EAGAIN);
+    Require(*hostHeapValue == true);
+
     errno = EAGAIN;
     Require(sceLoginMgrServerIsRequestedCdlgClose(readOnlyPage.Pointer()) == kErrInvalidArgument);
     Require(errno == EAGAIN);
     Require(*readOnlyPage.Pointer() == true);
 
-    bool requested = true;
+    *writablePage.Pointer() = true;
     errno = EAGAIN;
-    Require(sceLoginMgrServerIsRequestedCdlgClose(&requested) == 0);
+    Require(sceLoginMgrServerIsRequestedCdlgClose(writablePage.Pointer()) == 0);
     Require(errno == EAGAIN);
-    Require(requested == false);
+    Require(*writablePage.Pointer() == false);
 }
 
 void CheckUninitializedExports() {
@@ -191,13 +189,17 @@ void CheckInitializedDeferredExports() {
     RequireNotImplemented(libSceLoginMgrServerUnknown_uD_minus_Sde_plus_R4D8_nid_no_patch, "libSceLoginMgrServerUnknown_uD_minus_Sde_plus_R4D8_nid_no_patch");
 }
 
-void CheckConcurrentAccess() {
+void CheckConcurrentAccess(const GuestBoolPage& writablePage) {
     std::atomic<bool> stop{false};
     std::thread reader([&] {
+        bool* const requested = writablePage.Pointer();
+        bool hostValue = true;
         while (!stop.load()) {
-            bool requested = true;
-            Require(sceLoginMgrServerIsRequestedCdlgClose(&requested) == 0);
-            Require(requested == false);
+            *requested = true;
+            Require(sceLoginMgrServerIsRequestedCdlgClose(requested) == 0);
+            Require(*requested == false);
+            Require(sceLoginMgrServerIsRequestedCdlgClose(&hostValue) == kErrInvalidArgument);
+            Require(hostValue == true);
         }
     });
     for (int i = 0; i < 1000; ++i) {
@@ -213,19 +215,20 @@ void CheckConcurrentAccess() {
 } // namespace
 
 int main() {
-    ReadOnlyPage readOnlyPage;
+    GuestBoolPage writablePage(false);
+    GuestBoolPage readOnlyPage(true);
 
     CheckUninitializedExports();
-    CheckIsRequestedCdlgClose(readOnlyPage);
+    CheckIsRequestedCdlgClose(writablePage, readOnlyPage);
 
     Require(sceLoginMgrServerInitialize() == 0);
     Require(sceLoginMgrServerInitialize() == kErrAlreadyInitialized);
-    CheckIsRequestedCdlgClose(readOnlyPage);
+    CheckIsRequestedCdlgClose(writablePage, readOnlyPage);
     CheckInitializedDeferredExports();
 
     Require(sceLoginMgrServerTerminate() == 0);
     Require(sceLoginMgrServerTerminate() == kErrNotInitialized);
-    CheckIsRequestedCdlgClose(readOnlyPage);
+    CheckIsRequestedCdlgClose(writablePage, readOnlyPage);
     CheckUninitializedExports();
 
     Require(sceLoginMgrServerInitialize() == 0);
@@ -233,6 +236,6 @@ int main() {
     Require(sceLoginMgrServerTerminate() == 0);
     CheckUninitializedExports();
 
-    CheckConcurrentAccess();
+    CheckConcurrentAccess(writablePage);
     return 0;
 }

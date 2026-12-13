@@ -4,9 +4,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
+#include <limits>
 #include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -21,6 +23,34 @@ bool g_cdlgCloseRequested = false;
 bool IsInitialized() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_initCount != 0;
+}
+
+bool IsGuestOwned(const void* pointer, std::size_t bytes) {
+    if (pointer == nullptr || bytes == 0) {
+        return false;
+    }
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) {
+        return false;
+    }
+    if (!GuestArena::GuestArenaContains_nid_postfix(pointer, bytes)) {
+        return false;
+    }
+#ifdef _WIN32
+    return !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(address, bytes);
+#else
+    return !GuestArena::GuestArenaOverlapsHostRegion_nid_no_patch(address, bytes);
+#endif
+}
+
+bool CopyOutGuest(void* destination, const void* source, std::size_t bytes) {
+    if (!IsGuestOwned(destination, bytes)) {
+        return false;
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
 }
 
 } // namespace
@@ -136,7 +166,7 @@ int APS5_VABI sceLoginMgrServerInitializeSharePlayAllowPadOperation() {
 }
 
 int APS5_VABI sceLoginMgrServerIsRequestedCdlgClose(bool* isRequested) {
-    if (isRequested == nullptr) {
+    if (!IsGuestOwned(isRequested, sizeof(*isRequested))) {
         return SCE_LOGIN_MGR_SERVER_ERROR_INVALID_ARGUMENT;
     }
     bool requested = false;
@@ -144,10 +174,7 @@ int APS5_VABI sceLoginMgrServerIsRequestedCdlgClose(bool* isRequested) {
         std::lock_guard<std::mutex> lock(g_mutex);
         requested = g_cdlgCloseRequested;
     }
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(isRequested, &requested, sizeof(requested));
-    errno = savedErrno;
-    if (!copied) {
+    if (!CopyOutGuest(isRequested, &requested, sizeof(requested))) {
         return SCE_LOGIN_MGR_SERVER_ERROR_INVALID_ARGUMENT;
     }
     return 0;
