@@ -10,6 +10,6 @@ int APS5_VABI scePadTrackerGetWorkingMemorySize(std::uint32_t* first, std::uint3
 int APS5_VABI scePadTrackerInit(void* firstMemory, void* secondMemory, std::int32_t first, std::int32_t second);
 int APS5_VABI scePadTrackerReadState(std::int32_t handle, void* state);
 int APS5_VABI scePadTrackerTerm(void);
-int APS5_VABI scePadTrackerUpdate();
+int APS5_VABI scePadTrackerUpdate(const void* data);
 
 }
