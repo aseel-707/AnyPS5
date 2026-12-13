@@ -4,6 +4,7 @@
 #include "ProcessParametersFixture.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 
 #include <array>
@@ -17,7 +18,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -206,6 +209,7 @@ void CheckMemoryExports() {
         Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), dmemSize) == 0, "unmap after direct race failed");
         Require(sceKernelReleaseDirectMemory(racePhys, dmemSize) == 0, "release racePhys failed");
 
+        constexpr int GuestProtRead = 0x1;
         void* sysTarget = nullptr;
         Require(sceKernelMapFlexibleMemoryInternal(&sysTarget, PageSize, GuestProtReadWrite, 0) == 0 && sysTarget != nullptr,
                 "initial flexible map for system-flexible race failed");
@@ -222,7 +226,7 @@ void CheckMemoryExports() {
             while (!startSysFlag.load(std::memory_order_acquire)) {}
             for (int i = 0; i < Iterations; ++i) {
                 void* fixed = sysTarget;
-                Require(sceKernelMapNamedSystemFlexibleMemory2(&fixed, PageSize, GuestProtReadWrite, GuestMapFixed, "race_sys") == 0 && fixed == sysTarget,
+                Require(sceKernelMapNamedSystemFlexibleMemory2(&fixed, PageSize, GuestProtRead, GuestMapFixed, "race_sys") == 0 && fixed == sysTarget,
                         "concurrent fixed system-flexible map failed");
             }
         });
@@ -230,20 +234,107 @@ void CheckMemoryExports() {
         flexThread2.join();
         sysFlexThread.join();
 
+        VirtualQueryInfo sysFinalInfo{};
+        Require(sceKernelVirtualQueryAll(sysTarget, 0, &sysFinalInfo, sizeof(sysFinalInfo)) == 0,
+                "sceKernelVirtualQueryAll after sys race failed");
         std::size_t availAfterSys = 0;
         std::uint64_t residentAfterSys = 0;
         std::uint64_t mappedAfterSys = 0;
         Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0, "sceKernelAvailableFlexibleMemorySize after sys race failed");
         Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0,
                 "sceKernelGetResidentFmemCount2 after sys race failed");
-        Require((availAfterSys == availBefore && mappedAfterSys == mappedBefore) ||
-                    (availAfterSys == availBefore - PageSize && mappedAfterSys == mappedBefore + 1),
-                "concurrent system-flexible replacement corrupted flexible accounting");
+        if (sysFinalInfo.protection == GuestProtRead) {
+            Require(availAfterSys == availBefore && mappedAfterSys == mappedBefore,
+                    "system-flexible replacement left inconsistent flexible accounting");
+        } else {
+            Require(sysFinalInfo.protection == GuestProtReadWrite,
+                    "unexpected final protection after system-flexible race");
+            Require(availAfterSys == availBefore - PageSize && mappedAfterSys == mappedBefore + 1,
+                    "concurrent system-flexible replacement dropped flexible accounting charge");
+        }
         Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(sysTarget), PageSize) == 0, "unmap after sys race failed");
         Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
                 "flexible accounting did not return to baseline after unmap");
         Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
                 "resident fmem count did not return to baseline after unmap");
+
+        std::int64_t failPhys = -1;
+        Require(sceKernelAllocateDirectMemory2(0, totalDmem, dmemSize * 2, dmemSize, 0, &failPhys) == 0,
+                "sceKernelAllocateDirectMemory2 for placement failure test failed");
+        void* preserved = nullptr;
+        Require(sceKernelMapFlexibleMemoryInternal(&preserved, dmemSize, GuestProtReadWrite, 0) == 0 && preserved != nullptr,
+                "initial flexible map for placement failure test failed");
+        std::memset(preserved, 0x5a, dmemSize);
+        std::size_t availPreserved = 0;
+        std::uint64_t residentPreserved = 0;
+        std::uint64_t mappedPreserved = 0;
+        Require(sceKernelAvailableFlexibleMemorySize(&availPreserved) == 0 && availPreserved == availBefore - dmemSize,
+                "flexible availability before failed fixed replacement mismatch");
+        Require(sceKernelGetResidentFmemCount2(0, &residentPreserved, &mappedPreserved) == 0 &&
+                    mappedPreserved == mappedBefore + dmemSize / PageSize,
+                "resident fmem count before failed fixed replacement mismatch");
+
+        bool threwInvalidFlagDirect = false;
+        try {
+            void* fixed = preserved;
+            sceKernelInternalMapNamedDirectMemory(&fixed, dmemSize * 2, GuestProtReadWrite, GuestMapFixed | 0x400, failPhys, dmemSize, "fail_flag_dmem");
+        } catch (const std::invalid_argument&) {
+            threwInvalidFlagDirect = true;
+        }
+        Require(threwInvalidFlagDirect, "direct fixed map with unsupported flag did not throw invalid_argument");
+        Require(static_cast<unsigned char*>(preserved)[0] == 0x5a, "direct fixed map invalid flag destroyed overlapping flexible mapping");
+
+        bool threwUnalignedSysFlex = false;
+        try {
+            void* fixed = static_cast<unsigned char*>(preserved) + 0x100;
+            sceKernelMapNamedSystemFlexibleMemory2(&fixed, dmemSize * 2, GuestProtReadWrite, GuestMapFixed, "fail_align_sys");
+        } catch (const std::invalid_argument&) {
+            threwUnalignedSysFlex = true;
+        }
+        Require(threwUnalignedSysFlex, "system-flexible fixed map with unaligned address did not throw invalid_argument");
+        Require(static_cast<unsigned char*>(preserved)[0] == 0x5a, "system-flexible fixed map unaligned address destroyed overlapping flexible mapping");
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availPreserved,
+                "failed pre-unmap validation changed flexible availability");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedPreserved,
+                "failed pre-unmap validation changed resident fmem count");
+
+        static std::atomic<bool> failNextOverlap{false};
+        const auto failOnce = []() -> bool { return failNextOverlap.exchange(false, std::memory_order_acq_rel); };
+        DirectMemoryFailAfterOverlapUnmapForTest(failOnce);
+        failNextOverlap.store(true, std::memory_order_release);
+        bool threwPostUnmapDirect = false;
+        try {
+            void* fixed = preserved;
+            sceKernelInternalMapNamedDirectMemory(&fixed, dmemSize * 2, GuestProtReadWrite, GuestMapFixed, failPhys, dmemSize, "fail_post_dmem");
+        } catch (const std::system_error&) {
+            threwPostUnmapDirect = true;
+        }
+        DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
+        Require(threwPostUnmapDirect, "injected post-unmap direct placement failure did not throw system_error");
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                "post-unmap direct placement failure left removed flexible range charged");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
+                "post-unmap direct placement failure left removed flexible range in resident count");
+
+        void* preservedSys = nullptr;
+        Require(sceKernelMapFlexibleMemoryInternal(&preservedSys, PageSize, GuestProtReadWrite, 0) == 0 && preservedSys != nullptr,
+                "initial flexible map for post-unmap system-flexible failure test failed");
+        DirectMemoryFailAfterOverlapUnmapForTest(failOnce);
+        failNextOverlap.store(true, std::memory_order_release);
+        bool threwPostUnmapSysFlex = false;
+        try {
+            void* fixed = preservedSys;
+            sceKernelMapNamedSystemFlexibleMemory2(&fixed, PageSize * 2, GuestProtReadWrite, GuestMapFixed, "fail_post_sys");
+        } catch (const std::system_error&) {
+            threwPostUnmapSysFlex = true;
+        }
+        DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
+        Require(threwPostUnmapSysFlex, "injected post-unmap system-flexible placement failure did not throw system_error");
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                "post-unmap system-flexible placement failure left removed flexible range charged");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
+                "post-unmap system-flexible placement failure left removed flexible range in resident count");
+        Require(sceKernelReleaseDirectMemory(failPhys, dmemSize * 2) == 0, "release failPhys failed");
     }
 
     int cpuTotal = 0;

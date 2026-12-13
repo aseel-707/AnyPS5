@@ -1456,6 +1456,9 @@ void* MapAligned(void* addr, size_t len, int prot, int flags, size_t alignment, 
     return mapped;
 }
 
+thread_local void (*t_overlapUnmapObserver)(std::uintptr_t, size_t) = nullptr;
+std::atomic<bool (*)()> g_failAfterOverlapUnmap{nullptr};
+
 void ValidateOutput(void** addr) {
     if (!addr) {
         // return SCE_KERNEL_ERROR_EINVAL;
@@ -1463,6 +1466,15 @@ void ValidateOutput(void** addr) {
     }
 }
 
+}
+
+ScopedOverlapUnmapObserver::ScopedOverlapUnmapObserver(void (*callback)(std::uintptr_t, size_t)) noexcept
+    : previous(t_overlapUnmapObserver) {
+    t_overlapUnmapObserver = callback;
+}
+
+ScopedOverlapUnmapObserver::~ScopedOverlapUnmapObserver() noexcept {
+    t_overlapUnmapObserver = previous;
 }
 
 bool Reserved(const void* addr, size_t len) {
@@ -1479,22 +1491,63 @@ bool Reserved(const void* addr, size_t len) {
     return false;
 }
 
+static bool RegisteredPiecesReleasable(const GuestAllocations::Mutation& mutation, const void* addr, size_t len) {
+    bool releasable = true;
+    mutation.ForRegistered(addr, len, [&](const void* piece, std::size_t bytes) { releasable = releasable && mutation.Covers(piece, bytes); });
+    return releasable;
+}
+
 void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len) {
     RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(addr), len);
     mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
-        std::lock_guard lock(g_directLock);
-        EraseMappings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
+        {
+            std::lock_guard lock(g_directLock);
+            EraseMappings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
-        Unmap(pieceAddress, pieceBytes);
+            Unmap(pieceAddress, pieceBytes);
 #else
-        if (KernelArena::Get().Contains(pieceAddress, pieceBytes)) munmap(pieceAddress, pieceBytes);
-        else if (last) munmap_release(const_cast<void*>(allocation));
-        else munmap(pieceAddress, pieceBytes);
+            if (KernelArena::Get().Contains(pieceAddress, pieceBytes)) munmap(pieceAddress, pieceBytes);
+            else if (last) munmap_release(const_cast<void*>(allocation));
+            else munmap(pieceAddress, pieceBytes);
 #endif
+        }
+        if (t_overlapUnmapObserver != nullptr) {
+            t_overlapUnmapObserver(reinterpret_cast<std::uintptr_t>(piece), pieceBytes);
+        }
     });
     EraseReservations(addr, len);
     RecordProtection(addr, len, -1);
+}
+
+void ValidateFixedPlacement(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, size_t alignment) {
+    constexpr int GuestMapNoOverwrite = 0x80;
+    constexpr int GuestMapNoCoalesce = 0x400000;
+    constexpr int SupportedFlags = GuestMapFixedFlag | GuestMapNoOverwrite | GuestMapNoCoalesce;
+    ValidateLength(len);
+    ValidateAlignment(alignment);
+    LinuxProtFromSce(prot);
+    if ((flags & ~SupportedFlags) != 0) {
+        char message[64];
+        std::snprintf(message, sizeof(message), "Unsupported memory mapping flags 0x%x", flags);
+        throw std::invalid_argument(message);
+    }
+    if ((flags & GuestMapFixedFlag) == 0) return;
+    ValidateRange(addr, len, PS5_PAGE_SIZE);
+#ifdef _WIN32
+    GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
+#endif
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+    if (ArenaAvailable() && !GuestArena::GuestArenaFixedTarget_nid_no_patch(addr, len))
+        throw std::invalid_argument("fixed mapping is outside the guest address space arena");
+#endif
+    if ((flags & GuestMapNoOverwrite) == 0) {
+        if (!RegisteredPiecesReleasable(mutation, addr, len)) mutation.RequireAvailable(addr, len);
+        RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(addr), len);
+        mutation.RequireUnpinned(addr, len);
+    } else {
+        mutation.RequireAvailable(addr, len);
+    }
 }
 
 void ReplaceFixedOverlap(GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags) {
@@ -1502,6 +1555,9 @@ void ReplaceFixedOverlap(GuestAllocations::Mutation& mutation, void* addr, size_
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0) return;
     if ((flags & GuestMapNoOverwrite) == 0 && mutation.Overlaps(addr, len)) UnmapRegistered(mutation, addr, len);
     mutation.RequireAvailable(addr, len);
+    if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
+        throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure after overlap unmap");
+    }
 }
 
 void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int prot) {
@@ -1573,8 +1629,9 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
         return 0;
     }
     if (FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
-    ReplaceFixedOverlap(mutation, placed, len, flags);
+    ValidateFixedPlacement(mutation, placed, len, prot, flags, alignment);
     RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len);
+    ReplaceFixedOverlap(mutation, placed, len, flags);
     std::lock_guard lock(g_directLock);
     void* mapped = MapAligned(placed, len, PROT_NONE, flags, alignment);
     try {
@@ -1606,6 +1663,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
         return 0;
     }
     if (FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    ValidateFixedPlacement(mutation, placed, len, prot, flags, alignment);
     ReplaceFixedOverlap(mutation, placed, len, flags);
 #ifdef _WIN32
     void* mapped = MapAligned(placed, len, zero ? PROT_NONE : LinuxProtFromSce(prot), flags, alignment);
@@ -1724,6 +1782,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     void* placed = *addr;
     flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
     if (FixedNoOverwriteConflict(mutation, placed, len, flags) || FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    ValidateFixedPlacement(mutation, placed, len, prot, flags, alignment);
     ReplaceFixedOverlap(mutation, placed, len, flags);
     void* mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
     GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapped, len);
@@ -1801,6 +1860,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
             closeSection();
             return SCE_KERNEL_ERROR_ENOMEM;
         }
+        ValidateFixedPlacement(mutation, placed, len, prot, flags, alignment);
         ReplaceFixedOverlap(mutation, placed, len, flags);
         mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
         if (filePages != 0) GuestArena::GuestArenaMapFile_nid_postfix(mapped, filePages, section, offset, WinProtFromPosix(LinuxProtFromSce(prot)), viewProtection, static_cast<std::size_t>(std::min<std::uint64_t>(filePages, fileEnd - offset)));
@@ -2057,12 +2117,6 @@ int DoMunmap(void* addr, size_t len) {
     if (!mutation.Overlaps(addr, len)) return 0;
     UnmapRegistered(mutation, addr, len);
     return 0;
-}
-
-static bool RegisteredPiecesReleasable(const GuestAllocations::Mutation& mutation, const void* addr, size_t len) {
-    bool releasable = true;
-    mutation.ForRegistered(addr, len, [&](const void* piece, std::size_t bytes) { releasable = releasable && mutation.Covers(piece, bytes); });
-    return releasable;
 }
 
 static bool ArenaUsedOutsideRegistered(const GuestAllocations::Mutation& mutation, const void* addr, size_t len) {
@@ -2403,6 +2457,10 @@ void UnmapDirectMemoryRange(int64_t start, size_t len) {
 
 void DirectMemoryPauseBeforeRetypeForTest(void (*pause)()) {
     g_retypePause.store(pause, std::memory_order_release);
+}
+
+void DirectMemoryFailAfterOverlapUnmapForTest(bool (*fail)()) {
+    g_failAfterOverlapUnmap.store(fail, std::memory_order_release);
 }
 
 bool DirectMemoryReleaseClaimed(std::uint64_t first, std::uint64_t last, std::uint64_t* claimEnd) {

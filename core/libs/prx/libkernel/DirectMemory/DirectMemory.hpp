@@ -53,6 +53,7 @@ void DirectMemoryRetype(int64_t start, size_t len, int memoryType);
 std::unique_lock<std::mutex> DirectMemoryPoolLock();
 void DirectMemoryRetypeLocked(const std::unique_lock<std::mutex>& pool, int64_t start, size_t len, int memoryType);
 void DirectMemoryPauseBeforeRetypeForTest(void (*pause)());
+void DirectMemoryFailAfterOverlapUnmapForTest(bool (*fail)());
 int DirectMemoryLargestFree(int64_t searchStart, int64_t searchEnd, size_t alignment, int64_t* startOut, size_t* sizeOut);
 size_t DirectMemoryFreeRun(uint64_t offset, uint64_t limit);
 void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int prot);
@@ -63,8 +64,28 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment = P
 int DoMapFlexibleAnon(void** addr, size_t len, int prot, int flags);
 int DoMapZero(void** addr, size_t len, int prot, int flags);
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment);
-std::unique_lock<std::mutex> FlexibleAccountingLock();
-void ReleaseFlexibleMappingRangeLocked(const std::unique_lock<std::mutex>& lock, std::uintptr_t address, size_t len);
+class ScopedOverlapUnmapObserver {
+public:
+    explicit ScopedOverlapUnmapObserver(void (*callback)(std::uintptr_t, size_t)) noexcept;
+    ~ScopedOverlapUnmapObserver() noexcept;
+    ScopedOverlapUnmapObserver(const ScopedOverlapUnmapObserver&) = delete;
+    ScopedOverlapUnmapObserver& operator=(const ScopedOverlapUnmapObserver&) = delete;
+private:
+    void (*previous)(std::uintptr_t, size_t);
+};
+class FlexibleAccountingGuard {
+public:
+    FlexibleAccountingGuard(std::unique_lock<std::mutex> lock, void (*onOverlapUnmap)(std::uintptr_t, size_t)) noexcept
+        : lock(std::move(lock)), observer(onOverlapUnmap) {}
+    FlexibleAccountingGuard(const FlexibleAccountingGuard&) = delete;
+    FlexibleAccountingGuard& operator=(const FlexibleAccountingGuard&) = delete;
+    const std::unique_lock<std::mutex>& Lock() const noexcept { return lock; }
+private:
+    std::unique_lock<std::mutex> lock;
+    ScopedOverlapUnmapObserver observer;
+};
+FlexibleAccountingGuard FlexibleAccountingLock();
+void ReleaseFlexibleMappingRangeLocked(const FlexibleAccountingGuard& lock, std::uintptr_t address, size_t len);
 void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len);
 int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object);
 int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart = true);

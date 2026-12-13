@@ -232,6 +232,7 @@ int _mapFlexible(void** addr, size_t len, int prot, int flags) {
     const size_t configured = _configuredFlexibleSize();
     const size_t images = GuestImageSegmentBytes_nid_no_patch();
     std::lock_guard lock(g_flexibleLock);
+    ScopedOverlapUnmapObserver overlapRelease(&_releaseFlexibleLocked);
     size_t replaced = 0;
     constexpr int MapFixed = 0x10;
     constexpr int MapNoOverwrite = 0x80;
@@ -262,6 +263,7 @@ int _mapFlexible(void** addr, size_t len, int prot, int flags) {
 
 int _mapDirect(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
     std::lock_guard lock(g_flexibleLock);
+    ScopedOverlapUnmapObserver overlapRelease(&_releaseFlexibleLocked);
     const int result = DoMapDirect(addr, len, prot, flags, direct_memory_start, alignment);
     if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
     return result;
@@ -269,6 +271,7 @@ int _mapDirect(void** addr, size_t len, int prot, int flags, int64_t direct_memo
 
 int _mapSystemFlexible(void** addr, size_t len, int prot, int flags) {
     std::lock_guard lock(g_flexibleLock);
+    ScopedOverlapUnmapObserver overlapRelease(&_releaseFlexibleLocked);
     const int result = DoMapAnon(addr, len, prot, flags);
     if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
     return result;
@@ -321,12 +324,12 @@ void ForgetLockedRange(uintptr_t start, uintptr_t end) {
 
 }
 
-std::unique_lock<std::mutex> FlexibleAccountingLock() {
-    return std::unique_lock<std::mutex>(g_flexibleLock);
+FlexibleAccountingGuard FlexibleAccountingLock() {
+    return FlexibleAccountingGuard(std::unique_lock<std::mutex>(g_flexibleLock), &_releaseFlexibleLocked);
 }
 
-void ReleaseFlexibleMappingRangeLocked(const std::unique_lock<std::mutex>& lock, std::uintptr_t address, size_t len) {
-    assert(lock.owns_lock() && lock.mutex() == &g_flexibleLock);
+void ReleaseFlexibleMappingRangeLocked(const FlexibleAccountingGuard& lock, std::uintptr_t address, size_t len) {
+    assert(lock.Lock().owns_lock() && lock.Lock().mutex() == &g_flexibleLock);
     (void)lock;
     _releaseFlexibleLocked(address, len);
 }
@@ -567,6 +570,7 @@ int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, s
  int result = 0;
  {
   std::lock_guard lock(g_flexibleLock);
+  ScopedOverlapUnmapObserver overlapRelease(&_releaseFlexibleLocked);
   result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
   if (result == 0 && !refinedReservation) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(hint), len);
  }
