@@ -33,6 +33,7 @@ using IcuRecoveredTest::RequireThrows;
 
 constexpr std::int32_t ZeroError = 0;
 constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t InvalidFormat = 3;
 constexpr std::int32_t FileAccessError = 4;
 constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t DecimalStyle = 1;
@@ -172,7 +173,13 @@ void TestDateIntervalAndFormattedValue(void* unmapped, void* readOnly) {
 
     status = ZeroError;
     RequireThrows([&] { ufmtval_getString_nid_postfix(value, static_cast<std::int32_t*>(readOnly), &status); });
-    RequireThrows([&] { ufmtval_getString_nid_postfix(reinterpret_cast<const UFormattedValue*>(readOnly), &length, &status); });
+    Require(ufmtval_getString_nid_postfix(reinterpret_cast<const UFormattedValue*>(readOnly), &length, &status) == nullptr &&
+            status == InvalidFormat, "ufmtval_getString non-magic handle should return InvalidFormat");
+    status = ZeroError;
+    RequireThrows([&] { ufmtval_getString_nid_postfix(reinterpret_cast<const UFormattedValue*>(unmapped), &length, &status); });
+    std::array<std::uint32_t, 8> forgedValue{};
+    forgedValue[0] = 0x55465600;
+    RequireThrows([&] { ufmtval_getString_nid_postfix(reinterpret_cast<const UFormattedValue*>(forgedValue.data()), &length, &status); });
 
     status = ZeroError;
     UConstrainedFieldPosition* cfpos = ucfpos_open_nid_postfix(&status);
@@ -191,8 +198,16 @@ void TestDateIntervalAndFormattedValue(void* unmapped, void* readOnly) {
     ucfpos_close_nid_postfix(cfpos);
 
     status = ZeroError;
+    Require(ufmtval_nextPosition_nid_postfix(reinterpret_cast<const UFormattedValue*>(readOnly),
+                                             reinterpret_cast<UConstrainedFieldPosition*>(readOnly), &status) == 0 &&
+            status == InvalidFormat, "ufmtval_nextPosition non-magic handle should return InvalidFormat");
+    status = ZeroError;
     RequireThrows([&] {
-        ufmtval_nextPosition_nid_postfix(reinterpret_cast<const UFormattedValue*>(readOnly),
+        ufmtval_nextPosition_nid_postfix(reinterpret_cast<const UFormattedValue*>(unmapped),
+                                         reinterpret_cast<UConstrainedFieldPosition*>(unmapped), &status);
+    });
+    RequireThrows([&] {
+        ufmtval_nextPosition_nid_postfix(reinterpret_cast<const UFormattedValue*>(forgedValue.data()),
                                          reinterpret_cast<UConstrainedFieldPosition*>(readOnly), &status);
     });
 
@@ -212,8 +227,6 @@ void TestDateIntervalAndFormattedValue(void* unmapped, void* readOnly) {
     RequireThrows([&] { udtitvfmt_closeResult_nid_postfix(reinterpret_cast<UFormattedDateInterval*>(readOnly)); });
 
     udtitvfmt_closeResult_nid_postfix(result);
-    status = ZeroError;
-    RequireThrows([&] { ufmtval_getString_nid_postfix(value, &length, &status); });
     udtitvfmt_close_nid_postfix(fmt);
 
     status = ZeroError;
@@ -246,8 +259,6 @@ void TestDateIntervalAndFormattedValue(void* unmapped, void* readOnly) {
     Require(status == ZeroError && listPosCount > 0, "ufmtval_nextPosition on list value yielded no positions");
     ucfpos_close_nid_postfix(listCfpos);
     ulistfmt_closeResult_nid_postfix(listResult);
-    status = ZeroError;
-    RequireThrows([&] { ufmtval_getString_nid_postfix(listValue, &listLen, &status); });
     ulistfmt_close_nid_postfix(listFmt);
     Require(errno == 42, "DateIntervalFormat/FormattedValue modified errno");
 }

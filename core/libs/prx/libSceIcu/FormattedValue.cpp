@@ -5,6 +5,7 @@
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -12,6 +13,10 @@
 #include <utility>
 
 namespace {
+
+constexpr std::int32_t InvalidFormat = 3;
+constexpr std::int32_t FormattedValueMagic = 0x55465600;
+constexpr std::int32_t ConstrainedFieldPositionMagic = 0x55434600;
 
 struct ErrnoGuard {
     int saved = errno;
@@ -38,6 +43,20 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
     if (outgoing == incoming) return;
     ErrnoGuard guard;
     if (!GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(caller);
+}
+
+void RejectUnregisteredHandle(const void* handle, std::int32_t expectedMagic, std::int32_t* ec,
+                              std::int32_t incoming, const char* caller) {
+    std::int32_t magic = 0;
+    {
+        ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&magic, handle, sizeof(magic))) GuestFault_nid_no_patch(caller);
+    }
+    if (magic != expectedMagic) {
+        WriteStatus(ec, incoming, InvalidFormat, caller);
+        return;
+    }
+    GuestFault_nid_no_patch(caller);
 }
 
 }
@@ -89,7 +108,10 @@ const char16_t* APS5_VABI ufmtval_getString_nid_postfix(const UFormattedValue* u
         return nullptr;
     }
     Icu::FormattedValueHandle valueHandle;
-    if (!Icu::AcquireFormattedValue(ufmtval, valueHandle)) GuestFault_nid_no_patch(__func__);
+    if (!Icu::AcquireFormattedValue(ufmtval, valueHandle)) {
+        RejectUnregisteredHandle(ufmtval, FormattedValueMagic, ec, incoming, __func__);
+        return nullptr;
+    }
     if (pLength) {
         ErrnoGuard guard;
         if (!GuestWritable_nid_no_patch(pLength, sizeof(*pLength))) GuestFault_nid_no_patch(__func__);
@@ -108,15 +130,25 @@ const char16_t* APS5_VABI ufmtval_getString_nid_postfix(const UFormattedValue* u
 std::int8_t APS5_VABI ufmtval_nextPosition_nid_postfix(const UFormattedValue* ufmtval, UConstrainedFieldPosition* ucfpos, std::int32_t* ec) {
     const auto incoming = ReadStatus(ec, __func__);
     if (incoming > 0) return 0;
-    if (!ufmtval || !ucfpos) {
+    if (!ufmtval) {
         WriteStatus(ec, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
     Icu::FormattedValueHandle valueHandle;
-    if (!Icu::AcquireFormattedValue(ufmtval, valueHandle)) GuestFault_nid_no_patch(__func__);
+    if (!Icu::AcquireFormattedValue(ufmtval, valueHandle)) {
+        RejectUnregisteredHandle(ufmtval, FormattedValueMagic, ec, incoming, __func__);
+        return 0;
+    }
+    if (!ucfpos) {
+        WriteStatus(ec, incoming, Icu::IllegalArgument, __func__);
+        return 0;
+    }
     Icu::ConstrainedFieldPositionHandle posHandle;
     Icu::ConstrainedFieldPositionState state;
-    if (!Icu::AcquireConstrainedFieldPosition(ucfpos, posHandle, state)) GuestFault_nid_no_patch(__func__);
+    if (!Icu::AcquireConstrainedFieldPosition(ucfpos, posHandle, state)) {
+        RejectUnregisteredHandle(ucfpos, ConstrainedFieldPositionMagic, ec, incoming, __func__);
+        return 0;
+    }
     auto local = incoming;
     const bool hasMore = Icu::FormattedValueBackend::NextPosition(valueHandle.value, state, &local);
     if (local <= 0) {
