@@ -12,12 +12,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -90,6 +93,127 @@ private:
     void* memory = nullptr;
     std::size_t size = 0;
 };
+
+class TwoPages {
+public:
+    TwoPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        memory = VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+        pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        memory = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (memory == MAP_FAILED) memory = nullptr;
+#endif
+        Require(memory != nullptr, "allocate two writable pages");
+    }
+
+    ~TwoPages() {
+        if (!memory) return;
+        ProtectSecondReadWrite();
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, pageSize * 2);
+#endif
+    }
+
+    std::uint8_t* FirstPage() const {
+        return static_cast<std::uint8_t*>(memory);
+    }
+
+    std::uint8_t* SecondPage() const {
+        return static_cast<std::uint8_t*>(memory) + pageSize;
+    }
+
+    void ProtectSecondReadOnly() const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(SecondPage(), pageSize, PAGE_READONLY, &oldProtect) != 0, "protect second page read-only");
+#else
+        Require(mprotect(SecondPage(), pageSize, PROT_READ) == 0, "protect second page read-only");
+#endif
+    }
+
+    void ProtectSecondReadWrite() const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(SecondPage(), pageSize, PAGE_READWRITE, &oldProtect) != 0, "protect second page read-write");
+#else
+        Require(mprotect(SecondPage(), pageSize, PROT_READ | PROT_WRITE) == 0, "protect second page read-write");
+#endif
+    }
+
+private:
+    void* memory = nullptr;
+    std::size_t pageSize = 0;
+};
+
+struct TestAllocator {
+    FreeType::GuestMemoryRec memory{};
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<int> liveAllocs{0};
+    std::atomic<bool> barrierArmed{false};
+    int inBarrierAlloc = 0;
+    int maxConcurrentBarrierAllocs = 0;
+    const TwoPages* flipPagesOnNextAlloc = nullptr;
+    bool flipped = false;
+};
+
+void* APS5_VABI TestAlloc(FreeType::GuestMemoryRec* memory, std::int64_t size) {
+    auto* allocator = static_cast<TestAllocator*>(memory->user);
+    if (allocator->barrierArmed.load(std::memory_order_acquire)) {
+        std::unique_lock lock(allocator->mutex);
+        if (allocator->barrierArmed.load(std::memory_order_relaxed)) {
+            ++allocator->inBarrierAlloc;
+            allocator->maxConcurrentBarrierAllocs = std::max(allocator->maxConcurrentBarrierAllocs, allocator->inBarrierAlloc);
+            if (allocator->inBarrierAlloc >= 2) {
+                allocator->cv.notify_all();
+            } else {
+                allocator->cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return allocator->inBarrierAlloc >= 2; });
+            }
+            allocator->barrierArmed.store(false, std::memory_order_release);
+            --allocator->inBarrierAlloc;
+        }
+    }
+    {
+        std::lock_guard lock(allocator->mutex);
+        if (allocator->flipPagesOnNextAlloc && !allocator->flipped) {
+            allocator->flipPagesOnNextAlloc->ProtectSecondReadOnly();
+            allocator->flipped = true;
+        }
+    }
+    void* block = std::malloc(size > 0 ? static_cast<std::size_t>(size) : std::size_t{1});
+    if (block) allocator->liveAllocs.fetch_add(1, std::memory_order_relaxed);
+    return block;
+}
+
+void APS5_VABI TestFree(FreeType::GuestMemoryRec* memory, void* block) {
+    if (!block) return;
+    auto* allocator = static_cast<TestAllocator*>(memory->user);
+    allocator->liveAllocs.fetch_sub(1, std::memory_order_relaxed);
+    std::free(block);
+}
+
+void* APS5_VABI TestRealloc(FreeType::GuestMemoryRec* memory, std::int64_t curSize, std::int64_t newSize, void* block) {
+    (void)curSize;
+    if (!block) return TestAlloc(memory, newSize);
+    if (newSize == 0) {
+        TestFree(memory, block);
+        return nullptr;
+    }
+    return std::realloc(block, static_cast<std::size_t>(newSize));
+}
+
+void InitTestAllocator(TestAllocator& allocator) {
+    allocator.memory.user = &allocator;
+    allocator.memory.alloc = TestAlloc;
+    allocator.memory.free = TestFree;
+    allocator.memory.realloc = TestRealloc;
+}
 
 template <typename TFunc>
 void Resolve(TFunc& target, void* library, bool patched, const char* nid, const char* symbol) {
@@ -243,6 +367,8 @@ bool HasValidatorModule(const char* name) {
 struct Exports {
     decltype(&FT_Init_FreeType_nid_postfix) init = nullptr;
     decltype(&FT_Done_FreeType_nid_postfix) finish = nullptr;
+    decltype(&FT_New_Library_nid_postfix) newLibrary = nullptr;
+    decltype(&FT_Add_Default_Modules_nid_postfix) addDefaultModules = nullptr;
     decltype(&FT_New_Memory_Face_nid_postfix) newMemoryFace = nullptr;
     decltype(&FT_Done_Face_nid_postfix) doneFace = nullptr;
     decltype(&FT_Set_Pixel_Sizes_nid_postfix) setPixelSizes = nullptr;
@@ -452,6 +578,232 @@ void TestDebugHookExport(const Exports& exports, GuestLibrary* library) {
     churner.join();
 }
 
+void TestOutputRetractionOnMidPublicationFault(const Exports& exports) {
+    const bool hasOtValid = HasValidatorModule("otvalid");
+    const bool hasGxValid = HasValidatorModule("gxvalid");
+    if (!hasOtValid && !hasGxValid) return;
+
+    TestAllocator allocator;
+    InitTestAllocator(allocator);
+    GuestLibrary* customLibrary = nullptr;
+    Require(exports.newLibrary(&allocator.memory, &customLibrary) == 0 && customLibrary,
+            "create custom allocator library for output retraction test");
+    exports.addDefaultModules(customLibrary);
+
+    TwoPages pages;
+
+    if (hasOtValid) {
+        const std::vector<unsigned char> gdef = ValidGdefTable();
+        const std::vector<unsigned char> font = BuildFontWithTables({{"GDEF", gdef}});
+        GuestFaceRec* face = nullptr;
+        Require(exports.newMemoryFace(customLibrary, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == 0 && face,
+                "open font for OpenType output retraction test");
+
+        const std::uint8_t* warmBase = nullptr;
+        const std::uint8_t* warmGdef = nullptr;
+        const std::uint8_t* warmGpos = nullptr;
+        const std::uint8_t* warmGsub = nullptr;
+        const std::uint8_t* warmJstf = nullptr;
+        Require(exports.otValidate(face, FT_VALIDATE_OT, &warmBase, &warmGdef, &warmGpos, &warmGsub, &warmJstf) == 0 && warmGdef,
+                "warm up OpenType validator module");
+        exports.otFree(face, warmGdef);
+
+        auto* baseOut = reinterpret_cast<const std::uint8_t**>(pages.FirstPage());
+        auto* gdefOut = reinterpret_cast<const std::uint8_t**>(pages.FirstPage() + sizeof(const std::uint8_t*));
+        auto* gsubOut = reinterpret_cast<const std::uint8_t**>(pages.FirstPage() + 2 * sizeof(const std::uint8_t*));
+        auto* jstfOut = reinterpret_cast<const std::uint8_t**>(pages.FirstPage() + 3 * sizeof(const std::uint8_t*));
+        auto* gposOut = reinterpret_cast<const std::uint8_t**>(pages.SecondPage());
+        *baseOut = reinterpret_cast<const std::uint8_t*>(0x1111);
+        *gdefOut = reinterpret_cast<const std::uint8_t*>(0x2222);
+        *gposOut = reinterpret_cast<const std::uint8_t*>(0x3333);
+        *gsubOut = reinterpret_cast<const std::uint8_t*>(0x4444);
+        *jstfOut = reinterpret_cast<const std::uint8_t*>(0x5555);
+
+        const int liveBefore = allocator.liveAllocs.load(std::memory_order_relaxed);
+        {
+            std::lock_guard lock(allocator.mutex);
+            allocator.flipPagesOnNextAlloc = &pages;
+            allocator.flipped = false;
+        }
+        Require(Faults([&] { exports.otValidate(face, FT_VALIDATE_OT, baseOut, gdefOut, gposOut, gsubOut, jstfOut); }),
+                "OpenType validate faults when later output page becomes read-only");
+        {
+            std::lock_guard lock(allocator.mutex);
+            allocator.flipPagesOnNextAlloc = nullptr;
+        }
+        pages.ProtectSecondReadWrite();
+        Require(*baseOut == nullptr && *gdefOut == nullptr,
+                "OpenType validate retracts earlier published pointers on mid-publication fault");
+        Require(allocator.liveAllocs.load(std::memory_order_relaxed) == liveBefore,
+                "OpenType validate frees all allocated tables on mid-publication fault");
+        Require(exports.doneFace(face) == 0, "close OpenType output retraction face");
+    }
+
+    if (hasGxValid) {
+        static_assert(FT_VALIDATE_kern_INDEX < 8 && FT_VALIDATE_GX_LENGTH > 8);
+        const std::vector<unsigned char> kern = ValidAppleKernTable();
+        const std::vector<unsigned char> font = BuildFontWithTables({{"kern", kern}});
+        GuestFaceRec* face = nullptr;
+        Require(exports.newMemoryFace(customLibrary, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == 0 && face,
+                "open font for GX output retraction test");
+
+        std::array<const std::uint8_t*, FT_VALIDATE_GX_LENGTH> warmTables{};
+        Require(exports.gxValidate(face, FT_VALIDATE_GX, warmTables.data(), FT_VALIDATE_GX_LENGTH) == 0 &&
+                    warmTables[FT_VALIDATE_kern_INDEX],
+                "warm up GX validator module");
+        exports.gxFree(face, warmTables[FT_VALIDATE_kern_INDEX]);
+
+        auto* tables = reinterpret_cast<const std::uint8_t**>(pages.SecondPage() - 8 * sizeof(const std::uint8_t*));
+        for (std::uint32_t i = 0; i < FT_VALIDATE_GX_LENGTH; ++i) {
+            tables[i] = reinterpret_cast<const std::uint8_t*>(0x7777);
+        }
+
+        const int liveBefore = allocator.liveAllocs.load(std::memory_order_relaxed);
+        {
+            std::lock_guard lock(allocator.mutex);
+            allocator.flipPagesOnNextAlloc = &pages;
+            allocator.flipped = false;
+        }
+        Require(Faults([&] { exports.gxValidate(face, FT_VALIDATE_GX, tables, FT_VALIDATE_GX_LENGTH); }),
+                "GX validate faults when trailing output page becomes read-only");
+        {
+            std::lock_guard lock(allocator.mutex);
+            allocator.flipPagesOnNextAlloc = nullptr;
+        }
+        pages.ProtectSecondReadWrite();
+        for (std::uint32_t i = 0; i < 8; ++i) {
+            Require(tables[i] == nullptr, "GX validate retracts earlier published pointers on mid-publication fault");
+        }
+        Require(allocator.liveAllocs.load(std::memory_order_relaxed) == liveBefore,
+                "GX validate frees all allocated tables on mid-publication fault");
+        Require(exports.doneFace(face) == 0, "close GX output retraction face");
+    }
+}
+
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+void TestConcurrentValidatorModuleInstall(const Exports& exports) {
+    const std::vector<unsigned char> gdef = ValidGdefTable();
+    const std::vector<unsigned char> kern = ValidAppleKernTable();
+    const std::vector<unsigned char> otFont = BuildFontWithTables({{"GDEF", gdef}});
+    const std::vector<unsigned char> gxFont = BuildFontWithTables({{"kern", kern}});
+
+    {
+        TestAllocator allocator;
+        InitTestAllocator(allocator);
+        GuestLibrary* sharedLibrary = nullptr;
+        Require(exports.newLibrary(&allocator.memory, &sharedLibrary) == 0 && sharedLibrary,
+                "create shared library for concurrent otvalid install test");
+        exports.addDefaultModules(sharedLibrary);
+
+        GuestFaceRec* faceA = nullptr;
+        GuestFaceRec* faceB = nullptr;
+        Require(exports.newMemoryFace(sharedLibrary, otFont.data(), static_cast<std::int64_t>(otFont.size()), 0, &faceA) == 0 && faceA,
+                "open faceA for concurrent otvalid install test");
+        Require(exports.newMemoryFace(sharedLibrary, otFont.data(), static_cast<std::int64_t>(otFont.size()), 0, &faceB) == 0 && faceB,
+                "open faceB for concurrent otvalid install test");
+
+        allocator.barrierArmed.store(true, std::memory_order_release);
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        int resultA = -1;
+        int resultB = -1;
+        const std::uint8_t* gdefA = nullptr;
+        const std::uint8_t* gdefB = nullptr;
+
+        std::thread workerA([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {}
+            const std::uint8_t* base = nullptr;
+            const std::uint8_t* gpos = nullptr;
+            const std::uint8_t* gsub = nullptr;
+            const std::uint8_t* jstf = nullptr;
+            resultA = exports.otValidate(faceA, FT_VALIDATE_OT, &base, &gdefA, &gpos, &gsub, &jstf);
+        });
+        std::thread workerB([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {}
+            const std::uint8_t* base = nullptr;
+            const std::uint8_t* gpos = nullptr;
+            const std::uint8_t* gsub = nullptr;
+            const std::uint8_t* jstf = nullptr;
+            resultB = exports.otValidate(faceB, FT_VALIDATE_OT, &base, &gdefB, &gpos, &gsub, &jstf);
+        });
+
+        while (ready.load(std::memory_order_acquire) < 2) {}
+        go.store(true, std::memory_order_release);
+        workerA.join();
+        workerB.join();
+
+        Require(allocator.maxConcurrentBarrierAllocs == 1,
+                "concurrent first-use otvalid installs must serialize FT_Add_Module");
+        Require(resultA == 0 && gdefA != nullptr && std::memcmp(gdefA, gdef.data(), gdef.size()) == 0,
+                "workerA validated GDEF after serialized install");
+        Require(resultB == 0 && gdefB != nullptr && std::memcmp(gdefB, gdef.data(), gdef.size()) == 0,
+                "workerB validated GDEF after serialized install");
+        exports.otFree(faceA, gdefA);
+        exports.otFree(faceB, gdefB);
+        Require(exports.doneFace(faceA) == 0, "close faceA");
+        Require(exports.doneFace(faceB) == 0, "close faceB");
+    }
+
+    {
+        TestAllocator allocator;
+        InitTestAllocator(allocator);
+        GuestLibrary* sharedLibrary = nullptr;
+        Require(exports.newLibrary(&allocator.memory, &sharedLibrary) == 0 && sharedLibrary,
+                "create shared library for concurrent otvalid/gxvalid install test");
+        exports.addDefaultModules(sharedLibrary);
+
+        GuestFaceRec* otFace = nullptr;
+        GuestFaceRec* gxFace = nullptr;
+        Require(exports.newMemoryFace(sharedLibrary, otFont.data(), static_cast<std::int64_t>(otFont.size()), 0, &otFace) == 0 && otFace,
+                "open otFace for concurrent otvalid/gxvalid install test");
+        Require(exports.newMemoryFace(sharedLibrary, gxFont.data(), static_cast<std::int64_t>(gxFont.size()), 0, &gxFace) == 0 && gxFace,
+                "open gxFace for concurrent otvalid/gxvalid install test");
+
+        allocator.barrierArmed.store(true, std::memory_order_release);
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        int otResult = -1;
+        int gxResult = -1;
+        const std::uint8_t* gdefOut = nullptr;
+        std::array<const std::uint8_t*, FT_VALIDATE_GX_LENGTH> gxTables{};
+
+        std::thread otWorker([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {}
+            const std::uint8_t* base = nullptr;
+            const std::uint8_t* gpos = nullptr;
+            const std::uint8_t* gsub = nullptr;
+            const std::uint8_t* jstf = nullptr;
+            otResult = exports.otValidate(otFace, FT_VALIDATE_OT, &base, &gdefOut, &gpos, &gsub, &jstf);
+        });
+        std::thread gxWorker([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {}
+            gxResult = exports.gxValidate(gxFace, FT_VALIDATE_GX, gxTables.data(), FT_VALIDATE_GX_LENGTH);
+        });
+
+        while (ready.load(std::memory_order_acquire) < 2) {}
+        go.store(true, std::memory_order_release);
+        otWorker.join();
+        gxWorker.join();
+
+        Require(allocator.maxConcurrentBarrierAllocs == 1,
+                "concurrent first-use otvalid and gxvalid installs must serialize FT_Add_Module");
+        Require(otResult == 0 && gdefOut != nullptr && std::memcmp(gdefOut, gdef.data(), gdef.size()) == 0,
+                "otWorker validated GDEF after serialized install");
+        Require(gxResult == 0 && gxTables[FT_VALIDATE_kern_INDEX] != nullptr &&
+                    std::memcmp(gxTables[FT_VALIDATE_kern_INDEX], kern.data(), kern.size()) == 0,
+                "gxWorker validated kern after serialized install");
+        exports.otFree(otFace, gdefOut);
+        exports.gxFree(gxFace, gxTables[FT_VALIDATE_kern_INDEX]);
+        Require(exports.doneFace(otFace) == 0, "close otFace");
+        Require(exports.doneFace(gxFace) == 0, "close gxFace");
+    }
+}
+#endif
+
 }
 
 int main(int argc, char** argv) {
@@ -471,6 +823,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     Resolve(exports.init, handle, patched, "GNsiLzm4SH8", "FT_Init_FreeTypeForward_nid_no_patch");
     Resolve(exports.finish, handle, patched, "dH02CpEEcYk", "FT_Done_FreeTypeForward_nid_no_patch");
+    Resolve(exports.addDefaultModules, handle, patched, "pSgOzwkzx4Y", "FT_Add_Default_ModulesForward_nid_no_patch");
     Resolve(exports.newMemoryFace, handle, patched, "40Wa2neSLM0", "FT_New_Memory_FaceForward_nid_no_patch");
     Resolve(exports.doneFace, handle, patched, "OgFczHko0w8", "FT_Done_FaceForward_nid_no_patch");
     Resolve(exports.setPixelSizes, handle, patched, "lJxMIwj81SQ", "FT_Set_Pixel_SizesForward_nid_no_patch");
@@ -478,11 +831,13 @@ int main(int argc, char** argv) {
 #else
     Resolve(exports.init, handle, patched, "GNsiLzm4SH8", "FT_Init_FreeType_nid_postfix");
     Resolve(exports.finish, handle, patched, "dH02CpEEcYk", "FT_Done_FreeType_nid_postfix");
+    Resolve(exports.addDefaultModules, handle, patched, "pSgOzwkzx4Y", "FT_Add_Default_Modules_nid_postfix");
     Resolve(exports.newMemoryFace, handle, patched, "40Wa2neSLM0", "FT_New_Memory_Face_nid_postfix");
     Resolve(exports.doneFace, handle, patched, "OgFczHko0w8", "FT_Done_Face_nid_postfix");
     Resolve(exports.setPixelSizes, handle, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
     Resolve(exports.loadGlyph, handle, patched, "M156RuYoUbU", "FT_Load_Glyph_nid_postfix");
 #endif
+    Resolve(exports.newLibrary, handle, patched, "yrtsLmTfa48", "FT_New_Library_nid_postfix");
     Resolve(exports.otValidate, handle, patched, "g8eLxL9VAhU", "FT_OpenType_Validate_nid_postfix");
     Resolve(exports.otFree, handle, patched, "C-PpdS5zris", "FT_OpenType_Free_nid_postfix");
     Resolve(exports.gxValidate, handle, patched, "4+SScYDT5Pg", "FT_TrueTypeGX_Validate_nid_postfix");
@@ -496,6 +851,10 @@ int main(int argc, char** argv) {
     TestOpenTypeValidation(exports, library, readOnly);
     TestTrueTypeGXValidation(exports, library, readOnly);
     TestDebugHookExport(exports, library);
+    TestOutputRetractionOnMidPublicationFault(exports);
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+    TestConcurrentValidatorModuleInstall(exports);
+#endif
 
     Require(exports.finish(library) == 0, "done library");
 #ifdef _WIN32

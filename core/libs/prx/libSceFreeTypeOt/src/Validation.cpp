@@ -15,6 +15,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+#include <mutex>
+#include <shared_mutex>
+#endif
 
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
 extern "C" {
@@ -69,10 +73,24 @@ FreeType::GuestFace* ResolveFace(FreeType::GuestFaceRec* face, const char* funct
 }
 
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
-FT_Error EnsureValidatorModule(FT_Library library, const char* name, const FT_Module_Class* moduleClass) {
+std::shared_mutex g_validatorModuleMutex;
+
+FT_Error EnsureValidatorModule(FT_Library library, const char* name, const FT_Module_Class* moduleClass,
+                               std::shared_lock<std::shared_mutex>& readLock) {
     if (!library || !moduleClass) return FT_Err_Invalid_Library_Handle;
+    readLock = std::shared_lock(g_validatorModuleMutex);
     if (FT_Get_Module(library, name)) return FT_Err_Ok;
-    return FT_Add_Module(library, moduleClass);
+    readLock.unlock();
+    {
+        const std::unique_lock writeLock(g_validatorModuleMutex);
+        if (!FT_Get_Module(library, name)) {
+            if (const FT_Error error = FT_Add_Module(library, moduleClass); error != FT_Err_Ok) {
+                return error;
+            }
+        }
+    }
+    readLock = std::shared_lock(g_validatorModuleMutex);
+    return FT_Err_Ok;
 }
 #endif
 
@@ -98,6 +116,26 @@ private:
     std::array<FT_Bytes, Count> tables{};
     bool owned = true;
 };
+
+void TryZeroGuestPointer(const std::uint8_t** destination) noexcept {
+    const std::uint8_t* zero = nullptr;
+    try {
+        (void)CopyOut(destination, &zero, sizeof(zero));
+    } catch (...) {
+    }
+}
+
+void RetractOpenTypeOutputs(const std::array<const std::uint8_t**, 5>& destinations, std::size_t count) noexcept {
+    for (std::size_t index = 0; index < count; ++index) {
+        TryZeroGuestPointer(destinations[index]);
+    }
+}
+
+void RetractGxOutputs(const std::uint8_t** tables, std::uint32_t count) noexcept {
+    for (std::uint32_t index = 0; index < count; ++index) {
+        TryZeroGuestPointer(tables + index);
+    }
+}
 
 void ZeroGuestPointers(const std::uint8_t** tables, std::uint32_t count, const char* function) {
     constexpr std::uint32_t Chunk = 64;
@@ -129,7 +167,8 @@ int APS5_VABI FT_OpenType_Validate_nid_postfix(FreeType::GuestFaceRec* face, std
         GuestFault_nid_no_patch(__func__);
     }
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
-    if (const FT_Error moduleError = EnsureValidatorModule(owner->library->host, "otvalid", &otv_module_class);
+    std::shared_lock<std::shared_mutex> moduleLock;
+    if (const FT_Error moduleError = EnsureValidatorModule(owner->library->host, "otvalid", &otv_module_class, moduleLock);
         moduleError != FT_Err_Ok) {
         return moduleError;
     }
@@ -140,15 +179,30 @@ int APS5_VABI FT_OpenType_Validate_nid_postfix(FreeType::GuestFaceRec* face, std
     FT_Bytes gsub = nullptr;
     FT_Bytes jstf = nullptr;
     const FT_Error error = FT_OpenType_Validate(owner->host, validationFlags, &base, &gdef, &gpos, &gsub, &jstf);
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+    moduleLock.unlock();
+#endif
     if (error != FT_Err_Ok) return error;
     const std::array<const std::uint8_t**, 5> destinations{baseTable, gdefTable, gposTable, gsubTable, jstfTable};
     const std::array<FT_Bytes, 5> values{base, gdef, gpos, gsub, jstf};
     ValidatedTableGuard<5, FT_OpenType_Free> guard(owner->host, values);
-    for (std::size_t index = 0; index < destinations.size(); ++index) {
-        const std::uint8_t* entry = values[index];
-        if (!CopyOut(destinations[index], &entry, sizeof(entry))) {
-            GuestFault_nid_no_patch(__func__);
+    bool copyFailed = false;
+    std::size_t written = 0;
+    try {
+        for (; written < destinations.size(); ++written) {
+            const std::uint8_t* entry = values[written];
+            if (!CopyOut(destinations[written], &entry, sizeof(entry))) {
+                copyFailed = true;
+                break;
+            }
         }
+    } catch (...) {
+        RetractOpenTypeOutputs(destinations, written);
+        throw;
+    }
+    if (copyFailed) {
+        RetractOpenTypeOutputs(destinations, written);
+        GuestFault_nid_no_patch(__func__);
     }
     guard.Release();
     return FT_Err_Ok;
@@ -171,24 +225,48 @@ int APS5_VABI FT_TrueTypeGX_Validate_nid_postfix(FreeType::GuestFaceRec* face, s
     const std::size_t totalBytes = static_cast<std::size_t>(tableLength) * sizeof(const std::uint8_t*);
     if (!Writable(tables, totalBytes)) GuestFault_nid_no_patch(__func__);
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
-    if (const FT_Error moduleError = EnsureValidatorModule(owner->library->host, "gxvalid", &gxv_module_class);
+    std::shared_lock<std::shared_mutex> moduleLock;
+    if (const FT_Error moduleError = EnsureValidatorModule(owner->library->host, "gxvalid", &gxv_module_class, moduleLock);
         moduleError != FT_Err_Ok) {
         return moduleError;
     }
+    const bool hasGxValid = FT_Get_Module(owner->library->host, "gxvalid") != nullptr;
+    moduleLock.unlock();
+#else
+    const bool hasGxValid = FT_Get_Module(owner->library->host, "gxvalid") != nullptr;
 #endif
-    if (tableLength > 0 && FT_Get_Module(owner->library->host, "gxvalid")) {
+    if (tableLength > 0 && hasGxValid) {
         ZeroGuestPointers(tables, tableLength, __func__);
     }
     std::array<FT_Bytes, FT_VALIDATE_GX_LENGTH> hostTables{};
     const std::uint32_t boundedLength = std::min<std::uint32_t>(tableLength, FT_VALIDATE_GX_LENGTH);
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+    moduleLock.lock();
+#endif
     const FT_Error error = FT_TrueTypeGX_Validate(owner->host, validationFlags, hostTables.data(), boundedLength);
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+    moduleLock.unlock();
+#endif
     if (error != FT_Err_Ok) return error;
     ValidatedTableGuard<FT_VALIDATE_GX_LENGTH, FT_TrueTypeGX_Free> guard(owner->host, hostTables);
+    std::array<const std::uint8_t*, FT_VALIDATE_GX_LENGTH> staged{};
     for (std::uint32_t index = 0; index < boundedLength; ++index) {
-        const std::uint8_t* entry = hostTables[index];
-        if (!CopyOut(tables + index, &entry, sizeof(entry))) {
-            GuestFault_nid_no_patch(__func__);
+        staged[index] = hostTables[index];
+    }
+    bool copyFailed = false;
+    if (boundedLength > 0) {
+        try {
+            if (!CopyOut(tables, staged.data(), static_cast<std::size_t>(boundedLength) * sizeof(const std::uint8_t*))) {
+                copyFailed = true;
+            }
+        } catch (...) {
+            RetractGxOutputs(tables, boundedLength);
+            throw;
         }
+    }
+    if (copyFailed) {
+        RetractGxOutputs(tables, boundedLength);
+        GuestFault_nid_no_patch(__func__);
     }
     guard.Release();
     return FT_Err_Ok;
