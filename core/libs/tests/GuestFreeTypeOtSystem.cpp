@@ -156,6 +156,9 @@ void OpenFile() {
 
     std::uint8_t buffer[16]{};
     Require(stream.read(&stream, 301, nullptr, 0) == 1 && stream.read(&stream, 300, nullptr, 0) == 0, "a seek past the end fails and a seek to the end succeeds");
+    const std::uint64_t hugeOffset = static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) + 1;
+    Require(stream.read(&stream, hugeOffset, nullptr, 0) == 1 && stream.read(&stream, hugeOffset, buffer, 4) == 0,
+            "an offset above streamoff max returns the FreeType read error");
     Require(FT_Stream_Seek_nid_postfix(&stream, 301) == InvalidStreamOperation && FT_Stream_Seek_nid_postfix(&stream, 300) == 0, "FT_Stream_Seek uses the file callback");
     Require(FT_Stream_ReadAt_nid_postfix(&stream, 290, buffer, 10) == 0 && std::memcmp(buffer, bytes.data() + 290, 10) == 0 && stream.pos == 300,
             "FT_Stream_ReadAt reads the file tail");
