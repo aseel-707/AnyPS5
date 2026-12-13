@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## add Functional
+
+- [ScaleTransformOperation and RotateTransformOperation layout and ABI](../../../core/libs/prx/libSceNKWebKit/src/ScaleTransformOperation.cpp) (libSceNKWebKit) - not compared with a console module. `ScaleTransformOperation` (40 bytes) and `RotateTransformOperation` (48 bytes) follow the 16-byte release `TransformOperation` base and 12-slot vtable layout shared with `TranslateTransformOperation`; `TransformationMatrix::scale3d` and `TransformationMatrix::rotate3d(x, y, z, angle)` follow the pinned [PS5 WebKit source](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/graphics/transforms/TransformationMatrix.cpp). Null, unreadable, or unwritable guest pointers fault via `GuestFault_nid_no_patch`. `RotateTransformOperation::blend` uses unit quaternion SLERP for distinct 3D axes; `ScaleTransformOperation::dump` emits `scaleZ` for `Type::ScaleZ`. Closes when: compared with a console module.

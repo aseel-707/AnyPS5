@@ -39,6 +39,7 @@
 #include <io.h>
 #include <sys/stat.h>
 #include <windows.h>
+#include <winioctl.h>
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
@@ -47,9 +48,11 @@
 #include "prx/libkernel/System/include/FaultSignals.hpp"
 #include <utility>
 static HANDLE OpenNativeHandle(const std::filesystem::path& p, int nativeFlags, DWORD desired, SECURITY_ATTRIBUTES& security,
-    DWORD attributes, bool& created) {
+    DWORD attributes, bool noFollow, bool& created) {
     constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     const DWORD existing = (nativeFlags & _O_TRUNC) ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    const DWORD existingAttributes = noFollow ? (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT) : FILE_ATTRIBUTE_NORMAL;
+    const DWORD existingDesired = noFollow ? (desired | FILE_READ_ATTRIBUTES) : desired;
     for (int attempt = 0; attempt < 8; ++attempt) {
         if (nativeFlags & _O_CREAT) {
             const auto handle = CreateFileW(p.c_str(), desired, share, &security, CREATE_NEW, attributes, nullptr);
@@ -59,8 +62,28 @@ static HANDLE OpenNativeHandle(const std::filesystem::path& p, int nativeFlags, 
             }
             if (GetLastError() != ERROR_FILE_EXISTS || (nativeFlags & _O_EXCL)) return INVALID_HANDLE_VALUE;
         }
-        const auto handle = CreateFileW(p.c_str(), desired, share, &security, existing, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle != INVALID_HANDLE_VALUE || !(nativeFlags & _O_CREAT) || GetLastError() != ERROR_FILE_NOT_FOUND) return handle;
+        const auto handle = CreateFileW(p.c_str(), existingDesired, share, &security, existing, existingAttributes, nullptr);
+        if (handle != INVALID_HANDLE_VALUE) {
+            if (!noFollow) return handle;
+            FILE_ATTRIBUTE_TAG_INFO tagInfo{};
+            const BOOL ok = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo));
+            if (!ok) {
+                CloseHandle(handle);
+                SetLastError(ERROR_ACCESS_DENIED);
+                return INVALID_HANDLE_VALUE;
+            }
+            if ((tagInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return handle;
+            if (IsReparseTagNameSurrogate(tagInfo.ReparseTag)) {
+                CloseHandle(handle);
+                SetLastError(ERROR_ACCESS_DENIED);
+                return INVALID_HANDLE_VALUE;
+            }
+            CloseHandle(handle);
+            const auto reopened = CreateFileW(p.c_str(), desired, share, &security, existing, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (reopened != INVALID_HANDLE_VALUE || !(nativeFlags & _O_CREAT) || GetLastError() != ERROR_FILE_NOT_FOUND) return reopened;
+            continue;
+        }
+        if (!(nativeFlags & _O_CREAT) || GetLastError() != ERROR_FILE_NOT_FOUND) return INVALID_HANDLE_VALUE;
     }
     return INVALID_HANDLE_VALUE;
 }
@@ -77,14 +100,14 @@ static void DeleteCreatedFile(HANDLE handle) {
     SetFileInformationByHandle(deleter, FileDispositionInfo, &disposition, sizeof(disposition));
     CloseHandle(deleter);
 }
-static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint16_t mode) {
+static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint16_t mode, bool noFollow = false) {
     const int access = nativeFlags & (_O_RDONLY | _O_WRONLY | _O_RDWR);
     const DWORD desired = access == _O_RDONLY ? GENERIC_READ : access == _O_WRONLY ? GENERIC_WRITE : GENERIC_READ | GENERIC_WRITE;
     const auto requested = static_cast<std::uint16_t>((mode & ~File::GetCreationMask_nid_no_patch()) & 06777);
     const DWORD attributes = (requested & _S_IWRITE) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, (nativeFlags & _O_NOINHERIT) == 0};
     bool created = false;
-    const auto handle = OpenNativeHandle(p, nativeFlags, desired, security, attributes, created);
+    const auto handle = OpenNativeHandle(p, nativeFlags, desired, security, attributes, noFollow, created);
     if (handle == INVALID_HANDLE_VALUE) {
         errno = WindowsOpenError_nid_no_patch(GetLastError());
         return -1;
@@ -342,6 +365,39 @@ static int CreationThroughSeparatorError(const std::filesystem::path& native, in
     if (error) return FilesystemError(error);
     return std::filesystem::is_directory(status) ? 0 : 20;
 }
+static int WindowsNoFollowError(const std::filesystem::path& path) {
+    constexpr int GuestEmlink = 31;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return 0;
+        return SceErrorFromErrno(WindowsOpenError_nid_no_patch(error));
+    }
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return 0;
+    const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return 0;
+        return SceErrorFromErrno(EACCES);
+    }
+    FILE_ATTRIBUTE_TAG_INFO tagInfo{};
+    const BOOL ok = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo));
+    CloseHandle(handle);
+    if (!ok) return SceErrorFromErrno(EACCES);
+    if ((tagInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return 0;
+    if (!IsReparseTagNameSurrogate(tagInfo.ReparseTag)) return 0;
+    if (tagInfo.ReparseTag == IO_REPARSE_TAG_SYMLINK) return SceErrorFromErrno(GuestEmlink);
+    if (tagInfo.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+        try {
+            std::string junctionTarget;
+            if (File::WindowsSymbolicLink::ReadJunction(path, junctionTarget, "open")) return SceErrorFromErrno(GuestEmlink);
+        } catch (...) {
+        }
+    }
+    return SceErrorFromErrno(EACCES);
+}
 #endif
 
 static int OpenNative(const std::filesystem::path& native, int requestedFlags, std::uint16_t mode, bool* lockedAtOpen = nullptr) {
@@ -371,36 +427,31 @@ static int OpenNative(const std::filesystem::path& native, int requestedFlags, s
     std::error_code pathError;
     const auto metadataOpenPath = NativeMetadataPath(native, pathError);
     const auto& openNative = pathError ? native : metadataOpenPath;
+    if ((flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) == (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL) && openNative.has_filename()) {
+        const DWORD attributes = GetFileAttributesW(openNative.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return SceErrorFromErrno(EEXIST);
+    }
+    if ((flags & SCE_KERNEL_O_NOFOLLOW) != 0 && (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) != (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) {
+        if (const int noFollowError = WindowsNoFollowError(openNative)) return noFollowError;
+    }
     if ((flags & (SCE_KERNEL_O_DIRECTORY | SCE_KERNEL_O_CREAT)) == SCE_KERNEL_O_DIRECTORY) {
         std::error_code error;
         const auto status = std::filesystem::status(openNative, error);
         if (std::filesystem::exists(status) && !std::filesystem::is_directory(status)) return SceErrorFromErrno(ENOTDIR);
     }
-    if ((flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) == (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL) && openNative.has_filename()) {
-        const DWORD attributes = GetFileAttributesW(openNative.c_str());
-        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return SceErrorFromErrno(EEXIST);
-    }
-#endif
+#else
     if ((flags & SCE_KERNEL_O_NOFOLLOW) != 0 && (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) != (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) {
         constexpr int GuestEmlink = 31;
         std::error_code error;
-#ifdef _WIN32
-        if (std::filesystem::is_symlink(openNative, error)) return SceErrorFromErrno(GuestEmlink);
-        const DWORD attributes = GetFileAttributesW(openNative.c_str());
-        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-            std::string junctionTarget;
-            if (File::WindowsSymbolicLink::ReadJunction(openNative, junctionTarget, "open")) return SceErrorFromErrno(GuestEmlink);
-        }
-#else
         if (std::filesystem::is_symlink(native, error)) return SceErrorFromErrno(GuestEmlink);
-#endif
     }
+#endif
 #ifdef _WIN32
     const int separatorError = CreationThroughSeparatorError(native, flags);
     if (separatorError != 0 && separatorError != 2) return SceKernelError(separatorError);
     int fd = -1;
     if (separatorError == 2) errno = ENOENT;
-    else fd = NativeOpen(openNative, MapFlags(flags), mode);
+    else fd = NativeOpen(openNative, MapFlags(flags), mode, (flags & SCE_KERNEL_O_NOFOLLOW) != 0);
 #else
 #ifdef __APPLE__
     if (lockedAtOpen) {
@@ -460,6 +511,10 @@ static int OpenNative(const std::filesystem::path& native, int requestedFlags, s
     return fd;
 }
 
+static int LockOperation(int flags) {
+    return ((flags & SCE_KERNEL_O_EXLOCK) != 0 ? 2 : 1) | ((flags & SCE_KERNEL_O_NONBLOCK) != 0 ? 4 : 0);
+}
+
 static int OpenNativeLocked(const std::filesystem::path& native, int flags, std::uint16_t mode) {
     if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) == 0) return OpenNative(native, flags, mode);
     constexpr int GuestEisdir = 21;
@@ -467,8 +522,9 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
     bool lockedAtOpen = false;
     const int fd = OpenNative(native, flags, mode, &lockedAtOpen);
     if (fd < 0 || lockedAtOpen) return fd;
-    const int operation = ((flags & SCE_KERNEL_O_EXLOCK) != 0 ? 2 : 1) | ((flags & SCE_KERNEL_O_NONBLOCK) != 0 ? 4 : 0);
+    const int operation = LockOperation(flags);
     int error = 0;
+    int hostError = 0;
     try {
         if (truncate && (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDONLY) {
             FileStat opened{};
@@ -476,19 +532,18 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
                 error = GuestEisdir;
             else if (flock_nid_postfix(fd, operation) != 0)
                 error = *__error_nid_postfix();
-            else
-                NotImplemented_nid_no_patch("open with O_RDONLY, O_TRUNC and O_SHLOCK or O_EXLOCK");
-        } else {
-            if (File::IsVirtualDirectoryDescriptor(fd)) NotImplemented_nid_no_patch("open with O_SHLOCK or O_EXLOCK on a directory read from app0.zar");
-            if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) error = *__error_nid_postfix();
+            else if ((hostError = File::TruncateOpenedFile(fd)) == 0)
+                RecordWrittenPath_nid_no_patch(native);
+        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) {
+            error = *__error_nid_postfix();
         }
     } catch (...) {
         sceKernelClose(fd);
         throw;
     }
-    if (error == 0) return fd;
+    if (error == 0 && hostError == 0) return fd;
     sceKernelClose(fd);
-    return SceKernelError(error);
+    return hostError != 0 ? SceErrorFromErrno(hostError) : SceKernelError(error);
 }
 
 void File::ForgetClosedDescriptor(int descriptor) {
@@ -548,10 +603,14 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     }
     if (path != nullptr && File::IsRandomDevicePath(path)) {
         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY) throw std::runtime_error(std::string(__func__) + ": writing to " + path + " is not implemented");
-        if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0) NotImplemented_nid_no_patch("sceKernelOpen with O_SHLOCK or O_EXLOCK on the random device");
         const int fd = File::OpenRandomDevice();
         if (fd < 0) return File::KernelFileResult(savedErrno, SceErrorFromErrno(errno));
         File::RememberDescriptor(fd, flags);
+        if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0 && flock_nid_postfix(fd, LockOperation(flags)) != 0) {
+            const int error = *__error_nid_postfix();
+            sceKernelClose(fd);
+            return File::KernelFileResult(savedErrno, SceKernelError(error));
+        }
         return File::KernelFileResult(savedErrno, fd);
     }
     std::filesystem::path native;
@@ -797,11 +856,21 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
             }
             return SceErrorFromErrno(S_ISDIR(st.st_mode) ? EISDIR : ENOTDIR);
         }
-        int nativeFlags = MapFlags(flags) | O_NOFOLLOW;
+        const bool wantsLock = (flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0;
+#ifdef __APPLE__
+        const bool lockedAtOpen = wantsLock;
+#else
+        const bool lockedAtOpen = false;
+#endif
+        const int openFlags = wantsLock && !lockedAtOpen ? (flags & ~SCE_KERNEL_O_TRUNC) : flags;
+        int nativeFlags = MapFlags(openFlags) | O_NOFOLLOW;
         if (hasTrailingSlash && leaf != ".") nativeFlags |= O_DIRECTORY;
         int fd = ::openat(curFd.fd, leaf.c_str(), nativeFlags, static_cast<mode_t>(mode));
         if (fd < 0) {
             const int openErr = errno;
+#ifdef __APPLE__
+            if (lockedAtOpen && openErr == EWOULDBLOCK) return SCE_KERNEL_ERROR_EWOULDBLOCK;
+#endif
             if (openErr == ELOOP || openErr == EMLINK) {
                 if ((flags & SCE_KERNEL_O_NOFOLLOW) != 0) return SceErrorFromErrno(31);
                 pending.push_front(std::move(leaf));
@@ -821,6 +890,7 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY || (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC)))
             RecordWrittenPath_nid_no_patch(curPath / leaf);
         File::RememberDescriptor(fd, flags);
+        if (wantsLock && !lockedAtOpen) return ApplyOpenLock(fd, flags);
         return fd;
     }
 #endif

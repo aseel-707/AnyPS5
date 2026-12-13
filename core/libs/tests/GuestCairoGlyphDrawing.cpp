@@ -10,8 +10,10 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 
@@ -96,9 +98,31 @@ void Show() {
     cairo_surface_destroy(target);
 }
 
+template <typename Fn>
+void RequireGuestFault(Fn&& fn) {
+    errno = EDOM;
+    bool faulted = false;
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    assert(faulted && errno == EDOM);
+}
+
 void ShowErrors() {
+    RequireGuestFault([] { cairo_show_glyphs(nullptr, glyphs.data(), 1); });
+    RequireGuestFault([] { cairo_glyph_path(nullptr, glyphs.data(), 1); });
+
     CairoSurface* target = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, Width, Height);
     CairoContext* context = cairo_create(target);
+    const auto* badGlyphs = reinterpret_cast<const CairoGlyph*>(std::uintptr_t{0x10});
+    RequireGuestFault([&] { cairo_show_glyphs(context, badGlyphs, 1); });
+    RequireGuestFault([&] { cairo_show_glyphs(context, badGlyphs, 0x7fffffff); });
+    RequireGuestFault([&] { cairo_glyph_path(context, badGlyphs, 1); });
+    RequireGuestFault([&] { cairo_glyph_path(context, badGlyphs, 0x7fffffff); });
+    assert(aps5_cairo_status(Backend(context)) == CAIRO_STATUS_SUCCESS);
+
     cairo_show_glyphs(context, glyphs.data(), 0);
     cairo_show_glyphs(context, nullptr, 0);
     assert(aps5_cairo_status(Backend(context)) == CAIRO_STATUS_SUCCESS);
