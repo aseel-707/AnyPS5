@@ -681,7 +681,11 @@ public:
                 const auto trapLast = trap.last <= end ? trap.last : pageEnd(end);
                 for (auto page = trapFirst; page < trapLast; page += PageBytes) {
                     if (trap.open[(page - trap.first) / PageBytes] != 0) continue;
-                    intervals.emplace_back(page, page + PageBytes);
+                    if (!intervals.empty() && intervals.back().second == page) {
+                        intervals.back().second = page + PageBytes;
+                    } else {
+                        intervals.emplace_back(page, page + PageBytes);
+                    }
                 }
             }
         }
@@ -2028,7 +2032,11 @@ public:
                 const auto trapLast = trap.last <= end ? trap.last : pageEnd(end);
                 for (auto page = trapFirst; page < trapLast; page += PageBytes) {
                     if (trap.open[(page - trap.first) / PageBytes] != 0) continue;
-                    intervals.emplace_back(page, page + PageBytes);
+                    if (!intervals.empty() && intervals.back().second == page) {
+                        intervals.back().second = page + PageBytes;
+                    } else {
+                        intervals.emplace_back(page, page + PageBytes);
+                    }
                 }
             }
         }

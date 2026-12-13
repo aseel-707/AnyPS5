@@ -1,4 +1,5 @@
 #include "prx/libSceAddressSanitizer/libSceAddressSanitizer.hpp"
+#include "prx/libSceAddressSanitizer/src/Readability.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -285,13 +286,18 @@ void TestLoadWithArmedReadTrap() {
     Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trappedAddr, kPage));
     Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(blockedAddr, kPage));
     __asan_loadN(trappedAddr, 2 * kPage);
+    std::atomic<bool> toggleStarted{false};
     std::atomic<bool> stopToggle{false};
     std::thread toggleThread([&]() {
+        toggleStarted.store(true, std::memory_order_release);
         while (!stopToggle.load(std::memory_order_acquire)) {
             GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, kPage);
             GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trappedAddr, kPage);
         }
     });
+    while (!toggleStarted.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
     for (int i = 0; i < 200; ++i) {
         __asan_loadN(trappedAddr, 2 * kPage);
     }
@@ -424,6 +430,17 @@ void VerifyPartialPoisonSetter(
     __asan_loadN(appBase, 32);
     __asan_storeN(appBase, 32);
 
+    setter(shadowAddr, 1);
+    setter(shadowAddr + 2, 1);
+    setter(shadowAddr + 1, 1);
+    for (std::size_t g = 0; g < 3; ++g) {
+        const std::uintptr_t granule = appBase + (g << scale);
+        __asan_loadN(granule, addressableBytes);
+        RequireGuestFault("__asan_load1", [&]() { __asan_load1(granule + addressableBytes); });
+    }
+    __asan_set_shadow_00(shadowAddr, 3);
+    __asan_loadN(appBase, 24);
+
     RequireGuestFault(exportName, [&]() { setter(0, 1); });
     RequireGuestFault(exportName, [&]() { setter(offset - 1, 1); });
     RequireGuestFault(exportName, [&]() { setter(offset + (UINTPTR_MAX >> scale), 1); });
@@ -482,6 +499,94 @@ void TestSetShadowFunctions() {
     RequireGuestFault("__asan_set_shadow_00", [&]() { __asan_set_shadow_00(offset - 1, 1); });
 }
 
+void TestReadTrapProtEndAndGapTransitions() {
+    constexpr std::uintptr_t kPage = 4096;
+    constexpr std::uintptr_t kPage1 = 0x100000;
+    constexpr std::uintptr_t kPage2 = kPage1 + kPage;
+    constexpr int kReadBit = 1;
+
+    {
+        bool page1Trapped = true;
+        bool page2Trapped = true;
+        auto isReadable = [&](std::uintptr_t begin, std::size_t bytes) {
+            const std::uintptr_t end = begin + bytes;
+            if (page1Trapped && begin < kPage2 && end > kPage1) return false;
+            if (page2Trapped && begin < kPage2 + kPage && end > kPage2) return false;
+            return begin >= kPage1 && end <= kPage2 + kPage;
+        };
+        auto enumTraps = [&](std::uintptr_t, std::size_t, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+            trapped(context, kPage1, kPage2 + kPage);
+            page1Trapped = false;
+        };
+        auto queryProt = [&](std::uintptr_t cursor, std::uintptr_t limit, std::uintptr_t* runEnd) -> int {
+            if (cursor < kPage2) {
+                *runEnd = std::min(limit, kPage2);
+                return page1Trapped ? kReadBit : -1;
+            }
+            *runEnd = std::min(limit, kPage2 + kPage);
+            return page2Trapped ? kReadBit : -1;
+        };
+        Require(asan_detail::IsGuestRangeReadableWithOps(
+            kPage1, 2 * kPage, true, kReadBit, isReadable, enumTraps, queryProt));
+    }
+
+    {
+        bool page1Trapped = true;
+        bool page2Trapped = false;
+        auto isReadable = [&](std::uintptr_t begin, std::size_t bytes) {
+            const std::uintptr_t end = begin + bytes;
+            if (page1Trapped && begin < kPage2 && end > kPage1) return false;
+            if (page2Trapped && begin < kPage2 + kPage && end > kPage2) return false;
+            return begin >= kPage1 && end <= kPage2 + kPage;
+        };
+        auto enumTraps = [&](std::uintptr_t, std::size_t, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+            trapped(context, kPage1, kPage2);
+            page2Trapped = true;
+        };
+        auto queryProt = [&](std::uintptr_t cursor, std::uintptr_t limit, std::uintptr_t* runEnd) -> int {
+            if (cursor < kPage2) {
+                *runEnd = std::min(limit, kPage2);
+                return page1Trapped ? kReadBit : -1;
+            }
+            *runEnd = std::min(limit, kPage2 + kPage);
+            return page2Trapped ? kReadBit : -1;
+        };
+        Require(asan_detail::IsGuestRangeReadableWithOps(
+            kPage1, 2 * kPage, true, kReadBit, isReadable, enumTraps, queryProt));
+    }
+
+    {
+        bool page1Trapped = true;
+        auto isReadable = [&](std::uintptr_t begin, std::size_t bytes) {
+            const std::uintptr_t end = begin + bytes;
+            if (page1Trapped && begin < kPage2 && end > kPage1) return false;
+            return begin >= kPage1 && end <= kPage2;
+        };
+        auto enumTraps = [&](std::uintptr_t, std::size_t, void (*)(void*, std::uintptr_t, std::uintptr_t), void*) {
+            page1Trapped = false;
+        };
+        auto queryProt = [&](std::uintptr_t, std::uintptr_t limit, std::uintptr_t* runEnd) -> int {
+            *runEnd = limit;
+            return -1;
+        };
+        Require(asan_detail::IsGuestRangeReadableWithOps(
+            kPage1, kPage, true, kReadBit, isReadable, enumTraps, queryProt));
+    }
+
+    {
+        auto isReadable = [&](std::uintptr_t, std::size_t) { return false; };
+        auto enumTraps = [&](std::uintptr_t, std::size_t, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+            trapped(context, kPage1, kPage2);
+        };
+        auto queryProt = [&](std::uintptr_t, std::uintptr_t limit, std::uintptr_t* runEnd) -> int {
+            *runEnd = limit;
+            return 0;
+        };
+        Require(!asan_detail::IsGuestRangeReadableWithOps(
+            kPage1, kPage, true, kReadBit, isReadable, enumTraps, queryProt));
+    }
+}
+
 void TestUnimplementedExportsStillThrow() {
     RequireNotImplemented("__asan_malloc", []() { (void)__asan_malloc(); });
     RequireNotImplemented("__asan_handle_no_return", []() { (void)__asan_handle_no_return(); });
@@ -501,6 +606,7 @@ int main() {
 #endif
     TestAllocaPoisonAndUnpoison();
     TestSetShadowFunctions();
+    TestReadTrapProtEndAndGapTransitions();
     TestUnimplementedExportsStillThrow();
     return 0;
 }

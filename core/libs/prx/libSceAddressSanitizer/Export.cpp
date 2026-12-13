@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #endif
 #include "SceTypes.hpp"
+#include "prx/libSceAddressSanitizer/src/Readability.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 
@@ -111,22 +112,26 @@ private:
         if (end <= start) return;
         ClearRange(start, end);
         if (value == 0) return;
-        std::uintptr_t mergedStart = start;
-        std::uintptr_t mergedEnd = end;
-        auto it = intervals.lower_bound(mergedStart);
-        if (it != intervals.begin()) {
-            auto prev = std::prev(it);
-            if (prev->second.end == mergedStart && prev->second.value == value) {
-                mergedStart = prev->first;
-                intervals.erase(prev);
+        auto next = intervals.lower_bound(start);
+        if (next != intervals.begin()) {
+            auto prev = std::prev(next);
+            if (prev->second.end == start && prev->second.value == value) {
+                prev->second.end = end;
+                if (next != intervals.end() && next->first == end && next->second.value == value) {
+                    prev->second.end = next->second.end;
+                    intervals.erase(next);
+                }
+                return;
             }
         }
-        it = intervals.lower_bound(mergedEnd);
-        if (it != intervals.end() && it->first == mergedEnd && it->second.value == value) {
-            mergedEnd = it->second.end;
-            intervals.erase(it);
+        if (next != intervals.end() && next->first == end && next->second.value == value) {
+            auto [inserted, ok] = intervals.emplace(start, PoisonInterval{next->second.end, value});
+            static_cast<void>(inserted);
+            static_cast<void>(ok);
+            intervals.erase(next);
+            return;
         }
-        intervals.emplace(mergedStart, PoisonInterval{mergedEnd, value});
+        intervals.emplace(start, PoisonInterval{end, value});
     }
 
     std::map<std::uintptr_t, PoisonInterval> intervals;
@@ -216,58 +221,24 @@ RuntimeState& GetState() {
 }
 
 bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
-    if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) {
-        return true;
-    }
-    struct TrapRange {
-        std::uintptr_t begin;
-        std::uintptr_t end;
-    };
-    std::vector<TrapRange> trappedRuns;
-    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(
-        addr, size,
-        [](void* context, std::uintptr_t runBegin, std::uintptr_t runEnd) {
-            static_cast<std::vector<TrapRange>*>(context)->push_back(TrapRange{runBegin, runEnd});
-        },
-        &trappedRuns);
-    if (trappedRuns.empty()) {
-        return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size);
-    }
-    std::sort(trappedRuns.begin(), trappedRuns.end(),
-        [](const TrapRange& lhs, const TrapRange& rhs) { return lhs.begin < rhs.begin; });
-    std::uintptr_t cursor = addr;
-    const std::uintptr_t end = addr + size;
-    for (const auto& run : trappedRuns) {
-        if (run.end <= cursor) continue;
-        if (run.begin >= end) break;
-        if (run.begin > cursor) {
-            if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), run.begin - cursor)) {
-                return false;
-            }
-            cursor = run.begin;
-        }
-        const std::uintptr_t trappedEnd = std::min(end, run.end);
 #if defined(__APPLE__) || defined(__linux__)
-        while (cursor < trappedEnd) {
-            std::uintptr_t protEnd = trappedEnd;
-            const int protection = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, trappedEnd, &protEnd);
-            const std::uintptr_t spanEnd = (protEnd > cursor && protEnd <= trappedEnd) ? protEnd : trappedEnd;
-            if (protection < 0 || (protection & PROT_READ) == 0) {
-                if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), spanEnd - cursor)) {
-                    return false;
-                }
-            }
-            cursor = spanEnd;
-        }
+    constexpr bool kQualifyTrappedRuns = true;
+    constexpr int kRequiredReadMask = PROT_READ;
 #else
-        cursor = trappedEnd;
+    constexpr bool kQualifyTrappedRuns = false;
+    constexpr int kRequiredReadMask = 0;
 #endif
-        if (cursor >= end) return true;
-    }
-    if (cursor < end) {
-        return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), end - cursor);
-    }
-    return true;
+    return asan_detail::IsGuestRangeReadableWithOps(
+        addr, size, kQualifyTrappedRuns, kRequiredReadMask,
+        [](std::uintptr_t begin, std::size_t bytes) {
+            return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(begin), bytes);
+        },
+        [](std::uintptr_t begin, std::size_t bytes, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+            GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(begin, bytes, trapped, context);
+        },
+        [](std::uintptr_t begin, std::uintptr_t limit, std::uintptr_t* runEnd) {
+            return GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(begin, limit, runEnd);
+        });
 }
 
 void CheckMemoryAccess(std::uintptr_t addr, std::size_t size, bool isWrite, bool abortOnError, const char* funcName) {
