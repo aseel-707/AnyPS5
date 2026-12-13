@@ -157,8 +157,8 @@ int main() {
     Require(std::filesystem::is_directory(srcDir));
     Require(RemoveDirectoryW(ExtendedPath(junc).c_str()) != 0);
 
-    const auto longRoot = std::filesystem::absolute(root) / "long";
-    const auto longTarget = std::filesystem::absolute(root) / "long-target";
+    const auto longRoot = root / "long";
+    const auto longTarget = root / "long-target";
     Require(CreateDirectoryW(ExtendedPath(longTarget).c_str(), nullptr) != 0);
     auto deep = longRoot;
     while (deep.native().size() < MAX_PATH + 16) deep /= std::wstring(40, L'a');

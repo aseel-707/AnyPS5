@@ -33,6 +33,18 @@ inline int ResolveDirectoryPathError_nid_no_patch(int directory, const char* pat
     if (base == nullptr) return error;
     return ResolvePathInDirectoryError_nid_no_patch(base, path, resolved, module, archived);
 }
+
+inline int ResolveDirectoryPathNoFollowError_nid_no_patch(int directory, const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false) {
+    constexpr int GuestAtFdcwd = -100;
+    if (path == nullptr) return 14;
+    if (directory == GuestAtFdcwd || path[0] == '/') {
+        return ResolvePathInDirectoryNoFollowError_nid_no_patch(nullptr, path, resolved, module, archived);
+    }
+    int error = 0;
+    const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
+    if (base == nullptr) return error;
+    return ResolvePathInDirectoryNoFollowError_nid_no_patch(base, path, resolved, module, archived);
+}
 extern "C" std::uint64_t GetDirectoryDescriptorPosition_nid_no_patch(int fd);
 extern "C" int IsDirectoryDescriptor_nid_no_patch(int fd);
 extern "C" int ReadDirectoryDescriptor_nid_no_patch(int fd, char* buf, int nbytes);
@@ -48,6 +60,7 @@ namespace File {
 int OpenDirectoryDescriptor(const std::filesystem::path& path);
 bool IsDirectoryDescriptor(int fd);
 bool IsVirtualDirectoryDescriptor(int fd);
+int LockAppArchiveEntry(int fd, int operation);
 bool IsNativeDirectoryDescriptor(int fd);
 std::optional<std::filesystem::path> DirectoryDescriptorPath(int fd);
 void ForgetDirectoryDescriptor(int fd);

@@ -6,6 +6,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_LCD_FILTER_H
 #include FT_MODULE_H
 #include <freetype/internal/ftobjs.h>
 
@@ -99,6 +100,12 @@ static void TestModuleWrapperGuestPointers() {
         sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix,
         sceFreeTypeOlFtaSupportFormatType1_nid_postfix,
         sceFreeTypeOlFtaSupportFormatType42_nid_postfix,
+        sceFreeTypeOlFtaSupportRendererRaster5_nid_postfix,
+        sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix,
+        sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix,
+        sceFreeTypeOlFtaRemoveModuleRaster5_nid_postfix,
+        sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_postfix,
+        sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_postfix,
     };
     for (const auto fn : supportHelpers) {
         errno = 71;
@@ -181,8 +188,11 @@ int main() {
         {"pshinter", sceFreeTypeOlFtaAddModulePshinter_nid_postfix, sceFreeTypeOlFtaRemoveModulePshinter_nid_postfix},
         {"psnames", sceFreeTypeOlFtaAddModulePsnames_nid_postfix, sceFreeTypeOlFtaRemoveModulePsnames_nid_postfix},
         {"raster1", sceFreeTypeOlFtaAddModuleRaster1_nid_postfix, sceFreeTypeOlFtaRemoveModuleRaster1_nid_postfix},
+        {"raster5", sceFreeTypeOlFtaAddModuleRaster5_nid_postfix, sceFreeTypeOlFtaRemoveModuleRaster5_nid_postfix},
         {"sfnt", sceFreeTypeOlFtaAddModuleSfnt_nid_postfix, sceFreeTypeOlFtaRemoveModuleSfnt_nid_postfix},
         {"smooth", sceFreeTypeOlFtaAddModuleSmooth_nid_postfix, sceFreeTypeOlFtaRemoveModuleSmooth_nid_postfix},
+        {"smooth-lcd", sceFreeTypeOlFtaAddModuleSmoothLcd_nid_postfix, sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_postfix},
+        {"smooth-lcdv", sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_postfix, sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_postfix},
         {"t1cid", sceFreeTypeOlFtaAddModuleT1cid_nid_postfix, sceFreeTypeOlFtaRemoveModuleT1cid_nid_postfix},
         {"truetype", sceFreeTypeOlFtaAddModuleTruetype_nid_postfix, sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix},
         {"type1", sceFreeTypeOlFtaAddModuleType1_nid_postfix, sceFreeTypeOlFtaRemoveModuleType1_nid_postfix},
@@ -233,7 +243,30 @@ int main() {
     REQUIRE(sceFreeTypeOlFtaSupportFormatWinFonts_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaSupportHinterAutoFitter_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaSupportRendererRaster1_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportRendererRaster5_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaSupportRendererSmooth_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleRaster5_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "raster5") == nullptr);
+    REQUIRE(FT_Get_Module(native, "raster1") != nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportRendererRaster5_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "raster5") != nullptr);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "smooth-lcd") == nullptr);
+    REQUIRE(FT_Get_Module(native, "smooth") != nullptr);
+    REQUIRE(FT_Get_Module(native, "smooth-lcdv") != nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "smooth-lcd") != nullptr);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "smooth-lcdv") == nullptr);
+    REQUIRE(FT_Get_Module(native, "smooth") != nullptr);
+    REQUIRE(FT_Get_Module(native, "smooth-lcd") != nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "smooth-lcdv") != nullptr);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleRaster5_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaSupportFormatCid_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix(library) == 0);
@@ -542,7 +575,11 @@ int main() {
     };
 #endif
     REQUIRE(lookup("oM0zMNCfXKM"));
-    for (const char* nid : {"JuzrPZClLew", "sylevnx-fqk", "0RSuGozMl9o", "J3HnvW8FJV8", "YpxR8CqGMIM", "83qtpn8+XnA", "g2p7fkJpuC0", "xqjAbn8VNGo"}) {
+    for (const char* nid : {
+             "JuzrPZClLew", "sylevnx-fqk", "0RSuGozMl9o", "J3HnvW8FJV8", "YpxR8CqGMIM", "83qtpn8+XnA", "g2p7fkJpuC0",
+             "xqjAbn8VNGo", "wbyY8kfNfaI", "NLA7bmDS1jc", "xcJCXHqBrjE", "6zDeyzjWz-8", "+bRRhPeBqZI", "q7kTOFaQrW4",
+             "SKUldaN3e2A", "xtb9fOR6ilA", "6z2P2V2XCiI", "Tzm-z36UYKg", "M94SjXo-UVA", "Ns9a-LjOcDw", "UTumVjeIQtg",
+             "5NYsP564wwY"}) {
         REQUIRE(lookup(nid));
     }
 
@@ -563,8 +600,11 @@ int main() {
         {"pshinter", sceFreeTypeOlFtaExportModulePshinter_nid_postfix, 0},
         {"psnames", sceFreeTypeOlFtaExportModulePsnames_nid_postfix, 0},
         {"raster1", sceFreeTypeOlFtaExportModuleRaster1_nid_postfix, FT_MODULE_RENDERER},
+        {"raster5", sceFreeTypeOlFtaExportModuleRaster5_nid_postfix, FT_MODULE_RENDERER},
         {"sfnt", sceFreeTypeOlFtaExportModuleSfnt_nid_postfix, 0},
         {"smooth", sceFreeTypeOlFtaExportModuleSmooth_nid_postfix, FT_MODULE_RENDERER},
+        {"smooth-lcd", sceFreeTypeOlFtaExportModuleSmoothLcd_nid_postfix, FT_MODULE_RENDERER},
+        {"smooth-lcdv", sceFreeTypeOlFtaExportModuleSmoothLcdv_nid_postfix, FT_MODULE_RENDERER},
         {"t1cid", sceFreeTypeOlFtaExportModuleT1cid_nid_postfix, FT_MODULE_FONT_DRIVER},
         {"truetype", sceFreeTypeOlFtaExportModuleTruetype_nid_postfix, FT_MODULE_FONT_DRIVER},
         {"type1", sceFreeTypeOlFtaExportModuleType1_nid_postfix, FT_MODULE_FONT_DRIVER},
@@ -647,6 +687,110 @@ int main() {
     const auto getInterface = reinterpret_cast<Method>(field(sfnt, getInterfaceOffset));
     REQUIRE(getInterface != nullptr);
     REQUIRE(throws([&] { getInterface(); }));
+
+    GuestLibrary* renderLib = nullptr;
+    REQUIRE(FT_Init_FreeType_nid_postfix(&renderLib) == 0);
+    REQUIRE(renderLib != nullptr && renderLib->host != nullptr);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleSmooth_nid_postfix(renderLib) == 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleRaster1_nid_postfix(renderLib) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportRendererRaster5_nid_postfix(renderLib) == 0);
+    GuestFaceRec* renderFace = nullptr;
+    REQUIRE(FT_New_Memory_Face_nid_postfix(renderLib, font.data(), font.size(), 0, &renderFace) == 0);
+    REQUIRE(FT_Set_Pixel_Sizes_nid_postfix(renderFace, 0, 16) == 0);
+    const std::uint32_t glyphA = FT_Get_Char_Index_nid_postfix(renderFace, 'A');
+    REQUIRE(glyphA != 0);
+    REQUIRE(FT_Load_Glyph_nid_postfix(renderFace, glyphA, FT_LOAD_NO_BITMAP) == 0);
+    REQUIRE(FT_Render_Glyph_nid_postfix(renderFace->glyph, FT_RENDER_MODE_NORMAL) == FT_Err_Cannot_Render_Glyph);
+    REQUIRE(FT_Render_Glyph_nid_postfix(renderFace->glyph, FT_RENDER_MODE_MONO) == 0);
+    REQUIRE(renderFace->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_MONO && renderFace->glyph->bitmap.width > 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleRaster5_nid_postfix(renderLib) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix(renderLib) == 0);
+    REQUIRE(FT_Load_Glyph_nid_postfix(renderFace, glyphA, FT_LOAD_NO_BITMAP) == 0);
+    REQUIRE(FT_Render_Glyph_nid_postfix(renderFace->glyph, FT_RENDER_MODE_NORMAL) == FT_Err_Cannot_Render_Glyph);
+    REQUIRE(FT_Render_Glyph_nid_postfix(renderFace->glyph, FT_RENDER_MODE_LCD_V) == FT_Err_Cannot_Render_Glyph);
+    REQUIRE(FT_Render_Glyph_nid_postfix(renderFace->glyph, FT_RENDER_MODE_LCD) == 0);
+    REQUIRE(renderFace->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_LCD && renderFace->glyph->bitmap.width > 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_postfix(renderLib) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix(renderLib) == 0);
+    REQUIRE(FT_Load_Glyph_nid_postfix(renderFace, glyphA, FT_LOAD_NO_BITMAP) == 0);
+    REQUIRE(FT_Render_Glyph_nid_postfix(renderFace->glyph, FT_RENDER_MODE_NORMAL) == FT_Err_Cannot_Render_Glyph);
+    REQUIRE(FT_Render_Glyph_nid_postfix(renderFace->glyph, FT_RENDER_MODE_LCD) == FT_Err_Cannot_Render_Glyph);
+    REQUIRE(FT_Render_Glyph_nid_postfix(renderFace->glyph, FT_RENDER_MODE_LCD_V) == 0);
+    REQUIRE(renderFace->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_LCD_V && renderFace->glyph->bitmap.rows > 0);
+    REQUIRE(FT_Done_Face_nid_postfix(renderFace) == 0);
+    REQUIRE(FT_Done_FreeType_nid_postfix(renderLib) == 0);
+
+#ifndef FT_CONFIG_OPTION_SUBPIXEL_RENDERING
+    {
+        GuestLibrary* lcdLib = nullptr;
+        REQUIRE(FT_Init_FreeType_nid_postfix(&lcdLib) == 0);
+        REQUIRE(lcdLib != nullptr && lcdLib->host != nullptr);
+        FT_Vector bgr[3] = {{21, 0}, {0, 0}, {-21, 0}};
+        REQUIRE(FT_Library_SetLcdGeometry(lcdLib->host, bgr) == 0);
+        REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix(lcdLib) == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[0].x == 21 && lcdLib->host->lcd_geometry[0].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[1].x == 0 && lcdLib->host->lcd_geometry[1].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[2].x == -21 && lcdLib->host->lcd_geometry[2].y == 0);
+        REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix(lcdLib) == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[0].x == 21 && lcdLib->host->lcd_geometry[0].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[1].x == 0 && lcdLib->host->lcd_geometry[1].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[2].x == -21 && lcdLib->host->lcd_geometry[2].y == 0);
+        REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_postfix(lcdLib) == 0);
+        REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_postfix(lcdLib) == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[0].x == 21 && lcdLib->host->lcd_geometry[0].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[1].x == 0 && lcdLib->host->lcd_geometry[1].y == 0);
+        REQUIRE(lcdLib->host->lcd_geometry[2].x == -21 && lcdLib->host->lcd_geometry[2].y == 0);
+        REQUIRE(FT_Done_FreeType_nid_postfix(lcdLib) == 0);
+
+        FT_Library freshNative = nullptr;
+        REQUIRE(FT_New_Library(native->memory, &freshNative) == 0);
+        REQUIRE(freshNative != nullptr);
+        GuestLibrary freshLib{};
+        freshLib.host = freshNative;
+        REQUIRE(freshNative->lcd_geometry[0].x == 0 && freshNative->lcd_geometry[2].x == 0);
+        REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_postfix(&freshLib) == 0);
+        REQUIRE(freshNative->lcd_geometry[0].x == -21 && freshNative->lcd_geometry[0].y == 0);
+        REQUIRE(freshNative->lcd_geometry[1].x == 0 && freshNative->lcd_geometry[1].y == 0);
+        REQUIRE(freshNative->lcd_geometry[2].x == 21 && freshNative->lcd_geometry[2].y == 0);
+        REQUIRE(FT_Library_SetLcdGeometry(freshNative, bgr) == 0);
+        REQUIRE(sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_postfix(&freshLib) == 0);
+        REQUIRE(freshNative->lcd_geometry[0].x == 21 && freshNative->lcd_geometry[0].y == 0);
+        REQUIRE(freshNative->lcd_geometry[1].x == 0 && freshNative->lcd_geometry[1].y == 0);
+        REQUIRE(freshNative->lcd_geometry[2].x == -21 && freshNative->lcd_geometry[2].y == 0);
+        REQUIRE(FT_Done_Library(freshNative) == 0);
+    }
+#endif
+
+    GuestMemoryRec* allocatedMemory = FT_New_Memory_nid_postfix();
+    REQUIRE(allocatedMemory != nullptr && allocatedMemory->alloc != nullptr && allocatedMemory->free != nullptr);
+    void* probe = allocatedMemory->alloc(allocatedMemory, 64);
+    REQUIRE(probe != nullptr);
+    allocatedMemory->free(allocatedMemory, probe);
+    sceFreeTypeOlDoneMemory_nid_no_patch(allocatedMemory);
+    sceFreeTypeOlDoneMemory_nid_no_patch(nullptr);
+
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(nullptr, "truetype") == nullptr);
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(library, nullptr) == nullptr);
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(&invalidLibrary, "truetype") == nullptr);
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(library, "nonexistent") == nullptr);
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(library, "truetype") == nullptr);
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(library, "raster5") == nullptr);
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(library, "smooth-lcd") == nullptr);
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(library, "smooth-lcdv") == nullptr);
+    REQUIRE(throws([&] { sceFreeTypeOlGetModuleInterface_nid_no_patch(library, "sfnt"); }));
+    auto* unmappedLib = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
+    auto* unmappedName = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10));
+    alignas(GuestLibrary) unsigned char rawLib[sizeof(GuestLibrary) + alignof(GuestLibrary)];
+    std::memset(rawLib, 0xAA, sizeof(rawLib));
+    errno = 71;
+    REQUIRE(throws([&] { sceFreeTypeOlGetModuleInterface_nid_no_patch(unmappedLib, "truetype"); }));
+    REQUIRE(errno == 71);
+    errno = 71;
+    REQUIRE(throws([&] { sceFreeTypeOlGetModuleInterface_nid_no_patch(rawLib + 1, "truetype"); }));
+    REQUIRE(errno == 71);
+    errno = 71;
+    REQUIRE(throws([&] { sceFreeTypeOlGetModuleInterface_nid_no_patch(library, unmappedName); }));
+    REQUIRE(errno == 71);
 
     REQUIRE(FT_Done_FreeType_nid_postfix(library) == 0);
     TestModuleWrapperGuestPointers();
