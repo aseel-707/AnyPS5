@@ -697,8 +697,8 @@ int APS5_VABI sceNpAsmClientGetNpComInfo2WithHmac() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceNpIntUnregisterCheckCallback() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpIntUnregisterCheckCallback(int callbackId) {
+    return NpIntUnregisterCheckCallback_nid_no_patch(callbackId);
 }
 
 int APS5_VABI sceNpManagerIntBindSandbox() {
