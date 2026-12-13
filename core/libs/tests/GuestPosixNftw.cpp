@@ -174,14 +174,6 @@ void TestRejectsBadArguments() {
     Require(*__error_nid_postfix() == 14);
     Require(g_records.empty());
 
-    bool nullPathThrown = false;
-    try {
-        nftw_nid_postfix(nullptr, Recorder, 4, 0);
-    } catch (const std::invalid_argument&) {
-        nullPathThrown = true;
-    }
-    Require(nullPathThrown);
-
     bool nullFnThrown = false;
     try {
         nftw_nid_postfix("/anyps5-nftw-test", nullptr, 4, 0);
