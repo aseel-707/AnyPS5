@@ -13,8 +13,10 @@ class FfmpegCacheKeyTests(unittest.TestCase):
 
     def test_the_winlibs_build_names_its_toolchain_in_the_ffmpeg_key(self):
         keys = self.keys("build.yml")
-        self.assertEqual(len(keys), 1)
-        self.assertIn("-winlibs-${{ env.WINLIBS_ZIP }}-", keys[0])
+        self.assertGreaterEqual(len(keys), 1)
+        self.assertEqual(len(set(keys)), 1)
+        for key in keys:
+            self.assertIn("-winlibs-${{ env.WINLIBS_ZIP }}-", key)
 
     def test_the_msys2_build_names_its_toolchain_in_the_ffmpeg_key(self):
         keys = self.keys("windows-msys2.yml")

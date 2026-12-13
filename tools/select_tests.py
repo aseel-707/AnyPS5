@@ -418,10 +418,7 @@ def disabled(test):
     return any(p.get("name") == "DISABLED" and p.get("value") is True for p in test.get("properties") or [])
 
 
-def plan(build, graph, picked):
-    _, listed = build.tests()
-    indices = [i for i, t in enumerate(listed, 1)
-               if not disabled(t) and (t["name"] in picked or t["name"] not in graph["tests"])]
+def plan_for_indices(build, listed, indices):
     if not indices:
         skip = {build.target(t) for t in listed} - {None}
         return {}, [t for t in build.leaves() if t not in skip], len(listed)
@@ -437,6 +434,130 @@ def plan(build, graph, picked):
     skip = {build.target(t) for t in listed if t["name"] not in names} - keep - {None}
     targets = [t for t in build.leaves() if t not in skip]
     return run, targets + build.outputs(sorted(keep - set(targets) - {None})), len(listed)
+
+
+def plan(build, graph, picked):
+    _, listed = build.tests()
+    indices = [i for i, t in enumerate(listed, 1)
+               if not disabled(t) and (t["name"] in picked or t["name"] not in graph["tests"])]
+    return plan_for_indices(build, listed, indices)
+
+
+def partition_tests(pool, shard_count, target_of=None):
+    if shard_count < 1:
+        raise ValueError("shard count must be at least 1")
+    if not pool:
+        return [[] for _ in range(shard_count)]
+    parent = list(range(len(pool)))
+
+    def find(node):
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(left, right):
+        a, b = find(left), find(right)
+        if a != b:
+            parent[b] = a
+
+    by_name = {test["name"]: pos for pos, (_, test) in enumerate(pool)}
+    fixtures = {}
+    targets = {}
+    for pos, (_, test) in enumerate(pool):
+        props = {p["name"]: p["value"] for p in test.get("properties") or []}
+        for key in ("FIXTURES_SETUP", "FIXTURES_REQUIRED", "FIXTURES_CLEANUP"):
+            for fixture in props.get(key) or []:
+                first = fixtures.setdefault(fixture, pos)
+                union(first, pos)
+        for dependency in props.get("DEPENDS") or []:
+            if dependency in by_name:
+                union(pos, by_name[dependency])
+        if target_of is not None:
+            target = target_of(test)
+            if target is not None:
+                first = targets.setdefault(target, pos)
+                union(first, pos)
+
+    groups = collections.defaultdict(list)
+    for pos in range(len(pool)):
+        groups[find(pos)].append(pos)
+    components = sorted(groups.values(), key=lambda members: (-len(members), min(pool[m][1]["name"] for m in members)))
+    shards = [[] for _ in range(shard_count)]
+    loads = [0] * shard_count
+    for members in components:
+        bucket = min(range(shard_count), key=lambda idx: (loads[idx], idx))
+        shards[bucket].extend(pool[m][0] for m in members)
+        loads[bucket] += len(members)
+    return [sorted(indices) for indices in shards]
+
+
+def write_selection(build, run, targets):
+    target_list = " ".join(escape(t) for t in targets)
+    phony = f"build selected: phony {target_list}\n" if target_list else "build selected: phony\n"
+    Path(build.path, "select.ninja").write_text("include build.ninja\n" + phony, encoding=build.encoding)
+    Path(build.path, "select.tests").write_text(json.dumps(run) + "\n", encoding="utf-8")
+
+
+def shard_build(build, shard_index, shard_count):
+    if shard_count < 1:
+        raise ValueError("shard count must be at least 1")
+    if not 0 <= shard_index < shard_count:
+        raise ValueError(f"shard index {shard_index} out of range for {shard_count} shards")
+    selected_path = Path(build.path, "select.tests")
+    try:
+        existing = read_test_selection(selected_path)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and not existing:
+        write_selection(build, {}, [])
+        return 0, 0, 0
+    _, listed = build.tests()
+    if existing is not None:
+        pool = [(i, t) for i, t in enumerate(listed, 1) if not disabled(t) and existing.get(str(i)) == t["name"]]
+        if len(pool) != len(existing):
+            raise ValueError(f"{selected_path}: CTest registration changed. Run select again before sharding")
+    else:
+        pool = [(i, t) for i, t in enumerate(listed, 1) if not disabled(t)]
+    shards = partition_tests(pool, shard_count, target_of=build.target)
+    indices = shards[shard_index]
+    if not indices:
+        write_selection(build, {}, [])
+        return 0, len(pool), 0
+    run, targets, _ = plan_for_indices(build, listed, indices)
+    write_selection(build, run, targets)
+    return len(run), len(pool), len(targets)
+
+
+def merge_graphs(out, graph_paths):
+    if not graph_paths:
+        raise ValueError("at least one test graph is required")
+    merged_tests = {}
+    merged_closures = collections.defaultdict(set)
+    fields = ("registered", "arguments", "requires", "sets", "depends")
+    for path in graph_paths:
+        graph = load_graph(path)
+        for target, files in graph["closures"].items():
+            merged_closures[target].update(files)
+        for name, test in graph["tests"].items():
+            if name not in merged_tests:
+                merged_tests[name] = {
+                    "target": test["target"],
+                    **{field: set(test[field]) for field in fields},
+                }
+            else:
+                if merged_tests[name]["target"] != test["target"]:
+                    raise ValueError(f"{path}: conflicting target for test {name!r}")
+                for field in fields:
+                    merged_tests[name][field].update(test[field])
+    tests_out = {
+        name: {"target": entry["target"], **{field: sorted(entry[field]) for field in fields}}
+        for name, entry in sorted(merged_tests.items())
+    }
+    closures_out = {target: sorted(files) for target, files in sorted(merged_closures.items())}
+    with open(out, "w", encoding="utf-8") as file:
+        json.dump({"tests": tests_out, "closures": closures_out}, file)
+    return len(tests_out), len(closures_out)
 
 
 def read_test_selection(path):
@@ -522,7 +643,21 @@ def main(argv=None):
     c = sub.add_parser("ctest", help="run ctest on a tree, limited to the selected tests if select wrote any")
     c.add_argument("build")
     c.add_argument("arguments", nargs=argparse.REMAINDER, help="ctest arguments")
+    sh = sub.add_parser("shard", help="partition selected or all enabled tests into disjoint shards and write ninja/ctest selection for one shard")
+    sh.add_argument("build")
+    sh.add_argument("index", type=int, help="0-based shard index")
+    sh.add_argument("total", type=int, help="total number of shards")
+    mg = sub.add_parser("merge-graphs", help="merge per-shard test graphs into a single test graph")
+    mg.add_argument("out", type=Path)
+    mg.add_argument("graphs", nargs="+", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "merge-graphs":
+        try:
+            test_count, closure_count = merge_graphs(args.out, args.graphs)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(f"merged {len(args.graphs)} graphs: {test_count} tests, {closure_count} build targets")
+        return 0
     if args.command == "ctest":
         selected = Path(args.build, "select.tests")
         try:
@@ -605,6 +740,13 @@ def main(argv=None):
     if args.command == "dump":
         dump(build, args.graph)
         return 0
+    if args.command == "shard":
+        try:
+            chosen, total, target_count = shard_build(build, args.index, args.total)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(f"shard {args.index + 1}/{args.total}: {chosen}/{total} tests, {target_count} build targets")
+        return 0
     for name in ("select.ninja", "select.tests"):
         Path(build.path, name).unlink(missing_ok=True)
     if not os.path.exists(args.graph):
@@ -620,9 +762,7 @@ def main(argv=None):
         print(f"full run: {', '.join(full[:5])}")
         return 0
     run, targets, total = plan(build, graph, picked)
-    Path(build.path, "select.ninja").write_text("include build.ninja\nbuild selected: phony "
-                                                + " ".join(escape(t) for t in targets) + "\n", encoding=build.encoding)
-    Path(build.path, "select.tests").write_text(json.dumps(run) + "\n", encoding="utf-8")
+    write_selection(build, run, targets)
     print(f"selected {len(run)}/{total} tests, {len(targets)} build targets")
     return 0
 

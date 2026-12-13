@@ -1527,5 +1527,113 @@ class FakeNinjaGraphTests(unittest.TestCase):
         self.assertEqual(kept, ["app.exe", "main.o"])
 
 
+class ShardAndMergeGraphTests(unittest.TestCase):
+    def test_partition_keeps_fixtures_depends_and_shared_targets_together(self):
+        pool = [
+            (1, {"name": "fix_setup", "properties": [{"name": "FIXTURES_SETUP", "value": ["db"]}]}),
+            (2, {"name": "fix_use", "properties": [{"name": "FIXTURES_REQUIRED", "value": ["db"]}]}),
+            (3, {"name": "fix_clean", "properties": [{"name": "FIXTURES_CLEANUP", "value": ["db"]}]}),
+            (4, {"name": "dep_first", "properties": []}),
+            (5, {"name": "dep_second", "properties": [{"name": "DEPENDS", "value": ["dep_first"]}]}),
+            (6, {"name": "shared_a", "properties": []}),
+            (7, {"name": "shared_b", "properties": []}),
+            (8, {"name": "solo_a", "properties": []}),
+            (9, {"name": "solo_b", "properties": []}),
+        ]
+        targets = {"shared_a": "shared_tests", "shared_b": "shared_tests"}
+        shards = select_tests.partition_tests(pool, 3, target_of=lambda test: targets.get(test["name"]))
+        flat = [idx for shard in shards for idx in shard]
+        self.assertEqual(sorted(flat), list(range(1, 10)))
+        self.assertEqual(len(flat), len(set(flat)))
+        shard_of = {idx: s for s, shard in enumerate(shards) for idx in shard}
+        self.assertEqual({shard_of[1], shard_of[2], shard_of[3]}, {shard_of[1]})
+        self.assertEqual(shard_of[4], shard_of[5])
+        self.assertEqual(shard_of[6], shard_of[7])
+
+    def test_partition_handles_empty_pool_and_invalid_count(self):
+        self.assertEqual(select_tests.partition_tests([], 4), [[], [], [], []])
+        with self.assertRaises(ValueError):
+            select_tests.partition_tests([], 0)
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
+                         "needs CMake, Ninja and a C compiler")
+    def test_shard_cli_partitions_full_and_selected_suites_disjointly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, build, graph = root / "source", root / "build", root / "graph.json"
+            for name, content in PROJECT.items():
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text(content, encoding="utf-8")
+            compiler = (shutil.which("gcc") or shutil.which("cc")).replace("\\", "/")
+            subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                            f"-DCMAKE_C_COMPILER={compiler}"], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(build)], check=True, capture_output=True)
+            SelectFixture.tool("dump", build, graph)
+            all_tests = set(json.loads(graph.read_text(encoding="utf-8"))["tests"])
+
+            seen = []
+            for shard_index in range(4):
+                (build / "select.tests").unlink(missing_ok=True)
+                (build / "select.ninja").unlink(missing_ok=True)
+                SelectFixture.tool("shard", build, shard_index, 4)
+                selection = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+                seen.extend(selection.values())
+                subprocess.run(["ninja", "-C", str(build), "-f", "select.ninja", "selected"], check=True, capture_output=True)
+                SelectFixture.tool("ctest", build, "--output-on-failure")
+            self.assertEqual(len(seen), len(set(seen)))
+            self.assertEqual(set(seen), all_tests)
+
+            changed = root / "changed.txt"
+            changed.write_text("alpha/alpha.h\n", encoding="utf-8")
+            SelectFixture.tool("select", build, graph, changed)
+            selected_all = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+            sharded_selected = []
+            for shard_index in range(4):
+                (build / "select.tests").write_text(json.dumps(selected_all) + "\n", encoding="utf-8")
+                SelectFixture.tool("shard", build, shard_index, 4)
+                selection = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+                sharded_selected.extend(selection.values())
+                SelectFixture.tool("ctest", build, "--output-on-failure")
+            self.assertEqual(len(sharded_selected), len(set(sharded_selected)))
+            self.assertEqual(set(sharded_selected), set(selected_all.values()))
+
+            bad = subprocess.run([sys.executable, str(TOOL), "shard", str(build), "4", "4"],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+
+    def test_merge_graphs_unions_closures_and_rejects_conflicting_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_tests = {
+                "alpha": {"target": "alpha_tests", "registered": ["alpha/CMakeLists.txt"],
+                          "arguments": [], "sets": [], "requires": [], "depends": []},
+                "beta": {"target": "beta_tests", "registered": ["beta/CMakeLists.txt"],
+                         "arguments": [], "sets": [], "requires": [], "depends": []},
+            }
+            g0 = root / "g0.json"
+            g1 = root / "g1.json"
+            out = root / "merged.json"
+            g0.write_text(json.dumps({
+                "tests": base_tests,
+                "closures": {"alpha_tests": ["alpha/main.c", "alpha/alpha.h"], "beta_tests": ["beta/main.c"]},
+            }), encoding="utf-8")
+            g1.write_text(json.dumps({
+                "tests": base_tests,
+                "closures": {"alpha_tests": ["alpha/main.c"], "beta_tests": ["beta/main.c", "beta/beta.h"]},
+            }), encoding="utf-8")
+            SelectFixture.tool("merge-graphs", out, g0, g1)
+            merged = select_tests.load_graph(out)
+            self.assertEqual(merged["closures"]["alpha_tests"], ["alpha/alpha.h", "alpha/main.c"])
+            self.assertEqual(merged["closures"]["beta_tests"], ["beta/beta.h", "beta/main.c"])
+
+            conflict = root / "conflict.json"
+            conflict.write_text(json.dumps({
+                "tests": {"alpha": {**base_tests["alpha"], "target": "other_tests"}},
+                "closures": {"other_tests": ["other.c"]},
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "conflicting target"):
+                select_tests.merge_graphs(out, [g0, conflict])
+
+
 if __name__ == "__main__":
     unittest.main(defaultTest=os.environ.get("ANYPS5_SELECT_TEST_CLASS"))
