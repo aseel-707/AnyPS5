@@ -515,13 +515,9 @@ static int LockOperation(int flags) {
     return ((flags & SCE_KERNEL_O_EXLOCK) != 0 ? 2 : 1) | ((flags & SCE_KERNEL_O_NONBLOCK) != 0 ? 4 : 0);
 }
 
-static int OpenNativeLocked(const std::filesystem::path& native, int flags, std::uint16_t mode) {
-    if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) == 0) return OpenNative(native, flags, mode);
+static int ApplyOpenLock(const std::filesystem::path& native, int fd, int flags) {
     constexpr int GuestEisdir = 21;
     const bool truncate = (flags & SCE_KERNEL_O_TRUNC) != 0;
-    bool lockedAtOpen = false;
-    const int fd = OpenNative(native, flags, mode, &lockedAtOpen);
-    if (fd < 0 || lockedAtOpen) return fd;
     const int operation = LockOperation(flags);
     int error = 0;
     int hostError = 0;
@@ -544,6 +540,14 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
     if (error == 0 && hostError == 0) return fd;
     sceKernelClose(fd);
     return hostError != 0 ? SceErrorFromErrno(hostError) : SceKernelError(error);
+}
+
+static int OpenNativeLocked(const std::filesystem::path& native, int flags, std::uint16_t mode) {
+    if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) == 0) return OpenNative(native, flags, mode);
+    bool lockedAtOpen = false;
+    const int fd = OpenNative(native, flags, mode, &lockedAtOpen);
+    if (fd < 0 || lockedAtOpen) return fd;
+    return ApplyOpenLock(native, fd, flags);
 }
 
 void File::ForgetClosedDescriptor(int descriptor) {
@@ -890,7 +894,7 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY || (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC)))
             RecordWrittenPath_nid_no_patch(curPath / leaf);
         File::RememberDescriptor(fd, flags);
-        if (wantsLock && !lockedAtOpen) return ApplyOpenLock(fd, flags);
+        if (wantsLock && !lockedAtOpen) return ApplyOpenLock(curPath / leaf, fd, flags);
         return fd;
     }
 #endif
