@@ -573,6 +573,7 @@ void LoadState(Context& context) {
     if (error) throw std::filesystem::filesystem_error("sceNpTrophy: cannot check the unlock state", context.state, error);
     if (!exists) return;
     if (!std::filesystem::is_regular_file(context.state, error)) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
+    TrophyFlagArray persistedFlags{};
     {
         std::ifstream file(context.state);
         if (!file) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
@@ -582,6 +583,9 @@ void LoadState(Context& context) {
             if (file.eof()) break;
             int id = 0;
             if (!(file >> id)) throw std::runtime_error("sceNpTrophy: malformed unlock state " + context.state.string());
+            if (id >= 0 && id < static_cast<int>(sizeof(TrophyFlagArray::bits) * 8)) {
+                persistedFlags.bits[id >> 5] |= 1u << (id & 31);
+            }
             if (IsValidTrophyId(context, id) && !IsUnlocked(context.unlockedFlags, id)) {
                 context.unlockedFlags.bits[id >> 5] |= 1u << (id & 31);
                 ++context.unlockedCount;
@@ -593,11 +597,12 @@ void LoadState(Context& context) {
         for (int id = 0; id < context.trophies; ++id) {
             if (IsPlatinumEarned(context, context.unlockedFlags, id)) {
                 context.unlockedFlags.bits[id >> 5] |= 1u << (id & 31);
+                persistedFlags.bits[id >> 5] |= 1u << (id & 31);
                 ++context.unlockedCount;
                 repaired = true;
             }
         }
-        if (repaired) SaveState(context, context.unlockedFlags);
+        if (repaired) SaveState(context, persistedFlags);
     }
 }
 

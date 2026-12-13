@@ -301,6 +301,42 @@ void TestNonPlatinumTargetNotAwardedAndSaveReconciliation(int handle) {
         Require(sawZero, "reconciled platinum persisted to save file");
     }
     Require(sceNpTrophyDestroyContext(reconcileContext) == 0, "destroy reconcile context");
+
+    const std::string subsetXml =
+        "<trophyconf version=\"1.1\">"
+        "<trophy id=\"000\" ttype=\"P\" pid=\"-1\"><name>Master</name></trophy>"
+        "<trophy id=\"001\" ttype=\"B\" pid=\"0\"><name>One</name></trophy>"
+        "<trophy id=\"002\" ttype=\"G\" pid=\"0\"><name>Two</name></trophy>"
+        "</trophyconf>";
+    WritePackage("app0/sce_sys/trophy/trophy09.trp", {
+        {"TROPCONF.SFM", subsetXml},
+        {"TROP000.PNG", "t0"},
+        {"TROP001.PNG", "t1"},
+        {"TROP002.PNG", "t2"},
+        {"TROP003.PNG", "t3"},
+    });
+    {
+        std::ofstream legacyExtra("_trophy/trophy09.2", std::ios::binary | std::ios::trunc);
+        legacyExtra << "1\n2\n3\n";
+    }
+    int subsetContext = 0;
+    Require(sceNpTrophyCreateContext(&subsetContext, 2, 9, 0) == 0, "create subset reconcile context");
+    Require(sceNpTrophyRegisterContext(subsetContext, handle, 0) == 0, "register subset reconcile context");
+    flags = {};
+    count = 0;
+    Require(sceNpTrophyGetTrophyUnlockState(subsetContext, handle, &flags, &count) == 0 && count == 3 && flags.bits[0] == 0x07u, "active context keeps filtered flags");
+    {
+        std::ifstream persisted("_trophy/trophy09.2");
+        bool sawZero = false;
+        bool sawThree = false;
+        int id = -1;
+        while (persisted >> id) {
+            if (id == 0) sawZero = true;
+            if (id == 3) sawThree = true;
+        }
+        Require(sawZero && sawThree, "repaired platinum and legacy unlock ID 3 preserved on disk");
+    }
+    Require(sceNpTrophyDestroyContext(subsetContext) == 0, "destroy subset reconcile context");
 }
 
 }
