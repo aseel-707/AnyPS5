@@ -301,6 +301,10 @@ static int NativeTruncate(const std::filesystem::path& path, std::int64_t length
     ::_close(descriptor);
     return err;
 }
+int File::TruncateOpenedFile(int descriptor) {
+    const auto handle = reinterpret_cast<HANDLE>(WithoutParameterHandler([descriptor] { return ::_get_osfhandle(descriptor); }));
+    return handle == INVALID_HANDLE_VALUE ? EBADF : TruncateThroughWriter(handle, 0);
+}
 static int SetTimes(HANDLE handle, const KernelTimeval* times) {
     FILETIME access{}, modified{};
     if (times == nullptr) {
@@ -537,6 +541,14 @@ static int NativeFtruncate(int descriptor, std::int64_t length) {
 }
 static int NativeTruncate(const std::filesystem::path& path, std::int64_t length) {
     return ::truncate(path.c_str(), static_cast<off_t>(length)) == 0 ? 0 : errno;
+}
+int File::TruncateOpenedFile(int descriptor) {
+#ifdef __APPLE__
+    char path[PATH_MAX];
+    return ::fcntl(descriptor, F_GETPATH, path) == 0 ? NativeTruncate(path, 0) : errno;
+#else
+    return NativeTruncate("/proc/self/fd/" + std::to_string(descriptor), 0);
+#endif
 }
 static int NativeUtimes(const std::filesystem::path& path, const KernelTimeval* times, bool followLink = true) {
     if (times == nullptr) return followLink ? ::utimes(path.c_str(), nullptr) : ::lutimes(path.c_str(), nullptr);
@@ -998,7 +1010,7 @@ int File::DuplicateFrom(int fd, int start) {
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(fd, duplicate);
     File::DuplicateDirectoryDescriptor(fd, duplicate);
-    if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate);
+    if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate, fd);
     File::ShareDescriptor(fd, duplicate);
     return duplicate;
 #endif
@@ -1298,7 +1310,7 @@ int APS5_VABI dup_nid_postfix(int d) {
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(d, duplicate);
     File::DuplicateDirectoryDescriptor(d, duplicate);
-    if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate);
+    if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate, d);
     File::ShareDescriptor(d, duplicate);
     DuplicateJitSharedMemory(d, duplicate);
     return duplicate;
@@ -1350,7 +1362,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ForgetRandomDevice(to);
     File::ForgetSharedMemoryDescriptor_nid_no_patch(to);
     File::DuplicateSharedMemoryDescriptor_nid_no_patch(from, to);
-    if (sourceIsRandom) File::RememberRandomDevice(to);
+    if (sourceIsRandom) File::RememberRandomDevice(to, from);
     positioned.unlock();
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
@@ -1370,7 +1382,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     EqueueDescriptorClosed(to);
     GuestSockets::Forget(to);
     File::ForgetRandomDevice(to);
-    if (sourceIsRandom) File::RememberRandomDevice(to);
+    if (sourceIsRandom) File::RememberRandomDevice(to, from);
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
@@ -1394,7 +1406,15 @@ static bool HoldsSharedFlock(int descriptor) {
 #endif
 
 int APS5_VABI flock_nid_postfix(int d, int operation) {
-    if (File::IsVirtualDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
+    const int type = operation & 8 ? 8 : operation & 2 ? 2 : operation & 1 ? 1 : 0;
+    if (File::IsVirtualDirectoryDescriptor(d) || File::IsArchivedFile(d)) {
+        const int error = type == 0 ? GUEST_EBADF : File::LockAppArchiveEntry(d, type | (operation & 4));
+        return error == 0 ? 0 : PosixFailure(error);
+    }
+    if (File::IsRandomDevice(d)) {
+        const int error = type == 0 ? GUEST_EBADF : File::LockRandomDevice(d, type | (operation & 4));
+        return error == 0 ? 0 : PosixFailure(error);
+    }
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_EOPNOTSUPP);
     File::RefuseArchivedFile(d, "flock");
 #ifdef _WIN32
@@ -1406,7 +1426,6 @@ int APS5_VABI flock_nid_postfix(int d, int operation) {
     if (::fstat(d, &status) != 0) return PosixFailure(GUEST_EBADF);
     if (S_ISFIFO(status.st_mode)) return PosixFailure(GUEST_EOPNOTSUPP);
 #endif
-    const int type = operation & 8 ? 8 : operation & 2 ? 2 : operation & 1 ? 1 : 0;
     if (type == 0) return PosixFailure(GUEST_EBADF);
 #ifdef __linux__
     std::unique_lock serial(g_flockTransitions, std::defer_lock);
@@ -1682,7 +1701,7 @@ int APS5_VABI lstat_nid_postfix(const char* path, FileStat* sb) {
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native, true)) return PosixFailure(error);
+    if (const int error = ResolvePathNoFollowError_nid_no_patch(path, native, true)) return PosixFailure(error);
     FileStat result{};
     if (!File::FillLinkStat(native, &result)) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
     if (!GuestCopyOut_nid_no_patch(sb, &result, sizeof(result))) return PosixFailure(GUEST_EFAULT);

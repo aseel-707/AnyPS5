@@ -4,9 +4,19 @@ add_library(libSceGLSlimVSH SHARED EXCLUDE_FROM_ALL
     src/Egl.cpp
     src/GlState.cpp
     src/Objects.cpp
-    src/Images.cpp)
-target_include_directories(libSceGLSlimVSH PRIVATE ${LIBS_INCLUDE_DIR})
+    src/Images.cpp
+    src/Shaders.cpp)
+target_include_directories(libSceGLSlimVSH PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_GLSLANG_INCLUDE_DIRS})
+if(MINGW AND NOT ANYPS5_USE_SYSTEM_DEPS)
+    set(GLSLANG_POOL_ALLOC_SOURCE "${ANYPS5_GLSLANG_SOURCE_DIR}/glslang/MachineIndependent/PoolAlloc.cpp")
+    target_sources(libSceGLSlimVSH PRIVATE "${GLSLANG_POOL_ALLOC_SOURCE}")
+    set_source_files_properties("${GLSLANG_POOL_ALLOC_SOURCE}" PROPERTIES COMPILE_DEFINITIONS "thread_local=static")
+endif()
 target_link_libraries(libSceGLSlimVSH PRIVATE libc)
+cmake_language(DEFER DIRECTORY "${LIBS_INCLUDE_DIR}" CALL target_link_libraries libSceGLSlimVSH PRIVATE glslang)
+if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(libSceGLSlimVSH PRIVATE LINKER:--exclude-libs,ALL)
+endif()
 configure_windows_unwind(libSceGLSlimVSH)
 
 if(BUILD_TESTING)
@@ -86,6 +96,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_glslim_attributes PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_glslim_attributes PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceGLSlimVSH>")
+    endif()
+    add_test_executable(guest_glslim_shaders_tests tests/Shaders.cpp)
+    target_include_directories(guest_glslim_shaders_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_glslim_shaders_tests PRIVATE libSceGLSlimVSH libc)
+    configure_windows_unwind(guest_glslim_shaders_tests)
+    add_test(NAME guest_glslim_shaders COMMAND guest_glslim_shaders_tests)
+    set_tests_properties(guest_glslim_shaders PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_glslim_shaders PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceGLSlimVSH>")
     endif()
 endif()
