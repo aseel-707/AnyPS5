@@ -15,6 +15,9 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace FreeType {
@@ -34,6 +37,8 @@ struct GuestLibrary {
     std::uint64_t references = 1;
     GuestMemoryRec* guestMemory = nullptr;
     std::unique_ptr<FT_MemoryRec_> memory;
+    std::mutex facesMutex;
+    std::shared_mutex moduleMutex;
 };
 
 extern "C" void UnregisterBitmap_nid_no_patch(const GuestBitmap* bitmap);
@@ -86,6 +91,9 @@ struct GuestFace {
     std::vector<GuestVector> outlinePoints;
     GuestSfntTables sfntTables{};
     std::unique_ptr<GuestStreamBridge> stream;
+    std::mutex validatedTablesMutex;
+    std::unordered_map<const std::uint8_t*, std::uint8_t> validatedTables;
+    std::uint64_t pinCount = 0;
 
     ~GuestFace() { UnregisterBitmap_nid_no_patch(&slot.bitmap); }
 };
@@ -111,5 +119,12 @@ void SyncSlot(GuestFace& face);
 extern "C" void FreeTypeSyncFace_nid_no_patch(FreeType::GuestFaceRec* face);
 extern "C" bool FreeTypeSyncBitmap_nid_no_patch(FreeType::GuestBitmap* guest, const FT_Bitmap& bitmap);
 extern "C" bool FreeTypeIsRegisteredLibrary_nid_no_patch(const FreeType::GuestLibrary* library);
+extern "C" bool FreeTypeIsRegisteredLibraryWithHost_nid_no_patch(const FreeType::GuestLibrary* library, FT_Library host);
+extern "C" bool FreeTypePinLibrary_nid_no_patch(FreeType::GuestLibrary* library, FT_Library* outHostLibrary);
+extern "C" int FreeTypeReleaseLibrary_nid_no_patch(FreeType::GuestLibrary* library, bool allowCustomMemory);
+extern "C" void FreeTypeUnpinLibrary_nid_no_patch(FreeType::GuestLibrary* library);
+extern "C" bool FreeTypePinFace_nid_no_patch(FreeType::GuestFaceRec* face, FreeType::GuestFace** outFace,
+                                             FT_Face* outHostFace, FT_Library* outHostLibrary);
+extern "C" void FreeTypeUnpinFace_nid_no_patch(FreeType::GuestLibrary* library, FreeType::GuestFace* owner, FT_Face hostFace);
 
 #endif
