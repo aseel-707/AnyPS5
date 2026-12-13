@@ -449,19 +449,43 @@ void TestDeviceUsage() {
 
     PthreadMutex lazyNullMutex = nullptr;
     pool.mutex = &lazyNullMutex;
-    Require(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage) == 0);
-    Require(usage.first.storage.capacity == 512);
-    Require(lazyNullMutex != nullptr);
-    Require(scePthreadMutexDestroy(&lazyNullMutex) == 0);
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+    Require(lazyNullMutex == nullptr);
 
     PthreadMutex lazyAdaptiveMutex = reinterpret_cast<PthreadMutex>(std::uintptr_t{1});
     pool.mutex = &lazyAdaptiveMutex;
-    Require(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage) == 0);
-    Require(usage.first.storage.capacity == 512);
-    Require(lazyAdaptiveMutex != nullptr && lazyAdaptiveMutex != reinterpret_cast<PthreadMutex>(std::uintptr_t{1}));
-    Require(scePthreadMutexDestroy(&lazyAdaptiveMutex) == 0);
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+    Require(lazyAdaptiveMutex == reinterpret_cast<PthreadMutex>(std::uintptr_t{1}));
 
+    PthreadMutex validPoolMutex = nullptr;
+    Require(scePthreadMutexInit(&validPoolMutex, nullptr, "ValidPoolMutex") == 0);
+    pool.mutex = &validPoolMutex;
+    Require(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage) == 0);
+    Require(usage.first.storage.capacity == 512 && usage.first.storage.used == 192);
     pool.mutex = nullptr;
+    Require(scePthreadMutexDestroy(&validPoolMutex) == 0);
+
+    std::array<std::uint8_t, 512> secondEntryMem{};
+    TestPool heteroPool{};
+    heteroPool.entryCount = 2;
+    heteroPool.used = 3;
+    heteroPool.maximum = 3;
+    heteroPool.entries[0].memory = poolMem.data();
+    heteroPool.entries[0].slotSize = 32;
+    heteroPool.entries[0].total = 4;
+    heteroPool.entries[0].used = 1;
+    heteroPool.entries[1].memory = secondEntryMem.data();
+    heteroPool.entries[1].slotSize = 128;
+    heteroPool.entries[1].total = 4;
+    heteroPool.entries[1].used = 2;
+    device.pool = &heteroPool;
+    Require(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage) == 0);
+    Require(usage.first.storage.used == 288);
+    Require(usage.first.storage.peak >= usage.first.storage.used);
+    device.pool = &pool;
+
     pool.entryCount = 257;
     RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
     Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
@@ -555,6 +579,22 @@ void TestReentrantCallbackAndReadOnlyFrameWrites() {
     sceFontSetGraphicsErrorCallback(RecordError);
     RequireError(sceFontGraphicsSetupLocation(res, 1.0f, 2.0f), InvalidObject);
 
+    TestDrawupFrame missFrame = MakeFrame(obj);
+    auto* missApiFrame = reinterpret_cast<FontGraphicsFrame*>(&missFrame);
+    FontGraphicsResource* retiredRes = nullptr;
+    FontGraphicsResource* liveRes = nullptr;
+    Require(sceFontGraphicsBeginFrame(missApiFrame, 0, &retiredRes) == 0);
+    Require(sceFontGraphicsEndFrame(missApiFrame) == 0);
+    Require(sceFontGraphicsBeginFrame(missApiFrame, 0, &liveRes) == 0);
+    g_reentrantCancelFrame = missApiFrame;
+    g_reentrantCancelResult = -1;
+    sceFontSetGraphicsErrorCallback(CancelFrameOnError);
+    RequireError(sceFontGraphicsSetupLocation(retiredRes, 1.0f, 2.0f), InvalidObject);
+    Require(g_reentrantCancelResult == 0);
+    Require(missFrame.tag == 0);
+    sceFontSetGraphicsErrorCallback(RecordError);
+    RequireError(sceFontGraphicsSetupLocation(liveRes, 1.0f, 2.0f), InvalidObject);
+
     std::size_t pageSize = 4096;
 #if defined(_WIN32)
     SYSTEM_INFO sysInfo{};
@@ -611,9 +651,33 @@ void TestReentrantCallbackAndReadOnlyFrameWrites() {
 #else
     Require(mprotect(roMem, pageSize, PROT_READ | PROT_WRITE) == 0);
 #endif
+    void* drawupOut = nullptr;
+    const float flatColor[4] = {1.0f, 0.5f, 0.25f, 1.0f};
+    Require(roFrame->error == 0);
+    RequireError(sceFontGraphicsDrawupFillFlatColor(roApiFrame, flatColor, &drawupOut), Sticky);
+    Require(drawupOut == nullptr);
     FontGraphicsFrame* roStickyCancelPtr = roApiFrame;
     Require(sceFontGraphicsDrawingCancel(&roStickyCancelPtr) == 0);
     Require(roStickyCancelPtr == nullptr);
+
+    *roFrame = MakeFrame(obj);
+#if defined(_WIN32)
+    Require(VirtualProtect(roMem, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(roMem, pageSize, PROT_READ) == 0);
+#endif
+    RequireError(sceFontGraphicsEndFrame(roApiFrame), Uninitialized);
+#if defined(_WIN32)
+    Require(VirtualProtect(roMem, pageSize, PAGE_READWRITE, &oldProtect) != 0);
+#else
+    Require(mprotect(roMem, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    FontGraphicsResource* afterRoEndRes = nullptr;
+    RequireError(sceFontGraphicsBeginFrame(roApiFrame, 0, &afterRoEndRes), Sticky);
+    Require(afterRoEndRes == nullptr);
+    FontGraphicsFrame* roEndCancelPtr = roApiFrame;
+    Require(sceFontGraphicsDrawingCancel(&roEndCancelPtr) == 0);
+    Require(roEndCancelPtr == nullptr);
 
     TestDrawupFrame writableFrame = MakeFrame(obj);
     auto* writableApiFrame = reinterpret_cast<FontGraphicsFrame*>(&writableFrame);
