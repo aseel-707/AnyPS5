@@ -171,6 +171,9 @@ class FileStream {
     bool guestError = false;
     bool randomDevice = false;
     bool directory = false;
+#ifdef _WIN32
+    bool directoryDescriptor = false;
+#endif
     std::atomic<int> _orientation{0};
     char16_t lowSurrogate = 0;
     unsigned pushedBack = 0;
@@ -370,6 +373,10 @@ public:
         StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;
+        directory = false;
+#ifdef _WIN32
+        directoryDescriptor = false;
+#endif
         lowSurrogate = 0;
         pushedBack = 0;
         seekableCache = -1;
@@ -406,6 +413,13 @@ public:
         directory = true;
     }
 
+#ifdef _WIN32
+    void MarkDirectoryDescriptor() {
+        directory = true;
+        directoryDescriptor = true;
+    }
+#endif
+
     bool IsDirectory() const {
         return directory;
     }
@@ -421,6 +435,9 @@ public:
         lowSurrogate = 0;
         pushedBack = 0;
         directory = false;
+#ifdef _WIN32
+        directoryDescriptor = false;
+#endif
         seekableCache = -1;
         if (!handle) {
             StoreHandleAtomic_nid_no_patch(nullptr);
@@ -500,7 +517,8 @@ public:
         std::wstring wideMode;
         for (const char character : std::string_view(mode)) wideMode.push_back(static_cast<unsigned char>(character));
         const int replaced = previous ? _fileno(previous) : -1;
-        if (std::exchange(directory, false)) ForgetDirectoryStream_nid_no_patch(replaced);
+        directory = false;
+        if (std::exchange(directoryDescriptor, false)) ForgetDirectoryStream_nid_no_patch(replaced);
         auto* const standard = HostStandardHandle_nid_no_patch(replaced);
         GuestFileLockForget_nid_no_patch(replaced);
         const int error = errno;
@@ -743,10 +761,9 @@ public:
         constexpr long UcrtWriting = 0x0002;
         constexpr long UcrtUpdate = 0x0004;
         constexpr long UcrtEndOfFile = 0x0008;
-        if (randomDevice) return true;
         auto* native = reinterpret_cast<UcrtStreamState*>(GetHandle());
         std::atomic_ref<long> state(native->flags);
-        if ((state.load() & (UcrtWriting | UcrtUpdate)) == 0) {
+        if (randomDevice || (state.load() & (UcrtWriting | UcrtUpdate)) == 0) {
             guestError = true;
             SyncUnlockedStatus();
             return false;
@@ -758,7 +775,7 @@ public:
         SyncUnlockedStatus();
         return true;
 #else
-        if (randomDevice || OpenForWriting()) return true;
+        if (!randomDevice && OpenForWriting()) return true;
         guestError = true;
         SyncUnlockedStatus();
         return false;
@@ -818,7 +835,7 @@ public:
 #ifdef _WIN32
         const int descriptor = ::_fileno(native);
         GuestFileLockForget_nid_no_patch(descriptor);
-        if (std::exchange(directory, false)) ForgetDirectoryStream_nid_no_patch(descriptor);
+        if (std::exchange(directoryDescriptor, false)) ForgetDirectoryStream_nid_no_patch(descriptor);
         const ClosingDescriptor closing(native, descriptor);
 #else
         const ClosingDescriptor closing(native, ::fileno(native));
@@ -831,6 +848,7 @@ public:
         StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;
+        directory = false;
         _orientation.store(0, std::memory_order_relaxed);
         lowSurrogate = 0;
         pushedBack = 0;
