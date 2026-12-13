@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -428,6 +430,26 @@ void TestDebugHookExport(const Exports& exports, GuestLibrary* library) {
     Require(exports.doneFace(faceA) == 0, "close hinted font on first library");
     Require(exports.doneFace(faceB) == 0, "close hinted font on second library");
     Require(exports.finish(secondLibrary) == 0, "done second library");
+
+    std::atomic<bool> stopRace{false};
+    std::thread churner([&] {
+        while (!stopRace.load(std::memory_order_relaxed)) {
+            GuestLibrary* transient = nullptr;
+            Require(exports.init(&transient) == 0 && transient, "init transient library");
+            for (std::uint32_t hookIdx = 0; hookIdx < 4; ++hookIdx) {
+                exports.setDebugHook(transient, hookIdx, TestDebugHookA);
+            }
+            Require(exports.finish(transient) == 0, "done transient library");
+        }
+    });
+    for (int iter = 0; iter < 300; ++iter) {
+        GuestLibrary* peer = nullptr;
+        Require(exports.init(&peer) == 0 && peer, "init peer library");
+        exports.setDebugHook(peer, FT_DEBUG_HOOK_TRUETYPE, TestDebugHookB);
+        Require(exports.finish(peer) == 0, "done peer library");
+    }
+    stopRace.store(true, std::memory_order_relaxed);
+    churner.join();
 }
 
 }

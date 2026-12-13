@@ -74,8 +74,7 @@ FT_DebugHook_Func RegisterDebugHookTrampoline(FreeType::GuestLibrary* library, F
             return g_debugHookTrampolines[index];
         }
         if (freeIndex == MaxDebugHookTrampolines) {
-            const bool alive = entry.guest && FreeTypeIsRegisteredLibrary_nid_no_patch(entry.guest) &&
-                               entry.guest->host == entry.host;
+            const bool alive = entry.guest && FreeTypeIsRegisteredLibraryWithHost_nid_no_patch(entry.guest, entry.host);
             if (!alive) freeIndex = index;
         }
     }
