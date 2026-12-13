@@ -33,6 +33,29 @@ FT_Library ReadLibrary(FreeType::GuestLibrary* library, const char* function) {
     return host;
 }
 
+class PinnedLibraryGuard {
+public:
+    explicit PinnedLibraryGuard(FreeType::GuestLibrary* library) {
+        if (FreeTypePinLibrary_nid_no_patch(library, &host)) {
+            pinned = library;
+        }
+    }
+
+    PinnedLibraryGuard(const PinnedLibraryGuard&) = delete;
+    PinnedLibraryGuard& operator=(const PinnedLibraryGuard&) = delete;
+
+    ~PinnedLibraryGuard() {
+        if (pinned) FreeTypeUnpinLibrary_nid_no_patch(pinned);
+    }
+
+    FreeType::GuestLibrary* Library() const { return pinned; }
+    FT_Library Host() const { return host; }
+
+private:
+    FreeType::GuestLibrary* pinned = nullptr;
+    FT_Library host = nullptr;
+};
+
 #if defined(_WIN32)
 constexpr std::size_t MaxDebugHookTrampolines = 256;
 
@@ -100,12 +123,12 @@ int APS5_VABI FT_New_Library_nid_postfix(FreeType::GuestMemoryRec* memory, FreeT
 
 void APS5_VABI FT_Set_Debug_Hook_nid_postfix(FreeType::GuestLibrary* library, std::uint32_t hookIndex, FreeType::GuestDebugHookFunc debugHook) {
     if (!library || !debugHook || hookIndex >= MaxDebugHooks) return;
-    if (!FreeTypeIsRegisteredLibrary_nid_no_patch(library)) GuestFault_nid_no_patch(__func__);
-    const FT_Library host = ReadLibrary(library, __func__);
+    const PinnedLibraryGuard pinned(library);
+    if (!pinned.Library() || !pinned.Host()) GuestFault_nid_no_patch(__func__);
 #if defined(_WIN32)
-    FT_Set_Debug_Hook(host, hookIndex, RegisterDebugHookTrampoline(library, host, hookIndex, debugHook));
+    FT_Set_Debug_Hook(pinned.Host(), hookIndex, RegisterDebugHookTrampoline(pinned.Library(), pinned.Host(), hookIndex, debugHook));
 #else
-    FT_Set_Debug_Hook(host, hookIndex, reinterpret_cast<FT_DebugHook_Func>(debugHook));
+    FT_Set_Debug_Hook(pinned.Host(), hookIndex, reinterpret_cast<FT_DebugHook_Func>(debugHook));
 #endif
 }
 

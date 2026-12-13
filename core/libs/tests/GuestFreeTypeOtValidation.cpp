@@ -429,6 +429,7 @@ struct Exports {
     decltype(&FT_TrueTypeGX_Validate_nid_postfix) gxValidate = nullptr;
     decltype(&FT_TrueTypeGX_Free_nid_postfix) gxFree = nullptr;
     decltype(&FT_Set_Debug_Hook_nid_postfix) setDebugHook = nullptr;
+    decltype(&FreeTypeIsRegisteredLibraryWithHost_nid_no_patch) isRegisteredWithHost = nullptr;
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
     void (*setValidatorInstallProbe)(void (*)(const char*)) = nullptr;
 #endif
@@ -635,6 +636,121 @@ void TestDebugHookExport(const Exports& exports, GuestLibrary* library) {
     }
     stopRace.store(true, std::memory_order_relaxed);
     churner.join();
+}
+
+struct TeardownHookState {
+    const Exports* exports = nullptr;
+    GuestLibrary* closingLibrary = nullptr;
+    FT_Library closingHost = nullptr;
+    GuestFaceRec* face1 = nullptr;
+    GuestFaceRec* face2 = nullptr;
+    const std::vector<unsigned char>* hintedFont = nullptr;
+    bool hasInterpreter = false;
+    bool finalizerRan = false;
+};
+
+void APS5_VABI OnTeardownFaceFinalize(void* object) {
+    auto* finalizedFace = static_cast<GuestFaceRec*>(object);
+    auto* state = static_cast<TeardownHookState*>(finalizedFace->generic.data);
+    if (!state || state->finalizerRan) return;
+    state->finalizerRan = true;
+
+    const Exports& exports = *state->exports;
+    GuestFaceRec* liveFace = (finalizedFace == state->face1) ? state->face2 : state->face1;
+    Require(liveFace != nullptr && liveFace != finalizedFace, "other face is still live during teardown");
+
+    Require(Faults([&] { exports.setDebugHook(state->closingLibrary, FT_DEBUG_HOOK_TRUETYPE, TestDebugHookB); }),
+            "FT_Set_Debug_Hook faults on closing library during teardown");
+    if (exports.isRegisteredWithHost) {
+        Require(exports.isRegisteredWithHost(state->closingLibrary, state->closingHost),
+                "closing library stays reserved in host registry until FT_Done_FreeType returns");
+    }
+
+    GuestLibrary* secondLibrary = nullptr;
+    Require(exports.init(&secondLibrary) == 0 && secondLibrary && secondLibrary != state->closingLibrary,
+            "init second library inside face finalizer");
+    for (std::uint32_t hookIdx = 0; hookIdx < 4; ++hookIdx) {
+        exports.setDebugHook(secondLibrary, hookIdx, TestDebugHookB);
+    }
+
+    g_debugHookCallsA = 0;
+    g_debugHookCallsB = 0;
+    g_debugHookExecA = nullptr;
+    g_debugHookExecB = nullptr;
+    Require(exports.loadGlyph(liveFace, 1, FT_LOAD_NO_AUTOHINT) == 0,
+            "load hinted glyph on still-live face of closing library");
+    if (state->hasInterpreter) {
+        Require(g_debugHookCallsA > 0 && g_debugHookCallsB == 0 && g_debugHookExecA != nullptr,
+                "still-live face of closing library keeps its own debug hook trampoline");
+    }
+
+    GuestFaceRec* secondFace = nullptr;
+    Require(exports.newMemoryFace(secondLibrary, state->hintedFont->data(),
+                                  static_cast<std::int64_t>(state->hintedFont->size()), 0, &secondFace) == 0 &&
+                secondFace,
+            "open hinted face on second library inside finalizer");
+    Require(exports.setPixelSizes(secondFace, 16, 16) == 0, "set pixel sizes on second library inside finalizer");
+    const int callsAAfterLive = g_debugHookCallsA;
+    Require(exports.loadGlyph(secondFace, 1, FT_LOAD_NO_AUTOHINT) == 0,
+            "load hinted glyph on second library inside finalizer");
+    if (state->hasInterpreter) {
+        Require(g_debugHookCallsA == callsAAfterLive && g_debugHookCallsB > 0 && g_debugHookExecB != nullptr &&
+                    g_debugHookExecB != g_debugHookExecA,
+                "second library registered inside finalizer invokes only its own debug hook");
+    }
+
+    Require(exports.doneFace(secondFace) == 0, "close second library face inside finalizer");
+    Require(exports.finish(secondLibrary) == 0, "done second library inside finalizer");
+}
+
+void TestDebugHookTeardownDraining(const Exports& exports) {
+    GuestLibrary* closingLibrary = nullptr;
+    Require(exports.init(&closingLibrary) == 0 && closingLibrary, "init library for teardown draining test");
+    const FT_Library closingHost = closingLibrary->host;
+    exports.setDebugHook(closingLibrary, FT_DEBUG_HOOK_TRUETYPE, TestDebugHookA);
+
+    const std::vector<unsigned char> hintedFont = BuildFontWithTables({}, true);
+    GuestFaceRec* face1 = nullptr;
+    GuestFaceRec* face2 = nullptr;
+    Require(exports.newMemoryFace(closingLibrary, hintedFont.data(), static_cast<std::int64_t>(hintedFont.size()), 0, &face1) == 0 &&
+                face1,
+            "open first face for teardown draining test");
+    Require(exports.newMemoryFace(closingLibrary, hintedFont.data(), static_cast<std::int64_t>(hintedFont.size()), 0, &face2) == 0 &&
+                face2,
+            "open second face for teardown draining test");
+    Require(exports.setPixelSizes(face1, 16, 16) == 0, "set pixel sizes on face1");
+    Require(exports.setPixelSizes(face2, 16, 16) == 0, "set pixel sizes on face2");
+
+    const bool hasInterpreter = HasTrueTypeInterpreter();
+    g_debugHookCallsA = 0;
+    g_debugHookCallsB = 0;
+    Require(exports.loadGlyph(face1, 1, FT_LOAD_NO_AUTOHINT) == 0, "warm up face1");
+    Require(exports.loadGlyph(face2, 1, FT_LOAD_NO_AUTOHINT) == 0, "warm up face2");
+    if (hasInterpreter) {
+        Require(g_debugHookCallsA > 0 && g_debugHookCallsB == 0, "closing library invokes hook A before teardown");
+    }
+
+    TeardownHookState state{};
+    state.exports = &exports;
+    state.closingLibrary = closingLibrary;
+    state.closingHost = closingHost;
+    state.face1 = face1;
+    state.face2 = face2;
+    state.hintedFont = &hintedFont;
+    state.hasInterpreter = hasInterpreter;
+    face1->generic.data = &state;
+    face1->generic.finalizer = OnTeardownFaceFinalize;
+    face2->generic.data = &state;
+    face2->generic.finalizer = OnTeardownFaceFinalize;
+
+    Require(exports.finish(closingLibrary) == 0, "done closing library with face finalizer");
+    Require(state.finalizerRan, "face finalizer ran during FT_Done_FreeType");
+    if (exports.isRegisteredWithHost) {
+        Require(!exports.isRegisteredWithHost(closingLibrary, closingHost),
+                "closing library is released from host registry after FT_Done_FreeType returns");
+    }
+    Require(Faults([&] { exports.setDebugHook(closingLibrary, FT_DEBUG_HOOK_TRUETYPE, TestDebugHookA); }),
+            "destroyed library faults in FT_Set_Debug_Hook after teardown");
 }
 
 void TestOutputRetractionOnMidPublicationFault(const Exports& exports) {
@@ -1098,6 +1214,10 @@ int main(int argc, char** argv) {
     Resolve(exports.gxValidate, handle, patched, "4+SScYDT5Pg", "FT_TrueTypeGX_Validate_nid_postfix");
     Resolve(exports.gxFree, handle, patched, "4xG87W9dTSg", "FT_TrueTypeGX_Free_nid_postfix");
     Resolve(exports.setDebugHook, handle, patched, "uK7vGxAQVxM", "FT_Set_Debug_Hook_nid_postfix");
+#ifndef _WIN32
+    exports.isRegisteredWithHost = reinterpret_cast<decltype(&FreeTypeIsRegisteredLibraryWithHost_nid_no_patch)>(
+        dlsym(handle, "FreeTypeIsRegisteredLibraryWithHost_nid_no_patch"));
+#endif
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
     Resolve(exports.setValidatorInstallProbe, handle, patched, "FreeTypeOtSetValidatorInstallProbe_nid_no_patch",
             "FreeTypeOtSetValidatorInstallProbe_nid_no_patch");
@@ -1110,6 +1230,7 @@ int main(int argc, char** argv) {
     TestOpenTypeValidation(exports, library, readOnly);
     TestTrueTypeGXValidation(exports, library, readOnly);
     TestDebugHookExport(exports, library);
+    TestDebugHookTeardownDraining(exports);
     TestValidatedTableProvenanceAndOverlap(exports, library);
     TestConcurrentFaceLifecycleAndPinning(exports, library);
     TestOutputRetractionOnMidPublicationFault(exports);
