@@ -70,6 +70,7 @@ struct ParseErrorBuf {
 void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "ICU BreakIterator test failed: %s\n", message);
+    std::fflush(stderr);
     std::abort();
 }
 
