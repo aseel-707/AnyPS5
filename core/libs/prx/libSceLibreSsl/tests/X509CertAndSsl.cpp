@@ -433,6 +433,21 @@ void TestD2iX509PubkeyAndPem() {
     Require(ERR_get_error_nid_postfix() != 0);
     BIO_free_nid_postfix(badAuxBio);
 
+    std::vector<unsigned char> emptyAlgAuxDer(LeafRsaCertDer, LeafRsaCertDer + sizeof(LeafRsaCertDer));
+    emptyAlgAuxDer.push_back(0x30);
+    emptyAlgAuxDer.push_back(0x04);
+    emptyAlgAuxDer.push_back(0xa1);
+    emptyAlgAuxDer.push_back(0x02);
+    emptyAlgAuxDer.push_back(0x30);
+    emptyAlgAuxDer.push_back(0x00);
+    const std::string emptyAlgTrusted = "-----BEGIN TRUSTED CERTIFICATE-----\n" + encodeB64(emptyAlgAuxDer) + "\n-----END TRUSTED CERTIFICATE-----\n";
+    LibreSsl::Bio* emptyAlgBio = BIO_new_mem_buf_nid_postfix(emptyAlgTrusted.data(), static_cast<int>(emptyAlgTrusted.size()));
+    Require(emptyAlgBio != nullptr);
+    ERR_clear_error_nid_postfix();
+    Require(PEM_read_bio_X509_AUX_nid_postfix(emptyAlgBio, nullptr, nullptr, nullptr) == nullptr);
+    Require(ERR_get_error_nid_postfix() != 0);
+    BIO_free_nid_postfix(emptyAlgBio);
+
     std::vector<unsigned char> validAuxDer(LeafRsaCertDer, LeafRsaCertDer + sizeof(LeafRsaCertDer));
     validAuxDer.push_back(0x30);
     validAuxDer.push_back(0x04);
@@ -604,6 +619,16 @@ void TestX509StoreCrlAndVerifyCert(const TempDir& tmp) {
         Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 62);
         Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, "example.test", 12) == 1);
         Require(X509_verify_cert_nid_postfix(&ctx) == 1);
+        ctx.cert = leafEc;
+        Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, "ec.example.test", 15) == 1);
+        Require(X509_verify_cert_nid_postfix(&ctx) == 0);
+        Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 62);
+        X509_VERIFY_PARAM_set_hostflags_nid_postfix(store->param, 0x1 | 0x2);
+        Require(X509_verify_cert_nid_postfix(&ctx) == 1);
+        X509_VERIFY_PARAM_set_hostflags_nid_postfix(store->param, 0x1 | 0x2 | 0x20);
+        Require(X509_verify_cert_nid_postfix(&ctx) == 0);
+        Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 62);
+        ctx.cert = leafRsa;
         X509_VERIFY_PARAM_set_hostflags_nid_postfix(store->param, 0);
         Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, "wrong.test", 10) == 1);
         Require(X509_verify_cert_nid_postfix(&ctx) == 0);
@@ -695,6 +720,8 @@ void TestSslCtxAndSslCertAndKey(const TempDir& tmp) {
     ERR_clear_error_nid_postfix();
     Require(SSL_CTX_use_PrivateKey_nid_postfix(ctx, caKey) == 0);
     Require(ERR_get_error_nid_postfix() != 0);
+    Require(SSL_CTX_check_private_key_nid_postfix(ctx) == 0);
+    Require(SSL_CTX_use_certificate_nid_postfix(ctx, rsaCert) == 1);
     Require(SSL_CTX_check_private_key_nid_postfix(ctx) == 1);
 
     LibreSslCtx* mismatchCtx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());

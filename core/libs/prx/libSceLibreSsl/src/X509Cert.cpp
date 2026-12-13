@@ -70,6 +70,7 @@ constexpr int X509VErrHostnameMismatch = 62;
 constexpr int X509VErrIpAddressMismatch = 64;
 constexpr std::uint64_t X509VFlagCrlCheck = 0x4;
 constexpr std::uint64_t X509VFlagCrlCheckAll = 0x8;
+constexpr std::uint32_t X509CheckFlagAlwaysCheckSubject = 0x1;
 constexpr std::uint32_t X509CheckFlagNoWildcards = 0x2;
 constexpr std::uint32_t X509CheckFlagNeverCheckSubject = 0x20;
 constexpr int X509FiletypePem = 1;
@@ -1208,7 +1209,8 @@ bool CheckLeafHostnameNoWildcards(const LibreSslX509* leaf, std::string_view hos
                 }
             }
             GENERAL_NAMES_free_nid_postfix(names);
-            if (sawDnsSan) return matched;
+            if (matched) return true;
+            if (sawDnsSan && !(hostFlags & X509CheckFlagAlwaysCheckSubject)) return false;
         }
     }
     if (hostFlags & X509CheckFlagNeverCheckSubject) return false;
@@ -1716,6 +1718,16 @@ bool LibreSslValidateX509AuxDer_nid_no_patch(const unsigned char* data, std::siz
             while (aCur < aEnd) {
                 DerElement alg;
                 if (!ReadDer(aCur, aEnd, alg) || alg.tag != 0x30) return false;
+                const unsigned char* algCur = alg.content;
+                const unsigned char* const algEnd = alg.content + alg.contentLen;
+                DerElement oidElem;
+                if (!ReadDer(algCur, algEnd, oidElem) || oidElem.tag != 0x06 || oidElem.contentLen == 0)
+                    return false;
+                if (algCur < algEnd) {
+                    DerElement paramElem;
+                    if (!ReadDer(algCur, algEnd, paramElem) || algCur != algEnd)
+                        return false;
+                }
             }
             stage = 5;
         } else {

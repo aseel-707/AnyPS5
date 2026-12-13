@@ -260,6 +260,9 @@ int SetPrivateKeyOnCertStruct(LibreSslCert* cert, void* pkey, const char* functi
     LibreSslCert copy = LoadGuest(cert, function);
     if (copy.keys[slot].x509) {
         if (!LibreSslX509CheckPrivateKey_nid_no_patch(static_cast<const LibreSslX509*>(copy.keys[slot].x509), pkey)) {
+            void* const nullCert = nullptr;
+            StoreGuest(&cert->keys[slot].x509, nullCert, function);
+            X509_free_nid_postfix(static_cast<LibreSslX509*>(copy.keys[slot].x509));
             LibreSslPutError_nid_no_patch(ErrLibX509, ErrFunctionNone, ErrKeyValuesMismatch, __FILE__, __LINE__);
             return 0;
         }
@@ -737,7 +740,8 @@ int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const 
             }
             return true;
         };
-        while (readdir_r_nid_postfix(dir, &entry, &result) == 0 && result != nullptr) {
+        int readStatus = 0;
+        while ((readStatus = readdir_r_nid_postfix(dir, &entry, &result)) == 0 && result != nullptr) {
             const std::size_t nameLen = std::min<std::size_t>(entry.nameLength, sizeof(entry.name) - 1);
             const std::string name(entry.name, nameLen);
             if (name == "." || name == "..") continue;
@@ -750,6 +754,10 @@ int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const 
                 PutSslError(ErrReasonX509);
                 return 0;
             }
+        }
+        if (readStatus != 0) {
+            PutSslError(ErrReasonX509);
+            return 0;
         }
     }
     return 1;
