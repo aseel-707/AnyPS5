@@ -18,6 +18,7 @@
 
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #endif
 
@@ -280,6 +281,26 @@ void TestLoadWithArmedReadTrap() {
     Require(mprotect(reinterpret_cast<void*>(blockedAddr), kPage, PROT_READ | PROT_WRITE) == 0);
 
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, kPage);
+
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trappedAddr, kPage));
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(blockedAddr, kPage));
+    __asan_loadN(trappedAddr, 2 * kPage);
+    std::atomic<bool> stopToggle{false};
+    std::thread toggleThread([&]() {
+        while (!stopToggle.load(std::memory_order_acquire)) {
+            GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, kPage);
+            GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trappedAddr, kPage);
+        }
+    });
+    for (int i = 0; i < 200; ++i) {
+        __asan_loadN(trappedAddr, 2 * kPage);
+    }
+    stopToggle.store(true, std::memory_order_release);
+    toggleThread.join();
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, kPage);
+    __asan_loadN(trappedAddr, 2 * kPage);
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(blockedAddr, kPage);
+    __asan_loadN(trappedAddr, 2 * kPage);
 #ifdef __APPLE__
     Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(reinterpret_cast<void*>(blockedAddr), kPage, PROT_NONE) == 0);
     if (GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(blockedAddr, kPage)) {
@@ -405,7 +426,31 @@ void VerifyPartialPoisonSetter(
 
     RequireGuestFault(exportName, [&]() { setter(0, 1); });
     RequireGuestFault(exportName, [&]() { setter(offset - 1, 1); });
-    RequireGuestFault(exportName, [&]() { setter(shadowAddr, 70000); });
+    RequireGuestFault(exportName, [&]() { setter(offset + (UINTPTR_MAX >> scale), 1); });
+
+    constexpr std::size_t kLargeGranules = 70000;
+    std::vector<unsigned char> largeBuffer(kLargeGranules << scale, 0);
+    const auto largeRaw = reinterpret_cast<std::uintptr_t>(largeBuffer.data());
+    const std::uintptr_t largeAligned = (largeRaw + 7) & ~std::uintptr_t{7};
+    const std::size_t alignedGranules = (largeBuffer.size() - static_cast<std::size_t>(largeAligned - largeRaw)) >> scale;
+    const std::uintptr_t largeShadow = (largeAligned >> scale) + offset;
+    setter(largeShadow, kLargeGranules);
+    __asan_loadN(largeAligned, addressableBytes);
+    __asan_storeN(largeAligned, addressableBytes);
+    RequireGuestFault("__asan_load1", [&]() { __asan_load1(largeAligned + addressableBytes); });
+    const std::uintptr_t lastGranule = largeAligned + ((alignedGranules - 1) << scale);
+    __asan_loadN(lastGranule, addressableBytes);
+    RequireGuestFault("__asan_load1", [&]() { __asan_load1(lastGranule + addressableBytes); });
+    __asan_allocas_unpoison(largeAligned + 5, largeAligned + 12);
+    __asan_loadN(largeAligned + 5, 7);
+    if (addressableBytes < 5) {
+        RequireGuestFault("__asan_load1", [&]() { __asan_load1(largeAligned + addressableBytes); });
+    }
+    if (addressableBytes <= 4) {
+        RequireGuestFault("__asan_load1", [&]() { __asan_load1(largeAligned + 12); });
+    }
+    __asan_set_shadow_00(largeShadow, kLargeGranules);
+    __asan_loadN(largeAligned, alignedGranules << scale);
 }
 
 void TestSetShadowFunctions() {

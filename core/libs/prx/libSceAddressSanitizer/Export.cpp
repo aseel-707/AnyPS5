@@ -21,7 +21,6 @@ constexpr std::size_t kShadowScale = 3;
 constexpr std::size_t kShadowGranule = std::size_t{1} << kShadowScale;
 constexpr std::size_t kShadowOffset = 0x00007fff8000ULL;
 constexpr std::size_t kAllocaRedzoneSize = 32;
-constexpr std::size_t kMaxPartialShadowGranules = 65536;
 
 class ErrnoGuard {
 public:
@@ -42,61 +41,95 @@ struct AccessErrorRecord {
 
 class PoisonMap {
 public:
+    static constexpr unsigned char kFullPoison = 0xFF;
+
     void Poison(std::uintptr_t start, std::size_t size) {
-        if (size == 0) return;
-        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
-        if (end <= start) return;
-        std::uintptr_t mergedStart = start;
-        std::uintptr_t mergedEnd = end;
-        auto it = intervals.lower_bound(start);
-        if (it != intervals.begin()) {
-            auto prev = std::prev(it);
-            if (prev->second >= start) it = prev;
-        }
-        while (it != intervals.end() && it->first <= mergedEnd) {
-            mergedStart = std::min(mergedStart, it->first);
-            mergedEnd = std::max(mergedEnd, it->second);
-            it = intervals.erase(it);
-        }
-        intervals.emplace(mergedStart, mergedEnd);
+        SetRange(start, size, kFullPoison);
     }
 
     void Unpoison(std::uintptr_t start, std::size_t size) {
-        if (size == 0) return;
-        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
-        if (end <= start) return;
-        auto it = intervals.lower_bound(start);
-        if (it != intervals.begin()) {
-            auto prev = std::prev(it);
-            if (prev->second > start) it = prev;
-        }
-        while (it != intervals.end() && it->first < end) {
-            const std::uintptr_t curStart = it->first;
-            const std::uintptr_t curEnd = it->second;
-            it = intervals.erase(it);
-            if (curStart < start) intervals.emplace(curStart, start);
-            if (curEnd > end) {
-                intervals.emplace(end, curEnd);
-                break;
-            }
-        }
+        SetRange(start, size, 0);
+    }
+
+    void SetPartial(std::uintptr_t start, std::size_t size, unsigned char addressableBytes) {
+        SetRange(start, size, addressableBytes);
     }
 
     std::optional<std::uintptr_t> FirstPoisoned(std::uintptr_t start, std::size_t size) const {
         if (size == 0) return std::nullopt;
         const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
         if (end <= start) return std::nullopt;
-        auto it = intervals.upper_bound(start);
+        auto it = intervals.lower_bound(start);
         if (it != intervals.begin()) {
             auto prev = std::prev(it);
-            if (prev->second > start) return start;
+            if (prev->second.end > start) it = prev;
         }
-        if (it != intervals.end() && it->first < end) return it->first;
+        for (; it != intervals.end() && it->first < end; ++it) {
+            const std::uintptr_t lo = std::max(start, it->first);
+            const std::uintptr_t hi = std::min(end, it->second.end);
+            if (lo >= hi) continue;
+            const unsigned char val = it->second.value;
+            if (val >= kShadowGranule) return lo;
+            const std::size_t rem = static_cast<std::size_t>(lo & (kShadowGranule - 1));
+            if (rem >= val) return lo;
+            const std::uintptr_t candidate = lo + (val - rem);
+            if (candidate < hi) return candidate;
+        }
         return std::nullopt;
     }
 
 private:
-    std::map<std::uintptr_t, std::uintptr_t> intervals;
+    struct PoisonInterval {
+        std::uintptr_t end;
+        unsigned char value;
+    };
+
+    void ClearRange(std::uintptr_t start, std::uintptr_t end) {
+        auto it = intervals.lower_bound(start);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second.end > start) it = prev;
+        }
+        while (it != intervals.end() && it->first < end) {
+            const std::uintptr_t curStart = it->first;
+            const std::uintptr_t curEnd = it->second.end;
+            const unsigned char curVal = it->second.value;
+            it = intervals.erase(it);
+            if (curStart < start) {
+                intervals.emplace(curStart, PoisonInterval{start, curVal});
+            }
+            if (curEnd > end) {
+                intervals.emplace(end, PoisonInterval{curEnd, curVal});
+                break;
+            }
+        }
+    }
+
+    void SetRange(std::uintptr_t start, std::size_t size, unsigned char value) {
+        if (size == 0) return;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return;
+        ClearRange(start, end);
+        if (value == 0) return;
+        std::uintptr_t mergedStart = start;
+        std::uintptr_t mergedEnd = end;
+        auto it = intervals.lower_bound(mergedStart);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second.end == mergedStart && prev->second.value == value) {
+                mergedStart = prev->first;
+                intervals.erase(prev);
+            }
+        }
+        it = intervals.lower_bound(mergedEnd);
+        if (it != intervals.end() && it->first == mergedEnd && it->second.value == value) {
+            mergedEnd = it->second.end;
+            intervals.erase(it);
+        }
+        intervals.emplace(mergedStart, PoisonInterval{mergedEnd, value});
+    }
+
+    std::map<std::uintptr_t, PoisonInterval> intervals;
 };
 
 class RuntimeState {
@@ -143,9 +176,6 @@ public:
         if (shadowRel > kMaxShadowRel || shadowSize > kMaxShadowRel - shadowRel) {
             GuestFault_nid_no_patch(funcName);
         }
-        if (value > 0 && value < kShadowGranule && shadowSize > kMaxPartialShadowGranules) {
-            GuestFault_nid_no_patch(funcName);
-        }
         const std::uintptr_t appStart = shadowRel << kShadowScale;
         const std::size_t appSize = shadowSize << kShadowScale;
         ErrnoGuard guard;
@@ -153,11 +183,7 @@ public:
         if (value == 0) {
             poisonMap.Unpoison(appStart, appSize);
         } else if (value < kShadowGranule) {
-            for (std::size_t i = 0; i < shadowSize; ++i) {
-                const std::uintptr_t granule = appStart + (i << kShadowScale);
-                poisonMap.Unpoison(granule, value);
-                poisonMap.Poison(granule + value, kShadowGranule - value);
-            }
+            poisonMap.SetPartial(appStart, appSize, value);
         } else {
             poisonMap.Poison(appStart, appSize);
         }
@@ -205,7 +231,7 @@ bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
         },
         &trappedRuns);
     if (trappedRuns.empty()) {
-        return false;
+        return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size);
     }
     std::sort(trappedRuns.begin(), trappedRuns.end(),
         [](const TrapRange& lhs, const TrapRange& rhs) { return lhs.begin < rhs.begin; });
@@ -225,14 +251,13 @@ bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
         while (cursor < trappedEnd) {
             std::uintptr_t protEnd = trappedEnd;
             const int protection = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, trappedEnd, &protEnd);
-            if (protection < 0 || (protection & PROT_READ) == 0 || protEnd <= cursor) {
-                if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), trappedEnd - cursor)) {
+            const std::uintptr_t spanEnd = (protEnd > cursor && protEnd <= trappedEnd) ? protEnd : trappedEnd;
+            if (protection < 0 || (protection & PROT_READ) == 0) {
+                if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), spanEnd - cursor)) {
                     return false;
                 }
-                cursor = trappedEnd;
-                break;
             }
-            cursor = std::min(trappedEnd, protEnd);
+            cursor = spanEnd;
         }
 #else
         cursor = trappedEnd;
