@@ -163,6 +163,9 @@ struct TestAllocator {
     bool rendezvousObserved = false;
     const TwoPages* flipPagesOnNextAlloc = nullptr;
     bool flipped = false;
+    decltype(&FT_Done_Face_nid_postfix) doneFaceOnNextAlloc = nullptr;
+    GuestFaceRec* faceToDoneOnNextAlloc = nullptr;
+    bool doneFaceCalled = false;
 };
 
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
@@ -203,12 +206,22 @@ void* APS5_VABI TestAlloc(FreeType::GuestMemoryRec* memory, std::int64_t size) {
             --allocator->inBarrierAlloc;
         }
     }
+    decltype(&FT_Done_Face_nid_postfix) doneFaceCallback = nullptr;
+    GuestFaceRec* faceToDone = nullptr;
     {
         std::lock_guard lock(allocator->mutex);
         if (allocator->flipPagesOnNextAlloc && !allocator->flipped) {
             allocator->flipPagesOnNextAlloc->ProtectSecondReadOnly();
             allocator->flipped = true;
         }
+        if (allocator->doneFaceOnNextAlloc && allocator->faceToDoneOnNextAlloc && !allocator->doneFaceCalled) {
+            doneFaceCallback = allocator->doneFaceOnNextAlloc;
+            faceToDone = allocator->faceToDoneOnNextAlloc;
+            allocator->doneFaceCalled = true;
+        }
+    }
+    if (doneFaceCallback && faceToDone) {
+        Require(doneFaceCallback(faceToDone) == 0, "doneFace inside allocator callback");
     }
     void* block = std::malloc(size > 0 ? static_cast<std::size_t>(size) : std::size_t{1});
     if (block) allocator->liveAllocs.fetch_add(1, std::memory_order_relaxed);
@@ -388,11 +401,25 @@ bool HasValidatorModule(const char* name) {
 #endif
 }
 
+bool HasTrueTypeInterpreter() {
+#if defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+    FT_Library probe = nullptr;
+    Require(FT_Init_FreeType(&probe) == 0 && probe, "init interpreter probe library");
+    FT_UInt version = 0;
+    const bool present = FT_Property_Get(probe, "truetype", "interpreter-version", &version) == FT_Err_Ok;
+    Require(FT_Done_FreeType(probe) == 0, "done interpreter probe library");
+    return present;
+#else
+    return true;
+#endif
+}
+
 struct Exports {
     decltype(&FT_Init_FreeType_nid_postfix) init = nullptr;
     decltype(&FT_Done_FreeType_nid_postfix) finish = nullptr;
     decltype(&FT_New_Library_nid_postfix) newLibrary = nullptr;
     decltype(&FT_Add_Default_Modules_nid_postfix) addDefaultModules = nullptr;
+    decltype(&FT_Get_Module_nid_postfix) getModule = nullptr;
     decltype(&FT_New_Memory_Face_nid_postfix) newMemoryFace = nullptr;
     decltype(&FT_Done_Face_nid_postfix) doneFace = nullptr;
     decltype(&FT_Set_Pixel_Sizes_nid_postfix) setPixelSizes = nullptr;
@@ -570,15 +597,20 @@ void TestDebugHookExport(const Exports& exports, GuestLibrary* library) {
     Require(exports.setPixelSizes(faceA, 16, 16) == 0, "set pixel sizes on first library");
     Require(exports.setPixelSizes(faceB, 16, 16) == 0, "set pixel sizes on second library");
 
+    const bool hasInterpreter = HasTrueTypeInterpreter();
     Require(exports.loadGlyph(faceA, 1, FT_LOAD_NO_AUTOHINT) == 0, "load hinted glyph on first library");
-    Require(g_debugHookCallsA > 0 && g_debugHookCallsB == 0 && g_debugHookExecA != nullptr,
-            "first library invokes only its own debug hook");
+    if (hasInterpreter) {
+        Require(g_debugHookCallsA > 0 && g_debugHookCallsB == 0 && g_debugHookExecA != nullptr,
+                "first library invokes only its own debug hook");
+    }
 
     const int callsAfterFirst = g_debugHookCallsA;
     Require(exports.loadGlyph(faceB, 1, FT_LOAD_NO_AUTOHINT) == 0, "load hinted glyph on second library");
-    Require(g_debugHookCallsA == callsAfterFirst && g_debugHookCallsB > 0 && g_debugHookExecB != nullptr,
-            "second library invokes only its own debug hook");
-    Require(g_debugHookExecA != g_debugHookExecB, "each library debug hook receives its own TT_ExecContext");
+    if (hasInterpreter) {
+        Require(g_debugHookCallsA == callsAfterFirst && g_debugHookCallsB > 0 && g_debugHookExecB != nullptr,
+                "second library invokes only its own debug hook");
+        Require(g_debugHookExecA != g_debugHookExecB, "each library debug hook receives its own TT_ExecContext");
+    }
 
     Require(exports.doneFace(faceA) == 0, "close hinted font on first library");
     Require(exports.doneFace(faceB) == 0, "close hinted font on second library");
@@ -705,6 +737,177 @@ void TestOutputRetractionOnMidPublicationFault(const Exports& exports) {
         Require(allocator.liveAllocs.load(std::memory_order_relaxed) == liveBefore,
                 "GX validate frees all allocated tables on mid-publication fault");
         Require(exports.doneFace(face) == 0, "close GX output retraction face");
+    }
+}
+
+void TestValidatedTableProvenanceAndOverlap(const Exports& exports, GuestLibrary* library) {
+    const bool hasOtValid = HasValidatorModule("otvalid");
+    const bool hasGxValid = HasValidatorModule("gxvalid");
+    const std::vector<unsigned char> gdef = ValidGdefTable();
+    const std::vector<unsigned char> kern = ValidAppleKernTable();
+    const std::vector<unsigned char> font = BuildFontWithTables({{"GDEF", gdef}, {"kern", kern}});
+
+    GuestFaceRec* faceA = nullptr;
+    GuestFaceRec* faceB = nullptr;
+    Require(exports.newMemoryFace(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &faceA) == 0 && faceA,
+            "open faceA for provenance test");
+    Require(exports.newMemoryFace(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &faceB) == 0 && faceB,
+            "open faceB for provenance test");
+
+    const std::uint8_t* slotA = nullptr;
+    const std::uint8_t* slotB = nullptr;
+    const std::uint8_t* slotC = nullptr;
+    const std::uint8_t* slotD = nullptr;
+    Require(exports.otValidate(faceA, FT_VALIDATE_OT, &slotA, &slotA, &slotB, &slotC, &slotD) == FT_Err_Invalid_Argument,
+            "overlapping OpenType output slots return Invalid_Argument");
+
+    const std::array<std::uint8_t, 16> bogusBytes{};
+    Require(Faults([&] { exports.otFree(faceA, bogusBytes.data()); }),
+            "FT_OpenType_Free faults on unowned pointer");
+    Require(Faults([&] { exports.gxFree(faceA, bogusBytes.data()); }),
+            "FT_TrueTypeGX_Free faults on unowned pointer");
+
+    const std::uint8_t* otTable = nullptr;
+    if (hasOtValid) {
+        const std::uint8_t* base = nullptr;
+        const std::uint8_t* gpos = nullptr;
+        const std::uint8_t* gsub = nullptr;
+        const std::uint8_t* jstf = nullptr;
+        Require(exports.otValidate(faceA, FT_VALIDATE_OT, &base, &otTable, &gpos, &gsub, &jstf) == 0 && otTable != nullptr,
+                "validate OpenType GDEF for provenance test");
+        Require(Faults([&] { exports.otFree(faceB, otTable); }),
+                "FT_OpenType_Free faults on wrong face");
+        Require(Faults([&] { exports.gxFree(faceA, otTable); }),
+                "FT_TrueTypeGX_Free faults on OpenType table");
+    }
+
+    const std::uint8_t* gxTable = nullptr;
+    if (hasGxValid) {
+        std::array<const std::uint8_t*, FT_VALIDATE_GX_LENGTH> tables{};
+        Require(exports.gxValidate(faceA, FT_VALIDATE_GX, tables.data(), FT_VALIDATE_GX_LENGTH) == 0 &&
+                    tables[FT_VALIDATE_kern_INDEX] != nullptr,
+                "validate GX kern for provenance test");
+        gxTable = tables[FT_VALIDATE_kern_INDEX];
+        Require(Faults([&] { exports.gxFree(faceB, gxTable); }),
+                "FT_TrueTypeGX_Free faults on wrong face");
+        Require(Faults([&] { exports.otFree(faceA, gxTable); }),
+                "FT_OpenType_Free faults on GX table");
+    }
+
+    if (otTable) {
+        exports.otFree(faceA, otTable);
+        Require(Faults([&] { exports.otFree(faceA, otTable); }),
+                "FT_OpenType_Free faults on double free");
+    }
+    if (gxTable) {
+        exports.gxFree(faceA, gxTable);
+        Require(Faults([&] { exports.gxFree(faceA, gxTable); }),
+                "FT_TrueTypeGX_Free faults on double free");
+    }
+
+    Require(exports.doneFace(faceA) == 0, "close faceA for provenance test");
+    Require(exports.doneFace(faceB) == 0, "close faceB for provenance test");
+}
+
+void TestConcurrentFaceLifecycleAndPinning(const Exports& exports, GuestLibrary* library) {
+    const bool hasOtValid = HasValidatorModule("otvalid");
+    const bool hasGxValid = HasValidatorModule("gxvalid");
+    if (!hasOtValid && !hasGxValid) return;
+
+    const std::vector<unsigned char> gdef = ValidGdefTable();
+    const std::vector<unsigned char> kern = ValidAppleKernTable();
+    const std::vector<unsigned char> font = BuildFontWithTables({{"GDEF", gdef}, {"kern", kern}});
+
+    GuestFaceRec* stableFace = nullptr;
+    Require(exports.newMemoryFace(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &stableFace) == 0 && stableFace,
+            "open stableFace for concurrent face lifecycle test");
+
+    std::atomic<bool> stop{false};
+    std::thread faceChurner([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            GuestFaceRec* transient = nullptr;
+            Require(exports.newMemoryFace(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &transient) == 0 && transient,
+                    "open transient face during concurrent validation");
+            Require(exports.doneFace(transient) == 0, "close transient face during concurrent validation");
+        }
+    });
+    std::thread moduleReader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            (void)exports.getModule(library, "otvalid");
+            (void)exports.getModule(library, "gxvalid");
+        }
+    });
+
+    for (int iter = 0; iter < 200; ++iter) {
+        if (hasOtValid) {
+            const std::uint8_t* base = nullptr;
+            const std::uint8_t* gdefOut = nullptr;
+            const std::uint8_t* gpos = nullptr;
+            const std::uint8_t* gsub = nullptr;
+            const std::uint8_t* jstf = nullptr;
+            Require(exports.otValidate(stableFace, FT_VALIDATE_OT, &base, &gdefOut, &gpos, &gsub, &jstf) == 0 && gdefOut,
+                    "validate OpenType concurrently with face churn");
+            exports.otFree(stableFace, gdefOut);
+        }
+        if (hasGxValid) {
+            std::array<const std::uint8_t*, FT_VALIDATE_GX_LENGTH> tables{};
+            Require(exports.gxValidate(stableFace, FT_VALIDATE_GX, tables.data(), FT_VALIDATE_GX_LENGTH) == 0 &&
+                        tables[FT_VALIDATE_kern_INDEX],
+                    "validate GX concurrently with face churn");
+            exports.gxFree(stableFace, tables[FT_VALIDATE_kern_INDEX]);
+        }
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    faceChurner.join();
+    moduleReader.join();
+    Require(exports.doneFace(stableFace) == 0, "close stableFace");
+
+    if (hasOtValid) {
+        TestAllocator allocator;
+        InitTestAllocator(allocator);
+        GuestLibrary* customLibrary = nullptr;
+        Require(exports.newLibrary(&allocator.memory, &customLibrary) == 0 && customLibrary,
+                "create custom allocator library for face pinning test");
+        exports.addDefaultModules(customLibrary);
+
+        const std::vector<unsigned char> warmFont = BuildFontWithTables({{"GDEF", gdef}});
+        GuestFaceRec* warmFace = nullptr;
+        Require(exports.newMemoryFace(customLibrary, warmFont.data(), static_cast<std::int64_t>(warmFont.size()), 0, &warmFace) == 0 && warmFace,
+                "open warmFace for face pinning test");
+        const std::uint8_t* base = nullptr;
+        const std::uint8_t* gdefOut = nullptr;
+        const std::uint8_t* gpos = nullptr;
+        const std::uint8_t* gsub = nullptr;
+        const std::uint8_t* jstf = nullptr;
+        Require(exports.otValidate(warmFace, FT_VALIDATE_OT, &base, &gdefOut, &gpos, &gsub, &jstf) == 0 && gdefOut,
+                "warm up validator for face pinning test");
+        exports.otFree(warmFace, gdefOut);
+        Require(exports.doneFace(warmFace) == 0, "close warmFace");
+
+        const std::vector<unsigned char> badFont = BuildFontWithTables({{"GDEF", InvalidGdefTable()}});
+        const int liveBeforeFace = allocator.liveAllocs.load(std::memory_order_relaxed);
+        GuestFaceRec* pinnedFace = nullptr;
+        Require(exports.newMemoryFace(customLibrary, badFont.data(), static_cast<std::int64_t>(badFont.size()), 0, &pinnedFace) == 0 && pinnedFace,
+                "open pinnedFace for face pinning test");
+        {
+            std::lock_guard lock(allocator.mutex);
+            allocator.doneFaceOnNextAlloc = exports.doneFace;
+            allocator.faceToDoneOnNextAlloc = pinnedFace;
+            allocator.doneFaceCalled = false;
+        }
+        const int badResult = exports.otValidate(pinnedFace, FT_VALIDATE_GDEF, &base, &gdefOut, &gpos, &gsub, &jstf);
+        {
+            std::lock_guard lock(allocator.mutex);
+            allocator.doneFaceOnNextAlloc = nullptr;
+            allocator.faceToDoneOnNextAlloc = nullptr;
+        }
+        Require(allocator.doneFaceCalled, "allocator callback invoked FT_Done_Face during validation");
+        Require(badResult != 0, "invalid GDEF still returns validation error while face is pinned");
+        Require(allocator.liveAllocs.load(std::memory_order_relaxed) == liveBeforeFace,
+                "pinned face is finalized cleanly upon unpin with zero leaked allocations");
+        Require(Faults([&] { exports.otValidate(pinnedFace, FT_VALIDATE_GDEF, &base, &gdefOut, &gpos, &gsub, &jstf); }),
+                "finalized face faults on subsequent validation");
     }
 }
 
@@ -874,6 +1077,7 @@ int main(int argc, char** argv) {
     Resolve(exports.init, handle, patched, "GNsiLzm4SH8", "FT_Init_FreeTypeForward_nid_no_patch");
     Resolve(exports.finish, handle, patched, "dH02CpEEcYk", "FT_Done_FreeTypeForward_nid_no_patch");
     Resolve(exports.addDefaultModules, handle, patched, "pSgOzwkzx4Y", "FT_Add_Default_ModulesForward_nid_no_patch");
+    Resolve(exports.getModule, handle, patched, "swrIPzOxcmM", "FT_Get_ModuleForward_nid_no_patch");
     Resolve(exports.newMemoryFace, handle, patched, "40Wa2neSLM0", "FT_New_Memory_FaceForward_nid_no_patch");
     Resolve(exports.doneFace, handle, patched, "OgFczHko0w8", "FT_Done_FaceForward_nid_no_patch");
     Resolve(exports.setPixelSizes, handle, patched, "lJxMIwj81SQ", "FT_Set_Pixel_SizesForward_nid_no_patch");
@@ -882,6 +1086,7 @@ int main(int argc, char** argv) {
     Resolve(exports.init, handle, patched, "GNsiLzm4SH8", "FT_Init_FreeType_nid_postfix");
     Resolve(exports.finish, handle, patched, "dH02CpEEcYk", "FT_Done_FreeType_nid_postfix");
     Resolve(exports.addDefaultModules, handle, patched, "pSgOzwkzx4Y", "FT_Add_Default_Modules_nid_postfix");
+    Resolve(exports.getModule, handle, patched, "swrIPzOxcmM", "FT_Get_Module_nid_postfix");
     Resolve(exports.newMemoryFace, handle, patched, "40Wa2neSLM0", "FT_New_Memory_Face_nid_postfix");
     Resolve(exports.doneFace, handle, patched, "OgFczHko0w8", "FT_Done_Face_nid_postfix");
     Resolve(exports.setPixelSizes, handle, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
@@ -905,6 +1110,8 @@ int main(int argc, char** argv) {
     TestOpenTypeValidation(exports, library, readOnly);
     TestTrueTypeGXValidation(exports, library, readOnly);
     TestDebugHookExport(exports, library);
+    TestValidatedTableProvenanceAndOverlap(exports, library);
+    TestConcurrentFaceLifecycleAndPinning(exports, library);
     TestOutputRetractionOnMidPublicationFault(exports);
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
     TestConcurrentValidatorModuleInstall(exports);
