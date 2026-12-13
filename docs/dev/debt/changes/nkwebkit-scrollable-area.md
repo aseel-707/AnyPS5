@@ -2,7 +2,7 @@
 
 ## add Functional
 
-- [WebCore::ScrollableArea methods](../../../core/libs/prx/libSceNKWebKit/src/ScrollableAreaMethods.cpp) (libSceNKWebKit) - unverified on console; follows PS5-WebKit-11.x (`80f77e94`) and `WebKit@c55364d5`. Implements 22 self-contained exports via a mutex-guarded host side-table keyed by `this` (rejecting new admissions above 65,536 via `NotImplemented_nid_no_patch` without evicting live records): lifecycle (`C2`/`D0`/`D1`/`D2`), scroll-origin conversions, live resize, scrollbar attach/detach/overlay style, `contentsResized`, `availableContentSizeChanged`, `adjustScrollStepForFixedContent`, and PlayStation base `ScrollbarsController` hooks (validating `sret` writable memory for `*ScrollbarStateForTesting`); invalid guest pointers fault via `GuestFault_nid_no_patch`. The remaining 21 exports stay `NotImplemented` pending guest `ScrollableArea` vtable dispatch and `ScrollAnimator`/`Scrollbar`/`GraphicsLayer` integration.
+- [WebCore::ScrollableArea methods](../../../core/libs/prx/libSceNKWebKit/src/ScrollableAreaMethods.cpp) (libSceNKWebKit) - unverified on console; follows PS5-WebKit-11.x (`80f77e94`) and `WebKit@c55364d5`. Implements 19 self-contained exports via a mutex-guarded host side-table keyed by `this` (rejecting new admissions above 65,536 via `NotImplemented_nid_no_patch` without evicting live records): `C2`/`D1`/`D2`, live resize, scrollbar attach/detach/overlay style, `contentsResized`, `availableContentSizeChanged`, `adjustScrollStepForFixedContent`, and base `ScrollbarsController` hooks (validating `sret` for `*ScrollbarStateForTesting`); invalid guest pointers fault via `GuestFault_nid_no_patch`. The remaining 24 exports throw `NotImplemented` pending validated `WTF::fastFree` ownership (`D0`), guest vtable/scroll-origin access (`scrollOffsetFromPosition`/`scrollPositionFromOffset`, geometry, scroll mutators, `scrollbarStyleChanged`), and `ScrollAnimator`/`Scrollbar`/`GraphicsLayer`.
 
 ## remove | `_ZN7WebCore14ScrollableArea15contentsResizedEv` | `srbMS5I5r+w` |
 
@@ -20,8 +20,6 @@
 
 ## remove | `_ZN7WebCore14ScrollableAreaC2Ev` | `8DA2XBZ-VqY` |
 
-## remove | `_ZN7WebCore14ScrollableAreaD0Ev` | `BVaird4y-R8` |
-
 ## remove | `_ZN7WebCore14ScrollableAreaD1Ev` | `OC-U7LadwqI` |
 
 ## remove | `_ZN7WebCore14ScrollableAreaD2Ev` | `Rl7DmeuWZ08` |
@@ -37,10 +35,6 @@
 ## remove | `_ZNK7WebCore14ScrollableArea23mouseEnteredContentAreaEv` | `xUxaNqgIvEI` |
 
 ## remove | `_ZNK7WebCore14ScrollableArea23mouseMovedInContentAreaEv` | `xXe+Dc3g6Lc` |
-
-## remove | `_ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE` | `fsf54xvCbtM` |
-
-## remove | `_ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE` | `0GkIAcBgKFg` |
 
 ## remove | `_ZNK7WebCore14ScrollableArea32verticalScrollbarStateForTestingEv` | `tlIqwG4H+zs` |
 

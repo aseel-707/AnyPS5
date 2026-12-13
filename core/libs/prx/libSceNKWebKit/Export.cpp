@@ -14005,6 +14005,10 @@ int APS5_VABI _ZN7WebCore14ScrollableArea30scrollToOffsetWithoutAnimationERKNS_1
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore14ScrollableAreaD0Ev() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore14ScrollbarTheme5themeEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -23873,6 +23877,14 @@ int APS5_VABI _ZNK7WebCore14ScrollableArea18scrollbarIntrusionEv() {
 }
 
 int APS5_VABI _ZNK7WebCore14ScrollableArea18visibleContentRectENS0_26VisibleContentRectBehaviorE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE() {
     NotImplemented_nid_no_patch(__func__);
 }
 

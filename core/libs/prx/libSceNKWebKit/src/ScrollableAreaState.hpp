@@ -8,8 +8,6 @@
 namespace NKWebKit {
 
 struct ScrollableAreaState {
-    WebCore::IntPoint scrollOrigin{0, 0};
-
     WebCore::Scrollbar* horizontalScrollbar{nullptr};
     WebCore::Scrollbar* verticalScrollbar{nullptr};
 
@@ -30,7 +28,6 @@ struct ScrollableAreaState {
 
 extern "C" {
 
-void NKWebKitScrollableAreaConfigure_nid_no_patch(const void* self, const NKWebKit::ScrollableAreaState* state);
 bool NKWebKitScrollableAreaSnapshot_nid_no_patch(const void* self, NKWebKit::ScrollableAreaState* outState);
 std::size_t NKWebKitScrollableAreaTrackedCount_nid_no_patch();
 void NKWebKitScrollableAreaClearAll_nid_no_patch();

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "SceTypes.hpp"
-#include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
 #include <cstdint>
@@ -48,12 +47,8 @@ static_assert(static_cast<std::uint8_t>(ScrollbarOrientation::Vertical) == 1);
 extern "C" {
 
 void APS5_VABI _ZN7WebCore14ScrollableAreaC2Ev(WebCore::ScrollableArea* self);
-void APS5_VABI _ZN7WebCore14ScrollableAreaD0Ev(WebCore::ScrollableArea* self);
 void APS5_VABI _ZN7WebCore14ScrollableAreaD1Ev(WebCore::ScrollableArea* self);
 void APS5_VABI _ZN7WebCore14ScrollableAreaD2Ev(WebCore::ScrollableArea* self);
-
-WebCore::IntPoint APS5_VABI _ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE(const WebCore::ScrollableArea* self, WebCore::IntPoint position);
-WebCore::IntPoint APS5_VABI _ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE(const WebCore::ScrollableArea* self, WebCore::IntPoint offset);
 
 void APS5_VABI _ZN7WebCore14ScrollableArea19willStartLiveResizeEv(WebCore::ScrollableArea* self);
 void APS5_VABI _ZN7WebCore14ScrollableArea17willEndLiveResizeEv(WebCore::ScrollableArea* self);

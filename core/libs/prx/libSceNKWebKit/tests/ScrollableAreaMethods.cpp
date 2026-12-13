@@ -1,7 +1,6 @@
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
 #include "prx/libSceNKWebKit/include/ScrollableAreaExports.hpp"
-#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/ScrollableAreaState.hpp"
 
 #include <atomic>
@@ -90,7 +89,6 @@ void TestLifecycle() {
 
     NKWebKit::ScrollableAreaState snapshot{};
     Require(NKWebKitScrollableAreaSnapshot_nid_no_patch(area, &snapshot));
-    Require(snapshot.scrollOrigin.m_x == 0 && snapshot.scrollOrigin.m_y == 0);
     Require(!snapshot.inLiveResize);
     Require(snapshot.scrollbarOverlayStyle == WebCore::ScrollbarOverlayStyleDefault);
 
@@ -102,38 +100,6 @@ void TestLifecycle() {
     Require(NKWebKitScrollableAreaTrackedCount_nid_no_patch() == 1);
     _ZN7WebCore14ScrollableAreaD1Ev(area);
     Require(NKWebKitScrollableAreaTrackedCount_nid_no_patch() == 0);
-
-    void* heapStorage = _ZN3WTF10fastMallocEm(sizeof(FakeScrollableArea));
-    Require(heapStorage != nullptr);
-    auto* heapArea = static_cast<WebCore::ScrollableArea*>(heapStorage);
-    _ZN7WebCore14ScrollableAreaC2Ev(heapArea);
-    Require(NKWebKitScrollableAreaTrackedCount_nid_no_patch() == 1);
-    _ZN7WebCore14ScrollableAreaD0Ev(heapArea);
-    Require(NKWebKitScrollableAreaTrackedCount_nid_no_patch() == 0);
-}
-
-void TestScrollOriginConversions() {
-    NKWebKitScrollableAreaClearAll_nid_no_patch();
-    FakeScrollableArea storage{};
-    WebCore::ScrollableArea* area = AsArea(storage);
-    _ZN7WebCore14ScrollableAreaC2Ev(area);
-
-    const WebCore::IntPoint defaultFromPos = _ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE(area, {40, -25});
-    Require(defaultFromPos.m_x == 40 && defaultFromPos.m_y == -25);
-    const WebCore::IntPoint defaultFromOff = _ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE(area, {40, -25});
-    Require(defaultFromOff.m_x == 40 && defaultFromOff.m_y == -25);
-
-    NKWebKit::ScrollableAreaState config{};
-    config.scrollOrigin = {800, -120};
-    NKWebKitScrollableAreaConfigure_nid_no_patch(area, &config);
-
-    const WebCore::IntPoint fromPos = _ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE(area, {-300, 150});
-    Require(fromPos.m_x == 500 && fromPos.m_y == 30);
-
-    const WebCore::IntPoint fromOff = _ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE(area, {500, 30});
-    Require(fromOff.m_x == -300 && fromOff.m_y == 150);
-
-    _ZN7WebCore14ScrollableAreaD2Ev(area);
 }
 
 void TestStateNotificationsAndControllerDelegation() {
@@ -322,10 +288,6 @@ void TestGuestFaultPathsAndUnimplementedStubs() {
     RequireGuestFault([&]() { _ZN7WebCore14ScrollableAreaC2Ev(invalidArea); }, "_ZN7WebCore14ScrollableAreaC2Ev");
     RequireGuestFault([&]() { _ZN7WebCore14ScrollableAreaD2Ev(nullptr); }, "_ZN7WebCore14ScrollableAreaD2Ev");
     RequireGuestFault([&]() { _ZN7WebCore14ScrollableAreaD1Ev(invalidArea); }, "_ZN7WebCore14ScrollableAreaD2Ev");
-    RequireGuestFault([&]() { _ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE(nullptr, {1, 2}); },
-        "_ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE");
-    RequireGuestFault([&]() { _ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE(invalidArea, {1, 2}); },
-        "_ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE");
     RequireGuestFault([&]() { _ZN7WebCore14ScrollableArea19willStartLiveResizeEv(nullptr); },
         "_ZN7WebCore14ScrollableArea19willStartLiveResizeEv");
     RequireGuestFault([&]() { _ZN7WebCore14ScrollableArea17willEndLiveResizeEv(invalidArea); },
@@ -365,6 +327,7 @@ void TestGuestFaultPathsAndUnimplementedStubs() {
     RequireNotImplemented([&]() { _ZN7WebCore14ScrollableArea27notifyScrollPositionChangedERKNS_8IntPointE(); }, "_ZN7WebCore14ScrollableArea27notifyScrollPositionChangedERKNS_8IntPointE");
     RequireNotImplemented([&]() { _ZN7WebCore14ScrollableArea28setScrollOffsetFromInternalsERKNS_8IntPointE(); }, "_ZN7WebCore14ScrollableArea28setScrollOffsetFromInternalsERKNS_8IntPointE");
     RequireNotImplemented([&]() { _ZN7WebCore14ScrollableArea30scrollToOffsetWithoutAnimationERKNS_10FloatPointENS_14ScrollClampingE(); }, "_ZN7WebCore14ScrollableArea30scrollToOffsetWithoutAnimationERKNS_10FloatPointENS_14ScrollClampingE");
+    RequireNotImplemented([&]() { _ZN7WebCore14ScrollableAreaD0Ev(); }, "_ZN7WebCore14ScrollableAreaD0Ev");
     RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea12scrollOffsetEv(); }, "_ZNK7WebCore14ScrollableArea12scrollOffsetEv");
     RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea13scrolledToTopEv(); }, "_ZNK7WebCore14ScrollableArea13scrolledToTopEv");
     RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea14scrolledToLeftEv(); }, "_ZNK7WebCore14ScrollableArea14scrolledToLeftEv");
@@ -373,6 +336,8 @@ void TestGuestFaultPathsAndUnimplementedStubs() {
     RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea17totalContentsSizeEv(); }, "_ZNK7WebCore14ScrollableArea17totalContentsSizeEv");
     RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea18scrollbarIntrusionEv(); }, "_ZNK7WebCore14ScrollableArea18scrollbarIntrusionEv");
     RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea18visibleContentRectENS0_26VisibleContentRectBehaviorE(); }, "_ZNK7WebCore14ScrollableArea18visibleContentRectENS0_26VisibleContentRectBehaviorE");
+    RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE(); }, "_ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE");
+    RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE(); }, "_ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE");
     RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea26reachableTotalContentsSizeEv(); }, "_ZNK7WebCore14ScrollableArea26reachableTotalContentsSizeEv");
     RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea26visibleContentRectInternalENS0_36VisibleContentRectIncludesScrollbarsENS0_26VisibleContentRectBehaviorE(); }, "_ZNK7WebCore14ScrollableArea26visibleContentRectInternalENS0_36VisibleContentRectIncludesScrollbarsENS0_26VisibleContentRectBehaviorE");
     RequireNotImplemented([&]() { _ZNK7WebCore14ScrollableArea37visibleContentRectIncludingScrollbarsENS0_26VisibleContentRectBehaviorE(); }, "_ZNK7WebCore14ScrollableArea37visibleContentRectIncludingScrollbarsENS0_26VisibleContentRectBehaviorE");
@@ -382,7 +347,6 @@ void TestGuestFaultPathsAndUnimplementedStubs() {
 
 int main() {
     TestLifecycle();
-    TestScrollOriginConversions();
     TestStateNotificationsAndControllerDelegation();
     TestRegistryCapacityDoesNotEvictLiveEntries();
     TestConcurrency();

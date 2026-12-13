@@ -58,20 +58,15 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/ScrollableAreaExports.hpp"
-#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/ScrollableAreaState.hpp"
 
 #include <cstdint>
-#include <limits>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
 
 namespace {
 
-static_assert(sizeof(WebCore::IntPoint) == 8);
-static_assert(std::is_trivially_copyable_v<WebCore::IntPoint>);
-static_assert(std::is_trivially_destructible_v<WebCore::IntPoint>);
 static_assert(sizeof(NKWebKit::WtfAbi::String) == 8);
 static_assert(sizeof(NKWebKit::WtfAbi::String) == sizeof(NKWebKit::WtfAbi::StringImpl*));
 static_assert(offsetof(NKWebKit::WtfAbi::String, impl) == 0);
@@ -100,34 +95,6 @@ void RequireWritableSize(void* pointer, std::size_t size, const char* functionNa
     if (!pointer || !GuestWritable_nid_no_patch(pointer, size)) {
         GuestFault_nid_no_patch(functionName);
     }
-}
-
-int ClampInt64ToInt(std::int64_t value) {
-    if (value > std::numeric_limits<int>::max()) {
-        return std::numeric_limits<int>::max();
-    }
-    if (value < std::numeric_limits<int>::min()) {
-        return std::numeric_limits<int>::min();
-    }
-    return static_cast<int>(value);
-}
-
-int AddInt(int a, int b) {
-    return ClampInt64ToInt(static_cast<std::int64_t>(a) + static_cast<std::int64_t>(b));
-}
-
-int SubInt(int a, int b) {
-    return ClampInt64ToInt(static_cast<std::int64_t>(a) - static_cast<std::int64_t>(b));
-}
-
-NKWebKit::ScrollableAreaState ReadState(const void* self) {
-    std::lock_guard<std::mutex> lock(RegistryMutex());
-    const auto& map = RegistryMap();
-    const auto it = map.find(self);
-    if (it == map.end()) {
-        return NKWebKit::ScrollableAreaState{};
-    }
-    return it->second;
 }
 
 NKWebKit::ScrollableAreaState& EnsureStateLocked(const void* self, const char* functionName) {
@@ -159,14 +126,6 @@ NKWebKit::WtfAbi::String* WriteEmptyScrollbarState(
 }
 
 extern "C" {
-
-void NKWebKitScrollableAreaConfigure_nid_no_patch(const void* self, const NKWebKit::ScrollableAreaState* state) {
-    if (!self || !state) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(RegistryMutex());
-    EnsureStateLocked(self, __func__) = *state;
-}
 
 bool NKWebKitScrollableAreaSnapshot_nid_no_patch(const void* self, NKWebKit::ScrollableAreaState* outState) {
     if (!self || !outState) {
@@ -206,29 +165,6 @@ void APS5_VABI _ZN7WebCore14ScrollableAreaD2Ev(WebCore::ScrollableArea* self) {
 
 void APS5_VABI _ZN7WebCore14ScrollableAreaD1Ev(WebCore::ScrollableArea* self) {
     _ZN7WebCore14ScrollableAreaD2Ev(self);
-}
-
-void APS5_VABI _ZN7WebCore14ScrollableAreaD0Ev(WebCore::ScrollableArea* self) {
-    _ZN7WebCore14ScrollableAreaD1Ev(self);
-    _ZN3WTF8fastFreeEPv(self);
-}
-
-WebCore::IntPoint APS5_VABI _ZNK7WebCore14ScrollableArea24scrollPositionFromOffsetENS_8IntPointE(const WebCore::ScrollableArea* self, WebCore::IntPoint offset) {
-    RequireReadableObject(self, __func__);
-    const auto state = ReadState(self);
-    return WebCore::IntPoint{
-        SubInt(offset.m_x, state.scrollOrigin.m_x),
-        SubInt(offset.m_y, state.scrollOrigin.m_y)
-    };
-}
-
-WebCore::IntPoint APS5_VABI _ZNK7WebCore14ScrollableArea24scrollOffsetFromPositionENS_8IntPointE(const WebCore::ScrollableArea* self, WebCore::IntPoint position) {
-    RequireReadableObject(self, __func__);
-    const auto state = ReadState(self);
-    return WebCore::IntPoint{
-        AddInt(position.m_x, state.scrollOrigin.m_x),
-        AddInt(position.m_y, state.scrollOrigin.m_y)
-    };
 }
 
 void APS5_VABI _ZN7WebCore14ScrollableArea19willStartLiveResizeEv(WebCore::ScrollableArea* self) {
