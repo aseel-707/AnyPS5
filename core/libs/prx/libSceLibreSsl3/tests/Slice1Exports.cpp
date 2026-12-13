@@ -261,9 +261,9 @@ void TestEvpPkeyAndDigestSignVerifyAndPem() {
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dest, pkey) == 1);
 
     LibreSsl3EvpPkey nonEcTo{};
-    nonEcTo.type = 28;
+    nonEcTo.type = 1034;
     LibreSsl3EvpPkey nonEcFrom{};
-    nonEcFrom.type = 28;
+    nonEcFrom.type = 1034;
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(&nonEcTo, &nonEcFrom) == 0);
 
     LibreSsl3Pkcs8PrivKeyInfo* p8 = EVP_PKEY2PKCS8_nid_postfix(pkey);
@@ -404,14 +404,14 @@ void TestEcdsaDoVerifyBoundedDigest(void* inaccessible) {
 void TestCopyParametersForeignMethodRejection() {
     gForeignParamCopyCalls = 0;
     LibreSsl3PkeyAsn1Method foreignMethod{};
-    foreignMethod.keyType = 28;
+    foreignMethod.keyType = 950;
     foreignMethod.parameterCopy = reinterpret_cast<void*>(&ForeignParamCopy);
 
     LibreSsl3EvpPkey foreignFrom{};
-    foreignFrom.type = 28;
+    foreignFrom.type = 950;
     foreignFrom.method = &foreignMethod;
     LibreSsl3EvpPkey foreignTo{};
-    foreignTo.type = 28;
+    foreignTo.type = 950;
     foreignTo.method = &foreignMethod;
 
     ExpectNotImplemented([&] {
@@ -420,7 +420,7 @@ void TestCopyParametersForeignMethodRejection() {
     Require(gForeignParamCopyCalls == 0);
 
     LibreSsl3EvpPkey bareTo{};
-    bareTo.type = 28;
+    bareTo.type = 950;
     ExpectNotImplemented([&] {
         (void)EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(&bareTo, &foreignFrom);
     });
