@@ -365,7 +365,6 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/vtzone.cpp
     ${ICU_SOURCE_DIR}/i18n/zonemeta.cpp
     ${ICU_SOURCE_DIR}/i18n/fpositer.cpp
-    ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceIcu/FieldPositionBackend.cpp
     ${ICU_SOURCE_DIR}/i18n/fphdlimp.cpp)
 set_source_files_properties(
     ${ICU_SOURCE_DIR}/i18n/nfrule.cpp
@@ -374,5 +373,5 @@ set_source_files_properties(
     ${ICU_SOURCE_DIR}/i18n/rbnf.cpp
     PROPERTIES COMPILE_DEFINITIONS UCONFIG_NO_COLLATION=1)
 if(WIN32)
-    target_sources(icu_i18n PRIVATE ${ICU_SOURCE_DIR}/i18n/winnmfmt.cpp ${ICU_SOURCE_DIR}/i18n/wintzimpl.cpp)
+    target_sources(icu_i18n PRIVATE ${ICU_SOURCE_DIR}/i18n/windtfmt.cpp ${ICU_SOURCE_DIR}/i18n/winnmfmt.cpp ${ICU_SOURCE_DIR}/i18n/wintzimpl.cpp ${ICU_SOURCE_DIR}/i18n/utmscale.cpp)
 endif()
