@@ -7,12 +7,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <vector>
-#if defined(__APPLE__) || defined(__linux__)
-#include <sys/mman.h>
-#endif
 #include "SceTypes.hpp"
-#include "prx/libSceAddressSanitizer/src/Readability.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 
@@ -95,14 +90,22 @@ private:
             const std::uintptr_t curStart = it->first;
             const std::uintptr_t curEnd = it->second.end;
             const unsigned char curVal = it->second.value;
-            it = intervals.erase(it);
             if (curStart < start) {
-                intervals.emplace(curStart, PoisonInterval{start, curVal});
+                if (curEnd > end) {
+                    intervals.emplace(end, PoisonInterval{curEnd, curVal});
+                    it->second.end = start;
+                    break;
+                }
+                it->second.end = start;
+                ++it;
+                continue;
             }
             if (curEnd > end) {
                 intervals.emplace(end, PoisonInterval{curEnd, curVal});
+                intervals.erase(it);
                 break;
             }
+            it = intervals.erase(it);
         }
     }
 
@@ -221,24 +224,12 @@ RuntimeState& GetState() {
 }
 
 bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
-#if defined(__APPLE__) || defined(__linux__)
-    constexpr bool kQualifyTrappedRuns = true;
-    constexpr int kRequiredReadMask = PROT_READ;
-#else
-    constexpr bool kQualifyTrappedRuns = false;
-    constexpr int kRequiredReadMask = 0;
-#endif
-    return asan_detail::IsGuestRangeReadableWithOps(
-        addr, size, kQualifyTrappedRuns, kRequiredReadMask,
-        [](std::uintptr_t begin, std::size_t bytes) {
+    return GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(
+        addr, size,
+        [](void*, std::uintptr_t begin, std::size_t bytes) {
             return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(begin), bytes);
         },
-        [](std::uintptr_t begin, std::size_t bytes, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
-            GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(begin, bytes, trapped, context);
-        },
-        [](std::uintptr_t begin, std::uintptr_t limit, std::uintptr_t* runEnd) {
-            return GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(begin, limit, runEnd);
-        });
+        nullptr);
 }
 
 void CheckMemoryAccess(std::uintptr_t addr, std::size_t size, bool isWrite, bool abortOnError, const char* funcName) {

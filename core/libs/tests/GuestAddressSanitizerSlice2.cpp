@@ -1,5 +1,4 @@
 #include "prx/libSceAddressSanitizer/libSceAddressSanitizer.hpp"
-#include "prx/libSceAddressSanitizer/src/Readability.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -7,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -305,6 +305,41 @@ void TestLoadWithArmedReadTrap() {
     toggleThread.join();
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, kPage);
     __asan_loadN(trappedAddr, 2 * kPage);
+    {
+        struct RearmSyncContext {
+            std::uintptr_t expectedBegin;
+            std::size_t expectedBytes;
+            std::atomic<bool> probeEntered{false};
+            std::atomic<bool> rearmFinished{false};
+            bool rearmSucceeded{false};
+            bool sawRearmBlocked{false};
+        };
+        RearmSyncContext syncCtx{trappedAddr, kPage};
+        std::thread rearmThread([&]() {
+            while (!syncCtx.probeEntered.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            syncCtx.rearmSucceeded = GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trappedAddr, kPage);
+            syncCtx.rearmFinished.store(true, std::memory_order_release);
+        });
+        const bool readable = GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(
+            trappedAddr, 2 * kPage,
+            [](void* context, std::uintptr_t begin, std::size_t bytes) {
+                auto* ctx = static_cast<RearmSyncContext*>(context);
+                Require(begin == ctx->expectedBegin && bytes == ctx->expectedBytes);
+                ctx->probeEntered.store(true, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                ctx->sawRearmBlocked = !ctx->rearmFinished.load(std::memory_order_acquire);
+                return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(begin), bytes);
+            },
+            &syncCtx);
+        rearmThread.join();
+        Require(readable);
+        Require(syncCtx.sawRearmBlocked);
+        Require(syncCtx.rearmSucceeded);
+        Require(gReadTrapResolved.load(std::memory_order_acquire) == 0);
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, kPage);
+    }
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(blockedAddr, kPage);
     __asan_loadN(trappedAddr, 2 * kPage);
 #ifdef __APPLE__
@@ -438,6 +473,13 @@ void VerifyPartialPoisonSetter(
         __asan_loadN(granule, addressableBytes);
         RequireGuestFault("__asan_load1", [&]() { __asan_load1(granule + addressableBytes); });
     }
+    __asan_set_shadow_00(shadowAddr + 1, 1);
+    __asan_loadN(appBase, addressableBytes);
+    RequireGuestFault("__asan_load1", [&]() { __asan_load1(appBase + addressableBytes); });
+    __asan_load8(appBase + 8);
+    __asan_store8(appBase + 8);
+    __asan_loadN(appBase + 16, addressableBytes);
+    RequireGuestFault("__asan_load1", [&]() { __asan_load1(appBase + 16 + addressableBytes); });
     __asan_set_shadow_00(shadowAddr, 3);
     __asan_loadN(appBase, 24);
 
@@ -499,92 +541,22 @@ void TestSetShadowFunctions() {
     RequireGuestFault("__asan_set_shadow_00", [&]() { __asan_set_shadow_00(offset - 1, 1); });
 }
 
-void TestReadTrapProtEndAndGapTransitions() {
-    constexpr std::uintptr_t kPage = 4096;
-    constexpr std::uintptr_t kPage1 = 0x100000;
-    constexpr std::uintptr_t kPage2 = kPage1 + kPage;
-    constexpr int kReadBit = 1;
-
-    {
-        bool page1Trapped = true;
-        bool page2Trapped = true;
-        auto isReadable = [&](std::uintptr_t begin, std::size_t bytes) {
-            const std::uintptr_t end = begin + bytes;
-            if (page1Trapped && begin < kPage2 && end > kPage1) return false;
-            if (page2Trapped && begin < kPage2 + kPage && end > kPage2) return false;
-            return begin >= kPage1 && end <= kPage2 + kPage;
-        };
-        auto enumTraps = [&](std::uintptr_t, std::size_t, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
-            trapped(context, kPage1, kPage2 + kPage);
-            page1Trapped = false;
-        };
-        auto queryProt = [&](std::uintptr_t cursor, std::uintptr_t limit, std::uintptr_t* runEnd) -> int {
-            if (cursor < kPage2) {
-                *runEnd = std::min(limit, kPage2);
-                return page1Trapped ? kReadBit : -1;
-            }
-            *runEnd = std::min(limit, kPage2 + kPage);
-            return page2Trapped ? kReadBit : -1;
-        };
-        Require(asan_detail::IsGuestRangeReadableWithOps(
-            kPage1, 2 * kPage, true, kReadBit, isReadable, enumTraps, queryProt));
-    }
-
-    {
-        bool page1Trapped = true;
-        bool page2Trapped = false;
-        auto isReadable = [&](std::uintptr_t begin, std::size_t bytes) {
-            const std::uintptr_t end = begin + bytes;
-            if (page1Trapped && begin < kPage2 && end > kPage1) return false;
-            if (page2Trapped && begin < kPage2 + kPage && end > kPage2) return false;
-            return begin >= kPage1 && end <= kPage2 + kPage;
-        };
-        auto enumTraps = [&](std::uintptr_t, std::size_t, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
-            trapped(context, kPage1, kPage2);
-            page2Trapped = true;
-        };
-        auto queryProt = [&](std::uintptr_t cursor, std::uintptr_t limit, std::uintptr_t* runEnd) -> int {
-            if (cursor < kPage2) {
-                *runEnd = std::min(limit, kPage2);
-                return page1Trapped ? kReadBit : -1;
-            }
-            *runEnd = std::min(limit, kPage2 + kPage);
-            return page2Trapped ? kReadBit : -1;
-        };
-        Require(asan_detail::IsGuestRangeReadableWithOps(
-            kPage1, 2 * kPage, true, kReadBit, isReadable, enumTraps, queryProt));
-    }
-
-    {
-        bool page1Trapped = true;
-        auto isReadable = [&](std::uintptr_t begin, std::size_t bytes) {
-            const std::uintptr_t end = begin + bytes;
-            if (page1Trapped && begin < kPage2 && end > kPage1) return false;
-            return begin >= kPage1 && end <= kPage2;
-        };
-        auto enumTraps = [&](std::uintptr_t, std::size_t, void (*)(void*, std::uintptr_t, std::uintptr_t), void*) {
-            page1Trapped = false;
-        };
-        auto queryProt = [&](std::uintptr_t, std::uintptr_t limit, std::uintptr_t* runEnd) -> int {
-            *runEnd = limit;
-            return -1;
-        };
-        Require(asan_detail::IsGuestRangeReadableWithOps(
-            kPage1, kPage, true, kReadBit, isReadable, enumTraps, queryProt));
-    }
-
-    {
-        auto isReadable = [&](std::uintptr_t, std::size_t) { return false; };
-        auto enumTraps = [&](std::uintptr_t, std::size_t, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
-            trapped(context, kPage1, kPage2);
-        };
-        auto queryProt = [&](std::uintptr_t, std::uintptr_t limit, std::uintptr_t* runEnd) -> int {
-            *runEnd = limit;
-            return 0;
-        };
-        Require(!asan_detail::IsGuestRangeReadableWithOps(
-            kPage1, kPage, true, kReadBit, isReadable, enumTraps, queryProt));
-    }
+void TestCheckReadableBoundaryInputs() {
+    auto alwaysTrue = [](void*, std::uintptr_t, std::size_t) { return true; };
+    auto alwaysFalse = [](void*, std::uintptr_t, std::size_t) { return false; };
+    Require(GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(0, 0, alwaysFalse, nullptr));
+    Require(!GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(0, 1, alwaysTrue, nullptr));
+    Require(!GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(UINTPTR_MAX - 2, 8, alwaysTrue, nullptr));
+    Require(!GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(0x1000, 16, nullptr, nullptr));
+    alignas(16) std::array<unsigned char, 32> buf{};
+    const auto addr = reinterpret_cast<std::uintptr_t>(buf.data());
+    Require(GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(
+        addr, buf.size(),
+        [](void*, std::uintptr_t begin, std::size_t bytes) {
+            return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(begin), bytes);
+        },
+        nullptr));
+    Require(!GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(addr, buf.size(), alwaysFalse, nullptr));
 }
 
 void TestUnimplementedExportsStillThrow() {
@@ -606,7 +578,7 @@ int main() {
 #endif
     TestAllocaPoisonAndUnpoison();
     TestSetShadowFunctions();
-    TestReadTrapProtEndAndGapTransitions();
+    TestCheckReadableBoundaryInputs();
     TestUnimplementedExportsStillThrow();
     return 0;
 }
