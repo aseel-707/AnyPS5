@@ -1,10 +1,12 @@
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 
-#include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -16,34 +18,20 @@
 
 namespace {
 
-struct DeviceHolders {
-    int shared = 0;
-    bool exclusive = false;
-};
+constexpr std::uint32_t RANDOM_DEVICE_LOCK = 0xffffffff;
 
-std::mutex g_lockMutex;
-std::condition_variable g_lockChanged;
-DeviceHolders g_deviceLocks[2];
+struct RandomDeviceState {
+    std::mutex lockMutex;
+    int lock = 0;
 
-void ReleaseDeviceLock(int kind, int& held) {
-    if (held == 0) return;
-    std::lock_guard lock(g_lockMutex);
-    auto& holders = g_deviceLocks[kind];
-    if (held == 2) holders.exclusive = false;
-    else if (held == 1) --holders.shared;
-    held = 0;
-    g_lockChanged.notify_all();
-}
-
-struct DeviceLockState {
-    int kind;
-    int held = 0;
-    ~DeviceLockState() { ReleaseDeviceLock(kind, held); }
+    ~RandomDeviceState() {
+        if (lock != 0) AppArchiveLock_nid_no_patch(RANDOM_DEVICE_LOCK, &lock, 8);
+    }
 };
 
 std::mutex g_mutex;
-std::map<int, std::shared_ptr<DeviceLockState>> g_descriptors;
-std::map<int, std::shared_ptr<DeviceLockState>> g_nullDescriptors;
+std::map<int, std::shared_ptr<RandomDeviceState>> g_descriptors;
+std::set<int> g_nullDescriptors;
 
 }
 
@@ -61,7 +49,7 @@ int OpenRandomDevice() {
 #endif
     if (fd < 0) return -1;
     std::lock_guard lock(g_mutex);
-    g_descriptors[fd] = std::make_shared<DeviceLockState>(DeviceLockState{0, 0});
+    g_descriptors[fd] = std::make_shared<RandomDeviceState>();
     return fd;
 }
 
@@ -74,7 +62,7 @@ int OpenNullDevice(int flags) {
 #endif
     if (fd < 0) return -1;
     std::lock_guard lock(g_mutex);
-    g_nullDescriptors[fd] = std::make_shared<DeviceLockState>(DeviceLockState{1, 0});
+    g_nullDescriptors.insert(fd);
     return fd;
 }
 
@@ -95,85 +83,29 @@ bool ReadRandomDevice(int fd, void* buf, std::size_t nbytes) {
     return true;
 }
 
-void RememberRandomDevice(int fd) {
+void RememberRandomDevice(int fd, int source) {
     std::lock_guard lock(g_mutex);
-    if (!g_descriptors.contains(fd)) g_descriptors[fd] = std::make_shared<DeviceLockState>(DeviceLockState{0, 0});
+    const auto found = g_descriptors.find(source);
+    g_descriptors[fd] = found != g_descriptors.end() ? found->second : std::make_shared<RandomDeviceState>();
 }
 
-void DuplicateRandomDevice(int from, int to) {
-    if (from == to) return;
-    std::shared_ptr<DeviceLockState> droppedRandom;
-    std::shared_ptr<DeviceLockState> droppedNull;
+int LockRandomDevice(int fd, int operation) {
+    constexpr int GuestEbadf = 9;
+    std::shared_ptr<RandomDeviceState> state;
     {
         std::lock_guard lock(g_mutex);
-        if (const auto oldRandom = g_descriptors.find(to); oldRandom != g_descriptors.end()) {
-            droppedRandom = std::move(oldRandom->second);
-            g_descriptors.erase(oldRandom);
-        }
-        if (const auto oldNull = g_nullDescriptors.find(to); oldNull != g_nullDescriptors.end()) {
-            droppedNull = std::move(oldNull->second);
-            g_nullDescriptors.erase(oldNull);
-        }
-        if (const auto sourceRandom = g_descriptors.find(from); sourceRandom != g_descriptors.end())
-            g_descriptors[to] = sourceRandom->second;
-        if (const auto sourceNull = g_nullDescriptors.find(from); sourceNull != g_nullDescriptors.end())
-            g_nullDescriptors[to] = sourceNull->second;
+        const auto found = g_descriptors.find(fd);
+        if (found == g_descriptors.end()) return GuestEbadf;
+        state = found->second;
     }
+    std::lock_guard lock(state->lockMutex);
+    return AppArchiveLock_nid_no_patch(RANDOM_DEVICE_LOCK, &state->lock, operation);
 }
 
 void ForgetRandomDevice(int fd) {
-    std::shared_ptr<DeviceLockState> droppedRandom;
-    std::shared_ptr<DeviceLockState> droppedNull;
-    {
-        std::lock_guard lock(g_mutex);
-        if (const auto found = g_descriptors.find(fd); found != g_descriptors.end()) {
-            droppedRandom = std::move(found->second);
-            g_descriptors.erase(found);
-        }
-        if (const auto found = g_nullDescriptors.find(fd); found != g_nullDescriptors.end()) {
-            droppedNull = std::move(found->second);
-            g_nullDescriptors.erase(found);
-        }
-    }
-}
-
-int FlockDevice(int fd, int operation) {
-    std::shared_ptr<DeviceLockState> state;
-    {
-        std::lock_guard lock(g_mutex);
-        if (const auto found = g_descriptors.find(fd); found != g_descriptors.end()) state = found->second;
-        else if (const auto nullFound = g_nullDescriptors.find(fd); nullFound != g_nullDescriptors.end()) state = nullFound->second;
-    }
-    if (!state) return -1;
-    const int mode = operation & 8 ? 8 : operation & 2 ? 2 : operation & 1 ? 1 : 0;
-    const bool nonblocking = (operation & 4) != 0;
-    std::unique_lock lock(g_lockMutex);
-    auto& holders = g_deviceLocks[state->kind];
-    const auto release = [&] {
-        if (state->held == 2) holders.exclusive = false;
-        else if (state->held == 1) --holders.shared;
-        state->held = 0;
-    };
-    const auto busy = [&] {
-        const int others = holders.shared - (state->held == 1 ? 1 : 0);
-        return (holders.exclusive && state->held != 2) || (mode == 2 && others != 0);
-    };
-    if (mode != 8 && busy()) {
-        if (nonblocking) return 1;
-        if (state->held != 0) {
-            release();
-            g_lockChanged.notify_all();
-        }
-        g_lockChanged.wait(lock, [&] { return !busy(); });
-    }
-    release();
-    if (mode != 8) {
-        if (mode == 2) holders.exclusive = true;
-        else ++holders.shared;
-        state->held = mode;
-    }
-    g_lockChanged.notify_all();
-    return 0;
+    std::lock_guard lock(g_mutex);
+    g_descriptors.erase(fd);
+    g_nullDescriptors.erase(fd);
 }
 
 }

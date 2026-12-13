@@ -1,5 +1,6 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
@@ -46,7 +47,8 @@ int main() {
     { std::ofstream file(root / "a"); Require(static_cast<bool>(file)); }
     { std::ofstream file(root / "b"); Require(static_cast<bool>(file)); }
 
-    const int directory = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    AddPathAlias_nid_no_patch("/directory-rewind", root.string().c_str());
+    const int directory = sceKernelOpen("/directory-rewind", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(directory >= 0);
     const std::set<std::string> expected{".", "..", "a", "b"};
     Require(ReadAll(directory) == expected);
@@ -129,7 +131,7 @@ int main() {
     Require(sceKernelLseek(directory, 0, 1) == sceKernelLseek(duplicate, 0, 1));
     Require(sceKernelLseek(directory, 0, 0) == 0);
     Require(sceKernelLseek(duplicate, 0, 1) == 0);
-    const int target = sceKernelOpen((root / "a").string().c_str(), SCE_KERNEL_O_RDONLY, 0);
+    const int target = sceKernelOpen("/directory-rewind/a", SCE_KERNEL_O_RDONLY, 0);
     Require(target >= 0);
     Require(dup2_nid_postfix(duplicate, target) == target);
     Require(sceKernelClose(duplicate) == 0);
@@ -139,7 +141,7 @@ int main() {
 
     Require(sceKernelClose(directory) == 0);
 
-    const int reused = sceKernelOpen((root / "a").string().c_str(), SCE_KERNEL_O_RDWR, 0);
+    const int reused = sceKernelOpen("/directory-rewind/a", SCE_KERNEL_O_RDWR, 0);
     Require(reused == directory);
     Require(sceKernelLseek(reused, 5, 0) == 5);
     Require(sceKernelLseek(reused, 0, 1) == 5);
@@ -147,5 +149,6 @@ int main() {
     Require(sceKernelClose(reused) == 0);
     Require(sceKernelClose(reused) == SCE_KERNEL_ERROR_EBADF);
     Require(sceKernelClose(-1) == SCE_KERNEL_ERROR_EBADF);
+    RemovePathAlias_nid_no_patch("/directory-rewind");
     std::filesystem::remove_all(root);
 }

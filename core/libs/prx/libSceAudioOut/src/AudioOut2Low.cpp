@@ -41,7 +41,18 @@ static int AudioOut2CreateContextLo(const AudioOut2ContextParam* params, const s
     if (result < 0) return result;
     if (exParams && exParams[1] > params->max_object_ports) return ErrorInvalidParam;
     if (buffer_size < required) return ErrorInvalidParam;
-    return sceAudioOut2ContextCreate(params, buffer, buffer_size, ctx);
+    AudioOut2ContextHandle created = static_cast<AudioOut2ContextHandle>(-1);
+    const int createResult = sceAudioOut2ContextCreate(params, buffer, buffer_size, &created);
+    if (createResult < 0) return createResult;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(ctx, &created, sizeof(created));
+    errno = savedErrno;
+    if (!copied) {
+        sceAudioOut2ContextDestroy(created);
+        return ErrorInvalidParam;
+    }
+    AudioOut2SetLoContextHandle(created);
+    return 0;
 }
 
 extern "C" {
@@ -151,6 +162,33 @@ int APS5_VABI sceAudioOut2LoPortGetStateEx(AudioOut2PortHandle port, AudioOut2Po
         }
     }
     return 0;
+}
+
+int APS5_VABI sceAudioOut2GetLoContextHandle(AudioOut2ContextHandle* ctx) {
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    if (!ctx) return ErrorInvalidParam;
+    const AudioOut2ContextHandle handle = AudioOut2GetLoContextHandle();
+    if (handle == 0) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(ctx, &handle, sizeof(handle));
+    errno = savedErrno;
+    return copied ? 0 : ErrorInvalidParam;
+}
+
+int APS5_VABI sceAudioOut2GetLoContextParam(AudioOut2ContextHandle ctx, AudioOut2ContextParam* param) {
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    if (!param) return ErrorInvalidParam;
+    auto* context = AudioOut2FindContext(ctx);
+    if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    AudioOut2ContextParam local{};
+    {
+        std::lock_guard lock(context->lock);
+        local = context->params;
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(param, &local, sizeof(local));
+    errno = savedErrno;
+    return copied ? 0 : ErrorInvalidParam;
 }
 
 }

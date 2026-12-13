@@ -27,8 +27,21 @@ constexpr int kNullArray = static_cast<int>(0x8055311Au);
 
 std::recursive_mutex g_recordsMutex;
 std::atomic<bool> g_initialized{false};
+std::size_t g_maxInuseSize = 0;
 Uds::Owned<NpUniversalDataSystemEventPropertyArray> g_arrays;
 Uds::Owned<NpUniversalDataSystemEventPropertyObject> g_objects;
+
+std::size_t CurrentInuseSize() {
+    std::size_t total = 0;
+    g_arrays.ForEach([&](const auto* root) { total += Uds::MessagePackSize(*root); });
+    g_objects.ForEach([&](const auto* root) { total += Uds::MessagePackSize(*root); });
+    return total;
+}
+
+void UpdatePeakMemoryStat() {
+    const std::size_t current = CurrentInuseSize();
+    if (current > g_maxInuseSize) g_maxInuseSize = current;
+}
 
 bool ValueContainsObject(const Uds::Value& value, const void* target);
 
@@ -114,8 +127,10 @@ NpUniversalDataSystemEventPropertyObject* FindObject(void* value) {
     return found ? object : nullptr;
 }
 
-bool ValidKey(const char* key) {
-    return key != nullptr && key[0] != '\0';
+bool CopyRecordKey(const char* key, std::string& copied, const char* funcName) {
+    if (key == nullptr) return false;
+    Uds::CopyGuestStringChecked(key, copied, funcName);
+    return !copied.empty();
 }
 
 }
@@ -127,12 +142,12 @@ int APS5_VABI sceNpUniversalDataSystemIntInitialize(const NpUniversalDataSystemI
     if (g_initialized.load()) return kAlreadyInitialized;
     if (param == nullptr) return kInvalidArgument;
     NpUniversalDataSystemIntInitParam copy{};
-    const bool copied = GuestCopyIn_nid_no_patch(&copy, param, sizeof(copy));
-    if (!copied) return kInvalidArgument;
+    if (!Uds::GuestCopyInPreservingErrno(&copy, param, sizeof(copy))) return kInvalidArgument;
     if (copy.size != sizeof(NpUniversalDataSystemIntInitParam)) return kInvalidParamSize;
     if (copy.memory == nullptr) return kInvalidArgument;
     bool expected = false;
     if (!g_initialized.compare_exchange_strong(expected, true)) return kAlreadyInitialized;
+    g_maxInuseSize = 0;
     return 0;
 }
 
@@ -141,6 +156,7 @@ int APS5_VABI sceNpUniversalDataSystemIntTerminate(void) {
     if (!g_initialized.exchange(false)) return kNotInitialized;
     g_arrays.Clear();
     g_objects.Clear();
+    g_maxInuseSize = 0;
     return 0;
 }
 
@@ -156,24 +172,28 @@ int APS5_VABI sceNpUniversalDataSystemIntGetMemoryStat(NpUniversalDataSystemMemo
     std::lock_guard<std::recursive_mutex> recordsLock(g_recordsMutex);
     if (!g_initialized.load()) return kNotInitialized;
     if (stat == nullptr) return kInvalidArgument;
-    NotImplemented_nid_no_patch(__func__);
+    const std::size_t current = CurrentInuseSize();
+    if (current > g_maxInuseSize) g_maxInuseSize = current;
+    const NpUniversalDataSystemMemoryStat value{0, g_maxInuseSize, current};
+    return Uds::GuestCopyOutPreservingErrno(stat, &value, sizeof(value)) ? 0 : kInvalidArgument;
 }
 
 int APS5_VABI sceNpUniversalDataSystemIntCreateRecordArray(void** record) {
     std::lock_guard<std::recursive_mutex> recordsLock(g_recordsMutex);
     if (!g_initialized.load()) return kNotInitialized;
     if (record == nullptr) return kInvalidArgument;
-    void* created = nullptr;
+    if (!Uds::GuestWritablePreservingErrno(record, sizeof(*record))) return kInvalidArgument;
+    NpUniversalDataSystemEventPropertyArray* created = nullptr;
     try {
         created = g_arrays.Adopt(std::make_unique<NpUniversalDataSystemEventPropertyArray>());
     } catch (const std::bad_alloc&) {
         return kOutOfMemory;
     }
-    const bool copied = GuestCopyOut_nid_no_patch(record, &created, sizeof(created));
-    if (!copied) {
-        g_arrays.Release(static_cast<NpUniversalDataSystemEventPropertyArray*>(created));
-        return kInvalidArgument;
-    }
+    Uds::RollbackGuard releaseCreated([created] { g_arrays.Release(created); });
+    void* output = created;
+    if (!Uds::GuestCopyOutPreservingErrno(record, &output, sizeof(output))) return kInvalidArgument;
+    releaseCreated.Dismiss();
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -181,38 +201,42 @@ int APS5_VABI sceNpUniversalDataSystemIntCreateRecordObject(void** record) {
     std::lock_guard<std::recursive_mutex> recordsLock(g_recordsMutex);
     if (!g_initialized.load()) return kNotInitialized;
     if (record == nullptr) return kInvalidArgument;
-    void* created = nullptr;
+    if (!Uds::GuestWritablePreservingErrno(record, sizeof(*record))) return kInvalidArgument;
+    NpUniversalDataSystemEventPropertyObject* created = nullptr;
     try {
         created = g_objects.Adopt(std::make_unique<NpUniversalDataSystemEventPropertyObject>());
     } catch (const std::bad_alloc&) {
         return kOutOfMemory;
     }
-    const bool copied = GuestCopyOut_nid_no_patch(record, &created, sizeof(created));
-    if (!copied) {
-        g_objects.Release(static_cast<NpUniversalDataSystemEventPropertyObject*>(created));
-        return kInvalidArgument;
-    }
+    Uds::RollbackGuard releaseCreated([created] { g_objects.Release(created); });
+    void* output = created;
+    if (!Uds::GuestCopyOutPreservingErrno(record, &output, sizeof(output))) return kInvalidArgument;
+    releaseCreated.Dismiss();
+    UpdatePeakMemoryStat();
     return 0;
 }
 
 int APS5_VABI sceNpUniversalDataSystemIntCreateRecordData(const char* recordType, void** record) {
     std::lock_guard<std::recursive_mutex> recordsLock(g_recordsMutex);
     if (!g_initialized.load()) return kNotInitialized;
-    if (!ValidKey(recordType)) return kInvalidName;
+    std::string copiedType;
+    if (!CopyRecordKey(recordType, copiedType, __func__)) return kInvalidName;
     if (record == nullptr) return kInvalidArgument;
+    if (!Uds::GuestWritablePreservingErrno(record, sizeof(*record))) return kInvalidArgument;
     NpUniversalDataSystemEventPropertyObject* data = nullptr;
     try {
-        data = g_objects.Adopt(std::make_unique<NpUniversalDataSystemEventPropertyObject>());
-        data->Set("recordType", std::string(recordType));
-        data->Set("context", std::make_shared<NpUniversalDataSystemEventPropertyObject>());
+        auto built = std::make_unique<NpUniversalDataSystemEventPropertyObject>();
+        built->Set("recordType", std::move(copiedType));
+        built->Set("context", std::make_shared<NpUniversalDataSystemEventPropertyObject>());
+        data = g_objects.Adopt(std::move(built));
     } catch (const std::bad_alloc&) {
         return kOutOfMemory;
     }
-    const bool copied = GuestCopyOut_nid_no_patch(record, &data, sizeof(data));
-    if (!copied) {
-        g_objects.Release(data);
-        return kInvalidArgument;
-    }
+    Uds::RollbackGuard releaseData([data] { g_objects.Release(data); });
+    void* output = data;
+    if (!Uds::GuestCopyOutPreservingErrno(record, &output, sizeof(output))) return kInvalidArgument;
+    releaseData.Dismiss();
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -248,8 +272,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordDataEstimateSize(const void* reco
     } else {
         return kNullRecord;
     }
-    const bool written = GuestCopyOut_nid_no_patch(size, &estimated, sizeof(estimated));
-    return written ? 0 : kInvalidArgument;
+    return Uds::GuestCopyOutPreservingErrno(size, &estimated, sizeof(estimated)) ? 0 : kInvalidArgument;
 }
 
 int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetBool(void* record, bool value) {
@@ -258,6 +281,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetBool(void* record, bool v
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -267,6 +291,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetInt32(void* record, std::
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -276,6 +301,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetInt64(void* record, std::
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -285,6 +311,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetUInt32(void* record, std:
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -294,6 +321,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetUInt64(void* record, std:
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -303,6 +331,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetFloat32(void* record, flo
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -312,6 +341,7 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetFloat64(void* record, dou
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     array->Add(value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -321,7 +351,10 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetString(void* record, cons
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     if (value == nullptr) return kNullValue;
-    array->Add(std::string(value));
+    std::string copied;
+    Uds::CopyGuestStringChecked(value, copied, __func__);
+    array->Add(std::move(copied));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -331,8 +364,10 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetBinary(void* record, cons
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     if (value == nullptr) return kNullValue;
-    const auto* bytes = static_cast<const std::uint8_t*>(value);
-    array->Add(Uds::Binary(bytes, bytes + size));
+    Uds::Binary copied;
+    Uds::CopyGuestBinaryChecked(value, size, copied, __func__);
+    array->Add(std::move(copied));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -344,13 +379,18 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetObject(void* record, cons
     if (value == nullptr) return kNullValue;
     const auto* source = FindObject(const_cast<void*>(value));
     if (source == nullptr) return kNullObject;
+    if (valuePtr != nullptr && !Uds::GuestWritablePreservingErrno(valuePtr, sizeof(*valuePtr))) {
+        return kInvalidArgument;
+    }
     auto child = std::make_shared<NpUniversalDataSystemEventPropertyObject>(source->Clone());
     if (valuePtr != nullptr) {
         auto* pointer = child.get();
-        const bool copied = GuestCopyOut_nid_no_patch(valuePtr, &pointer, sizeof(pointer));
-        if (!copied) return kInvalidArgument;
+        if (!Uds::GuestCopyOutPreservingErrno(valuePtr, &pointer, sizeof(pointer))) {
+            return kInvalidArgument;
+        }
     }
     array->Add(std::move(child));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -362,13 +402,18 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetArray(void* record, const
     if (value == nullptr) return kNullValue;
     const auto* source = FindArray(const_cast<void*>(value));
     if (source == nullptr) return kNullArray;
+    if (valuePtr != nullptr && !Uds::GuestWritablePreservingErrno(valuePtr, sizeof(*valuePtr))) {
+        return kInvalidArgument;
+    }
     auto child = std::make_shared<NpUniversalDataSystemEventPropertyArray>(source->Clone());
     if (valuePtr != nullptr) {
         auto* pointer = child.get();
-        const bool copied = GuestCopyOut_nid_no_patch(valuePtr, &pointer, sizeof(pointer));
-        if (!copied) return kInvalidArgument;
+        if (!Uds::GuestCopyOutPreservingErrno(valuePtr, &pointer, sizeof(pointer))) {
+            return kInvalidArgument;
+        }
     }
     array->Add(std::move(child));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -377,8 +422,10 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetBool(void* record, const
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
-    object->Set(key, value);
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
+    object->Set(copiedKey, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -387,8 +434,10 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetInt32(void* record, cons
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
-    object->Set(key, value);
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
+    object->Set(copiedKey, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -397,8 +446,10 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetInt64(void* record, cons
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
-    object->Set(key, value);
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
+    object->Set(copiedKey, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -407,8 +458,10 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetUInt32(void* record, con
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
-    object->Set(key, value);
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
+    object->Set(copiedKey, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -417,8 +470,10 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetUInt64(void* record, con
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
-    object->Set(key, value);
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
+    object->Set(copiedKey, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -427,8 +482,10 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetFloat32(void* record, co
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
-    object->Set(key, value);
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
+    object->Set(copiedKey, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -437,8 +494,10 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetFloat64(void* record, co
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
-    object->Set(key, value);
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
+    object->Set(copiedKey, value);
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -447,9 +506,13 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetString(void* record, con
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
     if (value == nullptr) return kNullValue;
-    object->Set(key, std::string(value));
+    std::string copiedValue;
+    Uds::CopyGuestStringChecked(value, copiedValue, __func__);
+    object->Set(copiedKey, std::move(copiedValue));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -458,10 +521,13 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetBinary(void* record, con
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
     if (value == nullptr) return kNullValue;
-    const auto* bytes = static_cast<const std::uint8_t*>(value);
-    object->Set(key, Uds::Binary(bytes, bytes + size));
+    Uds::Binary copiedValue;
+    Uds::CopyGuestBinaryChecked(value, size, copiedValue, __func__);
+    object->Set(copiedKey, std::move(copiedValue));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -470,17 +536,23 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetObject(void* record, con
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
     if (value == nullptr) return kNullValue;
     const auto* source = FindObject(const_cast<void*>(value));
     if (source == nullptr) return kNullObject;
+    if (valuePtr != nullptr && !Uds::GuestWritablePreservingErrno(valuePtr, sizeof(*valuePtr))) {
+        return kInvalidArgument;
+    }
     auto child = std::make_shared<NpUniversalDataSystemEventPropertyObject>(source->Clone());
     if (valuePtr != nullptr) {
         auto* pointer = child.get();
-        const bool copied = GuestCopyOut_nid_no_patch(valuePtr, &pointer, sizeof(pointer));
-        if (!copied) return kInvalidArgument;
+        if (!Uds::GuestCopyOutPreservingErrno(valuePtr, &pointer, sizeof(pointer))) {
+            return kInvalidArgument;
+        }
     }
-    object->Set(key, std::move(child));
+    object->Set(copiedKey, std::move(child));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
@@ -489,17 +561,23 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetArray(void* record, cons
     if (!g_initialized.load()) return kNotInitialized;
     auto* object = FindObject(record);
     if (object == nullptr) return kNullObject;
-    if (!ValidKey(key)) return kInvalidKey;
+    std::string copiedKey;
+    if (!CopyRecordKey(key, copiedKey, __func__)) return kInvalidKey;
     if (value == nullptr) return kNullValue;
     const auto* source = FindArray(const_cast<void*>(value));
     if (source == nullptr) return kNullArray;
+    if (valuePtr != nullptr && !Uds::GuestWritablePreservingErrno(valuePtr, sizeof(*valuePtr))) {
+        return kInvalidArgument;
+    }
     auto child = std::make_shared<NpUniversalDataSystemEventPropertyArray>(source->Clone());
     if (valuePtr != nullptr) {
         auto* pointer = child.get();
-        const bool copied = GuestCopyOut_nid_no_patch(valuePtr, &pointer, sizeof(pointer));
-        if (!copied) return kInvalidArgument;
+        if (!Uds::GuestCopyOutPreservingErrno(valuePtr, &pointer, sizeof(pointer))) {
+            return kInvalidArgument;
+        }
     }
-    object->Set(key, std::move(child));
+    object->Set(copiedKey, std::move(child));
+    UpdatePeakMemoryStat();
     return 0;
 }
 
