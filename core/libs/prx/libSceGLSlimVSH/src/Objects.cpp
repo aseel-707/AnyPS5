@@ -20,22 +20,6 @@ Buffer* BoundBuffer(GLenum target) {
     return binding->get();
 }
 
-Slim::Shader* FindShader(GLuint name) {
-    auto& share = *Current_nid_no_patch().share;
-    auto it = share.shaders.find(name);
-    if (it != share.shaders.end()) return it->second.get();
-    Error_nid_no_patch(share.programs.contains(name) ? 0x0502 : 0x0501);
-    return nullptr;
-}
-
-Program* FindProgram(GLuint name) {
-    auto& share = *Current_nid_no_patch().share;
-    auto it = share.programs.find(name);
-    if (it != share.programs.end()) return it->second.get();
-    Error_nid_no_patch(share.shaders.contains(name) ? 0x0502 : 0x0501);
-    return nullptr;
-}
-
 GLuint ShaderName(ShareGroup& share) {
     for (GLuint name = 1; name; ++name) if (!share.shaders.contains(name) && !share.programs.contains(name)) return name;
     throw std::bad_alloc();
@@ -45,7 +29,32 @@ void CollectShaders(ShareGroup& share) {
     std::erase_if(share.shaders, [](const auto& item) { return item.second->deleted && item.second.use_count() == 1; });
 }
 
-void CopyString(const std::string& source, GLsizei size, GLsizei* length, GLchar* output) {
+}
+
+namespace Slim {
+
+Shader* FindShader_nid_no_patch(GLuint name) {
+    auto& share = *Current_nid_no_patch().share;
+    auto it = share.shaders.find(name);
+    if (it != share.shaders.end()) return it->second.get();
+    Error_nid_no_patch(share.programs.contains(name) ? 0x0502 : 0x0501);
+    return nullptr;
+}
+
+Program* FindProgram_nid_no_patch(GLuint name) {
+    auto& share = *Current_nid_no_patch().share;
+    auto it = share.programs.find(name);
+    if (it != share.programs.end()) return it->second.get();
+    Error_nid_no_patch(share.shaders.contains(name) ? 0x0502 : 0x0501);
+    return nullptr;
+}
+
+void CollectPrograms_nid_no_patch(ShareGroup& share) {
+    std::erase_if(share.programs, [](const auto& item) { return item.second->deleted && item.second.use_count() == 1; });
+    CollectShaders(share);
+}
+
+void CopyString_nid_no_patch(const std::string& source, GLsizei size, GLsizei* length, GLchar* output) {
     const GLsizei count = size ? static_cast<GLsizei>(std::min<std::size_t>(source.size(), size - 1)) : 0;
     if (size) {
         try {
@@ -61,9 +70,21 @@ void CopyString(const std::string& source, GLsizei size, GLsizei* length, GLchar
         }
     }
     if (length) {
+        const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(length, &count, sizeof(count));
+        errno = savedErrno;
         if (!copied) Error_nid_no_patch(0x0501);
     }
+}
+
+}
+
+namespace {
+
+Slim::Shader* FindShader(GLuint name) { return FindShader_nid_no_patch(name); }
+Program* FindProgram(GLuint name) { return FindProgram_nid_no_patch(name); }
+void CopyString(const std::string& source, GLsizei size, GLsizei* length, GLchar* output) {
+    CopyString_nid_no_patch(source, size, length, output);
 }
 
 }
@@ -172,7 +193,9 @@ GLuint APS5_VABI glCreateProgram_nid_postfix() {
     try {
         auto& share = *Current_nid_no_patch().share;
         auto name = ShaderName(share);
-        share.programs.emplace(name, std::make_shared<Program>());
+        auto program = std::make_shared<Program>();
+        program->name = name;
+        share.programs.emplace(name, std::move(program));
         return name;
     } catch (const std::bad_alloc&) { Error_nid_no_patch(0x0505); return 0; }
 }
@@ -196,10 +219,9 @@ void APS5_VABI glDeleteShader_nid_postfix(GLuint name) {
 
 void APS5_VABI glDeleteProgram_nid_postfix(GLuint name) {
     std::lock_guard lock(mutex);
-    if (!name || !FindProgram(name)) return;
-    auto& share = *Current_nid_no_patch().share;
-    share.programs.erase(name);
-    CollectShaders(share);
+    if (!name) return;
+    if (auto* program = FindProgram(name)) program->deleted = true;
+    CollectPrograms_nid_no_patch(*Current_nid_no_patch().share);
 }
 
 void APS5_VABI glAttachShader_nid_postfix(GLuint program, GLuint shader) {
@@ -278,7 +300,8 @@ void APS5_VABI glGetShaderiv_nid_postfix(GLuint shader, GLenum name, GLint* valu
     switch (name) {
     case 0x8b4f: result = object->type; break;
     case 0x8b80: result = object->deleted; break;
-    case 0x8b81: case 0x8b84: result = 0; break;
+    case 0x8b81: result = object->compiled; break;
+    case 0x8b84: result = object->infoLog.empty() ? 0 : static_cast<GLint>(std::min<std::size_t>(object->infoLog.size() + 1, std::numeric_limits<GLint>::max())); break;
     case 0x8b88: result = object->source.empty() ? 0 : static_cast<GLint>(std::min<std::size_t>(object->source.size() + 1, std::numeric_limits<GLint>::max())); break;
     default: Error_nid_no_patch(0x0500); return;
     }
@@ -293,8 +316,28 @@ void APS5_VABI glGetProgramiv_nid_postfix(GLuint program, GLenum name, GLint* va
     GLint result;
     switch (name) {
     case 0x8b80: result = object->deleted; break;
+    case 0x8b82: result = object->linked; break;
+    case 0x8b83: result = object->validated; break;
+    case 0x8b84: result = object->infoLog.empty() ? 0 : static_cast<GLint>(std::min<std::size_t>(object->infoLog.size() + 1, std::numeric_limits<GLint>::max())); break;
     case 0x8b85: result = static_cast<GLint>(object->shaders.size()); break;
-    case 0x8b82: case 0x8b83: case 0x8b84: case 0x8b86: case 0x8b87: case 0x8b89: case 0x8b8a: result = 0; break;
+    case 0x8b86: result = object->executable ? static_cast<GLint>(object->executable->activeUniforms.size()) : 0; break;
+    case 0x8b87: {
+        std::size_t maxLength = 0;
+        if (object->executable) {
+            for (const auto& u : object->executable->activeUniforms) maxLength = std::max(maxLength, u.name.size() + 1);
+        }
+        result = static_cast<GLint>(std::min<std::size_t>(maxLength, std::numeric_limits<GLint>::max()));
+        break;
+    }
+    case 0x8b89: result = object->executable ? static_cast<GLint>(object->executable->activeAttributes.size()) : 0; break;
+    case 0x8b8a: {
+        std::size_t maxLength = 0;
+        if (object->executable) {
+            for (const auto& a : object->executable->activeAttributes) maxLength = std::max(maxLength, a.name.size() + 1);
+        }
+        result = static_cast<GLint>(std::min<std::size_t>(maxLength, std::numeric_limits<GLint>::max()));
+        break;
+    }
     default: Error_nid_no_patch(0x0500); return;
     }
     const bool copied = GuestCopyOut_nid_no_patch(value, &result, sizeof(result));
@@ -327,13 +370,13 @@ void APS5_VABI glGetAttachedShaders_nid_postfix(GLuint program, GLsizei size, GL
 void APS5_VABI glGetShaderInfoLog_nid_postfix(GLuint shader, GLsizei size, GLsizei* length, GLchar* log) {
     std::lock_guard lock(mutex);
     if (size < 0) { Error_nid_no_patch(0x0501); return; }
-    if (FindShader(shader)) CopyString({}, size, length, log);
+    if (auto* object = FindShader(shader)) CopyString(object->infoLog, size, length, log);
 }
 
 void APS5_VABI glGetProgramInfoLog_nid_postfix(GLuint program, GLsizei size, GLsizei* length, GLchar* log) {
     std::lock_guard lock(mutex);
     if (size < 0) { Error_nid_no_patch(0x0501); return; }
-    if (FindProgram(program)) CopyString({}, size, length, log);
+    if (auto* object = FindProgram(program)) CopyString(object->infoLog, size, length, log);
 }
 
 void APS5_VABI glBindAttribLocation_nid_postfix(GLuint program, GLuint index, const GLchar* name) {
@@ -350,7 +393,19 @@ void APS5_VABI glBindAttribLocation_nid_postfix(GLuint program, GLuint index, co
 
 void APS5_VABI glUseProgram_nid_postfix(GLuint program) {
     std::lock_guard lock(mutex);
-    if (program && FindProgram(program)) Error_nid_no_patch(0x0502);
+    auto& c = Current_nid_no_patch();
+    if (!program) {
+        c.currentProgram.reset();
+        c.installedExecutable.reset();
+        CollectPrograms_nid_no_patch(*c.share);
+        return;
+    }
+    auto* p = FindProgram(program);
+    if (!p) return;
+    if (!p->linked || !p->executable) { Error_nid_no_patch(0x0502); return; }
+    c.currentProgram = c.share->programs.at(program);
+    c.installedExecutable = p->executable;
+    CollectPrograms_nid_no_patch(*c.share);
 }
 
 void APS5_VABI glReleaseShaderCompiler_nid_postfix() { std::lock_guard lock(mutex); Current_nid_no_patch(); }
