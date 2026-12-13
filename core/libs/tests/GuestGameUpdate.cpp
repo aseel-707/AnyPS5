@@ -1,5 +1,4 @@
 #include "prx/libSceGameUpdate/include/Api.hpp"
-#include <cerrno>
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
@@ -10,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <latch>
+#include <string>
 #include <thread>
 #include <stdexcept>
 
@@ -21,10 +21,11 @@
 static void Require(bool value) { if (!value) std::abort(); }
 
 template <typename TFunction>
-static void RequireThrows(TFunction function) {
+static void RequireNotImplemented(TFunction function, const char* funcName) {
     try {
         function();
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
+        Require(std::string(error.what()) == std::string(funcName) + " not implemented");
         return;
     }
     std::abort();
@@ -184,8 +185,7 @@ static void TestRequestLifecycle(int notFound) {
     Require(sceGameUpdateCheck(ids[0], &param, &result) == notFound);
 }
 
-static void TestCheckTitle(int notInitialized, int invalidArgument, int invalidSize, int notFound) {
-    constexpr int aborted = static_cast<int>(0x80412807);
+static void TestCheckTitle(int invalidArgument, int invalidSize, int notFound) {
     constexpr int requestId = 0x20000000;
     constexpr const char* titleId = "PPSA01234";
     constexpr const char* longTitleId = "PPSA0123456789";
@@ -216,6 +216,14 @@ static void TestCheckTitle(int notInitialized, int invalidArgument, int invalidS
     Require(sceGameUpdateCheckTitle(requestId, reinterpret_cast<const char*>(std::uintptr_t{0x10}), &param, &result) == invalidArgument);
     Require(errno == 71);
 
+    errno = 71;
+    Require(sceGameUpdateCheckTitle(requestId, titleId, reinterpret_cast<const GameUpdateCheckParam*>(std::uintptr_t{0x10}), &result) == invalidArgument);
+    Require(errno == 71);
+
+    errno = 71;
+    Require(sceGameUpdateCheckTitle(requestId, titleId, &param, reinterpret_cast<GameUpdateCheckResult*>(std::uintptr_t{0x10})) == invalidArgument);
+    Require(errno == 71);
+
     param.size = sizeof(param) - 1;
     Require(sceGameUpdateCheckTitle(requestId, titleId, &param, &result) == invalidSize);
     Require(sceGameUpdateCheckTitle(-1, titleId, &param, &result) == notFound);
@@ -234,28 +242,6 @@ static void TestCheckTitle(int notInitialized, int invalidArgument, int invalidS
     Require(sceGameUpdateCheckTitle(requestId, titleId, &param, &result) == invalidArgument);
     param.reserved[8] = 0;
 
-    Require(sceGameUpdateCheckTitle(requestId, titleId, &param, &result) == notInitialized);
-
-    Require(sceGameUpdateInitialize() == 0);
-    Require(sceGameUpdateCheckTitle(requestId, titleId, &param, &result) == notFound);
-
-    const int activeId = sceGameUpdateCreateRequest();
-    Require(activeId >= 0x20000000 && activeId <= 0x2FFFFFFF);
-    const int abortedId = sceGameUpdateCreateRequest();
-    Require(abortedId >= 0x20000000 && abortedId <= 0x2FFFFFFF);
-
-    errno = 71;
-    Require(sceGameUpdateCheckTitle(activeId, reinterpret_cast<const char*>(std::uintptr_t{0x10}), &param, &result) == invalidArgument);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceGameUpdateCheckTitle(activeId, titleId, reinterpret_cast<const GameUpdateCheckParam*>(std::uintptr_t{0x10}), &result) == invalidArgument);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceGameUpdateCheckTitle(activeId, titleId, &param, reinterpret_cast<GameUpdateCheckResult*>(std::uintptr_t{0x10})) == invalidArgument);
-    Require(errno == 71);
-
 #if defined(__linux__) || defined(__APPLE__)
     const long page = sysconf(_SC_PAGESIZE);
     Require(page > 0);
@@ -264,23 +250,11 @@ static void TestCheckTitle(int notInitialized, int invalidArgument, int invalidS
         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     Require(pages != MAP_FAILED);
     auto* const boundary = pages + pageSize;
-    auto* const crossingResult = boundary - 16;
-    GameUpdateCheckResult expected{};
-    expected.size = sizeof(expected);
-    expected.found = true;
-    expected.addcont_found = true;
-    std::memcpy(crossingResult, &expected, sizeof(expected));
-    Require(mprotect(boundary, pageSize, PROT_READ) == 0);
-    errno = 71;
-    Require(sceGameUpdateCheckTitle(activeId, titleId, &param, reinterpret_cast<GameUpdateCheckResult*>(crossingResult)) == invalidArgument);
-    Require(errno == 71);
-    Require(std::memcmp(crossingResult, &expected, sizeof(expected)) == 0);
-
     auto* const crossingTitle = boundary - 4;
     std::memcpy(crossingTitle, "PPSA", 4);
     Require(mprotect(boundary, pageSize, PROT_NONE) == 0);
     errno = 71;
-    Require(sceGameUpdateCheckTitle(activeId, crossingTitle, &param, &result) == invalidArgument);
+    Require(sceGameUpdateCheckTitle(requestId, crossingTitle, &param, &result) == invalidArgument);
     Require(errno == 71);
     Require(munmap(pages, 2 * pageSize) == 0);
 #endif
@@ -289,20 +263,19 @@ static void TestCheckTitle(int notInitialized, int invalidArgument, int invalidS
     result.size = sizeof(result);
     const auto original = result;
     errno = 71;
-    Require(sceGameUpdateCheckTitle(activeId, titleId, &param, &result) == 0);
+    RequireNotImplemented([&] { sceGameUpdateCheckTitle(requestId, titleId, &param, &result); }, "sceGameUpdateCheckTitle");
     Require(errno == 71);
-    Require(!result.found && !result.addcont_found);
-    Require(std::memcmp(&result, &original, 8) == 0);
-    Require(std::memcmp(reinterpret_cast<const char*>(&result) + 10, reinterpret_cast<const char*>(&original) + 10, sizeof(result) - 10) == 0);
+    Require(std::memcmp(&result, &original, sizeof(result)) == 0);
 
-    Require(sceGameUpdateAbortRequest(abortedId) == 0);
-    Require(sceGameUpdateCheckTitle(abortedId, titleId, &param, &result) == aborted);
-
+    Require(sceGameUpdateInitialize() == 0);
+    const int activeId = sceGameUpdateCreateRequest();
+    Require(activeId >= 0x20000000 && activeId <= 0x2FFFFFFF);
+    errno = 71;
+    RequireNotImplemented([&] { sceGameUpdateCheckTitle(activeId, titleId, &param, &result); }, "sceGameUpdateCheckTitle");
+    Require(errno == 71);
+    Require(std::memcmp(&result, &original, sizeof(result)) == 0);
     Require(sceGameUpdateDeleteRequest(activeId) == 0);
-    Require(sceGameUpdateCheckTitle(activeId, titleId, &param, &result) == notFound);
-
     Require(sceGameUpdateTerminate() == 0);
-    Require(sceGameUpdateCheckTitle(requestId, titleId, &param, &result) == notInitialized);
 }
 
 int main() {
@@ -320,7 +293,7 @@ int main() {
 
     Require(sceGameUpdateTerminate() == notInitialized);
     TestRequestArguments(notInitialized, invalidArgument, invalidSize, notFound);
-    TestCheckTitle(notInitialized, invalidArgument, invalidSize, notFound);
+    TestCheckTitle(invalidArgument, invalidSize, notFound);
 
     Require(sceGameUpdateGetAddcontLatestVersion(0, &label, &info) == notInitialized);
     Require(sceGameUpdateGetAddcontLatestVersion(0, &label, reinterpret_cast<GameUpdateAddcontVersionInfo*>(std::uintptr_t{0x10})) == notInitialized);
