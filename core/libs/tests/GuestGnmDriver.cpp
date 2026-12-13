@@ -3,6 +3,7 @@
 #include "prx/libSceGnmDriver/include/Api.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -94,6 +95,38 @@ void TestWriters() {
     std::memcpy(colorText.data() + 11, &color, sizeof(color));
     check(words[0] == Header(0x10, 8) && words[1] == 0x6875000eu && std::memcmp(&words[2], colorText.data(), colorText.size()) == 0 && words[9] == 0xdeadbeefu
         && WholePackets(words.data(), 9), "the color marker packet is wrong");
+
+    words.fill(0xdeadbeefu);
+    unchanged = words;
+    errno = 73;
+    check(sceGnmInsertSetColorMarker(words.data(), 9, nullptr, 0x11223344u) == -1 && sceGnmInsertSetColorMarker(nullptr, 9, "ab", 0x11223344u) == -1 && errno == 73,
+        "a set color marker without a buffer or text was accepted");
+    check(sceGnmInsertSetColorMarker(words.data(), 0, "ab", 0x11223344u) == -1 && sceGnmInsertSetColorMarker(words.data(), 8, "ab", 0x11223344u) == -1
+        && sceGnmInsertSetColorMarker(words.data(), 10, "ab", 0x11223344u) == -1 && sceGnmInsertSetColorMarker(words.data(), UINT32_MAX, "ab", 0x11223344u) == -1
+        && words == unchanged && errno == 73, "a set color marker was written into the wrong size");
+    check(sceGnmInsertSetColorMarker(words.data(), 9, reinterpret_cast<const char*>(0x10), 0x11223344u) == -1 && words == unchanged && errno == 73,
+        "an unreadable set color marker string was accepted");
+    check(sceGnmInsertSetColorMarker(reinterpret_cast<std::uint32_t*>(0x10), 9, "ab", 0x11223344u) == -1 && errno == 73,
+        "an unwritable set color marker buffer was accepted");
+    check(sceGnmInsertSetColorMarker(words.data(), 9, "ab", 0x11223344u) == 0 && errno == 73, "the set color marker was not written");
+    check(words[0] == Header(0x10, 8) && words[1] == 0x6875000fu && std::memcmp(&words[2], colorText.data(), colorText.size()) == 0 && words[9] == 0xdeadbeefu
+        && WholePackets(words.data(), 9), "the set color marker packet is wrong");
+    words.fill(0xdeadbeefu);
+    check(sceGnmInsertSetColorMarker(words.data(), 9, "", 0xaabbccddu) == 0 && errno == 73, "an empty set color marker was not written");
+    std::array<std::uint8_t, 28> emptyColorText{};
+    const std::uint32_t emptyColor = 0xaabbccddu;
+    std::memcpy(emptyColorText.data() + 9, &emptyColor, sizeof(emptyColor));
+    check(words[0] == Header(0x10, 8) && words[1] == 0x6875000fu && std::memcmp(&words[2], emptyColorText.data(), emptyColorText.size()) == 0 && words[9] == 0xdeadbeefu
+        && WholePackets(words.data(), 9), "the empty set color marker packet is wrong");
+    words.fill(0xdeadbeefu);
+    const char longMarker[] = "abcdefghijklmnop";
+    const std::uint32_t longColor = 0x55667788u;
+    check(sceGnmInsertSetColorMarker(words.data(), 17, longMarker, longColor) == 0 && errno == 73, "a long set color marker was not written");
+    std::array<std::uint8_t, 60> longColorText{};
+    std::memcpy(longColorText.data(), longMarker, sizeof(longMarker));
+    std::memcpy(longColorText.data() + sizeof(longMarker) + 8, &longColor, sizeof(longColor));
+    check(words[0] == Header(0x10, 16) && words[1] == 0x6875000fu && std::memcmp(&words[2], longColorText.data(), longColorText.size()) == 0 && words[17] == 0xdeadbeefu
+        && WholePackets(words.data(), 17), "the long set color marker packet is wrong");
 
     words.fill(0xdeadbeefu);
     unchanged = words;
