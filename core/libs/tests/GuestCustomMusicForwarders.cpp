@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
 #include <array>
 #include <cstdint>
@@ -11,6 +12,13 @@
 #include <filesystem>
 #include <utility>
 #include <stdexcept>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "prx/libSceCustomMusicSysCallWrapper/libSceCustomMusicSysCallWrapper.hpp"
 #include "prx/libSceAudiodec/libSceAudiodec.hpp"
@@ -51,11 +59,57 @@ void RequireSameOutcome(Wrapper wrapper, Callee callee, unsigned line, Args&&...
     Require(wrapper_threw == callee_threw && (wrapper_threw || wrapper_result == callee_result), line);
 }
 
+struct InaccessiblePage {
+    void* ptr = nullptr;
+    std::size_t size = 0;
+
+    InaccessiblePage() {
+#ifdef _WIN32
+        SYSTEM_INFO info {};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        ptr = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        Require(ptr != nullptr, __LINE__);
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        size = page > 0 ? static_cast<std::size_t>(page) : 4096u;
+        ptr = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(ptr != MAP_FAILED, __LINE__);
+#endif
+    }
+
+    ~InaccessiblePage() {
+#ifdef _WIN32
+        if (ptr != nullptr) {
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+#else
+        if (ptr != nullptr && ptr != MAP_FAILED) {
+            munmap(ptr, size);
+        }
+#endif
+    }
+
+    template <typename T>
+    T* as() const {
+        return static_cast<T*>(ptr);
+    }
+};
+
+struct GuestSockaddrIn {
+    std::uint8_t sin_len;
+    std::uint8_t sin_family;
+    std::uint16_t sin_port;
+    std::uint32_t sin_addr;
+    std::uint8_t sin_zero[8];
+};
+
 }
 
 #define RequireEq(a, b) RequireEqual(a, b, __LINE__)
 
 int main() {
+    InaccessiblePage badPage {};
     KernelTimeval wrapper_tv {};
     KernelTimeval callee_tv {};
     RequireEq(sceCustomMusicAudiodecClearContext(1), sceAudiodecClearContext(1));
@@ -83,6 +137,37 @@ int main() {
     }
     Require(sceCustomMusicKernelGettimeofday(&wrapper_tv) == sceKernelGettimeofday(&callee_tv), __LINE__);
     RequireEq(sceCustomMusicKernelGettimeofday(nullptr), sceKernelGettimeofday(nullptr));
+    {
+        KernelTimespec wrapper_res {};
+        KernelTimespec callee_res {};
+        RequireEq(sceCustomMusicKernelClockGetres(0, &wrapper_res), sceKernelClockGetres(0, &callee_res));
+        Require(wrapper_res.tv_sec == callee_res.tv_sec && wrapper_res.tv_nsec == callee_res.tv_nsec, __LINE__);
+        RequireSameOutcome(sceCustomMusicKernelClockGetres, sceKernelClockGetres, __LINE__, -1, &wrapper_res);
+        RequireSameOutcome(sceCustomMusicKernelClockGetres, sceKernelClockGetres, __LINE__, 0, static_cast<KernelTimespec*>(nullptr));
+        RequireSameOutcome(sceCustomMusicKernelClockGetres, sceKernelClockGetres, __LINE__, 0, badPage.as<KernelTimespec>());
+
+        KernelTimespec wrapper_ts {};
+        KernelTimespec callee_ts {};
+        Require(sceCustomMusicKernelClockGettime(0, &wrapper_ts) == 0, __LINE__);
+        Require(sceKernelClockGettime(0, &callee_ts) == 0, __LINE__);
+        Require(wrapper_ts.tv_nsec >= 0 && wrapper_ts.tv_nsec < 1000000000, __LINE__);
+        RequireSameOutcome(sceCustomMusicKernelClockGettime, sceKernelClockGettime, __LINE__, -1, &wrapper_ts);
+        RequireSameOutcome(sceCustomMusicKernelClockGettime, sceKernelClockGettime, __LINE__, 0, static_cast<KernelTimespec*>(nullptr));
+        RequireSameOutcome(sceCustomMusicKernelClockGettime, sceKernelClockGettime, __LINE__, 0, badPage.as<KernelTimespec>());
+
+        const std::uint64_t t0 = sceKernelGetProcessTime();
+        const std::uint64_t t1 = sceCustomMusicKernelGetProcessTime();
+        const std::uint64_t t2 = sceKernelGetProcessTime();
+        Require(t0 <= t1 && t1 <= t2, __LINE__);
+
+        const std::uint64_t c0 = sceKernelGetProcessTimeCounter();
+        const std::uint64_t c1 = sceCustomMusicKernelGetProcessTimeCounter();
+        const std::uint64_t c2 = sceKernelGetProcessTimeCounter();
+        Require(c0 <= c1 && c1 <= c2, __LINE__);
+
+        const std::uint64_t freq = sceCustomMusicKernelGetProcessTimeCounterFrequency();
+        Require(freq > 0 && freq == sceKernelGetProcessTimeCounterFrequency(), __LINE__);
+    }
     const int pool_a = sceCustomMusicNetPoolCreate("anyps5-music-pool", 0, 0);
     const int pool_b = sceNetPoolCreate("anyps5-music-pool", 0, 0);
     Require((pool_a < 0) == (pool_b < 0) && (pool_a < 0 ? pool_a == pool_b : true), __LINE__);
@@ -101,6 +186,14 @@ int main() {
     sceCustomMusicPthreadYield();
     scePthreadYield();
     Require(sceCustomMusicNetCtlInit() == sceNetCtlInit(), __LINE__);
+    {
+        NetCtlInfo wrapper_info {};
+        NetCtlInfo callee_info {};
+        RequireEq(sceCustomMusicNetCtlGetInfo(14, &wrapper_info), sceNetCtlGetInfo(14, &callee_info));
+        RequireSameOutcome(sceCustomMusicNetCtlGetInfo, sceNetCtlGetInfo, __LINE__, -1, &wrapper_info);
+        RequireSameOutcome(sceCustomMusicNetCtlGetInfo, sceNetCtlGetInfo, __LINE__, 14, static_cast<NetCtlInfo*>(nullptr));
+        RequireSameOutcome(sceCustomMusicNetCtlGetInfo, sceNetCtlGetInfo, __LINE__, 14, badPage.as<NetCtlInfo>());
+    }
     sceCustomMusicNetCtlTerm();
     RequireSameOutcome(sceCustomMusicNetShutdown, sceNetShutdown, __LINE__, -1, 0);
     RequireSameOutcome(sceCustomMusicNetSocketAbort, sceNetSocketAbort, __LINE__, -1, 0);
@@ -146,5 +239,210 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
+    {
+        const int listener = sceCustomMusicNetSocket("cm-listen", 2, 1, 0);
+        Require(listener >= 0, __LINE__);
+        GuestSockaddrIn bindAddr {};
+        bindAddr.sin_len = sizeof(GuestSockaddrIn);
+        bindAddr.sin_family = 2;
+        bindAddr.sin_port = 0;
+        Require(sceCustomMusicNetInetPton(2, "127.0.0.1", &bindAddr.sin_addr) == 1, __LINE__);
+        Require(sceCustomMusicNetBind(listener, &bindAddr, sizeof(bindAddr)) == 0, __LINE__);
+        Require(sceCustomMusicNetListen(listener, 1) == 0, __LINE__);
+
+        GuestSockaddrIn boundWrapper {};
+        GuestSockaddrIn boundCallee {};
+        std::uint32_t boundWrapperLen = sizeof(boundWrapper);
+        std::uint32_t boundCalleeLen = sizeof(boundCallee);
+        Require(sceCustomMusicNetGetsockname(listener, &boundWrapper, &boundWrapperLen) == 0, __LINE__);
+        Require(sceNetGetsockname(listener, &boundCallee, &boundCalleeLen) == 0, __LINE__);
+        Require(boundWrapper.sin_port != 0 && boundWrapper.sin_port == boundCallee.sin_port, __LINE__);
+        Require(boundWrapperLen == boundCalleeLen, __LINE__);
+
+        const int client = sceCustomMusicNetSocket("cm-client", 2, 1, 0);
+        Require(client >= 0, __LINE__);
+        Require(sceCustomMusicNetConnect(client, &boundWrapper, sizeof(boundWrapper)) == 0, __LINE__);
+
+        GuestSockaddrIn acceptedAddr {};
+        std::uint32_t acceptedLen = sizeof(acceptedAddr);
+        const int server = sceCustomMusicNetAccept(listener, &acceptedAddr, &acceptedLen);
+        Require(server >= 0, __LINE__);
+
+        GuestSockaddrIn peerWrapper {};
+        GuestSockaddrIn peerCallee {};
+        std::uint32_t peerWrapperLen = sizeof(peerWrapper);
+        std::uint32_t peerCalleeLen = sizeof(peerCallee);
+        Require(sceCustomMusicNetGetpeername(client, &peerWrapper, &peerWrapperLen) == 0, __LINE__);
+        Require(sceNetGetpeername(client, &peerCallee, &peerCalleeLen) == 0, __LINE__);
+        Require(peerWrapper.sin_port == boundWrapper.sin_port && peerWrapper.sin_port == peerCallee.sin_port, __LINE__);
+        Require(peerWrapperLen == peerCalleeLen, __LINE__);
+
+        std::uint32_t badLen = sizeof(GuestSockaddrIn);
+        RequireSameOutcome(sceCustomMusicNetGetsockname, sceNetGetsockname, __LINE__, -1, &boundWrapper, &boundWrapperLen);
+        RequireSameOutcome(sceCustomMusicNetGetsockname, sceNetGetsockname, __LINE__, listener, badPage.as<void>(), &badLen);
+        RequireSameOutcome(sceCustomMusicNetGetsockname, sceNetGetsockname, __LINE__, listener, &boundWrapper, badPage.as<std::uint32_t>());
+        RequireSameOutcome(sceCustomMusicNetGetpeername, sceNetGetpeername, __LINE__, -1, &peerWrapper, &peerWrapperLen);
+        RequireSameOutcome(sceCustomMusicNetGetpeername, sceNetGetpeername, __LINE__, client, badPage.as<void>(), &badLen);
+        RequireSameOutcome(sceCustomMusicNetGetpeername, sceNetGetpeername, __LINE__, client, &peerWrapper, badPage.as<std::uint32_t>());
+
+        Require(sceCustomMusicNetSocketClose(server) == 0, __LINE__);
+        Require(sceCustomMusicNetSocketClose(client) == 0, __LINE__);
+        Require(sceCustomMusicNetSocketClose(listener) == 0, __LINE__);
+    }
+    {
+        const int memid = sceCustomMusicNetPoolCreate("cm-res-pool", 16384, 0);
+        Require(memid >= 0, __LINE__);
+        const int rid = sceCustomMusicNetResolverCreate("cm-res", memid, 0);
+        Require(rid >= 0, __LINE__);
+
+        std::uint32_t ipv4 = 0;
+        std::uint32_t ipv4Callee = 0;
+        RequireEq(sceCustomMusicNetResolverStartNtoa(rid, "127.0.0.1", &ipv4, 0, 0, 0),
+                  sceNetResolverStartNtoa(rid, "127.0.0.1", &ipv4Callee, 0, 0, 0));
+        Require(ipv4 == ipv4Callee, __LINE__);
+
+        std::array<std::uint8_t, 16> ipv6 {};
+        std::array<std::uint8_t, 16> ipv6Callee {};
+        RequireEq(sceCustomMusicNetResolverStartNtoa6(rid, "::1", ipv6.data(), 0, 0, 0),
+                  sceNetResolverStartNtoa6(rid, "::1", ipv6Callee.data(), 0, 0, 0));
+        Require(ipv6 == ipv6Callee, __LINE__);
+
+        std::array<char, 256> hostWrapper {};
+        std::array<char, 256> hostCallee {};
+        RequireEq(sceCustomMusicNetResolverStartAton(rid, &ipv4, hostWrapper.data(), static_cast<int>(hostWrapper.size()), 0, 0, 0),
+                  sceNetResolverStartAton(rid, &ipv4, hostCallee.data(), static_cast<int>(hostCallee.size()), 0, 0, 0));
+
+        std::array<char, 256> host6Wrapper {};
+        std::array<char, 256> host6Callee {};
+        RequireEq(sceCustomMusicNetResolverStartAton6(rid, ipv6.data(), host6Wrapper.data(), static_cast<int>(host6Wrapper.size()), 0, 0, 0),
+                  sceNetResolverStartAton6(rid, ipv6.data(), host6Callee.data(), static_cast<int>(host6Callee.size()), 0, 0, 0));
+
+        int errWrapper = 0;
+        int errCallee = 0;
+        RequireEq(sceCustomMusicNetResolverGetError(rid, &errWrapper), sceNetResolverGetError(rid, &errCallee));
+        Require(errWrapper == errCallee, __LINE__);
+
+        RequireSameOutcome(sceCustomMusicNetResolverGetError, sceNetResolverGetError, __LINE__, -1, &errWrapper);
+        RequireSameOutcome(sceCustomMusicNetResolverGetError, sceNetResolverGetError, __LINE__, rid, static_cast<int*>(nullptr));
+        RequireSameOutcome(sceCustomMusicNetResolverGetError, sceNetResolverGetError, __LINE__, rid, badPage.as<int>());
+        RequireSameOutcome(sceCustomMusicNetResolverStartNtoa, sceNetResolverStartNtoa, __LINE__, -1, "127.0.0.1", &ipv4, 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartNtoa, sceNetResolverStartNtoa, __LINE__, rid, badPage.as<const char>(), &ipv4, 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartNtoa, sceNetResolverStartNtoa, __LINE__, rid, "127.0.0.1", badPage.as<void>(), 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartNtoa6, sceNetResolverStartNtoa6, __LINE__, -1, "::1", ipv6.data(), 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartNtoa6, sceNetResolverStartNtoa6, __LINE__, rid, badPage.as<const char>(), ipv6.data(), 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartNtoa6, sceNetResolverStartNtoa6, __LINE__, rid, "::1", badPage.as<void>(), 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartAton, sceNetResolverStartAton, __LINE__, -1, &ipv4, hostWrapper.data(), static_cast<int>(hostWrapper.size()), 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartAton, sceNetResolverStartAton, __LINE__, rid, badPage.as<const void>(), hostWrapper.data(), static_cast<int>(hostWrapper.size()), 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartAton, sceNetResolverStartAton, __LINE__, rid, &ipv4, badPage.as<char>(), 64, 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartAton6, sceNetResolverStartAton6, __LINE__, -1, ipv6.data(), host6Wrapper.data(), static_cast<int>(host6Wrapper.size()), 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartAton6, sceNetResolverStartAton6, __LINE__, rid, badPage.as<const void>(), host6Wrapper.data(), static_cast<int>(host6Wrapper.size()), 0, 0, 0);
+        RequireSameOutcome(sceCustomMusicNetResolverStartAton6, sceNetResolverStartAton6, __LINE__, rid, ipv6.data(), badPage.as<char>(), 64, 0, 0, 0);
+
+        Require(sceCustomMusicNetResolverDestroy(rid) == 0, __LINE__);
+        Require(sceCustomMusicNetPoolDestroy(memid) == 0, __LINE__);
+    }
+    {
+        PthreadAttr attr = nullptr;
+        Require(sceCustomMusicPthreadAttrInit(&attr) == 0, __LINE__);
+        Require(sceCustomMusicPthreadAttrSetstacksize(&attr, 65536u) == 0, __LINE__);
+        Require(sceCustomMusicPthreadAttrSetinheritsched(&attr, 0) == 0, __LINE__);
+        Require(sceCustomMusicPthreadAttrSetschedpolicy(&attr, 1) == 0, __LINE__);
+        KernelSchedParam param {700};
+        Require(sceCustomMusicPthreadAttrSetschedparam(&attr, &param) == 0, __LINE__);
+
+        RequireSameOutcome(sceCustomMusicPthreadAttrSetstacksize, scePthreadAttrSetstacksize, __LINE__, &attr, static_cast<std::size_t>(0));
+        RequireSameOutcome(sceCustomMusicPthreadAttrSetstacksize, scePthreadAttrSetstacksize, __LINE__, badPage.as<PthreadAttr>(), static_cast<std::size_t>(65536u));
+        RequireSameOutcome(sceCustomMusicPthreadAttrSetinheritsched, scePthreadAttrSetinheritsched, __LINE__, &attr, -1);
+        RequireSameOutcome(sceCustomMusicPthreadAttrSetinheritsched, scePthreadAttrSetinheritsched, __LINE__, badPage.as<PthreadAttr>(), 0);
+        RequireSameOutcome(sceCustomMusicPthreadAttrSetschedpolicy, scePthreadAttrSetschedpolicy, __LINE__, &attr, -1);
+        RequireSameOutcome(sceCustomMusicPthreadAttrSetschedpolicy, scePthreadAttrSetschedpolicy, __LINE__, badPage.as<PthreadAttr>(), 1);
+        RequireSameOutcome(sceCustomMusicPthreadAttrSetschedparam, scePthreadAttrSetschedparam, __LINE__, &attr, static_cast<const KernelSchedParam*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadAttrSetschedparam, scePthreadAttrSetschedparam, __LINE__, &attr, badPage.as<const KernelSchedParam>());
+        RequireSameOutcome(sceCustomMusicPthreadAttrSetschedparam, scePthreadAttrSetschedparam, __LINE__, badPage.as<PthreadAttr>(), &param);
+        Require(sceCustomMusicPthreadAttrDestroy(&attr) == 0, __LINE__);
+    }
+    {
+        PthreadCondattr cattr = nullptr;
+        Require(sceCustomMusicPthreadCondattrInit(&cattr) == 0, __LINE__);
+        PthreadCond cond = nullptr;
+        Require(sceCustomMusicPthreadCondInit(&cond, &cattr, "cm-cond") == 0, __LINE__);
+        Require(sceCustomMusicPthreadCondSignal(&cond) == 0, __LINE__);
+        Require(sceCustomMusicPthreadCondDestroy(&cond) == 0, __LINE__);
+        Require(sceCustomMusicPthreadCondattrDestroy(&cattr) == 0, __LINE__);
+
+        RequireSameOutcome(sceCustomMusicPthreadCondattrInit, scePthreadCondattrInit, __LINE__, static_cast<PthreadCondattr*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadCondattrInit, scePthreadCondattrInit, __LINE__, badPage.as<PthreadCondattr>());
+        RequireSameOutcome(sceCustomMusicPthreadCondattrDestroy, scePthreadCondattrDestroy, __LINE__, static_cast<PthreadCondattr*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadCondattrDestroy, scePthreadCondattrDestroy, __LINE__, badPage.as<PthreadCondattr>());
+        RequireSameOutcome(sceCustomMusicPthreadCondSignal, scePthreadCondSignal, __LINE__, static_cast<PthreadCond*>(nullptr));
+    }
+    {
+        PthreadMutexattr mattr = nullptr;
+        Require(sceCustomMusicPthreadMutexattrInit(&mattr) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexattrSettype(&mattr, 1) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexattrSetprotocol(&mattr, 2) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexattrSetprioceiling(&mattr, 700) == 0, __LINE__);
+        RequireSameOutcome(sceCustomMusicPthreadMutexattrSetprioceiling, scePthreadMutexattrSetprioceiling, __LINE__, &mattr, 10);
+        Require(sceCustomMusicPthreadMutexattrSetprotocol(&mattr, 0) == 0, __LINE__);
+        RequireSameOutcome(sceCustomMusicPthreadMutexattrSetprioceiling, scePthreadMutexattrSetprioceiling, __LINE__, &mattr, 700);
+
+        PthreadMutex mutex = nullptr;
+        Require(sceCustomMusicPthreadMutexInit(&mutex, &mattr, "cm-mutex") == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexTrylock(&mutex) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexTrylock(&mutex) != 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexUnlock(&mutex) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexTimedlock(&mutex, 1000u) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexUnlock(&mutex) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexDestroy(&mutex) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexattrDestroy(&mattr) == 0, __LINE__);
+
+        RequireSameOutcome(sceCustomMusicPthreadMutexattrInit, scePthreadMutexattrInit, __LINE__, static_cast<PthreadMutexattr*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadMutexattrInit, scePthreadMutexattrInit, __LINE__, badPage.as<PthreadMutexattr>());
+        RequireSameOutcome(sceCustomMusicPthreadMutexattrDestroy, scePthreadMutexattrDestroy, __LINE__, static_cast<PthreadMutexattr*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadMutexattrDestroy, scePthreadMutexattrDestroy, __LINE__, badPage.as<PthreadMutexattr>());
+        RequireSameOutcome(sceCustomMusicPthreadMutexattrSettype, scePthreadMutexattrSettype, __LINE__, badPage.as<PthreadMutexattr>(), 1);
+        RequireSameOutcome(sceCustomMusicPthreadMutexattrSetprotocol, scePthreadMutexattrSetprotocol, __LINE__, badPage.as<PthreadMutexattr>(), 0);
+        RequireSameOutcome(sceCustomMusicPthreadMutexattrSetprioceiling, scePthreadMutexattrSetprioceiling, __LINE__, badPage.as<PthreadMutexattr>(), 700);
+        RequireSameOutcome(sceCustomMusicPthreadMutexTrylock, scePthreadMutexTrylock, __LINE__, static_cast<PthreadMutex*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadMutexTimedlock, scePthreadMutexTimedlock, __LINE__, static_cast<PthreadMutex*>(nullptr), 0u);
+        RequireSameOutcome(sceCustomMusicPthreadMutexUnlock, scePthreadMutexUnlock, __LINE__, static_cast<PthreadMutex*>(nullptr));
+        Require(sceCustomMusicPthreadMutexTrylock(badPage.as<PthreadMutex>()) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(sceCustomMusicPthreadMutexTimedlock(badPage.as<PthreadMutex>(), 0u) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(sceCustomMusicPthreadMutexUnlock(badPage.as<PthreadMutex>()) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+    }
+    {
+        PthreadSem sem = nullptr;
+        Require(sceCustomMusicPthreadSemInit(&sem, 0, 1u, "cm-sem") == 0, __LINE__);
+        Require(sceCustomMusicPthreadSemWait(&sem) == 0, __LINE__);
+        Require(sceCustomMusicPthreadSemTrywait(&sem) != 0, __LINE__);
+        Require(sceCustomMusicPthreadSemTimedwait(&sem, 1000u) != 0, __LINE__);
+        Require(sceCustomMusicPthreadSemPost(&sem) == 0, __LINE__);
+        Require(sceCustomMusicPthreadSemTrywait(&sem) == 0, __LINE__);
+        Require(sceCustomMusicPthreadSemPost(&sem) == 0, __LINE__);
+        Require(sceCustomMusicPthreadSemTimedwait(&sem, 10000u) == 0, __LINE__);
+        Require(sceCustomMusicPthreadSemDestroy(&sem) == 0, __LINE__);
+
+        RequireSameOutcome(sceCustomMusicPthreadSemInit, scePthreadSemInit, __LINE__, static_cast<PthreadSem*>(nullptr), 0, 0u, "cm-null");
+        RequireSameOutcome(sceCustomMusicPthreadSemInit, scePthreadSemInit, __LINE__, badPage.as<PthreadSem>(), 0, 0u, "cm-bad");
+        RequireSameOutcome(sceCustomMusicPthreadSemDestroy, scePthreadSemDestroy, __LINE__, static_cast<PthreadSem*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadSemDestroy, scePthreadSemDestroy, __LINE__, badPage.as<PthreadSem>());
+        RequireSameOutcome(sceCustomMusicPthreadSemPost, scePthreadSemPost, __LINE__, static_cast<PthreadSem*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadSemPost, scePthreadSemPost, __LINE__, badPage.as<PthreadSem>());
+        RequireSameOutcome(sceCustomMusicPthreadSemWait, scePthreadSemWait, __LINE__, static_cast<PthreadSem*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadSemWait, scePthreadSemWait, __LINE__, badPage.as<PthreadSem>());
+        RequireSameOutcome(sceCustomMusicPthreadSemTrywait, scePthreadSemTrywait, __LINE__, static_cast<PthreadSem*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadSemTrywait, scePthreadSemTrywait, __LINE__, badPage.as<PthreadSem>());
+        RequireSameOutcome(sceCustomMusicPthreadSemTimedwait, scePthreadSemTimedwait, __LINE__, static_cast<PthreadSem*>(nullptr), 0u);
+        RequireSameOutcome(sceCustomMusicPthreadSemTimedwait, scePthreadSemTimedwait, __LINE__, badPage.as<PthreadSem>(), 0u);
+    }
+    {
+        bool unknownThrew = false;
+        try {
+            libSceCustomMusicSysCallWrapperUnknown_Xkm5tRxA0UQ_nid_no_patch();
+        } catch (const std::exception&) {
+            unknownThrew = true;
+        }
+        Require(unknownThrew, __LINE__);
+    }
     return 0;
 }
