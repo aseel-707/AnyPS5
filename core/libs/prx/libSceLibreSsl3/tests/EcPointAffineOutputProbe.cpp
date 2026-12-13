@@ -131,7 +131,7 @@ void Run() {
     record->negative = 0;
     record->flags = 0;
     Require(ThrowsGuestFault(group, point, record, nullptr));
-    record->capacity = 0;
+    record->capacity = 2;
     Require(ThrowsGuestFault(group, point, nullptr, record));
     ReleasePage(limbGuard);
     ReleasePage(recordPage);
