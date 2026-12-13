@@ -22,10 +22,6 @@ constexpr std::size_t FrameSizeForClass(std::size_t classId) noexcept {
     return std::size_t{64} << classId;
 }
 
-constexpr std::size_t MaxPayloadForClass(std::size_t classId) noexcept {
-    return FrameSizeForClass(classId) - sizeof(std::uintptr_t);
-}
-
 struct ErrnoGuard {
     int savedErrno;
     ErrnoGuard() noexcept : savedErrno(errno) {}
@@ -160,7 +156,7 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
     const ErrnoGuard errnoGuard;
     if (classId >= NumSizeClasses) return 0;
     const std::size_t frameSize = FrameSizeForClass(classId);
-    if (size > MaxPayloadForClass(classId)) return 0;
+    if (size > frameSize) return 0;
 
     auto stack = EnsureCurrentFakeStack();
     if (!stack) return 0;
@@ -207,7 +203,13 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
     if (reusedBegin != 0) {
         const auto flagAddr = reinterpret_cast<std::uintptr_t>(reusedFlagPtr);
         void* const flagSlot = reinterpret_cast<void*>(reusedEnd - sizeof(std::uintptr_t));
-        if (GuestCopyOut_nid_no_patch(flagSlot, &flagAddr, sizeof(flagAddr))) {
+        bool copied = false;
+        try {
+            copied = GuestCopyOut_nid_no_patch(flagSlot, &flagAddr, sizeof(flagAddr));
+        } catch (...) {
+            copied = false;
+        }
+        if (copied) {
             return reusedBegin;
         }
         void* rawToFree = nullptr;
@@ -276,7 +278,7 @@ inline void* AddrIsInFakeStack(void* fakeStack, void* addr, void** beg, void** e
             auto it = stack->frames.upper_bound(target);
             if (it != stack->frames.begin()) {
                 --it;
-                if (target >= it->second.begin && target < it->second.end) {
+                if (target >= it->second.begin && target < it->second.end && !IsFrameReleased(it->second)) {
                     found = true;
                     frameBegin = it->second.begin;
                     frameEnd = it->second.end;
