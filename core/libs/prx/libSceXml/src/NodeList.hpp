@@ -28,6 +28,8 @@ int NodeListInsertLast(XmlHandle* self, XmlNodeId item);
 int NodeListRemoveItem(XmlHandle* self, XmlNodeId item);
 std::uint32_t NodeListLength(const XmlHandle* self);
 XmlNodeId NodeListItem(const XmlHandle* self, std::uint32_t index);
+XmlNodeId NodeListFindItem(const XmlHandle* self, XmlNodeId item);
 int NodeListReplace(XmlHandle* self, const std::vector<XmlNodeId>& items);
+void NodeListCreateWithItems(XmlHandle* result, XmlMemAllocator* allocator, void* userData, const std::vector<XmlNodeId>& items, const char* function);
 
 }
