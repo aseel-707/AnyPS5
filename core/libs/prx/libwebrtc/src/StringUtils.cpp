@@ -66,8 +66,6 @@
 namespace {
 
 constexpr std::size_t ChunkBytes = 4096;
-constexpr std::size_t MaxParseBytes = 1024 * 1024;
-constexpr std::size_t MaxTokenizeBytes = 16 * 1024 * 1024;
 
 struct ErrnoGuard {
     int savedErrno = errno;
@@ -78,13 +76,12 @@ unsigned char AsciiToLower(unsigned char ch) {
     return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
 }
 
-std::string CopyInView(WebRtcStringView view, std::size_t limit, const char* message) {
+std::string CopyInView(WebRtcStringView view, const char* message) {
     if (view.size == 0)
         return {};
-    if (!view.data || view.size > limit)
+    if (!view.data)
         throw std::invalid_argument(message);
     std::string out;
-    out.reserve(view.size);
     std::array<char, ChunkBytes> chunk{};
     ErrnoGuard guard;
     for (std::size_t offset = 0; offset < view.size; offset += chunk.size()) {
@@ -177,12 +174,13 @@ void ValidateVector(const WebRtcGuestStringVector& vec, std::vector<WebRtcGuestS
             throw std::invalid_argument(message);
     }
     const std::size_t count = (end - begin) / sizeof(WebRtcGuestString);
-    existing.resize(count);
     ErrnoGuard guard;
     for (std::size_t i = 0; i < count; ++i) {
-        if (!GuestCopyIn_nid_no_patch(&existing[i], vec.begin + i, sizeof(WebRtcGuestString)))
+        WebRtcGuestString element{};
+        if (!GuestCopyIn_nid_no_patch(&element, vec.begin + i, sizeof(WebRtcGuestString)))
             throw std::invalid_argument(message);
-        ValidateGuestString(existing[i], message);
+        ValidateGuestString(element, message);
+        existing.push_back(element);
     }
 }
 
@@ -197,6 +195,29 @@ struct TokenListGuard {
             ReleaseGuestString(s);
     }
 };
+
+struct VectorStorageGuard {
+    WebRtcGuestString* storage = nullptr;
+    std::size_t bytes = 0;
+    bool active = false;
+
+    ~VectorStorageGuard() {
+        if (active && storage)
+            WebRtcModuleStorage::Free(storage, bytes);
+    }
+};
+
+bool RestoreVectorHeader(WebRtcGuestStringVector* fields, const WebRtcGuestStringVector& original) {
+    const auto base = reinterpret_cast<std::uintptr_t>(fields);
+    ErrnoGuard guard;
+    GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + offsetof(WebRtcGuestStringVector, begin)), &original.begin, sizeof(original.begin));
+    GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + offsetof(WebRtcGuestStringVector, end)), &original.end, sizeof(original.end));
+    GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + offsetof(WebRtcGuestStringVector, capacityEnd)), &original.capacityEnd, sizeof(original.capacityEnd));
+    WebRtcGuestStringVector current{};
+    if (!GuestCopyIn_nid_no_patch(&current, fields, sizeof(current)))
+        return false;
+    return current.begin == original.begin && current.end == original.end && current.capacityEnd == original.capacityEnd;
+}
 
 }
 
@@ -227,7 +248,7 @@ bool APS5_VABI _ZN4absl16EqualsIgnoreCaseENSt8__sce_v217basic_string_viewIcNS0_1
 
 WebRtcOptionalInt64 APS5_VABI _ZN3rtc25string_to_number_internal11ParseSignedENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(WebRtcStringView str, int base) {
     WebRtcOptionalInt64 empty{0, false};
-    const std::string text = CopyInView(str, MaxParseBytes, "ParseSigned requires a readable string view");
+    const std::string text = CopyInView(str, "ParseSigned requires a readable string view");
     if (text.empty())
         return empty;
     if (text.find('\0') != std::string::npos)
@@ -248,7 +269,7 @@ WebRtcOptionalFloat APS5_VABI _ZN3rtc25string_to_number_internal18ParseFloatingP
     WebRtcOptionalFloat empty{};
     empty.storage.nullState = 0;
     empty.engaged = false;
-    const std::string text = CopyInView(str, MaxParseBytes, "ParseFloatingPoint requires a readable string view");
+    const std::string text = CopyInView(str, "ParseFloatingPoint requires a readable string view");
     if (text.empty())
         return empty;
     if (text.find('\0') != std::string::npos)
@@ -278,7 +299,7 @@ std::size_t APS5_VABI _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11ch
     }
     std::vector<WebRtcGuestString> existing;
     ValidateVector(vec, existing, message);
-    const std::string text = CopyInView(source, MaxTokenizeBytes, message);
+    const std::string text = CopyInView(source, message);
 
     std::vector<std::string_view> slices;
     std::size_t last = 0;
@@ -300,18 +321,18 @@ std::size_t APS5_VABI _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11ch
     const std::size_t currentCap = vec.begin ? static_cast<std::size_t>(vec.capacityEnd - vec.begin) : 0;
     WebRtcGuestString* targetStorage = vec.begin;
     WebRtcGuestString* targetCapEnd = vec.capacityEnd;
-    WebRtcGuestString* newStorage = nullptr;
-    std::size_t newBytes = 0;
+    VectorStorageGuard storageGuard;
     if (!guard.strings.empty()) {
         if (guard.strings.size() > std::numeric_limits<std::size_t>::max() / sizeof(WebRtcGuestString))
             throw std::bad_alloc();
-        newBytes = guard.strings.size() * sizeof(WebRtcGuestString);
-        newStorage = static_cast<WebRtcGuestString*>(WebRtcModuleStorage::Allocate(newBytes));
+        const std::size_t newBytes = guard.strings.size() * sizeof(WebRtcGuestString);
+        auto* const newStorage = static_cast<WebRtcGuestString*>(WebRtcModuleStorage::Allocate(newBytes));
+        storageGuard.storage = newStorage;
+        storageGuard.bytes = newBytes;
+        storageGuard.active = true;
         ErrnoGuard errnoGuard;
-        if (!GuestCopyOut_nid_no_patch(newStorage, guard.strings.data(), newBytes)) {
-            WebRtcModuleStorage::Free(newStorage, newBytes);
+        if (!GuestCopyOut_nid_no_patch(newStorage, guard.strings.data(), newBytes))
             throw std::invalid_argument(message);
-        }
         targetStorage = newStorage;
         targetCapEnd = newStorage + guard.strings.size();
     }
@@ -320,16 +341,19 @@ std::size_t APS5_VABI _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11ch
     {
         ErrnoGuard errnoGuard;
         if (!GuestCopyOut_nid_no_patch(fields, &updated, sizeof(updated))) {
-            if (newStorage)
-                WebRtcModuleStorage::Free(newStorage, newBytes);
+            if (!RestoreVectorHeader(fields, vec)) {
+                storageGuard.active = false;
+                guard.active = false;
+            }
             throw std::invalid_argument(message);
         }
     }
+    storageGuard.active = false;
     guard.active = false;
 
     for (auto& oldStr : existing)
         ReleaseGuestString(oldStr);
-    if (newStorage && vec.begin)
+    if (storageGuard.storage && vec.begin)
         WebRtcModuleStorage::Free(vec.begin, currentCap * sizeof(WebRtcGuestString));
 
     return guard.strings.size();

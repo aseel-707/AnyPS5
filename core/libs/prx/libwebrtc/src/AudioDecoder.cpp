@@ -110,9 +110,35 @@ void APS5_VABI _ZN6webrtc12AudioDecoder11ParseResultC1EjiNSt8__sce_v210unique_pt
         throw std::invalid_argument("AudioDecoder::ParseResult constructor requires a writable result");
     const WebRtcAudioDecoderParseResult host{timestamp, priority, framePtr};
     void* const cleared = nullptr;
+    struct FrameOwnershipGuard {
+        void** sourceSlot;
+        void* framePtr;
+        bool active = false;
+
+        ~FrameOwnershipGuard() {
+            if (!active || !framePtr)
+                return;
+            bool restored = false;
+            try {
+                restored = GuestPtr<void*>(sourceSlot).CopyOut(framePtr);
+            } catch (...) {
+                restored = false;
+            }
+            if (!restored) {
+                try {
+                    DeleteFrame(framePtr);
+                } catch (...) {
+                }
+            }
+        }
+    };
     ErrnoGuard guard;
-    if (!GuestPtr<void*>(frame).CopyOut(cleared) || !GuestPtr<WebRtcAudioDecoderParseResult>(result).CopyOut(host))
+    if (!GuestPtr<void*>(frame).CopyOut(cleared))
         throw std::invalid_argument("AudioDecoder::ParseResult constructor requires writable objects");
+    FrameOwnershipGuard ownershipGuard{frame, framePtr, true};
+    if (!GuestPtr<WebRtcAudioDecoderParseResult>(result).CopyOut(host))
+        throw std::invalid_argument("AudioDecoder::ParseResult constructor requires writable objects");
+    ownershipGuard.active = false;
 }
 
 void APS5_VABI _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(WebRtcAudioDecoderParseResult* result, WebRtcAudioDecoderParseResult* other) {

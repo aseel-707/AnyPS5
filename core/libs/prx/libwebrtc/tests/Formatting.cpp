@@ -65,7 +65,7 @@ void TestMediaAndIceStrings() {
     Require(ConsumeGuest(*_ZN7cricket17MediaTypeToStringB8__sce_v2ENS_9MediaTypeE_nid_postfix(&out, 0)) == "audio");
     Require(ConsumeGuest(*_ZN7cricket17MediaTypeToStringB8__sce_v2ENS_9MediaTypeE_nid_postfix(&out, 1)) == "video");
     Require(ConsumeGuest(*_ZN7cricket17MediaTypeToStringB8__sce_v2ENS_9MediaTypeE_nid_postfix(&out, 2)) == "data");
-    Require(ConsumeGuest(*_ZN7cricket17MediaTypeToStringB8__sce_v2ENS_9MediaTypeE_nid_postfix(&out, 3)) == "unsupported");
+    Require(ConsumeGuest(*_ZN7cricket17MediaTypeToStringB8__sce_v2ENS_9MediaTypeE_nid_postfix(&out, 3)).empty());
     RequireThrows<std::invalid_argument>([&] {
         _ZN7cricket17MediaTypeToStringB8__sce_v2ENS_9MediaTypeE_nid_postfix(&out, 99);
     });

@@ -78,11 +78,12 @@ std::string ReadView(WebRtcStringView view, const char* message) {
         return out;
     if (!view.data)
         throw std::invalid_argument(message);
-    out.resize(view.size);
+    char buffer[4096];
     std::size_t offset = 0;
     while (offset < view.size) {
-        const std::size_t chunk = std::min<std::size_t>(4096, view.size - offset);
-        CopyInChecked(out.data() + offset, view.data + offset, chunk, message);
+        const std::size_t chunk = std::min<std::size_t>(sizeof(buffer), view.size - offset);
+        CopyInChecked(buffer, view.data + offset, chunk, message);
+        out.append(buffer, chunk);
         offset += chunk;
     }
     return out;
@@ -110,7 +111,17 @@ void WriteGuestString(WebRtcGuestString* result, std::string_view text, const ch
         if (!GuestWritable_nid_no_patch(result, sizeof(*result)))
             throw std::invalid_argument(message);
     }
+    struct GuestStringGuard {
+        WebRtcGuestString& value;
+        bool active = false;
+
+        ~GuestStringGuard() {
+            if (active && value.capacity > WebRtcGuestStringInlineCapacity)
+                GuestStringStorage::Deallocate(value.pointer, value.capacity + 1);
+        }
+    };
     WebRtcGuestString host{};
+    GuestStringGuard stringGuard{host, false};
     host.reserved = 0;
     host.size = text.size();
     if (text.size() <= WebRtcGuestStringInlineCapacity) {
@@ -127,13 +138,12 @@ void WriteGuestString(WebRtcGuestString* result, std::string_view text, const ch
         storage[text.size()] = '\0';
         host.pointer = storage;
         host.capacity = capacity;
+        stringGuard.active = true;
     }
     ErrnoGuard guard;
-    if (!GuestCopyOut_nid_no_patch(result, &host, sizeof(host))) {
-        if (host.capacity > WebRtcGuestStringInlineCapacity)
-            GuestStringStorage::Deallocate(host.pointer, host.capacity + 1);
+    if (!GuestCopyOut_nid_no_patch(result, &host, sizeof(host)))
         throw std::invalid_argument(message);
-    }
+    stringGuard.active = false;
 }
 
 }

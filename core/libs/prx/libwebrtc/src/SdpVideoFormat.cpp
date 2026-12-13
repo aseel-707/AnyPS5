@@ -84,10 +84,21 @@ void APS5_VABI _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11
     WebRtcStringMap clonedMap{};
     NodeGuard mapGuard{CloneMap(paramsSnapshot, sourceEnd, clonedMap, message)};
 
-    WebRtcScalabilityModeVector copiedModes{};
+    struct ModesGuard {
+        WebRtcScalabilityModeVector modes{};
+        bool active = false;
+
+        ~ModesGuard() {
+            if (active && ModesAllocated(modes))
+                GuestStringStorage::Deallocate(modes.allocated.data, modes.allocated.capacity);
+        }
+    };
+    ModesGuard modesGuard;
     const bool hasModes = ModeCount(modesSnapshot) != 0;
-    if (hasModes)
-        CopyModes(modesSnapshot, copiedModes);
+    if (hasModes) {
+        CopyModes(modesSnapshot, modesGuard.modes);
+        modesGuard.active = true;
+    }
 
     auto* const destEnd = reinterpret_cast<WebRtcStringMapNode*>(reinterpret_cast<std::uintptr_t>(format) + offsetof(WebRtcSdpVideoFormat, parameters) + offsetof(WebRtcStringMap, root));
     if (clonedMap.size == 0)
@@ -99,18 +110,16 @@ void APS5_VABI _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11
     host.name = nameGuard.value;
     host.parameters = clonedMap;
     if (hasModes)
-        host.scalabilityModes = copiedModes;
+        host.scalabilityModes = modesGuard.modes;
     else
         host.scalabilityModes.sizeAndIsAllocated = 0;
 
     ErrnoGuard guard;
-    if (!GuestCopyOut_nid_no_patch(format, &host, sizeof(host))) {
-        if (hasModes && ModesAllocated(copiedModes))
-            GuestStringStorage::Deallocate(copiedModes.allocated.data, copiedModes.allocated.capacity);
+    if (!GuestCopyOut_nid_no_patch(format, &host, sizeof(host)))
         throw std::invalid_argument(message);
-    }
     nameGuard.active = false;
     mapGuard.active = false;
+    modesGuard.active = false;
 }
 
 void APS5_VABI _ZN6webrtc14SdpVideoFormatC1ERKS0__nid_postfix(WebRtcSdpVideoFormat* format, const WebRtcSdpVideoFormat* other) {

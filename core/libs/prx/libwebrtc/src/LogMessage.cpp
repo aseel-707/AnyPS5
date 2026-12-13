@@ -167,16 +167,18 @@ std::string ReadString(const WebRtcGuestString& string) {
 std::string ReadCString(const char* ptr) {
     if (!ptr)
         throw std::invalid_argument("LogSink::OnLogMessage requires a readable tag");
+    const auto base = reinterpret_cast<std::uintptr_t>(ptr);
     std::string text;
     char ch = 0;
-    for (std::size_t offset = 0; offset < 65536; ++offset) {
-        if (!GuestCopyIn_nid_no_patch(&ch, ptr + offset, 1))
+    for (std::size_t offset = 0;; ++offset) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base)
+            throw std::invalid_argument("LogSink::OnLogMessage requires a readable tag");
+        if (!GuestCopyIn_nid_no_patch(&ch, reinterpret_cast<const void*>(base + offset), 1))
             throw std::invalid_argument("LogSink::OnLogMessage requires a readable tag");
         if (ch == '\0')
             return text;
         text.push_back(ch);
     }
-    throw std::invalid_argument("LogSink::OnLogMessage tag exceeds limit");
 }
 
 template<typename TValue> std::string Decimal(TValue value) {
@@ -394,6 +396,13 @@ template<typename TList> void LogArguments(const WebRtcLogArgType* format, TList
     _ZN3rtc10LogMessageD1Ev_nid_postfix(&message);
 }
 
+struct GuestStringGuard {
+    WebRtcGuestString text;
+
+    GuestStringGuard() { InitString(text); }
+    ~GuestStringGuard() { ReleaseString(text); }
+};
+
 void DispatchTaggedMessage(WebRtcLogSink* sink, std::string_view messageText, std::int32_t severity, const char* tag) {
     const std::string tagText = ReadCString(tag);
     std::string combined;
@@ -401,16 +410,9 @@ void DispatchTaggedMessage(WebRtcLogSink* sink, std::string_view messageText, st
     combined.append(tagText);
     combined.append(": ");
     combined.append(messageText);
-    WebRtcGuestString text;
-    InitString(text);
-    Append(text, combined);
-    try {
-        SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*, std::int32_t)>(sink, StringSeveritySinkSlot)(sink, &text, severity);
-    } catch (...) {
-        ReleaseString(text);
-        throw;
-    }
-    ReleaseString(text);
+    GuestStringGuard guard;
+    Append(guard.text, combined);
+    SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*, std::int32_t)>(sink, StringSeveritySinkSlot)(sink, &guard.text, severity);
 }
 
 }
@@ -555,6 +557,10 @@ void APS5_VABI _ZN3rtc7LogSink12OnLogMessageERKNSt8__sce_v212basic_stringIcNS1_1
     WebRtcGuestString hostMessage{};
     if (!GuestPtr<WebRtcGuestString>(message).CopyIn(hostMessage))
         throw std::invalid_argument("LogSink::OnLogMessage requires a readable message");
+    if (hostMessage.capacity < WebRtcGuestStringInlineCapacity || hostMessage.size > hostMessage.capacity)
+        throw std::invalid_argument("LogSink::OnLogMessage requires a valid message");
+    if (hostMessage.capacity > WebRtcGuestStringInlineCapacity && !hostMessage.pointer)
+        throw std::invalid_argument("LogSink::OnLogMessage requires a valid message");
     const std::string messageText = ReadString(hostMessage);
     DispatchTaggedMessage(sink, messageText, severity, tag);
 }
@@ -580,16 +586,9 @@ void APS5_VABI _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS
     if (message.size != 0 && !message.data)
         throw std::invalid_argument("LogSink::OnLogMessage requires readable string data");
     const std::string textData = message.size == 0 ? std::string() : ReadText(message.data, message.size);
-    WebRtcGuestString text;
-    InitString(text);
-    Append(text, textData);
-    try {
-        SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*)>(sink, StringSinkSlot)(sink, &text);
-    } catch (...) {
-        ReleaseString(text);
-        throw;
-    }
-    ReleaseString(text);
+    GuestStringGuard guard;
+    Append(guard.text, textData);
+    SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*)>(sink, StringSinkSlot)(sink, &guard.text);
 }
 
 void APS5_VABI _ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix(const WebRtcLogArgType* format, ...) {

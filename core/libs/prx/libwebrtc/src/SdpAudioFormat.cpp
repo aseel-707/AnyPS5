@@ -445,12 +445,15 @@ void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1
         WebRtcStringMapNode* const destEnd = GuestEndNode(format);
         WebRtcStringMapNode* const sourceEnd = MapEndNode(parameters);
         CopyOutChecked(format, &result, sizeof(result), message);
+        bool parametersCleared = false;
         try {
             CopyOutChecked(parameters, &clearedParams, sizeof(clearedParams), message);
+            parametersCleared = true;
             CopyOutChecked(&result.parameters.root->links.parent, &destEnd, sizeof(destEnd), message);
         } catch (...) {
             ErrnoGuard rollbackGuard;
-            GuestCopyOut_nid_no_patch(&result.parameters.root->links.parent, &sourceEnd, sizeof(sourceEnd));
+            if (parametersCleared)
+                GuestCopyOut_nid_no_patch(&result.parameters.root->links.parent, &sourceEnd, sizeof(sourceEnd));
             GuestCopyOut_nid_no_patch(parameters, &sourceParams, sizeof(sourceParams));
             throw;
         }

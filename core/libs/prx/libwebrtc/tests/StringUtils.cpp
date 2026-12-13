@@ -99,6 +99,10 @@ void TestParseSigned() {
 
     r = _ZN3rtc25string_to_number_internal11ParseSignedENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(View(""), 10);
     Require(!r.engaged);
+
+    const std::string manyZeroes(1048577, '0');
+    r = _ZN3rtc25string_to_number_internal11ParseSignedENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(View(manyZeroes), 10);
+    Require(r.engaged && r.value == 0);
 }
 
 void TestParseFloat() {
@@ -143,6 +147,23 @@ void TestTokenize() {
     RequireThrows<std::invalid_argument>([] {
         _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEEcPNS0_6vectorINS0_12basic_stringIcS3_NS0_9allocatorIcEEEENS7_IS9_EEEE_nid_postfix(
             View("a,b"), ',', nullptr);
+    });
+
+    RequireThrows<std::invalid_argument>([] {
+        WebRtcGuestStringVector huge{};
+        auto* const badBegin = reinterpret_cast<WebRtcGuestString*>(static_cast<std::uintptr_t>(0x1000));
+        huge.begin = badBegin;
+        huge.end = badBegin + 10000000;
+        huge.capacityEnd = badBegin + 10000000;
+        _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEEcPNS0_6vectorINS0_12basic_stringIcS3_NS0_9allocatorIcEEEENS7_IS9_EEEE_nid_postfix(
+            View(""), ',', &huge);
+    });
+
+    RequireThrows<std::invalid_argument>([] {
+        WebRtcGuestStringVector target{};
+        const WebRtcStringView badView{reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x1000)), 400000000};
+        _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEEcPNS0_6vectorINS0_12basic_stringIcS3_NS0_9allocatorIcEEEENS7_IS9_EEEE_nid_postfix(
+            badView, ',', &target);
     });
 }
 

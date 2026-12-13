@@ -158,7 +158,7 @@ WebRtcGuestString* APS5_VABI _ZN7cricket17MediaTypeToStringB8__sce_v2ENS_9MediaT
     case 2:
         return WriteGuestStringResult(result, "data", message);
     case 3:
-        return WriteGuestStringResult(result, "unsupported", message);
+        return WriteGuestStringResult(result, "", message);
     default:
         throw std::invalid_argument("cricket::MediaTypeToString invalid MediaType");
     }
