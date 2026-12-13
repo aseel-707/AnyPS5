@@ -761,6 +761,17 @@ int main() {
     }
 #endif
 
+    auto refusesAsFault = [](const char* function, auto&& call) {
+        errno = 71;
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            return errno == 71 &&
+                   std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
+        }
+        return false;
+    };
+
     GuestMemoryRec* allocatedMemory = FT_New_Memory_nid_postfix();
     REQUIRE(allocatedMemory != nullptr && allocatedMemory->alloc != nullptr && allocatedMemory->free != nullptr);
     void* probe = allocatedMemory->alloc(allocatedMemory, 64);
@@ -768,6 +779,9 @@ int main() {
     allocatedMemory->free(allocatedMemory, probe);
     sceFreeTypeOlDoneMemory_nid_no_patch(allocatedMemory);
     sceFreeTypeOlDoneMemory_nid_no_patch(nullptr);
+    REQUIRE(refusesAsFault("sceFreeTypeOlDoneMemory_nid_no_patch", [&] { sceFreeTypeOlDoneMemory_nid_no_patch(allocatedMemory); }));
+    GuestMemoryRec forgedMemory{nullptr, Allocate, Release, nullptr};
+    REQUIRE(refusesAsFault("sceFreeTypeOlDoneMemory_nid_no_patch", [&] { sceFreeTypeOlDoneMemory_nid_no_patch(&forgedMemory); }));
 
     REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(nullptr, "truetype") == nullptr);
     REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(library, nullptr) == nullptr);
@@ -778,6 +792,22 @@ int main() {
     REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(library, "smooth-lcd") == nullptr);
     REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(library, "smooth-lcdv") == nullptr);
     REQUIRE(throws([&] { sceFreeTypeOlGetModuleInterface_nid_no_patch(library, "sfnt"); }));
+    GuestLibrary forgedLibrary{};
+    forgedLibrary.host = reinterpret_cast<FT_Library>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(&forgedLibrary, "truetype") == nullptr);
+    REQUIRE(errno == 71);
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(&forgedLibrary, "sfnt") == nullptr);
+    REQUIRE(errno == 71);
+    GuestLibrary* tempLib = nullptr;
+    REQUIRE(FT_Init_FreeType_nid_postfix(&tempLib) == 0);
+    REQUIRE(tempLib != nullptr && tempLib->host != nullptr);
+    GuestLibrary staleLibraryCopy{};
+    staleLibraryCopy.host = tempLib->host;
+    REQUIRE(FT_Done_FreeType_nid_postfix(tempLib) == 0);
+    errno = 71;
+    REQUIRE(sceFreeTypeOlGetModuleInterface_nid_no_patch(&staleLibraryCopy, "sfnt") == nullptr);
+    REQUIRE(errno == 71);
     auto* unmappedLib = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
     auto* unmappedName = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10));
     alignas(GuestLibrary) unsigned char rawLib[sizeof(GuestLibrary) + alignof(GuestLibrary)];
