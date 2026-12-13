@@ -127,7 +127,7 @@ USet* APS5_VABI uset_openEmpty_nid_postfix() {
 void APS5_VABI uset_close_nid_postfix(USet* set) {
     if (!set) return;
     auto& target = Check(set);
-    if (target.borrowed) NotImplemented_nid_no_patch(__func__);
+    if (target.borrowed) GuestFault_nid_no_patch(__func__);
     {
         std::lock_guard lock(g_ownedSetsMutex);
         if (g_ownedSets.erase(&target) == 0) APS5_INVALID_ARG_EX;
