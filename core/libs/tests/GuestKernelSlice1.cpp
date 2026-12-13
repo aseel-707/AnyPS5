@@ -305,6 +305,19 @@ static void CheckEqueueReadWrite() {
         dgramReadThrew = true;
     }
     Check(dgramReadThrew);
+    KernelEqueue dgramEq = 0;
+    Check(sceKernelCreateEqueue(&dgramEq, "slice1-dgram") == 0 && dgramEq != 0);
+    Check(sceKernelAddWriteEvent(dgramEq, dgramPair[0], 4, reinterpret_cast<void*>(0x501)) == 0);
+    KernelEvent dgramEvents[2]{};
+    int dgramCount = 0;
+    KernelUseconds dgramTimeout = 50000;
+    Check(sceKernelWaitEqueue(dgramEq, dgramEvents, 2, &dgramCount, &dgramTimeout) == 0);
+    Check(dgramCount == 1 && dgramEvents[0].ident == static_cast<std::uintptr_t>(dgramPair[0]) && dgramEvents[0].data >= 4 && dgramEvents[0].udata == reinterpret_cast<void*>(0x501));
+    Check(sceKernelAddWriteEvent(dgramEq, dgramPair[0], hugeSize, reinterpret_cast<void*>(0x502)) == 0);
+    KernelUseconds shortTimeout = 20000;
+    Check(sceKernelWaitEqueue(dgramEq, dgramEvents, 2, &dgramCount, &shortTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    Check(sceKernelDeleteWriteEvent(dgramEq, dgramPair[0]) == 0);
+    Check(sceKernelDeleteEqueue(dgramEq) == 0);
     Check(close_nid_postfix(dgramPair[0]) == 0);
     Check(close_nid_postfix(dgramPair[1]) == 0);
 
