@@ -1037,7 +1037,7 @@ int RegisterLegacyHandler(Value& value, TypeMismatchHandler callback, void* cont
 
 void EraseLegacyHandler(const Value& value) {
     auto& state = State();
-    if (!state.recoveryMutex) NotImplemented_nid_no_patch(__func__);
+    if (!state.recoveryMutex) GuestFault_nid_no_patch(__func__);
     KernelMutexLock lock(state.recoveryMutex);
     if (state.legacyHandlers) state.legacyHandlers->Erase(state.legacyHandlers->Find(&value));
 }
@@ -3324,7 +3324,7 @@ void APS5_VABI _ZN3sce4Json5Array5clearEv(Array* self) {
 const Value* APS5_VABI _ZNK3sce4Json5Array5frontEv(const Array* self) {
     const auto array = LoadGuest<Array>(self, __func__);
     if (!array.items) return &Defaults(TypeNull);
-    if (!array.items->head) NotImplemented_nid_no_patch(__func__);
+    if (!array.items->head) GuestFault_nid_no_patch(__func__);
     return &array.items->front();
 }
 const Value* APS5_VABI _ZNK3sce4Json5Array4backEv(const Array* self) {

@@ -1,5 +1,6 @@
 #include "prx/libfreetype/include/Gzip.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_GZIP_H
@@ -96,8 +97,16 @@ std::size_t BytesProduced(const std::vector<std::uint8_t>& produced, FT_Error er
     return static_cast<std::size_t>(std::mismatch(produced.begin(), produced.end(), repeated.begin()).first - produced.begin());
 }
 
-void CopyGuestInBytes(const void* guestAddress, void* hostBuffer, std::size_t bytes, const char* caller) {
-    if (!GuestCopyIn_nid_no_patch(hostBuffer, guestAddress, bytes)) NotImplemented_nid_no_patch(caller);
+bool CopyGuestInChunks(const void* guestAddress, std::size_t bytes, std::vector<std::uint8_t>& hostBuffer) {
+    constexpr std::size_t Chunk = 0x1000;
+    if (!GuestReadable_nid_no_patch(guestAddress, bytes)) return false;
+    for (std::size_t offset = 0; offset < bytes;) {
+        const std::size_t size = std::min(Chunk, bytes - offset);
+        hostBuffer.resize(offset + size);
+        if (!GuestCopyIn_nid_no_patch(hostBuffer.data() + offset, static_cast<const std::uint8_t*>(guestAddress) + offset, size)) return false;
+        offset += size;
+    }
+    return true;
 }
 
 void CopyGuestOutBytes(void* guestAddress, const void* hostBuffer, std::size_t bytes, const char* caller) {
@@ -114,29 +123,37 @@ std::int32_t APS5_VABI FT_Gzip_Uncompress_nid_postfix(FreeType::GuestMemoryRec* 
     if (!GuestCopyIn_nid_no_patch(&requestedLength, outputLength, sizeof(requestedLength))) GuestFault_nid_no_patch(__func__);
     if (requestedLength > std::numeric_limits<FT_ULong>::max() || inputLength > std::numeric_limits<FT_ULong>::max()) return FT_Err_Invalid_Argument;
     if (!ReadCallback(memory, &FreeType::GuestMemoryRec::alloc)) GuestFault_nid_no_patch(__func__);
-    std::vector<std::uint8_t> hostInput;
-    if (input && inputLength > 0) {
-        hostInput.resize(static_cast<std::size_t>(inputLength));
-        CopyGuestInBytes(input, hostInput.data(), hostInput.size(), __func__);
+    if (input && requestedLength > 0) {
+        const GuestArena::HostWrite outputWrite(output, static_cast<std::size_t>(requestedLength));
+        if (!outputWrite.Open() || !GuestWritable_nid_no_patch(output, static_cast<std::size_t>(requestedLength))) GuestFault_nid_no_patch(__func__);
     }
-    const FT_Byte* nativeInput = input ? hostInput.data() : nullptr;
-    std::vector<std::uint8_t> hostOutput(requestedLength ? static_cast<std::size_t>(requestedLength) : 1);
-    GuestMemoryContext context{memory, {}};
-    FT_MemoryRec_ host{&context, Allocate, Release, Reallocate};
-    FT_ULong length = static_cast<FT_ULong>(requestedLength);
-    const FT_Error error = FT_Gzip_Uncompress(&host, hostOutput.data(), &length, nativeInput, static_cast<FT_ULong>(inputLength));
-    if (error == FT_Err_Array_Too_Large || error == FT_Err_Invalid_Table || error == FT_Err_Out_Of_Memory) {
-        const std::size_t produced = BytesProduced(hostOutput, error, context.allocated, static_cast<FT_ULong>(requestedLength), nativeInput,
-                                                   static_cast<FT_ULong>(inputLength));
-        if (produced > 0) CopyGuestOutBytes(output, hostOutput.data(), produced, __func__);
+    try {
+        std::vector<std::uint8_t> hostInput;
+        std::vector<std::uint8_t> hostOutput;
+        if (input && inputLength > 0) {
+            if (!CopyGuestInChunks(input, static_cast<std::size_t>(inputLength), hostInput)) GuestFault_nid_no_patch(__func__);
+        }
+        hostOutput.resize(requestedLength ? static_cast<std::size_t>(requestedLength) : 1);
+        const FT_Byte* nativeInput = input ? hostInput.data() : nullptr;
+        GuestMemoryContext context{memory, {}};
+        FT_MemoryRec_ host{&context, Allocate, Release, Reallocate};
+        FT_ULong length = static_cast<FT_ULong>(requestedLength);
+        const FT_Error error = FT_Gzip_Uncompress(&host, hostOutput.data(), &length, nativeInput, static_cast<FT_ULong>(inputLength));
+        if (error == FT_Err_Array_Too_Large || error == FT_Err_Invalid_Table || error == FT_Err_Out_Of_Memory) {
+            const std::size_t produced = BytesProduced(hostOutput, error, context.allocated, static_cast<FT_ULong>(requestedLength), nativeInput,
+                                                       static_cast<FT_ULong>(inputLength));
+            if (produced > 0) CopyGuestOutBytes(output, hostOutput.data(), produced, __func__);
+        }
+        if (error == FT_Err_Ok && input) {
+            const std::uint64_t writtenLength = length;
+            CopyGuestOutBytes(output, hostOutput.data(), static_cast<std::size_t>(writtenLength), __func__);
+            CopyGuestOutBytes(outputLength, &writtenLength, sizeof(writtenLength), __func__);
+        }
+        if (context.fault) GuestFault_nid_no_patch(__func__);
+        return error;
+    } catch (const std::bad_alloc&) {
+        return FT_Err_Out_Of_Memory;
     }
-    if (error == FT_Err_Ok && input) {
-        const std::uint64_t writtenLength = length;
-        CopyGuestOutBytes(output, hostOutput.data(), static_cast<std::size_t>(writtenLength), __func__);
-        CopyGuestOutBytes(outputLength, &writtenLength, sizeof(writtenLength), __func__);
-    }
-    if (context.fault) GuestFault_nid_no_patch(__func__);
-    return error;
 }
 
 }
