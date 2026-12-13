@@ -148,17 +148,23 @@ UResourceBundle* APS5_VABI ures_getByKey(
     const std::string hostKey = CopyOptionalString(key, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
+    if (fillIn && !fillWrite.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
     UResourceBundle* result = IcuUresGetByKey(
         resourceBundle,
         key ? hostKey.c_str() : nullptr,
         fillIn,
         &localStatus);
     OwnedBundleGuard guard(result && result != fillIn ? result : nullptr);
+    if (result && result == fillIn && U_SUCCESS(localStatus)) {
+        Icu::RegisterResourceBundleHandle(result, true);
+    }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
     if (result && U_SUCCESS(localStatus)) {
-        Icu::RegisterResourceBundleHandle(result, result == fillIn);
-        if (guard.bundle) return guard.release();
+        if (result != fillIn) {
+            Icu::RegisterResourceBundleHandle(result, false);
+            return guard.release();
+        }
         return result;
     }
     return result == fillIn ? fillIn : nullptr;
@@ -197,17 +203,39 @@ UResourceBundle* APS5_VABI ures_getByKeyWithFallback_nid_postfix(
     const std::string hostKey = CopyOptionalString(inKey, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
+    if (fillIn && !fillWrite.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
     UResourceBundle* result = IcuUresGetByKeyWithFallback(
         resB,
         inKey ? hostKey.c_str() : nullptr,
         fillIn,
         &localStatus);
     OwnedBundleGuard guard(result && result != fillIn ? result : nullptr);
+    auto registerWithLifetime = [&](UResourceBundle* target, bool isStack) {
+        UResourceBundle snapshot{};
+        if (isStack) {
+            ReadGuest(&snapshot, target, sizeof(snapshot), __func__);
+        } else {
+            snapshot = *target;
+        }
+        const auto keyAddr = reinterpret_cast<std::uintptr_t>(snapshot.fKey);
+        const auto bufStart = reinterpret_cast<std::uintptr_t>(hostKey.data());
+        const auto bufEnd = bufStart + hostKey.size();
+        if (inKey && keyAddr >= bufStart && keyAddr <= bufEnd) {
+            Icu::RegisterResourceBundleHandleWithKey(target, isStack, hostKey, keyAddr - bufStart);
+        } else {
+            Icu::RegisterResourceBundleHandle(target, isStack);
+        }
+    };
+    if (result && result == fillIn && U_SUCCESS(localStatus)) {
+        registerWithLifetime(result, true);
+    }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
     if (result && U_SUCCESS(localStatus)) {
-        Icu::RegisterResourceBundleHandle(result, result == fillIn);
-        if (guard.bundle) return guard.release();
+        if (result != fillIn) {
+            registerWithLifetime(result, false);
+            return guard.release();
+        }
         return result;
     }
     return result == fillIn ? fillIn : nullptr;
@@ -224,14 +252,23 @@ UResourceBundle* APS5_VABI ures_getNextResource_nid_postfix(
     RequireWritable(status, sizeof(std::int32_t), __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite bundleWrite(resourceBundle, resourceBundle ? sizeof(UResourceBundle) : 0u);
+    if (resourceBundle && !bundleWrite.Open()) {
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
+    }
     const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
+    if (fillIn && !fillWrite.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
     UResourceBundle* result = IcuUresGetNextResource(resourceBundle, fillIn, &localStatus);
     OwnedBundleGuard guard(result && result != fillIn ? result : nullptr);
+    if (result && result == fillIn && U_SUCCESS(localStatus)) {
+        Icu::RegisterResourceBundleHandle(result, true);
+    }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
     if (result && U_SUCCESS(localStatus)) {
-        Icu::RegisterResourceBundleHandle(result, result == fillIn);
-        if (guard.bundle) return guard.release();
+        if (result != fillIn) {
+            Icu::RegisterResourceBundleHandle(result, false);
+            return guard.release();
+        }
         return result;
     }
     return result == fillIn ? fillIn : nullptr;
@@ -252,6 +289,9 @@ const char16_t* APS5_VABI ures_getNextString_nid_postfix(
     if (key) ReadGuest(&localKey, key, sizeof(localKey), __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite bundleWrite(resourceBundle, resourceBundle ? sizeof(UResourceBundle) : 0u);
+    if (resourceBundle && !bundleWrite.Open()) {
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
+    }
     const char16_t* result = reinterpret_cast<const char16_t*>(IcuUresGetNextString(
         resourceBundle,
         len ? &localLen : nullptr,
@@ -269,6 +309,7 @@ void APS5_VABI ures_resetIterator_nid_postfix(UResourceBundle* resourceBundle) {
     RequireBundleReadable(resourceBundle, __func__);
     RequireWritable(resourceBundle, sizeof(UResourceBundle), __func__);
     const GuestArena::HostWrite bundleWrite(resourceBundle, sizeof(UResourceBundle));
+    if (!bundleWrite.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
     IcuUresResetIterator(resourceBundle);
 }
 
@@ -280,8 +321,12 @@ void APS5_VABI ures_getVersion_nid_postfix(const UResourceBundle* resB, std::uin
     ReadGuest(&snapshot, resB, sizeof(snapshot), __func__);
     if (!snapshot.fVersion) RequireWritable(const_cast<UResourceBundle*>(resB), sizeof(UResourceBundle), __func__);
     const GuestArena::HostWrite bundleWrite(const_cast<UResourceBundle*>(resB), sizeof(UResourceBundle));
+    if (!snapshot.fVersion && !bundleWrite.Open()) {
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
+    }
     UVersionInfo localVersion{};
     IcuUresGetVersion(resB, localVersion);
+    Icu::RefreshResourceBundleVersion(resB);
     WriteGuest(versionInfo, localVersion, sizeof(localVersion), __func__);
 }
 
@@ -291,7 +336,12 @@ const char* APS5_VABI ures_getVersionNumber_nid_postfix(const UResourceBundle* r
     ReadGuest(&snapshot, resourceBundle, sizeof(snapshot), __func__);
     if (!snapshot.fVersion) RequireWritable(const_cast<UResourceBundle*>(resourceBundle), sizeof(UResourceBundle), __func__);
     const GuestArena::HostWrite bundleWrite(const_cast<UResourceBundle*>(resourceBundle), sizeof(UResourceBundle));
-    return IcuUresGetVersionNumber(resourceBundle);
+    if (!snapshot.fVersion && !bundleWrite.Open()) {
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
+    }
+    const char* result = IcuUresGetVersionNumber(resourceBundle);
+    Icu::RefreshResourceBundleVersion(resourceBundle);
+    return result;
 }
 
 }

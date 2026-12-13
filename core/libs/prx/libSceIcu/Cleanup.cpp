@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -38,12 +39,15 @@ void RequireExecutableCallback(GuestCleanupFunc func, const char* caller) {
 namespace Icu {
 
 void RunRegisteredLibraryCleanups() {
+    std::exception_ptr firstException;
     for (std::int32_t type = UCLN_START + 1; type < UCLN_COMMON; ++type) {
         try {
             ucln_cleanupOne_nid_postfix(type);
         } catch (...) {
+            if (!firstException) firstException = std::current_exception();
         }
     }
+    if (firstException) std::rethrow_exception(firstException);
 }
 
 }

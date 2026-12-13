@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "unicode/udata.h"
 #include "unicode/ures.h"
+#include "uprops.h"
 #include "uresdata.h"
 #include "uresimp.h"
 #include "uset_imp.h"
@@ -329,6 +330,10 @@ void TestResDataExports() {
     std::int32_t idx = -1;
     const std::uint32_t binRes = res_getTableItemByKey_nid_postfix(&resData, rootRes, &idx, &lookupKey);
     Require(binRes != RES_BOGUS && idx == 2, "res_getTableItemByKey bin");
+    const char* nullIdxKey = "str";
+    const std::uint32_t nullIdxRes = res_getTableItemByKey_nid_postfix(&resData, rootRes, nullptr, &nullIdxKey);
+    Require(nullIdxRes != RES_BOGUS && nullIdxKey != nullptr && std::string_view(nullIdxKey) == "str",
+        "res_getTableItemByKey with null indexS");
 
     std::int32_t binLen = 0;
     const std::uint8_t* binPtr = res_getBinaryNoTrace_nid_postfix(&resData, binRes, &binLen);
@@ -360,6 +365,42 @@ void TestResDataExports() {
     forgedData.pRoot = reinterpret_cast<const std::int32_t*>(static_cast<std::uintptr_t>(0x1000));
     Require(Throws([&] { static_cast<void>(res_getResource_nid_postfix(&forgedData, "str")); }), "res_getResource rejects unvalidated ResourceData");
     Require(Throws([&] { static_cast<void>(res_getArrayItem_nid_postfix(&resData, (TypeArray << TypeShift) | 0x00ffffffu, 0)); }), "res_getArrayItem rejects out-of-bounds offset");
+    Require(Throws([&] { static_cast<void>(res_getStringNoTrace_nid_postfix(&resData, (6u << TypeShift) | 0x0000ffffu, nullptr)); }), "res_getStringNoTrace rejects out-of-bounds StringV2");
+
+    auto pooledBytes = BuildRichResB();
+    UDataInfo pooledInfo{};
+    std::memcpy(&pooledInfo, pooledBytes.data() + 4, sizeof(pooledInfo));
+    pooledInfo.formatVersion[0] = 2;
+    pooledInfo.formatVersion[1] = 0;
+    Put32(pooledBytes, HeaderSize + 4, 8u);
+    Put32(pooledBytes, HeaderSize + 4 + URES_INDEX_ATTRIBUTES * 4, URES_ATT_USES_POOL_BUNDLE);
+    ResourceData pooledRes{};
+    std::int32_t pooledStatus = 0;
+    res_read_nid_postfix(&pooledRes, &pooledInfo, pooledBytes.data() + HeaderSize,
+        static_cast<std::int32_t>(pooledBytes.size() - HeaderSize), &pooledStatus);
+    Require(pooledStatus == static_cast<std::int32_t>(U_UNSUPPORTED_ERROR) && pooledRes.pRoot == nullptr,
+        "res_read rejects pooled bundle");
+
+    auto v10Bytes = BuildLocaleResB(true);
+    UDataInfo v10Info{};
+    std::memcpy(&v10Info, v10Bytes.data() + 4, sizeof(v10Info));
+    ResourceData v10Res{};
+    std::int32_t v10Status = 0;
+    res_read_nid_postfix(&v10Res, &v10Info, v10Bytes.data() + HeaderSize, -1, &v10Status);
+    Require(v10Status == static_cast<std::int32_t>(U_UNSUPPORTED_ERROR) && v10Res.pRoot == nullptr,
+        "res_read rejects ResB 1.0 unknown length");
+
+    auto badKeyBytes = BuildRichResB();
+    const std::uint32_t badRoot = *reinterpret_cast<const std::uint32_t*>(badKeyBytes.data() + HeaderSize);
+    const std::size_t tableOff = HeaderSize + static_cast<std::size_t>(badRoot & 0x0fffffffu) * 4u;
+    Put16(badKeyBytes, tableOff + 2u, 0xFFFEu);
+    ResourceData badKeyRes{};
+    std::int32_t badKeyStatus = 0;
+    res_read_nid_postfix(&badKeyRes, &info, badKeyBytes.data() + HeaderSize,
+        static_cast<std::int32_t>(badKeyBytes.size() - HeaderSize), &badKeyStatus);
+    Require(badKeyStatus == 0, "res_read badKeyBytes");
+    Require(Throws([&] { static_cast<void>(res_getResource_nid_postfix(&badKeyRes, "str")); }),
+        "res_getResource rejects out-of-bounds table key");
 }
 
 void TestUresExports() {
@@ -379,6 +420,14 @@ void TestUresExports() {
     Require(fallback != nullptr && U_SUCCESS(static_cast<UErrorCode>(status)),
         "ures_getByKeyWithFallback status=" + std::to_string(status));
     ures_close(fallback);
+    status = 0;
+
+    UResourceBundle* directFallback = ures_getByKeyWithFallback_nid_postfix(en, "greeting", nullptr, &status);
+    Require(directFallback != nullptr && status == 0, "ures_getByKeyWithFallback direct hit");
+    const char* directFallbackKey = ures_getKey_nid_postfix(directFallback);
+    Require(directFallbackKey != nullptr && std::string_view(directFallbackKey) == "greeting",
+        "ures_getByKeyWithFallback direct hit keeps key alive");
+    ures_close(directFallback);
     status = 0;
 
     std::uint8_t ver[4]{};
@@ -411,6 +460,11 @@ void TestUresExports() {
     alignas(8) std::array<std::uint8_t, 200> closedFillInStorage{};
     auto* closedFillIn = reinterpret_cast<UResourceBundle*>(closedFillInStorage.data());
     ures_initStackObject_nid_postfix(closedFillIn);
+    std::int32_t initOnlyStatus = 0;
+    std::int32_t initOnlyLen = static_cast<std::int32_t>(utf8Buf.size());
+    Require(ures_getUTF8String_nid_postfix(closedFillIn, utf8Buf.data(), &initOnlyLen, 1, &initOnlyStatus) == nullptr &&
+            initOnlyStatus == static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR),
+        "ures_getUTF8String rejects init-only stack bundle");
     ures_close(closedFillIn);
     std::int32_t errStatus = 1;
     ures_openFillIn_nid_postfix(closedFillIn, "slice8pkg", "en", &errStatus);
@@ -418,6 +472,20 @@ void TestUresExports() {
     errStatus = 0;
     static_cast<void>(ures_getByIndex_nid_postfix(items, 999, closedFillIn, &errStatus));
     Require(errStatus > 0 && Throws([&] { ures_close(closedFillIn); }), "failed ures_getByIndex must not re-register fillIn");
+
+    alignas(8) std::array<std::uint8_t, 200> stackVersionStorage{};
+    auto* stackVersionBundle = reinterpret_cast<UResourceBundle*>(stackVersionStorage.data());
+    ures_initStackObject_nid_postfix(stackVersionBundle);
+    status = 0;
+    ures_openFillIn_nid_postfix(stackVersionBundle, "slice8pkg", "en", &status);
+    Require(status == 0, "ures_openFillIn for stack version test");
+    const char* stackVer = ures_getVersionNumber_nid_postfix(stackVersionBundle);
+    Require(stackVer != nullptr && std::string_view(stackVer) == "2.5.0.0", "ures_getVersionNumber on stack bundle");
+    char* savedVersionPtr = stackVersionBundle->fVersion;
+    stackVersionBundle->fVersion = reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x1234));
+    Require(Throws([&] { ures_close(stackVersionBundle); }), "ures_close rejects tampered fVersion");
+    stackVersionBundle->fVersion = savedVersionPtr;
+    ures_close(stackVersionBundle);
 
     ures_close(items);
     ures_close(en);
@@ -516,6 +584,32 @@ void APS5_VABI AdderRemoveRange(USet* set, std::int32_t start, std::int32_t end)
     static_cast<void>(end);
 }
 
+void U_CALLCONV NativeAdderAdd(USet* set, UChar32 c) {
+    static_cast<void>(c);
+    reinterpret_cast<CharNameCollector*>(set)->count++;
+}
+
+void U_CALLCONV NativeAdderAddRange(USet* set, UChar32 start, UChar32 end) {
+    reinterpret_cast<CharNameCollector*>(set)->count += static_cast<int>(end - start + 1);
+}
+
+void U_CALLCONV NativeAdderAddString(USet* set, const UChar* s, std::int32_t length) {
+    static_cast<void>(s);
+    static_cast<void>(length);
+    reinterpret_cast<CharNameCollector*>(set)->count++;
+}
+
+void U_CALLCONV NativeAdderRemove(USet* set, UChar32 c) {
+    static_cast<void>(set);
+    static_cast<void>(c);
+}
+
+void U_CALLCONV NativeAdderRemoveRange(USet* set, UChar32 start, UChar32 end) {
+    static_cast<void>(set);
+    static_cast<void>(start);
+    static_cast<void>(end);
+}
+
 void TestUprvExports() {
     Require(uprv_compareASCIIPropertyNames_nid_postfix("General_Category", "general-category") == 0, "compareASCIIPropertyNames eq");
     Require(uprv_compareASCIIPropertyNames_nid_postfix("General Category", "generalcategory") == 0, "compareASCIIPropertyNames space");
@@ -544,7 +638,16 @@ void TestUprvExports() {
     adder.remove = AdderRemove;
     adder.removeRange = AdderRemoveRange;
     uprv_getCharNameCharacters_nid_postfix(reinterpret_cast<const USetAdder*>(&adder));
-    Require(collector.count >= 0, "uprv_getCharNameCharacters");
+    CharNameCollector nativeCollector{};
+    USetAdder nativeAdder{};
+    nativeAdder.set = reinterpret_cast<USet*>(&nativeCollector);
+    nativeAdder.add = NativeAdderAdd;
+    nativeAdder.addRange = NativeAdderAddRange;
+    nativeAdder.addString = NativeAdderAddString;
+    nativeAdder.remove = NativeAdderRemove;
+    nativeAdder.removeRange = NativeAdderRemoveRange;
+    uprv_getCharNameCharacters(&nativeAdder);
+    Require(collector.count == nativeCollector.count, "uprv_getCharNameCharacters matches native count");
 
     std::array<char16_t, 16> numBuf{};
     const std::int32_t decLen = uprv_itou_nid_postfix(numBuf.data(), 16, 42, 10, 5);
@@ -585,10 +688,14 @@ void TestUprvExports() {
     std::int32_t overflowStatus = 0;
     uprv_sortArray_nid_postfix(items.data(), 3, 1073741824, CompareKeyValue, &ascending, 0, &overflowStatus);
     Require(overflowStatus == static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR), "uprv_sortArray rejects int32 overflow");
-    Require(Throws([&] {
+    bool threwOverflow = false;
+    try {
         static_cast<void>(uprv_stableBinarySearch_nid_postfix(
             reinterpret_cast<char*>(sorted.data()), 131072, &target20, 32768, CompareKeyValue, &ascending));
-    }), "uprv_stableBinarySearch rejects int32 overflow");
+    } catch (const std::invalid_argument& ex) {
+        threwOverflow = std::string_view(ex.what()).find("overflowing search size") != std::string_view::npos;
+    }
+    Require(threwOverflow, "uprv_stableBinarySearch rejects int32 overflow specifically");
 
     uprv_tzset_nid_postfix();
     const std::int32_t tz = uprv_timezone_nid_postfix();
@@ -636,7 +743,7 @@ void TestUclnExports() {
 
     u_setDataDirectory_nid_postfix("/tmp/icu-test-dir");
     ucln_registerCleanup_nid_postfix(3, CleanupFuncThrows);
-    u_cleanup_nid_postfix();
+    Require(Throws([&] { u_cleanup_nid_postfix(); }), "u_cleanup propagates cleanup callback exception");
     Require(CleanupCounterA == 1, "u_cleanup invokes remaining ucln callbacks despite earlier throw");
     Require(std::string_view(u_getDataDirectory_nid_postfix()).empty(), "u_cleanup resets data directory despite callback throw");
 }

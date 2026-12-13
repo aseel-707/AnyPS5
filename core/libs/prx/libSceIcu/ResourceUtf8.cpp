@@ -16,6 +16,7 @@
 #include "unicode/ustring.h"
 #include "unicode/utf16.h"
 #include "unicode/utf8.h"
+#include "uresimp.h"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -245,6 +246,10 @@ const char* APS5_VABI ures_getUTF8String_nid_postfix(const UResourceBundle* resB
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
     if (Icu::IsRegisteredResourceBundleHandle(resB)) {
+        if (!Icu::IsInitializedResourceBundleHandle(resB)) return Fail(status, IllegalArgument, savedErrno, __func__);
+        const bool bundleReadable = GuestReadable_nid_no_patch(resB, sizeof(UResourceBundle));
+        errno = savedErrno;
+        if (!bundleReadable) throw std::invalid_argument(std::string(__func__) + ": unreadable guest resource bundle");
         std::int32_t localLength = 0;
         if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, __func__);
         if (dest && localLength > 0) {
@@ -253,6 +258,9 @@ const char* APS5_VABI ures_getUTF8String_nid_postfix(const UResourceBundle* resB
             if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
         }
         const GuestArena::HostWrite destWrite(dest, dest && localLength > 0 ? static_cast<std::size_t>(localLength) : 0u);
+        if (dest && localLength > 0 && !destWrite.Open()) {
+            throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
+        }
         UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
         const char* result = IcuUresGetUTF8String(
             resB, dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
@@ -285,6 +293,10 @@ const char* APS5_VABI ures_getUTF8StringByIndex_nid_postfix(const UResourceBundl
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
     if (Icu::IsRegisteredResourceBundleHandle(resB)) {
+        if (!Icu::IsInitializedResourceBundleHandle(resB)) return Fail(status, IllegalArgument, savedErrno, __func__);
+        const bool bundleReadable = GuestReadable_nid_no_patch(resB, sizeof(UResourceBundle));
+        errno = savedErrno;
+        if (!bundleReadable) throw std::invalid_argument(std::string(__func__) + ": unreadable guest resource bundle");
         std::int32_t localLength = 0;
         if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, __func__);
         if (dest && localLength > 0) {
@@ -293,6 +305,9 @@ const char* APS5_VABI ures_getUTF8StringByIndex_nid_postfix(const UResourceBundl
             if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
         }
         const GuestArena::HostWrite destWrite(dest, dest && localLength > 0 ? static_cast<std::size_t>(localLength) : 0u);
+        if (dest && localLength > 0 && !destWrite.Open()) {
+            throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
+        }
         UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
         const char* result = IcuUresGetUTF8StringByIndex(
             resB, index, dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
@@ -340,6 +355,10 @@ const char* APS5_VABI ures_getUTF8StringByKey_nid_postfix(const UResourceBundle*
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
     if (Icu::IsRegisteredResourceBundleHandle(resB)) {
+        if (!Icu::IsInitializedResourceBundleHandle(resB)) return Fail(status, IllegalArgument, savedErrno, __func__);
+        const bool bundleReadable = GuestReadable_nid_no_patch(resB, sizeof(UResourceBundle));
+        errno = savedErrno;
+        if (!bundleReadable) throw std::invalid_argument(std::string(__func__) + ": unreadable guest resource bundle");
         std::string hostKey;
         if (key) ReadGuestString(key, hostKey, savedErrno, __func__);
         std::int32_t localLength = 0;
@@ -350,6 +369,9 @@ const char* APS5_VABI ures_getUTF8StringByKey_nid_postfix(const UResourceBundle*
             if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
         }
         const GuestArena::HostWrite destWrite(dest, dest && localLength > 0 ? static_cast<std::size_t>(localLength) : 0u);
+        if (dest && localLength > 0 && !destWrite.Open()) {
+            throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
+        }
         UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
         const char* result = IcuUresGetUTF8StringByKey(
             resB, key ? hostKey.c_str() : nullptr, dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);

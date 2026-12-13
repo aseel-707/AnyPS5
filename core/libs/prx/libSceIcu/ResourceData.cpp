@@ -1,11 +1,13 @@
 #include "prx/libSceIcu/Identified.hpp"
 #include "prx/libc/include/General.hpp"
+#include "unicode/utf16.h"
 #include "uresdata.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -102,6 +104,20 @@ void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, co
     auto reject = [&]() {
         throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
     };
+    auto validateKey16 = [&](std::uint16_t keyOffset) {
+        if (entry.data.localKeyLimit <= 0) reject();
+        const std::size_t keyLimit = std::min<std::size_t>(
+            entry.byteLength, static_cast<std::size_t>(entry.data.localKeyLimit));
+        const auto keyPos = static_cast<std::size_t>(keyOffset);
+        if (keyPos >= keyLimit) reject();
+        if (!std::memchr(base + keyPos, '\0', keyLimit - keyPos)) reject();
+    };
+    auto validateKey32 = [&](std::int32_t keyOffset) {
+        if (keyOffset < 0) reject();
+        const auto keyPos = static_cast<std::size_t>(keyOffset);
+        if (keyPos >= entry.byteLength) reject();
+        if (!std::memchr(base + keyPos, '\0', entry.byteLength - keyPos)) reject();
+    };
     switch (type) {
     case URES_STRING:
     case URES_ALIAS: {
@@ -143,6 +159,11 @@ void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, co
         const std::size_t keyUnits = 1u + static_cast<std::size_t>(count) + (~static_cast<std::size_t>(count) & 1u);
         const std::size_t needed = keyUnits * sizeof(std::uint16_t) + static_cast<std::size_t>(count) * sizeof(Resource);
         if (needed > entry.byteLength - byteOffset) reject();
+        for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+            std::uint16_t keyOffset = 0;
+            std::memcpy(&keyOffset, base + byteOffset + (1u + i) * sizeof(std::uint16_t), sizeof(keyOffset));
+            validateKey16(keyOffset);
+        }
         return;
     }
     case URES_TABLE32: {
@@ -153,6 +174,11 @@ void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, co
         if (count < 0) reject();
         const std::size_t needed = sizeof(std::int32_t) + static_cast<std::size_t>(count) * 8u;
         if (needed > entry.byteLength - byteOffset) reject();
+        for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+            std::int32_t keyOffset = 0;
+            std::memcpy(&keyOffset, base + byteOffset + (1u + i) * sizeof(std::int32_t), sizeof(keyOffset));
+            validateKey32(keyOffset);
+        }
         return;
     }
     case URES_TABLE16: {
@@ -160,6 +186,9 @@ void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, co
         const std::uint16_t count = entry.data.p16BitUnits[offset];
         if (1u + 2u * static_cast<std::size_t>(count) > entry.p16BitUnitsCount - static_cast<std::size_t>(offset)) {
             reject();
+        }
+        for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+            validateKey16(entry.data.p16BitUnits[static_cast<std::size_t>(offset) + 1u + i]);
         }
         return;
     }
@@ -172,7 +201,42 @@ void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, co
         return;
     }
     case URES_STRING_V2: {
-        if (static_cast<std::size_t>(offset) >= entry.p16BitUnitsCount) reject();
+        const auto signedOffset = static_cast<std::int32_t>(offset);
+        if (signedOffset < entry.data.poolStringIndexLimit) reject();
+        const auto localOffset = static_cast<std::size_t>(signedOffset - entry.data.poolStringIndexLimit);
+        if (localOffset >= entry.p16BitUnitsCount) reject();
+        const std::size_t remaining = entry.p16BitUnitsCount - localOffset;
+        const std::uint16_t first = entry.data.p16BitUnits[localOffset];
+        if (!U16_IS_TRAIL(first)) {
+            bool terminated = false;
+            for (std::size_t i = 0; i < remaining; ++i) {
+                if (entry.data.p16BitUnits[localOffset + i] == 0) {
+                    terminated = true;
+                    break;
+                }
+            }
+            if (!terminated) reject();
+            return;
+        }
+        std::size_t headerUnits = 1;
+        std::size_t stringLength = 0;
+        if (first < 0xdfefu) {
+            stringLength = static_cast<std::size_t>(first & 0x3ffu);
+        } else if (first < 0xdfffu) {
+            if (remaining < 2u) reject();
+            headerUnits = 2;
+            stringLength = (static_cast<std::size_t>(first - 0xdfefu) << 16) |
+                static_cast<std::size_t>(entry.data.p16BitUnits[localOffset + 1u]);
+        } else {
+            if (remaining < 3u) reject();
+            headerUnits = 3;
+            const std::int32_t rawLen =
+                (static_cast<std::int32_t>(entry.data.p16BitUnits[localOffset + 1u]) << 16) |
+                static_cast<std::int32_t>(entry.data.p16BitUnits[localOffset + 2u]);
+            if (rawLen < 0) reject();
+            stringLength = static_cast<std::size_t>(rawLen);
+        }
+        if (stringLength >= remaining - headerUnits) reject();
         return;
     }
     default:
@@ -240,7 +304,17 @@ void APS5_VABI res_read_nid_postfix(
     } else {
         RequireReadable(inBytes, sizeof(std::int32_t), __func__);
         validatedBytes = sizeof(std::int32_t);
-        if (!(localInfo.formatVersion[0] == 1 && localInfo.formatVersion[1] == 0)) {
+        if (localInfo.formatVersion[0] == 1 && localInfo.formatVersion[1] == 0) {
+            std::uint32_t rootWord = 0;
+            ReadGuest(&rootWord, inBytes, sizeof(rootWord), __func__);
+            if (RES_GET_OFFSET(rootWord) != 0) {
+                const ResourceData cleared{};
+                WriteGuest(pResData, &cleared, sizeof(cleared), __func__);
+                const std::int32_t unsupported = static_cast<std::int32_t>(U_UNSUPPORTED_ERROR);
+                WriteGuest(errorCode, &unsupported, sizeof(unsupported), __func__);
+                return;
+            }
+        } else {
             RequireReadable(inBytes, 2u * sizeof(std::int32_t), __func__);
             std::int32_t index0 = 0;
             ReadGuest(&index0, static_cast<const std::uint8_t*>(inBytes) + sizeof(std::int32_t), sizeof(index0), __func__);
@@ -253,17 +327,27 @@ void APS5_VABI res_read_nid_postfix(
                 ReadGuest(&bundleTop,
                     static_cast<const std::uint8_t*>(inBytes) + (1u + URES_INDEX_BUNDLE_TOP) * sizeof(std::int32_t),
                     sizeof(bundleTop), __func__);
-                if (bundleTop > 0) {
-                    const auto topBytes = static_cast<std::size_t>(bundleTop) * sizeof(std::int32_t);
-                    RequireReadable(inBytes, topBytes, __func__);
-                    if (topBytes > validatedBytes) validatedBytes = topBytes;
+                if (bundleTop <= 0 ||
+                    static_cast<std::size_t>(bundleTop) > std::numeric_limits<std::size_t>::max() / sizeof(std::int32_t)) {
+                    const ResourceData cleared{};
+                    WriteGuest(pResData, &cleared, sizeof(cleared), __func__);
+                    const std::int32_t invalidFormat = static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR);
+                    WriteGuest(errorCode, &invalidFormat, sizeof(invalidFormat), __func__);
+                    return;
                 }
+                const auto topBytes = static_cast<std::size_t>(bundleTop) * sizeof(std::int32_t);
+                RequireReadable(inBytes, topBytes, __func__);
+                if (topBytes > validatedBytes) validatedBytes = topBytes;
             }
         }
     }
     ResourceData localData{};
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     res_read(&localData, &localInfo, inBytes, length, &localStatus);
+    if (U_SUCCESS(localStatus) && localData.usesPoolBundle) {
+        localData = ResourceData{};
+        localStatus = U_UNSUPPORTED_ERROR;
+    }
     WriteGuest(pResData, &localData, sizeof(localData), __func__);
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(errorCode, &outgoing, sizeof(outgoing), __func__);
@@ -324,7 +408,7 @@ std::uint32_t APS5_VABI res_getTableItemByKey_nid_postfix(
     std::int32_t localIndex = 0;
     if (indexS) ReadGuest(&localIndex, indexS, sizeof(localIndex), __func__);
     const Resource result = res_getTableItemByKey(
-        &entry.data, static_cast<Resource>(table), indexS ? &localIndex : nullptr, &localKey);
+        &entry.data, static_cast<Resource>(table), &localIndex, &localKey);
     if (indexS) WriteGuest(indexS, &localIndex, sizeof(localIndex), __func__);
     if (localKey != hostKey.c_str()) WriteGuest(key, &localKey, sizeof(localKey), __func__);
     return static_cast<std::uint32_t>(result);

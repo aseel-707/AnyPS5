@@ -194,13 +194,18 @@ UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* re
     struct OwnedGuard {
         UResourceBundle* bundle;
         ~OwnedGuard() {
-            if (bundle) ures_close(bundle);
+            if (bundle) Icu::CloseNativeResourceBundle(bundle);
         }
     } guard{result && result != fillIn ? result : nullptr};
+    if (result && result == fillIn && U_SUCCESS(localStatus)) {
+        Icu::RegisterResourceBundleHandle(result, true);
+    }
     WriteStatus(status, static_cast<std::int32_t>(localStatus), __func__);
     if (result && U_SUCCESS(localStatus)) {
-        Icu::RegisterResourceBundleHandle(result, result == fillIn);
-        guard.bundle = nullptr;
+        if (result != fillIn) {
+            Icu::RegisterResourceBundleHandle(result, false);
+            guard.bundle = nullptr;
+        }
         return result;
     }
     return result == fillIn ? fillIn : nullptr;
@@ -212,7 +217,12 @@ const char* APS5_VABI ures_getVersionNumberInternal_nid_postfix(const UResourceB
     ReadGuest(&snapshot, resB, sizeof(snapshot), __func__);
     if (!snapshot.fVersion) RequireWritable(const_cast<UResourceBundle*>(resB), sizeof(UResourceBundle), __func__);
     const GuestArena::HostWrite bundleWrite(const_cast<UResourceBundle*>(resB), sizeof(UResourceBundle));
-    return ures_getVersionNumberInternal(resB);
+    if (!snapshot.fVersion && !bundleWrite.Open()) {
+        throw std::invalid_argument(std::string(__func__) + ": unwritable resource bundle");
+    }
+    const char* result = ures_getVersionNumberInternal(resB);
+    Icu::RefreshResourceBundleVersion(resB);
+    return result;
 }
 
 }

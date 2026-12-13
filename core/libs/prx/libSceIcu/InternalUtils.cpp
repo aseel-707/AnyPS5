@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "cmemory.h"
 #include "propname.h"
 #include "putilimp.h"
 #include "uarrsort.h"
@@ -245,7 +246,20 @@ std::int32_t APS5_VABI uprv_timezone_nid_postfix() {
 }
 
 const char* APS5_VABI uprv_tzname_nid_postfix(std::int32_t n) {
-    return uprv_tzname(n);
+    thread_local char names[2][256]{};
+    const char* name = uprv_tzname(n);
+    if (!name) return nullptr;
+    char* slot = names[n != 0 ? 1 : 0];
+    std::size_t length = 0;
+    while (length + 1 < 256 && name[length] != '\0') {
+        slot[length] = name[length];
+        ++length;
+    }
+    slot[length] = '\0';
+#if U_PLATFORM_USES_ONLY_WIN32_API
+    uprv_free(const_cast<char*>(name));
+#endif
+    return slot;
 }
 
 }

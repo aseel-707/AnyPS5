@@ -293,9 +293,9 @@ std::int32_t APS5_VABI ures_swap_nid_postfix(const UDataSwapper* swapper, const 
         RequireReadable(inData, sizeof(DataHeader), __func__);
         DataHeader header{};
         ReadGuest(&header, inData, sizeof(header), __func__);
-        const std::int32_t headerSize =
-            udata_readInt16(session.Host(), static_cast<std::int16_t>(header.dataHeader.headerSize));
-        if (headerSize >= static_cast<std::int32_t>(sizeof(DataHeader))) {
+        const std::uint16_t headerSize = static_cast<std::uint16_t>(
+            udata_readInt16(session.Host(), static_cast<std::int16_t>(header.dataHeader.headerSize)));
+        if (headerSize >= sizeof(DataHeader)) {
             const auto headerBytes = static_cast<std::size_t>(headerSize);
             RequireReadable(inData, headerBytes + sizeof(std::int32_t), __func__);
             if (!(header.info.formatVersion[0] == 1 && header.info.formatVersion[1] == 0)) {
