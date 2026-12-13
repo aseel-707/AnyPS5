@@ -13,6 +13,6 @@ public:
 };
 
 extern "C" void APS5_VABI scePthreadExit(void* retval);
-extern "C" void RecycleJoinedPthread_nid_no_patch(Pthread* storage);
+extern "C" int JoinAndReleasePthread_nid_no_patch(Pthread thread, void** retval);
 
 #endif

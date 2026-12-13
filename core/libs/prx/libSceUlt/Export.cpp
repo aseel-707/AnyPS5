@@ -103,8 +103,12 @@ public:
             if (slots_[idx].first == key) return;
             idx = (idx + 1) & mask;
         }
+        V value(std::forward<Args>(args)...);
+        if (activeSlots_.size() == activeSlots_.capacity()) {
+            activeSlots_.reserve(activeSlots_.empty() ? 16 : activeSlots_.capacity() * 2);
+        }
+        slots_[idx].second = std::move(value);
         slots_[idx].first = key;
-        slots_[idx].second = V(std::forward<Args>(args)...);
         slotToActive_[idx] = activeSlots_.size();
         activeSlots_.push_back(idx);
     }
@@ -117,8 +121,12 @@ public:
             if (slots_[idx].first == key) return slots_[idx].second;
             idx = (idx + 1) & mask;
         }
+        V value{};
+        if (activeSlots_.size() == activeSlots_.capacity()) {
+            activeSlots_.reserve(activeSlots_.empty() ? 16 : activeSlots_.capacity() * 2);
+        }
+        slots_[idx].second = std::move(value);
         slots_[idx].first = key;
-        slots_[idx].second = V{};
         slotToActive_[idx] = activeSlots_.size();
         activeSlots_.push_back(idx);
         return slots_[idx].second;
@@ -195,7 +203,7 @@ private:
         std::vector<Slot> grown(capacity);
         std::vector<std::size_t> grownToActive(capacity, 0);
         std::vector<std::size_t> grownActive;
-        grownActive.reserve(activeSlots_.size());
+        grownActive.reserve(activeSlots_.size() + 1);
         const std::size_t mask = capacity - 1;
         for (const std::size_t oldSlot : activeSlots_) {
             auto& slot = slots_[oldSlot];
@@ -444,7 +452,9 @@ int joinUlthread(void* ulthread, std::int32_t* status, bool blocking, bool allow
     try {
         __pthread_cleanup_push_imp_nid_postfix(releaseUlthreadJoin, &state, &cleanup);
         cleanupRegistered = true;
-        joined = scePthreadJoin(state->_thread, &result);
+        joined = allowFactoryOwned
+            ? JoinAndReleasePthread_nid_no_patch(state->_thread, &result)
+            : scePthreadJoin(state->_thread, &result);
     } catch (...) {
         if (state) {
             if (cleanupRegistered) __pthread_cleanup_pop_imp_nid_postfix(1);
@@ -457,7 +467,6 @@ int joinUlthread(void* ulthread, std::int32_t* status, bool blocking, bool allow
         releaseUlthreadJoin(&state);
         return ULT_ERROR_STATE;
     }
-    RecycleJoinedPthread_nid_no_patch(&state->_thread);
     {
         std::lock_guard lock(gMutex);
         const auto it = gUlthreads.find(ulthread);
@@ -477,14 +486,24 @@ void* APS5_VABI kernelFactoryThreadRunner(void* arg) {
     return reinterpret_cast<void*>(static_cast<std::intptr_t>(result));
 }
 
+struct UltFactoryJoinCleanupContext {
+    std::shared_ptr<UltThreadFactoryState>* factoryState = nullptr;
+    std::shared_ptr<UltFactoryThreadState>* threadState = nullptr;
+};
+
 void APS5_VABI releaseFactoryThreadJoin(void* argument) {
-    auto& state = *static_cast<std::shared_ptr<UltFactoryThreadState>*>(argument);
-    if (!state) return;
-    {
-        std::lock_guard lock(gMutex);
-        state->_joining = false;
+    auto* context = static_cast<UltFactoryJoinCleanupContext*>(argument);
+    if (context == nullptr) return;
+    if (context->threadState != nullptr && *context->threadState) {
+        {
+            std::lock_guard lock(gMutex);
+            (*context->threadState)->_joining = false;
+        }
+        context->threadState->reset();
     }
-    state.reset();
+    if (context->factoryState != nullptr) {
+        context->factoryState->reset();
+    }
 }
 
 bool computeUlthreadFactoryWorkAreaSize(std::uint32_t maxNumUlthread, std::uint32_t numWorkerThread, std::uint64_t sizeContext, std::uint64_t& outSize) {
@@ -1870,24 +1889,25 @@ int APS5_VABI sceUltAbstractThreadFactoryJoinThread(void* factory, void* thread,
         threadState->_joining = true;
     }
     std::int32_t exitStatus = 0;
+    UltFactoryJoinCleanupContext cleanupContext{&factoryState, &threadState};
     if (threadState->_kind == UltThreadFactoryKind::Ulthread) {
         CleanupHandler cleanup{};
         bool cleanupRegistered = false;
         int joined = ULT_OK;
         try {
-            __pthread_cleanup_push_imp_nid_postfix(releaseFactoryThreadJoin, &threadState, &cleanup);
+            __pthread_cleanup_push_imp_nid_postfix(releaseFactoryThreadJoin, &cleanupContext, &cleanup);
             cleanupRegistered = true;
             joined = joinUlthread(threadState->_ulthreadObject, &exitStatus, true, true);
         } catch (...) {
-            if (threadState) {
+            if (threadState || factoryState) {
                 if (cleanupRegistered) __pthread_cleanup_pop_imp_nid_postfix(1);
-                else releaseFactoryThreadJoin(&threadState);
+                else releaseFactoryThreadJoin(&cleanupContext);
             }
             throw;
         }
         __pthread_cleanup_pop_imp_nid_postfix(0);
         if (joined != ULT_OK) {
-            releaseFactoryThreadJoin(&threadState);
+            releaseFactoryThreadJoin(&cleanupContext);
             return joined;
         }
     } else {
@@ -1896,22 +1916,21 @@ int APS5_VABI sceUltAbstractThreadFactoryJoinThread(void* factory, void* thread,
         void* result = nullptr;
         int joined = 0;
         try {
-            __pthread_cleanup_push_imp_nid_postfix(releaseFactoryThreadJoin, &threadState, &cleanup);
+            __pthread_cleanup_push_imp_nid_postfix(releaseFactoryThreadJoin, &cleanupContext, &cleanup);
             cleanupRegistered = true;
-            joined = scePthreadJoin(threadState->_pthread, &result);
+            joined = JoinAndReleasePthread_nid_no_patch(threadState->_pthread, &result);
         } catch (...) {
-            if (threadState) {
+            if (threadState || factoryState) {
                 if (cleanupRegistered) __pthread_cleanup_pop_imp_nid_postfix(1);
-                else releaseFactoryThreadJoin(&threadState);
+                else releaseFactoryThreadJoin(&cleanupContext);
             }
             throw;
         }
         __pthread_cleanup_pop_imp_nid_postfix(0);
         if (joined != 0) {
-            releaseFactoryThreadJoin(&threadState);
+            releaseFactoryThreadJoin(&cleanupContext);
             return ULT_ERROR_STATE;
         }
-        RecycleJoinedPthread_nid_no_patch(&threadState->_pthread);
         exitStatus = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(result));
     }
     {

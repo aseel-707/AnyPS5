@@ -1262,10 +1262,6 @@ static void RecycleJoinedThread(Pthread* storage) {
     ReleaseThread(joined);
 }
 
-extern "C" void RecycleJoinedPthread_nid_no_patch(Pthread* storage) {
-    RecycleJoinedThread(storage);
-}
-
 #ifdef _WIN32
 // The title's job workers ("BPE JobWorkerThread CPU0".."CPU12") spin at full load on one core each.
 // Pinning them to the efficiency cores of a hybrid CPU (APS5_JOB_AFFINITY=1, with the driver's
@@ -1559,7 +1555,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     return SCE_OK;
 }
 
-int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const KernelTimespec* abstime) {
+static int joinThreadImpl(Pthread thread, void** retval, const KernelTimespec* abstime, bool retainJoined) {
     if (!thread) return SCE_KERNEL_ERROR_EINVAL;
     GuestThreadReference reference;
     auto registered = LockRegisteredGuestThread(thread);
@@ -1622,8 +1618,20 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
 #endif
     void* const returned = thread->_retval;
     const bool stored = !retval || GuestCopyOut_nid_no_patch(retval, &returned, sizeof(returned));
-    RetainJoinedThread(thread);
+    if (retainJoined) {
+        RetainJoinedThread(thread);
+    } else {
+        ReleaseThread(thread);
+    }
     return stored ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
+}
+
+int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const KernelTimespec* abstime) {
+    return joinThreadImpl(thread, retval, abstime, true);
+}
+
+extern "C" int JoinAndReleasePthread_nid_no_patch(Pthread thread, void** retval) {
+    return joinThreadImpl(thread, retval, nullptr, false);
 }
 
 int APS5_VABI scePthreadJoin(Pthread thread, void** retval) {
