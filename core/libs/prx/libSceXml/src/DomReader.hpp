@@ -50,6 +50,7 @@ public:
     explicit Reader(const Buffers& buffers) : buffers(buffers) {}
 
     std::uint64_t Root() const;
+    std::uint64_t XmlMeta() const;
     std::uint64_t FirstChild(std::uint64_t node) const;
     std::uint64_t Sibling(std::uint64_t node) const;
     std::uint64_t LastChild(std::uint64_t node) const;

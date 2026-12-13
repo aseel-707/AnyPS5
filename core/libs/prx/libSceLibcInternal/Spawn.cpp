@@ -136,9 +136,11 @@ bool ProgramFound(std::string_view name, bool searchesPath, std::string& found) 
 std::filesystem::path ConvertedExecutableTarget(const char* function, const std::string& guest) {
     const auto own = HostExecutable::Own("posix_spawn");
     if (guest == MainExecutable) return own;
+    const auto fail = [function](const std::string& reason) { NotImplemented_nid_no_patch((std::string(function) + ": " + reason).c_str()); };
     std::error_code error;
-    const auto name = std::filesystem::path(reinterpret_cast<const char8_t*>((HostExecutable::ConvertedName(guest, [function](const std::string& reason) { NotImplemented_nid_no_patch((std::string(function) + ": " + reason).c_str()); }) + own.extension().string()).c_str()));
+    const auto name = std::filesystem::path(reinterpret_cast<const char8_t*>((HostExecutable::ConvertedName(guest, fail) + own.extension().string()).c_str()));
     const auto target = own.parent_path() / name;
+    HostExecutable::RequireBeside(own.parent_path(), target, guest, fail);
     if (!std::filesystem::is_regular_file(target, error))
         NotImplemented_nid_no_patch((std::string(function) + ": " + guest + " without its converted executable; relink with --executable " + std::string(guest.substr(ApplicationRoot.size()))).c_str());
     return target;
