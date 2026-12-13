@@ -638,7 +638,7 @@ const LibreSsl3Bignum& RequireComponent(const void* component, const char* funct
     if (value.top != 0 && !GuestReadable_nid_no_patch(value.data, static_cast<std::size_t>(value.top) * sizeof(*value.data)))
         GuestFault_nid_no_patch(function);
     if (value.negative != 0)
-        NotImplemented_nid_no_patch((std::string(function) + ": a negative " + name).c_str());
+        Reject(std::string(function) + ": a negative " + name);
     return value;
 }
 
@@ -671,18 +671,18 @@ int CompareComponents(const LibreSsl3Bignum& left, const LibreSsl3Bignum& right)
 
 void CheckNumberSize(const LibreSsl3Bignum& value, const char* what) {
     if (BitCount(value) > MBEDTLS_MPI_MAX_BITS)
-        NotImplemented_nid_no_patch((std::string("libSceLibreSsl3 RSA: a ") + what + " over " +
-            std::to_string(MBEDTLS_MPI_MAX_BITS) + " bits").c_str());
+        Reject(std::string("libSceLibreSsl3 RSA: a ") + what + " over " +
+            std::to_string(MBEDTLS_MPI_MAX_BITS) + " bits");
 }
 
 bool HandleMbedtls(int status, const char* function) {
+    (void) function;
     if (status == 0) return true;
     if (status == MBEDTLS_ERR_MPI_ALLOC_FAILED) {
         QueueBigNumberError(AllocationFailure);
         return false;
     }
-    if (status == MBEDTLS_ERR_MPI_BAD_INPUT_DATA || status == MBEDTLS_ERR_MPI_NOT_ACCEPTABLE) return false;
-    NotImplemented_nid_no_patch((std::string(function) + ": unexpected mbedTLS status " + std::to_string(status)).c_str());
+    return false;
 }
 
 struct Number {
@@ -2177,6 +2177,38 @@ int APS5_VABI RSA_check_key_nid_postfix(const LibreSsl3Rsa* rsa) {
         QueueError(ReasonIqmpNotInverseOfQ);
     }
     return result;
+}
+
+LibreSsl3Rsa* APS5_VABI RSAPublicKey_dup_nid_postfix(const LibreSsl3Rsa* rsa) {
+    if (!rsa) return nullptr;
+    LibreSsl3Rsa local{};
+    {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&local, rsa, sizeof(local));
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(__func__);
+    }
+    if (!local.n || !local.e) return nullptr;
+    struct BignumGuard {
+        Bignum* value = nullptr;
+        ~BignumGuard() {
+            if (value) BN_free_nid_postfix(value);
+        }
+    };
+    BignumGuard nCopy{BN_dup_nid_postfix(static_cast<const Bignum*>(local.n))};
+    if (!nCopy.value) return nullptr;
+    BignumGuard eCopy{BN_dup_nid_postfix(static_cast<const Bignum*>(local.e))};
+    if (!eCopy.value) return nullptr;
+    LibreSsl3Rsa* const copy = RSA_new_nid_disambig1_nid_postfix();
+    if (!copy) return nullptr;
+    if (RSA_set0_key_nid_postfix(copy, reinterpret_cast<LibreSsl3Bignum*>(nCopy.value),
+            reinterpret_cast<LibreSsl3Bignum*>(eCopy.value), nullptr) != 1) {
+        RSA_free_nid_disambig1_nid_postfix(copy);
+        return nullptr;
+    }
+    nCopy.value = nullptr;
+    eCopy.value = nullptr;
+    return copy;
 }
 
 }
