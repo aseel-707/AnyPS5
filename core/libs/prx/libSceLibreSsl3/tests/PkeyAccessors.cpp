@@ -410,6 +410,16 @@ int main() {
     secondEc.references = 2;
     Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &replacedEc) == 1);
     Require(secondEc.references == 1 && replacedEc.references == 2 && ecKey.key == &replacedEc);
+    LibreSsl3EcKey overflowEc{};
+    overflowEc.references = std::numeric_limits<std::int32_t>::max();
+    bool ecOverflowed = false;
+    try {
+        EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &overflowEc);
+    } catch (const std::overflow_error&) {
+        ecOverflowed = true;
+    }
+    Require(ecOverflowed && ecKey.type == 408 && ecKey.key == &replacedEc && replacedEc.references == 2);
+    Require(overflowEc.references == std::numeric_limits<std::int32_t>::max());
     Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, nullptr) == 0);
     Require(replacedEc.references == 1 && ecKey.type == 408 && ecKey.key == nullptr);
     Require(ERR_get_error_nid_postfix() == 0);
