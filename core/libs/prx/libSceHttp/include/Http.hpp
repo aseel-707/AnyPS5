@@ -5,7 +5,9 @@
 struct HttpConnectionStat {
     std::uint32_t words[4];
 };
-struct HttpRequestStat;
+struct HttpRequestStat {
+    std::uint32_t words[4];
+};
 
 struct HttpCookieStats {
     std::size_t usedBytes;

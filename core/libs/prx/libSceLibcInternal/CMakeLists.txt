@@ -1623,3 +1623,36 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibcInternal>")
     endif()
 endif()
+target_sources(libSceLibcInternal PRIVATE PrintfInternals.cpp)
+if(BUILD_TESTING)
+    add_test_executable(guest_libc_internal_printf_internals_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcInternalPrintfInternals.cpp)
+    target_include_directories(guest_libc_internal_printf_internals_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libc_internal_printf_internals_tests PRIVATE libSceLibcInternal libkernel libc)
+    configure_windows_unwind(guest_libc_internal_printf_internals_tests)
+    add_test(NAME guest_libc_internal_printf_internals COMMAND guest_libc_internal_printf_internals_tests)
+    set_tests_properties(guest_libc_internal_printf_internals PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        if(CMAKE_VERSION VERSION_LESS 3.21)
+            add_custom_command(TARGET guest_libc_internal_printf_internals_tests POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:libSceLibcInternal>"
+                    "$<TARGET_FILE:libkernel>"
+                    "$<TARGET_FILE:libc>"
+                    "$<TARGET_FILE_DIR:guest_libc_internal_printf_internals_tests>"
+                VERBATIM)
+        endif()
+        if(CMAKE_VERSION VERSION_LESS 3.22)
+            string(REPLACE ";" "\\;" _printf_test_path "$ENV{PATH}")
+            if(_printf_test_path)
+                set_tests_properties(guest_libc_internal_printf_internals PROPERTIES ENVIRONMENT
+                    "PATH=$<TARGET_FILE_DIR:libSceLibcInternal>\\;${_printf_test_path}")
+            else()
+                set_tests_properties(guest_libc_internal_printf_internals PROPERTIES ENVIRONMENT
+                    "PATH=$<TARGET_FILE_DIR:libSceLibcInternal>")
+            endif()
+        else()
+            set_tests_properties(guest_libc_internal_printf_internals PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibcInternal>")
+        endif()
+    endif()
+endif()

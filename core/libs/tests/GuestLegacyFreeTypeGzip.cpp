@@ -523,7 +523,7 @@ void CheckSourceReads() {
     Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidStreamOperation);
     Require(Same(output, untouched));
     source.read = ReadTooMuch;
-    Require(Unimplemented([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
+    Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidStreamOperation);
     Require(Same(output, untouched) && counter.allocations == 0);
 }
 
@@ -538,8 +538,8 @@ void CheckOverlappingRecords() {
     Require(FT_Stream_OpenGzip_nid_postfix(output, source) == InvalidFileFormat);
     auto small = Gzip;
     *source = MemorySource(small.data(), small.size(), &memory);
-    Require(Unimplemented([&] { FT_Stream_OpenGzip_nid_postfix(output, source); }));
-    ReleaseLeaks(counter);
+    Require(FT_Stream_OpenGzip_nid_postfix(output, source) == InvalidStreamOperation);
+    Require(counter.allocations > 0 && counter.allocations == counter.frees && counter.live.empty());
 }
 
 void CheckUncompressMemoryRecords() {
@@ -707,11 +707,18 @@ int main() {
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), badLength, Gzip.data(), Gzip.size()); }));
     Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), badLength, Gzip.data(), Gzip.size()); }));
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, Gzip.size()); }));
-    Require(Unimplemented([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, Gzip.size()); }));
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, Gzip.size()); }));
     Require(length == output.size() && counter.allocations == counter.frees);
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, badBuffer, &length, Gzip.data(), Gzip.size()); }));
     Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&memory, badBuffer, &length, Gzip.data(), Gzip.size()); }));
     Require(length == output.size() && counter.allocations == counter.frees);
+    Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, std::uint64_t{0x40000000}); }));
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, std::uint64_t{0x40000000}); }));
+    Require(length == output.size() && counter.allocations == counter.frees);
+    length = std::uint64_t{0x40000000};
+    Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, badBuffer, &length, Gzip.data(), Gzip.size()); }));
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&memory, badBuffer, &length, Gzip.data(), Gzip.size()); }));
+    Require(length == std::uint64_t{0x40000000} && counter.allocations == counter.frees);
 
     const ReadOnlyPage readOnlyOutput(output.size());
     std::array<std::uint8_t, 64> untouched{};

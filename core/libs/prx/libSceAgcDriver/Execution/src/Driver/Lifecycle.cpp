@@ -53,6 +53,7 @@ namespace {
 constexpr std::uintptr_t InlineImportStackBytes = 256 * 1024;
 
 std::atomic<std::uint64_t> gpuMapImportThreads{0};
+std::atomic<Driver*> activeDriver{nullptr};
 
 void PrintFailure(std::exception_ptr error) {
     try {
@@ -165,6 +166,7 @@ Driver& Driver::Get() {
 }
 
 Driver::~Driver() {
+    activeDriver.store(nullptr, std::memory_order_release);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix(nullptr);
     stop();
@@ -301,13 +303,15 @@ Driver::Driver() {
     }
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&GuestMemory::PrepareHostWrite);
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix([](const GuestAllocations::Mapped& ranges, std::uint64_t generation) {
+        auto* const driver = activeDriver.load(std::memory_order_acquire);
+        if (driver == nullptr) return;
         const auto import = [&] {
             try {
-                const auto current = Driver::Get().device.Load();
+                const auto current = driver->device.Load();
                 if (current == nullptr || current->ImportGuestMemory(ranges, generation, false)) return;
                 std::unique_lock lock(GuestMemory::GpuMutex(), std::try_to_lock);
                 if (!lock.owns_lock()) return;
-                if (Driver::Get().device.Load() == current) current->ImportGuestMemory(ranges, generation, true);
+                if (driver->device.Load() == current) current->ImportGuestMemory(ranges, generation, true);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[gpu] import of GPU memory at its mapping failed: %s\n", error.what());
             }
@@ -326,6 +330,7 @@ Driver::Driver() {
         gpuMapImportThreads.fetch_add(1, std::memory_order_relaxed);
         host.join();
     });
+    activeDriver.store(this, std::memory_order_release);
     PerformanceOverlay::SetDriverCounters([] { return Driver::Get().OverlayCounters(); });
 }
 

@@ -143,13 +143,13 @@ void ReadPatternOptions(FcPattern* pattern, CairoFtFontFaceKey& key) {
 }
 
 extern "C" CairoFontFace* APS5_VABI cairo_ft_font_face_create_for_pattern(FcPattern* pattern) {
-    if (!pattern) NotImplemented_nid_no_patch(__func__);
+    if (!pattern) GuestFault_nid_no_patch(__func__);
     CairoFtFontFaceKey key;
     void* face{};
     FcResult result = FcPatternGetFTFace_nid_postfix(pattern, "ftface", 0, &face);
     if (result == FcResultOutOfMemory) return CairoFontFaceNilNoMemory();
     if (result == FcResultMatch) {
-        if (!face) NotImplemented_nid_no_patch(__func__);
+        if (!face) GuestFault_nid_no_patch(__func__);
         key.fromFace = true;
         key.face = face;
     } else {
