@@ -264,6 +264,8 @@ int main(int argc, char** argv) {
         Require(std::filesystem::exists(aliasRoot / "save.bin"));
         Require(openAt(aliasFd, "../alias-parent-secret.txt", SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 13);
         Require(openAt(aliasFd, "../alias-escape.txt", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0644) == -1 && *error() == 13);
+        std::filesystem::path aliasOutsideResolved;
+        Require(resolveInDir(reinterpret_cast<const char*>(aliasHostUtf8.c_str()), "../alias-parent-secret.txt", aliasOutsideResolved, false, false) == 13);
         Require(!std::filesystem::exists(aliasParent / "alias-escape.txt"));
         Require(close(aliasFd) == 0);
         removeAlias("/savedata0");

@@ -15,6 +15,7 @@
 #include "fphdlimp.h"
 #include "unicode/fpositer.h"
 #include "unicode/ufieldpositer.h"
+#include <cerrno>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -40,13 +41,16 @@ std::unordered_map<UFieldPositionIterator*, std::shared_ptr<IteratorSlot>> itera
 std::shared_ptr<IteratorSlot> LookupIterator(UFieldPositionIterator* fpositer, const char* caller) {
     const std::lock_guard lock(iteratorMutex);
     const auto it = iterators.find(fpositer);
-    if (it == iterators.end()) NotImplemented_nid_no_patch(caller);
+    if (it == iterators.end()) GuestFault_nid_no_patch(caller);
     return it->second;
 }
 
 void WriteStatus(std::int32_t* destination, std::int32_t previous, std::int32_t value, const char* function) {
-    if (value != previous && !GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) {
-        NotImplemented_nid_no_patch(function);
+    if (value != previous) {
+        const int savedErrno = errno;
+        const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+        errno = savedErrno;
+        if (!ok) GuestFault_nid_no_patch(function);
     }
 }
 
@@ -79,7 +83,7 @@ void StagingFieldPositionIterator::Reset(void* replacement) noexcept {
 FieldPositionIteratorLock AcquireFieldPositionIterator(UFieldPositionIterator* fpositer, const char* caller) {
     auto slot = LookupIterator(fpositer, caller);
     std::unique_lock<std::mutex> slotLock(slot->mutex);
-    if (slot->closed) NotImplemented_nid_no_patch(caller);
+    if (slot->closed) GuestFault_nid_no_patch(caller);
     return FieldPositionIteratorLock{std::move(slot), std::move(slotLock)};
 }
 
@@ -116,7 +120,7 @@ void APS5_VABI ufieldpositer_close_nid_postfix(UFieldPositionIterator* fpositer)
     {
         const std::lock_guard lock(iteratorMutex);
         const auto it = iterators.find(fpositer);
-        if (it == iterators.end()) NotImplemented_nid_no_patch(__func__);
+        if (it == iterators.end()) GuestFault_nid_no_patch(__func__);
         slot = std::move(it->second);
         iterators.erase(it);
     }
@@ -126,7 +130,12 @@ void APS5_VABI ufieldpositer_close_nid_postfix(UFieldPositionIterator* fpositer)
 
 UFieldPositionIterator* APS5_VABI ufieldpositer_open_nid_postfix(std::int32_t* status) {
     std::int32_t previous = 0;
-    if (!GuestCopyIn_nid_no_patch(&previous, status, sizeof(previous))) NotImplemented_nid_no_patch(__func__);
+    {
+        const int savedErrno = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(&previous, status, sizeof(previous));
+        errno = savedErrno;
+        if (!ok) GuestFault_nid_no_patch(__func__);
+    }
     if (previous > 0) return nullptr;
     auto error = static_cast<UErrorCode>(previous);
     std::unique_ptr<UFieldPositionIterator, decltype(&ufieldpositer_close)> iterator(ufieldpositer_open(&error),
@@ -150,22 +159,23 @@ std::int32_t APS5_VABI ufieldpositer_next_nid_postfix(UFieldPositionIterator* fp
                                                     std::int32_t* endIndex) {
     const auto slot = LookupIterator(fpositer, __func__);
     const std::lock_guard slotLock(slot->mutex);
-    if (slot->closed) NotImplemented_nid_no_patch(__func__);
+    if (slot->closed) GuestFault_nid_no_patch(__func__);
     icu::FieldPosition field;
     if (!reinterpret_cast<icu::FieldPositionIterator*>(slot->handle)->next(field)) return -1;
+    const int savedErrno = errno;
     const GuestArena::HostWrite beginAccess(beginIndex, beginIndex ? sizeof(*beginIndex) : 0);
     const GuestArena::HostWrite endAccess(endIndex, endIndex ? sizeof(*endIndex) : 0);
-    if (!beginAccess.Open() || !endAccess.Open() ||
-        (beginIndex && !GuestWritable_nid_no_patch(beginIndex, sizeof(*beginIndex))) ||
-        (endIndex && !GuestWritable_nid_no_patch(endIndex, sizeof(*endIndex)))) {
-        NotImplemented_nid_no_patch(__func__);
-    }
+    const bool writable = beginAccess.Open() && endAccess.Open() &&
+                          (!beginIndex || GuestWritable_nid_no_patch(beginIndex, sizeof(*beginIndex))) &&
+                          (!endIndex || GuestWritable_nid_no_patch(endIndex, sizeof(*endIndex)));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(__func__);
     const std::int32_t begin = field.getBeginIndex();
     const std::int32_t end = field.getEndIndex();
-    if ((beginIndex && !GuestCopyOut_nid_no_patch(beginIndex, &begin, sizeof(begin))) ||
-        (endIndex && !GuestCopyOut_nid_no_patch(endIndex, &end, sizeof(end)))) {
-        NotImplemented_nid_no_patch(__func__);
-    }
+    const bool copied = (!beginIndex || GuestCopyOut_nid_no_patch(beginIndex, &begin, sizeof(begin))) &&
+                        (!endIndex || GuestCopyOut_nid_no_patch(endIndex, &end, sizeof(end)));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return field.getField();
 }
 
