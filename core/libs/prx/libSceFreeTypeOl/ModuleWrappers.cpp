@@ -944,8 +944,13 @@ const void* APS5_VABI sceFreeTypeOlGetModuleInterface_nid_no_patch(void* library
     if (!copied) GuestFault_nid_no_patch(__func__);
     if (!host) return nullptr;
     const std::string name = CopyGuestCString(modName, __func__);
-    const void* iface = FT_Get_Module_Interface(host, name.c_str());
-    if (!iface) return nullptr;
+    const bool hasInterface = FreeTypeWithRegisteredLibrary_nid_no_patch(
+        static_cast<const GuestLibrary*>(library),
+        [](FT_Library liveHost, void* context) {
+            return FT_Get_Module_Interface(liveHost, static_cast<const std::string*>(context)->c_str()) != nullptr;
+        },
+        const_cast<std::string*>(&name));
+    if (!hasInterface) return nullptr;
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("5NYsP564wwY", sceFreeTypeOlGetModuleInterface_nid_no_patch);
