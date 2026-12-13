@@ -241,6 +241,7 @@ void TestSetupAndUpdateFamilies() {
     errno = 41;
     RequireError(sceFontGraphicsSetupClipping(res, reinterpret_cast<const FontGraphicsRegion*>(0x10)), InvalidRegion);
     Require(errno == 41);
+    RequireError(sceFontGraphicsSetupClipping(res, &region), Sticky);
     frame.error = 0;
     RequireError(sceFontGraphicsUpdateClipping(res, &badRegion), InvalidRegion);
     frame.error = 0;
@@ -411,6 +412,65 @@ void TestDeviceUsage() {
 
     instanceSlot = nullptr;
     RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), Uninitialized);
+
+    instanceSlot = &dummyInstance;
+    device.payloadPool = nullptr;
+    Require(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage) == 0);
+    Require(usage.first.storage.capacity == 512 && usage.second.storage.capacity == 0);
+    device.payloadPool = &payloadPool;
+
+    service.instanceSlot = reinterpret_cast<void**>(0x10);
+    errno = 89;
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
+    Require(errno == 89);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+
+    void* lockedSlot = reinterpret_cast<void*>(~std::uintptr_t{0});
+    service.instanceSlot = &lockedSlot;
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), Uninitialized);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+    service.instanceSlot = &instanceSlot;
+
+    PthreadMutex destroyedMutex = nullptr;
+    Require(scePthreadMutexInit(&destroyedMutex, nullptr, "TestPoolMutex") == 0);
+    Require(scePthreadMutexDestroy(&destroyedMutex) == 0);
+    pool.mutex = &destroyedMutex;
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+    pool.mutex = nullptr;
+
+    std::size_t pageSize = 4096;
+#if defined(_WIN32)
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    pageSize = static_cast<std::size_t>(sysInfo.dwPageSize);
+    auto* guardPages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(guardPages != nullptr);
+    DWORD oldGuardProtect = 0;
+    Require(VirtualProtect(guardPages + pageSize, pageSize, PAGE_NOACCESS, &oldGuardProtect) != 0);
+#else
+    const long sysPage = sysconf(_SC_PAGESIZE);
+    if (sysPage > 0) pageSize = static_cast<std::size_t>(sysPage);
+    auto* guardPages = static_cast<std::uint8_t*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(guardPages != MAP_FAILED);
+    Require(mprotect(guardPages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    auto* truncatedPool = reinterpret_cast<TestPool*>(guardPages + pageSize - (sizeof(TestPool) - sizeof(TestPoolEntry)));
+    std::memset(truncatedPool, 0, sizeof(TestPool) - sizeof(TestPoolEntry));
+    truncatedPool->entryCount = 2;
+    truncatedPool->entries[0].memory = poolMem.data();
+    truncatedPool->entries[0].slotSize = 64;
+    truncatedPool->entries[0].total = 8;
+    truncatedPool->entries[0].used = 3;
+    device.pool = truncatedPool;
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+    device.pool = &pool;
+#if defined(_WIN32)
+    Require(VirtualFree(guardPages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(guardPages, pageSize * 2) == 0);
+#endif
 }
 
 FontGraphicsFrame* g_reentrantCancelFrame = nullptr;
@@ -476,11 +536,77 @@ void TestReentrantCallbackAndReadOnlyFrameWrites() {
     RequireError(sceFontGraphicsDrawingFinish(&finishPtr, nullptr), InvalidParameter);
     Require(errno == 92);
     Require(finishPtr == roApiFrame);
+
+    TestDrawupFrame writableFrame = MakeFrame(obj);
+    auto* writableApiFrame = reinterpret_cast<FontGraphicsFrame*>(&writableFrame);
+    FontGraphicsResource* writableRes = nullptr;
+    Require(sceFontGraphicsBeginFrame(writableApiFrame, 0, &writableRes) == 0);
+#if defined(_WIN32)
+    Require(VirtualProtect(roMem, pageSize, PAGE_READWRITE, &oldProtect) != 0);
+#else
+    Require(mprotect(roMem, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    auto* roFrameSlot = static_cast<FontGraphicsFrame**>(roMem);
+    *roFrameSlot = writableApiFrame;
+#if defined(_WIN32)
+    Require(VirtualProtect(roMem, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(roMem, pageSize, PROT_READ) == 0);
+#endif
+    errno = 93;
+    RequireError(sceFontGraphicsDrawingCancel(roFrameSlot), InvalidParameter);
+    Require(errno == 93);
+    Require(writableFrame.tag == 0xf53);
+    Require(sceFontGraphicsSetupLocation(writableRes, 2.0f, 3.0f) == 0);
+    Require(sceFontGraphicsEndFrame(writableApiFrame) == 0);
+    errno = 94;
+    RequireError(sceFontGraphicsDrawingFinish(roFrameSlot, nullptr), InvalidParameter);
+    Require(errno == 94);
+    Require(writableFrame.sequence != 0xffffffffu);
+    FontGraphicsFrame* retryFinishPtr = writableApiFrame;
+    Require(sceFontGraphicsDrawingFinish(&retryFinishPtr, nullptr) == 0);
+    Require(retryFinishPtr == nullptr && writableFrame.sequence == 0xffffffffu);
 #if defined(_WIN32)
     Require(VirtualFree(roMem, 0, MEM_RELEASE) != 0);
 #else
     Require(munmap(roMem, pageSize) == 0);
 #endif
+}
+
+struct TestGradientLink {
+    std::uint8_t type;
+    std::uint8_t reserved1[3];
+    std::uint32_t epoch;
+    TestGradientLink* next;
+};
+
+void TestOpaqueHandlesAndSealedAppend() {
+    TestDrawupObject obj{};
+    TestDrawupFrame frame = MakeFrame(obj);
+    auto* apiFrame = reinterpret_cast<FontGraphicsFrame*>(&frame);
+
+    FontGraphicsResource* first = nullptr;
+    Require(sceFontGraphicsBeginFrame(apiFrame, 0, &first) == 0);
+    Require(sceFontGraphicsEndFrame(apiFrame) == 0);
+    for (int i = 0; i < 16; ++i) {
+        FontGraphicsResource* next = nullptr;
+        Require(sceFontGraphicsBeginFrame(apiFrame, 0, &next) == 0);
+        Require(next != first);
+        RequireError(sceFontGraphicsSetupLocation(first, 1.0f, 2.0f), InvalidObject);
+        Require(sceFontGraphicsEndFrame(apiFrame) == 0);
+    }
+
+    FontGraphicsFrame* finishPtr = apiFrame;
+    Require(sceFontGraphicsDrawingFinish(&finishPtr, nullptr) == 0);
+    Require(finishPtr == nullptr && frame.sequence == 0xffffffffu);
+
+    TestGradientLink gradient{};
+    gradient.type = 0x20;
+    gradient.epoch = 1;
+    gradient.next = nullptr;
+    const float rgba[4] = {1.0f, 0.5f, 0.25f, 1.0f};
+    RequireError(sceFontGraphicsAppendGradientSegment(apiFrame, &gradient, 0.5f, rgba), Sealed);
+    Require(gradient.next == nullptr);
 }
 
 }
@@ -491,6 +617,7 @@ int main() {
     TestSetupAndUpdateFamilies();
     TestDeviceUsage();
     TestReentrantCallbackAndReadOnlyFrameWrites();
+    TestOpaqueHandlesAndSealedAppend();
     Require(g_errorCount > 0);
     sceFontSetGraphicsErrorCallback(nullptr);
     return 0;

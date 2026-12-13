@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -279,6 +280,21 @@ int Fail(int error) {
     return error;
 }
 
+std::mutex& GetGraphicsRegistryMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+template <typename Fn>
+int RunWithGraphicsMutex(Fn&& fn) {
+    int err = SCE_FONT_OK;
+    {
+        std::lock_guard<std::mutex> lock(GetGraphicsRegistryMutex());
+        err = fn();
+    }
+    return err == SCE_FONT_OK ? SCE_FONT_OK : Fail(err);
+}
+
 bool IsObject(const void* pointer) {
     return reinterpret_cast<std::uintptr_t>(pointer) + 1 >= 2;
 }
@@ -500,19 +516,19 @@ int GraphicsFillRatesSetMapping(FontGraphicsFillRates* rates, float first, float
     return SCE_FONT_OK;
 }
 
-int DrawupRecordError(FontDrawupFrame* frame, int error) {
+int DrawupRecordErrorUnlocked(FontDrawupFrame* frame, int error) {
     frame->error = error;
-    return Fail(error);
+    return error;
 }
 
 FontDrawupRecord* DrawupAllocate(FontDrawupFrame* frame, std::uint32_t mode, int* error) {
     FontDrawupPool* const pool = frame->object->owner->pool;
     if (!pool) {
-        *error = DrawupRecordError(frame, FONT_GRAPHICS_ERROR_NO_RECORD_SPACE);
+        *error = DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_NO_RECORD_SPACE);
         return nullptr;
     }
     if (scePthreadMutexLock(pool->mutex) != 0) {
-        *error = DrawupRecordError(frame, FONT_GRAPHICS_ERROR_NO_RECORD_SPACE);
+        *error = DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_NO_RECORD_SPACE);
         return nullptr;
     }
     FontDrawupRecord* record = nullptr;
@@ -527,7 +543,7 @@ FontDrawupRecord* DrawupAllocate(FontDrawupFrame* frame, std::uint32_t mode, int
     }
     scePthreadMutexUnlock(pool->mutex);
     if (!record) {
-        *error = DrawupRecordError(frame, FONT_GRAPHICS_ERROR_NO_RECORD_SPACE);
+        *error = DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_NO_RECORD_SPACE);
         return nullptr;
     }
     record->sizeTag = static_cast<std::uint8_t>(mode + DrawupRecordHeader);
@@ -645,69 +661,73 @@ bool SegmentWrite(FontDrawupFrame* frame, FontSegmentArena* arena,
     return true;
 }
 
-int DrawupFrameError(FontDrawupFrame* frame, int error) {
-    return frame ? DrawupRecordError(frame, error) : Fail(error);
+int DrawupFrameErrorUnlocked(FontDrawupFrame* frame, int error) {
+    return frame ? DrawupRecordErrorUnlocked(frame, error) : error;
 }
 
 int DrawupGradientRecord(FontGraphicsFrame* graphicsObject, std::uint32_t mode, const void* color1,
         const void* color2, void** output, float extent0, float extent1, float x0, float y0,
         float x1, float y1, std::uint8_t type) {
-    if (output) *output = nullptr;
-    auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
-    if (!frame || frame->tag != DrawupFrameTag)
-        return DrawupFrameError(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
-    if (frame->error)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_STICKY);
-    const auto* const c1 = static_cast<const float*>(color1);
-    const auto* const c2 = static_cast<const float*>(color2);
-    if (0.0f >= extent0 || 0.0f >= extent1 || mode > 2 || !c1 || !c2 || !DrawupColorValid(c1) || !DrawupColorValid(c2) || !output)
-        return DrawupRecordError(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
-    if (!frame->object)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
-    if (frame->sequence == DrawupPoolSealed)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_SEALED);
-    int error = 0;
-    FontDrawupRecord* const record = DrawupAllocate(frame, 0, &error);
-    if (!record) return error;
-    record->type = type;
-    record->gradient.color1 = DrawupPackColor(c1);
-    record->gradient.color2 = DrawupPackColor(c2);
-    record->gradient.extent0 = extent0;
-    record->gradient.extent1 = extent1;
-    record->gradient.mode = mode;
-    record->gradient.unused = 0;
-    record->gradient.values[0] = x0;
-    record->gradient.values[1] = y0;
-    record->gradient.values[2] = x1;
-    record->gradient.values[3] = y1;
-    if (type == DrawupTypeRadialGradient) record->gradient.tail = 0;
-    DrawupEnqueue(frame, record);
-    *output = record;
-    return SCE_FONT_OK;
+    return RunWithGraphicsMutex([&]() -> int {
+        if (output) *output = nullptr;
+        auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
+        if (!frame || frame->tag != DrawupFrameTag)
+            return DrawupFrameErrorUnlocked(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+        if (frame->error)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_STICKY);
+        const auto* const c1 = static_cast<const float*>(color1);
+        const auto* const c2 = static_cast<const float*>(color2);
+        if (0.0f >= extent0 || 0.0f >= extent1 || mode > 2 || !c1 || !c2 || !DrawupColorValid(c1) || !DrawupColorValid(c2) || !output)
+            return DrawupRecordErrorUnlocked(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
+        if (!frame->object)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+        if (frame->sequence == DrawupPoolSealed)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_SEALED);
+        int error = 0;
+        FontDrawupRecord* const record = DrawupAllocate(frame, 0, &error);
+        if (!record) return error;
+        record->type = type;
+        record->gradient.color1 = DrawupPackColor(c1);
+        record->gradient.color2 = DrawupPackColor(c2);
+        record->gradient.extent0 = extent0;
+        record->gradient.extent1 = extent1;
+        record->gradient.mode = mode;
+        record->gradient.unused = 0;
+        record->gradient.values[0] = x0;
+        record->gradient.values[1] = y0;
+        record->gradient.values[2] = x1;
+        record->gradient.values[3] = y1;
+        if (type == DrawupTypeRadialGradient) record->gradient.tail = 0;
+        DrawupEnqueue(frame, record);
+        *output = record;
+        return SCE_FONT_OK;
+    });
 }
 
 int GraphicsDrawupFillFlatColor(FontGraphicsFrame* graphicsObject, const void* color, void** output) {
-    if (output) *output = nullptr;
-    auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
-    if (!frame || frame->tag != DrawupFrameTag)
-        return DrawupFrameError(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
-    if (frame->error)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_STICKY);
-    const auto* const channels = static_cast<const float*>(color);
-    if (!channels || !DrawupColorValid(channels) || !output)
-        return DrawupRecordError(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
-    if (!frame->object)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
-    if (frame->sequence == DrawupPoolSealed)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_SEALED);
-    int error = 0;
-    FontDrawupRecord* const record = DrawupAllocate(frame, 0, &error);
-    if (!record) return error;
-    record->type = DrawupTypeFlatColor;
-    record->flat.color = DrawupPackColor(channels);
-    DrawupEnqueue(frame, record);
-    *output = record;
-    return SCE_FONT_OK;
+    return RunWithGraphicsMutex([&]() -> int {
+        if (output) *output = nullptr;
+        auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
+        if (!frame || frame->tag != DrawupFrameTag)
+            return DrawupFrameErrorUnlocked(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+        if (frame->error)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_STICKY);
+        const auto* const channels = static_cast<const float*>(color);
+        if (!channels || !DrawupColorValid(channels) || !output)
+            return DrawupRecordErrorUnlocked(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
+        if (!frame->object)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+        if (frame->sequence == DrawupPoolSealed)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_SEALED);
+        int error = 0;
+        FontDrawupRecord* const record = DrawupAllocate(frame, 0, &error);
+        if (!record) return error;
+        record->type = DrawupTypeFlatColor;
+        record->flat.color = DrawupPackColor(channels);
+        DrawupEnqueue(frame, record);
+        *output = record;
+        return SCE_FONT_OK;
+    });
 }
 
 int GraphicsDrawupFillLinearGradient(FontGraphicsFrame* graphicsObject, std::uint32_t mode,
@@ -726,133 +746,143 @@ int GraphicsDrawupFillRadialGradient(FontGraphicsFrame* graphicsObject, std::uin
 
 int GraphicsDrawupFillTextureImageObject(FontGraphicsFrame* graphicsObject, const void* fillObject,
         std::uint32_t mode, void** output, float x, float y, float width, float height) {
-    if (output) *output = nullptr;
-    auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
-    if (!frame || frame->tag != DrawupFrameTag)
-        return DrawupFrameError(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
-    if (frame->error)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_STICKY);
-    if (!output || !fillObject || !mode || width <= 0.0f || height <= 0.0f)
-        return DrawupRecordError(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
-    if (!frame->object)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
-    if (frame->sequence == DrawupPoolSealed)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_SEALED);
-    int error = 0;
-    FontDrawupRecord* const record = DrawupAllocate(frame, mode, &error);
-    if (!record) return error;
-    record->type = DrawupTypeTextureImage;
-    record->texture.state = 0;
-    record->texture.mode = mode;
-    record->texture.payload = reinterpret_cast<std::uint8_t*>(record) + DrawupRecordHeader;
-    record->texture.quad[0] = x;
-    record->texture.quad[1] = y;
-    record->texture.quad[2] = x + width;
-    record->texture.quad[3] = y + height;
-    std::memcpy(record->texture.payload, fillObject, mode);
-    DrawupEnqueue(frame, record);
-    *output = record;
-    return SCE_FONT_OK;
+    return RunWithGraphicsMutex([&]() -> int {
+        if (output) *output = nullptr;
+        auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
+        if (!frame || frame->tag != DrawupFrameTag)
+            return DrawupFrameErrorUnlocked(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+        if (frame->error)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_STICKY);
+        if (!output || !fillObject || !mode || width <= 0.0f || height <= 0.0f)
+            return DrawupRecordErrorUnlocked(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
+        if (!frame->object)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+        if (frame->sequence == DrawupPoolSealed)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_SEALED);
+        int error = 0;
+        FontDrawupRecord* const record = DrawupAllocate(frame, mode, &error);
+        if (!record) return error;
+        record->type = DrawupTypeTextureImage;
+        record->texture.state = 0;
+        record->texture.mode = mode;
+        record->texture.payload = reinterpret_cast<std::uint8_t*>(record) + DrawupRecordHeader;
+        record->texture.quad[0] = x;
+        record->texture.quad[1] = y;
+        record->texture.quad[2] = x + width;
+        record->texture.quad[3] = y + height;
+        std::memcpy(record->texture.payload, fillObject, mode);
+        DrawupEnqueue(frame, record);
+        *output = record;
+        return SCE_FONT_OK;
+    });
 }
 
 int GraphicsDrawupFillTexturePatternObject(FontGraphicsFrame* graphicsObject, const void* fillObject,
         std::uint32_t mode, std::uint32_t format, std::uint32_t select, std::uint32_t dimension1,
         std::uint32_t option1, std::uint32_t option2, std::uint32_t dimension2, void** output) {
-    constexpr std::uint32_t FormatBase[] = {0x100, 0x300, 0x400, 0x600, 0x200};
-    constexpr std::uint32_t SelectBase[] = {4, 1, 2, 3};
-    constexpr std::uint32_t Option1Flags[] = {0x1000, 0x3000, 0x4000, 0x6000, 0x2000};
-    constexpr std::uint32_t Option2Flags[] = {0x40, 0x10, 0x20, 0x30};
-    std::uint32_t formatWord = format < 5 ? FormatBase[format] : 0;
-    if (option1 < 5) formatWord |= Option1Flags[option1];
-    std::uint32_t selectWord = select < 4 ? SelectBase[select] : 0;
-    if (option2 < 4) selectWord |= Option2Flags[option2];
-    if (output) *output = nullptr;
-    auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
-    if (!frame || frame->tag != DrawupFrameTag)
-        return DrawupFrameError(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
-    if (frame->error)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_STICKY);
-    if (!output || ((dimension2 - 1u) | (dimension1 - 1u)) > 0xff || !formatWord || !selectWord)
-        return DrawupRecordError(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
-    if (!frame->object)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
-    if (frame->sequence == DrawupPoolSealed)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_SEALED);
-    int error = 0;
-    FontDrawupRecord* const record = DrawupAllocate(frame, mode, &error);
-    if (!record) return error;
-    record->type = DrawupTypeTexturePattern;
-    record->texture.state = 0;
-    record->texture.mode = mode;
-    record->texture.payload = reinterpret_cast<std::uint8_t*>(record) + DrawupRecordHeader;
-    auto* const params = reinterpret_cast<std::uint32_t*>(record->texture.quad);
-    params[0] = formatWord;
-    params[1] = selectWord;
-    auto* const dims = reinterpret_cast<std::uint8_t*>(&params[2]);
-    dims[0] = static_cast<std::uint8_t>(dimension1 - 1);
-    dims[1] = static_cast<std::uint8_t>(dimension2 - 1);
-    std::memcpy(record->texture.payload, fillObject, mode);
-    DrawupEnqueue(frame, record);
-    *output = record;
-    return SCE_FONT_OK;
+    return RunWithGraphicsMutex([&]() -> int {
+        constexpr std::uint32_t FormatBase[] = {0x100, 0x300, 0x400, 0x600, 0x200};
+        constexpr std::uint32_t SelectBase[] = {4, 1, 2, 3};
+        constexpr std::uint32_t Option1Flags[] = {0x1000, 0x3000, 0x4000, 0x6000, 0x2000};
+        constexpr std::uint32_t Option2Flags[] = {0x40, 0x10, 0x20, 0x30};
+        std::uint32_t formatWord = format < 5 ? FormatBase[format] : 0;
+        if (option1 < 5) formatWord |= Option1Flags[option1];
+        std::uint32_t selectWord = select < 4 ? SelectBase[select] : 0;
+        if (option2 < 4) selectWord |= Option2Flags[option2];
+        if (output) *output = nullptr;
+        auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
+        if (!frame || frame->tag != DrawupFrameTag)
+            return DrawupFrameErrorUnlocked(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+        if (frame->error)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_STICKY);
+        if (!output || ((dimension2 - 1u) | (dimension1 - 1u)) > 0xff || !formatWord || !selectWord)
+            return DrawupRecordErrorUnlocked(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
+        if (!frame->object)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+        if (frame->sequence == DrawupPoolSealed)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_SEALED);
+        int error = 0;
+        FontDrawupRecord* const record = DrawupAllocate(frame, mode, &error);
+        if (!record) return error;
+        record->type = DrawupTypeTexturePattern;
+        record->texture.state = 0;
+        record->texture.mode = mode;
+        record->texture.payload = reinterpret_cast<std::uint8_t*>(record) + DrawupRecordHeader;
+        auto* const params = reinterpret_cast<std::uint32_t*>(record->texture.quad);
+        params[0] = formatWord;
+        params[1] = selectWord;
+        auto* const dims = reinterpret_cast<std::uint8_t*>(&params[2]);
+        dims[0] = static_cast<std::uint8_t>(dimension1 - 1);
+        dims[1] = static_cast<std::uint8_t>(dimension2 - 1);
+        std::memcpy(record->texture.payload, fillObject, mode);
+        DrawupEnqueue(frame, record);
+        *output = record;
+        return SCE_FONT_OK;
+    });
 }
 
 int GraphicsAppendGradientSegment(FontGraphicsFrame* graphicsObject, void* gradient,
         float position, const void* color) {
-    auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
-    if (!frame || frame->tag != DrawupFrameTag)
-        return DrawupFrameError(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
-    if (frame->error)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_STICKY);
-    if (reinterpret_cast<std::uintptr_t>(gradient) + 1 < 2)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_INVALID_GRADIENT);
-    auto* const record = reinterpret_cast<FontSegmentLink*>(gradient);
-    if (record->type != DrawupTypeLinearGradient && record->type != DrawupTypeRadialGradient)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_INVALID_FILL);
-    if (0.0f > position || position > 1.0f)
-        return DrawupRecordError(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
-    const auto* const rgba = static_cast<const float*>(color);
-    if (!rgba || !DrawupColorValid(rgba))
-        return DrawupRecordError(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
-    FontSegmentLink* previous = record;
-    FontSegmentLink* next = record->next;
-    while (next && next->epoch == record->epoch
-            && position >= reinterpret_cast<FontSegmentStop*>(next)->position) {
-        previous = next;
-        next = next->next;
-    }
-    FontSegmentStop stop{};
-    stop.type = record->type;
-    stop.epoch = previous->epoch;
-    stop.next = reinterpret_cast<FontSegmentStop*>(next);
-    stop.position = position;
-    stop.color = DrawupPackColor(rgba);
-    auto* const object = frame->object;
-    auto* const arena = &object->resource->arena;
-    if (!frame->unitSize)
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_NO_SEGMENT_SPACE);
-    std::uint32_t offset = frame->unitUsed % frame->unitSize;
-    if (!frame->unit) offset = 0;
-    const std::uint32_t space = frame->unitSize - offset;
-    if (space <= 0x17) {
-        const std::uint8_t pad[] = {0xff, static_cast<std::uint8_t>(space), 0, 0};
-        SegmentWrite(frame, arena, pad, sizeof(pad), nullptr);
-        offset = frame->unitUsed % frame->unitSize;
-        if (frame->unit && offset) {
-            const std::uint32_t tail = frame->unitSize - offset;
-            std::uint8_t* const tailTarget = frame->unit + offset + 8;
-            std::uint8_t* const limit = arena->memory + static_cast<std::size_t>(arena->total) * arena->slotSize;
-            const std::size_t tailRoom = tailTarget < limit ? static_cast<std::size_t>(limit - tailTarget) : 0;
-            std::memset(tailTarget, 0, tail < tailRoom ? tail : tailRoom);
-            frame->unitUsed += tail;
+    return RunWithGraphicsMutex([&]() -> int {
+        auto* const frame = reinterpret_cast<FontDrawupFrame*>(graphicsObject);
+        if (!frame || frame->tag != DrawupFrameTag)
+            return DrawupFrameErrorUnlocked(frame, FONT_GRAPHICS_ERROR_INVALID_OBJECT);
+        if (frame->error)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_STICKY);
+        if (reinterpret_cast<std::uintptr_t>(gradient) + 1 < 2)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_INVALID_GRADIENT);
+        auto* const record = reinterpret_cast<FontSegmentLink*>(gradient);
+        if (record->type != DrawupTypeLinearGradient && record->type != DrawupTypeRadialGradient)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_INVALID_FILL);
+        if (0.0f > position || position > 1.0f)
+            return DrawupRecordErrorUnlocked(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
+        const auto* const rgba = static_cast<const float*>(color);
+        if (!rgba || !DrawupColorValid(rgba))
+            return DrawupRecordErrorUnlocked(frame, SCE_FONT_ERROR_INVALID_PARAMETER);
+        if (!frame->object)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+        if (frame->sequence == DrawupPoolSealed)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_SEALED);
+        FontSegmentLink* previous = record;
+        FontSegmentLink* next = record->next;
+        while (next && next->epoch == record->epoch
+                && position >= reinterpret_cast<FontSegmentStop*>(next)->position) {
+            previous = next;
+            next = next->next;
         }
-    }
-    std::uint8_t* first = nullptr;
-    if (!SegmentWrite(frame, arena, reinterpret_cast<const std::uint8_t*>(&stop),
-            sizeof(stop), &first))
-        return DrawupRecordError(frame, FONT_GRAPHICS_ERROR_NO_SEGMENT_SPACE);
-    previous->next = reinterpret_cast<FontSegmentLink*>(first);
-    return SCE_FONT_OK;
+        FontSegmentStop stop{};
+        stop.type = record->type;
+        stop.epoch = previous->epoch;
+        stop.next = reinterpret_cast<FontSegmentStop*>(next);
+        stop.position = position;
+        stop.color = DrawupPackColor(rgba);
+        auto* const object = frame->object;
+        auto* const arena = &object->resource->arena;
+        if (!frame->unitSize)
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_NO_SEGMENT_SPACE);
+        std::uint32_t offset = frame->unitUsed % frame->unitSize;
+        if (!frame->unit) offset = 0;
+        const std::uint32_t space = frame->unitSize - offset;
+        if (space <= 0x17) {
+            const std::uint8_t pad[] = {0xff, static_cast<std::uint8_t>(space), 0, 0};
+            SegmentWrite(frame, arena, pad, sizeof(pad), nullptr);
+            offset = frame->unitUsed % frame->unitSize;
+            if (frame->unit && offset) {
+                const std::uint32_t tail = frame->unitSize - offset;
+                std::uint8_t* const tailTarget = frame->unit + offset + 8;
+                std::uint8_t* const limit = arena->memory + static_cast<std::size_t>(arena->total) * arena->slotSize;
+                const std::size_t tailRoom = tailTarget < limit ? static_cast<std::size_t>(limit - tailTarget) : 0;
+                std::memset(tailTarget, 0, tail < tailRoom ? tail : tailRoom);
+                frame->unitUsed += tail;
+            }
+        }
+        std::uint8_t* first = nullptr;
+        if (!SegmentWrite(frame, arena, reinterpret_cast<const std::uint8_t*>(&stop),
+                sizeof(stop), &first))
+            return DrawupRecordErrorUnlocked(frame, FONT_GRAPHICS_ERROR_NO_SEGMENT_SPACE);
+        previous->next = reinterpret_cast<FontSegmentLink*>(first);
+        return SCE_FONT_OK;
+    });
 }
 
 }
@@ -1381,7 +1411,6 @@ struct GraphicsResourceState {
     FontDrawupFrame* ownerFrame = nullptr;
     std::uint64_t flags = 0;
     FontGraphicsDesignResource* designResource = nullptr;
-    bool ended = false;
     bool hasClipping = false;
     FontGraphicsRegion clipping{};
     std::array<float, 4> colorRates{1.0f, 1.0f, 1.0f, 1.0f};
@@ -1415,11 +1444,10 @@ struct GraphicsResourceState {
 
 struct GraphicsFrameState {
     std::vector<FontGraphicsResource*> activeStack;
-    std::vector<FontGraphicsResource*> ownedResources;
 };
 
 struct GraphicsStateRegistry {
-    std::mutex mutex;
+    std::uint64_t nextHandleId = 0x10000;
     std::unordered_map<FontGraphicsResource*, std::unique_ptr<GraphicsResourceState>> resources;
     std::unordered_map<FontDrawupFrame*, GraphicsFrameState> frames;
 };
@@ -1437,53 +1465,37 @@ bool IsValidFillMethodDescriptor(const FontGraphicsFillMethod& method) {
     return modeValid && typeValid;
 }
 
-int ValidateOpenFrame(FontGraphicsFrame* graphicsFrame, FontDrawupFrame*& outFrame, FontDrawupFrame& outCopy) {
-    outFrame = reinterpret_cast<FontDrawupFrame*>(graphicsFrame);
-    if (!IsObject(outFrame) || !SafeCopyIn(outCopy, outFrame) || outCopy.tag != DrawupFrameTag) {
-        return Fail(FONT_GRAPHICS_ERROR_INVALID_OBJECT);
-    }
-    if (outCopy.error != 0) {
-        outCopy.error = FONT_GRAPHICS_ERROR_STICKY;
-        SafeCopyOut(&outFrame->error, outCopy.error);
-        return Fail(FONT_GRAPHICS_ERROR_STICKY);
-    }
-    if (outCopy.object == nullptr) {
-        outCopy.error = FONT_GRAPHICS_ERROR_UNINITIALIZED;
-        SafeCopyOut(&outFrame->error, outCopy.error);
-        return Fail(FONT_GRAPHICS_ERROR_UNINITIALIZED);
-    }
-    if (outCopy.sequence == DrawupPoolSealed) {
-        outCopy.error = FONT_GRAPHICS_ERROR_SEALED;
-        SafeCopyOut(&outFrame->error, outCopy.error);
-        return Fail(FONT_GRAPHICS_ERROR_SEALED);
-    }
-    return SCE_FONT_OK;
-}
-
 int RecordFrameErrorWithoutCallback(FontDrawupFrame* frame, int error) {
     if (IsObject(frame)) SafeCopyOut(&frame->error, error);
     return error;
 }
 
-int RecordFrameErrorSafe(FontDrawupFrame* frame, int error) {
-    return Fail(RecordFrameErrorWithoutCallback(frame, error));
+int ValidateOpenFrameLocked(FontGraphicsFrame* graphicsFrame, FontDrawupFrame*& outFrame, FontDrawupFrame& outCopy) {
+    outFrame = reinterpret_cast<FontDrawupFrame*>(graphicsFrame);
+    if (!IsObject(outFrame) || !SafeCopyIn(outCopy, outFrame) || outCopy.tag != DrawupFrameTag) {
+        return FONT_GRAPHICS_ERROR_INVALID_OBJECT;
+    }
+    if (outCopy.error != 0) {
+        return RecordFrameErrorWithoutCallback(outFrame, FONT_GRAPHICS_ERROR_STICKY);
+    }
+    if (outCopy.object == nullptr) {
+        return RecordFrameErrorWithoutCallback(outFrame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+    }
+    if (outCopy.sequence == DrawupPoolSealed) {
+        return RecordFrameErrorWithoutCallback(outFrame, FONT_GRAPHICS_ERROR_SEALED);
+    }
+    return SCE_FONT_OK;
 }
 
 template <typename Fn>
 int RunWithRegistryLock(Fn&& fn) {
-    int err = SCE_FONT_OK;
-    {
-        auto& registry = GetGraphicsRegistry();
-        std::lock_guard<std::mutex> lock(registry.mutex);
-        err = fn(registry);
-    }
-    return err == SCE_FONT_OK ? SCE_FONT_OK : Fail(err);
+    return RunWithGraphicsMutex([&]() { return fn(GetGraphicsRegistry()); });
 }
 
 int ValidateLiveResourceLocked(GraphicsStateRegistry& registry, FontGraphicsResource* resource, GraphicsResourceState*& state) {
     if (!IsObject(resource)) return FONT_GRAPHICS_ERROR_INVALID_OBJECT;
     const auto it = registry.resources.find(resource);
-    if (it == registry.resources.end() || it->second == nullptr || it->second->ended) {
+    if (it == registry.resources.end() || it->second == nullptr) {
         return FONT_GRAPHICS_ERROR_INVALID_OBJECT;
     }
     state = it->second.get();
@@ -1509,7 +1521,7 @@ void MarkStateMutation(GraphicsResourceState& state, std::uint32_t flag, bool is
 void EraseFrameResourcesLocked(GraphicsStateRegistry& registry, FontDrawupFrame* frame) {
     const auto fit = registry.frames.find(frame);
     if (fit == registry.frames.end()) return;
-    for (FontGraphicsResource* handle : fit->second.ownedResources) {
+    for (FontGraphicsResource* handle : fit->second.activeStack) {
         registry.resources.erase(handle);
     }
     registry.frames.erase(fit);
@@ -1720,16 +1732,57 @@ struct FontDrawupPoolHeader {
 
 static_assert(sizeof(FontDrawupPoolHeader) == offsetof(FontDrawupPool, entries));
 
-void PopulatePoolUsage(FontDrawupPool* pool, FontGraphicsMemoryUsage& out) {
+struct ScopedPoolMutex {
+    PthreadMutex* mutex = nullptr;
+    bool locked = false;
+    ~ScopedPoolMutex() {
+        if (locked && mutex != nullptr) scePthreadMutexUnlock(mutex);
+    }
+};
+
+constexpr int InstanceProbeMaxRetries = 1000;
+constexpr KernelUseconds PoolMutexTimeoutUsec = 30000;
+
+int ProbeInstanceSlot(void** slot, FontGraphicsInstance*& outInstance) {
+    outInstance = nullptr;
+    if (!IsObject(slot)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+    void* const locked = reinterpret_cast<void*>(~std::uintptr_t{0});
+    for (int attempt = 0; attempt < InstanceProbeMaxRetries; ++attempt) {
+        void* current = nullptr;
+        if (!SafeCopyIn(current, slot)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+        if (current != locked) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            outInstance = static_cast<FontGraphicsInstance*>(current);
+            return outInstance == nullptr ? FONT_GRAPHICS_ERROR_UNINITIALIZED : SCE_FONT_OK;
+        }
+        sceKernelUsleep_nid_postfix(SlotRetryMicroseconds);
+    }
+    return FONT_GRAPHICS_ERROR_UNINITIALIZED;
+}
+
+int PopulatePoolUsage(FontDrawupPool* pool, FontGraphicsMemoryUsage& out) {
     out = FontGraphicsMemoryUsage{};
-    if (!IsObject(pool)) return;
+    if (pool == nullptr) return SCE_FONT_OK;
+    if (!IsObject(pool)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+    const auto* const poolBytes = reinterpret_cast<const std::uint8_t*>(pool);
+    PthreadMutex* mutex = nullptr;
+    if (!SafeCopyIn(mutex, reinterpret_cast<PthreadMutex* const*>(poolBytes + offsetof(FontDrawupPool, mutex)))) {
+        return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+    }
+    ScopedPoolMutex guard{mutex, false};
+    if (mutex != nullptr) {
+        if (!IsObject(mutex)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+        PthreadMutex mutexProbe = nullptr;
+        if (!SafeCopyIn(mutexProbe, mutex)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+        if (mutexProbe == nullptr && !SafeCopyOut(mutex, mutexProbe)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+        if (scePthreadMutexTimedlock(mutex, PoolMutexTimeoutUsec) != 0) {
+            return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+        }
+        guard.locked = true;
+    }
     FontDrawupPoolHeader header{};
-    if (!SafeCopyIn(header, reinterpret_cast<const FontDrawupPoolHeader*>(pool))) return;
-    PthreadMutex* const mutex = header.mutex;
-    const bool locked = mutex != nullptr && scePthreadMutexLock(mutex) == 0;
-    if (locked && !SafeCopyIn(header, reinterpret_cast<const FontDrawupPoolHeader*>(pool))) {
-        scePthreadMutexUnlock(mutex);
-        return;
+    if (!SafeCopyIn(header, reinterpret_cast<const FontDrawupPoolHeader*>(pool))) {
+        return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
     }
     std::uint64_t totalBytes = 0;
     std::uint64_t usedBytes = 0;
@@ -1740,7 +1793,9 @@ void PopulatePoolUsage(FontDrawupPool* pool, FontGraphicsMemoryUsage& out) {
     const std::uint32_t count = header.entryCount > 256 ? 256 : header.entryCount;
     for (std::uint32_t i = 0; i < count; ++i) {
         FontDrawupPoolEntry entry{};
-        if (!SafeCopyIn(entry, pool->entries + i)) break;
+        const auto* const entryPtr = reinterpret_cast<const FontDrawupPoolEntry*>(
+            poolBytes + offsetof(FontDrawupPool, entries) + static_cast<std::size_t>(i) * sizeof(FontDrawupPoolEntry));
+        if (!SafeCopyIn(entry, entryPtr)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
         if (i == 0) {
             firstAddress = entry.memory;
             firstSlotSize = entry.slotSize;
@@ -1752,7 +1807,6 @@ void PopulatePoolUsage(FontDrawupPool* pool, FontGraphicsMemoryUsage& out) {
     }
     const std::uint64_t peakSlots = header.maximum > usedSlots ? header.maximum : usedSlots;
     const std::uint64_t peakBytes = firstSlotSize != 0 ? peakSlots * firstSlotSize : usedBytes;
-    if (locked) scePthreadMutexUnlock(mutex);
     out.storage.capacity = static_cast<std::uint32_t>(totalBytes > UINT32_MAX ? UINT32_MAX : totalBytes);
     out.storage.used = static_cast<std::uint32_t>(usedBytes > UINT32_MAX ? UINT32_MAX : usedBytes);
     out.storage.available = out.storage.capacity >= out.storage.used ? out.storage.capacity - out.storage.used : 0;
@@ -1764,6 +1818,7 @@ void PopulatePoolUsage(FontDrawupPool* pool, FontGraphicsMemoryUsage& out) {
     out.allocations.peak = static_cast<std::uint32_t>(peakSlots > UINT32_MAX ? UINT32_MAX : peakSlots);
     out.allocations.change = 0;
     out.address = firstAddress;
+    return SCE_FONT_OK;
 }
 
 }
@@ -1782,12 +1837,17 @@ int GraphicsGetDeviceUsage(FontGraphicsDevice* device, FontGraphicsDeviceUsage* 
     if (!IsObject(data.service) || !SafeCopyIn(serviceData, data.service) || serviceData.tag != ServiceTag || serviceData.instanceSlot == nullptr) {
         return Fail(FONT_GRAPHICS_ERROR_INVALID_DEVICE);
     }
-    FontGraphicsInstance* instance = LockInstanceSlot(serviceData.instanceSlot);
-    UnlockInstanceSlot(serviceData.instanceSlot, instance);
-    if (instance == nullptr) return Fail(FONT_GRAPHICS_ERROR_UNINITIALIZED);
+    FontGraphicsInstance* instance = nullptr;
+    if (const int err = ProbeInstanceSlot(serviceData.instanceSlot, instance); err != SCE_FONT_OK) {
+        return Fail(err);
+    }
     FontGraphicsDeviceUsage localUsage{};
-    PopulatePoolUsage(data.pool, localUsage.first);
-    PopulatePoolUsage(data.payloadPool, localUsage.second);
+    if (const int err = PopulatePoolUsage(data.pool, localUsage.first); err != SCE_FONT_OK) {
+        return Fail(err);
+    }
+    if (const int err = PopulatePoolUsage(data.payloadPool, localUsage.second); err != SCE_FONT_OK) {
+        return Fail(err);
+    }
     if (!SafeCopyOut(usage, localUsage)) return Fail(FONT_GRAPHICS_ERROR_INVALID_PARAMETER);
     return SCE_FONT_OK;
 }
@@ -1796,103 +1856,117 @@ int GraphicsBeginFrame(FontGraphicsFrame* frame, std::uint64_t flags, FontGraphi
     if (resource != nullptr && !SafeCopyOut(resource, static_cast<FontGraphicsResource*>(nullptr))) {
         return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
     }
-    FontDrawupFrame* nativeFrame = nullptr;
-    FontDrawupFrame frameCopy{};
-    if (const int err = ValidateOpenFrame(frame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
-    if (resource == nullptr) return RecordFrameErrorSafe(nativeFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
-    auto state = std::make_unique<GraphicsResourceState>();
-    state->ownerFrame = nativeFrame;
-    state->flags = flags;
-    auto* const handle = reinterpret_cast<FontGraphicsResource*>(state.get());
-    auto& registry = GetGraphicsRegistry();
-    {
-        std::lock_guard<std::mutex> lock(registry.mutex);
-        registry.resources.emplace(handle, std::move(state));
+    return RunWithRegistryLock([&](GraphicsStateRegistry& registry) -> int {
+        FontDrawupFrame* nativeFrame = nullptr;
+        FontDrawupFrame frameCopy{};
+        if (const int err = ValidateOpenFrameLocked(frame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
+        if (resource == nullptr) return RecordFrameErrorWithoutCallback(nativeFrame, SCE_FONT_ERROR_INVALID_PARAMETER);
+        auto state = std::make_unique<GraphicsResourceState>();
+        state->ownerFrame = nativeFrame;
+        state->flags = flags;
+        auto* const handle = reinterpret_cast<FontGraphicsResource*>(static_cast<std::uintptr_t>(registry.nextHandleId));
+        registry.nextHandleId += 8;
+        bool committed = false;
+        struct BeginRollback {
+            GraphicsStateRegistry& registry;
+            FontDrawupFrame* frame;
+            FontGraphicsResource* handle;
+            bool& committed;
+            ~BeginRollback() noexcept {
+                if (committed) return;
+                registry.resources.erase(handle);
+                if (const auto fit = registry.frames.find(frame); fit != registry.frames.end()) {
+                    auto& stack = fit->second.activeStack;
+                    if (const auto it = std::find(stack.begin(), stack.end(), handle); it != stack.end()) {
+                        stack.erase(it);
+                    }
+                    if (stack.empty()) registry.frames.erase(fit);
+                }
+            }
+        } rollback{registry, nativeFrame, handle, committed};
         auto& frameState = registry.frames[nativeFrame];
+        frameState.activeStack.reserve(frameState.activeStack.size() + 1);
+        registry.resources.emplace(handle, std::move(state));
         frameState.activeStack.push_back(handle);
-        frameState.ownedResources.push_back(handle);
-    }
-    if (!SafeCopyOut(resource, handle)) {
-        {
-            std::lock_guard<std::mutex> lock(registry.mutex);
-            auto& frameState = registry.frames[nativeFrame];
-            if (!frameState.activeStack.empty() && frameState.activeStack.back() == handle) frameState.activeStack.pop_back();
-            if (!frameState.ownedResources.empty() && frameState.ownedResources.back() == handle) frameState.ownedResources.pop_back();
-            registry.resources.erase(handle);
+        if (!SafeCopyOut(resource, handle)) {
+            return SCE_FONT_ERROR_INVALID_PARAMETER;
         }
-        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
-    }
-    return SCE_FONT_OK;
+        committed = true;
+        return SCE_FONT_OK;
+    });
 }
 
 int GraphicsEndFrame(FontGraphicsFrame* frame) {
-    FontDrawupFrame* nativeFrame = nullptr;
-    FontDrawupFrame frameCopy{};
-    if (const int err = ValidateOpenFrame(frame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
-    return RunWithRegistryLock([&](GraphicsStateRegistry& registry) {
+    return RunWithRegistryLock([&](GraphicsStateRegistry& registry) -> int {
+        FontDrawupFrame* nativeFrame = nullptr;
+        FontDrawupFrame frameCopy{};
+        if (const int err = ValidateOpenFrameLocked(frame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
         const auto fit = registry.frames.find(nativeFrame);
         if (fit == registry.frames.end() || fit->second.activeStack.empty()) {
             return RecordFrameErrorWithoutCallback(nativeFrame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
         }
         FontGraphicsResource* const top = fit->second.activeStack.back();
         fit->second.activeStack.pop_back();
-        if (const auto rit = registry.resources.find(top); rit != registry.resources.end() && rit->second != nullptr) {
-            rit->second->ended = true;
+        registry.resources.erase(top);
+        if (fit->second.activeStack.empty()) {
+            registry.frames.erase(fit);
         }
         return SCE_FONT_OK;
     });
 }
 
 int GraphicsDrawingCancel(FontGraphicsFrame** frame) {
-    FontGraphicsFrame* guestFrame = nullptr;
-    if (!IsObject(frame) || !SafeCopyIn(guestFrame, frame)) return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
-    auto* const nativeFrame = reinterpret_cast<FontDrawupFrame*>(guestFrame);
-    FontDrawupFrame frameCopy{};
-    if (!IsObject(nativeFrame) || !SafeCopyIn(frameCopy, nativeFrame) || frameCopy.tag != DrawupFrameTag) {
-        return Fail(FONT_GRAPHICS_ERROR_INVALID_OBJECT);
-    }
-    const std::uint16_t clearedTag = 0;
-    if (!SafeCopyOut(&nativeFrame->tag, clearedTag)) {
-        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
-    }
-    {
-        auto& registry = GetGraphicsRegistry();
-        std::lock_guard<std::mutex> lock(registry.mutex);
+    return RunWithRegistryLock([&](GraphicsStateRegistry& registry) -> int {
+        FontGraphicsFrame* guestFrame = nullptr;
+        if (!IsObject(frame) || !SafeCopyIn(guestFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+        auto* const nativeFrame = reinterpret_cast<FontDrawupFrame*>(guestFrame);
+        FontDrawupFrame frameCopy{};
+        if (!IsObject(nativeFrame) || !SafeCopyIn(frameCopy, nativeFrame) || frameCopy.tag != DrawupFrameTag) {
+            return FONT_GRAPHICS_ERROR_INVALID_OBJECT;
+        }
+        if (!SafeCopyOut(frame, guestFrame)) {
+            return SCE_FONT_ERROR_INVALID_PARAMETER;
+        }
+        const std::uint16_t clearedTag = 0;
+        if (!SafeCopyOut(&nativeFrame->tag, clearedTag)) {
+            return SCE_FONT_ERROR_INVALID_PARAMETER;
+        }
         EraseFrameResourcesLocked(registry, nativeFrame);
-    }
-    if (!SafeCopyOut(frame, static_cast<FontGraphicsFrame*>(nullptr))) {
-        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
-    }
-    return SCE_FONT_OK;
+        if (!SafeCopyOut(frame, static_cast<FontGraphicsFrame*>(nullptr))) {
+            return SCE_FONT_ERROR_INVALID_PARAMETER;
+        }
+        return SCE_FONT_OK;
+    });
 }
 
 int GraphicsDrawingFinish(FontGraphicsFrame** frame, FontGraphicsDevice* device) {
-    FontGraphicsFrame* guestFrame = nullptr;
-    if (!IsObject(frame) || !SafeCopyIn(guestFrame, frame)) return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
-    FontDrawupFrame* nativeFrame = nullptr;
-    FontDrawupFrame frameCopy{};
-    if (const int err = ValidateOpenFrame(guestFrame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
-    if (device != nullptr) {
-        FontGraphicsDeviceData deviceData{};
-        if (!IsObject(device) || !SafeCopyIn(deviceData, reinterpret_cast<const FontGraphicsDeviceData*>(device)) || deviceData.tag != DeviceTag) {
-            return Fail(FONT_GRAPHICS_ERROR_INVALID_DEVICE);
+    return RunWithRegistryLock([&](GraphicsStateRegistry& registry) -> int {
+        FontGraphicsFrame* guestFrame = nullptr;
+        if (!IsObject(frame) || !SafeCopyIn(guestFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+        FontDrawupFrame* nativeFrame = nullptr;
+        FontDrawupFrame frameCopy{};
+        if (const int err = ValidateOpenFrameLocked(guestFrame, nativeFrame, frameCopy); err != SCE_FONT_OK) return err;
+        if (device != nullptr) {
+            FontGraphicsDeviceData deviceData{};
+            if (!IsObject(device) || !SafeCopyIn(deviceData, reinterpret_cast<const FontGraphicsDeviceData*>(device)) || deviceData.tag != DeviceTag) {
+                return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+            }
         }
-    }
-    const int err = RunWithRegistryLock([&](GraphicsStateRegistry& registry) {
         if (const auto fit = registry.frames.find(nativeFrame); fit != registry.frames.end() && !fit->second.activeStack.empty()) {
             return RecordFrameErrorWithoutCallback(nativeFrame, FONT_GRAPHICS_ERROR_UNINITIALIZED);
+        }
+        if (!SafeCopyOut(frame, guestFrame)) {
+            return SCE_FONT_ERROR_INVALID_PARAMETER;
         }
         if (!SafeCopyOut(&nativeFrame->sequence, DrawupPoolSealed)) {
             return SCE_FONT_ERROR_INVALID_PARAMETER;
         }
         EraseFrameResourcesLocked(registry, nativeFrame);
+        if (!SafeCopyOut(frame, static_cast<FontGraphicsFrame*>(nullptr))) {
+            return SCE_FONT_ERROR_INVALID_PARAMETER;
+        }
         return SCE_FONT_OK;
     });
-    if (err != SCE_FONT_OK) return err;
-    if (!SafeCopyOut(frame, static_cast<FontGraphicsFrame*>(nullptr))) {
-        return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
-    }
-    return SCE_FONT_OK;
 }
 
 int GraphicsSetFramePolicy(FontGraphicsResource* resource, std::int32_t policy, std::uint32_t value) {
