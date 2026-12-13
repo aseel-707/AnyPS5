@@ -69,6 +69,7 @@ extern "C" int SetWorkingDirectory_nid_no_patch(const char* resolved);
 extern "C" bool FinalPathComponentIsDot_nid_no_patch(const char* path);
 extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to);
 extern "C" int VerifyHostPathContained_nid_no_patch(const std::filesystem::path& base, const std::filesystem::path& candidate, bool followFinal = true);
+extern "C" int VerifyGuestLinkTargetContained_nid_no_patch(const char* baseDirectory, const char* path, const std::filesystem::path& resolvedLink);
 extern "C" int ValidateRenameSymlinks_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination);
 extern "C" bool SetTreeWalkCrossAlias_nid_no_patch(bool enabled);
 // Guest path aliases: a guest prefix such as "/savedata0" (a save-data mount point) resolves to a host

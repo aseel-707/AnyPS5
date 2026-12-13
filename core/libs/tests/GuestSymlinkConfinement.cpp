@@ -260,6 +260,35 @@ int main() {
     RemoveSymlink(aliasRoot2 / "to_sandbox_dir");
     RemoveSymlink(aliasRoot2 / "to_sandbox_file");
 
+    const int alias0Fd = sceKernelOpen("/savedata0", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(alias0Fd >= 0);
+    const auto linkBackTarget = (canonicalAliasRoot / "inside.txt").generic_string();
+    Require(CreateHostDirectorySymlink(canonicalSandbox / "ok", aliasRoot / "to_sandbox_ok"));
+    Require(CreateHostDirectorySymlink(canonicalSandbox / "ok", aliasRoot2 / "to_sandbox_ok"));
+    Require(CreateHostFileSymlink(canonicalAliasRoot / "inside.txt", sandbox / "ok" / "link_back"));
+    Require(ResolvePathError_nid_no_patch("/savedata0/to_sandbox_ok/link_back", resolved, false, true) == 0);
+    char linkBackBuf[512]{};
+    const auto linkBackLen = readlink_nid_postfix("/savedata0/to_sandbox_ok/link_back", linkBackBuf, sizeof(linkBackBuf));
+    Require(linkBackLen == static_cast<std::int64_t>(linkBackTarget.size()));
+    Require(std::string_view(linkBackBuf, static_cast<std::size_t>(linkBackLen)) == linkBackTarget);
+    std::memset(linkBackBuf, 0, sizeof(linkBackBuf));
+    const auto linkBackAtLen = readlinkat_nid_postfix(alias0Fd, "to_sandbox_ok/link_back", linkBackBuf, sizeof(linkBackBuf));
+    Require(linkBackAtLen == static_cast<std::int64_t>(linkBackTarget.size()));
+    Require(std::string_view(linkBackBuf, static_cast<std::size_t>(linkBackAtLen)) == linkBackTarget);
+    std::memset(linkBackBuf, '#', sizeof(linkBackBuf));
+    Require(readlink_nid_postfix("/ok/link_back", linkBackBuf, sizeof(linkBackBuf)) == -1 && Error() == 13);
+    Require(linkBackBuf[0] == '#');
+    Require(readlinkat_nid_postfix(rootFd, "ok/link_back", linkBackBuf, sizeof(linkBackBuf)) == -1 && Error() == 13);
+    Require(linkBackBuf[0] == '#');
+    Require(readlink_nid_postfix("/savedata1/to_sandbox_ok/link_back", linkBackBuf, sizeof(linkBackBuf)) == -1 && Error() == 13);
+    Require(linkBackBuf[0] == '#');
+    Require(readlinkat_nid_postfix(alias2Fd, "to_sandbox_ok/link_back", linkBackBuf, sizeof(linkBackBuf)) == -1 && Error() == 13);
+    Require(linkBackBuf[0] == '#');
+    RemoveSymlink(sandbox / "ok" / "link_back");
+    RemoveSymlink(aliasRoot2 / "to_sandbox_ok");
+    RemoveSymlink(aliasRoot / "to_sandbox_ok");
+    Require(sceKernelClose(alias0Fd) == 0);
+
     Require(open_nid_postfix("/savedata1/to_savedata0/inside.txt", SCE_KERNEL_O_RDONLY, 0) == -1 && Error() == 13);
     Require(open_nid_postfix("/savedata1/to_savedata0/canary_ordinary_cross_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
     Require(!std::filesystem::exists(aliasRoot / "canary_ordinary_cross_alias.txt"));

@@ -326,11 +326,10 @@ int SymbolicLinkLimitError(const std::filesystem::path& native, bool followLast,
     return 0;
 }
 
-std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer, std::size_t size) {
+std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer, std::size_t size, const char* baseDirectory, const char* guestPath) {
     auto resolved = requested;
     if (const int error = SymbolicLinkLimitError(requested, false, &resolved)) return Fail(error);
     const auto native = HostLongPath(requested);
-    const auto linkParent = resolved.parent_path().empty() ? std::filesystem::path(".") : resolved.parent_path();
     const auto resolvedForCheck = resolved;
     resolved = HostLongPath(resolved);
 #ifdef _WIN32
@@ -339,7 +338,7 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
         std::string target;
         if (!File::WindowsSymbolicLink::Read(resolved, target, "readlink") && !File::WindowsSymbolicLink::ReadJunction(resolved, target, "readlink"))
             return Fail(GuestEinval);
-        if (const int containmentError = VerifyHostPathContained_nid_no_patch(linkParent, resolvedForCheck, true))
+        if (const int containmentError = VerifyGuestLinkTargetContained_nid_no_patch(baseDirectory, guestPath, resolvedForCheck))
             return Fail(containmentError);
         return CopyLinkTarget(target, buffer, size);
     }
@@ -351,7 +350,7 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
     if (status.type() == std::filesystem::file_type::not_found)
         return Fail(HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestEnoent);
     if (!std::filesystem::is_symlink(status)) return Fail(GuestEinval);
-    if (const int containmentError = VerifyHostPathContained_nid_no_patch(linkParent, resolvedForCheck, true))
+    if (const int containmentError = VerifyGuestLinkTargetContained_nid_no_patch(baseDirectory, guestPath, resolvedForCheck))
         return Fail(containmentError);
     const auto target = std::filesystem::read_symlink(resolved, error).generic_string();
     if (error) return Fail(GuestError(error));
@@ -678,8 +677,8 @@ std::int64_t APS5_VABI readlink_nid_postfix(const char* path, char* buffer, std:
     std::string copy;
     if (const int error = CopyPath(path, copy)) return Fail(error);
     std::filesystem::path native;
-    if (const int error = ResolvePathNoFollowError_nid_no_patch(path, native)) return Fail(error);
-    return ReadNativeLink(native, buffer, size);
+    if (const int error = ResolvePathNoFollowError_nid_no_patch(copy.c_str(), native)) return Fail(error);
+    return ReadNativeLink(native, buffer, size, nullptr, copy.c_str());
 }
 
 std::int64_t APS5_VABI readlinkat_nid_postfix(int fd, const char* path, char* buffer, std::size_t size) {
@@ -688,9 +687,13 @@ std::int64_t APS5_VABI readlinkat_nid_postfix(int fd, const char* path, char* bu
     if (const int error = CopyPath(path, copy)) return Fail(error);
     if (HasWindowsRootPrefix_nid_no_patch(copy)) return Fail(GuestEinval);
     if (fd == GuestAtFdcwd || copy[0] == '/') return readlink_nid_postfix(copy.c_str(), buffer, size);
+    int baseError = 0;
+    const char* base = GetDirectoryDescriptorPath_nid_no_patch(fd, &baseError);
+    if (base == nullptr) return Fail(baseError);
+    const std::string baseDirectory(base);
     std::filesystem::path native;
-    if (const int error = ResolveDirectoryPathNoFollowError_nid_no_patch(fd, copy.c_str(), native)) return Fail(error);
-    return ReadNativeLink(native, buffer, size);
+    if (const int error = ResolvePathInDirectoryNoFollowError_nid_no_patch(baseDirectory.c_str(), copy.c_str(), native)) return Fail(error);
+    return ReadNativeLink(native, buffer, size, baseDirectory.c_str(), copy.c_str());
 }
 
 std::int64_t APS5_VABI pathconf_nid_postfix(const char* path, int name) {
