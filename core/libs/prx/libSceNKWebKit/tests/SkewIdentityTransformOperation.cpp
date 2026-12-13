@@ -585,7 +585,21 @@ void TestGuestPointerSafety() {
             Require(boundary[i] == 0x5A);
 
         Require(ThrowsFault([&] {
+            _ZN7WebCore22SkewTransformOperationC2EddNS_18TransformOperation13OperationTypeE(
+                reinterpret_cast<SkewTransformOperation*>(boundary), 12.0, 34.0, kSkew);
+        }));
+        for (std::size_t i = 0; i < 8; ++i)
+            Require(boundary[i] == 0x5A);
+
+        Require(ThrowsFault([&] {
             _ZN7WebCore26IdentityTransformOperationC1Ev(
+                reinterpret_cast<IdentityTransformOperation*>(boundary));
+        }));
+        for (std::size_t i = 0; i < 8; ++i)
+            Require(boundary[i] == 0x5A);
+
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26IdentityTransformOperationC2Ev(
                 reinterpret_cast<IdentityTransformOperation*>(boundary));
         }));
         for (std::size_t i = 0; i < 8; ++i)
@@ -599,9 +613,13 @@ void TestGuestPointerSafety() {
         auto* spanningSkew = reinterpret_cast<SkewTransformOperation*>(boundary);
         _ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13OperationTypeE(spanningSkew, 12.0, 34.0, kSkew);
         Require(spanningSkew->m_base.m_type == kSkew && spanningSkew->m_angleX == 12.0 && spanningSkew->m_angleY == 34.0);
+        _ZN7WebCore22SkewTransformOperationC2EddNS_18TransformOperation13OperationTypeE(spanningSkew, 56.0, 78.0, kSkewX);
+        Require(spanningSkew->m_base.m_type == kSkewX && spanningSkew->m_angleX == 56.0 && spanningSkew->m_angleY == 78.0);
 
         auto* spanningId = reinterpret_cast<IdentityTransformOperation*>(boundary);
         _ZN7WebCore26IdentityTransformOperationC1Ev(spanningId);
+        Require(spanningId->m_base.m_type == kIdentity && spanningId->m_base.m_refCount == 1);
+        _ZN7WebCore26IdentityTransformOperationC2Ev(spanningId);
         Require(spanningId->m_base.m_type == kIdentity && spanningId->m_base.m_refCount == 1);
 
 #ifdef _WIN32

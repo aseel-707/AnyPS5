@@ -103,7 +103,7 @@ TValue ReadGuest(const TValue* source, const char* caller) {
 }
 
 template<typename TValue>
-void WriteGuest(TValue* destination, const TValue& value, const char* caller) {
+void WriteCheckedGuest(TValue* destination, const TValue& value, const char* caller) {
     if (!destination)
         GuestFault_nid_no_patch(caller);
     ErrnoGuard guard;
@@ -139,7 +139,7 @@ template<typename TOut, typename TObj>
 TOut** PublishOwnedGuestResult(TOut** result, TObj* object, const char* caller) {
     FastMallocGuard alloc{object};
     TOut* out = reinterpret_cast<TOut*>(object);
-    WriteGuest(result, out, caller);
+    WriteCheckedGuest(result, out, caller);
     alloc.ptr = nullptr;
     return result;
 }
@@ -419,7 +419,7 @@ void APS5_VABI _ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13
     constructed.m_base.m_type = type;
     constructed.m_angleX = angleX;
     constructed.m_angleY = angleY;
-    WriteGuest(self, constructed, __func__);
+    WriteCheckedGuest(self, constructed, __func__);
 }
 
 void APS5_VABI _ZN7WebCore22SkewTransformOperationC2EddNS_18TransformOperation13OperationTypeE(
@@ -484,7 +484,7 @@ bool APS5_VABI _ZNK7WebCore22SkewTransformOperation5applyERNS_20TransformationMa
     auto localTransform = ReadGuest(&transform, __func__);
     RequireWritableGuest(&transform, sizeof(localTransform), __func__);
     _ZN7WebCore20TransformationMatrix4skewEdd(&localTransform, local.m_angleX, local.m_angleY);
-    WriteGuest(&transform, localTransform, __func__);
+    WriteCheckedGuest(&transform, localTransform, __func__);
     return false;
 }
 
@@ -562,7 +562,7 @@ void APS5_VABI _ZN7WebCore26IdentityTransformOperationC1Ev(IdentityTransformOper
     constructed.m_base.m_vptr = const_cast<IdentityVtable*>(&kIdentityVtable.dispatch);
     constructed.m_base.m_refCount = 1;
     constructed.m_base.m_type = kOperationIdentity;
-    WriteGuest(self, constructed, __func__);
+    WriteCheckedGuest(self, constructed, __func__);
 }
 
 void APS5_VABI _ZN7WebCore26IdentityTransformOperationC2Ev(IdentityTransformOperation* self) {
