@@ -123,13 +123,13 @@ int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3E
             if (ec) EC_KEY_free_nid_postfix(static_cast<EcKey*>(static_cast<void*>(ec)));
             return 0;
         }
+        value.type = EcType;
+        value.key = ec;
+        WriteKey_nid_no_patch(key, value, __func__);
     } catch (...) {
         if (ec) EC_KEY_free_nid_postfix(static_cast<EcKey*>(static_cast<void*>(ec)));
         throw;
     }
-    value.type = EcType;
-    value.key = ec;
-    WriteKey_nid_no_patch(key, value, __func__);
     return 1;
 }
 

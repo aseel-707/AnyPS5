@@ -141,6 +141,22 @@ std::uint64_t Reader::Root() const {
     return FirstChild(1);
 }
 
+std::uint64_t Reader::XmlMeta() const {
+    if (buffers.nodes.size() <= 2) return 0;
+    std::uint64_t p = 2;
+    while (p < buffers.nodes.size() && (~At(p) & 7) == 0) {
+        if (At(p) == 0x17) {
+            const char* skipped = SkippedText(p);
+            if (skipped != nullptr && std::strncmp(skipped, "xml", 3) == 0) {
+                const char next = skipped[3];
+                if (next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == '?') return p;
+            }
+        }
+        p = p + 1 + FieldLength(At(p + 1));
+    }
+    return 0;
+}
+
 std::uint64_t Reader::FirstChild(std::uint64_t node) const {
     CheckNode(node);
     if (node == 0) return 0;
