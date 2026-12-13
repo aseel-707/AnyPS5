@@ -1158,6 +1158,23 @@ void Driver::SuspendPoint() {
     writeCaptured(*this, *capture, captured);
 }
 
+int Driver::SetSubmitMode(std::uint32_t mode) {
+    if (stopping.load(std::memory_order_acquire)) {
+        return static_cast<int>(0x8a6d0005u);
+    }
+    constexpr std::uint32_t SubmitModeFlag = 0x20000u;
+    if (mode != 0) {
+        submitFlags.fetch_or(SubmitModeFlag, std::memory_order_acq_rel);
+    } else {
+        submitFlags.fetch_and(~SubmitModeFlag, std::memory_order_acq_rel);
+    }
+    return 0;
+}
+
+std::uint32_t Driver::SubmitFlags() const {
+    return submitFlags.load(std::memory_order_acquire);
+}
+
 bool Driver::waitFree(const Submission& submission) {
     if (submission.queue == 0 || submission.suspend || !submission.flips.empty() || !submission.renderingWaits.empty() || submission.rewindTail != nullptr) return false;
     for (std::size_t at = 0; at < submission.commands.size(); at += std::max<std::size_t>(1, Pm4::PacketWords(submission.commands[at]))) {

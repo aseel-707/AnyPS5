@@ -1,18 +1,24 @@
 #ifndef CORE_LIBS_PRX_LIBSCENPUNIVERSALDATASYSTEM_NPUNIVERSALDATASYSTEM_HPP
 #define CORE_LIBS_PRX_LIBSCENPUNIVERSALDATASYSTEM_NPUNIVERSALDATASYSTEM_HPP
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 
 #include "SceTypes.hpp"
 #include "prx/libSceNpUniversalDataSystem/include/UdsEvent.hpp"
+#include "prx/libc/include/General.hpp"
 
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_OK = 0;
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT = -2141900542;
@@ -57,10 +63,17 @@ public:
         return values.contains(value);
     }
 
+    TValue* Find(const TValue* value) {
+        if (value == nullptr) return nullptr;
+        std::lock_guard lock(mutex);
+        const auto found = values.find(value);
+        return found == values.end() ? nullptr : found->second.get();
+    }
+
     template <typename F>
     void ForEach(F&& visit) {
         std::lock_guard lock(mutex);
-        for (const auto& [pointer, value] : values) visit(pointer);
+        for (const auto& [pointer, value] : values) visit(value.get());
     }
 
     void Clear() {
@@ -72,6 +85,75 @@ private:
     std::mutex mutex;
     std::map<const TValue*, std::unique_ptr<TValue>> values;
 };
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+template <typename F>
+class RollbackGuard {
+public:
+    explicit RollbackGuard(F rollback) : action(std::move(rollback)) {}
+    ~RollbackGuard() {
+        if (active) action();
+    }
+    void Dismiss() { active = false; }
+
+private:
+    F action;
+    bool active = true;
+};
+
+inline bool GuestCopyInPreservingErrno(void* destination, const void* source, std::size_t bytes) {
+    ErrnoGuard guard;
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+inline bool GuestCopyOutPreservingErrno(void* destination, const void* source, std::size_t bytes) {
+    ErrnoGuard guard;
+    return GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+inline bool GuestWritablePreservingErrno(void* destination, std::size_t bytes) {
+    ErrnoGuard guard;
+    return GuestWritable_nid_no_patch(destination, bytes);
+}
+
+inline void CopyGuestStringChecked(const char* source, std::string& destination, const char* funcName) {
+    static constexpr std::size_t limits[] = {256, 4096, 65536, 1048576};
+    for (const std::size_t limit : limits) {
+        int error = 0;
+        {
+            ErrnoGuard guard;
+            error = CopyGuestString_nid_no_patch(source, limit, destination);
+        }
+        if (error == 0) return;
+        if (error == 12) throw std::bad_alloc();
+        if (error == 14) GuestFault_nid_no_patch(funcName);
+    }
+    GuestFault_nid_no_patch(funcName);
+}
+
+inline void CopyGuestBinaryChecked(const void* source, std::size_t size, Binary& destination, const char* funcName) {
+    destination.clear();
+    if (size == 0) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    std::uint8_t chunk[4096]{};
+    std::size_t offset = 0;
+    while (offset < size) {
+        if (base > std::numeric_limits<std::uintptr_t>::max() - offset) GuestFault_nid_no_patch(funcName);
+        const std::size_t count = (std::min)(sizeof(chunk), size - offset);
+        if (!GuestCopyInPreservingErrno(chunk, reinterpret_cast<const void*>(base + offset), count)) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        destination.insert(destination.end(), chunk, chunk + count);
+        offset += count;
+    }
+}
+
+NpUniversalDataSystemEventPropertyArray* FindPublicArray(const void* target);
+NpUniversalDataSystemEventPropertyObject* FindPublicObject(const void* target);
 
 struct ContextOwner {
     std::int32_t userId = 0;
