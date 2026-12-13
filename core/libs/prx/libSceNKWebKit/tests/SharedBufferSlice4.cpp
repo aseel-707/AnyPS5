@@ -27,6 +27,7 @@
 #endif
 #include <windows.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -445,6 +446,17 @@ void TestFileFactoriesAndMappedFileData() {
     Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedDevZero, &devZeroPath) == &mappedDevZero);
     Require(mappedDevZero == nullptr);
     RemovePathAlias_nid_no_patch("/sb4dev");
+
+    const auto fifoHostPath = dir / "pipe.fifo";
+    Require(::mkfifo(fifoHostPath.c_str(), 0600) == 0);
+    const String fifoPath = MakeString("/sb4tmp/pipe.fifo");
+    SharedBuffer* readFifo = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+    Require(_ZN7WebCore12SharedBuffer21createFromReadingFileERKN3WTF6StringE(&readFifo, &fifoPath) == &readFifo);
+    Require(readFifo == nullptr);
+
+    SharedBuffer* mappedFifo = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+    Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedFifo, &fifoPath) == &mappedFifo);
+    Require(mappedFifo == nullptr);
 #endif
 
     WTF::MappedFileData mapped1{};
@@ -546,8 +558,93 @@ void TestConsistencyAndBoundaryEdgeCases() {
     multi->m_size = 64u;
     Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer7decoderEv(multi); },
         "_ZNK7WebCore12SharedBuffer7decoderEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv(multi); },
+        "_ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer4dataEv(multi); },
+        "_ZNK7WebCore12SharedBuffer4dataEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer14dataAsUInt8PtrEv(multi); },
+        "_ZNK7WebCore12SharedBuffer4dataEv"));
     multi->m_size = 6u;
+
+    SharedBufferDataSegment* singleSeg = multi->m_segments.inlineBuffer[0].segment;
+    Require(singleSeg != nullptr);
+    const std::uint32_t savedCap = singleSeg->m_storage.vector.capacity;
+    singleSeg->m_storage.vector.capacity = 2u;
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv(multi); },
+        "_ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer4dataEv(multi); },
+        "_ZNK7WebCore12SharedBuffer4dataEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer7decoderEv(multi); },
+        "_ZNK7WebCore12SharedBuffer7decoderEv"));
+    singleSeg->m_storage.vector.capacity = savedCap;
+
+    const std::uint32_t savedInlineCap = multi->m_segments.capacity;
+    multi->m_segments.capacity = 2u;
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6appendEPKcm(multi, "x", 1); },
+        "_ZN7WebCore12SharedBuffer6appendEPKcm"));
+    multi->m_segments.capacity = savedInlineCap;
     DestroyBuffer(multi);
+
+    SharedBuffer* emptyBadSize = nullptr;
+    _ZN7WebCore12SharedBuffer6createEv(&emptyBadSize);
+    emptyBadSize->m_size = 4u;
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv(emptyBadSize); },
+        "_ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv"));
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer4dataEv(emptyBadSize); },
+        "_ZNK7WebCore12SharedBuffer4dataEv"));
+    emptyBadSize->m_size = 0u;
+    DestroyBuffer(emptyBadSize);
+
+    SharedBuffer* tableOwner = nullptr;
+    SharedBuffer* otherOwner = nullptr;
+    _ZN7WebCore12SharedBuffer6createEv(&tableOwner);
+    _ZN7WebCore12SharedBuffer6createEv(&otherOwner);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(tableOwner, "aa", 2);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(tableOwner, "bb", 2);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(tableOwner, "cc", 2);
+    Require(tableOwner->m_segments.capacity == 4u && tableOwner->m_segments.size == 3u);
+
+    SharedBufferDataSegmentVectorEntry fakeTable[4]{};
+    const SharedBufferDataSegmentVectorEntry sentinel{0x12345678u, reinterpret_cast<SharedBufferDataSegment*>(std::uintptr_t{0x87654321u})};
+    fakeTable[0] = sentinel;
+    fakeTable[1] = sentinel;
+    SharedBufferDataSegmentVectorEntry* const savedTablePtr = tableOwner->m_segments.buffer;
+    const std::uint32_t savedTableCap = tableOwner->m_segments.capacity;
+    const std::uint32_t savedTableSize = tableOwner->m_segments.size;
+
+    tableOwner->m_segments.buffer = fakeTable;
+    tableOwner->m_segments.capacity = 4u;
+    tableOwner->m_segments.size = 0u;
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6appendEPKcm(tableOwner, "zz", 2); },
+        "_ZN7WebCore12SharedBuffer6appendEPKcm"));
+    Require(fakeTable[0].beginPosition == sentinel.beginPosition && fakeTable[0].segment == sentinel.segment);
+
+    _ZN7WebCore12SharedBuffer6appendEPKcm(otherOwner, "11", 2);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(otherOwner, "22", 2);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(otherOwner, "33", 2);
+    Require(otherOwner->m_segments.capacity == 4u && otherOwner->m_segments.size == 3u);
+    const SharedBufferDataSegmentVectorEntry otherSlotBefore = otherOwner->m_segments.buffer[3];
+    tableOwner->m_segments.buffer = otherOwner->m_segments.buffer;
+    tableOwner->m_segments.capacity = 4u;
+    tableOwner->m_segments.size = 3u;
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6appendEPKcm(tableOwner, "zz", 2); },
+        "_ZN7WebCore12SharedBuffer6appendEPKcm"));
+    Require(otherOwner->m_segments.buffer[3].beginPosition == otherSlotBefore.beginPosition &&
+        otherOwner->m_segments.buffer[3].segment == otherSlotBefore.segment);
+
+    tableOwner->m_segments.buffer = savedTablePtr;
+    tableOwner->m_segments.capacity = 8u;
+    tableOwner->m_segments.size = 3u;
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6appendEPKcm(tableOwner, "zz", 2); },
+        "_ZN7WebCore12SharedBuffer6appendEPKcm"));
+
+    tableOwner->m_segments.capacity = savedTableCap;
+    tableOwner->m_segments.size = savedTableSize;
+    _ZN7WebCore12SharedBuffer6appendEPKcm(tableOwner, "dd", 2);
+    Require(tableOwner->m_segments.size == 4u && tableOwner->m_size == 8u);
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(tableOwner), "aabbccdd", 8) == 0);
+    DestroyBuffer(otherOwner);
+    DestroyBuffer(tableOwner);
 
     SharedBuffer* many = nullptr;
     _ZN7WebCore12SharedBuffer6createEv(&many);

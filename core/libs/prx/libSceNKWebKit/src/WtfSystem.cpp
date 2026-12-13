@@ -135,7 +135,7 @@ struct FileHandleGuard {
     int handle = -1;
 
     ~FileHandleGuard() {
-        if (handle != -1) {
+        if (handle >= 0) {
             try {
                 close_nid_postfix(handle);
             } catch (...) {
@@ -268,10 +268,17 @@ void APS5_VABI _ZN3WTF14FileSystemImpl14MappedFileDataC1ERKNS_6StringENS0_14Mapp
     if (!GuestCopyIn_nid_no_patch(&previousSuccess, &success, sizeof(previousSuccess)))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const String hostPath = CopyGuestStringToHost(&path, __func__);
-    FileHandleGuard file{_ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(hostPath, 0, true, false)};
+    const auto representation = _ZNK3WTF6String4utf8ENS_14ConversionModeE(&hostPath, 0);
+    FileHandleGuard file{representation.buffer
+        ? open_nid_postfix(
+              reinterpret_cast<const char*>(representation.buffer + 1),
+              SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NONBLOCK,
+              0666)
+        : -1};
     MappedDataGuard guard{};
-    const bool ok = _ZN3WTF14FileSystemImpl14MappedFileData13mapFileHandleEiNS0_12FileOpenModeENS0_14MappedFileModeE(&guard.mapped, file.handle, 0, mapMode);
-    _ZN3WTF14FileSystemImpl9closeFileERi(file.handle);
+    const bool ok = file.handle >= 0 &&
+        _ZN3WTF14FileSystemImpl14MappedFileData13mapFileHandleEiNS0_12FileOpenModeENS0_14MappedFileModeE(&guard.mapped, file.handle, 0, mapMode);
+    if (file.handle >= 0) _ZN3WTF14FileSystemImpl9closeFileERi(file.handle);
     PublishMappedResult(self, previousSelf, guard, &success, ok, previousSuccess, __func__);
 }
 

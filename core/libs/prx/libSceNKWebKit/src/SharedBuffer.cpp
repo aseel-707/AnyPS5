@@ -35,6 +35,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/KeyedDecoderExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
@@ -46,6 +47,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -142,14 +145,28 @@ String CopyGuestStringToHost(const String* source, const char* function) {
 }
 
 const char* SegmentData(const SharedBufferDataSegment& segment, const char* function) {
-    if (segment.m_index == kSegmentVectorIndex) return segment.m_storage.vector.buffer;
-    if (segment.m_index == kSegmentMappedFileIndex) return static_cast<const char*>(segment.m_storage.mappedFile.data);
+    if (segment.m_index == kSegmentVectorIndex) {
+        if (segment.m_storage.vector.size > segment.m_storage.vector.capacity) GuestFault_nid_no_patch(function);
+        if (segment.m_storage.vector.size > 0 && !segment.m_storage.vector.buffer) GuestFault_nid_no_patch(function);
+        return segment.m_storage.vector.buffer;
+    }
+    if (segment.m_index == kSegmentMappedFileIndex) {
+        if (segment.m_storage.mappedFile.size > 0 && !segment.m_storage.mappedFile.data) GuestFault_nid_no_patch(function);
+        return static_cast<const char*>(segment.m_storage.mappedFile.data);
+    }
     GuestFault_nid_no_patch(function);
 }
 
 std::size_t SegmentSize(const SharedBufferDataSegment& segment, const char* function) {
-    if (segment.m_index == kSegmentVectorIndex) return segment.m_storage.vector.size;
-    if (segment.m_index == kSegmentMappedFileIndex) return segment.m_storage.mappedFile.size;
+    if (segment.m_index == kSegmentVectorIndex) {
+        if (segment.m_storage.vector.size > segment.m_storage.vector.capacity) GuestFault_nid_no_patch(function);
+        if (segment.m_storage.vector.size > 0 && !segment.m_storage.vector.buffer) GuestFault_nid_no_patch(function);
+        return segment.m_storage.vector.size;
+    }
+    if (segment.m_index == kSegmentMappedFileIndex) {
+        if (segment.m_storage.mappedFile.size > 0 && !segment.m_storage.mappedFile.data) GuestFault_nid_no_patch(function);
+        return segment.m_storage.mappedFile.size;
+    }
     GuestFault_nid_no_patch(function);
 }
 
@@ -265,14 +282,78 @@ bool IsUsingInlineBuffer(const SharedBuffer* self, const SharedBuffer& local) {
     return local.m_segments.buffer == InlineBufferPtr(self);
 }
 
+struct OwnedSegmentTable {
+    const SharedBuffer* owner;
+    std::uint32_t capacity;
+};
+
+std::mutex& OwnedSegmentTableMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::uintptr_t, OwnedSegmentTable>& OwnedSegmentTables() {
+    static std::unordered_map<std::uintptr_t, OwnedSegmentTable> tables;
+    return tables;
+}
+
+void RegisterOwnedSegmentTable(const SharedBuffer* owner, SharedBufferDataSegmentVectorEntry* table, std::uint32_t capacity) {
+    std::lock_guard<std::mutex> lock(OwnedSegmentTableMutex());
+    OwnedSegmentTables()[reinterpret_cast<std::uintptr_t>(table)] = OwnedSegmentTable{owner, capacity};
+}
+
+bool UnregisterOwnedSegmentTable(const SharedBuffer* owner, SharedBufferDataSegmentVectorEntry* table) {
+    std::lock_guard<std::mutex> lock(OwnedSegmentTableMutex());
+    auto& tables = OwnedSegmentTables();
+    const auto it = tables.find(reinterpret_cast<std::uintptr_t>(table));
+    if (it == tables.end() || it->second.owner != owner) return false;
+    tables.erase(it);
+    return true;
+}
+
+bool LookupOwnedSegmentTableCapacity(const SharedBuffer* owner, const SharedBufferDataSegmentVectorEntry* table, std::uint32_t& outCapacity) {
+    std::lock_guard<std::mutex> lock(OwnedSegmentTableMutex());
+    const auto& tables = OwnedSegmentTables();
+    const auto it = tables.find(reinterpret_cast<std::uintptr_t>(table));
+    if (it == tables.end() || it->second.owner != owner) return false;
+    outCapacity = it->second.capacity;
+    return true;
+}
+
+struct OwnedTableGuard {
+    const SharedBuffer* owner = nullptr;
+    SharedBufferDataSegmentVectorEntry* table = nullptr;
+    OwnedTableGuard(const SharedBuffer* buf, SharedBufferDataSegmentVectorEntry* ptr) noexcept : owner(buf), table(ptr) {}
+    OwnedTableGuard(const OwnedTableGuard&) = delete;
+    OwnedTableGuard& operator=(const OwnedTableGuard&) = delete;
+    ~OwnedTableGuard() noexcept {
+        if (table) {
+            try {
+                UnregisterOwnedSegmentTable(owner, table);
+            } catch (...) {
+            }
+        }
+    }
+    void release() noexcept { table = nullptr; }
+};
+
 void ValidateBufferState(const SharedBuffer* self, const SharedBuffer& local, const char* function) {
     if (local.m_segments.size > local.m_segments.capacity) GuestFault_nid_no_patch(function);
-    if (local.m_segments.size > 0 && !local.m_segments.buffer) GuestFault_nid_no_patch(function);
+    if (IsUsingInlineBuffer(self, local)) {
+        if (local.m_segments.capacity != 1u) GuestFault_nid_no_patch(function);
+    } else if (local.m_segments.buffer) {
+        std::uint32_t ownedCapacity = 0u;
+        if (!LookupOwnedSegmentTableCapacity(self, local.m_segments.buffer, ownedCapacity) ||
+            local.m_segments.capacity > ownedCapacity) {
+            GuestFault_nid_no_patch(function);
+        }
+    } else if (local.m_segments.capacity != 0u || local.m_segments.size != 0u) {
+        GuestFault_nid_no_patch(function);
+    }
     if (local.m_segments.size > 0) {
         const std::size_t bytes = static_cast<std::size_t>(local.m_segments.size) * sizeof(SharedBufferDataSegmentVectorEntry);
         RequireReadableGuestBytes(local.m_segments.buffer, bytes, function);
     }
-    static_cast<void>(self);
 }
 
 std::vector<SharedBufferDataSegmentVectorEntry> ReadSegmentEntries(const SharedBuffer* self, const SharedBuffer& local, const char* function) {
@@ -321,10 +402,13 @@ void AppendSegmentEntry(SharedBuffer* self, SegmentRefGuard& segmentGuard, std::
         local.m_segments.capacity = nextCap;
         local.m_segments.size += 1u;
         local.m_size += segmentSize;
+        RegisterOwnedSegmentTable(self, newBuffer.get(), nextCap);
+        OwnedTableGuard tableGuard(self, newBuffer.get());
         WriteGuestValue(self, local, function);
+        tableGuard.release();
         newBuffer.release();
         segmentGuard.release();
-        if (oldBuffer && !oldInline) _ZN3WTF8fastFreeEPv(oldBuffer);
+        if (oldBuffer && !oldInline && UnregisterOwnedSegmentTable(self, oldBuffer)) _ZN3WTF8fastFreeEPv(oldBuffer);
         return;
     }
 
@@ -337,6 +421,13 @@ void AppendSegmentEntry(SharedBuffer* self, SegmentRefGuard& segmentGuard, std::
         return;
     }
 
+    std::uint32_t ownedCapacity = 0u;
+    if (!LookupOwnedSegmentTableCapacity(self, local.m_segments.buffer, ownedCapacity) ||
+        local.m_segments.capacity > ownedCapacity ||
+        local.m_segments.size >= ownedCapacity) {
+        GuestFault_nid_no_patch(function);
+    }
+    RequireWritableGuestBytes(self, sizeof(SharedBuffer), function);
     WriteGuestValue(local.m_segments.buffer + local.m_segments.size, entry, function);
     local.m_segments.size += 1u;
     local.m_size += segmentSize;
@@ -384,7 +475,7 @@ void ClearSharedBuffer(SharedBuffer* self, const char* function) {
     for (const auto& entry : entries) {
         DerefSegment(entry.segment, function);
     }
-    if (oldBuffer && !oldInline) _ZN3WTF8fastFreeEPv(oldBuffer);
+    if (oldBuffer && !oldInline && UnregisterOwnedSegmentTable(self, oldBuffer)) _ZN3WTF8fastFreeEPv(oldBuffer);
 }
 
 void DestroyAndFreeSharedBuffer(SharedBuffer* buffer, const char* function) {
@@ -423,7 +514,19 @@ void AppendSharedBuffer(SharedBuffer* self, const SharedBuffer* other, const cha
 void CombineIntoOneSegmentImpl(const SharedBuffer* self, const char* function) {
     const SharedBuffer local = ReadGuestValue(self, function);
     const auto entries = ReadSegmentEntries(self, local, function);
-    if (entries.size() <= 1u) return;
+    if (entries.empty()) {
+        if (local.m_size != 0u) GuestFault_nid_no_patch(function);
+        return;
+    }
+    if (entries.size() == 1u) {
+        if (!entries[0].segment) GuestFault_nid_no_patch(function);
+        const SharedBufferDataSegment segLocal = ReadGuestValue(entries[0].segment, function);
+        const std::size_t segSize = SegmentSize(segLocal, function);
+        const char* segData = SegmentData(segLocal, function);
+        if (segSize != local.m_size) GuestFault_nid_no_patch(function);
+        if (segSize > 0) RequireReadableGuestBytes(segData, segSize, function);
+        return;
+    }
     if (local.m_size > std::numeric_limits<std::uint32_t>::max()) GuestFault_nid_no_patch(function);
 
     FastMallocGuard<char> combinedBuffer(
@@ -461,13 +564,13 @@ void CombineIntoOneSegmentImpl(const SharedBuffer* self, const char* function) {
     for (const auto& entry : entries) {
         DerefSegment(entry.segment, function);
     }
-    if (oldBuffer && !oldInline) _ZN3WTF8fastFreeEPv(oldBuffer);
+    if (oldBuffer && !oldInline && UnregisterOwnedSegmentTable(self, oldBuffer)) _ZN3WTF8fastFreeEPv(oldBuffer);
 }
 
 struct FileHandleGuard {
     int handle = -1;
     ~FileHandleGuard() {
-        if (handle != -1) _ZN3WTF14FileSystemImpl9closeFileERi(handle);
+        if (handle >= 0) close_nid_postfix(handle);
     }
 };
 
@@ -477,8 +580,17 @@ SharedBuffer** CreateFromReadingFileHostPath(SharedBuffer** result, const String
         WriteGuestValue(result, empty, function);
         return result;
     }
-    FileHandleGuard file{_ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(hostPath, 0, true, false)};
-    if (file.handle == -1) {
+    const auto representation = _ZNK3WTF6String4utf8ENS_14ConversionModeE(&hostPath, 0);
+    if (!representation.buffer) {
+        SharedBuffer* empty = nullptr;
+        WriteGuestValue(result, empty, function);
+        return result;
+    }
+    FileHandleGuard file{open_nid_postfix(
+        reinterpret_cast<const char*>(representation.buffer + 1),
+        SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NONBLOCK,
+        0666)};
+    if (file.handle < 0) {
         SharedBuffer* empty = nullptr;
         WriteGuestValue(result, empty, function);
         return result;
@@ -696,13 +808,17 @@ void APS5_VABI _ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOn
 
 const char* APS5_VABI _ZNK7WebCore12SharedBuffer4dataEv(const SharedBuffer* self) {
     const SharedBuffer local = ReadGuestValue(self, __func__);
-    if (local.m_size == 0 || local.m_segments.size == 0) return nullptr;
+    if (local.m_size == 0u) return nullptr;
     CombineIntoOneSegmentImpl(self, __func__);
     const SharedBuffer combined = ReadGuestValue(self, __func__);
+    if (combined.m_size == 0u) return nullptr;
     const auto entries = ReadSegmentEntries(self, combined, __func__);
-    if (entries.empty() || !entries[0].segment) return nullptr;
+    if (entries.size() != 1u || !entries[0].segment) GuestFault_nid_no_patch(__func__);
     const SharedBufferDataSegment segLocal = ReadGuestValue(entries[0].segment, __func__);
-    return SegmentData(segLocal, __func__);
+    const std::size_t segSize = SegmentSize(segLocal, __func__);
+    const char* segData = SegmentData(segLocal, __func__);
+    if (segSize != combined.m_size || !segData) GuestFault_nid_no_patch(__func__);
+    return segData;
 }
 
 const std::uint8_t* APS5_VABI _ZNK7WebCore12SharedBuffer14dataAsUInt8PtrEv(const SharedBuffer* self) {
