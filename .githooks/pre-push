@@ -22,7 +22,7 @@ fi
 
 python_cmd=""
 for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "import sys; sys.exit(sys.version_info[0] < 3)" >/dev/null 2>&1; then
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -I -c "import sys; sys.exit(sys.version_info[0] < 3)" >/dev/null 2>&1; then
         python_cmd="$candidate"
         break
     fi
