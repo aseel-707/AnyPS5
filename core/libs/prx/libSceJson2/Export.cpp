@@ -1037,7 +1037,7 @@ int RegisterLegacyHandler(Value& value, TypeMismatchHandler callback, void* cont
 
 void EraseLegacyHandler(const Value& value) {
     auto& state = State();
-    if (!state.recoveryMutex) NotImplemented_nid_no_patch(__func__);
+    if (!state.recoveryMutex) GuestFault_nid_no_patch(__func__);
     KernelMutexLock lock(state.recoveryMutex);
     if (state.legacyHandlers) state.legacyHandlers->Erase(state.legacyHandlers->Find(&value));
 }
@@ -2795,6 +2795,7 @@ private:
             return true;
         }
         if (integral) {
+            errno = 0;
             const char* begin = text.data();
             const char* end = begin + text.size();
             if (text[0] == '-') {
@@ -2806,6 +2807,7 @@ private:
                     Admit(out, parent);
                     return true;
                 }
+                if (ec == std::errc::result_out_of_range) errno = ERANGE;
             } else {
                 std::uint64_t value = 0;
                 const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
@@ -2815,6 +2817,7 @@ private:
                     Admit(out, parent);
                     return true;
                 }
+                if (ec == std::errc::result_out_of_range) errno = ERANGE;
             }
         }
         const double real = ParseDecimal(text);
@@ -3324,7 +3327,7 @@ void APS5_VABI _ZN3sce4Json5Array5clearEv(Array* self) {
 const Value* APS5_VABI _ZNK3sce4Json5Array5frontEv(const Array* self) {
     const auto array = LoadGuest<Array>(self, __func__);
     if (!array.items) return &Defaults(TypeNull);
-    if (!array.items->head) NotImplemented_nid_no_patch(__func__);
+    if (!array.items->head) GuestFault_nid_no_patch(__func__);
     return &array.items->front();
 }
 const Value* APS5_VABI _ZNK3sce4Json5Array4backEv(const Array* self) {
