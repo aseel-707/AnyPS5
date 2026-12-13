@@ -78,6 +78,18 @@ bool firstProblem(const std::string& rule) {
     return reported.insert(rule).second;
 }
 
+bool equalsIgnoreAsciiCase(std::string_view left, std::string_view right) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        const auto a = static_cast<unsigned char>(left[i]);
+        const auto b = static_cast<unsigned char>(right[i]);
+        const auto lowerA = (a >= 'A' && a <= 'Z') ? static_cast<unsigned char>(a - 'A' + 'a') : a;
+        const auto lowerB = (b >= 'A' && b <= 'Z') ? static_cast<unsigned char>(b - 'A' + 'a') : b;
+        if (lowerA != lowerB) return false;
+    }
+    return true;
+}
+
 }
 
 std::string PackagePath(std::uint32_t serviceLabel) {
@@ -122,6 +134,44 @@ const TitleTrophies& Title(std::uint32_t serviceLabel) {
 const TrophyPackage* Package(std::uint32_t serviceLabel) {
     const auto& title = Title(serviceLabel);
     return title.package ? &*title.package : nullptr;
+}
+
+std::optional<std::string> ReadPackageEntry(std::uint32_t serviceLabel, std::string_view entryName) {
+    const auto bytes = readTitleFile(PackagePath(serviceLabel));
+    if (!bytes) return std::nullopt;
+    const auto files = ReadUcp(*bytes);
+    const auto found = files.find(entryName);
+    if (found == files.end()) return std::nullopt;
+    return std::string(found->second);
+}
+
+std::vector<std::uint32_t> InstalledServiceLabels() {
+    std::vector<std::uint32_t> labels;
+    const auto directory = ResolvePath_nid_no_patch("/app0/sce_sys/trophy2");
+    std::error_code error;
+    const bool exists = std::filesystem::exists(directory, error);
+    if (error) throw std::filesystem::filesystem_error("cannot check the trophy package directory", directory, error);
+    if (!exists) return labels;
+    std::filesystem::directory_iterator it(directory, error);
+    if (error == std::errc::no_such_file_or_directory) return labels;
+    if (error) throw std::filesystem::filesystem_error("cannot list the trophy package directory", directory, error);
+    for (const std::filesystem::directory_iterator end; it != end;) {
+        const auto name = it->path().filename().string();
+        const auto view = std::string_view(name);
+        if (view.size() == 12 && equalsIgnoreAsciiCase(view.substr(0, 6), "trophy") && equalsIgnoreAsciiCase(view.substr(8, 4), ".ucp")) {
+            std::uint32_t label = 0;
+            const auto digits = view.substr(6, 2);
+            if (digits[0] >= '0' && digits[0] <= '9' && digits[1] >= '0' && digits[1] <= '9') {
+                const auto [stop, parseError] = std::from_chars(digits.data(), digits.data() + digits.size(), label);
+                if (parseError == std::errc{} && stop == digits.data() + digits.size()) labels.push_back(label);
+            }
+        }
+        it.increment(error);
+        if (error) throw std::filesystem::filesystem_error("cannot list the trophy package directory", directory, error);
+    }
+    std::sort(labels.begin(), labels.end());
+    labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
+    return labels;
 }
 
 void CopyText(char* destination, std::size_t size, std::string_view text) {
@@ -288,6 +338,7 @@ std::uint32_t TrophyCounts::Percentage() const {
 extern "C" void NpTrophy2ApplyEvent_nid_no_patch(std::int32_t userId, std::uint32_t serviceLabel, const NpTrophy2Event& event) {
     const auto& title = NpTrophy2::Title(serviceLabel);
     if (!title.rules) return;
+    std::lock_guard transaction(NpTrophy2::StoreTransactionMutex());
     const auto changes = NpTrophy2::ApplyStatRules(*title.rules, event, NpTrophy2::TitleStats(), userId, serviceLabel);
     for (const auto& problem : changes.problems) {
         if (NpTrophy2::firstProblem(problem.rule)) WriteLogLine(stderr, "[trophy] ignored %s: %s\n", problem.rule.c_str(), problem.reason.c_str());
