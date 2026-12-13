@@ -216,6 +216,7 @@ struct ReservedDescriptorGuard {
 
 #ifdef APS5_KQUEUE_TESTING
 std::atomic<KqueueReserveHookForTesting> g_kqueueReserveHookForTesting{nullptr};
+std::atomic<KqueueDup2PostUnlockHookForTesting> g_kqueueDup2PostUnlockHookForTesting{nullptr};
 #endif
 
 int CreateKqueueWithName(std::string queueName, const char* caller) {
@@ -838,13 +839,50 @@ std::unique_lock<std::mutex> LockKqueueDescriptorMutation() {
     return std::unique_lock<std::mutex>(Kqueues().mutex);
 }
 
-void InvalidateKqueueReservationLocked(int descriptor) {
+void PrepareKqueueDescriptorReplacementLocked(KqueueDescriptorReplacementCleanup& cleanup) {
+    cleanup.queues.clear();
+    cleanup.queues.reserve(Kqueues().queues.size());
+}
+
+void DetachKqueueDescriptorLocked(int descriptor, KqueueDescriptorReplacementCleanup& cleanup) noexcept {
+    cleanup.descriptor = descriptor;
+    cleanup.active = true;
     InvalidateReservationLocked(descriptor);
+    const auto found = Kqueues().queues.find(descriptor);
+    if (found != Kqueues().queues.end()) {
+        cleanup.closed = std::move(found->second);
+        Kqueues().queues.erase(found);
+    }
+    for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
+        cleanup.queues.push_back(queue);
+    }
+}
+
+void FinishKqueueDescriptorReplacement(KqueueDescriptorReplacementCleanup cleanup) {
+    if (!cleanup.active) {
+        return;
+    }
+    if (cleanup.closed) {
+        cleanup.closed->Close();
+    }
+    for (const auto& queue : cleanup.queues) {
+        queue->RemoveDescriptorEvents(static_cast<std::uintptr_t>(cleanup.descriptor));
+    }
 }
 
 #ifdef APS5_KQUEUE_TESTING
 extern "C" void SetKqueueReserveHookForTesting(KqueueReserveHookForTesting hook) {
     g_kqueueReserveHookForTesting.store(hook, std::memory_order_release);
+}
+
+extern "C" void SetKqueueDup2PostUnlockHookForTesting(KqueueDup2PostUnlockHookForTesting hook) {
+    g_kqueueDup2PostUnlockHookForTesting.store(hook, std::memory_order_release);
+}
+
+void NotifyKqueueDup2PostUnlockForTesting(int descriptor) {
+    if (const auto hook = g_kqueueDup2PostUnlockHookForTesting.load(std::memory_order_acquire)) {
+        hook(descriptor);
+    }
 }
 #endif
 
@@ -859,6 +897,7 @@ void KqueueDescriptorClosed(int descriptor) {
     std::vector<KernelEqueueRef> queues;
     {
         std::lock_guard lock(Kqueues().mutex);
+        queues.reserve(Kqueues().queues.size());
         InvalidateReservationLocked(descriptor);
         const auto found = Kqueues().queues.find(descriptor);
         if (found != Kqueues().queues.end()) {

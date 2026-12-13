@@ -291,16 +291,17 @@ int CopyNumber(int number, int minimum = 0) {
     }
     return copy;
 }
-int CopyNumberTo(int number, int target) {
+int CopyNumberTo(int number, int target, KqueueDescriptorReplacementCleanup& kqueueCleanup) {
     if (target >= GuestSocketDescriptorLimit) return Fail(24);
     int duplicated = -1;
     int dupErrno = 0;
     {
         auto reservationLock = LockKqueueDescriptorMutation();
+        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup);
         duplicated = ::_dup2(number, target);
         dupErrno = errno;
         if (duplicated == 0) {
-            InvalidateKqueueReservationLocked(target);
+            DetachKqueueDescriptorLocked(target, kqueueCleanup);
         }
     }
     return duplicated != 0 ? Fail(dupErrno == EMFILE ? 24 : 9) : 0;
@@ -328,16 +329,17 @@ int CopyNumber(int number, int minimum = 0) {
     }
     return copy;
 }
-int CopyNumberTo(int number, int target) {
+int CopyNumberTo(int number, int target, KqueueDescriptorReplacementCleanup& kqueueCleanup) {
     if (target >= GuestSocketDescriptorLimit) return Fail(24);
     int duplicated = -1;
     int dupErrno = 0;
     {
         auto reservationLock = LockKqueueDescriptorMutation();
+        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup);
         duplicated = ::dup2(number, target);
         dupErrno = errno;
         if (duplicated >= 0) {
-            InvalidateKqueueReservationLocked(target);
+            DetachKqueueDescriptorLocked(target, kqueueCleanup);
         }
     }
     if (duplicated < 0) {
@@ -1087,12 +1089,13 @@ int GuestSockets::Duplicate(int descriptor) {
 
 int GuestSockets::DuplicateTo(int descriptor, int target) {
     std::shared_ptr<Socket> replaced;
+    KqueueDescriptorReplacementCleanup kqueueCleanup;
     {
         std::lock_guard lock(socketsMutex);
         const auto found = sockets.find(descriptor);
         if (found == sockets.end()) return Fail(9);
         if (target == descriptor) return target;
-        if (CopyNumberTo(descriptor, target) != 0) return -1;
+        if (CopyNumberTo(descriptor, target, kqueueCleanup) != 0) return -1;
         const auto previous = sockets.find(target);
         if (previous != sockets.end()) {
             replaced = std::move(previous->second);
@@ -1106,7 +1109,7 @@ int GuestSockets::DuplicateTo(int descriptor, int target) {
             }
         }
     }
-    EqueueDescriptorClosed(target);
+    FinishEqueueDescriptorReplacement(std::move(kqueueCleanup));
     {
         std::lock_guard lock(socketsMutex);
         closeOnExecDescriptors.erase(target);

@@ -150,11 +150,24 @@ extern "C" bool IsKqueueDescriptor_nid_no_patch(int descriptor);
 int ReserveKqueueDescriptor();
 void RegisterKqueueDescriptor(int descriptor, KernelEqueueRef queue);
 KernelEqueueRef FindKqueueDescriptor(int descriptor);
+struct KqueueDescriptorReplacementCleanup {
+    int descriptor = -1;
+    KernelEqueueRef closed;
+    std::vector<KernelEqueueRef> queues;
+    bool active = false;
+};
+
 std::unique_lock<std::mutex> LockKqueueDescriptorMutation();
-void InvalidateKqueueReservationLocked(int descriptor);
+void PrepareKqueueDescriptorReplacementLocked(KqueueDescriptorReplacementCleanup& cleanup);
+void DetachKqueueDescriptorLocked(int descriptor, KqueueDescriptorReplacementCleanup& cleanup) noexcept;
+void FinishKqueueDescriptorReplacement(KqueueDescriptorReplacementCleanup cleanup);
+void FinishEqueueDescriptorReplacement(KqueueDescriptorReplacementCleanup cleanup);
 #ifdef APS5_KQUEUE_TESTING
 using KqueueReserveHookForTesting = void (*)(int descriptor);
 extern "C" void SetKqueueReserveHookForTesting(KqueueReserveHookForTesting hook);
+using KqueueDup2PostUnlockHookForTesting = void (*)(int descriptor);
+extern "C" void SetKqueueDup2PostUnlockHookForTesting(KqueueDup2PostUnlockHookForTesting hook);
+void NotifyKqueueDup2PostUnlockForTesting(int descriptor);
 #endif
 extern "C" void RegisterDescriptorCloseObserver_nid_no_patch(void (*observer)(int descriptor));
 std::optional<bool> KqueueReadable(int descriptor);

@@ -6,11 +6,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -419,6 +422,174 @@ void TestKqueueExDup2DuringCreation() {
     }
 }
 
+struct KqueueDup2PostUnlockState {
+    int targetFd = -1;
+    int reusedKq = -1;
+    bool fired = false;
+    bool reusePublishedInHook = false;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool dup2Unlocked = false;
+    bool reserveEntered = false;
+    bool dup2Finished = false;
+    int reservedFd = -1;
+};
+
+KqueueDup2PostUnlockState* g_kqueueDup2PostUnlockState = nullptr;
+
+void OnKqueueDup2PostUnlockForTesting(int descriptor) {
+    if (g_kqueueDup2PostUnlockState == nullptr || g_kqueueDup2PostUnlockState->fired || descriptor != g_kqueueDup2PostUnlockState->targetFd) {
+        return;
+    }
+    g_kqueueDup2PostUnlockState->fired = true;
+    if (g_kqueueDup2PostUnlockState->reusePublishedInHook) {
+        Require(close_nid_postfix(descriptor) == 0, "closing replaced descriptor in post-unlock hook failed");
+        g_kqueueDup2PostUnlockState->reusedKq = __sys_kqueueex_nid_disambig1_nid_postfix("reused_kq", 0);
+        return;
+    }
+    std::unique_lock lock(g_kqueueDup2PostUnlockState->mutex);
+    g_kqueueDup2PostUnlockState->dup2Unlocked = true;
+    g_kqueueDup2PostUnlockState->cv.notify_all();
+    g_kqueueDup2PostUnlockState->cv.wait(lock, [] { return g_kqueueDup2PostUnlockState->reserveEntered; });
+}
+
+void OnKqueueDelayedReserveForTesting(int descriptor) {
+    if (g_kqueueDup2PostUnlockState == nullptr) {
+        return;
+    }
+    std::unique_lock lock(g_kqueueDup2PostUnlockState->mutex);
+    if (g_kqueueDup2PostUnlockState->reserveEntered) {
+        return;
+    }
+    g_kqueueDup2PostUnlockState->reservedFd = descriptor;
+    g_kqueueDup2PostUnlockState->reserveEntered = true;
+    g_kqueueDup2PostUnlockState->cv.notify_all();
+    g_kqueueDup2PostUnlockState->cv.wait(lock, [] { return g_kqueueDup2PostUnlockState->dup2Finished; });
+}
+
+struct KqueueDup2PostUnlockScope {
+    explicit KqueueDup2PostUnlockScope(KqueueDup2PostUnlockState& state, bool installReserveHook) {
+        g_kqueueDup2PostUnlockState = &state;
+        SetKqueueDup2PostUnlockHookForTesting(&OnKqueueDup2PostUnlockForTesting);
+        if (installReserveHook) {
+            SetKqueueReserveHookForTesting(&OnKqueueDelayedReserveForTesting);
+        }
+    }
+    ~KqueueDup2PostUnlockScope() {
+        SetKqueueReserveHookForTesting(nullptr);
+        SetKqueueDup2PostUnlockHookForTesting(nullptr);
+        g_kqueueDup2PostUnlockState = nullptr;
+    }
+    KqueueDup2PostUnlockScope(const KqueueDup2PostUnlockScope&) = delete;
+    KqueueDup2PostUnlockScope& operator=(const KqueueDup2PostUnlockScope&) = delete;
+};
+
+void TestKqueueExDup2DelayedCleanup() {
+    {
+        int pipeFds[2]{-1, -1};
+        Require(pipe_nid_postfix(pipeFds) == 0, "pipe creation for published kqueue dup2 test failed");
+        const int publishedKq = __sys_kqueueex_nid_disambig1_nid_postfix("published_kq", 0);
+        Require(publishedKq >= 0 && IsKqueueDescriptor_nid_no_patch(publishedKq), "published kqueue creation failed");
+        Require(_dup2_nid_disambig1_nid_postfix(pipeFds[1], publishedKq) == publishedKq,
+                "_dup2 onto published kqueue failed");
+        Require(!IsKqueueDescriptor_nid_no_patch(publishedKq), "published kqueue stayed registered after _dup2");
+        KernelTimespec pollTimeout{0, 0};
+        RequireFailure(kevent_nid_postfix(publishedKq, nullptr, 0, nullptr, 0, &pollTimeout), GuestEbadf,
+                       "kevent succeeded on _dup2-replaced published kqueue");
+        const char payload[] = "published_dup2";
+        const auto length = static_cast<std::int64_t>(sizeof(payload));
+        Require(write_nid_postfix(publishedKq, payload, length) == length, "write through replaced kqueue descriptor failed");
+        char received[32]{};
+        Require(read_nid_postfix(pipeFds[0], received, sizeof(received)) == length && std::memcmp(received, payload, sizeof(payload)) == 0,
+                "replaced kqueue descriptor payload mismatch");
+        Require(close_nid_postfix(publishedKq) == 0 && close_nid_postfix(pipeFds[0]) == 0 && close_nid_postfix(pipeFds[1]) == 0,
+                "closing published kqueue dup2 test descriptors failed");
+    }
+
+    {
+        int pipeFds[2]{-1, -1};
+        Require(pipe_nid_postfix(pipeFds) == 0, "pipe creation for delayed dup2 published test failed");
+        const int targetKq = __sys_kqueueex_nid_disambig1_nid_postfix("old_kq", 0);
+        Require(targetKq >= 0, "old kqueue creation failed");
+        KqueueDup2PostUnlockState state{};
+        state.targetFd = targetKq;
+        state.reusePublishedInHook = true;
+        {
+            KqueueDup2PostUnlockScope scope(state, false);
+            Require(_dup2_nid_disambig1_nid_postfix(pipeFds[1], targetKq) == targetKq,
+                    "_dup2 for delayed published cleanup test failed");
+        }
+        Require(state.fired && state.reusedKq == targetKq, "post-unlock hook did not reuse target descriptor for new kqueue");
+        Require(IsKqueueDescriptor_nid_no_patch(state.reusedKq), "delayed dup2 cleanup removed newly published kqueue");
+        KernelEvent change{};
+        change.ident = 0x88;
+        change.filter = GuestEvfiltUser;
+        change.flags = static_cast<std::uint16_t>(GuestEvAdd | GuestEvClear);
+        Require(kevent_nid_postfix(state.reusedKq, &change, 1, nullptr, 0, nullptr) == 0,
+                "kevent EV_ADD on newly published kqueue failed after delayed dup2 cleanup");
+        KernelEvent trigger{};
+        trigger.ident = 0x88;
+        trigger.filter = GuestEvfiltUser;
+        trigger.fflags = GuestNoteTrigger;
+        KernelEvent out{};
+        KernelTimespec pollTimeout{0, 0};
+        Require(kevent_nid_postfix(state.reusedKq, &trigger, 1, &out, 1, &pollTimeout) == 1 && out.ident == 0x88,
+                "kevent trigger/wait on newly published kqueue failed after delayed dup2 cleanup");
+        Require(close_nid_postfix(state.reusedKq) == 0 && close_nid_postfix(pipeFds[0]) == 0 && close_nid_postfix(pipeFds[1]) == 0,
+                "closing delayed published cleanup test descriptors failed");
+    }
+
+    {
+        int pipeFds[2]{-1, -1};
+        Require(pipe_nid_postfix(pipeFds) == 0, "pipe creation for delayed dup2 reservation test failed");
+        const int targetKq = __sys_kqueueex_nid_disambig1_nid_postfix("old_kq_res", 0);
+        Require(targetKq >= 0, "old kqueue creation for reservation test failed");
+        KqueueDup2PostUnlockState state{};
+        state.targetFd = targetKq;
+        int createdKq = -1;
+        {
+            KqueueDup2PostUnlockScope scope(state, true);
+            std::thread worker([&] {
+                {
+                    std::unique_lock lock(state.mutex);
+                    state.cv.wait(lock, [&] { return state.dup2Unlocked; });
+                }
+                Require(close_nid_postfix(targetKq) == 0, "worker failed to close dup2 replacement descriptor");
+                createdKq = __sys_kqueueex_nid_disambig1_nid_postfix("inflight_kq", 0);
+            });
+            Require(_dup2_nid_disambig1_nid_postfix(pipeFds[1], targetKq) == targetKq,
+                    "_dup2 for delayed reservation cleanup test failed");
+            {
+                std::lock_guard lock(state.mutex);
+                state.dup2Finished = true;
+            }
+            state.cv.notify_all();
+            worker.join();
+        }
+        Require(state.fired && state.reserveEntered && state.reservedFd == targetKq,
+                "worker did not reserve the reused target descriptor before delayed dup2 cleanup");
+        Require(createdKq == state.reservedFd,
+                "delayed dup2 cleanup invalidated a newer kqueue reservation");
+        Require(IsKqueueDescriptor_nid_no_patch(createdKq), "newly published kqueue missing after delayed dup2 cleanup");
+        KernelEvent change{};
+        change.ident = 0x99;
+        change.filter = GuestEvfiltUser;
+        change.flags = static_cast<std::uint16_t>(GuestEvAdd | GuestEvClear);
+        Require(kevent_nid_postfix(createdKq, &change, 1, nullptr, 0, nullptr) == 0,
+                "kevent EV_ADD on inflight kqueue failed after delayed dup2 cleanup");
+        KernelEvent trigger{};
+        trigger.ident = 0x99;
+        trigger.filter = GuestEvfiltUser;
+        trigger.fflags = GuestNoteTrigger;
+        KernelEvent out{};
+        KernelTimespec pollTimeout{0, 0};
+        Require(kevent_nid_postfix(createdKq, &trigger, 1, &out, 1, &pollTimeout) == 1 && out.ident == 0x99,
+                "kevent trigger/wait on inflight kqueue failed after delayed dup2 cleanup");
+        Require(close_nid_postfix(createdKq) == 0 && close_nid_postfix(pipeFds[0]) == 0 && close_nid_postfix(pipeFds[1]) == 0,
+                "closing delayed reservation cleanup test descriptors failed");
+    }
+}
+
 void TestDlAndDynlibQueries() {
     std::vector<KernelModule> refHandles(256);
     std::size_t refActual = 0;
@@ -550,6 +721,7 @@ int main() {
     TestRdup();
     TestKqueueEx();
     TestKqueueExDup2DuringCreation();
+    TestKqueueExDup2DelayedCleanup();
     TestDlAndDynlibQueries();
     return 0;
 }
