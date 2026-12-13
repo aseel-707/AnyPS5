@@ -253,3 +253,21 @@ extern "C" void FreeTypeReleaseMemoryRecord_nid_no_patch(FreeType::GuestMemoryRe
     }
     if (shouldFree) std::free(memory);
 }
+
+extern "C" void FreeTypeFinalizeBorrowedMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* memory) {
+    if (!memory) return;
+    bool shouldFree = false;
+    {
+        std::lock_guard lock(memoryRecordMutex);
+        const auto entry = memoryRecords.find(memory);
+        if (entry != memoryRecords.end()) {
+            entry->second.released = true;
+            if (entry->second.borrowers > 0) --entry->second.borrowers;
+            if (entry->second.borrowers == 0) {
+                memoryRecords.erase(entry);
+                shouldFree = true;
+            }
+        }
+    }
+    if (shouldFree) std::free(memory);
+}

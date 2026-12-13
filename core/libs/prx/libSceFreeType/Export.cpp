@@ -234,8 +234,18 @@ int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
         if (error == 0) --registered->references;
         return error;
     }
-    if (registered->guestMemory) NotImplemented_nid_no_patch("FT_Done_FreeType");
+    if (registered->guestMemory && !registered->borrowedMemory) NotImplemented_nid_no_patch("FT_Done_FreeType");
     if (!DestroyCacheManagers_nid_no_patch(registered)) return FT_Err_Invalid_Library_Handle;
+    if (registered->borrowedMemory) {
+        const FT_Error error = FT_Done_Library(registered->host);
+        if (error == 0) {
+            GuestMemoryRec* borrowed = registered->borrowedMemory;
+            registered->borrowedMemory = nullptr;
+            delete registered;
+            FreeTypeFinalizeBorrowedMemoryRecord_nid_no_patch(borrowed);
+        }
+        return error;
+    }
     const FT_Error error = FT_Done_FreeType(registered->host);
     if (error == 0) delete registered;
     return error;

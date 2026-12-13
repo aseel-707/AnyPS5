@@ -563,15 +563,13 @@ void BorrowedMemoryRecord() {
     Require(FT_Load_Glyph_nid_postfix(firstFace, 1, FT_LOAD_NO_SCALE) == 0);
     Require(FT_Load_Glyph_nid_postfix(secondFace, 1, FT_LOAD_NO_SCALE) == 0);
     Require(FT_Done_Face_nid_postfix(firstFace) == 0);
-    Require(FT_Done_Library(first->host) == 0);
-    Require(DestroyCacheManagers_nid_no_patch(first));
-    delete first;
+    Require(FT_Done_FreeType_nid_postfix(first) == 0);
+    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(memory) == MemoryRecordBorrow::Released);
 
     Require(FT_Load_Glyph_nid_postfix(secondFace, 1, FT_LOAD_NO_SCALE) == 0);
     Require(FT_Done_Face_nid_postfix(secondFace) == 0);
-    Require(FT_Done_Library(second->host) == 0);
-    Require(DestroyCacheManagers_nid_no_patch(second));
-    delete second;
+    Require(FT_Done_FreeType_nid_postfix(second) == 0);
+    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(memory) == MemoryRecordBorrow::NotOwned);
     Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(memory); }));
 
     GuestMemoryRec* normalMemory = FT_New_Memory_nid_postfix();
@@ -579,10 +577,8 @@ void BorrowedMemoryRecord() {
     GuestLibrary* normalLib = nullptr;
     Require(FT_New_Library_nid_postfix(normalMemory, &normalLib) == 0 && normalLib != nullptr);
     FT_Add_Default_Modules_nid_postfix(normalLib);
-    Require(FT_Done_Library(normalLib->host) == 0);
-    Require(DestroyCacheManagers_nid_no_patch(normalLib));
-    delete normalLib;
-    FT_Done_Memory_nid_postfix(normalMemory);
+    Require(FT_Done_FreeType_nid_postfix(normalLib) == 0);
+    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(normalMemory) == MemoryRecordBorrow::NotOwned);
     Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(normalMemory); }));
 
     GuestMemoryRec* failedBorrowMemory = FT_New_Memory_nid_postfix();
@@ -590,7 +586,64 @@ void BorrowedMemoryRecord() {
     Require(FT_New_Library_nid_postfix(failedBorrowMemory, reinterpret_cast<GuestLibrary**>(static_cast<std::uintptr_t>(0x10))) ==
             FT_Err_Invalid_Argument);
     FT_Done_Memory_nid_postfix(failedBorrowMemory);
+    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(failedBorrowMemory) == MemoryRecordBorrow::NotOwned);
     Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(failedBorrowMemory); }));
+}
+
+struct ReentrantAllocator {
+    GuestMemoryRec memory{};
+    GuestLibrary* selfLibrary = nullptr;
+    GuestLibrary* otherLibrary = nullptr;
+    bool probeOnAlloc = false;
+    int nestedQueries = 0;
+    int allocs = 0;
+    int frees = 0;
+};
+
+void* APS5_VABI ReentrantAlloc(GuestMemoryRec* memory, std::int64_t size) {
+    auto* state = static_cast<ReentrantAllocator*>(memory->user);
+    if (state->probeOnAlloc) {
+        Require(sceFreeTypeOlGetModuleInterface_nid_no_patch(state->selfLibrary, "nonexistent") == nullptr);
+        Require(sceFreeTypeOlGetModuleInterface_nid_no_patch(state->otherLibrary, "nonexistent") == nullptr);
+        ++state->nestedQueries;
+    }
+    ++state->allocs;
+    return std::malloc(static_cast<std::size_t>(size));
+}
+
+void APS5_VABI ReentrantFree(GuestMemoryRec* memory, void* block) {
+    auto* state = static_cast<ReentrantAllocator*>(memory->user);
+    ++state->frees;
+    std::free(block);
+}
+
+void* APS5_VABI ReentrantRealloc(GuestMemoryRec*, std::int64_t, std::int64_t size, void* block) {
+    return std::realloc(block, static_cast<std::size_t>(size));
+}
+
+int APS5_VABI DummyCacheFaceRequester(void*, GuestLibrary*, void*, GuestFaceRec**) {
+    return FT_Err_Cannot_Open_Resource;
+}
+
+void ReentrantCacheManagerAllocator() {
+    GuestLibrary* otherLibrary = nullptr;
+    Require(FT_Init_FreeType_nid_postfix(&otherLibrary) == 0 && otherLibrary != nullptr);
+    ReentrantAllocator allocator{};
+    allocator.memory = {&allocator, ReentrantAlloc, ReentrantFree, ReentrantRealloc};
+    allocator.otherLibrary = otherLibrary;
+    GuestLibrary* selfLibrary = nullptr;
+    Require(FT_New_Library_nid_postfix(&allocator.memory, &selfLibrary) == 0 && selfLibrary != nullptr);
+    allocator.selfLibrary = selfLibrary;
+    allocator.probeOnAlloc = true;
+    void* manager = nullptr;
+    Require(FreeTypeNewCacheManager_nid_no_patch(selfLibrary, 2, 4, 65536, DummyCacheFaceRequester, nullptr, &manager, "FTC_Manager_New") == 0);
+    Require(manager != nullptr && allocator.nestedQueries > 0);
+    allocator.probeOnAlloc = false;
+    Require(DestroyCacheManagers_nid_no_patch(selfLibrary));
+    Require(FT_Done_Library(selfLibrary->host) == 0);
+    delete selfLibrary;
+    Require(allocator.frees == allocator.allocs);
+    Require(FT_Done_FreeType_nid_postfix(otherLibrary) == 0);
 }
 
 }
@@ -598,6 +651,7 @@ void BorrowedMemoryRecord() {
 int main() {
     NewLibrary();
     BorrowedMemoryRecord();
+    ReentrantCacheManagerAllocator();
     GuestAllocator();
     ReferenceFace();
     ReferenceLibrary();
