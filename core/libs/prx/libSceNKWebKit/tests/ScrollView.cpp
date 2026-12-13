@@ -90,7 +90,7 @@ void UnmapPage(void* page) {
 }
 
 void TestDefaultsAndFixedLayout() {
-    alignas(16) unsigned char view[0x100] = {};
+    alignas(16) static unsigned char view[0x100] = {};
 
     Require(!_ZNK7WebCore10ScrollView14useFixedLayoutEv(view));
     const WebCore::IntSize initialLayout = _ZNK7WebCore10ScrollView10layoutSizeEv(view);
@@ -141,7 +141,7 @@ void TestDefaultsAndFixedLayout() {
 }
 
 void TestScrollbarModesAndFlags() {
-    alignas(16) unsigned char view[0x100] = {};
+    alignas(16) static unsigned char view[0x100] = {};
     WebCore::ScrollbarMode h = WebCore::ScrollbarMode::AlwaysOn;
     WebCore::ScrollbarMode v = WebCore::ScrollbarMode::AlwaysOn;
 
@@ -177,7 +177,7 @@ void TestScrollbarModesAndFlags() {
 }
 
 void TestScrollOffsetContentRectsAndCoords() {
-    alignas(16) unsigned char view[0x100] = {};
+    alignas(16) static unsigned char view[0x100] = {};
     const WebCore::FloatSize size{800.0f, 600.0f};
     _ZN7WebCore10ScrollView24setUnobscuredContentSizeERKNS_9FloatSizeE(view, &size);
 
@@ -277,7 +277,7 @@ void TestScrollOffsetContentRectsAndCoords() {
 void TestInstanceIsolationAndConcurrency() {
     constexpr int kThreads = 4;
     constexpr int kIterations = 200;
-    alignas(16) unsigned char views[kThreads][0x100] = {};
+    alignas(16) static unsigned char views[kThreads][0x100] = {};
     std::vector<std::thread> threads;
     threads.reserve(kThreads);
 
@@ -306,7 +306,7 @@ void TestInstanceIsolationAndConcurrency() {
 }
 
 void TestGuestPointerFaults() {
-    alignas(16) unsigned char view[0x100] = {};
+    alignas(16) static unsigned char view[0x100] = {};
     unsigned char* const readOnlyPage = MapPage();
     ProtectReadOnly(readOnlyPage);
 
