@@ -174,7 +174,7 @@ std::int32_t APS5_VABI u_countChar32_nid_postfix(const std::uint16_t* guestText,
                     prevLead = false;
                     continue;
                 }
-                if (count == std::numeric_limits<std::int32_t>::max()) NotImplemented_nid_no_patch(__func__);
+                if (count == std::numeric_limits<std::int32_t>::max()) GuestFault_nid_no_patch(__func__);
                 ++count;
                 prevLead = IsLead_nid_no_patch(unit);
             }
@@ -185,7 +185,7 @@ std::int32_t APS5_VABI u_countChar32_nid_postfix(const std::uint16_t* guestText,
                     prevLead = false;
                     continue;
                 }
-                if (count == std::numeric_limits<std::int32_t>::max()) NotImplemented_nid_no_patch(__func__);
+                if (count == std::numeric_limits<std::int32_t>::max()) GuestFault_nid_no_patch(__func__);
                 ++count;
                 prevLead = IsLead_nid_no_patch(unit);
             }
