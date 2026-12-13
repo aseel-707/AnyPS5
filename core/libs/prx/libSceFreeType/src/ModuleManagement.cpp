@@ -10,11 +10,36 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 
 using namespace FreeType;
 
 namespace {
+
+class PinnedLibraryGuard {
+public:
+    explicit PinnedLibraryGuard(GuestLibrary* library) {
+        if (FreeTypePinLibrary_nid_no_patch(library, &host)) {
+            pinned = library;
+        }
+    }
+
+    PinnedLibraryGuard(const PinnedLibraryGuard&) = delete;
+    PinnedLibraryGuard& operator=(const PinnedLibraryGuard&) = delete;
+
+    ~PinnedLibraryGuard() {
+        if (pinned) FreeTypeUnpinLibrary_nid_no_patch(pinned);
+    }
+
+    GuestLibrary* Library() const { return pinned; }
+    FT_Library Host() const { return host; }
+
+private:
+    GuestLibrary* pinned = nullptr;
+    FT_Library host = nullptr;
+};
 
 FT_Library ReadGuestLibrary(GuestLibrary* library, const char* func) {
     if (!library) return nullptr;
@@ -32,7 +57,7 @@ std::string CopyGuestCString(const char* source, const char* func) {
         const auto current = base + offset;
         const std::size_t toPageEnd = 4096 - (current % 4096);
         const std::size_t chunk = toPageEnd < 256 ? toPageEnd : 256;
-        char buffer[256];
+        char buffer[256]{};
         if (!GuestCopyIn_nid_no_patch(buffer, reinterpret_cast<const void*>(current), chunk)) {
             GuestFault_nid_no_patch(func);
         }
@@ -51,9 +76,14 @@ extern "C" {
 
 void* APS5_VABI FT_Get_Module_nid_postfix(GuestLibrary* library, const char* moduleName) {
     if (!library || !moduleName) return nullptr;
-    const FT_Library host = ReadGuestLibrary(library, __func__);
+    const PinnedLibraryGuard pinned(library);
+    const FT_Library host = pinned.Library() ? pinned.Host() : ReadGuestLibrary(library, __func__);
     if (!host) return nullptr;
     const std::string name = CopyGuestCString(moduleName, __func__);
+    if (pinned.Library()) {
+        const std::shared_lock lock(pinned.Library()->moduleMutex);
+        return FT_Get_Module(host, name.c_str());
+    }
     return FT_Get_Module(host, name.c_str());
 }
 
@@ -66,11 +96,24 @@ void* APS5_VABI FT_Get_Renderer_nid_postfix(GuestLibrary* library, std::uint32_t
 int APS5_VABI FT_Remove_Module_nid_postfix(GuestLibrary* library, void* module) {
     if (!library) return FT_Err_Invalid_Library_Handle;
     if (!module) return FT_Err_Invalid_Driver_Handle;
-    return FT_Remove_Module(ReadGuestLibrary(library, __func__), static_cast<FT_Module>(module));
+    const PinnedLibraryGuard pinned(library);
+    const FT_Library host = pinned.Library() ? pinned.Host() : ReadGuestLibrary(library, __func__);
+    if (pinned.Library()) {
+        const std::unique_lock lock(pinned.Library()->moduleMutex);
+        return FT_Remove_Module(host, static_cast<FT_Module>(module));
+    }
+    return FT_Remove_Module(host, static_cast<FT_Module>(module));
 }
 
 void APS5_VABI FT_Add_Default_Modules_nid_postfix(GuestLibrary* library) {
-    FT_Add_Default_Modules(ReadGuestLibrary(library, __func__));
+    const PinnedLibraryGuard pinned(library);
+    const FT_Library host = pinned.Library() ? pinned.Host() : ReadGuestLibrary(library, __func__);
+    if (pinned.Library()) {
+        const std::unique_lock lock(pinned.Library()->moduleMutex);
+        FT_Add_Default_Modules(host);
+        return;
+    }
+    FT_Add_Default_Modules(host);
 }
 
 }
