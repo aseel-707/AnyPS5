@@ -237,11 +237,10 @@ if(BUILD_TESTING)
     configure_windows_unwind(audio_out_ex_tests)
     add_test(NAME audio_out_ex COMMAND audio_out_ex_tests)
     add_test(NAME audio_out_ex_foreign_shutdown COMMAND audio_out_ex_tests --foreign-shutdown)
-    set_tests_properties(audio_out_ex_foreign_shutdown PROPERTIES TIMEOUT 10)
+    add_test(NAME audio_out_ex_late_shutdown COMMAND audio_out_ex_tests --late-shutdown)
+    set_tests_properties(audio_out_ex_foreign_shutdown audio_out_ex_late_shutdown PROPERTIES TIMEOUT 10)
     if(WIN32)
-        set_tests_properties(audio_out_ex PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
-        set_tests_properties(audio_out_ex_foreign_shutdown PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(audio_out_ex audio_out_ex_foreign_shutdown audio_out_ex_late_shutdown PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
@@ -539,6 +538,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_audio_out_system_state_output_time_bounds PROPERTIES TIMEOUT 10 ENVIRONMENT "SDL_AUDIODRIVER=dummy")
     if(WIN32)
         set_tests_properties(guest_audio_out_system_state_output_time_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
+    add_test_executable(audio_out_slice1_tests tests/AudioOutSlice1.cpp)
+    target_include_directories(audio_out_slice1_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(audio_out_slice1_tests PRIVATE libSceAudioOut libkernel libc)
+    configure_windows_unwind(audio_out_slice1_tests)
+    add_test(NAME audio_out_slice1 COMMAND audio_out_slice1_tests)
+    set_tests_properties(audio_out_slice1 PROPERTIES TIMEOUT 15 ENVIRONMENT "SDL_AUDIODRIVER=dummy")
+    if(WIN32)
+        set_tests_properties(audio_out_slice1 PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
