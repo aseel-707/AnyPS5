@@ -141,8 +141,9 @@ void* MapPrivateFileCopy(void* address, std::size_t rounded, int protection, int
     const auto filePages = start < size ? static_cast<std::size_t>(std::min<std::uint64_t>(rounded, (size - start + PS5_PAGE_SIZE - 1) & ~static_cast<std::uint64_t>(PS5_PAGE_SIZE - 1))) : std::size_t{0};
     void* mapped = address;
     try {
+        const auto flexibleLock = FlexibleAccountingLock();
         if (DoMapAnon(&mapped, rounded, 3, placement, alignment, false) != 0) return failed(GuestNoMemory);
-        if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRange(reinterpret_cast<std::uintptr_t>(mapped), rounded);
+        if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRangeLocked(flexibleLock, reinterpret_cast<std::uintptr_t>(mapped), rounded);
     } catch (const std::invalid_argument&) {
         return failed(GuestInvalid);
     } catch (const std::exception&) {
@@ -220,9 +221,10 @@ void* Map(void* address, std::size_t length, int protection,
         const int placement = fixedAnonymous ? GuestMapFixed : 0;
         void* mapped = address;
         try {
+            const auto flexibleLock = FlexibleAccountingLock();
             const auto result = DoMapAnon(&mapped, rounded, protection, placement, alignment, false, fixedAnonymous);
             if (result != 0) return failed(result == SCE_KERNEL_ERROR_EINVAL ? GuestInvalid : GuestNoMemory);
-            if (fixedAnonymous) ReleaseFlexibleMappingRange(start, rounded);
+            if (fixedAnonymous) ReleaseFlexibleMappingRangeLocked(flexibleLock, start, rounded);
             return mapped;
         } catch (const std::invalid_argument&) {
             return failed(fixedAnonymous ? GuestInvalid : GuestNoMemory);
@@ -317,9 +319,10 @@ void* Map(void* address, std::size_t length, int protection,
     void* mapped = nullptr;
     try {
         mapped = address;
+        const auto flexibleLock = FlexibleAccountingLock();
         const auto result = DoMapFileBacked_nid_no_patch(&mapped, rounded, protection, kind | placement, mappingDescriptor, static_cast<std::uint64_t>(mappingOffset), alignment);
         if (result != 0) return failed(result == SCE_KERNEL_ERROR_EINVAL ? GuestInvalid : GuestNoMemory);
-        if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRange(reinterpret_cast<std::uintptr_t>(mapped), rounded);
+        if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRangeLocked(flexibleLock, reinterpret_cast<std::uintptr_t>(mapped), rounded);
         return mapped;
     } catch (const std::invalid_argument&) {
         return failed(GuestInvalid);

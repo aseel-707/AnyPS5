@@ -1702,8 +1702,8 @@ void* APS5_VABI mmap2_nid_postfix(void* address, std::size_t length, int protect
     return mmap_nid_postfix(address, length, protection, flags, descriptor, offset);
 }
 
-int APS5_VABI pthread_setschedother_np_nid_postfix(Pthread thread, int policy, const KernelSchedParam* param) {
-    return pthread_setschedparam_nid_postfix(thread, policy, param);
+int APS5_VABI pthread_setschedother_np_nid_postfix(Pthread thread, int prio) {
+    return pthread_setprio_nid_postfix(thread, prio);
 }
 
 int APS5_VABI sceKernelAddDynlibEvent() {

@@ -7,6 +7,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -145,6 +147,104 @@ void CheckMemoryExports() {
             "sceKernelGetResidentFmemCount2 failed");
     Require(sceKernelGetResidentFmemCount2(getpid_nid_postfix(), reinterpret_cast<uint64_t*>(0x10), &mappedBytes) == SCE_KERNEL_ERROR_EFAULT,
             "sceKernelGetResidentFmemCount2 bad pointer did not return EFAULT");
+
+    {
+        constexpr int GuestMapFixed = 0x10;
+        constexpr int Iterations = 128;
+        std::int64_t racePhys = -1;
+        Require(sceKernelAllocateDirectMemory2(0, totalDmem, dmemSize, dmemSize, 0, &racePhys) == 0,
+                "sceKernelAllocateDirectMemory2 for accounting race failed");
+
+        std::size_t availBefore = 0;
+        std::uint64_t residentBefore = 0;
+        std::uint64_t mappedBefore = 0;
+        Require(sceKernelAvailableFlexibleMemorySize(&availBefore) == 0, "sceKernelAvailableFlexibleMemorySize before race failed");
+        Require(sceKernelGetResidentFmemCount2(0, &residentBefore, &mappedBefore) == 0,
+                "sceKernelGetResidentFmemCount2 before race failed");
+
+        void* target = nullptr;
+        Require(sceKernelMapFlexibleMemoryInternal(&target, dmemSize, GuestProtReadWrite, 0) == 0 && target != nullptr,
+                "initial flexible map for direct race failed");
+
+        std::atomic<bool> startFlag{false};
+        std::thread flexThread([&] {
+            while (!startFlag.load(std::memory_order_acquire)) {}
+            for (int i = 0; i < Iterations; ++i) {
+                void* fixed = target;
+                Require(sceKernelMapFlexibleMemoryInternal(&fixed, dmemSize, GuestProtReadWrite, GuestMapFixed) == 0 && fixed == target,
+                        "concurrent fixed flexible map failed");
+            }
+        });
+        std::thread directThread([&] {
+            while (!startFlag.load(std::memory_order_acquire)) {}
+            for (int i = 0; i < Iterations; ++i) {
+                void* fixed = target;
+                Require(sceKernelInternalMapNamedDirectMemory(&fixed, dmemSize, GuestProtReadWrite, GuestMapFixed, racePhys, dmemSize, "race_dmem") == 0 && fixed == target,
+                        "concurrent fixed direct map failed");
+            }
+        });
+        startFlag.store(true, std::memory_order_release);
+        flexThread.join();
+        directThread.join();
+
+        VirtualQueryInfo finalInfo{};
+        Require(sceKernelVirtualQueryAll(target, 0, &finalInfo, sizeof(finalInfo)) == 0,
+                "sceKernelVirtualQueryAll after direct race failed");
+        std::size_t availAfter = 0;
+        std::uint64_t residentAfter = 0;
+        std::uint64_t mappedAfter = 0;
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfter) == 0, "sceKernelAvailableFlexibleMemorySize after direct race failed");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfter, &mappedAfter) == 0,
+                "sceKernelGetResidentFmemCount2 after direct race failed");
+        if (finalInfo.is_direct != 0) {
+            Require(availAfter == availBefore && mappedAfter == mappedBefore,
+                    "direct replacement left inconsistent flexible accounting");
+        } else {
+            Require(availAfter == availBefore - dmemSize && mappedAfter == mappedBefore + dmemSize / PageSize,
+                    "concurrent direct replacement dropped flexible accounting charge");
+        }
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), dmemSize) == 0, "unmap after direct race failed");
+        Require(sceKernelReleaseDirectMemory(racePhys, dmemSize) == 0, "release racePhys failed");
+
+        void* sysTarget = nullptr;
+        Require(sceKernelMapFlexibleMemoryInternal(&sysTarget, PageSize, GuestProtReadWrite, 0) == 0 && sysTarget != nullptr,
+                "initial flexible map for system-flexible race failed");
+        std::atomic<bool> startSysFlag{false};
+        std::thread flexThread2([&] {
+            while (!startSysFlag.load(std::memory_order_acquire)) {}
+            for (int i = 0; i < Iterations; ++i) {
+                void* fixed = sysTarget;
+                Require(sceKernelMapFlexibleMemoryInternal(&fixed, PageSize, GuestProtReadWrite, GuestMapFixed) == 0 && fixed == sysTarget,
+                        "concurrent fixed flexible map 2 failed");
+            }
+        });
+        std::thread sysFlexThread([&] {
+            while (!startSysFlag.load(std::memory_order_acquire)) {}
+            for (int i = 0; i < Iterations; ++i) {
+                void* fixed = sysTarget;
+                Require(sceKernelMapNamedSystemFlexibleMemory2(&fixed, PageSize, GuestProtReadWrite, GuestMapFixed, "race_sys") == 0 && fixed == sysTarget,
+                        "concurrent fixed system-flexible map failed");
+            }
+        });
+        startSysFlag.store(true, std::memory_order_release);
+        flexThread2.join();
+        sysFlexThread.join();
+
+        std::size_t availAfterSys = 0;
+        std::uint64_t residentAfterSys = 0;
+        std::uint64_t mappedAfterSys = 0;
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0, "sceKernelAvailableFlexibleMemorySize after sys race failed");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0,
+                "sceKernelGetResidentFmemCount2 after sys race failed");
+        Require((availAfterSys == availBefore && mappedAfterSys == mappedBefore) ||
+                    (availAfterSys == availBefore - PageSize && mappedAfterSys == mappedBefore + 1),
+                "concurrent system-flexible replacement corrupted flexible accounting");
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(sysTarget), PageSize) == 0, "unmap after sys race failed");
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                "flexible accounting did not return to baseline after unmap");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
+                "resident fmem count did not return to baseline after unmap");
+    }
 
     int cpuTotal = 0;
     int cpuAvail = 0;
@@ -332,12 +432,25 @@ void CheckProcessAndSystemExports() {
     Require(pthread_mutex_unlock_nid_postfix(&mutex) == 0, "unlock mono mutex failed");
     Require(pthread_mutex_destroy_nid_postfix(&mutex) == 0, "destroy mono mutex failed");
 
+    const Pthread self = pthread_self_nid_postfix();
     KernelSchedParam param{};
     int policy = 0;
-    Require(pthread_getschedparam_nid_postfix(pthread_self_nid_postfix(), &policy, &param) == 0,
+    Require(pthread_getschedparam_nid_postfix(self, &policy, &param) == 0,
             "pthread_getschedparam failed");
-    Require(pthread_setschedother_np_nid_postfix(pthread_self_nid_postfix(), policy, &param) == 0,
+    const int originalPrio = param.sched_priority;
+    const int updatedPrio = originalPrio == 700 ? 701 : 700;
+    Require(pthread_setschedother_np_nid_postfix(self, updatedPrio) == 0,
             "pthread_setschedother_np failed");
+    KernelSchedParam verified{};
+    int verifiedPolicy = 0;
+    Require(pthread_getschedparam_nid_postfix(self, &verifiedPolicy, &verified) == 0 && verified.sched_priority == updatedPrio,
+            "pthread_setschedother_np did not apply priority");
+    Require(pthread_setschedother_np_nid_postfix(self, originalPrio) == 0,
+            "pthread_setschedother_np restore failed");
+    Require(pthread_setschedother_np_nid_postfix(nullptr, originalPrio) == 22,
+            "pthread_setschedother_np null thread did not return EINVAL");
+    Require(pthread_setschedother_np_nid_postfix(self, 100) == 22,
+            "pthread_setschedother_np invalid priority did not return EINVAL");
 
     sceKernelSetGPI(0x12345678u);
     Require(sceKernelGetGPO() == 0x12345678u, "sceKernelGetGPO/sceKernelSetGPI roundtrip failed");

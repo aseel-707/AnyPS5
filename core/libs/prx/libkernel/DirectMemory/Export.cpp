@@ -260,6 +260,20 @@ int _mapFlexible(void** addr, size_t len, int prot, int flags) {
     return result;
 }
 
+int _mapDirect(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
+    std::lock_guard lock(g_flexibleLock);
+    const int result = DoMapDirect(addr, len, prot, flags, direct_memory_start, alignment);
+    if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
+    return result;
+}
+
+int _mapSystemFlexible(void** addr, size_t len, int prot, int flags) {
+    std::lock_guard lock(g_flexibleLock);
+    const int result = DoMapAnon(addr, len, prot, flags);
+    if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
+    return result;
+}
+
 void _releaseFlexible(uintptr_t start, size_t len) {
     std::lock_guard lock(g_flexibleLock);
     _releaseFlexibleLocked(start, len);
@@ -305,6 +319,16 @@ void ForgetLockedRange(uintptr_t start, uintptr_t end) {
     ForgetLockedRangeLocked(start, end);
 }
 
+}
+
+std::unique_lock<std::mutex> FlexibleAccountingLock() {
+    return std::unique_lock<std::mutex>(g_flexibleLock);
+}
+
+void ReleaseFlexibleMappingRangeLocked(const std::unique_lock<std::mutex>& lock, std::uintptr_t address, size_t len) {
+    assert(lock.owns_lock() && lock.mutex() == &g_flexibleLock);
+    (void)lock;
+    _releaseFlexibleLocked(address, len);
 }
 
 void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
@@ -418,9 +442,8 @@ int APS5_VABI sceKernelMapDirectMemory(void** addr, size_t len, int prot, int fl
  (void)alignment;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
  if (result != 0) return result;
- _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
  return WriteMapSlot(addr, hint);
 }
 
@@ -430,9 +453,8 @@ int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int p
  (void)type;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
  if (result != 0) return result;
- _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
  return WriteMapSlot(addr, hint);
 }
 
@@ -449,9 +471,8 @@ int APS5_VABI sceKernelMapNamedDirectMemory(void** addr, size_t len, int prot, i
  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
  if (result != 0) return result;
- _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
  if (const int error = WriteMapSlot(addr, hint)) return error;
  if (!name) return SCE_KERNEL_ERROR_EFAULT;
  constexpr std::size_t NameLimit = 32;
@@ -495,9 +516,13 @@ int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
  const auto end = vaddr + len;
  if (end < vaddr || vaddr < PS5_PAGE_SIZE || end > 0x800000000000) return SCE_KERNEL_ERROR_EINVAL;
  if (len == 0) return 0;
- const int result = DoMunmap(reinterpret_cast<void*>(vaddr), len);
+ int result = 0;
+ {
+  std::lock_guard lock(g_flexibleLock);
+  result = DoMunmap(reinterpret_cast<void*>(vaddr), len);
+  if (result == 0) _releaseFlexibleLocked(static_cast<uintptr_t>(vaddr), len);
+ }
  if (result == 0) {
-  _releaseFlexible(static_cast<uintptr_t>(vaddr), len);
   ForgetLockedRange(static_cast<uintptr_t>(vaddr), end);
   std::lock_guard lock(g_rangeNameLock);
   EraseRangeNames(static_cast<uintptr_t>(vaddr), end);
@@ -539,9 +564,13 @@ int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, s
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
  bool refinedReservation = false;
- const int result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
+ int result = 0;
+ {
+  std::lock_guard lock(g_flexibleLock);
+  result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
+  if (result == 0 && !refinedReservation) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(hint), len);
+ }
  if (result != 0 || refinedReservation) return result;
- _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
  return WriteMapSlot(addr, hint);
 }
 
@@ -844,8 +873,7 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
   }
   switch (entry.operation) {
   case OpMapDirect:
-   result = DoMapDirect(&entry.start, entry.length, static_cast<uint8_t>(entry.protection), flags, static_cast<int64_t>(entry.offset), 0);
-   if (result == 0) _releaseFlexible(reinterpret_cast<uintptr_t>(entry.start), entry.length);
+   result = _mapDirect(&entry.start, entry.length, static_cast<uint8_t>(entry.protection), flags, static_cast<int64_t>(entry.offset), 0);
    break;
   case OpUnmap:
    result = sceKernelMunmap(reinterpret_cast<uint64_t>(entry.start), entry.length);
@@ -890,9 +918,8 @@ int32_t APS5_VABI sceKernelMapNamedSystemFlexibleMemory(void** addr_in_out, size
     if (name != nullptr && error != 0 && error != 63) throw std::runtime_error("sceKernelMapNamedSystemFlexibleMemory: unreadable name");
     void* hint = nullptr;
     if (const int slotError = ReadMapSlot(addr_in_out, hint)) return slotError;
-    const int result = DoMapAnon(addr_in_out ? &hint : nullptr, len, prot, flags);
+    const int result = _mapSystemFlexible(addr_in_out ? &hint : nullptr, len, prot, flags);
     if (result != 0) return result;
-    _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
     if (const int writeError = WriteMapSlot(addr_in_out, hint)) return writeError;
     if (name == nullptr) return SCE_KERNEL_ERROR_EFAULT;
     if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;

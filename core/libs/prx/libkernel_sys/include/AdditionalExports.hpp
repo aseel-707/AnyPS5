@@ -264,7 +264,7 @@ int APS5_VABI libkernel_sysUnknown_z0qKN5kkVj0_nid_no_patch();
 std::uint64_t APS5_VABI libkernel_sysUnknown_zAloppPJxy0_nid_no_patch();
 std::uint64_t APS5_VABI libkernel_sysUnknown_z_plus_e0vV_minus_tnH4_nid_no_patch();
 void* APS5_VABI mmap2_nid_postfix(void* address, std::size_t length, int protection, int flags, int descriptor, std::int64_t offset);
-int APS5_VABI pthread_setschedother_np_nid_postfix(Pthread thread, int policy, const KernelSchedParam* param);
+int APS5_VABI pthread_setschedother_np_nid_postfix(Pthread thread, int prio);
 int APS5_VABI sceKernelAddDynlibEvent();
 int APS5_VABI sceKernelAddFGCInfo();
 int APS5_VABI sceKernelCreateUuidV1(std::uint8_t* uuid);
