@@ -2,7 +2,6 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "cmemory.h"
-#include "propname.h"
 #include "putilimp.h"
 #include "uarrsort.h"
 #include "uprops.h"
@@ -146,12 +145,6 @@ std::string ReadGuestString(const char* source, const char* caller) {
 }
 
 extern "C" {
-
-std::int32_t APS5_VABI uprv_compareASCIIPropertyNames_nid_postfix(const char* name1, const char* name2) {
-    const std::string hostName1 = ReadGuestString(name1, __func__);
-    const std::string hostName2 = ReadGuestString(name2, __func__);
-    return uprv_compareASCIIPropertyNames(hostName1.c_str(), hostName2.c_str());
-}
 
 std::int32_t APS5_VABI uprv_getMaxCharNameLength_nid_postfix() {
     return uprv_getMaxCharNameLength();
