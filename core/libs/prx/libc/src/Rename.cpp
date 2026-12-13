@@ -110,7 +110,8 @@ static std::filesystem::file_status LinkStatus(const std::filesystem::path& path
         const HANDLE find = FindFirstFileW(path.c_str(), &entry);
         if (find != INVALID_HANDLE_VALUE) {
             FindClose(find);
-            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && entry.dwReserved0 == IO_REPARSE_TAG_SYMLINK) {
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                (entry.dwReserved0 == IO_REPARSE_TAG_SYMLINK || entry.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
                 error.clear();
                 return std::filesystem::file_status(std::filesystem::file_type::symlink);
             }
@@ -226,13 +227,25 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to) {
         destinationError = toCopy.empty() ? 2 : RenameDotError_nid_no_patch(to);
     }
     try {
-        const auto source = ResolvePath_nid_no_patch(from);
+        const auto source = ResolvePathNoFollow_nid_no_patch(from, false, false);
+        const int sourceError = SourceLookupError_nid_no_patch(source);
         if (destinationError) {
-            const int sourceError = SourceLookupError_nid_no_patch(source);
-            errno = sourceError ? sourceError : destinationError;
+            constexpr int GuestEnametoolong = 63;
+            errno = destinationError == GuestEnametoolong ? destinationError : (sourceError ? sourceError : destinationError);
             return -1;
         }
-        const auto destination = ResolvePath_nid_no_patch(to);
+        std::filesystem::path destination;
+        try {
+            destination = ResolvePathNoFollow_nid_no_patch(to, false, false);
+        } catch (const std::filesystem::filesystem_error& error) {
+            constexpr int GuestEacces = 13;
+            constexpr int GuestEnametoolong = 63;
+            const int destError = FilesystemError(error.code());
+            errno = (destError == GuestEacces || destError == GuestEnametoolong)
+                ? destError
+                : (sourceError ? sourceError : destError);
+            return -1;
+        }
         int error = RenamePath_nid_no_patch(source, destination);
         if (error == 2) {
             std::error_code status;
