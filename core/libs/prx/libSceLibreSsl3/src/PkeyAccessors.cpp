@@ -52,32 +52,42 @@ void WriteKey_nid_no_patch(LibreSsl3EvpPkey* key, const LibreSsl3EvpPkey& value,
         throw std::invalid_argument(std::string(function) + ": unwritable EVP_PKEY");
 }
 
-void ReleaseExisting_nid_no_patch(LibreSsl3EvpPkey* key, LibreSsl3EvpPkey& value, const char* function) {
-    if (!value.key && !value.method) return;
+struct PreparedRelease {
+    LibreSsl3EvpPkey oldValue{};
+    void (APS5_VABI* keyFree)(LibreSsl3EvpPkey*) = nullptr;
+    bool hasMethod = false;
+};
+
+PreparedRelease PrepareReleaseExisting_nid_no_patch(const LibreSsl3EvpPkey& value, const char* function) {
+    PreparedRelease prepared{value, nullptr, value.method != nullptr};
     if (value.method) {
         const auto* method = static_cast<const LibreSsl3PkeyAsn1Method*>(value.method);
-        void (APS5_VABI* keyFree)(LibreSsl3EvpPkey*) = nullptr;
         if (IsNativePkeyMethod_nid_no_patch(method)) {
-            keyFree = method->keyFree;
+            prepared.keyFree = method->keyFree;
         } else {
             LibreSsl3PkeyAsn1Method guestMethod{};
             const int savedErrno = errno;
             const bool ok = GuestCopyIn_nid_no_patch(&guestMethod, method, sizeof(guestMethod));
             errno = savedErrno;
             if (!ok) throw std::invalid_argument(std::string(function) + ": unreadable key method");
-            keyFree = guestMethod.keyFree;
-        }
-        if (keyFree && value.key) keyFree(key);
-    } else if (value.key) {
-        if (value.type == RsaType || value.type == RsaPssType) {
-            RSA_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3Rsa*>(value.key));
-        } else if (value.type == EcType) {
-            EC_KEY_free_nid_postfix(static_cast<EcKey*>(value.key));
+            prepared.keyFree = guestMethod.keyFree;
         }
     }
-    value.method = nullptr;
-    value.key = nullptr;
-    value.type = 0;
+    return prepared;
+}
+
+void ReleasePrepared_nid_no_patch(PreparedRelease& prepared) {
+    if (!prepared.oldValue.key) return;
+    if (prepared.hasMethod) {
+        if (prepared.keyFree) prepared.keyFree(&prepared.oldValue);
+    } else if (prepared.oldValue.type == RsaType || prepared.oldValue.type == RsaPssType) {
+        RSA_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3Rsa*>(prepared.oldValue.key));
+    } else if (prepared.oldValue.type == EcType) {
+        EC_KEY_free_nid_postfix(static_cast<EcKey*>(prepared.oldValue.key));
+    }
+    prepared.oldValue.method = nullptr;
+    prepared.oldValue.key = nullptr;
+    prepared.oldValue.type = 0;
 }
 
 }
@@ -101,6 +111,7 @@ int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3E
     if (!ec)
         return 0;
     EnsureWritableKey_nid_no_patch(key, __func__);
+    PreparedRelease oldRelease = PrepareReleaseExisting_nid_no_patch(value, __func__);
     if (EC_KEY_up_ref_nid_postfix(ec) != 1)
         return 0;
     struct EcKeyGuard {
@@ -109,11 +120,12 @@ int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3E
             if (ec) EC_KEY_free_nid_postfix(reinterpret_cast<EcKey*>(ec));
         }
     } ecGuard{ec};
-    ReleaseExisting_nid_no_patch(key, value, __func__);
+    value.method = nullptr;
     value.type = EcType;
     value.key = ec;
     WriteKey_nid_no_patch(key, value, __func__);
     ecGuard.ec = nullptr;
+    ReleasePrepared_nid_no_patch(oldRelease);
     return 1;
 }
 
@@ -124,10 +136,12 @@ int APS5_VABI EVP_PKEY_assign_nid_postfix(LibreSsl3EvpPkey* key, int type, void*
     EnsureWritableKey_nid_no_patch(key, __func__);
     if (type != RsaType && type != RsaPssType && type != EcType)
         throw std::invalid_argument("EVP_PKEY_assign: unsupported key type");
-    ReleaseExisting_nid_no_patch(key, value, __func__);
+    PreparedRelease oldRelease = PrepareReleaseExisting_nid_no_patch(value, __func__);
+    value.method = nullptr;
     value.type = type;
     value.key = data;
     WriteKey_nid_no_patch(key, value, __func__);
+    ReleasePrepared_nid_no_patch(oldRelease);
     return 1;
 }
 
