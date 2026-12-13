@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -7,16 +9,21 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
-#include <vector>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 
 namespace AsanFakeStack {
 
 constexpr std::size_t NumSizeClasses = 11;
+constexpr std::size_t SweepBudget = 8;
 
 constexpr std::size_t FrameSizeForClass(std::size_t classId) noexcept {
     return std::size_t{64} << classId;
+}
+
+constexpr std::size_t MaxPayloadForClass(std::size_t classId) noexcept {
+    return FrameSizeForClass(classId) - sizeof(std::uintptr_t);
 }
 
 struct ErrnoGuard {
@@ -28,10 +35,10 @@ struct ErrnoGuard {
 };
 
 struct FakeFrame {
-    std::uintptr_t begin;
-    std::uintptr_t end;
-    std::size_t classId;
-    void* rawAllocation;
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    std::size_t classId = 0;
+    void* rawAllocation = nullptr;
     std::unique_ptr<std::uint8_t> releaseFlag;
 };
 
@@ -39,6 +46,7 @@ struct FakeStack {
     void* handle = nullptr;
     std::mutex mutex;
     std::map<std::uintptr_t, FakeFrame> frames;
+    std::uintptr_t sweepCursor = 0;
 };
 
 struct FakeStackRegistry {
@@ -68,14 +76,6 @@ struct FakeStackRegistry {
         std::lock_guard lock(mutex);
         stacks.erase(handle);
     }
-
-    std::vector<std::shared_ptr<FakeStack>> Snapshot() {
-        std::vector<std::shared_ptr<FakeStack>> result;
-        std::lock_guard lock(mutex);
-        result.reserve(stacks.size());
-        for (const auto& entry : stacks) result.push_back(entry.second);
-        return result;
-    }
 };
 
 inline void SafeFreeGuest(void* ptr) noexcept {
@@ -86,6 +86,11 @@ inline void SafeFreeGuest(void* ptr) noexcept {
     }
 }
 
+inline bool IsFrameReleased(const FakeFrame& frame) noexcept {
+    if (!frame.releaseFlag) return true;
+    return std::atomic_ref<std::uint8_t>(*frame.releaseFlag).load(std::memory_order_acquire) == 0;
+}
+
 inline void ReleaseFakeStack(const std::shared_ptr<FakeStack>& stack) {
     if (!stack) return;
     void* handle = nullptr;
@@ -94,6 +99,7 @@ inline void ReleaseFakeStack(const std::shared_ptr<FakeStack>& stack) {
         std::lock_guard lock(stack->mutex);
         handle = stack->handle;
         stack->handle = nullptr;
+        stack->sweepCursor = 0;
         toFree.swap(stack->frames);
     }
     FakeStackRegistry::Instance().Unregister(handle);
@@ -116,9 +122,10 @@ struct ThreadFakeStackSlot {
     }
 };
 
+struct ThreadFakeStackSlotTag {};
+
 inline ThreadFakeStackSlot& CurrentSlot() {
-    thread_local ThreadFakeStackSlot slot;
-    return slot;
+    return HostThreadLocal<ThreadFakeStackSlot, ThreadFakeStackSlotTag>();
 }
 
 inline std::shared_ptr<FakeStack> EnsureCurrentFakeStack() {
@@ -133,25 +140,86 @@ inline std::shared_ptr<FakeStack> EnsureCurrentFakeStack() {
         slot.stack = created;
         return created;
     } catch (...) {
-        free_nid_postfix(handle);
+        SafeFreeGuest(handle);
         return nullptr;
     }
+}
+
+inline bool TryRemoveFrame(const std::shared_ptr<FakeStack>& stack, std::size_t classId, std::uintptr_t ptr, void*& rawOut, std::unique_ptr<std::uint8_t>& flagOut) {
+    if (!stack) return false;
+    std::lock_guard lock(stack->mutex);
+    const auto it = stack->frames.find(ptr);
+    if (it == stack->frames.end() || it->second.classId != classId) return false;
+    rawOut = it->second.rawAllocation;
+    flagOut = std::move(it->second.releaseFlag);
+    stack->frames.erase(it);
+    return true;
 }
 
 inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
     const ErrnoGuard errnoGuard;
     if (classId >= NumSizeClasses) return 0;
     const std::size_t frameSize = FrameSizeForClass(classId);
-    if (size > frameSize) return 0;
+    if (size > MaxPayloadForClass(classId)) return 0;
+
+    auto stack = EnsureCurrentFakeStack();
+    if (!stack) return 0;
+
+    std::uintptr_t reusedBegin = 0;
+    std::uintptr_t reusedEnd = 0;
+    std::uint8_t* reusedFlagPtr = nullptr;
+    std::array<FakeFrame, SweepBudget> reclaimed{};
+    std::size_t reclaimedCount = 0;
+    {
+        std::lock_guard lock(stack->mutex);
+        const std::size_t frameCount = stack->frames.size();
+        const std::size_t steps = frameCount < SweepBudget ? frameCount : SweepBudget;
+        if (steps > 0) {
+            auto it = stack->frames.lower_bound(stack->sweepCursor);
+            if (it == stack->frames.end()) it = stack->frames.begin();
+            for (std::size_t step = 0; step < steps && !stack->frames.empty(); ++step) {
+                if (IsFrameReleased(it->second)) {
+                    if (reusedBegin == 0 && it->second.classId == classId && it->second.releaseFlag) {
+                        std::atomic_ref<std::uint8_t>(*it->second.releaseFlag).store(1, std::memory_order_release);
+                        reusedBegin = it->second.begin;
+                        reusedEnd = it->second.end;
+                        reusedFlagPtr = it->second.releaseFlag.get();
+                        ++it;
+                    } else {
+                        reclaimed[reclaimedCount++] = std::move(it->second);
+                        it = stack->frames.erase(it);
+                    }
+                } else {
+                    ++it;
+                }
+                if (it == stack->frames.end() && !stack->frames.empty()) {
+                    it = stack->frames.begin();
+                }
+            }
+            stack->sweepCursor = (it != stack->frames.end()) ? it->first : 0;
+        }
+    }
+
+    for (std::size_t i = 0; i < reclaimedCount; ++i) {
+        SafeFreeGuest(reclaimed[i].rawAllocation);
+    }
+
+    if (reusedBegin != 0) {
+        const auto flagAddr = reinterpret_cast<std::uintptr_t>(reusedFlagPtr);
+        void* const flagSlot = reinterpret_cast<void*>(reusedEnd - sizeof(std::uintptr_t));
+        if (GuestCopyOut_nid_no_patch(flagSlot, &flagAddr, sizeof(flagAddr))) {
+            return reusedBegin;
+        }
+        void* rawToFree = nullptr;
+        std::unique_ptr<std::uint8_t> flagToFree;
+        if (TryRemoveFrame(stack, classId, reusedBegin, rawToFree, flagToFree)) {
+            SafeFreeGuest(rawToFree);
+        }
+        return 0;
+    }
 
     void* raw = aligned_alloc_nid_postfix(frameSize, frameSize);
     if (raw == nullptr) return 0;
-
-    auto stack = EnsureCurrentFakeStack();
-    if (!stack) {
-        SafeFreeGuest(raw);
-        return 0;
-    }
 
     const auto begin = reinterpret_cast<std::uintptr_t>(raw);
     const auto end = begin + frameSize;
@@ -172,17 +240,6 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
     return begin;
 }
 
-inline bool TryRemoveFrame(const std::shared_ptr<FakeStack>& stack, std::size_t classId, std::uintptr_t ptr, void*& rawOut, std::unique_ptr<std::uint8_t>& flagOut) {
-    if (!stack) return false;
-    std::lock_guard lock(stack->mutex);
-    const auto it = stack->frames.find(ptr);
-    if (it == stack->frames.end() || it->second.classId != classId) return false;
-    rawOut = it->second.rawAllocation;
-    flagOut = std::move(it->second.releaseFlag);
-    stack->frames.erase(it);
-    return true;
-}
-
 inline void FreeFrame(std::size_t classId, std::uintptr_t ptr, std::size_t) {
     const ErrnoGuard errnoGuard;
     if (ptr == 0 || classId >= NumSizeClasses) return;
@@ -190,16 +247,7 @@ inline void FreeFrame(std::size_t classId, std::uintptr_t ptr, std::size_t) {
     void* rawToFree = nullptr;
     std::unique_ptr<std::uint8_t> flagToFree;
     if (TryRemoveFrame(CurrentSlot().stack, classId, ptr, rawToFree, flagToFree)) {
-        if (rawToFree != nullptr) free_nid_postfix(rawToFree);
-        return;
-    }
-
-    const auto allStacks = FakeStackRegistry::Instance().Snapshot();
-    for (const auto& stack : allStacks) {
-        if (TryRemoveFrame(stack, classId, ptr, rawToFree, flagToFree)) {
-            if (rawToFree != nullptr) free_nid_postfix(rawToFree);
-            return;
-        }
+        SafeFreeGuest(rawToFree);
     }
 }
 

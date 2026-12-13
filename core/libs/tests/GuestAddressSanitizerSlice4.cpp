@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 
 namespace {
 
@@ -99,16 +100,24 @@ bool ThrowsNotImplemented(Fn&& fn) {
 void TestSizeClasses(const std::array<StackMallocFn, 11>& allocators) {
     for (std::size_t classId = 0; classId < 11; ++classId) {
         const std::size_t expectedSize = std::size_t{64} << classId;
+        const std::size_t maxPayload = expectedSize - sizeof(std::uintptr_t);
 
         errno = 71;
+        Require(allocators[classId](maxPayload + 1) == 0);
+        Require(allocators[classId](expectedSize) == 0);
         Require(allocators[classId](expectedSize + 1) == 0);
         Require(errno == 71);
 
         errno = 72;
-        const std::uintptr_t frame = allocators[classId](expectedSize);
+        const std::uintptr_t frame = allocators[classId](maxPayload);
         Require(errno == 72);
         Require(frame != 0);
         Require(frame % expectedSize == 0);
+
+        std::uintptr_t flagAddrBefore = 0;
+        std::memcpy(&flagAddrBefore, reinterpret_cast<const void*>(frame + expectedSize - sizeof(std::uintptr_t)), sizeof(flagAddrBefore));
+        Require(flagAddrBefore != 0);
+        Require(*reinterpret_cast<const std::uint8_t*>(flagAddrBefore) == 1);
 
         errno = 73;
         void* const fakeStack = __asan_get_current_fake_stack();
@@ -116,9 +125,14 @@ void TestSizeClasses(const std::array<StackMallocFn, 11>& allocators) {
         Require(fakeStack != nullptr);
 
         auto* bytes = reinterpret_cast<std::uint8_t*>(frame);
-        std::memset(bytes, static_cast<int>(0xA0u + classId), expectedSize);
+        std::memset(bytes, static_cast<int>(0xA0u + classId), maxPayload);
         Require(bytes[0] == static_cast<std::uint8_t>(0xA0u + classId));
-        Require(bytes[expectedSize - 1] == static_cast<std::uint8_t>(0xA0u + classId));
+        Require(bytes[maxPayload - 1] == static_cast<std::uint8_t>(0xA0u + classId));
+
+        std::uintptr_t flagAddrAfter = 0;
+        std::memcpy(&flagAddrAfter, reinterpret_cast<const void*>(frame + expectedSize - sizeof(std::uintptr_t)), sizeof(flagAddrAfter));
+        Require(flagAddrAfter == flagAddrBefore);
+        Require(*reinterpret_cast<const std::uint8_t*>(flagAddrAfter) == 1);
 
         void* beg = nullptr;
         void* end = nullptr;
@@ -150,11 +164,11 @@ void TestSizeClasses(const std::array<StackMallocFn, 11>& allocators) {
         Require(sentinelEnd == reinterpret_cast<void*>(0x5678));
 
         errno = 75;
-        kStackFree[classId](0, expectedSize);
+        kStackFree[classId](0, maxPayload);
         Require(errno == 75);
 
         errno = 76;
-        kStackFree[classId](frame, expectedSize);
+        kStackFree[classId](frame, maxPayload);
         Require(errno == 76);
 
         Require(__asan_addr_is_in_fake_stack(fakeStack, bytes, &sentinelBeg, &sentinelEnd) == nullptr);
@@ -298,6 +312,14 @@ void TestMultiThreadedIsolation() {
     Require(wbeg == reinterpret_cast<void*>(wframe));
     Require(wend == reinterpret_cast<void*>(wframe + 2048));
 
+    __asan_stack_free_5(wframe, 1500);
+    wbeg = nullptr;
+    wend = nullptr;
+    Require(__asan_addr_is_in_fake_stack(wfs, reinterpret_cast<void*>(wframe + 100), &wbeg, &wend)
+        == reinterpret_cast<void*>(wframe));
+    Require(wbeg == reinterpret_cast<void*>(wframe));
+    Require(wend == reinterpret_cast<void*>(wframe + 2048));
+
     mainDoneChecking.store(true, std::memory_order_release);
     worker.join();
 
@@ -323,8 +345,6 @@ void TestReleaseFlagSlot(const std::array<StackMallocFn, 11>& allocators) {
 
         auto* flagPtr = reinterpret_cast<std::uint8_t*>(flagAddr);
         Require(*flagPtr == 1);
-        *flagPtr = 0;
-        Require(*flagPtr == 0);
 
         for (std::size_t prev = 0; prev < classId; ++prev) {
             Require(liveFlags[prev] != flagAddr);
@@ -334,6 +354,10 @@ void TestReleaseFlagSlot(const std::array<StackMallocFn, 11>& allocators) {
     }
 
     for (std::size_t classId = 0; classId < 11; ++classId) {
+        auto* flagPtr = reinterpret_cast<std::uint8_t*>(liveFlags[classId]);
+        Require(*flagPtr == 1);
+        *flagPtr = 0;
+        Require(*flagPtr == 0);
         const std::size_t frameSize = std::size_t{64} << classId;
         kStackFree[classId](liveFrames[classId], frameSize - sizeof(std::uintptr_t));
     }
@@ -347,6 +371,64 @@ void TestReleaseFlagSlot(const std::array<StackMallocFn, 11>& allocators) {
     Require(*destroyedFlagPtr == 1);
     *destroyedFlagPtr = 0;
     Require(*destroyedFlagPtr == 0);
+    __asan_destroy_fake_stack();
+}
+
+void TestClearedFlagReclamationAndReuse(const std::array<StackMallocFn, 11>& allocators) {
+    const std::uintptr_t liveFrame = allocators[0](32);
+    Require(liveFrame != 0);
+    std::uintptr_t liveFlagAddr = 0;
+    std::memcpy(&liveFlagAddr, reinterpret_cast<const void*>(liveFrame + 64 - sizeof(std::uintptr_t)), sizeof(liveFlagAddr));
+    Require(liveFlagAddr != 0);
+    Require(*reinterpret_cast<const std::uint8_t*>(liveFlagAddr) == 1);
+
+    void* const fakeStack = __asan_get_current_fake_stack();
+    Require(fakeStack != nullptr);
+
+    std::unordered_set<std::uintptr_t> distinctSameClass;
+    for (std::size_t iter = 0; iter < 200; ++iter) {
+        const std::uintptr_t frame = allocators[0](32);
+        Require(frame != 0);
+        Require(frame != liveFrame);
+        distinctSameClass.insert(frame);
+
+        std::uintptr_t flagAddr = 0;
+        std::memcpy(&flagAddr, reinterpret_cast<const void*>(frame + 64 - sizeof(std::uintptr_t)), sizeof(flagAddr));
+        Require(flagAddr != 0);
+        auto* flagPtr = reinterpret_cast<std::uint8_t*>(flagAddr);
+        Require(*flagPtr == 1);
+        *flagPtr = 0;
+    }
+    Require(distinctSameClass.size() <= 4);
+    Require(*reinterpret_cast<const std::uint8_t*>(liveFlagAddr) == 1);
+    Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(liveFrame), nullptr, nullptr)
+        == reinterpret_cast<void*>(liveFrame));
+
+    std::uintptr_t prevFrame = 0;
+    for (std::size_t iter = 0; iter < 64; ++iter) {
+        const std::size_t classId = 1 + (iter % 4);
+        const std::size_t frameSize = std::size_t{64} << classId;
+        const std::uintptr_t frame = allocators[classId](frameSize - sizeof(std::uintptr_t));
+        Require(frame != 0);
+        Require(frame != liveFrame);
+        if (prevFrame != 0) {
+            Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(prevFrame), nullptr, nullptr) == nullptr);
+        }
+
+        std::uintptr_t flagAddr = 0;
+        std::memcpy(&flagAddr, reinterpret_cast<const void*>(frame + frameSize - sizeof(std::uintptr_t)), sizeof(flagAddr));
+        Require(flagAddr != 0);
+        auto* flagPtr = reinterpret_cast<std::uint8_t*>(flagAddr);
+        Require(*flagPtr == 1);
+        *flagPtr = 0;
+        prevFrame = frame;
+    }
+
+    Require(*reinterpret_cast<const std::uint8_t*>(liveFlagAddr) == 1);
+    Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(liveFrame), nullptr, nullptr)
+        == reinterpret_cast<void*>(liveFrame));
+
+    __asan_stack_free_0(liveFrame, 32);
     __asan_destroy_fake_stack();
 }
 
@@ -365,6 +447,8 @@ int main() {
     TestSizeClasses(kStackMallocAlways);
     TestReleaseFlagSlot(kStackMalloc);
     TestReleaseFlagSlot(kStackMallocAlways);
+    TestClearedFlagReclamationAndReuse(kStackMalloc);
+    TestClearedFlagReclamationAndReuse(kStackMallocAlways);
     TestIntrospectionAndFaults();
     TestDestroyAndRecreate();
     TestMultiThreadedIsolation();
