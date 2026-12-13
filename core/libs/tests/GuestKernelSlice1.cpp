@@ -16,6 +16,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 static void Require(bool value, int line) {
     if (!value) {
@@ -28,6 +33,28 @@ static void Require(bool value, int line) {
 
 static std::string UniqueTag() {
     return std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+static std::uint64_t ThreadCpuNanos() {
+#ifdef _WIN32
+    FILETIME creation{};
+    FILETIME exitTime{};
+    FILETIME kernel{};
+    FILETIME user{};
+    if (!GetThreadTimes(GetCurrentThread(), &creation, &exitTime, &kernel, &user)) {
+        return 0;
+    }
+    const auto to100ns = [](const FILETIME& ft) -> std::uint64_t {
+        return (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    };
+    return (to100ns(kernel) + to100ns(user)) * 100ULL;
+#else
+    timespec ts{};
+    if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(ts.tv_nsec);
+#endif
 }
 
 static void CheckAioExports() {
@@ -293,6 +320,21 @@ static void CheckEqueueReadWrite() {
     Check(sceKernelAddReadEvent(eq, streamPair[0], 4, reinterpret_cast<void*>(0x300)) == 0);
     const auto hugeSize = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) + 100u;
     Check(sceKernelAddWriteEvent(eq, streamPair[0], hugeSize, reinterpret_cast<void*>(0x400)) == 0);
+    KernelEqueue streamEq = 0;
+    Check(sceKernelCreateEqueue(&streamEq, "slice1-stream") == 0 && streamEq != 0);
+    Check(sceKernelAddWriteEvent(streamEq, streamPair[0], hugeSize, reinterpret_cast<void*>(0x401)) == 0);
+    KernelEvent streamEvents[2]{};
+    int streamCount = 0;
+    KernelUseconds streamSpinTimeout = 80000;
+    const auto streamWallStart = std::chrono::steady_clock::now();
+    const std::uint64_t streamCpuStart = ThreadCpuNanos();
+    Check(sceKernelWaitEqueue(streamEq, streamEvents, 2, &streamCount, &streamSpinTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    const std::uint64_t streamCpuElapsed = ThreadCpuNanos() - streamCpuStart;
+    const auto streamWallElapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - streamWallStart).count());
+    Check(streamWallElapsed >= 60000000ULL);
+    Check(streamCpuElapsed * 2 < streamWallElapsed);
+    Check(sceKernelDeleteWriteEvent(streamEq, streamPair[0]) == 0);
+    Check(sceKernelDeleteEqueue(streamEq) == 0);
     Check(close_nid_postfix(streamPair[0]) == 0);
     Check(close_nid_postfix(streamPair[1]) == 0);
 
@@ -314,8 +356,25 @@ static void CheckEqueueReadWrite() {
     Check(sceKernelWaitEqueue(dgramEq, dgramEvents, 2, &dgramCount, &dgramTimeout) == 0);
     Check(dgramCount == 1 && dgramEvents[0].ident == static_cast<std::uintptr_t>(dgramPair[0]) && dgramEvents[0].data >= 4 && dgramEvents[0].udata == reinterpret_cast<void*>(0x501));
     Check(sceKernelAddWriteEvent(dgramEq, dgramPair[0], hugeSize, reinterpret_cast<void*>(0x502)) == 0);
-    KernelUseconds shortTimeout = 20000;
-    Check(sceKernelWaitEqueue(dgramEq, dgramEvents, 2, &dgramCount, &shortTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    KernelUseconds spinTimeout = 80000;
+    const auto wallStart = std::chrono::steady_clock::now();
+    const std::uint64_t cpuStart = ThreadCpuNanos();
+    Check(sceKernelWaitEqueue(dgramEq, dgramEvents, 2, &dgramCount, &spinTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    const std::uint64_t cpuElapsed = ThreadCpuNanos() - cpuStart;
+    const auto wallElapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wallStart).count());
+    Check(wallElapsed >= 60000000ULL);
+    Check(cpuElapsed * 2 < wallElapsed);
+    std::atomic<bool> waiterReady{false};
+    std::thread updater([&] {
+        while (!waiterReady.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        Check(sceKernelAddWriteEvent(dgramEq, dgramPair[0], 4, reinterpret_cast<void*>(0x503)) == 0);
+    });
+    KernelUseconds wakeTimeout = 500000;
+    waiterReady.store(true);
+    Check(sceKernelWaitEqueue(dgramEq, dgramEvents, 2, &dgramCount, &wakeTimeout) == 0);
+    updater.join();
+    Check(dgramCount == 1 && dgramEvents[0].ident == static_cast<std::uintptr_t>(dgramPair[0]) && dgramEvents[0].data >= 4 && dgramEvents[0].udata == reinterpret_cast<void*>(0x503));
     Check(sceKernelDeleteWriteEvent(dgramEq, dgramPair[0]) == 0);
     Check(sceKernelDeleteEqueue(dgramEq) == 0);
     Check(close_nid_postfix(dgramPair[0]) == 0);

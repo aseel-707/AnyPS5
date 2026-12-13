@@ -227,7 +227,7 @@ void KernelEqueuePrivate::GatherInterests(WaitSet& wait, std::uintptr_t waker, b
         }
         if (e.filter.watched) {
             GatherWatched(wait, e.filter.watched, waker);
-        } else if (e.filter.repoll) {
+        } else if (e.filter.repoll || e.lowWaterPending) {
             wait.repoll = true;
         } else if (e.filter.waitDescriptor >= 0) {
             wait.interests.push_back({e.filter.waitDescriptor, false});
@@ -542,6 +542,7 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
         it->deadlineNs = event.deadlineNs;
         it->intervalNs = event.intervalNs;
         it->lowWater = event.lowWater;
+        it->lowWaterPending = false;
         it->event.udata = event.event.udata;
         for (auto& pending : it->pendingEvents) {
             pending.udata = event.event.udata;
@@ -1043,6 +1044,7 @@ KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t
     event.event.flags = flags;
     event.event.udata = udata;
     event.filter.pollFunc = [](KernelEqueueEvent* e) {
+        e->lowWaterPending = false;
         std::int64_t data = 0;
         bool eof = false;
         if (!GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof)) {
@@ -1053,6 +1055,7 @@ KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t
             eof = false;
         }
         if (!eof && data < e->lowWater && !GuestSockets::Listening(static_cast<int>(e->event.ident))) {
+            e->lowWaterPending = true;
             return false;
         }
         e->event.data = static_cast<intptr_t>(data);
