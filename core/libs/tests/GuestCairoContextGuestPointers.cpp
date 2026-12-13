@@ -219,6 +219,17 @@ void UnreadableDashTail() {
     double offset = -1.0;
     cairo_get_dash(context, retrieved.data(), &offset);
     CHECK(std::equal(retrieved.begin(), retrieved.end(), guarded.data));
+    guarded.data[count - 1] = 0.0;
+    EXPECT_FAULT(cairo_set_dash(context, guarded.data, count + 1, 0.0));
+    CHECK(cairo_get_dash_count(context) == count);
+    cairo_destroy(context);
+
+    guarded.data[count - 1] = -1.0;
+    context = CreateContext();
+    errno = 71;
+    cairo_set_dash(context, guarded.data, count + 1, 0.0);
+    CHECK(errno == 71);
+    CHECK(aps5_cairo_status(reinterpret_cast<cairo_t*>(context)) == CAIRO_STATUS_INVALID_DASH);
     cairo_destroy(context);
 }
 
@@ -337,12 +348,13 @@ int main() {
 
     EXPECT_FAULT(cairo_set_dash(context, nullptr, 2, 0.5));
     EXPECT_FAULT(cairo_set_dash(context, badDouble, 2, 0.5));
-    const std::array<double, 2> dashPattern{4.0, 2.0};
-    EXPECT_FAULT(cairo_set_dash(context, dashPattern.data(), 0x7fffffff, 0.5));
+    const GuardedDoubles dashPattern(2);
+    dashPattern.data[0] = 4.0;
+    EXPECT_FAULT(cairo_set_dash(context, dashPattern.data, 0x7fffffff, 0.5));
     EXPECT_FAULT(cairo_set_dash(context, badDouble, 0x7fffffff, 0.5));
-    cairo_set_dash(context, dashPattern.data(), 2, 1.5);
+    cairo_set_dash(context, dashPattern.data, 2, 1.5);
     CHECK(cairo_get_dash_count(context) == 2);
-    EXPECT_FAULT(cairo_set_dash(context, dashPattern.data(), 0x7fffffff, 0.5));
+    EXPECT_FAULT(cairo_set_dash(context, dashPattern.data, 0x7fffffff, 0.5));
     CHECK(cairo_get_dash_count(context) == 2);
 
     std::array<double, 2> outDashes{99.0, 99.0};
