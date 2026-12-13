@@ -84,6 +84,9 @@ void WriteError(void* error, int value, const LibcException::CategoryObject* cat
 
 }
 
+extern "C" [[noreturn]] void LibcExceptionThrowLibcxxFilesystemError_nid_no_patch(
+    const char* what, const char* path1, std::size_t path1Length, int errorNumber);
+
 extern "C" void* APS5_VABI _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix(
     void* result, const void* path, void* error) {
     if (error != nullptr) WriteError(error, 0, &LibcException::Libcxx::SystemCategory);
@@ -94,8 +97,11 @@ extern "C" void* APS5_VABI _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPN
     }
     std::array<char, CurrentDirectoryCapacity> current{};
     if (getcwd_nid_postfix(current.data(), current.size()) == nullptr) {
-        if (error == nullptr) NotImplemented_nid_no_patch(__func__);
-        WriteError(error, *__error_nid_postfix(), _ZNSt3__116generic_categoryEv_nid_postfix());
+        const int errorNumber = *__error_nid_postfix();
+        if (error == nullptr) {
+            LibcExceptionThrowLibcxxFilesystemError_nid_no_patch("in absolute", relative.data(), relative.size(), errorNumber);
+        }
+        WriteError(error, errorNumber, _ZNSt3__116generic_categoryEv_nid_postfix());
         WritePath(result, std::string(), ShortCapacity);
         return result;
     }

@@ -85,6 +85,12 @@ void SetTiltCorrection(int port, bool enabled);
 void SetTiltCorrection(bool enabled);
 void SetAngularVelocityDeadband(int port, bool enabled);
 void SetAngularVelocityDeadband(bool enabled);
+void SetAngularVelocityBiasCorrection(int port, bool enabled);
+void SetAngularVelocityBiasCorrection(bool enabled);
+void SetForceIntercepted(bool enabled);
+bool IsForceIntercepted();
+void SetCoPilot(int port, bool enabled);
+bool IsCoPilot(int port);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
 }

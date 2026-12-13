@@ -150,13 +150,29 @@ int main(int argc, char** argv) {
     Require(setInfoGetTrophyFlagArray(setInfo, flags) == 1, "a single trophy did not return 1");
     errno = 71;
     bool threw = false;
+    try { setInfoGetTrophyFlagArray(nullptr, flags); }
+    catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).starts_with("sceNpTrophySetInfoGetTrophyFlagArray called with an input the console module faults on");
+    }
+    Require(threw && errno == 71, "null trophy flag input was not reported as a guest fault");
+    threw = false;
     try { setInfoGetTrophyFlagArray(reinterpret_cast<const std::uint8_t*>(0x10), flags); }
-    catch (const std::runtime_error&) { threw = true; }
-    Require(threw && errno == 71, "unreadable trophy flag input was accepted");
+    catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).starts_with("sceNpTrophySetInfoGetTrophyFlagArray called with an input the console module faults on");
+    }
+    Require(threw && errno == 71, "unreadable trophy flag input was not reported as a guest fault");
+    threw = false;
+    try { setInfoGetTrophyFlagArray(setInfo, nullptr); }
+    catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).starts_with("sceNpTrophySetInfoGetTrophyFlagArray called with an input the console module faults on");
+    }
+    Require(threw && errno == 71, "null trophy flag output was not reported as a guest fault");
     threw = false;
     try { setInfoGetTrophyFlagArray(setInfo, reinterpret_cast<std::uint8_t*>(0x10)); }
-    catch (const std::runtime_error&) { threw = true; }
-    Require(threw && errno == 71, "unwritable trophy flag output was accepted");
+    catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).starts_with("sceNpTrophySetInfoGetTrophyFlagArray called with an input the console module faults on");
+    }
+    Require(threw && errno == 71, "unwritable trophy flag output was not reported as a guest fault");
 
     std::uint8_t config[0x100] = {};
     Require(configHasGroupFeature(nullptr) == 0, "a null config did not answer 0");
