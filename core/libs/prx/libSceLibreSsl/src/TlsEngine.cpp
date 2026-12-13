@@ -15,18 +15,21 @@
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
+#include <mbedtls/oid.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/platform_util.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <mbedtls/aes.h>
@@ -57,6 +60,50 @@ bool HostInterrupted(int error) {
 #else
     return error == EINTR;
 #endif
+}
+
+bool EqualsAsciiCaseInsensitive(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+bool MatchDnsPattern(std::string_view pattern, std::string_view host) {
+    if (pattern.empty() || host.empty()) return false;
+    if (pattern.find('\0') != std::string_view::npos || host.find('\0') != std::string_view::npos) return false;
+    if (EqualsAsciiCaseInsensitive(pattern, host)) return true;
+    if (pattern.size() >= 3 && pattern[0] == '*' && pattern[1] == '.' &&
+        pattern.find('*', 1) == std::string_view::npos &&
+        pattern.find('.', 2) != std::string_view::npos) {
+        const std::size_t dot = host.find('.');
+        if (dot == std::string_view::npos || dot == 0) return false;
+        return EqualsAsciiCaseInsensitive(pattern.substr(1), host.substr(dot));
+    }
+    return false;
+}
+
+bool MatchCertificateHostname(const mbedtls_x509_crt& certificate, std::string_view expected) {
+    if (expected.empty()) return false;
+    if (mbedtls_x509_crt_has_ext_type(&certificate, MBEDTLS_X509_EXT_SUBJECT_ALT_NAME)) {
+        bool sawDnsSan = false;
+        for (const mbedtls_x509_sequence* cur = &certificate.subject_alt_names; cur != nullptr; cur = cur->next) {
+            const unsigned char sanType = cur->buf.tag & MBEDTLS_ASN1_TAG_VALUE_MASK;
+            if (sanType != MBEDTLS_X509_SAN_DNS_NAME) continue;
+            sawDnsSan = true;
+            if (cur->buf.p && MatchDnsPattern(std::string_view(reinterpret_cast<const char*>(cur->buf.p), cur->buf.len), expected))
+                return true;
+        }
+        if (sawDnsSan) return false;
+    }
+    for (const mbedtls_x509_name* name = &certificate.subject; name != nullptr; name = name->next) {
+        if (MBEDTLS_OID_CMP(MBEDTLS_OID_AT_CN, &name->oid) != 0) continue;
+        if (name->val.p && MatchDnsPattern(std::string_view(reinterpret_cast<const char*>(name->val.p), name->val.len), expected))
+            return true;
+    }
+    return false;
 }
 
 bool HostReset(int error) {
@@ -253,6 +300,8 @@ struct Connection::State {
     std::string hostname;
     bool hostnameSet = false;
     bool hostnameVerifies = true;
+    std::string verifyHostname;
+    bool verifyHostnameSet = false;
     bool haveIdentity = false;
     bool prepared = false;
     bool handshaken = false;
@@ -371,7 +420,11 @@ struct Connection::State {
         if (self.chain.size() <= index) self.chain.resize(index + 1, false);
         self.chain[index] = certificate->issuer_raw.len == certificate->subject_raw.len
             && std::memcmp(certificate->issuer_raw.p, certificate->subject_raw.p, certificate->subject_raw.len) == 0;
-        if (depth == 0 && !self.hostnameVerifies) *flags &= ~static_cast<std::uint32_t>(MBEDTLS_X509_BADCERT_CN_MISMATCH);
+        if (depth == 0) {
+            if (!self.hostnameVerifies) *flags &= ~static_cast<std::uint32_t>(MBEDTLS_X509_BADCERT_CN_MISMATCH);
+            if (self.verifyHostnameSet && !MatchCertificateHostname(*certificate, self.verifyHostname))
+                *flags |= static_cast<std::uint32_t>(MBEDTLS_X509_BADCERT_CN_MISMATCH);
+        }
         return 0;
     }
 
@@ -499,6 +552,12 @@ void Connection::SetServerName(const char* name) {
     state->hostnameSet = name != nullptr;
     state->hostname = name ? name : "";
     state->hostnameVerifies = false;
+}
+
+void Connection::SetVerifyHostname(const char* name) {
+    state->RequireUnstarted("SetVerifyHostname");
+    state->verifyHostnameSet = name != nullptr && name[0] != '\0';
+    state->verifyHostname = state->verifyHostnameSet ? name : "";
 }
 
 void Connection::SetVerifyMode(int sslVerifyMode) {

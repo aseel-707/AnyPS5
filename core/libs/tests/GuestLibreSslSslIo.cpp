@@ -1028,13 +1028,99 @@ void TestAcceptWithoutCertificateFailsLikeLibreSsl() {
 }
 
 void TestVerifyParamAndCrlGuards() {
-    auto requireConnectUnmodelled = [](auto&& setup) {
+    constexpr std::int64_t VerifyErrorHostnameMismatch = 62;
+    const std::string chain = std::string(LeafCertificate) + AuthorityCertificate;
+
+    {
+        std::string observedSni;
+        Scenario scenario;
+        scenario.certificate = chain.c_str();
+        scenario.key = LeafKey;
+        scenario.handshake = false;
+        scenario.server = [&](Tls& tls, int) {
+            Require(Handshake(tls) == EngineResult::Done);
+            observedSni = tls.PeerServerName();
+        };
+        Serve(scenario, [&](int fd) {
+            Client client(fd);
+            Require(SSL_CTX_load_verify_mem_nid_postfix(client.ctx, const_cast<char*>(AuthorityCertificate),
+                                                        static_cast<int>(std::strlen(AuthorityCertificate))) == 1);
+            SSL_set_verify_nid_postfix(client.ssl, LibreSslTls::SslVerifyPeer, nullptr);
+            char sni[] = "sni.example";
+            Require(SSL_ctrl_nid_postfix(client.ssl, CtrlSetTlsExtHostName, 0, sni) == 1);
+            auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+            Require(param != nullptr);
+            Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, Host, 0) == 1);
+            Require(SSL_connect_nid_postfix(client.ssl) == 1);
+            Require(SSL_get_verify_result_nid_postfix(client.ssl) == 0);
+        });
+        Require(observedSni == "sni.example");
+    }
+
+    {
+        Scenario scenario;
+        scenario.certificate = chain.c_str();
+        scenario.key = LeafKey;
+        scenario.handshake = false;
+        scenario.server = [](Tls& tls, int) { Require(Handshake(tls) != EngineResult::Done); };
+        Serve(scenario, [&](int fd) {
+            Client client(fd);
+            Require(SSL_CTX_load_verify_mem_nid_postfix(client.ctx, const_cast<char*>(AuthorityCertificate),
+                                                        static_cast<int>(std::strlen(AuthorityCertificate))) == 1);
+            SSL_set_verify_nid_postfix(client.ssl, LibreSslTls::SslVerifyPeer, nullptr);
+            auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+            Require(param != nullptr);
+            Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "wrong.example", 0) == 1);
+            const int result = SSL_connect_nid_postfix(client.ssl);
+            Require(result == -1 && SSL_get_error_nid_postfix(client.ssl, result) == SslErrorSsl);
+            Require(SSL_get_verify_result_nid_postfix(client.ssl) == VerifyErrorHostnameMismatch);
+        });
+    }
+
+    {
+        Scenario scenario;
+        scenario.certificate = chain.c_str();
+        scenario.key = LeafKey;
+        scenario.server = [](Tls&, int) {};
+        Serve(scenario, [&](int fd) {
+            Client client(fd);
+            Require(SSL_CTX_load_verify_mem_nid_postfix(client.ctx, const_cast<char*>(AuthorityCertificate),
+                                                        static_cast<int>(std::strlen(AuthorityCertificate))) == 1);
+            auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+            Require(param != nullptr);
+            Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "wrong.example", 0) == 1);
+            client.Connect();
+            Require(SSL_get_verify_result_nid_postfix(client.ssl) == VerifyErrorHostnameMismatch);
+        });
+    }
+
+    {
+        Scenario scenario;
+        scenario.certificate = chain.c_str();
+        scenario.key = LeafKey;
+        scenario.handshake = false;
+        scenario.server = [](Tls& tls, int) { Require(Handshake(tls) != EngineResult::Done); };
+        Serve(scenario, [&](int fd) {
+            Client client(fd);
+            Require(SSL_CTX_load_verify_mem_nid_postfix(client.ctx, const_cast<char*>(AuthorityCertificate),
+                                                        static_cast<int>(std::strlen(AuthorityCertificate))) == 1);
+            SSL_set_verify_nid_postfix(client.ssl, LibreSslTls::SslVerifyPeer, nullptr);
+            auto* store = static_cast<LibreSslX509Store*>(client.ctx->certStore);
+            Require(store != nullptr && store->param != nullptr);
+            Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, "wrong.example", 0) == 1);
+            const int result = SSL_connect_nid_postfix(client.ssl);
+            Require(result == -1 && SSL_get_error_nid_postfix(client.ssl, result) == SslErrorSsl);
+            Require(SSL_get_verify_result_nid_postfix(client.ssl) == VerifyErrorHostnameMismatch);
+        });
+    }
+
+    auto requireConnectUnmodelled = [](int verifyMode, auto&& setup) {
         const int fd = socket_nid_postfix(2, 1, 0);
         Require(fd >= 0);
         Client client(fd);
         Require(SSL_CTX_load_verify_mem_nid_postfix(client.ctx, const_cast<char*>(AuthorityCertificate),
                                                     static_cast<int>(std::strlen(AuthorityCertificate))) == 1);
-        SSL_set_verify_nid_postfix(client.ssl, LibreSslTls::SslVerifyPeer, nullptr);
+        SSL_set_verify_nid_postfix(client.ssl, verifyMode, nullptr);
         setup(client);
         bool threw = false;
         try {
@@ -1046,17 +1132,25 @@ void TestVerifyParamAndCrlGuards() {
         Require(threw);
     };
 
-    requireConnectUnmodelled([](Client& client) {
-        auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
-        Require(param != nullptr);
-        Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "wrong.example", 0) == 1);
-    });
+    for (const int mode : {LibreSslTls::SslVerifyPeer, LibreSslTls::SslVerifyNone}) {
+        requireConnectUnmodelled(mode, [](Client& client) {
+            auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+            Require(param != nullptr);
+            Require(X509_VERIFY_PARAM_set1_ip_asc_nid_postfix(param, "127.0.0.1") == 1);
+        });
 
-    requireConnectUnmodelled([](Client& client) {
-        auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
-        Require(param != nullptr);
-        param->flags |= 0x4;
-    });
+        requireConnectUnmodelled(mode, [](Client& client) {
+            auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+            Require(param != nullptr);
+            X509_VERIFY_PARAM_set_hostflags_nid_postfix(param, 0x2);
+        });
+
+        requireConnectUnmodelled(mode, [](Client& client) {
+            auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+            Require(param != nullptr);
+            param->flags |= 0x4;
+        });
+    }
 }
 
 

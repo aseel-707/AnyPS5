@@ -576,6 +576,29 @@ bool Populated(const void* stack) {
     return stack && static_cast<const LibreSslStack*>(stack)->num > 0;
 }
 
+const char* ExtractVerifyHostname(const LibreSslX509VerifyParam* sslParam, const LibreSslX509VerifyParam* storeParam, const char* function) {
+    auto inspect = [&](const LibreSslX509VerifyParam* p, const char*& host) {
+        if (!p || !p->id) return;
+        const auto& id = *p->id;
+        if (id.hostFlags != 0 || id.peerName != nullptr ||
+            (id.email != nullptr && id.emailLength > 0) || (id.ip != nullptr && id.ipLength > 0))
+            Unmodelled(function, "peer identity verification parameters are set on TLS connections");
+        if (Populated(id.hosts)) {
+            const auto* hosts = static_cast<const LibreSslStack*>(id.hosts);
+            if (hosts->num > 1)
+                Unmodelled(function, "multiple peer hostnames are set on TLS connections");
+            if (!hosts->data || !hosts->data[0] || hosts->data[0][0] == '\0')
+                Unmodelled(function, "peer hostname list contains an invalid entry");
+            host = hosts->data[0];
+        }
+    };
+    const char* sslHost = nullptr;
+    const char* storeHost = nullptr;
+    inspect(sslParam, sslHost);
+    inspect(storeParam, storeHost);
+    return sslHost ? sslHost : storeHost;
+}
+
 void RequireModelled(const LibreSslSsl& ssl, const LibreSslSslInternal& internal, bool server, const char* function) {
     if (!ssl.ctx || !static_cast<const LibreSslCtx*>(ssl.ctx)->internal) throw std::invalid_argument(std::string(function) + ": null context");
     const LibreSslCtx& ctx = *static_cast<const LibreSslCtx*>(ssl.ctx);
@@ -592,23 +615,15 @@ void RequireModelled(const LibreSslSsl& ssl, const LibreSslSslInternal& internal
     if (ssl.tlsextStatusType != -1) Unmodelled(function, "a certificate status request is set");
     const auto* param = static_cast<const LibreSslX509VerifyParam*>(ssl.param);
     if (!param) throw std::invalid_argument(std::string(function) + ": null verification parameters");
-    if (param->depth != -1) Unmodelled(function, "a verification depth limit is set");
     const auto* store = static_cast<const LibreSslX509Store*>(ctx.certStore);
     if (!store) throw std::invalid_argument(std::string(function) + ": null certificate store");
+    if (param->depth != -1 || (store->param && store->param->depth != -1))
+        Unmodelled(function, "a verification depth limit is set");
     constexpr std::uint64_t X509VFlagCrlCheck = 0x4;
     const std::uint64_t verifyFlags = param->flags | (store->param ? store->param->flags : 0);
     if (verifyFlags & X509VFlagCrlCheck)
         Unmodelled(function, "CRL verification is enabled on TLS connections");
-    if (ssl.verifyMode & LibreSslTls::SslVerifyPeer) {
-        auto hasIdentity = [](const LibreSslX509VerifyParam* p) {
-            if (!p || !p->id) return false;
-            const auto& id = *p->id;
-            return Populated(id.hosts) || id.hostFlags != 0 || id.peerName != nullptr ||
-                   (id.email != nullptr && id.emailLength > 0) || (id.ip != nullptr && id.ipLength > 0);
-        };
-        if (hasIdentity(param) || hasIdentity(store->param))
-            Unmodelled(function, "peer identity verification parameters are set on TLS connections");
-    }
+    static_cast<void>(ExtractVerifyHostname(param, store->param, function));
     if (Populated(store->lookupMethods)) Unmodelled(function, "the certificate store holds lookups");
     if (Populated(store->objects)) {
         const auto* objects = static_cast<const LibreSslStack*>(store->objects);
@@ -637,9 +652,12 @@ std::unique_ptr<Tls> MakeConnection(LibreSslSsl& ssl, bool server, const char* f
     } catch (const std::invalid_argument&) {
         Unmodelled(function, "descriptor " + std::to_string(descriptor) + " is not a guest socket");
     }
+    const char* verifyHostname = nullptr;
     if (!server) {
         const auto& ctx = *static_cast<const LibreSslCtx*>(ssl.ctx);
         const auto* store = static_cast<const LibreSslX509Store*>(ctx.certStore);
+        verifyHostname = ExtractVerifyHostname(static_cast<const LibreSslX509VerifyParam*>(ssl.param),
+                                               store ? store->param : nullptr, function);
         if (store && Populated(store->objects)) {
             const auto* objects = static_cast<const LibreSslStack*>(store->objects);
             for (int i = 0; i < objects->num; ++i) {
@@ -656,6 +674,7 @@ std::unique_ptr<Tls> MakeConnection(LibreSslSsl& ssl, bool server, const char* f
     }
     tls->SetVerifyMode(!server && ssl.verifyMode != 0 ? LibreSslTls::SslVerifyPeer : LibreSslTls::SslVerifyNone);
     if (!server && ssl.tlsextHostname) tls->SetServerName(ssl.tlsextHostname);
+    if (!server && verifyHostname) tls->SetVerifyHostname(verifyHostname);
     return tls;
 }
 

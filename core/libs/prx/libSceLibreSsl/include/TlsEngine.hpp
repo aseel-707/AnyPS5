@@ -50,6 +50,7 @@ public:
     int Socket() const;
     void SetHostname(const char* name);
     void SetServerName(const char* name);
+    void SetVerifyHostname(const char* name);
     void SetVerifyMode(int sslVerifyMode);
     void TrustCertificates(const unsigned char* pem, std::size_t size);
     void TrustCertificateDer(const unsigned char* der, std::size_t size);
