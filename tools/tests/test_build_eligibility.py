@@ -455,7 +455,41 @@ class TestGraphCacheTests(unittest.TestCase):
         self.assertIn("name: windows-selected-tests", download)
         self.assertIn("path: build", download)
         self.assertNotIn("continue-on-error:", download)
-        self.assertIn("python tools/select_tests.py shard build ${{ matrix.shard }} 4", windows_test)
+        self.assertIn("python tools/select_tests.py shard build ${{ matrix.shard }} 6", windows_test)
+
+    def test_windows_sharded_ccache_saves_on_pull_requests_and_matches_shard_count(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        windows_build = workflow.split("\n  windows-build:\n", 1)[1].split("\n  windows-test:\n", 1)[0]
+        windows_test = workflow.split("\n  windows-test:\n", 1)[1].split("\n  windows-pr:\n", 1)[0]
+        windows_agg = workflow.split("\n  windows:\n", 1)[1].split("\n  pipe-write:\n", 1)[0]
+
+        def eval_ccache_save(job_text, event_name, ref, select_input=False):
+            ccache_step = job_text.split("uses: hendrikmuhs/ccache-action@", 1)[1].split("\n      - ", 1)[0]
+            save_line = next(line.split("save:", 1)[1].strip() for line in ccache_step.splitlines()
+                             if line.strip().startswith("save:"))
+            self.assertTrue(save_line.startswith("${{") and save_line.endswith("}}"), save_line)
+            expression = (
+                save_line[3:-2].strip()
+                .replace("github.event_name", repr(event_name))
+                .replace("github.ref", repr(ref))
+                .replace("!inputs.select", repr(not select_input))
+                .replace("||", " or ")
+                .replace("&&", " and ")
+            )
+            return eval(expression, {})
+
+        self.assertTrue(eval_ccache_save(windows_build, "pull_request", "refs/pull/174/merge"))
+        self.assertTrue(eval_ccache_save(windows_build, "push", "refs/heads/main"))
+        self.assertFalse(eval_ccache_save(windows_build, "push", "refs/heads/other"))
+        self.assertTrue(eval_ccache_save(windows_test, "pull_request", "refs/pull/174/merge"))
+        self.assertTrue(eval_ccache_save(windows_test, "push", "refs/heads/main"))
+        self.assertFalse(eval_ccache_save(windows_test, "workflow_dispatch", "refs/heads/main", select_input=True))
+        self.assertFalse(eval_ccache_save(windows_test, "push", "refs/heads/other"))
+
+        self.assertIn("max-size: 2G", windows_build)
+        self.assertIn("max-size: 2G", windows_test)
+        self.assertIn("shard: [0, 1, 2, 3, 4, 5]", windows_test)
+        self.assertIn('if [ "${#graphs[@]}" -eq 6 ]; then', windows_agg)
 
 
 if __name__ == "__main__":

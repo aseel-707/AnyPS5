@@ -1583,6 +1583,17 @@ class ShardAndMergeGraphTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             select_tests.partition_tests([], 0)
 
+    def test_partition_balances_compiled_targets_when_one_executable_has_many_tests(self):
+        pool = [(i, {"name": f"multi_{i}", "properties": []}) for i in range(1, 17)]
+        targets = {f"multi_{i}": "multi_tests" for i in range(1, 17)}
+        for i in range(17, 33):
+            pool.append((i, {"name": f"single_{i}", "properties": []}))
+            targets[f"single_{i}"] = f"single_{i}_tests"
+        shards = select_tests.partition_tests(pool, 4, target_of=lambda test: targets.get(test["name"]))
+        by_index = dict(pool)
+        target_counts = [len({targets[by_index[idx]["name"]] for idx in shard}) for shard in shards]
+        self.assertEqual(sorted(target_counts), [4, 4, 4, 5])
+
     @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
                          "needs CMake, Ninja and a C compiler")
     def test_shard_cli_partitions_full_and_selected_suites_disjointly(self):

@@ -570,13 +570,24 @@ def partition_tests(pool, shard_count, target_of=None):
     groups = collections.defaultdict(list)
     for pos in range(len(pool)):
         groups[find(pos)].append(pos)
-    components = sorted(groups.values(), key=lambda members: (-len(members), min(pool[m][1]["name"] for m in members)))
+
+    def component_target_count(members):
+        if target_of is None:
+            return 0
+        return len({target for m in members if (target := target_of(pool[m][1])) is not None})
+
+    components = sorted(
+        groups.values(),
+        key=lambda members: (-component_target_count(members), -len(members), min(pool[m][1]["name"] for m in members)),
+    )
     shards = [[] for _ in range(shard_count)]
-    loads = [0] * shard_count
+    target_loads = [0] * shard_count
+    test_loads = [0] * shard_count
     for members in components:
-        bucket = min(range(shard_count), key=lambda idx: (loads[idx], idx))
+        bucket = min(range(shard_count), key=lambda idx: (target_loads[idx], test_loads[idx], idx))
         shards[bucket].extend(pool[m][0] for m in members)
-        loads[bucket] += len(members)
+        target_loads[bucket] += component_target_count(members)
+        test_loads[bucket] += len(members)
     return [sorted(indices) for indices in shards]
 
 

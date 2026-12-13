@@ -985,7 +985,7 @@ jobs:
             ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-{0}', env.WINLIBS_RELEASE) || format('windows-{0}', env.WINLIBS_RELEASE) }}
             windows-${{ env.WINLIBS_RELEASE }}
           max-size: 2G
-          save: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+          save: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || github.event_name == 'pull_request' }}
           evict-old-files: 7d
       - id: ffmpeg-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1112,7 +1112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     env:
       WINLIBS_RELEASE: 15.2.0posix-14.0.0-ucrt-r7
       WINLIBS_ZIP: winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
@@ -1227,8 +1227,8 @@ jobs:
             ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-{0}-{1}', env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) || format('windows-{0}-{1}', env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) }}
             windows-${{ env.WINLIBS_RELEASE }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt') }}
             windows-${{ env.WINLIBS_RELEASE }}
-          max-size: 1.5G
-          save: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.select)) }}
+          max-size: 2G
+          save: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.select))) || github.event_name == 'pull_request' }}
           evict-old-files: 7d
       - id: ffmpeg-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1250,7 +1250,7 @@ jobs:
           path: build
       - name: Partition tests for shard ${{ matrix.shard }}
         shell: cmd
-        run: python tools/select_tests.py shard build ${{ matrix.shard }} 4
+        run: python tools/select_tests.py shard build ${{ matrix.shard }} 6
       - id: build
         run: |
           if python -c "import json, pathlib, sys; p = pathlib.Path('build/select.tests'); sys.exit(0 if p.exists() and not json.loads(p.read_text(encoding='utf-8')) else 1)"; then
@@ -1540,7 +1540,7 @@ jobs:
         run: |
           shopt -s nullglob
           graphs=(shard-graphs/shard-graph-*.json)
-          if [ "${#graphs[@]}" -eq 4 ]; then
+          if [ "${#graphs[@]}" -eq 6 ]; then
             python3 tools/select_tests.py merge-graphs test-graph.json "${graphs[@]}"
           fi
       - if: ${{ github.event_name == 'push' && hashFiles('test-graph.json') != '' }}
