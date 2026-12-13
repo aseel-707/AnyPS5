@@ -55,6 +55,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace WebRtcSdpStorage;
@@ -165,61 +166,69 @@ std::size_t ValidateFeedback(const WebRtcFeedbackParamVector& params, const char
     return count;
 }
 
-std::string ReadGuestStringValue(const WebRtcGuestString& text, const char* message) {
-    if (text.size == 0)
-        return {};
-    if (text.capacity <= WebRtcGuestStringInlineCapacity)
-        return std::string(text.buffer, text.size);
-    std::string out(text.size, '\0');
-    std::size_t offset = 0;
-    while (offset < text.size) {
-        const std::size_t chunk = std::min<std::size_t>(4096, text.size - offset);
-        CopyInChecked(out.data() + offset, text.pointer + offset, chunk, message);
-        offset += chunk;
+std::string ReadText(const WebRtcGuestString& string, const char* message) {
+    ValidateString(string, message);
+    std::string text(string.size, '\0');
+    if (!text.empty())
+        CopyInChecked(text.data(), WebRtcGuestStringData(string), text.size(), message);
+    return text;
+}
+
+const WebRtcStringMapNode* FindParam(const WebRtcStringMap& params, std::string_view key, const char* message) {
+    std::vector<WebRtcStringMapNode*> nodes;
+    ValidateMapNodes(params, message, nodes);
+    const WebRtcStringMapNode* candidate = nullptr;
+    std::string candidateKey;
+    for (const WebRtcStringMapNode* node = params.root; node;) {
+        std::string nodeKey = ReadText(node->key, message);
+        if (nodeKey.compare(key) >= 0) {
+            candidate = node;
+            candidateKey = std::move(nodeKey);
+            node = node->links.left;
+        } else {
+            node = node->links.right;
+        }
     }
-    return out;
+    if (!candidate || key.compare(candidateKey) < 0)
+        return nullptr;
+    return candidate;
+}
+
+void AssignString(WebRtcGuestString* out, const std::string& text, const char* message) {
+    WebRtcGuestString target{};
+    CopyInChecked(&target, out, sizeof(target), message);
+    ValidateString(target, message);
+    RequireWritable(out, sizeof(*out), message);
+    const std::size_t size = text.size();
+    if (size <= target.capacity) {
+        if (target.capacity > WebRtcGuestStringInlineCapacity) {
+            RequireWritable(target.pointer, size + 1, message);
+            std::memcpy(target.pointer, text.data(), size);
+            target.pointer[size] = '\0';
+        } else {
+            std::memcpy(target.buffer, text.data(), size);
+            target.buffer[size] = '\0';
+        }
+    } else {
+        const std::size_t rounded = size | WebRtcGuestStringInlineCapacity;
+        std::size_t capacity = rounded;
+        if (target.capacity > WebRtcGuestStringInlineCapacity && target.capacity / 2 > rounded / 3)
+            capacity = target.capacity + target.capacity / 2;
+        auto* data = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
+        std::memcpy(data, text.data(), size);
+        data[size] = '\0';
+        if (target.capacity > WebRtcGuestStringInlineCapacity)
+            GuestStringStorage::Deallocate(target.pointer, target.capacity + 1);
+        target.pointer = data;
+        target.capacity = capacity;
+    }
+    target.size = size;
+    std::memcpy(out, &target, sizeof(target));
 }
 
 }
 
 extern "C" {
-
-bool APS5_VABI _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(const WebRtcCodec* codec, const WebRtcGuestString* name, WebRtcGuestString* out) {
-    constexpr const char* message = "Codec::GetParam requires valid arguments";
-    WebRtcCodec snapshot{};
-    CopyInChecked(&snapshot, codec, sizeof(snapshot), message);
-    WebRtcGuestString nameSnapshot{};
-    CopyInChecked(&nameSnapshot, name, sizeof(nameSnapshot), message);
-    ValidateString(nameSnapshot, message);
-    const std::string targetName = ReadGuestStringValue(nameSnapshot, message);
-
-    const auto* const paramsEnd = reinterpret_cast<const WebRtcStringMapNode*>(reinterpret_cast<std::uintptr_t>(codec) + offsetof(WebRtcCodec, params) + offsetof(WebRtcStringMap, root));
-    bool found = false;
-    WebRtcGuestString foundValue{};
-    VisitMapNodes(snapshot.params, paramsEnd, message, [&](const WebRtcStringMapNode*, const WebRtcStringMapNode& node, std::size_t, bool) {
-        if (!found && ReadGuestStringValue(node.key, message) == targetName) {
-            foundValue = node.value;
-            found = true;
-        }
-    });
-    if (!found)
-        return false;
-    if (out) {
-        RequireWritable(out, sizeof(*out), message);
-        WebRtcGuestString existing{};
-        CopyInChecked(&existing, out, sizeof(existing), message);
-        ValidateString(existing, message);
-        StringGuard copyGuard;
-        CopyString(foundValue, copyGuard.value, message);
-        copyGuard.active = true;
-        ErrnoGuard guard;
-        if (!GuestCopyOut_nid_no_patch(out, &copyGuard.value, sizeof(copyGuard.value)))
-            throw std::invalid_argument(message);
-        copyGuard.active = false;
-        ReleaseString(existing);
-    }
-    return true;
-}
 
 WebRtcCodec* APS5_VABI _ZN7cricket16CreateVideoCodecERKN6webrtc14SdpVideoFormatE_nid_postfix(WebRtcCodec* result, const WebRtcSdpVideoFormat* format) {
     constexpr const char* message = "CreateVideoCodec requires a valid format and a writable result";
@@ -314,6 +323,22 @@ void APS5_VABI _ZN7cricket5CodecD1Ev_nid_postfix(WebRtcCodec* codec) {
     }
     ReleaseOptional(codec->packetization);
     ReleaseString(codec->name);
+}
+
+bool APS5_VABI _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(const WebRtcCodec* codec, const WebRtcGuestString* name, WebRtcGuestString* out) {
+    constexpr const char* message = "Codec::GetParam requires a valid codec, name and output string";
+    WebRtcCodec snapshot{};
+    CopyInChecked(&snapshot, codec, sizeof(snapshot), message);
+    WebRtcGuestString key{};
+    CopyInChecked(&key, name, sizeof(key), message);
+    const std::string text = ReadText(key, message);
+    const WebRtcStringMapNode* const node = FindParam(codec->params, text, message);
+    if (!node)
+        return false;
+    if (out == &node->value)
+        return true;
+    AssignString(out, ReadText(node->value, message), message);
+    return true;
 }
 
 }

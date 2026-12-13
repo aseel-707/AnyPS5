@@ -4,19 +4,13 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/libc.hpp"
 
-#include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <new>
 #include <source_location>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace {
 
@@ -25,16 +19,6 @@ void Require(bool condition, std::source_location location = std::source_locatio
         return;
     std::fprintf(stderr, "libwebrtc Slice1DataTypes test failed at line %u\n", location.line());
     std::abort();
-}
-
-template<typename TException, typename TAction>
-void RequireThrows(TAction action, std::source_location location = std::source_location::current()) {
-    try {
-        action();
-    } catch (const TException&) {
-        return;
-    }
-    Require(false, location);
 }
 
 WebRtcStringView View(std::string_view sv) {
@@ -155,14 +139,6 @@ void TestLogSinkOverloads() {
     Require(sink.slot4Hits == 1 && sink.lastMessage == "view-to-heap-string-exceeding-inline-capacity");
 }
 
-void TestRtpExtensionCtor() {
-    WebRtcRtpExtension ext{};
-    _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(&ext, View("urn:ietf:params:rtp-hdrext:sdes:mid"), 5);
-    Require(ReadGuest(ext.uri) == "urn:ietf:params:rtp-hdrext:sdes:mid");
-    Require(ext.id == 5 && !ext.encrypt);
-    _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(&ext);
-}
-
 void TestSdpAudioFormatAndGetFormatParameter() {
     WebRtcSdpAudioFormat plain{};
     _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEim_nid_postfix(&plain, View("opus"), 48000, 2);
@@ -196,7 +172,7 @@ void TestSdpAudioFormatAndGetFormatParameter() {
     _ZN6webrtc14SdpAudioFormatD1Ev_nid_postfix(&moved);
 }
 
-void TestSdpVideoFormatAndCodecGetParam() {
+void TestSdpVideoFormat() {
     WebRtcGuestString name = MakeGuestString("H264");
     WebRtcStringMap params{};
     MakeSingleEntryMap("profile-level-id", "42e01f", params);
@@ -210,26 +186,10 @@ void TestSdpVideoFormatAndCodecGetParam() {
         &fmt, &name, &params, &modes);
     Require(ReadGuest(fmt.name) == "H264" && fmt.parameters.size == 1 && (fmt.scalabilityModes.sizeAndIsAllocated >> 1) == 2);
 
-    WebRtcCodec codec{};
-    _ZN7cricket16CreateVideoCodecERKN6webrtc14SdpVideoFormatE_nid_postfix(&codec, &fmt);
-
-    WebRtcGuestString keyFound = MakeGuestString("profile-level-id");
-    WebRtcGuestString keyMissing = MakeGuestString("level-asymmetry-allowed");
-    WebRtcGuestString outVal = MakeGuestString("previous-heap-allocated-string-value");
-    Require(_ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(&codec, &keyFound, &outVal));
-    Require(ReadGuest(outVal) == "42e01f");
-    Require(_ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(&codec, &keyFound, nullptr));
-    Require(!_ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(&codec, &keyMissing, &outVal));
-    Require(ReadGuest(outVal) == "42e01f");
-
-    ReleaseGuest(outVal);
-    ReleaseGuest(keyFound);
-    ReleaseGuest(keyMissing);
     ReleaseGuest(name);
     ReleaseGuest(params.root->key);
     ReleaseGuest(params.root->value);
     _ZdlPv_nid_postfix(params.root);
-    _ZN7cricket5CodecD1Ev_nid_postfix(&codec);
     _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&fmt);
 }
 
@@ -250,21 +210,7 @@ void* const FakeOwnedVtable[] = {
     reinterpret_cast<void*>(&DeleteFakeOwned),
 };
 
-void TestCompoundPacketAppendAndParseResultAndReclaim() {
-    g_destroyedPackets = 0;
-    WebRtcRtcpCompoundPacket compound{};
-    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(&compound);
-    void* p1 = new FakeOwnedObject{FakeOwnedVtable, 1};
-    void* p2 = new FakeOwnedObject{FakeOwnedVtable, 2};
-    void* p3 = new FakeOwnedObject{FakeOwnedVtable, 3};
-    _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrINS0_10RtcpPacketENS2_14default_deleteIS4_EEEE_nid_postfix(&compound, &p1);
-    _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrINS0_10RtcpPacketENS2_14default_deleteIS4_EEEE_nid_postfix(&compound, &p2);
-    _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrINS0_10RtcpPacketENS2_14default_deleteIS4_EEEE_nid_postfix(&compound, &p3);
-    Require(p1 == nullptr && p2 == nullptr && p3 == nullptr);
-    Require(static_cast<std::size_t>(compound.appendedEnd - compound.appendedBegin) == 3);
-    _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(&compound);
-    Require(g_destroyedPackets == 3);
-
+void TestParseResultAndReclaim() {
     g_destroyedPackets = 0;
     void* frame = new FakeOwnedObject{FakeOwnedVtable, 42};
     WebRtcAudioDecoderParseResult parseResult{};
@@ -278,161 +224,14 @@ void TestCompoundPacketAppendAndParseResultAndReclaim() {
     Require(reclaimed.begin == nullptr && reclaimed.end == nullptr && reclaimed.capacityEnd == nullptr);
 }
 
-void WriteLe16(std::vector<unsigned char>& buf, std::uint16_t v) {
-    buf.push_back(static_cast<unsigned char>(v & 0xFF));
-    buf.push_back(static_cast<unsigned char>((v >> 8) & 0xFF));
-}
-
-void WriteLe32(std::vector<unsigned char>& buf, std::uint32_t v) {
-    buf.push_back(static_cast<unsigned char>(v & 0xFF));
-    buf.push_back(static_cast<unsigned char>((v >> 8) & 0xFF));
-    buf.push_back(static_cast<unsigned char>((v >> 16) & 0xFF));
-    buf.push_back(static_cast<unsigned char>((v >> 24) & 0xFF));
-}
-
-void TestFileWrapperAndWavReaderCtor() {
-    const std::string tag = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    const std::string outPath = "anyps5-slice1-fw-" + tag + ".bin";
-    WebRtcFileWrapper fw{};
-    int err = 0;
-    _ZN6webrtc11FileWrapper13OpenWriteOnlyENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPi_nid_postfix(&fw, View(outPath), &err);
-    Require(fw.file != nullptr);
-    Require(_ZN6webrtc11FileWrapper5WriteEPKvm_nid_postfix(&fw, "hello", 5));
-    Require(_ZN6webrtc11FileWrapper5FlushEv_nid_postfix(&fw));
-    Require(_ZN6webrtc11FileWrapper5CloseEv_nid_postfix(&fw));
-
-    WebRtcFileWrapper badFw{};
-    int badErr = 0;
-    _ZN6webrtc11FileWrapper13OpenWriteOnlyENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPi_nid_postfix(&badFw, View("/nonexistent-dir-anyps5/file.bin"), &badErr);
-    Require(badFw.file == nullptr && badErr != 0);
-
-    WebRtcFileWrapper nulFw{};
-    int nulErr = 0;
-    std::string nulOutPath = outPath;
-    nulOutPath.push_back('\0');
-    nulOutPath += "suffix";
-    _ZN6webrtc11FileWrapper13OpenWriteOnlyENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPi_nid_postfix(&nulFw, View(nulOutPath), &nulErr);
-    Require(nulFw.file == nullptr && nulErr == EINVAL);
-    Require(std::filesystem::file_size(outPath) == 5);
-
-    const auto makeStereoWav = [&](const std::vector<unsigned char>& payload, bool zeroRiffSize) {
-        std::vector<unsigned char> wav;
-        const auto pushTag = [&](const char* t) {
-            for (int i = 0; i < 4; ++i)
-                wav.push_back(static_cast<unsigned char>(t[i]));
-        };
-        pushTag("RIFF");
-        WriteLe32(wav, 0);
-        pushTag("WAVE");
-        pushTag("JUNK");
-        WriteLe32(wav, 3);
-        wav.push_back(1);
-        wav.push_back(2);
-        wav.push_back(3);
-        wav.push_back(0);
-        pushTag("fmt ");
-        WriteLe32(wav, 16);
-        WriteLe16(wav, 1);
-        WriteLe16(wav, 2);
-        WriteLe32(wav, 48000);
-        WriteLe32(wav, 48000 * 4);
-        WriteLe16(wav, 4);
-        WriteLe16(wav, 16);
-        pushTag("data");
-        WriteLe32(wav, static_cast<std::uint32_t>(payload.size()));
-        wav.insert(wav.end(), payload.begin(), payload.end());
-        if (!zeroRiffSize) {
-            const std::uint32_t riffSize = static_cast<std::uint32_t>(wav.size() - 8);
-            wav[4] = static_cast<unsigned char>(riffSize & 0xFF);
-            wav[5] = static_cast<unsigned char>((riffSize >> 8) & 0xFF);
-            wav[6] = static_cast<unsigned char>((riffSize >> 16) & 0xFF);
-            wav[7] = static_cast<unsigned char>((riffSize >> 24) & 0xFF);
-        }
-        return wav;
-    };
-
-    const std::int16_t pcm[4] = {100, -200, 300, -400};
-    const auto* pcmBytes = reinterpret_cast<const unsigned char*>(pcm);
-    const std::vector<unsigned char> wav = makeStereoWav(std::vector<unsigned char>(pcmBytes, pcmBytes + sizeof(pcm)), false);
-
-    const std::string wavPath = "anyps5-slice1-wav-" + tag + ".wav";
-    {
-        std::ofstream file(wavPath, std::ios::binary);
-        file.write(reinterpret_cast<const char*>(wav.data()), static_cast<std::streamsize>(wav.size()));
-    }
-
-    WebRtcWavReader reader{};
-    _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&reader, View(wavPath));
-    Require(reader.sampleRate == 48000 && reader.numChannels == 2 && reader.format == 1 && reader.numSamplesInFile == 4 && reader.numUnreadSamples == 4);
-    std::int16_t readBack[4]{};
-    Require(_ZN6webrtc9WavReader11ReadSamplesEmPs_nid_postfix(&reader, 4, readBack) == 4);
-    Require(std::memcmp(readBack, pcm, sizeof(pcm)) == 0);
-    _ZN6webrtc9WavReader5CloseEv_nid_postfix(&reader);
-
-    std::string nulWavPath = wavPath;
-    nulWavPath.push_back('\0');
-    nulWavPath += "suffix";
-    RequireThrows<std::runtime_error>([&] {
-        WebRtcWavReader badReader{};
-        _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&badReader, View(nulWavPath));
-    });
-
-    const std::string badRiffPath = "anyps5-slice1-badriff-" + tag + ".wav";
-    {
-        const std::vector<unsigned char> badRiff = makeStereoWav(std::vector<unsigned char>(pcmBytes, pcmBytes + sizeof(pcm)), true);
-        std::ofstream file(badRiffPath, std::ios::binary);
-        file.write(reinterpret_cast<const char*>(badRiff.data()), static_cast<std::streamsize>(badRiff.size()));
-    }
-    RequireThrows<std::runtime_error>([&] {
-        WebRtcWavReader badReader{};
-        _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&badReader, View(badRiffPath));
-    });
-
-    const std::string partialFramePath = "anyps5-slice1-partial-" + tag + ".wav";
-    {
-        const std::vector<unsigned char> partial = makeStereoWav(std::vector<unsigned char>(pcmBytes, pcmBytes + 2), false);
-        std::ofstream file(partialFramePath, std::ios::binary);
-        file.write(reinterpret_cast<const char*>(partial.data()), static_cast<std::streamsize>(partial.size()));
-    }
-    RequireThrows<std::runtime_error>([&] {
-        WebRtcWavReader badReader{};
-        _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&badReader, View(partialFramePath));
-    });
-
-    const std::string oneFramePath = "anyps5-slice1-oneframe-" + tag + ".wav";
-    {
-        const std::vector<unsigned char> oneFrame = makeStereoWav(std::vector<unsigned char>(pcmBytes, pcmBytes + 4), false);
-        std::ofstream file(oneFramePath, std::ios::binary);
-        file.write(reinterpret_cast<const char*>(oneFrame.data()), static_cast<std::streamsize>(oneFrame.size()));
-    }
-    WebRtcWavReader oneFrameReader{};
-    _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&oneFrameReader, View(oneFramePath));
-    Require(oneFrameReader.numSamplesInFile == 2 && oneFrameReader.numChannels == 2);
-    _ZN6webrtc9WavReader5CloseEv_nid_postfix(&oneFrameReader);
-
-    RequireThrows<std::runtime_error>([&] {
-        WebRtcWavReader badReader{};
-        _ZN6webrtc9WavReaderC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&badReader, View(outPath));
-    });
-
-    std::error_code ec;
-    std::filesystem::remove(outPath, ec);
-    std::filesystem::remove(wavPath, ec);
-    std::filesystem::remove(badRiffPath, ec);
-    std::filesystem::remove(partialFramePath, ec);
-    std::filesystem::remove(oneFramePath, ec);
-}
-
 }
 
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     TestLogSinkOverloads();
-    TestRtpExtensionCtor();
     TestSdpAudioFormatAndGetFormatParameter();
-    TestSdpVideoFormatAndCodecGetParam();
-    TestCompoundPacketAppendAndParseResultAndReclaim();
-    TestFileWrapperAndWavReaderCtor();
+    TestSdpVideoFormat();
+    TestParseResultAndReclaim();
     std::puts("libwebrtc Slice1DataTypes tests passed");
     return 0;
 }

@@ -1,6 +1,8 @@
 #include "prx/libcairo/include/Matrix.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,13 +28,15 @@ void Check(bool ok, int line) {
 
 template <typename TCall>
 void Rejects(TCall callback) {
+    const auto calls = NotImplementedCalls_nid_no_patch();
+    errno = 71;
     bool rejected = false;
     try {
         callback();
-    } catch (const std::runtime_error&) {
-        rejected = true;
+    } catch (const std::runtime_error& error) {
+        rejected = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
-    Require(rejected);
+    Require(rejected && errno == 71 && NotImplementedCalls_nid_no_patch() == calls);
 }
 
 class ReadOnlyPage {

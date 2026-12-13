@@ -45,25 +45,17 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
-#include <cerrno>
-#include <cstddef>
+#include <array>
 #include <cstring>
-#include <limits>
-#include <new>
 #include <stdexcept>
-#include <string>
 
 namespace {
 
 constexpr std::uint64_t GuestStringInlineCapacity = 15;
 constexpr std::uint64_t GuestStringLargeAllocation = 0x1000;
-
-struct ErrnoGuard {
-    int savedErrno = errno;
-    ~ErrnoGuard() { errno = savedErrno; }
-};
 
 void ReleaseGuestString(WebRtcGuestString& string) {
     if (string.capacity <= GuestStringInlineCapacity)
@@ -74,63 +66,48 @@ void ReleaseGuestString(WebRtcGuestString& string) {
     _ZdlPv_nid_postfix(storage);
 }
 
-std::string ReadView(WebRtcStringView view, const char* message) {
-    std::string out;
-    if (view.size == 0)
-        return out;
-    if (!view.data)
-        throw std::invalid_argument(message);
-    out.resize(view.size);
-    std::size_t offset = 0;
-    while (offset < view.size) {
-        const std::size_t chunk = std::min<std::size_t>(4096, view.size - offset);
-        ErrnoGuard guard;
-        if (!GuestCopyIn_nid_no_patch(out.data() + offset, view.data + offset, chunk))
-            throw std::invalid_argument(message);
-        offset += chunk;
+void CopyUri(char* destination, const char* uri, std::size_t size, const char* function) {
+    if (size != 0 && (!uri || !GuestReadable_nid_no_patch(uri, size)))
+        GuestFault_nid_no_patch(function);
+    std::array<char, GuestStringLargeAllocation> chunk{};
+    for (std::size_t offset = 0; offset < size; offset += chunk.size()) {
+        const std::size_t count = std::min(chunk.size(), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), uri + offset, count))
+            GuestFault_nid_no_patch(function);
+        std::memcpy(destination + offset, chunk.data(), count);
     }
-    return out;
+    destination[size] = '\0';
 }
 
 }
 
 extern "C" {
 
-void APS5_VABI _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(WebRtcRtpExtension* extension, WebRtcStringView uri, std::int32_t id) {
-    constexpr const char* message = "RtpExtension constructor requires valid arguments";
+void APS5_VABI _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(WebRtcRtpExtension* extension, const char* uri, std::size_t uriSize, std::int32_t id) {
     if (!extension)
-        throw std::invalid_argument(message);
+        GuestFault_nid_no_patch(__func__);
     {
-        ErrnoGuard guard;
-        if (!GuestWritable_nid_no_patch(extension, sizeof(*extension)))
-            throw std::invalid_argument(message);
+        const GuestArena::HostWrite hostWrite(extension, sizeof(*extension));
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(extension, sizeof(*extension)))
+            GuestFault_nid_no_patch(__func__);
     }
-    const std::string uriText = ReadView(uri, message);
     WebRtcRtpExtension host{};
-    host.uri.reserved = 0;
-    host.uri.size = uriText.size();
-    if (uriText.size() <= WebRtcGuestStringInlineCapacity) {
-        if (!uriText.empty())
-            std::memcpy(host.uri.buffer, uriText.data(), uriText.size());
-        host.uri.buffer[uriText.size()] = '\0';
-        host.uri.capacity = WebRtcGuestStringInlineCapacity;
-    } else {
-        const std::size_t capacity = uriText.size() | WebRtcGuestStringInlineCapacity;
-        if (capacity > std::numeric_limits<std::size_t>::max() - 1)
-            throw std::bad_alloc();
-        auto* storage = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
-        std::memcpy(storage, uriText.data(), uriText.size());
-        storage[uriText.size()] = '\0';
-        host.uri.pointer = storage;
-        host.uri.capacity = capacity;
+    host.uri.size = uriSize;
+    host.uri.capacity = uriSize <= GuestStringInlineCapacity ? GuestStringInlineCapacity : uriSize | GuestStringInlineCapacity;
+    char* data = host.uri.buffer;
+    if (host.uri.capacity > GuestStringInlineCapacity)
+        data = host.uri.pointer = static_cast<char*>(GuestStringStorage::Allocate(host.uri.capacity + 1));
+    try {
+        CopyUri(data, uri, uriSize, __func__);
+    } catch (...) {
+        ReleaseGuestString(host.uri);
+        throw;
     }
     host.id = id;
     host.encrypt = false;
-    ErrnoGuard guard;
     if (!GuestCopyOut_nid_no_patch(extension, &host, sizeof(host))) {
-        if (host.uri.capacity > WebRtcGuestStringInlineCapacity)
-            GuestStringStorage::Deallocate(host.uri.pointer, host.uri.capacity + 1);
-        throw std::invalid_argument(message);
+        ReleaseGuestString(host.uri);
+        GuestFault_nid_no_patch(__func__);
     }
 }
 

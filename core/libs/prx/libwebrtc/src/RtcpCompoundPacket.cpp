@@ -44,14 +44,15 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libwebrtc/include/ModuleStorage.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <new>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -126,6 +127,26 @@ void APS5_VABI DeleteCompound_nid_no_patch(WebRtcRtcpCompoundPacket* compound) {
     _ZdlPv_nid_postfix(compound);
 }
 
+bool Writable(void* address, std::size_t size) {
+    const GuestArena::HostWrite hostWrite(address, size);
+    return hostWrite.Open() && GuestWritable_nid_no_patch(address, size);
+}
+
+void** GrowAppended(const WebRtcRtcpCompoundPacket& compound, std::size_t size, std::size_t grown, void* appended, const char* function) {
+    auto** storage = static_cast<void**>(WebRtcModuleStorage::Allocate(grown * sizeof(void*)));
+    std::array<void*, PacketPointerChunk> chunk{};
+    for (std::size_t base = 0; base < size; base += chunk.size()) {
+        const std::size_t count = std::min(chunk.size(), size - base);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), compound.appendedBegin + base, count * sizeof(void*))) {
+            WebRtcModuleStorage::Free(storage, grown * sizeof(void*));
+            GuestFault_nid_no_patch(function);
+        }
+        std::memcpy(storage + base, chunk.data(), count * sizeof(void*));
+    }
+    storage[size] = appended;
+    return storage;
+}
+
 void* const Vtable[] = {
     nullptr, nullptr,
     reinterpret_cast<void*>(&_ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix),
@@ -175,47 +196,31 @@ void APS5_VABI _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(WebRtcRtcpCompoun
 }
 
 void APS5_VABI _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrINS0_10RtcpPacketENS2_14default_deleteIS4_EEEE_nid_postfix(WebRtcRtcpCompoundPacket* compound, void** packet) {
-    constexpr const char* message = "CompoundPacket::Append requires a valid compound packet and packet";
-    if (!compound || !packet || !GuestWritable_nid_no_patch(compound, sizeof(*compound)) || !GuestWritable_nid_no_patch(packet, sizeof(*packet)))
-        throw std::invalid_argument(message);
-    WebRtcRtcpCompoundPacket host = ReadCompound(compound, message);
     void* appended = nullptr;
-    if (!GuestPtr<void*>(packet).CopyIn(appended) || !appended)
-        throw std::invalid_argument(message);
-    void** const oldBuffer = host.appendedBegin;
-    const std::size_t oldCapacity = static_cast<std::size_t>(host.appendedCapacity - host.appendedBegin);
-    void** newBuffer = nullptr;
-    std::size_t newCapacity = 0;
-    if (host.appendedEnd == host.appendedCapacity) {
-        const std::size_t count = static_cast<std::size_t>(host.appendedEnd - host.appendedBegin);
-        newCapacity = oldCapacity == 0 ? 1 : oldCapacity * 2;
-        if (newCapacity > std::numeric_limits<std::size_t>::max() / sizeof(void*))
-            throw std::bad_alloc();
-        newBuffer = static_cast<void**>(WebRtcModuleStorage::Allocate(newCapacity * sizeof(void*)));
-        if (count > 0 && !GuestPtr<void*>(oldBuffer).CopyIn(newBuffer, count)) {
-            WebRtcModuleStorage::Free(newBuffer, newCapacity * sizeof(void*));
-            throw std::invalid_argument(message);
-        }
-        host.appendedBegin = newBuffer;
-        host.appendedEnd = newBuffer + count;
-        host.appendedCapacity = newBuffer + newCapacity;
+    if (!packet || !GuestCopyIn_nid_no_patch(&appended, packet, sizeof(appended)))
+        GuestFault_nid_no_patch(__func__);
+    if (!appended)
+        throw std::runtime_error("CompoundPacket::Append: Check failed: packet");
+    if (!compound || !GuestReadable_nid_no_patch(compound, sizeof(*compound)) || !Writable(compound, sizeof(*compound)) || !Writable(packet, sizeof(*packet)))
+        GuestFault_nid_no_patch(__func__);
+    WebRtcRtcpCompoundPacket host = ReadCompound(compound, "CompoundPacket::Append requires a valid packet object");
+    const auto size = static_cast<std::size_t>(host.appendedEnd - host.appendedBegin);
+    const auto capacity = static_cast<std::size_t>(host.appendedCapacity - host.appendedBegin);
+    if (size < capacity) {
+        if (!Writable(host.appendedEnd, sizeof(void*)) || !GuestCopyOut_nid_no_patch(host.appendedEnd, &appended, sizeof(appended)))
+            GuestFault_nid_no_patch(__func__);
+        ++host.appendedEnd;
+    } else {
+        const std::size_t grown = std::max(size + 1, capacity + capacity / 2);
+        void** storage = GrowAppended(host, size, grown, appended, __func__);
+        WebRtcModuleStorage::Free(host.appendedBegin, capacity * sizeof(void*));
+        host.appendedBegin = storage;
+        host.appendedEnd = storage + size + 1;
+        host.appendedCapacity = storage + grown;
     }
-    if (!GuestPtr<void*>(host.appendedEnd).CopyOut(appended)) {
-        if (newBuffer)
-            WebRtcModuleStorage::Free(newBuffer, newCapacity * sizeof(void*));
-        throw std::invalid_argument(message);
-    }
-    ++host.appendedEnd;
-    if (!GuestPtr<WebRtcRtcpCompoundPacket>(compound).CopyOut(host)) {
-        if (newBuffer)
-            WebRtcModuleStorage::Free(newBuffer, newCapacity * sizeof(void*));
-        throw std::invalid_argument(message);
-    }
-    if (newBuffer && oldBuffer)
-        WebRtcModuleStorage::Free(oldBuffer, oldCapacity * sizeof(void*));
-    void* const cleared = nullptr;
-    if (!GuestPtr<void*>(packet).CopyOut(cleared))
-        throw std::invalid_argument(message);
+    void* const moved = nullptr;
+    if (!GuestCopyOut_nid_no_patch(compound, &host, sizeof(host)) || !GuestCopyOut_nid_no_patch(packet, &moved, sizeof(moved)))
+        GuestFault_nid_no_patch(__func__);
 }
 
 }
