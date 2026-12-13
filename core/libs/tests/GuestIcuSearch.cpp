@@ -387,18 +387,31 @@ void Comparisons() {
 
     constexpr std::array<char16_t, 9> units{0, u'a', 0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xffff};
     constexpr std::array<char16_t, 2> before{u'a', 0xd800};
-    std::array<std::array<char16_t, 5>, 729 * 2> texts{};
-    for (std::size_t index = 0; index < texts.size(); ++index)
-        texts[index] = {before[index / 729], units[index % 9], units[index / 9 % 9], units[index / 81 % 9], 0};
-    for (const auto& left : texts) {
-        for (const auto& right : texts) {
-            const char16_t* first = left.data() + 1;
-            const char16_t* second = right.data() + 1;
+    constexpr std::size_t textCount = 729 * 2;
+    constexpr std::size_t page = 0x4000;
+    static_assert(textCount * 5 * sizeof(char16_t) <= page);
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &physical) == 0);
+    void* mapping = nullptr;
+    Require(sceKernelMapDirectMemory(&mapping, page, 3, 0, physical, 0) == 0 && mapping);
+    auto* texts = static_cast<std::array<char16_t, 5>*>(mapping);
+    {
+        const GuestArena::HostWrite access(mapping, page);
+        Require(access.Open());
+        for (std::size_t index = 0; index < textCount; ++index)
+            texts[index] = {before[index / 729], units[index % 9], units[index / 9 % 9], units[index / 81 % 9], 0};
+    }
+    for (std::size_t leftIndex = 0; leftIndex < textCount; ++leftIndex) {
+        const char16_t* first = texts[leftIndex].data() + 1;
+        for (std::size_t rightIndex = 0; rightIndex < textCount; ++rightIndex) {
+            const char16_t* second = texts[rightIndex].data() + 1;
             Require(u_strcmpCodePointOrder_nid_postfix(first, second) == u_strcmpCodePointOrder(first, second));
             for (std::int32_t count = -1; count <= 4; ++count)
                 Require(u_strncmpCodePointOrder_nid_postfix(first, second, count) == u_strncmpCodePointOrder(first, second, count));
         }
     }
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), page) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, page) == 0);
 }
 
 } // namespace

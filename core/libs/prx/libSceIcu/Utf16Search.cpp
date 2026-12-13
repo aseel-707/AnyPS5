@@ -71,7 +71,8 @@ struct ErrnoGuard {
 
 class GuestUnitReader {
 public:
-    GuestUnitReader(const char16_t* guest, const char* caller) : guest_(guest), caller_(caller) {}
+    GuestUnitReader(const char16_t* guest, const char* caller, std::size_t limit = std::numeric_limits<std::size_t>::max())
+        : guest_(guest), caller_(caller), limit_(limit) {}
 
     char16_t operator[](std::size_t index) {
         if (index < base_ || index - base_ >= count_) Load(index);
@@ -79,24 +80,32 @@ public:
     }
 
 private:
+    static constexpr std::size_t PageBytes = 0x1000;
+    static constexpr std::size_t FirstChunkUnits = 16;
+
     void Load(std::size_t index) {
         const auto origin = reinterpret_cast<std::uintptr_t>(guest_);
         if (index > (std::numeric_limits<std::uintptr_t>::max() - origin) / sizeof(char16_t))
             GuestFault_nid_no_patch(caller_);
         const auto address = origin + index * sizeof(char16_t);
-        const std::size_t count = (std::max)(std::size_t{1}, static_cast<std::size_t>((0x1000 - address % 0x1000) / sizeof(char16_t)));
+        const std::size_t pageUnits = (std::max)(std::size_t{1}, static_cast<std::size_t>((PageBytes - address % PageBytes) / sizeof(char16_t)));
+        std::size_t count = (std::min)(pageUnits, chunkUnits_);
+        if (index < limit_) count = (std::min)(count, limit_ - index);
         const ErrnoGuard saved;
         if (!GuestCopyIn_nid_no_patch(chunk_, reinterpret_cast<const void*>(address), count * sizeof(char16_t)))
             GuestFault_nid_no_patch(caller_);
         base_ = index;
         count_ = count;
+        chunkUnits_ = (std::min)(chunkUnits_ * 2, PageBytes / sizeof(char16_t));
     }
 
     const char16_t* guest_;
     const char* caller_;
-    char16_t chunk_[0x800]{};
+    std::size_t limit_;
+    char16_t chunk_[PageBytes / sizeof(char16_t)];
     std::size_t base_ = 0;
     std::size_t count_ = 0;
+    std::size_t chunkUnits_ = FirstChunkUnits;
 };
 
 bool Paired(GuestUnitReader& text, std::size_t position, std::int32_t count) {
@@ -108,8 +117,9 @@ bool Paired(GuestUnitReader& text, std::size_t position, std::int32_t count) {
 std::int32_t Compare(const char16_t* first, const char16_t* second, std::int32_t count, const char* function) {
     if (first == second || count == 0) return 0;
     if (!first || !second) GuestFault_nid_no_patch(function);
-    GuestUnitReader leftText(first, function);
-    GuestUnitReader rightText(second, function);
+    const auto limit = count > 0 ? static_cast<std::size_t>(count) : std::numeric_limits<std::size_t>::max();
+    GuestUnitReader leftText(first, function, limit);
+    GuestUnitReader rightText(second, function, limit);
     for (std::size_t position = 0; count < 0 || position < static_cast<std::size_t>(count); ++position) {
         std::int32_t left = leftText[position];
         std::int32_t right = rightText[position];
@@ -179,7 +189,7 @@ char16_t* APS5_VABI u_memchr_nid_postfix(const char16_t* text, char16_t value, s
     if (count <= 0 || (!text && Surrogate(value))) return nullptr;
     if (!text) GuestFault_nid_no_patch(__func__);
     const auto total = static_cast<std::size_t>(count);
-    GuestUnitReader reader(text, __func__);
+    GuestUnitReader reader(text, __func__, total);
     char16_t previous = 0;
     for (std::size_t index = 0; index < total; ++index) {
         const auto current = reader[index];
