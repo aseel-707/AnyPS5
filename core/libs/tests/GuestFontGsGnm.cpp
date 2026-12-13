@@ -618,6 +618,72 @@ void GnmSurfaceValidation() {
     std::memset(surface, 0xcc, sizeof(surface));
     Require(sceFontGraphicsGnmSurfaceInit(surface, tagged) == SurfaceConfigInvalid);
     for (std::size_t i = 0; i < sizeof(surface); ++i) Require(surface[i] == (i == 0x0e || i == 0x0f ? 0 : 0xcc));
+    {
+        std::uint8_t rgba8[0x100];
+        SurfaceConfig(rgba8, SurfaceCases[1]);
+        Put32(rgba8, 0x44, 7);
+        std::memset(surface, 0xcc, sizeof(surface));
+        Require(sceFontGraphicsGnmSurfaceInit(surface, rgba8) == SurfaceConfigInvalid);
+        SurfaceConfig(rgba8, SurfaceCases[1]);
+        Put32(rgba8, 0x54, 6);
+        Require(sceFontGraphicsGnmSurfaceInit(surface, rgba8) == SurfaceConfigInvalid);
+        std::uint8_t rg8[0x100];
+        SurfaceConfig(rg8, SurfaceCases[3]);
+        Put32(rg8, 0x44, 1);
+        Require(sceFontGraphicsGnmSurfaceInit(surface, rg8) == SurfaceConfigInvalid);
+        SurfaceConfig(rg8, SurfaceCases[3]);
+        Put32(rg8, 0x48, 5);
+        Require(sceFontGraphicsGnmSurfaceInit(surface, rg8) == SurfaceConfigInvalid);
+    }
+}
+
+void GnmSurfaceGuestPointers() {
+    std::uint8_t config[0x100];
+    std::uint8_t surface[0x100];
+    SurfaceConfig(config, SurfaceCases[0]);
+    std::memset(surface, 0xcc, sizeof(surface));
+    errno = 71;
+    Require(sceFontGraphicsGnmSurfaceInit(surface, nullptr) == InvalidParameter);
+    Require(errno == 71);
+    for (std::size_t i = 0; i < sizeof(surface); ++i) Require(surface[i] == 0xcc);
+    Require(sceFontGraphicsGnmSurfaceInit(nullptr, nullptr) == InvalidParameter);
+    Require(errno == 71);
+    Require(sceFontGraphicsGnmSurfaceInit(surface, reinterpret_cast<const void*>(0x10)) == InvalidParameter);
+    Require(errno == 71);
+    for (std::size_t i = 0; i < sizeof(surface); ++i) Require(surface[i] == 0xcc);
+    Require(sceFontGraphicsGnmSurfaceInit(reinterpret_cast<void*>(0x10), config) == InvalidParameter);
+    Require(errno == 71);
+    std::uint8_t tag40[0x100];
+    std::memcpy(tag40, config, sizeof(tag40));
+    tag40[0x0d] = 0x40;
+    Require(sceFontGraphicsGnmSurfaceInit(reinterpret_cast<void*>(0x10), tag40) == InvalidParameter);
+    Require(errno == 71);
+#if defined(__unix__) || defined(__linux__) || defined(__APPLE__)
+    {
+        void* none = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (none != MAP_FAILED) {
+            errno = 71;
+            Require(sceFontGraphicsGnmSurfaceInit(surface, none) == InvalidParameter);
+            Require(errno == 71);
+            for (std::size_t i = 0; i < sizeof(surface); ++i) Require(surface[i] == 0xcc);
+            Require(sceFontGraphicsGnmSurfaceInit(none, config) == InvalidParameter);
+            Require(errno == 71);
+            Require(sceFontGraphicsGnmSurfaceInit(none, tag40) == InvalidParameter);
+            Require(errno == 71);
+            munmap(none, 4096);
+        }
+        void* ro = mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ro != MAP_FAILED) {
+            errno = 71;
+            Require(sceFontGraphicsGnmSurfaceInit(ro, config) == InvalidParameter);
+            Require(errno == 71);
+            Require(sceFontGraphicsGnmSurfaceInit(ro, tag40) == InvalidParameter);
+            Require(errno == 71);
+            munmap(ro, 4096);
+        }
+    }
+#endif
+    errno = 0;
 }
 
 void GnmSurfaceInitCases(bool neo) {
@@ -639,6 +705,82 @@ void GnmSurfaceInitCases(bool neo) {
                                           test.width, test.height, 0x55667788, 0x00011234, 0, 0x00440100, 0, test.height << 16 | test.width};
         for (std::size_t i = 0; i < 16; ++i) Require(Get32(surface, 4 * i) == header[i]);
     }
+    {
+        std::uint8_t config[0x100];
+        std::uint8_t surface[0x100];
+        const std::pair<std::size_t, std::uint32_t> badExtents[4] = {{0x10, 0}, {0x14, 0}, {0x10, 16385}, {0x14, 16385}};
+        for (const auto [offset, value] : badExtents) {
+            SurfaceConfig(config, SurfaceCases[0]);
+            Put32(config, offset, value);
+            std::memset(surface, 0xcc, sizeof(surface));
+            Require(sceFontGraphicsGnmSurfaceInit(surface, config) == SurfaceConfigInvalid);
+            for (std::size_t i = 0; i < sizeof(surface); ++i) Require(surface[i] == 0);
+            config[0x0d] = 0x40;
+            std::memset(surface, 0xcc, sizeof(surface));
+            Require(sceFontGraphicsGnmSurfaceInit(surface, config) == SurfaceConfigInvalid);
+            for (std::size_t i = 0; i < sizeof(surface); ++i) Require(surface[i] == (i == 0x0e || i == 0x0f ? 0 : 0xcc));
+        }
+        SurfaceConfig(config, SurfaceCases[5]);
+        config[0x0d] = 0x40;
+        std::memset(surface, 0xcc, sizeof(surface));
+        Require(sceFontGraphicsGnmSurfaceInit(surface, config) == SurfaceConfigInvalid);
+        for (std::size_t i = 0; i < 0x40; ++i) Require(surface[i] == (i == 0x0e || i == 0x0f ? 0 : 0xcc));
+        for (std::size_t i = 0; i < 16; ++i) Require(Get32(surface, 0x40 + 4 * i) == SurfaceCases[5].texture[neo][i]);
+        for (std::size_t i = 0x80; i < sizeof(surface); ++i) Require(surface[i] == 0xcc);
+        for (std::uint32_t tileMode = 0; tileMode < 32; ++tileMode) {
+            SurfaceConfig(config, SurfaceCases[1]);
+            Put32(config, 0x20, tileMode);
+            std::memset(surface, 0xcc, sizeof(surface));
+            const int r = sceFontGraphicsGnmSurfaceInit(surface, config);
+            Require(r == 0 || r == SurfaceConfigInvalid);
+        }
+    }
+    const auto checkMidWriteFault = [](const std::uint8_t* cfg) {
+#ifdef _WIN32
+        void* page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(page != nullptr);
+#else
+        void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED);
+#endif
+        static void* targetPage = nullptr;
+        static int writeCount = 0;
+        targetPage = page;
+        writeCount = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t addr, std::size_t) {
+            const auto base = reinterpret_cast<std::uintptr_t>(targetPage);
+            if (addr >= base && addr < base + 4096) {
+                ++writeCount;
+                if (writeCount == 2) {
+#ifdef _WIN32
+                    DWORD oldProtect;
+                    VirtualProtect(targetPage, 4096, PAGE_READONLY, &oldProtect);
+#else
+                    mprotect(targetPage, 4096, PROT_READ);
+#endif
+                }
+            }
+        });
+        errno = 71;
+        Require(sceFontGraphicsGnmSurfaceInit(page, cfg) == InvalidParameter);
+        Require(errno == 71);
+        Require(writeCount == 2);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+#ifdef _WIN32
+        DWORD oldProtect;
+        VirtualProtect(page, 4096, PAGE_READWRITE, &oldProtect);
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        mprotect(page, 4096, PROT_READ | PROT_WRITE);
+        munmap(page, 4096);
+#endif
+    };
+    std::uint8_t validCfg[0x100];
+    SurfaceConfig(validCfg, SurfaceCases[0]);
+    checkMidWriteFault(validCfg);
+    std::uint8_t badTile[0x100];
+    SurfaceConfig(badTile, SurfaceCases[5]);
+    checkMidWriteFault(badTile);
 }
 
 struct StructureTextureCase {
@@ -753,6 +895,7 @@ int main(int argc, char** argv) {
     GnmDrawupPattern();
     GnmSequences();
     GnmSurfaceValidation();
+    GnmSurfaceGuestPointers();
     GnmStructureTextureCases();
     GnmSurfaceModes(ArgumentPath(argv, 0));
     GnmService();
