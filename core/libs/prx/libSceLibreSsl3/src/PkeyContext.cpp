@@ -740,6 +740,16 @@ LibreSsl3PkeyContext ContextIn(const LibreSsl3PkeyContext* context, const char* 
     return context ? CopyIn(context, function) : LibreSsl3PkeyContext{};
 }
 
+bool ContextKeyMatchesMethod(const LibreSsl3PkeyContext& guest, const LibreSsl3PkeyMethod* method, const char* function) {
+    if (!guest.key) return true;
+    const auto guestKey = CopyIn(static_cast<const LibreSsl3EvpPkey*>(guest.key), function);
+    if (guestKey.type != method->keyType) {
+        QueueEvpError(ReasonDifferentKeyTypes);
+        return false;
+    }
+    return true;
+}
+
 void SetOperation(LibreSsl3PkeyContext* context, std::int32_t operation, const char* function) {
     if (!CopyGuestOutPreservingErrno(&context->operation, operation))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
@@ -753,7 +763,15 @@ LibreSsl3RsaKeyContext* RsaContextData(const LibreSsl3PkeyContext* context) {
 
 LibreSsl3Rsa* RsaKeyOf(const LibreSsl3PkeyContext* context) {
     const auto* key = static_cast<const LibreSsl3EvpPkey*>(context->key);
-    auto* rsa = key ? static_cast<LibreSsl3Rsa*>(key->key) : nullptr;
+    if (!key) NotImplemented_nid_no_patch("EVP_PKEY_CTX operation without a native RSA key");
+    const auto guestKey = CopyIn(key, "EVP_PKEY_CTX");
+    const auto* method = MethodOf(context);
+    if (!method || guestKey.type != method->keyType ||
+        (guestKey.type != LibreSsl3PkeyRsa && guestKey.type != LibreSsl3PkeyRsaPss)) {
+        QueueEvpError(ReasonDifferentKeyTypes);
+        return nullptr;
+    }
+    auto* rsa = static_cast<LibreSsl3Rsa*>(guestKey.key);
     if (!rsa) NotImplemented_nid_no_patch("EVP_PKEY_CTX operation without a native RSA key");
     return rsa;
 }
@@ -857,6 +875,7 @@ int APS5_VABI RsaSign(LibreSsl3PkeyContext* context, unsigned char* signature, s
     const unsigned char* content, std::size_t contentLength) {
     auto* keyContext = RsaContextData(context);
     auto* rsa = RsaKeyOf(context);
+    if (!rsa) return -1;
     if (keyContext->digest) {
         if (contentLength != static_cast<std::size_t>(keyContext->digest->digestSize)) {
             QueueRsaError(ReasonInvalidDigestLength);
@@ -922,6 +941,7 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
     const unsigned char* content, std::size_t contentLength) {
     auto* keyContext = RsaContextData(context);
     auto* rsa = RsaKeyOf(context);
+    if (!rsa) return -1;
     const int modulusSize = LibreSsl3::RsaByteCount_nid_no_patch(rsa);
     std::size_t rslen = 0;
     if (keyContext->digest) {
@@ -1027,7 +1047,9 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
 
 int APS5_VABI RsaPssInitialize(LibreSsl3PkeyContext* context) {
     if (MethodOf(context)->keyType != LibreSsl3PkeyRsaPss) return 0;
-    if (RsaKeyOf(context)->pss) NotImplemented_nid_no_patch("EVP_PKEY_CTX signature with RSA-PSS key restrictions");
+    auto* rsa = RsaKeyOf(context);
+    if (!rsa) return 0;
+    if (rsa->pss) NotImplemented_nid_no_patch("EVP_PKEY_CTX signature with RSA-PSS key restrictions");
     return 1;
 }
 
@@ -1080,6 +1102,7 @@ int APS5_VABI RsaEncryption(LibreSsl3PkeyContext* context, unsigned char* output
     const unsigned char* input, std::size_t inputLength) {
     auto* keyContext = RsaContextData(context);
     auto* rsa = RsaKeyOf(context);
+    if (!rsa) return -1;
     if (keyContext->padding == LibreSsl3RsaPaddingOaep) {
         const int keyLength = LibreSsl3::RsaByteCount_nid_no_patch(rsa);
         if (!SetupTemporaryBuffer(keyContext, rsa)) return -1;
@@ -1104,6 +1127,7 @@ int APS5_VABI RsaDecryption(LibreSsl3PkeyContext* context, unsigned char* output
     const unsigned char* input, std::size_t inputLength) {
     auto* keyContext = RsaContextData(context);
     auto* rsa = RsaKeyOf(context);
+    if (!rsa) return -1;
     if (keyContext->padding == LibreSsl3RsaPaddingOaep) {
         if (!SetupTemporaryBuffer(keyContext, rsa)) return -1;
         const int decrypted = LibreSsl3::RsaPrivateDecrypt_nid_no_patch(static_cast<int>(inputLength), input,
@@ -1444,7 +1468,13 @@ int APS5_VABI EcVerify(LibreSsl3PkeyContext* context, const unsigned char* signa
     const auto* ecContext = static_cast<const EcKeyContext*>(context->data);
     const int type = ecContext && ecContext->digest ? ecContext->digest->type : Sha1Type;
     const auto* key = static_cast<const LibreSsl3EvpPkey*>(context->key);
-    auto* ecKey = key ? static_cast<EcKey*>(key->key) : nullptr;
+    if (!key) NotImplemented_nid_no_patch("EVP_PKEY_CTX verify without a native EC key");
+    const auto guestKey = CopyIn(key, "EVP_PKEY_verify");
+    if (guestKey.type != LibreSsl3PkeyEc) {
+        QueueEvpError(ReasonDifferentKeyTypes);
+        return -1;
+    }
+    auto* ecKey = static_cast<EcKey*>(guestKey.key);
     if (!ecKey) NotImplemented_nid_no_patch("EVP_PKEY_CTX verify without a native EC key");
     if (signatureLength > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
         contentLength > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
@@ -1517,6 +1547,10 @@ int APS5_VABI EcDerive(LibreSsl3PkeyContext* context, unsigned char* output, std
     }
     const auto guestKey = CopyIn(key, "EVP_PKEY_derive");
     const auto guestPeer = CopyIn(peer, "EVP_PKEY_derive");
+    if (guestKey.type != LibreSsl3PkeyEc || guestPeer.type != LibreSsl3PkeyEc) {
+        QueueEvpError(ReasonDifferentKeyTypes);
+        return -1;
+    }
     auto* ecKey = static_cast<EcKey*>(guestKey.key);
     auto* peerEcKey = static_cast<EcKey*>(guestPeer.key);
     if (!ecKey || !peerEcKey) {
@@ -2100,6 +2134,10 @@ int APS5_VABI HmacControl(LibreSsl3PkeyContext* context, int type, int first, vo
     case LibreSsl3PkeyControlDigestInit: {
         if (!context->key) GuestFault_nid_no_patch("EVP_DigestInit_ex");
         const auto key = CopyIn(static_cast<const LibreSsl3EvpPkey*>(context->key), "EVP_DigestInit_ex");
+        if (key.type != LibreSsl3PkeyHmac) {
+            QueueEvpError(ReasonDifferentKeyTypes);
+            return 0;
+        }
         if (!key.key) GuestFault_nid_no_patch("EVP_DigestInit_ex");
         const auto octets = CopyIn(static_cast<const Asn1String*>(key.key), "EVP_DigestInit_ex");
         return HMAC_Init_ex_nid_postfix(&state->hmac, octets.data, octets.length,
@@ -2273,6 +2311,7 @@ int APS5_VABI EVP_PKEY_derive_init_nid_postfix(LibreSsl3PkeyContext* context) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     SetOperation(context, LibreSsl3PkeyOperationDerive, __func__);
     if (!method->derivationInitialize) return 1;
     const int result = method->derivationInitialize(context);
@@ -2302,7 +2341,7 @@ int APS5_VABI EVP_PKEY_derive_set_peer_nid_postfix(LibreSsl3PkeyContext* context
     }
     const auto own = peer ? CopyIn(static_cast<const LibreSsl3EvpPkey*>(current.key), __func__) : LibreSsl3EvpPkey{};
     const auto guestPeer = peer ? CopyIn(peer, __func__) : LibreSsl3EvpPkey{};
-    if (!peer || own.type != guestPeer.type) {
+    if (!peer || own.type != method->keyType || own.type != guestPeer.type) {
         QueueEvpError(ReasonDifferentKeyTypes);
         return -1;
     }
@@ -2352,6 +2391,7 @@ int APS5_VABI EVP_PKEY_derive_nid_postfix(LibreSsl3PkeyContext* context, unsigne
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     return method->derivation(context, key, keyLength);
 }
 
@@ -2395,6 +2435,7 @@ int APS5_VABI EVP_PKEY_encrypt_init_nid_postfix(LibreSsl3PkeyContext* context) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     SetOperation(context, LibreSsl3PkeyOperationEncrypt, __func__);
     return 1;
 }
@@ -2411,6 +2452,7 @@ int APS5_VABI EVP_PKEY_encrypt_nid_postfix(LibreSsl3PkeyContext* context, unsign
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     return WithOutputLength(outputLength, "EVP_PKEY_encrypt", [&](std::size_t& length) {
         if (const auto result = CheckAutomaticLength(context, method, output, length)) return *result;
         return method->encryption(context, output, &length, input, inputLength);
@@ -2424,6 +2466,7 @@ int APS5_VABI EVP_PKEY_decrypt_init_nid_postfix(LibreSsl3PkeyContext* context) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     SetOperation(context, LibreSsl3PkeyOperationDecrypt, __func__);
     return 1;
 }
@@ -2440,6 +2483,7 @@ int APS5_VABI EVP_PKEY_decrypt_nid_postfix(LibreSsl3PkeyContext* context, unsign
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     return WithOutputLength(outputLength, "EVP_PKEY_decrypt", [&](std::size_t& length) {
         if (const auto result = CheckAutomaticLength(context, method, output, length)) return *result;
         return method->decryption(context, output, &length, input, inputLength);
@@ -2453,6 +2497,7 @@ int APS5_VABI EVP_PKEY_sign_init_nid_postfix(LibreSsl3PkeyContext* context) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     SetOperation(context, LibreSsl3PkeyOperationSign, __func__);
     if (!method->signatureInitialize) return 1;
     const int ret = method->signatureInitialize(context);
@@ -2472,6 +2517,7 @@ int APS5_VABI EVP_PKEY_sign_nid_postfix(LibreSsl3PkeyContext* context, unsigned 
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     return WithOutputLength(signatureLength, "EVP_PKEY_sign", [&](std::size_t& length) {
         if (const auto result = CheckAutomaticLength(context, method, signature, length)) return *result;
         return method->signature(context, signature, &length, content, contentLength);
@@ -2485,6 +2531,7 @@ int APS5_VABI EVP_PKEY_verify_init_nid_postfix(LibreSsl3PkeyContext* context) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     SetOperation(context, LibreSsl3PkeyOperationVerify, __func__);
     if (!method->verificationInitialize) return 1;
     const int ret = method->verificationInitialize(context);
@@ -2504,6 +2551,7 @@ int APS5_VABI EVP_PKEY_verify_nid_postfix(LibreSsl3PkeyContext* context, const u
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
+    if (!ContextKeyMatchesMethod(guest, method, __func__)) return -1;
     return method->verification(context, signature, signatureLength, content, contentLength);
 }
 
@@ -2542,11 +2590,13 @@ int APS5_VABI EVP_DigestSignFinal_nid_postfix(LibreSsl3::DigestContext* ctx,
             QueueEvpError(ReasonOperationNotSupported);
             return 0;
         }
+        if (!ContextKeyMatchesMethod(keyContext, method, __func__)) return 0;
         return method->signatureContext(pctx, sigret, siglen, ctx) > 0 ? 1 : 0;
     }
     if (method->signatureContext) {
         if (FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
             Reject("EVP_DigestSignFinal with a foreign EVP_PKEY_CTX");
+        if (!ContextKeyMatchesMethod(keyContext, method, __func__)) return 0;
         if (!sigret) return method->signatureContext(pctx, nullptr, siglen, ctx) > 0 ? 1 : 0;
         return SignContextFinal(ctx, pctx, sigret, siglen);
     }

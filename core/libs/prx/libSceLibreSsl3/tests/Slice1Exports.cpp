@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #if defined(_WIN32)
@@ -322,6 +324,356 @@ void TestEvpPkeyAndDigestSignVerifyAndPem() {
     EC_KEY_free_nid_postfix(ec2);
 }
 
+int gForeignParamCopyCalls = 0;
+
+int APS5_VABI ForeignParamCopy(LibreSsl3EvpPkey*, const LibreSsl3EvpPkey*) {
+    ++gForeignParamCopyCalls;
+    return 1;
+}
+
+template<typename TAction>
+void ExpectGuestFaultPreservingErrno(TAction action, int line = __builtin_LINE()) {
+    errno = ENOENT;
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted, line);
+    Require(errno == ENOENT, line);
+}
+
+template<typename TAction>
+void ExpectNotImplemented(TAction action, int line = __builtin_LINE()) {
+    bool threwNotImplemented = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        threwNotImplemented = std::string_view(error.what()).find("not implemented") != std::string_view::npos;
+    }
+    Require(threwNotImplemented, line);
+}
+
+void TestEcdsaDoVerifyBoundedDigest(void* inaccessible) {
+    EcKey* ec = EC_KEY_new_by_curve_name_nid_postfix(NidPrime256v1);
+    Require(ec != nullptr);
+    Require(EC_KEY_generate_key_nid_postfix(ec) == 1);
+
+    std::array<unsigned char, 32> digest{};
+    for (std::size_t i = 0; i < digest.size(); ++i) digest[i] = static_cast<unsigned char>(0xa0 + i);
+    LibreSsl3EcdsaSig* sig = ECDSA_do_sign_nid_postfix(digest.data(), static_cast<int>(digest.size()), ec);
+    Require(sig != nullptr);
+
+    ExpectGuestFaultPreservingErrno([&] {
+        (void)ECDSA_do_verify_nid_postfix(static_cast<const unsigned char*>(inaccessible),
+            std::numeric_limits<int>::max(), sig, ec);
+    });
+
+#if defined(_WIN32)
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* pages = static_cast<unsigned char*>(
+        VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    const long rawPage = sysconf(_SC_PAGESIZE);
+    Require(rawPage > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(rawPage);
+    auto* pages = static_cast<unsigned char*>(
+        mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    unsigned char* const tailDigest = pages + pageSize - digest.size();
+    std::memcpy(tailDigest, digest.data(), digest.size());
+    Require(ECDSA_do_verify_nid_postfix(tailDigest, std::numeric_limits<int>::max(), sig, ec) == 1);
+#if defined(_WIN32)
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(pages, pageSize * 2) == 0);
+#endif
+
+    ECDSA_SIG_free_nid_postfix(sig);
+    EC_KEY_free_nid_postfix(ec);
+}
+
+void TestCopyParametersForeignMethodRejection() {
+    gForeignParamCopyCalls = 0;
+    LibreSsl3PkeyAsn1Method foreignMethod{};
+    foreignMethod.keyType = 950;
+    foreignMethod.parameterCopy = reinterpret_cast<void*>(&ForeignParamCopy);
+
+    LibreSsl3EvpPkey foreignFrom{};
+    foreignFrom.type = 950;
+    foreignFrom.method = &foreignMethod;
+    LibreSsl3EvpPkey foreignTo{};
+    foreignTo.type = 950;
+    foreignTo.method = &foreignMethod;
+
+    ExpectNotImplemented([&] {
+        (void)EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(&foreignTo, &foreignFrom);
+    });
+    Require(gForeignParamCopyCalls == 0);
+
+    LibreSsl3EvpPkey bareTo{};
+    bareTo.type = 950;
+    ExpectNotImplemented([&] {
+        (void)EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(&bareTo, &foreignFrom);
+    });
+    Require(gForeignParamCopyCalls == 0);
+
+    LibreSsl3EvpPkey* hmacFrom = EVP_PKEY_new_mac_key_nid_postfix(855, nullptr,
+        reinterpret_cast<const unsigned char*>("secret"), 6);
+    Require(hmacFrom != nullptr);
+    LibreSsl3EvpPkey foreignHmacTo{};
+    foreignHmacTo.type = 855;
+    foreignHmacTo.method = &foreignMethod;
+    ExpectNotImplemented([&] {
+        (void)EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(&foreignHmacTo, hmacFrom);
+    });
+    Require(gForeignParamCopyCalls == 0);
+
+    LibreSsl3EvpPkey bareHmacTo{};
+    bareHmacTo.type = 855;
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(&bareHmacTo, hmacFrom) == 0);
+    Require(ERR_get_error_nid_postfix() != 0);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(hmacFrom);
+}
+
+void TestPkeyCtxCrossTypeRebind() {
+    while (ERR_get_error_nid_postfix() != 0) {}
+
+    EcKey* ec = EC_KEY_new_by_curve_name_nid_postfix(NidPrime256v1);
+    Require(ec != nullptr);
+    Require(EC_KEY_generate_key_nid_postfix(ec) == 1);
+
+    std::array<unsigned char, 32> digest{};
+    for (std::size_t i = 0; i < digest.size(); ++i) digest[i] = static_cast<unsigned char>(0x30 + i);
+    std::vector<unsigned char> ecSig(static_cast<std::size_t>(ECDSA_size_nid_postfix(ec)));
+    unsigned int ecSigLen = 0;
+    Require(ECDSA_sign_nid_postfix(0, digest.data(), static_cast<int>(digest.size()), ecSig.data(), &ecSigLen, ec) == 1);
+    ecSig.resize(ecSigLen);
+
+    LibreSsl3EvpPkey* pkey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(pkey != nullptr);
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(pkey, reinterpret_cast<LibreSsl3EcKey*>(ec)) == 1);
+
+    LibreSsl3PkeyContext* ecCtx = EVP_PKEY_CTX_new_nid_postfix(pkey, nullptr);
+    Require(ecCtx != nullptr);
+    Require(EVP_PKEY_verify_init_nid_postfix(ecCtx) == 1);
+    Require(EVP_PKEY_verify_nid_postfix(ecCtx, ecSig.data(), ecSig.size(), digest.data(), digest.size()) == 1);
+
+    LibreSsl3Rsa* rsa = RSA_new_nid_disambig1_nid_postfix();
+    Require(rsa != nullptr);
+    Require(EVP_PKEY_assign_nid_postfix(pkey, RsaType, rsa) == 1);
+
+    Require(EVP_PKEY_verify_nid_postfix(ecCtx, ecSig.data(), ecSig.size(), digest.data(), digest.size()) == -1);
+    Require(ERR_get_error_nid_postfix() != 0);
+    Require(EVP_PKEY_derive_init_nid_postfix(ecCtx) == -1);
+    Require(ERR_get_error_nid_postfix() != 0);
+    EVP_PKEY_CTX_free_nid_postfix(ecCtx);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(pkey);
+
+    LibreSsl3Rsa* rsa2 = RSA_new_nid_disambig1_nid_postfix();
+    Require(rsa2 != nullptr);
+    LibreSsl3EvpPkey* rsaPkey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(rsaPkey != nullptr);
+    Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(rsaPkey, rsa2) == 1);
+
+    LibreSsl3PkeyContext* rsaCtx = EVP_PKEY_CTX_new_nid_postfix(rsaPkey, nullptr);
+    Require(rsaCtx != nullptr);
+    Require(EVP_PKEY_sign_init_nid_postfix(rsaCtx) == 1);
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(rsaPkey, reinterpret_cast<LibreSsl3EcKey*>(ec)) == 1);
+
+    std::size_t outLen = 0;
+    Require(EVP_PKEY_sign_nid_postfix(rsaCtx, nullptr, &outLen, digest.data(), digest.size()) == -1);
+    Require(ERR_get_error_nid_postfix() != 0);
+    EVP_PKEY_CTX_free_nid_postfix(rsaCtx);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(rsaPkey);
+    RSA_free_nid_disambig1_nid_postfix(rsa2);
+    EC_KEY_free_nid_postfix(ec);
+}
+
+class GuardedPage {
+public:
+    GuardedPage() {
+#if defined(_WIN32)
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(data != nullptr);
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0);
+        bytes = static_cast<std::size_t>(page);
+        data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(data != nullptr && data != MAP_FAILED);
+#endif
+    }
+
+    ~GuardedPage() {
+#if defined(_WIN32)
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, bytes);
+#endif
+    }
+
+    template <typename T>
+    T* Store(const T& value) {
+        Require(sizeof(value) <= bytes);
+        std::memcpy(data, &value, sizeof(value));
+        return static_cast<T*>(data);
+    }
+
+    void SetReadOnly() {
+#if defined(_WIN32)
+        DWORD previous = 0;
+        Require(VirtualProtect(data, bytes, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(data, bytes, PROT_READ) == 0);
+#endif
+    }
+
+    void SetReadWrite() {
+#if defined(_WIN32)
+        DWORD previous = 0;
+        Require(VirtualProtect(data, bytes, PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(data, bytes, PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+private:
+    void* data = nullptr;
+    std::size_t bytes = 0;
+};
+
+template <typename TAction>
+void ExpectInvalidArgPreservingErrno(TAction action, int line = __builtin_LINE()) {
+    errno = ENOENT;
+    bool threw = false;
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw, line);
+    Require(errno == ENOENT, line);
+}
+
+void TestReadOnlyOldKeyPreservesPkeyOnReplace() {
+    GuardedPage rsaPage;
+    LibreSsl3Rsa initialRsa{};
+    initialRsa.references = 2;
+    LibreSsl3Rsa* roRsa = rsaPage.Store(initialRsa);
+
+    LibreSsl3EcKey replacementEc{};
+    replacementEc.references = 2;
+    LibreSsl3Rsa replacementRsa{};
+    replacementRsa.references = 2;
+
+    LibreSsl3EvpPkey bareRsaPkey{};
+    bareRsaPkey.references = 1;
+    bareRsaPkey.type = RsaType;
+    bareRsaPkey.key = roRsa;
+
+    rsaPage.SetReadOnly();
+    ExpectInvalidArgPreservingErrno([&] {
+        (void)EVP_PKEY_assign_nid_postfix(&bareRsaPkey, EcType, &replacementEc);
+    });
+    Require(bareRsaPkey.type == RsaType);
+    Require(bareRsaPkey.method == nullptr);
+    Require(bareRsaPkey.key == roRsa);
+    Require(roRsa->references == 2);
+
+    ExpectInvalidArgPreservingErrno([&] {
+        (void)EVP_PKEY_set1_EC_KEY_nid_postfix(&bareRsaPkey, &replacementEc);
+    });
+    Require(bareRsaPkey.type == RsaType);
+    Require(bareRsaPkey.method == nullptr);
+    Require(bareRsaPkey.key == roRsa);
+    Require(roRsa->references == 2);
+    Require(replacementEc.references == 2);
+
+    rsaPage.SetReadWrite();
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&bareRsaPkey, &replacementEc) == 1);
+    Require(bareRsaPkey.type == EcType);
+    Require(bareRsaPkey.key == &replacementEc);
+    Require(roRsa->references == 1);
+    Require(replacementEc.references == 3);
+
+    roRsa->references = 2;
+    LibreSsl3EvpPkey methodRsaPkey{};
+    methodRsaPkey.references = 1;
+    Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&methodRsaPkey, roRsa) == 1);
+    const void* const nativeRsaMethod = methodRsaPkey.method;
+    Require(nativeRsaMethod != nullptr);
+    Require(roRsa->references == 3);
+
+    rsaPage.SetReadOnly();
+    ExpectInvalidArgPreservingErrno([&] {
+        (void)EVP_PKEY_assign_nid_postfix(&methodRsaPkey, EcType, &replacementEc);
+    });
+    Require(methodRsaPkey.type == RsaType);
+    Require(methodRsaPkey.method == nativeRsaMethod);
+    Require(methodRsaPkey.key == roRsa);
+    Require(roRsa->references == 3);
+
+    ExpectInvalidArgPreservingErrno([&] {
+        (void)EVP_PKEY_set1_EC_KEY_nid_postfix(&methodRsaPkey, &replacementEc);
+    });
+    Require(methodRsaPkey.type == RsaType);
+    Require(methodRsaPkey.method == nativeRsaMethod);
+    Require(methodRsaPkey.key == roRsa);
+    Require(roRsa->references == 3);
+    Require(replacementEc.references == 3);
+
+    rsaPage.SetReadWrite();
+    Require(EVP_PKEY_assign_nid_postfix(&methodRsaPkey, EcType, &replacementEc) == 1);
+    Require(methodRsaPkey.type == EcType);
+    Require(methodRsaPkey.method == nullptr);
+    Require(methodRsaPkey.key == &replacementEc);
+    Require(roRsa->references == 2);
+
+    GuardedPage ecPage;
+    LibreSsl3EcKey initialEc{};
+    initialEc.references = 2;
+    LibreSsl3EcKey* roEc = ecPage.Store(initialEc);
+
+    LibreSsl3EvpPkey bareEcPkey{};
+    bareEcPkey.references = 1;
+    bareEcPkey.type = EcType;
+    bareEcPkey.key = roEc;
+
+    ecPage.SetReadOnly();
+    ExpectInvalidArgPreservingErrno([&] {
+        (void)EVP_PKEY_assign_nid_postfix(&bareEcPkey, RsaType, &replacementRsa);
+    });
+    Require(bareEcPkey.type == EcType);
+    Require(bareEcPkey.key == roEc);
+    Require(roEc->references == 2);
+
+    ExpectInvalidArgPreservingErrno([&] {
+        (void)EVP_PKEY_set1_EC_KEY_nid_postfix(&bareEcPkey, &replacementEc);
+    });
+    Require(bareEcPkey.type == EcType);
+    Require(bareEcPkey.key == roEc);
+    Require(roEc->references == 2);
+    Require(replacementEc.references == 3);
+
+    ecPage.SetReadWrite();
+    Require(EVP_PKEY_assign_nid_postfix(&bareEcPkey, RsaType, &replacementRsa) == 1);
+    Require(bareEcPkey.type == RsaType);
+    Require(bareEcPkey.key == &replacementRsa);
+    Require(roEc->references == 1);
+}
+
 void* APS5_VABI HostAlloc_nid_no_patch(std::size_t size) {
     return std::malloc(size == 0 ? 1 : size);
 }
@@ -371,6 +723,10 @@ int main() {
     TestEcdsaDoSignAndVerify(inaccessible);
     TestEcPointAffineFaults(inaccessible);
     TestEvpPkeyAndDigestSignVerifyAndPem();
+    TestEcdsaDoVerifyBoundedDigest(inaccessible);
+    TestCopyParametersForeignMethodRejection();
+    TestPkeyCtxCrossTypeRebind();
+    TestReadOnlyOldKeyPreservesPkeyOnReplace();
     ReleaseInaccessiblePage(inaccessible);
     return 0;
 }
