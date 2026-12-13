@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <limits>
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+#include <atomic>
 #include <mutex>
 #include <shared_mutex>
 #endif
@@ -74,10 +75,12 @@ FreeType::GuestFace* ResolveFace(FreeType::GuestFaceRec* face, const char* funct
 
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
 std::shared_mutex g_validatorModuleMutex;
+std::atomic<void (*)(const char*)> g_validatorInstallProbe{nullptr};
 
 FT_Error EnsureValidatorModule(FT_Library library, const char* name, const FT_Module_Class* moduleClass,
                                std::shared_lock<std::shared_mutex>& readLock) {
     if (!library || !moduleClass) return FT_Err_Invalid_Library_Handle;
+    if (auto* probe = g_validatorInstallProbe.load(std::memory_order_acquire)) probe(name);
     readLock = std::shared_lock(g_validatorModuleMutex);
     if (FT_Get_Module(library, name)) return FT_Err_Ok;
     readLock.unlock();
@@ -97,45 +100,28 @@ FT_Error EnsureValidatorModule(FT_Library library, const char* name, const FT_Mo
 template <std::size_t Count, void (*FreeTable)(FT_Face, FT_Bytes)>
 class ValidatedTableGuard {
 public:
-    ValidatedTableGuard(FT_Face face, const std::array<FT_Bytes, Count>& tables) : face(face), tables(tables) {}
+    ValidatedTableGuard(FT_Face face, const std::array<FT_Bytes, Count>& tables) : face(face), tables(tables) {
+        owned.fill(true);
+    }
 
     ValidatedTableGuard(const ValidatedTableGuard&) = delete;
     ValidatedTableGuard& operator=(const ValidatedTableGuard&) = delete;
 
     ~ValidatedTableGuard() {
-        if (!owned) return;
-        for (const FT_Bytes table : tables) {
-            if (table) FreeTable(face, table);
+        for (std::size_t index = 0; index < Count; ++index) {
+            if (owned[index] && tables[index]) FreeTable(face, tables[index]);
         }
     }
 
-    void Release() { owned = false; }
+    void Release(std::size_t index) noexcept { owned[index] = false; }
+
+    void ReleaseAll() noexcept { owned.fill(false); }
 
 private:
     FT_Face face = nullptr;
     std::array<FT_Bytes, Count> tables{};
-    bool owned = true;
+    std::array<bool, Count> owned{};
 };
-
-void TryZeroGuestPointer(const std::uint8_t** destination) noexcept {
-    const std::uint8_t* zero = nullptr;
-    try {
-        (void)CopyOut(destination, &zero, sizeof(zero));
-    } catch (...) {
-    }
-}
-
-void RetractOpenTypeOutputs(const std::array<const std::uint8_t**, 5>& destinations, std::size_t count) noexcept {
-    for (std::size_t index = 0; index < count; ++index) {
-        TryZeroGuestPointer(destinations[index]);
-    }
-}
-
-void RetractGxOutputs(const std::uint8_t** tables, std::uint32_t count) noexcept {
-    for (std::uint32_t index = 0; index < count; ++index) {
-        TryZeroGuestPointer(tables + index);
-    }
-}
 
 void ZeroGuestPointers(const std::uint8_t** tables, std::uint32_t count, const char* function) {
     constexpr std::uint32_t Chunk = 64;
@@ -186,25 +172,18 @@ int APS5_VABI FT_OpenType_Validate_nid_postfix(FreeType::GuestFaceRec* face, std
     const std::array<const std::uint8_t**, 5> destinations{baseTable, gdefTable, gposTable, gsubTable, jstfTable};
     const std::array<FT_Bytes, 5> values{base, gdef, gpos, gsub, jstf};
     ValidatedTableGuard<5, FT_OpenType_Free> guard(owner->host, values);
-    bool copyFailed = false;
-    std::size_t written = 0;
-    try {
-        for (; written < destinations.size(); ++written) {
-            const std::uint8_t* entry = values[written];
-            if (!CopyOut(destinations[written], &entry, sizeof(entry))) {
-                copyFailed = true;
-                break;
-            }
-        }
-    } catch (...) {
-        RetractOpenTypeOutputs(destinations, written);
-        throw;
-    }
-    if (copyFailed) {
-        RetractOpenTypeOutputs(destinations, written);
+    if (!Writable(baseTable, sizeof(*baseTable)) || !Writable(gdefTable, sizeof(*gdefTable)) ||
+        !Writable(gposTable, sizeof(*gposTable)) || !Writable(gsubTable, sizeof(*gsubTable)) ||
+        !Writable(jstfTable, sizeof(*jstfTable))) {
         GuestFault_nid_no_patch(__func__);
     }
-    guard.Release();
+    for (std::size_t index = 0; index < destinations.size(); ++index) {
+        const std::uint8_t* entry = values[index];
+        if (!CopyOut(destinations[index], &entry, sizeof(entry))) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        guard.Release(index);
+    }
     return FT_Err_Ok;
 }
 
@@ -253,22 +232,24 @@ int APS5_VABI FT_TrueTypeGX_Validate_nid_postfix(FreeType::GuestFaceRec* face, s
     for (std::uint32_t index = 0; index < boundedLength; ++index) {
         staged[index] = hostTables[index];
     }
-    bool copyFailed = false;
     if (boundedLength > 0) {
+        const std::size_t copyBytes = static_cast<std::size_t>(boundedLength) * sizeof(const std::uint8_t*);
+        if (!Writable(tables, copyBytes)) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        bool copied = false;
         try {
-            if (!CopyOut(tables, staged.data(), static_cast<std::size_t>(boundedLength) * sizeof(const std::uint8_t*))) {
-                copyFailed = true;
-            }
+            copied = CopyOut(tables, staged.data(), copyBytes);
         } catch (...) {
-            RetractGxOutputs(tables, boundedLength);
+            guard.ReleaseAll();
             throw;
         }
+        if (!copied) {
+            guard.ReleaseAll();
+            GuestFault_nid_no_patch(__func__);
+        }
     }
-    if (copyFailed) {
-        RetractGxOutputs(tables, boundedLength);
-        GuestFault_nid_no_patch(__func__);
-    }
-    guard.Release();
+    guard.ReleaseAll();
     return FT_Err_Ok;
 }
 
@@ -277,5 +258,11 @@ void APS5_VABI FT_TrueTypeGX_Free_nid_postfix(FreeType::GuestFaceRec* face, cons
     FreeType::GuestFace* owner = ResolveFace(face, __func__);
     FT_TrueTypeGX_Free(owner->host, table);
 }
+
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+void FreeTypeOtSetValidatorInstallProbe_nid_no_patch(void (*probe)(const char*)) {
+    g_validatorInstallProbe.store(probe, std::memory_order_release);
+}
+#endif
 
 }

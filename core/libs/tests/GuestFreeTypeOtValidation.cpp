@@ -159,9 +159,25 @@ struct TestAllocator {
     std::atomic<bool> barrierArmed{false};
     int inBarrierAlloc = 0;
     int maxConcurrentBarrierAllocs = 0;
+    int reachedInstallBoundary = 0;
+    bool rendezvousObserved = false;
     const TwoPages* flipPagesOnNextAlloc = nullptr;
     bool flipped = false;
 };
+
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+std::atomic<TestAllocator*> g_activeInstallAllocator{nullptr};
+
+void OnValidatorInstallBoundary(const char*) {
+    auto* allocator = g_activeInstallAllocator.load(std::memory_order_acquire);
+    if (!allocator) return;
+    {
+        std::lock_guard lock(allocator->mutex);
+        ++allocator->reachedInstallBoundary;
+    }
+    allocator->cv.notify_all();
+}
+#endif
 
 void* APS5_VABI TestAlloc(FreeType::GuestMemoryRec* memory, std::int64_t size) {
     auto* allocator = static_cast<TestAllocator*>(memory->user);
@@ -171,9 +187,17 @@ void* APS5_VABI TestAlloc(FreeType::GuestMemoryRec* memory, std::int64_t size) {
             ++allocator->inBarrierAlloc;
             allocator->maxConcurrentBarrierAllocs = std::max(allocator->maxConcurrentBarrierAllocs, allocator->inBarrierAlloc);
             if (allocator->inBarrierAlloc >= 2) {
+                allocator->rendezvousObserved = true;
                 allocator->cv.notify_all();
             } else {
-                allocator->cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return allocator->inBarrierAlloc >= 2; });
+                const bool secondReachedBoundary = allocator->cv.wait_for(
+                    lock, std::chrono::seconds(5),
+                    [&] { return allocator->reachedInstallBoundary >= 2 || allocator->inBarrierAlloc >= 2; });
+                if (secondReachedBoundary && allocator->inBarrierAlloc < 2) {
+                    allocator->rendezvousObserved = true;
+                    allocator->cv.wait_for(lock, std::chrono::milliseconds(50),
+                                           [&] { return allocator->inBarrierAlloc >= 2; });
+                }
             }
             allocator->barrierArmed.store(false, std::memory_order_release);
             --allocator->inBarrierAlloc;
@@ -378,6 +402,9 @@ struct Exports {
     decltype(&FT_TrueTypeGX_Validate_nid_postfix) gxValidate = nullptr;
     decltype(&FT_TrueTypeGX_Free_nid_postfix) gxFree = nullptr;
     decltype(&FT_Set_Debug_Hook_nid_postfix) setDebugHook = nullptr;
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+    void (*setValidatorInstallProbe)(void (*)(const char*)) = nullptr;
+#endif
 };
 
 void TestOpenTypeValidation(const Exports& exports, GuestLibrary* library, const ReadOnlyPage& readOnly) {
@@ -632,10 +659,11 @@ void TestOutputRetractionOnMidPublicationFault(const Exports& exports) {
             allocator.flipPagesOnNextAlloc = nullptr;
         }
         pages.ProtectSecondReadWrite();
-        Require(*baseOut == nullptr && *gdefOut == nullptr,
-                "OpenType validate retracts earlier published pointers on mid-publication fault");
+        Require(*baseOut == reinterpret_cast<const std::uint8_t*>(0x1111) &&
+                    *gdefOut == reinterpret_cast<const std::uint8_t*>(0x2222),
+                "OpenType validate leaves output pointers untouched when post-validation preflight faults");
         Require(allocator.liveAllocs.load(std::memory_order_relaxed) == liveBefore,
-                "OpenType validate frees all allocated tables on mid-publication fault");
+                "OpenType validate frees all allocated tables on post-validation preflight fault");
         Require(exports.doneFace(face) == 0, "close OpenType output retraction face");
     }
 
@@ -681,6 +709,22 @@ void TestOutputRetractionOnMidPublicationFault(const Exports& exports) {
 }
 
 #if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+class InstallProbeScope {
+public:
+    InstallProbeScope(void (*setter)(void (*)(const char*)), TestAllocator& allocator) : setter(setter) {
+        g_activeInstallAllocator.store(&allocator, std::memory_order_release);
+        setter(OnValidatorInstallBoundary);
+    }
+
+    ~InstallProbeScope() {
+        setter(nullptr);
+        g_activeInstallAllocator.store(nullptr, std::memory_order_release);
+    }
+
+private:
+    void (*setter)(void (*)(const char*)) = nullptr;
+};
+
 void TestConcurrentValidatorModuleInstall(const Exports& exports) {
     const std::vector<unsigned char> gdef = ValidGdefTable();
     const std::vector<unsigned char> kern = ValidAppleKernTable();
@@ -702,6 +746,7 @@ void TestConcurrentValidatorModuleInstall(const Exports& exports) {
         Require(exports.newMemoryFace(sharedLibrary, otFont.data(), static_cast<std::int64_t>(otFont.size()), 0, &faceB) == 0 && faceB,
                 "open faceB for concurrent otvalid install test");
 
+        const InstallProbeScope probeScope(exports.setValidatorInstallProbe, allocator);
         allocator.barrierArmed.store(true, std::memory_order_release);
         std::atomic<int> ready{0};
         std::atomic<bool> go{false};
@@ -734,6 +779,8 @@ void TestConcurrentValidatorModuleInstall(const Exports& exports) {
         workerA.join();
         workerB.join();
 
+        Require(allocator.rendezvousObserved,
+                "second worker must reach otvalid install boundary while first FT_Add_Module is in progress");
         Require(allocator.maxConcurrentBarrierAllocs == 1,
                 "concurrent first-use otvalid installs must serialize FT_Add_Module");
         Require(resultA == 0 && gdefA != nullptr && std::memcmp(gdefA, gdef.data(), gdef.size()) == 0,
@@ -761,6 +808,7 @@ void TestConcurrentValidatorModuleInstall(const Exports& exports) {
         Require(exports.newMemoryFace(sharedLibrary, gxFont.data(), static_cast<std::int64_t>(gxFont.size()), 0, &gxFace) == 0 && gxFace,
                 "open gxFace for concurrent otvalid/gxvalid install test");
 
+        const InstallProbeScope probeScope(exports.setValidatorInstallProbe, allocator);
         allocator.barrierArmed.store(true, std::memory_order_release);
         std::atomic<int> ready{0};
         std::atomic<bool> go{false};
@@ -789,6 +837,8 @@ void TestConcurrentValidatorModuleInstall(const Exports& exports) {
         otWorker.join();
         gxWorker.join();
 
+        Require(allocator.rendezvousObserved,
+                "second worker must reach otvalid/gxvalid install boundary while first FT_Add_Module is in progress");
         Require(allocator.maxConcurrentBarrierAllocs == 1,
                 "concurrent first-use otvalid and gxvalid installs must serialize FT_Add_Module");
         Require(otResult == 0 && gdefOut != nullptr && std::memcmp(gdefOut, gdef.data(), gdef.size()) == 0,
@@ -843,6 +893,10 @@ int main(int argc, char** argv) {
     Resolve(exports.gxValidate, handle, patched, "4+SScYDT5Pg", "FT_TrueTypeGX_Validate_nid_postfix");
     Resolve(exports.gxFree, handle, patched, "4xG87W9dTSg", "FT_TrueTypeGX_Free_nid_postfix");
     Resolve(exports.setDebugHook, handle, patched, "uK7vGxAQVxM", "FT_Set_Debug_Hook_nid_postfix");
+#if !defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+    Resolve(exports.setValidatorInstallProbe, handle, patched, "FreeTypeOtSetValidatorInstallProbe_nid_no_patch",
+            "FreeTypeOtSetValidatorInstallProbe_nid_no_patch");
+#endif
 
     ReadOnlyPage readOnly;
     GuestLibrary* library = nullptr;
