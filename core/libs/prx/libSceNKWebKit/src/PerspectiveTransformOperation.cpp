@@ -126,10 +126,59 @@ void RequireWritableGuest(void* destination, std::size_t size, const char* calle
         GuestFault_nid_no_patch(caller);
 }
 
+struct FastMallocGuard {
+    void* ptr{nullptr};
+
+    ~FastMallocGuard() {
+        if (ptr) {
+            try {
+                _ZN3WTF8fastFreeEPv(ptr);
+            } catch (...) {
+            }
+        }
+    }
+};
+
+struct UnpublishedRefGuard {
+    WebCore::LegacyTransformOperation* op{nullptr};
+
+    ~UnpublishedRefGuard() {
+        if (!op)
+            return;
+        try {
+            ErrnoGuard guard;
+            auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
+                reinterpret_cast<unsigned char*>(op) + offsetof(WebCore::LegacyTransformOperation, m_refCount));
+            std::uint32_t current = 0;
+            if (GuestCopyIn_nid_no_patch(&current, refCountPtr, sizeof(current)) && current > 1) {
+                const std::uint32_t restored = current - 1;
+                static_cast<void>(GuestCopyOut_nid_no_patch(refCountPtr, &restored, sizeof(restored)));
+            }
+        } catch (...) {
+        }
+    }
+};
+
 void RetainGuestOperation(WebCore::LegacyTransformOperation* self, const char* caller) {
-    auto header = ReadGuest(self, caller);
-    ++header.m_refCount;
-    WriteGuest(self, header, caller);
+    if (!self)
+        GuestFault_nid_no_patch(caller);
+    auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
+        reinterpret_cast<unsigned char*>(self) + offsetof(WebCore::LegacyTransformOperation, m_refCount));
+    const std::uint32_t current = ReadGuest(refCountPtr, caller);
+    WriteGuest(refCountPtr, current + 1, caller);
+}
+
+void AppendStagedStringToGuestStream(
+    NKWebKit::WtfAbi::TextStream* destination,
+    const NKWebKit::WtfAbi::String& formatted,
+    const char* caller) {
+    if (!destination)
+        GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(destination, sizeof(NKWebKit::WtfAbi::TextStream));
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(NKWebKit::WtfAbi::TextStream)))
+        GuestFault_nid_no_patch(caller);
+    _ZN3WTF10TextStreamlsERKNS_6StringE(destination, formatted);
 }
 
 int ClampToPositiveInteger(double value) {
@@ -339,7 +388,9 @@ WebCore::LegacyTransformOperation** APS5_VABI _ZN7WebCore29PerspectiveTransformO
         if (fromHeader.m_type != local.m_base.m_type) {
             auto* selfBase = reinterpret_cast<WebCore::LegacyTransformOperation*>(self);
             RetainGuestOperation(selfBase, __func__);
+            UnpublishedRefGuard retained{selfBase};
             WriteGuest(result, selfBase, __func__);
+            retained.op = nullptr;
             return result;
         }
         fromOp = ReadGuest(reinterpret_cast<const WebCore::PerspectiveTransformOperation*>(from), __func__);
@@ -364,8 +415,10 @@ WebCore::LegacyTransformOperation** APS5_VABI _ZN7WebCore29PerspectiveTransformO
     }
 
     auto* created = Allocate(&blendedLength);
+    FastMallocGuard alloc{created};
     WebCore::LegacyTransformOperation* out = &created->m_base;
     WriteGuest(result, out, __func__);
+    alloc.ptr = nullptr;
     return result;
 }
 
@@ -373,16 +426,19 @@ void APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStre
     const WebCore::PerspectiveTransformOperation* self,
     NKWebKit::WtfAbi::TextStream& ts) {
     const auto local = ReadGuest(self, __func__);
-    auto localStream = ReadGuest(&ts, __func__);
-    RequireWritableGuest(&ts, sizeof(localStream), __func__);
     if (local.m_p.m_type == LegacyLengthType::Calculated)
         NotImplemented_nid_no_patch(__func__);
     if (static_cast<std::uint8_t>(local.m_p.m_type) > static_cast<std::uint8_t>(LegacyLengthType::Undefined))
         GuestFault_nid_no_patch(__func__);
-    _ZN3WTF10TextStreamlsEPKc(&localStream, "perspective(");
-    DumpLegacyLength(localStream, local.m_p);
-    _ZN3WTF10TextStreamlsEPKc(&localStream, ")");
-    WriteGuest(&ts, localStream, __func__);
+    NKWebKit::WtfAbi::TextStream staged{};
+    staged.text.shouldCrashOnOverflow = true;
+    staged.text.is8Bit = true;
+    staged.multiLineMode = false;
+    _ZN3WTF10TextStreamlsEPKc(&staged, "perspective(");
+    DumpLegacyLength(staged, local.m_p);
+    _ZN3WTF10TextStreamlsEPKc(&staged, ")");
+    const NKWebKit::WtfAbi::String formatted = _ZN3WTF10TextStream7releaseEv(&staged);
+    AppendStagedStringToGuestStream(&ts, formatted, __func__);
 }
 
 }

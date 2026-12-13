@@ -295,6 +295,69 @@ static NKWebKit::WtfAbi::TextStream NewStream() {
     return stream;
 }
 
+static std::string ReleaseStream(NKWebKit::WtfAbi::TextStream& stream) {
+    NKWebKit::WtfAbi::String released = _ZN3WTF10TextStream7releaseEv(&stream);
+    if (!released.impl)
+        return {};
+    Require((released.impl->hashAndFlags & 4) != 0);
+    return std::string(static_cast<const char*>(released.impl->data), released.impl->length);
+}
+
+static void PopulateStreamWithOwnedString(NKWebKit::WtfAbi::TextStream& stream, const char* prefix) {
+    NKWebKit::WtfAbi::TextStream temp = NewStream();
+    _ZN3WTF10TextStreamlsEPKc(&temp, prefix);
+    NKWebKit::WtfAbi::String owned = _ZN3WTF10TextStream7releaseEv(&temp);
+    _ZN3WTF10TextStreamlsERKNS_6StringE(&stream, owned);
+}
+
+struct ReadOnlyPage {
+    void* address{nullptr};
+    std::size_t size{0};
+
+    ReadOnlyPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        address = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(address != nullptr);
+#else
+        long page = sysconf(_SC_PAGESIZE);
+        size = page > 0 ? static_cast<std::size_t>(page) : 4096;
+        address = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(address != MAP_FAILED);
+#endif
+    }
+
+    void LockReadOnly() {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(address, size, PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(address, size, PROT_READ) == 0);
+#endif
+    }
+
+    void UnlockReadWrite() {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(address, size, PAGE_READWRITE, &oldProtect) != 0);
+#else
+        Require(mprotect(address, size, PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+    ~ReadOnlyPage() {
+        if (!address)
+            return;
+#ifdef _WIN32
+        VirtualFree(address, 0, MEM_RELEASE);
+#else
+        munmap(address, size);
+#endif
+    }
+};
+
 static void TestLifecycle() {
     const WebCore::LegacyLength fixed = Legacy(500, WebCore::LegacyLengthType::Fixed, true);
     WebCore::PerspectiveTransformOperation* created = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(std::uintptr_t{0x1234});
@@ -484,6 +547,71 @@ static void TestBlendAndDump() {
     Require(ThrowsNotImplemented([&] {
         _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&to, *static_cast<NKWebKit::WtfAbi::TextStream*>(nullptr));
     }));
+
+    {
+        NKWebKit::WtfAbi::TextStream populated = NewStream();
+        PopulateStreamWithOwnedString(populated, "prefix:");
+        NKWebKit::WtfAbi::StringImpl* savedImpl = populated.text.string.impl;
+        Require(savedImpl != nullptr && savedImpl->refCount == 2);
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&calculated, populated);
+        }));
+        Require(populated.text.string.impl == savedImpl && savedImpl->refCount == 2);
+        Require(ReleaseStream(populated) == "prefix:");
+    }
+
+    {
+        const WebCore::PerspectiveTransformOperation invalidType = FromBytes(100, 0, 255, 0);
+        NKWebKit::WtfAbi::TextStream populated = NewStream();
+        PopulateStreamWithOwnedString(populated, "prefix:");
+        NKWebKit::WtfAbi::StringImpl* savedImpl = populated.text.string.impl;
+        Require(savedImpl != nullptr && savedImpl->refCount == 2);
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&invalidType, populated);
+        }));
+        Require(populated.text.string.impl == savedImpl && savedImpl->refCount == 2);
+        Require(ReleaseStream(populated) == "prefix:");
+    }
+
+    {
+        NKWebKit::WtfAbi::TextStream populated = NewStream();
+        PopulateStreamWithOwnedString(populated, "prefix:");
+        Require(populated.text.string.impl != nullptr && populated.text.string.impl->refCount == 2);
+        const WebCore::PerspectiveTransformOperation fixed500 = Make(Legacy(500, WebCore::LegacyLengthType::Fixed));
+        _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&fixed500, populated);
+        Require(ReleaseStream(populated) == "prefix:perspective(500px)");
+    }
+
+    {
+        ReadOnlyPage roPage;
+        auto* roStream = new (roPage.address) NKWebKit::WtfAbi::TextStream(NewStream());
+        PopulateStreamWithOwnedString(*roStream, "prefix:");
+        NKWebKit::WtfAbi::StringImpl* savedImpl = roStream->text.string.impl;
+        Require(savedImpl != nullptr && savedImpl->refCount == 2);
+        auto* roResult = reinterpret_cast<WebCore::LegacyTransformOperation**>(
+            static_cast<unsigned char*>(roPage.address) + 128);
+        *roResult = nullptr;
+        roPage.LockReadOnly();
+
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&to, *roStream);
+        }));
+        Require(savedImpl->refCount == 2);
+
+        to.m_base.m_refCount = 5;
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(roResult, &to, &differentType.m_base, 0.5, false);
+        }));
+        Require(to.m_base.m_refCount == 5);
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(roResult, &to, &from.m_base, 0.5, false);
+        }));
+
+        roPage.UnlockReadWrite();
+        Require(roStream->text.string.impl == savedImpl && savedImpl->refCount == 2);
+        Require(ReleaseStream(*roStream) == "prefix:");
+        roStream->~TextStream();
+    }
 }
 
 int main() {

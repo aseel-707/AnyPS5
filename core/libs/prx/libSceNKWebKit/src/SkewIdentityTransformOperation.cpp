@@ -59,11 +59,11 @@
 
 namespace {
 
+using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::TextStream;
 using WebCore::IdentityTransformOperation;
 using WebCore::LegacyTransformOperation;
 using WebCore::SkewTransformOperation;
-using WebCore::TransformOperationOwnedRef;
 
 constexpr std::uint32_t kOperationSkewX = 9;
 constexpr std::uint32_t kOperationSkewY = 10;
@@ -117,14 +117,95 @@ void RequireWritableGuest(void* destination, std::size_t size, const char* calle
         GuestFault_nid_no_patch(caller);
 }
 
+struct UnpublishedRefGuard {
+    LegacyTransformOperation* op{nullptr};
+
+    ~UnpublishedRefGuard() {
+        if (!op)
+            return;
+        try {
+            ErrnoGuard guard;
+            auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
+                reinterpret_cast<unsigned char*>(op) + offsetof(LegacyTransformOperation, m_refCount));
+            std::uint32_t current = 0;
+            if (GuestCopyIn_nid_no_patch(&current, refCountPtr, sizeof(current)) && current > 1) {
+                const std::uint32_t restored = current - 1;
+                static_cast<void>(GuestCopyOut_nid_no_patch(refCountPtr, &restored, sizeof(restored)));
+            }
+        } catch (...) {
+        }
+    }
+};
+
 void RetainGuestOperation(LegacyTransformOperation* self, const char* caller) {
-    auto header = ReadGuest(self, caller);
-    ++header.m_refCount;
-    WriteGuest(self, header, caller);
+    if (!self)
+        GuestFault_nid_no_patch(caller);
+    auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
+        reinterpret_cast<unsigned char*>(self) + offsetof(LegacyTransformOperation, m_refCount));
+    const std::uint32_t current = ReadGuest(refCountPtr, caller);
+    WriteGuest(refCountPtr, current + 1, caller);
+}
+
+template<typename TOut, typename TObj>
+TOut** PublishOwnedGuestResult(TOut** result, TObj* object, const char* caller) {
+    FastMallocGuard alloc{object};
+    TOut* out = reinterpret_cast<TOut*>(object);
+    WriteGuest(result, out, caller);
+    alloc.ptr = nullptr;
+    return result;
+}
+
+LegacyTransformOperation** PublishRetainedGuestResult(
+    LegacyTransformOperation** result, LegacyTransformOperation* selfBase, const char* caller) {
+    RetainGuestOperation(selfBase, caller);
+    UnpublishedRefGuard retained{selfBase};
+    WriteGuest(result, selfBase, caller);
+    retained.op = nullptr;
+    return result;
+}
+
+void AppendStagedStringToGuestStream(TextStream* destination, const String& formatted, const char* caller) {
+    if (!destination)
+        GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(destination, sizeof(TextStream));
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(TextStream)))
+        GuestFault_nid_no_patch(caller);
+    _ZN3WTF10TextStreamlsERKNS_6StringE(destination, formatted);
+}
+
+void AppendCStringToGuestStream(TextStream* destination, const char* text, const char* caller) {
+    if (!destination)
+        GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(destination, sizeof(TextStream));
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(TextStream)))
+        GuestFault_nid_no_patch(caller);
+    _ZN3WTF10TextStreamlsEPKc(destination, text);
 }
 
 bool IsSkewOperationType(std::uint32_t type) {
     return type == kOperationSkewX || type == kOperationSkewY || type == kOperationSkew;
+}
+
+SkewTransformOperation* AllocateSkew(double angleX, double angleY, std::uint32_t type, const char* caller) {
+    if (!IsSkewOperationType(type))
+        GuestFault_nid_no_patch(caller);
+    void* mem = _ZN3WTF10fastMallocEm(sizeof(SkewTransformOperation));
+    FastMallocGuard alloc{mem};
+    auto* object = static_cast<SkewTransformOperation*>(mem);
+    _ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13OperationTypeE(object, angleX, angleY, type);
+    alloc.ptr = nullptr;
+    return object;
+}
+
+IdentityTransformOperation* AllocateIdentity() {
+    void* mem = _ZN3WTF10fastMallocEm(sizeof(IdentityTransformOperation));
+    FastMallocGuard alloc{mem};
+    auto* object = static_cast<IdentityTransformOperation*>(mem);
+    _ZN7WebCore26IdentityTransformOperationC1Ev(object);
+    alloc.ptr = nullptr;
+    return object;
 }
 
 double BlendDouble(double from, double to, double progress) {
@@ -170,11 +251,11 @@ bool APS5_VABI ReturnFalseOrigin(const LegacyTransformOperation*) {
 struct SkewVtable {
     void (APS5_VABI* completeDestructor)(SkewTransformOperation*);
     void (APS5_VABI* deletingDestructor)(SkewTransformOperation*);
-    TransformOperationOwnedRef<LegacyTransformOperation> (APS5_VABI* clone)(const SkewTransformOperation*);
+    LegacyTransformOperation** (APS5_VABI* clone)(LegacyTransformOperation**, const SkewTransformOperation*);
     bool (APS5_VABI* equals)(const SkewTransformOperation*, const LegacyTransformOperation&);
     bool (APS5_VABI* isIdentity)(const SkewTransformOperation*);
     bool (APS5_VABI* apply)(const SkewTransformOperation*, WebCore::TransformationMatrix&, const WebCore::FloatSize&);
-    TransformOperationOwnedRef<LegacyTransformOperation> (APS5_VABI* blend)(SkewTransformOperation*, const LegacyTransformOperation*, double, bool);
+    LegacyTransformOperation** (APS5_VABI* blend)(LegacyTransformOperation**, SkewTransformOperation*, const LegacyTransformOperation*, double, bool);
     bool (APS5_VABI* isAffectedByTransformOrigin)(const SkewTransformOperation*);
     bool (APS5_VABI* isRepresentableIn2D)(const LegacyTransformOperation*);
     void (APS5_VABI* dump)(const SkewTransformOperation*, TextStream&);
@@ -206,11 +287,11 @@ const SkewVtableStorage kSkewVtable = {
 struct IdentityVtable {
     void (APS5_VABI* completeDestructor)(IdentityTransformOperation*);
     void (APS5_VABI* deletingDestructor)(IdentityTransformOperation*);
-    TransformOperationOwnedRef<LegacyTransformOperation> (APS5_VABI* clone)(const IdentityTransformOperation*);
+    LegacyTransformOperation** (APS5_VABI* clone)(LegacyTransformOperation**, const IdentityTransformOperation*);
     bool (APS5_VABI* equals)(const IdentityTransformOperation*, const LegacyTransformOperation&);
     bool (APS5_VABI* isIdentity)(const IdentityTransformOperation*);
     bool (APS5_VABI* apply)(const IdentityTransformOperation*, WebCore::TransformationMatrix&, const WebCore::FloatSize&);
-    TransformOperationOwnedRef<LegacyTransformOperation> (APS5_VABI* blend)(IdentityTransformOperation*, const LegacyTransformOperation*, double, bool);
+    LegacyTransformOperation** (APS5_VABI* blend)(LegacyTransformOperation**, IdentityTransformOperation*, const LegacyTransformOperation*, double, bool);
     bool (APS5_VABI* isAffectedByTransformOrigin)(const LegacyTransformOperation*);
     bool (APS5_VABI* isRepresentableIn2D)(const LegacyTransformOperation*);
     void (APS5_VABI* dump)(const IdentityTransformOperation*, TextStream&);
@@ -243,16 +324,10 @@ const IdentityVtableStorage kIdentityVtable = {
 
 extern "C" {
 
-TransformOperationOwnedRef<SkewTransformOperation> APS5_VABI _ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE(
-    double angleX, double angleY, std::uint32_t type) {
-    if (!IsSkewOperationType(type))
-        GuestFault_nid_no_patch(__func__);
-    void* mem = _ZN3WTF10fastMallocEm(sizeof(SkewTransformOperation));
-    FastMallocGuard alloc{mem};
-    auto* object = static_cast<SkewTransformOperation*>(mem);
-    _ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13OperationTypeE(object, angleX, angleY, type);
-    alloc.ptr = nullptr;
-    return TransformOperationOwnedRef<SkewTransformOperation>(object);
+SkewTransformOperation** APS5_VABI _ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE(
+    SkewTransformOperation** result, double angleX, double angleY, std::uint32_t type) {
+    RequireWritableGuest(result, sizeof(*result), __func__);
+    return PublishOwnedGuestResult(result, AllocateSkew(angleX, angleY, type, __func__), __func__);
 }
 
 void APS5_VABI _ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13OperationTypeE(
@@ -306,12 +381,12 @@ bool APS5_VABI _ZNK7WebCore22SkewTransformOperation27isAffectedByTransformOrigin
     return !(local.m_angleX == 0.0 && local.m_angleY == 0.0);
 }
 
-TransformOperationOwnedRef<LegacyTransformOperation> APS5_VABI _ZNK7WebCore22SkewTransformOperation5cloneEv(
-    const SkewTransformOperation* self) {
+LegacyTransformOperation** APS5_VABI _ZNK7WebCore22SkewTransformOperation5cloneEv(
+    LegacyTransformOperation** result, const SkewTransformOperation* self) {
+    RequireWritableGuest(result, sizeof(*result), __func__);
     const auto local = ReadGuest(self, __func__);
-    auto created = _ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE(
-        local.m_angleX, local.m_angleY, local.m_base.m_type);
-    return TransformOperationOwnedRef<LegacyTransformOperation>(&created.leakRef()->m_base);
+    return PublishOwnedGuestResult(
+        result, AllocateSkew(local.m_angleX, local.m_angleY, local.m_base.m_type, __func__), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore22SkewTransformOperationeqERKNS_18TransformOperationE(
@@ -334,8 +409,13 @@ bool APS5_VABI _ZNK7WebCore22SkewTransformOperation5applyERNS_20TransformationMa
     return false;
 }
 
-TransformOperationOwnedRef<LegacyTransformOperation> APS5_VABI _ZN7WebCore22SkewTransformOperation5blendEPKNS_18TransformOperationEdb(
-    SkewTransformOperation* self, const LegacyTransformOperation* from, double progress, bool blendToIdentity) {
+LegacyTransformOperation** APS5_VABI _ZN7WebCore22SkewTransformOperation5blendEPKNS_18TransformOperationEdb(
+    LegacyTransformOperation** result,
+    SkewTransformOperation* self,
+    const LegacyTransformOperation* from,
+    double progress,
+    bool blendToIdentity) {
+    RequireWritableGuest(result, sizeof(*result), __func__);
     const auto local = ReadGuest(self, __func__);
     SkewTransformOperation fromSkew{};
     bool hasFrom = false;
@@ -343,54 +423,59 @@ TransformOperationOwnedRef<LegacyTransformOperation> APS5_VABI _ZN7WebCore22Skew
         const auto fromHeader = ReadGuest(from, __func__);
         if (fromHeader.m_type != local.m_base.m_type) {
             auto* selfBase = reinterpret_cast<LegacyTransformOperation*>(self);
-            RetainGuestOperation(selfBase, __func__);
-            return TransformOperationOwnedRef<LegacyTransformOperation>(selfBase);
+            return PublishRetainedGuestResult(result, selfBase, __func__);
         }
         fromSkew = ReadGuest(reinterpret_cast<const SkewTransformOperation*>(from), __func__);
         hasFrom = true;
     }
 
     if (blendToIdentity) {
-        auto created = _ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE(
-            BlendDouble(local.m_angleX, 0.0, progress),
-            BlendDouble(local.m_angleY, 0.0, progress),
-            local.m_base.m_type);
-        return TransformOperationOwnedRef<LegacyTransformOperation>(&created.leakRef()->m_base);
+        return PublishOwnedGuestResult(
+            result,
+            AllocateSkew(
+                BlendDouble(local.m_angleX, 0.0, progress),
+                BlendDouble(local.m_angleY, 0.0, progress),
+                local.m_base.m_type,
+                __func__),
+            __func__);
     }
 
     const double fromAngleX = hasFrom ? fromSkew.m_angleX : 0.0;
     const double fromAngleY = hasFrom ? fromSkew.m_angleY : 0.0;
-    auto created = _ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE(
-        BlendDouble(fromAngleX, local.m_angleX, progress),
-        BlendDouble(fromAngleY, local.m_angleY, progress),
-        local.m_base.m_type);
-    return TransformOperationOwnedRef<LegacyTransformOperation>(&created.leakRef()->m_base);
+    return PublishOwnedGuestResult(
+        result,
+        AllocateSkew(
+            BlendDouble(fromAngleX, local.m_angleX, progress),
+            BlendDouble(fromAngleY, local.m_angleY, progress),
+            local.m_base.m_type,
+            __func__),
+        __func__);
 }
 
 void APS5_VABI _ZNK7WebCore22SkewTransformOperation4dumpERN3WTF10TextStreamE(
     const SkewTransformOperation* self, TextStream& ts) {
     const auto local = ReadGuest(self, __func__);
-    auto localStream = ReadGuest(&ts, __func__);
-    RequireWritableGuest(&ts, sizeof(localStream), __func__);
     const char* name = OperationTypeName(local.m_base.m_type);
     if (!name)
         GuestFault_nid_no_patch(__func__);
-    _ZN3WTF10TextStreamlsEPKc(&localStream, name);
-    _ZN3WTF10TextStreamlsEPKc(&localStream, "(");
-    NKWebKit::WtfAbi::AppendRespectingIntegers(localStream, local.m_angleX);
-    _ZN3WTF10TextStreamlsEPKc(&localStream, "deg, ");
-    NKWebKit::WtfAbi::AppendRespectingIntegers(localStream, local.m_angleY);
-    _ZN3WTF10TextStreamlsEPKc(&localStream, "deg)");
-    WriteGuest(&ts, localStream, __func__);
+    TextStream staged{};
+    staged.text.shouldCrashOnOverflow = true;
+    staged.text.is8Bit = true;
+    staged.multiLineMode = false;
+    _ZN3WTF10TextStreamlsEPKc(&staged, name);
+    _ZN3WTF10TextStreamlsEPKc(&staged, "(");
+    NKWebKit::WtfAbi::AppendRespectingIntegers(staged, local.m_angleX);
+    _ZN3WTF10TextStreamlsEPKc(&staged, "deg, ");
+    NKWebKit::WtfAbi::AppendRespectingIntegers(staged, local.m_angleY);
+    _ZN3WTF10TextStreamlsEPKc(&staged, "deg)");
+    const String formatted = _ZN3WTF10TextStream7releaseEv(&staged);
+    AppendStagedStringToGuestStream(&ts, formatted, __func__);
 }
 
-TransformOperationOwnedRef<IdentityTransformOperation> APS5_VABI _ZN7WebCore26IdentityTransformOperation6createEv() {
-    void* mem = _ZN3WTF10fastMallocEm(sizeof(IdentityTransformOperation));
-    FastMallocGuard alloc{mem};
-    auto* object = static_cast<IdentityTransformOperation*>(mem);
-    _ZN7WebCore26IdentityTransformOperationC1Ev(object);
-    alloc.ptr = nullptr;
-    return TransformOperationOwnedRef<IdentityTransformOperation>(object);
+IdentityTransformOperation** APS5_VABI _ZN7WebCore26IdentityTransformOperation6createEv(
+    IdentityTransformOperation** result) {
+    RequireWritableGuest(result, sizeof(*result), __func__);
+    return PublishOwnedGuestResult(result, AllocateIdentity(), __func__);
 }
 
 void APS5_VABI _ZN7WebCore26IdentityTransformOperationC1Ev(IdentityTransformOperation* self) {
@@ -423,11 +508,11 @@ bool APS5_VABI _ZNK7WebCore26IdentityTransformOperation10isIdentityEv(const Iden
     return true;
 }
 
-TransformOperationOwnedRef<LegacyTransformOperation> APS5_VABI _ZNK7WebCore26IdentityTransformOperation5cloneEv(
-    const IdentityTransformOperation* self) {
+LegacyTransformOperation** APS5_VABI _ZNK7WebCore26IdentityTransformOperation5cloneEv(
+    LegacyTransformOperation** result, const IdentityTransformOperation* self) {
+    RequireWritableGuest(result, sizeof(*result), __func__);
     static_cast<void>(ReadGuest(self, __func__));
-    auto created = _ZN7WebCore26IdentityTransformOperation6createEv();
-    return TransformOperationOwnedRef<LegacyTransformOperation>(&created.leakRef()->m_base);
+    return PublishOwnedGuestResult(result, AllocateIdentity(), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore26IdentityTransformOperationeqERKNS_18TransformOperationE(
@@ -443,23 +528,20 @@ bool APS5_VABI _ZNK7WebCore26IdentityTransformOperation5applyERNS_20Transformati
     return false;
 }
 
-TransformOperationOwnedRef<LegacyTransformOperation> APS5_VABI _ZN7WebCore26IdentityTransformOperation5blendEPKNS_18TransformOperationEdb(
-    IdentityTransformOperation* self, const LegacyTransformOperation*, double, bool) {
+LegacyTransformOperation** APS5_VABI _ZN7WebCore26IdentityTransformOperation5blendEPKNS_18TransformOperationEdb(
+    LegacyTransformOperation** result, IdentityTransformOperation* self, const LegacyTransformOperation*, double, bool) {
+    RequireWritableGuest(result, sizeof(*result), __func__);
     auto* selfBase = reinterpret_cast<LegacyTransformOperation*>(self);
-    RetainGuestOperation(selfBase, __func__);
-    return TransformOperationOwnedRef<LegacyTransformOperation>(selfBase);
+    return PublishRetainedGuestResult(result, selfBase, __func__);
 }
 
 void APS5_VABI _ZNK7WebCore26IdentityTransformOperation4dumpERN3WTF10TextStreamE(
     const IdentityTransformOperation* self, TextStream& ts) {
     const auto local = ReadGuest(self, __func__);
-    auto localStream = ReadGuest(&ts, __func__);
-    RequireWritableGuest(&ts, sizeof(localStream), __func__);
     const char* name = OperationTypeName(local.m_base.m_type);
     if (!name)
         GuestFault_nid_no_patch(__func__);
-    _ZN3WTF10TextStreamlsEPKc(&localStream, name);
-    WriteGuest(&ts, localStream, __func__);
+    AppendCStringToGuestStream(&ts, name, __func__);
 }
 
 }
