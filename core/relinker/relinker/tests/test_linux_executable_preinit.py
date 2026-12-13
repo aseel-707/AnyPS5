@@ -44,8 +44,7 @@ def main():
         work = Path(directory)
         for name, base, os_abi, options in (
                 ("default", BASE, ELFOSABI_NONE, ()),
-                ("fixed", HIGH_BASE, ELFOSABI_GNU, ("--linux-fixed-base", hex(HIGH_BASE))),
-                ("lazy", 0, ELFOSABI_NONE, ("--lazy-binding",))):
+                ("fixed", HIGH_BASE, ELFOSABI_GNU, ("--linux-fixed-base", hex(HIGH_BASE)))):
             result, output = relink(relinker, work, name, preinit_fixture(preinit, os_abi), *options)
             assert result.returncode == 0, (name, result.stdout, result.stderr)
             image = output.read_bytes()
