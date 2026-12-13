@@ -6,6 +6,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -427,6 +428,7 @@ struct KqueueDup2PostUnlockState {
     int reusedKq = -1;
     bool fired = false;
     bool reusePublishedInHook = false;
+    bool throwInHook = false;
     std::mutex mutex;
     std::condition_variable cv;
     bool dup2Unlocked = false;
@@ -442,6 +444,9 @@ void OnKqueueDup2PostUnlockForTesting(int descriptor) {
         return;
     }
     g_kqueueDup2PostUnlockState->fired = true;
+    if (g_kqueueDup2PostUnlockState->throwInHook) {
+        throw std::runtime_error("simulated dup2 post-unlock failure");
+    }
     if (g_kqueueDup2PostUnlockState->reusePublishedInHook) {
         Require(close_nid_postfix(descriptor) == 0, "closing replaced descriptor in post-unlock hook failed");
         g_kqueueDup2PostUnlockState->reusedKq = __sys_kqueueex_nid_disambig1_nid_postfix("reused_kq", 0);
@@ -590,6 +595,106 @@ void TestKqueueExDup2DelayedCleanup() {
     }
 }
 
+struct SocketDuplicateToOomScope {
+    SocketDuplicateToOomScope() { SetSocketDuplicateToFailNextAllocForTesting(true); }
+    ~SocketDuplicateToOomScope() { SetSocketDuplicateToFailNextAllocForTesting(false); }
+    SocketDuplicateToOomScope(const SocketDuplicateToOomScope&) = delete;
+    SocketDuplicateToOomScope& operator=(const SocketDuplicateToOomScope&) = delete;
+};
+
+void TestKqueueExDup2FinalizationOnFailure() {
+    {
+        const int sock = socket_nid_postfix(2, 2, 0);
+        Require(sock >= 0, "socket creation for DuplicateTo OOM test failed");
+        const int targetKq = __sys_kqueueex_nid_disambig1_nid_postfix("sock_oom_kq", 0);
+        Require(targetKq >= 0 && IsKqueueDescriptor_nid_no_patch(targetKq), "kqueue creation for DuplicateTo OOM test failed");
+
+        std::mutex waiterMutex;
+        std::condition_variable waiterCv;
+        bool waiterReady = false;
+        int waitResult = 0;
+        int waitErrno = 0;
+        std::thread waiter([&] {
+            {
+                std::lock_guard lock(waiterMutex);
+                waiterReady = true;
+            }
+            waiterCv.notify_all();
+            KernelEvent out{};
+            waitResult = kevent_nid_postfix(targetKq, nullptr, 0, &out, 1, nullptr);
+            waitErrno = *__error_nid_postfix();
+        });
+        {
+            std::unique_lock lock(waiterMutex);
+            waiterCv.wait(lock, [&] { return waiterReady; });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        {
+            SocketDuplicateToOomScope oomScope;
+            RequireFailure(_dup2_nid_disambig1_nid_postfix(sock, targetKq), GuestEnomem,
+                           "_dup2 of socket onto kqueue did not fail with ENOMEM on allocation failure");
+        }
+        waiter.join();
+        Require(waitResult == -1 && waitErrno == GuestEbadf,
+                "indefinite kevent waiter was not woken with EBADF after socket DuplicateTo OOM");
+        Require(!IsKqueueDescriptor_nid_no_patch(targetKq),
+                "kqueue remained registered after socket DuplicateTo OOM");
+        RequireFailure(close_nid_postfix(targetKq), GuestEbadf,
+                       "target descriptor remained open after socket DuplicateTo OOM");
+        Require(close_nid_postfix(sock) == 0, "closing socket after DuplicateTo OOM test failed");
+    }
+
+    {
+        int pipeFds[2]{-1, -1};
+        Require(pipe_nid_postfix(pipeFds) == 0, "pipe creation for file dup2 unwind test failed");
+        const int targetKq = __sys_kqueueex_nid_disambig1_nid_postfix("file_unwind_kq", 0);
+        Require(targetKq >= 0 && IsKqueueDescriptor_nid_no_patch(targetKq), "kqueue creation for file dup2 unwind test failed");
+
+        std::mutex waiterMutex;
+        std::condition_variable waiterCv;
+        bool waiterReady = false;
+        int waitResult = 0;
+        int waitErrno = 0;
+        std::thread waiter([&] {
+            {
+                std::lock_guard lock(waiterMutex);
+                waiterReady = true;
+            }
+            waiterCv.notify_all();
+            KernelEvent out{};
+            waitResult = kevent_nid_postfix(targetKq, nullptr, 0, &out, 1, nullptr);
+            waitErrno = *__error_nid_postfix();
+        });
+        {
+            std::unique_lock lock(waiterMutex);
+            waiterCv.wait(lock, [&] { return waiterReady; });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        KqueueDup2PostUnlockState state{};
+        state.targetFd = targetKq;
+        state.throwInHook = true;
+        bool threw = false;
+        {
+            KqueueDup2PostUnlockScope scope(state, false);
+            try {
+                _dup2_nid_disambig1_nid_postfix(pipeFds[1], targetKq);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+        }
+        waiter.join();
+        Require(threw && state.fired, "file dup2 post-unlock unwind test did not throw");
+        Require(waitResult == -1 && waitErrno == GuestEbadf,
+                "indefinite kevent waiter was not woken with EBADF after file dup2 unwind");
+        Require(!IsKqueueDescriptor_nid_no_patch(targetKq),
+                "kqueue remained registered after file dup2 unwind");
+        Require(close_nid_postfix(targetKq) == 0 && close_nid_postfix(pipeFds[0]) == 0 && close_nid_postfix(pipeFds[1]) == 0,
+                "closing file dup2 unwind test descriptors failed");
+    }
+}
+
 void TestDlAndDynlibQueries() {
     std::vector<KernelModule> refHandles(256);
     std::size_t refActual = 0;
@@ -722,6 +827,7 @@ int main() {
     TestKqueueEx();
     TestKqueueExDup2DuringCreation();
     TestKqueueExDup2DelayedCleanup();
+    TestKqueueExDup2FinalizationOnFailure();
     TestDlAndDynlibQueries();
     return 0;
 }

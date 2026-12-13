@@ -1349,18 +1349,18 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     if (to == 1) PreserveHostStandardOutput();
     if (to == 2) PreserveHostStandardError();
     EqueueDescriptorClosed(to);
+    KqueueDescriptorReplacementGuard kqueueCleanup(false);
     auto positioned = File::LockPositionedTransfer(to);
     auto* const standard = HostStandardHandle_nid_no_patch(to);
     int duplicated = File::ReplaceSharedMemoryDescriptor_nid_no_patch(from, to);
     int dupErrno = 0;
-    KqueueDescriptorReplacementCleanup kqueueCleanup;
     if (duplicated == -2) {
         auto reservationLock = LockKqueueDescriptorMutation();
-        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup);
+        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup.cleanup);
         duplicated = WithoutParameterHandler([from, to] { return ::_dup2(from, to); });
         dupErrno = errno;
         if (duplicated == 0) {
-            DetachKqueueDescriptorLocked(to, kqueueCleanup);
+            DetachKqueueDescriptorLocked(to, kqueueCleanup.cleanup);
         }
     } else if (duplicated != 0) {
         dupErrno = errno;
@@ -1379,7 +1379,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
 #ifdef APS5_KQUEUE_TESTING
     NotifyKqueueDup2PostUnlockForTesting(to);
 #endif
-    FinishKqueueDescriptorReplacement(std::move(kqueueCleanup));
+    kqueueCleanup.Finish();
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
@@ -1393,23 +1393,23 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     if (to == 2) PreserveHostStandardError();
     int result = -1;
     int dupErrno = 0;
-    KqueueDescriptorReplacementCleanup kqueueCleanup;
+    KqueueDescriptorReplacementGuard kqueueCleanup(true);
     {
         auto reservationLock = LockKqueueDescriptorMutation();
-        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup);
+        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup.cleanup);
         result = ::dup2(from, to);
         dupErrno = errno;
         if (result >= 0) {
-            DetachKqueueDescriptorLocked(to, kqueueCleanup);
+            DetachKqueueDescriptorLocked(to, kqueueCleanup.cleanup);
         }
     }
     if (result < 0) return PosixFailure(SceErrorFromErrno(dupErrno) & 0xffff);
 #ifdef APS5_KQUEUE_TESTING
     NotifyKqueueDup2PostUnlockForTesting(to);
 #endif
+    kqueueCleanup.Finish();
     File::ForgetDirectoryDescriptor(to);
     File::DuplicateDirectoryDescriptor(from, to);
-    FinishEqueueDescriptorReplacement(std::move(kqueueCleanup));
     GuestSockets::Forget(to);
     File::ForgetRandomDevice(to);
     if (sourceIsRandom) File::RememberRandomDevice(to, from);
