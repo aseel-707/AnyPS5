@@ -7,6 +7,11 @@ add_library(libSceGLSlimVSH SHARED EXCLUDE_FROM_ALL
     src/Images.cpp
     src/Shaders.cpp)
 target_include_directories(libSceGLSlimVSH PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_GLSLANG_INCLUDE_DIRS})
+if(MINGW AND NOT ANYPS5_USE_SYSTEM_DEPS)
+    set(GLSLANG_POOL_ALLOC_SOURCE "${ANYPS5_GLSLANG_SOURCE_DIR}/glslang/MachineIndependent/PoolAlloc.cpp")
+    target_sources(libSceGLSlimVSH PRIVATE "${GLSLANG_POOL_ALLOC_SOURCE}")
+    set_source_files_properties("${GLSLANG_POOL_ALLOC_SOURCE}" PROPERTIES COMPILE_DEFINITIONS "thread_local=static")
+endif()
 target_link_libraries(libSceGLSlimVSH PRIVATE libc)
 cmake_language(DEFER DIRECTORY "${LIBS_INCLUDE_DIR}" CALL target_link_libraries libSceGLSlimVSH PRIVATE glslang)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")

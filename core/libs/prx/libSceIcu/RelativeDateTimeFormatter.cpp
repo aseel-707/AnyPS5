@@ -93,11 +93,11 @@ bool ReadGuestLocale(const char* locale, char (&out)[MaxLocaleBytes], const char
     const auto base = reinterpret_cast<std::uintptr_t>(locale);
     std::size_t offset = 0;
     while (offset < MaxLocaleBytes) {
-        if (offset > ~std::uintptr_t{0} - base) NotImplemented_nid_no_patch(caller);
+        if (offset > ~std::uintptr_t{0} - base) GuestFault_nid_no_patch(caller);
         const std::uintptr_t address = base + offset;
         const std::size_t toPageEnd = PageBytes - (address % PageBytes);
         const std::size_t count = std::min(toPageEnd, MaxLocaleBytes - offset);
-        if (!CopyIn(out + offset, reinterpret_cast<const char*>(address), count)) NotImplemented_nid_no_patch(caller);
+        if (!CopyIn(out + offset, reinterpret_cast<const char*>(address), count)) GuestFault_nid_no_patch(caller);
         if (std::memchr(out + offset, 0, count) != nullptr) return true;
         offset += count;
     }

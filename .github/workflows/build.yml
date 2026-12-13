@@ -1056,8 +1056,11 @@ jobs:
       - name: Unregister the lavapipe ICD
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         run: |
+          if [ ! -d "$RUNNER_TEMP/mesa" ]; then exit 0; fi
           json=$(find "$RUNNER_TEMP/mesa" -iname '*lvp*.json' | head -1)
-          powershell -NoProfile -Command "Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Name '$(cygpath -w "$json")' -Force"
+          if [ -z "$json" ]; then exit 0; fi
+          win_json=$(cygpath -w "$json")
+          powershell -NoProfile -Command "Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Name '$win_json' -Force -ErrorAction Ignore"
       - if: github.event_name != 'pull_request'
         shell: cmd
         run: python tools/select_tests.py ctest build --output-on-failure --timeout 120 --parallel 4 --output-log ctest.log --output-junit ctest.xml
