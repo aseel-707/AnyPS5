@@ -38,6 +38,52 @@ struct DocumentRef {
     std::string serialized;
 };
 
+struct DocumentBlockRegistry {
+    std::mutex mutex;
+    std::unordered_map<void*, DocumentRef*> entries;
+};
+
+DocumentBlockRegistry& LiveDocumentBlocks() {
+    static auto* registry = new DocumentBlockRegistry();
+    return *registry;
+}
+
+void RegisterDocumentBlock(void* block, DocumentRef* ref) {
+    if (block == nullptr || ref == nullptr) return;
+    DocumentBlockRegistry& registry = LiveDocumentBlocks();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.entries.insert_or_assign(block, ref);
+}
+
+void UnregisterDocumentBlock(void* block, DocumentRef* expected) noexcept {
+    if (block == nullptr) return;
+    DocumentBlockRegistry& registry = LiveDocumentBlocks();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto it = registry.entries.find(block);
+    if (it != registry.entries.end() && it->second == expected) {
+        registry.entries.erase(it);
+    }
+}
+
+DocumentRef* LookupDocumentBlock(void* block) {
+    if (block == nullptr) return nullptr;
+    DocumentBlockRegistry& registry = LiveDocumentBlocks();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto it = registry.entries.find(block);
+    return it != registry.entries.end() ? it->second : nullptr;
+}
+
+DocumentRef* ClaimDocumentBlock(void* block, DocumentRef* expected) noexcept {
+    if (block == nullptr || expected == nullptr) return nullptr;
+    DocumentBlockRegistry& registry = LiveDocumentBlocks();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto it = registry.entries.find(block);
+    if (it == registry.entries.end() || it->second != expected) return nullptr;
+    DocumentRef* claimed = it->second;
+    registry.entries.erase(it);
+    return claimed;
+}
+
 struct GenerationRegistry {
     std::mutex mutex;
     std::unordered_map<std::uintptr_t, std::weak_ptr<Generation>> entries;
@@ -146,9 +192,18 @@ GuestStringRead ReadGuestString(const XmlString* guest, const char* function) {
 }
 
 DocumentRef* RefOf(const XmlHandle* document) {
+    if (document == nullptr || document->impl == nullptr) {
+        throw std::logic_error("sce::Xml::Dom::Document: reading an uninitialized document handle");
+    }
     DocumentRef* ref = nullptr;
-    std::memcpy(&ref, document->impl, sizeof(ref));
-    return ref;
+    if (!CopyInGuest(ref, reinterpret_cast<DocumentRef* const*>(document->impl))) {
+        throw std::logic_error("sce::Xml::Dom::Document: reading an unreadable document block");
+    }
+    DocumentRef* registered = LookupDocumentBlock(document->impl);
+    if (registered == nullptr || registered != ref) {
+        throw std::logic_error("sce::Xml::Dom::Document: invalid document state");
+    }
+    return registered;
 }
 
 [[noreturn]] void AllocationFailed() {
@@ -168,15 +223,27 @@ void Attach(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std
         AllocationFailed();
     }
     for (std::size_t k = ScratchSizes.size(); k-- > 0;) allocator->vtable->deallocate(allocator, scratch[k], userData);
-    DocumentRef* owned = ref.release();
-    std::memcpy(impl, &owned, sizeof(owned));
-    document->impl = impl;
+    DocumentRef* rawRef = ref.get();
+    RegisterDocumentBlock(impl, rawRef);
+    if (!CopyOutGuest(static_cast<DocumentRef**>(impl), rawRef)) {
+        UnregisterDocumentBlock(impl, rawRef);
+        allocator->vtable->deallocate(allocator, impl, userData);
+        throw std::logic_error("sce::Xml::Dom::Document: writing to an unwritable document block");
+    }
+    if (!CopyOutGuest(document, XmlHandle{impl})) {
+        UnregisterDocumentBlock(impl, rawRef);
+        allocator->vtable->deallocate(allocator, impl, userData);
+        throw std::logic_error("sce::Xml::Dom::Document: writing to an unwritable document handle");
+    }
+    ref.release();
 }
 
 const Generation& Live(const XmlHandle* document) {
-    const Generation& generation = *RefOf(document)->generation;
-    if (!generation.alive) throw std::logic_error("sce::Xml::Dom::Document: reading a document after its builder parsed again or terminated reads freed memory in 13.42");
-    return generation;
+    DocumentRef* ref = RefOf(document);
+    if (!ref->generation || !ref->generation->alive) {
+        throw std::logic_error("sce::Xml::Dom::Document: reading a document after its builder parsed again or terminated reads freed memory in 13.42");
+    }
+    return *ref->generation;
 }
 
 bool IsNullNodeId(XmlNodeId node) {
@@ -283,16 +350,18 @@ bool IsElementNodeType(std::uint32_t type) {
     return type == NodeTypeElement || type == NodeTypeCreatedElement || type == NodeTypePredElement;
 }
 
-int ResolveSourceNode(const Generation& srcGen, XmlNodeId srcNode, const DomNode*& srcWritable, std::uint64_t& srcOffset, std::uint32_t& srcType) {
+int ResolveSourceNode(const Generation& srcGen, XmlNodeId srcNode, const DomNode*& srcWritable, std::uint64_t& srcOffset, std::uint32_t& srcType, bool& srcIsXmlMeta) {
     srcWritable = nullptr;
     srcOffset = 0;
     srcType = InvalidNodeTypeValue;
+    srcIsXmlMeta = false;
     if (IsNullNodeId(srcNode)) return ErrorInvalidParameter;
     if (srcNode.first != srcGen.Token() || srcNode.flag != 0) return StatusNodeNotFound;
     if (srcGen.writable && srcGen.tree != nullptr) {
         srcWritable = ResolveWritable(srcGen, srcNode);
         if (srcWritable == nullptr) return StatusNodeNotFound;
         srcType = srcWritable->type;
+        srcIsXmlMeta = srcWritable == srcGen.tree->XmlMeta();
         return 0;
     }
     srcOffset = OffsetOf(srcNode);
@@ -300,6 +369,7 @@ int ResolveSourceNode(const Generation& srcGen, XmlNodeId srcNode, const DomNode
     const Reader reader(srcGen.buffers);
     srcType = reader.NodeType(srcOffset);
     if (srcType == InvalidNodeTypeValue) return StatusNodeNotFound;
+    srcIsXmlMeta = srcOffset == reader.XmlMeta();
     return 0;
 }
 
@@ -356,14 +426,20 @@ int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer) {
     auto ref = std::make_unique<DocumentRef>(DocumentRef{std::move(generation), parameter->allocator, parameter->userData});
     void* impl = parameter->allocator->vtable->allocate(parameter->allocator, ImplSize, parameter->userData);
     if (impl == nullptr) return ErrorNoMemory;
-    DocumentRef* owned = ref.release();
-    std::memcpy(impl, &owned, sizeof(owned));
+    DocumentRef* rawRef = ref.get();
+    RegisterDocumentBlock(impl, rawRef);
+    if (!CopyOutGuest(static_cast<DocumentRef**>(impl), rawRef)) {
+        UnregisterDocumentBlock(impl, rawRef);
+        parameter->allocator->vtable->deallocate(parameter->allocator, impl, parameter->userData);
+        throw std::logic_error("sce::Xml::Dom::Document::initialize: unwritable document block");
+    }
     localDoc.impl = impl;
     if (!CopyOutGuest(document, localDoc)) {
+        UnregisterDocumentBlock(impl, rawRef);
         parameter->allocator->vtable->deallocate(parameter->allocator, impl, parameter->userData);
-        delete owned;
         throw std::logic_error("sce::Xml::Dom::Document::initialize: unwritable document");
     }
+    ref.release();
     return 0;
 }
 
@@ -398,11 +474,17 @@ XmlHandle* DocumentAssign(XmlHandle* document, const XmlHandle* other) {
 
 void DocumentDestroy(XmlHandle* document) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr) return;
-    DocumentRef* ref = RefOf(document);
-    ref->allocator->vtable->deallocate(ref->allocator, document->impl, ref->userData);
-    delete ref;
-    document->impl = nullptr;
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document::~Document");
+    if (localDoc.impl == nullptr) return;
+    DocumentRef* ref = RefOf(&localDoc);
+    if (!CopyOutGuest(document, XmlHandle{nullptr})) {
+        throw std::logic_error("sce::Xml::Dom::Document::~Document: unwritable document");
+    }
+    DocumentRef* claimed = ClaimDocumentBlock(localDoc.impl, ref);
+    if (claimed != nullptr) {
+        claimed->allocator->vtable->deallocate(claimed->allocator, localDoc.impl, claimed->userData);
+        delete claimed;
+    }
 }
 
 int DocumentTerminate(XmlHandle* document) {
@@ -514,13 +596,14 @@ XmlNodeId* DocumentImportNode(XmlNodeId* result, XmlHandle* document, XmlNodeId 
     const DomNode* srcWritable = nullptr;
     std::uint64_t srcOffset = 0;
     std::uint32_t srcType = InvalidNodeTypeValue;
-    const int resolveStatus = ResolveSourceNode(srcGen, srcNode, srcWritable, srcOffset, srcType);
+    bool srcIsXmlMeta = false;
+    const int resolveStatus = ResolveSourceNode(srcGen, srcNode, srcWritable, srcOffset, srcType, srcIsXmlMeta);
     if (resolveStatus != 0) {
         generation.status = resolveStatus;
         WriteGuestInvalid(result, fn);
         return result;
     }
-    if (srcType == NodeTypeDocument || srcType == NodeTypeAttribute) {
+    if (srcType == NodeTypeDocument || srcType == NodeTypeAttribute || srcIsXmlMeta) {
         generation.status = ErrorInvalidNodeType;
         WriteGuestInvalid(result, fn);
         return result;
@@ -540,15 +623,21 @@ XmlNodeId* DocumentImportNode(XmlNodeId* result, XmlHandle* document, XmlNodeId 
         WriteGuestInvalid(result, fn);
         return result;
     }
+    const int previousStatus = generation.status;
     int status = 0;
     if (!generation.tree->InsertAfter(parentNode, refNode, cloned.root, status)) {
         generation.status = status;
         WriteGuestInvalid(result, fn);
         return result;
     }
-    DomNode* attached = cloned.Release();
+    DomNode* attached = cloned.root;
+    if (!CopyOutGuest(result, MakeWritableNode(&generation, attached), XmlNodeIdFieldsSize)) {
+        generation.tree->Detach(attached);
+        generation.status = previousStatus;
+        throw std::logic_error(std::string(fn) + ": writing to an unwritable NodeId result");
+    }
+    cloned.Release();
     generation.status = 0;
-    WriteGuestWritableNode(result, &generation, attached, fn);
     return result;
 }
 
@@ -588,7 +677,8 @@ XmlNodeId* DocumentImportParent(XmlNodeId* result, XmlHandle* document, const Xm
     const DomNode* srcWritable = nullptr;
     std::uint64_t srcOffset = 0;
     std::uint32_t srcType = InvalidNodeTypeValue;
-    const int resolveStatus = ResolveSourceNode(srcGen, srcNode, srcWritable, srcOffset, srcType);
+    bool srcIsXmlMeta = false;
+    const int resolveStatus = ResolveSourceNode(srcGen, srcNode, srcWritable, srcOffset, srcType, srcIsXmlMeta);
     if (resolveStatus != 0) {
         generation.status = resolveStatus;
         WriteGuestInvalid(result, fn);
@@ -609,15 +699,21 @@ XmlNodeId* DocumentImportParent(XmlNodeId* result, XmlHandle* document, const Xm
         WriteGuestInvalid(result, fn);
         return result;
     }
+    const int previousStatus = generation.status;
     int status = 0;
     if (!generation.tree->AppendChild(generation.tree->DocRoot(), cloned.root, status)) {
         generation.status = status;
         WriteGuestInvalid(result, fn);
         return result;
     }
-    DomNode* attached = cloned.Release();
+    DomNode* attached = cloned.root;
+    if (!CopyOutGuest(result, MakeWritableNode(&generation, attached), XmlNodeIdFieldsSize)) {
+        generation.tree->Detach(attached);
+        generation.status = previousStatus;
+        throw std::logic_error(std::string(fn) + ": writing to an unwritable NodeId result");
+    }
+    cloned.Release();
     generation.status = 0;
-    WriteGuestWritableNode(result, &generation, attached, fn);
     return result;
 }
 

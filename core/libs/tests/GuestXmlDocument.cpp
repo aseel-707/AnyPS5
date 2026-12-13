@@ -958,6 +958,23 @@ void TestImportNode() {
     _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, srcWRoot, &srcW, srcWRoot);
     Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x80850201), "importNode with foreign refChild rejected");
 
+    XmlNodeId roMeta{};
+    _ZNK3sce3Xml3Dom8Document10getXmlMetaEv(&roMeta, &srcRo);
+    Require(!IsNullId(roMeta), "read-only source has xml meta");
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, XmlNodeId{}, &srcRo, roMeta);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x8085020a), "importNode rejects read-only xmlMeta");
+
+    XmlHandle convertedSrc{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1ERKS2_(&convertedSrc, &srcRo);
+    XmlNodeId convDocRoot{};
+    _ZN3sce3Xml3Dom8Document11setWritableEv(&convDocRoot, &convertedSrc);
+    XmlNodeId wMeta{};
+    _ZNK3sce3Xml3Dom8Document10getXmlMetaEv(&wMeta, &convertedSrc);
+    Require(!IsNullId(wMeta), "converted writable source preserves xml meta");
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, XmlNodeId{}, &convertedSrc, wMeta);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&dst) == static_cast<int>(0x8085020a), "importNode rejects writable xmlMeta");
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&convertedSrc);
+
     GuardedPage page;
     bool refused = false;
     try {
@@ -966,6 +983,54 @@ void TestImportNode() {
         refused = true;
     }
     Require(refused, "importNode with unwritable result throws without faulting");
+
+    XmlHandle unreadableImplDoc{page.data + page.size};
+    void* bogusPtr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0xdeadbeefULL));
+    XmlHandle forgedImplDoc{&bogusPtr};
+    XmlHandle destroyedDoc{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&destroyedDoc);
+    Require(_ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(&destroyedDoc, &f.initializer) == 0, "init temp doc for stale handle check");
+    void* staleImpl = destroyedDoc.impl;
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&destroyedDoc);
+    XmlHandle staleImplDoc{staleImpl};
+
+    for (XmlHandle* badHandle : {&unreadableImplDoc, &forgedImplDoc, &staleImplDoc}) {
+        bool threw = false;
+        try {
+            _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, badHandle, dstRoot, XmlNodeId{}, &srcW, srcWRoot);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, "importNode rejects invalid/forged destination handle");
+
+        threw = false;
+        try {
+            _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&rejected, &dst, dstRoot, XmlNodeId{}, badHandle, srcWRoot);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, "importNode rejects invalid/forged source handle");
+
+        threw = false;
+        try {
+            _ZNK3sce3Xml3Dom8Document10getXmlMetaEv(&rejected, badHandle);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, "getXmlMeta rejects invalid/forged document handle");
+    }
+
+    std::string manyNodes = "<bulk>";
+    for (int i = 0; i < 1500; ++i) manyNodes += "<n k=\"v\"/>";
+    manyNodes += "</bulk>";
+    Require(f.Parse(manyNodes.c_str()) == 0, "parse large document for geometric rollback test");
+    XmlHandle bulkDoc{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&bulkDoc, &f.builder);
+    XmlNodeId bulkRoot = Root(&bulkDoc);
+    XmlNodeId importedBulk{};
+    _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_(&importedBulk, &dst, dstRoot, XmlNodeId{}, &bulkDoc, bulkRoot);
+    Require(!IsNullId(importedBulk) && Name(&dst, importedBulk) == "bulk", "importing 1500-node subtree succeeds");
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&bulkDoc);
 
     _ZN3sce3Xml3Dom8DocumentD1Ev(&srcW);
     _ZN3sce3Xml3Dom8DocumentD1Ev(&dst);
@@ -1020,6 +1085,27 @@ void TestImportParent() {
         refused = true;
     }
     Require(refused && IsNullId(Root(&dst3)), "importParent with unwritable result throws without mutating document");
+
+    void* bogusPtr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0xdeadbeefULL));
+    XmlHandle forgedImplDoc{&bogusPtr};
+    XmlHandle unreadableImplDoc{page.data + page.size};
+    for (XmlHandle* badHandle : {&unreadableImplDoc, &forgedImplDoc}) {
+        bool threw = false;
+        try {
+            _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE(&rejected, badHandle, &dst, entry);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, "importParent rejects invalid/forged destination handle");
+
+        threw = false;
+        try {
+            _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE(&rejected, &dst3, badHandle, entry);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, "importParent rejects invalid/forged source handle");
+    }
 
     _ZN3sce3Xml3Dom8DocumentD1Ev(&dst3);
     _ZN3sce3Xml3Dom8DocumentD1Ev(&dst2);

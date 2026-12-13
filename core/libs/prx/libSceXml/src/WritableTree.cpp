@@ -31,7 +31,11 @@ struct WritableTree::NodeRollback {
     explicit NodeRollback(WritableTree& target) : tree(target) {}
 
     DomNode* Create(std::uint32_t type) {
-        created.reserve(created.size() + 1);
+        if (created.size() == created.capacity()) {
+            const std::size_t current = created.capacity();
+            const std::size_t next = current == 0 ? 16 : (current <= created.max_size() / 2 ? current * 2 : created.max_size());
+            created.reserve(next);
+        }
         DomNode* node = tree.CreateNode(type);
         created.push_back(node);
         return node;
