@@ -1,10 +1,12 @@
 #include "prx/libSceComposite/libSceComposite.hpp"
+#include "prx/libc/include/General.hpp"
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 
 namespace {
 
@@ -15,9 +17,23 @@ constexpr int CompositorErrorOutOfMemory = static_cast<int>(0x80d40003);
 
 void Require(bool value) { if (!value) std::abort(); }
 
+template <typename Fn>
+void RequireNotImplemented(Fn&& fn) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Require(threw);
+    Require(NotImplementedCalls_nid_no_patch() == before + 1);
+}
+
 void CheckUninitializedState() {
     Require(sceCompositorQuit() == CompositorErrorInvalidState);
-    Require(sceCompositorCheckCrash() == CompositorErrorInvalidState);
+    RequireNotImplemented([] { sceCompositorCheckCrash(); });
+    RequireNotImplemented([] { sceCompositorInitWithProcessOrder(); });
     Require(sceCompositorGetSystemAddress() == nullptr);
     Require(sceCompositorGetSystemSize() == 0);
     Require(sceCompositorGetVideoAddress() == nullptr);
@@ -33,18 +49,18 @@ void CheckUninitializedState() {
     Require(sceCompositorGetRemainedCommandNum() == 0);
     Require(sceCompositorIsReady4K() == 0);
     Require(sceCompositorMemoryPoolCreate(4096) == CompositorErrorInvalidState);
-    Require(sceCompositorMemoryPoolCommit(0, 64) == CompositorErrorInvalidState);
-    Require(sceCompositorMemoryPoolDecommit(0, 64) == CompositorErrorInvalidState);
+    RequireNotImplemented([] { sceCompositorMemoryPoolCommit(); });
+    RequireNotImplemented([] { sceCompositorMemoryPoolDecommit(); });
     Require(sceCompositorPermanentMemoryCreate(4096) == CompositorErrorInvalidState);
     Require(sceCompositorSecondaryMemoryCreate(4096) == CompositorErrorInvalidState);
     Require(sceCompositorSecondaryMemoryRelease() == CompositorErrorInvalidState);
     Require(sceCompositorLockCommandBuffer(1) == CompositorErrorInvalidState);
     Require(sceCompositorReleaseCommandBuffer() == CompositorErrorInvalidState);
-    Require(sceCompositorReserveCommandBuffer(1) == CompositorErrorInvalidState);
-    Require(sceCompositorFlush() == CompositorErrorInvalidState);
-    Require(sceCompositorFlushWithRepeat(1) == CompositorErrorInvalidState);
-    Require(sceCompositorWaitEndOfRendering() == CompositorErrorInvalidState);
-    Require(sceCompositorWaitEndOfRenderingIfGpuWorking() == CompositorErrorInvalidState);
+    RequireNotImplemented([] { sceCompositorReserveCommandBuffer(); });
+    RequireNotImplemented([] { sceCompositorFlush(); });
+    RequireNotImplemented([] { sceCompositorFlushWithRepeat(); });
+    RequireNotImplemented([] { sceCompositorWaitEndOfRendering(); });
+    RequireNotImplemented([] { sceCompositorWaitEndOfRenderingIfGpuWorking(); });
     Require(sceCompositorSetResolutionCommand(1920, 1080) == CompositorErrorInvalidState);
 
     std::uint32_t width = 0;
@@ -63,7 +79,7 @@ void CheckLifecycleAndMemoryRegions() {
 
     Require(sceCompositorInit(systemBuf.data(), systemBuf.size(), videoBuf.data(), videoBuf.size()) == CompositorOk);
     Require(sceCompositorInit(systemBuf.data(), systemBuf.size(), videoBuf.data(), videoBuf.size()) == CompositorErrorInvalidState);
-    Require(sceCompositorCheckCrash() == CompositorOk);
+    RequireNotImplemented([] { sceCompositorCheckCrash(); });
 
     Require(sceCompositorGetSystemAddress() == systemBuf.data());
     Require(sceCompositorGetSystemSize() == systemBuf.size());
@@ -82,7 +98,8 @@ void CheckLifecycleAndMemoryRegions() {
     Require(sceCompositorGetSystemAddress() == nullptr);
     Require(sceCompositorGetDummyAddress() == nullptr);
 
-    Require(sceCompositorInitWithProcessOrder(nullptr, 0, nullptr, 0, 3) == CompositorOk);
+    RequireNotImplemented([] { sceCompositorInitWithProcessOrder(); });
+    Require(sceCompositorInit(nullptr, 0, nullptr, 0) == CompositorOk);
     Require(sceCompositorGetSystemAddress() == nullptr);
     Require(sceCompositorGetSystemSize() == 0);
     Require(sceCompositorGetVideoAddress() == nullptr);
@@ -97,28 +114,18 @@ void CheckMemoryPools() {
 
     Require(sceCompositorMemoryPoolCreate(0) == CompositorErrorInvalidArgument);
     Require(sceCompositorMemoryPoolCreate(static_cast<std::size_t>(512u) * 1024u * 1024u) == CompositorErrorOutOfMemory);
-    Require(sceCompositorMemoryPoolCommit(0, 64) == CompositorErrorInvalidState);
-    Require(sceCompositorMemoryPoolDecommit(0, 64) == CompositorErrorInvalidState);
+    RequireNotImplemented([] { sceCompositorMemoryPoolCommit(); });
+    RequireNotImplemented([] { sceCompositorMemoryPoolDecommit(); });
 
     Require(sceCompositorMemoryPoolCreate(4096) == CompositorOk);
     Require(sceCompositorMemoryPoolCreate(4096) == CompositorErrorInvalidState);
     auto* pool = static_cast<std::uint8_t*>(sceCompositorGetMemoryPoolAddress());
     Require(pool != nullptr);
     Require(sceCompositorGetMemoryPoolSize() == 4096);
-
-    Require(sceCompositorMemoryPoolCommit(0, 0) == CompositorErrorInvalidArgument);
-    Require(sceCompositorMemoryPoolCommit(4096, 1) == CompositorErrorInvalidArgument);
-    Require(sceCompositorMemoryPoolCommit(4000, 100) == CompositorErrorInvalidArgument);
-    Require(sceCompositorMemoryPoolCommit(static_cast<std::size_t>(-16), 32) == CompositorErrorInvalidArgument);
-    Require(sceCompositorMemoryPoolCommit(64, 256) == CompositorOk);
-
     std::memset(pool + 64, 0xab, 256);
-    Require(sceCompositorMemoryPoolDecommit(0, 0) == CompositorErrorInvalidArgument);
-    Require(sceCompositorMemoryPoolDecommit(4000, 100) == CompositorErrorInvalidArgument);
-    Require(sceCompositorMemoryPoolDecommit(static_cast<std::size_t>(-16), 32) == CompositorErrorInvalidArgument);
-    Require(sceCompositorMemoryPoolDecommit(64, 128) == CompositorOk);
-    for (std::size_t i = 0; i < 128; ++i) Require(pool[64 + i] == 0);
-    for (std::size_t i = 128; i < 256; ++i) Require(pool[64 + i] == 0xab);
+    Require(pool[64] == 0xab);
+    RequireNotImplemented([] { sceCompositorMemoryPoolCommit(); });
+    RequireNotImplemented([] { sceCompositorMemoryPoolDecommit(); });
 
     Require(sceCompositorPermanentMemoryCreate(0) == CompositorErrorInvalidArgument);
     Require(sceCompositorPermanentMemoryCreate(static_cast<std::size_t>(512u) * 1024u * 1024u) == CompositorErrorOutOfMemory);
@@ -164,7 +171,14 @@ void CheckCanvasHandlesAndGuestPointers() {
     Require(sceCompositorSetMetaIdToCanvasHandle(&handle, 0x1234) == CompositorOk);
     Require(errno == ENOENT);
     Require((handle >> 16) == 0x1234u);
+    Require(((handle >> 8) & 0xffu) == ((built >> 8) & 0xffu));
     Require((handle & 0xffu) == 0x55u);
+
+    std::uint32_t tagged = 0xabcd5e12u;
+    Require(sceCompositorSetCanvasIdToCanvasHandle(&tagged, 0x99) == CompositorOk);
+    Require(tagged == 0xabcd5e99u);
+    Require(sceCompositorSetMetaIdToCanvasHandle(&tagged, 0x7654) == CompositorOk);
+    Require(tagged == 0x76545e99u);
 
     Require(sceCompositorSetCanvasIdToCanvasHandle(nullptr, 1) == CompositorErrorInvalidArgument);
     Require(sceCompositorSetCanvasIdToCanvasHandle(&handle, 0x100) == CompositorErrorInvalidArgument);
@@ -203,9 +217,11 @@ void CheckCommandBufferAndResolution() {
     const std::uint32_t initialCapacity = sceCompositorGetRemainedCommandNum();
     Require(initialCapacity == 256);
 
-    Require(sceCompositorReserveCommandBuffer(0) == CompositorErrorInvalidArgument);
-    Require(sceCompositorReserveCommandBuffer(initialCapacity + 1) == CompositorErrorOutOfMemory);
-    Require(sceCompositorReserveCommandBuffer(8) == CompositorOk);
+    RequireNotImplemented([] { sceCompositorReserveCommandBuffer(); });
+    RequireNotImplemented([] { sceCompositorFlush(); });
+    RequireNotImplemented([] { sceCompositorFlushWithRepeat(); });
+    RequireNotImplemented([] { sceCompositorWaitEndOfRendering(); });
+    RequireNotImplemented([] { sceCompositorWaitEndOfRenderingIfGpuWorking(); });
 
     Require(sceCompositorLockCommandBuffer(0) == CompositorErrorInvalidArgument);
     Require(sceCompositorLockCommandBuffer(initialCapacity + 1) == CompositorErrorOutOfMemory);
@@ -213,21 +229,9 @@ void CheckCommandBufferAndResolution() {
 
     Require(sceCompositorLockCommandBuffer(10) == CompositorOk);
     Require(sceCompositorLockCommandBuffer(1) == CompositorErrorInvalidState);
-    Require(sceCompositorFlush() == CompositorErrorInvalidState);
-    Require(sceCompositorFlushWithRepeat(2) == CompositorErrorInvalidState);
+    Require(sceCompositorGetRemainedCommandNum() == initialCapacity - 10);
     Require(sceCompositorReleaseCommandBuffer() == CompositorOk);
     Require(sceCompositorGetRemainedCommandNum() == initialCapacity - 10);
-
-    Require(sceCompositorFlushWithRepeat(0) == CompositorErrorInvalidArgument);
-    Require(sceCompositorFlush() == CompositorOk);
-    Require(sceCompositorGetRemainedCommandNum() == initialCapacity);
-    Require(sceCompositorWaitEndOfRendering() == CompositorOk);
-    Require(sceCompositorWaitEndOfRenderingIfGpuWorking() == CompositorOk);
-
-    Require(sceCompositorLockCommandBuffer(4) == CompositorOk);
-    Require(sceCompositorReleaseCommandBuffer() == CompositorOk);
-    Require(sceCompositorFlushWithRepeat(3) == CompositorOk);
-    Require(sceCompositorWaitEndOfRenderingIfGpuWorking() == CompositorOk);
 
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -255,33 +259,34 @@ void CheckCommandBufferAndResolution() {
     Require(sceCompositorSetResolutionCommand(1920, 5000) == CompositorErrorInvalidArgument);
     Require(sceCompositorSetResolutionCommand(3840, 2160) == CompositorOk);
     Require(sceCompositorIsReady4K() == 1);
-    Require(sceCompositorGetRemainedCommandNum() == initialCapacity - 1);
+    Require(sceCompositorGetRemainedCommandNum() == initialCapacity - 11);
 
     Require(sceCompositorGetRenderTargetResolution(&width, &height) == CompositorOk);
     Require(width == 3840 && height == 2160);
 
-    Require(sceCompositorFlush() == CompositorOk);
+    Require(sceCompositorQuit() == CompositorOk);
+    Require(sceCompositorInit(nullptr, 0, nullptr, 0) == CompositorOk);
     Require(sceCompositorGetRemainedCommandNum() == initialCapacity);
     Require(sceCompositorLockCommandBuffer(initialCapacity) == CompositorOk);
     Require(sceCompositorGetRemainedCommandNum() == 0);
-    Require(sceCompositorSetResolutionCommand(1920, 1080) == CompositorErrorOutOfMemory);
-    Require(sceCompositorReserveCommandBuffer(1) == CompositorErrorOutOfMemory);
+    Require(sceCompositorSetResolutionCommand(3840, 2160) == CompositorErrorOutOfMemory);
     Require(sceCompositorReleaseCommandBuffer() == CompositorOk);
     Require(sceCompositorGetRemainedCommandNum() == 0);
     Require(sceCompositorLockCommandBuffer(1) == CompositorErrorOutOfMemory);
     Require(sceCompositorGetRenderTargetResolution(&width, &height) == CompositorOk);
-    Require(width == 3840 && height == 2160);
+    Require(width == 1920 && height == 1080);
 
-    Require(sceCompositorFlush() == CompositorOk);
+    Require(sceCompositorQuit() == CompositorOk);
+    Require(sceCompositorInit(nullptr, 0, nullptr, 0) == CompositorOk);
     Require(sceCompositorLockCommandBuffer(initialCapacity - 1) == CompositorOk);
     Require(sceCompositorGetRemainedCommandNum() == 1);
-    Require(sceCompositorSetResolutionCommand(1920, 1080) == CompositorOk);
+    Require(sceCompositorSetResolutionCommand(3840, 2160) == CompositorOk);
     Require(sceCompositorGetRemainedCommandNum() == 0);
     Require(sceCompositorSetResolutionCommand(1280, 720) == CompositorErrorOutOfMemory);
     Require(sceCompositorReleaseCommandBuffer() == CompositorOk);
     Require(sceCompositorGetRemainedCommandNum() == 0);
     Require(sceCompositorGetRenderTargetResolution(&width, &height) == CompositorOk);
-    Require(width == 1920 && height == 1080);
+    Require(width == 3840 && height == 2160);
 
     Require(sceCompositorQuit() == CompositorOk);
 }
