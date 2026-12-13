@@ -15,7 +15,7 @@
 ## change [sceUserServiceSetNpCountryCode]
 - [sceUserServiceSetNpCountryCode](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetJapaneseInputType]
-- [sceUserServiceSetJapaneseInputType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetJapaneseInputType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user Japanese input-type int32_t setting read by sceUserServiceGetJapaneseInputType; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetGlsBroadcastersComment]
 - [sceUserServiceSetGlsBroadcastersComment](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetGlsCameraTransparency]
@@ -29,7 +29,7 @@
 ## change [sceUserServiceSetFriendFlag]
 - [sceUserServiceSetFriendFlag](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetTraditionalChineseInputType]
-- [sceUserServiceSetTraditionalChineseInputType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetTraditionalChineseInputType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user Traditional Chinese input-type int32_t setting read by sceUserServiceGetTraditionalChineseInputType; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetHoldAudioOutDevice]
 - [sceUserServiceSetHoldAudioOutDevice](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetHearingAssistWeakenAdjustment]
@@ -37,7 +37,7 @@
 ## change [sceUserServiceSetDiscPlayerFlag]
 - [sceUserServiceSetDiscPlayerFlag](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetLightBarBaseBrightness]
-- [sceUserServiceSetLightBarBaseBrightness](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetLightBarBaseBrightness](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user light-bar brightness int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetParentalBdAge]
 - [sceUserServiceSetParentalBdAge](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetParentalGameAgeLevel]
@@ -53,11 +53,11 @@
 ## change [sceUserServiceSetIsFakePremium]
 - [sceUserServiceSetIsFakePremium](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetKeyRepeatSpeed]
-- [sceUserServiceSetKeyRepeatSpeed](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetKeyRepeatSpeed](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user key-repeat speed int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetGlsCameraDepthLevel]
 - [sceUserServiceSetGlsCameraDepthLevel](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetVolumeForController]
-- [sceUserServiceSetVolumeForController](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetVolumeForController](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user controller volume int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetGlsOverlayPosition]
 - [sceUserServiceSetGlsOverlayPosition](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetPbtcSaturdayDuration]
@@ -197,7 +197,7 @@
 ## change [sceUserServiceSetPbtcWednesdayHoursEnd]
 - [sceUserServiceSetPbtcWednesdayHoursEnd](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetMonoOutput]
-- [sceUserServiceSetMonoOutput](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetMonoOutput](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user mono-output int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetPartyChatTranscriptionVoiceType]
 - [sceUserServiceSetPartyChatTranscriptionVoiceType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetIPDRight]
@@ -205,7 +205,7 @@
 ## change [sceUserServiceSetNpNpId]
 - [sceUserServiceSetNpNpId](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetTriggerEffectStrength]
-- [sceUserServiceSetTriggerEffectStrength](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetTriggerEffectStrength](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user trigger-effect-strength int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetVoiceAgentSessionTimeout]
 - [sceUserServiceSetVoiceAgentSessionTimeout](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetGlsLanguageFilter]
@@ -213,7 +213,7 @@
 ## change [sceUserServiceSetAppSortOrder]
 - [sceUserServiceSetAppSortOrder](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetMouseHandType]
-- [sceUserServiceSetMouseHandType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetMouseHandType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user mouse hand-type int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetVoiceAgentEnableWup]
 - [sceUserServiceSetVoiceAgentEnableWup](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetGlsHintFlag]
@@ -239,7 +239,7 @@
 ## change [sceUserServiceSetA11yControllerBDeviceUniqueIds]
 - [sceUserServiceSetA11yControllerBDeviceUniqueIds](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetKeyboardType]
-- [sceUserServiceSetKeyboardType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetKeyboardType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user keyboard-type int32_t override read by sceUserServiceGetKeyboardType; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetParentalGame]
 - [sceUserServiceSetParentalGame](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetVoiceRecognitionTutorialState]
@@ -285,7 +285,7 @@
 ## change [sceUserServiceSetHmd2MuteAssign]
 - [sceUserServiceSetHmd2MuteAssign](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetMousePointerSpeed]
-- [sceUserServiceSetMousePointerSpeed](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetMousePointerSpeed](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user mouse pointer-speed int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetSharePlayFlags]
 - [sceUserServiceSetSharePlayFlags](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetIsFakePlus]
@@ -315,7 +315,7 @@
 ## change [sceUserServiceSetGlsAccessTokenTwitch]
 - [sceUserServiceSetGlsAccessTokenTwitch](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetGamePresets]
-- [sceUserServiceSetGamePresets](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetGamePresets](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - copies UserServiceGamePresets via GuestCopyIn_nid_no_patch (preserving errno) for logged-in users and stores it in memory; validates this_size is 0 or sizeof(UserServiceGamePresets); console persistence and validation details are unmeasured.
 ## change [sceUserServiceSetNotificationSettings]
 - [sceUserServiceSetNotificationSettings](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetGlsLiveQuality4]
@@ -359,7 +359,7 @@
 ## change [sceUserServiceSetA11yControllerBName]
 - [sceUserServiceSetA11yControllerBName](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetVibrationStrength]
-- [sceUserServiceSetVibrationStrength](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetVibrationStrength](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user vibration-strength int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetHearingAssistAudiogramData]
 - [sceUserServiceSetHearingAssistAudiogramData](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetSaveDataAutoSync]
@@ -381,9 +381,9 @@
 ## change [sceUserServiceSetGazeActivate]
 - [sceUserServiceSetGazeActivate](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetPlatformPrivacyWs1]
-- [sceUserServiceSetPlatformPrivacyWs1](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetPlatformPrivacyWs1](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user platform privacy int32_t setting for logged-in users; console ABI, range validation, and backend persistence are unmeasured.
 ## change [sceUserServiceSetVolumeForSidetone]
-- [sceUserServiceSetVolumeForSidetone](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetVolumeForSidetone](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user sidetone volume int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetSaveDataTutorialFlag]
 - [sceUserServiceSetSaveDataTutorialFlag](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetPbtcPlayTime]
@@ -401,7 +401,7 @@
 ## change [sceUserServiceSetGlsBroadcastUiLayout]
 - [sceUserServiceSetGlsBroadcastUiLayout](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetVibrationEnabled]
-- [sceUserServiceSetVibrationEnabled](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetVibrationEnabled](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user vibration-enabled int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetPbtcAdditionalTime]
 - [sceUserServiceSetPbtcAdditionalTime](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetNpLoginId]
@@ -419,13 +419,13 @@
 ## change [sceUserServiceSetFaceRecognitionRegisterCount]
 - [sceUserServiceSetFaceRecognitionRegisterCount](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetUserName]
-- [sceUserServiceSetUserName](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetUserName](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - copies up to 16 bytes from guest memory via CopyGuestString_nid_no_patch (preserving errno) and updates the in-memory per-user name; rejects empty, overlong, or unreadable strings with INVALID_ARGUMENT; console persistence and validation details are unmeasured.
 ## change [sceUserServiceSetImeInputType]
 - [sceUserServiceSetImeInputType](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetHmd2GazeActivate]
 - [sceUserServiceSetHmd2GazeActivate](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetKeyRepeatStartingTime]
-- [sceUserServiceSetKeyRepeatStartingTime](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetKeyRepeatStartingTime](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user key-repeat starting-time int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetPbtcMondayHoursStart]
 - [sceUserServiceSetPbtcMondayHoursStart](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetVoiceAgentTtsSpeed]
@@ -435,7 +435,7 @@
 ## change [sceUserServiceSetTopMenuTutorialFlag]
 - [sceUserServiceSetTopMenuTutorialFlag](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetPadSpeakerVolume]
-- [sceUserServiceSetPadSpeakerVolume](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetPadSpeakerVolume](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user pad speaker volume int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetGlsTtsPitch]
 - [sceUserServiceSetGlsTtsPitch](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetEventUiFlag]
@@ -459,7 +459,7 @@
 ## change [sceUserServiceSetNpOfflineAccountAdult]
 - [sceUserServiceSetNpOfflineAccountAdult](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetTriggerEffectEnabled]
-- [sceUserServiceSetTriggerEffectEnabled](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
+- [sceUserServiceSetTriggerEffectEnabled](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - stores an in-memory per-user trigger-effect-enabled int32_t setting; console ABI, range validation, and registry persistence are unmeasured.
 ## change [sceUserServiceSetHearingAssistAdjustmentLevelLeft]
 - [sceUserServiceSetHearingAssistAdjustmentLevelLeft](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - unknown signature. Found by `dlsym` in `libSceUserService.sprx` on a PS5 (firmware 11.60, payload process; a title process may differ); nothing was called, so the signature stays unverified.
 ## change [sceUserServiceSetHearingAssistMakeVoicesClearer]

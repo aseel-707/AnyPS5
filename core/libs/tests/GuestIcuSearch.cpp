@@ -1,9 +1,11 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "unicode/utypes.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -63,8 +65,14 @@ void Require(bool condition, std::source_location location = std::source_locatio
 
 template<typename TCall>
 void Throws(TCall call) {
+    const auto beforeNotImpl = NotImplementedCalls_nid_no_patch();
+    errno = EINVAL;
     try { call(); }
-    catch (const std::exception&) { return; }
+    catch (const std::exception&) {
+        Require(errno == EINVAL);
+        Require(NotImplementedCalls_nid_no_patch() == beforeNotImpl);
+        return;
+    }
     Require(false);
 }
 
@@ -171,6 +179,16 @@ void InaccessibleMemory() {
     Throws([&] { u_memmove_nid_postfix(data + 4, data + unitsPerPage - 2, 4); });
     Throws([&] { u_memmove_nid_postfix(data + unitsPerPage, data + 4, 4); });
     Throws([&] { u_memset_nid_postfix(data + unitsPerPage, 0xffff, 4); });
+    Throws([&] { u_memchr_nid_postfix(data + unitsPerPage, u'a', 4); });
+    Throws([&] { u_memchr_nid_postfix(data + unitsPerPage - 2, u'a', 4); });
+    Throws([&] { u_memrchr_nid_postfix(data + unitsPerPage, u'a', 4); });
+    Throws([&] { u_memrchr_nid_postfix(data + unitsPerPage - 2, u'a', 4); });
+    Throws([&] { u_strchr_nid_postfix(data + unitsPerPage, u'a'); });
+    Throws([&] { u_strrchr_nid_postfix(data + unitsPerPage, u'a'); });
+    Throws([&] { u_strcmpCodePointOrder_nid_postfix(data + unitsPerPage, u"a"); });
+    Throws([&] { u_strcmpCodePointOrder_nid_postfix(u"a", data + unitsPerPage); });
+    Throws([&] { u_strncmpCodePointOrder_nid_postfix(data + unitsPerPage, u"a", 4); });
+    Throws([&] { u_strncmpCodePointOrder_nid_postfix(u"a", data + unitsPerPage, 4); });
     Require(std::equal(expected.begin(), expected.begin() + unitsPerPage, data));
     Require(u_memmove_nid_postfix(data + 1, data + unitsPerPage - 4, 4) == data + 1);
     std::copy_n(expected.data() + unitsPerPage - 4, 4, expected.data() + 1);
@@ -267,6 +285,8 @@ void Substrings() {
         const char16_t nul[]{0};
         Require(find(text, -1, nul, 1) == text + 5);
         Require(find(text, 5, nul, 1) == nullptr);
+        Require(find(nul, -1, nul, 1) == nul);
+        Require(find(nul, 0, nul, 1) == nullptr);
         const std::array<char16_t, 5> embedded{'a', 0, 'a', 0, 'b'};
         const char16_t needle[]{'a', 0};
         Require(find(embedded.data(), 5, needle, 2) == embedded.data() + (last ? 2 : 0));
@@ -369,18 +389,31 @@ void Comparisons() {
 
     constexpr std::array<char16_t, 9> units{0, u'a', 0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xffff};
     constexpr std::array<char16_t, 2> before{u'a', 0xd800};
-    std::array<std::array<char16_t, 5>, 729 * 2> texts{};
-    for (std::size_t index = 0; index < texts.size(); ++index)
-        texts[index] = {before[index / 729], units[index % 9], units[index / 9 % 9], units[index / 81 % 9], 0};
-    for (const auto& left : texts) {
-        for (const auto& right : texts) {
-            const char16_t* first = left.data() + 1;
-            const char16_t* second = right.data() + 1;
+    constexpr std::size_t textCount = 729 * 2;
+    constexpr std::size_t page = 0x4000;
+    static_assert(textCount * 5 * sizeof(char16_t) <= page);
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &physical) == 0);
+    void* mapping = nullptr;
+    Require(sceKernelMapDirectMemory(&mapping, page, 3, 0, physical, 0) == 0 && mapping);
+    auto* texts = static_cast<std::array<char16_t, 5>*>(mapping);
+    {
+        const GuestArena::HostWrite access(mapping, page);
+        Require(access.Open());
+        for (std::size_t index = 0; index < textCount; ++index)
+            texts[index] = {before[index / 729], units[index % 9], units[index / 9 % 9], units[index / 81 % 9], 0};
+    }
+    for (std::size_t leftIndex = 0; leftIndex < textCount; ++leftIndex) {
+        const char16_t* first = texts[leftIndex].data() + 1;
+        for (std::size_t rightIndex = 0; rightIndex < textCount; ++rightIndex) {
+            const char16_t* second = texts[rightIndex].data() + 1;
             Require(u_strcmpCodePointOrder_nid_postfix(first, second) == u_strcmpCodePointOrder(first, second));
             for (std::int32_t count = -1; count <= 4; ++count)
                 Require(u_strncmpCodePointOrder_nid_postfix(first, second, count) == u_strncmpCodePointOrder(first, second, count));
         }
     }
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), page) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, page) == 0);
 }
 
 } // namespace

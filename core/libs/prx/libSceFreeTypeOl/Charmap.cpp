@@ -1,6 +1,17 @@
+#include "prx/libc/include/General.hpp"
+
+#if defined(ANYPS5_FREETYPEOL_SYSTEM_DEPS)
+extern "C" {
+#define FREETYPEOL_CMAP_STUB(NID, NAME) \
+    int APS5_VABI NAME##_nid_no_patch() { NotImplemented_nid_no_patch(__func__); } \
+    APS5_EXPORT(NID, NAME##_nid_no_patch);
+FREETYPEOL_CMAP_STUB("wLqQQWyOdpc", sceFreeTypeOlCMapNew)
+FREETYPEOL_CMAP_STUB("h0n4Fb9j2R8", sceFreeTypeOlCMapDone)
+#undef FREETYPEOL_CMAP_STUB
+}
+#else
 #include "prx/libSceFreeTypeOl/libSceFreeTypeOl.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
-#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 
@@ -13,14 +24,11 @@
 #include <memory>
 #include <utility>
 
-#ifndef ANYPS5_FREETYPEOL_SYSTEM_DEPS
 #include <freetype/internal/ftobjs.h>
 #include "src/sfnt/ttcmap.h"
-#endif
 
 using namespace FreeType;
 
-#ifndef ANYPS5_FREETYPEOL_SYSTEM_DEPS
 namespace FreeType {
 
 struct CharmapRemoval {
@@ -83,7 +91,7 @@ GuestFace* Owner(const GuestCharMapRec& info) {
     GuestFace* owner = nullptr;
     const auto* internalField = face ? reinterpret_cast<const unsigned char*>(face) + offsetof(GuestFaceRec, internal) : nullptr;
     if (!face || !CopyIn(&owner, internalField, sizeof(owner)) || !owner || &owner->rec != face)
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     return owner;
 }
 
@@ -152,20 +160,20 @@ void Destroy(FT_CMap native) {
 
 FT_UInt CharIndex(FT_CMap native, FT_UInt32 code) {
     const auto* bridge = reinterpret_cast<const Bridge*>(native);
-    if (!bridge->guest->clazz->index) NotImplemented_nid_no_patch(__func__);
+    if (!bridge->guest->clazz->index) GuestFault_nid_no_patch(__func__);
     return bridge->guest->clazz->index(bridge->guest, code);
 }
 
 FT_UInt CharNext(FT_CMap native, FT_UInt32* code) {
     const auto* bridge = reinterpret_cast<const Bridge*>(native);
-    if (!bridge->guest->clazz->next) NotImplemented_nid_no_patch(__func__);
+    if (!bridge->guest->clazz->next) GuestFault_nid_no_patch(__func__);
     return bridge->guest->clazz->next(bridge->guest, code);
 }
 
 FT_CMap NativeMap(const GuestCMap* guest) {
     auto* owner = Owner(guest->charmap);
     const auto found = std::find(owner->charmapPointers.begin(), owner->charmapPointers.end(), &guest->charmap);
-    if (found == owner->charmapPointers.end()) NotImplemented_nid_no_patch(__func__);
+    if (found == owner->charmapPointers.end()) GuestFault_nid_no_patch(__func__);
     return reinterpret_cast<FT_CMap>(owner->host->charmaps[found - owner->charmapPointers.begin()]);
 }
 
@@ -188,7 +196,7 @@ FT_UInt VariantIndex(FT_CMap native, FT_CMap unicode, FT_UInt32 code, FT_UInt32 
     const auto& owner = *bridge.owner;
     const auto maps = owner.host->charmaps;
     const auto found = std::find(maps, maps + owner.host->num_charmaps, &unicode->charmap);
-    if (found == maps + owner.host->num_charmaps) NotImplemented_nid_no_patch(__func__);
+    if (found == maps + owner.host->num_charmaps) GuestFault_nid_no_patch(__func__);
     return method(bridge.guest, reinterpret_cast<GuestCMap*>(owner.charmapPointers[found - maps]), code, selector);
 }
 
@@ -261,13 +269,13 @@ FT_Error GetInfo(FT_CharMap native, TT_CMapInfo* info) {
     const auto& bridge = *reinterpret_cast<Bridge*>(native);
     const auto* guestClass = reinterpret_cast<const GuestSfntCMapClass*>(bridge.guest->clazz);
     decltype(guestClass->info) method = nullptr;
-    if (!CopyIn(&method, &guestClass->info, sizeof(method))) NotImplemented_nid_no_patch(__func__);
+    if (!CopyIn(&method, &guestClass->info, sizeof(method))) GuestFault_nid_no_patch(__func__);
     if (!method) return FT_Err_Invalid_CharMap_Format;
     GuestCMapInfo guestInfo{};
     const auto error = method(&bridge.guest->charmap, &guestInfo);
     if (!error) {
         if (!std::in_range<FT_ULong>(guestInfo.language) || !std::in_range<FT_Long>(guestInfo.format))
-            NotImplemented_nid_no_patch(__func__);
+            return FT_Err_Invalid_CharMap_Format;
         *info = {static_cast<FT_ULong>(guestInfo.language), static_cast<FT_Long>(guestInfo.format)};
     }
     return error;
@@ -278,21 +286,17 @@ constexpr FT_CMap_ClassRec Methods{sizeof(Bridge), Initialize, Destroy, CharInde
 const TT_CMap_ClassRec CMapClass{Methods, 0, nullptr, GetInfo};
 
 }
-#endif
 
 extern "C" {
 
 int APS5_VABI sceFreeTypeOlCMapNew_nid_no_patch(const GuestCMapClass* clazz, void* initData, const GuestCharMapRec* charmap, GuestCMap** output) {
-#ifdef ANYPS5_FREETYPEOL_SYSTEM_DEPS
-    NotImplemented_nid_no_patch(__func__);
-#else
     if (!clazz || !charmap) return FT_Err_Invalid_Argument;
     GuestCharMapRec info{};
     GuestCMapClass methods{};
-    if (!CopyIn(&info, charmap, sizeof(info))) NotImplemented_nid_no_patch(__func__);
+    if (!CopyIn(&info, charmap, sizeof(info))) GuestFault_nid_no_patch(__func__);
     if (!info.face) return FT_Err_Invalid_Argument;
     auto* owner = Owner(info);
-    if (!CopyIn(&methods, clazz, sizeof(methods)) || methods.size < sizeof(GuestCMap)) NotImplemented_nid_no_patch(__func__);
+    if (!CopyIn(&methods, clazz, sizeof(methods)) || methods.size < sizeof(GuestCMap)) GuestFault_nid_no_patch(__func__);
     if (!owner->nativeCharmapClass) {
         owner->nativeCharmapClass = &NativeClass;
         FreeTypeSyncCharmaps_nid_no_patch(*owner);
@@ -302,9 +306,9 @@ int APS5_VABI sceFreeTypeOlCMapNew_nid_no_patch(const GuestCMapClass* clazz, voi
         const GuestArena::HostWrite writeAccess(output, sizeof(*output));
         const bool writable = writeAccess.Open() && GuestWritable_nid_no_patch(output, sizeof(*output));
         errno = saved;
-        if (!writable) NotImplemented_nid_no_patch(__func__);
+        if (!writable) GuestFault_nid_no_patch(__func__);
     }
-    if (methods.size > std::numeric_limits<FT_Long>::max()) NotImplemented_nid_no_patch(__func__);
+    if (methods.size > std::numeric_limits<FT_Long>::max()) return FT_Err_Out_Of_Memory;
     owner->rec.memory = GuestMemory(*owner, owner->host->memory);
     FT_CharMapRec nativeInfo{owner->host, static_cast<FT_Encoding>(info.encoding), info.platform_id, info.encoding_id};
     Initialization init{*owner, info, clazz, static_cast<FT_Long>(methods.size), initData, nullptr, {}};
@@ -312,7 +316,7 @@ int APS5_VABI sceFreeTypeOlCMapNew_nid_no_patch(const GuestCMapClass* clazz, voi
     const auto error = FT_CMap_New(&CMapClass.clazz, &init, &nativeInfo, &created);
     if (error) {
         GuestCMap* cleared = nullptr;
-        if (output && !CopyOut(output, &cleared, sizeof(cleared))) NotImplemented_nid_no_patch(__func__);
+        if (output && !CopyOut(output, &cleared, sizeof(cleared))) GuestFault_nid_no_patch(__func__);
         if (init.exception) std::rethrow_exception(init.exception);
         return error;
     }
@@ -323,20 +327,16 @@ int APS5_VABI sceFreeTypeOlCMapNew_nid_no_patch(const GuestCMapClass* clazz, voi
         CharmapRemoval removal(*owner, created);
         FT_CMap_Done(created);
         FreeTypeSyncCharmaps_nid_no_patch(*owner);
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     }
     return FT_Err_Ok;
-#endif
 }
 APS5_EXPORT("wLqQQWyOdpc", sceFreeTypeOlCMapNew_nid_no_patch);
 
 void APS5_VABI sceFreeTypeOlCMapDone_nid_no_patch(GuestCMap* cmap) {
-#ifdef ANYPS5_FREETYPEOL_SYSTEM_DEPS
-    NotImplemented_nid_no_patch(__func__);
-#else
     if (!cmap) return;
     GuestCharMapRec info{};
-    if (!CopyIn(&info, cmap, sizeof(info))) NotImplemented_nid_no_patch(__func__);
+    if (!CopyIn(&info, cmap, sizeof(info))) GuestFault_nid_no_patch(__func__);
     auto* owner = Owner(info);
     const auto* charmapAddress = reinterpret_cast<const GuestCharMapRec*>(
         reinterpret_cast<const unsigned char*>(cmap) + offsetof(GuestCMap, charmap));
@@ -353,8 +353,9 @@ void APS5_VABI sceFreeTypeOlCMapDone_nid_no_patch(GuestCMap* cmap) {
         owner->charmaps.erase(builtin);
     FreeTypeSyncCharmaps_nid_no_patch(*owner);
     if (removal.exception) std::rethrow_exception(removal.exception);
-#endif
 }
 APS5_EXPORT("h0n4Fb9j2R8", sceFreeTypeOlCMapDone_nid_no_patch);
 
 }
+
+#endif
