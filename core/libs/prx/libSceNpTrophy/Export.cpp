@@ -122,6 +122,7 @@ struct Context {
     int groups = 0;
     std::filesystem::path state;
     TrophyFlagArray unlockedFlags{};
+    TrophyFlagArray persistedFlags{};
     std::uint32_t unlockedCount = 0;
 };
 
@@ -209,45 +210,65 @@ std::string DecodeXmlEntities(std::string_view text) {
                 continue;
             }
             if (tail.starts_with("&#")) {
-                const auto semi = text.find(';', i + 2);
-                if (semi != std::string_view::npos) {
-                    const bool hex = (i + 2 < semi) && (text[i + 2] == 'x' || text[i + 2] == 'X');
-                    const std::size_t digitsStart = i + (hex ? 3 : 2);
-                    if (digitsStart < semi) {
-                        std::uint32_t codePoint = 0;
-                        bool valid = true;
-                        for (std::size_t j = digitsStart; j < semi; ++j) {
-                            const char ch = text[j];
-                            std::uint32_t digit = 0;
-                            if (ch >= '0' && ch <= '9') {
-                                digit = static_cast<std::uint32_t>(ch - '0');
-                            } else if (hex && ch >= 'a' && ch <= 'f') {
-                                digit = static_cast<std::uint32_t>(10 + (ch - 'a'));
-                            } else if (hex && ch >= 'A' && ch <= 'F') {
-                                digit = static_cast<std::uint32_t>(10 + (ch - 'A'));
-                            } else {
-                                valid = false;
-                                break;
-                            }
-                            const std::uint32_t base = hex ? 16u : 10u;
-                            if (codePoint > (0x10FFFFu - digit) / base) {
-                                valid = false;
-                                break;
-                            }
-                            codePoint = codePoint * base + digit;
-                        }
-                        if (valid && IsValidXmlChar(codePoint)) {
-                            AppendUtf8(decoded, codePoint);
-                            i = semi;
-                            continue;
-                        }
+                std::size_t j = i + 2;
+                const bool hex = j < text.size() && (text[j] == 'x' || text[j] == 'X');
+                if (hex) ++j;
+                const std::size_t digitsStart = j;
+                std::uint32_t codePoint = 0;
+                bool valid = true;
+                const std::uint32_t base = hex ? 16u : 10u;
+                while (j < text.size() && text[j] != ';') {
+                    const char ch = text[j];
+                    std::uint32_t digit = 0;
+                    if (ch >= '0' && ch <= '9') {
+                        digit = static_cast<std::uint32_t>(ch - '0');
+                    } else if (hex && ch >= 'a' && ch <= 'f') {
+                        digit = static_cast<std::uint32_t>(10 + (ch - 'a'));
+                    } else if (hex && ch >= 'A' && ch <= 'F') {
+                        digit = static_cast<std::uint32_t>(10 + (ch - 'A'));
+                    } else {
+                        valid = false;
+                        break;
                     }
+                    if (codePoint > (0x10FFFFu - digit) / base) {
+                        valid = false;
+                        break;
+                    }
+                    codePoint = codePoint * base + digit;
+                    ++j;
+                }
+                if (valid && j < text.size() && text[j] == ';' && j > digitsStart && IsValidXmlChar(codePoint)) {
+                    AppendUtf8(decoded, codePoint);
+                    i = j;
+                    continue;
                 }
             }
         }
         decoded.push_back(text[i]);
     }
     return decoded;
+}
+
+std::string DecodeXmlTextContent(std::string_view content) {
+    std::string out;
+    out.reserve(content.size());
+    std::size_t pos = 0;
+    while (pos < content.size()) {
+        const auto cdataStart = content.find("<![CDATA[", pos);
+        if (cdataStart == std::string_view::npos) {
+            out.append(DecodeXmlEntities(content.substr(pos)));
+            break;
+        }
+        out.append(DecodeXmlEntities(content.substr(pos, cdataStart - pos)));
+        const auto cdataEnd = content.find("]]>", cdataStart + 9);
+        if (cdataEnd == std::string_view::npos) {
+            out.append(DecodeXmlEntities(content.substr(cdataStart)));
+            break;
+        }
+        out.append(content.substr(cdataStart + 9, cdataEnd - (cdataStart + 9)));
+        pos = cdataEnd + 3;
+    }
+    return out;
 }
 
 bool IsXmlWhitespace(char ch) {
@@ -260,9 +281,17 @@ bool StripXmlComments(std::string_view xml, std::string& out) {
     std::size_t pos = 0;
     while (pos < xml.size()) {
         const auto commentStart = xml.find("<!--", pos);
-        if (commentStart == std::string_view::npos) {
+        const auto cdataStart = xml.find("<![CDATA[", pos);
+        if (commentStart == std::string_view::npos && cdataStart == std::string_view::npos) {
             out.append(xml.substr(pos));
             return true;
+        }
+        if (cdataStart != std::string_view::npos && (commentStart == std::string_view::npos || cdataStart < commentStart)) {
+            const auto cdataEnd = xml.find("]]>", cdataStart + 9);
+            if (cdataEnd == std::string_view::npos) return false;
+            out.append(xml.substr(pos, cdataEnd + 3 - pos));
+            pos = cdataEnd + 3;
+            continue;
         }
         out.append(xml.substr(pos, commentStart - pos));
         const auto commentEnd = xml.find("-->", commentStart + 4);
@@ -272,7 +301,68 @@ bool StripXmlComments(std::string_view xml, std::string& out) {
     return true;
 }
 
-std::optional<std::string_view> ExtractAttribute(std::string_view tag, std::string_view attr) {
+std::size_t FindOpenTag(std::string_view xml, std::string_view tagName, std::size_t from) {
+    const std::string prefix = "<" + std::string(tagName);
+    std::size_t pos = from;
+    while (pos < xml.size()) {
+        const auto found = xml.find(prefix, pos);
+        const auto cdataStart = xml.find("<![CDATA[", pos);
+        if (cdataStart != std::string_view::npos && (found == std::string_view::npos || cdataStart < found)) {
+            const auto cdataEnd = xml.find("]]>", cdataStart + 9);
+            if (cdataEnd == std::string_view::npos) return std::string_view::npos;
+            pos = cdataEnd + 3;
+            continue;
+        }
+        if (found == std::string_view::npos) return std::string_view::npos;
+        const std::size_t after = found + prefix.size();
+        if (after < xml.size() && (xml[after] == '>' || IsXmlWhitespace(xml[after]))) return found;
+        pos = after;
+    }
+    return std::string_view::npos;
+}
+
+std::size_t FindTagEnd(std::string_view xml, std::size_t start) {
+    char quote = '\0';
+    for (std::size_t i = start; i < xml.size(); ++i) {
+        const char ch = xml[i];
+        if (quote != '\0') {
+            if (ch == quote) quote = '\0';
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            quote = ch;
+        } else if (ch == '>') {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+std::size_t FindClosingTag(std::string_view xml, std::string_view tagName, std::size_t from, std::size_t& closeEnd) {
+    const std::string prefix = "</" + std::string(tagName);
+    std::size_t pos = from;
+    while (pos < xml.size()) {
+        const auto found = xml.find(prefix, pos);
+        const auto cdataStart = xml.find("<![CDATA[", pos);
+        if (cdataStart != std::string_view::npos && (found == std::string_view::npos || cdataStart < found)) {
+            const auto cdataEnd = xml.find("]]>", cdataStart + 9);
+            if (cdataEnd == std::string_view::npos) return std::string_view::npos;
+            pos = cdataEnd + 3;
+            continue;
+        }
+        if (found == std::string_view::npos) return std::string_view::npos;
+        std::size_t after = found + prefix.size();
+        while (after < xml.size() && IsXmlWhitespace(xml[after])) ++after;
+        if (after < xml.size() && xml[after] == '>') {
+            closeEnd = after + 1;
+            return found;
+        }
+        pos = found + prefix.size();
+    }
+    return std::string_view::npos;
+}
+
+std::optional<std::string> ExtractAttribute(std::string_view tag, std::string_view attr) {
     std::size_t pos = 0;
     if (pos < tag.size() && tag[pos] == '<') ++pos;
     while (pos < tag.size() && !IsXmlWhitespace(tag[pos]) && tag[pos] != '>' && tag[pos] != '/') ++pos;
@@ -292,7 +382,7 @@ std::optional<std::string_view> ExtractAttribute(std::string_view tag, std::stri
         const auto endQuote = tag.find(quote, valueStart);
         if (endQuote == std::string_view::npos) break;
         const std::string_view value = tag.substr(valueStart, endQuote - valueStart);
-        if (name == attr) return value;
+        if (name == attr) return DecodeXmlEntities(value);
         pos = endQuote + 1;
     }
     return std::nullopt;
@@ -319,26 +409,15 @@ std::optional<int> ParseDecimalInt(std::string_view text) {
 }
 
 std::string ExtractChildText(std::string_view body, std::string_view childTag) {
-    const std::string openPrefix = "<" + std::string(childTag);
-    const std::string close = "</" + std::string(childTag) + ">";
-    std::size_t pos = 0;
-    while (pos < body.size()) {
-        const auto start = body.find(openPrefix, pos);
-        if (start == std::string_view::npos) return {};
-        const std::size_t afterName = start + openPrefix.size();
-        if (afterName >= body.size()) return {};
-        if (body[afterName] != '>' && !IsXmlWhitespace(body[afterName])) {
-            pos = afterName;
-            continue;
-        }
-        const auto tagEnd = body.find('>', afterName);
-        if (tagEnd == std::string_view::npos) return {};
-        const auto contentStart = tagEnd + 1;
-        const auto end = body.find(close, contentStart);
-        if (end == std::string_view::npos) return {};
-        return DecodeXmlEntities(body.substr(contentStart, end - contentStart));
-    }
-    return {};
+    const auto start = FindOpenTag(body, childTag, 0);
+    if (start == std::string_view::npos) return {};
+    const auto tagEnd = FindTagEnd(body, start + 1 + childTag.size());
+    if (tagEnd == std::string_view::npos) return {};
+    const auto contentStart = tagEnd + 1;
+    std::size_t closeEnd = 0;
+    const auto end = FindClosingTag(body, childTag, contentStart, closeEnd);
+    if (end == std::string_view::npos) return {};
+    return DecodeXmlTextContent(body.substr(contentStart, end - contentStart));
 }
 
 int ParseGrade(std::string_view value) {
@@ -354,22 +433,12 @@ bool ParseTrophyConfXml(std::string_view rawXml, PackageIndex& index) {
     if (!StripXmlComments(rawXml, cleaned)) return false;
     const std::string_view xml = cleaned;
 
-    std::size_t rootOpen = std::string_view::npos;
-    std::size_t searchPos = 0;
-    while (searchPos < xml.size()) {
-        const auto found = xml.find("<trophyconf", searchPos);
-        if (found == std::string_view::npos) return false;
-        const std::size_t after = found + 11;
-        if (after < xml.size() && (xml[after] == '>' || IsXmlWhitespace(xml[after]))) {
-            rootOpen = found;
-            break;
-        }
-        searchPos = after;
-    }
+    const auto rootOpen = FindOpenTag(xml, "trophyconf", 0);
     if (rootOpen == std::string_view::npos) return false;
-    const auto rootTagEnd = xml.find('>', rootOpen + 11);
+    const auto rootTagEnd = FindTagEnd(xml, rootOpen + 11);
     if (rootTagEnd == std::string_view::npos) return false;
-    const auto rootClose = xml.find("</trophyconf>", rootTagEnd + 1);
+    std::size_t rootCloseEnd = 0;
+    const auto rootClose = FindClosingTag(xml, "trophyconf", rootTagEnd + 1, rootCloseEnd);
     if (rootClose == std::string_view::npos) return false;
 
     const std::string_view rootBody = xml.substr(rootTagEnd + 1, rootClose - rootTagEnd - 1);
@@ -383,49 +452,41 @@ bool ParseTrophyConfXml(std::string_view rawXml, PackageIndex& index) {
     int maxGroup = 0;
     std::size_t pos = 0;
     while (pos < rootBody.size()) {
-        const auto open = rootBody.find("<group", pos);
+        const auto open = FindOpenTag(rootBody, "group", pos);
         if (open == std::string_view::npos) break;
-        const std::size_t after = open + 6;
-        if (after < rootBody.size() && !IsXmlWhitespace(rootBody[after]) && rootBody[after] != '>') {
-            pos = after;
-            continue;
-        }
-        const auto tagEnd = rootBody.find('>', open);
+        const auto tagEnd = FindTagEnd(rootBody, open + 6);
         if (tagEnd == std::string_view::npos) return false;
-        const auto close = rootBody.find("</group>", tagEnd + 1);
+        std::size_t closeEnd = 0;
+        const auto close = FindClosingTag(rootBody, "group", tagEnd + 1, closeEnd);
         if (close == std::string_view::npos) return false;
         const std::string_view tagHeader = rootBody.substr(open, tagEnd - open + 1);
         const std::string_view body = rootBody.substr(tagEnd + 1, close - tagEnd - 1);
-        if (const auto idAttr = ExtractAttribute(tagHeader, "id")) {
-            if (const auto parsedId = ParseDecimalInt(*idAttr)) {
-                GroupConfig group;
-                group.present = true;
-                group.title = ExtractChildText(body, "name");
-                group.description = ExtractChildText(body, "detail");
-                if (*parsedId == 0) {
-                    baseGroup = std::move(group);
-                } else if (*parsedId > 0 && *parsedId <= NP_TROPHY_NUM_MAX) {
-                    groupConfigs[*parsedId - 1] = std::move(group);
-                    maxGroup = std::max(maxGroup, *parsedId);
-                }
-            }
+        const auto idAttr = ExtractAttribute(tagHeader, "id");
+        if (!idAttr) return false;
+        const auto parsedId = ParseDecimalInt(*idAttr);
+        if (!parsedId || *parsedId < 0 || *parsedId > NP_TROPHY_NUM_MAX) return false;
+        GroupConfig group;
+        group.present = true;
+        group.title = ExtractChildText(body, "name");
+        group.description = ExtractChildText(body, "detail");
+        if (*parsedId == 0) {
+            baseGroup = std::move(group);
+        } else {
+            groupConfigs[*parsedId - 1] = std::move(group);
+            maxGroup = std::max(maxGroup, *parsedId);
         }
-        pos = close + 8;
+        pos = closeEnd;
     }
 
     int maxTrophy = 0;
     pos = 0;
     while (pos < rootBody.size()) {
-        const auto open = rootBody.find("<trophy", pos);
+        const auto open = FindOpenTag(rootBody, "trophy", pos);
         if (open == std::string_view::npos) break;
-        const std::size_t after = open + 7;
-        if (after < rootBody.size() && !IsXmlWhitespace(rootBody[after]) && rootBody[after] != '>') {
-            pos = after;
-            continue;
-        }
-        const auto tagEnd = rootBody.find('>', open);
+        const auto tagEnd = FindTagEnd(rootBody, open + 7);
         if (tagEnd == std::string_view::npos) return false;
-        const auto close = rootBody.find("</trophy>", tagEnd + 1);
+        std::size_t closeEnd = 0;
+        const auto close = FindClosingTag(rootBody, "trophy", tagEnd + 1, closeEnd);
         if (close == std::string_view::npos) return false;
         const std::string_view tagHeader = rootBody.substr(open, tagEnd - open + 1);
         const std::string_view body = rootBody.substr(tagEnd + 1, close - tagEnd - 1);
@@ -433,28 +494,29 @@ bool ParseTrophyConfXml(std::string_view rawXml, PackageIndex& index) {
         if (!idAttr) return false;
         const auto parsedId = ParseDecimalInt(*idAttr);
         if (!parsedId || *parsedId < 0 || *parsedId >= NP_TROPHY_NUM_MAX) return false;
+        if (trophyConfigs[*parsedId].present) return false;
         TrophyConfig trophy;
         trophy.present = true;
         if (const auto ttype = ExtractAttribute(tagHeader, "ttype")) trophy.grade = ParseGrade(*ttype);
         if (const auto hidden = ExtractAttribute(tagHeader, "hidden")) trophy.hidden = (*hidden == "yes");
         if (const auto gid = ExtractAttribute(tagHeader, "gid")) {
-            if (const auto parsedGid = ParseDecimalInt(*gid)) {
-                if (*parsedGid > 0 && *parsedGid <= NP_TROPHY_NUM_MAX) {
-                    trophy.groupId = *parsedGid - 1;
-                    maxGroup = std::max(maxGroup, *parsedGid);
-                }
+            const auto parsedGid = ParseDecimalInt(*gid);
+            if (!parsedGid || *parsedGid < 0 || *parsedGid > NP_TROPHY_NUM_MAX) return false;
+            if (*parsedGid > 0) {
+                trophy.groupId = *parsedGid - 1;
+                maxGroup = std::max(maxGroup, *parsedGid);
             }
         }
         if (const auto pid = ExtractAttribute(tagHeader, "pid")) {
-            if (const auto parsedPid = ParseDecimalInt(*pid)) {
-                if (*parsedPid >= 0 && *parsedPid < NP_TROPHY_NUM_MAX) trophy.platinumId = *parsedPid;
-            }
+            const auto parsedPid = ParseDecimalInt(*pid);
+            if (!parsedPid || (*parsedPid != -1 && (*parsedPid < 0 || *parsedPid >= NP_TROPHY_NUM_MAX))) return false;
+            if (*parsedPid >= 0) trophy.platinumId = *parsedPid;
         }
         trophy.name = ExtractChildText(body, "name");
         trophy.description = ExtractChildText(body, "detail");
         trophyConfigs[*parsedId] = std::move(trophy);
         maxTrophy = std::max(maxTrophy, *parsedId + 1);
-        pos = close + 9;
+        pos = closeEnd;
     }
 
     if (maxTrophy == 0) return false;
@@ -567,13 +629,13 @@ void SaveState(const Context& context, const TrophyFlagArray& flags) {
 
 void LoadState(Context& context) {
     context.unlockedFlags = {};
+    context.persistedFlags = {};
     context.unlockedCount = 0;
     std::error_code error;
     const bool exists = std::filesystem::exists(context.state, error);
     if (error) throw std::filesystem::filesystem_error("sceNpTrophy: cannot check the unlock state", context.state, error);
     if (!exists) return;
     if (!std::filesystem::is_regular_file(context.state, error)) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
-    TrophyFlagArray persistedFlags{};
     {
         std::ifstream file(context.state);
         if (!file) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
@@ -584,7 +646,7 @@ void LoadState(Context& context) {
             int id = 0;
             if (!(file >> id)) throw std::runtime_error("sceNpTrophy: malformed unlock state " + context.state.string());
             if (id >= 0 && id < static_cast<int>(sizeof(TrophyFlagArray::bits) * 8)) {
-                persistedFlags.bits[id >> 5] |= 1u << (id & 31);
+                context.persistedFlags.bits[id >> 5] |= 1u << (id & 31);
             }
             if (IsValidTrophyId(context, id) && !IsUnlocked(context.unlockedFlags, id)) {
                 context.unlockedFlags.bits[id >> 5] |= 1u << (id & 31);
@@ -597,12 +659,12 @@ void LoadState(Context& context) {
         for (int id = 0; id < context.trophies; ++id) {
             if (IsPlatinumEarned(context, context.unlockedFlags, id)) {
                 context.unlockedFlags.bits[id >> 5] |= 1u << (id & 31);
-                persistedFlags.bits[id >> 5] |= 1u << (id & 31);
+                context.persistedFlags.bits[id >> 5] |= 1u << (id & 31);
                 ++context.unlockedCount;
                 repaired = true;
             }
         }
-        if (repaired) SaveState(context, persistedFlags);
+        if (repaired) SaveState(context, context.persistedFlags);
     }
 }
 
@@ -834,17 +896,21 @@ int APS5_VABI sceNpTrophyUnlockTrophy(int contextId, int handle, int trophyId, i
     if (!IsValidTrophyId(*context, trophyId)) return NP_TROPHY_ERROR_INVALID_TROPHY_ID;
     if (IsUnlocked(context->unlockedFlags, trophyId)) return NP_TROPHY_ERROR_TROPHY_ALREADY_UNLOCKED;
     TrophyFlagArray updated = context->unlockedFlags;
+    TrophyFlagArray updatedPersisted = context->persistedFlags;
     updated.bits[trophyId >> 5] |= 1u << (trophyId & 31);
+    updatedPersisted.bits[trophyId >> 5] |= 1u << (trophyId & 31);
     const int platinum = FindEarnedPlatinum(*context, updated, trophyId);
     if (platinum != NP_TROPHY_INVALID_ID) {
         updated.bits[platinum >> 5] |= 1u << (platinum & 31);
+        updatedPersisted.bits[platinum >> 5] |= 1u << (platinum & 31);
     }
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(platinumId, &platinum, sizeof(platinum));
     errno = savedErrno;
     if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
-    SaveState(*context, updated);
+    SaveState(*context, updatedPersisted);
     context->unlockedFlags = updated;
+    context->persistedFlags = updatedPersisted;
     context->unlockedCount += platinum != NP_TROPHY_INVALID_ID ? 2u : 1u;
     return 0;
 }

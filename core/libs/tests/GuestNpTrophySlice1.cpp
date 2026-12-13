@@ -121,7 +121,7 @@ void TestTrophyConfSfm(int handle, int context) {
     Require(gameDetails.numTrophies == 4, "four trophies reported");
     Require(gameDetails.numPlatinum == 1 && gameDetails.numGold == 1 && gameDetails.numSilver == 1 && gameDetails.numBronze == 1, "per-grade game counts");
     Require(std::strcmp(gameDetails.title, "Test & Demo & &#x26;") == 0, "decoded game title with numeric entities and comment ignored");
-    Require(std::strcmp(gameDetails.description, "Desc <1> \"ok\" \xe3\x81\x82") == 0, "decoded game description with hex utf8 entity");
+    Require(std::strcmp(gameDetails.description, "Desc <1> \"ok\" \xe3\x81\x82 A &amp; B") == 0, "decoded game description with hex utf8 entity and literal CDATA");
     Require(gameData.unlockedTrophies == 0 && gameData.progressPercentage == 0, "initial game progress");
 
     GroupDetails baseDetails{};
@@ -257,6 +257,45 @@ void TestMalformedAndGappedSfmRejected(int handle) {
     Require(sceNpTrophyUnlockTrophy(gappedContext, handle, 0, &platinum) == InvalidTrophyId, "gap slot 0 is not unlockable");
     Require(sceNpTrophyUnlockTrophy(gappedContext, handle, 1, &platinum) == InvalidTrophyId, "rejected gapped slot 1 is not unlockable");
     Require(sceNpTrophyDestroyContext(gappedContext) == 0, "destroy gapped SFM context");
+
+    WritePackage("app0/sce_sys/trophy/trophy10.trp", {
+        {"TROPCONF.SFM",
+         "<trophyconf>"
+         "<trophy id=\"000\" ttype=\"P\" pid=\"-1\"><name>Master</name></trophy>"
+         "<trophy id=\"001\" ttype=\"B\" pid=\"0\"><name>First</name></trophy>"
+         "<trophy id=\"001\" ttype=\"B\" pid=\"-1\"><name>Duplicate</name></trophy>"
+         "</trophyconf>"},
+        {"ICON0.PNG", "icon"},
+        {"TROP000.PNG", "t0"},
+        {"TROP001.PNG", "t1"},
+    });
+    int dupContext = 0;
+    Require(sceNpTrophyCreateContext(&dupContext, 1, 10, 0) == 0, "create duplicate id SFM context");
+    Require(sceNpTrophyRegisterContext(dupContext, handle, 0) == 0, "register duplicate id SFM context");
+    details = {};
+    details.size = sizeof(details);
+    Require(sceNpTrophyGetGameInfo(dupContext, handle, &details, nullptr) == 0, "get game info on duplicate id SFM");
+    Require(details.numPlatinum == 0 && details.numTrophies == 2, "duplicate trophy id SFM falls back to icons without setting hasConf");
+    Require(sceNpTrophyDestroyContext(dupContext) == 0, "destroy duplicate id SFM context");
+
+    WritePackage("app0/sce_sys/trophy/trophy11.trp", {
+        {"TROPCONF.SFM",
+         "<trophyconf>"
+         "<trophy id=\"000\" ttype=\"P\" pid=\"-1\"><name>Master</name></trophy>"
+         "<trophy id=\"001\" ttype=\"B\" pid=\"bad\"><name>BrokenLink</name></trophy>"
+         "</trophyconf>"},
+        {"ICON0.PNG", "icon"},
+        {"TROP000.PNG", "t0"},
+        {"TROP001.PNG", "t1"},
+    });
+    int badPidContext = 0;
+    Require(sceNpTrophyCreateContext(&badPidContext, 1, 11, 0) == 0, "create malformed pid SFM context");
+    Require(sceNpTrophyRegisterContext(badPidContext, handle, 0) == 0, "register malformed pid SFM context");
+    details = {};
+    details.size = sizeof(details);
+    Require(sceNpTrophyGetGameInfo(badPidContext, handle, &details, nullptr) == 0, "get game info on malformed pid SFM");
+    Require(details.numPlatinum == 0 && details.numTrophies == 2, "malformed pid SFM falls back to icons without setting hasConf");
+    Require(sceNpTrophyDestroyContext(badPidContext) == 0, "destroy malformed pid SFM context");
 }
 
 void TestNonPlatinumTargetNotAwardedAndSaveReconciliation(int handle) {
@@ -337,6 +376,27 @@ void TestNonPlatinumTargetNotAwardedAndSaveReconciliation(int handle) {
         Require(sawZero && sawThree, "repaired platinum and legacy unlock ID 3 preserved on disk");
     }
     Require(sceNpTrophyDestroyContext(subsetContext) == 0, "destroy subset reconcile context");
+
+    {
+        std::ofstream legacyUnlock("_trophy/trophy09.3", std::ios::binary | std::ios::trunc);
+        legacyUnlock << "3\n";
+    }
+    int subsetUnlockContext = 0;
+    Require(sceNpTrophyCreateContext(&subsetUnlockContext, 3, 9, 0) == 0, "create subset unlock context");
+    Require(sceNpTrophyRegisterContext(subsetUnlockContext, handle, 0) == 0, "register subset unlock context");
+    Require(sceNpTrophyUnlockTrophy(subsetUnlockContext, handle, 1, &platinum) == 0 && platinum == -1, "unlock trophy 1 on subset context");
+    {
+        std::ifstream persisted("_trophy/trophy09.3");
+        bool sawOne = false;
+        bool sawThree = false;
+        int id = -1;
+        while (persisted >> id) {
+            if (id == 1) sawOne = true;
+            if (id == 3) sawThree = true;
+        }
+        Require(sawOne && sawThree, "subsequent unlock preserves legacy unlock ID 3 on disk");
+    }
+    Require(sceNpTrophyDestroyContext(subsetUnlockContext) == 0, "destroy subset unlock context");
 }
 
 }
@@ -352,15 +412,15 @@ int main() {
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         "<trophyconf version=\"1.1\">"
         "<!-- <title-name>Old title</title-name> -->"
-        "<title-name>Test &#x26; Demo &#38; &amp;#x26;</title-name>"
-        "<title-detail>Desc &lt;1&gt; &quot;ok&quot; &#x3042;</title-detail>"
-        "<group id = \"000\"><name>Base Game</name><detail>Main Story</detail></group>"
-        "<group id = \"001\"><name>DLC Pack 1</name><detail>Extra Quests</detail></group>"
-        "<trophy id=\"000\" hidden=\"no\" ttype=\"P\" pid=\"-1\"><name>Master</name><detail>Earn all base trophies</detail></trophy>"
-        "<trophy id=\"001\" hidden=\"yes\" ttype=\"B\" pid=\"0\"><name>First Step</name><detail>Start game</detail></trophy>"
-        "<trophy id=\"002\" hidden=\"no\" ttype=\"G\" pid=\"0\"><name>Boss</name><detail>Beat boss</detail></trophy>"
-        "<trophy id=\"003\" hidden=\"no\" ttype=\"S\" gid = \"001\" pid=\"-1\"><name>DLC Hero</name><detail>Clear DLC</detail></trophy>"
-        "</trophyconf>";
+        "<title-name>Test &#x26; Demo &#38; &amp;#x26;</title-name >"
+        "<title-detail>Desc &lt;1&gt; &quot;ok&quot; &#x3042; <![CDATA[A &amp; B]]></title-detail >"
+        "<group id = \"000\"><name>Base Game</name><detail>Main Story</detail></group >"
+        "<group id = \"&#49;\"><name>DLC Pack 1</name><detail>Extra Quests</detail></group >"
+        "<trophy id=\"000\" hidden=\"no\" ttype=\"P\" pid=\"-1\"><name>Master</name><detail>Earn all base trophies</detail></trophy >"
+        "<trophy id=\"001\" hidden=\"yes\" ttype=\"B\" pid=\"0\"><name>First Step</name><detail>Start game</detail></trophy >"
+        "<trophy id=\"002\" hidden=\"no\" ttype=\"G\" pid=\"0\"><name>Boss</name><detail>Beat boss</detail></trophy >"
+        "<trophy id=\"003\" hidden=\"no\" ttype=\"S\" gid = \"&#49;\" pid=\"-1\"><name>DLC Hero</name><detail>Clear DLC</detail></trophy >"
+        "</trophyconf >";
 
     WritePackage("app0/sce_sys/trophy/trophy00.trp", {
         {"TROPCONF.SFM", xml},
