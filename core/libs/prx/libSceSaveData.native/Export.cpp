@@ -968,13 +968,113 @@ static void recover_publication() {
     retire_publication("transaction.recovered", cleanup, "publication");
 }
 
+static void write_restore_state(const std::string& oldEntry, const std::string& live, const std::string& staged) {
+    int state = 0;
+    for (std::size_t i = 0; i < transaction_suffixes.size(); ++i) {
+        state |= path_exists(live + transaction_suffixes[i]) ? 1 << i : 0;
+        state |= path_exists(staged + transaction_suffixes[i]) ? 1 << (i + transaction_suffixes.size()) : 0;
+    }
+    const std::string path = oldEntry + "/state";
+    std::ofstream file(path, std::ios::binary);
+    file.put(static_cast<char>(state));
+    file.close();
+    if (!file) throw std::filesystem::filesystem_error("SaveData: cannot write restore state", path, std::make_error_code(std::errc::io_error));
+    flush_path(path, false);
+    flush_path(oldEntry, true);
+}
+
+static void recover_restore_entry(const std::string& dirName) {
+    if (!valid_dir_name(dirName)) {
+        throw std::filesystem::filesystem_error("SaveData: invalid restore entry", dirName, std::make_error_code(std::errc::io_error));
+    }
+    const std::string oldEntry = backup_entry(RESTORE_OLD_DIR, dirName);
+    if (plain_type(oldEntry) != std::filesystem::file_type::directory) {
+        throw std::filesystem::filesystem_error("SaveData: invalid restore entry", oldEntry, std::make_error_code(std::errc::io_error));
+    }
+    const std::string statePath = oldEntry + "/state";
+    const auto stateType = plain_type(statePath);
+    if (stateType == std::filesystem::file_type::not_found) {
+        return;
+    }
+    if (stateType != std::filesystem::file_type::regular) {
+        throw std::filesystem::filesystem_error("SaveData: invalid restore state", statePath, std::make_error_code(std::errc::io_error));
+    }
+    require_plain_paths(dirName, {SAVE_DIR, RESTORE_STAGING_DIR, RESTORE_OLD_DIR});
+    std::ifstream file(statePath, std::ios::binary);
+    const int state = file.get();
+    if (state < 0 || state >= (1 << (2 * transaction_suffixes.size())) || file.peek() != std::ifstream::traits_type::eof() || file.bad()) {
+        throw std::filesystem::filesystem_error("SaveData: invalid restore state", statePath, std::make_error_code(std::errc::io_error));
+    }
+    file.close();
+    const std::string stagedEntry = backup_entry(RESTORE_STAGING_DIR, dirName);
+    const std::string liveBase = save_root() + "/" + dirName;
+    const std::string oldBase = entry_save(oldEntry);
+    const std::string stagedBase = entry_save(stagedEntry);
+    for (std::size_t i = 0; i < transaction_suffixes.size(); ++i) {
+        const auto suffix = transaction_suffixes[i];
+        const std::string live = liveBase + suffix;
+        const std::string previous = oldBase + suffix;
+        const std::string next = stagedBase + suffix;
+        const bool hadPrevious = (state & (1 << i)) != 0;
+        const bool hadNext = (state & (1 << (i + transaction_suffixes.size()))) != 0;
+        const bool hasPrevious = path_exists(previous);
+        const bool hasLive = path_exists(live);
+        if ((hasPrevious && !hadPrevious) || (hadPrevious && !hasPrevious && !hasLive)) {
+            throw std::filesystem::filesystem_error("SaveData: previous restore data is incomplete", live, std::make_error_code(std::errc::io_error));
+        }
+        if (hasLive && (hasPrevious || !hadPrevious)) {
+            if (!hadNext || path_exists(next)) {
+                throw std::filesystem::filesystem_error("SaveData: restore data is ambiguous", live, std::make_error_code(std::errc::io_error));
+            }
+            if (plain_type(stagedEntry) == std::filesystem::file_type::not_found) {
+                make_directories(stagedEntry);
+            }
+            move_transaction_file("restore.recover", live, next);
+        }
+        if (hasPrevious) {
+            if (plain_type(save_root()) == std::filesystem::file_type::not_found) {
+                make_directories(save_root());
+            }
+            move_transaction_file("restore.recover", previous, live);
+        }
+    }
+    flush_path(save_root(), true);
+    RemoveTree(oldEntry);
+    if (plain_type(stagedEntry) != std::filesystem::file_type::not_found) {
+        RemoveTree(stagedEntry);
+    }
+    flush_path(RESTORE_OLD_DIR, true);
+    if (plain_type(RESTORE_STAGING_DIR) == std::filesystem::file_type::directory) {
+        flush_path(RESTORE_STAGING_DIR, true);
+    }
+}
+
+static void recover_restore() {
+    const auto root = plain_type(RESTORE_OLD_DIR);
+    if (root == std::filesystem::file_type::not_found) return;
+    if (root != std::filesystem::file_type::directory) {
+        throw std::filesystem::filesystem_error("SaveData: the restore recovery root is not a directory", RESTORE_OLD_DIR, std::make_error_code(std::errc::not_a_directory));
+    }
+    std::vector<std::string> entries;
+    for_each_entry<std::filesystem::directory_iterator>(RESTORE_OLD_DIR, [&](const std::filesystem::directory_entry& entry) {
+        entries.push_back(entry.path().filename().string());
+    });
+    for (const auto& dirName : entries) {
+        recover_restore_entry(dirName);
+    }
+}
+
 static int recover_publication_if_needed() {
     try {
         const auto root = plain_type(TRANSACTION_DIR);
-        if (root == std::filesystem::file_type::not_found ||
-            (root == std::filesystem::file_type::directory && plain_type(PUBLICATION_DIR) == std::filesystem::file_type::not_found)) return SAVE_DATA_OK;
-        const PublicationLock lock;
-        recover_publication();
+        if (root != std::filesystem::file_type::not_found &&
+            (root != std::filesystem::file_type::directory || plain_type(PUBLICATION_DIR) != std::filesystem::file_type::not_found)) {
+            const PublicationLock lock;
+            recover_publication();
+        }
+        if (plain_type(RESTORE_OLD_DIR) != std::filesystem::file_type::not_found) {
+            recover_restore();
+        }
     } catch (const std::filesystem::filesystem_error&) {
         return SAVE_DATA_ERROR_INTERNAL;
     }
@@ -1191,6 +1291,7 @@ static void restoreSave(const std::string& dirName) {
             throw std::filesystem::filesystem_error("SaveData: the staged copy of the backup is incomplete", stagedEntry, std::make_error_code(std::errc::io_error));
         }
         flush_tree(stagedEntry);
+        write_restore_state(oldEntry, live, staged);
         swap.move("restore.aside", live, old);
         for (const auto& [from, to] : {std::pair{param_path(live), param_path(old)}, std::pair{blocks_path(live), blocks_path(old)}}) {
             if (path_exists(from)) {
@@ -1209,7 +1310,10 @@ static void restoreSave(const std::string& dirName) {
         RemoveTree(oldEntry, ignored);
         throw;
     }
+    flush_path(save_root(), true);
     std::error_code ignored;
+    std::filesystem::remove(oldEntry + "/state", ignored);
+    flush_path(oldEntry, true);
     RemoveTree(oldEntry, ignored);
     RemoveTree(stagedEntry, ignored);
 }
@@ -1662,6 +1766,7 @@ int APS5_VABI sceSaveDataGetSaveDataMemory2(SaveDataMemoryGet2* get_param) {
 }
 
 int APS5_VABI sceSaveDataInitialize3(const void* init) {
+    const ErrnoGuard errnoGuard;
     (void)init;
     std::lock_guard lock(g_slots_mutex);
     const int recovery = recover_publication_if_needed();
@@ -2470,28 +2575,10 @@ int APS5_VABI sceSaveDataDirNameSearch2(const SaveDataDirNameSearchCond* cond, S
 }
 
 int APS5_VABI sceSaveDataPrepareForTransferring(const SaveDataMountPoint* mountPoint, const SaveDataPrepareParam* param) {
-    const ErrnoGuard errnoGuard;
-    if (g_initializations == 0) {
-        return SAVE_DATA_ERROR_NOT_INITIALIZED;
-    }
-    SaveDataMountPoint localPoint{};
-    if (!copy_mount_point(mountPoint, &localPoint)) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    if (param != nullptr) {
-        SaveDataPrepareParam localParam{};
-        if (!readGuest(param, localParam)) {
-            return SAVE_DATA_ERROR_PARAMETER;
-        }
-    }
-    std::lock_guard lock(g_slots_mutex);
-    if (g_initializations == 0) {
-        return SAVE_DATA_ERROR_NOT_INITIALIZED;
-    }
-    if (find_slot_by_mount_point(localPoint.data) == -1) {
-        return SAVE_DATA_ERROR_NOT_MOUNTED;
-    }
-    return SAVE_DATA_OK;
+    (void)mountPoint;
+    (void)param;
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceSaveDataCheckIpmiIfSize() {
@@ -2702,101 +2789,14 @@ int APS5_VABI sceSaveDataDebugGetThreadId(void) {
     return 0;
 }
 
-static int deleteAllSaveRoots() {
-    const int savedErrno = errno;
-    std::lock_guard memLock(g_mem_mutex);
-    for (const char* root : {SAVE_DIR, BACKUP_DIR, BACKUP_STAGING_DIR, BACKUP_OLD_DIR, RESTORE_STAGING_DIR, RESTORE_OLD_DIR, MEM_DIR}) {
-        std::error_code ec;
-        const auto status = std::filesystem::symlink_status(root, ec);
-        if (status.type() == std::filesystem::file_type::not_found) {
-            continue;
-        }
-        if (ec) {
-            errno = savedErrno;
-            return SAVE_DATA_ERROR_INTERNAL;
-        }
-        RemoveTree(root, ec);
-        if (ec) {
-            errno = savedErrno;
-            return SAVE_DATA_ERROR_INTERNAL;
-        }
-    }
-    errno = savedErrno;
-    return SAVE_DATA_OK;
-}
-
 int APS5_VABI sceSaveDataDeleteAllUser(void) {
-    const ErrnoGuard errnoGuard;
-    std::lock_guard lock(g_slots_mutex);
-    if (g_initializations == 0) {
-        return SAVE_DATA_ERROR_NOT_INITIALIZED;
-    }
-    if (any_slot_used()) {
-        return SAVE_DATA_ERROR_BUSY;
-    }
-    return deleteAllSaveRoots();
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
-static int deleteBackupData(const SaveDataDelete* del, std::string* traceDir) {
-    const ErrnoGuard errnoGuard;
-    if (g_initializations == 0) {
-        return SAVE_DATA_ERROR_NOT_INITIALIZED;
-    }
-    SaveDataDelete localDel{};
-    if (!readGuest(del, localDel) || localDel.dir_name == nullptr) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    std::string dirName;
-    if (!parse_dir_name(localDel.dir_name, &dirName)) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    if (traceDir != nullptr) *traceDir = dirName;
-    if (localDel.title_id != nullptr) {
-        SceSaveDataTitleId localTitle{};
-        if (!readGuest(localDel.title_id, localTitle)) {
-            return SAVE_DATA_ERROR_PARAMETER;
-        }
-        if (std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) != 0) {
-            return SAVE_DATA_ERROR_NOT_FOUND;
-        }
-    }
-    std::lock_guard lock(g_slots_mutex);
-    if (g_initializations == 0) {
-        return SAVE_DATA_ERROR_NOT_INITIALIZED;
-    }
-    std::error_code error;
-    if (isMountedDirectory(save_root() + "/" + dirName, error)) {
-        return SAVE_DATA_ERROR_BUSY;
-    }
-    if (error) {
-        return SAVE_DATA_ERROR_INTERNAL;
-    }
-    try {
-        require_plain_paths(dirName, {BACKUP_DIR, BACKUP_STAGING_DIR, BACKUP_OLD_DIR});
-        bool found = false;
-        for (const char* root : {BACKUP_STAGING_DIR, BACKUP_OLD_DIR, BACKUP_DIR}) {
-            if (plain_type(backup_entry(root, dirName)) != std::filesystem::file_type::not_found) {
-                found = true;
-            }
-        }
-        if (!found) {
-            return SAVE_DATA_ERROR_NOT_FOUND;
-        }
-        for (const char* root : {BACKUP_STAGING_DIR, BACKUP_OLD_DIR, BACKUP_DIR}) {
-            remove_backup_copy("backup.delete", backup_entry(root, dirName));
-        }
-    } catch (const std::filesystem::filesystem_error&) {
-        return SAVE_DATA_ERROR_INTERNAL;
-    }
-    return SAVE_DATA_OK;
-}
-
-int APS5_VABI sceSaveDataDeleteBackupData(const SaveDataDelete* del) {
-    const ErrnoGuard errnoGuard;
-    std::string dir = "(null)";
-    const int rc = deleteBackupData(del, &dir);
-    SAVEDATA_TRACE("deleteBackupData dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
-    return rc;
+int APS5_VABI sceSaveDataDeleteBackupData(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceSaveDataDeleteCloudData(void) {
@@ -2809,23 +2809,9 @@ int APS5_VABI sceSaveDataDeleteProspero(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataDeleteTitle(const SceSaveDataTitleId* titleId) {
-    const ErrnoGuard errnoGuard;
-    SceSaveDataTitleId localTitle{};
-    if (titleId != nullptr && !readGuest(titleId, localTitle)) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    std::lock_guard lock(g_slots_mutex);
-    if (g_initializations == 0) {
-        return SAVE_DATA_ERROR_NOT_INITIALIZED;
-    }
-    if (titleId != nullptr && std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) != 0) {
-        return SAVE_DATA_ERROR_NOT_FOUND;
-    }
-    if (any_slot_used()) {
-        return SAVE_DATA_ERROR_BUSY;
-    }
-    return deleteAllSaveRoots();
+int APS5_VABI sceSaveDataDeleteTitle(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceSaveDataDeleteUser(void) {

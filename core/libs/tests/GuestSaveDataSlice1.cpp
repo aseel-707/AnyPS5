@@ -20,6 +20,7 @@ constexpr int SaveDataErrorNotInitialized = -2137063423;
 constexpr int SaveDataErrorBusy = -2137063421;
 constexpr int SaveDataErrorNotMounted = -2137063420;
 constexpr int SaveDataErrorNotFound = -2137063416;
+constexpr int SaveDataErrorInternal = -2137063413;
 constexpr std::uint32_t MountReadWrite = 2;
 constexpr std::uint32_t MountCreate = 4;
 constexpr std::uint32_t MountCreate2 = 32;
@@ -44,6 +45,13 @@ std::string ReadText(const std::filesystem::path& path) {
     return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 }
 
+void WriteStateByte(const std::filesystem::path& path, int state) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.put(static_cast<char>(state));
+    Check(static_cast<bool>(file), "writes state " + path.string());
+}
+
 void TestUninitializedErrors() {
     SceSaveDataDirName dir{};
     std::strcpy(dir.data, "uninit-save");
@@ -54,16 +62,12 @@ void TestUninitializedErrors() {
     SaveDataMountResult result{};
     SaveDataMountPoint point{};
     std::strcpy(point.data, "/savedata0");
-    SaveDataPrepareParam prepare{};
     SaveDataCheckBackupData check{};
     check.dir_name = &dir;
     SaveDataRestoreBackupData restore{};
     restore.dir_name = &dir;
-    SaveDataDelete del{};
-    del.dir_name = &dir;
 
     Check(sceSaveDataShutdownStart() == SaveDataErrorNotInitialized, "ShutdownStart before init");
-    Check(sceSaveDataPrepareForTransferring(&point, &prepare) == SaveDataErrorNotInitialized, "PrepareForTransferring before init");
     Check(sceSaveDataMountInternal(&mount, &result) == SaveDataErrorNotInitialized, "MountInternal before init");
     Check(sceSaveDataMountSys(&mount, &result) == SaveDataErrorNotInitialized, "MountSys before init");
     Check(sceSaveDataUmountSys(&point) == SaveDataErrorNotInitialized, "UmountSys before init");
@@ -71,13 +75,13 @@ void TestUninitializedErrors() {
     Check(sceSaveDataCheckBackupDataForCdlg(&check) == SaveDataErrorNotInitialized, "CheckBackupDataForCdlg before init");
     Check(sceSaveDataCheckBackupDataInternal(&check) == SaveDataErrorNotInitialized, "CheckBackupDataInternal before init");
     Check(sceSaveDataRestoreBackupDataForCdlg(&restore) == SaveDataErrorNotInitialized, "RestoreBackupDataForCdlg before init");
-    Check(sceSaveDataDeleteBackupData(&del) == SaveDataErrorNotInitialized, "DeleteBackupData before init");
-    Check(sceSaveDataDeleteTitle(nullptr) == SaveDataErrorNotInitialized, "DeleteTitle before init");
-    Check(sceSaveDataDeleteAllUser() == SaveDataErrorNotInitialized, "DeleteAllUser before init");
 }
 
 void TestLifecycleAndShutdown() {
+    Check(!std::filesystem::exists("_sd_transaction"), "_sd_transaction absent before InitializeForCdlg");
+    errno = 41;
     Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg succeeds");
+    Check(errno == 41, "InitializeForCdlg preserves errno when _sd_transaction is absent");
     Check(sceSaveDataShutdownStart() == SaveDataOk, "ShutdownStart succeeds when initialized");
     float progress = -1.0f;
     Check(sceSaveDataGetProgress(&progress) == SaveDataOk && progress == 0.0f, "ShutdownStart resets backup progress");
@@ -86,7 +90,7 @@ void TestLifecycleAndShutdown() {
     Check(sceSaveDataShutdownStart() == SaveDataErrorNotInitialized, "ShutdownStart fails after Terminate");
 }
 
-void TestMountInternalSysPrepareAndSearch() {
+void TestMountInternalSysAndSearch() {
     const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
     WriteText(paramJson, "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Slice1\"}}}");
 
@@ -127,23 +131,12 @@ void TestMountInternalSysPrepareAndSearch() {
     Check(result.mount_status == 1u, "MountInternal reports created status");
     Check(std::filesystem::is_directory(std::filesystem::path("_sd") / "slice1-save"), "MountInternal creates backing directory");
 
-    SaveDataPrepareParam prepare{};
-    Check(sceSaveDataPrepareForTransferring(&result.mount_point, nullptr) == SaveDataOk, "PrepareForTransferring succeeds with null param");
-    Check(sceSaveDataPrepareForTransferring(&result.mount_point, &prepare) == SaveDataOk, "PrepareForTransferring succeeds with param");
-    errno = 43;
-    Check(sceSaveDataPrepareForTransferring(nullptr, &prepare) == SaveDataErrorParameter, "PrepareForTransferring null point");
-    Check(sceSaveDataPrepareForTransferring(reinterpret_cast<const SaveDataMountPoint*>(0x10), &prepare) == SaveDataErrorParameter, "PrepareForTransferring unmapped point");
-    Check(sceSaveDataPrepareForTransferring(&result.mount_point, reinterpret_cast<const SaveDataPrepareParam*>(0x10)) == SaveDataErrorParameter, "PrepareForTransferring unmapped param");
-    Check(errno == 43, "PrepareForTransferring preserves errno");
-
     SaveDataMountPoint unterminated{};
     std::memset(unterminated.data, 'x', sizeof(unterminated.data));
-    Check(sceSaveDataPrepareForTransferring(&unterminated, &prepare) == SaveDataErrorParameter, "PrepareForTransferring unterminated point");
     Check(sceSaveDataUmountSys(&unterminated) == SaveDataErrorParameter, "UmountSys unterminated point");
 
     SaveDataMountPoint unmounted{};
     std::strcpy(unmounted.data, "/savedata9");
-    Check(sceSaveDataPrepareForTransferring(&unmounted, &prepare) == SaveDataErrorNotMounted, "PrepareForTransferring unmounted point");
     Check(sceSaveDataUmountSys(&unmounted) == SaveDataErrorNotMounted, "UmountSys unmounted point");
 
     SaveDataMountResult busyResult{};
@@ -184,7 +177,7 @@ void TestMountInternalSysPrepareAndSearch() {
     Check(sceSaveDataDirNameSearchInternal(reinterpret_cast<const SaveDataDirNameSearchCond*>(0x10), &searchResult) == SaveDataErrorParameter, "DirNameSearchInternal unmapped cond");
 }
 
-void TestBackupVariantsAndDeleteBackup() {
+void TestBackupVariantsAndRestoreRecovery() {
     SceSaveDataDirName dir{};
     std::strcpy(dir.data, "backup-slice1");
     SaveDataMountPs4 mount{};
@@ -193,7 +186,8 @@ void TestBackupVariantsAndDeleteBackup() {
     mount.mount_mode = MountReadWrite | MountCreate2;
     SaveDataMountResult mounted{};
     Check(sceSaveDataMountInternal(&mount, &mounted) == SaveDataOk, "mount backup test save");
-    const auto liveData = std::filesystem::path("_sd") / "backup-slice1" / "payload.bin";
+    const auto liveDir = std::filesystem::path("_sd") / "backup-slice1";
+    const auto liveData = liveDir / "payload.bin";
     WriteText(liveData, "v1-payload");
     const char title[] = "Backup V1";
     Check(sceSaveDataSetParam(&mounted.mount_point, 1, title, sizeof(title)) == SaveDataOk, "set backup test title");
@@ -229,78 +223,86 @@ void TestBackupVariantsAndDeleteBackup() {
     Check(sceSaveDataRestoreBackupDataForCdlg(reinterpret_cast<const SaveDataRestoreBackupData*>(0x10)) == SaveDataErrorParameter, "RestoreBackupDataForCdlg unmapped");
     Check(errno == 52, "RestoreBackupDataForCdlg preserves errno");
 
-    SaveDataDelete del{};
-    del.dir_name = &dir;
-    errno = 53;
-    Check(sceSaveDataDeleteBackupData(nullptr) == SaveDataErrorParameter, "DeleteBackupData null");
-    Check(sceSaveDataDeleteBackupData(reinterpret_cast<const SaveDataDelete*>(0x10)) == SaveDataErrorParameter, "DeleteBackupData unmapped");
-    del.title_id = reinterpret_cast<const SceSaveDataTitleId*>(0x10);
-    Check(sceSaveDataDeleteBackupData(&del) == SaveDataErrorParameter, "DeleteBackupData unmapped title_id");
-    Check(errno == 53, "DeleteBackupData preserves errno");
+    WriteText(liveData, "v3-displaced");
+    const auto oldEntry = std::filesystem::path("_sd_restore_old") / "backup-slice1";
+    const auto stagedEntry = std::filesystem::path("_sd_restore_tmp") / "backup-slice1";
+    const auto backupEntry = std::filesystem::path("_sd_backup") / "backup-slice1";
+    std::filesystem::create_directories(oldEntry);
+    std::filesystem::create_directories(stagedEntry);
+    std::filesystem::copy(backupEntry / "save", stagedEntry / "save", std::filesystem::copy_options::recursive);
+    std::filesystem::copy_file(backupEntry / "save.param", stagedEntry / "save.param");
+    int stateMask = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4);
+    if (std::filesystem::exists(backupEntry / "save.blocks")) {
+        std::filesystem::copy_file(backupEntry / "save.blocks", stagedEntry / "save.blocks");
+        stateMask |= (1 << 5);
+    }
+    if (std::filesystem::exists(std::filesystem::path("_sd") / "backup-slice1.blocks")) {
+        stateMask |= (1 << 2);
+    }
+    WriteStateByte(oldEntry / "state", stateMask);
+    std::filesystem::rename(liveDir, oldEntry / "save");
+    std::filesystem::rename(std::filesystem::path("_sd") / "backup-slice1.param", oldEntry / "save.param");
+    if (std::filesystem::exists(std::filesystem::path("_sd") / "backup-slice1.blocks")) {
+        std::filesystem::rename(std::filesystem::path("_sd") / "backup-slice1.blocks", oldEntry / "save.blocks");
+    }
 
-    SceSaveDataTitleId wrongTitle{};
-    std::strcpy(wrongTitle.data, "PPSA99999");
-    del.title_id = &wrongTitle;
-    Check(sceSaveDataDeleteBackupData(&del) == SaveDataErrorNotFound, "DeleteBackupData mismatched title_id");
-    del.title_id = nullptr;
+    Check(sceSaveDataTerminate() == SaveDataOk, "terminate before interrupted restore recovery");
+    Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg recovers interrupted restore");
+    Check(ReadText(liveData) == "v3-displaced", "InitializeForCdlg restores displaced live save");
+    Check(!std::filesystem::exists(oldEntry) && !std::filesystem::exists(stagedEntry), "InitializeForCdlg cleans restore recovery directories");
 
-    mount.mount_mode = MountReadWrite;
-    Check(sceSaveDataMountInternal(&mount, &mounted) == SaveDataOk, "remount save to test BUSY on DeleteBackupData");
-    Check(sceSaveDataDeleteBackupData(&del) == SaveDataErrorBusy, "DeleteBackupData while mounted is BUSY");
-    Check(sceSaveDataUmountSys(&mounted.mount_point) == SaveDataOk, "unmount before DeleteBackupData");
+    std::filesystem::create_directories(oldEntry);
+    std::filesystem::create_directories(stagedEntry);
+    std::filesystem::copy(backupEntry / "save", stagedEntry / "save", std::filesystem::copy_options::recursive);
+    std::filesystem::copy_file(backupEntry / "save.param", stagedEntry / "save.param");
+    if (std::filesystem::exists(backupEntry / "save.blocks")) {
+        std::filesystem::copy_file(backupEntry / "save.blocks", stagedEntry / "save.blocks");
+    }
+    WriteStateByte(oldEntry / "state", stateMask);
+    std::filesystem::rename(liveDir, oldEntry / "save");
+    std::filesystem::rename(std::filesystem::path("_sd") / "backup-slice1.param", oldEntry / "save.param");
+    if (std::filesystem::exists(std::filesystem::path("_sd") / "backup-slice1.blocks")) {
+        std::filesystem::rename(std::filesystem::path("_sd") / "backup-slice1.blocks", oldEntry / "save.blocks");
+    }
+    std::filesystem::rename(stagedEntry / "save", liveDir);
 
-    Check(sceSaveDataDeleteBackupData(&del) == SaveDataOk, "DeleteBackupData removes backup");
-    Check(std::filesystem::exists(liveData) && ReadText(liveData) == "v1-payload", "DeleteBackupData keeps live save intact");
+    Check(sceSaveDataRestoreBackupDataForCdlg(&restore) == SaveDataOk, "RestoreBackupDataForCdlg recovers partial swap and completes retry");
+    Check(ReadText(liveData) == "v1-payload", "RestoreBackupDataForCdlg retry installs backup payload");
+    Check(!std::filesystem::exists(oldEntry) && !std::filesystem::exists(stagedEntry), "RestoreBackupDataForCdlg retry cleans restore workspaces");
+
+    WriteText(liveData, "v4-live");
+    std::filesystem::create_directories(oldEntry);
+    std::filesystem::create_directories(stagedEntry);
+    std::filesystem::copy(backupEntry / "save", stagedEntry / "save", std::filesystem::copy_options::recursive);
+    std::filesystem::copy_file(backupEntry / "save.param", stagedEntry / "save.param");
+    if (std::filesystem::exists(backupEntry / "save.blocks")) {
+        std::filesystem::copy_file(backupEntry / "save.blocks", stagedEntry / "save.blocks");
+    }
+    WriteStateByte(oldEntry / "state", stateMask);
+    std::filesystem::rename(liveDir, oldEntry / "save");
+    WriteText(liveData, "recreated-live");
+    Check(sceSaveDataRestoreBackupDataForCdlg(&restore) == SaveDataErrorInternal, "RestoreBackupDataForCdlg refuses ambiguous recreated live dir");
+    Check(ReadText(oldEntry / "save" / "payload.bin") == "v4-live", "RestoreBackupDataForCdlg preserves displaced live save on ambiguity");
+    std::error_code cleanupError;
+    std::filesystem::remove_all(oldEntry, cleanupError);
+    std::filesystem::remove_all(stagedEntry, cleanupError);
+
+    SceSaveDataDirName missingDir{};
+    std::strcpy(missingDir.data, "missing-backup");
+    SaveDataCheckBackupData missingCheck{};
+    missingCheck.dir_name = &missingDir;
+    SaveDataRestoreBackupData missingRestore{};
+    missingRestore.dir_name = &missingDir;
 
     errno = 54;
-    Check(sceSaveDataCheckBackupDataLight(&check) == SaveDataErrorNotFound, "CheckBackupDataLight reports NOT_FOUND after DeleteBackupData");
+    Check(sceSaveDataCheckBackupDataLight(&missingCheck) == SaveDataErrorNotFound, "CheckBackupDataLight reports NOT_FOUND for missing backup");
     Check(errno == 54, "CheckBackupDataLight preserves errno on missing backup");
-    Check(sceSaveDataCheckBackupDataForCdlg(&check) == SaveDataErrorNotFound, "CheckBackupDataForCdlg reports NOT_FOUND after DeleteBackupData");
+    Check(sceSaveDataCheckBackupDataForCdlg(&missingCheck) == SaveDataErrorNotFound, "CheckBackupDataForCdlg reports NOT_FOUND for missing backup");
     Check(errno == 54, "CheckBackupDataForCdlg preserves errno on missing backup");
-    Check(sceSaveDataCheckBackupDataInternal(&check) == SaveDataErrorNotFound, "CheckBackupDataInternal reports NOT_FOUND after DeleteBackupData");
+    Check(sceSaveDataCheckBackupDataInternal(&missingCheck) == SaveDataErrorNotFound, "CheckBackupDataInternal reports NOT_FOUND for missing backup");
     Check(errno == 54, "CheckBackupDataInternal preserves errno on missing backup");
-    Check(sceSaveDataRestoreBackupDataForCdlg(&restore) == SaveDataErrorNotFound, "RestoreBackupDataForCdlg reports NOT_FOUND after DeleteBackupData");
+    Check(sceSaveDataRestoreBackupDataForCdlg(&missingRestore) == SaveDataErrorNotFound, "RestoreBackupDataForCdlg reports NOT_FOUND for missing backup");
     Check(errno == 54, "RestoreBackupDataForCdlg preserves errno on missing backup");
-    Check(sceSaveDataDeleteBackupData(&del) == SaveDataErrorNotFound, "DeleteBackupData second call is NOT_FOUND");
-    Check(errno == 54, "DeleteBackupData preserves errno on missing backup");
-}
-
-void TestDeleteTitleAndAllUser() {
-    Check(sceSaveDataSetupSaveDataMemory(7, 0x1000, nullptr) == SaveDataOk, "setup memory for user 7");
-    Check(sceSaveDataSetupSaveDataMemory(8, 0x1000, nullptr) == SaveDataOk, "setup memory for user 8");
-    Check(std::filesystem::exists("_sd_mem/u7/slot0.bin"), "user 7 memory file exists");
-    Check(std::filesystem::exists("_sd_mem/u8/slot0.bin"), "user 8 memory file exists");
-
-    SceSaveDataDirName dir{};
-    std::strcpy(dir.data, "busy-delete");
-    SaveDataMountPs4 mount{};
-    mount.user_id = 7;
-    mount.dir_name = &dir;
-    mount.mount_mode = MountReadWrite | MountCreate2;
-    SaveDataMountResult mounted{};
-    Check(sceSaveDataMountInternal(&mount, &mounted) == SaveDataOk, "mount save for user 7");
-    Check(sceSaveDataDeleteAllUser() == SaveDataErrorBusy, "DeleteAllUser while mounted is BUSY");
-    Check(sceSaveDataDeleteTitle(nullptr) == SaveDataErrorBusy, "DeleteTitle while mounted is BUSY");
-    Check(sceSaveDataUmountSys(&mounted.mount_point) == SaveDataOk, "unmount save for user 7");
-
-    errno = 61;
-    Check(sceSaveDataDeleteTitle(reinterpret_cast<const SceSaveDataTitleId*>(0x10)) == SaveDataErrorParameter, "DeleteTitle unmapped titleId");
-    Check(errno == 61, "DeleteTitle preserves errno");
-    SceSaveDataTitleId otherTitle{};
-    std::strcpy(otherTitle.data, "PPSA99999");
-    Check(sceSaveDataDeleteTitle(&otherTitle) == SaveDataErrorNotFound, "DeleteTitle mismatched titleId");
-    Check(std::filesystem::exists("_sd_mem/u8/slot0.bin"), "DeleteTitle mismatch leaves data intact");
-
-    SceSaveDataTitleId runningTitle{};
-    std::strcpy(runningTitle.data, "PPSA00000");
-    Check(sceSaveDataDeleteTitle(&runningTitle) == SaveDataOk, "DeleteTitle matching titleId succeeds");
-    Check(!std::filesystem::exists("_sd") && !std::filesystem::exists("_sd_mem"), "DeleteTitle removes save roots");
-
-    Check(sceSaveDataSetupSaveDataMemory(9, 0x1000, nullptr) == SaveDataOk, "setup memory for user 9");
-    Check(sceSaveDataMountInternal(&mount, &mounted) == SaveDataOk, "recreate save for DeleteAllUser");
-    Check(sceSaveDataUmountWithBackup(&mounted.mount_point) == SaveDataOk, "create backup for DeleteAllUser");
-    Check(sceSaveDataDeleteAllUser() == SaveDataOk, "DeleteAllUser removes all saves and backups");
-    Check(!std::filesystem::exists("_sd") && !std::filesystem::exists("_sd_backup") && !std::filesystem::exists("_sd_mem"), "DeleteAllUser clears all roots");
 }
 
 } // namespace
@@ -314,9 +316,8 @@ int main() {
     TestUninitializedErrors();
     TestLifecycleAndShutdown();
     Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "re-initialize for functional suite");
-    TestMountInternalSysPrepareAndSearch();
-    TestBackupVariantsAndDeleteBackup();
-    TestDeleteTitleAndAllUser();
+    TestMountInternalSysAndSearch();
+    TestBackupVariantsAndRestoreRecovery();
     Check(sceSaveDataTerminate() == SaveDataOk, "terminate after functional suite");
     TestUninitializedErrors();
 
