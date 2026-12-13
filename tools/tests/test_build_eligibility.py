@@ -240,6 +240,155 @@ class RelinkerEligibilityTests(unittest.TestCase):
         self.assertEqual(result["calls"], [])
         self.assertIs(self.run_gate([], None, files=("README.md",), manual=True)["outputs"]["relinker"], False)
 
+    def test_broad_windows_pull_requests_enable_windows_sharded(self):
+        for path in (
+            "CMakeLists.txt",
+            "cmake/CompilerFlags.cmake",
+            "3rdparty/zstd",
+            ".gitmodules",
+            "core/libs/CMakeLists.txt",
+            "tools/select_tests.py",
+            "tools/build_changed_guest_tests.py",
+            "tools/build_mingw_host_only_tests.py",
+            "tools/configure_seed.py",
+        ):
+            with self.subTest(path=path):
+                result = self.run_gate([], None, files=(path,))
+                self.assertIs(result["outputs"]["mingw-host-tests"], True)
+                self.assertIs(result["outputs"]["windows-sharded"], True)
+
+    def test_windows_workflow_job_edits_enable_windows_sharded(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        for job in ("eligibility", "windows", "windows-build", "windows-test", "windows-pr"):
+            with self.subTest(job=job):
+                line = next(index for index in range(lines.index(f"  {job}:"), len(lines))
+                            if lines[index].strip().startswith("timeout-minutes:")) + 1
+                patch = f"@@ -{line},1 +{line},1 @@\n-{lines[line - 1]}\n+{lines[line - 1]}"
+                result = self.run_gate([], None, workflow=text,
+                                       files=({"filename": ".github/workflows/build.yml", "patch": patch},))
+                self.assertIs(result["outputs"]["mingw-host-tests"], True)
+                self.assertIs(result["outputs"]["windows-sharded"], True)
+
+    def test_narrow_windows_pull_requests_stay_on_windows_pr(self):
+        for path in (
+            "core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp",
+            "core/libs/tests/WriteWatch.cpp",
+            "tools/tests/test_build_changed_guest_tests.py",
+            "tools/tests/test_mingw_host_only_test_targets.py",
+        ):
+            with self.subTest(path=path):
+                result = self.run_gate([], None, files=(path,))
+                self.assertIs(result["outputs"]["mingw-host-tests"], True)
+                self.assertIs(result["outputs"]["windows-sharded"], False)
+
+    def test_non_windows_and_manual_runs_disable_windows_sharded(self):
+        for files, manual in (
+            (("README.md",), False),
+            (("core/relinker/main.cpp",), False),
+            (("CMakeLists.txt",), True),
+            (("tools/select_tests.py",), True),
+        ):
+            with self.subTest(files=files, manual=manual):
+                result = self.run_gate([], None, files=files, manual=manual)
+                self.assertIs(result["outputs"]["mingw-host-tests"], False)
+                self.assertIs(result["outputs"]["windows-sharded"], False)
+
+
+class WindowsRoutingTests(unittest.TestCase):
+    def job_block(self, job):
+        lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+        start = lines.index(f"  {job}:")
+        end = next((index for index in range(start + 1, len(lines))
+                    if lines[index].startswith("  ") and not lines[index].startswith("   ") and lines[index].rstrip().endswith(":")),
+                   len(lines))
+        return lines[start:end]
+
+    def job_condition(self, job, event_name, full=False, mingw_host_tests=False, windows_sharded=False):
+        block = self.job_block(job)
+        condition = next(line.split("if:", 1)[1].strip() for line in block[1:] if line.startswith("    if:"))
+        if condition.startswith("${{") and condition.endswith("}}"):
+            condition = condition[3:-2].strip()
+        expression = (
+            condition
+            .replace("always()", "True")
+            .replace("!cancelled()", "True")
+            .replace("github.event_name", repr(event_name))
+            .replace("needs.eligibility.outputs.full", repr("true" if full else "false"))
+            .replace("needs.eligibility.outputs.mingw-host-tests", repr("true" if mingw_host_tests else "false"))
+            .replace("needs.eligibility.outputs.windows-sharded", repr("true" if windows_sharded else "false"))
+            .replace("||", " or ")
+            .replace("&&", " and ")
+        )
+        return eval(expression, {})
+
+    def verify_windows_script(self):
+        block = self.job_block("windows")
+        start = next(index for index, line in enumerate(block)
+                     if line.strip() == "- name: Verify Windows jobs succeeded")
+        start = next(index for index in range(start, len(block)) if block[index].strip() == "run: |") + 1
+        indent = len(block[start]) - len(block[start].lstrip())
+        script = []
+        for line in block[start:]:
+            if line.strip() and len(line) - len(line.lstrip()) < indent:
+                break
+            script.append(line[indent:])
+        return "\n".join(script)
+
+    def test_windows_job_routing_for_broad_narrow_and_push_events(self):
+        cases = (
+            ("pull_request", False, True, False, False, False, True, True),
+            ("pull_request", False, True, True, True, True, False, True),
+            ("pull_request", False, False, False, False, False, False, False),
+            ("push", True, False, False, True, True, False, True),
+            ("workflow_dispatch", True, False, False, True, True, False, True),
+            ("workflow_dispatch", False, False, False, False, False, False, False),
+        )
+        for event_name, full, mingw, sharded, build_runs, test_runs, pr_runs, agg_runs in cases:
+            with self.subTest(event_name=event_name, full=full, mingw=mingw, sharded=sharded):
+                self.assertEqual(self.job_condition("windows-build", event_name, full, mingw, sharded), build_runs)
+                self.assertEqual(self.job_condition("windows-test", event_name, full, mingw, sharded), test_runs)
+                self.assertEqual(self.job_condition("windows-pr", event_name, full, mingw, sharded), pr_runs)
+                self.assertEqual(self.job_condition("windows", event_name, full, mingw, sharded), agg_runs)
+
+    def test_windows_job_timeouts(self):
+        for job, expected in (("windows-build", "90"), ("windows-test", "90"), ("windows-pr", "150")):
+            with self.subTest(job=job):
+                block = self.job_block(job)
+                timeout = next(line.split(":", 1)[1].strip() for line in block[1:]
+                               if line.startswith("    timeout-minutes:"))
+                self.assertEqual(timeout, expected)
+
+    def test_windows_aggregator_checks_sharded_or_pr_results(self):
+        bash = shutil.which("bash")
+        if not bash:
+            raise unittest.SkipTest("bash is required to run the aggregator verification step")
+        script = self.verify_windows_script()
+        cases = (
+            ("pull_request", "false", "skipped", "skipped", "success", 0),
+            ("pull_request", "false", "skipped", "skipped", "failure", 1),
+            ("pull_request", "true", "success", "success", "skipped", 0),
+            ("pull_request", "true", "failure", "skipped", "skipped", 1),
+            ("pull_request", "true", "success", "failure", "skipped", 1),
+            ("push", "false", "success", "success", "skipped", 0),
+            ("push", "false", "success", "cancelled", "skipped", 1),
+            ("workflow_dispatch", "false", "success", "success", "skipped", 0),
+        )
+        for event_name, sharded, build_result, test_result, pr_result, expected_code in cases:
+            with self.subTest(event_name=event_name, sharded=sharded, build_result=build_result,
+                              test_result=test_result, pr_result=pr_result):
+                env = dict(
+                    os.environ,
+                    EVENT_NAME=event_name,
+                    WINDOWS_SHARDED=sharded,
+                    BUILD_RESULT=build_result,
+                    TEST_RESULT=test_result,
+                    PR_RESULT=pr_result,
+                )
+                completed = subprocess.run([bash, "-euo", "pipefail", "-c", script], env=env,
+                                           capture_output=True, text=True)
+                self.assertEqual(completed.returncode, expected_code, completed.stdout + completed.stderr)
+
 
 class EligibilityJobConditionTests(unittest.TestCase):
     def eligibility_runs(self, event_name, ref):
