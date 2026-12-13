@@ -112,7 +112,7 @@ Icu::Normalizer2* APS5_VABI unorm2_openFiltered_nid_postfix(const Icu::Normalize
 void APS5_VABI unorm2_close_nid_postfix(Icu::Normalizer2* normalizer) {
     if (!normalizer) return;
     auto* owned = dynamic_cast<FilteredNormalizer*>(reinterpret_cast<icu::Normalizer2*>(normalizer));
-    if (!owned) NotImplemented_nid_no_patch(__func__);
+    if (!owned) GuestFault_nid_no_patch(__func__);
     delete owned;
 }
 
