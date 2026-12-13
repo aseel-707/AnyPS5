@@ -9,7 +9,7 @@ int APS5_VABI FT_Attach_Stream_nid_postfix(FreeType::GuestFaceRec* face, const F
 }
 
 void APS5_VABI sceFreeTypeOlDoneMemory_nid_no_patch(FreeType::GuestMemoryRec* memory) {
-    FT_Done_Memory_nid_postfix(memory);
+    FreeTypeDoneMemoryRecord_nid_no_patch(memory, __func__);
 }
 APS5_EXPORT("UTumVjeIQtg", sceFreeTypeOlDoneMemory_nid_no_patch);
 
