@@ -79,6 +79,14 @@ int BasenameOffset(const std::string& path) {
     return slash == std::string::npos ? 0 : static_cast<int>(slash + 1);
 }
 
+struct TreeWalkCrossAlias {
+    bool previous;
+    explicit TreeWalkCrossAlias(bool enabled) : previous(SetTreeWalkCrossAlias_nid_no_patch(enabled)) {}
+    ~TreeWalkCrossAlias() { SetTreeWalkCrossAlias_nid_no_patch(previous); }
+    TreeWalkCrossAlias(const TreeWalkCrossAlias&) = delete;
+    TreeWalkCrossAlias& operator=(const TreeWalkCrossAlias&) = delete;
+};
+
 int Visit(Walk& walk, const std::string& path, const std::string& access, const std::string& parent, int base, int level) {
     if (level >= MaxWalkDepth) {
         *__error_nid_postfix() = GuestEloop;
@@ -86,11 +94,19 @@ int Visit(Walk& walk, const std::string& path, const std::string& access, const 
     }
     const bool follow = !walk.physical || level == 0;
     FileStat status{};
-    const bool found = follow ? stat_nid_postfix(access.c_str(), &status) == 0 : lstat_nid_postfix(access.c_str(), &status) == 0;
+    bool found = false;
+    {
+        const TreeWalkCrossAlias scope(true);
+        found = follow ? stat_nid_postfix(access.c_str(), &status) == 0 : lstat_nid_postfix(access.c_str(), &status) == 0;
+    }
     if (!found) {
         FileStat link{};
-        if (follow && lstat_nid_postfix(access.c_str(), &link) == 0 && IsLink(link))
-            return Invoke(walk, path, link, FtwSln, base, level);
+        bool isDanglingLink = false;
+        if (follow) {
+            const TreeWalkCrossAlias scope(true);
+            isDanglingLink = lstat_nid_postfix(access.c_str(), &link) == 0 && IsLink(link);
+        }
+        if (isDanglingLink) return Invoke(walk, path, link, FtwSln, base, level);
         return Invoke(walk, path, FileStat{}, FtwNs, base, level);
     }
     if (level == 0) walk.rootDevice = status.st_dev;
@@ -103,7 +119,11 @@ int Visit(Walk& walk, const std::string& path, const std::string& access, const 
         const int before = Invoke(walk, path, status, FtwD, base, level);
         if (before != 0) return before;
     }
-    void* handle = OpenDirectory_nid_no_patch(access.c_str());
+    void* handle = nullptr;
+    {
+        const TreeWalkCrossAlias scope(true);
+        handle = OpenDirectory_nid_no_patch(access.c_str());
+    }
     if (handle == nullptr) return Invoke(walk, path, status, FtwDnr, base, level);
     std::vector<std::string> names;
     *__error_nid_postfix() = 0;
@@ -119,7 +139,12 @@ int Visit(Walk& walk, const std::string& path, const std::string& access, const 
         *__error_nid_postfix() = closeError;
         return -1;
     }
-    if (walk.changeDirectory && chdir_nid_postfix(access.c_str()) != 0) {
+    bool chdirFailed = false;
+    if (walk.changeDirectory) {
+        const TreeWalkCrossAlias scope(true);
+        chdirFailed = chdir_nid_postfix(access.c_str()) != 0;
+    }
+    if (chdirFailed) {
         const int refused = *__error_nid_postfix();
         for (const std::string& name : names) {
             if (name == "." || name == "..") continue;
@@ -139,7 +164,10 @@ int Visit(Walk& walk, const std::string& path, const std::string& access, const 
         if (result != 0 || walk.stopped) break;
     }
     walk.ancestors.pop_back();
-    if (walk.changeDirectory && !walk.stopped && chdir_nid_postfix(parent.c_str()) != 0) walk.stopped = true;
+    if (walk.changeDirectory && !walk.stopped) {
+        const TreeWalkCrossAlias scope(true);
+        if (chdir_nid_postfix(parent.c_str()) != 0) walk.stopped = true;
+    }
     if (result == 0 && !walk.stopped && walk.depth) result = Invoke(walk, path, status, FtwDp, base, level);
     return result;
 }
