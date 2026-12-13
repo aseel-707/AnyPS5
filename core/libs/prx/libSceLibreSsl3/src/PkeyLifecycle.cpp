@@ -637,13 +637,23 @@ int APS5_VABI EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(LibreSsl3EvpPke
     if (toCopy.type == NoneType || toCopy.type == RsaType || toCopy.type == Rsa2Type || toCopy.type == RsaPssType) return 0;
     if (toCopy.type != EcType) {
         if (fromCopy.method) {
-            const auto* method = static_cast<const LibreSsl3PkeyAsn1Method*>(fromCopy.method);
-            void* const parameterCopy = IsNativePkeyMethod_nid_no_patch(method)
-                ? method->parameterCopy
-                : ReadGuestValue(method, __func__, "unreadable source key method").parameterCopy;
-            if (parameterCopy) {
-                return reinterpret_cast<int (APS5_VABI*)(LibreSsl3EvpPkey*, const LibreSsl3EvpPkey*)>(parameterCopy)(to, from);
+            const auto* fromMethod = static_cast<const LibreSsl3PkeyAsn1Method*>(fromCopy.method);
+            if (!IsNativePkeyMethod_nid_no_patch(fromMethod)) NotImplemented_nid_no_patch(__func__);
+            if (FindNativePkeyAsn1Method_nid_no_patch(fromCopy.type) != fromMethod) {
+                LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, DifferentKeyTypes);
+                return 0;
             }
+            if (toCopy.method && !IsNativePkeyMethod_nid_no_patch(toCopy.method)) NotImplemented_nid_no_patch(__func__);
+            if (toCopy.method != fromCopy.method) {
+                LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, DifferentKeyTypes);
+                return 0;
+            }
+            if (fromMethod->parameterCopy) {
+                return reinterpret_cast<int (APS5_VABI*)(LibreSsl3EvpPkey*, const LibreSsl3EvpPkey*)>(
+                    fromMethod->parameterCopy)(to, from);
+            }
+        } else if (toCopy.method && !IsNativePkeyMethod_nid_no_patch(toCopy.method)) {
+            NotImplemented_nid_no_patch(__func__);
         }
         return 0;
     }
