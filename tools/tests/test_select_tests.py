@@ -137,8 +137,9 @@ class SelectTests(SelectFixture):
         self.assertEqual(self.select("README.md")[1], {"script"})
 
     def test_global_files_run_everything(self):
-        for changed in ("CMakeLists.txt", "cmake/Toolchain.cmake", ".github/workflows/build.yml", "3rdparty/x/y.c",
-                        "tools/select_tests.py"):
+        for changed in ("CMakeLists.txt", "core/libs/CMakeLists.txt", "core/libs/prx/libc/CMakeLists.txt",
+                        "core/libs/cmake/Helper.cmake", "cmake/Toolchain.cmake", ".github/workflows/build.yml",
+                        "3rdparty/x/y.c", "tools/select_tests.py"):
             with self.subTest(changed=changed):
                 output, selected = self.select("alpha/alpha.h", changed)
                 self.assertIsNone(selected)
@@ -391,6 +392,33 @@ class TargetsTests(SelectFixture):
         finally:
             cmake.write_text(original, encoding="utf-8")
             subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
+
+    def test_targets_includes_both_default_and_excluded_executables_for_regex(self):
+        cmake = self.source / "alpha/CMakeLists.txt"
+        original = cmake.read_text(encoding="utf-8")
+        try:
+            cmake.write_text(
+                original
+                + "add_executable(video_out_default_tests main.c)\n"
+                  "add_test(NAME video_out_default COMMAND video_out_default_tests)\n"
+                  "add_executable(video_out_excluded_tests EXCLUDE_FROM_ALL main.c)\n"
+                  "add_test(NAME video_out_excluded COMMAND video_out_excluded_tests)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
+            subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+            targets = self.targets("video_out")
+            self.assertCountEqual([Path(target).stem for target in targets],
+                                  ["video_out_default_tests", "video_out_excluded_tests"])
+            subprocess.run(["ninja", "-C", str(self.build), *targets], check=True, capture_output=True)
+            result = subprocess.run(["ctest", "--test-dir", str(self.build), "-R", "video_out",
+                                     "--no-tests=error", "--output-on-failure"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("100% tests passed", result.stdout)
+        finally:
+            cmake.write_text(original, encoding="utf-8")
+            subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
 
     def test_uses_configured_ctest_without_path_lookup(self):
         calls = (

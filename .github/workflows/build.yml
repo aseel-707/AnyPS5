@@ -952,8 +952,8 @@ jobs:
         with:
           key: ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-{0}-{1}', env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) || format('windows-{0}-{1}', env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) }}
           restore-keys: |
-            ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-{0}-', env.WINLIBS_RELEASE) || format('windows-{0}-', env.WINLIBS_RELEASE) }}
-            windows-${{ env.WINLIBS_RELEASE }}-
+            ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-{0}', env.WINLIBS_RELEASE) || format('windows-{0}', env.WINLIBS_RELEASE) }}
+            windows-${{ env.WINLIBS_RELEASE }}
           max-size: 2G
           save: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
           evict-old-files: 7d
@@ -990,9 +990,19 @@ jobs:
       - id: libs
         shell: cmd
         run: cmake --build build --target libs
-      - name: Build the video_out test executables excluded from the default build
-        shell: cmd
-        run: cmake --build build --target video_out_flip_tests video_out_mouse_tests video_out_dialog_input_tests
+      - name: Build the video_out test executables
+        run: |
+          output=$(python tools/select_tests.py targets build video_out)
+          targets=()
+          while IFS= read -r target; do
+            target=${target%$'\r'}
+            if [ -n "$target" ]; then
+              targets+=("$target")
+            fi
+          done <<< "$output"
+          if [ "${#targets[@]}" -gt 0 ]; then
+            ninja -C build "${targets[@]}"
+          fi
       - name: Register the lavapipe ICD for the video output tests
         run: |
           json=$(find "$RUNNER_TEMP/mesa" -iname '*lvp*.json' | head -1)
@@ -1111,10 +1121,10 @@ jobs:
         with:
           key: ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-shard-{0}-{1}-{2}', matrix.shard, env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) || format('windows-shard-{0}-{1}-{2}', matrix.shard, env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) }}
           restore-keys: |
-            ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-shard-{0}-{1}-', matrix.shard, env.WINLIBS_RELEASE) || format('windows-shard-{0}-{1}-', matrix.shard, env.WINLIBS_RELEASE) }}
-            windows-shard-${{ matrix.shard }}-${{ env.WINLIBS_RELEASE }}-
-            windows-${{ env.WINLIBS_RELEASE }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt') }}-
-            windows-${{ env.WINLIBS_RELEASE }}-
+            ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-shard-{0}-{1}', matrix.shard, env.WINLIBS_RELEASE) || format('windows-shard-{0}-{1}', matrix.shard, env.WINLIBS_RELEASE) }}
+            windows-shard-${{ matrix.shard }}-${{ env.WINLIBS_RELEASE }}
+            windows-${{ env.WINLIBS_RELEASE }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt') }}
+            windows-${{ env.WINLIBS_RELEASE }}
           max-size: 1.5G
           save: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.select)) }}
           evict-old-files: 7d
@@ -1137,6 +1147,7 @@ jobs:
           path: test-graph.json
           key: test-graph-${{ runner.os }}-${{ needs.eligibility.outputs.sha }}
           restore-keys: test-graph-${{ runner.os }}-
+          enableCrossOsArchive: true
       - name: Select the tests the change reaches
         if: ${{ inputs.select }}
         env:
@@ -1299,8 +1310,8 @@ jobs:
         with:
           key: windows-pr-${{ env.WINLIBS_RELEASE }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt') }}
           restore-keys: |
-            windows-${{ env.WINLIBS_RELEASE }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt') }}-
-            windows-${{ env.WINLIBS_RELEASE }}-
+            windows-${{ env.WINLIBS_RELEASE }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt') }}
+            windows-${{ env.WINLIBS_RELEASE }}
           max-size: 2G
           save: false
       - id: ffmpeg-cache
@@ -1344,6 +1355,7 @@ jobs:
           path: test-graph.json
           key: test-graph-${{ runner.os }}-${{ needs.eligibility.outputs.sha }}
           restore-keys: test-graph-${{ runner.os }}-
+          enableCrossOsArchive: true
       - name: Select the tests the pull request reaches
         id: pr-select
         env:
@@ -1451,6 +1463,7 @@ jobs:
         with:
           path: test-graph.json
           key: test-graph-Windows-${{ github.sha }}
+          enableCrossOsArchive: true
 
   pipe-write:
     needs: eligibility
