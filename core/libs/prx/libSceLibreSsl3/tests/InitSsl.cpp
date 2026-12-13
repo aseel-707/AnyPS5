@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -22,6 +24,13 @@ constexpr std::uint64_t NoOperation = 0x80000000;
 int main() {
     Require(OPENSSL_init_ssl_nid_postfix(0, nullptr) == 1);
     Require(OPENSSL_init_ssl_nid_postfix(NoOperation, nullptr) == 1);
+    bool threwNotImplemented = false;
+    try {
+        OPENSSL_init_ssl_nid_postfix(LoadConfig, nullptr);
+    } catch (const std::runtime_error& error) {
+        threwNotImplemented = std::string(error.what()).find("not implemented") != std::string::npos;
+    }
+    Require(threwNotImplemented);
     Require(OPENSSL_init_ssl_nid_postfix(NoLoadConfig | LoadConfig, nullptr) == 1);
     Require(OPENSSL_init_ssl_nid_postfix(LoadConfig, nullptr) == 1);
     Require(OPENSSL_init_ssl_nid_postfix(NoLoadConfig, nullptr) == 1);

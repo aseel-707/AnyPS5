@@ -43,6 +43,20 @@ void PutError(int reason) {
     LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, reason);
 }
 
+void RequireReadable(const void* address, std::size_t size, const char* caller) {
+    const int savedErrno = errno;
+    const bool readable = GuestReadable_nid_no_patch(address, size);
+    errno = savedErrno;
+    if (!readable) GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* address, std::size_t size, const char* caller) {
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(address, size);
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(caller);
+}
+
 std::size_t FieldSize(const EcGroup& group) {
     return mbedtls_mpi_size(&group.group.P);
 }
@@ -105,7 +119,10 @@ bool WritableBignum(const LibreSsl3Bignum* record) {
     if (!readable) return false;
     if (!local.data) return true;
     const std::size_t limbs = local.capacity > 0 ? static_cast<std::size_t>(local.capacity) : 0u;
-    return limbs == 0u || GuestWritable_nid_no_patch(local.data, limbs * sizeof(std::uint64_t));
+    const int savedErrnoLimbs = errno;
+    const bool limbsWritable = limbs == 0u || GuestWritable_nid_no_patch(local.data, limbs * sizeof(std::uint64_t));
+    errno = savedErrnoLimbs;
+    return limbsWritable;
 }
 
 }
@@ -115,6 +132,8 @@ extern "C" {
 int APS5_VABI EC_POINT_get_affine_coordinates_GFp_nid_postfix(const EcGroup* group, const EcPoint* point,
     LibreSsl3Bignum* x, LibreSsl3Bignum* y, void*) {
     if (!group || !point) throw std::invalid_argument("EC_POINT_get_affine_coordinates_GFp requires a group and a point");
+    RequireReadable(group, sizeof(*group), __func__);
+    RequireReadable(point, sizeof(*point), __func__);
     if (!SameCurve(*group, *point)) {
         PutError(EcRIncompatibleObjects);
         return 0;
@@ -144,6 +163,9 @@ int APS5_VABI EC_POINT_get_affine_coordinates_GFp_nid_postfix(const EcGroup* gro
 int APS5_VABI EC_POINT_set_affine_coordinates_GFp_nid_postfix(const EcGroup* group, EcPoint* point,
     const LibreSsl3Bignum* x, const LibreSsl3Bignum* y, void*) {
     if (!group || !point) throw std::invalid_argument("EC_POINT_set_affine_coordinates_GFp requires a group and a point");
+    RequireReadable(group, sizeof(*group), __func__);
+    RequireReadable(point, sizeof(*point), __func__);
+    RequireWritable(point, sizeof(*point), __func__);
     if (!SameCurve(*group, *point)) {
         PutError(EcRIncompatibleObjects);
         return 0;
