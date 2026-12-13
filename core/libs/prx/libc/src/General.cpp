@@ -1895,26 +1895,29 @@ extern "C" std::filesystem::path ResolvePathNoFollow_nid_no_patch(const char* pa
     return resolved;
 }
 
-static int ResolvePathInDirectoryInternal(const char* baseDirectory, const char* path, std::filesystem::path& resolved, bool module, bool archived, bool followFinal) {
+static int ResolvePathInDirectoryInternal(const char* baseDirectory, const char* path, std::filesystem::path& resolved, bool module, bool archived, bool followFinal, bool rejectWindowsRoot = true, std::vector<std::filesystem::path>* allowedRootsOut = nullptr) {
     if (path == nullptr) return 14;
     const RestoreErrno restore;
     try {
         AppArchiveReady_nid_no_patch();
         std::filesystem::path candidate;
+        std::vector<std::filesystem::path> roots;
+        auto* const rootsOut = allowedRootsOut != nullptr ? &roots : nullptr;
         {
             auto& state = Directories();
             std::lock_guard lock(state.mutex);
             const ModuleLookup lookup = module ? ModuleLookup::Fallback : ModuleLookup::None;
             if (baseDirectory == nullptr || *baseDirectory == '\0' || path[0] == '/') {
-                candidate = ResolveFromBase(state, std::nullopt, path, lookup, true, true, followFinal);
+                candidate = ResolveFromBase(state, std::nullopt, path, lookup, true, rejectWindowsRoot, followFinal, rootsOut);
             } else {
                 const auto guestBase = GuestDirectoryForHostBase(state, std::filesystem::path(reinterpret_cast<const char8_t*>(baseDirectory)));
                 if (!guestBase) return 13;
-                candidate = ResolveFromBase(state, guestBase, path, lookup, true, true, followFinal);
+                candidate = ResolveFromBase(state, guestBase, path, lookup, true, rejectWindowsRoot, followFinal, rootsOut);
             }
         }
         if (!archived) AppArchiveRefuseOnly_nid_no_patch(candidate, path, "reading");
         resolved = std::move(candidate);
+        if (allowedRootsOut != nullptr) *allowedRootsOut = std::move(roots);
         return 0;
     } catch (const std::bad_alloc&) {
         return 12;
@@ -1932,27 +1935,12 @@ extern "C" int ResolvePathInDirectoryNoFollowError_nid_no_patch(const char* base
     return ResolvePathInDirectoryInternal(baseDirectory, path, resolved, module, archived, false);
 }
 
-extern "C" int VerifyGuestLinkTargetContained_nid_no_patch(const char* baseDirectory, const char* path, const std::filesystem::path& resolvedLink) {
-    if (path == nullptr) return 14;
+extern "C" int ResolvePathNoFollowWithRootsError_nid_no_patch(const char* baseDirectory, const char* path, std::filesystem::path& resolved, std::vector<std::filesystem::path>& allowedRoots, bool rejectWindowsRoot, bool module, bool archived) {
+    return ResolvePathInDirectoryInternal(baseDirectory, path, resolved, module, archived, false, rejectWindowsRoot, &allowedRoots);
+}
+
+extern "C" int VerifyLinkTargetUnderRoots_nid_no_patch(const std::filesystem::path& resolvedLink, const std::vector<std::filesystem::path>& allowedRoots) {
     const RestoreErrno restore;
-    std::vector<std::filesystem::path> allowedRoots;
-    try {
-        AppArchiveReady_nid_no_patch();
-        auto& state = Directories();
-        std::lock_guard lock(state.mutex);
-        if (baseDirectory == nullptr || *baseDirectory == '\0' || path[0] == '/') {
-            ResolveFromBase(state, std::nullopt, path, ModuleLookup::None, true, false, false, &allowedRoots);
-        } else {
-            const auto guestBase = GuestDirectoryForHostBase(state, std::filesystem::path(reinterpret_cast<const char8_t*>(baseDirectory)));
-            if (!guestBase) return 13;
-            ResolveFromBase(state, guestBase, path, ModuleLookup::None, true, true, false, &allowedRoots);
-        }
-    } catch (const std::bad_alloc&) {
-        return 12;
-    } catch (const std::filesystem::filesystem_error& error) {
-        if (error.code() == std::errc::illegal_byte_sequence) return 2;
-        return FilesystemError(error.code());
-    }
     const auto linkParent = resolvedLink.parent_path().empty() ? std::filesystem::path(".") : resolvedLink.parent_path();
     const auto error = CheckContainedUnderRoots(linkParent, resolvedLink, allowedRoots, std::nullopt, true);
     if (!error || error == std::errc::too_many_symbolic_link_levels) return 0;
