@@ -10,8 +10,6 @@
 #include <cstring>
 #include <fcntl.h>
 #include <source_location>
-#include <stdexcept>
-#include <string_view>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -42,14 +40,25 @@ static void CheckError(int descriptor, int error) {
 }
 
 #ifdef _WIN32
-template<class TCall>
-static bool NotImplemented(TCall call, std::string_view message) {
-    try {
-        call();
-    } catch (const std::runtime_error& error) {
-        return error.what() == message;
-    }
-    return false;
+static void CheckConsoleHandle(int descriptor, const char* expected) {
+    const auto length = std::strlen(expected);
+    std::array<char, 16> name;
+    name.fill('!');
+    const auto before = name;
+    *__error_nid_postfix() = 123;
+    Require(ttyname_r_nid_postfix(descriptor, nullptr, 0) == 34);
+    Require(*__error_nid_postfix() == 123);
+    Require(ttyname_r_nid_postfix(descriptor, nullptr, 16) == 22);
+    Require(*__error_nid_postfix() == 123);
+    Require(ttyname_r_nid_postfix(descriptor, name.data(), length) == 34);
+    Require(*__error_nid_postfix() == 123 && name == before);
+    Require(ttyname_r_nid_postfix(descriptor, reinterpret_cast<char*>(std::uintptr_t{1}), length + 1) == 14);
+    Require(*__error_nid_postfix() == 123);
+    Require(ttyname_r_nid_postfix(descriptor, name.data(), length + 1) == 0);
+    Require(*__error_nid_postfix() == 123);
+    Require(std::memcmp(name.data(), expected, length + 1) == 0 && name[length + 1] == '!');
+    const char* result = ttyname_nid_postfix(descriptor);
+    Require(result && std::strcmp(result, expected) == 0 && *__error_nid_postfix() == 123);
 }
 
 static void CheckTerminal() {
@@ -58,18 +67,17 @@ static void CheckTerminal() {
     CheckError(nullDevice, 25);
     Require(::_close(nullDevice) == 0);
 
-    const int console = ::_open("CONIN$", _O_RDONLY);
-    if (console < 0) return;
-    std::array<char, 16> name;
-    name.fill('!');
-    const auto before = name;
-    *__error_nid_postfix() = 123;
-    Require(ttyname_r_nid_postfix(console, nullptr, 0) == 34);
-    Require(ttyname_r_nid_postfix(console, nullptr, 16) == 22);
-    Require(NotImplemented([&] { ttyname_r_nid_postfix(console, name.data(), name.size()); }, "ttyname_r_nid_postfix not implemented"));
-    Require(*__error_nid_postfix() == 123 && name == before);
-    Require(NotImplemented([&] { ttyname_nid_postfix(console); }, "ttyname_nid_postfix not implemented"));
-    Require(::_close(console) == 0);
+    const int consoleIn = ::_open("CONIN$", _O_RDONLY);
+    if (consoleIn >= 0) {
+        CheckConsoleHandle(consoleIn, "CONIN$");
+        Require(::_close(consoleIn) == 0);
+    }
+
+    const int consoleOut = ::_open("CONOUT$", _O_RDWR);
+    if (consoleOut >= 0) {
+        CheckConsoleHandle(consoleOut, "CONOUT$");
+        Require(::_close(consoleOut) == 0);
+    }
 }
 #else
 static void CheckTerminal() {
@@ -94,7 +102,7 @@ static void CheckTerminal() {
     Require(*__error_nid_postfix() == 123);
     Require(std::memcmp(name.data(), expected.data(), length + 1) == 0 && name[length + 1] == '!');
     const char* result = ttyname_nid_postfix(slave);
-    Require(result && std::strcmp(result, expected.data()) == 0);
+    Require(result && std::strcmp(result, expected.data()) == 0 && *__error_nid_postfix() == 123);
     Require(::close(slave) == 0 && ::close(master) == 0);
 }
 #endif

@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 #include FT_CACHE_H
+#include FT_MODULE_H
 
 #include <algorithm>
 #include <cerrno>
@@ -28,7 +29,7 @@ struct CacheManager {
 struct RegisteredLibraryEntry {
     std::list<CacheManager> managers;
     std::size_t activeUses = 0;
-    bool destroying = false;
+    bool closing = false;
 };
 
 std::mutex cacheMutex;
@@ -65,12 +66,18 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
+bool CopyInSafe(void* destination, const void* source, std::size_t bytes) {
+    const ErrnoGuard errnoGuard;
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
 FT_Error RequestFace(FTC_FaceID faceId, FT_Library, FT_Pointer requestData, FT_Face* target) {
     const auto& manager = *static_cast<const CacheManager*>(requestData);
     GuestFaceRec* face = nullptr;
     const FT_Error error = manager.requester(faceId, manager.library, manager.requestData, &face);
     if (error) return error;
 
+    std::lock_guard lock(manager.library->facesMutex);
     const auto& faces = manager.library->faces;
     const auto owner = std::find_if(faces.begin(), faces.end(), [face](const auto& candidate) { return &candidate->rec == face; });
     if (owner == faces.end() || (*owner)->finalized || !(*owner)->host) return FT_Err_Invalid_Face_Handle;
@@ -93,7 +100,7 @@ extern "C" bool FreeTypeIsRegisteredLibrary_nid_no_patch(const FreeType::GuestLi
     if (!library) return false;
     std::lock_guard lock(cacheMutex);
     const auto entry = cacheManagers.find(const_cast<FreeType::GuestLibrary*>(library));
-    return entry != cacheManagers.end() && !entry->second.destroying;
+    return entry != cacheManagers.end() && !entry->second.closing;
 }
 
 extern "C" bool FreeTypeWithRegisteredLibrary_nid_no_patch(const FreeType::GuestLibrary* library,
@@ -105,11 +112,113 @@ extern "C" bool FreeTypeWithRegisteredLibrary_nid_no_patch(const FreeType::Guest
     {
         std::lock_guard lock(cacheMutex);
         const auto entry = cacheManagers.find(const_cast<FreeType::GuestLibrary*>(library));
-        if (entry == cacheManagers.end() || entry->second.destroying || !entry->first->host) return false;
+        if (entry == cacheManagers.end() || entry->second.closing || !entry->first->host) return false;
         host = entry->first->host;
         pin.Attach(&entry->second);
     }
     return callback(host, context);
+}
+
+extern "C" bool FreeTypeIsRegisteredLibraryWithHost_nid_no_patch(const FreeType::GuestLibrary* library, FT_Library host) {
+    if (!library || !host) return false;
+    std::lock_guard lock(cacheMutex);
+    if (cacheManagers.find(const_cast<FreeType::GuestLibrary*>(library)) == cacheManagers.end()) return false;
+    return library->host == host;
+}
+
+extern "C" bool FreeTypePinLibrary_nid_no_patch(FreeType::GuestLibrary* library, FT_Library* outHostLibrary) {
+    if (!library) return false;
+    std::lock_guard lock(cacheMutex);
+    const auto entry = cacheManagers.find(library);
+    if (entry == cacheManagers.end() || entry->second.closing || !library->host) return false;
+    if (FT_Reference_Library(library->host) != FT_Err_Ok) return false;
+    ++library->references;
+    if (outHostLibrary) *outHostLibrary = library->host;
+    return true;
+}
+
+extern "C" int FreeTypeReleaseLibrary_nid_no_patch(FreeType::GuestLibrary* library, bool allowCustomMemory) {
+    if (!library) return FT_Done_FreeType(nullptr);
+    FT_Library host = nullptr;
+    bool useDoneLibrary = false;
+    std::list<CacheManager> managers;
+    {
+        std::unique_lock lock(cacheMutex);
+        const auto entry = cacheManagers.find(library);
+        if (entry == cacheManagers.end() || entry->second.closing) return FT_Err_Invalid_Library_Handle;
+        host = library->host;
+        if (library->references > 1) {
+            const FT_Error error = FT_Done_Library(host);
+            if (error == 0) --library->references;
+            return error;
+        }
+        if (!allowCustomMemory && library->guestMemory && !library->borrowedMemory) {
+            NotImplemented_nid_no_patch("FT_Done_FreeType");
+        }
+        useDoneLibrary = (library->guestMemory != nullptr || library->borrowedMemory != nullptr);
+        RegisteredLibraryEntry& state = entry->second;
+        state.closing = true;
+        cacheCv.wait(lock, [&] { return state.activeUses == 0; });
+        managers.splice(managers.end(), state.managers);
+    }
+    for (auto& manager : managers) FTC_Manager_Done(manager.native);
+    const FT_Error error = useDoneLibrary ? FT_Done_Library(host) : FT_Done_FreeType(host);
+    {
+        std::lock_guard lock(cacheMutex);
+        cacheManagers.erase(library);
+    }
+    if (error == 0) delete library;
+    return error;
+}
+
+extern "C" void FreeTypeUnpinLibrary_nid_no_patch(FreeType::GuestLibrary* library) {
+    (void)FreeTypeReleaseLibrary_nid_no_patch(library, true);
+}
+
+extern "C" bool FreeTypePinFace_nid_no_patch(FreeType::GuestFaceRec* face, FreeType::GuestFace** outFace,
+                                             FT_Face* outHostFace, FT_Library* outHostLibrary) {
+    if (!face || !outFace || !outHostFace || !outHostLibrary) return false;
+    void* internal = nullptr;
+    if (!CopyInSafe(&internal, &face->internal, sizeof(internal)) || !internal) return false;
+    auto* owner = static_cast<FreeType::GuestFace*>(internal);
+    FreeType::GuestLibrary* library = nullptr;
+    if (!CopyInSafe(&library, &owner->library, sizeof(library)) || !library) return false;
+
+    std::lock_guard lock(cacheMutex);
+    const auto entry = cacheManagers.find(library);
+    if (entry == cacheManagers.end() || entry->second.closing || !library->host) return false;
+    std::lock_guard facesLock(library->facesMutex);
+    for (const auto& candidate : library->faces) {
+        if (candidate.get() == owner && &candidate->rec == face && !candidate->finalized && candidate->host) {
+            if (FT_Reference_Library(library->host) != FT_Err_Ok) return false;
+            if (candidate->pinCount == 0) {
+                if (FT_Reference_Face(candidate->host) != FT_Err_Ok) {
+                    FT_Done_Library(library->host);
+                    return false;
+                }
+            }
+            ++candidate->pinCount;
+            ++library->references;
+            *outFace = owner;
+            *outHostFace = candidate->host;
+            *outHostLibrary = library->host;
+            return true;
+        }
+    }
+    return false;
+}
+
+extern "C" void FreeTypeUnpinFace_nid_no_patch(FreeType::GuestLibrary* library, FreeType::GuestFace* owner, FT_Face hostFace) {
+    bool releaseNative = false;
+    if (library && owner) {
+        std::lock_guard facesLock(library->facesMutex);
+        if (owner->pinCount > 0) {
+            --owner->pinCount;
+            releaseNative = (owner->pinCount == 0);
+        }
+    }
+    if (releaseNative && hostFace) FT_Done_Face(hostFace);
+    if (library) FreeTypeUnpinLibrary_nid_no_patch(library);
 }
 
 bool DestroyCacheManagers_nid_no_patch(GuestLibrary* library) {
@@ -117,9 +226,9 @@ bool DestroyCacheManagers_nid_no_patch(GuestLibrary* library) {
     {
         std::unique_lock lock(cacheMutex);
         const auto entry = cacheManagers.find(library);
-        if (entry == cacheManagers.end() || entry->second.destroying) return false;
+        if (entry == cacheManagers.end() || entry->second.closing) return false;
         RegisteredLibraryEntry& state = entry->second;
-        state.destroying = true;
+        state.closing = true;
         cacheCv.wait(lock, [&] { return state.activeUses == 0; });
         managers.splice(managers.end(), state.managers);
         cacheManagers.erase(library);
@@ -136,7 +245,7 @@ extern "C" int FreeTypeNewCacheManager_nid_no_patch(GuestLibrary* library, std::
     {
         std::lock_guard lock(cacheMutex);
         const auto entry = cacheManagers.find(library);
-        if (entry == cacheManagers.end() || entry->second.destroying) return FT_Err_Invalid_Library_Handle;
+        if (entry == cacheManagers.end() || entry->second.closing) return FT_Err_Invalid_Library_Handle;
         if (!target || !requester) return FT_Err_Invalid_Argument;
         host = entry->first->host;
         pin.Attach(&entry->second);
@@ -156,7 +265,7 @@ extern "C" int FreeTypeNewCacheManager_nid_no_patch(GuestLibrary* library, std::
         {
             std::lock_guard lock(cacheMutex);
             const auto entry = cacheManagers.find(library);
-            if (entry == cacheManagers.end() || entry->second.destroying) return FT_Err_Invalid_Library_Handle;
+            if (entry == cacheManagers.end() || entry->second.closing) return FT_Err_Invalid_Library_Handle;
             if (!GuestCopyOut_nid_no_patch(target, &handle, sizeof(handle))) return FT_Err_Invalid_Argument;
             entry->second.managers.splice(entry->second.managers.end(), pending);
             native.release();
