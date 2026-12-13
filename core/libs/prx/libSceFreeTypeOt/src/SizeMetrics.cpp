@@ -59,14 +59,18 @@ FT_Long PixelCeil(FT_Long value) {
 
 std::int64_t MatchAdd(std::int64_t left, std::int64_t right, const char* function) {
     std::int64_t result = 0;
-    if (__builtin_add_overflow(left, right, &result)) NotImplemented_nid_no_patch(function);
+    if (__builtin_add_overflow(left, right, &result)) {
+        throw std::runtime_error(std::string(function) + ": metric addition overflow");
+    }
     return result;
 }
 
 std::int64_t MatchRequestDimension(std::int64_t value, std::uint32_t resolution, const char* function) {
     if (!resolution) return value;
     std::int64_t product = 0;
-    if (__builtin_mul_overflow(value, static_cast<std::int64_t>(resolution), &product)) NotImplemented_nid_no_patch(function);
+    if (__builtin_mul_overflow(value, static_cast<std::int64_t>(resolution), &product)) {
+        throw std::runtime_error(std::string(function) + ": request dimension overflow");
+    }
     return MatchAdd(product, 36, function) / 72;
 }
 
@@ -79,7 +83,7 @@ bool MatchReadStrike(const GuestFaceRec& face, std::int32_t index, GuestBitmapSi
     std::uintptr_t address = 0;
     if (__builtin_mul_overflow(static_cast<std::uintptr_t>(index), sizeof(strike), &offset) ||
         __builtin_add_overflow(reinterpret_cast<std::uintptr_t>(face.available_sizes), offset, &address)) {
-        NotImplemented_nid_no_patch(function);
+        throw std::runtime_error(std::string(function) + ": strike address overflow");
     }
     return GuestCopyIn_nid_no_patch(&strike, reinterpret_cast<const void*>(address), sizeof(strike));
 }
@@ -323,11 +327,11 @@ extern "C" void APS5_VABI FT_Select_Metrics_nid_postfix(GuestFaceRec* face, std:
 
 extern "C" std::int32_t APS5_VABI FT_Match_Size_nid_postfix(GuestFaceRec* face, const GuestSizeRequestRec* request, unsigned char ignoreWidth,
     std::uint64_t* sizeIndex) {
-    if (!face) NotImplemented_nid_no_patch(__func__);
+    if (!face) GuestFault_nid_no_patch(__func__);
     GuestFaceRec header{};
     if (!GuestCopyIn_nid_no_patch(&header, face, sizeof(header))) return FT_Err_Invalid_Argument;
     if (!(header.face_flags & FT_FACE_FLAG_FIXED_SIZES)) return FT_Err_Invalid_Face_Handle;
-    if (!request) NotImplemented_nid_no_patch(__func__);
+    if (!request) GuestFault_nid_no_patch(__func__);
     GuestSizeRequestRec guestRequest{};
     if (!GuestCopyIn_nid_no_patch(&guestRequest, request, sizeof(guestRequest))) return FT_Err_Invalid_Argument;
     if (guestRequest.type != FT_SIZE_REQUEST_TYPE_NOMINAL) return FT_Err_Unimplemented_Feature;
@@ -341,7 +345,7 @@ extern "C" std::int32_t APS5_VABI FT_Match_Size_nid_postfix(GuestFaceRec* face, 
     width = MatchRound(width, __func__);
     height = MatchRound(height, __func__);
     if (!width || !height) return FT_Err_Invalid_Pixel_Size;
-    if (header.num_fixed_sizes > 0 && !header.available_sizes) NotImplemented_nid_no_patch(__func__);
+    if (header.num_fixed_sizes > 0 && !header.available_sizes) GuestFault_nid_no_patch(__func__);
     for (std::int32_t index = 0; index < header.num_fixed_sizes; ++index) {
         GuestBitmapSize strike{};
         if (!MatchReadStrike(header, index, strike, __func__)) return FT_Err_Invalid_Argument;
