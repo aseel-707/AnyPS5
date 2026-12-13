@@ -1565,6 +1565,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceIcu PRIVATE CharNames.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_char_names_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CharNames.cpp)
+    target_include_directories(guest_icu_char_names_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_char_names_tests PRIVATE libSceIcu libkernel libc icu_common)
+    configure_windows_unwind(guest_icu_char_names_tests)
+    add_test(NAME guest_icu_char_names COMMAND guest_icu_char_names_tests)
+    set_tests_properties(guest_icu_char_names PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_char_names PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_test_executable(guest_icu_slice8_resources_utils_cleanup_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Slice8ResourcesUtilsCleanup.cpp)
     target_include_directories(guest_icu_slice8_resources_utils_cleanup_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ICU_SOURCE_DIR}/common)

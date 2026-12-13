@@ -67,6 +67,7 @@ constexpr std::uint32_t MarkerPush = 0x68750001u;
 constexpr std::uint32_t MarkerPop = 0x68750002u;
 constexpr std::uint32_t MarkerSet = 0x68750003u;
 constexpr std::uint32_t MarkerColorPush = 0x6875000eu;
+constexpr std::uint32_t MarkerColorSet = 0x6875000fu;
 constexpr std::uint32_t PrepareFlip = 0x68750777u;
 constexpr std::uint32_t PrepareFlipLabel = 0x68750778u;
 constexpr std::uint32_t WriteDataToMemory = 0x500u;
@@ -628,9 +629,20 @@ int APS5_VABI sceGnmInsertDingDongMarker_nid_disambig1(std::uint32_t* cmd, std::
     return 0;
 }
 
-int APS5_VABI sceGnmInsertSetColorMarker() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceGnmInsertSetColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
+    if (!cmd || !marker || size < 9u || size > 0x4001u) return -1;
+    std::string text;
+    const int savedErrno = errno;
+    const int copied = CopyGuestString_nid_no_patch(marker, static_cast<std::size_t>(size) * 4u, text);
+    errno = savedErrno;
+    if (copied != 0) return -1;
+    const auto words = MarkerWords(text.c_str(), 4);
+    if (words + 2 != size) return -1;
+    std::vector<std::uint32_t> packet(size, 0u);
+    WriteMarker(packet.data(), MarkerColorSet, text.c_str(), words, &color);
+    const bool written = GuestCopyOut_nid_no_patch(cmd, packet.data(), packet.size() * sizeof(std::uint32_t));
+    errno = savedErrno;
+    return written ? 0 : -1;
 }
 
 int APS5_VABI sceGnmInsertWaitFlipDone(std::uint32_t* cmd, std::uint32_t size, std::uint32_t handle, std::uint32_t index) {
@@ -897,16 +909,6 @@ int APS5_VABI sceGnmDestroyWorkloadStream_nid_disambig1(std::uint32_t stream) {
 int APS5_VABI sceGnmDingDongForWorkload_nid_disambig1(std::uint32_t vqueueId, std::uint32_t nextOffsetDw, std::uint64_t) {
     if (vqueueId == 0) return 0;
     return sceGnmDingDong(vqueueId, nextOffsetDw);
-}
-
-int APS5_VABI sceGnmDrawIndexMultiInstanced_nid_disambig1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceGnmDrawOpaqueAuto_nid_disambig1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceGnmGetGpuBlockStatus_nid_disambig1(void) {
