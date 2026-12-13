@@ -23,6 +23,13 @@ namespace {
 
 constexpr int invalidArgument = static_cast<int>(0xFFFFFF99u);
 constexpr int notInitialized = static_cast<int>(0xFFFFFF9Au);
+constexpr int alreadyInitialized = static_cast<int>(0xFFFFFF9Bu);
+
+struct InitParam {
+    std::uint32_t size;
+    std::uint32_t flags;
+};
+static_assert(sizeof(InitParam) == 8);
 
 void ClobberErrno(std::uintptr_t, std::size_t) { errno = 99; }
 
@@ -50,6 +57,27 @@ char* UnreadablePage() {
     void* page = mmap(nullptr, static_cast<std::size_t>(pageSize), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(page != MAP_FAILED);
     return static_cast<char*>(page);
+#endif
+}
+
+char* ReadableThenUnreadableBoundary() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* pages = static_cast<char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+    return pages + pageSize;
+#else
+    const long pageSizeLong = sysconf(_SC_PAGESIZE);
+    Require(pageSizeLong > 0);
+    const auto pageSize = static_cast<std::size_t>(pageSizeLong);
+    void* pages = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(pages != MAP_FAILED);
+    Require(mprotect(static_cast<char*>(pages) + pageSize, pageSize, PROT_NONE) == 0);
+    return static_cast<char*>(pages) + pageSize;
 #endif
 }
 
@@ -244,5 +272,65 @@ int main() {
     Require(any == anyBefore);
     Require(fsStats == fsStatsBefore);
     Require(startParam == startParamBefore);
+
+    const InitParam zeroSize{0, 0};
+    const InitParam fourSize{4, 0};
+    const InitParam sevenSize{7, 0};
+    const InitParam nineSize{9, 0};
+    const InitParam validDefault{8, 0};
+    const InitParam validFlags{8, 0x12345678u};
+    const InitParam validDefaultBefore = validDefault;
+    const InitParam validFlagsBefore = validFlags;
+
+    Require(sceIduInit(nullptr) == invalidArgument);
+    Require(sceIduInit(&zeroSize) == invalidArgument);
+    Require(sceIduInit(&fourSize) == invalidArgument);
+    Require(sceIduInit(&sevenSize) == invalidArgument);
+    Require(sceIduInit(&nineSize) == invalidArgument);
+    Require(sceIduTerm() == 0);
+
+    char* boundary = ReadableThenUnreadableBoundary();
+    std::uint32_t validSizeWord = 8;
+    std::memcpy(boundary - sizeof(validSizeWord), &validSizeWord, sizeof(validSizeWord));
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+    errno = 73;
+    RequireFault([&] { return sceIduInit(boundary - sizeof(validSizeWord)); });
+    Require(errno == 73);
+
+    std::uint32_t wrongSizeWord = 4;
+    std::memcpy(boundary - sizeof(wrongSizeWord), &wrongSizeWord, sizeof(wrongSizeWord));
+    errno = 73;
+    Require(sceIduInit(boundary - sizeof(wrongSizeWord)) == invalidArgument);
+    Require(errno == 73);
+
+    errno = 73;
+    Require(sceIduInit(&validDefault) == 0);
+    Require(errno == 73);
+    Require(validDefault.size == validDefaultBefore.size && validDefault.flags == validDefaultBefore.flags);
+
+    errno = 73;
+    Require(sceIduInit(&validDefault) == alreadyInitialized);
+    Require(errno == 73);
+    Require(sceIduInit(&validFlags) == alreadyInitialized);
+    Require(sceIduInit(nullptr) == invalidArgument);
+    Require(sceIduInit(&nineSize) == invalidArgument);
+    RequireFault([&] { return sceIduInit(unreadable); });
+    std::memcpy(boundary - sizeof(validSizeWord), &validSizeWord, sizeof(validSizeWord));
+    RequireFault([&] { return sceIduInit(boundary - sizeof(validSizeWord)); });
+    Require(sceIduInit(&validDefault) == alreadyInitialized);
+
+    Require(sceIduTerm() == 0);
+    Require(sceIduTerm() == 0);
+
+    errno = 73;
+    Require(sceIduInit(&validFlags) == 0);
+    Require(errno == 73);
+    Require(validFlags.size == validFlagsBefore.size && validFlags.flags == validFlagsBefore.flags);
+    Require(sceIduInit(&validDefault) == alreadyInitialized);
+    Require(sceIduTerm() == 0);
+
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     return 0;
 }

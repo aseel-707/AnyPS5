@@ -1,6 +1,7 @@
 #include "prx/libSceFontGs/include/InventoryExports.hpp"
 #include "prx/libSceFont/include/Api.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -393,7 +394,7 @@ void Write(std::uint8_t* bytes, std::size_t offset, T value) {
     std::memcpy(bytes + offset, &value, sizeof(value));
 }
 
-std::uint32_t AlignUp(std::uint32_t value, std::uint32_t alignment) {
+constexpr std::uint32_t AlignUp(std::uint32_t value, std::uint32_t alignment) {
     return (value + alignment - 1) & (0u - alignment);
 }
 
@@ -445,14 +446,22 @@ constexpr bool GnmTileModeHasBanks(std::uint32_t tileMode) {
     return GnmIsMacroTiled((entry >> 2) & 0xf) && ((entry >> 22) & 7) != GnmMicroTileModeRotated;
 }
 
-constexpr std::uint32_t GnmThinOrThickTileMode(std::uint32_t arrayMode) {
-    std::uint32_t tileMode = 0;
-    while (tileMode < 0x1f) {
-        const std::uint32_t micro = GnmMicroMode(GnmTileModes[tileMode]);
-        if ((micro == GnmMicroTileModeThin || micro == GnmMicroTileModeThick) && GnmArrayMode(GnmTileModes[tileMode]) == arrayMode) break;
-        ++tileMode;
+constexpr std::array<std::uint32_t, 16> GnmThinOrThickTileModes = [] {
+    std::array<std::uint32_t, 16> table{};
+    for (std::uint32_t arrayMode = 0; arrayMode < table.size(); ++arrayMode) {
+        std::uint32_t tileMode = 0;
+        while (tileMode < 0x1f) {
+            const std::uint32_t micro = GnmMicroMode(GnmTileModes[tileMode]);
+            if ((micro == GnmMicroTileModeThin || micro == GnmMicroTileModeThick) && GnmArrayMode(GnmTileModes[tileMode]) == arrayMode) break;
+            ++tileMode;
+        }
+        table[arrayMode] = tileMode;
     }
-    return tileMode;
+    return table;
+}();
+
+constexpr std::uint32_t GnmThinOrThickTileMode(std::uint32_t arrayMode) {
+    return arrayMode < GnmThinOrThickTileModes.size() ? GnmThinOrThickTileModes[arrayMode] : 0x1fu;
 }
 
 static_assert([] {
@@ -582,7 +591,7 @@ struct GnmMacroTile {
     std::uint32_t residual;
 };
 
-GnmMacroTile GnmFindMacroTile(std::uint32_t tileMode, std::uint32_t bits, std::uint32_t fragments) {
+constexpr GnmMacroTile GnmFindMacroTile(std::uint32_t tileMode, std::uint32_t bits, std::uint32_t fragments) {
     const auto fragmentBits = static_cast<std::uint32_t>(std::popcount(fragments));
     if (fragmentBits != 1) return {false, 0, fragmentBits};
     if (fragments > 8 || tileMode > 0x1f) return {false, 0, 1};
@@ -602,11 +611,38 @@ GnmMacroTile GnmFindMacroTile(std::uint32_t tileMode, std::uint32_t bits, std::u
     return {true, index, 0};
 }
 
-bool GnmMacroTileIndex(std::uint32_t tileMode, std::uint32_t bits, std::uint32_t& index) {
+constexpr bool GnmMacroTileIndex(std::uint32_t tileMode, std::uint32_t bits, std::uint32_t& index) {
     const GnmMacroTile tile = GnmFindMacroTile(tileMode, bits, 1);
     if (tile.found) index = tile.index;
     return tile.found;
 }
+
+static_assert([] {
+    for (std::uint32_t tileMode = 0; tileMode < 32; ++tileMode) {
+        const std::uint32_t entry = GnmTileModes[tileMode];
+        const std::uint32_t arrayMode = GnmArrayMode(entry);
+        if (!GnmIsMacroTiled(arrayMode)) continue;
+        for (std::uint32_t bits = 1; bits <= 128; bits <<= 1) {
+            std::uint32_t macroIndex = 0;
+            if (!GnmMacroTileIndex(tileMode, bits, macroIndex)) continue;
+            const std::uint32_t macro = GnmMacroTileModes[macroIndex];
+            const std::uint32_t bankWidth = 1u << (macro & 3);
+            const std::uint32_t tileBytes = (GnmThicknessOf(arrayMode) * bits * 8) & 0x1ffffff8;
+            std::uint32_t split = GnmMicroMode(entry) == 2 ? 0x40u << ((entry >> 11) & 7) : tileBytes << ((entry >> 25) & 3);
+            if (GnmMicroMode(entry) != 2 && split < 0x101) split = 0x100;
+            if (split >= 0x400) split = 0x400;
+            const std::uint32_t splitBytes = tileBytes >= split ? split : tileBytes;
+            std::uint32_t bankTiles = 0x100 / (splitBytes * bankWidth);
+            if (bankTiles == 0) bankTiles = 1;
+            for (const bool neo : {false, true}) {
+                const std::uint32_t bankHeight = 1u << (neo ? (macro >> 8) & 3 : (macro >> 2) & 3);
+                const std::uint32_t macroBankHeight = AlignUp(bankHeight, bankTiles);
+                if (splitBytes * bankWidth * macroBankHeight > 0x400) return false;
+            }
+        }
+    }
+    return true;
+}());
 
 bool GnmComputeMacroLayout(std::uint32_t tileMode, std::uint32_t arrayMode, std::uint32_t pipes, bool neo, std::uint32_t width,
                            std::uint32_t height, std::uint32_t bits, GnmSurfaceLayout& layout) {
@@ -637,7 +673,7 @@ bool GnmComputeMacroLayout(std::uint32_t tileMode, std::uint32_t arrayMode, std:
     if (!std::has_single_bit(pipeTiles)) return false;
     const std::uint32_t macroAspect = AlignUp(aspect, pipeTiles);
     const std::uint32_t macroBankHeight = AlignUp(bankHeight, bankTiles);
-    if (splitBytes * bankWidth * macroBankHeight >= 0x401) NotImplemented_nid_no_patch("sceFontGraphicsGnmSurfaceInit");
+    if (splitBytes * bankWidth * macroBankHeight >= 0x401) return false;
     std::uint32_t pitchAlign = macroAspect * pipes * bankWidth * 8;
     const std::uint32_t heightAlign = banks * macroBankHeight * 8 / macroAspect;
     if (GnmIsPrt(arrayMode)) {
@@ -664,7 +700,7 @@ bool GnmComputeSurface(std::uint32_t tileMode, bool neo, std::uint32_t width, st
     if (GnmThicknessOf(original) == 8 && bits >= 0x41) return false;
     const std::uint32_t arrayMode = GnmDegradeArrayMode(original, bits);
     std::uint32_t macroMode = tileMode;
-    GnmTileModeForArrayMode(tileMode, arrayMode, macroMode);
+    const bool hasTileMode = GnmTileModeForArrayMode(tileMode, arrayMode, macroMode);
     layout.pitch = width;
     layout.height = height;
     if (arrayMode == 1) {
@@ -673,17 +709,30 @@ bool GnmComputeSurface(std::uint32_t tileMode, bool neo, std::uint32_t width, st
         const std::uint32_t pitchAlign = elements >= 9 ? elements : 8;
         const std::uint32_t slice = (0x100 / bytes) & 0xffff;
         const std::uint32_t sliceAlign = slice >= 0x41 ? slice : 0x40;
-        layout.pitch = AlignUp(width, pitchAlign);
-        while (static_cast<std::uint64_t>(layout.pitch) * height % sliceAlign != 0) layout.pitch += pitchAlign;
+        std::uint32_t requiredPitchAlign = pitchAlign;
+        if (height != 0) {
+            const unsigned shift = std::min<unsigned>(static_cast<unsigned>(std::countr_zero(height)), static_cast<unsigned>(std::countr_zero(sliceAlign)));
+            const std::uint32_t slicePitchAlign = sliceAlign >> shift;
+            if (slicePitchAlign > requiredPitchAlign) requiredPitchAlign = slicePitchAlign;
+        }
+        layout.pitch = AlignUp(width, requiredPitchAlign);
     } else if (arrayMode == 2 || arrayMode == 3) {
         const std::uint32_t thickness = GnmThicknessOf(arrayMode);
-        layout.pitch = AlignUp(width, 8);
         layout.height = AlignUp(height, 8);
-        while ((((layout.pitch * layout.height * bits + 7) >> 3) * thickness & 0xff) != 0) layout.pitch += 8;
+        std::uint32_t requiredPitchAlign = 8;
+        if (layout.height != 0) {
+            const unsigned tz = static_cast<unsigned>(std::countr_zero(static_cast<std::uint64_t>(layout.height) * bits * thickness));
+            if (tz < 11) {
+                const std::uint32_t aligned = 1u << (11 - tz);
+                if (aligned > requiredPitchAlign) requiredPitchAlign = aligned;
+            }
+        }
+        layout.pitch = AlignUp(width, requiredPitchAlign);
     } else if (arrayMode >= 4) {
         if (macroMode > 0x1f || !GnmComputeMacroLayout(macroMode, arrayMode, pipes, neo, width, height, bits, layout)) return false;
     }
-    return GnmTileModeForArrayMode(tileMode, arrayMode, layout.tileMode);
+    layout.tileMode = macroMode;
+    return hasTileMode;
 }
 
 std::uint32_t GnmTextureFormatWord(std::uint32_t format) {
@@ -699,7 +748,8 @@ std::uint32_t GnmTextureFormatWord(std::uint32_t format) {
 }
 
 bool GnmInitTexture(std::uint8_t* output, std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t tileMode,
-                    bool neo) {
+                    bool neo, bool& wroteTexture) {
+    wroteTexture = false;
     if (!GnmTextureFormatSupported(format) || width - 1 > 0x3fff || height - 1 > 0x3fff) return false;
     std::uint32_t texture[16] = {};
     if (neo) texture[6] = 8;
@@ -715,6 +765,7 @@ bool GnmInitTexture(std::uint8_t* output, std::uint32_t width, std::uint32_t hei
         texture[15] = height << 16 | (width & 0xffff);
     }
     std::memcpy(output, texture, sizeof(texture));
+    wroteTexture = true;
     return computed;
 }
 
@@ -739,26 +790,37 @@ std::uint32_t GnmTextureDataFormat(const std::uint8_t* texture) {
     return surface | (numeric == 6 ? 0x900 : numeric << 8) | channels;
 }
 
-std::uint32_t GnmBankMask(std::uint32_t tileMode, std::uint32_t surface, std::uint32_t fragments, bool neo, bool incrementResidual) {
-    const GnmMacroTile tile = GnmFindMacroTile(tileMode, GnmFormatBits(surface), fragments);
+std::uint32_t GnmTextureSurface(const std::uint8_t* texture) {
+    return (Read32(texture, 0x10) >> 2) & 0x1f;
+}
+
+std::uint32_t GnmBankMaskFromTile(const GnmMacroTile& tile, bool neo, bool incrementResidual) {
     const std::uint32_t field = neo ? (GnmMacroTileModes[tile.index] >> 12) & 3 : (GnmMacroTileModes[tile.index] >> 6) & 3;
     const std::uint32_t bits = tile.found ? field + 1 : tile.residual + (incrementResidual ? 1 : 0);
     return ~(0xffffffffu << (bits & 0x1f)) << (neo ? 4 : 3);
 }
 
+std::uint32_t GnmBankMask(std::uint32_t tileMode, std::uint32_t surface, std::uint32_t fragments, bool neo, bool incrementResidual) {
+    return GnmBankMaskFromTile(GnmFindMacroTile(tileMode, GnmFormatBits(surface), fragments), neo, incrementResidual);
+}
+
 std::uint32_t GnmTextureBankMask(const std::uint8_t* texture) {
     const std::uint32_t tiling = Read32(texture, 0x14);
-    return GnmBankMask(tiling & 0x1f, GnmTextureDataFormat(texture) & 0xff, 1u << ((tiling >> 15) & 3),
+    return GnmBankMask(tiling & 0x1f, GnmTextureSurface(texture), 1u << ((tiling >> 15) & 3),
                        (Read32(texture, 0x10) & 0x80000000) != 0, true);
 }
 
 bool GnmTextureHasBanks(const std::uint8_t* texture) {
-    return (GnmTextureDataFormat(texture) & 0xff) != 0 && GnmTileModeHasBanks(Read32(texture, 0x14) & 0x1f);
+    return GnmTextureSurface(texture) != 0 && GnmTileModeHasBanks(Read32(texture, 0x14) & 0x1f);
 }
 
 void GnmSetTextureBase(std::uint8_t* texture, std::uint32_t address) {
-    if (GnmTextureHasBanks(texture)) {
-        const std::uint32_t mask = GnmTextureBankMask(texture);
+    const std::uint32_t formatWord = Read32(texture, 0x10);
+    const std::uint32_t surface = (formatWord >> 2) & 0x1f;
+    const std::uint32_t tiling = Read32(texture, 0x14);
+    const std::uint32_t tileMode = tiling & 0x1f;
+    if (surface != 0 && GnmTileModeHasBanks(tileMode)) {
+        const std::uint32_t mask = GnmBankMask(tileMode, surface, 1u << ((tiling >> 15) & 3), (formatWord & 0x80000000) != 0, true);
         address = (address & ~mask) | (Read32(texture, 0) & mask);
     }
     Write(texture, 0, address);
@@ -767,7 +829,9 @@ void GnmSetTextureBase(std::uint8_t* texture, std::uint32_t address) {
 void GnmSetTextureMetadata(std::uint8_t* texture, std::uint32_t address) {
     const std::uint32_t tiling = Read32(texture, 0x14);
     if ((tiling & 0x7000) != 0 && GnmTileModeHasBanks((tiling >> 5) & 0x1f)) {
-        const std::uint32_t mask = GnmTextureBankMask(texture);
+        const std::uint32_t formatWord = Read32(texture, 0x10);
+        const std::uint32_t mask = GnmBankMask(tiling & 0x1f, (formatWord >> 2) & 0x1f, 1u << ((tiling >> 15) & 3),
+                                               (formatWord & 0x80000000) != 0, true);
         address = (address & ~mask) | (Read32(texture, 0x24) & mask);
     }
     Write(texture, 0x24, address);
@@ -816,7 +880,8 @@ void GnmTextureToResource(std::uint8_t* output, const std::uint8_t* texture, boo
     resource[1] = (format & 0x3f) << 20 | ((format << 18) & 0x3c000000);
     const std::uint32_t selects = GnmChannel(format, 0) | GnmChannel(format, 1) << 3 | GnmChannel(format, 2) << 6 | GnmChannel(format, 3) << 9;
     const std::uint32_t tiling = Read32(texture, 0x14);
-    const std::uint32_t word3 = (((0x94000000 | selects) & 0xfe0fffff) | (tiling & 0x1f) << 20) & 0xfffffff;
+    const std::uint32_t tileMode = tiling & 0x1f;
+    const std::uint32_t word3 = (((0x94000000 | selects) & 0xfe0fffff) | tileMode << 20) & 0xfffffff;
     const std::uint32_t depth = Read32(texture, 0x0c);
     const std::uint32_t slices = (depth >> 13) & 0x7ff;
     const std::uint32_t depthWord = depth & 0xffe7ff;
@@ -838,15 +903,29 @@ void GnmTextureToResource(std::uint8_t* output, const std::uint8_t* texture, boo
         resource[7] = Read32(texture, 0x34);
     }
     resource[6] = ((formatWord >> 7) & 0x1000000) | extra;
-    GnmSetResourceBase(resource, GnmTextureBase(texture));
-    std::uint32_t banks = 0;
-    if ((formatWord & 0x80000000) != 0 && GnmTextureHasBanks(texture)) {
-        const std::uint32_t mask = GnmBankMask(tiling & 0x1f, GnmTextureDataFormat(texture) & 0xff, 1u << ((tiling >> 15) & 3), true, false);
-        banks = mask & Read32(texture, 0) & 0xff0;
-    }
-    if ((resource[6] & 0x1000000) != 0 && GnmResourceHasBanks(resource)) {
-        const std::uint32_t mask = GnmResourceBankMask(resource, true, false);
-        resource[0] = (resource[0] & ~mask) | (mask & banks);
+    const std::uint32_t baseWord = Read32(texture, 0);
+    const std::uint32_t surface = format & 0x3f;
+    const bool neo = (formatWord & 0x80000000) != 0;
+    const bool texHasBanks = surface != 0 && GnmTileModeHasBanks(tileMode);
+    if (texHasBanks) {
+        const std::uint32_t texFragments = 1u << ((tiling >> 15) & 3);
+        const GnmMacroTile texTile = GnmFindMacroTile(tileMode, GnmFormatBits(surface), texFragments);
+        const std::uint32_t texMask = GnmBankMaskFromTile(texTile, neo, true);
+        const std::uint32_t cleanBase = baseWord & ~texMask;
+        const std::uint32_t resFragments = GnmResourceFragments(resource[3]);
+        const GnmMacroTile& resTile = resFragments == texFragments ? texTile : GnmFindMacroTile(tileMode, GnmFormatBits(surface), resFragments);
+        std::uint32_t outBase = (cleanBase & ~GnmBankMaskFromTile(resTile, (resource[6] & 0x1000000) != 0, true)) |
+                                (resource[0] & GnmBankMaskFromTile(resTile, (resource[6] & 0x1000000) != 0, true));
+        if (neo) {
+            const std::uint32_t banks = GnmBankMaskFromTile(texTile, true, false) & baseWord & 0xff0;
+            const std::uint32_t resMaskFalse = GnmBankMaskFromTile(resTile, true, false);
+            outBase = (outBase & ~resMaskFalse) | (resMaskFalse & banks);
+        }
+        resource[0] = outBase;
+        resource[1] &= 0xffffffc0;
+    } else {
+        resource[0] = baseWord;
+        resource[1] &= 0xffffffc0;
     }
     std::memcpy(output, resource, sizeof(resource));
 }
@@ -883,12 +962,31 @@ int APS5_VABI GnmBackendStructureTexture(void* object, void* texture, std::uint6
     return 0x20;
 }
 
+bool ReadGuestBytes(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool WriteGuestBytes(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
 int GnmSurfaceInit(void* surface, const void* config) {
-    if (surface == nullptr) return FontGsInvalidParameter;
-    auto* const out = static_cast<std::uint8_t*>(surface);
-    const auto* const in = static_cast<const std::uint8_t*>(config);
-    if (in[0x0d] == FontGnmSurfaceConfigTag) std::memset(out, 0, 0x100);
-    else Write<std::uint16_t>(out, 0x0e, 0);
+    if (surface == nullptr || config == nullptr) return FontGsInvalidParameter;
+    std::uint8_t in[0x80];
+    if (!ReadGuestBytes(in, config, sizeof(in))) return FontGsInvalidParameter;
+    if (in[0x0d] == FontGnmSurfaceConfigTag) {
+        const std::uint8_t zeros[0x100]{};
+        if (!WriteGuestBytes(surface, zeros, sizeof(zeros))) return FontGsInvalidParameter;
+    } else {
+        const std::uint16_t zero = 0;
+        if (!WriteGuestBytes(static_cast<std::uint8_t*>(surface) + 0x0e, &zero, sizeof(zero))) return FontGsInvalidParameter;
+    }
     if ((in[0x0d] | 4) != FontGnmSurfaceConfigTag) return FontGsInvalidParameter;
     if (Read32(in, 0x24) != 1 || Read32(in, 0x18) != 0 || Read32(in, 0x1c) != 0) return FontGsSurfaceConfigInvalid;
     const std::uint64_t base = Read64(in, 0);
@@ -934,7 +1032,12 @@ int GnmSurfaceInit(void* surface, const void* config) {
         return FontGsSurfaceConfigInvalid;
     }
     const bool neo = sceKernelIsNeoMode() != 0;
-    if (!GnmInitTexture(out + 0x40, width, height, format, tileMode, neo)) return FontGsSurfaceConfigInvalid;
+    std::uint8_t out[0x80]{};
+    bool wroteTexture = false;
+    if (!GnmInitTexture(out + 0x40, width, height, format, tileMode, neo, wroteTexture)) {
+        if (wroteTexture && !WriteGuestBytes(static_cast<std::uint8_t*>(surface) + 0x40, out + 0x40, 0x40)) return FontGsInvalidParameter;
+        return FontGsSurfaceConfigInvalid;
+    }
     GnmSetTextureBase(out + 0x40, static_cast<std::uint32_t>(base >> 8));
     Write(out, 0x5c, static_cast<std::uint32_t>(Read64(in, 0x58) >> 8));
     Write(out, 0x64, static_cast<std::uint32_t>(Read64(in, 0x78) >> 8));
@@ -960,6 +1063,7 @@ int GnmSurfaceInit(void* surface, const void* config) {
     Write<std::uint16_t>(out, 0x3a, 0);
     Write(out, 0x3c, static_cast<std::uint16_t>(width));
     Write(out, 0x3e, static_cast<std::uint16_t>(height));
+    if (!WriteGuestBytes(surface, out, sizeof(out))) return FontGsInvalidParameter;
     return 0;
 }
 
