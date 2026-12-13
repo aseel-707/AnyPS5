@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
+#include "prx/libSceIcu/NumberFormat.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/RelativeDateTimeFormatterBackend.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -237,7 +238,6 @@ URelativeDateTimeFormatter* APS5_VABI ureldatefmt_open_nid_postfix(const char* l
                                                                    std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
-    if (formatter != nullptr) NotImplemented_nid_no_patch(__func__);
 
     char hostLocale[MaxLocaleBytes]{};
     if (!ReadGuestLocale(locale, hostLocale, __func__)) {
@@ -245,7 +245,18 @@ URelativeDateTimeFormatter* APS5_VABI ureldatefmt_open_nid_postfix(const char* l
         return nullptr;
     }
     std::int32_t outgoing = incoming;
-    void* rawOpened = Icu::RelativeDateTimeFormatterBackend::Open(hostLocale, nullptr, width, context, &outgoing);
+    void* rawOpened = nullptr;
+    const auto openWith = [&](void* numberFormat) {
+        const bool adopts = numberFormat != nullptr &&
+            Icu::RelativeDateTimeFormatterBackend::AdoptsNumberFormat(hostLocale, width, context);
+        rawOpened = Icu::RelativeDateTimeFormatterBackend::Open(hostLocale, numberFormat, width, context, &outgoing);
+        return adopts;
+    };
+    if (formatter == nullptr) {
+        openWith(nullptr);
+    } else if (!Icu::AdoptNumberFormat(formatter, openWith)) {
+        GuestFault_nid_no_patch(__func__);
+    }
     auto slot = rawOpened ? std::make_shared<FormatterSlot>(rawOpened) : nullptr;
     return PublishFormatter(slot, status, incoming, outgoing, __func__);
 }
