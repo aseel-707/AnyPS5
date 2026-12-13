@@ -1786,6 +1786,56 @@ class ShardAndMergeGraphTests(unittest.TestCase):
             selected = json.loads((build / "select.tests").read_text(encoding="utf-8"))
             self.assertEqual(set(selected.values()), {"alpha", "alpha_data", "script"})
 
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
+                         "needs CMake, Ninja and a C compiler")
+    def test_pr_changed_under_prx_and_nid_prefixes_selects_unconditional_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, build, graph = root / "source", root / "build", root / "graph.json"
+            project = dict(PROJECT)
+            project["CMakeLists.txt"] += (
+                "add_executable(patched_libraries_tests alpha/main.c)\n"
+                "add_test(NAME patched_libraries COMMAND patched_libraries_tests)\n"
+                "add_executable(nid_compute_tests alpha/main.c)\n"
+                "add_test(NAME nid_compute COMMAND nid_compute_tests)\n"
+            )
+            for name, content in project.items():
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text(content, encoding="utf-8")
+            compiler = (shutil.which("gcc") or shutil.which("cc")).replace("\\", "/")
+            subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                            f"-DCMAKE_C_COMPILER={compiler}"], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(build)], check=True, capture_output=True)
+            SelectFixture.tool("dump", build, graph)
+
+            empty_graph_diff = root / "graph-changed.txt"
+            empty_graph_diff.write_text("", encoding="utf-8")
+            pr_changed = root / "pr-changed.txt"
+
+            pr_changed.write_text("core/libs/prx/new_dir/data.txt\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "select", "--fallback-on-invalid-graph",
+                 "--pr-changed", str(pr_changed), str(build), str(graph), str(empty_graph_diff)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            selected = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+            self.assertIn("patched_libraries", selected.values())
+            self.assertNotIn("alpha", selected.values())
+            self.assertNotIn("nid_compute", selected.values())
+
+            pr_changed.write_text("core/libs/nid/new_dir/data.txt\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "select", "--fallback-on-invalid-graph",
+                 "--pr-changed", str(pr_changed), str(build), str(graph), str(empty_graph_diff)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            selected = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+            self.assertIn("nid_compute", selected.values())
+            self.assertNotIn("patched_libraries", selected.values())
+            self.assertNotIn("alpha", selected.values())
+
 
 if __name__ == "__main__":
     unittest.main(defaultTest=os.environ.get("ANYPS5_SELECT_TEST_CLASS"))

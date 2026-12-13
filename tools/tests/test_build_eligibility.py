@@ -285,9 +285,28 @@ class TestGraphCacheTests(unittest.TestCase):
             self.assertIn("GRAPH_KEY: ${{ steps.test-graph-cache.outputs.cache-matched-key }}", select)
             self.assertIn('git diff --name-only --no-renames -z "$graph_base" HEAD', select)
             if index == 1:
-                self.assertIn("key: ${{ needs.windows-build.outputs.graph-key }}", restore)
-                self.assertNotIn("restore-keys:", restore)
-                self.assertIn("graph-key: ${{ steps.pin-test-graph.outputs.graph-key }}", preceding)
+                self.assertIn("selected: ${{ steps.select-tests.outputs.selected }}", preceding)
+                self.assertIn("id: select-tests", select)
+                self.assertIn("python tools/select_tests.py select --fallback-on-invalid-graph build test-graph.json changed.txt", select)
+                upload = following.split("      - name: Upload the selected test plan\n", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn("if: ${{ steps.select-tests.outputs.selected == 'true' }}", upload)
+                self.assertIn("name: windows-selected-tests", upload)
+                self.assertIn("path: build/select.tests", upload)
+                self.assertIn("retention-days: 1", upload)
+                self.assertNotIn("continue-on-error:", upload)
+
+    def test_windows_test_shards_download_single_selected_plan_artifact(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        windows_test = workflow.split("\n  windows-test:\n", 1)[1].split("\n  windows-pr:\n", 1)[0]
+        self.assertNotIn("id: test-graph-cache", windows_test)
+        self.assertNotIn("select_tests.py select", windows_test)
+        download = windows_test.split("      - name: Download the selected test plan\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("if: ${{ needs.windows-build.outputs.selected == 'true' }}", download)
+        self.assertIn("uses: actions/download-artifact@", download)
+        self.assertIn("name: windows-selected-tests", download)
+        self.assertIn("path: build", download)
+        self.assertNotIn("continue-on-error:", download)
+        self.assertIn("python tools/select_tests.py shard build ${{ matrix.shard }} 4", windows_test)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,10 @@ PR_BROAD_CHANGES = {
     "tools/build_changed_guest_tests.py",
 }
 CORE_LIBS_HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".inl")
+PREFIX_TESTS = (
+    ("core/libs/prx/", re.compile(r"^patched_libraries$")),
+    ("core/libs/nid/", re.compile(r"^nid_")),
+)
 BATCH = 20000
 CTEST_INDEX_PREFIX = "0,0,0,"
 
@@ -401,6 +405,14 @@ def select(graph, changed, reasons=None):
                 reasons[name] += ["registration: " + path for path in sorted(files & set(test["registered"]))]
                 reasons[name] += ["directory: " + directory for directory in dirs
                                   if any(path.startswith(directory) for path in scope | set(test["registered"]))]
+    normalized = [Path(path).as_posix() for path in changed]
+    for prefix, pattern in PREFIX_TESTS:
+        if any(path.startswith(prefix) for path in normalized):
+            for name in tests:
+                if pattern.match(name):
+                    picked.add(name)
+                    if reasons is not None:
+                        reasons.setdefault(name, []).append("prefix: " + prefix)
     setups, consumers = collections.defaultdict(set), collections.defaultdict(set)
     for name, test in tests.items():
         for fixture in test["sets"]:
