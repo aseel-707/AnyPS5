@@ -4,6 +4,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -27,6 +29,7 @@
 #endif
 #include <windows.h>
 #else
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -639,6 +642,15 @@ void TestConsistencyAndBoundaryEdgeCases() {
         "_ZN7WebCore12SharedBuffer6appendEPKcm"));
 
     tableOwner->m_segments.capacity = savedTableCap;
+    tableOwner->m_segments.size = 2u;
+    const SharedBufferDataSegmentVectorEntry liveSlot2Before = savedTablePtr[2];
+    Require(ThrowsGuestFault([&] { _ZN7WebCore12SharedBuffer6appendEPKcm(tableOwner, "zz", 2); },
+        "_ZN7WebCore12SharedBuffer6appendEPKcm"));
+    Require(savedTablePtr[2].beginPosition == liveSlot2Before.beginPosition &&
+        savedTablePtr[2].segment == liveSlot2Before.segment);
+    Require(tableOwner->m_size == 6u && tableOwner->m_segments.size == 2u);
+
+    tableOwner->m_segments.capacity = savedTableCap;
     tableOwner->m_segments.size = savedTableSize;
     _ZN7WebCore12SharedBuffer6appendEPKcm(tableOwner, "dd", 2);
     Require(tableOwner->m_segments.size == 4u && tableOwner->m_size == 8u);
@@ -667,6 +679,141 @@ void TestConsistencyAndBoundaryEdgeCases() {
     DestroyBuffer(many);
 }
 
+void TestMovedVectorOwnershipAndFlattenHardening() {
+    SharedBuffer* dst = nullptr;
+    _ZN7WebCore12SharedBuffer6createEv(&dst);
+
+    char stackBytes[16] = "stack-not-owned";
+    SharedBufferCharVector emptyUnowned{stackBytes, 16u, 0u};
+    Require(ThrowsGuestFault([&] {
+        _ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(dst, &emptyUnowned);
+    }, "_ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE"));
+    Require(emptyUnowned.buffer == stackBytes && emptyUnowned.capacity == 16u && emptyUnowned.size == 0u);
+
+    SharedBufferCharVector nonEmptyUnowned{stackBytes, 16u, 5u};
+    SharedBuffer* createdUnowned = nullptr;
+    Require(ThrowsGuestFault([&] {
+        _ZN7WebCore12SharedBuffer6createEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&createdUnowned, &nonEmptyUnowned);
+    }, "_ZN7WebCore12SharedBuffer6createEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE"));
+    Require(createdUnowned == nullptr);
+    Require(nonEmptyUnowned.buffer == stackBytes && nonEmptyUnowned.capacity == 16u && nonEmptyUnowned.size == 5u);
+
+    auto* smallFast = static_cast<char*>(_ZN3WTF10fastMallocEm(8));
+    std::memcpy(smallFast, "12345678", 8);
+    SharedBufferCharVector overCap{smallFast, 16u, 0u};
+    Require(ThrowsGuestFault([&] {
+        _ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(dst, &overCap);
+    }, "_ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE"));
+    Require(overCap.buffer == smallFast);
+
+    SharedBufferCharVector zeroCapNonNull{smallFast, 0u, 0u};
+    Require(ThrowsGuestFault([&] {
+        _ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(dst, &zeroCapNonNull);
+    }, "_ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE"));
+    Require(zeroCapNonNull.buffer == smallFast);
+
+    SharedBufferCharVector validEmptyReserved{smallFast, 8u, 0u};
+    _ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(dst, &validEmptyReserved);
+    Require(validEmptyReserved.buffer == nullptr && validEmptyReserved.capacity == 0u && validEmptyReserved.size == 0u);
+    Require(_ZNK7WebCore12SharedBuffer7isEmptyEv(dst));
+
+    _ZN7WebCore12SharedBuffer6appendEPKcm(dst, "owned", 5);
+    SharedBufferDataSegment* const existingSeg = dst->m_segments.inlineBuffer[0].segment;
+    Require(existingSeg != nullptr && existingSeg->m_storage.vector.buffer != nullptr);
+    SharedBufferCharVector aliasedPayload{existingSeg->m_storage.vector.buffer, existingSeg->m_storage.vector.capacity, 0u};
+    Require(ThrowsGuestFault([&] {
+        _ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(dst, &aliasedPayload);
+    }, "_ZN7WebCore12SharedBuffer6appendEON3WTF6VectorIcLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE"));
+    Require(std::memcmp(_ZNK7WebCore12SharedBuffer4dataEv(dst), "owned", 5) == 0);
+    DestroyBuffer(dst);
+
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    auto* pages = static_cast<char*>(VirtualAlloc(nullptr, pageSize * 2u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* pages = static_cast<char*>(mmap(nullptr, pageSize * 2u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED);
+#endif
+    auto* straddling = reinterpret_cast<SharedBuffer*>(pages + pageSize - offsetof(SharedBuffer, m_segments) - offsetof(WebCore::SharedBufferDataSegmentVector, inlineBuffer));
+    _ZN7WebCore12SharedBufferC1Ev(straddling);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(straddling, "abc", 3);
+    _ZN7WebCore12SharedBuffer6appendEPKcm(straddling, "def", 3);
+    SharedBufferDataSegmentVectorEntry* const straddlingTableBefore = straddling->m_segments.buffer;
+    const std::uint32_t straddlingCapBefore = straddling->m_segments.capacity;
+    const std::uint32_t straddlingSizeBefore = straddling->m_segments.size;
+
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(pages + pageSize, pageSize, PROT_READ) == 0);
+#endif
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv(straddling); },
+        "_ZNK7WebCore12SharedBuffer21combineIntoOneSegmentEv"));
+    Require(straddling->m_segments.buffer == straddlingTableBefore);
+    Require(straddling->m_segments.capacity == straddlingCapBefore);
+    Require(straddling->m_segments.size == straddlingSizeBefore);
+    Require(ThrowsGuestFault([&] { _ZNK7WebCore12SharedBuffer4dataEv(straddling); },
+        "_ZNK7WebCore12SharedBuffer4dataEv"));
+    Require(straddling->m_segments.buffer == straddlingTableBefore);
+    Require(straddling->m_segments.size == straddlingSizeBefore);
+
+#ifdef _WIN32
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_READWRITE, &oldProtect) != 0);
+#else
+    Require(mprotect(pages + pageSize, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    const char* flattenedStraddling = _ZNK7WebCore12SharedBuffer4dataEv(straddling);
+    Require(flattenedStraddling != nullptr && std::memcmp(flattenedStraddling, "abcdef", 6) == 0);
+    _ZN7WebCore12SharedBufferD1Ev(straddling);
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(pages, pageSize * 2u) == 0);
+#endif
+
+    for (int iter = 0; iter < 64; ++iter) {
+        SharedBuffer* shared = nullptr;
+        _ZN7WebCore12SharedBuffer6createEv(&shared);
+        _ZN7WebCore12SharedBuffer6appendEPKcm(shared, "hello", 5);
+        _ZN7WebCore12SharedBuffer6appendEPKcm(shared, ", ", 2);
+        _ZN7WebCore12SharedBuffer6appendEPKcm(shared, "world!", 6);
+        Require(shared->m_segments.size == 3u && shared->m_size == 13u);
+
+        constexpr int kThreads = 4;
+        std::atomic<int> ready{0};
+        std::atomic<bool> start{false};
+        const char* results[kThreads]{};
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!start.load(std::memory_order_acquire)) {
+                }
+                results[t] = _ZNK7WebCore12SharedBuffer4dataEv(shared);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < kThreads) {
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        Require(results[0] != nullptr);
+        Require(std::memcmp(results[0], "hello, world!", 13) == 0);
+        for (int t = 1; t < kThreads; ++t) {
+            Require(results[t] == results[0]);
+        }
+        Require(shared->m_segments.size == 1u);
+        DestroyBuffer(shared);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -678,5 +825,6 @@ int main() {
     TestFileFactoriesAndMappedFileData();
     TestInvalidGuestPointers();
     TestConsistencyAndBoundaryEdgeCases();
+    TestMovedVectorOwnershipAndFlattenHardening();
     return 0;
 }
