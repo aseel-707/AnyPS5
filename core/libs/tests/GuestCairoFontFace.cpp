@@ -31,11 +31,31 @@ void APS5_VABI Reenter(void* data) {
 }
 
 CairoFontFace* heldFace;
+bool finalizerFaulted;
 
 void APS5_VABI ReferenceAndDestroy(void* data) {
     destroyed.push_back(*static_cast<int*>(data));
     assert(cairo_font_face_reference(heldFace) == heldFace);
     cairo_font_face_destroy(heldFace);
+}
+
+void APS5_VABI MutateDuringFinalize(void* data) {
+    destroyed.push_back(*static_cast<int*>(data));
+    int replacement = 99;
+    try {
+        cairo_font_face_set_user_data(heldFace, &thirdKey, &replacement, nullptr);
+    } catch (const std::runtime_error& error) {
+        finalizerFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+}
+
+void APS5_VABI DestroyDuringFinalize(void* data) {
+    destroyed.push_back(*static_cast<int*>(data));
+    try {
+        cairo_font_face_destroy(heldFace);
+    } catch (const std::runtime_error& error) {
+        finalizerFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
 }
 
 void CheckCache() {
@@ -149,6 +169,20 @@ void CheckReentrantFinalizer() {
     CairoFontFace* after = cairo_ft_font_face_create_for_ft_face(&face, 0);
     assert(cairo_font_face_get_user_data(after, &secondKey) == nullptr);
     cairo_font_face_destroy(after);
+    destroyed.clear();
+
+    finalizerFaulted = false;
+    heldFace = cairo_ft_font_face_create_for_ft_face(&face, 0);
+    cairo_font_face_set_user_data(heldFace, &firstKey, &one, MutateDuringFinalize);
+    cairo_font_face_destroy(heldFace);
+    assert(finalizerFaulted && destroyed == (std::vector<int>{1}));
+    destroyed.clear();
+
+    finalizerFaulted = false;
+    heldFace = cairo_ft_font_face_create_for_ft_face(&face, 0);
+    cairo_font_face_set_user_data(heldFace, &firstKey, &one, DestroyDuringFinalize);
+    cairo_font_face_destroy(heldFace);
+    assert(finalizerFaulted && destroyed == (std::vector<int>{1}));
     destroyed.clear();
 }
 

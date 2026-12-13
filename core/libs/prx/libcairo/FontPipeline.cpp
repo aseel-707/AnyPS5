@@ -5,12 +5,15 @@
 
 #include <CairoBackend.h>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -73,8 +76,10 @@ int NullArguments(int* numGlyphs, int* numClusters, const char* function) {
 
 CairoScaledFont* CairoScaledFontCreate_nid_no_patch(CairoFontFace* face,
     const CairoMatrix* fontMatrix, const CairoMatrix* ctm,
-    const CairoContextFontOptions* options, bool failedOptions) {
+    const CairoContextFontOptions* options, bool failedOptions, bool unreadableMatrices) {
     auto* backend = CairoFontFaceBackend_nid_no_patch(face, "cairo_scaled_font_create");
+    if (unreadableMatrices && (!backend || aps5_cairo_font_face_status(backend) == CAIRO_STATUS_SUCCESS))
+        GuestFault_nid_no_patch("cairo_scaled_font_create");
     if (!backend || !fontMatrix || !ctm) {
         auto status = backend ? aps5_cairo_font_face_status(backend) : CAIRO_STATUS_NULL_POINTER;
         if (status == CAIRO_STATUS_SUCCESS && fontMatrix) {
@@ -130,15 +135,26 @@ void APS5_VABI cairo_scaled_font_glyph_extents(CairoScaledFont* scaledFont,
     const CairoGlyph* glyphs, int numGlyphs, CairoTextExtents* extents) {
     PreserveErrno preserved;
     Writable(extents, __func__);
-    if (!scaledFont && extents) Write(extents, CairoTextExtents{}, __func__);
+    if (!extents) GuestFault_nid_no_patch(__func__);
+    if (!scaledFont) Write(extents, CairoTextExtents{}, __func__);
     auto* font = Backend(scaledFont, __func__);
     std::vector<cairo_glyph_t> native;
     if (glyphs && numGlyphs > 0 && aps5_cairo_scaled_font_status(font) == CAIRO_STATUS_SUCCESS) {
-        native.resize(static_cast<std::size_t>(numGlyphs));
-        for (std::size_t i = 0; i < native.size(); ++i) {
-            const auto glyph = Read(glyphs + i, __func__);
-            if (glyph.index > std::numeric_limits<unsigned long>::max()) NotImplemented_nid_no_patch(__func__);
-            native[i] = {static_cast<unsigned long>(glyph.index), glyph.x, glyph.y};
+        const auto total = static_cast<std::size_t>(numGlyphs);
+        std::array<CairoGlyph, 256> chunkBuffer{};
+        for (std::size_t done = 0; done < total;) {
+            const std::size_t chunk = std::min(total - done, chunkBuffer.size());
+            if (!GuestCopyIn_nid_no_patch(chunkBuffer.data(), glyphs + done, chunk * sizeof(CairoGlyph)))
+                GuestFault_nid_no_patch(__func__);
+            for (std::size_t i = 0; i < chunk; ++i) {
+                const auto& glyph = chunkBuffer[i];
+                if constexpr (sizeof(unsigned long) < sizeof(std::uint64_t)) {
+                    if (glyph.index > std::numeric_limits<unsigned long>::max())
+                        throw std::runtime_error("cairo_scaled_font_glyph_extents: glyph index exceeds host unsigned long");
+                }
+                native.push_back({static_cast<unsigned long>(glyph.index), glyph.x, glyph.y});
+            }
+            done += chunk;
         }
     }
     cairo_text_extents_t result{};
