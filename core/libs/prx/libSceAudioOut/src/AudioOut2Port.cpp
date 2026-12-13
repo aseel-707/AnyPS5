@@ -191,6 +191,15 @@ void AudioOut2ReleasePorts(const AudioOut2Context& context) {
     }
 }
 
+std::uint32_t AudioOut2CountLivePorts() {
+    std::lock_guard lock(g_portsLock);
+    std::uint32_t count = 0;
+    for (const auto& port : g_ports) {
+        if (port.used) ++count;
+    }
+    return count;
+}
+
 static void MarkBufferReused(const AudioOut2Port& setter) {
     if (setter.data == nullptr) return;
     for (auto& port : g_ports) {
@@ -265,6 +274,7 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
     entry.dataFormat = local.data_format;
     entry.samplingFreq = local.sampling_freq;
     entry.flags = local.flags;
+    entry.params = local;
     entry.channels = channels;
     entry.fold = fold;
     if (entry.fold == nullptr || sampleType > 1 || (local.port_type != PORT_TYPE_MAIN && (local.data_format & ~FORMAT_FIELDS_MASK) != 0)) {
@@ -392,6 +402,51 @@ int APS5_VABI sceAudioOut2LoPortGetAttributes(AudioOut2PortHandle port, AudioOut
             return ErrorInvalidParam;
         }
     }
+    return 0;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
+int APS5_VABI sceAudioOut2LoPortGetParam(AudioOut2PortHandle port, AudioOut2PortParam* param) try {
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    const AudioOutCall call;
+    if (!param) return ErrorInvalidParam;
+    AudioOut2PortParam local{};
+    {
+        std::lock_guard lock(g_portsLock);
+        const auto* entry = FromHandle(port);
+        if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+        local = entry->params;
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(param, &local, sizeof(local));
+    errno = savedErrno;
+    return copied ? 0 : ErrorInvalidParam;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
+int APS5_VABI sceAudioOut2PortRegister(AudioOut2PortHandle port) try {
+    constexpr int ErrorAlreadyRegistered = static_cast<int>(0x80268004);
+    const AudioOutCall call;
+    std::lock_guard lock(g_portsLock);
+    auto* entry = FromHandle(port);
+    if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (entry->registered) return ErrorAlreadyRegistered;
+    entry->registered = true;
+    return 0;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
+int APS5_VABI sceAudioOut2PortUnregister(AudioOut2PortHandle port) try {
+    constexpr int ErrorNotRegistered = static_cast<int>(0x80268006);
+    const AudioOutCall call;
+    std::lock_guard lock(g_portsLock);
+    auto* entry = FromHandle(port);
+    if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (!entry->registered) return ErrorNotRegistered;
+    entry->registered = false;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
