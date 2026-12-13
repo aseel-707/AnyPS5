@@ -13,7 +13,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -39,6 +41,19 @@ void Require(bool value, const char* message) {
     if (value) return;
     std::fprintf(stderr, "JXR factory: %s\n", message);
     std::abort();
+}
+
+template<typename TFunction>
+TFunction Exported(TFunction linked, const char* name) {
+#ifdef _WIN32
+    void* symbol = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("libSceJxr.prx"), name));
+    Require(symbol != nullptr, "resolve exported libSceJxr symbol");
+    (void)linked;
+    return reinterpret_cast<TFunction>(symbol);
+#else
+    (void)name;
+    return linked;
+#endif
 }
 
 template<typename TAction>
@@ -299,7 +314,9 @@ void CreateDecoderFromFileTests() {
     void* rawCodecFactory = nullptr;
     Require(PKCreateCodecFactory_nid_postfix(&rawCodecFactory, 0x0101) == 0 && rawCodecFactory, "codec factory for decoder file tests");
     auto* codecFactory = static_cast<Jxr::CodecFactory*>(rawCodecFactory);
-    Require(codecFactory->createDecoderFromFile == &PKCodecFactory_CreateDecoderFromFile_nid_postfix,
+    Require(codecFactory->createDecoderFromFile ==
+                Exported(&PKCodecFactory_CreateDecoderFromFile_nid_postfix,
+                         "PKCodecFactory_CreateDecoderFromFile_nid_postfix"),
             "createDecoderFromFile slot points to export");
 
     constexpr const char* sampleJxr = "guest_jxr_factory_sample.jxr";
