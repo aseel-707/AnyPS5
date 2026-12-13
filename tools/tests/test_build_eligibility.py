@@ -278,12 +278,16 @@ class TestGraphCacheTests(unittest.TestCase):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         sections = workflow.split("      - name: Select the tests the change reaches\n")
         self.assertEqual(len(sections), 3)
-        for preceding, following in zip(sections, sections[1:]):
-            restore = preceding.rsplit("      - if: ${{ inputs.select }}\n", 1)[1]
+        for index, (preceding, following) in enumerate(zip(sections, sections[1:])):
+            restore = preceding.rsplit("      - if: ${{ inputs.select", 1)[1]
             select = following.split("\n      - ", 1)[0]
             self.assertIn("id: test-graph-cache", restore)
             self.assertIn("GRAPH_KEY: ${{ steps.test-graph-cache.outputs.cache-matched-key }}", select)
             self.assertIn('git diff --name-only --no-renames -z "$graph_base" HEAD', select)
+            if index == 1:
+                self.assertIn("key: ${{ needs.windows-build.outputs.graph-key }}", restore)
+                self.assertNotIn("restore-keys:", restore)
+                self.assertIn("graph-key: ${{ steps.pin-test-graph.outputs.graph-key }}", preceding)
 
 
 if __name__ == "__main__":

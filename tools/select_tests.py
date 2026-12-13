@@ -19,6 +19,13 @@ REGISTRATION_SPEC.loader.exec_module(REGISTRATION)
 FULL = re.compile(r"^CMakeLists\.txt$|^core/libs/(?:.+/)?CMakeLists\.txt$|^core/libs/.+\.cmake$"
                   r"|^\.github/workflows/build\.yml$|^3rdparty/|^cmake/|^\.gitmodules$|^tools/select_tests\.py$")
 LOCAL = re.compile(r"(^|/)CMakeLists\.txt$|\.cmake$")
+PR_BROAD_CHANGES = {
+    "CMakeLists.txt",
+    ".github/workflows/build.yml",
+    "tools/build_mingw_host_only_tests.py",
+    "tools/build_changed_guest_tests.py",
+}
+CORE_LIBS_HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".inl")
 BATCH = 20000
 CTEST_INDEX_PREFIX = "0,0,0,"
 
@@ -268,26 +275,36 @@ def _unique_json_object(pairs):
     return result
 
 
+class GraphError(ValueError):
+    pass
+
+
 def load_graph(path):
     try:
-        graph = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_json_object)
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as error:
+        raise GraphError(f"{path}: {error}") from error
+    try:
+        graph = json.loads(text, object_pairs_hook=_unique_json_object)
     except RecursionError as error:
-        raise ValueError(f"{path}: test graph is nested too deeply") from error
+        raise GraphError(f"{path}: test graph is nested too deeply") from error
+    except ValueError as error:
+        raise GraphError(f"{path}: {error}") from error
     if not isinstance(graph, dict) or not isinstance(graph.get("tests"), dict) or not isinstance(graph.get("closures"), dict):
-        raise ValueError(f"{path}: invalid test graph (expected tests and closures objects)")
+        raise GraphError(f"{path}: invalid test graph (expected tests and closures objects)")
     fields = ("registered", "arguments", "sets", "requires", "depends")
     for name, test in graph["tests"].items():
         if (not isinstance(name, str) or not isinstance(test, dict) or "target" not in test
                 or not (test["target"] is None or isinstance(test["target"], str))
                 or any(not isinstance(test.get(field), list)
                        or any(not isinstance(item, str) for item in test[field]) for field in fields)):
-            raise ValueError(f"{path}: invalid test graph entry {name!r}")
+            raise GraphError(f"{path}: invalid test graph entry {name!r}")
     for name, paths in graph["closures"].items():
         if not isinstance(name, str) or not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
-            raise ValueError(f"{path}: invalid test graph closure {name!r}")
+            raise GraphError(f"{path}: invalid test graph closure {name!r}")
     for name, test in graph["tests"].items():
         if test["target"] is not None and test["target"] not in graph["closures"]:
-            raise ValueError(f"{path}: invalid test graph entry {name!r}: missing closure for {test['target']!r}")
+            raise GraphError(f"{path}: invalid test graph entry {name!r}: missing closure for {test['target']!r}")
     return graph
 
 
@@ -339,6 +356,17 @@ def dump(build, out):
     with open(out, "w", encoding="utf-8") as file:
         json.dump({"tests": tests, "closures": closures}, file)
     print(f"{len(tests)} tests, {len(closures)} build targets, {len(deps)} objects with header deps")
+
+
+def broad_pr_changes(changed):
+    broad = []
+    for raw in changed:
+        path = Path(raw).as_posix()
+        if (FULL.search(path)
+                or path in PR_BROAD_CHANGES
+                or (path.startswith("core/libs/") and path.endswith(CORE_LIBS_HEADER_SUFFIXES))):
+            broad.append(path)
+    return broad
 
 
 def select(graph, changed, reasons=None):
@@ -418,20 +446,68 @@ def disabled(test):
     return any(p.get("name") == "DISABLED" and p.get("value") is True for p in test.get("properties") or [])
 
 
+def ctest_regex_escape(text):
+    return re.sub(r"([.^$*+?{}\[\]\\|()])", r"\\\1", text)
+
+
+def resolve_enabled_fixtures(listed, indices):
+    enabled = {i: t for i, t in enumerate(listed, 1) if not disabled(t)}
+    setups = collections.defaultdict(set)
+    cleanups = collections.defaultdict(set)
+    for i, test in enabled.items():
+        props = {p["name"]: p["value"] for p in test.get("properties") or []}
+        for fixture in props.get("FIXTURES_SETUP") or []:
+            setups[fixture].add(i)
+        for fixture in props.get("FIXTURES_CLEANUP") or []:
+            cleanups[fixture].add(i)
+    resolved = {i for i in indices if i in enabled}
+    todo = list(resolved)
+    while todo:
+        props = {p["name"]: p["value"] for p in enabled[todo.pop()].get("properties") or []}
+        extra = set()
+        for fixture in props.get("FIXTURES_REQUIRED") or []:
+            extra.update(setups[fixture])
+            extra.update(cleanups[fixture])
+        for fixture in props.get("FIXTURES_SETUP") or []:
+            extra.update(cleanups[fixture])
+        for member in extra - resolved:
+            resolved.add(member)
+            todo.append(member)
+    return sorted(resolved)
+
+
+def disabled_fixture_exclude_args(tests):
+    setups, cleanups = set(), set()
+    for test in tests:
+        if not disabled(test):
+            continue
+        props = {p["name"]: p["value"] for p in test.get("properties") or []}
+        setups.update(props.get("FIXTURES_SETUP") or [])
+        cleanups.update(props.get("FIXTURES_CLEANUP") or [])
+    args = []
+    if setups:
+        args.extend(["-FS", "^(" + "|".join(ctest_regex_escape(name) for name in sorted(setups)) + ")$"])
+    if cleanups:
+        args.extend(["-FC", "^(" + "|".join(ctest_regex_escape(name) for name in sorted(cleanups)) + ")$"])
+    return args
+
+
 def plan_for_indices(build, listed, indices):
-    if not indices:
+    resolved = resolve_enabled_fixtures(listed, indices)
+    if not resolved:
         skip = {build.target(t) for t in listed} - {None}
         return {}, [t for t in build.leaves() if t not in skip], len(listed)
-    with ctest_index_file(CTEST_INDEX_PREFIX + ",".join(map(str, indices))) as index_file:
-        _, selected = build.tests("-I", index_file)
-    names = {t["name"] for t in selected}
-    run = {i: t["name"] for i, t in enumerate(listed, 1) if t["name"] in names}
-    if any(not t.get("command") for t in listed if t["name"] in names):
+    resolved_set = set(resolved)
+    with ctest_index_file(CTEST_INDEX_PREFIX + ",".join(map(str, resolved))) as index_file:
+        _, selected = build.tests("-FA", ".*", "-I", index_file)
+    names = {t["name"] for t in selected if not disabled(t)}
+    run = {i: t["name"] for i, t in enumerate(listed, 1) if i in resolved_set and not disabled(t) and t["name"] in names}
+    if any(not t.get("command") for i, t in enumerate(listed, 1) if i in run):
         return run, build.leaves(), len(listed)
-    kept_tests = [t for t in listed if t["name"] in names]
+    kept_tests = [t for i, t in enumerate(listed, 1) if i in run]
     keep = {build.target(t) for t in kept_tests}
     keep.update(build.output(a) for t in kept_tests for a in paths(t.get("command") or []))
-    skip = {build.target(t) for t in listed if t["name"] not in names} - keep - {None}
+    skip = {build.target(t) for i, t in enumerate(listed, 1) if i not in run} - keep - {None}
     targets = [t for t in build.leaves() if t not in skip]
     return run, targets + build.outputs(sorted(keep - set(targets) - {None})), len(listed)
 
@@ -634,6 +710,9 @@ def main(argv=None):
     s.add_argument("build")
     s.add_argument("graph")
     s.add_argument("changed", help="file with newline-separated or Git -z NUL-separated changed paths")
+    s.add_argument("--fallback-on-invalid-graph", action="store_true",
+                   help="fall back to a full run if the test graph cannot be read or fails validation")
+    s.add_argument("--pr-changed", help="file with PR-base changed paths to check against broad-change triggers")
     e = sub.add_parser("explain", help="explain saved-graph selections without a configured build; CTest may add fixtures")
     e.add_argument("graph", type=Path)
     e.add_argument("changed", type=Path, help="file with newline-separated or Git -z NUL-separated changed paths")
@@ -681,10 +760,16 @@ def main(argv=None):
         if rerun_failed:
             arguments, registry_args = ctest_rerun_arguments(arguments)
         indices = CTEST_INDEX_PREFIX + ",".join(selection)
+        fixture_exclude_args = []
         with ctest_index_file(indices) as index_file:
             if selection:
                 try:
                     listing = ctest_listing(command, "-I", index_file)
+                    expanded = listing["tests"]
+                    disabled_added = [test for test in expanded if disabled(test) and test["name"] not in set(selection.values())]
+                    if disabled_added:
+                        fixture_exclude_args = disabled_fixture_exclude_args(disabled_added)
+                        listing = ctest_listing(command, "-FA", ".*", "-I", index_file)
                     names = [test["name"] for test in listing["tests"]]
                     if collections.Counter(names) != collections.Counter(selection.values()):
                         parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
@@ -704,7 +789,7 @@ def main(argv=None):
                 Path(index_file).write_text(CTEST_INDEX_PREFIX + ",".join(selection) + "\n", encoding="utf-8")
             if selection:
                 command.append("--no-tests=error")
-            return subprocess.run([*command, *arguments, "-I", index_file]).returncode
+            return subprocess.run([*command, *arguments, *fixture_exclude_args, "-I", index_file]).returncode
     if args.command == "explain":
         try:
             graph = load_graph(args.graph)
@@ -749,14 +834,32 @@ def main(argv=None):
         return 0
     for name in ("select.ninja", "select.tests"):
         Path(build.path, name).unlink(missing_ok=True)
+    pr_changed = []
+    if args.pr_changed:
+        try:
+            pr_changed = changed_paths(args.pr_changed)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        broad = broad_pr_changes(pr_changed)
+        if broad:
+            print(f"full run: {', '.join(broad[:5])}")
+            return 0
     if not os.path.exists(args.graph):
         print("full run: no test graph")
         return 0
     try:
         graph = load_graph(args.graph)
+    except GraphError as error:
+        if args.fallback_on_invalid_graph:
+            print(f"full run: invalid test graph ({error})")
+            return 0
+        parser.error(str(error))
+    try:
         changed = changed_paths(args.changed)
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    if pr_changed:
+        changed = list(dict.fromkeys([*changed, *pr_changed]))
     picked, full = select(graph, changed)
     if picked is None:
         print(f"full run: {', '.join(full[:5])}")

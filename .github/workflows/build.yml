@@ -835,6 +835,8 @@ jobs:
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.eligibility.outputs.full == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    outputs:
+      graph-key: ${{ steps.pin-test-graph.outputs.graph-key }}
     env:
       WINLIBS_RELEASE: 15.2.0posix-14.0.0-ucrt-r7
       WINLIBS_ZIP: winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
@@ -877,6 +879,28 @@ jobs:
             if [ "$(git rev-parse "refs/remotes/pull/${numbers[i]}")" != "${heads[i]}" ]; then echo "::error::Pull request #${numbers[i]} has newer commits; start a new build"; exit 1; fi
             if ! git -c user.name=ci -c user.email=ci@localhost merge --no-ff --no-edit "refs/remotes/pull/${numbers[i]}"; then echo "::error::Pull request #${numbers[i]} does not merge cleanly into main and the pull requests before it; rebase it first"; exit 1; fi
           done
+      - if: ${{ inputs.select }}
+        id: test-graph-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test-graph.json
+          key: test-graph-${{ runner.os }}-${{ needs.eligibility.outputs.sha }}
+          restore-keys: test-graph-${{ runner.os }}-
+          enableCrossOsArchive: true
+      - name: Pin the test graph key for test shards
+        id: pin-test-graph
+        if: ${{ inputs.select }}
+        env:
+          BASE: ${{ needs.eligibility.outputs.sha }}
+          GRAPH_KEY: ${{ steps.test-graph-cache.outputs.cache-matched-key }}
+        run: |
+          graph_base=${GRAPH_KEY#"test-graph-${RUNNER_OS}-"}
+          if [[ "$graph_base" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$graph_base" "$BASE" 2>/dev/null; then
+            echo "graph-key=$GRAPH_KEY" >> "$GITHUB_OUTPUT"
+          else
+            echo "No test graph cached at a commit in main history; shards will run all enabled tests"
+            echo "graph-key=" >> "$GITHUB_OUTPUT"
+          fi
       - id: submodules
         name: Key the submodules on their commits
         run: |
@@ -929,9 +953,20 @@ jobs:
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
       - run: printf '%s\n' 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
+      - id: vulkan-loader-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/vulkan-loader-bin
+          key: vulkan-loader-${{ runner.os }}-${{ env.WINLIBS_ZIP }}-804a7a4efd865532646e54ad98807c0f318da413
       - name: Build the Vulkan loader
+        id: vulkan-loader
         run: |
           if [ -f /c/Windows/System32/vulkan-1.dll ]; then echo "runner already has the loader"; exit 0; fi
+          if [ -f "$RUNNER_TEMP/vulkan-loader-bin/vulkan-1.dll" ]; then
+            cygpath -w "$RUNNER_TEMP/vulkan-loader-bin" >> "$GITHUB_PATH"
+            echo "loader: $RUNNER_TEMP/vulkan-loader-bin/vulkan-1.dll"
+            exit 0
+          fi
           git clone --depth 1 --branch v1.4.304 --recurse-submodules --shallow-submodules https://github.com/KhronosGroup/Vulkan-Loader.git "$RUNNER_TEMP/vulkan-loader"
           actual=$(git -C "$RUNNER_TEMP/vulkan-loader" rev-parse HEAD)
           if [ "$actual" != "804a7a4efd865532646e54ad98807c0f318da413" ]; then
@@ -946,8 +981,17 @@ jobs:
             echo "::error::the loader build produced no vulkan-1.dll"
             exit 1
           fi
-          cygpath -w "$(dirname "$dll")" >> "$GITHUB_PATH"
-          echo "loader: $dll"
+          mkdir -p "$RUNNER_TEMP/vulkan-loader-bin"
+          cp "$dll" "$RUNNER_TEMP/vulkan-loader-bin/vulkan-1.dll"
+          cygpath -w "$RUNNER_TEMP/vulkan-loader-bin" >> "$GITHUB_PATH"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+          echo "loader: $RUNNER_TEMP/vulkan-loader-bin/vulkan-1.dll"
+      - if: steps.vulkan-loader-cache.outputs.cache-hit != 'true' && steps.vulkan-loader.outputs.built == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/vulkan-loader-bin
+          key: ${{ steps.vulkan-loader-cache.outputs.cache-primary-key }}
       - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
         with:
           key: ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-{0}-{1}', env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) || format('windows-{0}-{1}', env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) }}
@@ -1120,12 +1164,44 @@ jobs:
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
       - run: printf '%s\n' 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
+      - id: vulkan-loader-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/vulkan-loader-bin
+          key: vulkan-loader-${{ runner.os }}-${{ env.WINLIBS_ZIP }}-804a7a4efd865532646e54ad98807c0f318da413
+      - name: Expose the Vulkan loader
+        run: |
+          if [ -f /c/Windows/System32/vulkan-1.dll ]; then echo "runner already has the loader"; exit 0; fi
+          if [ -f "$RUNNER_TEMP/vulkan-loader-bin/vulkan-1.dll" ]; then
+            cygpath -w "$RUNNER_TEMP/vulkan-loader-bin" >> "$GITHUB_PATH"
+            echo "loader: $RUNNER_TEMP/vulkan-loader-bin/vulkan-1.dll"
+            exit 0
+          fi
+          git clone --depth 1 --branch v1.4.304 --recurse-submodules --shallow-submodules https://github.com/KhronosGroup/Vulkan-Loader.git "$RUNNER_TEMP/vulkan-loader"
+          actual=$(git -C "$RUNNER_TEMP/vulkan-loader" rev-parse HEAD)
+          if [ "$actual" != "804a7a4efd865532646e54ad98807c0f318da413" ]; then
+            echo "::error::Vulkan-Loader v1.4.304 resolved to $actual, expected 804a7a4efd865532646e54ad98807c0f318da413"
+            exit 1
+          fi
+          cmake -S "$RUNNER_TEMP/vulkan-loader" -B "$RUNNER_TEMP/vulkan-loader/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_LOADER=ON -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          cmake --build "$RUNNER_TEMP/vulkan-loader/build" --target vulkan
+          dll=$(find "$RUNNER_TEMP/vulkan-loader/build" -iname 'vulkan-1.dll' | head -1)
+          if [ -z "$dll" ]; then
+            find "$RUNNER_TEMP/vulkan-loader/build" -iname '*.dll' | head -10
+            echo "::error::the loader build produced no vulkan-1.dll"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/vulkan-loader-bin"
+          cp "$dll" "$RUNNER_TEMP/vulkan-loader-bin/vulkan-1.dll"
+          cygpath -w "$RUNNER_TEMP/vulkan-loader-bin" >> "$GITHUB_PATH"
+          echo "loader: $RUNNER_TEMP/vulkan-loader-bin/vulkan-1.dll"
       - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
         with:
           key: ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-shard-{0}-{1}-{2}', matrix.shard, env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) || format('windows-shard-{0}-{1}-{2}', matrix.shard, env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) }}
           restore-keys: |
             ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-shard-{0}-{1}', matrix.shard, env.WINLIBS_RELEASE) || format('windows-shard-{0}-{1}', matrix.shard, env.WINLIBS_RELEASE) }}
             windows-shard-${{ matrix.shard }}-${{ env.WINLIBS_RELEASE }}
+            ${{ github.event_name == 'workflow_dispatch' && format('dispatch-windows-{0}-{1}', env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) || format('windows-{0}-{1}', env.WINLIBS_RELEASE, hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt')) }}
             windows-${{ env.WINLIBS_RELEASE }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt') }}
             windows-${{ env.WINLIBS_RELEASE }}
           max-size: 1.5G
@@ -1143,16 +1219,15 @@ jobs:
           key: configure-seed-${{ env.WINLIBS_ZIP }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt', 'tools/configure_seed.py', '.github/workflows/build.yml') }}
       - shell: cmd
         run: if exist configure-seed.cmake (cmake -C configure-seed.cmake -S . -B build %CONFIGURE% "-DANYPS5_VIDEO_OUT_TEST_DRIVER=windows" "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown") else (cmake -S . -B build %CONFIGURE% "-DANYPS5_VIDEO_OUT_TEST_DRIVER=windows" "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown")
-      - if: ${{ inputs.select }}
+      - if: ${{ inputs.select && needs.windows-build.outputs.graph-key != '' }}
         id: test-graph-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: test-graph.json
-          key: test-graph-${{ runner.os }}-${{ needs.eligibility.outputs.sha }}
-          restore-keys: test-graph-${{ runner.os }}-
+          key: ${{ needs.windows-build.outputs.graph-key }}
           enableCrossOsArchive: true
       - name: Select the tests the change reaches
-        if: ${{ inputs.select }}
+        if: ${{ inputs.select && needs.windows-build.outputs.graph-key != '' }}
         env:
           BASE: ${{ needs.eligibility.outputs.sha }}
           GRAPH_KEY: ${{ steps.test-graph-cache.outputs.cache-matched-key }}
@@ -1160,12 +1235,12 @@ jobs:
         run: |
           graph_base=${GRAPH_KEY#"test-graph-${RUNNER_OS}-"}
           if [[ ! "$graph_base" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$graph_base" "$BASE" 2>/dev/null; then
-            echo "Full run: no test graph cached at a commit in main history"
+            echo "Full run: pinned test graph could not be restored"
             rm -f build/select.ninja build/select.tests
             exit 0
           fi
           git diff --name-only --no-renames -z "$graph_base" HEAD -- > changed.txt
-          python tools/select_tests.py select build test-graph.json changed.txt
+          python tools/select_tests.py select --fallback-on-invalid-graph build test-graph.json changed.txt
       - name: Partition tests for shard ${{ matrix.shard }}
         shell: cmd
         run: python tools/select_tests.py shard build ${{ matrix.shard }} 4
@@ -1373,7 +1448,7 @@ jobs:
             exit 0
           fi
           git diff --name-only --no-renames -z "$graph_base" HEAD -- > graph-changed.txt
-          python tools/select_tests.py select build test-graph.json graph-changed.txt
+          python tools/select_tests.py select --fallback-on-invalid-graph --pr-changed changed.txt build test-graph.json graph-changed.txt
           if [ -f build/select.ninja ] && [ -f build/select.tests ]; then
             echo "graph=true" >> "$GITHUB_OUTPUT"
           else

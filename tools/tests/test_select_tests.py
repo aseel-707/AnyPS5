@@ -1662,6 +1662,130 @@ class ShardAndMergeGraphTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "conflicting target"):
                 select_tests.merge_graphs(out, [g0, conflict])
 
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
+                         "needs CMake, Ninja and a C compiler")
+    def test_shard_excludes_disabled_fixture_setup_and_keeps_enabled_fixture_members_together(self):
+        import check_skips
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, build = root / "source", root / "build"
+            project = dict(PROJECT)
+            project["beta/CMakeLists.txt"] += (
+                "add_executable(disabled_setup_tests setup.c)\n"
+                "add_test(NAME beta_disabled_setup COMMAND disabled_setup_tests)\n"
+                "set_tests_properties(beta_disabled_setup PROPERTIES FIXTURES_SETUP beta_fixture DISABLED TRUE)\n"
+                "add_test(NAME beta_cleanup COMMAND fixture_prepare_tests)\n"
+                "set_tests_properties(beta_cleanup PROPERTIES FIXTURES_CLEANUP beta_fixture)\n"
+            )
+            for name, content in project.items():
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text(content, encoding="utf-8")
+            compiler = (shutil.which("gcc") or shutil.which("cc")).replace("\\", "/")
+            subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                            f"-DCMAKE_C_COMPILER={compiler}"], check=True, capture_output=True)
+
+            shard_of = {}
+            for shard_index in range(4):
+                (build / "select.tests").unlink(missing_ok=True)
+                (build / "select.ninja").unlink(missing_ok=True)
+                SelectFixture.tool("shard", build, shard_index, 4)
+                selection = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+                self.assertNotIn("beta_disabled_setup", selection.values())
+                for test_name in selection.values():
+                    self.assertNotIn(test_name, shard_of)
+                    shard_of[test_name] = shard_index
+                if selection:
+                    subprocess.run(["ninja", "-C", str(build), "-f", "select.ninja", "selected"],
+                                   check=True, capture_output=True)
+                    junit = build / f"ctest-{shard_index}.xml"
+                    SelectFixture.tool("ctest", build, "--output-on-failure", "--output-junit", junit.name)
+                    self.assertEqual(list(check_skips.skips(junit, require_tests=True)), [])
+            self.assertNotIn("beta_disabled_setup", shard_of)
+            self.assertEqual({shard_of["beta"], shard_of["beta_setup"], shard_of["beta_cleanup"]},
+                             {shard_of["beta"]})
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
+                         "needs CMake, Ninja and a C compiler")
+    def test_select_fallback_on_invalid_graph_and_pr_broad_changes(self):
+        import build_changed_guest_tests
+        self.assertTrue(build_changed_guest_tests.BROAD_CHANGES.issubset(select_tests.PR_BROAD_CHANGES))
+        self.assertEqual(set(build_changed_guest_tests.HEADER_SUFFIXES), set(select_tests.CORE_LIBS_HEADER_SUFFIXES))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, build, graph = root / "source", root / "build", root / "graph.json"
+            for name, content in PROJECT.items():
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text(content, encoding="utf-8")
+            compiler = (shutil.which("gcc") or shutil.which("cc")).replace("\\", "/")
+            subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                            f"-DCMAKE_C_COMPILER={compiler}"], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(build)], check=True, capture_output=True)
+            SelectFixture.tool("dump", build, graph)
+
+            changed = root / "changed.txt"
+            changed.write_text("alpha/main.c\n", encoding="utf-8")
+            for bad_name, content in (
+                ("malformed.json", "{"),
+                ("missing-closure.json", json.dumps({
+                    "tests": {"alpha": {"target": "alpha_tests", "registered": [], "arguments": [],
+                                        "sets": [], "requires": [], "depends": []}},
+                    "closures": {},
+                })),
+            ):
+                with self.subTest(bad_graph=bad_name):
+                    SelectFixture.tool("select", build, graph, changed)
+                    self.assertTrue((build / "select.tests").exists())
+                    bad_graph = root / bad_name
+                    bad_graph.write_text(content, encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(TOOL), "select", "--fallback-on-invalid-graph",
+                         str(build), str(bad_graph), str(changed)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("invalid test graph", result.stdout)
+                    self.assertFalse((build / "select.tests").exists())
+                    self.assertFalse((build / "select.ninja").exists())
+
+            missing_changed = subprocess.run(
+                [sys.executable, str(TOOL), "select", "--fallback-on-invalid-graph",
+                 str(build), str(graph), str(root / "missing-changed.txt")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(missing_changed.returncode, 2)
+
+            empty_graph_diff = root / "graph-changed.txt"
+            empty_graph_diff.write_text("", encoding="utf-8")
+            pr_changed = root / "pr-changed.txt"
+            for broad_path in (
+                "core/libs/prx/libc/CMakeLists.txt",
+                "core/libs/cmake/Helper.cmake",
+                "tools/build_changed_guest_tests.py",
+                "core/libs/prx/libScePad/include/Unused.hpp",
+            ):
+                with self.subTest(broad_path=broad_path):
+                    pr_changed.write_text(broad_path + "\n", encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(TOOL), "select", "--fallback-on-invalid-graph",
+                         "--pr-changed", str(pr_changed), str(build), str(graph), str(empty_graph_diff)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(broad_path, result.stdout)
+                    self.assertFalse((build / "select.tests").exists())
+                    self.assertFalse((build / "select.ninja").exists())
+
+            pr_changed.write_text("alpha/main.c\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "select", "--fallback-on-invalid-graph",
+                 "--pr-changed", str(pr_changed), str(build), str(graph), str(empty_graph_diff)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            selected = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+            self.assertEqual(set(selected.values()), {"alpha", "alpha_data", "script"})
+
 
 if __name__ == "__main__":
     unittest.main(defaultTest=os.environ.get("ANYPS5_SELECT_TEST_CLASS"))
