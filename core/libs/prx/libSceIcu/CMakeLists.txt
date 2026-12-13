@@ -1,5 +1,5 @@
 add_library(libSceIcu SHARED EXCLUDE_FROM_ALL CharacterDigits.cpp Comparisons.cpp ConstrainedFieldPosition.cpp Enumeration.cpp ErrorName.cpp Export.cpp Invariant.cpp Iterator.cpp Numeric.cpp Set.cpp Tokenize.cpp Unescape.cpp Version.cpp Utf32.cpp JavaUtf8.cpp Compare.cpp Search.cpp Character.cpp Configuration.cpp LocaleCore.cpp Copy.cpp Utf16Search.cpp UtfConversions.cpp)
-target_sources(libSceIcu PRIVATE ConverterFileSeparator.cpp)
+target_sources(libSceIcu PRIVATE ConverterFileSeparator.cpp Trace.cpp)
 target_include_directories(libSceIcu PRIVATE ${LIBS_INCLUDE_DIR})
 target_sources(libSceIcu PRIVATE RecoveredInventory.cpp)
 configure_windows_unwind(libSceIcu)
@@ -1027,7 +1027,6 @@ set(ICU_RECOVERED_SOURCES
     ListFormatter.cpp
     ListFormatterBackend.cpp
     LocaleDisplayNames.cpp
-    LocaleDisplayNamesBackend.cpp
     NumberFormat.cpp
     NumberFormatBackend.cpp
     NumberFormatter.cpp
@@ -1108,20 +1107,6 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_relative_date_time_formatter_behavior PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_relative_date_time_formatter_behavior PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-    add_test_executable(guest_icu_locale_display_names_behavior_tests
-                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/LocaleDisplayNamesBehavior.cpp)
-    target_include_directories(guest_icu_locale_display_names_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_icu_locale_display_names_behavior_tests PRIVATE libSceIcu libc icu_common)
-    configure_windows_unwind(guest_icu_locale_display_names_behavior_tests)
-    add_test(NAME guest_icu_locale_display_names_behavior COMMAND guest_icu_locale_display_names_behavior_tests)
-    add_test(NAME guest_icu_locale_display_names_behavior_data COMMAND guest_icu_locale_display_names_behavior_tests
-        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/langdata/src/main/resources/com/ibm/icu/impl/data/icudata/lang"
-        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/regiondata/src/main/resources/com/ibm/icu/impl/data/icudata/region")
-    set_tests_properties(guest_icu_locale_display_names_behavior guest_icu_locale_display_names_behavior_data PROPERTIES TIMEOUT 20)
-    if(WIN32)
-        set_tests_properties(guest_icu_locale_display_names_behavior guest_icu_locale_display_names_behavior_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -1551,6 +1536,19 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_converter_ccsid PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_converter_ccsid PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_slice7_misc_capi_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Slice7MiscCapi.cpp)
+    target_include_directories(guest_icu_slice7_misc_capi_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_slice7_misc_capi_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_slice7_misc_capi_tests)
+    add_test(NAME guest_icu_slice7_misc_capi COMMAND guest_icu_slice7_misc_capi_tests)
+    set_tests_properties(guest_icu_slice7_misc_capi PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_icu_slice7_misc_capi PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()

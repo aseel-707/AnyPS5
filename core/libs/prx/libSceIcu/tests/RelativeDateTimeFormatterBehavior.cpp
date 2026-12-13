@@ -475,7 +475,7 @@ void TestEnglishAndFrenchFormatting() {
     bool staleCloseThrew = false;
     try {
         ureldatefmt_close_nid_postfix(en);
-    } catch (const std::invalid_argument&) {
+    } catch (const std::runtime_error&) {
         staleCloseThrew = true;
     }
     Require(staleCloseThrew, "stale handle cannot close replacement formatter");
@@ -484,7 +484,7 @@ void TestEnglishAndFrenchFormatting() {
     status = 0;
     try {
         ureldatefmt_format_nid_postfix(en, -1.0, DayUnit, buf, 64, &status);
-    } catch (const std::invalid_argument&) {
+    } catch (const std::runtime_error&) {
         staleFormatThrew = true;
     }
     Require(staleFormatThrew && status == 0, "stale handle cannot format");

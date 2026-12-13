@@ -47,7 +47,7 @@ void RequireInvalidHandle(TAction action, std::source_location location = std::s
     bool rejected = false;
     try {
         action();
-    } catch (const std::invalid_argument&) {
+    } catch (const std::runtime_error&) {
         rejected = true;
     }
     IcuRecoveredTest::Require(rejected && NotImplementedCalls_nid_no_patch() == notImplemented, location);
