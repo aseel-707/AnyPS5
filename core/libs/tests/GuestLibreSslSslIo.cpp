@@ -1027,6 +1027,38 @@ void TestAcceptWithoutCertificateFailsLikeLibreSsl() {
         });
 }
 
+void TestVerifyParamAndCrlGuards() {
+    auto requireConnectUnmodelled = [](auto&& setup) {
+        const int fd = socket_nid_postfix(2, 1, 0);
+        Require(fd >= 0);
+        Client client(fd);
+        Require(SSL_CTX_load_verify_mem_nid_postfix(client.ctx, const_cast<char*>(AuthorityCertificate),
+                                                    static_cast<int>(std::strlen(AuthorityCertificate))) == 1);
+        SSL_set_verify_nid_postfix(client.ssl, LibreSslTls::SslVerifyPeer, nullptr);
+        setup(client);
+        bool threw = false;
+        try {
+            SSL_connect_nid_postfix(client.ssl);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        close_nid_postfix(fd);
+        Require(threw);
+    };
+
+    requireConnectUnmodelled([](Client& client) {
+        auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+        Require(param != nullptr);
+        Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "wrong.example", 0) == 1);
+    });
+
+    requireConnectUnmodelled([](Client& client) {
+        auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+        Require(param != nullptr);
+        param->flags |= 0x4;
+    });
+}
+
 
 void TestBlockingSocketWaitsForData() {
     Gate release;
@@ -1554,6 +1586,7 @@ int main(int argc, char** argv) {
         Run(TestUninitializedAndInvalidCalls);
         Run(TestHostnameControl);
         Run(TestAcceptWithoutCertificateFailsLikeLibreSsl);
+        Run(TestVerifyParamAndCrlGuards);
     }
     if (data) {
         Run(TestEchoBothWays);

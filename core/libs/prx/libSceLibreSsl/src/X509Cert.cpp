@@ -1891,9 +1891,11 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
         &verifyFlags, mbedVerifyCb, &capture);
     cleanup();
 
+    const bool fatalVerifyError = (verifyResult != 0 && verifyResult != MBEDTLS_ERR_X509_CERT_VERIFY_FAILED);
     if (capture.entries.empty()) {
         const bool selfSigned = X509_check_issued_nid_postfix(leaf, leaf) == X509VOk;
-        const std::uint32_t fallbackFlags = (verifyResult == 0) ? verifyFlags : (verifyFlags ? verifyFlags : MBEDTLS_X509_BADCERT_NOT_TRUSTED);
+        const std::uint32_t usableFlags = (!fatalVerifyError && verifyFlags != 0xffffffffu) ? verifyFlags : 0u;
+        const std::uint32_t fallbackFlags = (verifyResult == 0) ? usableFlags : (usableFlags ? usableFlags : MBEDTLS_X509_BADCERT_NOT_TRUSTED);
         capture.entries.push_back({0, leaf, fallbackFlags, selfSigned, false});
     }
 
@@ -1902,17 +1904,23 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
         return a.depth < b.depth;
     });
 
+    LibreSslStack* resultChain = AllocStack(static_cast<int>(pathOrder.size()) + 1);
+    if (!resultChain) {
+        storeCtxField(offsetof(LibreSslX509StoreContext, error), 17);
+        return 0;
+    }
+    for (const SelectedEntry& entry : pathOrder) {
+        if (!entry.cert) continue;
+        if (!PushStack(resultChain, entry.cert)) {
+            sk_pop_free_nid_postfix(resultChain, reinterpret_cast<StackElementFree>(X509_free_nid_postfix));
+            storeCtxField(offsetof(LibreSslX509StoreContext, error), 17);
+            return 0;
+        }
+        LibreSslX509UpRef_nid_no_patch(entry.cert);
+    }
     if (ctxCopy.chain) {
         auto* prevChain = static_cast<LibreSslStack*>(ctxCopy.chain);
         sk_pop_free_nid_postfix(prevChain, reinterpret_cast<StackElementFree>(X509_free_nid_postfix));
-    }
-    LibreSslStack* resultChain = AllocStack(static_cast<int>(pathOrder.size()) + 1);
-    if (resultChain) {
-        for (const SelectedEntry& entry : pathOrder) {
-            if (!entry.cert) continue;
-            LibreSslX509UpRef_nid_no_patch(entry.cert);
-            PushStack(resultChain, entry.cert);
-        }
     }
     storeCtxField(offsetof(LibreSslX509StoreContext, chain), static_cast<void*>(resultChain));
 
@@ -1921,7 +1929,12 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
 
     for (auto it = pathOrder.rbegin(); it != pathOrder.rend(); ++it) {
         const SelectedEntry& entry = *it;
-        int certError = MapMbedtlsVerifyFlags(entry.flags, entry.selfSigned, entry.depth);
+        std::uint32_t effectiveFlags = entry.flags;
+        if (fatalVerifyError && effectiveFlags == 0xffffffffu)
+            effectiveFlags = MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+        if (!checkCrlAll && entry.depth > 0)
+            effectiveFlags &= ~static_cast<std::uint32_t>(MBEDTLS_X509_BADCERT_REVOKED);
+        int certError = MapMbedtlsVerifyFlags(effectiveFlags, entry.selfSigned, entry.depth);
         if (certError == X509VOk && checkCrl && (entry.depth == 0 || (checkCrlAll && !entry.selfSigned)) && !entry.hasCrl)
             certError = X509VErrUnableToGetCrl;
         if (entry.depth == 0 && certError == X509VOk && !expectedHost.empty() && noWildcards) {
@@ -2032,7 +2045,6 @@ LibreSslStack* APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(LibreSsl::Bio* bio, 
     if (!bio) return nullptr;
     LibreSslStack* target = stack ? stack : AllocStack();
     if (!target) return nullptr;
-    const bool ownsStack = stack == nullptr;
 
     std::string content;
     char chunk[4096];
@@ -2046,9 +2058,36 @@ LibreSslStack* APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(LibreSsl::Bio* bio, 
         content.append(chunk, static_cast<std::size_t>(got));
     }
 
-    const auto failRead = [&]() -> LibreSslStack* {
-        if (ownsStack) sk_pop_free_nid_postfix(target, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
-        return nullptr;
+    struct StackGuard {
+        LibreSslStack* ptr;
+        bool owned;
+        ~StackGuard() {
+            if (owned && ptr) sk_pop_free_nid_postfix(ptr, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
+        }
+    } stackGuard{target, stack == nullptr};
+
+    struct InfoGuard {
+        LibreSslX509Info* ptr = nullptr;
+        ~InfoGuard() {
+            if (ptr) X509_INFO_free_nid_postfix(ptr);
+        }
+    } currentInfo;
+
+    const auto flushInfo = [&]() -> bool {
+        if (!currentInfo.ptr) return true;
+        if (!PushStack(target, currentInfo.ptr)) return false;
+        currentInfo.ptr = nullptr;
+        return true;
+    };
+
+    const auto ensureInfo = [&](bool occupied) -> LibreSslX509Info* {
+        if (currentInfo.ptr && occupied && !flushInfo()) return nullptr;
+        if (!currentInfo.ptr) {
+            currentInfo.ptr = static_cast<LibreSslX509Info*>(calloc_nid_postfix(1, sizeof(LibreSslX509Info)));
+            if (!currentInfo.ptr) return nullptr;
+            currentInfo.ptr->references = 1;
+        }
+        return currentInfo.ptr;
     };
 
     std::size_t pos = 0;
@@ -2058,14 +2097,14 @@ LibreSslStack* APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(LibreSsl::Bio* bio, 
         const std::size_t headerEnd = content.find("-----", beginPos + 11);
         if (headerEnd == std::string::npos) {
             LibreSslPutError_nid_no_patch(PemLibrary, AnyFunction, PemBadEndLine, __FILE__, __LINE__);
-            return failRead();
+            return nullptr;
         }
         const std::string label = content.substr(beginPos + 11, headerEnd - (beginPos + 11));
         const std::string endMarker = "-----END " + label + "-----";
         const std::size_t endPos = content.find(endMarker, headerEnd + 5);
         if (endPos == std::string::npos) {
             LibreSslPutError_nid_no_patch(PemLibrary, AnyFunction, PemBadEndLine, __FILE__, __LINE__);
-            return failRead();
+            return nullptr;
         }
 
         const std::string block = content.substr(beginPos, (endPos + endMarker.size()) - beginPos) + "\n";
@@ -2075,74 +2114,64 @@ LibreSslStack* APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(LibreSsl::Bio* bio, 
         const bool isCrl = (label == "X509 CRL");
         const bool isKey = (label == "RSA PRIVATE KEY" || label == "EC PRIVATE KEY" || label == "PRIVATE KEY");
         const bool isUnsupportedKey = (label == "DSA PRIVATE KEY" || label == "ENCRYPTED PRIVATE KEY");
-        if (isUnsupportedKey) {
-            if (ownsStack) sk_pop_free_nid_postfix(target, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
-            NotImplemented_nid_no_patch(__func__);
-        }
+        if (isUnsupportedKey) NotImplemented_nid_no_patch(__func__);
         if (!isCert && !isCrl && !isKey) continue;
 
-        LibreSsl::Bio* mem = BIO_new_mem_buf_nid_postfix(block.data(), static_cast<int>(block.size()));
-        if (!mem) return failRead();
+        struct BioGuard {
+            LibreSsl::Bio* ptr = nullptr;
+            ~BioGuard() {
+                if (ptr) BIO_free_nid_postfix(ptr);
+            }
+        } memGuard{BIO_new_mem_buf_nid_postfix(block.data(), static_cast<int>(block.size()))};
+        if (!memGuard.ptr) return nullptr;
         LibreSsl::PemBuffers record;
         long decodedLen = 0;
-        const bool ok = LibreSsl::ReadPemBytes(mem, label.c_str(), record, decodedLen, __func__);
-        BIO_free_nid_postfix(mem);
-        if (!ok || decodedLen <= 0) return failRead();
-        auto* info = static_cast<LibreSslX509Info*>(calloc_nid_postfix(1, sizeof(LibreSslX509Info)));
-        if (!info) return failRead();
-        info->references = 1;
+        const bool ok = LibreSsl::ReadPemBytes(memGuard.ptr, label.c_str(), record, decodedLen, __func__);
+        if (!ok || decodedLen <= 0) return nullptr;
         const auto* rawData = reinterpret_cast<const unsigned char*>(record.data->data);
         if (isCert) {
+            LibreSslX509Info* info = ensureInfo(currentInfo.ptr && currentInfo.ptr->x509 != nullptr);
+            if (!info) return nullptr;
             const unsigned char* p = rawData;
             info->x509 = d2i_X509_nid_postfix(nullptr, &p, decodedLen);
-            if (!info->x509) {
-                X509_INFO_free_nid_postfix(info);
-                return failRead();
-            }
+            if (!info->x509) return nullptr;
             if (label == "TRUSTED CERTIFICATE") {
                 const std::size_t consumed = static_cast<std::size_t>(p - rawData);
                 const std::size_t total = static_cast<std::size_t>(decodedLen);
                 if (consumed < total) {
                     const bool validAux = LibreSslValidateX509AuxDer_nid_no_patch(p, total - consumed);
-                    X509_INFO_free_nid_postfix(info);
                     if (!validAux) {
                         LibreSslPutError_nid_no_patch(PemLibrary, AnyFunction, Asn1Library, __FILE__, __LINE__);
-                        return failRead();
+                        return nullptr;
                     }
-                    if (ownsStack) sk_pop_free_nid_postfix(target, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
                     NotImplemented_nid_no_patch(__func__);
                 }
             }
         } else if (isCrl) {
+            LibreSslX509Info* info = ensureInfo(currentInfo.ptr && currentInfo.ptr->crl != nullptr);
+            if (!info) return nullptr;
             info->crl = LibreSslD2iX509Crl_nid_no_patch(rawData, static_cast<std::size_t>(decodedLen));
-            if (!info->crl) {
-                X509_INFO_free_nid_postfix(info);
-                return failRead();
-            }
+            if (!info->crl) return nullptr;
         } else {
+            LibreSslX509Info* info = ensureInfo(currentInfo.ptr && currentInfo.ptr->xPkey != nullptr);
+            if (!info) return nullptr;
             void* pkey = DecodePemPrivateKeyToEvpPkey(label, rawData, decodedLen, __func__);
-            if (!pkey) {
-                X509_INFO_free_nid_postfix(info);
-                return failRead();
-            }
+            if (!pkey) return nullptr;
             auto* xp = static_cast<LibreSslX509Pkey*>(calloc_nid_postfix(1, sizeof(LibreSslX509Pkey)));
             if (!xp) {
                 EVP_PKEY_free_nid_postfix(pkey);
-                X509_INFO_free_nid_postfix(info);
-                return failRead();
+                return nullptr;
             }
             xp->decPkey = pkey;
             xp->references = 1;
             info->xPkey = xp;
         }
-        if (!PushStack(target, info)) {
-            X509_INFO_free_nid_postfix(info);
-            return failRead();
-        }
     }
 
+    if (!flushInfo()) return nullptr;
     if (ERR_peek_error_nid_postfix() == ((static_cast<std::uint64_t>(PemLibrary) << 24) | (static_cast<std::uint64_t>(AnyFunction) << 12) | PemNoStartLine))
         ERR_clear_error_nid_postfix();
+    stackGuard.owned = false;
     return target;
 }
 

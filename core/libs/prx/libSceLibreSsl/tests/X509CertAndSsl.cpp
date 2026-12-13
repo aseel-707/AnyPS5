@@ -360,7 +360,7 @@ void TestD2iX509PubkeyAndPem() {
     Require(infoBio != nullptr);
     LibreSslStack* infos = PEM_X509_INFO_read_bio_nid_postfix(infoBio, nullptr, nullptr, nullptr);
     BIO_free_nid_postfix(infoBio);
-    Require(infos != nullptr && sk_num_nid_postfix(infos) == 4);
+    Require(infos != nullptr && sk_num_nid_postfix(infos) == 2);
     int certCount = 0;
     int crlCount = 0;
     int keyCount = 0;
@@ -375,9 +375,24 @@ void TestD2iX509PubkeyAndPem() {
             ++keyCount;
         }
     }
+    auto* combinedInfo = static_cast<LibreSslX509Info*>(sk_value_nid_postfix(infos, 1));
+    Require(combinedInfo != nullptr && combinedInfo->x509 != nullptr && combinedInfo->crl != nullptr && combinedInfo->xPkey != nullptr);
     Require(certCount == 2 && crlCount == 1 && keyCount == 1);
     sk_pop_free_nid_postfix(infos, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
     X509_INFO_free_nid_postfix(nullptr);
+
+    const std::string encryptedKeyBundle = std::string(CaCertPem) +
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\nAAAA\n-----END RSA PRIVATE KEY-----\n";
+    LibreSsl::Bio* encKeyBio = BIO_new_mem_buf_nid_postfix(encryptedKeyBundle.data(), static_cast<int>(encryptedKeyBundle.size()));
+    Require(encKeyBio != nullptr);
+    bool encKeyThrew = false;
+    try {
+        PEM_X509_INFO_read_bio_nid_postfix(encKeyBio, nullptr, nullptr, nullptr);
+    } catch (const std::runtime_error&) {
+        encKeyThrew = true;
+    }
+    BIO_free_nid_postfix(encKeyBio);
+    Require(encKeyThrew);
 
     const std::string truncatedBundle = std::string(CaCertPem) + "-----BEGIN CERTIFICATE-----\nAAAA\n";
     LibreSsl::Bio* truncBio = BIO_new_mem_buf_nid_postfix(truncatedBundle.data(), static_cast<int>(truncatedBundle.size()));
@@ -703,6 +718,30 @@ void TestSslCtxAndSslCertAndKey(const TempDir& tmp) {
     Require(SSL_CTX_load_verify_locations_nid_postfix(ctx, caPath.c_str(), nullptr) == 1);
     Require(SSL_CTX_load_verify_locations_nid_postfix(ctx, nullptr, tmp.aliasPrefix.c_str()) == 1);
     Require(SSL_CTX_load_verify_locations_nid_postfix(ctx, nullptr, "/nonexistent_guest_capath") == 0);
+
+    {
+        LibreSslCtx* caPathCtx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(caPathCtx != nullptr);
+        const std::string caPathDir = tmp.aliasPrefix + "/capath_sel";
+        std::filesystem::create_directories(tmp.dir / "capath_sel");
+        tmp.WriteText("capath_sel/unindexed.pem", CaCertPem);
+        tmp.WriteText("capath_sel/00000000.0", LeafRsaCertPem);
+        Require(SSL_CTX_load_verify_locations_nid_postfix(caPathCtx, nullptr, caPathDir.c_str()) == 1);
+        auto* selStore = static_cast<LibreSslX509Store*>(SSL_CTX_get_cert_store_nid_postfix(caPathCtx));
+        Require(selStore != nullptr && selStore->objects != nullptr);
+        Require(sk_num_nid_postfix(static_cast<LibreSslStack*>(selStore->objects)) == 1);
+        SSL_CTX_free_nid_postfix(caPathCtx);
+
+        LibreSslCtx* errCtx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(errCtx != nullptr);
+        const std::string errDir = tmp.aliasPrefix + "/capath_err";
+        std::filesystem::create_directories(tmp.dir / "capath_err");
+        tmp.WriteText("capath_err/00000001.0", "not a pem\n");
+        ERR_clear_error_nid_postfix();
+        Require(SSL_CTX_load_verify_locations_nid_postfix(errCtx, nullptr, errDir.c_str()) == 0);
+        Require(ERR_peek_error_nid_postfix() != 0);
+        SSL_CTX_free_nid_postfix(errCtx);
+    }
 
     const std::string leafPemPath = tmp.WriteText("leaf_rsa.pem", LeafRsaCertPem);
     const std::string leafDerPath = tmp.WriteBytes("leaf_rsa.der", LeafRsaCertDer, sizeof(LeafRsaCertDer));

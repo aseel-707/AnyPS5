@@ -719,16 +719,37 @@ int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const 
         } dirGuard{dir};
         GuestDirectoryEntry entry {};
         GuestDirectoryEntry* result = nullptr;
+        auto isHashedCaPathEntry = [](std::string_view entryName) {
+            if (entryName.size() < 10 || entryName[8] != '.') return false;
+            for (std::size_t i = 0; i < 8; ++i) {
+                const unsigned char ch = static_cast<unsigned char>(entryName[i]);
+                const bool isHex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+                if (!isHex) return false;
+            }
+            std::size_t idx = 9;
+            if (entryName[idx] == 'r') {
+                ++idx;
+                if (idx >= entryName.size()) return false;
+            }
+            for (; idx < entryName.size(); ++idx) {
+                const unsigned char ch = static_cast<unsigned char>(entryName[idx]);
+                if (ch < '0' || ch > '9') return false;
+            }
+            return true;
+        };
         while (readdir_r_nid_postfix(dir, &entry, &result) == 0 && result != nullptr) {
             const std::size_t nameLen = std::min<std::size_t>(entry.nameLength, sizeof(entry.name) - 1);
             const std::string name(entry.name, nameLen);
             if (name == "." || name == "..") continue;
             if (entry.type != 0 && entry.type != 8 && entry.type != 10) continue;
+            if (!isHashedCaPathEntry(name)) continue;
             std::string entryPath = pathStr;
             if (!entryPath.empty() && entryPath.back() != '/') entryPath.push_back('/');
             entryPath += name;
-            LoadVerifyFile(store, entryPath.c_str());
-            ERR_clear_error_nid_postfix();
+            if (!LoadVerifyFile(store, entryPath.c_str())) {
+                PutSslError(ErrReasonX509);
+                return 0;
+            }
         }
     }
     return 1;

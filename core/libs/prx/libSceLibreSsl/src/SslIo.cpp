@@ -595,10 +595,22 @@ void RequireModelled(const LibreSslSsl& ssl, const LibreSslSslInternal& internal
     if (param->depth != -1) Unmodelled(function, "a verification depth limit is set");
     const auto* store = static_cast<const LibreSslX509Store*>(ctx.certStore);
     if (!store) throw std::invalid_argument(std::string(function) + ": null certificate store");
+    constexpr std::uint64_t X509VFlagCrlCheck = 0x4;
+    const std::uint64_t verifyFlags = param->flags | (store->param ? store->param->flags : 0);
+    if (verifyFlags & X509VFlagCrlCheck)
+        Unmodelled(function, "CRL verification is enabled on TLS connections");
+    if (ssl.verifyMode & LibreSslTls::SslVerifyPeer) {
+        auto hasIdentity = [](const LibreSslX509VerifyParam* p) {
+            if (!p || !p->id) return false;
+            const auto& id = *p->id;
+            return Populated(id.hosts) || id.hostFlags != 0 || id.peerName != nullptr ||
+                   (id.email != nullptr && id.emailLength > 0) || (id.ip != nullptr && id.ipLength > 0);
+        };
+        if (hasIdentity(param) || hasIdentity(store->param))
+            Unmodelled(function, "peer identity verification parameters are set on TLS connections");
+    }
     if (Populated(store->lookupMethods)) Unmodelled(function, "the certificate store holds lookups");
     if (Populated(store->objects)) {
-        constexpr std::uint64_t X509VFlagCrlCheck = 0x4;
-        const std::uint64_t verifyFlags = param->flags | (store->param ? store->param->flags : 0);
         const auto* objects = static_cast<const LibreSslStack*>(store->objects);
         for (int i = 0; i < objects->num; ++i) {
             const auto* obj = reinterpret_cast<const LibreSslX509Object*>(objects->data[i]);
@@ -606,10 +618,7 @@ void RequireModelled(const LibreSslSsl& ssl, const LibreSslSslInternal& internal
             if (obj->type == LibreSslX509LookupX509) {
                 if (!obj->data || LibreSslX509CopyDer_nid_no_patch(static_cast<const LibreSslX509*>(obj->data), nullptr, 0) == 0)
                     Unmodelled(function, "the certificate store holds a certificate without DER bytes");
-            } else if (obj->type == LibreSslX509LookupCrl) {
-                if (verifyFlags & X509VFlagCrlCheck)
-                    Unmodelled(function, "CRL verification is enabled on TLS connections");
-            } else {
+            } else if (obj->type != LibreSslX509LookupCrl) {
                 Unmodelled(function, "the certificate store holds an unsupported object type");
             }
         }
