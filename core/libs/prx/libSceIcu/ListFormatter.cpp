@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/ListFormatterBackend.hpp"
+#include "prx/libSceIcu/ListFormatterInternal.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -56,7 +57,7 @@ bool UnregisterResult(const void* result) {
 }
 
 std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
-    Icu::RequireStatus(status);
+    if (!status) GuestFault_nid_no_patch(caller);
     const int savedErrno = errno;
     std::int32_t value = 0;
     const bool ok = GuestCopyIn_nid_no_patch(&value, status, sizeof(value));
@@ -153,17 +154,30 @@ HostStrings ReadGuestStrings(const char16_t* const strings[], const std::int32_t
 
 }
 
+namespace Icu {
+
+bool IsFormattedListValue(const void* value) {
+    std::lock_guard lock(g_listFormattersMutex);
+    for (const void* result : g_openFormattedLists) {
+        std::int32_t status = 0;
+        if (ListFormatterBackend::ResultAsValue(result, &status) == value) return true;
+    }
+    return false;
+}
+
+}
+
 extern "C" {
 
 void APS5_VABI ulistfmt_close_nid_postfix(UListFormatter* listfmt) {
     if (!listfmt) return;
-    if (!UnregisterFormatter(listfmt)) NotImplemented_nid_no_patch(__func__);
+    if (!UnregisterFormatter(listfmt)) GuestFault_nid_no_patch(__func__);
     Icu::ListFormatterBackend::Close(listfmt);
 }
 
 void APS5_VABI ulistfmt_closeResult_nid_postfix(UFormattedList* result) {
     if (!result) return;
-    if (!UnregisterResult(result)) NotImplemented_nid_no_patch(__func__);
+    if (!UnregisterResult(result)) GuestFault_nid_no_patch(__func__);
     Icu::ListFormatterBackend::CloseResult(result);
 }
 

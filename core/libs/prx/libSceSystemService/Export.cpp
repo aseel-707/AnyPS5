@@ -467,8 +467,8 @@ int APS5_VABI sceLncUtilBlockAppSuspend(const char* reason) {
 int APS5_VABI sceLncUtilUnblockAppSuspend(const char* reason) {
     std::lock_guard lock(appSuspendBlockMutex);
     if (appSuspendBlocks == 0) return SCE_KERNEL_ERROR_EBUSY;
-    if (reason == nullptr) NotImplemented_nid_no_patch("sceLncUtilUnblockAppSuspend with a null reason while a block is held");
     --appSuspendBlocks;
+    if (reason == nullptr) GuestFault_nid_no_patch(__func__);
     return SYSTEM_SERVICE_OK;
 }
 
@@ -732,6 +732,11 @@ int APS5_VABI sceSystemServiceShowControllerSettings(void) {
 
 int APS5_VABI sceLncUtilInitialize() {
  LncUtilInitialized.store(true, std::memory_order_relaxed);
+ return SYSTEM_SERVICE_OK;
+}
+
+int APS5_VABI sceLncUtilTerminate() {
+ LncUtilInitialized.store(false, std::memory_order_relaxed);
  return SYSTEM_SERVICE_OK;
 }
 
