@@ -298,7 +298,7 @@ std::int32_t APS5_VABI u_unescape_nid_postfix(const char* guestSource, char16_t*
     const char* source = text.c_str();
     const auto bytes = text.size();
     if (bytes > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     const auto length = static_cast<std::int32_t>(bytes);
     std::u16string output(guestDestination && capacity > 0 ? std::min<std::size_t>(static_cast<std::size_t>(capacity), bytes + 1) : 0, u'\0');
     char16_t* const destination = guestDestination ? output.data() : nullptr;
@@ -313,7 +313,7 @@ std::int32_t APS5_VABI u_unescape_nid_postfix(const char* guestSource, char16_t*
     };
     const auto room = [&](std::int32_t used) {
         if (destination && static_cast<std::int64_t>(capacity) - used < std::numeric_limits<std::int32_t>::min())
-            NotImplemented_nid_no_patch("u_unescape: capacity minus the output length overflows");
+            GuestFault_nid_no_patch("u_unescape");
     };
     std::int32_t written = 0;
     std::int32_t segment = 0;
