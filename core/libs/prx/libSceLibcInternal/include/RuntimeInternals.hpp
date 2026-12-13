@@ -74,10 +74,7 @@ const char* APS5_VABI _Gentime_nid_postfix(const void* time, const void* info, c
 int APS5_VABI _Getcloc_nid_postfix();
 const short* APS5_VABI _Getctyptab_nid_postfix();
 const char* APS5_VABI _Getdst_nid_postfix(const char* s);
-int APS5_VABI _Getfld_nid_postfix();
-int APS5_VABI _Getfloat_nid_postfix();
 void* APS5_VABI _Getgloballocale_nid_postfix();
-int APS5_VABI _Getint_nid_postfix();
 LibcCollationState* APS5_VABI _Getpcostate_nid_postfix();
 LibcCollationState* APS5_VABI _Getpwcostate_nid_postfix();
 size_t APS5_VABI _Strxfrmx_nid_postfix(char* destination, const char* source, size_t count, LibcCollationState* state);
@@ -86,7 +83,6 @@ size_t APS5_VABI _Wcsxfrmx_nid_postfix(char16_t* destination, const char16_t* so
 size_t APS5_VABI _Wcsftime_nid_postfix(char16_t* destination, size_t count, const char16_t* format, const GuestTm* time, void* locale);
 const void* APS5_VABI _Getpwctrtab_nid_postfix();
 const void* APS5_VABI _Getpwctytab_nid_postfix();
-int APS5_VABI _Getstr_nid_postfix();
 const char* APS5_VABI _Gettime_nid_postfix(const char* s, int n, int* len);
 const char* APS5_VABI _Getzone_nid_postfix();
 int APS5_VABI _Isdst_nid_postfix();
