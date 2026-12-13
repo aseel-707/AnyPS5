@@ -74,31 +74,43 @@ static const AudioOut2StereoFold* StereoFoldFor(std::uint32_t channels) {
     return found == std::end(STEREO_FOLDS) ? nullptr : found;
 }
 
-static void ReadFrame(const AudioOut2Port& port, const void* data, std::uint32_t frame, float* in) {
-    const auto first = static_cast<std::size_t>(frame) * port.channels;
-    for (std::uint32_t c = 0; c < port.channels; c++) {
-        in[c] = port.int16 ? static_cast<const std::int16_t*>(data)[first + c] / 32768.0f : static_cast<const float*>(data)[first + c];
+template <bool IsInt16>
+static float ReadSample(const void* data, std::size_t index) {
+    if constexpr (IsInt16) {
+        return static_cast<const std::int16_t*>(data)[index] * (1.0f / 32768.0f);
+    } else {
+        return static_cast<const float*>(data)[index];
+    }
+}
+
+template <bool IsInt16>
+static void AccumulatePadPortImpl(std::uint32_t channels, const void* data, AudioOut2Route route, float* out, std::uint32_t frames, const float* volume) {
+    float in[AUDIO_OUT2_PORT_CHANNELS_MAX];
+    for (std::uint32_t frame = 0; frame < frames; frame++) {
+        const auto first = static_cast<std::size_t>(frame) * channels;
+        for (std::uint32_t c = 0; c < channels; c++) {
+            in[c] = ReadSample<IsInt16>(data, first + c);
+        }
+        AudioOut2AccumulatePadFrame(route, in, channels, volume, out + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
     }
 }
 
 static void AccumulatePadPort(const AudioOut2Port& port, const void* data, AudioOut2Route route, float* out, std::uint32_t frames, const float* volume) {
-    float in[AUDIO_OUT2_PORT_CHANNELS_MAX];
-    for (std::uint32_t frame = 0; frame < frames; frame++) {
-        ReadFrame(port, data, frame, in);
-        AudioOut2AccumulatePadFrame(route, in, port.channels, volume, out + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
-    }
+    if (port.int16) AccumulatePadPortImpl<true>(port.channels, data, route, out, frames, volume);
+    else AccumulatePadPortImpl<false>(port.channels, data, route, out, frames, volume);
 }
 
-static void AccumulatePort(const AudioOut2Port& port, const void* data, float* out, std::uint32_t frames, const float* volume, float gain) {
-    if (gain == 0.0f) return;
-    const auto& fold = *port.fold;
-    float in[AUDIO_OUT2_PORT_CHANNELS_MAX];
+template <bool IsInt16, std::size_t FoldIdx>
+static void AccumulatePortFold(const void* data, float* out, std::uint32_t frames, const float* volume, float gain) {
+    constexpr const AudioOut2StereoFold& fold = STEREO_FOLDS[FoldIdx];
+    constexpr std::uint32_t channels = fold.channels;
     for (std::uint32_t frame = 0; frame < frames; frame++) {
-        ReadFrame(port, data, frame, in);
+        const auto first = static_cast<std::size_t>(frame) * channels;
         float left = 0.0f;
         float right = 0.0f;
-        for (std::uint32_t c = 0; c < port.channels; c++) {
-            const float sample = in[c] * volume[c];
+        for (std::uint32_t c = 0; c < channels; c++) {
+            if (fold.left[c] == 0.0f && fold.right[c] == 0.0f) continue;
+            const float sample = ReadSample<IsInt16>(data, first + c) * volume[c];
             if (!std::isfinite(sample)) continue;
             if (fold.left[c] != 0.0f) left += sample * fold.left[c];
             if (fold.right[c] != 0.0f) right += sample * fold.right[c];
@@ -106,6 +118,44 @@ static void AccumulatePort(const AudioOut2Port& port, const void* data, float* o
         out[frame * AUDIO_OUT2_OUTPUT_CHANNELS] += left * gain;
         out[frame * AUDIO_OUT2_OUTPUT_CHANNELS + 1] += right * gain;
     }
+}
+
+template <bool IsInt16>
+static void AccumulatePortGeneric(const AudioOut2Port& port, const void* data, float* out, std::uint32_t frames, const float* volume, float gain) {
+    const auto& fold = *port.fold;
+    const std::uint32_t channels = port.channels;
+    for (std::uint32_t frame = 0; frame < frames; frame++) {
+        const auto first = static_cast<std::size_t>(frame) * channels;
+        float left = 0.0f;
+        float right = 0.0f;
+        for (std::uint32_t c = 0; c < channels; c++) {
+            if (fold.left[c] == 0.0f && fold.right[c] == 0.0f) continue;
+            const float sample = ReadSample<IsInt16>(data, first + c) * volume[c];
+            if (!std::isfinite(sample)) continue;
+            if (fold.left[c] != 0.0f) left += sample * fold.left[c];
+            if (fold.right[c] != 0.0f) right += sample * fold.right[c];
+        }
+        out[frame * AUDIO_OUT2_OUTPUT_CHANNELS] += left * gain;
+        out[frame * AUDIO_OUT2_OUTPUT_CHANNELS + 1] += right * gain;
+    }
+}
+
+template <bool IsInt16>
+static void AccumulatePortTyped(const AudioOut2Port& port, const void* data, float* out, std::uint32_t frames, const float* volume, float gain) {
+    switch (port.channels) {
+        case 1: AccumulatePortFold<IsInt16, 0>(data, out, frames, volume, gain); break;
+        case 2: AccumulatePortFold<IsInt16, 1>(data, out, frames, volume, gain); break;
+        case 6: AccumulatePortFold<IsInt16, 2>(data, out, frames, volume, gain); break;
+        case 8: AccumulatePortFold<IsInt16, 3>(data, out, frames, volume, gain); break;
+        case 12: AccumulatePortFold<IsInt16, 4>(data, out, frames, volume, gain); break;
+        default: AccumulatePortGeneric<IsInt16>(port, data, out, frames, volume, gain); break;
+    }
+}
+
+static void AccumulatePort(const AudioOut2Port& port, const void* data, float* out, std::uint32_t frames, const float* volume, float gain) {
+    if (gain == 0.0f) return;
+    if (port.int16) AccumulatePortTyped<true>(port, data, out, frames, volume, gain);
+    else AccumulatePortTyped<false>(port, data, out, frames, volume, gain);
 }
 
 static bool ReadGuestPortBytes(void* destination, const void* source, std::size_t size) {
@@ -191,6 +241,15 @@ void AudioOut2ReleasePorts(const AudioOut2Context& context) {
     }
 }
 
+std::uint32_t AudioOut2CountLivePorts() {
+    std::lock_guard lock(g_portsLock);
+    std::uint32_t count = 0;
+    for (const auto& port : g_ports) {
+        if (port.used) ++count;
+    }
+    return count;
+}
+
 static void MarkBufferReused(const AudioOut2Port& setter) {
     if (setter.data == nullptr) return;
     for (auto& port : g_ports) {
@@ -265,6 +324,7 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
     entry.dataFormat = local.data_format;
     entry.samplingFreq = local.sampling_freq;
     entry.flags = local.flags;
+    entry.params = local;
     entry.channels = channels;
     entry.fold = fold;
     if (entry.fold == nullptr || sampleType > 1 || (local.port_type != PORT_TYPE_MAIN && (local.data_format & ~FORMAT_FIELDS_MASK) != 0)) {
@@ -392,6 +452,51 @@ int APS5_VABI sceAudioOut2LoPortGetAttributes(AudioOut2PortHandle port, AudioOut
             return ErrorInvalidParam;
         }
     }
+    return 0;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
+int APS5_VABI sceAudioOut2LoPortGetParam(AudioOut2PortHandle port, AudioOut2PortParam* param) try {
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    const AudioOutCall call;
+    if (!param) return ErrorInvalidParam;
+    AudioOut2PortParam local{};
+    {
+        std::lock_guard lock(g_portsLock);
+        const auto* entry = FromHandle(port);
+        if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+        local = entry->params;
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(param, &local, sizeof(local));
+    errno = savedErrno;
+    return copied ? 0 : ErrorInvalidParam;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
+int APS5_VABI sceAudioOut2PortRegister(AudioOut2PortHandle port) try {
+    constexpr int ErrorAlreadyRegistered = static_cast<int>(0x80268004);
+    const AudioOutCall call;
+    std::lock_guard lock(g_portsLock);
+    auto* entry = FromHandle(port);
+    if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (entry->registered) return ErrorAlreadyRegistered;
+    entry->registered = true;
+    return 0;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
+int APS5_VABI sceAudioOut2PortUnregister(AudioOut2PortHandle port) try {
+    constexpr int ErrorNotRegistered = static_cast<int>(0x80268006);
+    const AudioOutCall call;
+    std::lock_guard lock(g_portsLock);
+    auto* entry = FromHandle(port);
+    if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (!entry->registered) return ErrorNotRegistered;
+    entry->registered = false;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
