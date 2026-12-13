@@ -1,6 +1,5 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -9,6 +8,9 @@
 #include <mutex>
 #include <optional>
 #include <vector>
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -16,8 +18,10 @@
 namespace {
 
 constexpr std::size_t kShadowScale = 3;
+constexpr std::size_t kShadowGranule = std::size_t{1} << kShadowScale;
 constexpr std::size_t kShadowOffset = 0x00007fff8000ULL;
 constexpr std::size_t kAllocaRedzoneSize = 32;
+constexpr std::size_t kMaxPartialShadowGranules = 65536;
 
 class ErrnoGuard {
 public:
@@ -129,6 +133,36 @@ public:
         poisonMap.Unpoison(top, bottom - top);
     }
 
+    void ApplyShadowBytes(std::uintptr_t shadowAddr, std::size_t shadowSize, unsigned char value, const char* funcName) {
+        if (shadowSize == 0) return;
+        if (shadowAddr < kShadowOffset || shadowSize > UINTPTR_MAX - shadowAddr) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t shadowRel = shadowAddr - kShadowOffset;
+        constexpr std::uintptr_t kMaxShadowRel = UINTPTR_MAX >> kShadowScale;
+        if (shadowRel > kMaxShadowRel || shadowSize > kMaxShadowRel - shadowRel) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        if (value > 0 && value < kShadowGranule && shadowSize > kMaxPartialShadowGranules) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t appStart = shadowRel << kShadowScale;
+        const std::size_t appSize = shadowSize << kShadowScale;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (value == 0) {
+            poisonMap.Unpoison(appStart, appSize);
+        } else if (value < kShadowGranule) {
+            for (std::size_t i = 0; i < shadowSize; ++i) {
+                const std::uintptr_t granule = appStart + (i << kShadowScale);
+                poisonMap.Unpoison(granule, value);
+                poisonMap.Poison(granule + value, kShadowGranule - value);
+            }
+        } else {
+            poisonMap.Poison(appStart, appSize);
+        }
+    }
+
     bool IsRangePoisoned(std::uintptr_t addr, std::size_t size) const {
         ErrnoGuard guard;
         std::lock_guard<std::mutex> lock(mutex);
@@ -155,7 +189,7 @@ RuntimeState& GetState() {
     return state;
 }
 
-bool CheckReadableOnce(std::uintptr_t addr, std::size_t size) {
+bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
     if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(addr), size)) {
         return true;
     }
@@ -184,18 +218,31 @@ bool CheckReadableOnce(std::uintptr_t addr, std::size_t size) {
             if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), run.begin - cursor)) {
                 return false;
             }
+            cursor = run.begin;
         }
-        cursor = std::min(end, run.end);
+        const std::uintptr_t trappedEnd = std::min(end, run.end);
+#if defined(__APPLE__) || defined(__linux__)
+        while (cursor < trappedEnd) {
+            std::uintptr_t protEnd = trappedEnd;
+            const int protection = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, trappedEnd, &protEnd);
+            if (protection < 0 || (protection & PROT_READ) == 0 || protEnd <= cursor) {
+                if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), trappedEnd - cursor)) {
+                    return false;
+                }
+                cursor = trappedEnd;
+                break;
+            }
+            cursor = std::min(trappedEnd, protEnd);
+        }
+#else
+        cursor = trappedEnd;
+#endif
         if (cursor >= end) return true;
     }
     if (cursor < end) {
         return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(cursor), end - cursor);
     }
     return true;
-}
-
-bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
-    return CheckReadableOnce(addr, size) || CheckReadableOnce(addr, size);
 }
 
 void CheckMemoryAccess(std::uintptr_t addr, std::size_t size, bool isWrite, bool abortOnError, const char* funcName) {
@@ -216,24 +263,7 @@ void CheckMemoryAccess(std::uintptr_t addr, std::size_t size, bool isWrite, bool
 }
 
 void SetShadowBytes(std::uintptr_t addr, std::size_t size, unsigned char value, const char* funcName) {
-    if (size == 0) return;
-    if (addr == 0 || size > UINTPTR_MAX - addr) {
-        GuestFault_nid_no_patch(funcName);
-    }
-    ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(reinterpret_cast<void*>(addr), size)) {
-        GuestFault_nid_no_patch(funcName);
-    }
-    std::array<unsigned char, 4096> buffer{};
-    buffer.fill(value);
-    std::size_t offset = 0;
-    while (offset < size) {
-        const std::size_t step = std::min<std::size_t>(buffer.size(), size - offset);
-        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(addr + offset), buffer.data(), step)) {
-            GuestFault_nid_no_patch(funcName);
-        }
-        offset += step;
-    }
+    GetState().ApplyShadowBytes(addr, size, value, funcName);
 }
 
 }

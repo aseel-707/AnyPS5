@@ -275,9 +275,20 @@ void TestLoadWithArmedReadTrap() {
     Require(mprotect(reinterpret_cast<void*>(blockedAddr), kPage, PROT_NONE) == 0);
     RequireGuestFault("__asan_load1", [&]() { __asan_load1(blockedAddr); });
     RequireGuestFault("__asan_loadN", [&]() { __asan_loadN(trappedAddr, kPage + 16); });
+    __asan_loadN_noabort(1, std::size_t{1} << 48);
+    RequireGuestFault("__asan_loadN", []() { __asan_loadN(1, std::size_t{1} << 48); });
     Require(mprotect(reinterpret_cast<void*>(blockedAddr), kPage, PROT_READ | PROT_WRITE) == 0);
 
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trappedAddr, kPage);
+#ifdef __APPLE__
+    Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(reinterpret_cast<void*>(blockedAddr), kPage, PROT_NONE) == 0);
+    if (GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(blockedAddr, kPage)) {
+        RequireGuestFault("__asan_load1", [&]() { __asan_load1(blockedAddr); });
+        __asan_load1_noabort(blockedAddr);
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(blockedAddr, kPage);
+    }
+    Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(reinterpret_cast<void*>(blockedAddr), kPage, PROT_READ | PROT_WRITE) == 0);
+#endif
     GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, kRegionBytes);
     Require(munmap(mapped, kRegionBytes) == 0);
 }
@@ -328,50 +339,102 @@ void TestAllocaPoisonAndUnpoison() {
     RequireGuestFault("__asan_alloca_poison", []() { __asan_alloca_poison(UINTPTR_MAX - 16, 32); });
 }
 
-void VerifyShadowSetter(const char* exportName, void (APS5_VABI* setter)(std::uintptr_t, std::size_t), unsigned char expected) {
-    std::vector<unsigned char> buffer(5000, static_cast<unsigned char>(expected ^ 0xAA));
-    const auto addr = reinterpret_cast<std::uintptr_t>(buffer.data());
+void VerifyFullPoisonSetter(
+    const char* exportName,
+    void (APS5_VABI* setter)(std::uintptr_t, std::size_t),
+    std::size_t scale,
+    std::size_t offset) {
+    alignas(32) std::array<unsigned char, 128> appBuffer{};
+    const auto appBase = reinterpret_cast<std::uintptr_t>(appBuffer.data());
+    const std::uintptr_t shadowAddr = (appBase >> scale) + offset;
 
     errno = EIO;
-    setter(addr, 0);
+    setter(shadowAddr, 0);
     Require(errno == EIO);
-    Require(buffer[0] == static_cast<unsigned char>(expected ^ 0xAA));
+    __asan_loadN(appBase, appBuffer.size());
+    __asan_storeN(appBase, appBuffer.size());
 
-    setter(addr, buffer.size());
+    setter(shadowAddr, 4);
     Require(errno == EIO);
-    for (unsigned char byte : buffer) {
-        Require(byte == expected);
-    }
+    RequireGuestFault("__asan_load1", [&]() { __asan_load1(appBase); });
+    RequireGuestFault("__asan_store1", [&]() { __asan_store1(appBase + 31); });
+    RequireGuestFault("__asan_loadN", [&]() { __asan_loadN(appBase + 24, 16); });
+    __asan_load1_noabort(appBase);
+    __asan_store1_noabort(appBase + 31);
+    __asan_load1(appBase + 32);
+    __asan_store8(appBase + 32);
+
+    __asan_set_shadow_00(shadowAddr, 4);
+    Require(errno == EIO);
+    __asan_loadN(appBase, appBuffer.size());
+    __asan_storeN(appBase, appBuffer.size());
 
     RequireGuestFault(exportName, [&]() { setter(0, 16); });
+    RequireGuestFault(exportName, [&]() { setter(offset - 1, 1); });
+    RequireGuestFault(exportName, [&]() { setter(offset + (UINTPTR_MAX >> scale), 1); });
     RequireGuestFault(exportName, [&]() { setter(UINTPTR_MAX - 4, 16); });
 }
 
-void TestSetShadowFunctions() {
-    VerifyShadowSetter("__asan_set_shadow_00", &__asan_set_shadow_00, 0x00);
-    VerifyShadowSetter("__asan_set_shadow_01", &__asan_set_shadow_01, 0x01);
-    VerifyShadowSetter("__asan_set_shadow_02", &__asan_set_shadow_02, 0x02);
-    VerifyShadowSetter("__asan_set_shadow_03", &__asan_set_shadow_03, 0x03);
-    VerifyShadowSetter("__asan_set_shadow_04", &__asan_set_shadow_04, 0x04);
-    VerifyShadowSetter("__asan_set_shadow_05", &__asan_set_shadow_05, 0x05);
-    VerifyShadowSetter("__asan_set_shadow_06", &__asan_set_shadow_06, 0x06);
-    VerifyShadowSetter("__asan_set_shadow_07", &__asan_set_shadow_07, 0x07);
-    VerifyShadowSetter("__asan_set_shadow_f1", &__asan_set_shadow_f1, 0xf1);
-    VerifyShadowSetter("__asan_set_shadow_f2", &__asan_set_shadow_f2, 0xf2);
-    VerifyShadowSetter("__asan_set_shadow_f3", &__asan_set_shadow_f3, 0xf3);
-    VerifyShadowSetter("__asan_set_shadow_f5", &__asan_set_shadow_f5, 0xf5);
-    VerifyShadowSetter("__asan_set_shadow_f8", &__asan_set_shadow_f8, 0xf8);
+void VerifyPartialPoisonSetter(
+    const char* exportName,
+    void (APS5_VABI* setter)(std::uintptr_t, std::size_t),
+    std::size_t addressableBytes,
+    std::size_t scale,
+    std::size_t offset) {
+    alignas(32) std::array<unsigned char, 64> appBuffer{};
+    const auto appBase = reinterpret_cast<std::uintptr_t>(appBuffer.data());
+    const std::uintptr_t shadowAddr = (appBase >> scale) + offset;
 
-#ifndef _WIN32
-    const long pageSize = sysconf(_SC_PAGESIZE);
-    Require(pageSize > 0);
-    void* readOnlyPage = mmap(nullptr, static_cast<std::size_t>(pageSize), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Require(readOnlyPage != MAP_FAILED);
-    const auto roAddr = reinterpret_cast<std::uintptr_t>(readOnlyPage);
-    RequireGuestFault("__asan_set_shadow_f1", [&]() { __asan_set_shadow_f1(roAddr, 16); });
-    RequireGuestFault("__asan_set_shadow_00", [&]() { __asan_set_shadow_00(roAddr, 64); });
-    Require(munmap(readOnlyPage, static_cast<std::size_t>(pageSize)) == 0);
-#endif
+    errno = EIO;
+    setter(shadowAddr, 2);
+    Require(errno == EIO);
+    for (std::size_t g = 0; g < 2; ++g) {
+        const std::uintptr_t granule = appBase + (g << scale);
+        __asan_loadN(granule, addressableBytes);
+        __asan_storeN(granule, addressableBytes);
+        RequireGuestFault("__asan_load1", [&]() { __asan_load1(granule + addressableBytes); });
+        RequireGuestFault("__asan_store1", [&]() { __asan_store1(granule + 7); });
+        RequireGuestFault("__asan_loadN", [&]() { __asan_loadN(granule, addressableBytes + 1); });
+    }
+    __asan_load8(appBase + 16);
+
+    __asan_set_shadow_00(shadowAddr, 2);
+    Require(errno == EIO);
+    __asan_loadN(appBase, 32);
+    __asan_storeN(appBase, 32);
+
+    RequireGuestFault(exportName, [&]() { setter(0, 1); });
+    RequireGuestFault(exportName, [&]() { setter(offset - 1, 1); });
+    RequireGuestFault(exportName, [&]() { setter(shadowAddr, 70000); });
+}
+
+void TestSetShadowFunctions() {
+    std::size_t scale = 0;
+    std::size_t offset = 0;
+    __asan_get_shadow_mapping(&scale, &offset);
+
+    VerifyPartialPoisonSetter("__asan_set_shadow_01", &__asan_set_shadow_01, 1, scale, offset);
+    VerifyPartialPoisonSetter("__asan_set_shadow_02", &__asan_set_shadow_02, 2, scale, offset);
+    VerifyPartialPoisonSetter("__asan_set_shadow_03", &__asan_set_shadow_03, 3, scale, offset);
+    VerifyPartialPoisonSetter("__asan_set_shadow_04", &__asan_set_shadow_04, 4, scale, offset);
+    VerifyPartialPoisonSetter("__asan_set_shadow_05", &__asan_set_shadow_05, 5, scale, offset);
+    VerifyPartialPoisonSetter("__asan_set_shadow_06", &__asan_set_shadow_06, 6, scale, offset);
+    VerifyPartialPoisonSetter("__asan_set_shadow_07", &__asan_set_shadow_07, 7, scale, offset);
+
+    VerifyFullPoisonSetter("__asan_set_shadow_f1", &__asan_set_shadow_f1, scale, offset);
+    VerifyFullPoisonSetter("__asan_set_shadow_f2", &__asan_set_shadow_f2, scale, offset);
+    VerifyFullPoisonSetter("__asan_set_shadow_f3", &__asan_set_shadow_f3, scale, offset);
+    VerifyFullPoisonSetter("__asan_set_shadow_f5", &__asan_set_shadow_f5, scale, offset);
+    VerifyFullPoisonSetter("__asan_set_shadow_f8", &__asan_set_shadow_f8, scale, offset);
+
+    alignas(32) std::array<unsigned char, 128> frame{};
+    const auto frameBase = reinterpret_cast<std::uintptr_t>(frame.data());
+    __asan_alloca_poison(frameBase + 32, 32);
+    RequireGuestFault("__asan_load1", [&]() { __asan_load1(frameBase); });
+    __asan_set_shadow_00((frameBase >> scale) + offset, frame.size() >> scale);
+    __asan_loadN(frameBase, frame.size());
+    RequireGuestFault("__asan_set_shadow_00", [&]() { __asan_set_shadow_00(0, 1); });
+    RequireGuestFault("__asan_set_shadow_00", [&]() { __asan_set_shadow_00(offset - 1, 1); });
 }
 
 void TestUnimplementedExportsStillThrow() {

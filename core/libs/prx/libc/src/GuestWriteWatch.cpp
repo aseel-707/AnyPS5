@@ -671,13 +671,28 @@ public:
 
     void Trapped(std::uintptr_t begin, std::uintptr_t end, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (end <= begin || !_trapping.load(std::memory_order_acquire)) return;
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        const auto first = pageStart(begin);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> intervals;
         {
             const std::lock_guard lock(_lock);
-            for (auto page = pageStart(begin); page < pageEnd(end); page += PageBytes) {
-                if (!closed(page)) continue;
-                if (!runs.empty() && runs.back().second == page) runs.back().second = page + PageBytes;
-                else runs.emplace_back(page, page + PageBytes);
+            for (const auto& trap : _traps) {
+                if (trap.last <= first || end <= trap.first) continue;
+                const auto trapFirst = std::max(trap.first, first);
+                const auto trapLast = trap.last <= end ? trap.last : pageEnd(end);
+                for (auto page = trapFirst; page < trapLast; page += PageBytes) {
+                    if (trap.open[(page - trap.first) / PageBytes] != 0) continue;
+                    intervals.emplace_back(page, page + PageBytes);
+                }
+            }
+        }
+        if (intervals.empty()) return;
+        std::sort(intervals.begin(), intervals.end());
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        for (const auto& [runBegin, runEnd] : intervals) {
+            if (!runs.empty() && runBegin <= runs.back().second) {
+                runs.back().second = std::max(runs.back().second, runEnd);
+            } else {
+                runs.emplace_back(runBegin, runEnd);
             }
         }
         for (const auto& [runBegin, runEnd] : runs) trapped(context, runBegin, runEnd);
@@ -2003,13 +2018,28 @@ public:
 
     void Trapped(std::uintptr_t begin, std::uintptr_t end, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (end <= begin || !_trapping.load(std::memory_order_acquire)) return;
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        const auto first = pageStart(begin);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> intervals;
         {
             const std::lock_guard lock(_lock);
-            for (auto page = pageStart(begin); page < pageEnd(end); page += PageBytes) {
-                if (!closed(page)) continue;
-                if (!runs.empty() && runs.back().second == page) runs.back().second = page + PageBytes;
-                else runs.emplace_back(page, page + PageBytes);
+            for (const auto& trap : _traps) {
+                if (trap.last <= first || end <= trap.first) continue;
+                const auto trapFirst = std::max(trap.first, first);
+                const auto trapLast = trap.last <= end ? trap.last : pageEnd(end);
+                for (auto page = trapFirst; page < trapLast; page += PageBytes) {
+                    if (trap.open[(page - trap.first) / PageBytes] != 0) continue;
+                    intervals.emplace_back(page, page + PageBytes);
+                }
+            }
+        }
+        if (intervals.empty()) return;
+        std::sort(intervals.begin(), intervals.end());
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        for (const auto& [runBegin, runEnd] : intervals) {
+            if (!runs.empty() && runBegin <= runs.back().second) {
+                runs.back().second = std::max(runs.back().second, runEnd);
+            } else {
+                runs.emplace_back(runBegin, runEnd);
             }
         }
         for (const auto& [runBegin, runEnd] : runs) trapped(context, runBegin, runEnd);
