@@ -4,7 +4,7 @@
 
 extern "C" {
 
-int APS5_VABI sceAudioOut2GetSystemDebugState();
+int APS5_VABI sceAudioOut2GetSystemDebugState(AudioOut2SystemDebugStateParam* param);
 int APS5_VABI sceAudioOut2LoContextCreateEx(const AudioOut2ContextParam* params, const void* exParams, void* buffer, size_t bufferSize, AudioOut2ContextHandle* ctx);
 int APS5_VABI sceAudioOut2LoContextGetAttributes(AudioOut2ContextHandle ctx, AudioOut2Attribute* attributes, uint32_t num);
 int APS5_VABI sceAudioOut2LoContextQueryMemoryEx(const AudioOut2ContextParam* params, const void* exParams, size_t* memorySize);
@@ -22,30 +22,30 @@ extern "C" {
 int APS5_VABI libSceAudioOutUnknown__minus_3HTIXaIx7U_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_0Oz9yG27ovw_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_1pWftEwJg6w_nid_no_patch();
-int APS5_VABI sceAudioOut2GetLoContextParam();
-int APS5_VABI sceAudioOut2LoPortGetParam();
+int APS5_VABI sceAudioOut2GetLoContextParam(AudioOut2ContextHandle ctx, AudioOut2ContextParam* param);
+int APS5_VABI sceAudioOut2LoPortGetParam(AudioOut2PortHandle port, AudioOut2PortParam* param);
 int APS5_VABI libSceAudioOutUnknown_87IcZgIbuxQ_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_8qn2ceJ4HVg_nid_no_patch();
-int APS5_VABI sceAudioOut2GetLoContextHandle();
+int APS5_VABI sceAudioOut2GetLoContextHandle(AudioOut2ContextHandle* ctx);
 int APS5_VABI sceAudioOut2SetDebugAudioMode();
 int APS5_VABI libSceAudioOutUnknown_DEpjrJh_minus_flc_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_GIcJie_plus_rjvM_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_KeHpCnAvtGw_nid_no_patch();
-int APS5_VABI sceAudioOut2GetMainUserHandle();
+int APS5_VABI sceAudioOut2GetMainUserHandle(AudioOut2UserHandle* handle);
 int APS5_VABI libSceAudioOutUnknown_PNeVjMfwq1M_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_PSg2qlLNCqM_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_UAk5DtTuUMo_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_WKpJvbBdcbU_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_WOfIge9NmBA_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_YSm2BXd3gfE_nid_no_patch();
-int APS5_VABI sceAudioOut2GetDebugMemoryInfo();
+int APS5_VABI sceAudioOut2GetDebugMemoryInfo(AudioOut2DebugMemoryInfo* info);
 int APS5_VABI libSceAudioOutUnknown_bd5H255vnsk_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_f3xQNbru2m8_nid_no_patch();
 int APS5_VABI sceAudioOut2EnableTVVirtual();
 int APS5_VABI libSceAudioOutUnknown_gaUU6uC15vs_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_jEcHKuQ4k8I_nid_no_patch();
 int APS5_VABI libSceAudioOutUnknown_lyHeaetMYXg_nid_no_patch();
-int APS5_VABI sceAudioOutSysGetLastOutputTime();
+int APS5_VABI sceAudioOutSysGetLastOutputTime(int handle, std::uint64_t* outputTime);
 int APS5_VABI libSceAudioOutUnknown_rSyeebu6wWI_nid_no_patch();
 int APS5_VABI sceAudioOut2AssignHRTF();
 int APS5_VABI libSceAudioOutUnknown_spvw78DsDzU_nid_no_patch();

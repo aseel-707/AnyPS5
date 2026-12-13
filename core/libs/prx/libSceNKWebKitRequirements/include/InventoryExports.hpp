@@ -49,6 +49,16 @@ struct WpePasteboardInterface {
 
 static_assert(sizeof(WpePasteboardInterface) == 64);
 
+struct WpeLoaderInterface {
+    void* (APS5_VABI* loadObject)(const char*);
+    void (APS5_VABI* reserved0)();
+    void (APS5_VABI* reserved1)();
+    void (APS5_VABI* reserved2)();
+    void (APS5_VABI* reserved3)();
+};
+
+static_assert(sizeof(WpeLoaderInterface) == 40);
+
 struct WpePasteboard {
     WpePasteboardInterface* interface;
     void* interfaceData;
@@ -93,8 +103,8 @@ int APS5_VABI libSceNKWebKitRequirementsUnknown_uiTgPO1VRaA_nid_no_patch();
 int APS5_VABI libSceNKWebKitRequirementsUnknown_x2xMh95HEb4_nid_no_patch();
 int APS5_VABI libSceNKWebKitRequirementsUnknown_z5L7zirdMWM_nid_no_patch();
 
-int APS5_VABI wpe_loader_get_loaded_implementation_library_name();
-int APS5_VABI wpe_loader_init();
+const char* APS5_VABI wpe_loader_get_loaded_implementation_library_name();
+bool APS5_VABI wpe_loader_init(const char* implLibraryName);
 NKWebKit::WpePasteboard* APS5_VABI wpe_pasteboard_get_singleton();
 void APS5_VABI wpe_pasteboard_get_string(NKWebKit::WpePasteboard* pasteboard, const char* type, NKWebKit::WpePasteboardString* outString);
 void APS5_VABI wpe_pasteboard_get_types(NKWebKit::WpePasteboard* pasteboard, NKWebKit::WpePasteboardStringVector* outTypes);

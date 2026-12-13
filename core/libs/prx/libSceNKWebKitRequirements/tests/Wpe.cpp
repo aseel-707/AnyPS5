@@ -135,6 +135,10 @@ static_assert(offsetof(NKWebKit::WpePasteboardInterface, write) == 24);
 static_assert(sizeof(NKWebKit::WpePasteboard) == 16);
 static_assert(offsetof(NKWebKit::WpePasteboard, interface) == 0);
 static_assert(offsetof(NKWebKit::WpePasteboard, interfaceData) == 8);
+static_assert(sizeof(NKWebKit::WpeLoaderInterface) == 40);
+static_assert(offsetof(NKWebKit::WpeLoaderInterface, loadObject) == 0);
+static_assert(std::is_same_v<decltype(&wpe_loader_init), bool (APS5_VABI*)(const char*)>);
+static_assert(std::is_same_v<decltype(&wpe_loader_get_loaded_implementation_library_name), const char* (APS5_VABI*)()>);
 static_assert(std::is_same_v<decltype(&wpe_pasteboard_get_singleton), NKWebKit::WpePasteboard* (APS5_VABI*)()>);
 static_assert(std::is_same_v<decltype(&wpe_pasteboard_get_types),
                              void (APS5_VABI*)(NKWebKit::WpePasteboard*, NKWebKit::WpePasteboardStringVector*)>);
