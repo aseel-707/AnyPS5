@@ -175,19 +175,21 @@ std::uint32_t DefineBdaSpanLoadFunction(SpirvEmitterState& state, bool coherent)
     state.module.AddFunction(spv::OpFunctionParameter, u32, firstBytes);
     state.module.AddFunction(spv::OpFunctionParameter, u32, used);
     EmitLabel(state, state.module.AllocateId());
+    const auto mapped = Binary(state, spv::OpINotEqual, TypeBool(state), physical, BdaConstant(state, 0u));
     std::array<std::uint32_t, 4> loaded{};
     for (std::uint32_t dword = 0; dword < 4u; ++dword) {
         const auto isUsed = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, u32, used, ConstantU32(state, 1u << dword)), ConstantU32(state, 0u));
+        const auto readable = Binary(state, spv::OpLogicalAnd, TypeBool(state), isUsed, mapped);
         const auto load = [&] {
-            const auto delta = Unary(state, spv::OpUConvert, u64, Binary(state, spv::OpISub, u32, ConstantU32(state, dword * 4u), firstBytes));
+            const auto delta = Select(state, u64, readable, Unary(state, spv::OpUConvert, u64, Binary(state, spv::OpISub, u32, ConstantU32(state, dword * 4u), firstBytes)), BdaConstant(state, 0u));
             const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, BdaReadAddress(state, Binary(state, spv::OpIAdd, u64, physical, delta), isUsed));
+            state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, BdaReadAddress(state, Binary(state, spv::OpIAdd, u64, physical, delta), readable));
             const auto value = state.module.AllocateId();
             if (coherent) state.module.AddFunction(spv::OpAtomicLoad, u32, value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
             else state.module.AddFunction(spv::OpLoad, u32, value, pointer, BdaAccessMask(coherent), 4u);
             return value;
         };
-        loaded[dword] = state.bindlessHeaderVariable != 0u ? Select(state, u32, isUsed, load(), ConstantU32(state, 0u)) : EmitValueOrZeroIfCondition(state, isUsed, load);
+        loaded[dword] = state.bindlessHeaderVariable != 0u ? Select(state, u32, readable, load(), ConstantU32(state, 0u)) : EmitValueOrZeroIfCondition(state, isUsed, load);
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, values, result, loaded[0], loaded[1], loaded[2], loaded[3]);
@@ -320,26 +322,36 @@ void DefineBdaDwordReadFunctions(SpirvEmitterState& state) {
                 const auto physical = state.module.AllocateId();
                 state.module.AddFunction(spv::OpFunctionCall, u64t, physical, state.bdaProbeFunction, address, ConstantU32(state, 4u), instruction);
                 const auto usable = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpINotEqual, TypeBool(state), physical, BdaConstant(state, 0u)), Binary(state, spv::OpIEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, u64t, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
-                const auto atomicLabel = state.module.AllocateId();
-                const auto byteLabel = state.module.AllocateId();
-                const auto byteExit = state.module.AllocateId();
-                const auto merge = state.module.AllocateId();
-                state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
-                state.module.AddFunction(spv::OpBranchConditional, usable, atomicLabel, byteLabel);
-                EmitLabel(state, atomicLabel);
-                const auto pointer = state.module.AllocateId();
-                state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, physical);
-                const auto atomicValue = state.module.AllocateId();
-                state.module.AddFunction(spv::OpAtomicLoad, u32, atomicValue, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
-                state.module.AddFunction(spv::OpBranch, merge);
-                EmitLabel(state, byteLabel);
-                const auto byteValue = EmitBdaBytes(state, address, 4u, instruction, BdaAccessMask(coherent));
-                state.module.AddFunction(spv::OpBranch, byteExit);
-                EmitLabel(state, byteExit);
-                state.module.AddFunction(spv::OpBranch, merge);
-                EmitLabel(state, merge);
-                value = state.module.AllocateId();
-                state.module.AddFunction(spv::OpPhi, u32, value, atomicValue, atomicLabel, byteValue, byteExit);
+                if (state.bindlessHeaderVariable != 0u) {
+                    const auto pointer = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, BdaReadAddress(state, physical, usable));
+                    const auto atomicValue = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpAtomicLoad, u32, atomicValue, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
+                    value = EmitValueOrDefaultIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), usable), u32, atomicValue, [&] {
+                        return EmitBdaBytes(state, address, 4u, instruction, BdaAccessMask(coherent));
+                    });
+                } else {
+                    const auto atomicLabel = state.module.AllocateId();
+                    const auto byteLabel = state.module.AllocateId();
+                    const auto byteExit = state.module.AllocateId();
+                    const auto merge = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+                    state.module.AddFunction(spv::OpBranchConditional, usable, atomicLabel, byteLabel);
+                    EmitLabel(state, atomicLabel);
+                    const auto pointer = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, physical);
+                    const auto atomicValue = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpAtomicLoad, u32, atomicValue, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
+                    state.module.AddFunction(spv::OpBranch, merge);
+                    EmitLabel(state, byteLabel);
+                    const auto byteValue = EmitBdaBytes(state, address, 4u, instruction, BdaAccessMask(coherent));
+                    state.module.AddFunction(spv::OpBranch, byteExit);
+                    EmitLabel(state, byteExit);
+                    state.module.AddFunction(spv::OpBranch, merge);
+                    EmitLabel(state, merge);
+                    value = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpPhi, u32, value, atomicValue, atomicLabel, byteValue, byteExit);
+                }
             } else {
                 value = EmitBdaBytes(state, address, 4u, instruction, BdaAccessMask(coherent));
             }

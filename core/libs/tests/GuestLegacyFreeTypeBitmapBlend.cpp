@@ -306,6 +306,19 @@ static void CheckErrors(const Api& api, FreeType::GuestLibrary* library, FT_Libr
         Require(itemOffset.x == itemNativeOffset.x && itemOffset.y == itemNativeOffset.y);
         if (&item != &cases[8]) Require(guestPixels == Pixels(target.buffer, target.rows, target.pitch));
     }
+    const std::vector<unsigned char> baselinePixels = Pixels(target.buffer, target.rows, target.pitch);
+    for (const auto& [sourceOffset, targetOffset] :
+         std::array<std::pair<GuestVector, GuestVector>, 2>{{{{std::int64_t{1} << 40, 0}, guestOffset}, {{0, 0}, {0, -(std::int64_t{1} << 40)}}}}) {
+        const Source itemSource = MakeSource(FT_PIXEL_MODE_GRAY, 2, 2, false, 16);
+        GuestBitmap guestTarget = target;
+        std::vector<unsigned char> guestPixels = baselinePixels;
+        guestTarget.buffer = guestPixels.data();
+        GuestVector itemOffset = targetOffset;
+        Require(api.blend(library, &itemSource.guest, sourceOffset, &guestTarget, &itemOffset, color) == FT_Err_Invalid_Argument);
+        Require(guestTarget.buffer == guestPixels.data() && guestTarget.rows == target.rows && guestTarget.width == target.width &&
+                guestTarget.pitch == target.pitch && guestTarget.pixel_mode == target.pixel_mode);
+        Require(guestPixels == baselinePixels && itemOffset.x == targetOffset.x && itemOffset.y == targetOffset.y);
+    }
     Require(api.doneBitmap(library, &target) == 0 && FT_Bitmap_Done(nativeLibrary, &native) == 0);
 }
 

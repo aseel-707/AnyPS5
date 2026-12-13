@@ -21,7 +21,7 @@ namespace {
 
 using LegacyFreeType::GuestStreamRec;
 
-enum class Failure { None, Fault, Unsupported };
+enum class Failure { None, Fault, StreamError };
 
 struct State {
     std::mutex mutex;
@@ -48,9 +48,8 @@ void Fail(State& state, Failure failure) {
     if (state.failure == Failure::None) state.failure = failure;
 }
 
-void Raise(const State& state, const char* function) {
+void RaiseFault(const State& state, const char* function) {
     if (state.failure == Failure::Fault) GuestFault_nid_no_patch(function);
-    if (state.failure == Failure::Unsupported) NotImplemented_nid_no_patch(function);
 }
 
 template <typename TCallback>
@@ -115,13 +114,13 @@ unsigned long SourceRead(FT_Stream stream, unsigned long offset, unsigned char* 
         return 0;
     }
     if (!sourceRec.read) {
-        Fail(*state, Failure::Unsupported);
+        Fail(*state, Failure::StreamError);
         return 0;
     }
     const auto read = sourceRec.read(state->source, offset, buffer, count);
     if (!count) return read != 0;
     if (read > count) {
-        Fail(*state, Failure::Unsupported);
+        Fail(*state, Failure::StreamError);
         return 0;
     }
     return static_cast<unsigned long>(read);
@@ -140,10 +139,21 @@ std::uint64_t APS5_VABI OutputRead(GuestStreamRec* stream, std::uint64_t offset,
     if (state->closed) return 0;
     if (!state->output.descriptor.pointer) GuestFault_nid_no_patch(__func__);
     if (offset > std::numeric_limits<unsigned long>::max() || count > std::numeric_limits<unsigned long>::max())
-        NotImplemented_nid_no_patch(__func__);
-    const auto result = state->output.read(&state->output, static_cast<unsigned long>(offset), buffer, static_cast<unsigned long>(count));
+        return count == 0 ? 1 : 0;
+    if (count > 0) {
+        if (!buffer) return 0;
+        const GuestArena::HostWrite write(buffer, static_cast<std::size_t>(count));
+        if (!write.Open() || !GuestWritable_nid_no_patch(buffer, static_cast<std::size_t>(count))) return 0;
+        const auto result = state->output.read(&state->output, static_cast<unsigned long>(offset), buffer, static_cast<unsigned long>(count));
+        WriteSourcePos(state->source, state->input.pos);
+        RaiseFault(*state, __func__);
+        if (state->failure == Failure::StreamError) return 0;
+        return result;
+    }
+    const auto result = state->output.read(&state->output, static_cast<unsigned long>(offset), buffer, 0);
     WriteSourcePos(state->source, state->input.pos);
-    Raise(*state, __func__);
+    RaiseFault(*state, __func__);
+    if (state->failure == Failure::StreamError) return 1;
     return result;
 }
 
@@ -160,7 +170,7 @@ void APS5_VABI OutputClose(GuestStreamRec* stream) {
     if (state->closed) return;
     state->closed = true;
     if (state->output.close) state->output.close(&state->output);
-    Raise(*state, __func__);
+    RaiseFault(*state, __func__);
     GuestStreamRec cleared{};
     if (GuestCopyIn_nid_no_patch(&cleared, stream, sizeof(cleared))) {
         cleared.read = nullptr;
@@ -211,7 +221,7 @@ int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char*
         return FT_Err_Invalid_Stream_Handle;
     }
     if (sourceRec.size > std::numeric_limits<unsigned long>::max() || sourceRec.pos > std::numeric_limits<unsigned long>::max())
-        NotImplemented_nid_no_patch(function);
+        return FT_Err_Invalid_Stream_Operation;
     auto state = std::make_shared<State>();
     state->source = source;
     state->guestMemory = sourceRec.memory;
@@ -229,12 +239,23 @@ int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char*
     state->opening = true;
     const FT_Error error = open(&output, &state->input);
     state->opening = false;
-    Raise(*state, function);
+    if (state->failure == Failure::Fault) {
+        if (output.close && output.descriptor.pointer != state.get()) output.close(&output);
+        GuestFault_nid_no_patch(function);
+    }
+    if (state->failure == Failure::StreamError) {
+        if (output.close && output.descriptor.pointer != state.get()) output.close(&output);
+        return error != FT_Err_Ok ? error : FT_Err_Invalid_Stream_Operation;
+    }
     if (output.descriptor.pointer == state.get()) {
         WriteSourcePos(source, state->input.pos);
         return error;
     }
-    if (aliased ? error == FT_Err_Ok : Overlaps(stream, source)) NotImplemented_nid_no_patch(function);
+    if (aliased ? error == FT_Err_Ok : Overlaps(stream, source)) {
+        if (output.close) output.close(&output);
+        RaiseFault(*state, function);
+        return FT_Err_Invalid_Stream_Operation;
+    }
     if (aliased) {
         state->output = state->input;
     } else {

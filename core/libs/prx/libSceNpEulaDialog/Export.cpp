@@ -1,5 +1,6 @@
 #include "prx/libSceNpEulaDialog/include/Api.hpp"
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
+#include "prx/libSceUserService/UserService.hpp"
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -12,6 +13,7 @@ namespace {
 
 constexpr int CHECK_VERSION_ERROR_BUSY = static_cast<int>(0x80B80006u);
 constexpr int CHECK_VERSION_ERROR_INVALID_ARGUMENT = static_cast<int>(0x8055A800u);
+constexpr int SCE_NP_ERROR_SIGNED_OUT = static_cast<int>(0x80550006u);
 
 std::atomic<int> g_status{COMMON_DIALOG_STATUS_NONE};
 
@@ -20,12 +22,17 @@ std::atomic<int> g_status{COMMON_DIALOG_STATUS_NONE};
 extern "C" {
 
 int APS5_VABI sceNpEulaDialogCheckVersion(std::int32_t userId, std::int32_t value, void* callback, void* userdata) {
-    (void)userId;
     (void)userdata;
     if (g_status.load() == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
     if (value <= 0 || callback == nullptr) return CHECK_VERSION_ERROR_INVALID_ARGUMENT;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    const int savedErrno = errno;
+    const bool callbackReadable = GuestReadable_nid_no_patch(callback, 1);
+    errno = savedErrno;
+    if (!callbackReadable) return CHECK_VERSION_ERROR_INVALID_ARGUMENT;
+    const int loggedIn = sceUserServiceIsLoggedIn(userId);
+    if (loggedIn < 0) return loggedIn;
+    if (loggedIn == 0) return USER_SERVICE_ERROR_NOT_LOGGED_IN;
+    return SCE_NP_ERROR_SIGNED_OUT;
 }
 
 int APS5_VABI sceNpEulaDialogCheckVersionAbort(void) {

@@ -33,7 +33,7 @@ int APS5_VABI freetypeLegacyLibrarySetLcdGeometry_nid_no_patch(FreeType::GuestLi
     if (!GuestCopyIn_nid_no_patch(guest.data(), sub, sizeof(guest))) return FT_Library_SetLcdGeometry(host, nullptr);
     std::array<FT_Vector, 3> native{};
     for (std::size_t index = 0; index < native.size(); ++index) {
-        if (!std::in_range<FT_Pos>(guest[index].x) || !std::in_range<FT_Pos>(guest[index].y)) NotImplemented_nid_no_patch(__func__);
+        if (!std::in_range<FT_Pos>(guest[index].x) || !std::in_range<FT_Pos>(guest[index].y)) return FT_Err_Invalid_Argument;
         native[index] = {static_cast<FT_Pos>(guest[index].x), static_cast<FT_Pos>(guest[index].y)};
     }
     return FT_Library_SetLcdGeometry(host, native.data());
