@@ -259,9 +259,9 @@ void TestEvpPkeyAndDigestSignVerifyAndPem() {
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dest, pkey) == 1);
 
     LibreSsl3EvpPkey nonEcTo{};
-    nonEcTo.type = 28;
+    nonEcTo.type = 1034;
     LibreSsl3EvpPkey nonEcFrom{};
-    nonEcFrom.type = 28;
+    nonEcFrom.type = 1034;
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(&nonEcTo, &nonEcFrom) == 0);
 
     LibreSsl3Pkcs8PrivKeyInfo* p8 = EVP_PKEY2PKCS8_nid_postfix(pkey);
