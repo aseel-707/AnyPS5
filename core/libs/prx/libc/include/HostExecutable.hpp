@@ -20,16 +20,43 @@ namespace HostExecutable {
 template <typename Fail>
 std::string ConvertedName(std::string_view guest, Fail fail) {
     constexpr std::string_view root = "/app0/";
-    if (!guest.starts_with(root)) fail("executables outside /app0 (" + std::string(guest) + ")");
+    if (!guest.starts_with(root)) {
+        fail("executables outside /app0 (" + std::string(guest) + ")");
+        return {};
+    }
+    if (guest.find_first_of(std::string_view("\\:\0", 3)) != std::string_view::npos) {
+        fail("a path with an unsupported character (" + std::string(guest) + ")");
+        return {};
+    }
     std::string_view relative = guest.substr(root.size());
     std::string name;
     while (true) {
         const std::size_t separator = relative.find('/');
         const std::string_view component = relative.substr(0, separator);
-        if (component.empty() || component == "." || component == "..") fail("a path with an empty, . or .. component (" + std::string(guest) + ")");
+        if (component.empty() || component == "." || component == "..") {
+            fail("a path with an empty, . or .. component (" + std::string(guest) + ")");
+            return {};
+        }
         name += (name.empty() ? "" : ".") + std::string(component);
         if (separator == std::string_view::npos) return name;
         relative.remove_prefix(separator + 1);
+    }
+}
+
+template <typename Fail>
+void RequireBeside(const std::filesystem::path& directory, const std::filesystem::path& target, std::string_view guest, Fail fail) {
+    auto normalizedDirectory = directory.lexically_normal();
+    while (!normalizedDirectory.empty() && !normalizedDirectory.has_filename() && normalizedDirectory != normalizedDirectory.root_path())
+        normalizedDirectory = normalizedDirectory.parent_path();
+    const auto normalizedTarget = target.lexically_normal();
+    const auto filename = normalizedTarget.filename();
+    const auto filenameUtf8 = filename.u8string();
+    const bool rootMismatch = normalizedTarget.root_name() != normalizedDirectory.root_name() ||
+                              normalizedTarget.root_directory() != normalizedDirectory.root_directory();
+    const bool badFilename = !normalizedTarget.has_filename() || filename == "." || filename == ".." ||
+                             filenameUtf8.find_first_of(std::u8string_view(u8"\\:\0", 3)) != std::u8string_view::npos;
+    if (rootMismatch || badFilename || normalizedTarget.parent_path() != normalizedDirectory) {
+        fail("an executable outside /app0 (" + std::string(guest) + ")");
     }
 }
 
