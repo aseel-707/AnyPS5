@@ -272,12 +272,7 @@ UConverter* APS5_VABI ucnv_open(const char* converterName, std::int32_t* err) {
 
 void APS5_VABI ucnv_close(UConverter* converter) {
     const RestoreErrno restore;
-    if (!converter) return;
-    struct ReleaseGuard {
-        UConverter* handle;
-        ~ReleaseGuard() { ReleaseConverterCallbacks_nid_no_patch(handle); }
-    } releaseGuard{converter};
-    HostClose(converter);
+    CloseConverterWithCallbacks_nid_no_patch(converter);
 }
 
 const char* APS5_VABI ucnv_getName(const UConverter* converter, std::int32_t* err) {
@@ -722,20 +717,14 @@ UConverter* APS5_VABI ucnv_safeClone_nid_postfix(const UConverter* cnv, void* st
     if (cloned) CloneConverterCallbacks_nid_no_patch(cloned);
     if (pBufferSize && hostBufferSize != incomingBufferSize) {
         if (!GuestCopyOut_nid_no_patch(pBufferSize, &hostBufferSize, sizeof(hostBufferSize))) {
-            if (cloned) {
-                HostClose(cloned);
-                ReleaseConverterCallbacks_nid_no_patch(cloned);
-            }
+            if (cloned) CloseConverterWithCallbacks_nid_no_patch(cloned);
             GuestFault_nid_no_patch(__func__);
         }
     }
     if (static_cast<std::int32_t>(hostStatus) != incoming) {
         const auto finalStatus = static_cast<std::int32_t>(hostStatus);
         if (!GuestCopyOut_nid_no_patch(status, &finalStatus, sizeof(finalStatus))) {
-            if (cloned) {
-                HostClose(cloned);
-                ReleaseConverterCallbacks_nid_no_patch(cloned);
-            }
+            if (cloned) CloseConverterWithCallbacks_nid_no_patch(cloned);
             GuestFault_nid_no_patch(__func__);
         }
     }

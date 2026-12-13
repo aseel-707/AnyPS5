@@ -7,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -854,6 +855,34 @@ void TestReviewEdgeCases() {
         }, "cbToUWriteSub rejects null converter");
 
         ucnv_close(utf8);
+    }
+
+    {
+        std::vector<std::thread> workers;
+        workers.reserve(4);
+        for (int worker = 0; worker < 4; ++worker) {
+            workers.emplace_back([] {
+                for (int iteration = 0; iteration < 500; ++iteration) {
+                    std::int32_t localStatus = ZeroError;
+                    UConverter* cnv = ucnv_open("UTF-8", &localStatus);
+                    Require(localStatus == ZeroError && cnv != nullptr, "concurrent open UTF-8");
+                    CustomToUContext localCtx{};
+                    ucnv_setToUCallBack(cnv, CustomToUCallback, &localCtx, nullptr, nullptr, &localStatus);
+                    Require(localStatus == ZeroError, "concurrent setToUCallBack");
+                    const char badInput[] = {'\xFF'};
+                    char16_t out[4]{};
+                    char16_t* tgt = out;
+                    const char* src = badInput;
+                    ucnv_toUnicode(cnv, &tgt, out + 4, &src, badInput + 1, nullptr, 1, &localStatus);
+                    Require(localStatus == ZeroError && (tgt - out) == 2 && out[0] == u'!' && out[1] == u'?' &&
+                                localCtx.calls == 1,
+                            "concurrent callback active");
+                    ucnv_close(cnv);
+                    Require(localCtx.closeCalls == 1, "concurrent close delivered UCNV_CLOSE");
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
     }
 }
 

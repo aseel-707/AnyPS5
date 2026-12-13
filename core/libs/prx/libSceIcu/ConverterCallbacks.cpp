@@ -445,12 +445,23 @@ void APS5_VABI ucnv_cbToUWriteUChars_nid_postfix(Icu::ConverterToUnicodeArgs* ar
                           reinterpret_cast<UErrorCode*>(error));
 }
 
-void ReleaseConverterCallbacks_nid_no_patch(UConverter* converter) {
-    std::lock_guard lock(converterCallBacksMutex);
-    converterCallBacks.erase(
-        std::remove_if(converterCallBacks.begin(), converterCallBacks.end(),
-                       [converter](const auto& candidate) { return candidate->converter == converter; }),
-        converterCallBacks.end());
+void CloseConverterWithCallbacks_nid_no_patch(UConverter* converter) {
+    if (!converter) return;
+    std::vector<std::unique_ptr<ConverterCallBack>> retired;
+    {
+        std::lock_guard lock(converterCallBacksMutex);
+        auto write = converterCallBacks.begin();
+        for (auto read = converterCallBacks.begin(); read != converterCallBacks.end(); ++read) {
+            if ((*read)->converter == converter) {
+                retired.push_back(std::move(*read));
+            } else {
+                if (write != read) *write = std::move(*read);
+                ++write;
+            }
+        }
+        converterCallBacks.erase(write, converterCallBacks.end());
+    }
+    ucnv_close(converter);
 }
 
 void CloneConverterCallbacks_nid_no_patch(UConverter* cloned) {
