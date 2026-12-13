@@ -67,9 +67,9 @@ static void VerifyReadOnlyAppendFlock(const std::filesystem::path& root) {
     const auto filePath = root / "flock-readonly.txt";
     const auto nativePath = filePath.wstring();
 
-    const int appendDescriptor = open_nid_postfix(filePath.string().c_str(), 0x0209, 0644);
+    const int appendDescriptor = open_nid_postfix("/directory-close/flock-readonly.txt", 0x0209, 0644);
     Require(appendDescriptor >= 0);
-    const int readDescriptor = open_nid_postfix(filePath.string().c_str(), SCE_KERNEL_O_RDONLY, 0);
+    const int readDescriptor = open_nid_postfix("/directory-close/flock-readonly.txt", SCE_KERNEL_O_RDONLY, 0);
     Require(readDescriptor >= 0);
 
     Require(::SetFileAttributesW(nativePath.c_str(), FILE_ATTRIBUTE_READONLY) != 0);
