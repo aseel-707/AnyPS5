@@ -1,3 +1,8 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 #include "prx/libSceIcu/CollatorBackend.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/Iterator.hpp"
@@ -5,6 +10,7 @@
 #include "prx/libSceIcu/Set.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <condition_variable>
@@ -46,10 +52,16 @@ struct CollatorSlot {
     }
 };
 
-thread_local std::vector<std::pair<const CollatorSlot*, std::size_t>> t_collatorReadDepth;
+using CollatorReadDepthList = std::vector<std::pair<const CollatorSlot*, std::size_t>>;
 
-std::size_t* FindReadDepth(const CollatorSlot* slot) {
-    for (auto& entry : t_collatorReadDepth) {
+struct CollatorReadDepthTag {};
+
+CollatorReadDepthList& CollatorReadDepth() {
+    return HostThreadLocal<CollatorReadDepthList, CollatorReadDepthTag>();
+}
+
+std::size_t* FindReadDepth(CollatorReadDepthList& readDepth, const CollatorSlot* slot) {
+    for (auto& entry : readDepth) {
         if (entry.first == slot) return &entry.second;
     }
     return nullptr;
@@ -57,8 +69,8 @@ std::size_t* FindReadDepth(const CollatorSlot* slot) {
 
 class CollatorReadLock {
 public:
-    explicit CollatorReadLock(CollatorSlot& slot) : m_slot(&slot) {
-        if (auto* depth = FindReadDepth(m_slot)) {
+    explicit CollatorReadLock(CollatorSlot& slot) : m_slot(&slot), m_readDepth(&CollatorReadDepth()) {
+        if (auto* depth = FindReadDepth(*m_readDepth, m_slot)) {
             ++(*depth);
             return;
         }
@@ -68,7 +80,7 @@ public:
             ++m_slot->activeReaders;
         }
         try {
-            t_collatorReadDepth.emplace_back(m_slot, 1u);
+            m_readDepth->emplace_back(m_slot, 1u);
         } catch (...) {
             std::lock_guard lock(m_slot->mutex);
             if (--m_slot->activeReaders == 0) m_slot->cv.notify_all();
@@ -80,11 +92,11 @@ public:
     CollatorReadLock& operator=(const CollatorReadLock&) = delete;
 
     ~CollatorReadLock() {
-        for (std::size_t i = t_collatorReadDepth.size(); i > 0; --i) {
-            auto& entry = t_collatorReadDepth[i - 1];
+        for (std::size_t i = m_readDepth->size(); i > 0; --i) {
+            auto& entry = (*m_readDepth)[i - 1];
             if (entry.first != m_slot) continue;
             if (--entry.second > 0) return;
-            t_collatorReadDepth.erase(t_collatorReadDepth.begin() + static_cast<std::ptrdiff_t>(i - 1));
+            m_readDepth->erase(m_readDepth->begin() + static_cast<std::ptrdiff_t>(i - 1));
             break;
         }
         std::lock_guard lock(m_slot->mutex);
@@ -93,12 +105,13 @@ public:
 
 private:
     CollatorSlot* m_slot;
+    CollatorReadDepthList* m_readDepth;
 };
 
 class CollatorWriteLock {
 public:
     CollatorWriteLock(CollatorSlot& slot, const char* caller) : m_slot(&slot) {
-        if (FindReadDepth(m_slot) != nullptr) GuestFault_nid_no_patch(caller);
+        if (FindReadDepth(CollatorReadDepth(), m_slot) != nullptr) GuestFault_nid_no_patch(caller);
         std::unique_lock lock(m_slot->mutex);
         ++m_slot->waitingWriters;
         m_slot->cv.wait(lock, [this] { return !m_slot->writerActive && m_slot->activeReaders == 0; });
