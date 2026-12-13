@@ -241,6 +241,23 @@ def core_lib_test_targets(source_root, targets, changed_paths=None):
     return sorted(set(guest) | set(host), key=str.casefold)
 
 
+def changed_prx_libraries(changed_paths):
+    libraries = set()
+    for raw in changed_paths or ():
+        parts = Path(raw).as_posix().split("/")
+        if len(parts) >= 4 and parts[:3] == ["core", "libs", "prx"] and parts[3]:
+            libraries.add(parts[3])
+    return libraries
+
+
+def guest_pointer_audit_tests(build_dir, changed_paths):
+    libraries = changed_prx_libraries(changed_paths)
+    if not libraries:
+        return set()
+    registered = registered_test_commands(build_dir.resolve())
+    return {f"guest_pointer_audit_{lib}" for lib in libraries if f"guest_pointer_audit_{lib}" in registered}
+
+
 def changed_python_wrappers(source_root, changed_paths):
     return {
         (source_root / path).resolve() for path in changed_paths
@@ -397,8 +414,9 @@ def main(argv=None):
         source_root, targets = host_only.read_reply(Path(os.path.realpath(args.build_dir)))
         selected = core_lib_test_targets(source_root, targets, changed_paths)
         library_tests, required_inputs = shared_library_test_inputs(args.build_dir, source_root, targets, changed_paths)
+        audit_tests = guest_pointer_audit_tests(args.build_dir, changed_paths)
         changed_wrappers = changed_python_wrappers(source_root, changed_paths or [])
-        if not selected and not library_tests and not changed_wrappers:
+        if not selected and not library_tests and not audit_tests and not changed_wrappers:
             print("No core/libs test sources changed")
         if selected:
             print("Core/libs tests:")
@@ -406,6 +424,9 @@ def main(argv=None):
         if library_tests:
             print("Tests using changed shared libraries:")
             print("\n".join(sorted(library_tests)))
+        if audit_tests:
+            print("Guest pointer audit tests:")
+            print("\n".join(sorted(audit_tests)))
         by_name = {target.get("name"): target for target in targets.values()}
         targets_by_name = {}
         for name, target in by_name.items():
@@ -413,7 +434,7 @@ def main(argv=None):
                 targets_by_name.update(target_artifact_names(target))
                 targets_by_name[name.casefold()] = name
         script_tests = script_test_patterns(changed_paths) if changed_paths is not None else []
-        script_tests.extend(re.compile(rf"^{re.escape(name)}$") for name in sorted(library_tests))
+        script_tests.extend(re.compile(rf"^{re.escape(name)}$") for name in sorted(library_tests | audit_tests))
         run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, required_inputs)
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"{parser.prog}: {error}", file=sys.stderr)
