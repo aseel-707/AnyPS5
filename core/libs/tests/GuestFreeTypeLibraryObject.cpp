@@ -540,10 +540,64 @@ void AttachStream(const std::filesystem::path& root) {
     }
 }
 
+void BorrowedMemoryRecord() {
+    GuestMemoryRec* memory = FT_New_Memory_nid_postfix();
+    Require(memory != nullptr);
+    GuestLibrary* first = nullptr;
+    GuestLibrary* second = nullptr;
+    Require(FT_New_Library_nid_postfix(memory, &first) == 0 && first != nullptr);
+    Require(FT_New_Library_nid_postfix(memory, &second) == 0 && second != nullptr);
+    sceFreeTypeOlDoneMemory_nid_no_patch(memory);
+    Require(RefusesAsFault("sceFreeTypeOlDoneMemory_nid_no_patch", [&] { sceFreeTypeOlDoneMemory_nid_no_patch(memory); }));
+    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(memory); }));
+    GuestLibrary* third = nullptr;
+    Require(RefusesAsFault("FT_New_Library", [&] { FT_New_Library_nid_postfix(memory, &third); }) && !third);
+
+    FT_Add_Default_Modules_nid_postfix(first);
+    FT_Add_Default_Modules_nid_postfix(second);
+    const auto font = FontFixture::BuildFont(3, {});
+    GuestFaceRec* firstFace = nullptr;
+    GuestFaceRec* secondFace = nullptr;
+    Require(FT_New_Memory_Face_nid_postfix(first, font.data(), static_cast<std::int64_t>(font.size()), 0, &firstFace) == 0 && firstFace);
+    Require(FT_New_Memory_Face_nid_postfix(second, font.data(), static_cast<std::int64_t>(font.size()), 0, &secondFace) == 0 && secondFace);
+    Require(FT_Load_Glyph_nid_postfix(firstFace, 1, FT_LOAD_NO_SCALE) == 0);
+    Require(FT_Load_Glyph_nid_postfix(secondFace, 1, FT_LOAD_NO_SCALE) == 0);
+    Require(FT_Done_Face_nid_postfix(firstFace) == 0);
+    Require(FT_Done_Library(first->host) == 0);
+    Require(DestroyCacheManagers_nid_no_patch(first));
+    delete first;
+
+    Require(FT_Load_Glyph_nid_postfix(secondFace, 1, FT_LOAD_NO_SCALE) == 0);
+    Require(FT_Done_Face_nid_postfix(secondFace) == 0);
+    Require(FT_Done_Library(second->host) == 0);
+    Require(DestroyCacheManagers_nid_no_patch(second));
+    delete second;
+    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(memory); }));
+
+    GuestMemoryRec* normalMemory = FT_New_Memory_nid_postfix();
+    Require(normalMemory != nullptr);
+    GuestLibrary* normalLib = nullptr;
+    Require(FT_New_Library_nid_postfix(normalMemory, &normalLib) == 0 && normalLib != nullptr);
+    FT_Add_Default_Modules_nid_postfix(normalLib);
+    Require(FT_Done_Library(normalLib->host) == 0);
+    Require(DestroyCacheManagers_nid_no_patch(normalLib));
+    delete normalLib;
+    FT_Done_Memory_nid_postfix(normalMemory);
+    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(normalMemory); }));
+
+    GuestMemoryRec* failedBorrowMemory = FT_New_Memory_nid_postfix();
+    Require(failedBorrowMemory != nullptr);
+    Require(FT_New_Library_nid_postfix(failedBorrowMemory, reinterpret_cast<GuestLibrary**>(static_cast<std::uintptr_t>(0x10))) ==
+            FT_Err_Invalid_Argument);
+    FT_Done_Memory_nid_postfix(failedBorrowMemory);
+    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(failedBorrowMemory); }));
+}
+
 }
 
 int main() {
     NewLibrary();
+    BorrowedMemoryRecord();
     GuestAllocator();
     ReferenceFace();
     ReferenceLibrary();

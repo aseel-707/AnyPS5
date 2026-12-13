@@ -28,12 +28,26 @@ constexpr bool InGlyphFormatRange(std::uint32_t format) {
     return std::bit_width(format) <= std::bit_width(largest);
 }
 
+enum class MemoryRecordBorrow : std::uint8_t {
+    NotOwned,
+    Borrowed,
+    Released,
+};
+
+extern "C" MemoryRecordBorrow FreeTypeBorrowMemoryRecord_nid_no_patch(GuestMemoryRec* memory);
+extern "C" void FreeTypeReleaseMemoryRecord_nid_no_patch(GuestMemoryRec* memory);
+
 struct GuestLibrary {
     FT_Library host = nullptr;
     std::list<std::unique_ptr<GuestFace>> faces;
     std::uint64_t references = 1;
     GuestMemoryRec* guestMemory = nullptr;
+    GuestMemoryRec* borrowedMemory = nullptr;
     std::unique_ptr<FT_MemoryRec_> memory;
+
+    ~GuestLibrary() {
+        if (borrowedMemory) FreeTypeReleaseMemoryRecord_nid_no_patch(borrowedMemory);
+    }
 };
 
 extern "C" void UnregisterBitmap_nid_no_patch(const GuestBitmap* bitmap);
@@ -111,5 +125,8 @@ void SyncSlot(GuestFace& face);
 extern "C" void FreeTypeSyncFace_nid_no_patch(FreeType::GuestFaceRec* face);
 extern "C" bool FreeTypeSyncBitmap_nid_no_patch(FreeType::GuestBitmap* guest, const FT_Bitmap& bitmap);
 extern "C" bool FreeTypeIsRegisteredLibrary_nid_no_patch(const FreeType::GuestLibrary* library);
+extern "C" bool FreeTypeWithRegisteredLibrary_nid_no_patch(const FreeType::GuestLibrary* library,
+                                                           bool (*callback)(FT_Library, void*),
+                                                           void* context);
 
 #endif

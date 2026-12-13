@@ -62,6 +62,16 @@ extern "C" bool FreeTypeIsRegisteredLibrary_nid_no_patch(const FreeType::GuestLi
     return cacheManagers.find(const_cast<FreeType::GuestLibrary*>(library)) != cacheManagers.end();
 }
 
+extern "C" bool FreeTypeWithRegisteredLibrary_nid_no_patch(const FreeType::GuestLibrary* library,
+                                                           bool (*callback)(FT_Library, void*),
+                                                           void* context) {
+    if (!library || !callback) return false;
+    std::lock_guard lock(cacheMutex);
+    const auto entry = cacheManagers.find(const_cast<FreeType::GuestLibrary*>(library));
+    if (entry == cacheManagers.end() || !entry->first->host) return false;
+    return callback(entry->first->host, context);
+}
+
 bool DestroyCacheManagers_nid_no_patch(GuestLibrary* library) {
     std::list<CacheManager> managers;
     {

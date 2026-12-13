@@ -1,9 +1,35 @@
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/MemoryRecord.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstddef>
+#include <cstdlib>
+#include <mutex>
+#include <new>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace {
+
+struct OwnedMemoryRecord {
+    std::uint64_t borrowers = 0;
+    bool released = false;
+};
+
+std::mutex memoryRecordMutex;
+std::unordered_map<FreeType::GuestMemoryRec*, OwnedMemoryRecord> memoryRecords;
+
+void* APS5_VABI HostMemoryAlloc(FreeType::GuestMemoryRec*, std::int64_t size) {
+    return std::malloc(static_cast<std::size_t>(size));
+}
+
+void APS5_VABI HostMemoryFree(FreeType::GuestMemoryRec*, void* block) {
+    std::free(block);
+}
+
+void* APS5_VABI HostMemoryRealloc(FreeType::GuestMemoryRec*, std::int64_t, std::int64_t size, void* block) {
+    return std::realloc(block, static_cast<std::size_t>(size));
+}
 
 void SyncCharmapPointers(FreeType::GuestFace& face) {
     auto& rec = face.rec;
@@ -164,4 +190,66 @@ extern "C" void FreeTypeSyncCharmaps_nid_no_patch(GuestFace& face) {
 
 extern "C" void FreeTypeSyncFace_nid_no_patch(FreeType::GuestFaceRec* face) {
     if (auto* owner = FreeType::FaceOf(face)) FreeType::SyncFace(*owner);
+}
+
+extern "C" FreeType::GuestMemoryRec* FreeTypeNewMemoryRecord_nid_no_patch() {
+    const auto memory = static_cast<FreeType::GuestMemoryRec*>(std::malloc(sizeof(FreeType::GuestMemoryRec)));
+    if (!memory) return nullptr;
+    *memory = {nullptr, HostMemoryAlloc, HostMemoryFree, HostMemoryRealloc};
+    try {
+        std::lock_guard lock(memoryRecordMutex);
+        memoryRecords.try_emplace(memory);
+    } catch (const std::bad_alloc&) {
+        std::free(memory);
+        return nullptr;
+    }
+    return memory;
+}
+
+extern "C" void FreeTypeDoneMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* memory, const char* func) {
+    if (!memory) return;
+    bool shouldFree = false;
+    bool fault = false;
+    {
+        std::lock_guard lock(memoryRecordMutex);
+        const auto entry = memoryRecords.find(memory);
+        if (entry == memoryRecords.end() || entry->second.released) {
+            fault = true;
+        } else {
+            entry->second.released = true;
+            if (entry->second.borrowers == 0) {
+                memoryRecords.erase(entry);
+                shouldFree = true;
+            }
+        }
+    }
+    if (fault) GuestFault_nid_no_patch(func);
+    if (shouldFree) std::free(memory);
+}
+
+extern "C" FreeType::MemoryRecordBorrow FreeTypeBorrowMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* memory) {
+    if (!memory) return FreeType::MemoryRecordBorrow::NotOwned;
+    std::lock_guard lock(memoryRecordMutex);
+    const auto entry = memoryRecords.find(memory);
+    if (entry == memoryRecords.end()) return FreeType::MemoryRecordBorrow::NotOwned;
+    if (entry->second.released) return FreeType::MemoryRecordBorrow::Released;
+    ++entry->second.borrowers;
+    return FreeType::MemoryRecordBorrow::Borrowed;
+}
+
+extern "C" void FreeTypeReleaseMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* memory) {
+    if (!memory) return;
+    bool shouldFree = false;
+    {
+        std::lock_guard lock(memoryRecordMutex);
+        const auto entry = memoryRecords.find(memory);
+        if (entry != memoryRecords.end() && entry->second.borrowers > 0) {
+            --entry->second.borrowers;
+            if (entry->second.released && entry->second.borrowers == 0) {
+                memoryRecords.erase(entry);
+                shouldFree = true;
+            }
+        }
+    }
+    if (shouldFree) std::free(memory);
 }
