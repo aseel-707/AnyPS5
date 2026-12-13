@@ -40,8 +40,8 @@ void CloseNonNullThrows() {
         } catch (const std::runtime_error&) {
             threw = true;
         }
-        Require(threw, "non-null close throws NotImplemented");
-        Require(NotImplementedCalls_nid_no_patch() == before + 1, "non-null close records NotImplemented");
+        Require(threw, "non-null close throws GuestFault");
+        Require(NotImplementedCalls_nid_no_patch() == before, "non-null close does not record NotImplemented");
         Require(storage == expected, "non-null close does not mutate caller memory");
     }
 }
@@ -283,12 +283,14 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { uidna_openUTS46_nid_postfix(0, &status); });
-        Require(status == incoming);
+        auto* idna = uidna_openUTS46_nid_postfix(0, &status);
+        Require(idna != nullptr && status <= 0);
+        uidna_close_nid_postfix(idna);
 
         status = incoming;
-        RequireThrows([&] { uidna_openUTS46_nid_postfix(0xffffffffu, &status); });
-        Require(status == incoming);
+        auto* allOpts = uidna_openUTS46_nid_postfix(0xffffffffu, &status);
+        Require(allOpts != nullptr && status <= 0);
+        uidna_close_nid_postfix(allOpts);
     }
 
     RequireThrows([&] { uidna_openUTS46_nid_postfix(0, nullptr); });
