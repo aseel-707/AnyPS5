@@ -103,12 +103,6 @@ constexpr wchar_t MainExecutableVariableWide[] = L"APS5_EBOOT";
     throw std::runtime_error("sceSystemServiceLoadExec: " + message);
 }
 
-void RequireExecutableBeside(const std::filesystem::path& directory, const std::filesystem::path& target, const char* guestPath) {
-    if (target.lexically_normal().parent_path() != directory.lexically_normal()) {
-        UnconvertedExecutable(std::string("an executable outside /app0 (") + guestPath + ")");
-    }
-}
-
 #if defined(_WIN32)
 struct HostLaunch {
     std::wstring executable;
@@ -126,7 +120,7 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
         launch.executable = main.wstring();
     } else {
         const auto target = ownPath.parent_path() / (HostExecutable::Wide(HostExecutable::ConvertedName(path, UnconvertedExecutable), "sceSystemServiceLoadExec") + main.extension().wstring());
-        RequireExecutableBeside(ownPath.parent_path(), target, path);
+        HostExecutable::RequireBeside(ownPath.parent_path(), target, path, UnconvertedExecutable);
         if (!std::filesystem::is_regular_file(target)) {
             UnconvertedExecutable(std::string(path) + " without its converted executable; relink with --executable " + (path + std::size(ApplicationRoot) - 1));
         }
@@ -169,7 +163,7 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
         launch.executable = main.string();
     } else {
         const auto target = own.parent_path() / (HostExecutable::ConvertedName(path, UnconvertedExecutable) + main.extension().string());
-        RequireExecutableBeside(own.parent_path(), target, path);
+        HostExecutable::RequireBeside(own.parent_path(), target, path, UnconvertedExecutable);
         if (!std::filesystem::is_regular_file(target)) {
             UnconvertedExecutable(std::string(path) + " without its converted executable; relink with --executable " + (path + std::size(ApplicationRoot) - 1));
         }

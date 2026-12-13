@@ -20,11 +20,19 @@ if [ "$saw_ref" -eq 1 ] && [ "$has_updates" -eq 0 ]; then
     exit 0
 fi
 
-if ! command -v python3 >/dev/null 2>&1; then
+python_cmd=""
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -I -c "import sys; sys.exit(sys.version_info[0] < 3)" >/dev/null 2>&1; then
+        python_cmd="$candidate"
+        break
+    fi
+done
+
+if [ -z "$python_cmd" ]; then
     printf '%s\n' "pre-push: python3 is required to run tools/check_conventions.py. Install Python 3 and ensure python3 is on PATH." >&2
     exit 1
 fi
 
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
-exec python3 -I tools/check_conventions.py
+exec "$python_cmd" -I tools/check_conventions.py
