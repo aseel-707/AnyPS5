@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <atomic>
 #include <barrier>
@@ -39,7 +40,7 @@ static bool Acquires(int descriptor, int mode) {
 struct Fixture {
     static inline unsigned serial = 0;
     std::filesystem::path native = std::filesystem::temp_directory_path() / ("anyps5-flock-" + std::to_string(::GetCurrentProcessId()) + "-" + std::to_string(serial++) + ".bin");
-    std::string path = native.string();
+    std::string path = "/flock-temp/" + native.filename().string();
     std::set<int> descriptors;
     int source = Open(true);
     int other = Open(false);
@@ -339,7 +340,7 @@ static void Processes() {
 static void Directories() {
     const std::filesystem::path directory = std::filesystem::temp_directory_path() / ("anyps5-flock-dir-" + std::to_string(::GetCurrentProcessId()));
     std::filesystem::create_directories(directory);
-    const std::string path = directory.string();
+    const std::string path = "/flock-temp/" + directory.filename().string();
     const int descriptor = open_nid_postfix(path.c_str(), 0x20000, 0);
     Require(descriptor >= 0);
     Require(flock_nid_postfix(descriptor, 1 | 4) == 0);
@@ -400,10 +401,14 @@ static void Directories() {
 }
 
 int main(int argc, char** argv) {
+    struct TempAlias {
+        TempAlias() { AddPathAlias_nid_no_patch("/flock-temp", std::filesystem::temp_directory_path().string().c_str()); }
+        ~TempAlias() { RemovePathAlias_nid_no_patch("/flock-temp"); }
+    } tempAlias;
     if (argc >= 4 && std::string(argv[1]) == "child") {
         int busy = 0;
         for (int index = 3; index < argc; ++index) {
-            const std::string path = (std::filesystem::temp_directory_path() / argv[index]).string();
+            const std::string path = std::string("/flock-temp/") + argv[index];
             const int descriptor = open_nid_postfix(path.c_str(), 2, 0);
             Require(descriptor >= 0);
             if (flock_nid_postfix(descriptor, std::atoi(argv[2])) == 0) {
