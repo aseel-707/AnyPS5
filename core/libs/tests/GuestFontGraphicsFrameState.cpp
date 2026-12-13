@@ -2,12 +2,15 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libSceFont/libSceFont.hpp"
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
 #if defined(_WIN32)
 #include <windows.h>
 #else
@@ -19,6 +22,7 @@ namespace {
 
 constexpr int Uninitialized = static_cast<int>(0x80460001);
 constexpr int InvalidParameter = static_cast<int>(0x80460002);
+constexpr int AllocationFailed = static_cast<int>(0x80460010);
 constexpr int Sealed = static_cast<int>(0x8046005c);
 constexpr int InvalidDevice = static_cast<int>(0x80460081);
 constexpr int InvalidObject = static_cast<int>(0x80460084);
@@ -159,7 +163,7 @@ void TestFrameLifecycleAndExchange() {
     FontGraphicsFrame* finishPtr = apiFrame;
     RequireError(sceFontGraphicsDrawingFinish(&finishPtr, nullptr), Uninitialized);
     Require(finishPtr == apiFrame);
-    frame.error = 0;
+    Require(frame.error == 0);
 
     Require(sceFontGraphicsEndFrame(apiFrame) == 0);
     RequireError(sceFontGraphicsSetupLocation(resB, 1.0f, 2.0f), InvalidObject);
@@ -437,7 +441,31 @@ void TestDeviceUsage() {
     pool.mutex = &destroyedMutex;
     RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
     Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+
+    PthreadMutex forgedMutex = reinterpret_cast<PthreadMutex>(std::uintptr_t{0x12345678});
+    pool.mutex = &forgedMutex;
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+
+    PthreadMutex lazyNullMutex = nullptr;
+    pool.mutex = &lazyNullMutex;
+    Require(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage) == 0);
+    Require(usage.first.storage.capacity == 512);
+    Require(lazyNullMutex != nullptr);
+    Require(scePthreadMutexDestroy(&lazyNullMutex) == 0);
+
+    PthreadMutex lazyAdaptiveMutex = reinterpret_cast<PthreadMutex>(std::uintptr_t{1});
+    pool.mutex = &lazyAdaptiveMutex;
+    Require(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage) == 0);
+    Require(usage.first.storage.capacity == 512);
+    Require(lazyAdaptiveMutex != nullptr && lazyAdaptiveMutex != reinterpret_cast<PthreadMutex>(std::uintptr_t{1}));
+    Require(scePthreadMutexDestroy(&lazyAdaptiveMutex) == 0);
+
     pool.mutex = nullptr;
+    pool.entryCount = 257;
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+    pool.entryCount = 1;
 
     std::size_t pageSize = 4096;
 #if defined(_WIN32)
@@ -448,12 +476,36 @@ void TestDeviceUsage() {
     Require(guardPages != nullptr);
     DWORD oldGuardProtect = 0;
     Require(VirtualProtect(guardPages + pageSize, pageSize, PAGE_NOACCESS, &oldGuardProtect) != 0);
+    auto* roMutexPage = static_cast<PthreadMutex*>(VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(roMutexPage != nullptr);
 #else
     const long sysPage = sysconf(_SC_PAGESIZE);
     if (sysPage > 0) pageSize = static_cast<std::size_t>(sysPage);
     auto* guardPages = static_cast<std::uint8_t*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     Require(guardPages != MAP_FAILED);
     Require(mprotect(guardPages + pageSize, pageSize, PROT_NONE) == 0);
+    auto* roMutexPage = static_cast<PthreadMutex*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roMutexPage != MAP_FAILED);
+#endif
+    roMutexPage[0] = nullptr;
+    roMutexPage[1] = reinterpret_cast<PthreadMutex>(std::uintptr_t{1});
+#if defined(_WIN32)
+    DWORD oldMutexProtect = 0;
+    Require(VirtualProtect(roMutexPage, pageSize, PAGE_READONLY, &oldMutexProtect) != 0);
+#else
+    Require(mprotect(roMutexPage, pageSize, PROT_READ) == 0);
+#endif
+    pool.mutex = &roMutexPage[0];
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+    pool.mutex = &roMutexPage[1];
+    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
+    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
+    pool.mutex = nullptr;
+#if defined(_WIN32)
+    Require(VirtualFree(roMutexPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roMutexPage, pageSize) == 0);
 #endif
     auto* truncatedPool = reinterpret_cast<TestPool*>(guardPages + pageSize - (sizeof(TestPool) - sizeof(TestPoolEntry)));
     std::memset(truncatedPool, 0, sizeof(TestPool) - sizeof(TestPoolEntry));
@@ -537,6 +589,32 @@ void TestReentrantCallbackAndReadOnlyFrameWrites() {
     Require(errno == 92);
     Require(finishPtr == roApiFrame);
 
+#if defined(_WIN32)
+    Require(VirtualProtect(roMem, pageSize, PAGE_READWRITE, &oldProtect) != 0);
+#else
+    Require(mprotect(roMem, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    *roFrame = MakeFrame(obj);
+    FontGraphicsResource* roStickyRes = nullptr;
+    Require(sceFontGraphicsBeginFrame(roApiFrame, 0, &roStickyRes) == 0);
+#if defined(_WIN32)
+    Require(VirtualProtect(roMem, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(roMem, pageSize, PROT_READ) == 0);
+#endif
+    FontGraphicsRegion validRegion{};
+    Require(sceFontGraphicsRegionInit(&validRegion, 0.0f, 0.0f, 16.0f, 16.0f) == 0);
+    RequireError(sceFontGraphicsSetupClipping(roStickyRes, &badRegion), InvalidRegion);
+    RequireError(sceFontGraphicsSetupClipping(roStickyRes, &validRegion), Sticky);
+#if defined(_WIN32)
+    Require(VirtualProtect(roMem, pageSize, PAGE_READWRITE, &oldProtect) != 0);
+#else
+    Require(mprotect(roMem, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    FontGraphicsFrame* roStickyCancelPtr = roApiFrame;
+    Require(sceFontGraphicsDrawingCancel(&roStickyCancelPtr) == 0);
+    Require(roStickyCancelPtr == nullptr);
+
     TestDrawupFrame writableFrame = MakeFrame(obj);
     auto* writableApiFrame = reinterpret_cast<FontGraphicsFrame*>(&writableFrame);
     FontGraphicsResource* writableRes = nullptr;
@@ -607,6 +685,76 @@ void TestOpaqueHandlesAndSealedAppend() {
     const float rgba[4] = {1.0f, 0.5f, 0.25f, 1.0f};
     RequireError(sceFontGraphicsAppendGradientSegment(apiFrame, &gradient, 0.5f, rgba), Sealed);
     Require(gradient.next == nullptr);
+
+    TestDrawupFrame boundedFrame = MakeFrame(obj);
+    auto* boundedApi = reinterpret_cast<FontGraphicsFrame*>(&boundedFrame);
+    for (int i = 0; i < 1024; ++i) {
+        FontGraphicsResource* res = nullptr;
+        Require(sceFontGraphicsBeginFrame(boundedApi, 0, &res) == 0);
+        Require(res != nullptr);
+    }
+    FontGraphicsResource* overflowRes = nullptr;
+    RequireError(sceFontGraphicsBeginFrame(boundedApi, 0, &overflowRes), AllocationFailed);
+    Require(overflowRes == nullptr);
+    FontGraphicsFrame* boundedCancelPtr = boundedApi;
+    Require(sceFontGraphicsDrawingCancel(&boundedCancelPtr) == 0);
+    Require(boundedCancelPtr == nullptr);
+}
+
+void TestContendedDrawupDoesNotBlockUnrelatedFrame() {
+    PthreadMutex poolMutex = nullptr;
+    Require(scePthreadMutexInit(&poolMutex, nullptr, "ContendedPoolMutex") == 0);
+    std::array<std::uint8_t, 256> poolMem{};
+    std::array<std::uint16_t, 8> poolNodes{};
+    TestPool contendedPool{};
+    contendedPool.mutex = &poolMutex;
+    contendedPool.entryCount = 1;
+    contendedPool.entries[0].memory = poolMem.data();
+    contendedPool.entries[0].slotSize = 64;
+    contendedPool.entries[0].total = 4;
+    contendedPool.entries[0].used = 0;
+    contendedPool.entries[0].nodes = poolNodes.data();
+    contendedPool.entries[0].scan = poolNodes.data();
+
+    TestDeviceData deviceA{};
+    deviceA.tag = 0xf50;
+    deviceA.pool = &contendedPool;
+
+    TestDrawupObject objA{};
+    objA.owner = &deviceA;
+    TestDrawupFrame frameA = MakeFrame(objA);
+    auto* apiFrameA = reinterpret_cast<FontGraphicsFrame*>(&frameA);
+
+    Require(scePthreadMutexLock(&poolMutex) == 0);
+    std::atomic<bool> workerStarted{false};
+    std::atomic<int> drawupResult{-1};
+    void* drawupOut = nullptr;
+    const float color[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    std::thread worker([&]() {
+        workerStarted.store(true, std::memory_order_release);
+        drawupResult.store(sceFontGraphicsDrawupFillFlatColor(apiFrameA, color, &drawupOut), std::memory_order_release);
+    });
+    while (!workerStarted.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    TestDrawupObject objB{};
+    TestDrawupFrame frameB = MakeFrame(objB);
+    auto* apiFrameB = reinterpret_cast<FontGraphicsFrame*>(&frameB);
+    FontGraphicsResource* resB = nullptr;
+    Require(sceFontGraphicsBeginFrame(apiFrameB, 0, &resB) == 0);
+    Require(sceFontGraphicsSetupLocation(resB, 5.0f, 6.0f) == 0);
+    Require(sceFontGraphicsEndFrame(apiFrameB) == 0);
+    FontGraphicsFrame* cancelPtrB = apiFrameB;
+    Require(sceFontGraphicsDrawingCancel(&cancelPtrB) == 0);
+    Require(cancelPtrB == nullptr);
+
+    Require(scePthreadMutexUnlock(&poolMutex) == 0);
+    worker.join();
+    Require(drawupResult.load(std::memory_order_acquire) == 0);
+    Require(drawupOut != nullptr);
+    Require(scePthreadMutexDestroy(&poolMutex) == 0);
 }
 
 }
@@ -618,6 +766,7 @@ int main() {
     TestDeviceUsage();
     TestReentrantCallbackAndReadOnlyFrameWrites();
     TestOpaqueHandlesAndSealedAppend();
+    TestContendedDrawupDoesNotBlockUnrelatedFrame();
     Require(g_errorCount > 0);
     sceFontSetGraphicsErrorCallback(nullptr);
     return 0;

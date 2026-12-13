@@ -8,6 +8,7 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -34,6 +36,19 @@ std::mutex& InitializationMutex() {
     static std::mutex mutex;
     return mutex;
 }
+
+std::unordered_map<PthreadMutex, std::uint32_t>& LiveMutexes() {
+    static std::unordered_map<PthreadMutex, std::uint32_t> live;
+    return live;
+}
+
+struct ErrnoGuard {
+    int saved = errno;
+    ErrnoGuard() = default;
+    ErrnoGuard(const ErrnoGuard&) = delete;
+    ErrnoGuard& operator=(const ErrnoGuard&) = delete;
+    ~ErrnoGuard() { errno = saved; }
+};
 
 PthreadMutex destroyedMutex() {
     return reinterpret_cast<PthreadMutex>(std::uintptr_t{2});
@@ -65,8 +80,10 @@ PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize) {
         auto* created = new PthreadMutexPrivate();
         if (current == adaptiveInitializer())
             created->SetType(MutexType::Adaptive);
-        if (slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire))
+        if (slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            LiveMutexes().emplace(created, 0u);
             return created;
+        }
         delete created;
     }
 }
@@ -144,6 +161,24 @@ int MutexOperations::LoadAttribute(const PthreadMutexattr* attr, PthreadMutexatt
     if (!GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle)))
         return SCE_KERNEL_ERROR_EFAULT;
     return handle ? 0 : SCE_KERNEL_ERROR_EINVAL;
+}
+
+void MutexOperations::EnsureStaticInitialized(PthreadMutex* mutex) {
+    std::atomic_ref<PthreadMutex> slot(*mutex);
+    PthreadMutex current = slot.load(std::memory_order_acquire);
+    if (current != nullptr && current != adaptiveInitializer())
+        return;
+    std::lock_guard lock(InitializationMutex());
+    current = slot.load(std::memory_order_acquire);
+    while (current == nullptr || current == adaptiveInitializer()) {
+        auto* created = new PthreadMutexPrivate();
+        created->SetType(current == adaptiveInitializer() ? MutexType::Adaptive : MutexType::ErrorCheck);
+        if (slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            LiveMutexes().emplace(created, 0u);
+            return;
+        }
+        delete created;
+    }
 }
 
 int MutexOperations::Timedlock(PthreadMutex* mutex, const KernelTimespec* abstime) {
@@ -238,7 +273,9 @@ int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* a
     PthreadMutex current = nullptr;
     if (!GuestCopyIn_nid_no_patch(&current, mutex, sizeof(current)) || !GuestCopyOut_nid_no_patch(mutex, &current, sizeof(current)))
         return SCE_KERNEL_ERROR_EFAULT;
-    std::atomic_ref<PthreadMutex>(*mutex).store(replacement.release(), std::memory_order_release);
+    auto* const created = replacement.release();
+    LiveMutexes().emplace(created, 0u);
+    std::atomic_ref<PthreadMutex>(*mutex).store(created, std::memory_order_release);
     return 0;
 }
 
@@ -259,9 +296,15 @@ int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
     }
     if (*mutex && (*mutex)->_owner.load(std::memory_order_acquire) != std::thread::id{})
         return SCE_KERNEL_ERROR_EBUSY;
+    if (*mutex) {
+        if (const auto it = LiveMutexes().find(*mutex); it != LiveMutexes().end() && it->second != 0)
+            return SCE_KERNEL_ERROR_EBUSY;
+    }
     PthreadMutex released = *mutex;
     if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed)))
         return SCE_KERNEL_ERROR_EFAULT;
+    if (released)
+        LiveMutexes().erase(released);
     delete released;
     return 0;
 }
@@ -319,6 +362,119 @@ int APS5_VABI scePthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec)
 
 int APS5_VABI scePthreadMutexTrylock(PthreadMutex* mutex) {
     return acquireMutex(resolveMutex(mutex, true), [](auto& native) { return native.try_lock(); }, sceBusy, true);
+}
+
+static bool TryInstallCheckedMutex(PthreadMutex* mutex, PthreadMutex expected, PthreadMutex created) {
+    if ((reinterpret_cast<std::uintptr_t>(mutex) % alignof(PthreadMutex)) != 0)
+        return false;
+    std::atomic_ref<PthreadMutex> slot(*mutex);
+    return slot.compare_exchange_strong(expected, created, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+int APS5_VABI CheckedPthreadMutexTimedlock_nid_no_patch(PthreadMutex* mutex, KernelUseconds usec, PthreadMutex* pinned) {
+    if (!mutex || !pinned)
+        return SCE_KERNEL_ERROR_EINVAL;
+    PthreadMutex emptyPinned = nullptr;
+    {
+        ErrnoGuard errnoGuard;
+        if (!GuestCopyOut_nid_no_patch(pinned, &emptyPinned, sizeof(emptyPinned)))
+            return SCE_KERNEL_ERROR_EFAULT;
+    }
+    const auto deadline = TimedWait::DeadlineNanos(usec);
+    PthreadMutex target = nullptr;
+    {
+        ErrnoGuard errnoGuard;
+        std::lock_guard lock(InitializationMutex());
+        for (;;) {
+            PthreadMutex current = nullptr;
+            if (!GuestCopyIn_nid_no_patch(&current, mutex, sizeof(current)))
+                return SCE_KERNEL_ERROR_EFAULT;
+            if (current == destroyedMutex())
+                return SCE_KERNEL_ERROR_EINVAL;
+            if (current == nullptr || current == adaptiveInitializer()) {
+                if ((reinterpret_cast<std::uintptr_t>(mutex) % alignof(PthreadMutex)) != 0)
+                    return SCE_KERNEL_ERROR_EINVAL;
+                if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex)))
+                    return SCE_KERNEL_ERROR_EFAULT;
+                auto* created = new PthreadMutexPrivate();
+                if (current == adaptiveInitializer())
+                    created->SetType(MutexType::Adaptive);
+                if (TryInstallCheckedMutex(mutex, current, created)) {
+                    LiveMutexes().emplace(created, 1u);
+                    target = created;
+                    break;
+                }
+                delete created;
+                continue;
+            }
+            const auto it = LiveMutexes().find(current);
+            if (it == LiveMutexes().end())
+                return SCE_KERNEL_ERROR_EINVAL;
+            ++it->second;
+            target = current;
+            break;
+        }
+    }
+    int result = 0;
+    if (target->_type != MutexType::Recursive && target->_owner.load(std::memory_order_acquire) == std::this_thread::get_id()) {
+        TimedWait::SleepUntil(deadline);
+        result = sceTimedOut;
+    } else {
+        result = acquireMutex(target, [=](auto& native) {
+            return TimedWait::AcquireUntil(target, deadline, [&] { return native.try_lock(); }, [&](std::uint64_t micros) { return native.try_lock_for(std::chrono::microseconds(micros)); });
+        }, sceTimedOut, false);
+    }
+    if (result != 0) {
+        std::lock_guard lock(InitializationMutex());
+        if (const auto it = LiveMutexes().find(target); it != LiveMutexes().end() && it->second > 0)
+            --it->second;
+        return result;
+    }
+    {
+        ErrnoGuard errnoGuard;
+        if (!GuestCopyOut_nid_no_patch(pinned, &target, sizeof(target))) {
+            CheckedPthreadMutexUnlock_nid_no_patch(target);
+            return SCE_KERNEL_ERROR_EFAULT;
+        }
+    }
+    return 0;
+}
+
+int APS5_VABI CheckedPthreadMutexUnlock_nid_no_patch(PthreadMutex pinned) {
+    if (!pinned)
+        return SCE_KERNEL_ERROR_EINVAL;
+    {
+        std::lock_guard lock(InitializationMutex());
+        const auto it = LiveMutexes().find(pinned);
+        if (it == LiveMutexes().end() || it->second == 0)
+            return SCE_KERNEL_ERROR_EINVAL;
+    }
+    struct PinRelease {
+        PthreadMutex target;
+        ~PinRelease() {
+            std::lock_guard lock(InitializationMutex());
+            if (const auto it = LiveMutexes().find(target); it != LiveMutexes().end() && it->second > 0)
+                --it->second;
+        }
+    } release{pinned};
+    if (pinned->_owner.load(std::memory_order_acquire) != std::this_thread::get_id())
+        return sceNotPermitted;
+    bool released = true;
+    if (pinned->_type == MutexType::Recursive) {
+        released = --pinned->_count == 0;
+        if (released)
+            pinned->_owner.store(std::thread::id{}, std::memory_order_release);
+        pinned->_rmtx.unlock();
+    } else {
+        pinned->_owner.store(std::thread::id{}, std::memory_order_release);
+        pinned->_mtx.unlock();
+    }
+#ifdef _WIN32
+    if (released) TimedWait::Unpark(pinned);
+#else
+    static_cast<void>(released);
+#endif
+    return 0;
 }
 
 int APS5_VABI scePthreadMutexGetspinloops(PthreadMutex* mutex, int* count) {
