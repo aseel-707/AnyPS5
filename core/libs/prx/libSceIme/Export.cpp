@@ -155,8 +155,10 @@ struct KeyboardSession {
 constexpr std::size_t VshParamSize = 256;
 constexpr std::size_t PreeditMetaInfoSize = 8;
 constexpr std::size_t MaxVshTextInfoSize = 65536;
+constexpr std::size_t MaxVshContexts = 64;
 constexpr std::size_t DictionaryWordSize = 224;
 constexpr std::size_t DictionaryMaxWords = 50;
+constexpr std::size_t DictionaryMaxTotalWords = 1000;
 
 struct DictionaryRecord {
     std::array<std::uint8_t, DictionaryWordSize> bytes{};
@@ -201,6 +203,7 @@ VshSession* FindVshSessionLocked(ImeVshContext* context) {
 }
 std::mutex g_dicMutex;
 std::map<std::pair<std::int32_t, std::uint64_t>, std::vector<DictionaryRecord>> g_userDictionaries;
+std::size_t g_userDictionaryTotalWords = 0;
 std::map<std::int32_t, std::vector<DictionaryRecord>> g_learnDictionaries;
 std::atomic<ImeHostTextSink> g_textSink{nullptr};
 std::atomic<ImeHostPreeditSink> g_preeditSink{nullptr};
@@ -1179,12 +1182,27 @@ int APS5_VABI sceImeVshOpen(ImeVshContext** context, const ImeVshParameter* para
     created->rawParam = localParam;
     created->text = std::move(initialText);
     created->caretIndex = static_cast<std::uint32_t>(created->text.size());
-    std::uintptr_t id = g_nextVshContextId.fetch_add(1, std::memory_order_relaxed);
-    if (id == 0) id = g_nextVshContextId.fetch_add(1, std::memory_order_relaxed);
+    std::uintptr_t id = 0;
+    {
+        std::lock_guard lock(g_vshMutex);
+        if (g_vshContexts.size() >= MaxVshContexts) return ErrorNoMemory;
+        id = g_nextVshContextId.fetch_add(1, std::memory_order_relaxed);
+        if (id == 0) id = g_nextVshContextId.fetch_add(1, std::memory_order_relaxed);
+        g_vshContexts.emplace(id, std::move(created));
+    }
     auto* handle = reinterpret_cast<ImeVshContext*>(id);
-    if (!CopyOut(context, &handle, sizeof(handle))) return ErrorInvalidAddress;
-    std::lock_guard lock(g_vshMutex);
-    g_vshContexts.emplace(id, std::move(created));
+    if (!CopyOut(context, &handle, sizeof(handle))) {
+        std::unique_ptr<VshSession> removed;
+        {
+            std::lock_guard lock(g_vshMutex);
+            const auto it = g_vshContexts.find(id);
+            if (it != g_vshContexts.end()) {
+                removed = std::move(it->second);
+                g_vshContexts.erase(it);
+            }
+        }
+        return ErrorInvalidAddress;
+    }
     return 0;
 }
 
@@ -1600,12 +1618,22 @@ int APS5_VABI sceImeDicAddWord(std::int32_t userId, std::uint64_t dictionary, co
     if (!CopyIn(record.bytes.data(), word, record.bytes.size())) return ErrorInvalidAddress;
     if (IsEmptyDictionaryWord(record)) return ErrorInvalidParam;
     std::lock_guard lock(g_dicMutex);
-    auto& entries = g_userDictionaries[{userId, dictionary}];
-    for (const auto& existing : entries) {
-        if (existing.bytes == record.bytes) return ErrorBusy;
+    const auto key = std::make_pair(userId, dictionary);
+    const auto it = g_userDictionaries.find(key);
+    if (it != g_userDictionaries.end()) {
+        auto& entries = it->second;
+        for (const auto& existing : entries) {
+            if (existing.bytes == record.bytes) return ErrorBusy;
+        }
+        if (entries.size() >= DictionaryMaxWords || g_userDictionaryTotalWords >= DictionaryMaxTotalWords) {
+            return ErrorNoMemory;
+        }
+        entries.push_back(record);
+    } else {
+        if (g_userDictionaryTotalWords >= DictionaryMaxTotalWords) return ErrorNoMemory;
+        g_userDictionaries.emplace(key, std::vector<DictionaryRecord>{record});
     }
-    if (entries.size() >= DictionaryMaxWords) return ErrorNoMemory;
-    entries.push_back(record);
+    ++g_userDictionaryTotalWords;
     return 0;
 }
 
@@ -1624,6 +1652,7 @@ int APS5_VABI sceImeDicDeleteWord(std::int32_t userId, std::uint64_t dictionary,
     });
     if (found == entries.end()) return ErrorInvalidParam;
     entries.erase(found);
+    --g_userDictionaryTotalWords;
     if (entries.empty()) g_userDictionaries.erase(it);
     return 0;
 }
@@ -1665,8 +1694,12 @@ int APS5_VABI sceImeDicDeleteUserDics(std::int32_t userId) {
     if (userId == UserIdInvalid) return ErrorInvalidUserId;
     std::lock_guard lock(g_dicMutex);
     for (auto it = g_userDictionaries.begin(); it != g_userDictionaries.end();) {
-        if (it->first.first == userId) it = g_userDictionaries.erase(it);
-        else ++it;
+        if (it->first.first == userId) {
+            g_userDictionaryTotalWords -= it->second.size();
+            it = g_userDictionaries.erase(it);
+        } else {
+            ++it;
+        }
     }
     return 0;
 }

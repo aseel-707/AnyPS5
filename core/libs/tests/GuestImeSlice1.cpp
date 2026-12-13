@@ -11,6 +11,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -27,9 +28,11 @@ constexpr int ErrorInvalidParam = static_cast<int>(0x80bc0030u);
 constexpr int ErrorInvalidAddress = static_cast<int>(0x80bc0031u);
 
 constexpr std::size_t VshParamSize = 256;
+constexpr std::size_t MaxVshContexts = 64;
 constexpr std::size_t PreeditMetaInfoSize = 8;
 constexpr std::size_t DictionaryWordSize = 224;
 constexpr std::size_t DictionaryMaxWords = 50;
+constexpr std::size_t DictionaryMaxTotalWords = 1000;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -190,6 +193,42 @@ void CheckDictionaryApi() {
     Require(sceImeDicGetWords(2, 1, reinterpret_cast<ImeDictionaryWord*>(outBuf.data())) == 0, "get words user 2 unaffected");
     Require(std::memcmp(outBuf.data(), wordC.data(), DictionaryWordSize) == 0, "user 2 preserved");
     Require(sceImeDicDeleteUserDics(2) == 0, "cleanup user 2 dics");
+
+    const std::size_t fullDictionaries = DictionaryMaxTotalWords / DictionaryMaxWords;
+    for (std::size_t dic = 0; dic < fullDictionaries; ++dic) {
+        for (std::size_t idx = 0; idx < DictionaryMaxWords; ++idx) {
+            std::array<std::uint8_t, DictionaryWordSize> entry{};
+            entry[0] = static_cast<std::uint8_t>((dic & 0xffu) + 1u);
+            entry[1] = static_cast<std::uint8_t>((idx & 0xffu) + 1u);
+            entry[2] = 0x99;
+            Require(sceImeDicAddWord(10, static_cast<std::uint64_t>(dic + 1), reinterpret_cast<const ImeDictionaryWord*>(entry.data())) == 0,
+                    "fill process-wide dictionary store");
+        }
+    }
+    std::array<std::uint8_t, DictionaryWordSize> aggregateOverflowWord{};
+    aggregateOverflowWord[0] = 0xaa;
+    aggregateOverflowWord[1] = 0xbb;
+    Require(sceImeDicAddWord(10, static_cast<std::uint64_t>(fullDictionaries + 1),
+                             reinterpret_cast<const ImeDictionaryWord*>(aggregateOverflowWord.data())) == ErrorNoMemory,
+            "aggregate dictionary limit returns ErrorNoMemory for new selector");
+    Require(sceImeDicAddWord(11, 1, reinterpret_cast<const ImeDictionaryWord*>(aggregateOverflowWord.data())) == ErrorNoMemory,
+            "aggregate dictionary limit returns ErrorNoMemory across users");
+
+    std::array<std::uint8_t, DictionaryWordSize> firstEntry{};
+    firstEntry[0] = 1;
+    firstEntry[1] = 1;
+    firstEntry[2] = 0x99;
+    Require(sceImeDicDeleteWord(10, 1, reinterpret_cast<const ImeDictionaryWord*>(firstEntry.data())) == 0,
+            "delete one word to free aggregate capacity");
+    Require(sceImeDicAddWord(11, 1, reinterpret_cast<const ImeDictionaryWord*>(aggregateOverflowWord.data())) == 0,
+            "add word succeeds after freeing one slot");
+    Require(sceImeDicAddWord(11, 2, reinterpret_cast<const ImeDictionaryWord*>(wordA.data())) == ErrorNoMemory,
+            "aggregate dictionary limit enforced again after refill");
+    Require(sceImeDicDeleteUserDics(10) == 0, "cleanup user 10 dics");
+    Require(sceImeDicDeleteUserDics(11) == 0, "cleanup user 11 dics");
+    Require(sceImeDicAddWord(11, 2, reinterpret_cast<const ImeDictionaryWord*>(wordA.data())) == 0,
+            "add word succeeds after bulk delete frees aggregate capacity");
+    Require(sceImeDicDeleteUserDics(11) == 0, "final cleanup user 11 dics");
 }
 
 void CheckVshApi() {
@@ -340,6 +379,39 @@ void CheckVshApi() {
     Require(sceImeVshClose(ctx) == ErrorNotOpened, "stale closed handle cannot erase reopened context");
     Require(sceImeVshUpdate(reopened) == 0, "reopened context remains active");
     Require(sceImeVshClose(reopened) == 0, "close reopened vsh context");
+
+    std::vector<ImeVshContext*> contexts;
+    contexts.reserve(MaxVshContexts);
+    for (std::size_t i = 0; i < MaxVshContexts - 1; ++i) {
+        ImeVshContext* handle = nullptr;
+        Require(sceImeVshOpen(&handle, param, u"slot") == 0, "open vsh context up to limit minus one");
+        Require(handle != nullptr, "opened vsh handle non-null");
+        contexts.push_back(handle);
+    }
+    Require(sceImeVshOpen(reinterpret_cast<ImeVshContext**>(0x10), param, u"bad-out") == ErrorInvalidAddress,
+            "failed CopyOut rolls back vsh slot");
+    ImeVshContext* lastHandle = nullptr;
+    Require(sceImeVshOpen(&lastHandle, param, u"last") == 0, "open final vsh context slot");
+    Require(lastHandle != nullptr, "final vsh handle non-null");
+    contexts.push_back(lastHandle);
+
+    ImeVshContext* overflowHandle = reinterpret_cast<ImeVshContext*>(0x1234);
+    Require(sceImeVshOpen(&overflowHandle, param, u"overflow") == ErrorNoMemory,
+            "vsh open at limit returns ErrorNoMemory");
+    Require(overflowHandle == reinterpret_cast<ImeVshContext*>(0x1234),
+            "vsh output handle unchanged on ErrorNoMemory");
+
+    Require(sceImeVshClose(contexts.back()) == 0, "close one vsh context to free slot");
+    contexts.pop_back();
+    ImeVshContext* replacementHandle = nullptr;
+    Require(sceImeVshOpen(&replacementHandle, param, u"replacement") == 0,
+            "vsh open succeeds after closing one context");
+    Require(replacementHandle != nullptr, "replacement vsh handle non-null");
+    contexts.push_back(replacementHandle);
+
+    for (ImeVshContext* handle : contexts) {
+        Require(sceImeVshClose(handle) == 0, "close pooled vsh context");
+    }
 }
 
 }
