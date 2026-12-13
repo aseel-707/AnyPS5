@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -77,6 +78,13 @@ int main() {
     Require(Fails(rename_nid_postfix(longName.c_str(), "anyps5_name_length_target"), ErrorNameTooLong), "rename from a long name must fail with ENAMETOOLONG (63)");
     Require(Fails(rename_nid_postfix("anyps5_name_length_source", longName.c_str()), ErrorNameTooLong), "rename to a long name must fail with ENAMETOOLONG (63)");
     Require(Fails(rename_nid_postfix("anyps5_name_length_source", (block + block + block + block).c_str()), ErrorNameTooLong), "rename to a 1024-byte destination must fail with ENAMETOOLONG (63)");
+    {
+        std::ofstream blocker("anyps5_name_length_blocker");
+        blocker << "x";
+        Require(static_cast<bool>(blocker), "creating blocker file failed");
+    }
+    Require(Fails(rename_nid_postfix("anyps5_name_length_source", "anyps5_name_length_blocker/../anyps5_name_length_target"), ErrorNoEntry), "rename from missing source to blocker/../target must fail with ENOENT (2)");
+    Require(unlink_nid_postfix("anyps5_name_length_blocker") == 0, "unlinking blocker file failed");
 
     Require(Fails(stat_nid_postfix(maxName.c_str(), reinterpret_cast<FileStat*>(status)), ErrorNoEntry), "a name of exactly 255 bytes is not too long");
     return 0;

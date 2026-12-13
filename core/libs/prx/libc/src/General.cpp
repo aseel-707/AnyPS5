@@ -677,6 +677,8 @@ std::filesystem::path ResolveHostPath(const std::filesystem::path& root, const s
     return resolved;
 }
 
+thread_local bool g_treeWalkCrossAlias = false;
+
 std::vector<std::filesystem::path> AllAllowedRootsLocked(const std::filesystem::path& normalizedSandboxRoot, const PathAliases& aliases) {
     std::vector<std::filesystem::path> roots;
     roots.reserve(1 + aliases.entries.size());
@@ -697,7 +699,9 @@ std::optional<std::filesystem::path> ResolveAlias(const std::filesystem::path& n
     }
     for (const auto& [prefix, host] : aliases.entries) {
         if (!HasPrefix(relative, prefix)) continue;
-        const auto allowedRoots = AllAllowedRootsLocked(normalizedSandboxRoot, aliases);
+        const auto allowedRoots = g_treeWalkCrossAlias
+            ? AllAllowedRootsLocked(normalizedSandboxRoot, aliases)
+            : std::vector<std::filesystem::path>{NormalizeRoot(host), normalizedSandboxRoot};
         if (relative.size() == prefix.size()) {
             const auto result = std::filesystem::path(host).make_preferred();
             const auto resolved = PathOrRelinkedModule(result, module);
@@ -1555,6 +1559,12 @@ extern "C" int VerifyHostPathContained_nid_no_patch(const std::filesystem::path&
     const auto allowedRoots = AllowedRootsForHostPath(base);
     const auto error = CheckContainedUnderRoots(base, candidate, allowedRoots, std::nullopt, followFinal);
     return error ? FilesystemError(error) : 0;
+}
+
+extern "C" bool SetTreeWalkCrossAlias_nid_no_patch(bool enabled) {
+    const bool previous = g_treeWalkCrossAlias;
+    g_treeWalkCrossAlias = enabled;
+    return previous;
 }
 
 extern "C" int ValidateRenameSymlinks_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination) {

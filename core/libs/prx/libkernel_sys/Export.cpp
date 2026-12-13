@@ -256,6 +256,21 @@ bool IsSymbolicLink(const std::filesystem::path& native) {
 #endif
 }
 
+bool IsWindowsLink(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto native = HostLongPath(path);
+    WIN32_FIND_DATAW data{};
+    const HANDLE search = FindFirstFileW(native.c_str(), &data);
+    if (search == INVALID_HANDLE_VALUE) return false;
+    FindClose(search);
+    return (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        (data.dwReserved0 == IO_REPARSE_TAG_SYMLINK || data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+#else
+    (void)path;
+    return false;
+#endif
+}
+
 bool ReadSymbolicLinkTarget(const std::filesystem::path& native, std::filesystem::path& target) {
 #ifdef _WIN32
     const DWORD attributes = GetFileAttributesW(native.c_str());
@@ -315,6 +330,8 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
     auto resolved = requested;
     if (const int error = SymbolicLinkLimitError(requested, false, &resolved)) return Fail(error);
     const auto native = HostLongPath(requested);
+    const auto linkParent = resolved.parent_path().empty() ? std::filesystem::path(".") : resolved.parent_path();
+    const auto resolvedForCheck = resolved;
     resolved = HostLongPath(resolved);
 #ifdef _WIN32
     const DWORD attributes = GetFileAttributesW(resolved.wstring().c_str());
@@ -322,6 +339,8 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
         std::string target;
         if (!File::WindowsSymbolicLink::Read(resolved, target, "readlink") && !File::WindowsSymbolicLink::ReadJunction(resolved, target, "readlink"))
             return Fail(GuestEinval);
+        if (const int containmentError = VerifyHostPathContained_nid_no_patch(linkParent, resolvedForCheck, true))
+            return Fail(containmentError);
         return CopyLinkTarget(target, buffer, size);
     }
 #endif
@@ -332,6 +351,8 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
     if (status.type() == std::filesystem::file_type::not_found)
         return Fail(HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestEnoent);
     if (!std::filesystem::is_symlink(status)) return Fail(GuestEinval);
+    if (const int containmentError = VerifyHostPathContained_nid_no_patch(linkParent, resolvedForCheck, true))
+        return Fail(containmentError);
     const auto target = std::filesystem::read_symlink(resolved, error).generic_string();
     if (error) return Fail(GuestError(error));
     return CopyLinkTarget(target, buffer, size);
@@ -391,7 +412,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
     std::error_code error;
     const auto sourceStatus = fs::symlink_status(source, error);
     if (error && error != std::errc::no_such_file_or_directory) return FilesystemError(error);
-    const bool sourceIsLink = fs::is_symlink(sourceStatus) || IsSymbolicLink(source);
+    const bool sourceIsLink = fs::is_symlink(sourceStatus) || IsWindowsLink(source);
     if (sourceStatus.type() == fs::file_type::not_found && !sourceIsLink)
         return HasNonDirectoryPrefix(source) ? GuestEnotdir : GuestEnoent;
 
@@ -406,7 +427,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
     error.clear();
     const auto destinationStatus = fs::symlink_status(destination, error);
     if (error && error != std::errc::no_such_file_or_directory) return FilesystemError(error);
-    const bool destinationIsLink = fs::is_symlink(destinationStatus) || IsSymbolicLink(destination);
+    const bool destinationIsLink = fs::is_symlink(destinationStatus) || IsWindowsLink(destination);
     const bool destinationExists = destinationStatus.type() != fs::file_type::not_found || destinationIsLink;
     const bool sourceIsDirectory = fs::is_directory(sourceStatus) && !sourceIsLink;
     const bool destinationIsDirectory = destinationExists && fs::is_directory(destinationStatus) && !destinationIsLink;

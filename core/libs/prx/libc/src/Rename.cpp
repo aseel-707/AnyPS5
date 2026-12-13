@@ -238,9 +238,12 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to) {
         try {
             destination = ResolvePathNoFollow_nid_no_patch(to, false, false);
         } catch (const std::filesystem::filesystem_error& error) {
-            constexpr int GuestEloop = 62;
+            constexpr int GuestEacces = 13;
+            constexpr int GuestEnametoolong = 63;
             const int destError = FilesystemError(error.code());
-            errno = destError == GuestEloop && sourceError ? sourceError : destError;
+            errno = (destError == GuestEacces || destError == GuestEnametoolong)
+                ? destError
+                : (sourceError ? sourceError : destError);
             return -1;
         }
         int error = RenamePath_nid_no_patch(source, destination);

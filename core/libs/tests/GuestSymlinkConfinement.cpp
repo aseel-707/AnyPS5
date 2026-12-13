@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -157,13 +158,32 @@ int main() {
     Require((linkStat.st_mode & 0170000) == 0120000);
     Require(lstat_nid_postfix("/host_escape", &linkStat) == 0);
     Require((linkStat.st_mode & 0170000) == 0120000);
-    char escapeLinkBuf[64]{};
-    Require(readlink_nid_postfix("/host_escape", escapeLinkBuf, sizeof(escapeLinkBuf)) > 0);
+    char escapeLinkBuf[64];
+    std::memset(escapeLinkBuf, '#', sizeof(escapeLinkBuf));
+    Require(readlink_nid_postfix("/host_escape", escapeLinkBuf, sizeof(escapeLinkBuf)) == -1 && Error() == 13);
+    Require(escapeLinkBuf[0] == '#');
+    Require(readlinkat_nid_postfix(rootFd, "host_escape", escapeLinkBuf, sizeof(escapeLinkBuf)) == -1 && Error() == 13);
+    Require(escapeLinkBuf[0] == '#');
     Require(fstatat_nid_postfix(rootFd, "host_escape", &linkStat, 0) == -1 && Error() == 13);
     Require(fstatat_nid_postfix(rootFd, "host_escape/child", &linkStat, GuestAtSymlinkNofollow) == -1 && Error() == 13);
     Require(openat_nid_postfix(rootFd, "host_escape", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW) == -1 && Error() == 31);
     Require(openat_nid_postfix(rootFd, "host_escape", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW | SCE_KERNEL_O_DIRECTORY) == -1 && (Error() == 31 || Error() == 20));
     RemoveSymlink(sandbox / "host_escape");
+
+    const auto outsideSecret = work / "outside_secret.txt";
+    {
+        std::ofstream file(outsideSecret);
+        file << "secret";
+    }
+    Require(CreateHostFileSymlink(std::filesystem::canonical(outsideSecret), sandbox / "host_abs_escape"));
+    char absEscapeBuf[256];
+    std::memset(absEscapeBuf, '#', sizeof(absEscapeBuf));
+    Require(readlink_nid_postfix("/host_abs_escape", absEscapeBuf, sizeof(absEscapeBuf)) == -1 && Error() == 13);
+    Require(absEscapeBuf[0] == '#');
+    Require(readlinkat_nid_postfix(rootFd, "host_abs_escape", absEscapeBuf, sizeof(absEscapeBuf)) == -1 && Error() == 13);
+    Require(absEscapeBuf[0] == '#');
+    RemoveSymlink(sandbox / "host_abs_escape");
+    std::filesystem::remove(outsideSecret);
 
     std::filesystem::create_directories(work / "level1" / "other");
     Require(VerifyHostPathContained_nid_no_patch(sandbox, sandbox / ".." / "other" / ".." / "sandbox" / "ok" / "dir" / "file.txt") == 13);
@@ -215,7 +235,7 @@ int main() {
     AddPathAlias_nid_no_patch("/savedata1", aliasRoot2.string().c_str());
     const auto canonicalAliasRoot = std::filesystem::canonical(aliasRoot);
     Require(CreateHostDirectorySymlink(canonicalAliasRoot, aliasRoot2 / "to_savedata0"));
-    Require(ResolvePathError_nid_no_patch("/savedata1/to_savedata0/inside.txt", resolved, false, true) == 0);
+    Require(ResolvePathError_nid_no_patch("/savedata1/to_savedata0/inside.txt", resolved, false, true) == 13);
 
     const int alias2Fd = sceKernelOpen("/savedata1", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(alias2Fd >= 0);
@@ -240,6 +260,9 @@ int main() {
     RemoveSymlink(aliasRoot2 / "to_sandbox_dir");
     RemoveSymlink(aliasRoot2 / "to_sandbox_file");
 
+    Require(open_nid_postfix("/savedata1/to_savedata0/inside.txt", SCE_KERNEL_O_RDONLY, 0) == -1 && Error() == 13);
+    Require(open_nid_postfix("/savedata1/to_savedata0/canary_ordinary_cross_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
+    Require(!std::filesystem::exists(aliasRoot / "canary_ordinary_cross_alias.txt"));
     Require(openat_nid_postfix(alias2Fd, "to_savedata0/inside.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
     Require(openat_nid_postfix(alias2Fd, "to_savedata0/canary_cross_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
     Require(!std::filesystem::exists(aliasRoot / "canary_cross_alias.txt"));
@@ -317,9 +340,10 @@ int main() {
     providedStat = {};
     Require(lstat_nid_postfix("/provided/entry.txt", &providedStat) == 0);
     Require((providedStat.st_mode & 0170000) == 0120000);
-    char providedEscapeTarget[64]{};
-    const auto providedEscapeLength = readlink_nid_postfix("/provided/entry.txt", providedEscapeTarget, sizeof(providedEscapeTarget));
-    Require(providedEscapeLength == 8 && std::string_view(providedEscapeTarget, static_cast<std::size_t>(providedEscapeLength)) == "../../..");
+    char providedEscapeTarget[64];
+    std::memset(providedEscapeTarget, '#', sizeof(providedEscapeTarget));
+    Require(readlink_nid_postfix("/provided/entry.txt", providedEscapeTarget, sizeof(providedEscapeTarget)) == -1 && Error() == 13);
+    Require(providedEscapeTarget[0] == '#');
     RemoveSymlink(sandbox / "provided" / "entry.txt");
 
     Require(sceKernelClose(dirDFd) == 0);
