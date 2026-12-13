@@ -28,6 +28,8 @@ std::string StatRulesPath(std::uint32_t serviceLabel);
 TitleTrophies LoadTitleTrophies(std::uint32_t serviceLabel, std::string_view language);
 const TitleTrophies& Title(std::uint32_t serviceLabel);
 const TrophyPackage* Package(std::uint32_t serviceLabel);
+std::optional<std::string> ReadPackageEntry(std::uint32_t serviceLabel, std::string_view entryName);
+std::vector<std::uint32_t> InstalledServiceLabels();
 void CopyText(char* destination, std::size_t size, std::string_view text);
 
 using UnlockedQuery = std::function<bool(std::int32_t)>;
