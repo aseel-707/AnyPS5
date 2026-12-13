@@ -249,8 +249,11 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     Require(scePlayGoGetLocus(handle, onlyDeclared, 2, loci) == 0 && loci[0] == 3 && loci[1] == 3);
     std::uint32_t chunkCount = 0;
     errno = 71;
-    Require(scePlayGoGetChunkId(handle, nullptr, 0, &chunkCount) == 0 && chunkCount == 1);
+    Require(scePlayGoGetChunkId(handle, nullptr, 0, &chunkCount) == 0 && chunkCount == 1000);
     Require(errno == 71);
+    std::vector<std::uint16_t> installed(chunkCount, 0xFFFF);
+    Require(scePlayGoGetInstallChunkId(handle, installed.data(), chunkCount, &chunkCount) == 0 && chunkCount == installed.size());
+    for (std::size_t index = 0; index < installed.size(); ++index) Require(installed[index] == index);
     errno = 71;
     Require(scePlayGoGetChunkId(handle, nullptr, 0, reinterpret_cast<std::uint32_t*>(0x10)) == badPointer);
     Require(errno == 71);
@@ -397,8 +400,9 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
         Require(content.find("optional_languages=0xffffffffffffffff\n") != std::string::npos);
         Require(content.find("optional_scenarios=0x1f\n") != std::string::npos);
         Require(content.find("todo_count=0\n") != std::string::npos);
-        Require(content.find("chunk_count=1\n") != std::string::npos);
+        Require(content.find("chunk_count=1000\n") != std::string::npos);
         Require(content.find("chunk=0 locus=3 progress=1/1\n") != std::string::npos);
+        Require(content.find("chunk=999 locus=3 progress=1/1\n") != std::string::npos);
     }
     Require(scePlayGoSetInstallSpeed(handle, 2) == 0);
     Require(scePlayGoSetLanguageMask(handle, ~0ull) == 0);
