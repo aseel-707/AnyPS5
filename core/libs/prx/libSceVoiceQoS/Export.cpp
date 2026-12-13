@@ -461,7 +461,7 @@ int APS5_VABI sceVoiceQoSGetStatus(int32_t connectionId, int32_t statusId, void*
         if (statusId == 2) return CopyStatus(value, ConnectionBitrateCap(qos));
         if (statusId == 3) return CopyStatus(value, 0.0f);
         if (!HasSlot(qos.connectionMask, connectionId, qos.endpointLimit)) throw std::runtime_error("sceVoiceQoSGetStatus: remote endpoint status of an unconnected connection is not implemented");
-        if (statusId != 4) return CopyStatus(value, ConnectionBitrateCap(qos));
+        if (statusId != 4) return CopyStatus(value, RemoteVoicePortBitrate(qos));
         const float elapsed = MonotonicSeconds() - qos.connections[static_cast<std::size_t>(connectionId)].resetTime;
         return CopyStatus(value, std::int32_t{elapsed > VOICE_QOS_STATUS_TIMEOUT_SECONDS ? 0 : 1});
     });

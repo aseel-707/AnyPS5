@@ -222,6 +222,8 @@ int main(int argc, char** argv) {
     Require(setBitrate(0, 9, 4650) == 0 && getBitrate(0, 9) == 4650);
     Require(sceVoiceQoSSetMode(0) == 0 && getBitrate(0, 9) == 4650 && getBitrate(0, 4) == 4650);
     Require(sceVoiceQoSSetMode(1) == 0);
+    Require(getStatusInt(connection, 0) == bitrateCap);
+    Require(getStatusInt(connection, 1) == bitrateCap);
     Require(getStatusInt(connection, 2) == 48000);
     for (std::int32_t slot = 0; slot < connectionLimit; ++slot) {
         Require(getBitrate(slot, 4) == 48000 && getBitrate(slot, 9) == 24000);
