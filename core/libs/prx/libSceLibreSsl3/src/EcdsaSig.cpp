@@ -55,11 +55,13 @@
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
-#include <cerrno>
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -311,18 +313,42 @@ int APS5_VABI ECDSA_do_verify_nid_postfix(const unsigned char* digest, int diges
     const LibreSsl3EcdsaSig* signature, EcKey* key) {
     constexpr int EcdsaLibrary = 42;
     constexpr int EcdsaMissingParameters = 103;
+    constexpr std::size_t StackDigestCapacity = 66;
     if (!key || !signature) {
         LibreSslPutError_nid_no_patch(EcdsaLibrary, AnyFunction, EcdsaMissingParameters);
         return -1;
     }
     if (digestLength < 0 || (digestLength > 0 && !digest)) return -1;
     LibreSsl3EcdsaSig sigLocal{};
-    std::vector<unsigned char> digestCopy(static_cast<std::size_t>(digestLength));
+    EcGroup* keyGroup = nullptr;
+    std::size_t orderBits = 0;
     {
         const RestoreErrno restore;
         if (!GuestCopyIn_nid_no_patch(&sigLocal, signature, sizeof(sigLocal))) GuestFault_nid_no_patch(__func__);
-        if (digestLength > 0 && !GuestCopyIn_nid_no_patch(digestCopy.data(), digest, digestCopy.size()))
+        if (!GuestCopyIn_nid_no_patch(&keyGroup, &key->group, sizeof(keyGroup))) GuestFault_nid_no_patch(__func__);
+        if (keyGroup && !GuestCopyIn_nid_no_patch(&orderBits, &keyGroup->group.nbits, sizeof(orderBits)))
             GuestFault_nid_no_patch(__func__);
+    }
+    const std::size_t orderBytes = (orderBits + 7) / 8;
+    const std::size_t copyLength = (digestLength > 0 && keyGroup)
+        ? std::min(static_cast<std::size_t>(digestLength), orderBytes)
+        : 0;
+    std::array<unsigned char, StackDigestCapacity> digestStack{};
+    std::vector<unsigned char> digestHeap;
+    const unsigned char* verifiedDigest = digestStack.data();
+    if (copyLength > 0) {
+        const RestoreErrno restore;
+        if (copyLength <= digestStack.size()) {
+            if (!GuestCopyIn_nid_no_patch(digestStack.data(), digest, copyLength))
+                GuestFault_nid_no_patch(__func__);
+        } else {
+            if (!GuestReadable_nid_no_patch(digest, copyLength))
+                GuestFault_nid_no_patch(__func__);
+            digestHeap.resize(copyLength);
+            if (!GuestCopyIn_nid_no_patch(digestHeap.data(), digest, copyLength))
+                GuestFault_nid_no_patch(__func__);
+            verifiedDigest = digestHeap.data();
+        }
     }
     if (!sigLocal.r || !sigLocal.s) return 0;
     std::vector<unsigned char> body;
@@ -334,7 +360,7 @@ int APS5_VABI ECDSA_do_verify_nid_postfix(const unsigned char* digest, int diges
     der.push_back(0x30);
     AppendDerLength(der, body.size());
     der.insert(der.end(), body.begin(), body.end());
-    return ECDSA_verify_nid_postfix(0, digestCopy.empty() ? digest : digestCopy.data(), digestLength,
+    return ECDSA_verify_nid_postfix(0, verifiedDigest, static_cast<int>(copyLength),
         der.data(), static_cast<int>(der.size()), key);
 }
 
