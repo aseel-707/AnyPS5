@@ -1,3 +1,4 @@
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
@@ -74,10 +75,12 @@ void Check(bool condition, int line) {
 
 template<typename TFunc>
 bool ThrowsFault(TFunc&& fn) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
     try {
         fn();
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return NotImplementedCalls_nid_no_patch() == before &&
+            std::strstr(error.what(), "faults on") != nullptr;
     } catch (...) {
         return false;
     }
@@ -424,15 +427,25 @@ void TestGuestPointerSafety() {
     Require(ThrowsFault([&] { _ZNK7WebCore22SkewTransformOperation27isAffectedByTransformOriginEv(nullptr); }));
     Require(ThrowsFault([&] { _ZNK7WebCore22SkewTransformOperation5cloneEv(nullptr, skew.get()); }));
     Require(ThrowsFault([&] { _ZNK7WebCore22SkewTransformOperation5cloneEv(&outBase, nullptr); }));
+    using SkewEqRawFn = bool (APS5_VABI*)(const SkewTransformOperation*, const LegacyTransformOperation*);
+    using SkewApplyRawFn = bool (APS5_VABI*)(const SkewTransformOperation*, TransformationMatrix*, const FloatSize*);
+    using SkewDumpRawFn = void (APS5_VABI*)(const SkewTransformOperation*, TextStream*);
+    using IdentityDumpRawFn = void (APS5_VABI*)(const IdentityTransformOperation*, TextStream*);
+    auto* const skewEqRaw = reinterpret_cast<SkewEqRawFn>(&_ZNK7WebCore22SkewTransformOperationeqERKNS_18TransformOperationE);
+    auto* const skewApplyRaw = reinterpret_cast<SkewApplyRawFn>(&_ZNK7WebCore22SkewTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE);
+    auto* const skewDumpRaw = reinterpret_cast<SkewDumpRawFn>(&_ZNK7WebCore22SkewTransformOperation4dumpERN3WTF10TextStreamE);
+    auto* const identityDumpRaw = reinterpret_cast<IdentityDumpRawFn>(&_ZNK7WebCore26IdentityTransformOperation4dumpERN3WTF10TextStreamE);
+    const FloatSize zeroSize{};
+
     Require(ThrowsFault([&] { static_cast<void>(_ZNK7WebCore22SkewTransformOperationeqERKNS_18TransformOperationE(nullptr, skew->m_base)); }));
-    Require(ThrowsFault([&] { static_cast<void>(_ZNK7WebCore22SkewTransformOperationeqERKNS_18TransformOperationE(skew.get(), *static_cast<const LegacyTransformOperation*>(nullptr))); }));
+    Require(ThrowsFault([&] { static_cast<void>(skewEqRaw(skew.get(), nullptr)); }));
     Require(ThrowsFault([&] { static_cast<void>(_ZNK7WebCore22SkewTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(nullptr, matrix, FloatSize{})); }));
-    Require(ThrowsFault([&] { static_cast<void>(_ZNK7WebCore22SkewTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(skew.get(), *static_cast<TransformationMatrix*>(nullptr), FloatSize{})); }));
+    Require(ThrowsFault([&] { static_cast<void>(skewApplyRaw(skew.get(), nullptr, &zeroSize)); }));
     Require(ThrowsFault([&] { _ZN7WebCore22SkewTransformOperation5blendEPKNS_18TransformOperationEdb(nullptr, skew.get(), &id->m_base, 0.5, false); }));
     Require(skew->m_base.m_refCount == 1);
     Require(ThrowsFault([&] { _ZN7WebCore22SkewTransformOperation5blendEPKNS_18TransformOperationEdb(&outBase, nullptr, nullptr, 0.5, false); }));
     Require(ThrowsFault([&] { _ZNK7WebCore22SkewTransformOperation4dumpERN3WTF10TextStreamE(nullptr, stream); }));
-    Require(ThrowsFault([&] { _ZNK7WebCore22SkewTransformOperation4dumpERN3WTF10TextStreamE(skew.get(), *static_cast<TextStream*>(nullptr)); }));
+    Require(ThrowsFault([&] { skewDumpRaw(skew.get(), nullptr); }));
 
     Require(ThrowsFault([&] { _ZN7WebCore26IdentityTransformOperation6createEv(nullptr); }));
     Require(ThrowsFault([&] { _ZN7WebCore26IdentityTransformOperationC1Ev(nullptr); }));
@@ -446,7 +459,7 @@ void TestGuestPointerSafety() {
     Require(id->m_base.m_refCount == 1);
     Require(ThrowsFault([&] { _ZN7WebCore26IdentityTransformOperation5blendEPKNS_18TransformOperationEdb(&outBase, nullptr, nullptr, 0.5, false); }));
     Require(ThrowsFault([&] { _ZNK7WebCore26IdentityTransformOperation4dumpERN3WTF10TextStreamE(nullptr, stream); }));
-    Require(ThrowsFault([&] { _ZNK7WebCore26IdentityTransformOperation4dumpERN3WTF10TextStreamE(id.get(), *static_cast<TextStream*>(nullptr)); }));
+    Require(ThrowsFault([&] { identityDumpRaw(id.get(), nullptr); }));
 
     {
         SkewTransformOperation badSkew{};
@@ -517,6 +530,86 @@ void TestGuestPointerSafety() {
     auto* unreadableSkew = static_cast<const SkewTransformOperation*>(noAccessPage.address);
     Require(ThrowsFault([&] { static_cast<void>(_ZNK7WebCore22SkewTransformOperation6angleXEv(unreadableSkew)); }));
     Require(ThrowsFault([&] { _ZN7WebCore22SkewTransformOperation5blendEPKNS_18TransformOperationEdb(&outBase, skew.get(), &unreadableSkew->m_base, 0.5, false); }));
+
+    {
+        ReadOnlyPage roChars;
+        std::memcpy(roChars.address, "prefix:", 7);
+        StringImpl bufImpl{4, 64, roChars.address, 4};
+        TextStream writableStream = NewStream();
+        writableStream.text.buffer = &bufImpl;
+        writableStream.text.characters8 = static_cast<unsigned char*>(roChars.address);
+        writableStream.text.length = 7;
+        writableStream.text.is8Bit = true;
+        roChars.LockReadOnly();
+
+        Require(ThrowsFault([&] { _ZNK7WebCore22SkewTransformOperation4dumpERN3WTF10TextStreamE(skew.get(), writableStream); }));
+        Require(writableStream.text.length == 7 && writableStream.text.buffer == &bufImpl && bufImpl.refCount == 4);
+        Require(ThrowsFault([&] { _ZNK7WebCore26IdentityTransformOperation4dumpERN3WTF10TextStreamE(id.get(), writableStream); }));
+        Require(writableStream.text.length == 7 && writableStream.text.buffer == &bufImpl && bufImpl.refCount == 4);
+
+        roChars.UnlockReadWrite();
+        writableStream.text.buffer = nullptr;
+        writableStream.text.characters8 = nullptr;
+        writableStream.text.length = 0;
+    }
+
+    {
+        std::size_t pageSize = 4096;
+        unsigned char* twoPages = nullptr;
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        twoPages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(twoPages != nullptr);
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        pageSize = page > 0 ? static_cast<std::size_t>(page) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        twoPages = static_cast<unsigned char*>(mapped);
+#endif
+        unsigned char* boundary = twoPages + pageSize - 8;
+        std::memset(boundary, 0x5A, 8);
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(twoPages + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(twoPages + pageSize, pageSize, PROT_READ) == 0);
+#endif
+        Require(ThrowsFault([&] {
+            _ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13OperationTypeE(
+                reinterpret_cast<SkewTransformOperation*>(boundary), 12.0, 34.0, kSkew);
+        }));
+        for (std::size_t i = 0; i < 8; ++i)
+            Require(boundary[i] == 0x5A);
+
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26IdentityTransformOperationC1Ev(
+                reinterpret_cast<IdentityTransformOperation*>(boundary));
+        }));
+        for (std::size_t i = 0; i < 8; ++i)
+            Require(boundary[i] == 0x5A);
+
+#ifdef _WIN32
+        Require(VirtualProtect(twoPages + pageSize, pageSize, PAGE_READWRITE, &oldProtect) != 0);
+#else
+        Require(mprotect(twoPages + pageSize, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+        auto* spanningSkew = reinterpret_cast<SkewTransformOperation*>(boundary);
+        _ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13OperationTypeE(spanningSkew, 12.0, 34.0, kSkew);
+        Require(spanningSkew->m_base.m_type == kSkew && spanningSkew->m_angleX == 12.0 && spanningSkew->m_angleY == 34.0);
+
+        auto* spanningId = reinterpret_cast<IdentityTransformOperation*>(boundary);
+        _ZN7WebCore26IdentityTransformOperationC1Ev(spanningId);
+        Require(spanningId->m_base.m_type == kIdentity && spanningId->m_base.m_refCount == 1);
+
+#ifdef _WIN32
+        VirtualFree(twoPages, 0, MEM_RELEASE);
+#else
+        munmap(twoPages, pageSize * 2);
+#endif
+    }
 }
 
 } // namespace

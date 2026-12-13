@@ -53,9 +53,12 @@
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <optional>
 
 namespace {
 
@@ -104,46 +107,32 @@ void WriteGuest(TValue* destination, const TValue& value, const char* caller) {
     if (!destination)
         GuestFault_nid_no_patch(caller);
     ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(destination, sizeof(TValue));
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(TValue)))
+        GuestFault_nid_no_patch(caller);
     if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(TValue)))
         GuestFault_nid_no_patch(caller);
 }
 
+void RequireReadableGuest(const void* source, std::size_t size, const char* caller) {
+    if (size == 0)
+        return;
+    if (!source)
+        GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
 void RequireWritableGuest(void* destination, std::size_t size, const char* caller) {
+    if (size == 0)
+        return;
     if (!destination)
         GuestFault_nid_no_patch(caller);
     ErrnoGuard guard;
     const GuestArena::HostWrite hostWrite(destination, size);
     if (!hostWrite.Open() || !GuestWritable_nid_no_patch(destination, size))
         GuestFault_nid_no_patch(caller);
-}
-
-struct UnpublishedRefGuard {
-    LegacyTransformOperation* op{nullptr};
-
-    ~UnpublishedRefGuard() {
-        if (!op)
-            return;
-        try {
-            ErrnoGuard guard;
-            auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
-                reinterpret_cast<unsigned char*>(op) + offsetof(LegacyTransformOperation, m_refCount));
-            std::uint32_t current = 0;
-            if (GuestCopyIn_nid_no_patch(&current, refCountPtr, sizeof(current)) && current > 1) {
-                const std::uint32_t restored = current - 1;
-                static_cast<void>(GuestCopyOut_nid_no_patch(refCountPtr, &restored, sizeof(restored)));
-            }
-        } catch (...) {
-        }
-    }
-};
-
-void RetainGuestOperation(LegacyTransformOperation* self, const char* caller) {
-    if (!self)
-        GuestFault_nid_no_patch(caller);
-    auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
-        reinterpret_cast<unsigned char*>(self) + offsetof(LegacyTransformOperation, m_refCount));
-    const std::uint32_t current = ReadGuest(refCountPtr, caller);
-    WriteGuest(refCountPtr, current + 1, caller);
 }
 
 template<typename TOut, typename TObj>
@@ -157,31 +146,121 @@ TOut** PublishOwnedGuestResult(TOut** result, TObj* object, const char* caller) 
 
 LegacyTransformOperation** PublishRetainedGuestResult(
     LegacyTransformOperation** result, LegacyTransformOperation* selfBase, const char* caller) {
-    RetainGuestOperation(selfBase, caller);
-    UnpublishedRefGuard retained{selfBase};
-    WriteGuest(result, selfBase, caller);
-    retained.op = nullptr;
+    if (!result || !selfBase)
+        GuestFault_nid_no_patch(caller);
+    auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
+        reinterpret_cast<unsigned char*>(selfBase) + offsetof(LegacyTransformOperation, m_refCount));
+    const std::uint32_t current = ReadGuest(refCountPtr, caller);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite resultWrite(result, sizeof(*result));
+    const GuestArena::HostWrite refWrite(refCountPtr, sizeof(current));
+    if (!resultWrite.Open() || !GuestWritable_nid_no_patch(result, sizeof(*result)) ||
+        !refWrite.Open() || !GuestWritable_nid_no_patch(refCountPtr, sizeof(current)))
+        GuestFault_nid_no_patch(caller);
+    const std::uint32_t next = current + 1;
+    if (!GuestCopyOut_nid_no_patch(result, &selfBase, sizeof(selfBase)))
+        GuestFault_nid_no_patch(caller);
+    if (!GuestCopyOut_nid_no_patch(refCountPtr, &next, sizeof(next)))
+        GuestFault_nid_no_patch(caller);
     return result;
 }
 
-void AppendStagedStringToGuestStream(TextStream* destination, const String& formatted, const char* caller) {
+struct RawStringBuilder {
+    NKWebKit::WtfAbi::StringImpl* stringImpl;
+    NKWebKit::WtfAbi::StringImpl* buffer;
+    void* characters;
+    bool overflowed;
+    bool shouldCrashOnOverflow;
+    std::uint8_t pad0[2];
+    std::int32_t length;
+    bool is8Bit;
+    std::uint8_t pad1[7];
+};
+
+static_assert(sizeof(RawStringBuilder) == sizeof(NKWebKit::WtfAbi::StringBuilder));
+
+template<typename TAppendFn>
+void AppendCheckedToGuestStream(
+    TextStream* destination, std::size_t addLen, const char* caller, TAppendFn&& appendFn) {
     if (!destination)
         GuestFault_nid_no_patch(caller);
     ErrnoGuard guard;
-    const GuestArena::HostWrite hostWrite(destination, sizeof(TextStream));
-    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(TextStream)))
+    const GuestArena::HostWrite streamWrite(destination, sizeof(TextStream));
+    if (!streamWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(TextStream)))
         GuestFault_nid_no_patch(caller);
-    _ZN3WTF10TextStreamlsERKNS_6StringE(destination, formatted);
+    const auto raw = ReadGuest(reinterpret_cast<const RawStringBuilder*>(&destination->text), caller);
+    if (addLen == 0 || raw.overflowed)
+        return;
+    if (raw.length < 0)
+        GuestFault_nid_no_patch(caller);
+    const std::uint64_t currentLen = static_cast<std::uint64_t>(static_cast<unsigned>(raw.length));
+    const std::uint64_t requiredLen = currentLen + addLen;
+    constexpr std::uint64_t kMaxCapacity = 0x7FFFFFFFu;
+    std::optional<GuestArena::HostWrite> stringImplWrite;
+    std::optional<GuestArena::HostWrite> parentImplWrite;
+    std::optional<GuestArena::HostWrite> bufferImplWrite;
+    std::optional<GuestArena::HostWrite> charsWrite;
+    if (requiredLen <= kMaxCapacity) {
+        const std::size_t elemSize = raw.is8Bit ? 1u : sizeof(char16_t);
+        if (raw.stringImpl) {
+            const auto strImpl = ReadGuest(raw.stringImpl, caller);
+            stringImplWrite.emplace(raw.stringImpl, sizeof(NKWebKit::WtfAbi::StringImpl));
+            if (!stringImplWrite->Open() || !GuestWritable_nid_no_patch(raw.stringImpl, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                GuestFault_nid_no_patch(caller);
+            if (strImpl.refCount == 2 && (strImpl.hashAndFlags & 3u) == 2u) {
+                auto* const parentSlot = reinterpret_cast<NKWebKit::WtfAbi::StringImpl* const*>(
+                    reinterpret_cast<const unsigned char*>(raw.stringImpl) + sizeof(NKWebKit::WtfAbi::StringImpl));
+                auto* const parent = ReadGuest(parentSlot, caller);
+                if (parent) {
+                    static_cast<void>(ReadGuest(parent, caller));
+                    parentImplWrite.emplace(parent, sizeof(NKWebKit::WtfAbi::StringImpl));
+                    if (!parentImplWrite->Open() || !GuestWritable_nid_no_patch(parent, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                        GuestFault_nid_no_patch(caller);
+                }
+            }
+            if (!raw.buffer && currentLen > 0) {
+                if (strImpl.length < currentLen)
+                    GuestFault_nid_no_patch(caller);
+                RequireReadableGuest(strImpl.data, static_cast<std::size_t>(currentLen) * elemSize, caller);
+            }
+        } else if (!raw.buffer && currentLen > 0) {
+            GuestFault_nid_no_patch(caller);
+        }
+        if (raw.buffer) {
+            const auto bufImpl = ReadGuest(raw.buffer, caller);
+            if (requiredLen <= bufImpl.length) {
+                if (!raw.characters)
+                    GuestFault_nid_no_patch(caller);
+                auto* const destChars = static_cast<unsigned char*>(raw.characters) + static_cast<std::size_t>(currentLen) * elemSize;
+                const std::size_t writeBytes = addLen * elemSize;
+                charsWrite.emplace(destChars, writeBytes);
+                if (!charsWrite->Open() || !GuestWritable_nid_no_patch(destChars, writeBytes))
+                    GuestFault_nid_no_patch(caller);
+            } else {
+                const std::uint64_t copyLen = std::max<std::uint64_t>(currentLen, bufImpl.length);
+                if (copyLen > 0)
+                    RequireReadableGuest(bufImpl.data, static_cast<std::size_t>(copyLen) * elemSize, caller);
+                bufferImplWrite.emplace(raw.buffer, sizeof(NKWebKit::WtfAbi::StringImpl));
+                if (!bufferImplWrite->Open() || !GuestWritable_nid_no_patch(raw.buffer, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                    GuestFault_nid_no_patch(caller);
+            }
+        }
+    }
+    appendFn();
+}
+
+void AppendStagedStringToGuestStream(TextStream* destination, const String& formatted, const char* caller) {
+    const std::size_t addLen = formatted.impl ? formatted.impl->length : 0u;
+    AppendCheckedToGuestStream(destination, addLen, caller, [&] {
+        _ZN3WTF10TextStreamlsERKNS_6StringE(destination, formatted);
+    });
 }
 
 void AppendCStringToGuestStream(TextStream* destination, const char* text, const char* caller) {
-    if (!destination)
-        GuestFault_nid_no_patch(caller);
-    ErrnoGuard guard;
-    const GuestArena::HostWrite hostWrite(destination, sizeof(TextStream));
-    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(TextStream)))
-        GuestFault_nid_no_patch(caller);
-    _ZN3WTF10TextStreamlsEPKc(destination, text);
+    const std::size_t addLen = text ? std::strlen(text) : 0u;
+    AppendCheckedToGuestStream(destination, addLen, caller, [&] {
+        _ZN3WTF10TextStreamlsEPKc(destination, text);
+    });
 }
 
 bool IsSkewOperationType(std::uint32_t type) {

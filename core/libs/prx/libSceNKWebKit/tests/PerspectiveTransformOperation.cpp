@@ -1,3 +1,4 @@
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
@@ -272,12 +273,30 @@ static bool ThrowsCalculatedLength(F function) {
 
 template <typename F>
 static bool ThrowsNotImplemented(F function) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
     try {
         function();
     } catch (const std::invalid_argument&) {
         return false;
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return NotImplementedCalls_nid_no_patch() == before + 1 &&
+            std::strstr(error.what(), " not implemented") != nullptr;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+template <typename F>
+static bool ThrowsGuestFault(F function) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+        return false;
+    } catch (const std::runtime_error& error) {
+        return NotImplementedCalls_nid_no_patch() == before &&
+            std::strstr(error.what(), "faults on") != nullptr;
     } catch (...) {
         return false;
     }
@@ -522,7 +541,22 @@ static void TestBlendAndDump() {
         _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&unused, &calculated, nullptr, 0.5, false);
     }));
 
+    WebCore::PerspectiveTransformOperation p93 = Make(Legacy(93, WebCore::LegacyLengthType::Fixed));
+    WebCore::LegacyTransformOperation* exactStart = nullptr;
+    _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&exactStart, &to, &p93.m_base, 0.0, false);
+    auto* exactStartOp = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(exactStart);
+    Require(exactStartOp->m_p.m_intValue == 93);
+    _ZN7WebCore29PerspectiveTransformOperationD0Ev(exactStartOp);
+
+    WebCore::LegacyTransformOperation* exactEnd = nullptr;
+    _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&exactEnd, &p93, &from.m_base, 1.0, false);
+    auto* exactEndOp = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(exactEnd);
+    Require(exactEndOp->m_p.m_intValue == 93);
+    _ZN7WebCore29PerspectiveTransformOperationD0Ev(exactEndOp);
+
     Require(DumpText(Make(Legacy(500, WebCore::LegacyLengthType::Fixed))) == "perspective(500px)");
+    Require(DumpText(Make(Legacy(16777217, WebCore::LegacyLengthType::Fixed))) == "perspective(16777217px)");
+    Require(DumpText(Make(Legacy(16777217, WebCore::LegacyLengthType::Percent))) == "perspective(16777217%)");
     Require(DumpText(Make(FloatLength(12.5f, WebCore::LegacyLengthType::Fixed))) == "perspective(12.50px)");
     Require(DumpText(Make(Legacy(50, WebCore::LegacyLengthType::Percent))) == "perspective(50%)");
     Require(DumpText(Make(Legacy(0, WebCore::LegacyLengthType::Auto))) == "perspective(auto)");
@@ -535,17 +569,19 @@ static void TestBlendAndDump() {
     }));
     Require(untouchedStream.text.length == 0);
 
-    Require(ThrowsNotImplemented([&] {
+    Require(ThrowsGuestFault([&] {
         _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(nullptr, &to, nullptr, 0.5, false);
     }));
-    Require(ThrowsNotImplemented([&] {
+    Require(ThrowsGuestFault([&] {
         _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(&unused, nullptr, nullptr, 0.5, false);
     }));
-    Require(ThrowsNotImplemented([&] {
+    Require(ThrowsGuestFault([&] {
         _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(nullptr, untouchedStream);
     }));
-    Require(ThrowsNotImplemented([&] {
-        _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&to, *static_cast<NKWebKit::WtfAbi::TextStream*>(nullptr));
+    using PerspectiveDumpRawFn = void (APS5_VABI*)(const WebCore::PerspectiveTransformOperation*, NKWebKit::WtfAbi::TextStream*);
+    auto* const dumpRaw = reinterpret_cast<PerspectiveDumpRawFn>(&_ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE);
+    Require(ThrowsGuestFault([&] {
+        dumpRaw(&to, nullptr);
     }));
 
     {
@@ -566,7 +602,7 @@ static void TestBlendAndDump() {
         PopulateStreamWithOwnedString(populated, "prefix:");
         NKWebKit::WtfAbi::StringImpl* savedImpl = populated.text.string.impl;
         Require(savedImpl != nullptr && savedImpl->refCount == 2);
-        Require(ThrowsNotImplemented([&] {
+        Require(ThrowsGuestFault([&] {
             _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&invalidType, populated);
         }));
         Require(populated.text.string.impl == savedImpl && savedImpl->refCount == 2);
@@ -583,6 +619,30 @@ static void TestBlendAndDump() {
     }
 
     {
+        ReadOnlyPage roChars;
+        std::memcpy(roChars.address, "prefix:", 7);
+        NKWebKit::WtfAbi::StringImpl bufImpl{4, 64, roChars.address, 4};
+        NKWebKit::WtfAbi::TextStream writableStream = NewStream();
+        writableStream.text.buffer = &bufImpl;
+        writableStream.text.characters8 = static_cast<unsigned char*>(roChars.address);
+        writableStream.text.length = 7;
+        writableStream.text.is8Bit = true;
+        roChars.LockReadOnly();
+
+        Require(ThrowsGuestFault([&] {
+            _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&to, writableStream);
+        }));
+        Require(writableStream.text.length == 7);
+        Require(writableStream.text.buffer == &bufImpl && bufImpl.refCount == 4);
+        Require(writableStream.text.characters8 == static_cast<unsigned char*>(roChars.address));
+
+        roChars.UnlockReadWrite();
+        writableStream.text.buffer = nullptr;
+        writableStream.text.characters8 = nullptr;
+        writableStream.text.length = 0;
+    }
+
+    {
         ReadOnlyPage roPage;
         auto* roStream = new (roPage.address) NKWebKit::WtfAbi::TextStream(NewStream());
         PopulateStreamWithOwnedString(*roStream, "prefix:");
@@ -593,17 +653,17 @@ static void TestBlendAndDump() {
         *roResult = nullptr;
         roPage.LockReadOnly();
 
-        Require(ThrowsNotImplemented([&] {
+        Require(ThrowsGuestFault([&] {
             _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&to, *roStream);
         }));
         Require(savedImpl->refCount == 2);
 
         to.m_base.m_refCount = 5;
-        Require(ThrowsNotImplemented([&] {
+        Require(ThrowsGuestFault([&] {
             _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(roResult, &to, &differentType.m_base, 0.5, false);
         }));
         Require(to.m_base.m_refCount == 5);
-        Require(ThrowsNotImplemented([&] {
+        Require(ThrowsGuestFault([&] {
             _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(roResult, &to, &from.m_base, 0.5, false);
         }));
 
