@@ -293,7 +293,17 @@ int CopyNumber(int number, int minimum = 0) {
 }
 int CopyNumberTo(int number, int target) {
     if (target >= GuestSocketDescriptorLimit) return Fail(24);
-    return ::_dup2(number, target) != 0 ? Fail(errno == EMFILE ? 24 : 9) : 0;
+    int duplicated = -1;
+    int dupErrno = 0;
+    {
+        auto reservationLock = LockKqueueDescriptorMutation();
+        duplicated = ::_dup2(number, target);
+        dupErrno = errno;
+        if (duplicated == 0) {
+            InvalidateKqueueReservationLocked(target);
+        }
+    }
+    return duplicated != 0 ? Fail(dupErrno == EMFILE ? 24 : 9) : 0;
 }
 void ReleaseNumber(int number) {
     ::_close(number);
@@ -320,7 +330,21 @@ int CopyNumber(int number, int minimum = 0) {
 }
 int CopyNumberTo(int number, int target) {
     if (target >= GuestSocketDescriptorLimit) return Fail(24);
-    return ::dup2(number, target) < 0 ? Fail(NativeError()) : 0;
+    int duplicated = -1;
+    int dupErrno = 0;
+    {
+        auto reservationLock = LockKqueueDescriptorMutation();
+        duplicated = ::dup2(number, target);
+        dupErrno = errno;
+        if (duplicated >= 0) {
+            InvalidateKqueueReservationLocked(target);
+        }
+    }
+    if (duplicated < 0) {
+        errno = dupErrno;
+        return Fail(NativeError());
+    }
+    return 0;
 }
 void ReleaseNumber(int number) {
     ::close(number);

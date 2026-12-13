@@ -1,6 +1,7 @@
 #include "prx/libkernel_web/include/Api.hpp"
 #include "prx/libkernel_sys/include/AdditionalExports.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -286,6 +287,138 @@ void TestKqueueEx() {
     Require(threw, "__sys_kqueueex with non-zero flags did not throw");
 }
 
+struct KqueueReserveHookState {
+    int pipeWriteFd = -1;
+    int reservedFd = -1;
+    bool fired = false;
+    bool throwAfterDup2 = false;
+    bool throwWithoutDup2 = false;
+};
+
+KqueueReserveHookState* g_kqueueReserveHookState = nullptr;
+
+void OnKqueueReserveForTesting(int descriptor) {
+    if (g_kqueueReserveHookState == nullptr || g_kqueueReserveHookState->fired) {
+        return;
+    }
+    g_kqueueReserveHookState->fired = true;
+    g_kqueueReserveHookState->reservedFd = descriptor;
+    if (g_kqueueReserveHookState->throwWithoutDup2) {
+        throw std::runtime_error("simulated kqueue creation failure");
+    }
+    Require(_dup2_nid_disambig1_nid_postfix(g_kqueueReserveHookState->pipeWriteFd, descriptor) == descriptor,
+            "_dup2 onto reserved kqueue descriptor failed");
+    if (g_kqueueReserveHookState->throwAfterDup2) {
+        throw std::runtime_error("simulated kqueue rollback after dup2");
+    }
+}
+
+struct KqueueReserveHookScope {
+    explicit KqueueReserveHookScope(KqueueReserveHookState& state) {
+        g_kqueueReserveHookState = &state;
+        SetKqueueReserveHookForTesting(&OnKqueueReserveForTesting);
+    }
+    ~KqueueReserveHookScope() {
+        SetKqueueReserveHookForTesting(nullptr);
+        g_kqueueReserveHookState = nullptr;
+    }
+    KqueueReserveHookScope(const KqueueReserveHookScope&) = delete;
+    KqueueReserveHookScope& operator=(const KqueueReserveHookScope&) = delete;
+};
+
+void TestKqueueExDup2DuringCreation() {
+    {
+        int pipeFds[2]{-1, -1};
+        Require(pipe_nid_postfix(pipeFds) == 0, "pipe creation for dup2 publish test failed");
+        KqueueReserveHookState state{};
+        state.pipeWriteFd = pipeFds[1];
+        int kq = -1;
+        {
+            KqueueReserveHookScope hookScope(state);
+            kq = __sys_kqueueex_nid_disambig1_nid_postfix("dup2_race_kq", 0);
+        }
+        Require(state.fired && state.reservedFd >= 0, "kqueue reserve hook did not fire");
+        Require(kq >= 0 && kq != state.reservedFd, "__sys_kqueueex published onto the dup2-replaced descriptor");
+        Require(!IsKqueueDescriptor_nid_no_patch(state.reservedFd), "dup2-replaced descriptor was registered as a kqueue");
+        KernelTimespec pollTimeout{0, 0};
+        RequireFailure(kevent_nid_postfix(state.reservedFd, nullptr, 0, nullptr, 0, &pollTimeout), GuestEbadf,
+                       "kevent succeeded on dup2-replaced descriptor");
+
+        const char payload[] = "dup2_publish_ok";
+        const auto length = static_cast<std::int64_t>(sizeof(payload));
+        Require(write_nid_postfix(state.reservedFd, payload, length) == length,
+                "write through dup2 replacement descriptor failed after kqueue creation");
+        char received[32]{};
+        Require(read_nid_postfix(pipeFds[0], received, sizeof(received)) == length && std::memcmp(received, payload, sizeof(payload)) == 0,
+                "dup2 replacement descriptor payload mismatch after kqueue creation");
+
+        KernelEvent change{};
+        change.ident = 0x77;
+        change.filter = GuestEvfiltUser;
+        change.flags = static_cast<std::uint16_t>(GuestEvAdd | GuestEvClear);
+        Require(kevent_nid_postfix(kq, &change, 1, nullptr, 0, nullptr) == 0, "kevent EV_ADD on retried kqueue failed");
+        KernelEvent trigger{};
+        trigger.ident = 0x77;
+        trigger.filter = GuestEvfiltUser;
+        trigger.fflags = GuestNoteTrigger;
+        KernelEvent out{};
+        Require(kevent_nid_postfix(kq, &trigger, 1, &out, 1, &pollTimeout) == 1 && out.ident == 0x77,
+                "kevent trigger/wait on retried kqueue failed");
+
+        Require(close_nid_postfix(kq) == 0, "close on retried kqueue failed");
+        Require(close_nid_postfix(state.reservedFd) == 0, "close on dup2 replacement descriptor failed");
+        Require(close_nid_postfix(pipeFds[0]) == 0 && close_nid_postfix(pipeFds[1]) == 0, "closing dup2 publish test pipe failed");
+    }
+
+    {
+        int pipeFds[2]{-1, -1};
+        Require(pipe_nid_postfix(pipeFds) == 0, "pipe creation for dup2 rollback test failed");
+        KqueueReserveHookState state{};
+        state.pipeWriteFd = pipeFds[1];
+        state.throwAfterDup2 = true;
+        bool threw = false;
+        {
+            KqueueReserveHookScope hookScope(state);
+            try {
+                __sys_kqueueex_nid_disambig1_nid_postfix("dup2_rollback_kq", 0);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+        }
+        Require(threw && state.fired && state.reservedFd >= 0, "kqueue rollback test did not unwind after dup2");
+        Require(!IsKqueueDescriptor_nid_no_patch(state.reservedFd), "rolled-back dup2 descriptor was registered as a kqueue");
+
+        const char payload[] = "dup2_rollback_ok";
+        const auto length = static_cast<std::int64_t>(sizeof(payload));
+        Require(write_nid_postfix(state.reservedFd, payload, length) == length,
+                "rollback closed the dup2 replacement descriptor");
+        char received[32]{};
+        Require(read_nid_postfix(pipeFds[0], received, sizeof(received)) == length && std::memcmp(received, payload, sizeof(payload)) == 0,
+                "dup2 replacement descriptor payload mismatch after rollback");
+
+        Require(close_nid_postfix(state.reservedFd) == 0, "close on rollback dup2 replacement descriptor failed");
+        Require(close_nid_postfix(pipeFds[0]) == 0 && close_nid_postfix(pipeFds[1]) == 0, "closing dup2 rollback test pipe failed");
+    }
+
+    {
+        KqueueReserveHookState state{};
+        state.throwWithoutDup2 = true;
+        bool threw = false;
+        {
+            KqueueReserveHookScope hookScope(state);
+            try {
+                __sys_kqueueex_nid_disambig1_nid_postfix("plain_rollback_kq", 0);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+        }
+        Require(threw && state.fired && state.reservedFd >= 0, "plain rollback test did not unwind");
+        Require(!IsKqueueDescriptor_nid_no_patch(state.reservedFd), "plain rolled-back descriptor was registered as a kqueue");
+        RequireFailure(close_nid_postfix(state.reservedFd), GuestEbadf,
+                       "rollback did not release its own unmodified reserved descriptor");
+    }
+}
+
 void TestDlAndDynlibQueries() {
     std::vector<KernelModule> refHandles(256);
     std::size_t refActual = 0;
@@ -416,6 +549,7 @@ int main() {
     TestWait4();
     TestRdup();
     TestKqueueEx();
+    TestKqueueExDup2DuringCreation();
     TestDlAndDynlibQueries();
     return 0;
 }

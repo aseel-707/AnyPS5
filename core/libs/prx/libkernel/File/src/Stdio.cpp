@@ -1352,9 +1352,19 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     auto positioned = File::LockPositionedTransfer(to);
     auto* const standard = HostStandardHandle_nid_no_patch(to);
     int duplicated = File::ReplaceSharedMemoryDescriptor_nid_no_patch(from, to);
-    if (duplicated == -2) duplicated = WithoutParameterHandler([from, to] { return ::_dup2(from, to); });
+    int dupErrno = 0;
+    if (duplicated == -2) {
+        auto reservationLock = LockKqueueDescriptorMutation();
+        duplicated = WithoutParameterHandler([from, to] { return ::_dup2(from, to); });
+        dupErrno = errno;
+        if (duplicated == 0) {
+            InvalidateKqueueReservationLocked(to);
+        }
+    } else if (duplicated != 0) {
+        dupErrno = errno;
+    }
     KeepStandardHandle_nid_no_patch(to, standard);
-    if (duplicated != 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
+    if (duplicated != 0) return PosixFailure(SceErrorFromErrno(dupErrno) & 0xffff);
     GuestSockets::Forget(to);
     File::ForgetDirectoryDescriptor(to);
     File::DuplicateDirectoryDescriptor(from, to);
@@ -1375,8 +1385,17 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     }
     if (to == 1) PreserveHostStandardOutput();
     if (to == 2) PreserveHostStandardError();
-    const int result = ::dup2(from, to);
-    if (result < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
+    int result = -1;
+    int dupErrno = 0;
+    {
+        auto reservationLock = LockKqueueDescriptorMutation();
+        result = ::dup2(from, to);
+        dupErrno = errno;
+        if (result >= 0) {
+            InvalidateKqueueReservationLocked(to);
+        }
+    }
+    if (result < 0) return PosixFailure(SceErrorFromErrno(dupErrno) & 0xffff);
     File::ForgetDirectoryDescriptor(to);
     File::DuplicateDirectoryDescriptor(from, to);
     EqueueDescriptorClosed(to);

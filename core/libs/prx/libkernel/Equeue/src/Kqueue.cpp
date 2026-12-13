@@ -14,6 +14,7 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <cerrno>
 #include <climits>
@@ -74,9 +75,15 @@ constexpr std::uint32_t NOTE_TIMER_PRECMASK = NOTE_SECONDS | NOTE_MSECONDS | NOT
 constexpr std::uint16_t KNOTE_CLEARED_FLAGS = EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_FORCEONESHOT;
 constexpr std::uint64_t ZERO_TIMER_CHANGE_INTERVAL_NS = 100'000;
 
+struct KqueueReservation {
+    int descriptor = -1;
+    bool active = true;
+};
+
 struct KqueueRegistry {
     std::mutex mutex;
     std::unordered_map<int, KernelEqueueRef> queues;
+    std::unordered_map<int, std::shared_ptr<KqueueReservation>> reservations;
 };
 
 KqueueRegistry& Kqueues() {
@@ -117,21 +124,123 @@ void ReleaseDescriptor(int descriptor) {
 #endif
 }
 
-struct ReservedDescriptorGuard {
-    int descriptor;
+void InvalidateReservationLocked(int descriptor) {
+    const auto found = Kqueues().reservations.find(descriptor);
+    if (found != Kqueues().reservations.end()) {
+        found->second->active = false;
+        Kqueues().reservations.erase(found);
+    }
+}
 
-    explicit ReservedDescriptorGuard(int fd) noexcept : descriptor(fd) {}
-    ~ReservedDescriptorGuard() {
-        if (descriptor >= 0) {
-            ReleaseDescriptor(descriptor);
+std::shared_ptr<KqueueReservation> ReserveTrackedDescriptor(int& reserveErrno) {
+    auto reservation = std::make_shared<KqueueReservation>();
+    std::lock_guard lock(Kqueues().mutex);
+    const int savedErrno = errno;
+    const int descriptor = ReserveDescriptor();
+    reserveErrno = errno;
+    errno = savedErrno;
+    if (descriptor < 0) {
+        return nullptr;
+    }
+    reservation->descriptor = descriptor;
+    try {
+        auto [it, inserted] = Kqueues().reservations.emplace(descriptor, reservation);
+        if (!inserted) {
+            it->second->active = false;
+            it->second = reservation;
         }
+    } catch (...) {
+        const int releaseSavedErrno = errno;
+        ReleaseDescriptor(descriptor);
+        errno = releaseSavedErrno;
+        throw;
+    }
+    return reservation;
+}
+
+struct ReservedDescriptorGuard {
+    std::shared_ptr<KqueueReservation> reservation;
+
+    explicit ReservedDescriptorGuard(std::shared_ptr<KqueueReservation> reserved) noexcept
+        : reservation(std::move(reserved)) {}
+
+    ~ReservedDescriptorGuard() {
+        Release();
     }
 
     ReservedDescriptorGuard(const ReservedDescriptorGuard&) = delete;
     ReservedDescriptorGuard& operator=(const ReservedDescriptorGuard&) = delete;
 
-    void Disarm() noexcept { descriptor = -1; }
+    void Release() noexcept {
+        if (!reservation) {
+            return;
+        }
+        auto owned = std::move(reservation);
+        std::lock_guard lock(Kqueues().mutex);
+        if (!owned->active) {
+            return;
+        }
+        const auto found = Kqueues().reservations.find(owned->descriptor);
+        if (found == Kqueues().reservations.end() || found->second != owned) {
+            owned->active = false;
+            return;
+        }
+        owned->active = false;
+        const int descriptor = owned->descriptor;
+        Kqueues().reservations.erase(found);
+        const int savedErrno = errno;
+        ReleaseDescriptor(descriptor);
+        errno = savedErrno;
+    }
+
+    bool Publish(KernelEqueueRef queue) {
+        if (!reservation) {
+            return false;
+        }
+        std::lock_guard lock(Kqueues().mutex);
+        if (!reservation->active) {
+            return false;
+        }
+        const auto found = Kqueues().reservations.find(reservation->descriptor);
+        if (found == Kqueues().reservations.end() || found->second != reservation) {
+            reservation->active = false;
+            return false;
+        }
+        Kqueues().queues[reservation->descriptor] = std::move(queue);
+        reservation->active = false;
+        Kqueues().reservations.erase(found);
+        reservation.reset();
+        return true;
+    }
 };
+
+#ifdef APS5_KQUEUE_TESTING
+std::atomic<KqueueReserveHookForTesting> g_kqueueReserveHookForTesting{nullptr};
+#endif
+
+int CreateKqueueWithName(std::string queueName, const char* caller) {
+    for (;;) {
+        int reserveErrno = 0;
+        auto reservation = ReserveTrackedDescriptor(reserveErrno);
+        if (!reservation) {
+            if (reserveErrno == EMFILE) return PosixFailure(GUEST_EMFILE);
+            if (reserveErrno == ENFILE) return PosixFailure(GUEST_ENFILE);
+            throw std::runtime_error(std::string(caller) + ": reserving a descriptor failed, errno=" + std::to_string(reserveErrno));
+        }
+        const int descriptor = reservation->descriptor;
+        ReservedDescriptorGuard descriptorGuard(std::move(reservation));
+#ifdef APS5_KQUEUE_TESTING
+        if (const auto hook = g_kqueueReserveHookForTesting.load(std::memory_order_acquire)) {
+            hook(descriptor);
+        }
+#endif
+        auto queue = std::make_shared<KernelEqueuePrivate>(static_cast<KernelEqueue>(descriptor), true);
+        queue->SetName(queueName);
+        if (descriptorGuard.Publish(std::move(queue))) {
+            return descriptor;
+        }
+    }
+}
 
 std::optional<std::uint64_t> TimerPeriodNanos(std::int64_t data, std::uint32_t fflags) {
     std::uint64_t unit = 0;
@@ -725,6 +834,20 @@ KernelEqueueRef FindKqueueDescriptor(int descriptor) {
     return FindKqueue(descriptor);
 }
 
+std::unique_lock<std::mutex> LockKqueueDescriptorMutation() {
+    return std::unique_lock<std::mutex>(Kqueues().mutex);
+}
+
+void InvalidateKqueueReservationLocked(int descriptor) {
+    InvalidateReservationLocked(descriptor);
+}
+
+#ifdef APS5_KQUEUE_TESTING
+extern "C" void SetKqueueReserveHookForTesting(KqueueReserveHookForTesting hook) {
+    g_kqueueReserveHookForTesting.store(hook, std::memory_order_release);
+}
+#endif
+
 std::optional<bool> KqueueReadable(int descriptor) {
     const auto queue = FindKqueue(descriptor);
     if (!queue) return std::nullopt;
@@ -736,6 +859,7 @@ void KqueueDescriptorClosed(int descriptor) {
     std::vector<KernelEqueueRef> queues;
     {
         std::lock_guard lock(Kqueues().mutex);
+        InvalidateReservationLocked(descriptor);
         const auto found = Kqueues().queues.find(descriptor);
         if (found != Kqueues().queues.end()) {
             closed = std::move(found->second);
@@ -852,36 +976,11 @@ int KernelKqueueEx_nid_no_patch(const char* name, int flags) {
             return PosixFailure(error);
         }
     }
-    const int savedErrno = errno;
-    const int descriptor = ReserveDescriptor();
-    const int reserveErrno = errno;
-    errno = savedErrno;
-    if (descriptor < 0) {
-        if (reserveErrno == EMFILE) return PosixFailure(GUEST_EMFILE);
-        if (reserveErrno == ENFILE) return PosixFailure(GUEST_ENFILE);
-        throw std::runtime_error(std::string(__func__) + ": reserving a descriptor failed, errno=" + std::to_string(reserveErrno));
-    }
-    ReservedDescriptorGuard descriptorGuard(descriptor);
-    auto queue = std::make_shared<KernelEqueuePrivate>(static_cast<KernelEqueue>(descriptor), true);
-    queue->SetName(std::move(queueName));
-    std::lock_guard lock(Kqueues().mutex);
-    Kqueues().queues[descriptor] = std::move(queue);
-    descriptorGuard.Disarm();
-    return descriptor;
+    return CreateKqueueWithName(std::move(queueName), __func__);
 }
 
 int APS5_VABI kqueue_nid_postfix() {
-    const int descriptor = ReserveDescriptor();
-    if (descriptor < 0) {
-        if (errno == EMFILE) return PosixFailure(GUEST_EMFILE);
-        if (errno == ENFILE) return PosixFailure(GUEST_ENFILE);
-        throw std::runtime_error(std::string(__func__) + ": reserving a descriptor failed, errno=" + std::to_string(errno));
-    }
-    auto queue = std::make_shared<KernelEqueuePrivate>(static_cast<KernelEqueue>(descriptor), true);
-    queue->SetName("kqueue");
-    std::lock_guard lock(Kqueues().mutex);
-    Kqueues().queues[descriptor] = std::move(queue);
-    return descriptor;
+    return CreateKqueueWithName("kqueue", __func__);
 }
 
 int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, int nchanges, KernelEvent* eventlist, int nevents, const KernelTimespec* timeout) {
