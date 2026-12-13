@@ -571,15 +571,36 @@ void BorrowedMemoryRecord() {
     Require(FT_Done_FreeType_nid_postfix(second) == 0);
     Require(FreeTypeBorrowMemoryRecord_nid_no_patch(memory) == MemoryRecordBorrow::NotOwned);
     Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(memory); }));
+    Require(RefusesAsFault("FT_New_Library", [&] { FT_New_Library_nid_postfix(memory, &third); }) && !third);
 
-    GuestMemoryRec* normalMemory = FT_New_Memory_nid_postfix();
-    Require(normalMemory != nullptr);
-    GuestLibrary* normalLib = nullptr;
-    Require(FT_New_Library_nid_postfix(normalMemory, &normalLib) == 0 && normalLib != nullptr);
-    FT_Add_Default_Modules_nid_postfix(normalLib);
-    Require(FT_Done_FreeType_nid_postfix(normalLib) == 0);
-    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(normalMemory) == MemoryRecordBorrow::NotOwned);
-    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(normalMemory); }));
+    GuestMemoryRec* sharedMemory = FT_New_Memory_nid_postfix();
+    Require(sharedMemory != nullptr);
+    GuestLibrary* sharedFirst = nullptr;
+    GuestLibrary* sharedSecond = nullptr;
+    Require(FT_New_Library_nid_postfix(sharedMemory, &sharedFirst) == 0 && sharedFirst != nullptr);
+    Require(FT_New_Library_nid_postfix(sharedMemory, &sharedSecond) == 0 && sharedSecond != nullptr);
+    FT_Add_Default_Modules_nid_postfix(sharedFirst);
+    FT_Add_Default_Modules_nid_postfix(sharedSecond);
+    GuestFaceRec* sharedFirstFace = nullptr;
+    GuestFaceRec* sharedSecondFace = nullptr;
+    Require(FT_New_Memory_Face_nid_postfix(sharedFirst, font.data(), static_cast<std::int64_t>(font.size()), 0, &sharedFirstFace) == 0 && sharedFirstFace);
+    Require(FT_New_Memory_Face_nid_postfix(sharedSecond, font.data(), static_cast<std::int64_t>(font.size()), 0, &sharedSecondFace) == 0 && sharedSecondFace);
+    Require(FT_Load_Glyph_nid_postfix(sharedFirstFace, 1, FT_LOAD_NO_SCALE) == 0);
+    Require(FT_Load_Glyph_nid_postfix(sharedSecondFace, 1, FT_LOAD_NO_SCALE) == 0);
+    Require(FT_Done_Face_nid_postfix(sharedFirstFace) == 0);
+    Require(FT_Done_FreeType_nid_postfix(sharedFirst) == 0);
+
+    Require(FT_Load_Glyph_nid_postfix(sharedSecondFace, 1, FT_LOAD_NO_SCALE) == 0);
+    GuestLibrary* sharedThird = nullptr;
+    Require(FT_New_Library_nid_postfix(sharedMemory, &sharedThird) == 0 && sharedThird != nullptr);
+    Require(FT_Done_FreeType_nid_postfix(sharedThird) == 0);
+    Require(FT_Done_Face_nid_postfix(sharedSecondFace) == 0);
+    Require(FT_Done_FreeType_nid_postfix(sharedSecond) == 0);
+    FT_Done_Memory_nid_postfix(sharedMemory);
+    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(sharedMemory) == MemoryRecordBorrow::NotOwned);
+    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(sharedMemory); }));
+    GuestLibrary* reused = nullptr;
+    Require(RefusesAsFault("FT_New_Library", [&] { FT_New_Library_nid_postfix(sharedMemory, &reused); }) && !reused);
 
     GuestMemoryRec* failedBorrowMemory = FT_New_Memory_nid_postfix();
     Require(failedBorrowMemory != nullptr);
@@ -588,6 +609,7 @@ void BorrowedMemoryRecord() {
     FT_Done_Memory_nid_postfix(failedBorrowMemory);
     Require(FreeTypeBorrowMemoryRecord_nid_no_patch(failedBorrowMemory) == MemoryRecordBorrow::NotOwned);
     Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(failedBorrowMemory); }));
+    Require(RefusesAsFault("FT_New_Library", [&] { FT_New_Library_nid_postfix(failedBorrowMemory, &reused); }) && !reused);
 }
 
 struct ReentrantAllocator {

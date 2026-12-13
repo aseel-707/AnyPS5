@@ -8,8 +8,50 @@
 #include <new>
 #include <stdexcept>
 #include <unordered_map>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
+
+std::size_t MemoryRecordAllocationBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096u;
+#else
+    const long raw = sysconf(_SC_PAGESIZE);
+    const std::size_t page = raw > 0 ? static_cast<std::size_t>(raw) : 4096u;
+#endif
+    return page < sizeof(FreeType::GuestMemoryRec) ? sizeof(FreeType::GuestMemoryRec) : page;
+}
+
+FreeType::GuestMemoryRec* AllocateMemoryRecordPage() {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, MemoryRecordAllocationBytes(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    return static_cast<FreeType::GuestMemoryRec*>(page);
+#else
+    void* page = mmap(nullptr, MemoryRecordAllocationBytes(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return page == MAP_FAILED ? nullptr : static_cast<FreeType::GuestMemoryRec*>(page);
+#endif
+}
+
+void FreeMemoryRecordPage(FreeType::GuestMemoryRec* memory) {
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, MemoryRecordAllocationBytes());
+#endif
+}
 
 struct OwnedMemoryRecord {
     std::uint64_t borrowers = 0;
@@ -193,14 +235,14 @@ extern "C" void FreeTypeSyncFace_nid_no_patch(FreeType::GuestFaceRec* face) {
 }
 
 extern "C" FreeType::GuestMemoryRec* FreeTypeNewMemoryRecord_nid_no_patch() {
-    const auto memory = static_cast<FreeType::GuestMemoryRec*>(std::malloc(sizeof(FreeType::GuestMemoryRec)));
+    const auto memory = AllocateMemoryRecordPage();
     if (!memory) return nullptr;
     *memory = {nullptr, HostMemoryAlloc, HostMemoryFree, HostMemoryRealloc};
     try {
         std::lock_guard lock(memoryRecordMutex);
         memoryRecords.try_emplace(memory);
     } catch (const std::bad_alloc&) {
-        std::free(memory);
+        FreeMemoryRecordPage(memory);
         return nullptr;
     }
     return memory;
@@ -224,7 +266,7 @@ extern "C" void FreeTypeDoneMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* 
         }
     }
     if (fault) GuestFault_nid_no_patch(func);
-    if (shouldFree) std::free(memory);
+    if (shouldFree) FreeMemoryRecordPage(memory);
 }
 
 extern "C" FreeType::MemoryRecordBorrow FreeTypeBorrowMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* memory) {
@@ -251,23 +293,5 @@ extern "C" void FreeTypeReleaseMemoryRecord_nid_no_patch(FreeType::GuestMemoryRe
             }
         }
     }
-    if (shouldFree) std::free(memory);
-}
-
-extern "C" void FreeTypeFinalizeBorrowedMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* memory) {
-    if (!memory) return;
-    bool shouldFree = false;
-    {
-        std::lock_guard lock(memoryRecordMutex);
-        const auto entry = memoryRecords.find(memory);
-        if (entry != memoryRecords.end()) {
-            entry->second.released = true;
-            if (entry->second.borrowers > 0) --entry->second.borrowers;
-            if (entry->second.borrowers == 0) {
-                memoryRecords.erase(entry);
-                shouldFree = true;
-            }
-        }
-    }
-    if (shouldFree) std::free(memory);
+    if (shouldFree) FreeMemoryRecordPage(memory);
 }

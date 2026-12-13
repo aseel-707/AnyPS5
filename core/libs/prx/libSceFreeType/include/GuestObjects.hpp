@@ -36,7 +36,6 @@ enum class MemoryRecordBorrow : std::uint8_t {
 
 extern "C" MemoryRecordBorrow FreeTypeBorrowMemoryRecord_nid_no_patch(GuestMemoryRec* memory);
 extern "C" void FreeTypeReleaseMemoryRecord_nid_no_patch(GuestMemoryRec* memory);
-extern "C" void FreeTypeFinalizeBorrowedMemoryRecord_nid_no_patch(GuestMemoryRec* memory);
 
 struct GuestLibrary {
     FT_Library host = nullptr;
