@@ -11,8 +11,9 @@ int APS5_VABI sceNpUniversalDataSystemCreateHandle(int* handle) {
         APS5_INVALID_ARG_EX;
     }
     const int value = NP_UNIVERSAL_DATA_SYSTEM_HANDLE_DEFAULT;
-    const bool copied = GuestCopyOut_nid_no_patch(handle, &value, sizeof(value));
-    if (!copied) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+    if (!Uds::GuestCopyOutPreservingErrno(handle, &value, sizeof(value))) {
+        return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+    }
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
