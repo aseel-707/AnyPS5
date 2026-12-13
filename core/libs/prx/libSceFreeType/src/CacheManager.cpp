@@ -137,6 +137,25 @@ extern "C" bool FreeTypePinLibrary_nid_no_patch(FreeType::GuestLibrary* library,
     return true;
 }
 
+extern "C" int FreeTypeReferenceRegisteredLibrary_nid_no_patch(FreeType::GuestLibrary* library, bool* outHandled) {
+    if (outHandled) *outHandled = false;
+    if (!library) return FT_Err_Invalid_Library_Handle;
+    std::lock_guard lock(cacheMutex);
+    const auto entry = cacheManagers.find(library);
+    if (entry != cacheManagers.end()) {
+        if (outHandled) *outHandled = true;
+        if (entry->second.closing || !library->host) return FT_Err_Invalid_Library_Handle;
+        const FT_Error error = FT_Reference_Library(library->host);
+        if (error == FT_Err_Ok) ++library->references;
+        return error;
+    }
+    if (FreeType::FreeTypeIsLibraryObjectPoolAddress_nid_no_patch(library)) {
+        if (outHandled) *outHandled = true;
+        return FT_Err_Invalid_Library_Handle;
+    }
+    return FT_Err_Invalid_Library_Handle;
+}
+
 extern "C" int FreeTypeReleaseLibrary_nid_no_patch(FreeType::GuestLibrary* library, bool allowCustomMemory) {
     if (!library) return FT_Done_FreeType(nullptr);
     FT_Library host = nullptr;

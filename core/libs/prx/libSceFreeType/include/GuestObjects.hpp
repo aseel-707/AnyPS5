@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -39,6 +40,9 @@ enum class MemoryRecordBorrow : std::uint8_t {
 
 extern "C" MemoryRecordBorrow FreeTypeBorrowMemoryRecord_nid_no_patch(GuestMemoryRec* memory);
 extern "C" void FreeTypeReleaseMemoryRecord_nid_no_patch(GuestMemoryRec* memory);
+extern "C" void* FreeTypeAllocLibraryObject_nid_no_patch(std::size_t size);
+extern "C" void FreeTypeFreeLibraryObject_nid_no_patch(void* library, std::size_t size) noexcept;
+extern "C" bool FreeTypeIsLibraryObjectPoolAddress_nid_no_patch(const void* library);
 
 struct GuestLibrary {
     FT_Library host = nullptr;
@@ -52,6 +56,19 @@ struct GuestLibrary {
 
     ~GuestLibrary() {
         if (borrowedMemory) FreeTypeReleaseMemoryRecord_nid_no_patch(borrowedMemory);
+    }
+
+    static void* operator new(std::size_t size) {
+        if (void* object = FreeTypeAllocLibraryObject_nid_no_patch(size)) return object;
+        throw std::bad_alloc();
+    }
+
+    static void operator delete(void* library) noexcept {
+        FreeTypeFreeLibraryObject_nid_no_patch(library, sizeof(GuestLibrary));
+    }
+
+    static void operator delete(void* library, std::size_t size) noexcept {
+        FreeTypeFreeLibraryObject_nid_no_patch(library, size);
     }
 };
 
@@ -138,6 +155,7 @@ extern "C" bool FreeTypeWithRegisteredLibrary_nid_no_patch(const FreeType::Guest
                                                            void* context);
 extern "C" bool FreeTypeIsRegisteredLibraryWithHost_nid_no_patch(const FreeType::GuestLibrary* library, FT_Library host);
 extern "C" bool FreeTypePinLibrary_nid_no_patch(FreeType::GuestLibrary* library, FT_Library* outHostLibrary);
+extern "C" int FreeTypeReferenceRegisteredLibrary_nid_no_patch(FreeType::GuestLibrary* library, bool* outHandled);
 extern "C" int FreeTypeReleaseLibrary_nid_no_patch(FreeType::GuestLibrary* library, bool allowCustomMemory);
 extern "C" void FreeTypeUnpinLibrary_nid_no_patch(FreeType::GuestLibrary* library);
 extern "C" bool FreeTypePinFace_nid_no_patch(FreeType::GuestFaceRec* face, FreeType::GuestFace** outFace,

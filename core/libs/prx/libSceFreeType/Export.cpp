@@ -226,7 +226,9 @@ int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibra
 }
 
 int APS5_VABI FreeTypeReferenceLibrary_nid_no_patch(GuestLibrary* library) {
-    if (FreeTypePinLibrary_nid_no_patch(library, nullptr)) return 0;
+    bool handled = false;
+    const int registeredError = FreeTypeReferenceRegisteredLibrary_nid_no_patch(library, &handled);
+    if (handled) return registeredError;
     const FT_Error error = FT_Reference_Library(library ? library->host : nullptr);
     if (error == 0) ++library->references;
     return error;
