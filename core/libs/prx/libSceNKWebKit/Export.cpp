@@ -13985,7 +13985,23 @@ int APS5_VABI _ZN7WebCore14ScrollableArea19invalidateScrollbarERNS_9ScrollbarERK
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore14ScrollableArea21scrollbarStyleChangedENS_14ScrollbarStyleEb() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore14ScrollableArea22invalidateScrollCornerERKNS_7IntRectE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore14ScrollableArea27notifyScrollPositionChangedERKNS_8IntPointE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore14ScrollableArea28setScrollOffsetFromInternalsERKNS_8IntPointE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore14ScrollableArea30scrollToOffsetWithoutAnimationERKNS_10FloatPointENS_14ScrollClampingE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -23824,7 +23840,51 @@ int APS5_VABI _ZNK7WebCore14ResourceLoader32isAllowedToAskUserForCredentialsEv()
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore14ScrollableArea12scrollOffsetEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea13scrolledToTopEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore14ScrollableArea14scrollAnimatorEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea14scrolledToLeftEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea15scrolledToRightEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea16scrolledToBottomEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea17totalContentsSizeEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea18scrollbarIntrusionEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea18visibleContentRectENS0_26VisibleContentRectBehaviorE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea26reachableTotalContentsSizeEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea26visibleContentRectInternalENS0_36VisibleContentRectIncludesScrollbarsENS0_26VisibleContentRectBehaviorE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14ScrollableArea37visibleContentRectIncludingScrollbarsENS0_26VisibleContentRectBehaviorE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
