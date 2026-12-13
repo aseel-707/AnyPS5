@@ -676,23 +676,6 @@ UConverter* APS5_VABI ucnv_openU_nid_postfix(const char16_t* name, std::int32_t*
     return result;
 }
 
-UConverter* APS5_VABI ucnv_openCCSID_nid_postfix(std::int32_t codepage, std::int32_t platform, std::int32_t* err) {
-    const RestoreErrno restore;
-    if (!err) return nullptr;
-    const std::int32_t incoming = ReadStatus(err, __func__);
-    if (U_FAILURE(static_cast<UErrorCode>(incoming))) return nullptr;
-    auto status = static_cast<UErrorCode>(incoming);
-    UConverter* result = ucnv_openCCSID(codepage, static_cast<UConverterPlatform>(platform), &status);
-    if (static_cast<std::int32_t>(status) != incoming) {
-        const auto finalStatus = static_cast<std::int32_t>(status);
-        if (!GuestCopyOut_nid_no_patch(err, &finalStatus, sizeof(finalStatus))) {
-            HostClose(result);
-            GuestFault_nid_no_patch(__func__);
-        }
-    }
-    return result;
-}
-
 UConverter* APS5_VABI ucnv_safeClone_nid_postfix(const UConverter* cnv, void* stackBuffer, std::int32_t* pBufferSize,
                                                  std::int32_t* status) {
     const RestoreErrno restore;
