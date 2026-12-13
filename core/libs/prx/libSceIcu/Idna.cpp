@@ -76,13 +76,14 @@ std::u16string ReadGuestU16(const char16_t* source, std::int32_t length, const c
         }
         return text;
     }
-    while (text.size() < MaxGuestU16Units) {
+    while (text.size() <= MaxGuestU16Units) {
         char16_t ch = 0;
         {
             const ErrnoGuard guard;
             if (!GuestCopyIn_nid_no_patch(&ch, source + text.size(), sizeof(ch))) GuestFault_nid_no_patch(caller);
         }
         if (ch == 0) return text;
+        if (text.size() == MaxGuestU16Units) break;
         text.push_back(ch);
     }
     GuestFault_nid_no_patch(caller);

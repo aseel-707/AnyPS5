@@ -17,7 +17,6 @@ namespace {
 
 constexpr std::size_t MaxGuestStringBytes = 0x10000;
 constexpr std::int32_t InitialResultCapacity = 4096;
-constexpr std::size_t MaxDisplayContexts = 0x10000;
 
 struct ErrnoGuard {
     int saved = errno;
@@ -100,9 +99,10 @@ std::int32_t RunDisplayName(const ULocaleDisplayNames* names, bool hasCodes, cha
         outLen = fn(hostBuf.data(), hostCap, &local);
     }
     if (result && maxResultSize > 0 && (local <= 0 || local == U_BUFFER_OVERFLOW_ERROR) && outLen >= 0) {
+        const std::int32_t copyLimit = std::min<std::int32_t>(maxResultSize, hostCap);
         const std::int32_t toCopy = (local == U_BUFFER_OVERFLOW_ERROR || local == U_STRING_NOT_TERMINATED_WARNING || outLen >= maxResultSize)
-                                        ? maxResultSize
-                                        : outLen + 1;
+                                        ? copyLimit
+                                        : std::min<std::int32_t>(outLen + 1, copyLimit);
         if (toCopy > 0) {
             const ErrnoGuard guard;
             if (!GuestCopyOut_nid_no_patch(result, hostBuf.data(), static_cast<std::size_t>(toCopy) * sizeof(char16_t))) {
@@ -126,11 +126,17 @@ void APS5_VABI uldn_close_nid_postfix(ULocaleDisplayNames* names) {
 
 std::int32_t APS5_VABI uldn_keyValueDisplayName_nid_postfix(const ULocaleDisplayNames* names, const char* key, const char* value,
                                                             char16_t* result, std::int32_t maxResultSize, std::int32_t* status) {
+    bool loaded = false;
+    std::string hostKey;
+    std::string hostValue;
     return RunDisplayName(
         names, key != nullptr && value != nullptr, result, maxResultSize, status,
         [&](char16_t* buf, std::int32_t cap, UErrorCode* err) {
-            const std::string hostKey = ReadGuestString(key, __func__);
-            const std::string hostValue = ReadGuestString(value, __func__);
+            if (!loaded) {
+                hostKey = ReadGuestString(key, __func__);
+                hostValue = ReadGuestString(value, __func__);
+                loaded = true;
+            }
             return uldn_keyValueDisplayName(names, hostKey.c_str(), hostValue.c_str(), buf, cap, err);
         },
         __func__);
@@ -138,10 +144,15 @@ std::int32_t APS5_VABI uldn_keyValueDisplayName_nid_postfix(const ULocaleDisplay
 
 std::int32_t APS5_VABI uldn_localeDisplayName_nid_postfix(const ULocaleDisplayNames* names, const char* locale,
                                                           char16_t* result, std::int32_t maxResultSize, std::int32_t* status) {
+    bool loaded = false;
+    std::string hostLocale;
     return RunDisplayName(
         names, locale != nullptr, result, maxResultSize, status,
         [&](char16_t* buf, std::int32_t cap, UErrorCode* err) {
-            const std::string hostLocale = ReadGuestString(locale, __func__);
+            if (!loaded) {
+                hostLocale = ReadGuestString(locale, __func__);
+                loaded = true;
+            }
             return uldn_localeDisplayName(names, hostLocale.c_str(), buf, cap, err);
         },
         __func__);
@@ -166,7 +177,6 @@ ULocaleDisplayNames* APS5_VABI uldn_openForContext_nid_postfix(const char* local
             const ErrnoGuard guard;
             if (!GuestReadable_nid_no_patch(contexts, contextBytes)) GuestFault_nid_no_patch(__func__);
         }
-        if (count > MaxDisplayContexts) GuestFault_nid_no_patch(__func__);
         std::vector<std::int32_t> rawContexts(count);
         {
             const ErrnoGuard guard;
@@ -192,10 +202,15 @@ ULocaleDisplayNames* APS5_VABI uldn_openForContext_nid_postfix(const char* local
 
 std::int32_t APS5_VABI uldn_regionDisplayName_nid_postfix(const ULocaleDisplayNames* names, const char* region,
                                                           char16_t* result, std::int32_t maxResultSize, std::int32_t* status) {
+    bool loaded = false;
+    std::string hostRegion;
     return RunDisplayName(
         names, region != nullptr, result, maxResultSize, status,
         [&](char16_t* buf, std::int32_t cap, UErrorCode* err) {
-            const std::string hostRegion = ReadGuestString(region, __func__);
+            if (!loaded) {
+                hostRegion = ReadGuestString(region, __func__);
+                loaded = true;
+            }
             return uldn_regionDisplayName(names, hostRegion.c_str(), buf, cap, err);
         },
         __func__);
@@ -203,10 +218,15 @@ std::int32_t APS5_VABI uldn_regionDisplayName_nid_postfix(const ULocaleDisplayNa
 
 std::int32_t APS5_VABI uldn_scriptDisplayName_nid_postfix(const ULocaleDisplayNames* names, const char* script,
                                                           char16_t* result, std::int32_t maxResultSize, std::int32_t* status) {
+    bool loaded = false;
+    std::string hostScript;
     return RunDisplayName(
         names, script != nullptr, result, maxResultSize, status,
         [&](char16_t* buf, std::int32_t cap, UErrorCode* err) {
-            const std::string hostScript = ReadGuestString(script, __func__);
+            if (!loaded) {
+                hostScript = ReadGuestString(script, __func__);
+                loaded = true;
+            }
             return uldn_scriptDisplayName(names, hostScript.c_str(), buf, cap, err);
         },
         __func__);

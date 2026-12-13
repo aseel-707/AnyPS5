@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -12,7 +13,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
 namespace {
 
@@ -181,6 +184,30 @@ void TestTrace() {
     const auto hugeIndentLen = utrace_format_nid_postfix(buf, static_cast<std::int32_t>(sizeof(buf)),
                                                          std::numeric_limits<std::int32_t>::max(), "x");
     Require(hugeIndentLen == std::numeric_limits<std::int32_t>::max());
+
+    std::vector<char> bigOut(1048578, '\x55');
+    const auto bigOutLen = utrace_format_nid_postfix(bigOut.data(), static_cast<std::int32_t>(bigOut.size()), 1048576, "X");
+    Require(bigOutLen == 1048578);
+    Require(bigOut[0] == ' ' && bigOut[1048575] == ' ' && bigOut[1048576] == 'X' && bigOut[1048577] == '\0');
+
+    std::vector<char> bigVec(65537, 'a');
+    const auto bigVecReq = utrace_format_nid_postfix(nullptr, 0, 0, "%vc", bigVec.data(), 65537);
+    Require(bigVecReq == 65548);
+    std::vector<char> bigVecOut(65548, '\x55');
+    const auto bigVecWritten = utrace_format_nid_postfix(bigVecOut.data(), static_cast<std::int32_t>(bigVecOut.size()), 0, "%vc", bigVec.data(), 65537);
+    Require(bigVecWritten == 65548);
+    Require(bigVecOut[65536] == 'a');
+    Require(std::string_view(bigVecOut.data() + 65537, 10) == "[00010001]");
+    Require(bigVecOut[65547] == '\0');
+
+    std::vector<char16_t> bigU16(65537, u'A');
+    const auto bigU16Req = utrace_format_nid_postfix(nullptr, 0, 0, "%S", bigU16.data(), 65537);
+    Require(bigU16Req == 327686);
+    std::vector<char> bigU16Out(327686, '\x55');
+    const auto bigU16Written = utrace_format_nid_postfix(bigU16Out.data(), static_cast<std::int32_t>(bigU16Out.size()), 0, "%S", bigU16.data(), 65537);
+    Require(bigU16Written == 327686);
+    Require(std::string_view(bigU16Out.data() + 65536 * 5, 5) == "0041 ");
+    Require(bigU16Out[327685] == '\0');
 }
 
 void TestNumberingSystem() {
@@ -306,6 +333,20 @@ void TestIdna() {
         uidna_openUTS46_nid_postfix(0, reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10}));
     }, 51);
 
+    std::vector<char16_t> maxU16(0x100000 + 1, u'a');
+    maxU16[0x100000] = u'\0';
+    status = 0;
+    info = GuestUidnaInfo{16, 0, 0, 0, 0, 0};
+    const auto maxNulLen = uidna_nameToASCII_nid_postfix(idna, maxU16.data(), -1, nullptr, 0, pInfo, &status);
+    Require(status == 15 && maxNulLen == 0x100000);
+
+    std::vector<char16_t> overU16(0x100000 + 2, u'a');
+    overU16[0x100000 + 1] = u'\0';
+    RequireGuestFault([&] {
+        std::int32_t localStatus = 0;
+        uidna_nameToASCII_nid_postfix(idna, overU16.data(), -1, nullptr, 0, pInfo, &localStatus);
+    }, 75);
+
     uidna_close_nid_postfix(idna);
     RequireGuestFault([&] { uidna_close_nid_postfix(idna); }, 52);
 }
@@ -354,6 +395,34 @@ void TestLocaleDisplayNames() {
         std::int32_t localStatus = 0;
         uldn_regionDisplayName_nid_postfix(ldn, "US", reinterpret_cast<char16_t*>(std::uintptr_t{0x10}), 16, &localStatus);
     }, 54);
+
+    std::vector<std::int32_t> manyContexts(65537, 0);
+    status = 0;
+    auto* manyLdn = uldn_openForContext_nid_postfix("en", manyContexts.data(), 65537, &status);
+    Require(manyLdn != nullptr && status == 0);
+    uldn_close_nid_postfix(manyLdn);
+
+    std::vector<char> mutValue(5001, 'a');
+    mutValue[5000] = '\0';
+    mutValue[4100] = '\0';
+    std::vector<char16_t> raceResult(10000, u'\x5A5A');
+    std::atomic<bool> stopRace{false};
+    std::thread mutator([&] {
+        bool toggle = false;
+        while (!stopRace.load(std::memory_order_relaxed)) {
+            mutValue[4100] = toggle ? '\0' : 'a';
+            toggle = !toggle;
+        }
+    });
+    for (int iter = 0; iter < 300; ++iter) {
+        status = 0;
+        raceResult[5001] = u'\x5A5A';
+        uldn_keyValueDisplayName_nid_postfix(ldn, "x", mutValue.data(), raceResult.data(),
+                                             static_cast<std::int32_t>(raceResult.size()), &status);
+        Require(raceResult[5001] == u'\x5A5A');
+    }
+    stopRace.store(true, std::memory_order_relaxed);
+    mutator.join();
 
     uldn_close_nid_postfix(ldn);
     RequireGuestFault([&] { uldn_close_nid_postfix(ldn); }, 55);

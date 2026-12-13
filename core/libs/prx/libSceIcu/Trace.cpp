@@ -15,6 +15,7 @@
 #include "unicode/utrace.h"
 #include "utracimp.h"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -47,8 +48,8 @@ struct SysVVaList {
 static_assert(sizeof(SysVVaList) == 24);
 
 constexpr std::size_t MaxFormatBytes = 0x10000;
-constexpr std::size_t MaxTraceOutputBytes = 0x100000;
-constexpr std::size_t MaxTraceElements = 0x10000;
+constexpr std::size_t TraceChunkBytes = 4096;
+constexpr std::size_t TraceReadChunkElements = 1024;
 constexpr std::size_t MaxOutIx = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) - 1;
 constexpr const char* ExitFmt = "Returns.";
 constexpr const char* ExitFmtValue = "Returns %d.";
@@ -134,83 +135,149 @@ std::string CopyInCString(const char* source, const char* caller) {
     return text;
 }
 
-void OutputChar(char c, std::string& outBuf, std::size_t& outIx, std::size_t capacity, std::int32_t indent) {
-    const std::size_t storeCap = std::min(capacity, MaxTraceOutputBytes);
+struct TraceSink {
+    char* guestOut = nullptr;
+    std::size_t capacity = 0;
+    std::size_t written = 0;
+    std::size_t outIx = 0;
+    std::string chunk;
+    bool hasLastChar = false;
+    char lastChar = '\0';
+    const char* caller = nullptr;
+
+    void Flush() {
+        if (chunk.empty()) return;
+        const ErrnoGuard guard;
+        if (!GuestCopyOut_nid_no_patch(guestOut + written, chunk.data(), chunk.size())) {
+            GuestFault_nid_no_patch(caller);
+        }
+        written += chunk.size();
+        chunk.clear();
+    }
+
+    void Push(char c) {
+        if (written + chunk.size() >= capacity) return;
+        chunk.push_back(c);
+        hasLastChar = true;
+        lastChar = c;
+        if (chunk.size() >= TraceChunkBytes) Flush();
+    }
+
+    void AppendSpaces(std::size_t count) {
+        while (count > 0 && written + chunk.size() < capacity) {
+            const std::size_t availDest = capacity - (written + chunk.size());
+            const std::size_t availChunk = TraceChunkBytes - chunk.size();
+            const std::size_t step = std::min({count, availDest, availChunk});
+            chunk.append(step, ' ');
+            hasLastChar = true;
+            lastChar = ' ';
+            count -= step;
+            if (chunk.size() >= TraceChunkBytes) Flush();
+        }
+    }
+
+    void Finish() {
+        if (written + chunk.size() < capacity) {
+            chunk.push_back('\0');
+        }
+        Flush();
+    }
+};
+
+void OutputChar(char c, TraceSink& sink, std::int32_t indent) {
     const std::size_t safeIndent = indent > 0 ? static_cast<std::size_t>(indent) : 0u;
-    if (outIx == 0 ||
-        (c != '\n' && c != 0 && outIx < capacity && !outBuf.empty() && outBuf.back() == '\n') ||
-        (c == '\n' && outIx >= capacity)) {
+    if (sink.outIx == 0 ||
+        (c != '\n' && c != 0 && sink.outIx < sink.capacity && sink.hasLastChar && sink.lastChar == '\n') ||
+        (c == '\n' && sink.outIx >= sink.capacity)) {
         if (safeIndent > 0) {
-            if (outIx < storeCap) {
-                const std::size_t spaces = std::min(storeCap - outIx, safeIndent);
-                outBuf.append(spaces, ' ');
-            }
-            outIx = AddSaturating(outIx, safeIndent);
+            sink.AppendSpaces(safeIndent);
+            sink.outIx = AddSaturating(sink.outIx, safeIndent);
         }
     }
     if (c != 0) {
-        if (outIx < storeCap) outBuf.push_back(c);
-        outIx = AddSaturating(outIx, 1);
+        sink.Push(c);
+        sink.outIx = AddSaturating(sink.outIx, 1);
     }
 }
 
-void OutputHexBytes(std::int64_t val, std::int32_t charsToOutput, std::string& outBuf, std::size_t& outIx, std::size_t capacity) {
+void OutputHexBytes(std::int64_t val, std::int32_t charsToOutput, TraceSink& sink) {
     static constexpr char HexChars[] = "0123456789abcdef";
     for (std::int32_t shiftCount = (charsToOutput - 1) * 4; shiftCount >= 0; shiftCount -= 4) {
         const char c = HexChars[(val >> shiftCount) & 0xf];
-        OutputChar(c, outBuf, outIx, capacity, 0);
+        OutputChar(c, sink, 0);
     }
 }
 
-void OutputPtrBytes(const void* val, std::string& outBuf, std::size_t& outIx, std::size_t capacity) {
+void OutputPtrBytes(const void* val, TraceSink& sink) {
     unsigned char bytes[sizeof(void*)];
     std::memcpy(bytes, &val, sizeof(bytes));
 #if U_IS_BIG_ENDIAN
     for (std::size_t i = 0; i < sizeof(void*); ++i) {
-        OutputHexBytes(static_cast<signed char>(bytes[i]), 2, outBuf, outIx, capacity);
+        OutputHexBytes(static_cast<signed char>(bytes[i]), 2, sink);
     }
 #else
     for (std::size_t i = sizeof(void*); i > 0; --i) {
-        OutputHexBytes(static_cast<signed char>(bytes[i - 1]), 2, outBuf, outIx, capacity);
+        OutputHexBytes(static_cast<signed char>(bytes[i - 1]), 2, sink);
     }
 #endif
 }
 
-void OutputLiteralString(const char* s, std::string& outBuf, std::size_t& outIx, std::size_t capacity, std::int32_t indent) {
+void OutputLiteralString(const char* s, TraceSink& sink, std::int32_t indent) {
     std::size_t i = 0;
     char c = 0;
     do {
         c = s[i++];
-        OutputChar(c, outBuf, outIx, capacity, indent);
+        OutputChar(c, sink, indent);
     } while (c != 0);
 }
 
-void OutputGuestString(const char* s, std::string& outBuf, std::size_t& outIx, std::size_t capacity, std::int32_t indent, const char* caller) {
+void OutputGuestString(const char* s, TraceSink& sink, std::int32_t indent, const char* caller) {
     if (!s) {
-        OutputLiteralString("*NULL*", outBuf, outIx, capacity, indent);
+        OutputLiteralString("*NULL*", sink, indent);
         return;
     }
     const std::string copied = CopyInCString(s, caller);
-    OutputLiteralString(copied.c_str(), outBuf, outIx, capacity, indent);
+    OutputLiteralString(copied.c_str(), sink, indent);
 }
 
-void OutputGuestUString(const char16_t* s, std::int32_t len, std::string& outBuf, std::size_t& outIx, std::size_t capacity, std::int32_t indent, const char* caller) {
+void OutputGuestUString(const char16_t* s, std::int32_t len, TraceSink& sink, std::int32_t indent, const char* caller) {
     if (!s) {
-        OutputLiteralString("*NULL*", outBuf, outIx, capacity, indent);
+        OutputLiteralString("*NULL*", sink, indent);
         return;
     }
     if (len > 0) {
-        const ErrnoGuard guard;
-        if (!GuestReadable_nid_no_patch(s, static_cast<std::size_t>(len) * sizeof(char16_t))) {
-            GuestFault_nid_no_patch(caller);
+        const auto total = static_cast<std::size_t>(len);
+        {
+            const ErrnoGuard guard;
+            if (!GuestReadable_nid_no_patch(s, total * sizeof(char16_t))) {
+                GuestFault_nid_no_patch(caller);
+            }
         }
+        std::array<char16_t, TraceReadChunkElements> chunkBuf{};
+        std::size_t offset = 0;
+        while (offset < total) {
+            const std::size_t count = std::min(total - offset, chunkBuf.size());
+            {
+                const ErrnoGuard guard;
+                if (!GuestCopyIn_nid_no_patch(chunkBuf.data(), s + offset, count * sizeof(char16_t))) {
+                    GuestFault_nid_no_patch(caller);
+                }
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                OutputHexBytes(chunkBuf[i], 4, sink);
+                OutputChar(' ', sink, indent);
+            }
+            offset += count;
+        }
+        return;
     }
-    const std::size_t limit = len == -1 ? MaxTraceElements : (len > 0 ? std::min<std::size_t>(static_cast<std::size_t>(len), MaxTraceElements) : 0u);
-    for (std::size_t i = 0; i < limit; ++i) {
-        const char16_t c = CopyInValue<char16_t>(s + i, caller);
-        OutputHexBytes(c, 4, outBuf, outIx, capacity);
-        OutputChar(' ', outBuf, outIx, capacity, indent);
-        if (len == -1 && c == 0) break;
+    if (len == -1) {
+        for (std::size_t i = 0;; ++i) {
+            const char16_t c = CopyInValue<char16_t>(s + i, caller);
+            OutputHexBytes(c, 4, sink);
+            OutputChar(' ', sink, indent);
+            if (c == 0) break;
+        }
     }
 }
 
@@ -243,14 +310,13 @@ std::int32_t FormatGuest(char* outBuf, std::int32_t capacity, std::int32_t inden
         if (!GuestWritable_nid_no_patch(outBuf, 1)) GuestFault_nid_no_patch(caller);
     }
     GuestVaArgs vaArgs(static_cast<void*>(args), caller);
-    std::string hostBuf;
-    std::size_t outIx = 0;
+    TraceSink sink{outBuf, safeCapacity, 0, 0, {}, false, '\0', caller};
     std::size_t fmtIx = 0;
 
     for (;;) {
         char fmtC = fmtIx <= formatStr.size() ? formatStr[fmtIx++] : '\0';
         if (fmtC != '%') {
-            OutputChar(fmtC, hostBuf, outIx, safeCapacity, indent);
+            OutputChar(fmtC, sink, indent);
             if (fmtC == 0) break;
             continue;
         }
@@ -258,47 +324,47 @@ std::int32_t FormatGuest(char* outBuf, std::int32_t capacity, std::int32_t inden
         switch (fmtC) {
         case 'c': {
             const char c = static_cast<char>(vaArgs.Next<std::int32_t>());
-            OutputChar(c, hostBuf, outIx, safeCapacity, indent);
+            OutputChar(c, sink, indent);
             break;
         }
         case 's': {
             const char* ptrArg = vaArgs.Next<const char*>();
-            OutputGuestString(ptrArg, hostBuf, outIx, safeCapacity, indent, caller);
+            OutputGuestString(ptrArg, sink, indent, caller);
             break;
         }
         case 'S': {
             const auto* ptrArg = vaArgs.Next<const char16_t*>();
             const std::int32_t intArg = vaArgs.Next<std::int32_t>();
-            OutputGuestUString(ptrArg, intArg, hostBuf, outIx, safeCapacity, indent, caller);
+            OutputGuestUString(ptrArg, intArg, sink, indent, caller);
             break;
         }
         case 'b': {
             const std::int32_t intArg = vaArgs.Next<int>();
-            OutputHexBytes(intArg, 2, hostBuf, outIx, safeCapacity);
+            OutputHexBytes(intArg, 2, sink);
             break;
         }
         case 'h': {
             const std::int32_t intArg = vaArgs.Next<int>();
-            OutputHexBytes(intArg, 4, hostBuf, outIx, safeCapacity);
+            OutputHexBytes(intArg, 4, sink);
             break;
         }
         case 'd': {
             const std::int32_t intArg = vaArgs.Next<int>();
-            OutputHexBytes(intArg, 8, hostBuf, outIx, safeCapacity);
+            OutputHexBytes(intArg, 8, sink);
             break;
         }
         case 'l': {
             const std::int64_t longArg = vaArgs.Next<std::int64_t>();
-            OutputHexBytes(longArg, 16, hostBuf, outIx, safeCapacity);
+            OutputHexBytes(longArg, 16, sink);
             break;
         }
         case 'p': {
             const void* ptrArg = vaArgs.Next<const void*>();
-            OutputPtrBytes(ptrArg, hostBuf, outIx, safeCapacity);
+            OutputPtrBytes(ptrArg, sink);
             break;
         }
         case 0: {
-            OutputChar('%', hostBuf, outIx, safeCapacity, indent);
+            OutputChar('%', sink, indent);
             --fmtIx;
             break;
         }
@@ -308,64 +374,66 @@ std::int32_t FormatGuest(char* outBuf, std::int32_t capacity, std::int32_t inden
             const void* basePtr = vaArgs.Next<const void*>();
             const std::int32_t vectorLen = vaArgs.Next<std::int32_t>();
             if (!basePtr) {
-                OutputLiteralString("*NULL* ", hostBuf, outIx, safeCapacity, indent);
+                OutputLiteralString("*NULL* ", sink, indent);
             } else {
                 const std::size_t elemSize = VectorElementSize(vectorType);
-                if (elemSize > 0 && vectorLen > 0) {
-                    const ErrnoGuard guard;
-                    if (!GuestReadable_nid_no_patch(basePtr, static_cast<std::size_t>(vectorLen) * elemSize)) {
-                        GuestFault_nid_no_patch(caller);
-                    }
-                }
-                const auto* bytePtr = static_cast<const std::uint8_t*>(basePtr);
-                std::int64_t longArg = 0;
-                const std::size_t limit = elemSize == 0
-                                              ? 0u
-                                              : (vectorLen == -1
-                                                     ? MaxTraceElements
-                                                     : (vectorLen > 0 ? std::min<std::size_t>(static_cast<std::size_t>(vectorLen), MaxTraceElements) : 0u));
-                for (std::size_t i = 0; i < limit; ++i) {
+                const auto formatVectorElem = [&](const void* elemPtr) {
+                    std::int64_t longArg = 0;
                     std::int32_t charsToOutput = 0;
                     switch (vectorType) {
-                    case 'b':
+                    case 'b': {
                         charsToOutput = 2;
-                        longArg = CopyInValue<signed char>(bytePtr + i, caller);
+                        signed char val = 0;
+                        std::memcpy(&val, elemPtr, sizeof(val));
+                        longArg = val;
                         break;
-                    case 'h':
+                    }
+                    case 'h': {
                         charsToOutput = 4;
-                        longArg = CopyInValue<std::int16_t>(bytePtr + i * sizeof(std::int16_t), caller);
+                        std::int16_t val = 0;
+                        std::memcpy(&val, elemPtr, sizeof(val));
+                        longArg = val;
                         break;
-                    case 'd':
+                    }
+                    case 'd': {
                         charsToOutput = 8;
-                        longArg = CopyInValue<std::int32_t>(bytePtr + i * sizeof(std::int32_t), caller);
+                        std::int32_t val = 0;
+                        std::memcpy(&val, elemPtr, sizeof(val));
+                        longArg = val;
                         break;
-                    case 'l':
+                    }
+                    case 'l': {
                         charsToOutput = 16;
-                        longArg = CopyInValue<std::int64_t>(bytePtr + i * sizeof(std::int64_t), caller);
+                        std::memcpy(&longArg, elemPtr, sizeof(longArg));
                         break;
+                    }
                     case 'p': {
-                        const void* elem = CopyInValue<const void*>(bytePtr + i * sizeof(void*), caller);
-                        OutputPtrBytes(elem, hostBuf, outIx, safeCapacity);
+                        const void* elem = nullptr;
+                        std::memcpy(&elem, elemPtr, sizeof(elem));
+                        OutputPtrBytes(elem, sink);
                         longArg = elem == nullptr ? 0 : 1;
                         break;
                     }
                     case 'c': {
-                        const char ch = CopyInValue<char>(bytePtr + i, caller);
-                        OutputChar(ch, hostBuf, outIx, safeCapacity, indent);
+                        char ch = '\0';
+                        std::memcpy(&ch, elemPtr, sizeof(ch));
+                        OutputChar(ch, sink, indent);
                         longArg = ch;
                         break;
                     }
                     case 's': {
-                        const char* elem = CopyInValue<const char*>(bytePtr + i * sizeof(const char*), caller);
-                        OutputGuestString(elem, hostBuf, outIx, safeCapacity, indent, caller);
-                        OutputChar('\n', hostBuf, outIx, safeCapacity, indent);
+                        const char* elem = nullptr;
+                        std::memcpy(&elem, elemPtr, sizeof(elem));
+                        OutputGuestString(elem, sink, indent, caller);
+                        OutputChar('\n', sink, indent);
                         longArg = elem == nullptr ? 0 : 1;
                         break;
                     }
                     case 'S': {
-                        const char16_t* elem = CopyInValue<const char16_t*>(bytePtr + i * sizeof(const char16_t*), caller);
-                        OutputGuestUString(elem, -1, hostBuf, outIx, safeCapacity, indent, caller);
-                        OutputChar('\n', hostBuf, outIx, safeCapacity, indent);
+                        const char16_t* elem = nullptr;
+                        std::memcpy(&elem, elemPtr, sizeof(elem));
+                        OutputGuestUString(elem, -1, sink, indent, caller);
+                        OutputChar('\n', sink, indent);
                         longArg = elem == nullptr ? 0 : 1;
                         break;
                     }
@@ -373,32 +441,63 @@ std::int32_t FormatGuest(char* outBuf, std::int32_t capacity, std::int32_t inden
                         break;
                     }
                     if (charsToOutput > 0) {
-                        OutputHexBytes(longArg, charsToOutput, hostBuf, outIx, safeCapacity);
-                        OutputChar(' ', hostBuf, outIx, safeCapacity, indent);
+                        OutputHexBytes(longArg, charsToOutput, sink);
+                        OutputChar(' ', sink, indent);
                     }
-                    if (vectorLen == -1 && longArg == 0) break;
+                    return longArg;
+                };
+                if (elemSize > 0 && vectorLen > 0) {
+                    const auto total = static_cast<std::size_t>(vectorLen);
+                    {
+                        const ErrnoGuard guard;
+                        if (!GuestReadable_nid_no_patch(basePtr, total * elemSize)) {
+                            GuestFault_nid_no_patch(caller);
+                        }
+                    }
+                    const auto* bytePtr = static_cast<const std::uint8_t*>(basePtr);
+                    std::array<std::uint8_t, TraceReadChunkElements * sizeof(void*)> chunkBuf{};
+                    std::size_t offset = 0;
+                    while (offset < total) {
+                        const std::size_t count = std::min(total - offset, TraceReadChunkElements);
+                        {
+                            const ErrnoGuard guard;
+                            if (!GuestCopyIn_nid_no_patch(chunkBuf.data(), bytePtr + offset * elemSize, count * elemSize)) {
+                                GuestFault_nid_no_patch(caller);
+                            }
+                        }
+                        for (std::size_t i = 0; i < count; ++i) {
+                            formatVectorElem(chunkBuf.data() + i * elemSize);
+                        }
+                        offset += count;
+                    }
+                } else if (elemSize > 0 && vectorLen == -1) {
+                    const auto* bytePtr = static_cast<const std::uint8_t*>(basePtr);
+                    std::array<std::uint8_t, sizeof(void*)> elemBuf{};
+                    for (std::size_t i = 0;; ++i) {
+                        {
+                            const ErrnoGuard guard;
+                            if (!GuestCopyIn_nid_no_patch(elemBuf.data(), bytePtr + i * elemSize, elemSize)) {
+                                GuestFault_nid_no_patch(caller);
+                            }
+                        }
+                        if (formatVectorElem(elemBuf.data()) == 0) break;
+                    }
                 }
             }
-            OutputChar('[', hostBuf, outIx, safeCapacity, indent);
-            OutputHexBytes(vectorLen, 8, hostBuf, outIx, safeCapacity);
-            OutputChar(']', hostBuf, outIx, safeCapacity, indent);
+            OutputChar('[', sink, indent);
+            OutputHexBytes(vectorLen, 8, sink);
+            OutputChar(']', sink, indent);
             break;
         }
         default:
-            OutputChar(fmtC, hostBuf, outIx, safeCapacity, indent);
+            OutputChar(fmtC, sink, indent);
             break;
         }
     }
-    OutputChar(0, hostBuf, outIx, safeCapacity, indent);
-    if (safeCapacity > 0 && hostBuf.size() < std::min(safeCapacity, MaxTraceOutputBytes)) {
-        hostBuf.push_back('\0');
-    }
+    OutputChar(0, sink, indent);
     vaArgs.Commit();
-    if (safeCapacity > 0 && !hostBuf.empty()) {
-        const ErrnoGuard guard;
-        if (!GuestCopyOut_nid_no_patch(outBuf, hostBuf.data(), hostBuf.size())) GuestFault_nid_no_patch(caller);
-    }
-    return static_cast<std::int32_t>(outIx + 1);
+    sink.Finish();
+    return static_cast<std::int32_t>(sink.outIx + 1);
 }
 
 } // namespace
