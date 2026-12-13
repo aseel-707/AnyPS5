@@ -17,6 +17,8 @@ XmlString* NodeName(XmlString* result, const XmlNode* self);
 XmlString* NodeValue(XmlString* result, const XmlNode* self);
 int NodeChildNodes(const XmlNode* self, XmlHandle* list);
 int NodeAttributes(const XmlNode* self, XmlHandle* list);
+XmlHandle* NodeGetChildNodesList(XmlHandle* result, const XmlNode* self);
+XmlHandle* NodeGetAttributesList(XmlHandle* result, const XmlNode* self);
 
 XmlNodeId* NodeAppendChild(XmlNodeId* result, XmlNode* self, XmlNodeId child);
 XmlNodeId* NodeRemoveChild(XmlNodeId* result, XmlNode* self, XmlNodeId child);
