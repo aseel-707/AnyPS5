@@ -128,4 +128,14 @@ inline int ResolvePathError_nid_no_patch(const char* path, std::filesystem::path
     }
 }
 
+inline int ResolvePathNoFollowError_nid_no_patch(const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false) {
+    try {
+        resolved = ResolvePathNoFollow_nid_no_patch(path, module, archived);
+        return 0;
+    } catch (const std::filesystem::filesystem_error& error) {
+        if (error.code() == std::errc::illegal_byte_sequence) return 2;
+        return FilesystemError(error.code());
+    }
+}
+
 #endif
