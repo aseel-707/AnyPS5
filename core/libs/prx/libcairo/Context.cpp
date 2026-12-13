@@ -9,6 +9,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 static_assert(sizeof(CairoPathData) == sizeof(cairo_path_data_t));
@@ -64,7 +65,47 @@ void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
         GuestFault_nid_no_patch(caller);
 }
 
-std::vector<double> CopyDashes(const double* source, std::size_t count, const char* caller) {
+bool DashReadFaults(const double* dashes, std::size_t count) {
+    std::array<double, 4096> chunk;
+    std::size_t start = 0;
+    std::size_t loaded = 0;
+    const auto read = [&](std::size_t index, double& value) {
+        if (index - start >= loaded) {
+            const int savedErrno = errno;
+            const std::size_t wanted = std::min(count - index, chunk.size());
+            start = index;
+            loaded = 0;
+            if (dashes && GuestCopyIn_nid_no_patch(chunk.data(), dashes + index, wanted * sizeof(double)))
+                loaded = wanted;
+            while (dashes && loaded < wanted && GuestCopyIn_nid_no_patch(&chunk[loaded], dashes + index + loaded, sizeof(double)))
+                ++loaded;
+            errno = savedErrno;
+            if (!loaded)
+                return false;
+        }
+        value = chunk[index - start];
+        return true;
+    };
+    double value = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!read(i, value))
+            return true;
+        if (value < 0)
+            return false;
+        if (value == 0 && i > 0 && i < count - 1) {
+            if (!read(++i, value))
+                return true;
+            if (value < 0)
+                return false;
+        }
+    }
+    return false;
+}
+
+std::optional<std::vector<double>> TryCopyDashes(const double* source, std::size_t count) {
+    constexpr std::size_t MaxHostDashes = std::size_t{1} << 20;
+    if (!source || count > MaxHostDashes)
+        return std::nullopt;
     std::vector<double> destination;
     std::array<double, 4096> chunkBuffer;
     const int savedErrno = errno;
@@ -72,7 +113,7 @@ std::vector<double> CopyDashes(const double* source, std::size_t count, const ch
         const std::size_t chunk = std::min(count - done, chunkBuffer.size());
         if (!GuestCopyIn_nid_no_patch(chunkBuffer.data(), source + done, chunk * sizeof(double))) {
             errno = savedErrno;
-            GuestFault_nid_no_patch(caller);
+            return std::nullopt;
         }
         destination.insert(destination.end(), chunkBuffer.begin(),
                            chunkBuffer.begin() + static_cast<std::ptrdiff_t>(chunk));
@@ -257,13 +298,14 @@ void APS5_VABI cairo_set_dash(CairoContext* context, const double* dashes, int n
     if (InError(context))
         return;
     if (numDashes > 0) {
-        if (!dashes)
+        if (DashReadFaults(dashes, static_cast<std::size_t>(numDashes)))
             GuestFault_nid_no_patch(__func__);
-        const std::vector<double> hostDashes = CopyDashes(dashes, static_cast<std::size_t>(numDashes), __func__);
-        aps5_cairo_set_dash(Backend(context), hostDashes.data(), numDashes, offset);
-        return;
+        if (const auto hostDashes = TryCopyDashes(dashes, static_cast<std::size_t>(numDashes))) {
+            aps5_cairo_set_dash(Backend(context), hostDashes->data(), numDashes, offset);
+            return;
+        }
     }
-    aps5_cairo_set_dash(Backend(context), nullptr, numDashes, offset);
+    aps5_cairo_set_dash(Backend(context), dashes, numDashes, offset);
 }
 
 void APS5_VABI cairo_get_dash(CairoContext* context, double* dashes, double* offset) {
