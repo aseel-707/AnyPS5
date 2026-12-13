@@ -41,6 +41,7 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 #include <algorithm>
 #include <type_traits>
 #include <vector>
@@ -239,7 +240,9 @@ bool APS5_VABI _ZN3WTF14FileSystemImpl14MappedFileData13mapFileHandleEiNS0_12Fil
     const WTF::MappedFileData previous = ReadGuestValue(self, __func__);
     if (handle == -1) return false;
     FileStat status{};
-    if (_fstat_nid_postfix(handle, &status) != 0 || status.st_size < 0 ||
+    if (_fstat_nid_postfix(handle, &status) != 0 ||
+        GuestFilesystem::TypeOfMode(status.st_mode) != GuestFilesystem::TypeRegular ||
+        status.st_size < 0 ||
         static_cast<std::uint64_t>(status.st_size) > std::numeric_limits<unsigned>::max()) return false;
     const auto size = static_cast<unsigned>(status.st_size);
     if (!size) return true;

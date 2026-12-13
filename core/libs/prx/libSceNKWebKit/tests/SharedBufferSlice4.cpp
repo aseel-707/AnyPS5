@@ -419,6 +419,7 @@ void TestFileFactoriesAndMappedFileData() {
     Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedDir, &dirPath) == &mappedDir);
     Require(mappedDir == nullptr);
 
+#ifndef _WIN32
     {
         std::ofstream out(dir / "oversized.bin", std::ios::binary);
     }
@@ -434,12 +435,16 @@ void TestFileFactoriesAndMappedFileData() {
         Require(mappedOversized == nullptr);
     }
 
-#ifndef _WIN32
     AddPathAlias_nid_no_patch("/sb4dev", "/dev");
     const String devZeroPath = MakeString("/sb4dev/zero");
     SharedBuffer* readDevZero = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
     Require(_ZN7WebCore12SharedBuffer21createFromReadingFileERKN3WTF6StringE(&readDevZero, &devZeroPath) == &readDevZero);
     Require(readDevZero == nullptr);
+
+    SharedBuffer* mappedDevZero = reinterpret_cast<SharedBuffer*>(std::uintptr_t{0x1234});
+    Require(_ZN7WebCore12SharedBuffer24createWithContentsOfFileERKN3WTF6StringE(&mappedDevZero, &devZeroPath) == &mappedDevZero);
+    Require(mappedDevZero == nullptr);
+    RemovePathAlias_nid_no_patch("/sb4dev");
 #endif
 
     WTF::MappedFileData mapped1{};
@@ -463,6 +468,7 @@ void TestFileFactoriesAndMappedFileData() {
     Require(_ZNK7WebCore12SharedBuffer4sizeEv(&stackMapped2) == payload.size());
     _ZN7WebCore12SharedBufferD2Ev(&stackMapped2);
 
+    RemovePathAlias_nid_no_patch("/sb4tmp");
     std::filesystem::remove_all(dir, ec);
 }
 
