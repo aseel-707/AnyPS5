@@ -23,6 +23,11 @@ int Failure(int error) {
     return -1;
 }
 
+struct RestoreErrno {
+    int saved = *__error_nid_postfix();
+    ~RestoreErrno() { *__error_nid_postfix() = saved; }
+};
+
 #ifdef _WIN32
 void IgnoreInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {}
 #endif
@@ -54,7 +59,8 @@ extern "C" int APS5_VABI isatty_nid_postfix(int descriptor) {
 extern "C" int APS5_VABI ttyname_r_nid_postfix(int descriptor, char* buffer, std::size_t length) {
     if (length == 0) return 34;
     if (buffer == nullptr) return 22;
-    if (GuestSocketIsOpen_nid_no_patch(descriptor)) return 25;
+    const RestoreErrno restore;
+    if (!isatty_nid_postfix(descriptor)) return *__error_nid_postfix();
 #ifdef _WIN32
     const auto previous = _set_thread_local_invalid_parameter_handler(IgnoreInvalidParameter);
     const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
@@ -78,7 +84,6 @@ extern "C" int APS5_VABI ttyname_r_nid_postfix(int descriptor, char* buffer, std
     if (!copied) return 14;
     return 0;
 #else
-    if (::isatty(descriptor) == 0) return errno == EBADF ? 9 : 25;
     std::array<char, 1024> name{};
     const int hostError = ::ttyname_r(descriptor, name.data(), name.size());
     if (hostError != 0) {
