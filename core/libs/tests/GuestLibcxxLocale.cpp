@@ -643,7 +643,7 @@ void CheckClassicNumpunct() {
     REQUIRE(wideMethods.falsename(&text, wide) == &text && ReadGuestWideString(text, true) == u"false");
 }
 
-int APS5_VABI RejectOverflow(LibcxxStreambuf*, int) { return -1; }
+int APS5_VABI RejectOverflow(void*, int) { return -1; }
 
 void CheckClassicTimePut() {
     auto* timePut = UseFacet(Classic(), _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
