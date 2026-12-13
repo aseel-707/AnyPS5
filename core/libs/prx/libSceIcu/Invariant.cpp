@@ -24,21 +24,21 @@ void CopyIn(void* destination, const void* source, std::size_t bytes, const char
     const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
     const bool ok = GuestWritable_nid_no_patch(destination, bytes);
     errno = savedErrno;
-    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 std::string ReadEncodedText(const char* source, std::optional<std::size_t> count, const char* caller) {
@@ -48,16 +48,15 @@ std::string ReadEncodedText(const char* source, std::optional<std::size_t> count
     std::array<char, 4096> chunk;
     std::string input;
     while (input.size() < limit) {
-        if (input.size() > std::numeric_limits<std::uintptr_t>::max() - base) NotImplemented_nid_no_patch(caller);
+        if (input.size() > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
         const auto address = base + input.size();
         const auto bytes = std::min(limit - input.size(), chunk.size() - address % chunk.size());
-        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(address), bytes))
-            NotImplemented_nid_no_patch(caller);
+        CopyIn(chunk.data(), reinterpret_cast<const void*>(address), bytes, caller);
         const auto end = std::find(chunk.begin(), chunk.begin() + bytes, '\0');
         input.append(chunk.data(), static_cast<std::size_t>(end - chunk.begin()));
         if (end != chunk.begin() + bytes) return input;
     }
-    if (!count) NotImplemented_nid_no_patch(caller);
+    if (!count) GuestFault_nid_no_patch(caller);
     return input;
 }
 
@@ -82,7 +81,7 @@ std::u16string DecodeDefault(const std::string& input, std::optional<std::size_t
         ucnv_toUnicode(converter.get(), &next, chunk.data() + available, &current, end, nullptr, true, &status);
         output.append(chunk.data(), static_cast<std::size_t>(next - chunk.data()));
     } while (status == U_BUFFER_OVERFLOW_ERROR && output.size() < capacity);
-    if (!count && output.size() == capacity) NotImplemented_nid_no_patch(caller);
+    if (!count && output.size() == capacity) GuestFault_nid_no_patch(caller);
     if (output.size() < capacity) output.push_back(0);
     if (U_FAILURE(status) && status != U_BUFFER_OVERFLOW_ERROR) output.front() = 0;
     return output;
@@ -90,8 +89,7 @@ std::u16string DecodeDefault(const std::string& input, std::optional<std::size_t
 
 char16_t* CopyDecodedText(char16_t* destination, const char* source, std::optional<std::size_t> count, const char* caller) {
     const auto output = DecodeDefault(ReadEncodedText(source, count, caller), count, caller);
-    if (!GuestCopyOut_nid_no_patch(destination, output.data(), output.size() * sizeof(char16_t)))
-        NotImplemented_nid_no_patch(caller);
+    CopyOut(destination, output.data(), output.size() * sizeof(char16_t), caller);
     return destination;
 }
 
@@ -138,7 +136,7 @@ char16_t* APS5_VABI u_uastrncpy_nid_postfix(char16_t* units, const char* chars, 
     if (length < 0) {
         if (!units) APS5_INVALID_ARG_EX;
         const char16_t terminator = 0;
-        if (!GuestCopyOut_nid_no_patch(units, &terminator, sizeof(terminator))) NotImplemented_nid_no_patch(__func__);
+        CopyOut(units, &terminator, sizeof(terminator), __func__);
         return units;
     }
     if (length > 0 && (!units || !chars)) APS5_INVALID_ARG_EX;
