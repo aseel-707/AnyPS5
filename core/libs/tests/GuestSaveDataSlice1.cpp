@@ -11,6 +11,16 @@
 #include <random>
 #include <string>
 #include <system_error>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -53,8 +63,48 @@ void WriteStateByte(const std::filesystem::path& path, int state) {
 }
 
 const char* g_fail_step = nullptr;
+bool g_lock_observed_busy = false;
+
+struct TestFileLock {
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+#endif
+    bool tryLock(const std::filesystem::path& path) {
+        std::filesystem::create_directories(path.parent_path());
+#ifdef _WIN32
+        handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        return handle != INVALID_HANDLE_VALUE;
+#else
+        fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) == 0) return true;
+        if (fd >= 0) ::close(fd);
+        fd = -1;
+        return false;
+#endif
+    }
+    void release() {
+#ifdef _WIN32
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+#endif
+    }
+    ~TestFileLock() { release(); }
+};
 
 bool FailConfiguredStep(const char* step, const char*) {
+    if (std::strcmp(step, "restore.copy") == 0) {
+        TestFileLock probe;
+        g_lock_observed_busy = !probe.tryLock("_sd_transaction/restore.lock");
+    }
     return g_fail_step == nullptr || std::strcmp(step, g_fail_step) != 0;
 }
 
@@ -371,6 +421,115 @@ void TestBackupVariantsAndRestoreRecovery() {
     Check(errno == 54, "CheckBackupDataInternal preserves errno on missing backup");
     Check(sceSaveDataRestoreBackupDataForCdlg(&missingRestore) == SaveDataErrorNotFound, "RestoreBackupDataForCdlg reports NOT_FOUND for missing backup");
     Check(errno == 54, "RestoreBackupDataForCdlg preserves errno on missing backup");
+
+    {
+        SceSaveDataDirName targetDir{};
+        std::strcpy(targetDir.data, "sidecar-slot");
+        SaveDataMountPs4 targetMount{};
+        targetMount.user_id = 7;
+        targetMount.dir_name = &targetDir;
+        targetMount.mount_mode = MountReadWrite | MountCreate2;
+        SaveDataMountResult targetMounted{};
+        Check(sceSaveDataMountInternal(&targetMount, &targetMounted) == SaveDataOk, "mount sidecar-slot save");
+        WriteText(std::filesystem::path("_sd") / "sidecar-slot" / "data.bin", "slot-v1");
+        Check(sceSaveDataUmountWithBackup(&targetMounted.mount_point) == SaveDataOk, "umountWithBackup sidecar-slot");
+        SaveDataEvent targetEv{};
+        Check(sceSaveDataGetEventResult(nullptr, &targetEv) == SaveDataOk && targetEv.error_code == SaveDataOk, "sidecar-slot backup event succeeded");
+        std::error_code removeParamEc;
+        std::filesystem::remove(std::filesystem::path("_sd") / "sidecar-slot.param", removeParamEc);
+
+        SceSaveDataDirName paramDir{};
+        std::strcpy(paramDir.data, "sidecar-slot.param");
+        SaveDataMountPs4 paramMount{};
+        paramMount.user_id = 7;
+        paramMount.dir_name = &paramDir;
+        paramMount.mount_mode = MountReadWrite | MountCreate2;
+        SaveDataMountResult paramMounted{};
+        Check(sceSaveDataMountInternal(&paramMount, &paramMounted) == SaveDataOk, "mount separate save named sidecar-slot.param");
+        WriteText(std::filesystem::path("_sd") / "sidecar-slot.param" / "other.bin", "keep-param-dir");
+        Check(sceSaveDataUmountSys(&paramMounted.mount_point) == SaveDataOk, "umount sidecar-slot.param");
+
+        WriteText(std::filesystem::path("_sd") / "sidecar-slot" / "data.bin", "slot-v2");
+        SaveDataRestoreBackupData targetRestore{};
+        targetRestore.dir_name = &targetDir;
+        Check(sceSaveDataRestoreBackupDataForCdlg(&targetRestore) == SaveDataErrorInternal, "RestoreBackupDataForCdlg rejects directory sidecar .param");
+        Check(ReadText(std::filesystem::path("_sd") / "sidecar-slot.param" / "other.bin") == "keep-param-dir", "rejected restore leaves sidecar-slot.param directory intact");
+        Check(ReadText(std::filesystem::path("_sd") / "sidecar-slot" / "data.bin") == "slot-v2", "rejected restore leaves sidecar-slot live save intact");
+
+        SceSaveDataDirName blocksDir{};
+        std::strcpy(blocksDir.data, "sidecar-slot.blocks");
+        SaveDataMountPs4 blocksMount{};
+        blocksMount.user_id = 7;
+        blocksMount.dir_name = &blocksDir;
+        blocksMount.mount_mode = MountReadWrite | MountCreate2;
+        SaveDataMountResult blocksMounted{};
+        Check(sceSaveDataMountInternal(&blocksMount, &blocksMounted) == SaveDataOk, "mount separate save named sidecar-slot.blocks");
+        WriteText(std::filesystem::path("_sd") / "sidecar-slot.blocks" / "other.bin", "keep-blocks-dir");
+        Check(sceSaveDataUmountSys(&blocksMounted.mount_point) == SaveDataOk, "umount sidecar-slot.blocks");
+        std::filesystem::remove_all(std::filesystem::path("_sd") / "sidecar-slot.param");
+        Check(sceSaveDataRestoreBackupDataForCdlg(&targetRestore) == SaveDataErrorInternal, "RestoreBackupDataForCdlg rejects directory sidecar .blocks");
+        Check(ReadText(std::filesystem::path("_sd") / "sidecar-slot.blocks" / "other.bin") == "keep-blocks-dir", "rejected restore leaves sidecar-slot.blocks directory intact");
+    }
+
+    {
+        WriteText(oldEntry / "save" / "payload.bin", "legacy-displaced");
+        Check(sceSaveDataTerminate() == SaveDataOk, "terminate before markerless legacy restore check");
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataErrorInternal, "InitializeForCdlg refuses deleting markerless displaced save");
+        Check(ReadText(oldEntry / "save" / "payload.bin") == "legacy-displaced", "markerless displaced save preserved");
+        std::filesystem::remove_all(oldEntry, cleanupError);
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg succeeds after manual cleanup of legacy workspace");
+    }
+
+    {
+        WriteText(liveData, "v8-before-failed-restore");
+        g_lock_observed_busy = false;
+        g_fail_step = "restore.commit";
+        SaveDataSetFileStepHook_nid_no_patch(FailConfiguredStep);
+        Check(sceSaveDataRestoreBackupDataForCdlg(&restore) == SaveDataErrorInternal, "RestoreBackupDataForCdlg fails at commit before backup test");
+        SaveDataSetFileStepHook_nid_no_patch(nullptr);
+        g_fail_step = nullptr;
+        Check(g_lock_observed_busy, "restore lock held exclusively during restore");
+        Check(ReadText(liveData) == "v1-payload", "live holds v1-payload prior to backup recovery");
+
+        SaveDataBackup backupReq{};
+        backupReq.user_id = 7;
+        backupReq.dir_name = &dir;
+        Check(sceSaveDataBackup(&backupReq) == SaveDataOk, "sceSaveDataBackup settles pending restore before reading live save");
+        SaveDataEvent backupEv{};
+        Check(sceSaveDataGetEventResult(nullptr, &backupEv) == SaveDataOk && backupEv.error_code == SaveDataOk, "backup event succeeds after restore recovery");
+        Check(ReadText(liveData) == "v8-before-failed-restore", "sceSaveDataBackup recovered displaced live save");
+        Check(ReadText(backupEntry / "save" / "payload.bin") == "v8-before-failed-restore", "sceSaveDataBackup captured recovered save instead of stale restore");
+        float backupProgress = -1.0f;
+        Check(sceSaveDataGetProgress(&backupProgress) == SaveDataOk && backupProgress > 0.0f, "backup progress is nonzero before ShutdownStart");
+        Check(sceSaveDataShutdownStart() == SaveDataOk, "ShutdownStart succeeds after backup");
+        Check(sceSaveDataGetProgress(&backupProgress) == SaveDataOk && backupProgress == 0.0f, "ShutdownStart resets nonzero backup progress");
+    }
+
+    {
+        WriteText(liveData, "v9-lock-recovery");
+        std::filesystem::create_directories(oldEntry);
+        std::filesystem::create_directories(stagedEntry);
+        std::filesystem::copy(backupEntry / "save", stagedEntry / "save", std::filesystem::copy_options::recursive);
+        std::filesystem::copy_file(backupEntry / "save.param", stagedEntry / "save.param");
+        WriteStateByte(oldEntry / "state", stateMask);
+        std::filesystem::rename(liveDir, oldEntry / "save");
+        std::filesystem::rename(std::filesystem::path("_sd") / "backup-slice1.param", oldEntry / "save.param");
+
+        TestFileLock holder;
+        Check(holder.tryLock("_sd_transaction/restore.lock"), "external lock acquires restore.lock");
+        SaveDataBackup blockedBackup{};
+        blockedBackup.user_id = 7;
+        blockedBackup.dir_name = &dir;
+        Check(sceSaveDataBackup(&blockedBackup) == SaveDataErrorInternal, "sceSaveDataBackup fails without publishing when restore recovery is locked");
+        SaveDataEvent noEv{};
+        Check(sceSaveDataGetEventResult(nullptr, &noEv) == SaveDataErrorNotFound, "failed recovery queues no backup event");
+        Check(sceSaveDataTerminate() == SaveDataOk, "terminate while restore lock is held");
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataErrorInternal, "InitializeForCdlg does not replay restore while lock is held");
+        Check(ReadText(oldEntry / "save" / "payload.bin") == "v9-lock-recovery", "locked restore workspace preserved");
+        holder.release();
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg recovers restore once lock is released");
+        Check(ReadText(liveData) == "v9-lock-recovery", "displaced save restored after lock release");
+    }
 }
 
 } // namespace

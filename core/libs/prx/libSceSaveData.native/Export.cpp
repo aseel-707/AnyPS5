@@ -58,6 +58,7 @@ static constexpr char SAVE_DIR[] = "_sd";
 static constexpr char TRANSACTION_DIR[] = "_sd_transaction";
 static constexpr char PUBLICATION_DIR[] = "_sd_transaction/publication";
 static constexpr char PUBLICATION_LOCK[] = "_sd_transaction/publication.lock";
+static constexpr char RESTORE_LOCK[] = "_sd_transaction/restore.lock";
 
 static std::atomic<std::int32_t> g_transaction_counter{1};
 static std::atomic<int> g_initializations{0};
@@ -805,34 +806,34 @@ static void ensure_transaction_directory() {
     }
 }
 
-class PublicationLock {
+class ExclusiveFileLock {
 public:
-    PublicationLock() {
+    ExclusiveFileLock(const char* lockPath, const char* failureMessage) {
         ensure_transaction_directory();
-        static_cast<void>(plain_type(PUBLICATION_LOCK));
+        static_cast<void>(plain_type(lockPath));
 #ifdef _WIN32
-        handle = CreateFileW(std::filesystem::path(PUBLICATION_LOCK).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        handle = CreateFileW(std::filesystem::path(lockPath).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (handle == INVALID_HANDLE_VALUE) {
-            throw std::filesystem::filesystem_error("SaveData: cannot lock transaction publication", PUBLICATION_LOCK, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+            throw std::filesystem::filesystem_error(failureMessage, lockPath, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
         }
 #else
-        descriptor = ::open(PUBLICATION_LOCK, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        descriptor = ::open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (descriptor >= 0 && ::flock(descriptor, LOCK_EX | LOCK_NB) == 0) return;
         const int error = errno;
         if (descriptor >= 0) ::close(descriptor);
-        throw std::filesystem::filesystem_error("SaveData: cannot lock transaction publication", PUBLICATION_LOCK, std::error_code(error, std::generic_category()));
+        throw std::filesystem::filesystem_error(failureMessage, lockPath, std::error_code(error, std::generic_category()));
 #endif
     }
 
-    ~PublicationLock() {
+    ~ExclusiveFileLock() {
 #ifdef _WIN32
         CloseHandle(handle);
 #else
         ::close(descriptor);
 #endif
     }
-    PublicationLock(const PublicationLock&) = delete;
-    PublicationLock& operator=(const PublicationLock&) = delete;
+    ExclusiveFileLock(const ExclusiveFileLock&) = delete;
+    ExclusiveFileLock& operator=(const ExclusiveFileLock&) = delete;
 
 private:
 #ifdef _WIN32
@@ -840,6 +841,16 @@ private:
 #else
     int descriptor = -1;
 #endif
+};
+
+class PublicationLock : public ExclusiveFileLock {
+public:
+    PublicationLock() : ExclusiveFileLock(PUBLICATION_LOCK, "SaveData: cannot lock transaction publication") {}
+};
+
+class RestoreLock : public ExclusiveFileLock {
+public:
+    RestoreLock() : ExclusiveFileLock(RESTORE_LOCK, "SaveData: cannot lock save restore") {}
 };
 
 struct TransactionDirectory {
@@ -923,6 +934,9 @@ static void restore_publication_entry(const std::string& dirName, const std::str
             throw std::filesystem::filesystem_error("SaveData: previous publication data is incomplete", live, std::make_error_code(std::errc::io_error));
         }
         if (hasLive && (hasPrevious || !hadPrevious)) {
+            if (i > 0 && plain_type(live) != std::filesystem::file_type::regular) {
+                throw std::filesystem::filesystem_error("SaveData: save metadata sidecar is not a regular file", live, std::make_error_code(std::errc::is_a_directory));
+            }
             if (!hadNext || path_exists(next)) {
                 throw std::filesystem::filesystem_error("SaveData: publication data is ambiguous", live, std::make_error_code(std::errc::io_error));
             }
@@ -992,6 +1006,25 @@ static void recover_restore_entry(const std::string& dirName) {
     const auto stateType = plain_type(statePath);
     if (stateType == std::filesystem::file_type::not_found) {
         require_plain_paths(dirName, {RESTORE_STAGING_DIR, RESTORE_OLD_DIR});
+        const std::string committedPath = oldEntry + "/committed";
+        const auto committedType = plain_type(committedPath);
+        if (committedType != std::filesystem::file_type::not_found && committedType != std::filesystem::file_type::regular) {
+            throw std::filesystem::filesystem_error("SaveData: invalid restore commit marker", committedPath, std::make_error_code(std::errc::io_error));
+        }
+        if (committedType == std::filesystem::file_type::regular) {
+            std::error_code ignored;
+            RemoveTree(oldEntry, ignored);
+            if (plain_type(stagedEntry) != std::filesystem::file_type::not_found) {
+                RemoveTree(stagedEntry, ignored);
+            }
+            return;
+        }
+        const std::string oldBase = entry_save(oldEntry);
+        for (const char* suffix : transaction_suffixes) {
+            if (path_exists(oldBase + suffix)) {
+                throw std::filesystem::filesystem_error("SaveData: restore workspace contains displaced save without a state marker", oldEntry, std::make_error_code(std::errc::io_error));
+            }
+        }
         RemoveTree(oldEntry);
         if (plain_type(stagedEntry) != std::filesystem::file_type::not_found) {
             RemoveTree(stagedEntry);
@@ -1028,6 +1061,9 @@ static void recover_restore_entry(const std::string& dirName) {
             throw std::filesystem::filesystem_error("SaveData: previous restore data is incomplete", live, std::make_error_code(std::errc::io_error));
         }
         if (hasLive && (hasPrevious || !hadPrevious)) {
+            if (i > 0 && plain_type(live) != std::filesystem::file_type::regular) {
+                throw std::filesystem::filesystem_error("SaveData: save metadata sidecar is not a regular file", live, std::make_error_code(std::errc::is_a_directory));
+            }
             if (!hadNext || path_exists(next)) {
                 throw std::filesystem::filesystem_error("SaveData: restore data is ambiguous", live, std::make_error_code(std::errc::io_error));
             }
@@ -1069,7 +1105,7 @@ static void recover_restore() {
     }
 }
 
-static int recover_publication_if_needed() {
+static int recover_publication_if_needed(bool acquireRestoreLock = true) {
     try {
         const auto root = plain_type(TRANSACTION_DIR);
         if (root != std::filesystem::file_type::not_found &&
@@ -1078,7 +1114,12 @@ static int recover_publication_if_needed() {
             recover_publication();
         }
         if (plain_type(RESTORE_OLD_DIR) != std::filesystem::file_type::not_found) {
-            recover_restore();
+            if (acquireRestoreLock) {
+                const RestoreLock restoreLock;
+                recover_restore();
+            } else {
+                recover_restore();
+            }
         }
     } catch (const std::filesystem::filesystem_error&) {
         return SAVE_DATA_ERROR_INTERNAL;
@@ -1281,6 +1322,12 @@ static void restoreSave(const std::string& dirName) {
     const std::string staged = entry_save(stagedEntry);
     const std::string old = entry_save(oldEntry);
     require_plain_paths(dirName, {SAVE_DIR, BACKUP_DIR, RESTORE_STAGING_DIR, RESTORE_OLD_DIR});
+    for (const std::string& sidecar : {param_path(live), blocks_path(live)}) {
+        const auto type = plain_type(sidecar);
+        if (type != std::filesystem::file_type::not_found && type != std::filesystem::file_type::regular) {
+            throw std::filesystem::filesystem_error("SaveData: save metadata sidecar is not a regular file", sidecar, std::make_error_code(std::errc::is_a_directory));
+        }
+    }
     RemoveTree(stagedEntry);
     RemoveTree(oldEntry);
     make_directories(stagedEntry);
@@ -1319,12 +1366,9 @@ static void restoreSave(const std::string& dirName) {
     }
     flush_path(save_root(), true);
     const std::string statePath = oldEntry + "/state";
+    const std::string committedPath = oldEntry + "/committed";
     file_step("restore.commit", statePath);
-    std::error_code removeError;
-    const bool removed = std::filesystem::remove(statePath, removeError);
-    if (removeError || !removed) {
-        throw std::filesystem::filesystem_error("SaveData: cannot commit restore state", statePath, removeError ? removeError : std::make_error_code(std::errc::io_error));
-    }
+    rename_path(statePath, committedPath);
     file_step("restore.commit.flush", oldEntry);
     flush_path(oldEntry, true);
     std::error_code ignored;
@@ -2655,6 +2699,10 @@ int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
     if (g_initializations == 0) {
         return SAVE_DATA_ERROR_NOT_INITIALIZED;
     }
+    const int recovery = recover_publication_if_needed();
+    if (recovery != SAVE_DATA_OK) {
+        return recovery;
+    }
     const AppTitleId title = GetAppTitleId_nid_postfix();
     if (request.title_id != nullptr) {
         if (std::strncmp(event.title_id.data, title.value, sizeof(event.title_id.data)) != 0) {
@@ -3163,18 +3211,19 @@ static int restoreBackupData(const SaveDataRestoreBackupData* restore, std::stri
     if (g_initializations == 0) {
         return SAVE_DATA_ERROR_NOT_INITIALIZED;
     }
-    const int recovery = recover_publication_if_needed();
-    if (recovery != SAVE_DATA_OK) return recovery;
-    std::error_code error;
-    if (isMountedDirectory(target, error)) {
-        return SAVE_DATA_ERROR_BUSY;
-    }
-    if (error) return SAVE_DATA_ERROR_INTERNAL;
-    const int backup = read_backup(dirName, nullptr);
-    if (backup != SAVE_DATA_OK) {
-        return backup;
-    }
     try {
+        const RestoreLock restoreLock;
+        const int recovery = recover_publication_if_needed(false);
+        if (recovery != SAVE_DATA_OK) return recovery;
+        std::error_code error;
+        if (isMountedDirectory(target, error)) {
+            return SAVE_DATA_ERROR_BUSY;
+        }
+        if (error) return SAVE_DATA_ERROR_INTERNAL;
+        const int backup = read_backup(dirName, nullptr);
+        if (backup != SAVE_DATA_OK) {
+            return backup;
+        }
         if (!path_is_directory(target)) {
             return SAVE_DATA_ERROR_INTERNAL;
         }
