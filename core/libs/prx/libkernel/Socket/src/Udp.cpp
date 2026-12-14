@@ -33,6 +33,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <netinet/tcp_fsm.h>
+#include <sys/un.h>
 #include <cstddef>
 #endif
 #endif
@@ -182,8 +183,12 @@ struct Socket : KernelSocketPoll::NativeOwner {
     std::optional<GuestSockets::LocalCredentials> peerCredentials;
     std::shared_ptr<std::atomic<bool>> connectWait = std::make_shared<std::atomic<bool>>(false);
 #ifndef _WIN32
-    std::mutex passedConnectWaitMutex;
-    std::deque<std::shared_ptr<std::atomic<bool>>> passedConnectWaits;
+    struct PassedState {
+        std::shared_ptr<std::atomic<bool>> connectWait;
+        std::optional<GuestSockets::LocalCredentials> peerCredentials;
+    };
+    std::mutex passedStateMutex;
+    std::deque<PassedState> passedStates;
 #endif
     Socket(NativeSocket value, int family, int type) : value(value), family(family), type(type) {}
     ~Socket() {
@@ -3241,8 +3246,8 @@ std::int64_t SendPassing(Socket& socket, const GuestMsghdr& message, std::vector
     host.msg_iov = &vector;
     host.msg_iovlen = 1;
     std::vector<char> control(CMSG_SPACE(descriptors.size() * sizeof(int)));
-    std::shared_ptr<Socket> peerForConnectWait;
-    std::size_t pushedConnectWaits = 0;
+    std::shared_ptr<Socket> peerForPassedState;
+    std::size_t pushedPassedStates = 0;
     if (!descriptors.empty()) {
         host.msg_control = control.data();
         host.msg_controllen = control.size();
@@ -3251,30 +3256,33 @@ std::int64_t SendPassing(Socket& socket, const GuestMsghdr& message, std::vector
         header->cmsg_type = SCM_RIGHTS;
         header->cmsg_len = CMSG_LEN(descriptors.size() * sizeof(int));
         std::memcpy(CMSG_DATA(header), descriptors.data(), descriptors.size() * sizeof(int));
-        peerForConnectWait = socket.peer.lock();
-        if (peerForConnectWait) {
-            std::vector<std::shared_ptr<std::atomic<bool>>> queuedStates;
+        peerForPassedState = socket.peer.lock();
+        if (peerForPassedState) {
+            std::vector<Socket::PassedState> queuedStates;
             queuedStates.reserve(descriptors.size());
             {
                 std::lock_guard registry(socketsMutex);
                 for (const int passed : descriptors) {
                     const auto found = sockets.find(passed);
-                    if (found != sockets.end() && found->second->family == GuestUnix) queuedStates.push_back(found->second->connectWait);
-                    else queuedStates.push_back(nullptr);
+                    if (found != sockets.end() && found->second->family == GuestUnix) {
+                        queuedStates.push_back(Socket::PassedState{found->second->connectWait, found->second->peerCredentials});
+                    } else {
+                        queuedStates.push_back(Socket::PassedState{});
+                    }
                 }
             }
-            std::lock_guard queueLock(peerForConnectWait->passedConnectWaitMutex);
-            for (auto& state : queuedStates) peerForConnectWait->passedConnectWaits.push_back(std::move(state));
-            pushedConnectWaits = queuedStates.size();
+            std::lock_guard queueLock(peerForPassedState->passedStateMutex);
+            for (auto& state : queuedStates) peerForPassedState->passedStates.push_back(std::move(state));
+            pushedPassedStates = queuedStates.size();
         }
     }
     const auto result = ::sendmsg(socket.value, &host, SocketSendFlags(socket, flags));
     if (result < 0) {
         const int error = SendError(socket);
-        if (pushedConnectWaits != 0 && peerForConnectWait) {
-            std::lock_guard queueLock(peerForConnectWait->passedConnectWaitMutex);
-            while (pushedConnectWaits-- > 0 && !peerForConnectWait->passedConnectWaits.empty()) {
-                peerForConnectWait->passedConnectWaits.pop_back();
+        if (pushedPassedStates != 0 && peerForPassedState) {
+            std::lock_guard queueLock(peerForPassedState->passedStateMutex);
+            while (pushedPassedStates-- > 0 && !peerForPassedState->passedStates.empty()) {
+                peerForPassedState->passedStates.pop_back();
             }
         }
         return Fail(error);
@@ -3289,7 +3297,7 @@ int GuestFromHostSocket(int domain) {
 int GuestFromHostSocketType(int type) {
     return type == SOCK_STREAM ? 1 : type == SOCK_DGRAM ? 2 : type == SOCK_SEQPACKET ? 5 : -1;
 }
-std::shared_ptr<Socket> PassedSocket(int native, std::shared_ptr<std::atomic<bool>> sharedConnectWait) {
+std::shared_ptr<Socket> PassedSocket(int native, Socket::PassedState passedState) {
     struct stat status{};
     if (::fstat(native, &status) != 0) throw std::runtime_error("recvmsg: a received descriptor cannot be queried, errno " + std::to_string(errno));
     if (!S_ISSOCK(status.st_mode)) return nullptr;
@@ -3306,8 +3314,8 @@ std::shared_ptr<Socket> PassedSocket(int native, std::shared_ptr<std::atomic<boo
     sockaddr_storage peer{};
     socklen_t peerLength = sizeof(peer);
     const bool connected = ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
-    std::optional<GuestSockets::LocalCredentials> peerCredentials;
-    if (family == GuestUnix && guestType != 2 && connected) {
+    std::optional<GuestSockets::LocalCredentials> peerCredentials = std::move(passedState.peerCredentials);
+    if (!peerCredentials && family == GuestUnix && guestType != 2 && connected) {
 #ifdef __linux__
         ucred credentials{};
         socklen_t credentialsLength = sizeof(credentials);
@@ -3326,7 +3334,13 @@ std::shared_ptr<Socket> PassedSocket(int native, std::shared_ptr<std::atomic<boo
         uid_t euid = 0;
         gid_t egid = 0;
         if (::getpeereid(native, &euid, &egid) == 0) {
-            if (euid == ::geteuid()) {
+            bool sameProcess = false;
+#ifdef LOCAL_PEERPID
+            pid_t peerPid = 0;
+            socklen_t peerPidLength = sizeof(peerPid);
+            sameProcess = ::getsockopt(native, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &peerPidLength) == 0 && peerPid == ::getpid();
+#endif
+            if (sameProcess) {
                 peerCredentials = CurrentCredentials();
             } else {
                 GuestSockets::LocalCredentials resolved{};
@@ -3338,6 +3352,7 @@ std::shared_ptr<Socket> PassedSocket(int native, std::shared_ptr<std::atomic<boo
         }
 #endif
     }
+    auto sharedConnectWait = std::move(passedState.connectWait);
 #ifdef __linux__
     if (family == GuestUnix && !sharedConnectWait) sharedConnectWait = SharedLinuxConnectWait(native);
 #endif
@@ -3356,16 +3371,16 @@ public:
     void Hold(int native) { natives.push_back(native); }
     int Install(bool closeOnExec, Socket& receiver) {
         while (!natives.empty()) {
-            std::shared_ptr<std::atomic<bool>> sharedConnectWait;
+            Socket::PassedState passedState;
             {
-                std::lock_guard queueLock(receiver.passedConnectWaitMutex);
-                if (!receiver.passedConnectWaits.empty()) {
-                    sharedConnectWait = std::move(receiver.passedConnectWaits.front());
-                    receiver.passedConnectWaits.pop_front();
+                std::lock_guard queueLock(receiver.passedStateMutex);
+                if (!receiver.passedStates.empty()) {
+                    passedState = std::move(receiver.passedStates.front());
+                    receiver.passedStates.pop_front();
                 }
             }
             const int native = natives.front();
-            auto socket = PassedSocket(native, std::move(sharedConnectWait));
+            auto socket = PassedSocket(native, std::move(passedState));
             natives.erase(natives.begin());
             if (!socket) {
                 numbers.push_back(native);
