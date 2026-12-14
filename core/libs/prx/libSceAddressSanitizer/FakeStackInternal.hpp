@@ -192,9 +192,7 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
     auto stack = EnsureCurrentFakeStack();
     if (!stack) return 0;
 
-    std::uintptr_t reusedBegin = 0;
-    std::uintptr_t reusedEnd = 0;
-    std::uint8_t* reusedFlagPtr = nullptr;
+    FakeFrame reusedFrame{};
     std::array<FakeFrame, SweepBudget> reclaimed{};
     std::size_t reclaimedCount = 0;
     {
@@ -207,12 +205,9 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
             if (it == stack->frames.end()) it = stack->frames.begin();
             for (std::size_t step = 0; step < steps && !stack->frames.empty(); ++step) {
                 if (IsFrameReleased(it->second)) {
-                    if (reusedBegin == 0 && it->second.classId == classId && it->second.releaseFlag) {
-                        std::atomic_ref<std::uint8_t>(*it->second.releaseFlag).store(1, std::memory_order_release);
-                        reusedBegin = it->second.begin;
-                        reusedEnd = it->second.end;
-                        reusedFlagPtr = it->second.releaseFlag.get();
-                        ++it;
+                    if (reusedFrame.begin == 0 && it->second.classId == classId && it->second.releaseFlag) {
+                        reusedFrame = std::move(it->second);
+                        it = stack->frames.erase(it);
                     } else {
                         reclaimed[reclaimedCount++] = std::move(it->second);
                         it = stack->frames.erase(it);
@@ -232,9 +227,10 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
         SafeFreeGuest(reclaimed[i].rawAllocation);
     }
 
-    if (reusedBegin != 0) {
-        const auto flagAddr = reinterpret_cast<std::uintptr_t>(reusedFlagPtr);
-        void* const flagSlot = reinterpret_cast<void*>(reusedEnd - sizeof(std::uintptr_t));
+    if (reusedFrame.begin != 0) {
+        std::atomic_ref<std::uint8_t>(*reusedFrame.releaseFlag).store(1, std::memory_order_release);
+        const auto flagAddr = reinterpret_cast<std::uintptr_t>(reusedFrame.releaseFlag.get());
+        void* const flagSlot = reinterpret_cast<void*>(reusedFrame.end - sizeof(std::uintptr_t));
         bool copied = false;
         if (IsGuestOwned(flagSlot, sizeof(flagAddr))) {
             try {
@@ -244,17 +240,17 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
             }
         }
         if (copied) {
-            std::lock_guard lock(stack->mutex);
-            if (stack->handle != nullptr && CurrentSlot().stack.get() == stack.get() && stack->frames.find(reusedBegin) != stack->frames.end()) {
-                return reusedBegin;
+            try {
+                std::lock_guard lock(stack->mutex);
+                if (stack->handle != nullptr && CurrentSlot().stack.get() == stack.get()) {
+                    const std::uintptr_t reusedBegin = reusedFrame.begin;
+                    stack->frames.insert_or_assign(reusedBegin, std::move(reusedFrame));
+                    return reusedBegin;
+                }
+            } catch (...) {
             }
-            return 0;
         }
-        void* rawToFree = nullptr;
-        std::unique_ptr<std::uint8_t> flagToFree;
-        if (TryRemoveFrame(stack, classId, reusedBegin, rawToFree, flagToFree)) {
-            SafeFreeGuest(rawToFree);
-        }
+        SafeFreeGuest(reusedFrame.rawAllocation);
         return 0;
     }
 

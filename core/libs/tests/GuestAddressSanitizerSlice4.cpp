@@ -530,11 +530,13 @@ bool gExerciseFakeStackInCallback = false;
 bool gCallbackExercised = false;
 bool gDestroyOnHostWrite = false;
 bool gHostWriteDestroyed = false;
+std::uintptr_t gLastHostWriteAddr = 0;
 
-void DestroyStackOnHostWrite(std::uintptr_t, std::size_t) {
+void DestroyStackOnHostWrite(std::uintptr_t address, std::size_t) {
     if (!gDestroyOnHostWrite) return;
     gDestroyOnHostWrite = false;
     gHostWriteDestroyed = true;
+    gLastHostWriteAddr = address;
     __asan_destroy_fake_stack();
 }
 
@@ -639,6 +641,26 @@ int RunReentryTests() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(gHostWriteDestroyed);
     Require(abortedFrame == 0);
+    Require(__asan_get_current_fake_stack() == nullptr);
+
+    const std::uintptr_t reuseCandidate = __asan_stack_malloc_0(32);
+    Require(reuseCandidate != 0);
+    std::uintptr_t reuseFlagAddr = 0;
+    std::memcpy(&reuseFlagAddr, reinterpret_cast<const void*>(reuseCandidate + 64 - sizeof(std::uintptr_t)), sizeof(reuseFlagAddr));
+    Require(reuseFlagAddr != 0);
+    auto* reuseFlagPtr = reinterpret_cast<std::uint8_t*>(reuseFlagAddr);
+    Require(*reuseFlagPtr == 1);
+    *reuseFlagPtr = 0;
+
+    gHostWriteDestroyed = false;
+    gLastHostWriteAddr = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(DestroyStackOnHostWrite);
+    gDestroyOnHostWrite = true;
+    const std::uintptr_t abortedReuse = __asan_stack_malloc_0(32);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(gHostWriteDestroyed);
+    Require(gLastHostWriteAddr == reuseCandidate + 64 - sizeof(std::uintptr_t));
+    Require(abortedReuse == 0);
     Require(__asan_get_current_fake_stack() == nullptr);
 
     const std::uintptr_t recoveredFrame = __asan_stack_malloc_0(32);
