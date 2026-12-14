@@ -19,7 +19,13 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#ifdef __linux__
+#include <dirent.h>
+#endif
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 static void Require(bool value, int line) {
@@ -137,6 +143,43 @@ static void CheckFileOpenAndSeek() {
     }
     const int holderFd = open_nid_postfix(racePath.string().c_str(), 0x0000 | 0x0020, 0);
     Check(holderFd >= 0);
+#ifndef _WIN32
+    struct stat originalRaceStat{};
+    Check(::stat(racePath.string().c_str(), &originalRaceStat) == 0);
+    const auto hasDistinctOpenOriginalFd = [&] {
+#ifdef __linux__
+        DIR* dir = ::opendir("/proc/self/fd");
+        if (dir == nullptr) return false;
+        bool matched = false;
+        while (const dirent* entry = ::readdir(dir)) {
+            if (entry->d_name[0] == '.') continue;
+            char* endPtr = nullptr;
+            const long parsed = std::strtol(entry->d_name, &endPtr, 10);
+            if (endPtr == entry->d_name || *endPtr != '\0' || parsed < 0 || parsed == holderFd) continue;
+            struct stat fdStat{};
+            if (::fstat(static_cast<int>(parsed), &fdStat) == 0 &&
+                fdStat.st_dev == originalRaceStat.st_dev &&
+                fdStat.st_ino == originalRaceStat.st_ino) {
+                matched = true;
+                break;
+            }
+        }
+        ::closedir(dir);
+        return matched;
+#else
+        for (int candidate = 0; candidate < 1024; ++candidate) {
+            if (candidate == holderFd) continue;
+            struct stat fdStat{};
+            if (::fstat(candidate, &fdStat) == 0 &&
+                fdStat.st_dev == originalRaceStat.st_dev &&
+                fdStat.st_ino == originalRaceStat.st_ino) {
+                return true;
+            }
+        }
+        return false;
+#endif
+    };
+#endif
     std::atomic<bool> openerStarted{false};
     int racedFd = -1;
     std::thread opener([&] {
@@ -144,19 +187,51 @@ static void CheckFileOpenAndSeek() {
         racedFd = open_nid_postfix(racePath.string().c_str(), 0x0000 | 0x0400 | 0x0020, 0);
     });
     while (!openerStarted.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#ifndef _WIN32
+    const auto raceDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool openerHeldOriginal = false;
+    while (std::chrono::steady_clock::now() < raceDeadline) {
+        if (hasDistinctOpenOriginalFd()) {
+            openerHeldOriginal = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!openerHeldOriginal) {
+        std::fprintf(stderr, "GuestKernelSlice1 rename race timed out waiting for opener to open original inode\n");
+        std::abort();
+    }
+#else
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
+#endif
     Check(sceKernelRename(replacementPath.string().c_str(), racePath.string().c_str()) == 0);
     Check(sceKernelClose(holderFd) == 0);
     opener.join();
-    Check(racedFd >= 0);
-    Check(sceKernelLseek(racedFd, 0, 2) == 0);
+    if (racedFd < 0) {
+        std::fprintf(stderr, "GuestKernelSlice1 rename race opener failed before lock acquisition\n");
+        std::abort();
+    }
+    if (sceKernelLseek(racedFd, 0, 2) != 0) {
+        std::fprintf(stderr, "GuestKernelSlice1 rename race failed to truncate locked descriptor\n");
+        std::abort();
+    }
     Check(sceKernelClose(racedFd) == 0);
     {
         std::ifstream in(racePath, std::ios::binary);
         std::string contents;
         in >> contents;
-        Check(contents == "replacement");
+        if (contents != "replacement") {
+            std::fprintf(stderr, "GuestKernelSlice1 rename race observed unexpected replacement contents '%s'\n", contents.c_str());
+            std::abort();
+        }
     }
+
+    const auto readOnlyCreatePath = base / "readonly-empty.bin";
+    const int roEmptyFd = open_nid_postfix(readOnlyCreatePath.string().c_str(), 0x0000 | 0x0200 | 0x0400 | 0x0020, 0444);
+    Check(roEmptyFd >= 0);
+    Check(sceKernelLseek(roEmptyFd, 0, 2) == 0);
+    Check(sceKernelClose(roEmptyFd) == 0);
+    std::filesystem::permissions(readOnlyCreatePath, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
 
     const int randFd = sceKernelOpen("/dev/urandom", 0x0000 | 0x0010, 0);
     Check(randFd >= 0);
@@ -251,6 +326,18 @@ static void CheckSocketOptionsAndPoll() {
     std::uint32_t transferredCredLen = sizeof(transferredCred);
     Check(getsockopt_nid_postfix(transferredFd, 0, 1, transferredCred, &transferredCredLen) == 0);
     Check(transferredCredLen == sizeof(transferredCred) && std::memcmp(xucred, transferredCred, sizeof(xucred)) == 0);
+
+    int transferredConnWait = -1;
+    std::uint32_t transferredConnLen = sizeof(transferredConnWait);
+    Check(getsockopt_nid_postfix(transferredFd, 0, 4, &transferredConnWait, &transferredConnLen) == 0);
+    Check(transferredConnWait == 1 && transferredConnLen == sizeof(transferredConnWait));
+    int disableConnWait = 0;
+    Check(setsockopt_nid_postfix(transferredFd, 0, 4, &disableConnWait, sizeof(disableConnWait)) == 0);
+    outLen = sizeof(outVal);
+    outVal = -1;
+    Check(getsockopt_nid_postfix(streamPair[0], 0, 4, &outVal, &outLen) == 0);
+    Check(outVal == 0);
+
     Check(close_nid_postfix(transferredFd) == 0);
     Check(close_nid_postfix(carrier[0]) == 0);
     Check(close_nid_postfix(carrier[1]) == 0);

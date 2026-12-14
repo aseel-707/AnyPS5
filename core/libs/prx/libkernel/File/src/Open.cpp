@@ -528,8 +528,11 @@ static int ApplyOpenLock(const std::filesystem::path& native, int fd, int flags)
                 error = GuestEisdir;
             else if (flock_nid_postfix(fd, operation) != 0)
                 error = *__error_nid_postfix();
-            else if ((hostError = File::TruncateOpenedFile(fd)) == 0)
-                RecordWrittenPath_nid_no_patch(native);
+            else {
+                const bool nonEmpty = sceKernelFstat(fd, &opened) != 0 || opened.st_size != 0;
+                if (!nonEmpty || (hostError = File::TruncateOpenedFile(fd)) == 0)
+                    RecordWrittenPath_nid_no_patch(native);
+            }
         } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) {
             error = *__error_nid_postfix();
         }
@@ -1015,6 +1018,9 @@ std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
                 if (!S_ISREG(status.st_mode)) return SCE_KERNEL_ERROR_ENOTTY;
                 if (offset < 0) return SCE_KERNEL_ERROR_ENXIO;
                 const int nativeWhence = whence == 3 ? SEEK_DATA : SEEK_HOLE;
+#ifdef __APPLE__
+                const auto appending = File::LockAppendingTransfer(d);
+#endif
                 const off_t positioned = ::lseek(d, static_cast<off_t>(offset), nativeWhence);
                 return positioned < 0 ? SceIoErrorFromErrno(errno) : static_cast<std::int64_t>(positioned);
 #endif

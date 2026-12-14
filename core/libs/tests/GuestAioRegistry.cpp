@@ -207,12 +207,18 @@ static void CheckAioProcessingOwnership(bool fail) {
         Check(sceKernelAioCancelRequests(ids, 2, states) == 0 && states[0] == 3 && states[1] == 2);
     }
     {
+        std::int32_t busyId = pending;
+        std::int32_t busyState = -7;
+        Check(sceKernelAioDeleteRequests(&busyId, 1, &busyState) == 0 && busyState == SCE_KERNEL_ERROR_EBUSY);
         const auto removable = SubmitEmptyAio();
         std::int32_t ids[2]{removable, pending};
         std::int32_t states[2]{-7, -7};
-        Check(sceKernelAioDeleteRequests(ids, 2, states) == 0 && states[0] == 0 && states[1] == SCE_KERNEL_ERROR_EBUSY);
+        bool mixedRefused = false;
+        try { sceKernelAioDeleteRequests(ids, 2, states); } catch (const std::runtime_error&) { mixedRefused = true; }
+        Check(mixedRefused && states[0] == -7 && states[1] == -7);
         state = -7;
-        Check(sceKernelAioPollRequest(removable, &state) == 0 && state == SCE_KERNEL_ERROR_ESRCH);
+        Check(sceKernelAioPollRequest(removable, &state) == 0 && state == 3);
+        DeleteAio(removable);
     }
     Check(sceKernelAioPollRequest(completed, &state) == 0 && state == 3);
     Check(sceKernelAioPollRequest(pending, &state) == 0 && state == 2);
