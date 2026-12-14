@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/BreakIteratorBackend.hpp"
 #include "prx/libSceIcu/BreakIteratorInternal.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
+#include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
@@ -114,23 +115,66 @@ struct RBBIStateTableHeaderLayout {
 
 static_assert(sizeof(RBBIStateTableHeaderLayout) == 20);
 
+constexpr std::uint32_t Rbbi8BitsRowsFlag = 4u;
+constexpr std::uint32_t MaxLookAheadResults = 65536u;
+
 bool SectionInBounds(std::uint32_t offset, std::uint32_t len, std::uint64_t bound, bool required) {
     if (len == 0) return !required && static_cast<std::uint64_t>(offset) <= bound;
     if (offset < sizeof(RBBIDataHeaderLayout)) return false;
     return static_cast<std::uint64_t>(offset) + static_cast<std::uint64_t>(len) <= bound;
 }
 
+bool StatusRecordValid(const std::uint8_t* statusBase, std::uint32_t statusCount, std::uint32_t index) {
+    if (index >= statusCount) return false;
+    std::int32_t count = 0;
+    std::memcpy(&count, statusBase + static_cast<std::size_t>(index) * sizeof(std::int32_t), sizeof(count));
+    if (count < 0) return false;
+    return static_cast<std::uint64_t>(index) + static_cast<std::uint64_t>(count) < statusCount;
+}
+
+std::uint16_t ReadRowEntry(const std::uint8_t* row, std::size_t index, bool use8Bits) {
+    if (use8Bits) return row[index];
+    std::uint16_t value = 0;
+    std::memcpy(&value, row + index * sizeof(std::uint16_t), sizeof(value));
+    return value;
+}
+
 bool StateTableValid(const std::uint8_t* data, std::uint32_t offset, std::uint32_t len, std::uint64_t bound,
-                     bool required) {
-    if (!SectionInBounds(offset, len, bound, required)) return false;
-    if (len == 0) return true;
+                     std::uint32_t catCount, const std::uint8_t* statusBase, std::uint32_t statusCount,
+                     bool isForward) {
+    if (!SectionInBounds(offset, len, bound, true)) return false;
     if ((offset % 4u) != 0 || len < sizeof(RBBIStateTableHeaderLayout)) return false;
     RBBIStateTableHeaderLayout table{};
     std::memcpy(&table, data + offset, sizeof(table));
+    if (catCount == 0u || table.numStates < 2u) return false;
+    const bool use8Bits = (table.flags & Rbbi8BitsRowsFlag) != 0u;
+    const std::uint64_t elemSize = use8Bits ? 1u : 2u;
+    if (!use8Bits && (table.rowLen % 2u) != 0u) return false;
+    const std::uint64_t minRowBytes = (3u + static_cast<std::uint64_t>(catCount)) * elemSize;
+    if (table.rowLen < minRowBytes) return false;
     const std::uint64_t rowsBytes =
         static_cast<std::uint64_t>(table.numStates) * static_cast<std::uint64_t>(table.rowLen);
     if (rowsBytes > static_cast<std::uint64_t>(len) - sizeof(RBBIStateTableHeaderLayout)) return false;
-    if (table.lookAheadResultsSize > len) return false;
+    if (table.lookAheadResultsSize > MaxLookAheadResults
+        || static_cast<std::uint64_t>(table.lookAheadResultsSize) * sizeof(std::int32_t) > bound) {
+        return false;
+    }
+    const std::uint8_t* tableBase = data + offset + sizeof(RBBIStateTableHeaderLayout);
+    for (std::uint32_t state = 0; state < table.numStates; ++state) {
+        const std::uint8_t* row = tableBase + static_cast<std::size_t>(state) * table.rowLen;
+        if (isForward) {
+            const std::uint16_t accepting = ReadRowEntry(row, 0, use8Bits);
+            const std::uint16_t lookAhead = ReadRowEntry(row, 1, use8Bits);
+            const std::uint16_t tagsIdx = ReadRowEntry(row, 2, use8Bits);
+            if (accepting > 1u && accepting >= table.lookAheadResultsSize) return false;
+            if (lookAhead == 1u || (lookAhead > 1u && lookAhead >= table.lookAheadResultsSize)) return false;
+            if (!StatusRecordValid(statusBase, statusCount, tagsIdx)) return false;
+        }
+        for (std::uint32_t cat = 0; cat < catCount; ++cat) {
+            const std::uint16_t nextState = ReadRowEntry(row, 3u + cat, use8Bits);
+            if (nextState >= table.numStates) return false;
+        }
+    }
     return true;
 }
 
@@ -141,12 +185,23 @@ bool ValidateBinaryRules(const std::uint8_t* data, std::size_t length) {
     if (header.magic != 0xb1a0u || header.formatVersion[0] != 6u) return false;
     if (header.length < sizeof(RBBIDataHeaderLayout) || header.length > length) return false;
     const std::uint64_t bound = header.length;
-    if (!StateTableValid(data, header.fTable, header.fTableLen, bound, true)) return false;
-    if (!StateTableValid(data, header.rTable, header.rTableLen, bound, false)) return false;
+    if (!SectionInBounds(header.statusTable, header.statusTableLen, bound, true)) return false;
+    if ((header.statusTable % 4u) != 0u || (header.statusTableLen % sizeof(std::int32_t)) != 0u
+        || header.statusTableLen < 2u * sizeof(std::int32_t)) {
+        return false;
+    }
+    const std::uint8_t* statusBase = data + header.statusTable;
+    const std::uint32_t statusCount = header.statusTableLen / static_cast<std::uint32_t>(sizeof(std::int32_t));
+    if (!StatusRecordValid(statusBase, statusCount, 0u)) return false;
+    if (!StateTableValid(data, header.fTable, header.fTableLen, bound, header.catCount, statusBase, statusCount, true)) {
+        return false;
+    }
+    if (!StateTableValid(data, header.rTable, header.rTableLen, bound, header.catCount, statusBase, statusCount,
+                         false)) {
+        return false;
+    }
     if (!SectionInBounds(header.trie, header.trieLen, bound, true)) return false;
     if (!SectionInBounds(header.ruleSource, header.ruleSourceLen, bound, true)) return false;
-    if (!SectionInBounds(header.statusTable, header.statusTableLen, bound, false)) return false;
-    if (header.statusTableLen > 0 && (header.statusTable % 4u) != 0) return false;
     return true;
 }
 
@@ -199,6 +254,12 @@ std::shared_ptr<BreakIteratorSlot> RequireSlot(const void* bi, const char* calle
 
 namespace Icu::BreakIteratorInternal {
 
+std::shared_ptr<std::u16string> ResolvedBreakIterator::GetTextStorage() const {
+    auto* slot = static_cast<BreakIteratorSlot*>(keepAlive.get());
+    if (!slot) return nullptr;
+    return slot->textStorage;
+}
+
 void ResolvedBreakIterator::SetTextStorage(std::shared_ptr<std::u16string> textStorage) const {
     auto* slot = static_cast<BreakIteratorSlot*>(keepAlive.get());
     if (!slot) return;
@@ -216,6 +277,11 @@ ResolvedBreakIterator Resolve(const UBreakIterator* bi) {
     auto slot = AcquireSlot(bi);
     if (!slot) return {};
     return {slot->handle, &slot->mutex, std::move(slot)};
+}
+
+void CloseGuestUText(void* guestUText) {
+    if (!guestUText) return;
+    utext_close(static_cast<UText*>(guestUText));
 }
 
 }

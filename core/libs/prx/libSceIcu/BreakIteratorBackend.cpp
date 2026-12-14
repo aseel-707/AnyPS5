@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/BreakIteratorBackend.hpp"
+#include "prx/libSceIcu/BreakIteratorInternal.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/ubrk.h"
 #include "unicode/utext.h"
@@ -164,12 +165,25 @@ struct HostChunkBuffer {
     std::vector<char16_t> chars;
 };
 
+void CloseAdoptedGuestUText(void* guestUText) noexcept {
+    if (!guestUText) return;
+    UText snapshot{};
+    if (!CopyIn(&snapshot, guestUText, sizeof(snapshot))) return;
+    if (snapshot.magic != UTEXT_MAGIC || (snapshot.flags & 4) == 0 || snapshot.pFuncs == nullptr) return;
+    GuestUTextFuncs funcs{};
+    if (!CopyIn(&funcs, snapshot.pFuncs, sizeof(funcs))) return;
+    if (!IsOptionalExecutable(funcs.close)) return;
+    try {
+        Icu::BreakIteratorInternal::CloseGuestUText(guestUText);
+    } catch (...) {
+    }
+}
+
 void ReleaseShared(SharedGuestUText* shared) {
     if (!shared) return;
     if (shared->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        if (shared->ownedClone && shared->guestText && shared->funcs.close
-            && GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(shared->funcs.close))) {
-            shared->funcs.close(shared->guestText);
+        if (shared->ownedClone && shared->guestText) {
+            CloseAdoptedGuestUText(shared->guestText);
         }
         delete shared;
     }
@@ -249,7 +263,6 @@ OwnedShared CreateSharedFromGuest(void* guestUText, bool deep, UErrorCode* statu
         }
         UText clonedSnapshot{};
         if (!CopyIn(&clonedSnapshot, clonedGuest, sizeof(clonedSnapshot))) {
-            if (guestFuncs.close) guestFuncs.close(clonedGuest);
             if (deferFault) {
                 RecordBridgeFault(caller);
                 if (status) *status = U_INTERNAL_PROGRAM_ERROR;
@@ -259,7 +272,7 @@ OwnedShared CreateSharedFromGuest(void* guestUText, bool deep, UErrorCode* statu
         }
         GuestUTextFuncs clonedFuncs{};
         if (!LoadGuestUTextFuncs(clonedSnapshot, clonedFuncs)) {
-            if (guestFuncs.close) guestFuncs.close(clonedGuest);
+            CloseAdoptedGuestUText(clonedGuest);
             if (deferFault) {
                 RecordBridgeFault(caller);
                 if (status) *status = U_INTERNAL_PROGRAM_ERROR;
@@ -273,19 +286,21 @@ OwnedShared CreateSharedFromGuest(void* guestUText, bool deep, UErrorCode* statu
         shared->funcs = clonedFuncs;
         return shared;
     }
+    if (guestSnapshot.extraSize != 0) {
+        if (status) *status = U_UNSUPPORTED_ERROR;
+        return nullptr;
+    }
     OwnedShared shared(new SharedGuestUText());
     shared->funcs = guestFuncs;
-    if (guestSnapshot.extraSize == 0) {
-        shared->ownedCopy = guestSnapshot;
-        shared->usesOwnedCopy = true;
-        shared->guestText = &shared->ownedCopy;
-    } else {
-        shared->guestText = guestUText;
-    }
+    shared->ownedCopy = guestSnapshot;
+    shared->usesOwnedCopy = true;
+    shared->guestText = &shared->ownedCopy;
     return shared;
 }
 
-bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller, bool deferFault) {
+bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller, bool deferFault,
+                        bool checkAccess = false, std::int64_t accessedIndex = 0, bool accessForward = true,
+                        bool accessOk = false) {
     UText snapshot{};
     if (!CopyIn(&snapshot, shared->guestText, sizeof(snapshot))) {
         InvalidateBridge(ut);
@@ -295,11 +310,29 @@ bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller,
         }
         GuestFault_nid_no_patch(caller);
     }
-    const bool validMeta = snapshot.chunkLength >= 0 && snapshot.chunkLength <= MaxChunkLength
-                           && snapshot.chunkOffset >= 0 && snapshot.chunkOffset <= snapshot.chunkLength
-                           && snapshot.nativeIndexingLimit >= 0 && snapshot.nativeIndexingLimit <= snapshot.chunkLength
-                           && snapshot.chunkNativeStart >= 0 && snapshot.chunkNativeStart <= snapshot.chunkNativeLimit
-                           && (snapshot.chunkLength == 0 || snapshot.chunkContents != nullptr);
+    bool validMeta = snapshot.chunkLength >= 0 && snapshot.chunkLength <= MaxChunkLength
+                     && snapshot.chunkOffset >= 0 && snapshot.chunkOffset <= snapshot.chunkLength
+                     && snapshot.nativeIndexingLimit >= 0 && snapshot.nativeIndexingLimit <= snapshot.chunkLength
+                     && snapshot.chunkNativeStart >= 0 && snapshot.chunkNativeStart <= snapshot.chunkNativeLimit
+                     && (snapshot.chunkLength == 0 || snapshot.chunkContents != nullptr);
+    if (validMeta && checkAccess && accessOk) {
+        validMeta = snapshot.chunkLength > 0 && snapshot.chunkContents != nullptr
+                    && snapshot.chunkNativeStart < snapshot.chunkNativeLimit;
+        if (validMeta) {
+            if (accessForward) {
+                validMeta = snapshot.chunkOffset < snapshot.chunkLength
+                            && (accessedIndex < 0
+                                    ? (snapshot.chunkNativeStart == 0 && snapshot.chunkOffset == 0)
+                                    : (accessedIndex >= snapshot.chunkNativeStart
+                                       && accessedIndex < snapshot.chunkNativeLimit));
+            } else {
+                validMeta = snapshot.chunkOffset > 0
+                            && (accessedIndex <= snapshot.chunkNativeLimit
+                                    ? accessedIndex > snapshot.chunkNativeStart
+                                    : snapshot.chunkOffset == snapshot.chunkLength);
+            }
+        }
+    }
     if (!validMeta) {
         InvalidateBridge(ut);
         if (deferFault) {
@@ -422,7 +455,7 @@ UBool U_CALLCONV BridgeAccess(UText* ut, int64_t nativeIndex, UBool forward) {
         }
         std::lock_guard lock(shared->mutex);
         const std::int8_t ok = shared->funcs.access(shared->guestText, nativeIndex, forward ? 1 : 0);
-        if (!SyncChunkFromGuest(ut, shared, "ubrk_setUText", true)) {
+        if (!SyncChunkFromGuest(ut, shared, "ubrk_setUText", true, true, nativeIndex, forward != 0, ok != 0)) {
             return false;
         }
         return ok != 0;

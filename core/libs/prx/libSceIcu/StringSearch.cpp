@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/BreakIteratorBackend.hpp"
 #include "prx/libSceIcu/BreakIteratorInternal.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -198,11 +199,19 @@ UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t* pattern, std::
     {
         std::unique_lock<std::mutex> biLock;
         if (resolvedBi.mutex) biLock = std::unique_lock<std::mutex>(*resolvedBi.mutex);
+        std::shared_ptr<std::u16string> previousText = resolvedBi.GetTextStorage();
         owned.reset(Icu::StringSearchBackend::Open(patternPtr, hostPatternLength, textPtr, hostTextLength,
                                                    hostLocale.c_str(), resolvedBi.nativeHandle, &local));
         if (resolvedBi.nativeHandle && slot->textStorage) {
             if (local <= 0 && owned) {
                 resolvedBi.SetTextStorage(slot->textStorage);
+            } else if (previousText) {
+                std::int32_t restoreStatus = 0;
+                Icu::BreakIteratorBackend::SetText(resolvedBi.nativeHandle, previousText->c_str(),
+                                                   static_cast<std::int32_t>(previousText->size()), &restoreStatus);
+                if (restoreStatus > 0) {
+                    resolvedBi.RetainTextStorage(slot->textStorage);
+                }
             } else {
                 resolvedBi.RetainTextStorage(slot->textStorage);
             }

@@ -57,6 +57,7 @@ constexpr std::int32_t Done = -1;
 constexpr std::int32_t IllegalArgument = 1;
 constexpr std::int32_t InvalidFormat = 3;
 constexpr std::int32_t BufferOverflow = 15;
+constexpr std::int32_t UnsupportedError = 16;
 constexpr std::int32_t SafeCloneAllocatedWarning = -126;
 constexpr std::size_t HeaderWords = 7;
 
@@ -619,20 +620,39 @@ void TestLocaleOpenWithData() {
 }
 
 int g_clonedUTextLiveCount = 0;
+int g_clonedUTextHeapAllocCount = 0;
+int g_clonedUTextHeapFreeCount = 0;
+
+void* APS5_VABI TestIcuAllocate(const void*, std::size_t size) {
+    ++g_clonedUTextHeapAllocCount;
+    return std::malloc(size);
+}
+
+void* APS5_VABI TestIcuReallocate(const void*, void* ptr, std::size_t size) {
+    return std::realloc(ptr, size);
+}
+
+void APS5_VABI TestIcuFree(const void*, void* ptr) {
+    if (ptr) ++g_clonedUTextHeapFreeCount;
+    std::free(ptr);
+}
 
 void* APS5_VABI GuestCloneableClone(void* dest, const void* srcPtr, std::int8_t, std::int32_t* status) {
     if (*status > 0) return dest;
     const auto* src = static_cast<const GuestUTextLayout*>(srcPtr);
-    auto* copy = dest ? static_cast<GuestUTextLayout*>(dest) : new GuestUTextLayout();
+    auto* copy = dest ? static_cast<GuestUTextLayout*>(dest)
+                      : static_cast<GuestUTextLayout*>(uprv_malloc_nid_postfix(sizeof(GuestUTextLayout)));
+    if (!copy) return nullptr;
     *copy = *src;
-    if (!dest) ++g_clonedUTextLiveCount;
+    if (!dest) {
+        copy->flags = 1 | 4;
+        ++g_clonedUTextLiveCount;
+    }
     return copy;
 }
 
-void APS5_VABI GuestCloneableClose(void* utPtr) {
-    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+void APS5_VABI GuestCloneableClose(void*) {
     --g_clonedUTextLiveCount;
-    delete ut;
 }
 
 const GuestUTextFuncs g_cloneableUTextFuncs = {
@@ -676,6 +696,117 @@ const GuestUTextFuncs g_failingChunkUTextFuncs = {
     nullptr,
     GuestNativeLength,
     GuestFailingAccess,
+    nullptr,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+std::int8_t APS5_VABI GuestEmptySuccessAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
+    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+    if (index > 0) {
+        ut->chunkContents = nullptr;
+        ut->chunkLength = 0;
+        ut->chunkOffset = 0;
+        ut->nativeIndexingLimit = 0;
+        ut->chunkNativeStart = 0;
+        ut->chunkNativeLimit = 0;
+        return 1;
+    }
+    return GuestAccess(utPtr, index, forward);
+}
+
+const GuestUTextFuncs g_emptySuccessUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestNativeLength,
+    GuestEmptySuccessAccess,
+    nullptr,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+std::int8_t APS5_VABI GuestBadForwardOffsetAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
+    const std::int8_t ok = GuestAccess(utPtr, index, forward);
+    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+    if (forward && index > 0 && ok) {
+        ut->chunkOffset = ut->chunkLength;
+        return 1;
+    }
+    return ok;
+}
+
+const GuestUTextFuncs g_badForwardOffsetUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestNativeLength,
+    GuestBadForwardOffsetAccess,
+    nullptr,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+std::int8_t APS5_VABI GuestBadBackwardOffsetAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
+    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+    const std::int64_t length = ut->a;
+    if (forward) {
+        if (index < 0) index = 0;
+        if (index >= length) {
+            ut->chunkContents = static_cast<const char16_t*>(ut->context) + length;
+            ut->chunkNativeStart = length;
+            ut->chunkNativeLimit = length;
+            ut->chunkLength = 0;
+            ut->nativeIndexingLimit = 0;
+            ut->chunkOffset = 0;
+            return 0;
+        }
+        ut->chunkContents = static_cast<const char16_t*>(ut->context) + index;
+        ut->chunkNativeStart = index;
+        ut->chunkNativeLimit = index + 1;
+        ut->chunkLength = 1;
+        ut->nativeIndexingLimit = 1;
+        ut->chunkOffset = 0;
+        return 1;
+    }
+    const std::int8_t ok = GuestAccess(utPtr, index, forward);
+    if (ok) {
+        ut->chunkOffset = 0;
+        return 1;
+    }
+    return ok;
+}
+
+const GuestUTextFuncs g_badBackwardOffsetUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestNativeLength,
+    GuestBadBackwardOffsetAccess,
     nullptr,
     nullptr,
     nullptr,
@@ -757,6 +888,115 @@ void TestAuditRegressions() {
                     && status == InvalidFormat,
                 "OOB fStatusTable rejected with InvalidFormat");
     }
+    {
+        auto emptyRTable = validBin;
+        const std::uint32_t zero = 0u;
+        std::memcpy(emptyRTable.data() + 28, &zero, sizeof(zero));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(emptyRTable.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "empty fRTable rejected with InvalidFormat");
+    }
+    {
+        auto emptyStatusTable = validBin;
+        const std::uint32_t zero = 0u;
+        std::memcpy(emptyStatusTable.data() + 52, &zero, sizeof(zero));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(emptyStatusTable.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "empty fStatusTable rejected with InvalidFormat");
+    }
+    {
+        auto tinyStatusTable = validBin;
+        const std::uint32_t four = 4u;
+        std::memcpy(tinyStatusTable.data() + 52, &four, sizeof(four));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(tinyStatusTable.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "1-entry fStatusTable rejected with InvalidFormat");
+    }
+    {
+        std::uint32_t fTableOff = 0;
+        std::memcpy(&fTableOff, validBin.data() + 16, sizeof(fTableOff));
+        std::uint32_t rowLen = 0;
+        std::uint32_t lookAheadSize = 0;
+        std::uint32_t flags = 0;
+        std::memcpy(&rowLen, validBin.data() + fTableOff + 4, sizeof(rowLen));
+        std::memcpy(&lookAheadSize, validBin.data() + fTableOff + 12, sizeof(lookAheadSize));
+        std::memcpy(&flags, validBin.data() + fTableOff + 16, sizeof(flags));
+        const bool use8Bits = (flags & 4u) != 0u;
+        const std::size_t row1Off = static_cast<std::size_t>(fTableOff) + 20u + rowLen;
+        const std::size_t elemSize = use8Bits ? 1u : 2u;
+
+        auto badLookAhead = validBin;
+        const std::uint16_t oobSlot = static_cast<std::uint16_t>(lookAheadSize < 2u ? 2u : lookAheadSize);
+        if (use8Bits) {
+            badLookAhead[row1Off + elemSize] = static_cast<std::uint8_t>(oobSlot);
+        } else {
+            std::memcpy(badLookAhead.data() + row1Off + elemSize, &oobSlot, sizeof(oobSlot));
+        }
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badLookAhead.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "OOB row fLookAhead slot rejected with InvalidFormat");
+
+        auto lookAheadOne = validBin;
+        const std::uint16_t one = 1u;
+        if (use8Bits) {
+            lookAheadOne[row1Off + elemSize] = 1u;
+        } else {
+            std::memcpy(lookAheadOne.data() + row1Off + elemSize, &one, sizeof(one));
+        }
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(lookAheadOne.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "row fLookAhead==1 rejected with InvalidFormat");
+
+        auto badAccepting = validBin;
+        if (use8Bits) {
+            badAccepting[row1Off] = static_cast<std::uint8_t>(oobSlot);
+        } else {
+            std::memcpy(badAccepting.data() + row1Off, &oobSlot, sizeof(oobSlot));
+        }
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badAccepting.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "OOB row fAccepting lookahead slot rejected with InvalidFormat");
+
+        auto badTagsIdx = validBin;
+        const std::uint16_t oobTag = use8Bits ? 250u : 60000u;
+        if (use8Bits) {
+            badTagsIdx[row1Off + 2u * elemSize] = static_cast<std::uint8_t>(oobTag);
+        } else {
+            std::memcpy(badTagsIdx.data() + row1Off + 2u * elemSize, &oobTag, sizeof(oobTag));
+        }
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badTagsIdx.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "OOB row fTagsIdx rejected with InvalidFormat");
+
+        auto badNextState = validBin;
+        const std::uint16_t oobState = use8Bits ? 250u : 60000u;
+        if (use8Bits) {
+            badNextState[row1Off + 3u * elemSize] = static_cast<std::uint8_t>(oobState);
+        } else {
+            std::memcpy(badNextState.data() + row1Off + 3u * elemSize, &oobState, sizeof(oobState));
+        }
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badNextState.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "OOB row fNextState rejected with InvalidFormat");
+
+        std::uint32_t statusOff = 0;
+        std::memcpy(&statusOff, validBin.data() + 48, sizeof(statusOff));
+        auto badStatusCount = validBin;
+        const std::int32_t hugeCount = 100000;
+        std::memcpy(badStatusCount.data() + statusOff, &hugeCount, sizeof(hugeCount));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badStatusCount.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "overflowing statusTable record count rejected with InvalidFormat");
+    }
 
     {
         ReadOnlyPage page;
@@ -780,7 +1020,12 @@ void TestAuditRegressions() {
     }
 
     {
+        status = 0;
+        u_setMemoryFunctions_nid_postfix(nullptr, TestIcuAllocate, TestIcuReallocate, TestIcuFree, &status);
+        Require(status == 0, "u_setMemoryFunctions succeeds for cloneable UText test");
         g_clonedUTextLiveCount = 0;
+        g_clonedUTextHeapAllocCount = 0;
+        g_clonedUTextHeapFreeCount = 0;
         const std::u16string origText = u"hello world";
         const std::u16string reusedText = u"xy";
         GuestUTextLayout ut = MakeGuestUText(origText);
@@ -825,8 +1070,62 @@ void TestAuditRegressions() {
         RequireFault([&] { ubrk_last(validBi); }, "unreadable chunk during access faults cleanly");
     }
 
+    {
+        const std::u16string smallText = u"ab cd";
+        GuestUTextLayout emptyAccessUt = MakeGuestUText(smallText);
+        emptyAccessUt.chunkNativeLimit = 2;
+        emptyAccessUt.chunkLength = 2;
+        emptyAccessUt.nativeIndexingLimit = 2;
+        emptyAccessUt.pFuncs = &g_emptySuccessUTextFuncs;
+        status = 0;
+        ubrk_setUText(validBi, reinterpret_cast<UText*>(&emptyAccessUt), &status);
+        Require(status == 0, "setUText with empty-access provider succeeds initially");
+        RequireFault([&] { ubrk_last(validBi); }, "access returning true with empty chunk faults");
+    }
+
+    {
+        const std::u16string smallText = u"ab cd";
+        GuestUTextLayout badForwardUt = MakeGuestUText(smallText);
+        badForwardUt.chunkNativeLimit = 2;
+        badForwardUt.chunkLength = 2;
+        badForwardUt.nativeIndexingLimit = 2;
+        badForwardUt.pFuncs = &g_badForwardOffsetUTextFuncs;
+        status = 0;
+        ubrk_setUText(validBi, reinterpret_cast<UText*>(&badForwardUt), &status);
+        Require(status == 0, "setUText with bad-forward provider succeeds initially");
+        RequireFault([&] { ubrk_next(validBi); }, "forward access with chunkOffset==chunkLength faults");
+    }
+
+    {
+        const std::u16string longText = u"ab cd ef gh ij kl mn op qr st uv";
+        GuestUTextLayout badBackwardUt = MakeGuestUText(longText);
+        badBackwardUt.chunkContents = longText.data();
+        badBackwardUt.chunkNativeStart = 0;
+        badBackwardUt.chunkNativeLimit = 1;
+        badBackwardUt.chunkLength = 1;
+        badBackwardUt.nativeIndexingLimit = 1;
+        badBackwardUt.chunkOffset = 0;
+        badBackwardUt.pFuncs = &g_badBackwardOffsetUTextFuncs;
+        status = 0;
+        ubrk_setUText(validBi, reinterpret_cast<UText*>(&badBackwardUt), &status);
+        Require(status == 0, "setUText with bad-backward provider succeeds initially");
+        RequireFault([&] { ubrk_preceding(validBi, 25); }, "backward access with chunkOffset==0 faults");
+    }
+
+    {
+        const std::u16string smallText = u"ab cd";
+        GuestUTextLayout extraUt = MakeGuestUText(smallText);
+        extraUt.extraSize = 32;
+        status = 0;
+        ubrk_setUText(validBi, reinterpret_cast<UText*>(&extraUt), &status);
+        Require(status == UnsupportedError, "non-cloneable UText with extraSize!=0 rejected");
+    }
+
     ubrk_close(validBi);
-    Require(g_clonedUTextLiveCount == 0, "all cloned guest UText instances released");
+    Require(g_clonedUTextLiveCount == 0 && g_clonedUTextHeapAllocCount > 0
+                && g_clonedUTextHeapFreeCount == g_clonedUTextHeapAllocCount,
+            "all cloned guest UText instances closed and freed via utext_close");
+    u_cleanup_nid_postfix();
 }
 
 }

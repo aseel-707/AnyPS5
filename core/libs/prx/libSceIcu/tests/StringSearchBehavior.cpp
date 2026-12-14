@@ -277,6 +277,17 @@ void TestWithBreakIterator() {
 
     ubrk_close(clonedBi);
     ubrk_close(bi);
+
+    status = 0;
+    UBreakIterator* standaloneBi = ubrk_openRules_nid_postfix(u"[A-Za-z]+ {200};\n", -1, u"alpha beta", -1, nullptr,
+                                                              &status);
+    Require(status == 0 && standaloneBi != nullptr, "open standalone break iterator");
+    status = 0;
+    Require(usearch_open_nid_postfix(u"", 0, u"something different", -1, "en", standaloneBi, &status) == nullptr
+                && status == IllegalArgument,
+            "failed usearch_open with standalone break iterator returns null");
+    Require(ubrk_last(standaloneBi) == 10, "standalone break iterator text binding preserved after failed usearch_open");
+    ubrk_close(standaloneBi);
 }
 
 void TestInvalidGuestPointers() {
