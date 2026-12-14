@@ -1099,6 +1099,15 @@ void EqueueDescriptorClosed(int descriptor) {
     NotifyDescriptorCloseObservers(descriptor);
 }
 
+void FinishEqueueDescriptorReplacement(KqueueDescriptorReplacementCleanup cleanup) {
+    if (!cleanup.active) {
+        return;
+    }
+    const int descriptor = cleanup.descriptor;
+    FinishKqueueDescriptorReplacement(std::move(cleanup));
+    NotifyDescriptorCloseObservers(descriptor);
+}
+
 void EqueueDescriptorReadShut(int descriptor) {
     KqueueDescriptorReadShut(descriptor);
 }

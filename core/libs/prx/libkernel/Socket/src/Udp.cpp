@@ -63,6 +63,7 @@
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <climits>
@@ -254,6 +255,9 @@ std::map<int, std::shared_ptr<Socket>> sockets;
 std::set<int> closeOnExecDescriptors;
 std::mutex releasingMutex;
 std::bitset<GuestSocketDescriptorLimit> releasingNumbers;
+#ifdef APS5_KQUEUE_TESTING
+std::atomic<bool> g_socketDuplicateToFailNextAllocForTesting{false};
+#endif
 #ifdef _WIN32
 int ReserveNumber(NativeSocket) {
     const HANDLE placeholder = ::CreateFileW(L"NUL", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -291,9 +295,20 @@ int CopyNumber(int number, int minimum = 0) {
     }
     return copy;
 }
-int CopyNumberTo(int number, int target) {
+int CopyNumberTo(int number, int target, KqueueDescriptorReplacementCleanup& kqueueCleanup) {
     if (target >= GuestSocketDescriptorLimit) return Fail(24);
-    return ::_dup2(number, target) != 0 ? Fail(errno == EMFILE ? 24 : 9) : 0;
+    int duplicated = -1;
+    int dupErrno = 0;
+    {
+        auto reservationLock = LockKqueueDescriptorMutation();
+        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup);
+        duplicated = ::_dup2(number, target);
+        dupErrno = errno;
+        if (duplicated == 0) {
+            DetachKqueueDescriptorLocked(target, kqueueCleanup);
+        }
+    }
+    return duplicated != 0 ? Fail(dupErrno == EMFILE ? 24 : 9) : 0;
 }
 void ReleaseNumber(int number) {
     ::_close(number);
@@ -318,9 +333,24 @@ int CopyNumber(int number, int minimum = 0) {
     }
     return copy;
 }
-int CopyNumberTo(int number, int target) {
+int CopyNumberTo(int number, int target, KqueueDescriptorReplacementCleanup& kqueueCleanup) {
     if (target >= GuestSocketDescriptorLimit) return Fail(24);
-    return ::dup2(number, target) < 0 ? Fail(NativeError()) : 0;
+    int duplicated = -1;
+    int dupErrno = 0;
+    {
+        auto reservationLock = LockKqueueDescriptorMutation();
+        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup);
+        duplicated = ::dup2(number, target);
+        dupErrno = errno;
+        if (duplicated >= 0) {
+            DetachKqueueDescriptorLocked(target, kqueueCleanup);
+        }
+    }
+    if (duplicated < 0) {
+        errno = dupErrno;
+        return Fail(NativeError());
+    }
+    return 0;
 }
 void ReleaseNumber(int number) {
     ::close(number);
@@ -1061,28 +1091,61 @@ int GuestSockets::Duplicate(int descriptor) {
     return DuplicateSocket_nid_no_patch(descriptor, 0);
 }
 
+#ifdef APS5_KQUEUE_TESTING
+extern "C" void SetSocketDuplicateToFailNextAllocForTesting(bool fail) {
+    g_socketDuplicateToFailNextAllocForTesting.store(fail, std::memory_order_release);
+}
+#endif
+
+struct ReleasingNumberGuard {
+    int number = -1;
+    ~ReleasingNumberGuard() {
+        Release();
+    }
+    void Release() {
+        if (number >= 0) {
+            const int target = number;
+            number = -1;
+            ReleaseMarkedNumber(target);
+        }
+    }
+};
+
 int GuestSockets::DuplicateTo(int descriptor, int target) {
     std::shared_ptr<Socket> replaced;
+    ReleasingNumberGuard releasingTarget;
+    KqueueDescriptorReplacementGuard kqueueCleanup(true);
+    bool outOfMemory = false;
     {
         std::lock_guard lock(socketsMutex);
         const auto found = sockets.find(descriptor);
         if (found == sockets.end()) return Fail(9);
         if (target == descriptor) return target;
-        if (CopyNumberTo(descriptor, target) != 0) return -1;
+        if (CopyNumberTo(descriptor, target, kqueueCleanup.cleanup) != 0) return -1;
         const auto previous = sockets.find(target);
         if (previous != sockets.end()) {
             replaced = std::move(previous->second);
             previous->second = found->second;
         } else {
             try {
+#ifdef APS5_KQUEUE_TESTING
+                if (g_socketDuplicateToFailNextAllocForTesting.exchange(false, std::memory_order_acq_rel)) {
+                    throw std::bad_alloc();
+                }
+#endif
                 sockets.emplace(target, found->second);
             } catch (const std::bad_alloc&) {
-                ReleaseNumber(target);
-                return Fail(12);
+                MarkReleasing(target);
+                releasingTarget.number = target;
+                outOfMemory = true;
             }
         }
     }
-    EqueueDescriptorClosed(target);
+    kqueueCleanup.Finish();
+    if (outOfMemory) {
+        releasingTarget.Release();
+        return Fail(12);
+    }
     {
         std::lock_guard lock(socketsMutex);
         closeOnExecDescriptors.erase(target);

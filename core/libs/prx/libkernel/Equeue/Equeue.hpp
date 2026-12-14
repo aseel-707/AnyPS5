@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "SceTypes.hpp"
@@ -151,6 +152,76 @@ extern "C" bool IsKqueueDescriptor_nid_no_patch(int descriptor);
 int ReserveKqueueDescriptor();
 void RegisterKqueueDescriptor(int descriptor, KernelEqueueRef queue);
 KernelEqueueRef FindKqueueDescriptor(int descriptor);
+struct KqueueDescriptorReplacementCleanup {
+    int descriptor = -1;
+    KernelEqueueRef closed;
+    std::vector<KernelEqueueRef> queues;
+    bool active = false;
+
+    KqueueDescriptorReplacementCleanup() = default;
+    KqueueDescriptorReplacementCleanup(const KqueueDescriptorReplacementCleanup&) = delete;
+    KqueueDescriptorReplacementCleanup& operator=(const KqueueDescriptorReplacementCleanup&) = delete;
+    KqueueDescriptorReplacementCleanup(KqueueDescriptorReplacementCleanup&& other) noexcept
+        : descriptor(std::exchange(other.descriptor, -1)),
+          closed(std::move(other.closed)),
+          queues(std::move(other.queues)),
+          active(std::exchange(other.active, false)) {}
+    KqueueDescriptorReplacementCleanup& operator=(KqueueDescriptorReplacementCleanup&& other) noexcept {
+        if (this != &other) {
+            descriptor = std::exchange(other.descriptor, -1);
+            closed = std::move(other.closed);
+            queues = std::move(other.queues);
+            active = std::exchange(other.active, false);
+        }
+        return *this;
+    }
+};
+
+std::unique_lock<std::mutex> LockKqueueDescriptorMutation();
+void PrepareKqueueDescriptorReplacementLocked(KqueueDescriptorReplacementCleanup& cleanup);
+void DetachKqueueDescriptorLocked(int descriptor, KqueueDescriptorReplacementCleanup& cleanup) noexcept;
+void FinishKqueueDescriptorReplacement(KqueueDescriptorReplacementCleanup cleanup);
+void FinishEqueueDescriptorReplacement(KqueueDescriptorReplacementCleanup cleanup);
+
+struct KqueueDescriptorReplacementGuard {
+    KqueueDescriptorReplacementCleanup cleanup;
+    bool notifyObservers = true;
+
+    explicit KqueueDescriptorReplacementGuard(bool notify = true) noexcept : notifyObservers(notify) {}
+    KqueueDescriptorReplacementGuard(const KqueueDescriptorReplacementGuard&) = delete;
+    KqueueDescriptorReplacementGuard& operator=(const KqueueDescriptorReplacementGuard&) = delete;
+
+    void Finish() {
+        if (!cleanup.active) {
+            return;
+        }
+        if (notifyObservers) {
+            FinishEqueueDescriptorReplacement(std::move(cleanup));
+        } else {
+            FinishKqueueDescriptorReplacement(std::move(cleanup));
+        }
+    }
+
+    ~KqueueDescriptorReplacementGuard() {
+        if (!cleanup.active) {
+            return;
+        }
+        try {
+            Finish();
+        } catch (...) {
+        }
+    }
+};
+#ifdef APS5_KQUEUE_TESTING
+using KqueueReserveHookForTesting = void (*)(int descriptor);
+extern "C" void SetKqueueReserveHookForTesting(KqueueReserveHookForTesting hook);
+using KqueueDup2PostUnlockHookForTesting = void (*)(int descriptor);
+extern "C" void SetKqueueDup2PostUnlockHookForTesting(KqueueDup2PostUnlockHookForTesting hook);
+void NotifyKqueueDup2PostUnlockForTesting(int descriptor);
+using KqueueWaitEnterHookForTesting = void (*)(int descriptor);
+extern "C" void SetKqueueWaitEnterHookForTesting(KqueueWaitEnterHookForTesting hook);
+extern "C" void SetSocketDuplicateToFailNextAllocForTesting(bool fail);
+#endif
 extern "C" void RegisterDescriptorCloseObserver_nid_no_patch(void (*observer)(int descriptor));
 std::optional<bool> KqueueReadable(int descriptor);
 KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t flags, void* udata);

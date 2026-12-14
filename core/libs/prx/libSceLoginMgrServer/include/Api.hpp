@@ -19,7 +19,7 @@ int APS5_VABI sceLoginMgrServerGetMorpheusRequiredUserId();
 int APS5_VABI sceLoginMgrServerGetSharePlayAllowPadOperation();
 int APS5_VABI sceLoginMgrServerInitialize();
 int APS5_VABI sceLoginMgrServerInitializeSharePlayAllowPadOperation();
-int APS5_VABI sceLoginMgrServerIsRequestedCdlgClose();
+int APS5_VABI sceLoginMgrServerIsRequestedCdlgClose(bool* isRequested);
 int APS5_VABI sceLoginMgrServerLoginServiceGetRequestParam();
 int APS5_VABI sceLoginMgrServerLoginServiceNotifyRequestFinished();
 int APS5_VABI sceLoginMgrServerNotifyEasySignInFinished();
