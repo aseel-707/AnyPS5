@@ -255,7 +255,7 @@ bool StateTableValid(const std::uint8_t* data, std::uint32_t offset, std::uint32
     if ((offset % 4u) != 0 || len < sizeof(RBBIStateTableHeaderLayout)) return false;
     RBBIStateTableHeaderLayout table{};
     std::memcpy(&table, data + offset, sizeof(table));
-    if (catCount == 0u || table.numStates < 2u) return false;
+    if (catCount < 3u || table.numStates < 2u) return false;
     const bool use8Bits = (table.flags & Rbbi8BitsRowsFlag) != 0u;
     const std::uint64_t elemSize = use8Bits ? 1u : 2u;
     if (!use8Bits && (table.rowLen % 2u) != 0u) return false;

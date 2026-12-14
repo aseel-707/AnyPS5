@@ -1106,6 +1106,20 @@ void TestAuditRegressions() {
         Require(ubrk_openBinaryRules_nid_postfix(badTrieCat.data(), binLen, text, -1, &status) == nullptr
                     && status == InvalidFormat,
                 "OOB UCPTrie category value rejected with InvalidFormat");
+
+        std::uint16_t trieDataLenLow = 0;
+        std::memcpy(&trieDataLenLow, validBin.data() + trieOff + 8u, sizeof(trieDataLenLow));
+        const std::uint32_t trieDataLen = ((static_cast<std::uint32_t>(trieOptions) & 0xf000u) << 4u) | trieDataLenLow;
+        const std::size_t trieDataBytes = static_cast<std::size_t>(trieDataLen) * (trieValueWidth == 2u ? 1u : 2u);
+        for (const std::uint32_t lowCatCount : {1u, 2u}) {
+            auto badCatCount = validBin;
+            std::memcpy(badCatCount.data() + 12u, &lowCatCount, sizeof(lowCatCount));
+            std::memset(badCatCount.data() + trieDataOff, 0, trieDataBytes);
+            status = 0;
+            Require(ubrk_openBinaryRules_nid_postfix(badCatCount.data(), binLen, text, -1, &status) == nullptr
+                        && status == InvalidFormat,
+                    "fCatCount < 3 rejected with InvalidFormat");
+        }
     }
 
     {
