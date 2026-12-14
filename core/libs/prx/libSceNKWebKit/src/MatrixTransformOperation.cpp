@@ -2,9 +2,8 @@
  * Copyright (C) 2000 Lars Knoll (knoll@kde.org)
  *           (C) 2000 Antti Koivisto (koivisto@kde.org)
  *           (C) 2000 Dirk Mueller (mueller@kde.org)
- * Copyright (C) 2003, 2005-2008, 2016 Apple Inc. All rights reserved.
+ * Copyright (C) 2003, 2005-2008, 2017 Apple Inc. All rights reserved.
  * Copyright (C) 2006 Graham Dennis (graham.dennis@gmail.com)
- * Copyright (C) 2009 Apple Inc. All rights reserved.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Library General Public
@@ -16,18 +15,36 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * Library General Public License for more details.
  *
- * You should have received a copy of the GNU Library General Public
- * License along with this library; see the file COPYING.LIB.  If not, write to
+ * You should have received a copy of the GNU Library General Public License
+ * along with this library; see the file COPYING.LIB.  If not, write to
  * the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
  * Boston, MA 02110-1301, USA.
  *
- * Derived from Source/WebCore/platform/graphics/transforms/MatrixTransformOperation.h@c55364d53f971f63a709976f168d932d558b8909
- * Derived from Source/WebCore/platform/graphics/transforms/MatrixTransformOperation.cpp@c55364d53f971f63a709976f168d932d558b8909
- * Derived from Source/WebCore/platform/graphics/transforms/Matrix3DTransformOperation.h@c55364d53f971f63a709976f168d932d558b8909
- * Derived from Source/WebCore/platform/graphics/transforms/TransformationMatrix.cpp@c55364d53f971f63a709976f168d932d558b8909
+ * https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WebCore/platform/graphics/transforms/MatrixTransformOperation.h
  */
 /*
- * Copyright (C) 2016 Apple Inc.  All rights reserved.
+ * Copyright (C) 1999 Antti Koivisto (koivisto@kde.org)
+ * Copyright (C) 2004, 2005, 2006, 2007, 2008 Apple Inc. All rights reserved.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Library General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Library General Public License for more details.
+ *
+ * You should have received a copy of the GNU Library General Public License
+ * along with this library; see the file COPYING.LIB.  If not, write to
+ * the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+ * Boston, MA 02110-1301, USA.
+ *
+ * https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WebCore/platform/graphics/transforms/MatrixTransformOperation.cpp
+ */
+/*
+ * Copyright (C) 2009 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -50,7 +67,35 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Derived from Source/WebCore/platform/graphics/transforms/Matrix3DTransformOperation.cpp@c55364d53f971f63a709976f168d932d558b8909
+ * https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WebCore/platform/graphics/transforms/Matrix3DTransformOperation.h
+ * https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WebCore/platform/graphics/transforms/Matrix3DTransformOperation.cpp
+ */
+/*
+ * Copyright (C) 2005, 2006, 2013 Apple Inc.  All rights reserved.
+ * Copyright (C) 2009 Torch Mobile, Inc.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ * https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WebCore/platform/graphics/transforms/TransformationMatrix.cpp
  */
 
 #include "prx/libSceNKWebKit/include/MatrixTransformOperationExports.hpp"
@@ -63,19 +108,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
 namespace {
 
+using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::TextStream;
 using WebCore::Matrix3DTransformOperation;
 using WebCore::MatrixTransformOperation;
-using WebCore::MatrixTransformOperationRef;
 using WebCore::TransformationMatrix;
 using WebCore::TransformOperation;
 
@@ -84,18 +131,34 @@ static_assert(std::is_trivially_copyable_v<MatrixTransformOperation>);
 static_assert(std::is_trivially_copyable_v<Matrix3DTransformOperation>);
 static_assert(std::is_trivially_copyable_v<TransformationMatrix>);
 
-constexpr std::uint8_t kNumberRespectingIntegers = 1u << 1;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kSmallNumber = 1.0e-8;
 
+struct ErrnoGuard {
+    int saved{errno};
+    ~ErrnoGuard() { errno = saved; }
+};
+
 template<typename T>
 T ReadGuestValue(const T* pointer, const char* function) {
+    static_assert(std::is_trivially_copyable_v<T>);
     if (!pointer)
         GuestFault_nid_no_patch(function);
     T value{};
+    ErrnoGuard guard;
     if (!GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T)))
         GuestFault_nid_no_patch(function);
     return value;
+}
+
+void RequireReadableGuestBytes(const void* pointer, std::size_t size, const char* function) {
+    if (!size)
+        return;
+    if (!pointer)
+        GuestFault_nid_no_patch(function);
+    ErrnoGuard guard;
+    if (!GuestReadable_nid_no_patch(pointer, size))
+        GuestFault_nid_no_patch(function);
 }
 
 void RequireWritableGuestBytes(void* pointer, std::size_t size, const char* function) {
@@ -105,8 +168,9 @@ void RequireWritableGuestBytes(void* pointer, std::size_t size, const char* func
         return;
     bool ok = false;
     {
-        const GuestArena::HostWrite guard(pointer, size);
-        ok = guard.Open() && GuestWritable_nid_no_patch(pointer, size);
+        ErrnoGuard guard;
+        const GuestArena::HostWrite hostWrite(pointer, size);
+        ok = hostWrite.Open() && GuestWritable_nid_no_patch(pointer, size);
     }
     if (!ok)
         GuestFault_nid_no_patch(function);
@@ -114,19 +178,11 @@ void RequireWritableGuestBytes(void* pointer, std::size_t size, const char* func
 
 template<typename T>
 void WriteGuestValue(T* pointer, const T& value, const char* function) {
+    static_assert(std::is_trivially_copyable_v<T>);
     RequireWritableGuestBytes(pointer, sizeof(T), function);
+    ErrnoGuard guard;
     if (!GuestCopyOut_nid_no_patch(pointer, &value, sizeof(T)))
         GuestFault_nid_no_patch(function);
-}
-
-void IncrementGuestRefCount(void* object, const char* function) {
-    if (!object)
-        GuestFault_nid_no_patch(function);
-    auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
-        reinterpret_cast<unsigned char*>(object) + offsetof(TransformOperation, m_refCount));
-    const std::uint32_t previous = ReadGuestValue(refCountPtr, function);
-    const std::uint32_t next = previous + 1;
-    WriteGuestValue(refCountPtr, next, function);
 }
 
 struct FastMallocGuard {
@@ -141,6 +197,148 @@ struct FastMallocGuard {
         }
     }
 };
+
+template<typename TOut, typename TObj>
+TOut** PublishOwnedGuestResult(TOut** result, TObj* object, const char* function) {
+    FastMallocGuard alloc{object};
+    TOut* out = reinterpret_cast<TOut*>(object);
+    WriteGuestValue(result, out, function);
+    alloc.ptr = nullptr;
+    return result;
+}
+
+TransformOperation** PublishRetainedGuestResult(TransformOperation** result, void* selfObject, const char* function) {
+    if (!result || !selfObject)
+        GuestFault_nid_no_patch(function);
+    auto* const selfBase = reinterpret_cast<TransformOperation*>(selfObject);
+    auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
+        reinterpret_cast<unsigned char*>(selfObject) + offsetof(TransformOperation, m_refCount));
+    const std::uint32_t previous = ReadGuestValue(refCountPtr, function);
+    if (previous == UINT32_MAX)
+        GuestFault_nid_no_patch(function);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite resultWrite(result, sizeof(*result));
+    const GuestArena::HostWrite refWrite(refCountPtr, sizeof(previous));
+    if (!resultWrite.Open() || !GuestWritable_nid_no_patch(result, sizeof(*result))
+        || !refWrite.Open() || !GuestWritable_nid_no_patch(refCountPtr, sizeof(previous)))
+        GuestFault_nid_no_patch(function);
+    const std::uint32_t next = previous + 1;
+    if (!GuestCopyOut_nid_no_patch(result, &selfBase, sizeof(selfBase)))
+        GuestFault_nid_no_patch(function);
+    if (!GuestCopyOut_nid_no_patch(refCountPtr, &next, sizeof(next)))
+        GuestFault_nid_no_patch(function);
+    return result;
+}
+
+std::uint32_t ReadOperationType(const TransformOperation* operation, const char* function) {
+    const auto base = ReadGuestValue(operation, function);
+    std::uint32_t typeValue = 0;
+    std::memcpy(&typeValue, reinterpret_cast<const unsigned char*>(&base) + offsetof(TransformOperation, m_type), sizeof(typeValue));
+    return typeValue;
+}
+
+struct RawStringBuilder {
+    NKWebKit::WtfAbi::StringImpl* stringImpl;
+    NKWebKit::WtfAbi::StringImpl* buffer;
+    void* characters;
+    bool overflowed;
+    bool shouldCrashOnOverflow;
+    std::uint8_t pad0[2];
+    std::int32_t length;
+    bool is8Bit;
+    std::uint8_t pad1[7];
+};
+
+static_assert(sizeof(RawStringBuilder) == sizeof(NKWebKit::WtfAbi::StringBuilder));
+static_assert(std::is_trivially_copyable_v<RawStringBuilder>);
+
+struct RawTextStreamTail {
+    int indent;
+    std::uint8_t formattingFlags;
+    bool multiLineMode;
+    std::uint8_t pad[2];
+    unsigned containerSizeLimit;
+};
+
+static_assert(offsetof(RawTextStreamTail, containerSizeLimit) == offsetof(TextStream, containerSizeLimit) - offsetof(TextStream, indent));
+static_assert(offsetof(TextStream, indent) + sizeof(RawTextStreamTail) <= sizeof(TextStream));
+static_assert(std::is_trivially_copyable_v<RawTextStreamTail>);
+
+template<typename TAppendFn>
+void AppendCheckedToGuestStream(TextStream* destination, std::size_t addLen, const char* caller, TAppendFn&& appendFn) {
+    if (!destination)
+        GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite streamWrite(destination, sizeof(TextStream));
+    if (!streamWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(TextStream)))
+        GuestFault_nid_no_patch(caller);
+    const auto raw = ReadGuestValue(reinterpret_cast<const RawStringBuilder*>(&destination->text), caller);
+    if (addLen == 0 || raw.overflowed)
+        return;
+    if (raw.length < 0)
+        GuestFault_nid_no_patch(caller);
+    const std::uint64_t currentLen = static_cast<std::uint64_t>(static_cast<unsigned>(raw.length));
+    const std::uint64_t requiredLen = currentLen + addLen;
+    constexpr std::uint64_t kMaxCapacity = 0x7FFFFFFFu;
+    std::optional<GuestArena::HostWrite> stringImplWrite;
+    std::optional<GuestArena::HostWrite> parentImplWrite;
+    std::optional<GuestArena::HostWrite> bufferImplWrite;
+    std::optional<GuestArena::HostWrite> charsWrite;
+    if (requiredLen <= kMaxCapacity) {
+        const std::size_t elemSize = raw.is8Bit ? 1u : sizeof(char16_t);
+        if (raw.stringImpl) {
+            const auto strImpl = ReadGuestValue(raw.stringImpl, caller);
+            stringImplWrite.emplace(raw.stringImpl, sizeof(NKWebKit::WtfAbi::StringImpl));
+            if (!stringImplWrite->Open() || !GuestWritable_nid_no_patch(raw.stringImpl, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                GuestFault_nid_no_patch(caller);
+            if (strImpl.refCount == 2 && (strImpl.hashAndFlags & 3u) == 2u) {
+                auto* const parentSlot = reinterpret_cast<NKWebKit::WtfAbi::StringImpl* const*>(
+                    reinterpret_cast<const unsigned char*>(raw.stringImpl) + sizeof(NKWebKit::WtfAbi::StringImpl));
+                auto* const parent = ReadGuestValue(parentSlot, caller);
+                if (parent) {
+                    static_cast<void>(ReadGuestValue(parent, caller));
+                    parentImplWrite.emplace(parent, sizeof(NKWebKit::WtfAbi::StringImpl));
+                    if (!parentImplWrite->Open() || !GuestWritable_nid_no_patch(parent, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                        GuestFault_nid_no_patch(caller);
+                }
+            }
+            if (!raw.buffer && currentLen > 0) {
+                if (strImpl.length < currentLen)
+                    GuestFault_nid_no_patch(caller);
+                RequireReadableGuestBytes(strImpl.data, static_cast<std::size_t>(currentLen) * elemSize, caller);
+            }
+        } else if (!raw.buffer && currentLen > 0) {
+            GuestFault_nid_no_patch(caller);
+        }
+        if (raw.buffer) {
+            const auto bufImpl = ReadGuestValue(raw.buffer, caller);
+            if (requiredLen <= bufImpl.length) {
+                if (!raw.characters)
+                    GuestFault_nid_no_patch(caller);
+                auto* const destChars = static_cast<unsigned char*>(raw.characters) + static_cast<std::size_t>(currentLen) * elemSize;
+                const std::size_t writeBytes = addLen * elemSize;
+                charsWrite.emplace(destChars, writeBytes);
+                if (!charsWrite->Open() || !GuestWritable_nid_no_patch(destChars, writeBytes))
+                    GuestFault_nid_no_patch(caller);
+            } else {
+                const std::uint64_t copyLen = std::max<std::uint64_t>(currentLen, bufImpl.length);
+                if (copyLen > 0)
+                    RequireReadableGuestBytes(bufImpl.data, static_cast<std::size_t>(copyLen) * elemSize, caller);
+                bufferImplWrite.emplace(raw.buffer, sizeof(NKWebKit::WtfAbi::StringImpl));
+                if (!bufferImplWrite->Open() || !GuestWritable_nid_no_patch(raw.buffer, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                    GuestFault_nid_no_patch(caller);
+            }
+        }
+    }
+    appendFn();
+}
+
+void AppendStagedStringToGuestStream(TextStream* destination, const String& formatted, const char* caller) {
+    const std::size_t addLen = formatted.impl ? formatted.impl->length : 0u;
+    AppendCheckedToGuestStream(destination, addLen, caller, [&] {
+        _ZN3WTF10TextStreamlsERKNS_6StringE(destination, formatted);
+    });
+}
 
 TransformationMatrix Make2DMatrix(double a, double b, double c, double d, double e, double f) {
     TransformationMatrix m;
@@ -286,10 +484,12 @@ bool Decompose2(const TransformationMatrix& m, Decomposed2& result) {
 
     result.translateX = m.m_matrix[3][0];
     result.translateY = m.m_matrix[3][1];
+    if (!std::isfinite(result.translateX) || !std::isfinite(result.translateY))
+        return false;
 
-    double scaleX = std::sqrt(row0x * row0x + row0y * row0y);
-    double scaleY = std::sqrt(row1x * row1x + row1y * row1y);
-    if (scaleX == 0.0 || scaleY == 0.0)
+    double scaleX = std::hypot(row0x, row0y);
+    double scaleY = std::hypot(row1x, row1y);
+    if (!std::isfinite(scaleX) || !std::isfinite(scaleY) || scaleX == 0.0 || scaleY == 0.0)
         return false;
 
     if (det < 0.0) {
@@ -315,7 +515,9 @@ bool Decompose2(const TransformationMatrix& m, Decomposed2& result) {
     result.m12 = row0x * sn + row0y * cs;
     result.m21 = row1x * cs - row1y * sn;
     result.m22 = row1x * sn + row1y * cs;
-    return true;
+    return std::isfinite(result.angle)
+        && std::isfinite(result.m11) && std::isfinite(result.m12)
+        && std::isfinite(result.m21) && std::isfinite(result.m22);
 }
 
 TransformationMatrix Recompose2(const Decomposed2& d) {
@@ -349,6 +551,13 @@ void Blend2(TransformationMatrix& to, const TransformationMatrix& from, double p
     fromDecomp.angle = std::fmod(fromDecomp.angle, 2.0 * kPi);
     toDecomp.angle = std::fmod(toDecomp.angle, 2.0 * kPi);
 
+    if (fromDecomp.angle != 0.0 || toDecomp.angle != 0.0) {
+        if (fromDecomp.angle == 0.0)
+            fromDecomp.angle = 2.0 * kPi;
+        if (toDecomp.angle == 0.0)
+            toDecomp.angle = 2.0 * kPi;
+    }
+
     if (std::fabs(fromDecomp.angle - toDecomp.angle) > kPi) {
         if (fromDecomp.angle > toDecomp.angle)
             fromDecomp.angle -= 2.0 * kPi;
@@ -376,7 +585,7 @@ struct Vec3 {
 };
 
 double Vec3Length(const Vec3& v) {
-    return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    return std::hypot(v.x, v.y, v.z);
 }
 
 double Vec3Dot(const Vec3& a, const Vec3& b) {
@@ -426,8 +635,11 @@ bool Decompose4(const TransformationMatrix& input, Decomposed4& result) {
 
     const double w = local.m_matrix[3][3];
     for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j)
+        for (int j = 0; j < 4; ++j) {
             local.m_matrix[i][j] /= w;
+            if (!std::isfinite(local.m_matrix[i][j]))
+                return false;
+        }
     }
 
     TransformationMatrix perspectiveMatrix = local;
@@ -485,7 +697,7 @@ bool Decompose4(const TransformationMatrix& input, Decomposed4& result) {
     };
 
     result.scaleX = Vec3Length(row[0]);
-    if (result.scaleX == 0.0)
+    if (!std::isfinite(result.scaleX) || result.scaleX == 0.0)
         return false;
     row[0] = {row[0].x / result.scaleX, row[0].y / result.scaleX, row[0].z / result.scaleX};
 
@@ -493,7 +705,7 @@ bool Decompose4(const TransformationMatrix& input, Decomposed4& result) {
     row[1] = Vec3Combine(row[1], row[0], 1.0, -result.skewXY);
 
     result.scaleY = Vec3Length(row[1]);
-    if (result.scaleY == 0.0)
+    if (!std::isfinite(result.scaleY) || result.scaleY == 0.0)
         return false;
     row[1] = {row[1].x / result.scaleY, row[1].y / result.scaleY, row[1].z / result.scaleY};
     result.skewXY /= result.scaleY;
@@ -504,7 +716,7 @@ bool Decompose4(const TransformationMatrix& input, Decomposed4& result) {
     row[2] = Vec3Combine(row[2], row[1], 1.0, -result.skewYZ);
 
     result.scaleZ = Vec3Length(row[2]);
-    if (result.scaleZ == 0.0)
+    if (!std::isfinite(result.scaleZ) || result.scaleZ == 0.0)
         return false;
     row[2] = {row[2].x / result.scaleZ, row[2].y / result.scaleZ, row[2].z / result.scaleZ};
     result.skewXZ /= result.scaleZ;
@@ -549,7 +761,13 @@ bool Decompose4(const TransformationMatrix& input, Decomposed4& result) {
         result.quaternionY = (row[1].z + row[2].y) * inv;
         result.quaternionW = (row[1].x - row[0].y) * inv;
     }
-    return true;
+    return std::isfinite(result.scaleX) && std::isfinite(result.scaleY) && std::isfinite(result.scaleZ)
+        && std::isfinite(result.skewXY) && std::isfinite(result.skewXZ) && std::isfinite(result.skewYZ)
+        && std::isfinite(result.translateX) && std::isfinite(result.translateY) && std::isfinite(result.translateZ)
+        && std::isfinite(result.perspectiveX) && std::isfinite(result.perspectiveY)
+        && std::isfinite(result.perspectiveZ) && std::isfinite(result.perspectiveW)
+        && std::isfinite(result.quaternionX) && std::isfinite(result.quaternionY)
+        && std::isfinite(result.quaternionZ) && std::isfinite(result.quaternionW);
 }
 
 void SlerpQuaternion(const Decomposed4& from, const Decomposed4& to, double progress, Decomposed4& out) {
@@ -671,29 +889,6 @@ void BlendMatrices(TransformationMatrix& to, const TransformationMatrix& from, d
         Blend4(to, from, progress);
 }
 
-TextStream& StreamText(TextStream& stream, const char* text) {
-    return _ZN3WTF10TextStreamlsEPKc(&stream, text);
-}
-
-TextStream& StreamRespectingIntegers(TextStream& stream, double value, const char* function) {
-    auto* const flagsPtr = reinterpret_cast<std::uint8_t*>(
-        reinterpret_cast<unsigned char*>(&stream) + offsetof(TextStream, formattingFlags));
-    const std::uint8_t previousFlags = ReadGuestValue(flagsPtr, function);
-    const std::uint8_t updatedFlags = static_cast<std::uint8_t>(previousFlags | kNumberRespectingIntegers);
-    WriteGuestValue(flagsPtr, updatedFlags, function);
-    struct FlagsRestore {
-        std::uint8_t* target;
-        std::uint8_t flags;
-        ~FlagsRestore() {
-            try {
-                static_cast<void>(GuestCopyOut_nid_no_patch(target, &flags, sizeof(flags)));
-            } catch (...) {
-            }
-        }
-    } restore{flagsPtr, previousFlags};
-    return _ZN3WTF10TextStreamlsEd(&stream, value);
-}
-
 bool APS5_VABI MatrixIsRepresentableIn2D(const MatrixTransformOperation* self) {
     static_cast<void>(ReadGuestValue(self, __func__));
     return true;
@@ -703,11 +898,11 @@ template<typename T>
 struct OperationVtable {
     void (APS5_VABI* completeDestructor)(T*);
     void (APS5_VABI* deletingDestructor)(T*);
-    MatrixTransformOperationRef<TransformOperation> (APS5_VABI* clone)(const T*);
+    TransformOperation** (APS5_VABI* clone)(TransformOperation**, const T*);
     bool (APS5_VABI* equals)(const T*, const TransformOperation&);
     bool (APS5_VABI* isIdentity)(const T*);
     bool (APS5_VABI* apply)(const T*, TransformationMatrix&, const WebCore::FloatSize&);
-    MatrixTransformOperationRef<TransformOperation> (APS5_VABI* blend)(T*, const TransformOperation*, double, bool);
+    TransformOperation** (APS5_VABI* blend)(TransformOperation**, T*, const TransformOperation*, double, bool);
     bool (APS5_VABI* isAffectedByTransformOrigin)(const T*);
     bool (APS5_VABI* isRepresentableIn2D)(const T*);
     void (APS5_VABI* dump)(const T*, TextStream&);
@@ -799,15 +994,18 @@ Matrix3DTransformOperation* AllocateMatrix3D(const TransformationMatrix& mat, co
 
 extern "C" {
 
-MatrixTransformOperationRef<MatrixTransformOperation> APS5_VABI _ZN7WebCore24MatrixTransformOperation6createEdddddd(double a, double b, double c, double d, double e, double f) {
-    return MatrixTransformOperationRef<MatrixTransformOperation>{AllocateMatrix(a, b, c, d, e, f, __func__)};
+MatrixTransformOperation** APS5_VABI _ZN7WebCore24MatrixTransformOperation6createEdddddd(MatrixTransformOperation** result, double a, double b, double c, double d, double e, double f) {
+    RequireWritableGuestBytes(result, sizeof(*result), __func__);
+    return PublishOwnedGuestResult(result, AllocateMatrix(a, b, c, d, e, f, __func__), __func__);
 }
 
-MatrixTransformOperationRef<MatrixTransformOperation> APS5_VABI _ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE(const TransformationMatrix& t) {
+MatrixTransformOperation** APS5_VABI _ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE(MatrixTransformOperation** result, const TransformationMatrix& t) {
+    RequireWritableGuestBytes(result, sizeof(*result), __func__);
     const TransformationMatrix local = ReadGuestValue(&t, __func__);
-    return MatrixTransformOperationRef<MatrixTransformOperation>{
-        AllocateMatrix(local.m_matrix[0][0], local.m_matrix[0][1], local.m_matrix[1][0], local.m_matrix[1][1], local.m_matrix[3][0], local.m_matrix[3][1], __func__)
-    };
+    return PublishOwnedGuestResult(
+        result,
+        AllocateMatrix(local.m_matrix[0][0], local.m_matrix[0][1], local.m_matrix[1][0], local.m_matrix[1][1], local.m_matrix[3][0], local.m_matrix[3][1], __func__),
+        __func__);
 }
 
 void APS5_VABI _ZN7WebCore24MatrixTransformOperationC1Edddddd(MatrixTransformOperation* self, double a, double b, double c, double d, double e, double f) {
@@ -850,16 +1048,16 @@ bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation27isAffectedByTransformOrig
     return !_ZNK7WebCore24MatrixTransformOperation10isIdentityEv(self);
 }
 
-MatrixTransformOperationRef<TransformOperation> APS5_VABI _ZNK7WebCore24MatrixTransformOperation5cloneEv(const MatrixTransformOperation* self) {
+TransformOperation** APS5_VABI _ZNK7WebCore24MatrixTransformOperation5cloneEv(TransformOperation** result, const MatrixTransformOperation* self) {
+    RequireWritableGuestBytes(result, sizeof(*result), __func__);
     const auto local = ReadGuestValue(self, __func__);
-    auto* copy = AllocateMatrix(local.m_a, local.m_b, local.m_c, local.m_d, local.m_e, local.m_f, __func__);
-    return MatrixTransformOperationRef<TransformOperation>{reinterpret_cast<TransformOperation*>(copy)};
+    return PublishOwnedGuestResult(result, AllocateMatrix(local.m_a, local.m_b, local.m_c, local.m_d, local.m_e, local.m_f, __func__), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore24MatrixTransformOperationeqERKNS_18TransformOperationE(const MatrixTransformOperation* self, const TransformOperation& other) {
     const auto local = ReadGuestValue(self, __func__);
-    const auto otherBase = ReadGuestValue(&other, __func__);
-    if (local.m_type != static_cast<std::uint8_t>(otherBase.m_type))
+    const std::uint32_t otherType = ReadOperationType(&other, __func__);
+    if (static_cast<std::uint32_t>(local.m_type) != otherType)
         return false;
     const auto otherMatrix = ReadGuestValue(reinterpret_cast<const MatrixTransformOperation*>(&other), __func__);
     return local.m_a == otherMatrix.m_a && local.m_b == otherMatrix.m_b
@@ -877,15 +1075,14 @@ bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation5applyERNS_20Transformation
     return false;
 }
 
-MatrixTransformOperationRef<TransformOperation> APS5_VABI _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(MatrixTransformOperation* self, const TransformOperation* from, double progress, bool blendToIdentity) {
+TransformOperation** APS5_VABI _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(TransformOperation** result, MatrixTransformOperation* self, const TransformOperation* from, double progress, bool blendToIdentity) {
+    RequireWritableGuestBytes(result, sizeof(*result), __func__);
     const auto local = ReadGuestValue(self, __func__);
     TransformationMatrix fromT;
     if (from) {
-        const auto fromBase = ReadGuestValue(from, __func__);
-        if (static_cast<std::uint8_t>(fromBase.m_type) != local.m_type) {
-            IncrementGuestRefCount(self, __func__);
-            return MatrixTransformOperationRef<TransformOperation>{reinterpret_cast<TransformOperation*>(self)};
-        }
+        const std::uint32_t fromType = ReadOperationType(from, __func__);
+        if (fromType != static_cast<std::uint32_t>(local.m_type))
+            return PublishRetainedGuestResult(result, self, __func__);
         const auto fromMatrix = ReadGuestValue(reinterpret_cast<const MatrixTransformOperation*>(from), __func__);
         fromT = Make2DMatrix(fromMatrix.m_a, fromMatrix.m_b, fromMatrix.m_c, fromMatrix.m_d, fromMatrix.m_e, fromMatrix.m_f);
     }
@@ -895,32 +1092,47 @@ MatrixTransformOperationRef<TransformOperation> APS5_VABI _ZN7WebCore24MatrixTra
         std::swap(fromT, toT);
 
     BlendMatrices(toT, fromT, progress);
-    auto* result = AllocateMatrix(toT.m_matrix[0][0], toT.m_matrix[0][1], toT.m_matrix[1][0], toT.m_matrix[1][1], toT.m_matrix[3][0], toT.m_matrix[3][1], __func__);
-    return MatrixTransformOperationRef<TransformOperation>{reinterpret_cast<TransformOperation*>(result)};
+    return PublishOwnedGuestResult(
+        result,
+        AllocateMatrix(toT.m_matrix[0][0], toT.m_matrix[0][1], toT.m_matrix[1][0], toT.m_matrix[1][1], toT.m_matrix[3][0], toT.m_matrix[3][1], __func__),
+        __func__);
 }
 
 void APS5_VABI _ZNK7WebCore24MatrixTransformOperation4dumpERN3WTF10TextStreamE(const MatrixTransformOperation* self, TextStream& stream) {
     const auto local = ReadGuestValue(self, __func__);
-    static_cast<void>(ReadGuestValue(&stream, __func__));
-    RequireWritableGuestBytes(&stream, sizeof(TextStream), __func__);
-    StreamText(stream, "matrix(");
-    StreamRespectingIntegers(stream, local.m_a, __func__);
-    StreamText(stream, ", ");
-    StreamRespectingIntegers(stream, local.m_b, __func__);
-    StreamText(stream, ", ");
-    StreamRespectingIntegers(stream, local.m_c, __func__);
-    StreamText(stream, ", ");
-    StreamRespectingIntegers(stream, local.m_d, __func__);
-    StreamText(stream, ", ");
-    StreamRespectingIntegers(stream, local.m_e, __func__);
-    StreamText(stream, ", ");
-    StreamRespectingIntegers(stream, local.m_f, __func__);
-    StreamText(stream, ")");
+    RequireReadableGuestBytes(&stream, sizeof(TextStream), __func__);
+    const auto tail = ReadGuestValue(
+        reinterpret_cast<const RawTextStreamTail*>(
+            reinterpret_cast<const unsigned char*>(&stream) + offsetof(TextStream, indent)),
+        __func__);
+    TextStream staged{};
+    staged.text.shouldCrashOnOverflow = true;
+    staged.text.is8Bit = true;
+    staged.indent = tail.indent;
+    staged.formattingFlags = tail.formattingFlags;
+    staged.multiLineMode = tail.multiLineMode;
+    staged.containerSizeLimit = tail.containerSizeLimit;
+    _ZN3WTF10TextStreamlsEPKc(&staged, "(");
+    NKWebKit::WtfAbi::AppendRespectingIntegers(staged, local.m_a);
+    _ZN3WTF10TextStreamlsEPKc(&staged, ", ");
+    NKWebKit::WtfAbi::AppendRespectingIntegers(staged, local.m_b);
+    _ZN3WTF10TextStreamlsEPKc(&staged, ", ");
+    NKWebKit::WtfAbi::AppendRespectingIntegers(staged, local.m_c);
+    _ZN3WTF10TextStreamlsEPKc(&staged, ", ");
+    NKWebKit::WtfAbi::AppendRespectingIntegers(staged, local.m_d);
+    _ZN3WTF10TextStreamlsEPKc(&staged, ", ");
+    NKWebKit::WtfAbi::AppendRespectingIntegers(staged, local.m_e);
+    _ZN3WTF10TextStreamlsEPKc(&staged, ", ");
+    NKWebKit::WtfAbi::AppendRespectingIntegers(staged, local.m_f);
+    _ZN3WTF10TextStreamlsEPKc(&staged, ")");
+    const String formatted = _ZN3WTF10TextStream7releaseEv(&staged);
+    AppendStagedStringToGuestStream(&stream, formatted, __func__);
 }
 
-MatrixTransformOperationRef<Matrix3DTransformOperation> APS5_VABI _ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE(const TransformationMatrix& mat) {
+Matrix3DTransformOperation** APS5_VABI _ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE(Matrix3DTransformOperation** result, const TransformationMatrix& mat) {
+    RequireWritableGuestBytes(result, sizeof(*result), __func__);
     const TransformationMatrix local = ReadGuestValue(&mat, __func__);
-    return MatrixTransformOperationRef<Matrix3DTransformOperation>{AllocateMatrix3D(local, __func__)};
+    return PublishOwnedGuestResult(result, AllocateMatrix3D(local, __func__), __func__);
 }
 
 void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(Matrix3DTransformOperation* self, const TransformationMatrix& mat) {
@@ -946,9 +1158,11 @@ void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationD0Ev(Matrix3DTransformOper
     _ZN3WTF8fastFreeEPv(self);
 }
 
-TransformationMatrix APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(const Matrix3DTransformOperation* self) {
+TransformationMatrix* APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(TransformationMatrix* result, const Matrix3DTransformOperation* self) {
+    RequireWritableGuestBytes(result, sizeof(*result), __func__);
     const auto local = ReadGuestValue(self, __func__);
-    return local.m_matrix;
+    WriteGuestValue(result, local.m_matrix, __func__);
+    return result;
 }
 
 bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation10isIdentityEv(const Matrix3DTransformOperation* self) {
@@ -965,16 +1179,16 @@ bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation27isAffectedByTransformOr
     return !_ZNK7WebCore26Matrix3DTransformOperation10isIdentityEv(self);
 }
 
-MatrixTransformOperationRef<TransformOperation> APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation5cloneEv(const Matrix3DTransformOperation* self) {
+TransformOperation** APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation5cloneEv(TransformOperation** result, const Matrix3DTransformOperation* self) {
+    RequireWritableGuestBytes(result, sizeof(*result), __func__);
     const auto local = ReadGuestValue(self, __func__);
-    auto* copy = AllocateMatrix3D(local.m_matrix, __func__);
-    return MatrixTransformOperationRef<TransformOperation>{static_cast<TransformOperation*>(copy)};
+    return PublishOwnedGuestResult(result, AllocateMatrix3D(local.m_matrix, __func__), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperationeqERKNS_18TransformOperationE(const Matrix3DTransformOperation* self, const TransformOperation& other) {
     const auto local = ReadGuestValue(self, __func__);
-    const auto otherBase = ReadGuestValue(&other, __func__);
-    if (local.m_type != otherBase.m_type)
+    const std::uint32_t otherType = ReadOperationType(&other, __func__);
+    if (static_cast<std::uint32_t>(local.m_type) != otherType)
         return false;
     const auto otherMatrix = ReadGuestValue(static_cast<const Matrix3DTransformOperation*>(&other), __func__);
     return MatricesEqual(local.m_matrix, otherMatrix.m_matrix);
@@ -989,15 +1203,14 @@ bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation5applyERNS_20Transformati
     return false;
 }
 
-MatrixTransformOperationRef<TransformOperation> APS5_VABI _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(Matrix3DTransformOperation* self, const TransformOperation* from, double progress, bool blendToIdentity) {
+TransformOperation** APS5_VABI _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(TransformOperation** result, Matrix3DTransformOperation* self, const TransformOperation* from, double progress, bool blendToIdentity) {
+    RequireWritableGuestBytes(result, sizeof(*result), __func__);
     const auto local = ReadGuestValue(self, __func__);
     TransformationMatrix fromT;
     if (from) {
-        const auto fromBase = ReadGuestValue(from, __func__);
-        if (fromBase.m_type != local.m_type) {
-            IncrementGuestRefCount(self, __func__);
-            return MatrixTransformOperationRef<TransformOperation>{static_cast<TransformOperation*>(self)};
-        }
+        const std::uint32_t fromType = ReadOperationType(from, __func__);
+        if (fromType != static_cast<std::uint32_t>(local.m_type))
+            return PublishRetainedGuestResult(result, self, __func__);
         const auto fromMatrix = ReadGuestValue(static_cast<const Matrix3DTransformOperation*>(from), __func__);
         fromT = fromMatrix.m_matrix;
     }
@@ -1007,17 +1220,28 @@ MatrixTransformOperationRef<TransformOperation> APS5_VABI _ZN7WebCore26Matrix3DT
         std::swap(fromT, toT);
 
     BlendMatrices(toT, fromT, progress);
-    auto* result = AllocateMatrix3D(toT, __func__);
-    return MatrixTransformOperationRef<TransformOperation>{static_cast<TransformOperation*>(result)};
+    return PublishOwnedGuestResult(result, AllocateMatrix3D(toT, __func__), __func__);
 }
 
 void APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation4dumpERN3WTF10TextStreamE(const Matrix3DTransformOperation* self, TextStream& stream) {
     const auto local = ReadGuestValue(self, __func__);
-    static_cast<void>(ReadGuestValue(&stream, __func__));
-    RequireWritableGuestBytes(&stream, sizeof(TextStream), __func__);
-    StreamText(stream, "matrix3d(");
-    _ZN7WebCorelsERN3WTF10TextStreamERKNS_20TransformationMatrixE(stream, local.m_matrix);
-    StreamText(stream, ")");
+    RequireReadableGuestBytes(&stream, sizeof(TextStream), __func__);
+    const auto tail = ReadGuestValue(
+        reinterpret_cast<const RawTextStreamTail*>(
+            reinterpret_cast<const unsigned char*>(&stream) + offsetof(TextStream, indent)),
+        __func__);
+    TextStream staged{};
+    staged.text.shouldCrashOnOverflow = true;
+    staged.text.is8Bit = true;
+    staged.indent = tail.indent;
+    staged.formattingFlags = tail.formattingFlags;
+    staged.multiLineMode = tail.multiLineMode;
+    staged.containerSizeLimit = tail.containerSizeLimit;
+    _ZN3WTF10TextStreamlsEPKc(&staged, "matrix3d(");
+    _ZN7WebCorelsERN3WTF10TextStreamERKNS_20TransformationMatrixE(staged, local.m_matrix);
+    _ZN3WTF10TextStreamlsEPKc(&staged, ")");
+    const String formatted = _ZN3WTF10TextStream7releaseEv(&staged);
+    AppendStagedStringToGuestStream(&stream, formatted, __func__);
 }
 
 }
