@@ -17,6 +17,7 @@
 #include "unicode/utf16.h"
 #include "unicode/utf8.h"
 #include "uresimp.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -233,6 +234,67 @@ const char* ToUtf8(const std::vector<char16_t>& units, char* dest, std::int32_t*
     return dest + offset;
 }
 
+template <typename InvokeFn>
+const char* ForwardRegisteredUtf8(
+    const UResourceBundle* resB,
+    char* dest,
+    std::int32_t* length,
+    std::int8_t forceCopy,
+    std::int32_t* status,
+    std::int32_t currentStatus,
+    int savedErrno,
+    const char* caller,
+    InvokeFn&& invoke) {
+    if (!Icu::IsInitializedResourceBundleHandle(resB)) return Fail(status, IllegalArgument, savedErrno, caller);
+    const bool bundleReadable = GuestReadable_nid_no_patch(resB, sizeof(UResourceBundle));
+    errno = savedErrno;
+    if (!bundleReadable) throw std::invalid_argument(std::string(caller) + ": unreadable guest resource bundle");
+    std::int32_t localLength = 0;
+    if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, caller);
+    UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
+    const char* result = nullptr;
+    if (!length || !dest || localLength <= 0) {
+        result = invoke(dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
+    } else {
+        std::int32_t preflightLength = 0;
+        UErrorCode preflightStatus = static_cast<UErrorCode>(currentStatus);
+        const char* preflightResult = invoke(nullptr, &preflightLength, false, &preflightStatus);
+        if (U_SUCCESS(preflightStatus) && preflightResult != nullptr && forceCopy == 0) {
+            localLength = preflightLength;
+            localStatus = preflightStatus;
+            result = preflightResult;
+        } else if (preflightStatus != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(preflightStatus)) {
+            localStatus = preflightStatus;
+            result = nullptr;
+        } else if (localLength < preflightLength) {
+            localLength = preflightLength;
+            localStatus = U_BUFFER_OVERFLOW_ERROR;
+            result = nullptr;
+        } else {
+            const std::size_t stageBytes = std::min<std::size_t>(
+                static_cast<std::size_t>(localLength),
+                static_cast<std::size_t>(preflightLength) + 1u);
+            std::vector<char> hostDest(stageBytes);
+            std::int32_t stageCapacity = static_cast<std::int32_t>(stageBytes);
+            result = invoke(hostDest.data(), &stageCapacity, forceCopy != 0, &localStatus);
+            localLength = stageCapacity;
+            if (result == hostDest.data()) {
+                const std::size_t copyBytes = std::min<std::size_t>(
+                    hostDest.size(),
+                    static_cast<std::size_t>(localLength) + (localStatus == U_ZERO_ERROR ? 1u : 0u));
+                if (copyBytes > 0) {
+                    CopyOut(dest, hostDest.data(), copyBytes, savedErrno, caller);
+                }
+                result = dest;
+            }
+        }
+    }
+    if (length) CopyOut(length, &localLength, sizeof(localLength), savedErrno, caller);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    CopyOut(status, &outgoing, sizeof(outgoing), savedErrno, caller);
+    return result;
+}
+
 }
 
 extern "C" {
@@ -246,28 +308,11 @@ const char* APS5_VABI ures_getUTF8String_nid_postfix(const UResourceBundle* resB
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
     if (Icu::IsRegisteredResourceBundleHandle(resB)) {
-        if (!Icu::IsInitializedResourceBundleHandle(resB)) return Fail(status, IllegalArgument, savedErrno, __func__);
-        const bool bundleReadable = GuestReadable_nid_no_patch(resB, sizeof(UResourceBundle));
-        errno = savedErrno;
-        if (!bundleReadable) throw std::invalid_argument(std::string(__func__) + ": unreadable guest resource bundle");
-        std::int32_t localLength = 0;
-        if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, __func__);
-        if (dest && localLength > 0) {
-            const bool writable = GuestWritable_nid_no_patch(dest, static_cast<std::size_t>(localLength));
-            errno = savedErrno;
-            if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
-        }
-        const GuestArena::HostWrite destWrite(dest, dest && localLength > 0 ? static_cast<std::size_t>(localLength) : 0u);
-        if (dest && localLength > 0 && !destWrite.Open()) {
-            throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
-        }
-        UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
-        const char* result = IcuUresGetUTF8String(
-            resB, dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
-        if (length) CopyOut(length, &localLength, sizeof(localLength), savedErrno, __func__);
-        const auto outgoing = static_cast<std::int32_t>(localStatus);
-        CopyOut(status, &outgoing, sizeof(outgoing), savedErrno, __func__);
-        return result;
+        return ForwardRegisteredUtf8(
+            resB, dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
+            [resB](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
+                return IcuUresGetUTF8String(resB, outDest, outLen, outForceCopy, outStatus);
+            });
     }
 
     std::uint32_t resource;
@@ -293,28 +338,11 @@ const char* APS5_VABI ures_getUTF8StringByIndex_nid_postfix(const UResourceBundl
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
     if (Icu::IsRegisteredResourceBundleHandle(resB)) {
-        if (!Icu::IsInitializedResourceBundleHandle(resB)) return Fail(status, IllegalArgument, savedErrno, __func__);
-        const bool bundleReadable = GuestReadable_nid_no_patch(resB, sizeof(UResourceBundle));
-        errno = savedErrno;
-        if (!bundleReadable) throw std::invalid_argument(std::string(__func__) + ": unreadable guest resource bundle");
-        std::int32_t localLength = 0;
-        if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, __func__);
-        if (dest && localLength > 0) {
-            const bool writable = GuestWritable_nid_no_patch(dest, static_cast<std::size_t>(localLength));
-            errno = savedErrno;
-            if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
-        }
-        const GuestArena::HostWrite destWrite(dest, dest && localLength > 0 ? static_cast<std::size_t>(localLength) : 0u);
-        if (dest && localLength > 0 && !destWrite.Open()) {
-            throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
-        }
-        UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
-        const char* result = IcuUresGetUTF8StringByIndex(
-            resB, index, dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
-        if (length) CopyOut(length, &localLength, sizeof(localLength), savedErrno, __func__);
-        const auto outgoing = static_cast<std::int32_t>(localStatus);
-        CopyOut(status, &outgoing, sizeof(outgoing), savedErrno, __func__);
-        return result;
+        return ForwardRegisteredUtf8(
+            resB, dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
+            [resB, index](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
+                return IcuUresGetUTF8StringByIndex(resB, index, outDest, outLen, outForceCopy, outStatus);
+            });
     }
 
     std::int32_t size = 0;
@@ -355,30 +383,14 @@ const char* APS5_VABI ures_getUTF8StringByKey_nid_postfix(const UResourceBundle*
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
     if (Icu::IsRegisteredResourceBundleHandle(resB)) {
-        if (!Icu::IsInitializedResourceBundleHandle(resB)) return Fail(status, IllegalArgument, savedErrno, __func__);
-        const bool bundleReadable = GuestReadable_nid_no_patch(resB, sizeof(UResourceBundle));
-        errno = savedErrno;
-        if (!bundleReadable) throw std::invalid_argument(std::string(__func__) + ": unreadable guest resource bundle");
         std::string hostKey;
         if (key) ReadGuestString(key, hostKey, savedErrno, __func__);
-        std::int32_t localLength = 0;
-        if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, __func__);
-        if (dest && localLength > 0) {
-            const bool writable = GuestWritable_nid_no_patch(dest, static_cast<std::size_t>(localLength));
-            errno = savedErrno;
-            if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
-        }
-        const GuestArena::HostWrite destWrite(dest, dest && localLength > 0 ? static_cast<std::size_t>(localLength) : 0u);
-        if (dest && localLength > 0 && !destWrite.Open()) {
-            throw std::invalid_argument(std::string(__func__) + ": unwritable guest buffer");
-        }
-        UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
-        const char* result = IcuUresGetUTF8StringByKey(
-            resB, key ? hostKey.c_str() : nullptr, dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
-        if (length) CopyOut(length, &localLength, sizeof(localLength), savedErrno, __func__);
-        const auto outgoing = static_cast<std::int32_t>(localStatus);
-        CopyOut(status, &outgoing, sizeof(outgoing), savedErrno, __func__);
-        return result;
+        return ForwardRegisteredUtf8(
+            resB, dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
+            [resB, key, &hostKey](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
+                return IcuUresGetUTF8StringByKey(
+                    resB, key ? hostKey.c_str() : nullptr, outDest, outLen, outForceCopy, outStatus);
+            });
     }
 
     std::uint32_t resource;

@@ -188,9 +188,14 @@ UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* re
     RequireBundle(fillIn, __func__);
     RequireWritable(fillIn, sizeof(UResourceBundle), __func__);
     RequireWritable(status, sizeof(std::int32_t), __func__);
+    const Icu::SourceBundleState sourceState = Icu::CaptureSourceBundleState(resB);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
+    if (fillIn && !fillWrite.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
     UResourceBundle* result = ures_getByIndex(resB, index, fillIn, &localStatus);
+    if (result && result != fillIn) {
+        Icu::DetachSharedResourceBundleVersion(result, false, resB, sourceState.version);
+    }
     struct OwnedGuard {
         UResourceBundle* bundle;
         ~OwnedGuard() {
@@ -198,12 +203,14 @@ UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* re
         }
     } guard{result && result != fillIn ? result : nullptr};
     if (result && result == fillIn && U_SUCCESS(localStatus)) {
-        Icu::RegisterResourceBundleHandle(result, true);
+        Icu::FinalizeDerivedResourceBundle(result, true, resB, sourceState);
+    } else if (fillIn && !U_SUCCESS(localStatus)) {
+        Icu::RefreshFailedFillInBundle(fillIn, resB, sourceState);
     }
     WriteStatus(status, static_cast<std::int32_t>(localStatus), __func__);
     if (result && U_SUCCESS(localStatus)) {
         if (result != fillIn) {
-            Icu::RegisterResourceBundleHandle(result, false);
+            Icu::FinalizeDerivedResourceBundle(result, false, resB, sourceState);
             guard.bundle = nullptr;
         }
         return result;
@@ -213,6 +220,7 @@ UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* re
 
 const char* APS5_VABI ures_getVersionNumberInternal_nid_postfix(const UResourceBundle* resB) {
     if (!resB) return nullptr;
+    const bool shouldAdoptVersion = Icu::ValidateResourceBundleVersionBeforeGet(resB, __func__);
     UResourceBundle snapshot{};
     ReadGuest(&snapshot, resB, sizeof(snapshot), __func__);
     if (!snapshot.fVersion) RequireWritable(const_cast<UResourceBundle*>(resB), sizeof(UResourceBundle), __func__);
@@ -221,7 +229,7 @@ const char* APS5_VABI ures_getVersionNumberInternal_nid_postfix(const UResourceB
         throw std::invalid_argument(std::string(__func__) + ": unwritable resource bundle");
     }
     const char* result = ures_getVersionNumberInternal(resB);
-    Icu::RefreshResourceBundleVersion(resB);
+    if (shouldAdoptVersion) Icu::RefreshResourceBundleVersion(resB);
     return result;
 }
 

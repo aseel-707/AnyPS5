@@ -1,5 +1,7 @@
 #include "prx/libSceIcu/Identified.hpp"
 #include "prx/libc/include/General.hpp"
+#include "cstring.h"
+#include "uinvchar.h"
 #include "unicode/utf16.h"
 #include "uresdata.h"
 #include <algorithm>
@@ -95,28 +97,39 @@ ValidatedResourceData ReadValidatedResourceData(const ResourceData* pResData, co
     return entry;
 }
 
-void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, const char* caller) {
+void ValidateKey16(const ValidatedResourceData& entry, std::uint16_t keyOffset, const char* caller) {
+    if (entry.data.localKeyLimit <= 0) {
+        throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
+    }
+    const auto* base = reinterpret_cast<const std::uint8_t*>(entry.data.pRoot);
+    const std::size_t keyLimit = std::min<std::size_t>(
+        entry.byteLength, static_cast<std::size_t>(entry.data.localKeyLimit));
+    const auto keyPos = static_cast<std::size_t>(keyOffset);
+    if (keyPos >= keyLimit || !std::memchr(base + keyPos, '\0', keyLimit - keyPos)) {
+        throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
+    }
+}
+
+void ValidateKey32(const ValidatedResourceData& entry, std::int32_t keyOffset, const char* caller) {
+    if (keyOffset < 0) {
+        throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
+    }
+    const auto* base = reinterpret_cast<const std::uint8_t*>(entry.data.pRoot);
+    const auto keyPos = static_cast<std::size_t>(keyOffset);
+    if (keyPos >= entry.byteLength || !std::memchr(base + keyPos, '\0', entry.byteLength - keyPos)) {
+        throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
+    }
+}
+
+void ValidateResourceLayout(const ValidatedResourceData& entry, Resource res, const char* caller) {
     if (res == RES_BOGUS) return;
     const std::uint32_t type = RES_GET_TYPE(res);
     const std::uint32_t offset = RES_GET_OFFSET(res);
-    if (offset == 0 || type == URES_INT) return;
+    if (type == URES_INT) return;
+    if (offset == 0 && type != URES_STRING_V2 && type != URES_TABLE16 && type != URES_ARRAY16) return;
     const auto* base = reinterpret_cast<const std::uint8_t*>(entry.data.pRoot);
     auto reject = [&]() {
         throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
-    };
-    auto validateKey16 = [&](std::uint16_t keyOffset) {
-        if (entry.data.localKeyLimit <= 0) reject();
-        const std::size_t keyLimit = std::min<std::size_t>(
-            entry.byteLength, static_cast<std::size_t>(entry.data.localKeyLimit));
-        const auto keyPos = static_cast<std::size_t>(keyOffset);
-        if (keyPos >= keyLimit) reject();
-        if (!std::memchr(base + keyPos, '\0', keyLimit - keyPos)) reject();
-    };
-    auto validateKey32 = [&](std::int32_t keyOffset) {
-        if (keyOffset < 0) reject();
-        const auto keyPos = static_cast<std::size_t>(keyOffset);
-        if (keyPos >= entry.byteLength) reject();
-        if (!std::memchr(base + keyPos, '\0', entry.byteLength - keyPos)) reject();
     };
     switch (type) {
     case URES_STRING:
@@ -159,11 +172,6 @@ void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, co
         const std::size_t keyUnits = 1u + static_cast<std::size_t>(count) + (~static_cast<std::size_t>(count) & 1u);
         const std::size_t needed = keyUnits * sizeof(std::uint16_t) + static_cast<std::size_t>(count) * sizeof(Resource);
         if (needed > entry.byteLength - byteOffset) reject();
-        for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
-            std::uint16_t keyOffset = 0;
-            std::memcpy(&keyOffset, base + byteOffset + (1u + i) * sizeof(std::uint16_t), sizeof(keyOffset));
-            validateKey16(keyOffset);
-        }
         return;
     }
     case URES_TABLE32: {
@@ -174,11 +182,6 @@ void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, co
         if (count < 0) reject();
         const std::size_t needed = sizeof(std::int32_t) + static_cast<std::size_t>(count) * 8u;
         if (needed > entry.byteLength - byteOffset) reject();
-        for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
-            std::int32_t keyOffset = 0;
-            std::memcpy(&keyOffset, base + byteOffset + (1u + i) * sizeof(std::int32_t), sizeof(keyOffset));
-            validateKey32(keyOffset);
-        }
         return;
     }
     case URES_TABLE16: {
@@ -186,9 +189,6 @@ void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, co
         const std::uint16_t count = entry.data.p16BitUnits[offset];
         if (1u + 2u * static_cast<std::size_t>(count) > entry.p16BitUnitsCount - static_cast<std::size_t>(offset)) {
             reject();
-        }
-        for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
-            validateKey16(entry.data.p16BitUnits[static_cast<std::size_t>(offset) + 1u + i]);
         }
         return;
     }
@@ -237,6 +237,148 @@ void ValidateResourceBounds(const ValidatedResourceData& entry, Resource res, co
             stringLength = static_cast<std::size_t>(rawLen);
         }
         if (stringLength >= remaining - headerUnits) reject();
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+void ValidateTableKeyAtIndex(
+    const ValidatedResourceData& entry, Resource table, std::int32_t indexS, const char* caller) {
+    if (table == RES_BOGUS || indexS < 0) return;
+    const std::uint32_t type = RES_GET_TYPE(table);
+    const std::uint32_t offset = RES_GET_OFFSET(table);
+    const auto* base = reinterpret_cast<const std::uint8_t*>(entry.data.pRoot);
+    switch (type) {
+    case URES_TABLE: {
+        if (offset == 0) return;
+        const std::size_t byteOffset = static_cast<std::size_t>(offset) * sizeof(std::int32_t);
+        std::uint16_t count = 0;
+        std::memcpy(&count, base + byteOffset, sizeof(count));
+        if (static_cast<std::size_t>(indexS) < static_cast<std::size_t>(count)) {
+            std::uint16_t keyOffset = 0;
+            std::memcpy(
+                &keyOffset,
+                base + byteOffset + (1u + static_cast<std::size_t>(indexS)) * sizeof(std::uint16_t),
+                sizeof(keyOffset));
+            ValidateKey16(entry, keyOffset, caller);
+        }
+        return;
+    }
+    case URES_TABLE16: {
+        const std::uint16_t count = entry.data.p16BitUnits[offset];
+        if (static_cast<std::size_t>(indexS) < static_cast<std::size_t>(count)) {
+            ValidateKey16(
+                entry,
+                entry.data.p16BitUnits[static_cast<std::size_t>(offset) + 1u + static_cast<std::size_t>(indexS)],
+                caller);
+        }
+        return;
+    }
+    case URES_TABLE32: {
+        if (offset == 0) return;
+        const std::size_t byteOffset = static_cast<std::size_t>(offset) * sizeof(std::int32_t);
+        std::int32_t count = 0;
+        std::memcpy(&count, base + byteOffset, sizeof(count));
+        if (indexS < count) {
+            std::int32_t keyOffset = 0;
+            std::memcpy(
+                &keyOffset,
+                base + byteOffset + (1u + static_cast<std::size_t>(indexS)) * sizeof(std::int32_t),
+                sizeof(keyOffset));
+            ValidateKey32(entry, keyOffset, caller);
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+void ValidateTableBinarySearchPath(
+    const ValidatedResourceData& entry, Resource table, const char* key, const char* caller) {
+    if (table == RES_BOGUS || !key) return;
+    const std::uint32_t type = RES_GET_TYPE(table);
+    const std::uint32_t offset = RES_GET_OFFSET(table);
+    const auto* base = reinterpret_cast<const std::uint8_t*>(entry.data.pRoot);
+    auto compareKeys = [&](const char* tableKey) {
+        return entry.data.useNativeStrcmp ? std::strcmp(key, tableKey) : uprv_compareInvCharsAsAscii(key, tableKey);
+    };
+    switch (type) {
+    case URES_TABLE: {
+        if (offset == 0) return;
+        const std::size_t byteOffset = static_cast<std::size_t>(offset) * sizeof(std::int32_t);
+        std::uint16_t count = 0;
+        std::memcpy(&count, base + byteOffset, sizeof(count));
+        std::int32_t start = 0;
+        std::int32_t limit = static_cast<std::int32_t>(count);
+        while (start < limit) {
+            const std::int32_t mid = (start + limit) / 2;
+            std::uint16_t keyOffset = 0;
+            std::memcpy(
+                &keyOffset,
+                base + byteOffset + (1u + static_cast<std::size_t>(mid)) * sizeof(std::uint16_t),
+                sizeof(keyOffset));
+            ValidateKey16(entry, keyOffset, caller);
+            const char* tableKey = reinterpret_cast<const char*>(base + keyOffset);
+            const int cmp = compareKeys(tableKey);
+            if (cmp < 0) {
+                limit = mid;
+            } else if (cmp > 0) {
+                start = mid + 1;
+            } else {
+                return;
+            }
+        }
+        return;
+    }
+    case URES_TABLE16: {
+        const std::uint16_t count = entry.data.p16BitUnits[offset];
+        std::int32_t start = 0;
+        std::int32_t limit = static_cast<std::int32_t>(count);
+        while (start < limit) {
+            const std::int32_t mid = (start + limit) / 2;
+            const std::uint16_t keyOffset =
+                entry.data.p16BitUnits[static_cast<std::size_t>(offset) + 1u + static_cast<std::size_t>(mid)];
+            ValidateKey16(entry, keyOffset, caller);
+            const char* tableKey = reinterpret_cast<const char*>(base + keyOffset);
+            const int cmp = compareKeys(tableKey);
+            if (cmp < 0) {
+                limit = mid;
+            } else if (cmp > 0) {
+                start = mid + 1;
+            } else {
+                return;
+            }
+        }
+        return;
+    }
+    case URES_TABLE32: {
+        if (offset == 0) return;
+        const std::size_t byteOffset = static_cast<std::size_t>(offset) * sizeof(std::int32_t);
+        std::int32_t count = 0;
+        std::memcpy(&count, base + byteOffset, sizeof(count));
+        std::int32_t start = 0;
+        std::int32_t limit = count;
+        while (start < limit) {
+            const std::int32_t mid = (start + limit) / 2;
+            std::int32_t keyOffset = 0;
+            std::memcpy(
+                &keyOffset,
+                base + byteOffset + (1u + static_cast<std::size_t>(mid)) * sizeof(std::int32_t),
+                sizeof(keyOffset));
+            ValidateKey32(entry, keyOffset, caller);
+            const char* tableKey = reinterpret_cast<const char*>(base + keyOffset);
+            const int cmp = compareKeys(tableKey);
+            if (cmp < 0) {
+                limit = mid;
+            } else if (cmp > 0) {
+                start = mid + 1;
+            } else {
+                return;
+            }
+        }
         return;
     }
     default:
@@ -348,45 +490,60 @@ void APS5_VABI res_read_nid_postfix(
         localData = ResourceData{};
         localStatus = U_UNSUPPORTED_ERROR;
     }
-    WriteGuest(pResData, &localData, sizeof(localData), __func__);
-    const auto outgoing = static_cast<std::int32_t>(localStatus);
-    WriteGuest(errorCode, &outgoing, sizeof(outgoing), __func__);
+    std::size_t unitsCount = 0;
     if (U_SUCCESS(localStatus) && localData.pRoot) {
-        std::size_t unitsCount = 1;
+        const bool hasDerived16BitUnits =
+            !(localInfo.formatVersion[0] == 1 && localInfo.formatVersion[1] == 0) &&
+            validatedBytes >= (1u + URES_INDEX_16BIT_TOP + 1u) * sizeof(std::int32_t) &&
+            ((localData.pRoot[1 + URES_INDEX_LENGTH] & 0xff) > URES_INDEX_16BIT_TOP) &&
+            (localData.pRoot[1 + URES_INDEX_16BIT_TOP] > localData.pRoot[1 + URES_INDEX_KEYS_TOP]);
         const auto rootStart = reinterpret_cast<std::uintptr_t>(localData.pRoot);
         const auto rootEnd = rootStart + validatedBytes;
         const auto unitsAddr = reinterpret_cast<std::uintptr_t>(localData.p16BitUnits);
         if (localData.p16BitUnits && unitsAddr >= rootStart && unitsAddr <= rootEnd) {
             unitsCount = (rootEnd - unitsAddr) / sizeof(std::uint16_t);
+        } else if (hasDerived16BitUnits) {
+            localData = ResourceData{};
+            localStatus = U_INVALID_FORMAT_ERROR;
+        } else if (localData.p16BitUnits) {
+            unitsCount = 1;
         }
+    }
+    WriteGuest(pResData, &localData, sizeof(localData), __func__);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    WriteGuest(errorCode, &outgoing, sizeof(outgoing), __func__);
+    if (U_SUCCESS(localStatus) && localData.pRoot) {
         RegisterValidatedResourceData({localData, validatedBytes, unitsCount});
     }
 }
 
 std::uint32_t APS5_VABI res_getResource_nid_postfix(const ResourceData* pResData, const char* key) {
     const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceBounds(entry, entry.data.rootRes, __func__);
+    ValidateResourceLayout(entry, entry.data.rootRes, __func__);
+    if (!key) return RES_BOGUS;
     const std::string hostKey = ReadGuestString(key, __func__);
+    ValidateTableBinarySearchPath(entry, entry.data.rootRes, hostKey.c_str(), __func__);
     return static_cast<std::uint32_t>(res_getResource(&entry.data, hostKey.c_str()));
 }
 
 std::int32_t APS5_VABI res_countArrayItems_nid_postfix(const ResourceData* pResData, std::uint32_t res) {
     const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceBounds(entry, static_cast<Resource>(res), __func__);
+    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
     return res_countArrayItems(&entry.data, static_cast<Resource>(res));
 }
 
 std::uint32_t APS5_VABI res_getArrayItem_nid_postfix(
     const ResourceData* pResData, std::uint32_t array, std::int32_t indexS) {
     const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceBounds(entry, static_cast<Resource>(array), __func__);
+    ValidateResourceLayout(entry, static_cast<Resource>(array), __func__);
     return static_cast<std::uint32_t>(res_getArrayItem(&entry.data, static_cast<Resource>(array), indexS));
 }
 
 std::uint32_t APS5_VABI res_getTableItemByIndex_nid_postfix(
     const ResourceData* pResData, std::uint32_t table, std::int32_t indexS, const char** key) {
     const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceBounds(entry, static_cast<Resource>(table), __func__);
+    ValidateResourceLayout(entry, static_cast<Resource>(table), __func__);
+    ValidateTableKeyAtIndex(entry, static_cast<Resource>(table), indexS, __func__);
     const char* localKey = nullptr;
     if (key) ReadGuest(&localKey, key, sizeof(localKey), __func__);
     const Resource result = res_getTableItemByIndex(
@@ -398,12 +555,13 @@ std::uint32_t APS5_VABI res_getTableItemByIndex_nid_postfix(
 std::uint32_t APS5_VABI res_getTableItemByKey_nid_postfix(
     const ResourceData* pResData, std::uint32_t table, std::int32_t* indexS, const char** key) {
     const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceBounds(entry, static_cast<Resource>(table), __func__);
+    ValidateResourceLayout(entry, static_cast<Resource>(table), __func__);
     if (!key) return RES_BOGUS;
     const char* guestKeyPtr = nullptr;
     ReadGuest(&guestKeyPtr, key, sizeof(guestKeyPtr), __func__);
     if (!guestKeyPtr) return RES_BOGUS;
     const std::string hostKey = ReadGuestString(guestKeyPtr, __func__);
+    ValidateTableBinarySearchPath(entry, static_cast<Resource>(table), hostKey.c_str(), __func__);
     const char* localKey = hostKey.c_str();
     std::int32_t localIndex = 0;
     if (indexS) ReadGuest(&localIndex, indexS, sizeof(localIndex), __func__);
@@ -417,7 +575,7 @@ std::uint32_t APS5_VABI res_getTableItemByKey_nid_postfix(
 const char16_t* APS5_VABI res_getStringNoTrace_nid_postfix(
     const ResourceData* pResData, std::uint32_t res, std::int32_t* pLength) {
     const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceBounds(entry, static_cast<Resource>(res), __func__);
+    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
     std::int32_t localLength = 0;
     if (pLength) ReadGuest(&localLength, pLength, sizeof(localLength), __func__);
     const char16_t* result = reinterpret_cast<const char16_t*>(
@@ -429,7 +587,7 @@ const char16_t* APS5_VABI res_getStringNoTrace_nid_postfix(
 const std::uint8_t* APS5_VABI res_getBinaryNoTrace_nid_postfix(
     const ResourceData* pResData, std::uint32_t res, std::int32_t* pLength) {
     const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceBounds(entry, static_cast<Resource>(res), __func__);
+    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
     std::int32_t localLength = 0;
     if (pLength) ReadGuest(&localLength, pLength, sizeof(localLength), __func__);
     const std::uint8_t* result =
@@ -441,7 +599,7 @@ const std::uint8_t* APS5_VABI res_getBinaryNoTrace_nid_postfix(
 const std::int32_t* APS5_VABI res_getIntVectorNoTrace_nid_postfix(
     const ResourceData* pResData, std::uint32_t res, std::int32_t* pLength) {
     const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceBounds(entry, static_cast<Resource>(res), __func__);
+    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
     std::int32_t localLength = 0;
     if (pLength) ReadGuest(&localLength, pLength, sizeof(localLength), __func__);
     const std::int32_t* result =
@@ -453,7 +611,7 @@ const std::int32_t* APS5_VABI res_getIntVectorNoTrace_nid_postfix(
 const char16_t* APS5_VABI res_getAlias_nid_postfix(
     const ResourceData* pResData, std::uint32_t res, std::int32_t* pLength) {
     const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceBounds(entry, static_cast<Resource>(res), __func__);
+    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
     std::int32_t localLength = 0;
     if (pLength) ReadGuest(&localLength, pLength, sizeof(localLength), __func__);
     const char16_t* result = reinterpret_cast<const char16_t*>(

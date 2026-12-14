@@ -7,6 +7,7 @@
 #include "uprops.h"
 #include "uset_imp.h"
 #include "ustrfmt.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -163,10 +164,14 @@ std::int32_t APS5_VABI uprv_itou_nid_postfix(
     if (!buffer || capacity <= 0 || radix < 2 || radix > 36 || minwidth < 0 || minwidth > capacity) {
         throw std::invalid_argument(std::string(__func__) + ": invalid formatting arguments");
     }
-    std::vector<char16_t> hostBuffer(static_cast<std::size_t>(capacity));
-    const std::int32_t length = uprv_itou(hostBuffer.data(), capacity, i, radix, minwidth);
+    const std::size_t maxUnits = std::min<std::size_t>(
+        static_cast<std::size_t>(capacity),
+        static_cast<std::size_t>(std::max<std::int32_t>(32, minwidth)) + 1u);
+    std::vector<char16_t> hostBuffer(maxUnits);
+    const std::int32_t boundedCapacity = static_cast<std::int32_t>(maxUnits);
+    const std::int32_t length = uprv_itou(hostBuffer.data(), boundedCapacity, i, radix, minwidth);
     const std::size_t writeUnits =
-        static_cast<std::size_t>(length < capacity ? length + 1 : length);
+        static_cast<std::size_t>(length < boundedCapacity ? length + 1 : length);
     WriteGuest(buffer, hostBuffer.data(), writeUnits * sizeof(char16_t), __func__);
     return length;
 }
@@ -239,20 +244,20 @@ std::int32_t APS5_VABI uprv_timezone_nid_postfix() {
 }
 
 const char* APS5_VABI uprv_tzname_nid_postfix(std::int32_t n) {
-    thread_local char names[2][256]{};
+    if (n < 0 || n > 1) throw std::invalid_argument(std::string(__func__) + ": invalid timezone index");
+    thread_local std::string names[2];
     const char* name = uprv_tzname(n);
     if (!name) return nullptr;
-    char* slot = names[n != 0 ? 1 : 0];
-    std::size_t length = 0;
-    while (length + 1 < 256 && name[length] != '\0') {
-        slot[length] = name[length];
-        ++length;
-    }
-    slot[length] = '\0';
 #if U_PLATFORM_USES_ONLY_WIN32_API
-    uprv_free(const_cast<char*>(name));
+    struct WinTzGuard {
+        char* ptr;
+        ~WinTzGuard() {
+            if (ptr) uprv_free(ptr);
+        }
+    } guard{const_cast<char*>(name)};
 #endif
-    return slot;
+    names[n] = name;
+    return names[n].c_str();
 }
 
 }

@@ -833,7 +833,8 @@ void APS5_VABI ures_openDirectFillIn_nid_postfix(UResourceBundle* bundle, const 
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
     if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-    ures_openDirectFillIn(bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr, &localStatus);
+    ures_openDirectFillIn(
+        bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
     if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
@@ -5848,12 +5849,16 @@ UResourceBundle* APS5_VABI ures_findSubResource_nid_postfix(const UResourceBundl
     GuestWritableOrThrow(path, copy.size() + 1);
     if (fillIn) GuestWritableOrThrow(fillIn, sizeof(*fillIn));
     GuestWritableOrThrow(error, sizeof(*error));
+    const Icu::SourceBundleState sourceState = Icu::CaptureSourceBundleState(bundle);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite pathWrite(path, copy.size() + 1);
     if (!pathWrite.Open()) APS5_INVALID_ARG_EX;
     const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(*fillIn) : 0u);
     if (fillIn && !fillWrite.Open()) APS5_INVALID_ARG_EX;
     UResourceBundle* result = ures_findSubResource(bundle, path, fillIn, &localStatus);
+    if (result && result != fillIn) {
+        Icu::DetachSharedResourceBundleVersion(result, false, bundle, sourceState.version);
+    }
     struct OwnedGuard {
         UResourceBundle* bundle;
         ~OwnedGuard() {
@@ -5861,13 +5866,15 @@ UResourceBundle* APS5_VABI ures_findSubResource_nid_postfix(const UResourceBundl
         }
     } guard{result && result != fillIn ? result : nullptr};
     if (result && result == fillIn && U_SUCCESS(localStatus)) {
-        Icu::RegisterResourceBundleHandle(result, true);
+        Icu::FinalizeDerivedResourceBundle(result, true, bundle, sourceState);
+    } else if (fillIn && !U_SUCCESS(localStatus)) {
+        Icu::RefreshFailedFillInBundle(fillIn, bundle, sourceState);
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
     if (result && U_SUCCESS(localStatus)) {
         if (result != fillIn) {
-            Icu::RegisterResourceBundleHandle(result, false);
+            Icu::FinalizeDerivedResourceBundle(result, false, bundle, sourceState);
             guard.bundle = nullptr;
         }
         return result;
@@ -7665,7 +7672,8 @@ void APS5_VABI ures_openFillIn_nid_postfix(UResourceBundle* bundle, const char* 
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
     if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-    ures_openFillIn(bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr, &localStatus);
+    ures_openFillIn(
+        bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
     if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
@@ -8102,7 +8110,7 @@ UResourceBundle* APS5_VABI ures_openNoDefault_nid_postfix(const char* path, cons
     const std::string locale = OptionalGuestString(localeID);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     UResourceBundle* result = ures_openNoDefault(
-        path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr, &localStatus);
+        path ? package.c_str() : nullptr, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
     struct OwnedGuard {
         UResourceBundle* bundle;
         ~OwnedGuard() {

@@ -303,6 +303,7 @@ void TestResDataExports() {
     const std::uint32_t rootRes = resData.rootRes;
     Require(res_getResource_nid_postfix(&resData, "str") != RES_BOGUS, "res_getResource str");
     Require(res_getResource_nid_postfix(&resData, "missing") == RES_BOGUS, "res_getResource missing");
+    Require(res_getResource_nid_postfix(&resData, nullptr) == RES_BOGUS, "res_getResource null key");
 
     std::int32_t strLen = -1;
     const char16_t* strPtr = res_getStringNoTrace_nid_postfix(&resData, res_getResource_nid_postfix(&resData, "str"), &strLen);
@@ -399,8 +400,55 @@ void TestResDataExports() {
     res_read_nid_postfix(&badKeyRes, &info, badKeyBytes.data() + HeaderSize,
         static_cast<std::int32_t>(badKeyBytes.size() - HeaderSize), &badKeyStatus);
     Require(badKeyStatus == 0, "res_read badKeyBytes");
-    Require(Throws([&] { static_cast<void>(res_getResource_nid_postfix(&badKeyRes, "str")); }),
-        "res_getResource rejects out-of-bounds table key");
+    Require(res_countArrayItems_nid_postfix(&badKeyRes, badRoot) == 5,
+        "res_countArrayItems skips key scan");
+    const char* validKeyAt4 = nullptr;
+    Require(res_getTableItemByIndex_nid_postfix(&badKeyRes, badRoot, 4, &validKeyAt4) != RES_BOGUS &&
+            validKeyAt4 != nullptr && std::string_view(validKeyAt4) == "str",
+        "res_getTableItemByIndex validates only selected key");
+    Require(Throws([&] { static_cast<void>(res_getTableItemByIndex_nid_postfix(&badKeyRes, badRoot, 0, &validKeyAt4)); }),
+        "res_getTableItemByIndex rejects corrupted selected key");
+    Require(Throws([&] { static_cast<void>(res_getResource_nid_postfix(&badKeyRes, "al")); }),
+        "res_getResource rejects corrupted key visited during binary search");
+
+    auto bad16Bytes = BuildRichResB();
+    UDataInfo bad16Info{};
+    std::memcpy(&bad16Info, bad16Bytes.data() + 4, sizeof(bad16Info));
+    bad16Info.formatVersion[0] = 2;
+    bad16Info.formatVersion[1] = 0;
+    Put32(bad16Bytes, HeaderSize + 4, 8u);
+    Put32(bad16Bytes, HeaderSize + 4 + URES_INDEX_KEYS_TOP * 4, 0x10000u);
+    Put32(bad16Bytes, HeaderSize + 4 + URES_INDEX_16BIT_TOP * 4, 0x10010u);
+    ResourceData bad16Res{};
+    std::int32_t bad16Status = 0;
+    res_read_nid_postfix(&bad16Res, &bad16Info, bad16Bytes.data() + HeaderSize,
+        static_cast<std::int32_t>(bad16Bytes.size() - HeaderSize), &bad16Status);
+    Require(bad16Status == static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR) && bad16Res.pRoot == nullptr,
+        "res_read rejects derived p16BitUnits outside bundle");
+
+    auto zero16Bytes = BuildRichResB();
+    UDataInfo zero16Info{};
+    std::memcpy(&zero16Info, zero16Bytes.data() + 4, sizeof(zero16Info));
+    zero16Info.formatVersion[0] = 2;
+    zero16Info.formatVersion[1] = 0;
+    const std::uint32_t keysTopWords = static_cast<std::uint32_t>((zero16Bytes.size() - HeaderSize) / 4u);
+    Put32(zero16Bytes, HeaderSize + 4, 8u);
+    Put32(zero16Bytes, HeaderSize + 4 + URES_INDEX_KEYS_TOP * 4, keysTopWords);
+    Put32(zero16Bytes, HeaderSize + 4 + URES_INDEX_16BIT_TOP * 4, keysTopWords + 1u);
+    Put32(zero16Bytes, HeaderSize + 4 + URES_INDEX_BUNDLE_TOP * 4, keysTopWords + 1u);
+    zero16Bytes.push_back(100u);
+    zero16Bytes.push_back(0u);
+    zero16Bytes.push_back(0u);
+    zero16Bytes.push_back(0u);
+    ResourceData zero16Res{};
+    std::int32_t zero16Status = 0;
+    res_read_nid_postfix(&zero16Res, &zero16Info, zero16Bytes.data() + HeaderSize,
+        static_cast<std::int32_t>(zero16Bytes.size() - HeaderSize), &zero16Status);
+    Require(zero16Status == 0, "res_read zero16Bytes");
+    Require(Throws([&] { static_cast<void>(res_countArrayItems_nid_postfix(&zero16Res, 5u << TypeShift)); }),
+        "URES_TABLE16 offset 0 is validated");
+    Require(Throws([&] { static_cast<void>(res_countArrayItems_nid_postfix(&zero16Res, 9u << TypeShift)); }),
+        "URES_ARRAY16 offset 0 is validated");
 }
 
 void TestUresExports() {
@@ -427,8 +475,42 @@ void TestUresExports() {
     const char* directFallbackKey = ures_getKey_nid_postfix(directFallback);
     Require(directFallbackKey != nullptr && std::string_view(directFallbackKey) == "greeting",
         "ures_getByKeyWithFallback direct hit keeps key alive");
+    const char* scalarVer = ures_getVersionNumber_nid_postfix(directFallback);
+    Require(scalarVer != nullptr && std::string_view(scalarVer) == "0", "scalar version before copy");
+    UResourceBundle* scalarCopyByIndex = ures_getByIndex_nid_postfix(directFallback, 0, nullptr, &status);
+    Require(scalarCopyByIndex != nullptr && status == 0, "ures_getByIndex scalar copy");
+    UResourceBundle* scalarCopyNext = ures_getNextResource_nid_postfix(directFallback, nullptr, &status);
+    Require(scalarCopyNext != nullptr && status == 0, "ures_getNextResource scalar copy");
     ures_close(directFallback);
+    const char* copiedKeyByIndex = ures_getKey_nid_postfix(scalarCopyByIndex);
+    const char* copiedKeyNext = ures_getKey_nid_postfix(scalarCopyNext);
+    Require(copiedKeyByIndex != nullptr && std::string_view(copiedKeyByIndex) == "greeting",
+        "ures_getByIndex scalar copy retains ownedKey after source closes");
+    Require(copiedKeyNext != nullptr && std::string_view(copiedKeyNext) == "greeting",
+        "ures_getNextResource scalar copy retains ownedKey after source closes");
+    const char* copiedVer = ures_getVersionNumber_nid_postfix(scalarCopyByIndex);
+    Require(copiedVer != nullptr && std::string_view(copiedVer) == "0",
+        "scalar copy allocates independent version cache");
+    ures_close(scalarCopyByIndex);
+    ures_close(scalarCopyNext);
     status = 0;
+
+    UResourceBundle* reusedHeap = ures_getByKey(en, "greeting", nullptr, &status);
+    Require(reusedHeap != nullptr && status == 0, "ures_getByKey heap bundle for fillIn reuse");
+    UResourceBundle* reusedResult = ures_getByKey(en, "greeting", reusedHeap, &status);
+    Require(reusedResult == reusedHeap && status == 0, "reusing heap bundle as fillIn");
+    ures_close(reusedHeap);
+    status = 0;
+
+    std::int32_t preflightUtf8Len = 1;
+    std::int32_t preflightUtf8Status = 0;
+    const char* roDest = "X";
+    const char* preflightUtf8 = ures_getUTF8StringByKey_nid_postfix(
+        en, "greeting", const_cast<char*>(roDest), &preflightUtf8Len, 1, &preflightUtf8Status);
+    Require(preflightUtf8 == nullptr &&
+            preflightUtf8Status == static_cast<std::int32_t>(U_BUFFER_OVERFLOW_ERROR) &&
+            preflightUtf8Len == 5,
+        "ures_getUTF8StringByKey overflow preflight does not require writable dest");
 
     std::uint8_t ver[4]{};
     ures_getVersion_nid_postfix(en, ver);
@@ -483,9 +565,32 @@ void TestUresExports() {
     Require(stackVer != nullptr && std::string_view(stackVer) == "2.5.0.0", "ures_getVersionNumber on stack bundle");
     char* savedVersionPtr = stackVersionBundle->fVersion;
     stackVersionBundle->fVersion = reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x1234));
+    Require(Throws([&] { static_cast<void>(ures_getVersionNumber_nid_postfix(stackVersionBundle)); }),
+        "ures_getVersionNumber rejects tampered fVersion on cache hit");
+    Require(Throws([&] { static_cast<void>(ures_getVersionNumberInternal_nid_postfix(stackVersionBundle)); }),
+        "ures_getVersionNumberInternal rejects tampered fVersion on cache hit");
+    std::uint8_t dummyVer[4]{};
+    Require(Throws([&] { ures_getVersion_nid_postfix(stackVersionBundle, dummyVer); }),
+        "ures_getVersion rejects tampered fVersion on cache hit");
     Require(Throws([&] { ures_close(stackVersionBundle); }), "ures_close rejects tampered fVersion");
     stackVersionBundle->fVersion = savedVersionPtr;
     ures_close(stackVersionBundle);
+
+    std::int32_t defaultLocStatus = 0;
+    uloc_setDefault_nid_postfix("en", &defaultLocStatus);
+    Require(defaultLocStatus == 0, "uloc_setDefault en");
+    UResourceBundle* defaultOpened = ures_open("slice8pkg", nullptr, &defaultLocStatus);
+    Require(defaultOpened != nullptr && defaultLocStatus == 0, "ures_open null locale uses guest default");
+    const char* defaultVer = ures_getVersionNumber_nid_postfix(defaultOpened);
+    Require(defaultVer != nullptr && std::string_view(defaultVer) == "2.5.0.0", "ures_open null locale opened en");
+    ures_close(defaultOpened);
+    UResourceBundle* defaultDirect = ures_openDirect_nid_postfix("slice8pkg", nullptr, &defaultLocStatus);
+    Require(defaultDirect != nullptr && defaultLocStatus == 0, "ures_openDirect null locale uses guest default");
+    const char* defaultDirectVer = ures_getVersionNumber_nid_postfix(defaultDirect);
+    Require(defaultDirectVer != nullptr && std::string_view(defaultDirectVer) == "2.5.0.0",
+        "ures_openDirect null locale opened en");
+    ures_close(defaultDirect);
+    uloc_setDefault_nid_postfix(nullptr, &defaultLocStatus);
 
     ures_close(items);
     ures_close(en);
@@ -697,11 +802,18 @@ void TestUprvExports() {
     }
     Require(threwOverflow, "uprv_stableBinarySearch rejects int32 overflow specifically");
 
+    std::array<char16_t, 64> hugeCapBuf{};
+    const std::int32_t hugeCapLen = uprv_itou_nid_postfix(hugeCapBuf.data(), 1000000000, 42u, 10u, 4);
+    Require(hugeCapLen == 4 && Utf16ToAscii(hugeCapBuf.data(), hugeCapLen) == "0042",
+        "uprv_itou bounds host buffer for huge capacity");
+
     uprv_tzset_nid_postfix();
     const std::int32_t tz = uprv_timezone_nid_postfix();
     Require(tz >= -86400 && tz <= 86400, "uprv_timezone range");
     Require(uprv_tzname_nid_postfix(0) != nullptr, "uprv_tzname(0)");
     Require(uprv_tzname_nid_postfix(1) != nullptr, "uprv_tzname(1)");
+    Require(Throws([&] { static_cast<void>(uprv_tzname_nid_postfix(-1)); }), "uprv_tzname(-1) throws");
+    Require(Throws([&] { static_cast<void>(uprv_tzname_nid_postfix(2)); }), "uprv_tzname(2) throws");
 }
 
 int CleanupCounterA = 0;
