@@ -18,6 +18,5 @@ struct ResolvedBreakIterator {
 };
 
 ResolvedBreakIterator Resolve(const UBreakIterator* bi);
-void CloseGuestUText(void* guestUText);
 
 }

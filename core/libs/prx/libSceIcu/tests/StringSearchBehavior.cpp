@@ -51,12 +51,59 @@ void RequireFault(Fn fn, const char* message) {
     bool threw = false;
     try {
         fn();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& e) {
+        threw = std::string_view(e.what()).find("called with an input the console module faults on")
+                != std::string_view::npos;
     }
     Require(threw, message);
     Require(errno == EINVAL, "errno preserved on fault");
 }
+
+class ReadOnlyPage {
+public:
+    ReadOnlyPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(data != nullptr, "VirtualAlloc");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "sysconf page size");
+        bytes = static_cast<std::size_t>(page);
+        data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(data != nullptr && data != MAP_FAILED, "mmap");
+#endif
+    }
+
+    ~ReadOnlyPage() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, bytes);
+#endif
+    }
+
+    template <typename T>
+    T* Set(const T& value) {
+        std::memcpy(data, &value, sizeof(value));
+        return static_cast<T*>(data);
+    }
+
+    void Protect() {
+#ifdef _WIN32
+        DWORD prev{};
+        Require(VirtualProtect(data, bytes, PAGE_READONLY, &prev) != 0, "VirtualProtect");
+#else
+        Require(mprotect(data, bytes, PROT_READ) == 0, "mprotect");
+#endif
+    }
+
+private:
+    void* data = nullptr;
+    std::size_t bytes = 0;
+};
 
 std::vector<std::uint8_t> ReadFileBytes(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
@@ -282,11 +329,33 @@ void TestWithBreakIterator() {
     UBreakIterator* standaloneBi = ubrk_openRules_nid_postfix(u"[A-Za-z]+ {200};\n", -1, u"alpha beta", -1, nullptr,
                                                               &status);
     Require(status == 0 && standaloneBi != nullptr, "open standalone break iterator");
+    Require(ubrk_first(standaloneBi) == 0 && ubrk_next(standaloneBi) == 5, "advance standalone break iterator to 5");
+    const std::int32_t beforePos = ubrk_current(standaloneBi);
+    Require(beforePos == 5, "standalone break iterator current is 5 before failed open");
     status = 0;
     Require(usearch_open_nid_postfix(u"", 0, u"something different", -1, "en", standaloneBi, &status) == nullptr
                 && status == IllegalArgument,
             "failed usearch_open with standalone break iterator returns null");
+    Require(ubrk_current(standaloneBi) == beforePos,
+            "standalone break iterator cursor preserved after pre-bind failed usearch_open");
     Require(ubrk_last(standaloneBi) == 10, "standalone break iterator text binding preserved after failed usearch_open");
+
+    Require(ubrk_first(standaloneBi) == 0 && ubrk_next(standaloneBi) == 5, "re-advance standalone break iterator to 5");
+    {
+        ReadOnlyPage roPage;
+        auto* roStatus = roPage.Set<std::int32_t>(0);
+        roPage.Protect();
+        RequireFault(
+            [&] {
+                usearch_open_nid_postfix(u"diff", -1, u"something different", -1, "en_US_NONEXISTENT", standaloneBi,
+                                         roStatus);
+            },
+            "post-bind status write failure faults cleanly");
+    }
+    Require(ubrk_current(standaloneBi) == 5,
+            "standalone break iterator cursor restored after post-bind failed usearch_open");
+    Require(ubrk_last(standaloneBi) == 10,
+            "standalone break iterator text restored after post-bind failed usearch_open");
     ubrk_close(standaloneBi);
 }
 

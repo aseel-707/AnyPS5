@@ -117,6 +117,115 @@ static_assert(sizeof(RBBIStateTableHeaderLayout) == 20);
 
 constexpr std::uint32_t Rbbi8BitsRowsFlag = 4u;
 constexpr std::uint32_t MaxLookAheadResults = 65536u;
+constexpr std::uint32_t UcpTrieSig = 0x54726933u;
+constexpr std::uint32_t UcpTrieTypeFast = 0u;
+constexpr std::uint32_t UcpTrieTypeSmall = 1u;
+constexpr std::uint32_t UcpTrieValueBits16 = 0u;
+constexpr std::uint32_t UcpTrieValueBits32 = 1u;
+constexpr std::uint32_t UcpTrieValueBits8 = 2u;
+constexpr std::uint32_t UcpTrieBmpIndexLength = 0x400u;
+constexpr std::uint32_t UcpTrieSmallIndexLength = 0x40u;
+constexpr std::uint32_t UcpTrieOmittedBmpIndex1Length = 4u;
+constexpr std::uint32_t UcpTrieSmallLimit = 0x1000u;
+constexpr std::uint32_t UcpTrieBmpLimit = 0x10000u;
+constexpr std::uint32_t UcpTrieMaxCodePointLimit = 0x110000u;
+constexpr std::uint32_t UcpTrieMinDataLength = 0x80u;
+
+struct UCPTrieHeaderLayout {
+    std::uint32_t signature;
+    std::uint16_t options;
+    std::uint16_t indexLength;
+    std::uint16_t dataLength;
+    std::uint16_t index3NullOffset;
+    std::uint16_t dataNullOffset;
+    std::uint16_t shiftedHighStart;
+};
+
+static_assert(sizeof(UCPTrieHeaderLayout) == 16);
+
+bool UcpTrieValid(const std::uint8_t* trieData, std::uint32_t trieLen, std::uint32_t catCount, bool requireFastRbbi) {
+    if (!trieData || trieLen < sizeof(UCPTrieHeaderLayout)) return false;
+    UCPTrieHeaderLayout header{};
+    std::memcpy(&header, trieData, sizeof(header));
+    if (header.signature != UcpTrieSig) return false;
+    const std::uint32_t options = header.options;
+    const std::uint32_t typeInt = (options >> 6u) & 3u;
+    const std::uint32_t valueWidthInt = options & 7u;
+    if (typeInt > UcpTrieTypeSmall || valueWidthInt > UcpTrieValueBits8 || (options & 0x38u) != 0u) return false;
+    if (requireFastRbbi
+        && (typeInt != UcpTrieTypeFast
+            || (valueWidthInt != UcpTrieValueBits8 && valueWidthInt != UcpTrieValueBits16))) {
+        return false;
+    }
+    const std::uint32_t indexLength = header.indexLength;
+    const std::uint32_t dataLength = ((options & 0xf000u) << 4u) | header.dataLength;
+    const std::uint32_t highStart = static_cast<std::uint32_t>(header.shiftedHighStart) << 9u;
+    if (highStart > UcpTrieMaxCodePointLimit || dataLength < UcpTrieMinDataLength) return false;
+    const std::uint64_t elemSize =
+        valueWidthInt == UcpTrieValueBits16 ? 2u : (valueWidthInt == UcpTrieValueBits32 ? 4u : 1u);
+    if (valueWidthInt == UcpTrieValueBits32 && (indexLength % 2u) != 0u) return false;
+    const std::uint64_t indexBytes = static_cast<std::uint64_t>(indexLength) * sizeof(std::uint16_t);
+    const std::uint64_t dataBytes = static_cast<std::uint64_t>(dataLength) * elemSize;
+    const std::uint64_t actualLength = sizeof(UCPTrieHeaderLayout) + indexBytes + dataBytes;
+    if (actualLength > trieLen) return false;
+    const std::uint8_t* indexBase = trieData + sizeof(UCPTrieHeaderLayout);
+    const std::uint8_t* dataBase = indexBase + indexBytes;
+    auto readIndex16 = [&](std::uint32_t idx, std::uint16_t& out) -> bool {
+        if (idx >= indexLength) return false;
+        std::memcpy(&out, indexBase + static_cast<std::size_t>(idx) * sizeof(std::uint16_t), sizeof(out));
+        return true;
+    };
+    const bool isFast = typeInt == UcpTrieTypeFast;
+    const std::uint32_t fastIndexLen = isFast ? UcpTrieBmpIndexLength : UcpTrieSmallIndexLength;
+    if (indexLength < fastIndexLen) return false;
+    for (std::uint32_t i = 0; i < fastIndexLen; ++i) {
+        std::uint16_t dataBlock = 0;
+        if (!readIndex16(i, dataBlock)) return false;
+        if (static_cast<std::uint64_t>(dataBlock) + 63u >= dataLength) return false;
+    }
+    const std::uint32_t fastLimit = isFast ? UcpTrieBmpLimit : UcpTrieSmallLimit;
+    if (highStart > fastLimit) {
+        for (std::uint32_t c = fastLimit; c < highStart; c += 16u) {
+            std::uint32_t i1 = c >> 14u;
+            i1 += isFast ? (UcpTrieBmpIndexLength - UcpTrieOmittedBmpIndex1Length) : UcpTrieSmallIndexLength;
+            std::uint16_t i2Block = 0;
+            if (!readIndex16(i1, i2Block)) return false;
+            const std::uint32_t i2Idx = static_cast<std::uint32_t>(i2Block) + ((c >> 9u) & 0x1fu);
+            std::uint16_t i3Block = 0;
+            if (!readIndex16(i2Idx, i3Block)) return false;
+            const std::uint32_t i3 = (c >> 4u) & 0x1fu;
+            std::uint32_t dataBlock = 0;
+            if ((i3Block & 0x8000u) == 0u) {
+                std::uint16_t db16 = 0;
+                if (!readIndex16(static_cast<std::uint32_t>(i3Block) + i3, db16)) return false;
+                dataBlock = db16;
+            } else {
+                const std::uint32_t base =
+                    (static_cast<std::uint32_t>(i3Block) & 0x7fffu) + (i3 & ~7u) + (i3 >> 3u);
+                const std::uint32_t sub = i3 & 7u;
+                std::uint16_t hiWord = 0;
+                std::uint16_t loWord = 0;
+                if (!readIndex16(base, hiWord) || !readIndex16(base + 1u + sub, loWord)) return false;
+                dataBlock = ((static_cast<std::uint32_t>(hiWord) << (2u + 2u * sub)) & 0x30000u) | loWord;
+            }
+            if (static_cast<std::uint64_t>(dataBlock) + 15u >= dataLength) return false;
+        }
+    }
+    if (requireFastRbbi) {
+        for (std::uint32_t i = 0; i < dataLength; ++i) {
+            std::uint32_t value = 0;
+            if (valueWidthInt == UcpTrieValueBits8) {
+                value = dataBase[i];
+            } else {
+                std::uint16_t v16 = 0;
+                std::memcpy(&v16, dataBase + static_cast<std::size_t>(i) * sizeof(std::uint16_t), sizeof(v16));
+                value = v16;
+            }
+            if (value >= catCount) return false;
+        }
+    }
+    return true;
+}
 
 bool SectionInBounds(std::uint32_t offset, std::uint32_t len, std::uint64_t bound, bool required) {
     if (len == 0) return !required && static_cast<std::uint64_t>(offset) <= bound;
@@ -201,6 +310,9 @@ bool ValidateBinaryRules(const std::uint8_t* data, std::size_t length) {
         return false;
     }
     if (!SectionInBounds(header.trie, header.trieLen, bound, true)) return false;
+    if ((header.trie % 4u) != 0u || !UcpTrieValid(data + header.trie, header.trieLen, header.catCount, true)) {
+        return false;
+    }
     if (!SectionInBounds(header.ruleSource, header.ruleSourceLen, bound, true)) return false;
     return true;
 }
@@ -277,11 +389,6 @@ ResolvedBreakIterator Resolve(const UBreakIterator* bi) {
     auto slot = AcquireSlot(bi);
     if (!slot) return {};
     return {slot->handle, &slot->mutex, std::move(slot)};
-}
-
-void CloseGuestUText(void* guestUText) {
-    if (!guestUText) return;
-    utext_close(static_cast<UText*>(guestUText));
 }
 
 }

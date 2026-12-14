@@ -1,6 +1,8 @@
 #include "prx/libSceIcu/BreakIteratorBackend.hpp"
 #include "prx/libSceIcu/BreakIteratorInternal.hpp"
+#include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libc/include/General.hpp"
+#include "unicode/brkiter.h"
 #include "unicode/ubrk.h"
 #include "unicode/utext.h"
 #include <atomic>
@@ -68,6 +70,13 @@ bool CopyIn(void* destination, const void* source, std::size_t bytes) {
 bool CopyOut(void* destination, const void* source, std::size_t bytes) {
     const int savedErrno = errno;
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
+bool IsWritable(void* destination, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestWritable_nid_no_patch(destination, bytes);
     errno = savedErrno;
     return ok;
 }
@@ -151,11 +160,21 @@ bool HasActiveBridgeFault() noexcept {
     return g_activeFaultScope && g_activeFaultScope->HasFault();
 }
 
+constexpr std::int32_t UtextHeapAllocated = 1;
+constexpr std::int32_t UtextOpen = 4;
+
+struct AdoptedGuestUText {
+    void* guestText = nullptr;
+    GuestUTextClose closeFn = nullptr;
+    bool heapAllocated = false;
+};
+
 struct SharedGuestUText {
     void* guestText = nullptr;
     UText ownedCopy{};
     bool usesOwnedCopy = false;
     bool ownedClone = false;
+    AdoptedGuestUText adopted{};
     GuestUTextFuncs funcs{};
     std::mutex mutex;
     std::atomic<std::int32_t> refCount{1};
@@ -165,25 +184,41 @@ struct HostChunkBuffer {
     std::vector<char16_t> chars;
 };
 
-void CloseAdoptedGuestUText(void* guestUText) noexcept {
-    if (!guestUText) return;
-    UText snapshot{};
-    if (!CopyIn(&snapshot, guestUText, sizeof(snapshot))) return;
-    if (snapshot.magic != UTEXT_MAGIC || (snapshot.flags & 4) == 0 || snapshot.pFuncs == nullptr) return;
-    GuestUTextFuncs funcs{};
-    if (!CopyIn(&funcs, snapshot.pFuncs, sizeof(funcs))) return;
-    if (!IsOptionalExecutable(funcs.close)) return;
-    try {
-        Icu::BreakIteratorInternal::CloseGuestUText(guestUText);
-    } catch (...) {
+void CloseAdoptedGuestUText(const AdoptedGuestUText& adopted) noexcept {
+    if (!adopted.guestText) return;
+    if (adopted.closeFn && IsExecutable(adopted.closeFn)) {
+        try {
+            adopted.closeFn(adopted.guestText);
+        } catch (...) {
+        }
+    }
+    auto* base = static_cast<std::uint8_t*>(adopted.guestText);
+    std::int32_t flags = 0;
+    bool writable = CopyIn(&flags, base + offsetof(UText, flags), sizeof(flags));
+    if (writable) {
+        flags &= ~UtextOpen;
+        writable = CopyOut(base + offsetof(UText, flags), &flags, sizeof(flags));
+    }
+    if (writable) {
+        const void* nullFuncs = nullptr;
+        writable = CopyOut(base + offsetof(UText, pFuncs), &nullFuncs, sizeof(nullFuncs));
+    }
+    if (writable && adopted.heapAllocated) {
+        const std::uint32_t zeroMagic = 0;
+        if (CopyOut(base + offsetof(UText, magic), &zeroMagic, sizeof(zeroMagic))) {
+            try {
+                IcuReleaseMemory_nid_no_patch(adopted.guestText);
+            } catch (...) {
+            }
+        }
     }
 }
 
 void ReleaseShared(SharedGuestUText* shared) {
     if (!shared) return;
     if (shared->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        if (shared->ownedClone && shared->guestText) {
-            CloseAdoptedGuestUText(shared->guestText);
+        if (shared->ownedClone && shared->adopted.guestText) {
+            CloseAdoptedGuestUText(shared->adopted);
         }
         delete shared;
     }
@@ -262,7 +297,8 @@ OwnedShared CreateSharedFromGuest(void* guestUText, bool deep, UErrorCode* statu
             return nullptr;
         }
         UText clonedSnapshot{};
-        if (!CopyIn(&clonedSnapshot, clonedGuest, sizeof(clonedSnapshot))) {
+        if (!CopyIn(&clonedSnapshot, clonedGuest, sizeof(clonedSnapshot))
+            || !IsWritable(clonedGuest, sizeof(clonedSnapshot))) {
             if (deferFault) {
                 RecordBridgeFault(caller);
                 if (status) *status = U_INTERNAL_PROGRAM_ERROR;
@@ -272,7 +308,19 @@ OwnedShared CreateSharedFromGuest(void* guestUText, bool deep, UErrorCode* statu
         }
         GuestUTextFuncs clonedFuncs{};
         if (!LoadGuestUTextFuncs(clonedSnapshot, clonedFuncs)) {
-            CloseAdoptedGuestUText(clonedGuest);
+            if (clonedSnapshot.magic == UTEXT_MAGIC && (clonedSnapshot.flags & UtextOpen) != 0
+                && clonedSnapshot.pFuncs != nullptr) {
+                GuestUTextFuncs fallbackFuncs{};
+                if (CopyIn(&fallbackFuncs, clonedSnapshot.pFuncs, sizeof(fallbackFuncs))
+                    && IsOptionalExecutable(fallbackFuncs.close)) {
+                    const AdoptedGuestUText rejected{
+                        clonedGuest,
+                        fallbackFuncs.close,
+                        (clonedSnapshot.flags & UtextHeapAllocated) != 0,
+                    };
+                    CloseAdoptedGuestUText(rejected);
+                }
+            }
             if (deferFault) {
                 RecordBridgeFault(caller);
                 if (status) *status = U_INTERNAL_PROGRAM_ERROR;
@@ -283,6 +331,11 @@ OwnedShared CreateSharedFromGuest(void* guestUText, bool deep, UErrorCode* statu
         OwnedShared shared(new SharedGuestUText());
         shared->guestText = clonedGuest;
         shared->ownedClone = true;
+        shared->adopted = {
+            clonedGuest,
+            clonedFuncs.close,
+            (clonedSnapshot.flags & UtextHeapAllocated) != 0,
+        };
         shared->funcs = clonedFuncs;
         return shared;
     }
@@ -708,6 +761,16 @@ void SetText(void* bi, const char16_t* text, std::int32_t textLength, std::int32
     auto local = static_cast<UErrorCode>(*status);
     ubrk_setText(static_cast<UBreakIterator*>(bi), text, textLength, &local);
     *status = static_cast<std::int32_t>(local);
+}
+
+bool UsesTextBuffer(const void* bi, const char16_t* text) {
+    if (!bi || !text) return false;
+    UText ut = UTEXT_INITIALIZER;
+    UErrorCode status = U_ZERO_ERROR;
+    UText* result = static_cast<const icu::BreakIterator*>(bi)->getUText(&ut, status);
+    const bool matches = U_SUCCESS(status) && result != nullptr && result->context == text;
+    if (result) utext_close(result);
+    return matches;
 }
 
 void SetUText(void* bi, void* guestUText, std::int32_t* status, const char* caller) {

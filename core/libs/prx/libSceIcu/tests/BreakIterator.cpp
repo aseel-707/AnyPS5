@@ -81,8 +81,9 @@ void RequireFault(Fn fn, const char* message) {
     bool threw = false;
     try {
         fn();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& e) {
+        threw = std::string_view(e.what()).find("called with an input the console module faults on")
+                != std::string_view::npos;
     }
     Require(threw, message);
     Require(errno == EINVAL, "errno preserved on fault");
@@ -622,6 +623,10 @@ void TestLocaleOpenWithData() {
 int g_clonedUTextLiveCount = 0;
 int g_clonedUTextHeapAllocCount = 0;
 int g_clonedUTextHeapFreeCount = 0;
+void* g_unrelatedAllocation = nullptr;
+bool g_unrelatedAllocationFreed = false;
+GuestUTextLayout* g_lastAdoptedClone = nullptr;
+void* g_readOnlyCloneTarget = nullptr;
 
 void* APS5_VABI TestIcuAllocate(const void*, std::size_t size) {
     ++g_clonedUTextHeapAllocCount;
@@ -633,6 +638,9 @@ void* APS5_VABI TestIcuReallocate(const void*, void* ptr, std::size_t size) {
 }
 
 void APS5_VABI TestIcuFree(const void*, void* ptr) {
+    if (ptr && ptr == g_unrelatedAllocation) {
+        g_unrelatedAllocationFreed = true;
+    }
     if (ptr) ++g_clonedUTextHeapFreeCount;
     std::free(ptr);
 }
@@ -646,6 +654,28 @@ void* APS5_VABI GuestCloneableClone(void* dest, const void* srcPtr, std::int8_t,
     *copy = *src;
     if (!dest) {
         copy->flags = 1 | 4;
+        g_lastAdoptedClone = copy;
+        ++g_clonedUTextLiveCount;
+    }
+    return copy;
+}
+
+void* APS5_VABI GuestReadOnlyClone(void* dest, const void*, std::int8_t, std::int32_t* status) {
+    if (*status > 0) return dest;
+    return g_readOnlyCloneTarget;
+}
+
+void* APS5_VABI GuestForgedExtraClone(void* dest, const void* srcPtr, std::int8_t, std::int32_t* status) {
+    if (*status > 0) return dest;
+    const auto* src = static_cast<const GuestUTextLayout*>(srcPtr);
+    auto* copy = dest ? static_cast<GuestUTextLayout*>(dest)
+                      : static_cast<GuestUTextLayout*>(uprv_malloc_nid_postfix(sizeof(GuestUTextLayout)));
+    if (!copy) return nullptr;
+    *copy = *src;
+    if (!dest) {
+        copy->flags = 1 | 2 | 4;
+        copy->pExtra = g_unrelatedAllocation;
+        copy->extraSize = 64;
         ++g_clonedUTextLiveCount;
     }
     return copy;
@@ -661,6 +691,44 @@ const GuestUTextFuncs g_cloneableUTextFuncs = {
     0,
     0,
     GuestCloneableClone,
+    GuestNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    GuestCloneableClose,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+const GuestUTextFuncs g_readOnlyCloneUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    GuestReadOnlyClone,
+    GuestNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    GuestCloneableClose,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+const GuestUTextFuncs g_forgedExtraCloneUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    GuestForgedExtraClone,
     GuestNativeLength,
     GuestAccess,
     GuestExtract,
@@ -996,6 +1064,48 @@ void TestAuditRegressions() {
         Require(ubrk_openBinaryRules_nid_postfix(badStatusCount.data(), binLen, text, -1, &status) == nullptr
                     && status == InvalidFormat,
                 "overflowing statusTable record count rejected with InvalidFormat");
+
+        std::uint32_t trieOff = 0;
+        std::uint32_t trieLen = 0;
+        std::uint32_t catCount = 0;
+        std::memcpy(&catCount, validBin.data() + 12, sizeof(catCount));
+        std::memcpy(&trieOff, validBin.data() + 32, sizeof(trieOff));
+        std::memcpy(&trieLen, validBin.data() + 36, sizeof(trieLen));
+        Require(trieOff > 0 && trieLen >= 16u + 2048u, "valid binary rules contain UCPTrie section");
+
+        auto badTrieFastIdx = validBin;
+        const std::uint16_t oobFastDataBlock = 0xffffu;
+        std::memcpy(badTrieFastIdx.data() + trieOff + 16u, &oobFastDataBlock, sizeof(oobFastDataBlock));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badTrieFastIdx.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "OOB UCPTrie fast index entry rejected with InvalidFormat");
+
+        auto badTrieHighStart = validBin;
+        const std::uint16_t highShifted = 0x800u;
+        std::memcpy(badTrieHighStart.data() + trieOff + 14u, &highShifted, sizeof(highShifted));
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badTrieHighStart.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "OOB UCPTrie supplementary index rejected with InvalidFormat");
+
+        std::uint16_t trieOptions = 0;
+        std::uint16_t trieIndexLen = 0;
+        std::memcpy(&trieOptions, validBin.data() + trieOff + 4u, sizeof(trieOptions));
+        std::memcpy(&trieIndexLen, validBin.data() + trieOff + 6u, sizeof(trieIndexLen));
+        const std::uint32_t trieValueWidth = trieOptions & 7u;
+        const std::size_t trieDataOff = trieOff + 16u + static_cast<std::size_t>(trieIndexLen) * 2u;
+        auto badTrieCat = validBin;
+        if (trieValueWidth == 2u) {
+            badTrieCat[trieDataOff] = static_cast<std::uint8_t>(catCount);
+        } else {
+            const auto oobCat = static_cast<std::uint16_t>(catCount);
+            std::memcpy(badTrieCat.data() + trieDataOff, &oobCat, sizeof(oobCat));
+        }
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(badTrieCat.data(), binLen, text, -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "OOB UCPTrie category value rejected with InvalidFormat");
     }
 
     {
@@ -1055,6 +1165,61 @@ void TestAuditRegressions() {
 
         ubrk_close(cloned);
         Require(g_clonedUTextLiveCount == 1, "closing clone releases its guest UText clone");
+    }
+
+    {
+        const std::u16string roText = u"readonly clone";
+        ReadOnlyPage roClonePage;
+        GuestUTextLayout roClone = MakeGuestUText(roText);
+        roClone.flags = 1 | 4;
+        roClone.pFuncs = &g_readOnlyCloneUTextFuncs;
+        g_readOnlyCloneTarget = roClonePage.Set(roClone);
+        roClonePage.Protect();
+
+        GuestUTextLayout srcUt = MakeGuestUText(roText);
+        srcUt.pFuncs = &g_readOnlyCloneUTextFuncs;
+        status = 0;
+        RequireFault([&] { ubrk_setUText(validBi, reinterpret_cast<UText*>(&srcUt), &status); },
+                     "read-only guest UText clone rejected safely without crashing");
+        g_readOnlyCloneTarget = nullptr;
+    }
+
+    {
+        g_unrelatedAllocation = uprv_malloc_nid_postfix(64);
+        Require(g_unrelatedAllocation != nullptr, "allocate unrelated live guest buffer");
+        g_unrelatedAllocationFreed = false;
+        g_lastAdoptedClone = nullptr;
+
+        const std::u16string sample = u"tamper test";
+        GuestUTextLayout ut = MakeGuestUText(sample);
+        ut.pFuncs = &g_cloneableUTextFuncs;
+        status = 0;
+        ubrk_setUText(validBi, reinterpret_cast<UText*>(&ut), &status);
+        Require(status == 0 && g_lastAdoptedClone != nullptr, "adopted clone ready for tamper test");
+
+        g_lastAdoptedClone->pExtra = g_unrelatedAllocation;
+        g_lastAdoptedClone->extraSize = 64;
+        g_lastAdoptedClone->flags |= 2;
+
+        status = 0;
+        ubrk_setText(validBi, u"reset", 5, &status);
+        Require(status == 0, "setText triggers teardown of tampered clone");
+        Require(!g_unrelatedAllocationFreed, "post-adoption tampered pExtra did not free unrelated allocation");
+
+        GuestUTextLayout forgedUt = MakeGuestUText(sample);
+        forgedUt.pFuncs = &g_forgedExtraCloneUTextFuncs;
+        status = 0;
+        ubrk_setUText(validBi, reinterpret_cast<UText*>(&forgedUt), &status);
+        Require(status == 0, "forged-extra clone accepted without adopting untrusted pExtra");
+
+        status = 0;
+        ubrk_setText(validBi, u"reset2", 6, &status);
+        Require(status == 0, "setText triggers teardown of forged-extra clone");
+        Require(!g_unrelatedAllocationFreed, "clone-time forged pExtra did not free unrelated allocation");
+
+        void* toFree = g_unrelatedAllocation;
+        g_unrelatedAllocation = nullptr;
+        uprv_free_nid_postfix(toFree);
     }
 
     {
