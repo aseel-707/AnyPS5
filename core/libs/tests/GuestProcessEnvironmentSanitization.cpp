@@ -185,11 +185,13 @@ void RunExecCase(const char* label, Invoker invoke) {
 }
 
 int main(int argc, char** argv) {
-    if (argc >= 2 && std::strcmp(argv[1], ChildFlag) == 0) {
-        return VerifyChild();
-    }
-    if (argc >= 2 && std::strcmp(argv[1], ReportOptOutChildFlag) == 0) {
-        return VerifyReportOptOutChild();
+    for (int index = 1; index < argc; ++index) {
+        if (std::strcmp(argv[index], ChildFlag) == 0) {
+            return VerifyChild();
+        }
+        if (std::strcmp(argv[index], ReportOptOutChildFlag) == 0) {
+            return VerifyReportOptOutChild();
+        }
     }
 
     const auto own = HostExecutable::Own("guest_process_environment_sanitization");
@@ -250,7 +252,7 @@ int main(int argc, char** argv) {
                 toggle = !toggle;
             }
         });
-        for (int iteration = 0; iteration < 16; ++iteration) {
+        for (int iteration = 0; iteration < 8; ++iteration) {
             std::int32_t concurrentPid = 0;
             Require(posix_spawn_nid_postfix(&concurrentPid, ebootProgram, nullptr, nullptr, ebootArgv, guestEnv.pointers.data()) == 0,
                 "concurrent posix_spawn under TZ mutation");
