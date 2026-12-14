@@ -798,6 +798,21 @@ void TestGuestFaultsAndUnimplementedStubs() {
 
     RequireGuestFault([&] { _ZN7WebCore5RangeD1Ev(nullptr); }, "_ZN7WebCore5RangeD2Ev");
     RequireGuestFault([&] { _ZN7WebCore5RangeD2Ev(unmappedRange); }, "_ZN7WebCore5RangeD2Ev");
+    auto* roRange = reinterpret_cast<Range*>(roPage.Address());
+    RequireGuestFault([&] { _ZN7WebCore5RangeD2Ev(roRange); }, "_ZN7WebCore5RangeD2Ev");
+
+    Range* idempotentRange = nullptr;
+    const std::uint32_t docRefBeforeIdempotent = doc->refCountAndParentBit;
+    Require(_ZN7WebCore5Range6createERNS_8DocumentE(&idempotentRange, doc) == &idempotentRange && idempotentRange != nullptr);
+    Require(doc->refCountAndParentBit == docRefBeforeIdempotent + 3 * OneRef);
+    _ZN7WebCore5RangeD2Ev(idempotentRange);
+    Require(idempotentRange->ownerDocument == nullptr);
+    Require(idempotentRange->start.containerNode == nullptr);
+    Require(idempotentRange->end.containerNode == nullptr);
+    Require(doc->refCountAndParentBit == docRefBeforeIdempotent);
+    _ZN7WebCore5RangeD2Ev(idempotentRange);
+    Require(doc->refCountAndParentBit == docRefBeforeIdempotent);
+    _ZN3WTF8fastFreeEPv(idempotentRange);
 
     Node* nullNode = nullptr;
     Node* validNode = txt;

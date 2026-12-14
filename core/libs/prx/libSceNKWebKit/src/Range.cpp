@@ -178,26 +178,42 @@ void PreflightRefNodes(const std::vector<Node*>& toRef, const char* function) {
     }
 }
 
-void RefNode(Node* node, const char* function) {
-    if (!node) return;
+void AddRefCount(Node* node, std::uint64_t count, const char* function) {
+    if (!node || count == 0) return;
     std::uint32_t* field = RefCountField(node);
     const std::uint32_t current = ReadGuest(field, function);
-    if (current > UINT32_MAX - RefCountIncrement) GuestFault_nid_no_patch(function);
-    const std::uint32_t updated = current + RefCountIncrement;
+    const std::uint64_t delta = count * RefCountIncrement;
+    if (delta > UINT32_MAX || current > UINT32_MAX - static_cast<std::uint32_t>(delta)) {
+        GuestFault_nid_no_patch(function);
+    }
+    const std::uint32_t updated = current + static_cast<std::uint32_t>(delta);
     WriteGuest(field, updated, function);
 }
 
-void DerefNode(Node* node, const char* function) {
-    if (!node) return;
+void SubRefCount(Node* node, std::uint64_t count, bool allowZero, const char* function) {
+    if (!node || count == 0) return;
     std::uint32_t* field = RefCountField(node);
     const std::uint32_t current = ReadGuest(field, function);
-    if (current < RefCountIncrement) GuestFault_nid_no_patch(function);
-    const std::uint32_t updated = current - RefCountIncrement;
-    if (updated == 0) {
+    const std::uint64_t delta = count * RefCountIncrement;
+    if (delta > current) GuestFault_nid_no_patch(function);
+    const std::uint32_t updated = current - static_cast<std::uint32_t>(delta);
+    if (!allowZero && updated == 0) {
         _ZN7WebCore4Node14removedLastRefEv();
         return;
     }
     WriteGuest(field, updated, function);
+}
+
+void RefNode(Node* node, const char* function) {
+    AddRefCount(node, 1, function);
+}
+
+void DerefNode(Node* node, const char* function) {
+    SubRefCount(node, 1, false, function);
+}
+
+Node** RangeNodeSlot(Range* self, std::size_t offset) {
+    return reinterpret_cast<Node**>(reinterpret_cast<unsigned char*>(self) + offset);
 }
 
 std::int32_t NodeTypeOf(const Node* node, const char* function) {
@@ -447,71 +463,143 @@ RangeBoundaryPoint MakeBoundaryPoint(Node* container, std::uint32_t offset, Node
     return point;
 }
 
+struct NodeDelta {
+    Node* node{nullptr};
+    std::int64_t delta{0};
+};
+
+struct BoundaryUpdateRollbackGuard {
+    const char* function{nullptr};
+    Range* self{nullptr};
+    Range previous{};
+    Node** adoptedSlot{nullptr};
+    Node* adoptedContainer{nullptr};
+    std::vector<NodeDelta> appliedAdds;
+    std::vector<NodeDelta> appliedRemoves;
+    bool selfUpdated{false};
+    bool slotCleared{false};
+    bool active{true};
+
+    ~BoundaryUpdateRollbackGuard() {
+        if (!active) return;
+        if (slotCleared && adoptedSlot) {
+            try {
+                WriteGuest(adoptedSlot, adoptedContainer, function);
+            } catch (...) {
+            }
+        }
+        if (selfUpdated && self) {
+            try {
+                WriteGuest(self, previous, function);
+            } catch (...) {
+            }
+        }
+        for (auto it = appliedRemoves.rbegin(); it != appliedRemoves.rend(); ++it) {
+            try {
+                AddRefCount(it->node, static_cast<std::uint64_t>(it->delta), function);
+            } catch (...) {
+            }
+        }
+        for (auto it = appliedAdds.rbegin(); it != appliedAdds.rend(); ++it) {
+            try {
+                SubRefCount(it->node, static_cast<std::uint64_t>(it->delta), true, function);
+            } catch (...) {
+            }
+        }
+    }
+};
+
 void ApplyBoundaryUpdate(
+    ExceptionOrVoid* result,
     Range* self,
     const Range& previous,
     const Range& updated,
     Node* adoptedContainer,
     Node** adoptedSlot,
     const char* function) {
+    if (result) RequireWritableGuest(result, function);
     RequireWritableGuest(self, function);
     if (adoptedSlot) RequireWritableGuest(adoptedSlot, function);
 
-    std::vector<Node*> toRef;
-    std::vector<Node*> toDeref;
-
-    auto collectBoundary = [](const RangeBoundaryPoint& point, std::vector<Node*>& list) {
-        if (point.containerNode) list.push_back(point.containerNode);
-        if (point.childBeforeBoundary) list.push_back(point.childBeforeBoundary);
-    };
-
-    collectBoundary(updated.start, toRef);
-    collectBoundary(updated.end, toRef);
-    collectBoundary(previous.start, toDeref);
-    collectBoundary(previous.end, toDeref);
-
-    if (updated.ownerDocument != previous.ownerDocument) {
-        if (updated.ownerDocument) toRef.push_back(updated.ownerDocument);
-        if (previous.ownerDocument) toDeref.push_back(previous.ownerDocument);
-    }
-
-    bool skippedAdopted = false;
-    if (adoptedContainer) {
-        for (auto it = toRef.begin(); it != toRef.end(); ++it) {
-            if (*it == adoptedContainer) {
-                toRef.erase(it);
-                skippedAdopted = true;
-                break;
+    std::vector<NodeDelta> deltas;
+    auto addDelta = [&deltas](Node* node, std::int64_t change) {
+        if (!node || change == 0) return;
+        for (NodeDelta& entry : deltas) {
+            if (entry.node == node) {
+                entry.delta += change;
+                return;
             }
         }
+        deltas.push_back(NodeDelta{node, change});
+    };
+
+    auto collectBoundary = [&addDelta](const RangeBoundaryPoint& point, std::int64_t change) {
+        addDelta(point.containerNode, change);
+        addDelta(point.childBeforeBoundary, change);
+    };
+
+    collectBoundary(updated.start, 1);
+    collectBoundary(updated.end, 1);
+    addDelta(updated.ownerDocument, 1);
+    collectBoundary(previous.start, -1);
+    collectBoundary(previous.end, -1);
+    addDelta(previous.ownerDocument, -1);
+
+    bool adopted = false;
+    if (adoptedContainer) {
+        const bool inUpdated = updated.start.containerNode == adoptedContainer
+            || updated.start.childBeforeBoundary == adoptedContainer
+            || updated.end.containerNode == adoptedContainer
+            || updated.end.childBeforeBoundary == adoptedContainer
+            || updated.ownerDocument == adoptedContainer;
+        if (inUpdated) {
+            addDelta(adoptedContainer, -1);
+            adopted = true;
+        }
     }
 
-    PreflightRefNodes(toRef, function);
-
-    for (Node* node : toDeref) {
-        const std::uint32_t base = ReadGuest(RefCountField(node), function);
-        std::size_t added = 0;
-        std::size_t removed = 0;
-        for (Node* r : toRef) {
-            if (r == node) ++added;
+    for (const NodeDelta& entry : deltas) {
+        if (entry.delta > 0) {
+            PreflightRefNodeCount(entry.node, static_cast<std::size_t>(entry.delta), function);
+        } else if (entry.delta < 0) {
+            const std::uint32_t base = ReadGuest(RefCountField(entry.node), function);
+            const std::uint64_t need = static_cast<std::uint64_t>(-entry.delta) * RefCountIncrement;
+            if (base < need) GuestFault_nid_no_patch(function);
+            if (base - need == 0) _ZN7WebCore4Node14removedLastRefEv();
+            RequireWritableGuest(RefCountField(entry.node), function);
         }
-        for (Node* d : toDeref) {
-            if (d == node) ++removed;
-        }
-        const std::uint64_t afterRef = static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(added) * RefCountIncrement;
-        const std::uint64_t need = static_cast<std::uint64_t>(removed) * RefCountIncrement;
-        if (afterRef < need) GuestFault_nid_no_patch(function);
-        if (afterRef - need == 0) _ZN7WebCore4Node14removedLastRefEv();
-        RequireWritableGuest(RefCountField(node), function);
     }
 
-    for (Node* node : toRef) RefNode(node, function);
-    if (adoptedSlot && skippedAdopted) {
+    BoundaryUpdateRollbackGuard guard{
+        function, self, previous, adoptedSlot, adoptedContainer, {}, {}, false, false, true};
+    guard.appliedAdds.reserve(deltas.size());
+    guard.appliedRemoves.reserve(deltas.size());
+
+    for (const NodeDelta& entry : deltas) {
+        if (entry.delta > 0) {
+            AddRefCount(entry.node, static_cast<std::uint64_t>(entry.delta), function);
+            guard.appliedAdds.push_back(entry);
+        }
+    }
+    for (const NodeDelta& entry : deltas) {
+        if (entry.delta < 0) {
+            const std::uint64_t count = static_cast<std::uint64_t>(-entry.delta);
+            SubRefCount(entry.node, count, false, function);
+            guard.appliedRemoves.push_back(NodeDelta{entry.node, -entry.delta});
+        }
+    }
+
+    WriteGuest(self, updated, function);
+    guard.selfUpdated = true;
+
+    if (adoptedSlot && adopted) {
         Node* nullNode = nullptr;
         WriteGuest(adoptedSlot, nullNode, function);
+        guard.slotCleared = true;
     }
-    WriteGuest(self, updated, function);
-    for (Node* node : toDeref) DerefNode(node, function);
+
+    if (result) WriteVoidSuccess(result, function);
+    guard.active = false;
 }
 
 void SetStartImpl(
@@ -544,8 +632,7 @@ void SetStartImpl(
     }
     if (collapseEnd) updated.end = newStart;
 
-    ApplyBoundaryUpdate(self, current, updated, adoptedSlot ? container : nullptr, adoptedSlot, function);
-    WriteVoidSuccess(result, function);
+    ApplyBoundaryUpdate(result, self, current, updated, adoptedSlot ? container : nullptr, adoptedSlot, function);
 }
 
 void SetEndImpl(
@@ -578,8 +665,7 @@ void SetEndImpl(
     }
     if (collapseStart) updated.start = newEnd;
 
-    ApplyBoundaryUpdate(self, current, updated, adoptedSlot ? container : nullptr, adoptedSlot, function);
-    WriteVoidSuccess(result, function);
+    ApplyBoundaryUpdate(result, self, current, updated, adoptedSlot ? container : nullptr, adoptedSlot, function);
 }
 
 Node* FirstNodeOf(const Range& range, const char* function) {
@@ -784,26 +870,57 @@ Range** APS5_VABI _ZN7WebCore5Range6createERNS_8DocumentE(Range** result, Node* 
 void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
     std::lock_guard<std::mutex> lock(RangeMutex());
     const Range copy = ReadGuest(self, __func__);
+    RequireWritableGuest(self, __func__);
 
-    std::vector<Node*> toDeref;
-    if (copy.start.containerNode) toDeref.push_back(copy.start.containerNode);
-    if (copy.start.childBeforeBoundary) toDeref.push_back(copy.start.childBeforeBoundary);
-    if (copy.end.containerNode) toDeref.push_back(copy.end.containerNode);
-    if (copy.end.childBeforeBoundary) toDeref.push_back(copy.end.childBeforeBoundary);
-    if (copy.ownerDocument) toDeref.push_back(copy.ownerDocument);
+    struct ReleaseSlot {
+        std::size_t offset;
+        Node* node;
+    };
 
-    for (Node* node : toDeref) {
-        const std::uint32_t base = ReadGuest(RefCountField(node), __func__);
-        std::size_t removed = 0;
-        for (Node* d : toDeref) {
-            if (d == node) ++removed;
+    const ReleaseSlot slots[] = {
+        {offsetof(Range, start) + offsetof(RangeBoundaryPoint, containerNode), copy.start.containerNode},
+        {offsetof(Range, start) + offsetof(RangeBoundaryPoint, childBeforeBoundary), copy.start.childBeforeBoundary},
+        {offsetof(Range, end) + offsetof(RangeBoundaryPoint, containerNode), copy.end.containerNode},
+        {offsetof(Range, end) + offsetof(RangeBoundaryPoint, childBeforeBoundary), copy.end.childBeforeBoundary},
+        {offsetof(Range, ownerDocument), copy.ownerDocument},
+    };
+
+    std::vector<NodeDelta> toDeref;
+    for (const ReleaseSlot& slot : slots) {
+        if (!slot.node) continue;
+        bool found = false;
+        for (NodeDelta& entry : toDeref) {
+            if (entry.node == slot.node) {
+                ++entry.delta;
+                found = true;
+                break;
+            }
         }
-        const std::uint64_t need = static_cast<std::uint64_t>(removed) * RefCountIncrement;
+        if (!found) toDeref.push_back(NodeDelta{slot.node, 1});
+    }
+
+    for (const NodeDelta& entry : toDeref) {
+        const std::uint32_t base = ReadGuest(RefCountField(entry.node), __func__);
+        const std::uint64_t need = static_cast<std::uint64_t>(entry.delta) * RefCountIncrement;
         if (base < need) GuestFault_nid_no_patch(__func__);
         if (base - need == 0) _ZN7WebCore4Node14removedLastRefEv();
-        RequireWritableGuest(RefCountField(node), __func__);
+        RequireWritableGuest(RefCountField(entry.node), __func__);
     }
-    for (Node* node : toDeref) DerefNode(node, __func__);
+
+    Node* nullNode = nullptr;
+    for (const ReleaseSlot& slot : slots) {
+        if (!slot.node) continue;
+        DerefNode(slot.node, __func__);
+        try {
+            WriteGuest(RangeNodeSlot(self, slot.offset), nullNode, __func__);
+        } catch (...) {
+            try {
+                AddRefCount(slot.node, 1, __func__);
+            } catch (...) {
+            }
+            throw;
+        }
+    }
 }
 
 void APS5_VABI _ZN7WebCore5RangeD1Ev(Range* self) {
@@ -890,7 +1007,7 @@ void APS5_VABI _ZN7WebCore5Range8collapseEb(Range* self, bool toStart) {
     Range updated = current;
     if (toStart) updated.end = current.start;
     else updated.start = current.end;
-    ApplyBoundaryUpdate(self, current, updated, nullptr, nullptr, __func__);
+    ApplyBoundaryUpdate(nullptr, self, current, updated, nullptr, nullptr, __func__);
 }
 
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
@@ -908,8 +1025,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
     updated.ownerDocument = OwnerDocumentFor(parent, current.ownerDocument, __func__);
     updated.start = MakeBoundaryPoint(parent, index, ChildBeforeFor(parent, index, __func__));
     updated.end = MakeBoundaryPoint(parent, index + 1, refNode);
-    ApplyBoundaryUpdate(self, current, updated, nullptr, nullptr, __func__);
-    WriteVoidSuccess(result, __func__);
+    ApplyBoundaryUpdate(result, self, current, updated, nullptr, nullptr, __func__);
     return result;
 }
 
@@ -927,8 +1043,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(
     updated.ownerDocument = OwnerDocumentFor(refNode, current.ownerDocument, __func__);
     updated.start = MakeBoundaryPoint(refNode, 0, nullptr);
     updated.end = MakeBoundaryPoint(refNode, length, ChildBeforeFor(refNode, length, __func__));
-    ApplyBoundaryUpdate(self, current, updated, nullptr, nullptr, __func__);
-    WriteVoidSuccess(result, __func__);
+    ApplyBoundaryUpdate(result, self, current, updated, nullptr, nullptr, __func__);
     return result;
 }
 
