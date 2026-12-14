@@ -139,39 +139,33 @@ inline bool IsBlockedGuestVariable(std::string_view name) {
     return std::binary_search(BlockedNames.begin(), BlockedNames.end(), std::string_view(lower));
 }
 
-inline bool IsParentOnlyHostVariable(std::string_view name, LaunchKind kind = LaunchKind::Spawn) {
+inline bool IsAnyPs5HostVariable(std::string_view name) {
     if (name.empty()) return false;
     const std::string lower = LowercaseAscii(name);
-    constexpr std::array<std::string_view, 7> AlwaysParentOnlyNames = {
-        "aps5_capture_trace",
-        "aps5_capture_trace_path",
-        "aps5_dump_frames",
-        "aps5_dump_frames_every",
-        "aps5_dump_submits",
-        "aps5_frame_capture",
-        "aps5_pad_record",
-    };
-    if (std::binary_search(AlwaysParentOnlyNames.begin(), AlwaysParentOnlyNames.end(), std::string_view(lower))) {
-        return true;
+    return lower.starts_with("anyps5_") || lower.starts_with("aps5_");
+}
+
+inline bool IsForwardedAnyPs5HostEntry(std::string_view name, std::string_view value, LaunchKind kind = LaunchKind::Spawn) {
+    if (name.empty()) return false;
+    const std::string lower = LowercaseAscii(name);
+    if (lower == "aps5_report") {
+        return value == "0";
     }
-    if (kind == LaunchKind::Spawn) {
-        constexpr std::array<std::string_view, 5> SpawnParentOnlyNames = {
+    if (kind == LaunchKind::Replace) {
+        constexpr std::array<std::string_view, 4> ReplaceForwardedNames = {
             "anyps5_log_file",
             "anyps5_log_keep",
             "anyps5_log_max_bytes",
-            "anyps5_storage_folder",
             "aps5_eboot",
         };
-        if (std::binary_search(SpawnParentOnlyNames.begin(), SpawnParentOnlyNames.end(), std::string_view(lower))) {
-            return true;
-        }
+        return std::binary_search(ReplaceForwardedNames.begin(), ReplaceForwardedNames.end(), std::string_view(lower));
     }
     return false;
 }
 
 inline bool IsParentOnlyHostEntry(std::string_view name, std::string_view value, LaunchKind kind = LaunchKind::Spawn) {
-    if (IsParentOnlyHostVariable(name, kind)) return true;
-    return LowercaseAscii(name) == "aps5_report" && value != "0";
+    if (!IsAnyPs5HostVariable(name)) return false;
+    return !IsForwardedAnyPs5HostEntry(name, value, kind);
 }
 
 inline bool IsValidGuestEntry(std::string_view entry, std::string_view& name) {
@@ -299,19 +293,18 @@ inline std::wstring LowercaseAsciiWide(std::wstring_view text) {
     return lower;
 }
 
-inline bool IsParentOnlyHostVariableWide(std::wstring_view name, LaunchKind kind = LaunchKind::Spawn) {
-    std::string ascii;
-    ascii.reserve(name.size());
+inline bool IsParentOnlyHostEntryWide(std::wstring_view name, std::wstring_view value, LaunchKind kind = LaunchKind::Spawn) {
+    std::string asciiName;
+    asciiName.reserve(name.size());
     for (const wchar_t ch : name) {
         if (ch < 0 || ch > 0x7f) return false;
-        ascii.push_back(static_cast<char>(ch));
+        asciiName.push_back(static_cast<char>(ch));
     }
-    return IsParentOnlyHostVariable(ascii, kind);
-}
-
-inline bool IsParentOnlyHostEntryWide(std::wstring_view name, std::wstring_view value, LaunchKind kind = LaunchKind::Spawn) {
-    if (IsParentOnlyHostVariableWide(name, kind)) return true;
-    return LowercaseAsciiWide(name) == L"aps5_report" && value != L"0";
+    if (!IsAnyPs5HostVariable(asciiName)) return false;
+    if (LowercaseAscii(asciiName) == "aps5_report") {
+        return value != L"0";
+    }
+    return !IsForwardedAnyPs5HostEntry(asciiName, std::string_view{}, kind);
 }
 
 inline void AppendWindowsHostEnvironment(std::vector<std::wstring>& entries, std::unordered_map<std::wstring, std::size_t>& indices, const char* function, LaunchKind kind = LaunchKind::Spawn) {

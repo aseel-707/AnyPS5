@@ -50,6 +50,26 @@ constexpr std::array<BlockedProbe, 14> Probes = {{
     {"NODE_OPTIONS", "--require=/nonexistent/inert-node-marker"},
 }};
 
+struct ParentOnlyProbe {
+    const char* name;
+    const char* value;
+};
+
+constexpr std::array<ParentOnlyProbe, 12> ParentOnlyProbes = {{
+    {"APS5_PAD_RECORD", "/nonexistent/parent-pad-record.txt"},
+    {"APS5_PAD_REPLAY", "/nonexistent/parent-pad-replay.txt"},
+    {"APS5_DUMP_FRAMES", "4"},
+    {"APS5_DUMP_FRAMES_EVERY", "2"},
+    {"APS5_FRAME_CAPTURE", "/nonexistent/parent-frames"},
+    {"APS5_USB_STORAGE_PASSTHROUGH", "1"},
+    {"APS5_VIDEOOUT_TELEMETRY_DIR", "/nonexistent/parent-telemetry"},
+    {"APS5_TRACE_DIR", "/nonexistent/parent-trace"},
+    {"APS5_TRACE_CALLS_FILE", "/nonexistent/parent-trace-calls.txt"},
+    {"ANYPS5_SCREENSHOTS", "/nonexistent/parent-screenshots"},
+    {"ANYPS5_OPEN_URLS", "always"},
+    {"ANYPS5_UNKNOWN_ACCESS_SETTING", "/nonexistent/parent-unknown"},
+}};
+
 void Require(bool condition, const char* message) {
     if (!condition) {
         std::fprintf(stderr, "guest_process_environment_sanitization: %s\n", message);
@@ -82,17 +102,15 @@ int VerifyCommonChild() {
         std::fprintf(stderr, "trusted host PATH was not preserved\n");
         return 14;
     }
-    if (std::getenv("APS5_PAD_RECORD") != nullptr) {
-        std::fprintf(stderr, "parent-only APS5_PAD_RECORD leaked into child\n");
-        return 15;
+    for (const auto& probe : ParentOnlyProbes) {
+        if (std::getenv(probe.name) != nullptr) {
+            std::fprintf(stderr, "parent-only %s leaked into child\n", probe.name);
+            return 15;
+        }
     }
-    if (std::getenv("APS5_DUMP_FRAMES") != nullptr) {
-        std::fprintf(stderr, "parent-only APS5_DUMP_FRAMES leaked into child\n");
-        return 22;
-    }
-    if (std::getenv("APS5_DUMP_FRAMES_EVERY") != nullptr) {
-        std::fprintf(stderr, "parent-only APS5_DUMP_FRAMES_EVERY leaked into child\n");
-        return 23;
+    if (std::getenv("ANYPS5_STORAGE_FOLDER") != nullptr) {
+        std::fprintf(stderr, "parent-only ANYPS5_STORAGE_FOLDER leaked into child\n");
+        return 24;
     }
     const char* report = std::getenv("APS5_REPORT");
     if (report == nullptr || std::strcmp(report, "0") != 0) {
@@ -108,10 +126,6 @@ int VerifySpawnChild() {
         std::fprintf(stderr, "spawn child inherited parent ANYPS5_LOG_FILE\n");
         return 16;
     }
-    if (std::getenv("ANYPS5_STORAGE_FOLDER") != nullptr) {
-        std::fprintf(stderr, "spawn child inherited parent ANYPS5_STORAGE_FOLDER\n");
-        return 24;
-    }
     if (std::getenv("APS5_EBOOT") != nullptr) {
         std::fprintf(stderr, "spawn child inherited parent APS5_EBOOT\n");
         return 25;
@@ -126,9 +140,9 @@ int VerifyExecChild() {
         std::fprintf(stderr, "replacement exec lost host ANYPS5_LOG_FILE\n");
         return 26;
     }
-    const char* storageFolder = std::getenv("ANYPS5_STORAGE_FOLDER");
-    if (storageFolder == nullptr || storageFolder[0] == '\0') {
-        std::fprintf(stderr, "replacement exec lost host ANYPS5_STORAGE_FOLDER\n");
+    const char* eboot = std::getenv("APS5_EBOOT");
+    if (eboot == nullptr || eboot[0] == '\0') {
+        std::fprintf(stderr, "replacement exec lost host APS5_EBOOT\n");
         return 27;
     }
     return 0;
@@ -251,17 +265,17 @@ int main(int argc, char** argv) {
     const auto parentLogFile = std::filesystem::current_path() / "parent-exec.log";
 
 #ifdef _WIN32
-    Require(_putenv_s("APS5_PAD_RECORD", "/nonexistent/parent-pad-record.txt") == 0, "set parent APS5_PAD_RECORD");
-    Require(_putenv_s("APS5_DUMP_FRAMES", "4") == 0, "set parent APS5_DUMP_FRAMES");
-    Require(_putenv_s("APS5_DUMP_FRAMES_EVERY", "2") == 0, "set parent APS5_DUMP_FRAMES_EVERY");
+    for (const auto& probe : ParentOnlyProbes) {
+        Require(_putenv_s(probe.name, probe.value) == 0, probe.name);
+    }
     Require(_putenv_s("ANYPS5_STORAGE_FOLDER", std::filesystem::current_path().string().c_str()) == 0, "set parent ANYPS5_STORAGE_FOLDER");
     Require(_putenv_s("APS5_EBOOT", own.string().c_str()) == 0, "set parent APS5_EBOOT");
     Require(_putenv_s("ANYPS5_LOG_FILE", parentLogFile.string().c_str()) == 0, "set parent ANYPS5_LOG_FILE");
     Require(_putenv_s("APS5_REPORT", "0") == 0, "set parent APS5_REPORT=0");
 #else
-    Require(::setenv("APS5_PAD_RECORD", "/nonexistent/parent-pad-record.txt", 1) == 0, "set parent APS5_PAD_RECORD");
-    Require(::setenv("APS5_DUMP_FRAMES", "4", 1) == 0, "set parent APS5_DUMP_FRAMES");
-    Require(::setenv("APS5_DUMP_FRAMES_EVERY", "2", 1) == 0, "set parent APS5_DUMP_FRAMES_EVERY");
+    for (const auto& probe : ParentOnlyProbes) {
+        Require(::setenv(probe.name, probe.value, 1) == 0, probe.name);
+    }
     Require(::setenv("ANYPS5_STORAGE_FOLDER", std::filesystem::current_path().c_str(), 1) == 0, "set parent ANYPS5_STORAGE_FOLDER");
     Require(::setenv("APS5_EBOOT", own.c_str(), 1) == 0, "set parent APS5_EBOOT");
     Require(::setenv("ANYPS5_LOG_FILE", parentLogFile.c_str(), 1) == 0, "set parent ANYPS5_LOG_FILE");
