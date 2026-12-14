@@ -205,27 +205,35 @@ enum class LiveOperationKind : std::uint8_t {
     Matrix3D,
 };
 
+struct LiveOperationEntry {
+    LiveOperationKind kind;
+    bool heapAllocated;
+};
+
 std::mutex& LiveOperationsMutex() {
     static std::mutex mutex;
     return mutex;
 }
 
-std::unordered_map<std::uintptr_t, LiveOperationKind>& LiveOperations() {
-    static std::unordered_map<std::uintptr_t, LiveOperationKind> operations;
+std::unordered_map<std::uintptr_t, LiveOperationEntry>& LiveOperations() {
+    static std::unordered_map<std::uintptr_t, LiveOperationEntry> operations;
     return operations;
 }
 
-void RegisterLiveOperation(const void* self, LiveOperationKind kind) {
+void RegisterLiveOperation(const void* self, LiveOperationKind kind, bool heapAllocated) {
     std::lock_guard<std::mutex> lock(LiveOperationsMutex());
-    LiveOperations()[reinterpret_cast<std::uintptr_t>(self)] = kind;
+    LiveOperations()[reinterpret_cast<std::uintptr_t>(self)] = {kind, heapAllocated};
 }
 
-void UnregisterLiveOperation(const void* self, LiveOperationKind kind) {
+bool UnregisterLiveOperation(const void* self, LiveOperationKind kind, bool heapAllocated) {
     std::lock_guard<std::mutex> lock(LiveOperationsMutex());
     auto& operations = LiveOperations();
     const auto it = operations.find(reinterpret_cast<std::uintptr_t>(self));
-    if (it != operations.end() && it->second == kind)
+    if (it != operations.end() && it->second.kind == kind && it->second.heapAllocated == heapAllocated) {
         operations.erase(it);
+        return true;
+    }
+    return false;
 }
 
 template<typename TOut, typename TObj>
@@ -235,7 +243,7 @@ TOut** PublishOwnedGuestResult(TOut** result, TObj* object, LiveOperationKind ki
         TOut* out = reinterpret_cast<TOut*>(object);
         WriteGuestValue(result, out, function);
     } catch (...) {
-        UnregisterLiveOperation(object, kind);
+        UnregisterLiveOperation(object, kind, true);
         throw;
     }
     alloc.ptr = nullptr;
@@ -261,7 +269,7 @@ TransformOperation** PublishRetainedGuestResult(
     std::lock_guard<std::mutex> lock(LiveOperationsMutex());
     const auto& operations = LiveOperations();
     const auto it = operations.find(reinterpret_cast<std::uintptr_t>(selfObject));
-    if (it == operations.end() || it->second != expectedKind)
+    if (it == operations.end() || it->second.kind != expectedKind)
         GuestFault_nid_no_patch(function);
     auto* const selfBase = reinterpret_cast<TransformOperation*>(selfObject);
     auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
@@ -291,6 +299,47 @@ std::uint32_t ExtractOperationType(const T& operation) {
 
 std::uint32_t ReadOperationType(const TransformOperation* operation, const char* function) {
     return ExtractOperationType(ReadGuestValue(operation, function));
+}
+
+template<typename T>
+T ReadValidatedLiveOperation(
+    const T* self,
+    const void* expectedVptr,
+    std::uint32_t expectedType,
+    LiveOperationKind expectedKind,
+    const char* function) {
+    if (!self)
+        GuestFault_nid_no_patch(function);
+    {
+        std::lock_guard<std::mutex> lock(LiveOperationsMutex());
+        const auto& operations = LiveOperations();
+        const auto it = operations.find(reinterpret_cast<std::uintptr_t>(self));
+        if (it == operations.end() || it->second.kind != expectedKind)
+            GuestFault_nid_no_patch(function);
+    }
+    const auto local = ReadGuestValue(self, function);
+    if (local.m_vptr != expectedVptr || ExtractOperationType(local) != expectedType)
+        GuestFault_nid_no_patch(function);
+    if (local.m_refCount == 0 || local.m_refCount == UINT32_MAX)
+        GuestFault_nid_no_patch(function);
+    return local;
+}
+
+template<typename T>
+void DestroyInPlaceOperation(
+    T* self,
+    const void* expectedVptr,
+    std::uint32_t expectedType,
+    LiveOperationKind expectedKind,
+    const char* function) {
+    const auto local = ReadGuestValue(self, function);
+    RequireWritableGuestBytes(self, sizeof(T), function);
+    if (local.m_vptr != expectedVptr || ExtractOperationType(local) != expectedType || local.m_refCount > 1)
+        return;
+    if (UnregisterLiveOperation(self, expectedKind, false)) {
+        void* const nullVptr = nullptr;
+        WriteGuestValue(reinterpret_cast<void**>(self), nullVptr, function);
+    }
 }
 
 struct RawStringBuilder {
@@ -1005,7 +1054,7 @@ const OperationVtableStorage<Matrix3DTransformOperation> Matrix3DVtableInstance 
     },
 };
 
-void ConstructMatrix(MatrixTransformOperation* self, double a, double b, double c, double d, double e, double f, const char* function) {
+void ConstructMatrix(MatrixTransformOperation* self, double a, double b, double c, double d, double e, double f, bool heapAllocated, const char* function) {
     MatrixTransformOperation constructed{};
     constructed.m_vptr = const_cast<OperationVtable<MatrixTransformOperation>*>(&MatrixVtableInstance.dispatch);
     constructed.m_refCount = 1;
@@ -1017,24 +1066,24 @@ void ConstructMatrix(MatrixTransformOperation* self, double a, double b, double 
     constructed.m_e = e;
     constructed.m_f = f;
     WriteGuestValue(self, constructed, function);
-    RegisterLiveOperation(self, LiveOperationKind::Matrix);
+    RegisterLiveOperation(self, LiveOperationKind::Matrix, heapAllocated);
 }
 
-void ConstructMatrix3D(Matrix3DTransformOperation* self, const TransformationMatrix& mat, const char* function) {
+void ConstructMatrix3D(Matrix3DTransformOperation* self, const TransformationMatrix& mat, bool heapAllocated, const char* function) {
     Matrix3DTransformOperation constructed{};
     constructed.m_vptr = &Matrix3DVtableInstance.dispatch;
     constructed.m_refCount = 1;
     constructed.m_type = TransformOperation::Type::Matrix3D;
     constructed.m_matrix = mat;
     WriteGuestValue(self, constructed, function);
-    RegisterLiveOperation(self, LiveOperationKind::Matrix3D);
+    RegisterLiveOperation(self, LiveOperationKind::Matrix3D, heapAllocated);
 }
 
 MatrixTransformOperation* AllocateMatrix(double a, double b, double c, double d, double e, double f, const char* function) {
     void* mem = _ZN3WTF10fastMallocEm(sizeof(MatrixTransformOperation));
     FastMallocGuard guard{mem};
     auto* object = static_cast<MatrixTransformOperation*>(mem);
-    ConstructMatrix(object, a, b, c, d, e, f, function);
+    ConstructMatrix(object, a, b, c, d, e, f, true, function);
     guard.ptr = nullptr;
     return object;
 }
@@ -1043,7 +1092,7 @@ Matrix3DTransformOperation* AllocateMatrix3D(const TransformationMatrix& mat, co
     void* mem = _ZN3WTF10fastMallocEm(sizeof(Matrix3DTransformOperation));
     FastMallocGuard guard{mem};
     auto* object = static_cast<Matrix3DTransformOperation*>(mem);
-    ConstructMatrix3D(object, mat, function);
+    ConstructMatrix3D(object, mat, true, function);
     guard.ptr = nullptr;
     return object;
 }
@@ -1068,36 +1117,47 @@ MatrixTransformOperation** APS5_VABI _ZN7WebCore24MatrixTransformOperation6creat
 }
 
 void APS5_VABI _ZN7WebCore24MatrixTransformOperationC1Edddddd(MatrixTransformOperation* self, double a, double b, double c, double d, double e, double f) {
-    ConstructMatrix(self, a, b, c, d, e, f, __func__);
+    ConstructMatrix(self, a, b, c, d, e, f, false, __func__);
 }
 
 void APS5_VABI _ZN7WebCore24MatrixTransformOperationC2Edddddd(MatrixTransformOperation* self, double a, double b, double c, double d, double e, double f) {
-    ConstructMatrix(self, a, b, c, d, e, f, __func__);
+    ConstructMatrix(self, a, b, c, d, e, f, false, __func__);
 }
 
 void APS5_VABI _ZN7WebCore24MatrixTransformOperationC1ERKNS_20TransformationMatrixE(MatrixTransformOperation* self, const TransformationMatrix& t) {
     const TransformationMatrix local = ReadGuestValue(&t, __func__);
-    ConstructMatrix(self, local.m_matrix[0][0], local.m_matrix[0][1], local.m_matrix[1][0], local.m_matrix[1][1], local.m_matrix[3][0], local.m_matrix[3][1], __func__);
+    ConstructMatrix(self, local.m_matrix[0][0], local.m_matrix[0][1], local.m_matrix[1][0], local.m_matrix[1][1], local.m_matrix[3][0], local.m_matrix[3][1], false, __func__);
 }
 
 void APS5_VABI _ZN7WebCore24MatrixTransformOperationC2ERKNS_20TransformationMatrixE(MatrixTransformOperation* self, const TransformationMatrix& t) {
     const TransformationMatrix local = ReadGuestValue(&t, __func__);
-    ConstructMatrix(self, local.m_matrix[0][0], local.m_matrix[0][1], local.m_matrix[1][0], local.m_matrix[1][1], local.m_matrix[3][0], local.m_matrix[3][1], __func__);
+    ConstructMatrix(self, local.m_matrix[0][0], local.m_matrix[0][1], local.m_matrix[1][0], local.m_matrix[1][1], local.m_matrix[3][0], local.m_matrix[3][1], false, __func__);
 }
 
 void APS5_VABI _ZN7WebCore24MatrixTransformOperationD2Ev(MatrixTransformOperation* self) {
-    static_cast<void>(ReadGuestValue(self, __func__));
-    UnregisterLiveOperation(self, LiveOperationKind::Matrix);
+    DestroyInPlaceOperation(
+        self,
+        &MatrixVtableInstance.dispatch,
+        static_cast<std::uint32_t>(TransformOperation::Type::Matrix),
+        LiveOperationKind::Matrix,
+        __func__);
 }
 
 void APS5_VABI _ZN7WebCore24MatrixTransformOperationD1Ev(MatrixTransformOperation* self) {
-    static_cast<void>(ReadGuestValue(self, __func__));
-    UnregisterLiveOperation(self, LiveOperationKind::Matrix);
+    DestroyInPlaceOperation(
+        self,
+        &MatrixVtableInstance.dispatch,
+        static_cast<std::uint32_t>(TransformOperation::Type::Matrix),
+        LiveOperationKind::Matrix,
+        __func__);
 }
 
 void APS5_VABI _ZN7WebCore24MatrixTransformOperationD0Ev(MatrixTransformOperation* self) {
-    static_cast<void>(ReadGuestValue(self, __func__));
-    UnregisterLiveOperation(self, LiveOperationKind::Matrix);
+    const auto local = ReadGuestValue(self, __func__);
+    RequireWritableGuestBytes(self, sizeof(*self), __func__);
+    if (local.m_vptr == &MatrixVtableInstance.dispatch
+        && ExtractOperationType(local) == static_cast<std::uint32_t>(TransformOperation::Type::Matrix))
+        UnregisterLiveOperation(self, LiveOperationKind::Matrix, true);
     _ZN3WTF8fastFreeEPv(self);
 }
 
@@ -1112,7 +1172,12 @@ bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation27isAffectedByTransformOrig
 
 TransformOperation** APS5_VABI _ZNK7WebCore24MatrixTransformOperation5cloneEv(TransformOperation** result, const MatrixTransformOperation* self) {
     RequireWritableGuestBytes(result, sizeof(*result), __func__);
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadValidatedLiveOperation(
+        self,
+        &MatrixVtableInstance.dispatch,
+        static_cast<std::uint32_t>(TransformOperation::Type::Matrix),
+        LiveOperationKind::Matrix,
+        __func__);
     return PublishOwnedGuestResult(result, AllocateMatrix(local.m_a, local.m_b, local.m_c, local.m_d, local.m_e, local.m_f, __func__), LiveOperationKind::Matrix, __func__);
 }
 
@@ -1212,27 +1277,38 @@ Matrix3DTransformOperation** APS5_VABI _ZN7WebCore26Matrix3DTransformOperation6c
 
 void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(Matrix3DTransformOperation* self, const TransformationMatrix& mat) {
     const TransformationMatrix local = ReadGuestValue(&mat, __func__);
-    ConstructMatrix3D(self, local, __func__);
+    ConstructMatrix3D(self, local, false, __func__);
 }
 
 void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationC2ERKNS_20TransformationMatrixE(Matrix3DTransformOperation* self, const TransformationMatrix& mat) {
     const TransformationMatrix local = ReadGuestValue(&mat, __func__);
-    ConstructMatrix3D(self, local, __func__);
+    ConstructMatrix3D(self, local, false, __func__);
 }
 
 void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationD2Ev(Matrix3DTransformOperation* self) {
-    static_cast<void>(ReadGuestValue(self, __func__));
-    UnregisterLiveOperation(self, LiveOperationKind::Matrix3D);
+    DestroyInPlaceOperation(
+        self,
+        &Matrix3DVtableInstance.dispatch,
+        static_cast<std::uint32_t>(TransformOperation::Type::Matrix3D),
+        LiveOperationKind::Matrix3D,
+        __func__);
 }
 
 void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationD1Ev(Matrix3DTransformOperation* self) {
-    static_cast<void>(ReadGuestValue(self, __func__));
-    UnregisterLiveOperation(self, LiveOperationKind::Matrix3D);
+    DestroyInPlaceOperation(
+        self,
+        &Matrix3DVtableInstance.dispatch,
+        static_cast<std::uint32_t>(TransformOperation::Type::Matrix3D),
+        LiveOperationKind::Matrix3D,
+        __func__);
 }
 
 void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationD0Ev(Matrix3DTransformOperation* self) {
-    static_cast<void>(ReadGuestValue(self, __func__));
-    UnregisterLiveOperation(self, LiveOperationKind::Matrix3D);
+    const auto local = ReadGuestValue(self, __func__);
+    RequireWritableGuestBytes(self, sizeof(*self), __func__);
+    if (local.m_vptr == &Matrix3DVtableInstance.dispatch
+        && ExtractOperationType(local) == static_cast<std::uint32_t>(TransformOperation::Type::Matrix3D))
+        UnregisterLiveOperation(self, LiveOperationKind::Matrix3D, true);
     _ZN3WTF8fastFreeEPv(self);
 }
 
@@ -1259,7 +1335,12 @@ bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation27isAffectedByTransformOr
 
 TransformOperation** APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation5cloneEv(TransformOperation** result, const Matrix3DTransformOperation* self) {
     RequireWritableGuestBytes(result, sizeof(*result), __func__);
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadValidatedLiveOperation(
+        self,
+        &Matrix3DVtableInstance.dispatch,
+        static_cast<std::uint32_t>(TransformOperation::Type::Matrix3D),
+        LiveOperationKind::Matrix3D,
+        __func__);
     return PublishOwnedGuestResult(result, AllocateMatrix3D(local.m_matrix, __func__), LiveOperationKind::Matrix3D, __func__);
 }
 

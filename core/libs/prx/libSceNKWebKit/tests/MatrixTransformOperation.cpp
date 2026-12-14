@@ -706,6 +706,98 @@ void TestGuestPointerFaults() {
         }));
         Require(outRet3d == sentinel);
         Require(live2d->m_refCount == 1);
+
+        outRet2d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore24MatrixTransformOperation5cloneEv(
+                &outRet2d, reinterpret_cast<const MatrixTransformOperation*>(fake2dBuf));
+        }));
+        Require(outRet2d == sentinel);
+
+        outRet3d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore26Matrix3DTransformOperation5cloneEv(
+                &outRet3d, reinterpret_cast<const Matrix3DTransformOperation*>(fake3dBuf));
+        }));
+        Require(outRet3d == sentinel);
+
+        outRet2d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore24MatrixTransformOperation5cloneEv(&outRet2d, &dead2d);
+        }));
+        Require(outRet2d == sentinel);
+
+        outRet3d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore26Matrix3DTransformOperation5cloneEv(&outRet3d, &dead3d);
+        }));
+        Require(outRet3d == sentinel);
+
+        outRet2d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore24MatrixTransformOperation5cloneEv(
+                &outRet2d, reinterpret_cast<const MatrixTransformOperation*>(live3d.get()));
+        }));
+        Require(outRet2d == sentinel);
+
+        outRet3d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore26Matrix3DTransformOperation5cloneEv(
+                &outRet3d, reinterpret_cast<const Matrix3DTransformOperation*>(live2d.get()));
+        }));
+        Require(outRet3d == sentinel);
+
+        live2d->m_refCount = 0;
+        outRet2d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore24MatrixTransformOperation5cloneEv(&outRet2d, live2d.get());
+        }));
+        Require(outRet2d == sentinel);
+        live2d->m_refCount = 1;
+
+        live3d->m_refCount = 0;
+        outRet3d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore26Matrix3DTransformOperation5cloneEv(&outRet3d, live3d.get());
+        }));
+        Require(outRet3d == sentinel);
+        live3d->m_refCount = 1;
+
+        _ZN7WebCore24MatrixTransformOperationD1Ev(live2d.get());
+        _ZN7WebCore24MatrixTransformOperationD2Ev(live2d.get());
+        {
+            auto stillLive2d = Blend2D(live2d.get(), &mismatch, 0.5, false);
+            Require(stillLive2d.get() == reinterpret_cast<TransformOperation*>(live2d.get()));
+            Require(live2d->m_refCount == 2);
+            auto cloned2d = Clone2D(live2d.get());
+            Require(static_cast<bool>(cloned2d));
+        }
+        Require(live2d->m_refCount == 1);
+
+        _ZN7WebCore26Matrix3DTransformOperationD1Ev(live3d.get());
+        _ZN7WebCore26Matrix3DTransformOperationD2Ev(live3d.get());
+        {
+            auto stillLive3d = Blend3D(live3d.get(), &mismatch, 0.5, false);
+            Require(stillLive3d.get() == live3d.get());
+            Require(live3d->m_refCount == 2);
+            auto cloned3d = Clone3D(live3d.get());
+            Require(static_cast<bool>(cloned3d));
+        }
+        Require(live3d->m_refCount == 1);
+
+        MatrixTransformOperation stackRetained2d{};
+        _ZN7WebCore24MatrixTransformOperationC1Edddddd(&stackRetained2d, 1.0, 0.0, 0.0, 1.0, 2.0, 3.0);
+        {
+            auto held2d = Blend2D(&stackRetained2d, &mismatch, 0.5, false);
+            Require(held2d.get() == reinterpret_cast<TransformOperation*>(&stackRetained2d));
+            Require(stackRetained2d.m_refCount == 2);
+            _ZN7WebCore24MatrixTransformOperationD1Ev(&stackRetained2d);
+            _ZN7WebCore24MatrixTransformOperationD2Ev(&stackRetained2d);
+            auto clonedHeld2d = Clone2D(&stackRetained2d);
+            Require(static_cast<bool>(clonedHeld2d));
+        }
+        Require(stackRetained2d.m_refCount == 1);
+        _ZN7WebCore24MatrixTransformOperationD1Ev(&stackRetained2d);
     }
 
 #ifndef _WIN32
@@ -729,6 +821,8 @@ void TestGuestPointerFaults() {
     Require(op2d->m_refCount == 1);
     Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation10isIdentityEv(static_cast<const MatrixTransformOperation*>(noAccess)); }));
     Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationC1Edddddd(static_cast<MatrixTransformOperation*>(readOnly), 1, 0, 0, 1, 0, 0); }));
+    Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD1Ev(static_cast<MatrixTransformOperation*>(readOnly)); }));
+    Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD2Ev(static_cast<MatrixTransformOperation*>(readOnly)); }));
     Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(op2d.get(), *static_cast<TransformationMatrix*>(readOnly), box); }));
     Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation4dumpERN3WTF10TextStreamE(op2d.get(), *static_cast<TextStream*>(readOnly)); }));
 
@@ -740,6 +834,8 @@ void TestGuestPointerFaults() {
     Require(op3d->m_refCount == 1);
     Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation10isIdentityEv(static_cast<const Matrix3DTransformOperation*>(noAccess)); }));
     Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(static_cast<Matrix3DTransformOperation*>(readOnly), id); }));
+    Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD1Ev(static_cast<Matrix3DTransformOperation*>(readOnly)); }));
+    Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD2Ev(static_cast<Matrix3DTransformOperation*>(readOnly)); }));
     Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(op3d.get(), *static_cast<TransformationMatrix*>(readOnly), box); }));
     Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation4dumpERN3WTF10TextStreamE(op3d.get(), *static_cast<TextStream*>(readOnly)); }));
 
