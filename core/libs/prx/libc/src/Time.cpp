@@ -25,6 +25,13 @@
 #else
 #include <langinfo.h>
 #include <locale.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+extern "C" {
+extern char** environ;
+}
+#endif
 #endif
 
 #include "SceTypes.hpp"
@@ -1007,5 +1014,34 @@ int APS5_VABI ctime_s_nid_postfix(char* buffer, std::size_t size, const std::int
 int APS5_VABI asctime_s_nid_postfix(char* buffer, std::size_t size, const GuestTm* time) {
     return SonyAsctimeS(buffer, size, time);
 }
+
+#ifdef _WIN32
+bool SnapshotHostEnvironmentWide_nid_no_patch(std::vector<std::wstring>& entries) {
+    entries.clear();
+    std::lock_guard<std::recursive_mutex> lock(zoneMutex());
+    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> inherited(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
+    if (!inherited) return false;
+    for (const wchar_t* at = inherited.get(); *at != L'\0';) {
+        const std::wstring entry(at);
+        at += entry.size() + 1;
+        entries.push_back(entry);
+    }
+    return true;
+}
+#else
+void SnapshotHostEnvironment_nid_no_patch(std::vector<std::string>& entries) {
+    entries.clear();
+    std::lock_guard<std::recursive_mutex> lock(zoneMutex());
+#ifdef __APPLE__
+    char* const* current = *_NSGetEnviron();
+#else
+    char* const* current = environ;
+#endif
+    if (current == nullptr) return;
+    for (std::size_t index = 0; current[index] != nullptr; ++index) {
+        entries.emplace_back(current[index]);
+    }
+}
+#endif
 
 }

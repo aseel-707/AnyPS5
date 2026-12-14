@@ -5,6 +5,7 @@
 #include "prx/libkernel_web/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -21,6 +23,7 @@
 namespace {
 
 constexpr const char* ChildFlag = "--verify-sanitized-env";
+constexpr const char* ReportOptOutChildFlag = "--verify-report-optout";
 constexpr const char* ChildBinaryName = "env-sanitize-child.bin";
 
 struct BlockedProbe {
@@ -28,10 +31,11 @@ struct BlockedProbe {
     const char* marker;
 };
 
-constexpr std::array<BlockedProbe, 9> Probes = {{
+constexpr std::array<BlockedProbe, 10> Probes = {{
     {"ANYPS5_MAIN_EXECUTABLE", "/nonexistent/inert-main-marker"},
     {"ANYPS5_SHADER_CACHE_DIR", "/nonexistent/inert-cache-marker"},
     {"APS5_EBOOT", "/nonexistent/inert-eboot-marker"},
+    {"APS5_REPORT", "1"},
     {"LD_LIBRARY_PATH", "/nonexistent/inert-ldpath-marker"},
     {"LD_PRELOAD", "/nonexistent/inert-preload-marker"},
     {"DYLD_INSERT_LIBRARIES", "/nonexistent/inert-dyld-marker"},
@@ -79,6 +83,32 @@ int VerifyChild() {
     if (std::getenv("ANYPS5_LOG_FILE") != nullptr) {
         std::fprintf(stderr, "parent-only ANYPS5_LOG_FILE leaked into child\n");
         return 16;
+    }
+    const char* report = std::getenv("APS5_REPORT");
+    if (report == nullptr || std::strcmp(report, "0") != 0) {
+        std::fprintf(stderr, "host APS5_REPORT=0 opt-out was lost in child\n");
+        return 17;
+    }
+    return 0;
+}
+
+int VerifyReportOptOutChild() {
+    const char* report = std::getenv("APS5_REPORT");
+    if (report == nullptr || std::strcmp(report, "0") != 0) {
+        std::fprintf(stderr, "replacement exec lost host APS5_REPORT=0 opt-out\n");
+        return 18;
+    }
+    if (std::getenv("PATH") == nullptr) {
+        std::fprintf(stderr, "replacement exec lost host PATH\n");
+        return 19;
+    }
+    if (std::getenv("APS5_PAD_RECORD") != nullptr) {
+        std::fprintf(stderr, "replacement exec leaked APS5_PAD_RECORD\n");
+        return 20;
+    }
+    if (std::getenv("ANYPS5_LOG_FILE") != nullptr) {
+        std::fprintf(stderr, "replacement exec leaked ANYPS5_LOG_FILE\n");
+        return 21;
     }
     return 0;
 }
@@ -158,6 +188,9 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], ChildFlag) == 0) {
         return VerifyChild();
     }
+    if (argc >= 2 && std::strcmp(argv[1], ReportOptOutChildFlag) == 0) {
+        return VerifyReportOptOutChild();
+    }
 
     const auto own = HostExecutable::Own("guest_process_environment_sanitization");
     PrepareFixtures(own);
@@ -166,17 +199,21 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     Require(_putenv_s("APS5_PAD_RECORD", "/nonexistent/parent-pad-record.txt") == 0, "set parent APS5_PAD_RECORD");
     Require(_putenv_s("ANYPS5_LOG_FILE", "/nonexistent/parent-log.txt") == 0, "set parent ANYPS5_LOG_FILE");
+    Require(_putenv_s("APS5_REPORT", "0") == 0, "set parent APS5_REPORT=0");
 #else
     Require(::setenv("APS5_PAD_RECORD", "/nonexistent/parent-pad-record.txt", 1) == 0, "set parent APS5_PAD_RECORD");
     Require(::setenv("ANYPS5_LOG_FILE", "/nonexistent/parent-log.txt", 1) == 0, "set parent ANYPS5_LOG_FILE");
+    Require(::setenv("APS5_REPORT", "0", 1) == 0, "set parent APS5_REPORT=0");
 #endif
 
     char ebootProgram[] = "/app0/eboot.bin";
     char childProgram[] = "/app0/env-sanitize-child.bin";
     char childName[] = "env-sanitize-child.bin";
     char flagArg[] = "--verify-sanitized-env";
+    char reportOptOutArg[] = "--verify-report-optout";
     char* ebootArgv[] = {ebootProgram, flagArg, nullptr};
     char* childArgv[] = {childProgram, flagArg, nullptr};
+    char* reportOptOutArgv[] = {ebootProgram, reportOptOutArg, nullptr};
 
     std::int32_t spawnedPid = 0;
     char* invalidEntryEnv[] = {reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x10)), nullptr};
@@ -203,7 +240,36 @@ int main(int argc, char** argv) {
     Require(waitpid_nid_postfix(spawnedPid, &status, 0) == spawnedPid, "waitpid after posix_spawnp");
     Require((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0, "posix_spawnp child verified sanitized env");
 
+    {
+        std::atomic<bool> stopMutating{false};
+        std::thread timezoneMutator([&] {
+            bool toggle = false;
+            while (!stopMutating.load(std::memory_order_relaxed)) {
+                setenv_nid_postfix("TZ", toggle ? "UTC0" : "EST5EDT", 1);
+                tzset_nid_postfix();
+                toggle = !toggle;
+            }
+        });
+        for (int iteration = 0; iteration < 16; ++iteration) {
+            std::int32_t concurrentPid = 0;
+            Require(posix_spawn_nid_postfix(&concurrentPid, ebootProgram, nullptr, nullptr, ebootArgv, guestEnv.pointers.data()) == 0,
+                "concurrent posix_spawn under TZ mutation");
+            int concurrentStatus = -1;
+            Require(waitpid_nid_postfix(concurrentPid, &concurrentStatus, 0) == concurrentPid,
+                "waitpid after concurrent posix_spawn");
+            Require((concurrentStatus & 0x7f) == 0 && ((concurrentStatus >> 8) & 0xff) == 0,
+                "concurrent posix_spawn child verified sanitized env");
+        }
+        stopMutating.store(true, std::memory_order_relaxed);
+        timezoneMutator.join();
+        unsetenv_nid_postfix("TZ");
+        tzset_nid_postfix();
+    }
+
 #if defined(__linux__)
+    RunExecCase("execv_nid_postfix_report_optout", [&] {
+        execv_nid_postfix(ebootProgram, reportOptOutArgv);
+    });
     RunExecCase("execve_nid_postfix", [&] {
         execve_nid_postfix(ebootProgram, ebootArgv, guestEnv.pointers.data());
     });

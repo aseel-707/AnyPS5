@@ -92,6 +92,37 @@ int StartThirdFromAliasedMain(const std::filesystem::path& own) {
     return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
 }
 
+int StartThirdFromAliasedDirectory(const std::filesystem::path& own) {
+    const std::string stem = "anyps5-load-exec-diralias-" + std::to_string(::getpid());
+    const auto directory = own.parent_path();
+    const auto main = directory / (stem + ".elf");
+    const auto second = directory / (stem + ".second.bin.elf");
+    const auto third = directory / (stem + ".third.bin.elf");
+    const auto aliasDir = std::filesystem::temp_directory_path() / (stem + "-dir");
+    std::error_code error;
+    std::filesystem::remove(aliasDir, error);
+    for (const auto& path : {main, second, third}) std::filesystem::remove(path, error);
+    for (const auto& link : {main, second, third}) std::filesystem::create_hard_link(own, link);
+    std::filesystem::create_directory_symlink(directory, aliasDir, error);
+    Require(!error, "creating directory alias symlink");
+    const auto aliasedMain = aliasDir / main.filename();
+    const std::string guest = "/app0/" + stem + "/third.bin";
+    const pid_t child = ::fork();
+    Require(child >= 0, "fork");
+    if (child == 0) {
+        if (::setenv("APS5_EBOOT", aliasedMain.c_str(), 1) != 0) ::_exit(72);
+        ::execl(second.c_str(), second.c_str(), Secondary, guest.c_str(), static_cast<char*>(nullptr));
+        ::_exit(73);
+    }
+    int status = 0;
+    const bool waited = ::waitpid(child, &status, 0) == child;
+    std::filesystem::remove(aliasDir, error);
+    for (const auto& path : {main, second, third}) std::filesystem::remove(path, error);
+    Require(waited, "waiting for aliased-directory secondary executable");
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
+
 int ExpectRejectedMainExecutable(const std::filesystem::path& own, const std::string& ebootValue) {
     const pid_t child = ::fork();
     Require(child >= 0, "fork");
@@ -124,6 +155,7 @@ int main(int argc, char** argv) {
     Require(StartThirdFromSecond(own, ".elf") == 0, "a secondary executable did not start another one beside a main executable with an extension");
     Require(StartThirdFromSecond(own, "") == 0, "a secondary executable did not start another one beside a main executable without an extension");
     Require(StartThirdFromAliasedMain(own) == 0, "a secondary executable did not preserve the configured extension of an aliased APS5_EBOOT");
+    Require(StartThirdFromAliasedDirectory(own) == 0, "a secondary executable rejected an APS5_EBOOT through a directory alias");
     Require(ExpectRejectedMainExecutable(own, "/bin/sh") == 75, "APS5_EBOOT outside executable directory was not rejected");
     Require(ExpectRejectedMainExecutable(own, "/nonexistent/inert-main-marker") == 75, "nonexistent APS5_EBOOT outside directory was not rejected");
     Require(ExpectRejectedMainExecutable(own, (own.parent_path() / "missing-eboot-marker").string()) == 75, "nonexistent APS5_EBOOT inside directory was not rejected");

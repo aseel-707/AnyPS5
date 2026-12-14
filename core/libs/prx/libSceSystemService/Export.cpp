@@ -104,10 +104,15 @@ constexpr wchar_t MainExecutableVariableWide[] = L"APS5_EBOOT";
 }
 
 std::filesystem::path ValidatedMainExecutable(const std::filesystem::path& own, const std::filesystem::path& candidate) {
-    HostExecutable::RequireBeside(own.parent_path(), candidate, MainExecutable, UnconvertedExecutable);
+    if (!candidate.has_filename()) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
     std::error_code error;
     const auto canonicalDirectory = std::filesystem::canonical(own.parent_path(), error);
     if (error) UnconvertedExecutable("cannot resolve the executable directory");
+    const auto candidateParent = candidate.has_parent_path() ? candidate.parent_path() : std::filesystem::current_path(error);
+    if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+    const auto canonicalParent = std::filesystem::canonical(candidateParent, error);
+    if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+    HostExecutable::RequireBeside(canonicalDirectory, canonicalParent / candidate.filename(), MainExecutable, UnconvertedExecutable);
     const auto canonicalCandidate = std::filesystem::canonical(candidate, error);
     if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
     HostExecutable::RequireBeside(canonicalDirectory, canonicalCandidate, MainExecutable, UnconvertedExecutable);

@@ -146,6 +146,34 @@ int main() {
     Require(HostEnvironment::IsParentOnlyHostVariable("APS5_FRAME_CAPTURE"), "APS5_FRAME_CAPTURE parent-only");
     Require(!HostEnvironment::IsParentOnlyHostVariable("APS5_EBOOT"), "APS5_EBOOT stays inheritable");
     Require(!HostEnvironment::IsParentOnlyHostVariable("PATH"), "PATH stays inheritable");
+    Require(!HostEnvironment::IsParentOnlyHostEntry("APS5_REPORT", "0"), "APS5_REPORT=0 opt-out stays inheritable");
+    Require(!HostEnvironment::IsParentOnlyHostEntry("aps5_report", "0"), "aps5_report=0 case-insensitive opt-out stays inheritable");
+    Require(HostEnvironment::IsParentOnlyHostEntry("APS5_REPORT", "1"), "APS5_REPORT=1 opt-in is parent-only");
+    Require(HostEnvironment::IsParentOnlyHostEntry("APS5_REPORT", ""), "empty APS5_REPORT is parent-only");
+
+    char reportOptOut[] = "APS5_REPORT=0";
+    char reportOptIn[] = "APS5_REPORT=1";
+    char* const hostWithOptOut[] = {h1, h6, reportOptOut, nullptr};
+    char* const hostWithOptIn[] = {h1, h6, reportOptIn, nullptr};
+    char guestReportOverride[] = "APS5_REPORT=1";
+    char* const guestWithReportOverride[] = {guestReportOverride, g10, nullptr};
+
+    const auto mergedOptOut = HostEnvironment::MergePosixEnvironment(hostWithOptOut, guestWithReportOverride, true);
+    Require(Contains(mergedOptOut, "APS5_REPORT=0"), "host APS5_REPORT=0 opt-out preserved despite guest override");
+    Require(!HasName(mergedOptOut, "APS5_PAD_RECORD"), "host APS5_PAD_RECORD stripped alongside APS5_REPORT=0");
+    Require(Contains(mergedOptOut, "BENIGN_GUEST=ok"), "benign guest var kept alongside APS5_REPORT=0");
+
+    const auto hostOnlyOptOut = HostEnvironment::MergePosixEnvironment(hostWithOptOut, guestEnv, false);
+    Require(Contains(hostOnlyOptOut, "APS5_REPORT=0"), "mergeGuest=false preserves host APS5_REPORT=0 opt-out");
+
+    const auto mergedOptIn = HostEnvironment::MergePosixEnvironment(hostWithOptIn, guestEnv, true);
+    Require(!HasName(mergedOptIn, "APS5_REPORT"), "host APS5_REPORT=1 opt-in stripped");
+
+    const std::vector<std::string> snapshotHost = {"PATH=/usr/bin", "APS5_REPORT=0", "APS5_PAD_RECORD=/tmp/pad.txt"};
+    const auto mergedSnapshot = HostEnvironment::MergePosixEnvironment(snapshotHost, guestWithReportOverride, true);
+    Require(Contains(mergedSnapshot, "APS5_REPORT=0"), "snapshot merge preserves APS5_REPORT=0");
+    Require(!HasName(mergedSnapshot, "APS5_PAD_RECORD"), "snapshot merge strips APS5_PAD_RECORD");
+    Require(Contains(mergedSnapshot, "BENIGN_GUEST=ok"), "snapshot merge keeps benign guest var");
 
     const auto merged = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, true);
     Require(Contains(merged, "PATH=/usr/bin"), "trusted PATH preserved");

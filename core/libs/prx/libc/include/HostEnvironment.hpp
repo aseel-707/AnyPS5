@@ -16,12 +16,9 @@
 #include "prx/libc/include/HostExecutable.hpp"
 #include <cwchar>
 #include <windows.h>
-#elif defined(__APPLE__)
-#include <crt_externs.h>
+extern "C" bool SnapshotHostEnvironmentWide_nid_no_patch(std::vector<std::wstring>& entries);
 #else
-extern "C" {
-extern char** environ;
-}
+extern "C" void SnapshotHostEnvironment_nid_no_patch(std::vector<std::string>& entries);
 #endif
 
 namespace HostEnvironment {
@@ -138,7 +135,7 @@ inline bool IsBlockedGuestVariable(std::string_view name) {
 inline bool IsParentOnlyHostVariable(std::string_view name) {
     if (name.empty()) return false;
     const std::string lower = LowercaseAscii(name);
-    constexpr std::array<std::string_view, 9> ParentOnlyNames = {
+    constexpr std::array<std::string_view, 8> ParentOnlyNames = {
         "anyps5_log_file",
         "anyps5_log_keep",
         "anyps5_log_max_bytes",
@@ -147,9 +144,13 @@ inline bool IsParentOnlyHostVariable(std::string_view name) {
         "aps5_dump_submits",
         "aps5_frame_capture",
         "aps5_pad_record",
-        "aps5_report",
     };
     return std::binary_search(ParentOnlyNames.begin(), ParentOnlyNames.end(), std::string_view(lower));
+}
+
+inline bool IsParentOnlyHostEntry(std::string_view name, std::string_view value) {
+    if (IsParentOnlyHostVariable(name)) return true;
+    return LowercaseAscii(name) == "aps5_report" && value != "0";
 }
 
 inline bool IsValidGuestEntry(std::string_view entry, std::string_view& name) {
@@ -161,20 +162,30 @@ inline bool IsValidGuestEntry(std::string_view entry, std::string_view& name) {
     return true;
 }
 
+inline void AppendPosixHostEntry(std::string_view entry, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices) {
+    const std::size_t separator = entry.find('=');
+    const std::string_view keyView = separator == std::string_view::npos ? entry : entry.substr(0, separator);
+    const std::string_view valueView = separator == std::string_view::npos ? std::string_view{} : entry.substr(separator + 1);
+    if (IsParentOnlyHostEntry(keyView, valueView)) return;
+    const std::string key(keyView);
+    if (const auto existing = indices.find(key); existing != indices.end()) {
+        merged[existing->second] = std::string(entry);
+    } else {
+        indices.emplace(key, merged.size());
+        merged.emplace_back(entry);
+    }
+}
+
 inline void AppendPosixHostEnvironment(char* const* hostEnvironment, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices) {
     if (hostEnvironment == nullptr) return;
     for (std::size_t index = 0; hostEnvironment[index] != nullptr; ++index) {
-        const std::string_view entry = hostEnvironment[index];
-        const std::size_t separator = entry.find('=');
-        const std::string_view keyView = separator == std::string_view::npos ? entry : entry.substr(0, separator);
-        if (IsParentOnlyHostVariable(keyView)) continue;
-        const std::string key(keyView);
-        if (const auto existing = indices.find(key); existing != indices.end()) {
-            merged[existing->second] = std::string(entry);
-        } else {
-            indices.emplace(key, merged.size());
-            merged.emplace_back(entry);
-        }
+        AppendPosixHostEntry(hostEnvironment[index], merged, indices);
+    }
+}
+
+inline void AppendPosixHostEnvironment(const std::vector<std::string>& hostEnvironment, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices) {
+    for (const auto& entry : hostEnvironment) {
+        AppendPosixHostEntry(entry, merged, indices);
     }
 }
 
@@ -189,6 +200,30 @@ inline void AppendPosixGuestEntry(std::string_view entry, std::vector<std::strin
         indices.emplace(key, merged.size());
         merged.emplace_back(entry);
     }
+}
+
+inline std::vector<std::string> MergePosixEnvironment(const std::vector<std::string>& hostEnvironment, const std::vector<std::string>& guestEnvironment, bool mergeGuest) {
+    std::vector<std::string> merged;
+    std::unordered_map<std::string, std::size_t> indices;
+    AppendPosixHostEnvironment(hostEnvironment, merged, indices);
+    if (mergeGuest) {
+        for (const auto& entry : guestEnvironment) {
+            AppendPosixGuestEntry(entry, merged, indices);
+        }
+    }
+    return merged;
+}
+
+inline std::vector<std::string> MergePosixEnvironment(const std::vector<std::string>& hostEnvironment, char* const* guestEnvironment, bool mergeGuest) {
+    std::vector<std::string> merged;
+    std::unordered_map<std::string, std::size_t> indices;
+    AppendPosixHostEnvironment(hostEnvironment, merged, indices);
+    if (mergeGuest && guestEnvironment != nullptr) {
+        for (std::size_t index = 0; guestEnvironment[index] != nullptr; ++index) {
+            AppendPosixGuestEntry(guestEnvironment[index], merged, indices);
+        }
+    }
+    return merged;
 }
 
 inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironment, const std::vector<std::string>& guestEnvironment, bool mergeGuest) {
@@ -216,20 +251,16 @@ inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironme
 }
 
 #ifndef _WIN32
-inline char* const* TrustedPosixEnvironment() {
-#ifdef __APPLE__
-    return *_NSGetEnviron();
-#else
-    return environ;
-#endif
-}
-
 inline std::vector<std::string> BuildPosixEnvironment(const std::vector<std::string>& guestEnvironment, bool mergeGuest) {
-    return MergePosixEnvironment(TrustedPosixEnvironment(), guestEnvironment, mergeGuest);
+    std::vector<std::string> hostSnapshot;
+    SnapshotHostEnvironment_nid_no_patch(hostSnapshot);
+    return MergePosixEnvironment(hostSnapshot, guestEnvironment, mergeGuest);
 }
 
 inline std::vector<std::string> BuildPosixEnvironment(char* const* guestEnvironment, bool mergeGuest) {
-    return MergePosixEnvironment(TrustedPosixEnvironment(), guestEnvironment, mergeGuest);
+    std::vector<std::string> hostSnapshot;
+    SnapshotHostEnvironment_nid_no_patch(hostSnapshot);
+    return MergePosixEnvironment(hostSnapshot, guestEnvironment, mergeGuest);
 }
 #endif
 
@@ -257,14 +288,19 @@ inline bool IsParentOnlyHostVariableWide(std::wstring_view name) {
     return IsParentOnlyHostVariable(ascii);
 }
 
+inline bool IsParentOnlyHostEntryWide(std::wstring_view name, std::wstring_view value) {
+    if (IsParentOnlyHostVariableWide(name)) return true;
+    return LowercaseAsciiWide(name) == L"aps5_report" && value != L"0";
+}
+
 inline void AppendWindowsHostEnvironment(std::vector<std::wstring>& entries, std::unordered_map<std::wstring, std::size_t>& indices, const char* function) {
     constexpr wchar_t ParentPrefix[] = L"ANYPS5_LOADEXEC_PARENT=";
     constexpr wchar_t SkipPrefix[] = L"ANYPS5_LOADEXEC_ARGV_SKIP=";
-    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> inherited(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
-    if (!inherited) throw std::runtime_error(std::string(function) + ": cannot read the process environment");
-    for (const wchar_t* at = inherited.get(); *at != L'\0';) {
-        const std::wstring entry(at);
-        at += entry.size() + 1;
+    std::vector<std::wstring> inherited;
+    if (!SnapshotHostEnvironmentWide_nid_no_patch(inherited)) {
+        throw std::runtime_error(std::string(function) + ": cannot read the process environment");
+    }
+    for (const auto& entry : inherited) {
         if (_wcsnicmp(entry.c_str(), ParentPrefix, std::size(ParentPrefix) - 1) == 0 ||
             _wcsnicmp(entry.c_str(), SkipPrefix, std::size(SkipPrefix) - 1) == 0) {
             continue;
@@ -272,7 +308,8 @@ inline void AppendWindowsHostEnvironment(std::vector<std::wstring>& entries, std
         const std::size_t separator = entry.find(L'=');
         if (separator != std::wstring::npos && separator > 0) {
             const std::wstring key = LowercaseAsciiWide(std::wstring_view(entry).substr(0, separator));
-            if (IsParentOnlyHostVariableWide(key)) continue;
+            const std::wstring_view value = std::wstring_view(entry).substr(separator + 1);
+            if (IsParentOnlyHostEntryWide(key, value)) continue;
             if (const auto existing = indices.find(key); existing != indices.end()) {
                 entries[existing->second] = entry;
             } else {
