@@ -336,14 +336,26 @@ static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt
     if (error != 0 && !receipt.wasFixed && receipt.mappingSerial != 0 && mapped != nullptr && len != 0) {
         std::vector<std::pair<std::uintptr_t, std::size_t>> unmappedPieces;
         std::lock_guard lock(g_flexibleLock);
-        ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
-        if (DoMunmapIfSerial(mapped, len, receipt.mappingSerial, &unmappedPieces)) {
+        {
+            ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
+            try {
+                (void)DoMunmapIfSerial(mapped, len, receipt.mappingSerial, &unmappedPieces);
+            } catch (...) {
+            }
+        }
+        if (!unmappedPieces.empty()) {
             for (const auto& [pieceStart, pieceBytes] : unmappedPieces) {
-                ForgetLockedRange(pieceStart, pieceStart + pieceBytes);
+                try {
+                    ForgetLockedRange(pieceStart, pieceStart + pieceBytes);
+                } catch (...) {
+                }
             }
             std::lock_guard nameLock(g_rangeNameLock);
             for (const auto& [pieceStart, pieceBytes] : unmappedPieces) {
-                EraseRangeNames(pieceStart, pieceStart + pieceBytes);
+                try {
+                    EraseRangeNames(pieceStart, pieceStart + pieceBytes);
+                } catch (...) {
+                }
             }
         }
     }

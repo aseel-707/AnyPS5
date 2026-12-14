@@ -499,10 +499,14 @@ void CheckMemoryExports() {
             Require(commitAttempts.load(std::memory_order_acquire) == 2,
                     "Windows 2nd-gap-page commit hook did not fire on the 2nd gap page");
             Require(winGapBytes[0] == 0x3a, "Windows 2nd-gap-page failure clobbered original page");
-            MEMORY_BASIC_INFORMATION gapInfo{};
-            Require(VirtualQuery(winGapBytes + PageSize, &gapInfo, sizeof(gapInfo)) == sizeof(gapInfo) &&
-                        gapInfo.State == MEM_RESERVE && gapInfo.RegionSize >= PageSize * 2,
+            MEMORY_BASIC_INFORMATION gapInfo1{};
+            Require(VirtualQuery(winGapBytes + PageSize, &gapInfo1, sizeof(gapInfo1)) == sizeof(gapInfo1) &&
+                        gapInfo1.State == MEM_RESERVE && gapInfo1.RegionSize >= PageSize,
                     "Windows 2nd-gap-page failure left the 1st gap page committed");
+            MEMORY_BASIC_INFORMATION gapInfo2{};
+            Require(VirtualQuery(winGapBytes + PageSize * 2, &gapInfo2, sizeof(gapInfo2)) == sizeof(gapInfo2) &&
+                        gapInfo2.State == MEM_RESERVE && gapInfo2.RegionSize >= PageSize,
+                    "Windows 2nd-gap-page failure left the 2nd gap page committed");
             void* retryGap = winGapTarget;
             Require(sceKernelMapNamedSystemFlexibleMemory2(&retryGap, PageSize * 3, GuestProtReadWrite, GuestMapFixed, "win_gap_retry") == 0 &&
                         retryGap == winGapTarget,
@@ -584,11 +588,21 @@ void CheckModuleExports() {
     Require(__sys_dl_get_list_nid_postfix(nullptr, 0, &actual) == -1 && *__error_nid_postfix() == 14,
             "__sys_dl_get_list null pointer did not set EFAULT");
 
+    const KernelModule exeHandle = sceKernelGetExecutableModuleHandle();
+
     std::vector<KernelModule> libdbgHandles(256, -1);
     std::size_t libdbgActual = 0;
     Require(__sys_dynlib_get_list_for_libdbg_nid_postfix(libdbgHandles.data(), libdbgHandles.size(), &libdbgActual) == 0 &&
             libdbgActual == actual,
             "__sys_dynlib_get_list_for_libdbg mismatch");
+    bool foundExeInLibdbg = false;
+    for (std::size_t i = 0; i < libdbgActual; ++i) {
+        if (libdbgHandles[i] == exeHandle) {
+            foundExeInLibdbg = true;
+            break;
+        }
+    }
+    Require(foundExeInLibdbg, "__sys_dynlib_get_list_for_libdbg did not include executable handle");
 
     std::vector<KernelModule> modListHandles(256, -1);
     std::size_t modListActual = 0;
@@ -602,7 +616,6 @@ void CheckModuleExports() {
             list2Actual <= actual,
             "__sys_dynlib_get_list2 failed");
 
-    const KernelModule exeHandle = sceKernelGetExecutableModuleHandle();
     ModuleInfo info{};
     info.st_size = sizeof(info);
     Require(__sys_dl_get_info_nid_postfix(exeHandle, &info) == 0 && info.segment_count > 0,
@@ -613,14 +626,21 @@ void CheckModuleExports() {
 
     ModuleInfo info2{};
     info2.st_size = sizeof(info2);
-    const int dlInfo2Res = __sys_dl_get_info_2_nid_postfix(exeHandle, &info2);
-    Require(dlInfo2Res == 0 || (dlInfo2Res == -1 && *__error_nid_postfix() == 3),
-            "__sys_dl_get_info_2 unexpected result");
+    Require(__sys_dl_get_info_2_nid_postfix(exeHandle, &info2) == 0 &&
+            info2.segment_count > 0 && info2.segments[0].address == info.segments[0].address,
+            "__sys_dl_get_info_2 failed for executable handle");
+    *__error_nid_postfix() = 0;
+    Require(__sys_dl_get_info_2_nid_postfix(-1, &info2) == -1 && *__error_nid_postfix() == 3,
+            "__sys_dl_get_info_2 invalid handle did not set ESRCH");
 
     ModuleInfo dynInfo2{};
     dynInfo2.st_size = sizeof(dynInfo2);
-    const int dynInfo2Res = __sys_dynlib_get_info2_nid_postfix(exeHandle, &dynInfo2);
-    Require(dynInfo2Res == dlInfo2Res, "__sys_dynlib_get_info2 mismatch with __sys_dl_get_info_2");
+    Require(__sys_dynlib_get_info2_nid_postfix(exeHandle, &dynInfo2) == 0 &&
+            dynInfo2.segment_count > 0 && dynInfo2.segments[0].address == info.segments[0].address,
+            "__sys_dynlib_get_info2 failed for executable handle");
+    *__error_nid_postfix() = 0;
+    Require(__sys_dynlib_get_info2_nid_postfix(-1, &dynInfo2) == -1 && *__error_nid_postfix() == 3,
+            "__sys_dynlib_get_info2 invalid handle did not set ESRCH");
 
     ModuleInfoEx infoEx{};
     infoEx.st_size = sizeof(infoEx);
@@ -737,10 +757,10 @@ void CheckProcessAndSystemExports() {
     bool kqFlagsThrew = false;
     try {
         __sys_kqueueex_nid_postfix(nullptr, 1);
-    } catch (const std::runtime_error&) {
-        kqFlagsThrew = true;
+    } catch (const std::runtime_error& err) {
+        kqFlagsThrew = std::string(err.what()).find("__sys_kqueueex: non-zero flags") != std::string::npos;
     }
-    Require(kqFlagsThrew, "__sys_kqueueex non-zero flags did not throw");
+    Require(kqFlagsThrew, "__sys_kqueueex non-zero flags did not throw expected NotImplemented diagnostic");
     *__error_nid_postfix() = 0;
     Require(__sys_kqueueex_nid_postfix(reinterpret_cast<const char*>(0x10), 0) == -1 && *__error_nid_postfix() == 14,
             "__sys_kqueueex bad name pointer did not set EFAULT");
