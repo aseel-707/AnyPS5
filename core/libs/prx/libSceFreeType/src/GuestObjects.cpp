@@ -1,9 +1,160 @@
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/MemoryRecord.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <mutex>
+#include <new>
 #include <stdexcept>
+#include <unordered_map>
+#include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
+
+std::size_t OsPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096u;
+#else
+    const long raw = sysconf(_SC_PAGESIZE);
+    return raw > 0 ? static_cast<std::size_t>(raw) : 4096u;
+#endif
+}
+
+std::size_t RoundUpToPage(std::size_t bytes) {
+    const std::size_t page = OsPageSize();
+    const std::size_t minimum = bytes == 0 ? page : bytes;
+    const std::size_t remainder = minimum % page;
+    return remainder == 0 ? minimum : minimum + (page - remainder);
+}
+
+class NonReusedPagePool {
+public:
+    void* Allocate(std::size_t bytes) {
+        const std::size_t slotBytes = RoundUpToPage(bytes);
+        std::lock_guard lock(mutex_);
+        if (chunks_.empty() || chunks_.back().bytes - chunks_.back().offset < slotBytes) {
+            constexpr std::size_t kDefaultChunkBytes = 16u * 1024u * 1024u;
+            const std::size_t chunkBytes = RoundUpToPage(slotBytes > kDefaultChunkBytes ? slotBytes : kDefaultChunkBytes);
+            void* reserved = ReserveChunk(chunkBytes);
+            if (!reserved) return nullptr;
+            try {
+                chunks_.push_back(Chunk{reinterpret_cast<std::uintptr_t>(reserved), chunkBytes, 0});
+            } catch (const std::bad_alloc&) {
+                ReleaseChunk(reserved, chunkBytes);
+                return nullptr;
+            }
+        }
+        auto& chunk = chunks_.back();
+        void* slot = reinterpret_cast<void*>(chunk.base + chunk.offset);
+        if (!CommitSlot(slot, slotBytes)) return nullptr;
+        chunk.offset += slotBytes;
+        return slot;
+    }
+
+    void Retire(void* ptr, std::size_t bytes) noexcept {
+        if (!ptr) return;
+        const std::size_t slotBytes = RoundUpToPage(bytes);
+#ifdef _WIN32
+        VirtualFree(ptr, slotBytes, MEM_DECOMMIT);
+#else
+        madvise(ptr, slotBytes, MADV_DONTNEED);
+        mprotect(ptr, slotBytes, PROT_NONE);
+#endif
+    }
+
+    bool Contains(const void* ptr) const {
+        if (!ptr) return false;
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        std::lock_guard lock(mutex_);
+        for (const auto& chunk : chunks_) {
+            if (addr >= chunk.base && addr < chunk.base + chunk.offset) return true;
+        }
+        return false;
+    }
+
+private:
+    struct Chunk {
+        std::uintptr_t base = 0;
+        std::size_t bytes = 0;
+        std::size_t offset = 0;
+    };
+
+    static void* ReserveChunk(std::size_t bytes) {
+#ifdef _WIN32
+        return VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
+#else
+        void* region = mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return region == MAP_FAILED ? nullptr : region;
+#endif
+    }
+
+    static void ReleaseChunk(void* ptr, std::size_t bytes) noexcept {
+#ifdef _WIN32
+        static_cast<void>(bytes);
+        VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+        munmap(ptr, bytes);
+#endif
+    }
+
+    static bool CommitSlot(void* ptr, std::size_t bytes) {
+#ifdef _WIN32
+        return VirtualAlloc(ptr, bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+        return mprotect(ptr, bytes, PROT_READ | PROT_WRITE) == 0;
+#endif
+    }
+
+    mutable std::mutex mutex_;
+    std::vector<Chunk> chunks_;
+};
+
+NonReusedPagePool memoryRecordPool;
+NonReusedPagePool libraryObjectPool;
+
+FreeType::GuestMemoryRec* AllocateMemoryRecordPage() {
+    return static_cast<FreeType::GuestMemoryRec*>(memoryRecordPool.Allocate(sizeof(FreeType::GuestMemoryRec)));
+}
+
+void FreeMemoryRecordPage(FreeType::GuestMemoryRec* memory) {
+    memoryRecordPool.Retire(memory, sizeof(FreeType::GuestMemoryRec));
+}
+
+struct OwnedMemoryRecord {
+    std::uint64_t borrowers = 0;
+    bool released = false;
+};
+
+std::mutex memoryRecordMutex;
+std::unordered_map<FreeType::GuestMemoryRec*, OwnedMemoryRecord> memoryRecords;
+
+void* APS5_VABI HostMemoryAlloc(FreeType::GuestMemoryRec*, std::int64_t size) {
+    return std::malloc(static_cast<std::size_t>(size));
+}
+
+void APS5_VABI HostMemoryFree(FreeType::GuestMemoryRec*, void* block) {
+    std::free(block);
+}
+
+void* APS5_VABI HostMemoryRealloc(FreeType::GuestMemoryRec*, std::int64_t, std::int64_t size, void* block) {
+    return std::realloc(block, static_cast<std::size_t>(size));
+}
 
 void SyncCharmapPointers(FreeType::GuestFace& face) {
     auto& rec = face.rec;
@@ -164,4 +315,80 @@ extern "C" void FreeTypeSyncCharmaps_nid_no_patch(GuestFace& face) {
 
 extern "C" void FreeTypeSyncFace_nid_no_patch(FreeType::GuestFaceRec* face) {
     if (auto* owner = FreeType::FaceOf(face)) FreeType::SyncFace(*owner);
+}
+
+extern "C" FreeType::GuestMemoryRec* FreeTypeNewMemoryRecord_nid_no_patch() {
+    const auto memory = AllocateMemoryRecordPage();
+    if (!memory) return nullptr;
+    *memory = {nullptr, HostMemoryAlloc, HostMemoryFree, HostMemoryRealloc};
+    try {
+        std::lock_guard lock(memoryRecordMutex);
+        memoryRecords.try_emplace(memory);
+    } catch (const std::bad_alloc&) {
+        FreeMemoryRecordPage(memory);
+        return nullptr;
+    }
+    return memory;
+}
+
+extern "C" void FreeTypeDoneMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* memory, const char* func) {
+    if (!memory) return;
+    bool shouldFree = false;
+    bool fault = false;
+    {
+        std::lock_guard lock(memoryRecordMutex);
+        const auto entry = memoryRecords.find(memory);
+        if (entry == memoryRecords.end() || entry->second.released) {
+            fault = true;
+        } else {
+            entry->second.released = true;
+            if (entry->second.borrowers == 0) {
+                memoryRecords.erase(entry);
+                shouldFree = true;
+            }
+        }
+    }
+    if (fault) GuestFault_nid_no_patch(func);
+    if (shouldFree) FreeMemoryRecordPage(memory);
+}
+
+extern "C" FreeType::MemoryRecordBorrow FreeTypeBorrowMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* memory) {
+    if (!memory) return FreeType::MemoryRecordBorrow::NotOwned;
+    std::lock_guard lock(memoryRecordMutex);
+    const auto entry = memoryRecords.find(memory);
+    if (entry == memoryRecords.end()) {
+        return memoryRecordPool.Contains(memory) ? FreeType::MemoryRecordBorrow::Released : FreeType::MemoryRecordBorrow::NotOwned;
+    }
+    if (entry->second.released) return FreeType::MemoryRecordBorrow::Released;
+    ++entry->second.borrowers;
+    return FreeType::MemoryRecordBorrow::Borrowed;
+}
+
+extern "C" void FreeTypeReleaseMemoryRecord_nid_no_patch(FreeType::GuestMemoryRec* memory) {
+    if (!memory) return;
+    bool shouldFree = false;
+    {
+        std::lock_guard lock(memoryRecordMutex);
+        const auto entry = memoryRecords.find(memory);
+        if (entry != memoryRecords.end() && entry->second.borrowers > 0) {
+            --entry->second.borrowers;
+            if (entry->second.released && entry->second.borrowers == 0) {
+                memoryRecords.erase(entry);
+                shouldFree = true;
+            }
+        }
+    }
+    if (shouldFree) FreeMemoryRecordPage(memory);
+}
+
+extern "C" void* FreeTypeAllocLibraryObject_nid_no_patch(std::size_t size) {
+    return libraryObjectPool.Allocate(size);
+}
+
+extern "C" void FreeTypeFreeLibraryObject_nid_no_patch(void* library, std::size_t size) noexcept {
+    libraryObjectPool.Retire(library, size);
+}
+
+extern "C" bool FreeTypeIsLibraryObjectPoolAddress_nid_no_patch(const void* library) {
+    return libraryObjectPool.Contains(library);
 }
