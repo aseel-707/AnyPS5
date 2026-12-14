@@ -1456,7 +1456,8 @@ void* MapAligned(void* addr, size_t len, int prot, int flags, size_t alignment, 
     return mapped;
 }
 
-thread_local void (*t_overlapUnmapObserver)(std::uintptr_t, size_t) = nullptr;
+thread_local void (*t_overlapUnmapPrepare)(size_t) = nullptr;
+thread_local void (*t_overlapUnmapObserver)(std::uintptr_t, size_t) noexcept = nullptr;
 std::atomic<bool (*)()> g_failAfterOverlapUnmap{nullptr};
 
 void ValidateOutput(void** addr) {
@@ -1466,14 +1467,71 @@ void ValidateOutput(void** addr) {
     }
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+class ScopedFixedReplacementGaps {
+public:
+    ScopedFixedReplacementGaps(GuestAllocations::Mutation& mutation, void* addr, size_t len) {
+        const auto start = reinterpret_cast<std::uintptr_t>(addr);
+        const auto end = start + len;
+        auto cursor = start;
+        std::size_t pieceCount = 0;
+        mutation.ForRegistered(addr, len, [&](const void* piece, std::size_t bytes) {
+            const auto pieceStart = reinterpret_cast<std::uintptr_t>(piece);
+            if (pieceStart > cursor) gaps.emplace_back(cursor, pieceStart - cursor);
+            ++pieceCount;
+            cursor = pieceStart + bytes;
+        });
+        if (cursor < end) gaps.emplace_back(cursor, end - cursor);
+        if (t_overlapUnmapPrepare != nullptr) t_overlapUnmapPrepare(pieceCount);
+        if (!ArenaAvailable()) return;
+        std::size_t marked = 0;
+        try {
+            for (const auto& [gapStart, gapBytes] : gaps) {
+                GuestArena::GuestArenaMarkUsed_nid_postfix(reinterpret_cast<void*>(gapStart), gapBytes);
+                ++marked;
+            }
+        } catch (...) {
+            for (std::size_t i = 0; i < marked; ++i) {
+                GuestArena::GuestArenaRelease_nid_postfix(reinterpret_cast<void*>(gaps[i].first), gaps[i].second);
+            }
+            throw;
+        }
+        active = true;
+    }
+
+    ~ScopedFixedReplacementGaps() {
+        if (!active) return;
+        for (const auto& [gapStart, gapBytes] : gaps) {
+            GuestArena::GuestArenaRelease_nid_postfix(reinterpret_cast<void*>(gapStart), gapBytes);
+        }
+    }
+
+    void Commit() noexcept { active = false; }
+
+private:
+    std::vector<std::pair<std::uintptr_t, std::size_t>> gaps;
+    bool active = false;
+};
+
+void CommitReplacedOverlap(GuestAllocations::Mutation& mutation, void* addr, size_t len) {
+    mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void*, bool) {
+        if (t_overlapUnmapObserver != nullptr) {
+            t_overlapUnmapObserver(reinterpret_cast<std::uintptr_t>(piece), pieceBytes);
+        }
+    });
+}
+#endif
+
 }
 
-ScopedOverlapUnmapObserver::ScopedOverlapUnmapObserver(void (*callback)(std::uintptr_t, size_t)) noexcept
-    : previous(t_overlapUnmapObserver) {
+ScopedOverlapUnmapObserver::ScopedOverlapUnmapObserver(void (*prepare)(size_t), void (*callback)(std::uintptr_t, size_t) noexcept) noexcept
+    : previousPrepare(t_overlapUnmapPrepare), previous(t_overlapUnmapObserver) {
+    t_overlapUnmapPrepare = prepare;
     t_overlapUnmapObserver = callback;
 }
 
 ScopedOverlapUnmapObserver::~ScopedOverlapUnmapObserver() noexcept {
+    t_overlapUnmapPrepare = previousPrepare;
     t_overlapUnmapObserver = previous;
 }
 
@@ -1499,6 +1557,11 @@ static bool RegisteredPiecesReleasable(const GuestAllocations::Mutation& mutatio
 
 void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len) {
     RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(addr), len);
+    if (t_overlapUnmapPrepare != nullptr) {
+        std::size_t pieces = 0;
+        mutation.ForRegistered(addr, len, [&](const void*, std::size_t) { ++pieces; });
+        t_overlapUnmapPrepare(pieces);
+    }
     mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
         {
@@ -1631,6 +1694,37 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     if (FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     ValidateFixedPlacement(mutation, placed, len, prot, flags, alignment);
     RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len);
+#if defined(__linux__) || defined(__APPLE__)
+    const bool atomicOverlap = placed != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & 0x80) == 0 && mutation.Overlaps(placed, len);
+    if (atomicOverlap) {
+        ScopedFixedReplacementGaps gaps(mutation, placed, len);
+        std::lock_guard lock(g_directLock);
+        ValidatePhysicalRange(static_cast<std::uint64_t>(physStart), len);
+        RequireNotReleasing(static_cast<std::uint64_t>(physStart), len);
+        if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
+            throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
+        }
+        AddMapping(reinterpret_cast<std::uintptr_t>(placed), len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot));
+        gaps.Commit();
+#if defined(__linux__)
+        ForgetFlexibleFiles(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len);
+#endif
+        try {
+            CommitReplacedOverlap(mutation, placed, len);
+            mutation.Add(placed, len, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0);
+            if ((prot & GuestProtGpuReadWrite) != 0) mutation.NoteGpuMapping(placed, len);
+        } catch (...) {
+            EraseMappings(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len);
+            Unmap(placed, len);
+            throw;
+        }
+        *addr = placed;
+        EraseReservations(placed, len);
+        RecordProtection(placed, len, prot);
+        Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", placed, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
+        return 0;
+    }
+#endif
     ReplaceFixedOverlap(mutation, placed, len, flags);
     std::lock_guard lock(g_directLock);
     void* mapped = MapAligned(placed, len, PROT_NONE, flags, alignment);
@@ -1664,6 +1758,45 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     }
     if (FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     ValidateFixedPlacement(mutation, placed, len, prot, flags, alignment);
+#if defined(__linux__) || defined(__APPLE__)
+    const bool atomicOverlap = placed != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & 0x80) == 0 && mutation.Overlaps(placed, len);
+    if (atomicOverlap) {
+        ScopedFixedReplacementGaps gaps(mutation, placed, len);
+        const int nativeProtection = LinuxProtFromSce(prot);
+        if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
+            throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
+        }
+        if (::mmap(placed, len, nativeProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            throw std::system_error(errno, std::generic_category(), "Fixed mmap failed");
+        }
+        gaps.Commit();
+        {
+            std::lock_guard lock(g_directLock);
+            EraseMappings(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len);
+        }
+#if defined(__linux__)
+        ForgetFlexibleFiles(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len);
+#endif
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(placed, len);
+        try {
+#if defined(__linux__)
+            if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(placed, len, prot);
+#endif
+            CommitReplacedOverlap(mutation, placed, len);
+            const bool gpu = RegistersGpu(prot, zero);
+            mutation.Add(placed, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
+            if (gpu) mutation.NoteGpuMapping(placed, len);
+        } catch (...) {
+            Unmap(placed, len);
+            throw;
+        }
+        *addr = placed;
+        EraseReservations(placed, len);
+        RecordProtection(placed, len, prot);
+        Trace("map anon %p+0x%zx prot=0x%x flags=0x%x", placed, len, prot, flags);
+        return 0;
+    }
+#endif
     ReplaceFixedOverlap(mutation, placed, len, flags);
 #ifdef _WIN32
     void* mapped = MapAligned(placed, len, zero ? PROT_NONE : LinuxProtFromSce(prot), flags, alignment);
@@ -1783,9 +1916,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
     if (FixedNoOverwriteConflict(mutation, placed, len, flags) || FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     ValidateFixedPlacement(mutation, placed, len, prot, flags, alignment);
-    ReplaceFixedOverlap(mutation, placed, len, flags);
-    void* mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
-    GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapped, len);
+    const bool atomicOverlap = placed != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & 0x80) == 0 && mutation.Overlaps(placed, len);
     const int nativeProtection = LinuxProtFromSce(prot);
     const int nativeFlags = (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
 #ifdef __APPLE__
@@ -1793,21 +1924,62 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
 #else
     const int mappedProtection = nativeProtection;
 #endif
-    if (::mmap(mapped, len, mappedProtection, nativeFlags, descriptor, static_cast<off_t>(offset)) == MAP_FAILED) {
-        const int error = errno;
-        Unmap(mapped, len);
-        throw std::system_error(error, std::generic_category(), "map guest shared memory");
-    }
-    if (mappedProtection != nativeProtection && ::mprotect(mapped, len, nativeProtection) != 0) {
-        const int error = errno;
-        Unmap(mapped, len);
-        throw std::system_error(error, std::generic_category(), "make a guest file mapping executable");
-    }
-    try {
-        mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false);
-    } catch (...) {
-        Unmap(mapped, len);
-        throw;
+    void* mapped = nullptr;
+    if (atomicOverlap) {
+        ScopedFixedReplacementGaps gaps(mutation, placed, len);
+        if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
+            throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
+        }
+        if (::mmap(placed, len, mappedProtection, nativeFlags, descriptor, static_cast<off_t>(offset)) == MAP_FAILED) {
+            throw std::system_error(errno, std::generic_category(), "map guest shared memory");
+        }
+        gaps.Commit();
+        if (mappedProtection != nativeProtection && ::mprotect(placed, len, nativeProtection) != 0) {
+            const int error = errno;
+            {
+                std::lock_guard lock(g_directLock);
+                EraseMappings(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len);
+            }
+            CommitReplacedOverlap(mutation, placed, len);
+            Unmap(placed, len);
+            throw std::system_error(error, std::generic_category(), "make a guest file mapping executable");
+        }
+        {
+            std::lock_guard lock(g_directLock);
+            EraseMappings(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len);
+        }
+#if defined(__linux__)
+        ForgetFlexibleFiles(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len);
+#endif
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(placed, len);
+        try {
+            CommitReplacedOverlap(mutation, placed, len);
+            mutation.Add(placed, len, (prot & 3) != 0, (prot & 2) != 0, false);
+        } catch (...) {
+            Unmap(placed, len);
+            throw;
+        }
+        mapped = placed;
+    } else {
+        ReplaceFixedOverlap(mutation, placed, len, flags);
+        mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapped, len);
+        if (::mmap(mapped, len, mappedProtection, nativeFlags, descriptor, static_cast<off_t>(offset)) == MAP_FAILED) {
+            const int error = errno;
+            Unmap(mapped, len);
+            throw std::system_error(error, std::generic_category(), "map guest shared memory");
+        }
+        if (mappedProtection != nativeProtection && ::mprotect(mapped, len, nativeProtection) != 0) {
+            const int error = errno;
+            Unmap(mapped, len);
+            throw std::system_error(error, std::generic_category(), "make a guest file mapping executable");
+        }
+        try {
+            mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false);
+        } catch (...) {
+            Unmap(mapped, len);
+            throw;
+        }
     }
     *addr = mapped;
     EraseReservations(mapped, len);
@@ -1879,6 +2051,37 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     return 0;
 #endif
 }
+
+#ifdef _WIN32
+int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t alignment, const unsigned char* data, size_t dataBytes, size_t filePages) {
+    ValidateOutput(addr);
+    if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    RequireFixedTarget(*addr, len, flags, alignment, prot);
+    GuestAllocations::Mutation mutation;
+    if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    void* placed = *addr;
+    flags = PlaceHintInReservation(&placed, len, flags, alignment);
+    if (FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    ValidateFixedPlacement(mutation, placed, len, prot, flags, alignment);
+    ReplaceFixedOverlap(mutation, placed, len, flags);
+    void* mapped = MapAligned(placed, len, PROT_READ | PROT_WRITE, flags, alignment);
+    try {
+        if (dataBytes != 0) std::memcpy(mapped, data, dataBytes);
+        if (filePages != len) MarkFileMappingPastEnd(static_cast<unsigned char*>(mapped) + filePages, len - filePages);
+        if (prot != 3) mprotect(mapped, len, LinuxProtFromSce(prot));
+        mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false);
+    } catch (...) {
+        ErasePastEnd(mapped, len);
+        Unmap(mapped, len);
+        throw;
+    }
+    *addr = mapped;
+    EraseReservations(mapped, len);
+    RecordProtection(mapped, len, prot);
+    Trace("map private file %p+0x%zx prot=0x%x flags=0x%x", mapped, len, prot, flags);
+    return 0;
+}
+#endif
 
 int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object) {
     ValidateOutput(addr);

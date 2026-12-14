@@ -66,17 +66,18 @@ int DoMapZero(void** addr, size_t len, int prot, int flags);
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment);
 class ScopedOverlapUnmapObserver {
 public:
-    explicit ScopedOverlapUnmapObserver(void (*callback)(std::uintptr_t, size_t)) noexcept;
+    ScopedOverlapUnmapObserver(void (*prepare)(size_t), void (*callback)(std::uintptr_t, size_t) noexcept) noexcept;
     ~ScopedOverlapUnmapObserver() noexcept;
     ScopedOverlapUnmapObserver(const ScopedOverlapUnmapObserver&) = delete;
     ScopedOverlapUnmapObserver& operator=(const ScopedOverlapUnmapObserver&) = delete;
 private:
-    void (*previous)(std::uintptr_t, size_t);
+    void (*previousPrepare)(size_t);
+    void (*previous)(std::uintptr_t, size_t) noexcept;
 };
 class FlexibleAccountingGuard {
 public:
-    FlexibleAccountingGuard(std::unique_lock<std::mutex> lock, void (*onOverlapUnmap)(std::uintptr_t, size_t)) noexcept
-        : lock(std::move(lock)), observer(onOverlapUnmap) {}
+    FlexibleAccountingGuard(std::unique_lock<std::mutex> lock, void (*prepare)(size_t), void (*onOverlapUnmap)(std::uintptr_t, size_t) noexcept) noexcept
+        : lock(std::move(lock)), observer(prepare, onOverlapUnmap) {}
     FlexibleAccountingGuard(const FlexibleAccountingGuard&) = delete;
     FlexibleAccountingGuard& operator=(const FlexibleAccountingGuard&) = delete;
     const std::unique_lock<std::mutex>& Lock() const noexcept { return lock; }
@@ -100,6 +101,7 @@ void DuplicateJitSharedMemory(int from, int to);
 bool IsJitSharedMemory(int descriptor);
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpu_entries, std::uint64_t* gpu_entries);
 #ifdef _WIN32
+int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t alignment, const unsigned char* data, size_t dataBytes, size_t filePages);
 void MarkFileMappingPastEnd(void* addr, size_t len);
 bool FileMappingPastEnd(std::uintptr_t address);
 #endif

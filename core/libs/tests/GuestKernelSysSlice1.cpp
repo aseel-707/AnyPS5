@@ -310,15 +310,37 @@ void CheckMemoryExports() {
             threwPostUnmapDirect = true;
         }
         DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
-        Require(threwPostUnmapDirect, "injected post-unmap direct placement failure did not throw system_error");
+        Require(threwPostUnmapDirect, "injected direct placement failure did not throw system_error");
+#if defined(__linux__) || defined(__APPLE__)
+        Require(static_cast<unsigned char*>(preserved)[0] == 0x5a,
+                "failed fixed direct replacement destroyed overlapping flexible mapping contents");
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availPreserved,
+                "failed fixed direct replacement altered flexible availability");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedPreserved,
+                "failed fixed direct replacement altered resident fmem count");
+        {
+            void* retryFixed = preserved;
+            Require(sceKernelInternalMapNamedDirectMemory(&retryFixed, dmemSize * 2, GuestProtReadWrite, GuestMapFixed, failPhys, dmemSize, "retry_dmem") == 0 &&
+                        retryFixed == preserved,
+                    "retry fixed direct replacement after rolled-back failure failed");
+            Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                    "retry fixed direct replacement did not release replaced flexible accounting");
+            Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
+                    "retry fixed direct replacement did not release replaced resident fmem count");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(preserved), dmemSize * 2) == 0,
+                    "unmap after retry fixed direct replacement failed");
+        }
+#else
         Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
                 "post-unmap direct placement failure left removed flexible range charged");
         Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
                 "post-unmap direct placement failure left removed flexible range in resident count");
+#endif
 
         void* preservedSys = nullptr;
         Require(sceKernelMapFlexibleMemoryInternal(&preservedSys, PageSize, GuestProtReadWrite, 0) == 0 && preservedSys != nullptr,
-                "initial flexible map for post-unmap system-flexible failure test failed");
+                "initial flexible map for system-flexible failure test failed");
+        std::memset(preservedSys, 0x6b, PageSize);
         DirectMemoryFailAfterOverlapUnmapForTest(failOnce);
         failNextOverlap.store(true, std::memory_order_release);
         bool threwPostUnmapSysFlex = false;
@@ -329,11 +351,64 @@ void CheckMemoryExports() {
             threwPostUnmapSysFlex = true;
         }
         DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
-        Require(threwPostUnmapSysFlex, "injected post-unmap system-flexible placement failure did not throw system_error");
+        Require(threwPostUnmapSysFlex, "injected system-flexible placement failure did not throw system_error");
+#if defined(__linux__) || defined(__APPLE__)
+        Require(static_cast<unsigned char*>(preservedSys)[0] == 0x6b,
+                "failed fixed system-flexible replacement destroyed overlapping flexible mapping contents");
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore - PageSize,
+                "failed fixed system-flexible replacement altered flexible availability");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore + 1,
+                "failed fixed system-flexible replacement altered resident fmem count");
+        {
+            void* retrySys = preservedSys;
+            Require(sceKernelMapNamedSystemFlexibleMemory2(&retrySys, PageSize * 2, GuestProtReadWrite, GuestMapFixed, "retry_sys") == 0 &&
+                        retrySys == preservedSys,
+                    "retry fixed system-flexible replacement after rolled-back failure failed");
+            Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                    "retry fixed system-flexible replacement did not release replaced flexible accounting");
+            Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
+                    "retry fixed system-flexible replacement did not release replaced resident fmem count");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(preservedSys), PageSize * 2) == 0,
+                    "unmap after retry fixed system-flexible replacement failed");
+        }
+#else
         Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
                 "post-unmap system-flexible placement failure left removed flexible range charged");
         Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
                 "post-unmap system-flexible placement failure left removed flexible range in resident count");
+#endif
+
+        void* splitBase = nullptr;
+        Require(sceKernelMapFlexibleMemoryInternal(&splitBase, PageSize * 3, GuestProtReadWrite, 0) == 0 && splitBase != nullptr,
+                "initial 3-page flexible map for split accounting test failed");
+        auto* splitBytes = static_cast<unsigned char*>(splitBase);
+        std::memset(splitBytes, 0x33, PageSize * 3);
+        void* midFixed = splitBytes + PageSize;
+        Require(sceKernelMapNamedSystemFlexibleMemory2(&midFixed, PageSize, GuestProtReadWrite, GuestMapFixed, "split_mid") == 0 &&
+                    midFixed == splitBytes + PageSize,
+                "interior fixed system-flexible split failed");
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore - PageSize * 2,
+                "interior fixed system-flexible split left wrong flexible availability");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore + 2,
+                "interior fixed system-flexible split left wrong resident fmem count");
+        Require(splitBytes[0] == 0x33 && splitBytes[PageSize * 2] == 0x33,
+                "interior split clobbered surviving flexible prefix or suffix");
+
+        void* tailFixed = splitBytes + PageSize * 2;
+        Require(sceKernelMapNamedSystemFlexibleMemory2(&tailFixed, PageSize * 2, GuestProtReadWrite, GuestMapFixed, "split_tail") == 0 &&
+                    tailFixed == splitBytes + PageSize * 2,
+                "trailing-gap fixed system-flexible replacement failed");
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore - PageSize,
+                "trailing-gap fixed system-flexible replacement left wrong flexible availability");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore + 1,
+                "trailing-gap fixed system-flexible replacement left wrong resident fmem count");
+        Require(splitBytes[0] == 0x33, "trailing-gap replacement clobbered surviving prefix");
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(splitBase), PageSize * 4) == 0,
+                "unmap after split accounting test failed");
+        Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                "split accounting test did not restore flexible availability");
+        Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
+                "split accounting test did not restore resident fmem count");
         Require(sceKernelReleaseDirectMemory(failPhys, dmemSize * 2) == 0, "release failPhys failed");
     }
 

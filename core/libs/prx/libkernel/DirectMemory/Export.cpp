@@ -207,6 +207,21 @@ PrtAperture g_prtApertures[PRT_APERTURE_COUNT] = {};
 
 std::mutex g_flexibleLock;
 std::map<uintptr_t, size_t> g_flexibleRanges;
+std::vector<std::map<uintptr_t, size_t>::node_type> g_flexibleSplitNodes;
+
+void _reserveFlexibleSplitNodesLocked(size_t count) {
+    if (g_flexibleSplitNodes.size() >= count) return;
+    g_flexibleSplitNodes.reserve(count);
+    while (g_flexibleSplitNodes.size() < count) {
+        std::map<uintptr_t, size_t> scratch;
+        scratch.emplace(0, 0);
+        g_flexibleSplitNodes.push_back(scratch.extract(scratch.begin()));
+    }
+}
+
+void _prepareOverlapSplitNodesLocked(size_t pieces) {
+    _reserveFlexibleSplitNodesLocked(pieces + 2);
+}
 
 size_t _flexibleUsedLocked() {
     size_t used = 0;
@@ -214,25 +229,57 @@ size_t _flexibleUsedLocked() {
     return used;
 }
 
-void _releaseFlexibleLocked(uintptr_t start, size_t len) {
-    const uintptr_t end = start + len;
+void _releaseFlexibleLocked(uintptr_t start, size_t len) noexcept {
+    if (len == 0) return;
+    const uintptr_t end = len > std::numeric_limits<uintptr_t>::max() - start ? std::numeric_limits<uintptr_t>::max() : start + len;
     auto it = g_flexibleRanges.upper_bound(start);
     if (it != g_flexibleRanges.begin()) --it;
     while (it != g_flexibleRanges.end() && it->first < end) {
         const uintptr_t rangeStart = it->first;
         const uintptr_t rangeEnd = rangeStart + it->second;
         if (rangeEnd <= start) { ++it; continue; }
+        const bool keepLeft = rangeStart < start;
+        const bool keepRight = rangeEnd > end;
+        if (keepLeft && keepRight) {
+            assert(!g_flexibleSplitNodes.empty());
+            it->second = start - rangeStart;
+            auto node = std::move(g_flexibleSplitNodes.back());
+            g_flexibleSplitNodes.pop_back();
+            node.key() = end;
+            node.mapped() = rangeEnd - end;
+            g_flexibleRanges.insert(std::move(node));
+            break;
+        }
+        if (keepLeft) {
+            it->second = start - rangeStart;
+            ++it;
+            continue;
+        }
+        if (keepRight) {
+            auto node = g_flexibleRanges.extract(it);
+            node.key() = end;
+            node.mapped() = rangeEnd - end;
+            g_flexibleRanges.insert(std::move(node));
+            break;
+        }
         it = g_flexibleRanges.erase(it);
-        if (rangeStart < start) g_flexibleRanges[rangeStart] = start - rangeStart;
-        if (rangeEnd > end) g_flexibleRanges[end] = rangeEnd - end;
     }
+}
+
+void _insertFlexibleLocked(uintptr_t start, size_t len) noexcept {
+    assert(!g_flexibleSplitNodes.empty());
+    auto node = std::move(g_flexibleSplitNodes.back());
+    g_flexibleSplitNodes.pop_back();
+    node.key() = start;
+    node.mapped() = len;
+    g_flexibleRanges.insert(std::move(node));
 }
 
 int _mapFlexible(void** addr, size_t len, int prot, int flags) {
     const size_t configured = _configuredFlexibleSize();
     const size_t images = GuestImageSegmentBytes_nid_no_patch();
     std::lock_guard lock(g_flexibleLock);
-    ScopedOverlapUnmapObserver overlapRelease(&_releaseFlexibleLocked);
+    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
     size_t replaced = 0;
     constexpr int MapFixed = 0x10;
     constexpr int MapNoOverwrite = 0x80;
@@ -252,18 +299,20 @@ int _mapFlexible(void** addr, size_t len, int prot, int flags) {
         std::fprintf(stderr, "[memory] flexible memory exhausted: request 0x%zx with 0x%zx of 0x%zx in use\n", len, used, configured);
         return SCE_KERNEL_ERROR_ENOMEM;
     }
+    _reserveFlexibleSplitNodesLocked(2);
     const int result = DoMapFlexibleAnon(addr, len, prot, flags);
     if (result == 0) {
         const auto start = reinterpret_cast<uintptr_t>(*addr);
         _releaseFlexibleLocked(start, len);
-        g_flexibleRanges[start] = len;
+        _insertFlexibleLocked(start, len);
     }
     return result;
 }
 
 int _mapDirect(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
     std::lock_guard lock(g_flexibleLock);
-    ScopedOverlapUnmapObserver overlapRelease(&_releaseFlexibleLocked);
+    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
+    _reserveFlexibleSplitNodesLocked(1);
     const int result = DoMapDirect(addr, len, prot, flags, direct_memory_start, alignment);
     if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
     return result;
@@ -271,7 +320,8 @@ int _mapDirect(void** addr, size_t len, int prot, int flags, int64_t direct_memo
 
 int _mapSystemFlexible(void** addr, size_t len, int prot, int flags) {
     std::lock_guard lock(g_flexibleLock);
-    ScopedOverlapUnmapObserver overlapRelease(&_releaseFlexibleLocked);
+    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
+    _reserveFlexibleSplitNodesLocked(1);
     const int result = DoMapAnon(addr, len, prot, flags);
     if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
     return result;
@@ -279,6 +329,7 @@ int _mapSystemFlexible(void** addr, size_t len, int prot, int flags) {
 
 void _releaseFlexible(uintptr_t start, size_t len) {
     std::lock_guard lock(g_flexibleLock);
+    _reserveFlexibleSplitNodesLocked(1);
     _releaseFlexibleLocked(start, len);
 }
 
@@ -325,12 +376,15 @@ void ForgetLockedRange(uintptr_t start, uintptr_t end) {
 }
 
 FlexibleAccountingGuard FlexibleAccountingLock() {
-    return FlexibleAccountingGuard(std::unique_lock<std::mutex>(g_flexibleLock), &_releaseFlexibleLocked);
+    std::unique_lock<std::mutex> lock(g_flexibleLock);
+    _reserveFlexibleSplitNodesLocked(2);
+    return FlexibleAccountingGuard(std::move(lock), &_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
 }
 
 void ReleaseFlexibleMappingRangeLocked(const FlexibleAccountingGuard& lock, std::uintptr_t address, size_t len) {
     assert(lock.Lock().owns_lock() && lock.Lock().mutex() == &g_flexibleLock);
     (void)lock;
+    _reserveFlexibleSplitNodesLocked(1);
     _releaseFlexibleLocked(address, len);
 }
 
@@ -522,6 +576,7 @@ int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
  int result = 0;
  {
   std::lock_guard lock(g_flexibleLock);
+  _reserveFlexibleSplitNodesLocked(1);
   result = DoMunmap(reinterpret_cast<void*>(vaddr), len);
   if (result == 0) _releaseFlexibleLocked(static_cast<uintptr_t>(vaddr), len);
  }
@@ -570,7 +625,8 @@ int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, s
  int result = 0;
  {
   std::lock_guard lock(g_flexibleLock);
-  ScopedOverlapUnmapObserver overlapRelease(&_releaseFlexibleLocked);
+  ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
+  _reserveFlexibleSplitNodesLocked(1);
   result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
   if (result == 0 && !refinedReservation) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(hint), len);
  }
