@@ -217,6 +217,7 @@ struct ReservedDescriptorGuard {
 #ifdef APS5_KQUEUE_TESTING
 std::atomic<KqueueReserveHookForTesting> g_kqueueReserveHookForTesting{nullptr};
 std::atomic<KqueueDup2PostUnlockHookForTesting> g_kqueueDup2PostUnlockHookForTesting{nullptr};
+std::atomic<KqueueWaitEnterHookForTesting> g_kqueueWaitEnterHookForTesting{nullptr};
 #endif
 
 int CreateKqueueWithName(std::string queueName, const char* caller) {
@@ -884,6 +885,10 @@ void NotifyKqueueDup2PostUnlockForTesting(int descriptor) {
         hook(descriptor);
     }
 }
+
+extern "C" void SetKqueueWaitEnterHookForTesting(KqueueWaitEnterHookForTesting hook) {
+    g_kqueueWaitEnterHookForTesting.store(hook, std::memory_order_release);
+}
 #endif
 
 std::optional<bool> KqueueReadable(int descriptor) {
@@ -1095,6 +1100,13 @@ int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, 
         heap.reset(new KernelEvent[static_cast<std::size_t>(capacity)]);
         target = heap.get();
     }
+#ifdef APS5_KQUEUE_TESTING
+    if (!poll) {
+        if (const auto hook = g_kqueueWaitEnterHookForTesting.load(std::memory_order_acquire)) {
+            hook(descriptor);
+        }
+    }
+#endif
     const int count = poll ? queue->GetTriggeredEvents(target, capacity) : queue->WaitForEventsUntil(target, capacity, deadline.value_or(0));
     if (count < 0) {
         return PosixFailure(GuestErrno(count));

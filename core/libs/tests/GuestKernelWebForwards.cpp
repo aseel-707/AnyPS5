@@ -17,6 +17,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#endif
+
 namespace {
 
 constexpr int GuestEperm = 1;
@@ -434,6 +440,7 @@ struct KqueueDup2PostUnlockState {
     bool dup2Unlocked = false;
     bool reserveEntered = false;
     bool dup2Finished = false;
+    bool workerExited = false;
     int reservedFd = -1;
 };
 
@@ -455,7 +462,11 @@ void OnKqueueDup2PostUnlockForTesting(int descriptor) {
     std::unique_lock lock(g_kqueueDup2PostUnlockState->mutex);
     g_kqueueDup2PostUnlockState->dup2Unlocked = true;
     g_kqueueDup2PostUnlockState->cv.notify_all();
-    g_kqueueDup2PostUnlockState->cv.wait(lock, [] { return g_kqueueDup2PostUnlockState->reserveEntered; });
+    const bool arrived = g_kqueueDup2PostUnlockState->cv.wait_for(
+        lock, std::chrono::seconds(5),
+        [] { return g_kqueueDup2PostUnlockState->reserveEntered || g_kqueueDup2PostUnlockState->workerExited; });
+    Require(arrived && g_kqueueDup2PostUnlockState->reserveEntered,
+            "worker did not enter kqueue reservation before timeout in delayed dup2 test");
 }
 
 void OnKqueueDelayedReserveForTesting(int descriptor) {
@@ -469,7 +480,10 @@ void OnKqueueDelayedReserveForTesting(int descriptor) {
     g_kqueueDup2PostUnlockState->reservedFd = descriptor;
     g_kqueueDup2PostUnlockState->reserveEntered = true;
     g_kqueueDup2PostUnlockState->cv.notify_all();
-    g_kqueueDup2PostUnlockState->cv.wait(lock, [] { return g_kqueueDup2PostUnlockState->dup2Finished; });
+    const bool finished = g_kqueueDup2PostUnlockState->cv.wait_for(
+        lock, std::chrono::seconds(5),
+        [] { return g_kqueueDup2PostUnlockState->dup2Finished; });
+    Require(finished, "timed out waiting for _dup2 to finish in delayed reservation test");
 }
 
 struct KqueueDup2PostUnlockScope {
@@ -555,15 +569,30 @@ void TestKqueueExDup2DelayedCleanup() {
         {
             KqueueDup2PostUnlockScope scope(state, true);
             std::thread worker([&] {
+                struct WorkerExitGuard {
+                    KqueueDup2PostUnlockState& state;
+                    ~WorkerExitGuard() {
+                        {
+                            std::lock_guard lock(state.mutex);
+                            state.workerExited = true;
+                        }
+                        state.cv.notify_all();
+                    }
+                } exitGuard{state};
                 {
                     std::unique_lock lock(state.mutex);
-                    state.cv.wait(lock, [&] { return state.dup2Unlocked; });
+                    const bool unlocked = state.cv.wait_for(
+                        lock, std::chrono::seconds(5),
+                        [&] { return state.dup2Unlocked || state.dup2Finished; });
+                    Require(unlocked && state.dup2Unlocked,
+                            "timed out waiting for _dup2 post-unlock hook in delayed reservation test");
                 }
                 Require(close_nid_postfix(targetKq) == 0, "worker failed to close dup2 replacement descriptor");
                 createdKq = __sys_kqueueex_nid_disambig1_nid_postfix("inflight_kq", 0);
             });
             Require(_dup2_nid_disambig1_nid_postfix(pipeFds[1], targetKq) == targetKq,
                     "_dup2 for delayed reservation cleanup test failed");
+            Require(state.fired, "_dup2 returned without invoking post-unlock hook in delayed reservation test");
             {
                 std::lock_guard lock(state.mutex);
                 state.dup2Finished = true;
@@ -595,6 +624,79 @@ void TestKqueueExDup2DelayedCleanup() {
     }
 }
 
+struct KqueueWaitEnterState {
+    int targetFd = -1;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool waitEntered = false;
+};
+
+KqueueWaitEnterState* g_kqueueWaitEnterState = nullptr;
+
+void OnKqueueWaitEnterForTesting(int descriptor) {
+    if (g_kqueueWaitEnterState == nullptr || descriptor != g_kqueueWaitEnterState->targetFd) {
+        return;
+    }
+    {
+        std::lock_guard lock(g_kqueueWaitEnterState->mutex);
+        g_kqueueWaitEnterState->waitEntered = true;
+    }
+    g_kqueueWaitEnterState->cv.notify_all();
+}
+
+struct KqueueWaitEnterScope {
+    explicit KqueueWaitEnterScope(KqueueWaitEnterState& state) {
+        g_kqueueWaitEnterState = &state;
+        SetKqueueWaitEnterHookForTesting(&OnKqueueWaitEnterForTesting);
+    }
+    ~KqueueWaitEnterScope() {
+        SetKqueueWaitEnterHookForTesting(nullptr);
+        g_kqueueWaitEnterState = nullptr;
+    }
+    KqueueWaitEnterScope(const KqueueWaitEnterScope&) = delete;
+    KqueueWaitEnterScope& operator=(const KqueueWaitEnterScope&) = delete;
+};
+
+struct DescriptorCloseObserverState {
+    int targetFd = -1;
+    bool notified = false;
+    bool descriptorOpenDuringNotify = false;
+};
+
+DescriptorCloseObserverState* g_closeObserverState = nullptr;
+
+bool IsNativeDescriptorOpen(int descriptor) {
+#ifdef _WIN32
+    return ::_get_osfhandle(descriptor) != -1;
+#else
+    return ::fcntl(descriptor, F_GETFD) >= 0;
+#endif
+}
+
+void OnDescriptorClosedForTesting(int descriptor) {
+    if (g_closeObserverState == nullptr || descriptor != g_closeObserverState->targetFd) {
+        return;
+    }
+    g_closeObserverState->notified = true;
+    g_closeObserverState->descriptorOpenDuringNotify = IsNativeDescriptorOpen(descriptor);
+}
+
+struct DescriptorCloseObserverScope {
+    explicit DescriptorCloseObserverScope(DescriptorCloseObserverState& state) {
+        static bool registered = [] {
+            RegisterDescriptorCloseObserver_nid_no_patch(&OnDescriptorClosedForTesting);
+            return true;
+        }();
+        static_cast<void>(registered);
+        g_closeObserverState = &state;
+    }
+    ~DescriptorCloseObserverScope() {
+        g_closeObserverState = nullptr;
+    }
+    DescriptorCloseObserverScope(const DescriptorCloseObserverScope&) = delete;
+    DescriptorCloseObserverScope& operator=(const DescriptorCloseObserverScope&) = delete;
+};
+
 struct SocketDuplicateToOomScope {
     SocketDuplicateToOomScope() { SetSocketDuplicateToFailNextAllocForTesting(true); }
     ~SocketDuplicateToOomScope() { SetSocketDuplicateToFailNextAllocForTesting(false); }
@@ -609,33 +711,38 @@ void TestKqueueExDup2FinalizationOnFailure() {
         const int targetKq = __sys_kqueueex_nid_disambig1_nid_postfix("sock_oom_kq", 0);
         Require(targetKq >= 0 && IsKqueueDescriptor_nid_no_patch(targetKq), "kqueue creation for DuplicateTo OOM test failed");
 
-        std::mutex waiterMutex;
-        std::condition_variable waiterCv;
-        bool waiterReady = false;
+        KqueueWaitEnterState waitState{};
+        waitState.targetFd = targetKq;
         int waitResult = 0;
         int waitErrno = 0;
-        std::thread waiter([&] {
+        DescriptorCloseObserverState closeObserverState{};
+        closeObserverState.targetFd = targetKq;
+        {
+            KqueueWaitEnterScope waitScope(waitState);
+            std::thread waiter([&] {
+                KernelEvent out{};
+                waitResult = kevent_nid_postfix(targetKq, nullptr, 0, &out, 1, nullptr);
+                waitErrno = *__error_nid_postfix();
+            });
             {
-                std::lock_guard lock(waiterMutex);
-                waiterReady = true;
+                std::unique_lock lock(waitState.mutex);
+                const bool entered = waitState.cv.wait_for(
+                    lock, std::chrono::seconds(5),
+                    [&] { return waitState.waitEntered; });
+                Require(entered, "kevent waiter did not reach wait-enter checkpoint before timeout in socket OOM test");
             }
-            waiterCv.notify_all();
-            KernelEvent out{};
-            waitResult = kevent_nid_postfix(targetKq, nullptr, 0, &out, 1, nullptr);
-            waitErrno = *__error_nid_postfix();
-        });
-        {
-            std::unique_lock lock(waiterMutex);
-            waiterCv.wait(lock, [&] { return waiterReady; });
+            {
+                DescriptorCloseObserverScope observerScope(closeObserverState);
+                SocketDuplicateToOomScope oomScope;
+                RequireFailure(_dup2_nid_disambig1_nid_postfix(sock, targetKq), GuestEnomem,
+                               "_dup2 of socket onto kqueue did not fail with ENOMEM on allocation failure");
+            }
+            waiter.join();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-        {
-            SocketDuplicateToOomScope oomScope;
-            RequireFailure(_dup2_nid_disambig1_nid_postfix(sock, targetKq), GuestEnomem,
-                           "_dup2 of socket onto kqueue did not fail with ENOMEM on allocation failure");
-        }
-        waiter.join();
+        Require(closeObserverState.notified,
+                "descriptor close observer was not notified on socket DuplicateTo OOM");
+        Require(closeObserverState.descriptorOpenDuringNotify,
+                "target descriptor was released before close-observer notification completed on socket DuplicateTo OOM");
         Require(waitResult == -1 && waitErrno == GuestEbadf,
                 "indefinite kevent waiter was not woken with EBADF after socket DuplicateTo OOM");
         Require(!IsKqueueDescriptor_nid_no_patch(targetKq),
@@ -651,40 +758,38 @@ void TestKqueueExDup2FinalizationOnFailure() {
         const int targetKq = __sys_kqueueex_nid_disambig1_nid_postfix("file_unwind_kq", 0);
         Require(targetKq >= 0 && IsKqueueDescriptor_nid_no_patch(targetKq), "kqueue creation for file dup2 unwind test failed");
 
-        std::mutex waiterMutex;
-        std::condition_variable waiterCv;
-        bool waiterReady = false;
+        KqueueWaitEnterState waitState{};
+        waitState.targetFd = targetKq;
         int waitResult = 0;
         int waitErrno = 0;
-        std::thread waiter([&] {
-            {
-                std::lock_guard lock(waiterMutex);
-                waiterReady = true;
-            }
-            waiterCv.notify_all();
-            KernelEvent out{};
-            waitResult = kevent_nid_postfix(targetKq, nullptr, 0, &out, 1, nullptr);
-            waitErrno = *__error_nid_postfix();
-        });
-        {
-            std::unique_lock lock(waiterMutex);
-            waiterCv.wait(lock, [&] { return waiterReady; });
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
         KqueueDup2PostUnlockState state{};
         state.targetFd = targetKq;
         state.throwInHook = true;
         bool threw = false;
         {
-            KqueueDup2PostUnlockScope scope(state, false);
-            try {
-                _dup2_nid_disambig1_nid_postfix(pipeFds[1], targetKq);
-            } catch (const std::runtime_error&) {
-                threw = true;
+            KqueueWaitEnterScope waitScope(waitState);
+            std::thread waiter([&] {
+                KernelEvent out{};
+                waitResult = kevent_nid_postfix(targetKq, nullptr, 0, &out, 1, nullptr);
+                waitErrno = *__error_nid_postfix();
+            });
+            {
+                std::unique_lock lock(waitState.mutex);
+                const bool entered = waitState.cv.wait_for(
+                    lock, std::chrono::seconds(5),
+                    [&] { return waitState.waitEntered; });
+                Require(entered, "kevent waiter did not reach wait-enter checkpoint before timeout in file dup2 unwind test");
             }
+            {
+                KqueueDup2PostUnlockScope scope(state, false);
+                try {
+                    _dup2_nid_disambig1_nid_postfix(pipeFds[1], targetKq);
+                } catch (const std::runtime_error&) {
+                    threw = true;
+                }
+            }
+            waiter.join();
         }
-        waiter.join();
         Require(threw && state.fired, "file dup2 post-unlock unwind test did not throw");
         Require(waitResult == -1 && waitErrno == GuestEbadf,
                 "indefinite kevent waiter was not woken with EBADF after file dup2 unwind");

@@ -217,6 +217,8 @@ extern "C" void SetKqueueReserveHookForTesting(KqueueReserveHookForTesting hook)
 using KqueueDup2PostUnlockHookForTesting = void (*)(int descriptor);
 extern "C" void SetKqueueDup2PostUnlockHookForTesting(KqueueDup2PostUnlockHookForTesting hook);
 void NotifyKqueueDup2PostUnlockForTesting(int descriptor);
+using KqueueWaitEnterHookForTesting = void (*)(int descriptor);
+extern "C" void SetKqueueWaitEnterHookForTesting(KqueueWaitEnterHookForTesting hook);
 extern "C" void SetSocketDuplicateToFailNextAllocForTesting(bool fail);
 #endif
 extern "C" void RegisterDescriptorCloseObserver_nid_no_patch(void (*observer)(int descriptor));

@@ -1097,8 +1097,23 @@ extern "C" void SetSocketDuplicateToFailNextAllocForTesting(bool fail) {
 }
 #endif
 
+struct ReleasingNumberGuard {
+    int number = -1;
+    ~ReleasingNumberGuard() {
+        Release();
+    }
+    void Release() {
+        if (number >= 0) {
+            const int target = number;
+            number = -1;
+            ReleaseMarkedNumber(target);
+        }
+    }
+};
+
 int GuestSockets::DuplicateTo(int descriptor, int target) {
     std::shared_ptr<Socket> replaced;
+    ReleasingNumberGuard releasingTarget;
     KqueueDescriptorReplacementGuard kqueueCleanup(true);
     bool outOfMemory = false;
     {
@@ -1120,13 +1135,17 @@ int GuestSockets::DuplicateTo(int descriptor, int target) {
 #endif
                 sockets.emplace(target, found->second);
             } catch (const std::bad_alloc&) {
-                ReleaseNumber(target);
+                MarkReleasing(target);
+                releasingTarget.number = target;
                 outOfMemory = true;
             }
         }
     }
     kqueueCleanup.Finish();
-    if (outOfMemory) return Fail(12);
+    if (outOfMemory) {
+        releasingTarget.Release();
+        return Fail(12);
+    }
     {
         std::lock_guard lock(socketsMutex);
         closeOnExecDescriptors.erase(target);
