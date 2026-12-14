@@ -74,6 +74,17 @@ void notifyResizeObserver(const void* pointer, std::size_t requestedBytes, std::
     }
 }
 
+std::atomic<void (*)(const void*)>& resizePrepareObserver() {
+    static std::atomic<void (*)(const void*)> value{nullptr};
+    return value;
+}
+
+void prepareResizeObserver(const void* pointer) {
+    if (const auto observer = resizePrepareObserver().load(std::memory_order_acquire)) {
+        observer(pointer);
+    }
+}
+
 void grow(std::atomic<std::size_t>& current, std::atomic<std::size_t>& peak, std::size_t bytes) {
     const auto now = current.fetch_add(bytes, std::memory_order_relaxed) + bytes;
     auto seen = peak.load(std::memory_order_relaxed);
@@ -676,6 +687,7 @@ bool keepsBlockSize(const Block& block, const void* pointer, std::size_t alignme
 }
 
 void* resizeDirectInPlace(GuestAllocations::Mutation& mutation, void* pointer, std::size_t bytes, bool gpu) {
+    prepareResizeObserver(pointer);
     mutation.Resize(pointer, bytes, true, true, gpu);
     {
         auto& shard = BlockTable::Get().ShardFor(pointer);
@@ -808,14 +820,23 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
     auto& shard = BlockTable::Get().ShardFor(pointer);
     Block block{};
     bool resizedInPlace = false;
+    bool tryInPlace = false;
     {
         std::lock_guard lock(shard.lock);
         block = validatedBlockLocked(shard, pointer);
         if (!block.directRegistered) {
             if (bytes == 0 || keepsBlockSize(block, pointer, MinimumAlignment, bytes)) {
-                shard.entries.at(pointer).requestedBytes = bytes;
-                resizedInPlace = true;
+                tryInPlace = true;
             }
+        }
+    }
+    if (tryInPlace) {
+        prepareResizeObserver(pointer);
+        std::lock_guard lock(shard.lock);
+        block = validatedBlockLocked(shard, pointer);
+        if (!block.directRegistered && (bytes == 0 || keepsBlockSize(block, pointer, MinimumAlignment, bytes))) {
+            shard.entries.at(pointer).requestedBytes = bytes;
+            resizedInPlace = true;
         }
     }
     if (resizedInPlace) {
@@ -888,6 +909,7 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
     auto& shard = BlockTable::Get().ShardFor(pointer);
     Block block{};
     bool resizedInPlace = false;
+    bool tryInPlace = false;
     std::size_t resizedBytes = 0;
     {
         std::lock_guard lock(shard.lock);
@@ -896,15 +918,24 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
             if (bytes == 0) {
                 if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest heap alignment");
                 if (reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0) {
-                    shard.entries.at(pointer).requestedBytes = 0;
-                    resizedInPlace = true;
+                    tryInPlace = true;
                     resizedBytes = 0;
                 }
             } else if (alignment != 0 && (alignment & (alignment - 1)) == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && keepsBlockSize(block, pointer, alignment, bytes)) {
-                shard.entries.at(pointer).requestedBytes = bytes;
-                resizedInPlace = true;
+                tryInPlace = true;
                 resizedBytes = bytes;
             }
+        }
+    }
+    if (tryInPlace) {
+        prepareResizeObserver(pointer);
+        std::lock_guard lock(shard.lock);
+        block = validatedBlockLocked(shard, pointer);
+        if (!block.directRegistered &&
+            ((bytes == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0) ||
+             (bytes != 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && keepsBlockSize(block, pointer, alignment, bytes)))) {
+            shard.entries.at(pointer).requestedBytes = resizedBytes;
+            resizedInPlace = true;
         }
     }
     if (resizedInPlace) {
@@ -1013,6 +1044,10 @@ void GuestHeapSetFreeObserver_nid_no_patch(void (*observer)(const void*)) noexce
 
 void GuestHeapSetResizeObserver_nid_no_patch(void (*observer)(const void*, std::size_t, std::size_t)) noexcept {
     resizeObserver().store(observer, std::memory_order_release);
+}
+
+void GuestHeapSetResizePrepareObserver_nid_no_patch(void (*observer)(const void*)) noexcept {
+    resizePrepareObserver().store(observer, std::memory_order_release);
 }
 
 }

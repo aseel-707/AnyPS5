@@ -18,6 +18,7 @@ void* GuestHeapAlignForGpu_nid_postfix(std::size_t alignment, std::size_t bytes)
 int GuestHeapStatsFast_nid_postfix(void* stats);
 void GuestHeapSetFreeObserver_nid_no_patch(void (*observer)(const void*)) noexcept;
 void GuestHeapSetResizeObserver_nid_no_patch(void (*observer)(const void*, std::size_t, std::size_t)) noexcept;
+void GuestHeapSetResizePrepareObserver_nid_no_patch(void (*observer)(const void*)) noexcept;
 
 }
 

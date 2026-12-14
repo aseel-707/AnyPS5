@@ -6,6 +6,7 @@
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
+#include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <array>
 #include <atomic>
@@ -989,6 +990,63 @@ void TestNestedGuestCallbackOuterStackAccess() {
     Require(completed.load(std::memory_order_acquire));
 }
 
+struct ExitTsdContext {
+    unsigned char* outerBuf = nullptr;
+    std::size_t bytes = 0;
+    std::atomic<bool>* completed = nullptr;
+};
+
+void APS5_VABI ExitTsdDestructor(void* arg) {
+    auto* ctx = static_cast<ExitTsdContext*>(arg);
+    std::array<unsigned char, 64> innerBuf{};
+    Require(GuestThreadStackBufferState_nid_no_patch(ctx->outerBuf, ctx->bytes) == 1);
+    Require(GuestThreadStackBufferState_nid_no_patch(innerBuf.data(), innerBuf.size()) == 1);
+
+    Require(__asan_memcpy(innerBuf.data(), ctx->outerBuf, ctx->bytes) == innerBuf.data());
+    for (std::size_t i = 0; i < ctx->bytes; ++i) {
+        Require(innerBuf[i] == 0xA5);
+    }
+    Require(__asan_memset(ctx->outerBuf, 0x3C, ctx->bytes) == ctx->outerBuf);
+
+    const auto cbFrameBase = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    const auto outerAddr = reinterpret_cast<std::uintptr_t>(ctx->outerBuf);
+    auto* const hostGapSlot = reinterpret_cast<void*>(cbFrameBase + 2 * sizeof(void*));
+    Require(GuestThreadStackBufferState_nid_no_patch(hostGapSlot, sizeof(void*)) == 2);
+    Require(ThrowsGuestFault([&] { (void)__asan_memcpy(innerBuf.data(), hostGapSlot, sizeof(void*)); }));
+
+    Require(outerAddr > cbFrameBase + 256);
+    auto* const midHostChainSlot = reinterpret_cast<void*>(cbFrameBase + 160);
+    Require(GuestThreadStackBufferState_nid_no_patch(midHostChainSlot, sizeof(void*)) == 2);
+    Require(ThrowsGuestFault([&] { (void)__asan_memcpy(innerBuf.data(), midHostChainSlot, sizeof(void*)); }));
+    Require(ThrowsGuestFault([&] { (void)__asan_memset(midHostChainSlot, 0xEE, sizeof(void*)); }));
+    ctx->completed->store(true, std::memory_order_release);
+}
+
+struct ExitWorkerArg {
+    PthreadKey key = 0;
+    std::atomic<bool> completed{false};
+};
+
+void* APS5_VABI PthreadExitTsdWorker(void* arg) {
+    auto* workerArg = static_cast<ExitWorkerArg*>(arg);
+    std::array<unsigned char, 64> outerBuf{};
+    outerBuf.fill(0xA5);
+    ExitTsdContext ctx{outerBuf.data(), outerBuf.size(), &workerArg->completed};
+    Require(scePthreadSetspecific(workerArg->key, &ctx) == 0);
+    scePthreadExit(nullptr);
+    return nullptr;
+}
+
+void TestPthreadExitTsdDestructorHostChainIsolation() {
+    ExitWorkerArg arg{};
+    Require(scePthreadKeyCreate(&arg.key, &ExitTsdDestructor) == 0);
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, PthreadExitTsdWorker, &arg, "asan-exit-tsd") == 0);
+    Require(scePthreadJoin(thread, nullptr) == 0);
+    Require(arg.completed.load(std::memory_order_acquire));
+    Require(scePthreadKeyDelete(arg.key) == 0);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1012,6 +1070,7 @@ int main(int argc, char** argv) {
     TestMultiThreadedIsolation();
     TestGuestThreadStackOutputSlots();
     TestNestedGuestCallbackOuterStackAccess();
+    TestPthreadExitTsdDestructorHostChainIsolation();
 
     Require(ThrowsNotImplemented([] { (void)__asan_handle_no_return(); }));
 

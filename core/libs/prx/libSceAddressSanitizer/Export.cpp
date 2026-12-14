@@ -1030,6 +1030,33 @@ public:
         poisonMap.UnpoisonWithNode(addr, clearSize, retireNode);
     }
 
+    void PrepareResizeByAddress(const void* ptr) {
+        if (ptr == nullptr) return;
+        ErrnoGuard guard;
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        bool need1 = false;
+        bool need2 = false;
+        bool need3 = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = allocations.find(addr);
+            if (it == allocations.end()) return;
+            need1 = it->second.resizeNode1.empty();
+            need2 = it->second.resizeNode2.empty();
+            need3 = it->second.resizeNode3.empty();
+        }
+        if (!need1 && !need2 && !need3) return;
+        PoisonMap::NodeType n1 = need1 ? PoisonMap::PrepareNode() : PoisonMap::NodeType{};
+        PoisonMap::NodeType n2 = need2 ? PoisonMap::PrepareNode() : PoisonMap::NodeType{};
+        PoisonMap::NodeType n3 = need3 ? PoisonMap::PrepareNode() : PoisonMap::NodeType{};
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = allocations.find(addr);
+        if (it == allocations.end()) return;
+        if (it->second.resizeNode1.empty() && !n1.empty()) it->second.resizeNode1 = std::move(n1);
+        if (it->second.resizeNode2.empty() && !n2.empty()) it->second.resizeNode2 = std::move(n2);
+        if (it->second.resizeNode3.empty() && !n3.empty()) it->second.resizeNode3 = std::move(n3);
+    }
+
     void ResizeByAddressNoThrow(const void* ptr, std::size_t newRequestedSize, std::size_t newUsableSize) noexcept {
         if (ptr == nullptr) return;
         ErrnoGuard guard;
@@ -1054,8 +1081,11 @@ public:
             }
         };
         if (newRequestedSize > oldRequested) {
+            replenish(it->second.resizeNode1);
             poisonMap.UnpoisonWithNode(addr + oldRequested, newRequestedSize - oldRequested, it->second.resizeNode1);
         } else if (newRequestedSize < oldRequested) {
+            replenish(it->second.resizeNode2);
+            replenish(it->second.resizeNode3);
             poisonMap.PoisonWithNodes(addr + newRequestedSize, oldRequested - newRequestedSize, it->second.resizeNode2, it->second.resizeNode3);
         }
         replenish(it->second.resizeNode1);
@@ -1272,11 +1302,13 @@ public:
     SanitizerState() {
         GuestHeap::GuestHeapSetFreeObserver_nid_no_patch(&OnGuestHeapFree);
         GuestHeap::GuestHeapSetResizeObserver_nid_no_patch(&OnGuestHeapResize);
+        GuestHeap::GuestHeapSetResizePrepareObserver_nid_no_patch(&OnGuestHeapResizePrepare);
     }
 
     ~SanitizerState() noexcept {
         GuestHeap::GuestHeapSetFreeObserver_nid_no_patch(nullptr);
         GuestHeap::GuestHeapSetResizeObserver_nid_no_patch(nullptr);
+        GuestHeap::GuestHeapSetResizePrepareObserver_nid_no_patch(nullptr);
     }
 
     SanitizerState(const SanitizerState&) = delete;
@@ -1285,6 +1317,7 @@ public:
 private:
     static void OnGuestHeapFree(const void* ptr) noexcept;
     static void OnGuestHeapResize(const void* ptr, std::size_t newRequestedSize, std::size_t newUsableSize) noexcept;
+    static void OnGuestHeapResizePrepare(const void* ptr);
 
     std::atomic<bool> initialized{false};
     mutable std::mutex mutex;
@@ -1307,6 +1340,10 @@ void SanitizerState::OnGuestHeapFree(const void* ptr) noexcept {
 
 void SanitizerState::OnGuestHeapResize(const void* ptr, std::size_t newRequestedSize, std::size_t newUsableSize) noexcept {
     GetState().ResizeByAddressNoThrow(ptr, newRequestedSize, newUsableSize);
+}
+
+void SanitizerState::OnGuestHeapResizePrepare(const void* ptr) {
+    GetState().PrepareResizeByAddress(ptr);
 }
 
 class AllocationRollbackGuard {

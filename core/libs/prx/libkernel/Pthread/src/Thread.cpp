@@ -124,11 +124,13 @@ struct GuestThreadState {
     std::uintptr_t guestStackHigh = 0;
     GuestStackSegment guestSegments[MaxGuestStackSegments]{};
     std::size_t guestSegmentCount = 0;
+    std::uintptr_t hostCallBoundary = 0;
 };
 static void ClearCallerStackState(GuestThreadState& state) noexcept {
     state.guestStackLow = 0;
     state.guestStackHigh = 0;
     state.guestSegmentCount = 0;
+    state.hostCallBoundary = 0;
 }
 static GuestThreadState& CurrentGuestState() {
 #ifdef _WIN32
@@ -1152,15 +1154,35 @@ asm(".text\n"
     .cfi_endproc
 )" APS5_ASM_FUNCTION_END("Aps5CallGuestCallback_nid_no_patch"));
 
+struct GuestHostCallBoundaryScope {
+    GuestThreadState& state;
+    std::uintptr_t previousBoundary = 0;
+
+    GuestHostCallBoundaryScope(GuestThreadState& target, std::uintptr_t boundary) noexcept
+        : state(target), previousBoundary(target.hostCallBoundary) {
+        if (boundary > state.hostCallBoundary) {
+            state.hostCallBoundary = boundary;
+        }
+    }
+
+    ~GuestHostCallBoundaryScope() noexcept {
+        state.hostCallBoundary = previousBoundary;
+    }
+};
+
 struct GuestStackSegmentScope {
     GuestThreadState& state;
     std::size_t previousCount = 0;
     GuestStackSegment previousTop{};
+    std::uintptr_t previousHostCallBoundary = 0;
     bool modified = false;
     std::uintptr_t* topSlot = nullptr;
 
-    GuestStackSegmentScope(GuestThreadState& target, std::uintptr_t hostGapHigh) : state(target) {
+    GuestStackSegmentScope(GuestThreadState& target, std::uintptr_t hostGapHigh)
+        : state(target), previousHostCallBoundary(target.hostCallBoundary) {
         std::lock_guard lock(stackLock);
+        const std::uintptr_t effectiveGapHigh = hostGapHigh > state.hostCallBoundary ? hostGapHigh : state.hostCallBoundary;
+        state.hostCallBoundary = 0;
         previousCount = state.guestSegmentCount;
         if (previousCount == 0) {
             state.guestSegments[0] = {state.guestStackLow, 0};
@@ -1169,7 +1191,7 @@ struct GuestStackSegmentScope {
             modified = true;
         } else if (previousCount < MaxGuestStackSegments) {
             previousTop = state.guestSegments[previousCount - 1];
-            const std::uintptr_t outerLow = hostGapHigh > previousTop.low ? hostGapHigh : previousTop.low;
+            const std::uintptr_t outerLow = effectiveGapHigh > previousTop.low ? effectiveGapHigh : previousTop.low;
             state.guestSegments[previousCount - 1] = {outerLow, previousTop.high};
             state.guestSegments[previousCount] = {previousTop.low, 0};
             state.guestSegmentCount = previousCount + 1;
@@ -1190,6 +1212,7 @@ struct GuestStackSegmentScope {
             state.guestSegments[previousCount - 1] = previousTop;
         }
         state.guestSegmentCount = previousCount;
+        state.hostCallBoundary = previousHostCallBoundary;
     }
 };
 
@@ -1201,6 +1224,7 @@ void CallGuestCallback(void (APS5_VABI* callback)(void*), void* arg) {
 }
 
 static void finishThread(PthreadPrivate* self, void* retval) {
+    GuestHostCallBoundaryScope hostBoundary(CurrentGuestState(), reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) + 2 * sizeof(void*));
     if (!self || self != CurrentGuestState().current)
         throw std::runtime_error("Finishing an unregistered guest thread");
     if (CurrentGuestState().finishing)
@@ -1828,6 +1852,7 @@ int APS5_VABI scePthreadDetach(Pthread thread) {
 void APS5_VABI scePthreadExit(void* retval) {
     if (!CurrentGuestState().current)
         throw std::runtime_error("scePthreadExit: current thread is not registered");
+    GuestHostCallBoundaryScope hostBoundary(CurrentGuestState(), reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) + 2 * sizeof(void*));
     auto* self = CurrentGuestState().current;
     CurrentGuestState().exiting = true;
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
@@ -1942,6 +1967,7 @@ void APS5_VABI __pthread_cleanup_push_imp_nid_postfix(void (APS5_VABI* routine)(
 }
 
 void APS5_VABI __pthread_cleanup_pop_imp_nid_postfix(int execute) {
+    GuestHostCallBoundaryScope hostBoundary(CurrentGuestState(), reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) + 2 * sizeof(void*));
     auto* handler = CurrentGuestState().cleanupHandlers;
     if (!handler) return;
     CurrentGuestState().cleanupHandlers = handler->previous;

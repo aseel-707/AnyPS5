@@ -833,14 +833,22 @@ void TestThrowingUnmapObserverConsistency() {
     Require(__asan_malloc_usable_size(direct) == 3072);
     Require(gObservedUnmaps.empty());
 
+    void* blockedGrow = __asan_realloc(direct, 4096);
+    Require(blockedGrow == nullptr);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 3072);
+    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 3072);
+    Require(__asan_malloc_usable_size(direct) == 3072);
+    Require(gObservedUnmaps.empty());
+
     gThrowInUnmapObserver.store(false, std::memory_order_release);
     void* shrunk = __asan_realloc(direct, 2048);
     Require(shrunk == direct);
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 2048);
     Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 2048);
     Require(__asan_malloc_usable_size(direct) == 2048);
-    Require(gObservedUnmaps.size() == 1);
-    Require(gObservedUnmaps[0].first == directAddr + 2048 && gObservedUnmaps[0].second == 1024);
+    Require(gObservedUnmaps.size() == 2);
+    Require(gObservedUnmaps[0].first == directAddr + 3072 && gObservedUnmaps[0].second == 1024);
+    Require(gObservedUnmaps[1].first == directAddr + 2048 && gObservedUnmaps[1].second == 1024);
 
     void* moved = __asan_realloc(direct, 32768);
     Require(moved != nullptr && moved != direct);
@@ -848,12 +856,12 @@ void TestThrowingUnmapObserverConsistency() {
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(moved) == 32768);
     Require(GuestHeap::GuestHeapUsableSize_nid_postfix(moved) == 32768);
     Require(__asan_malloc_usable_size(moved) == 32768);
-    Require(gObservedUnmaps.size() == 2);
-    Require(gObservedUnmaps[1].first == directAddr && gObservedUnmaps[1].second == 2048);
+    Require(gObservedUnmaps.size() == 3);
+    Require(gObservedUnmaps[2].first == directAddr && gObservedUnmaps[2].second == 2048);
 
     __asan_free(moved);
-    Require(gObservedUnmaps.size() == 3);
-    Require(gObservedUnmaps[2].first == movedAddr && gObservedUnmaps[2].second == 32768);
+    Require(gObservedUnmaps.size() == 4);
+    Require(gObservedUnmaps[3].first == movedAddr && gObservedUnmaps[3].second == 32768);
     Require(__sanitizer_get_current_allocated_bytes() == baseline);
 }
 
@@ -1131,6 +1139,56 @@ void TestPlainLibcInPlaceResizeSyncsAsanState() {
 
     free_nid_postfix(interior);
     Require(__sanitizer_get_current_allocated_bytes() == baseline);
+
+#ifndef _WIN32
+    void* splitTarget = __asan_malloc(140);
+    Require(splitTarget != nullptr);
+    auto* splitBytes = static_cast<unsigned char*>(splitTarget);
+    Require(realloc_nid_postfix(splitTarget, 116) == splitTarget);
+    __asan_poison_memory_region(splitBytes + 100, 40);
+    Require(__asan_address_is_poisoned(splitBytes + 100) != 0);
+    Require(__asan_address_is_poisoned(splitBytes + 136) != 0);
+
+    bool sawPrepareFailure = false;
+    for (int failAt = 1; failAt <= 6; ++failAt) {
+        gFailNewCountdown.store(failAt, std::memory_order_release);
+        void* grownStep1 = realloc_nid_postfix(splitTarget, 124);
+        gFailNewCountdown.store(0, std::memory_order_release);
+        if (grownStep1 == nullptr) {
+            sawPrepareFailure = true;
+            Require(__sanitizer_get_allocated_size(splitTarget) == 116);
+            Require(__asan_address_is_poisoned(splitBytes + 116) != 0);
+            Require(__asan_address_is_poisoned(splitBytes + 136) != 0);
+            continue;
+        }
+        Require(grownStep1 == splitTarget);
+        Require(__sanitizer_get_allocated_size(splitTarget) == 124);
+        Require(__asan_address_is_poisoned(splitBytes + 100) != 0);
+        Require(__asan_address_is_poisoned(splitBytes + 116) == 0);
+        Require(__asan_address_is_poisoned(splitBytes + 136) != 0);
+        __asan_poison_memory_region(splitBytes + 100, 40);
+        gFailNewCountdown.store(failAt, std::memory_order_release);
+        void* grownStep2 = realloc_nid_postfix(splitTarget, 132);
+        gFailNewCountdown.store(0, std::memory_order_release);
+        if (grownStep2 == nullptr) {
+            sawPrepareFailure = true;
+            Require(__sanitizer_get_allocated_size(splitTarget) == 124);
+            Require(__asan_address_is_poisoned(splitBytes + 124) != 0);
+            Require(__asan_address_is_poisoned(splitBytes + 136) != 0);
+        } else {
+            Require(grownStep2 == splitTarget);
+            Require(__sanitizer_get_allocated_size(splitTarget) == 132);
+            Require(__asan_address_is_poisoned(splitBytes + 100) != 0);
+            Require(__asan_address_is_poisoned(splitBytes + 124) == 0);
+            Require(__asan_address_is_poisoned(splitBytes + 136) != 0);
+        }
+        Require(realloc_nid_postfix(splitTarget, 116) == splitTarget);
+        __asan_poison_memory_region(splitBytes + 100, 40);
+    }
+    Require(sawPrepareFailure);
+    free_nid_postfix(splitTarget);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
+#endif
 }
 
 void TestOuterPoisonPreservedOnRetirement() {

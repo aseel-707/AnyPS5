@@ -174,19 +174,42 @@ void TestThrowingUnmapObserverResizeAndReuseScoping() {
     Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 3072);
     Require(gObservedUnmaps.empty());
 
+    bool growBlocked = false;
+    try {
+        (void)GuestHeap::GuestHeapReallocate_nid_postfix(direct, 4096);
+    } catch (const std::bad_alloc&) {
+        growBlocked = true;
+    }
+    Require(growBlocked);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 3072);
+    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 3072);
+    Require(gObservedUnmaps.empty());
+
     gThrowInUnmapObserver.store(false, std::memory_order_release);
     void* shrunk = GuestHeap::GuestHeapReallocate_nid_postfix(direct, 2048);
     Require(shrunk == direct);
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 2048);
     Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 2048);
-    Require(gObservedUnmaps.size() == 1);
-    Require(gObservedUnmaps[0].first == directAddr + 2048 && gObservedUnmaps[0].second == 1024);
+    Require(gObservedUnmaps.size() == 2);
+    Require(gObservedUnmaps[0].first == directAddr + 3072 && gObservedUnmaps[0].second == 1024);
+    Require(gObservedUnmaps[1].first == directAddr + 2048 && gObservedUnmaps[1].second == 1024);
 
     gObservedUnmaps.clear();
     void* grown = GuestHeap::GuestHeapReallocate_nid_postfix(direct, 4096);
     Require(grown == direct);
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
     Require(gObservedUnmaps.empty());
+
+    gThrowInUnmapObserver.store(true, std::memory_order_release);
+    void* shrunkAgain = GuestHeap::GuestHeapReallocate_nid_postfix(direct, 3072);
+    Require(shrunkAgain == direct);
+    Require(gObservedUnmaps.empty());
+    gThrowInUnmapObserver.store(false, std::memory_order_release);
+    void* grownAfterPending = GuestHeap::GuestHeapReallocate_nid_postfix(direct, 4096);
+    Require(grownAfterPending == direct);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
+    Require(gObservedUnmaps.size() == 1);
+    Require(gObservedUnmaps[0].first == directAddr + 3072 && gObservedUnmaps[0].second == 1024);
 
     gObservedUnmaps.clear();
     bool applyThrew = false;
