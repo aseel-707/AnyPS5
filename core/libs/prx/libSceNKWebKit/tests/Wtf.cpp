@@ -8,6 +8,8 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -42,8 +44,10 @@
 
 namespace {
 
-void Require(bool condition) {
+void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
+        std::fprintf(stderr, "WTF test failed at line %u\n", location.line());
+        std::fflush(stderr);
         std::abort();
     }
 }
@@ -1167,6 +1171,66 @@ static void TestUniStdExtras() {
     std::filesystem::remove_all(root, error);
 }
 
+using ShortSleepSamples = std::array<std::chrono::nanoseconds, 20>;
+
+static bool ShortSleepSamplesWithinBound(const ShortSleepSamples& samples, std::chrono::nanoseconds total) {
+    if (total < std::chrono::milliseconds(38)) {
+        return false;
+    }
+    auto sorted = samples;
+    std::sort(sorted.begin(), sorted.end());
+    return sorted[sorted.size() / 2 - 1] + sorted[sorted.size() / 2] < std::chrono::milliseconds(20);
+}
+
+template <class SleepFn>
+static void RequireShortSleepPrecision(SleepFn&& sleepOnce) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ShortSleepSamples samples{};
+        std::chrono::nanoseconds total{0};
+        for (auto& sample : samples) {
+            const auto roundStart = std::chrono::steady_clock::now();
+            sleepOnce();
+            sample = std::chrono::steady_clock::now() - roundStart;
+            total += sample;
+        }
+        Require(total >= std::chrono::milliseconds(38));
+        if (ShortSleepSamplesWithinBound(samples, total)) {
+            return;
+        }
+    }
+    Require(false);
+}
+
+static void TestShortSleepPrecisionEvaluation() {
+    ShortSleepSamples preempted{};
+    preempted.fill(std::chrono::microseconds(2100));
+    std::chrono::nanoseconds preemptedTotal{0};
+    for (std::size_t index = 15; index < preempted.size(); ++index) {
+        preempted[index] = std::chrono::milliseconds(110);
+    }
+    for (const auto sample : preempted) {
+        preemptedTotal += sample;
+    }
+    Require(preemptedTotal > std::chrono::milliseconds(200));
+    Require(ShortSleepSamplesWithinBound(preempted, preemptedTotal));
+
+    ShortSleepSamples coarse{};
+    coarse.fill(std::chrono::microseconds(15625));
+    Require(!ShortSleepSamplesWithinBound(coarse, std::chrono::microseconds(15625) * 20));
+
+    ShortSleepSamples early{};
+    early.fill(std::chrono::milliseconds(1));
+    Require(!ShortSleepSamplesWithinBound(early, std::chrono::milliseconds(20)));
+
+    ShortSleepSamples atUpperEdge{};
+    atUpperEdge.fill(std::chrono::milliseconds(10));
+    Require(!ShortSleepSamplesWithinBound(atUpperEdge, std::chrono::milliseconds(200)));
+
+    ShortSleepSamples belowUpperEdge{};
+    belowUpperEdge.fill(std::chrono::milliseconds(9));
+    Require(ShortSleepSamplesWithinBound(belowUpperEdge, std::chrono::milliseconds(180)));
+}
+
 static void TestSleepSeconds() {
     double start = _ZN3WTF13MonotonicTime3nowEv().m_value;
     _ZN3WTF5sleepENS_7SecondsE(Seconds{0.05});
@@ -1178,19 +1242,15 @@ static void TestSleepSeconds() {
     _ZN3WTF5sleepENS_7SecondsE(Seconds{std::numeric_limits<double>::quiet_NaN()});
     Require(_ZN3WTF13MonotonicTime3nowEv().m_value - start < 1.0);
 
-    auto shortStart = std::chrono::steady_clock::now();
-    for (int round = 0; round < 20; ++round) _ZN3WTF5sleepENS_7SecondsE(Seconds{0.002});
-    auto shortSleeps = std::chrono::steady_clock::now() - shortStart;
-    Require(shortSleeps >= std::chrono::milliseconds(38) && shortSleeps < std::chrono::milliseconds(200));
+    RequireShortSleepPrecision([] {
+        _ZN3WTF5sleepENS_7SecondsE(Seconds{0.002});
+    });
 
-    shortStart = std::chrono::steady_clock::now();
-    for (int round = 0; round < 20; ++round) {
+    RequireShortSleepPrecision([] {
         TimeWithDynamicClockType wake = _ZN3WTF24TimeWithDynamicClockType3nowENS_9ClockTypeE(ClockType::Monotonic);
         wake.m_value += 0.002;
         _ZN3WTF5sleepERKNS_24TimeWithDynamicClockTypeE(wake);
-    }
-    shortSleeps = std::chrono::steady_clock::now() - shortStart;
-    Require(shortSleeps >= std::chrono::milliseconds(38) && shortSleeps < std::chrono::milliseconds(200));
+    });
 }
 
 static void TestMakeAllDirectories() {
@@ -1255,6 +1315,7 @@ int main() {
     TestFileHandles();
     TestFileSystemHelpers();
     TestUniStdExtras();
+    TestShortSleepPrecisionEvaluation();
     TestSleepSeconds();
     TestMakeAllDirectories();
     return 0;
