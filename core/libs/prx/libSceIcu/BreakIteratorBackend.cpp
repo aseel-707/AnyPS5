@@ -181,6 +181,7 @@ void CloseAdoptedGuestUText(const AdoptedGuestUText& adopted) noexcept {
         const std::uint32_t zeroMagic = 0;
         if (CopyOut(base + offsetof(UText, magic), &zeroMagic, sizeof(zeroMagic))) {
             try {
+                const GuestCallbackScope callbackScope;
                 IcuReleaseMemory_nid_no_patch(adopted.guestText);
             } catch (...) {
             }
@@ -240,14 +241,53 @@ bool LoadGuestUTextFuncs(const UText& snapshot, GuestUTextFuncs& outFuncs) {
            && IsOptionalExecutable(outFuncs.close);
 }
 
-bool AcquireSharedLock(SharedGuestUText& shared, std::unique_lock<std::mutex>& lock) {
-    if (IsInGuestCallback()) {
-        lock = std::unique_lock<std::mutex>(shared.mutex, std::try_to_lock);
-        return lock.owns_lock();
-    }
-    lock = std::unique_lock<std::mutex>(shared.mutex);
-    return true;
+using ActiveSharedUTextList = std::vector<const SharedGuestUText*>;
+
+struct ActiveSharedUTextsTag {};
+
+ActiveSharedUTextList& ActiveSharedUTexts() {
+    return HostThreadLocal<ActiveSharedUTextList, ActiveSharedUTextsTag>();
 }
+
+bool IsActiveSharedUText(const SharedGuestUText* shared) {
+    const auto& active = ActiveSharedUTexts();
+    return std::find(active.begin(), active.end(), shared) != active.end();
+}
+
+class SharedUTextLock {
+public:
+    SharedUTextLock() noexcept = default;
+    SharedUTextLock(const SharedUTextLock&) = delete;
+    SharedUTextLock& operator=(const SharedUTextLock&) = delete;
+
+    bool TryAcquire(SharedGuestUText& shared) {
+        if (IsActiveSharedUText(&shared)) return false;
+        if (IsInGuestCallback()) {
+            if (!shared.mutex.try_lock()) return false;
+        } else {
+            shared.mutex.lock();
+        }
+        try {
+            ActiveSharedUTexts().push_back(&shared);
+        } catch (...) {
+            shared.mutex.unlock();
+            throw;
+        }
+        shared_ = &shared;
+        return true;
+    }
+
+    ~SharedUTextLock() noexcept {
+        if (!shared_) return;
+        auto& active = ActiveSharedUTexts();
+        const auto it = std::find(active.rbegin(), active.rend(), shared_);
+        if (it != active.rend()) active.erase(std::next(it).base());
+        shared_->mutex.unlock();
+    }
+
+private:
+    SharedGuestUText* shared_ = nullptr;
+};
 
 OwnedShared CreateSharedFromGuest(void* guestUText, bool deep, UErrorCode* status, const char* caller, bool deferFault) {
     UText guestSnapshot{};
@@ -443,8 +483,8 @@ UText* U_CALLCONV BridgeClone(UText* dest, const UText* src, UBool deep, UErrorC
         }
         OwnedShared newShared;
         {
-            std::unique_lock<std::mutex> lock;
-            if (!AcquireSharedLock(*srcShared, lock)) {
+            SharedUTextLock lock;
+            if (!lock.TryAcquire(*srcShared)) {
                 RecordBridgeFault("ubrk_safeClone");
                 *status = U_INTERNAL_PROGRAM_ERROR;
                 return nullptr;
@@ -491,8 +531,8 @@ int64_t U_CALLCONV BridgeNativeLength(UText* ut) {
             RecordBridgeFault("ubrk_setUText");
             return 0;
         }
-        std::unique_lock<std::mutex> lock;
-        if (!AcquireSharedLock(*shared, lock)) {
+        SharedUTextLock lock;
+        if (!lock.TryAcquire(*shared)) {
             InvalidateBridge(ut);
             RecordBridgeFault("ubrk_setUText");
             return 0;
@@ -524,8 +564,8 @@ UBool U_CALLCONV BridgeAccess(UText* ut, int64_t nativeIndex, UBool forward) {
             RecordBridgeFault("ubrk_setUText");
             return false;
         }
-        std::unique_lock<std::mutex> lock;
-        if (!AcquireSharedLock(*shared, lock)) {
+        SharedUTextLock lock;
+        if (!lock.TryAcquire(*shared)) {
             InvalidateBridge(ut);
             RecordBridgeFault("ubrk_setUText");
             return false;
@@ -561,8 +601,8 @@ int32_t U_CALLCONV BridgeMapNativeIndexToUTF16(const UText* ut, int64_t nativeIn
             RecordBridgeFault("ubrk_setUText");
             return 0;
         }
-        std::unique_lock<std::mutex> lock;
-        if (!AcquireSharedLock(*shared, lock)) {
+        SharedUTextLock lock;
+        if (!lock.TryAcquire(*shared)) {
             RecordBridgeFault("ubrk_setUText");
             return 0;
         }
@@ -679,8 +719,8 @@ int64_t U_CALLCONV BridgeMapOffsetToNative(const UText* ut) {
             RecordBridgeFault("ubrk_setUText");
             return 0;
         }
-        std::unique_lock<std::mutex> lock;
-        if (!AcquireSharedLock(*shared, lock)) {
+        SharedUTextLock lock;
+        if (!lock.TryAcquire(*shared)) {
             RecordBridgeFault("ubrk_setUText");
             return 0;
         }

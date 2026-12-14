@@ -490,6 +490,12 @@ void LockBreakIteratorMutex(BreakIteratorSlot& slot, const char* caller) {
     slot.mutex.lock();
 }
 
+void RejectContendedInGuestCallback(BreakIteratorSlot& slot, const char* caller) {
+    if (!Icu::BreakIteratorBackend::IsInGuestCallback()) return;
+    std::unique_lock<std::mutex> probe(slot.mutex, std::try_to_lock);
+    if (!probe.owns_lock()) GuestFault_nid_no_patch(caller);
+}
+
 class ActiveBreakIteratorGuard {
 public:
     ActiveBreakIteratorGuard(const BreakIteratorSlot* slot, const char* caller) {
@@ -831,6 +837,7 @@ UBreakIterator* APS5_VABI ubrk_safeClone_nid_postfix(const UBreakIterator* bi, v
     }
     auto slot = RequireSlot(bi, __func__);
     if (IsActiveBreakIterator(slot.get())) GuestFault_nid_no_patch(__func__);
+    RejectContendedInGuestCallback(*slot, __func__);
     std::int32_t hostBufferSize = 0;
     std::int32_t* bufferSizePtr = nullptr;
     if (pBufferSize != nullptr) {
@@ -884,6 +891,7 @@ void APS5_VABI ubrk_setText(UBreakIterator* bi, const char16_t* text, std::int32
     if (incoming > 0) return;
     auto slot = RequireSlot(bi, __func__);
     if (IsActiveBreakIterator(slot.get())) GuestFault_nid_no_patch(__func__);
+    RejectContendedInGuestCallback(*slot, __func__);
     std::shared_ptr<std::u16string> textStorage;
     const char16_t* textPtr = nullptr;
     std::int32_t hostTextLength = textLength;
@@ -913,8 +921,9 @@ void APS5_VABI ubrk_setUText(UBreakIterator* bi, UText* text, std::int32_t* stat
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return;
     auto slot = RequireSlot(bi, __func__);
-    if (!text) GuestFault_nid_no_patch(__func__);
     ActiveBreakIteratorGuard activeGuard(slot.get(), __func__);
+    RejectContendedInGuestCallback(*slot, __func__);
+    if (!text) GuestFault_nid_no_patch(__func__);
     auto local = incoming;
     auto prepared = Icu::BreakIteratorBackend::PrepareUText(text, &local, __func__);
     if (prepared) {
@@ -934,6 +943,7 @@ void APS5_VABI ubrk_refreshUText_nid_postfix(UBreakIterator* bi, UText* text, st
     if (incoming > 0) return;
     auto slot = RequireSlot(bi, __func__);
     ActiveBreakIteratorGuard activeGuard(slot.get(), __func__);
+    RejectContendedInGuestCallback(*slot, __func__);
     auto local = incoming;
     Icu::BreakIteratorBackend::PreparedUText prepared;
     if (text != nullptr) {

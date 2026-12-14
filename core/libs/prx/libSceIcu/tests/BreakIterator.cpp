@@ -639,9 +639,23 @@ void* APS5_VABI TestIcuReallocate(const void*, void* ptr, std::size_t size) {
     return std::realloc(ptr, size);
 }
 
+std::atomic<bool> g_freeHookActive{false};
+std::atomic<bool> g_freeHookFaulted{false};
+UBreakIterator* g_freeHookTargetBi = nullptr;
+
 void APS5_VABI TestIcuFree(const void*, void* ptr) {
     if (ptr && ptr == g_unrelatedAllocation) {
         g_unrelatedAllocationFreed = true;
+    }
+    if (ptr && g_freeHookActive.load(std::memory_order_acquire) && g_freeHookTargetBi) {
+        try {
+            (void)ubrk_last(g_freeHookTargetBi);
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()).find("called with an input the console module faults on")
+                != std::string_view::npos) {
+                g_freeHookFaulted.store(true, std::memory_order_release);
+            }
+        }
     }
     if (ptr) ++g_clonedUTextHeapFreeCount;
     std::free(ptr);
@@ -1410,6 +1424,135 @@ const GuestUTextFuncs g_reentrantCloneUTextFuncs = {
     nullptr,
 };
 
+std::atomic<bool> g_holdBiEntered{false};
+std::atomic<bool> g_holdBiRelease{false};
+
+std::int64_t APS5_VABI GuestHoldNativeLength(void* utPtr) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    g_holdBiEntered.store(true, std::memory_order_release);
+    while (!g_holdBiRelease.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    return ut->a;
+}
+
+const GuestUTextFuncs g_holdUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestHoldNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+UBreakIterator* g_contendedSetterTargetBi = nullptr;
+UText* g_contendedSetterProbeUText = nullptr;
+int g_contendedSetterMode = 0;
+
+std::int64_t APS5_VABI GuestContendedSetterNativeLength(void* utPtr) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    if (g_contendedSetterTargetBi && g_contendedSetterProbeUText) {
+        std::int32_t nestedStatus = 0;
+        if (g_contendedSetterMode == 1) {
+            ubrk_setUText(g_contendedSetterTargetBi, g_contendedSetterProbeUText, &nestedStatus);
+        } else if (g_contendedSetterMode == 2) {
+            ubrk_refreshUText_nid_postfix(g_contendedSetterTargetBi, g_contendedSetterProbeUText, &nestedStatus);
+        }
+    }
+    return ut->a;
+}
+
+const GuestUTextFuncs g_contendedSetterUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestContendedSetterNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+UBreakIterator* g_sharedReentryCloneBi = nullptr;
+bool g_sharedReentryArmed = false;
+
+std::int64_t APS5_VABI GuestSharedReentryNativeLength(void* utPtr) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    if (g_sharedReentryArmed && g_sharedReentryCloneBi) {
+        g_sharedReentryArmed = false;
+        (void)ubrk_last(g_sharedReentryCloneBi);
+    }
+    return ut->a;
+}
+
+const GuestUTextFuncs g_sharedNoCloneChildFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestSharedReentryNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    GuestReentrantClose,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+void* APS5_VABI GuestSharedParentClone(void* dest, const void* srcPtr, std::int8_t, std::int32_t* status) {
+    if (*status > 0) return dest;
+    const auto* src = static_cast<const GuestUTextLayout*>(srcPtr);
+    auto* copy = dest ? static_cast<GuestUTextLayout*>(dest)
+                      : static_cast<GuestUTextLayout*>(uprv_malloc_nid_postfix(sizeof(GuestUTextLayout)));
+    if (!copy) return nullptr;
+    *copy = *src;
+    copy->pFuncs = &g_sharedNoCloneChildFuncs;
+    if (!dest) copy->flags = 1 | 4;
+    return copy;
+}
+
+const GuestUTextFuncs g_sharedParentCloneFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    GuestSharedParentClone,
+    GuestNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    GuestReentrantClose,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
 const GuestUTextFuncs g_countingFailCloneUTextFuncs = {
     static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
     0,
@@ -1679,6 +1822,110 @@ void TestCodeRabbitRegressions() {
                 "both iterators remain usable after cross-iterator contention test");
         ubrk_close(biA);
         ubrk_close(biB);
+    }
+
+    {
+        status = 0;
+        u_setMemoryFunctions_nid_postfix(nullptr, TestIcuAllocate, TestIcuReallocate, TestIcuFree, &status);
+        Require(status == 0, "register memory functions for release callback guard test");
+
+        status = 0;
+        UBreakIterator* biFree = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+        Require(status == 0 && biFree != nullptr, "open biFree");
+        status = 0;
+        UBreakIterator* biHeld = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+        Require(status == 0 && biHeld != nullptr, "open biHeld");
+
+        const std::u16string freeText = u"abc def";
+        GuestUTextLayout cloneUt = MakeGuestUText(freeText);
+        cloneUt.pFuncs = &g_cloneableUTextFuncs;
+        status = 0;
+        ubrk_setUText(biFree, reinterpret_cast<UText*>(&cloneUt), &status);
+        Require(status == 0, "attach cloneable UText to biFree");
+
+        GuestUTextLayout holdUt = MakeGuestUText(freeText);
+        holdUt.pFuncs = &g_holdUTextFuncs;
+        status = 0;
+        ubrk_setUText(biHeld, reinterpret_cast<UText*>(&holdUt), &status);
+        Require(status == 0, "attach hold UText to biHeld");
+
+        g_holdBiEntered.store(false, std::memory_order_release);
+        g_holdBiRelease.store(false, std::memory_order_release);
+        std::thread holder([&] { (void)ubrk_last(biHeld); });
+        while (!g_holdBiEntered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        g_freeHookTargetBi = biHeld;
+        g_freeHookFaulted.store(false, std::memory_order_release);
+        g_freeHookActive.store(true, std::memory_order_release);
+        status = 0;
+        ubrk_setText(biFree, u"xy", 2, &status);
+        g_freeHookActive.store(false, std::memory_order_release);
+        g_freeHookTargetBi = nullptr;
+        Require(status == 0, "setText replacing adopted UText succeeds");
+        Require(g_freeHookFaulted.load(std::memory_order_acquire),
+                "contended cross-iterator call inside guest memory release callback faults instead of blocking");
+
+        GuestUTextLayout probeUt = MakeGuestUText(freeText);
+        probeUt.pFuncs = &g_countingFailCloneUTextFuncs;
+        GuestUTextLayout callerUt = MakeGuestUText(freeText);
+        callerUt.pFuncs = &g_contendedSetterUTextFuncs;
+        status = 0;
+        ubrk_setUText(biFree, reinterpret_cast<UText*>(&callerUt), &status);
+        Require(status == 0, "attach contended-setter UText to biFree");
+
+        g_contendedSetterTargetBi = biHeld;
+        g_contendedSetterProbeUText = reinterpret_cast<UText*>(&probeUt);
+        g_contendedSetterMode = 1;
+        g_reentrantPrepareCloneCalls = 0;
+        RequireFault([&] { ubrk_last(biFree); },
+                     "contended cross-iterator ubrk_setUText from callback faults");
+        Require(g_reentrantPrepareCloneCalls == 0,
+                "contended cross-iterator ubrk_setUText rejected before PrepareUText");
+
+        g_contendedSetterMode = 2;
+        g_reentrantPrepareCloneCalls = 0;
+        RequireFault([&] { ubrk_last(biFree); },
+                     "contended cross-iterator ubrk_refreshUText from callback faults");
+        Require(g_reentrantPrepareCloneCalls == 0,
+                "contended cross-iterator ubrk_refreshUText rejected before PrepareUText");
+
+        g_contendedSetterMode = 0;
+        g_contendedSetterTargetBi = nullptr;
+        g_contendedSetterProbeUText = nullptr;
+
+        g_holdBiRelease.store(true, std::memory_order_release);
+        holder.join();
+
+        ubrk_close(biFree);
+        ubrk_close(biHeld);
+    }
+
+    {
+        status = 0;
+        UBreakIterator* biParent = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+        Require(status == 0 && biParent != nullptr, "open biParent for shared UText reentry test");
+        const std::u16string sharedText = u"abc def";
+        GuestUTextLayout parentUt = MakeGuestUText(sharedText);
+        parentUt.pFuncs = &g_sharedParentCloneFuncs;
+        status = 0;
+        ubrk_setUText(biParent, reinterpret_cast<UText*>(&parentUt), &status);
+        Require(status == 0, "setUText biParent with shared child provider");
+        status = 0;
+        UBreakIterator* biClone = ubrk_safeClone_nid_postfix(biParent, nullptr, nullptr, &status);
+        Require(status == 0 && biClone != nullptr, "safeClone sharing SharedGuestUText");
+
+        g_sharedReentryCloneBi = biClone;
+        g_sharedReentryArmed = true;
+        RequireFault([&] { ubrk_last(biParent); },
+                     "reentry on same SharedGuestUText across cloned iterators faults cleanly");
+        g_sharedReentryArmed = false;
+        g_sharedReentryCloneBi = nullptr;
+
+        ubrk_close(biClone);
+        ubrk_close(biParent);
+        u_cleanup_nid_postfix();
     }
 
     {
