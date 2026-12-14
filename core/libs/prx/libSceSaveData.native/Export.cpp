@@ -993,6 +993,33 @@ static void write_restore_state(const std::string& oldEntry, const std::string& 
     flush_path(oldEntry, true);
 }
 
+static void cleanup_committed_restore_workspace(const std::string& oldEntry, const std::string& stagedEntry) {
+    std::error_code ignored;
+    const std::string oldBase = entry_save(oldEntry);
+    bool displacedRemaining = false;
+    for (const char* suffix : transaction_suffixes) {
+        const std::string target = oldBase + suffix;
+        ignored.clear();
+        if (std::filesystem::symlink_status(target, ignored).type() != std::filesystem::file_type::not_found) {
+            ignored.clear();
+            RemoveTree(target, ignored);
+            ignored.clear();
+            if (std::filesystem::symlink_status(target, ignored).type() != std::filesystem::file_type::not_found) {
+                displacedRemaining = true;
+            }
+        }
+    }
+    if (!displacedRemaining) {
+        ignored.clear();
+        RemoveTree(oldEntry, ignored);
+    }
+    ignored.clear();
+    if (std::filesystem::symlink_status(stagedEntry, ignored).type() != std::filesystem::file_type::not_found) {
+        ignored.clear();
+        RemoveTree(stagedEntry, ignored);
+    }
+}
+
 static void recover_restore_entry(const std::string& dirName) {
     if (!valid_dir_name(dirName)) {
         throw std::filesystem::filesystem_error("SaveData: invalid restore entry", dirName, std::make_error_code(std::errc::io_error));
@@ -1012,11 +1039,7 @@ static void recover_restore_entry(const std::string& dirName) {
             throw std::filesystem::filesystem_error("SaveData: invalid restore commit marker", committedPath, std::make_error_code(std::errc::io_error));
         }
         if (committedType == std::filesystem::file_type::regular) {
-            std::error_code ignored;
-            RemoveTree(oldEntry, ignored);
-            if (plain_type(stagedEntry) != std::filesystem::file_type::not_found) {
-                RemoveTree(stagedEntry, ignored);
-            }
+            cleanup_committed_restore_workspace(oldEntry, stagedEntry);
             return;
         }
         const std::string oldBase = entry_save(oldEntry);
@@ -1371,9 +1394,7 @@ static void restoreSave(const std::string& dirName) {
     rename_path(statePath, committedPath);
     file_step("restore.commit.flush", oldEntry);
     flush_path(oldEntry, true);
-    std::error_code ignored;
-    RemoveTree(oldEntry, ignored);
-    RemoveTree(stagedEntry, ignored);
+    cleanup_committed_restore_workspace(oldEntry, stagedEntry);
 }
 
 static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
@@ -3129,7 +3150,8 @@ static int mountPs4Variant(const SaveDataMountPs4* mount, SaveDataMountResult* m
         errno = savedErrno;
         return SAVE_DATA_ERROR_NOT_INITIALIZED;
     }
-    if (localMount.mount_mode == 0) {
+    constexpr uint32_t supportedAccessModes = SAVE_DATA_MOUNT_MODE_RDONLY | SAVE_DATA_MOUNT_MODE_RDWR | SAVE_DATA_MOUNT_MODE_CREATE | SAVE_DATA_MOUNT_MODE_CREATE2;
+    if ((localMount.mount_mode & supportedAccessModes) == 0) {
         errno = savedErrno;
         return SAVE_DATA_ERROR_PARAMETER;
     }

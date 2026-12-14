@@ -183,6 +183,12 @@ void TestMountInternalSysAndSearch() {
     Check(sceSaveDataMountInternal(&mount, &result) == SaveDataErrorNotFound, "MountInternal mismatched title_id");
     mount.title_id = &runningTitle;
 
+    const auto savedMode = mount.mount_mode;
+    mount.mount_mode = 0x100;
+    Check(sceSaveDataMountInternal(&mount, &result) == SaveDataErrorParameter, "MountInternal rejects unsupported non-zero mount_mode");
+    Check(sceSaveDataMountSys(&mount, &result) == SaveDataErrorParameter, "MountSys rejects unsupported non-zero mount_mode");
+    mount.mount_mode = savedMode;
+
     Check(sceSaveDataMountInternal(&mount, &result) == SaveDataOk, "MountInternal creates save");
     Check(result.mount_status == 1u, "MountInternal reports created status");
     Check(std::filesystem::is_directory(std::filesystem::path("_sd") / "slice1-save"), "MountInternal creates backing directory");
