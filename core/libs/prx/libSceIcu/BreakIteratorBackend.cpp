@@ -165,6 +165,7 @@ struct HostChunkBuffer {
     std::uint64_t chunkToken = 0;
     bool hasAccessOrigin = false;
     std::int64_t lastAccessIndex = 0;
+    std::int32_t lastAccessChunkOffset = 0;
     bool lastAccessForward = true;
     bool lastAccessOk = false;
 };
@@ -232,6 +233,7 @@ void InvalidateBridge(UText* ut) noexcept {
         buffer->chars.clear();
         buffer->chunkToken = 0;
         buffer->hasAccessOrigin = false;
+        buffer->lastAccessChunkOffset = 0;
     }
     ut->chunkContents = nullptr;
     ut->chunkLength = 0;
@@ -493,6 +495,7 @@ bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller,
     buffer->hasAccessOrigin = checkAccess;
     if (checkAccess) {
         buffer->lastAccessIndex = accessedIndex;
+        buffer->lastAccessChunkOffset = snapshot.chunkOffset;
         buffer->lastAccessForward = accessForward;
         buffer->lastAccessOk = accessOk;
     }
@@ -607,16 +610,88 @@ bool RestoreSharedChunk(const UText* ut, SharedGuestUText* shared, const char* c
     }
     const bool okMismatch = buffer->hasAccessOrigin ? ((ok != 0) != buffer->lastAccessOk)
                                                     : (ut->chunkLength > 0 && ok == 0);
-    if (okMismatch
-        || !IsChunkMetadataValid(restored, true, accessIndex, accessForward != 0, ok != 0)
-        || restored.chunkNativeStart != ut->chunkNativeStart
-        || !ChunkOverlapMatchesHost(restored, *buffer, 0, ut->chunkLength)) {
+    if (okMismatch || !IsChunkMetadataValid(restored, true, accessIndex, accessForward != 0, ok != 0)) {
         RecordBridgeFault(caller);
         return false;
     }
-    std::int32_t utf16Base = 0;
+    std::int64_t initialBase = 0;
+    if (ok != 0) {
+        const std::int32_t expectedOffset = buffer->hasAccessOrigin ? buffer->lastAccessChunkOffset : 0;
+        initialBase = static_cast<std::int64_t>(expectedOffset) - restored.chunkOffset;
+        if (initialBase < std::numeric_limits<std::int32_t>::min()
+            || initialBase > std::numeric_limits<std::int32_t>::max()) {
+            RecordBridgeFault(caller);
+            return false;
+        }
+        if ((restored.chunkNativeStart == ut->chunkNativeStart && initialBase != 0)
+            || (restored.chunkNativeStart > ut->chunkNativeStart && initialBase <= 0)
+            || (restored.chunkNativeStart < ut->chunkNativeStart && initialBase >= 0)) {
+            RecordBridgeFault(caller);
+            return false;
+        }
+    } else if (restored.chunkNativeStart != ut->chunkNativeStart) {
+        RecordBridgeFault(caller);
+        return false;
+    }
+    std::int32_t utf16Base = static_cast<std::int32_t>(initialBase);
+    if (!ChunkOverlapMatchesHost(restored, *buffer, utf16Base, ut->chunkLength)) {
+        RecordBridgeFault(caller);
+        return false;
+    }
+    bool steppedForward = false;
+    bool steppedBackward = false;
     while (!ChunkSatisfiesRequirement(restored.chunkNativeStart, restored.chunkNativeLimit, restored.chunkLength,
                                       utf16Base, req)) {
+        const bool needBackward = (req.checkOffset && req.offset < utf16Base)
+                                  || (req.checkNativeIndex && req.nativeIndex < restored.chunkNativeStart);
+        if (needBackward) {
+            if (steppedForward || utf16Base <= 0 || restored.chunkNativeStart <= ut->chunkNativeStart) {
+                RecordBridgeFault(caller);
+                return false;
+            }
+            steppedBackward = true;
+            const std::int64_t prevUtf16 = utf16Base;
+            const std::int64_t prevNative = restored.chunkNativeStart;
+            std::int8_t stepOk = 0;
+            {
+                const GuestCallbackScope callbackScope;
+                stepOk = shared->funcs.access(shared->guestText, prevNative, 0);
+            }
+            if (stepOk == 0 || !CopyIn(&restored, shared->guestText, sizeof(restored))
+                || !IsChunkMetadataValid(restored, true, prevNative, false, true)
+                || restored.chunkNativeLimit < prevNative) {
+                RecordBridgeFault(caller);
+                return false;
+            }
+            if ((restored.chunkNativeLimit == prevNative && restored.chunkOffset != restored.chunkLength)
+                || (restored.chunkNativeLimit > prevNative && restored.chunkOffset >= restored.chunkLength)) {
+                RecordBridgeFault(caller);
+                return false;
+            }
+            const std::int64_t nextBase = prevUtf16 - restored.chunkOffset;
+            if (nextBase < std::numeric_limits<std::int32_t>::min()
+                || nextBase > std::numeric_limits<std::int32_t>::max()) {
+                RecordBridgeFault(caller);
+                return false;
+            }
+            if ((restored.chunkNativeStart == ut->chunkNativeStart && nextBase != 0)
+                || (restored.chunkNativeStart > ut->chunkNativeStart && nextBase <= 0)
+                || (restored.chunkNativeStart < ut->chunkNativeStart && nextBase >= 0)) {
+                RecordBridgeFault(caller);
+                return false;
+            }
+            utf16Base = static_cast<std::int32_t>(nextBase);
+            if (!ChunkOverlapMatchesHost(restored, *buffer, utf16Base, ut->chunkLength)) {
+                RecordBridgeFault(caller);
+                return false;
+            }
+            continue;
+        }
+        if (steppedBackward) {
+            RecordBridgeFault(caller);
+            return false;
+        }
+        steppedForward = true;
         const std::int64_t nextUtf16 = static_cast<std::int64_t>(utf16Base) + restored.chunkLength;
         if (restored.chunkLength <= 0 || restored.chunkNativeLimit <= restored.chunkNativeStart
             || nextUtf16 <= 0 || nextUtf16 >= ut->chunkLength

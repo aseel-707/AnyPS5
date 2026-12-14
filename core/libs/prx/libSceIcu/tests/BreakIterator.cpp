@@ -1563,6 +1563,7 @@ constexpr char16_t g_sharedChunkTailShort[] = u"de";
 int g_sharedMapOffsetCalls = 0;
 int g_sharedMapNativeCalls = 0;
 int g_sharedUnexpectedMapperCalls = 0;
+int g_sharedEarlierInitialReturns = 0;
 int g_sharedChunkMode = 0;
 
 std::int64_t APS5_VABI GuestSharedChunkNativeLength(void*) {
@@ -1707,6 +1708,16 @@ std::int8_t APS5_VABI GuestSharedChunkAccess(void* utPtr, std::int64_t index, st
             loadCombined(g_sharedChunkCombined, 4 + static_cast<std::int32_t>((index - 8) / 3));
             return 1;
         }
+        if (g_sharedChunkMode == 10) {
+            ++g_sharedEarlierInitialReturns;
+            loadCombined(g_sharedChunkCombined, 4 + static_cast<std::int32_t>((index - 8) / 3));
+            return 1;
+        }
+        if (g_sharedChunkMode == 11) {
+            ++g_sharedEarlierInitialReturns;
+            loadCombined(g_sharedChunkCombined, 0);
+            return 1;
+        }
         loadChunk1(static_cast<std::int32_t>((index - 8) / 3));
         return 1;
     }
@@ -1725,6 +1736,16 @@ std::int8_t APS5_VABI GuestSharedChunkAccess(void* utPtr, std::int64_t index, st
             return 1;
         }
         loadChunk0(static_cast<std::int32_t>(index / 2));
+        return 1;
+    }
+    if (g_sharedChunkMode == 10) {
+        ++g_sharedEarlierInitialReturns;
+        loadCombined(g_sharedChunkCombined, 4 + static_cast<std::int32_t>((index - 8) / 3));
+        return 1;
+    }
+    if (g_sharedChunkMode == 11) {
+        ++g_sharedEarlierInitialReturns;
+        loadCombined(g_sharedChunkCombined, 1);
         return 1;
     }
     loadChunk1(static_cast<std::int32_t>((index - 8) / 3));
@@ -2470,6 +2491,73 @@ void TestCodeRabbitRegressions() {
             g_sharedChunkMode = 0;
             ubrk_close(biBeforeOriginClone);
             ubrk_close(biBeforeOriginParent);
+        }
+
+        {
+            GuestUTextLayout chunk1ParentUt = parentUt;
+            chunk1ParentUt.chunkContents = g_sharedChunk1;
+            chunk1ParentUt.chunkNativeStart = 8;
+            chunk1ParentUt.chunkNativeLimit = 20;
+            chunk1ParentUt.chunkLength = 4;
+            g_sharedChunkMode = 0;
+            status = 0;
+            UBreakIterator* biInitialEarlierParent = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+            Require(status == 0 && biInitialEarlierParent != nullptr,
+                    "open biInitialEarlierParent for initial earlier-starting replay test");
+            status = 0;
+            ubrk_setUText(biInitialEarlierParent, reinterpret_cast<UText*>(&chunk1ParentUt), &status);
+            Require(status == 0, "setUText biInitialEarlierParent");
+            status = 0;
+            UBreakIterator* biInitialEarlierClone =
+                ubrk_safeClone_nid_postfix(biInitialEarlierParent, nullptr, nullptr, &status);
+            Require(status == 0 && biInitialEarlierClone != nullptr, "safeClone biInitialEarlierClone");
+            Require(ubrk_next(biInitialEarlierClone) == 6,
+                    "biInitialEarlierClone moves shared guest UText back to chunk 0");
+            g_sharedChunkMode = 10;
+            g_sharedEarlierInitialReturns = 0;
+            const int nativeCallsBefore = g_sharedMapNativeCalls;
+            const int offsetCallsBefore = g_sharedMapOffsetCalls;
+            Require(ubrk_preceding(biInitialEarlierParent, 17) == 8,
+                    "initial replay returning earlier-starting chunk [0, 20] maps native index and offset cleanly");
+            Require(g_sharedEarlierInitialReturns > 0,
+                    "initial earlier-starting replay actually returned earlier-starting chunk [0, 20]");
+            Require(g_sharedMapNativeCalls > nativeCallsBefore && g_sharedMapOffsetCalls > offsetCallsBefore,
+                    "initial earlier-starting replay exercised both guest mapping callbacks");
+            g_sharedChunkMode = 0;
+            ubrk_close(biInitialEarlierClone);
+            ubrk_close(biInitialEarlierParent);
+        }
+
+        {
+            GuestUTextLayout chunk1ParentUt = parentUt;
+            chunk1ParentUt.chunkContents = g_sharedChunk1;
+            chunk1ParentUt.chunkNativeStart = 8;
+            chunk1ParentUt.chunkNativeLimit = 20;
+            chunk1ParentUt.chunkLength = 4;
+            g_sharedChunkMode = 0;
+            status = 0;
+            UBreakIterator* biBadInitialOffsetParent =
+                ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+            Require(status == 0 && biBadInitialOffsetParent != nullptr,
+                    "open biBadInitialOffsetParent for bad initial earlier-starting offset test");
+            status = 0;
+            ubrk_setUText(biBadInitialOffsetParent, reinterpret_cast<UText*>(&chunk1ParentUt), &status);
+            Require(status == 0, "setUText biBadInitialOffsetParent");
+            status = 0;
+            UBreakIterator* biBadInitialOffsetClone =
+                ubrk_safeClone_nid_postfix(biBadInitialOffsetParent, nullptr, nullptr, &status);
+            Require(status == 0 && biBadInitialOffsetClone != nullptr, "safeClone biBadInitialOffsetClone");
+            Require(ubrk_next(biBadInitialOffsetClone) == 6,
+                    "biBadInitialOffsetClone moves shared guest UText back to chunk 0");
+            g_sharedChunkMode = 11;
+            g_sharedEarlierInitialReturns = 0;
+            RequireFault([&] { (void)ubrk_preceding(biBadInitialOffsetParent, 17); },
+                         "initial earlier-starting replay with inconsistent chunkOffset faults cleanly");
+            Require(g_sharedEarlierInitialReturns > 0,
+                    "bad initial earlier-starting replay exercised mode 11 before faulting");
+            g_sharedChunkMode = 0;
+            ubrk_close(biBadInitialOffsetClone);
+            ubrk_close(biBadInitialOffsetParent);
         }
 
         {
