@@ -119,7 +119,12 @@ int main() {
     char h3[] = "APS5_EBOOT=/trusted/eboot";
     char h4[] = "LD_LIBRARY_PATH=/trusted/lib";
     char h5[] = "BENIGN_HOST=from_host";
-    char* const hostEnv[] = {h1, h2, h3, h4, h5, nullptr};
+    char h6[] = "APS5_PAD_RECORD=/tmp/parent-pad.txt";
+    char h7[] = "ANYPS5_LOG_FILE=/tmp/parent.log";
+    char h8[] = "ANYPS5_LOG_MAX_BYTES=65536";
+    char h9[] = "ANYPS5_LOG_KEEP=3";
+    char h10[] = "APS5_FRAME_CAPTURE=/tmp/frames";
+    char* const hostEnv[] = {h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, nullptr};
 
     char g1[] = "ANYPS5_MAIN_EXECUTABLE=/evil/eboot";
     char g2[] = "ANYPS5_SHADER_CACHE_DIR=/evil/cache";
@@ -133,11 +138,25 @@ int main() {
     char g10[] = "BENIGN_GUEST=ok";
     char* const guestEnv[] = {g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, nullptr};
 
+    Require(HostEnvironment::IsParentOnlyHostVariable("APS5_PAD_RECORD"), "APS5_PAD_RECORD parent-only");
+    Require(HostEnvironment::IsParentOnlyHostVariable("aps5_pad_record"), "aps5_pad_record case-insensitive");
+    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_FILE"), "ANYPS5_LOG_FILE parent-only");
+    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_MAX_BYTES"), "ANYPS5_LOG_MAX_BYTES parent-only");
+    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_KEEP"), "ANYPS5_LOG_KEEP parent-only");
+    Require(HostEnvironment::IsParentOnlyHostVariable("APS5_FRAME_CAPTURE"), "APS5_FRAME_CAPTURE parent-only");
+    Require(!HostEnvironment::IsParentOnlyHostVariable("APS5_EBOOT"), "APS5_EBOOT stays inheritable");
+    Require(!HostEnvironment::IsParentOnlyHostVariable("PATH"), "PATH stays inheritable");
+
     const auto merged = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, true);
     Require(Contains(merged, "PATH=/usr/bin"), "trusted PATH preserved");
     Require(Contains(merged, "ANYPS5_MAIN_EXECUTABLE=/trusted/eboot"), "trusted ANYPS5_MAIN_EXECUTABLE preserved");
     Require(Contains(merged, "APS5_EBOOT=/trusted/eboot"), "trusted APS5_EBOOT preserved");
     Require(Contains(merged, "LD_LIBRARY_PATH=/trusted/lib"), "trusted LD_LIBRARY_PATH preserved");
+    Require(!HasName(merged, "APS5_PAD_RECORD"), "parent APS5_PAD_RECORD stripped");
+    Require(!HasName(merged, "ANYPS5_LOG_FILE"), "parent ANYPS5_LOG_FILE stripped");
+    Require(!HasName(merged, "ANYPS5_LOG_MAX_BYTES"), "parent ANYPS5_LOG_MAX_BYTES stripped");
+    Require(!HasName(merged, "ANYPS5_LOG_KEEP"), "parent ANYPS5_LOG_KEEP stripped");
+    Require(!HasName(merged, "APS5_FRAME_CAPTURE"), "parent APS5_FRAME_CAPTURE stripped");
     Require(!HasName(merged, "ANYPS5_SHADER_CACHE_DIR"), "guest ANYPS5_SHADER_CACHE_DIR stripped");
     Require(!HasName(merged, "LD_PRELOAD"), "guest LD_PRELOAD stripped");
     Require(!HasName(merged, "NO_EQUALS"), "malformed entry stripped");
@@ -145,9 +164,19 @@ int main() {
     Require(Contains(merged, "BENIGN_HOST=from_guest"), "benign host variable overridden");
     Require(Contains(merged, "BENIGN_GUEST=ok"), "benign guest variable passed through");
 
+    const std::vector<std::string> copiedGuest = {
+        "APS5_PAD_RECORD=/evil/pad.txt",
+        "BENIGN_GUEST=from_vector",
+    };
+    const auto mergedVector = HostEnvironment::MergePosixEnvironment(hostEnv, copiedGuest, true);
+    Require(!HasName(mergedVector, "APS5_PAD_RECORD"), "vector merge strips parent and guest APS5_PAD_RECORD");
+    Require(Contains(mergedVector, "BENIGN_GUEST=from_vector"), "vector merge passes benign guest var");
+
     const auto hostOnly = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, false);
     Require(Contains(hostOnly, "BENIGN_HOST=from_host"), "mergeGuest=false preserves host");
     Require(!HasName(hostOnly, "BENIGN_GUEST"), "mergeGuest=false ignores guest");
+    Require(!HasName(hostOnly, "APS5_PAD_RECORD"), "mergeGuest=false strips parent APS5_PAD_RECORD");
+    Require(!HasName(hostOnly, "ANYPS5_LOG_FILE"), "mergeGuest=false strips parent ANYPS5_LOG_FILE");
 
     std::puts("host_environment tests passed");
     return 0;

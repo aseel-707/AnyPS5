@@ -135,6 +135,23 @@ inline bool IsBlockedGuestVariable(std::string_view name) {
     return std::binary_search(BlockedNames.begin(), BlockedNames.end(), std::string_view(lower));
 }
 
+inline bool IsParentOnlyHostVariable(std::string_view name) {
+    if (name.empty()) return false;
+    const std::string lower = LowercaseAscii(name);
+    constexpr std::array<std::string_view, 9> ParentOnlyNames = {
+        "anyps5_log_file",
+        "anyps5_log_keep",
+        "anyps5_log_max_bytes",
+        "aps5_capture_trace",
+        "aps5_capture_trace_path",
+        "aps5_dump_submits",
+        "aps5_frame_capture",
+        "aps5_pad_record",
+        "aps5_report",
+    };
+    return std::binary_search(ParentOnlyNames.begin(), ParentOnlyNames.end(), std::string_view(lower));
+}
+
 inline bool IsValidGuestEntry(std::string_view entry, std::string_view& name) {
     if (entry.empty()) return false;
     if (!IsValidUtf8(entry)) return false;
@@ -144,35 +161,55 @@ inline bool IsValidGuestEntry(std::string_view entry, std::string_view& name) {
     return true;
 }
 
+inline void AppendPosixHostEnvironment(char* const* hostEnvironment, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices) {
+    if (hostEnvironment == nullptr) return;
+    for (std::size_t index = 0; hostEnvironment[index] != nullptr; ++index) {
+        const std::string_view entry = hostEnvironment[index];
+        const std::size_t separator = entry.find('=');
+        const std::string_view keyView = separator == std::string_view::npos ? entry : entry.substr(0, separator);
+        if (IsParentOnlyHostVariable(keyView)) continue;
+        const std::string key(keyView);
+        if (const auto existing = indices.find(key); existing != indices.end()) {
+            merged[existing->second] = std::string(entry);
+        } else {
+            indices.emplace(key, merged.size());
+            merged.emplace_back(entry);
+        }
+    }
+}
+
+inline void AppendPosixGuestEntry(std::string_view entry, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices) {
+    std::string_view name;
+    if (!IsValidGuestEntry(entry, name)) return;
+    if (IsBlockedGuestVariable(name)) return;
+    const std::string key(name);
+    if (const auto existing = indices.find(key); existing != indices.end()) {
+        merged[existing->second] = std::string(entry);
+    } else {
+        indices.emplace(key, merged.size());
+        merged.emplace_back(entry);
+    }
+}
+
+inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironment, const std::vector<std::string>& guestEnvironment, bool mergeGuest) {
+    std::vector<std::string> merged;
+    std::unordered_map<std::string, std::size_t> indices;
+    AppendPosixHostEnvironment(hostEnvironment, merged, indices);
+    if (mergeGuest) {
+        for (const auto& entry : guestEnvironment) {
+            AppendPosixGuestEntry(entry, merged, indices);
+        }
+    }
+    return merged;
+}
+
 inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironment, char* const* guestEnvironment, bool mergeGuest) {
     std::vector<std::string> merged;
     std::unordered_map<std::string, std::size_t> indices;
-    if (hostEnvironment != nullptr) {
-        for (std::size_t index = 0; hostEnvironment[index] != nullptr; ++index) {
-            const std::string_view entry = hostEnvironment[index];
-            const std::size_t separator = entry.find('=');
-            const std::string key(separator == std::string_view::npos ? entry : entry.substr(0, separator));
-            if (const auto existing = indices.find(key); existing != indices.end()) {
-                merged[existing->second] = std::string(entry);
-            } else {
-                indices.emplace(key, merged.size());
-                merged.emplace_back(entry);
-            }
-        }
-    }
+    AppendPosixHostEnvironment(hostEnvironment, merged, indices);
     if (mergeGuest && guestEnvironment != nullptr) {
         for (std::size_t index = 0; guestEnvironment[index] != nullptr; ++index) {
-            const std::string_view entry = guestEnvironment[index];
-            std::string_view name;
-            if (!IsValidGuestEntry(entry, name)) continue;
-            if (IsBlockedGuestVariable(name)) continue;
-            const std::string key(name);
-            if (const auto existing = indices.find(key); existing != indices.end()) {
-                merged[existing->second] = std::string(entry);
-            } else {
-                indices.emplace(key, merged.size());
-                merged.emplace_back(entry);
-            }
+            AppendPosixGuestEntry(guestEnvironment[index], merged, indices);
         }
     }
     return merged;
@@ -185,6 +222,10 @@ inline char* const* TrustedPosixEnvironment() {
 #else
     return environ;
 #endif
+}
+
+inline std::vector<std::string> BuildPosixEnvironment(const std::vector<std::string>& guestEnvironment, bool mergeGuest) {
+    return MergePosixEnvironment(TrustedPosixEnvironment(), guestEnvironment, mergeGuest);
 }
 
 inline std::vector<std::string> BuildPosixEnvironment(char* const* guestEnvironment, bool mergeGuest) {
@@ -206,13 +247,21 @@ inline std::wstring LowercaseAsciiWide(std::wstring_view text) {
     return lower;
 }
 
-inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(char* const* guestEnvironment, bool mergeGuest, const char* function) {
+inline bool IsParentOnlyHostVariableWide(std::wstring_view name) {
+    std::string ascii;
+    ascii.reserve(name.size());
+    for (const wchar_t ch : name) {
+        if (ch < 0 || ch > 0x7f) return false;
+        ascii.push_back(static_cast<char>(ch));
+    }
+    return IsParentOnlyHostVariable(ascii);
+}
+
+inline void AppendWindowsHostEnvironment(std::vector<std::wstring>& entries, std::unordered_map<std::wstring, std::size_t>& indices, const char* function) {
     constexpr wchar_t ParentPrefix[] = L"ANYPS5_LOADEXEC_PARENT=";
     constexpr wchar_t SkipPrefix[] = L"ANYPS5_LOADEXEC_ARGV_SKIP=";
     const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> inherited(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
     if (!inherited) throw std::runtime_error(std::string(function) + ": cannot read the process environment");
-    std::vector<std::wstring> entries;
-    std::unordered_map<std::wstring, std::size_t> indices;
     for (const wchar_t* at = inherited.get(); *at != L'\0';) {
         const std::wstring entry(at);
         at += entry.size() + 1;
@@ -223,6 +272,7 @@ inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(char* const* gue
         const std::size_t separator = entry.find(L'=');
         if (separator != std::wstring::npos && separator > 0) {
             const std::wstring key = LowercaseAsciiWide(std::wstring_view(entry).substr(0, separator));
+            if (IsParentOnlyHostVariableWide(key)) continue;
             if (const auto existing = indices.find(key); existing != indices.end()) {
                 entries[existing->second] = entry;
             } else {
@@ -233,22 +283,43 @@ inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(char* const* gue
             entries.push_back(entry);
         }
     }
+}
+
+inline void AppendWindowsGuestEntry(std::string_view entry, std::vector<std::wstring>& entries, std::unordered_map<std::wstring, std::size_t>& indices, const char* function) {
+    std::string_view name;
+    if (!IsValidGuestEntry(entry, name)) return;
+    if (IsBlockedGuestVariable(name)) return;
+    std::wstring wide = HostExecutable::Wide(std::string(entry), function);
+    const std::size_t separator = wide.find(L'=');
+    if (separator == std::wstring::npos || separator == 0) return;
+    const std::wstring key = LowercaseAsciiWide(std::wstring_view(wide).substr(0, separator));
+    if (const auto existing = indices.find(key); existing != indices.end()) {
+        entries[existing->second] = std::move(wide);
+    } else {
+        indices.emplace(key, entries.size());
+        entries.push_back(std::move(wide));
+    }
+}
+
+inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(const std::vector<std::string>& guestEnvironment, bool mergeGuest, const char* function) {
+    std::vector<std::wstring> entries;
+    std::unordered_map<std::wstring, std::size_t> indices;
+    AppendWindowsHostEnvironment(entries, indices, function);
+    if (mergeGuest) {
+        for (const auto& entry : guestEnvironment) {
+            AppendWindowsGuestEntry(entry, entries, indices, function);
+        }
+    }
+    return entries;
+}
+
+inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(char* const* guestEnvironment, bool mergeGuest, const char* function) {
+    std::vector<std::wstring> entries;
+    std::unordered_map<std::wstring, std::size_t> indices;
+    AppendWindowsHostEnvironment(entries, indices, function);
     if (mergeGuest && guestEnvironment != nullptr) {
         for (std::size_t index = 0; guestEnvironment[index] != nullptr; ++index) {
-            const std::string_view entry = guestEnvironment[index];
-            std::string_view name;
-            if (!IsValidGuestEntry(entry, name)) continue;
-            if (IsBlockedGuestVariable(name)) continue;
-            std::wstring wide = HostExecutable::Wide(std::string(entry), function);
-            const std::size_t separator = wide.find(L'=');
-            if (separator == std::wstring::npos || separator == 0) continue;
-            const std::wstring key = LowercaseAsciiWide(std::wstring_view(wide).substr(0, separator));
-            if (const auto existing = indices.find(key); existing != indices.end()) {
-                entries[existing->second] = std::move(wide);
-            } else {
-                indices.emplace(key, entries.size());
-                entries.push_back(std::move(wide));
-            }
+            AppendWindowsGuestEntry(guestEnvironment[index], entries, indices, function);
         }
     }
     return entries;

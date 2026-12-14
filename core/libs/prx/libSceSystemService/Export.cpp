@@ -129,13 +129,17 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const std::filesystem::path ownPath(own);
     std::wstring recorded(32768, L'\0');
     const DWORD recordedLength = GetEnvironmentVariableW(MainExecutableVariableWide, recorded.data(), static_cast<DWORD>(recorded.size()));
-    const std::filesystem::path main = recordedLength > 0 && recordedLength < recorded.size()
-        ? ValidatedMainExecutable(ownPath, std::filesystem::path(recorded.substr(0, recordedLength)))
+    const bool hasRecorded = recordedLength > 0 && recordedLength < recorded.size();
+    const std::filesystem::path configured = hasRecorded
+        ? std::filesystem::path(recorded.substr(0, recordedLength))
+        : ownPath;
+    const std::filesystem::path main = hasRecorded
+        ? ValidatedMainExecutable(ownPath, configured)
         : ownPath;
     if (std::strcmp(path, MainExecutable) == 0) {
         launch.executable = main.wstring();
     } else {
-        const auto target = ownPath.parent_path() / (HostExecutable::Wide(HostExecutable::ConvertedName(path, UnconvertedExecutable), "sceSystemServiceLoadExec") + main.extension().wstring());
+        const auto target = ownPath.parent_path() / (HostExecutable::Wide(HostExecutable::ConvertedName(path, UnconvertedExecutable), "sceSystemServiceLoadExec") + configured.extension().wstring());
         HostExecutable::RequireBeside(ownPath.parent_path(), target, path, UnconvertedExecutable);
         if (!std::filesystem::is_regular_file(target)) {
             UnconvertedExecutable(std::string(path) + " without its converted executable; relink with --executable " + (path + std::size(ApplicationRoot) - 1));
@@ -173,14 +177,14 @@ struct HostLaunch {
 HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const auto own = HostExecutable::Own("sceSystemServiceLoadExec");
     const char* recorded = std::getenv(MainExecutableVariable);
-    const std::filesystem::path main = recorded != nullptr && *recorded != '\0'
-        ? ValidatedMainExecutable(own, std::filesystem::path(recorded))
-        : own;
+    const bool hasRecorded = recorded != nullptr && *recorded != '\0';
+    const std::filesystem::path configured = hasRecorded ? std::filesystem::path(recorded) : own;
+    const std::filesystem::path main = hasRecorded ? ValidatedMainExecutable(own, configured) : own;
     HostLaunch launch;
     if (std::strcmp(path, MainExecutable) == 0) {
         launch.executable = main.string();
     } else {
-        const auto target = own.parent_path() / (HostExecutable::ConvertedName(path, UnconvertedExecutable) + main.extension().string());
+        const auto target = own.parent_path() / (HostExecutable::ConvertedName(path, UnconvertedExecutable) + configured.extension().string());
         HostExecutable::RequireBeside(own.parent_path(), target, path, UnconvertedExecutable);
         if (!std::filesystem::is_regular_file(target)) {
             UnconvertedExecutable(std::string(path) + " without its converted executable; relink with --executable " + (path + std::size(ApplicationRoot) - 1));

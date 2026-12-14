@@ -21,6 +21,7 @@
 namespace {
 
 constexpr const char* ChildFlag = "--verify-sanitized-env";
+constexpr const char* ChildBinaryName = "env-sanitize-child.bin";
 
 struct BlockedProbe {
     const char* name;
@@ -71,6 +72,14 @@ int VerifyChild() {
         std::fprintf(stderr, "trusted host PATH was not preserved\n");
         return 14;
     }
+    if (std::getenv("APS5_PAD_RECORD") != nullptr) {
+        std::fprintf(stderr, "parent-only APS5_PAD_RECORD leaked into child\n");
+        return 15;
+    }
+    if (std::getenv("ANYPS5_LOG_FILE") != nullptr) {
+        std::fprintf(stderr, "parent-only ANYPS5_LOG_FILE leaked into child\n");
+        return 16;
+    }
     return 0;
 }
 
@@ -99,7 +108,7 @@ void PrepareFixtures(const std::filesystem::path& own) {
     std::filesystem::create_directories(app0, error);
     Require(!error, "create app0 directory");
     constexpr char elfHeader[] = {'\x7f', 'E', 'L', 'F', 2, 1, 1, 0};
-    for (const char* name : {"eboot.bin", "child.bin"}) {
+    for (const char* name : {"eboot.bin", ChildBinaryName}) {
         const auto filePath = app0 / name;
         std::ofstream file(filePath, std::ios::binary);
         file.write(elfHeader, sizeof(elfHeader));
@@ -112,14 +121,14 @@ void PrepareFixtures(const std::filesystem::path& own) {
         Require(!error, "chmod guest fixture binary");
 #endif
     }
-    const auto convertedChild = own.parent_path() / std::filesystem::path(reinterpret_cast<const char8_t*>(("child.bin" + own.extension().string()).c_str()));
+    const auto convertedChild = own.parent_path() / std::filesystem::path(reinterpret_cast<const char8_t*>((std::string(ChildBinaryName) + own.extension().string()).c_str()));
     std::filesystem::copy_file(own, convertedChild, std::filesystem::copy_options::overwrite_existing, error);
     Require(!error, "copy converted child binary");
 }
 
 void CleanupFixtures(const std::filesystem::path& own) {
     std::error_code error;
-    const auto convertedChild = own.parent_path() / std::filesystem::path(reinterpret_cast<const char8_t*>(("child.bin" + own.extension().string()).c_str()));
+    const auto convertedChild = own.parent_path() / std::filesystem::path(reinterpret_cast<const char8_t*>((std::string(ChildBinaryName) + own.extension().string()).c_str()));
     std::filesystem::remove(convertedChild, error);
     std::filesystem::remove_all(std::filesystem::current_path() / "app0", error);
 }
@@ -154,14 +163,30 @@ int main(int argc, char** argv) {
     PrepareFixtures(own);
     auto guestEnv = BuildMaliciousGuestEnv();
 
+#ifdef _WIN32
+    Require(_putenv_s("APS5_PAD_RECORD", "/nonexistent/parent-pad-record.txt") == 0, "set parent APS5_PAD_RECORD");
+    Require(_putenv_s("ANYPS5_LOG_FILE", "/nonexistent/parent-log.txt") == 0, "set parent ANYPS5_LOG_FILE");
+#else
+    Require(::setenv("APS5_PAD_RECORD", "/nonexistent/parent-pad-record.txt", 1) == 0, "set parent APS5_PAD_RECORD");
+    Require(::setenv("ANYPS5_LOG_FILE", "/nonexistent/parent-log.txt", 1) == 0, "set parent ANYPS5_LOG_FILE");
+#endif
+
     char ebootProgram[] = "/app0/eboot.bin";
-    char childProgram[] = "/app0/child.bin";
-    char childName[] = "child.bin";
+    char childProgram[] = "/app0/env-sanitize-child.bin";
+    char childName[] = "env-sanitize-child.bin";
     char flagArg[] = "--verify-sanitized-env";
     char* ebootArgv[] = {ebootProgram, flagArg, nullptr};
     char* childArgv[] = {childProgram, flagArg, nullptr};
 
     std::int32_t spawnedPid = 0;
+    char* invalidEntryEnv[] = {reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x10)), nullptr};
+    Require(posix_spawn_nid_postfix(&spawnedPid, ebootProgram, nullptr, nullptr, ebootArgv, invalidEntryEnv) == 14,
+        "posix_spawn returns EFAULT on invalid envp entry pointer");
+    auto* invalidTableEnv = reinterpret_cast<char* const*>(static_cast<std::uintptr_t>(0x10));
+    Require(posix_spawn_nid_postfix(&spawnedPid, ebootProgram, nullptr, nullptr, ebootArgv, invalidTableEnv) == 14,
+        "posix_spawn returns EFAULT on invalid envp array pointer");
+
+    spawnedPid = 0;
     Require(posix_spawn_nid_postfix(&spawnedPid, ebootProgram, nullptr, nullptr, ebootArgv, guestEnv.pointers.data()) == 0,
         "posix_spawn on /app0/eboot.bin");
     int status = -1;
@@ -169,9 +194,11 @@ int main(int argc, char** argv) {
     Require((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0, "posix_spawn child verified sanitized env");
 
     Require(setenv_nid_postfix("PATH", "/app0", 1) == 0, "set guest PATH for posix_spawnp");
+    Require(posix_spawnp_nid_postfix(&spawnedPid, childName, nullptr, nullptr, childArgv, invalidEntryEnv) == 14,
+        "posix_spawnp returns EFAULT on invalid envp entry pointer");
     spawnedPid = 0;
     Require(posix_spawnp_nid_postfix(&spawnedPid, childName, nullptr, nullptr, childArgv, guestEnv.pointers.data()) == 0,
-        "posix_spawnp on child.bin");
+        "posix_spawnp on env-sanitize-child.bin");
     status = -1;
     Require(waitpid_nid_postfix(spawnedPid, &status, 0) == spawnedPid, "waitpid after posix_spawnp");
     Require((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0, "posix_spawnp child verified sanitized env");
