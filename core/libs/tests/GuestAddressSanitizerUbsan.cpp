@@ -152,6 +152,14 @@ struct TestBaseClassTypeInfo {
     std::intptr_t offsetFlags;
 };
 
+struct TestVmiClassTypeInfo1 {
+    std::uintptr_t vptr;
+    const char* name;
+    std::uint32_t flags;
+    std::uint32_t baseCount;
+    TestBaseClassTypeInfo bases[1];
+};
+
 struct TestVmiClassTypeInfo2 {
     std::uintptr_t vptr;
     const char* name;
@@ -161,6 +169,13 @@ struct TestVmiClassTypeInfo2 {
 };
 
 struct TestItaniumVtable {
+    std::ptrdiff_t offsetToTop;
+    std::uintptr_t typeInfo;
+    std::uintptr_t firstMethod;
+};
+
+struct TestVbaseItaniumVtable {
+    std::ptrdiff_t vbaseOffset;
     std::ptrdiff_t offsetToTop;
     std::uintptr_t typeInfo;
     std::uintptr_t firstMethod;
@@ -205,6 +220,25 @@ struct RealVirtDerived : virtual RealBase {
 struct RealUnrelated {
     virtual ~RealUnrelated() = default;
 };
+
+struct RealSharedVirtBase {
+    virtual ~RealSharedVirtBase() = default;
+    virtual int SharedValue() const { return 42; }
+};
+
+struct RealVirtFirst : virtual RealSharedVirtBase {
+    int first = 1;
+};
+
+struct RealVirtSecond : virtual RealSharedVirtBase {
+    RealVirtSecond(const void* baseTypeDesc, bool& sawPositiveOffset);
+    int second = 2;
+};
+
+struct RealVirtDiamond : RealVirtFirst, RealVirtSecond {
+    RealVirtDiamond(const void* baseTypeDesc, bool& sawPositiveOffset)
+        : RealVirtSecond(baseTypeDesc, sawPositiveOffset) {}
+};
 #endif
 
 void Require(bool condition, const char* message) {
@@ -225,6 +259,26 @@ void RequireGuestFaultKeepingErrno(TCall call, const char* message) {
     }
     Require(faulted && errno == 73 && NotImplementedCalls_nid_no_patch() == beforeNotImpl, message);
 }
+
+#if !defined(_WIN32)
+RealVirtSecond::RealVirtSecond(const void* baseTypeDesc, bool& sawPositiveOffset) {
+    auto* vbase = static_cast<RealSharedVirtBase*>(this);
+    const auto vbaseAddr = reinterpret_cast<std::uintptr_t>(vbase);
+    std::uintptr_t vptr = 0;
+    std::memcpy(&vptr, vbase, sizeof(vptr));
+    std::ptrdiff_t offsetToTop = 0;
+    std::memcpy(&offsetToTop, reinterpret_cast<const char*>(vptr) - 2 * sizeof(std::uintptr_t), sizeof(offsetToTop));
+    sawPositiveOffset = (offsetToTop > 0);
+    Require(vbase->SharedValue() == 42, "virtual base call during RealVirtSecond construction returns 42");
+    TestDynamicTypeCacheMissData expectVBase{{"vptr_real_ctor.cpp", 170, 1}, baseTypeDesc, &typeid(RealSharedVirtBase), 4};
+    __ubsan_handle_dynamic_type_cache_miss(&expectVBase, vbaseAddr, 0x8001u);
+    __ubsan_handle_dynamic_type_cache_miss_abort(&expectVBase, vbaseAddr, 0x8002u);
+    TestDynamicTypeCacheMissData expectSecond{{"vptr_real_ctor.cpp", 171, 1}, baseTypeDesc, &typeid(RealVirtSecond), 4};
+    RequireGuestFaultKeepingErrno([&] {
+        __ubsan_handle_dynamic_type_cache_miss_abort(&expectSecond, vbaseAddr, 0x8003u);
+    }, "real C++ construction vtable rejects expecting derived type at virtual base address");
+}
+#endif
 
 template<typename TCall>
 void RequireNotImplemented(TCall call, const char* message) {
@@ -690,11 +744,47 @@ void TestRecoverableHandlers() {
             __ubsan_handle_dynamic_type_cache_miss_abort(&expectPrimary, secondarySubobjAddr, 0x7006u);
         }, "dynamic_type_cache_miss_abort rejects primary base expectation at secondary offset");
 
+        const TestItaniumTypeInfo ctorVbaseRtti{0, "9CtorVbase"};
+        const std::ptrdiff_t vbaseSlotOffset = -static_cast<std::ptrdiff_t>(3 * sizeof(std::uintptr_t));
+        const TestVmiClassTypeInfo1 ctorSecondRtti{
+            vmiMetaVptr,
+            "10CtorSecond",
+            0,
+            1,
+            {
+                {reinterpret_cast<std::uintptr_t>(&ctorVbaseRtti), (static_cast<std::intptr_t>(vbaseSlotOffset) << 8) | 3},
+            },
+        };
+        const TestItaniumVtable ctorVbaseVtable{static_cast<std::ptrdiff_t>(sizeof(std::uintptr_t)),
+                                                reinterpret_cast<std::uintptr_t>(&ctorSecondRtti), 0};
+        const TestVbaseItaniumVtable ctorSecondVtable{-static_cast<std::ptrdiff_t>(sizeof(std::uintptr_t)),
+                                                      0,
+                                                      reinterpret_cast<std::uintptr_t>(&ctorSecondRtti), 0};
+        TestMultiPolymorphicObject ctorObj{
+            reinterpret_cast<std::uintptr_t>(&ctorVbaseVtable.firstMethod),
+            reinterpret_cast<std::uintptr_t>(&ctorSecondVtable.firstMethod),
+        };
+        const auto ctorVbaseAddr = reinterpret_cast<std::uintptr_t>(&ctorObj.primaryVptr);
+        TestDynamicTypeCacheMissData expectCtorVbase{{"vptr_ctor.cpp", 158, 1}, &baseType, &ctorVbaseRtti, 4};
+        TestDynamicTypeCacheMissData expectCtorSecond{{"vptr_ctor.cpp", 159, 1}, &baseType, &ctorSecondRtti, 4};
+
+        __ubsan_handle_dynamic_type_cache_miss(&expectCtorVbase, ctorVbaseAddr, 0x7007u);
+        __ubsan_handle_dynamic_type_cache_miss_abort(&expectCtorVbase, ctorVbaseAddr, 0x7008u);
+        VerifyCurrentReport("dynamic-type-mismatch", "which does not point to an object of type 'Base'", "vptr_mi.cpp", 155, 1,
+                            secondarySubobjAddr, "construction vtable positive offsetToTop produces no report");
+
+        RequireGuestFaultKeepingErrno([&] {
+            __ubsan_handle_dynamic_type_cache_miss_abort(&expectCtorSecond, ctorVbaseAddr, 0x7009u);
+        }, "construction vtable positive offsetToTop rejects derived expectation at virtual base address");
+
 #if !defined(_WIN32)
         RealDerived realDerived;
         RealMultiDerived realMultiDerived;
         RealVirtDerived realVirtDerived;
         RealUnrelated realUnrelated;
+        bool sawPositiveOffset = false;
+        RealVirtDiamond realVirtDiamond(&baseType, sawPositiveOffset);
+        Require(sawPositiveOffset, "real C++ construction vtable exercised positive offsetToTop");
         TestDynamicTypeCacheMissData realData{{"vptr_real.cpp", 160, 1}, &baseType, &typeid(RealBase), 4};
         TestDynamicTypeCacheMissData realSecondData{{"vptr_real.cpp", 161, 1}, &baseType, &typeid(RealSecondBase), 4};
         TestDynamicTypeCacheMissData realMultiData{{"vptr_real.cpp", 162, 1}, &baseType, &typeid(RealMultiDerived), 4};

@@ -950,7 +950,6 @@ inline void HandleDynamicTypeCacheMiss(void* data, std::uintptr_t pointer, std::
         GuestVtablePrefix prefix{};
         std::uintptr_t completeObjAddr = 0;
         if (TryReadVtablePrefix(vptr, prefix) &&
-            prefix.offsetToTop <= 0 &&
             TryApplySignedOffset(pointer, prefix.offsetToTop, completeObjAddr)) {
             unsigned budget = 256;
             if (DynamicTypeMatchesAtAddress(completeObjAddr, prefix.typeInfo, pointer,
