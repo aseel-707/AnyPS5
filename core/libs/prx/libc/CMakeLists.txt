@@ -1,4 +1,10 @@
 if(BUILD_TESTING)
+    add_test_executable(host_environment_tests ${LIBS_INCLUDE_DIR}/tests/HostEnvironment.cpp)
+    target_include_directories(host_environment_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(host_environment_tests)
+    add_test(NAME host_environment COMMAND host_environment_tests)
+    set_tests_properties(host_environment PROPERTIES TIMEOUT 10)
+
     add_test_executable(guest_owned_memory_tests ${LIBS_INCLUDE_DIR}/tests/GuestOwnedMemory.cpp)
     target_include_directories(guest_owned_memory_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_owned_memory_tests PRIVATE libc)
