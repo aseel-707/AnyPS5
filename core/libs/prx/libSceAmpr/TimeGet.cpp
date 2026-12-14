@@ -1,6 +1,7 @@
 #include "prx/libSceAmpr/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include <algorithm>
@@ -56,6 +57,16 @@ static_assert(sizeof(GuestTimeGetCharFacet) == 0x30);
 struct ErrnoGuard {
     int saved{errno};
     ~ErrnoGuard() { errno = saved; }
+};
+
+struct GuestWriteScope {
+    ErrnoGuard savedErrno;
+    GuestArena::HostWrite write;
+    bool ok = false;
+
+    GuestWriteScope(void* address, std::size_t size) : write(address, size) {
+        ok = address != nullptr && write.Open() && GuestWritable_nid_no_patch(address, size);
+    }
 };
 
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller, const char* what) {
@@ -231,11 +242,9 @@ void Inc(GuestLocale::InputIterator& it) {
     if (getNext != nullptr && getEnd != nullptr && TryLoad(getNext, nextPtr) && TryLoad(getEnd, endPtr) &&
         nextPtr != nullptr && endPtr != nullptr && endPtr > nextPtr) {
         char* updated = nextPtr + 1;
-        const ErrnoGuard guard;
-        if (GuestCopyOut_nid_no_patch(getNext, &updated, sizeof(updated))) {
-            it.words[1] = 0;
-            return;
-        }
+        Store(getNext, updated, "Inc", "streambuf cursor");
+        it.words[1] = 0;
+        return;
     }
     if (CallStreambufVirtual(buffer, StreambufUflowSlot) == -1) {
         SetIteratorEof(it);
@@ -440,9 +449,10 @@ void SkipDateSeparator(GuestLocale::InputIterator& first, GuestLocale::InputIter
 
 void ParseDateMonth(GuestLocale::InputIterator& first, GuestLocale::InputIterator& last, std::int32_t* state, GuestTm* time, const GuestLocale::Facet* ctype, const char* caller) {
     int dummyDigits = 0;
-    int month = Load<int>(&time->tm_mon, caller, "time");
-    OrState(state, GetInt(first, last, 1, 12, month, dummyDigits, ctype), caller);
-    Store(&time->tm_mon, month - 1, caller, "time");
+    int month = 0;
+    const std::int32_t result = GetInt(first, last, 1, 12, month, dummyDigits, ctype);
+    OrState(state, result, caller);
+    if ((result & IosFailBit) == 0) Store(&time->tm_mon, month - 1, caller, "time");
 }
 
 GuestLocale::InputIterator DoGetFmt(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time, const char* fmtfirst, const char* caller) {
@@ -497,12 +507,20 @@ void APS5_VABI TimeGetDelete_nid_no_patch(GuestLocale::Facet* self) {
 
 void APS5_VABI TimeGetRetain_nid_no_patch(GuestLocale::Facet* self) {
     if (self == nullptr) GuestFault_nid_no_patch(__func__);
-    std::atomic_ref<std::uint32_t>(self->references).fetch_add(1);
+    auto* refAddress = &self->references;
+    if (reinterpret_cast<std::uintptr_t>(refAddress) % alignof(std::uint32_t) != 0) GuestFault_nid_no_patch(__func__);
+    const GuestWriteScope write(refAddress, sizeof(std::uint32_t));
+    if (!write.ok) GuestFault_nid_no_patch(__func__);
+    std::atomic_ref<std::uint32_t>(*refAddress).fetch_add(1);
 }
 
 GuestLocale::Facet* APS5_VABI TimeGetRelease_nid_no_patch(GuestLocale::Facet* self) {
     if (self == nullptr) GuestFault_nid_no_patch(__func__);
-    return std::atomic_ref<std::uint32_t>(self->references).fetch_sub(1) == 1 ? self : nullptr;
+    auto* refAddress = &self->references;
+    if (reinterpret_cast<std::uintptr_t>(refAddress) % alignof(std::uint32_t) != 0) GuestFault_nid_no_patch(__func__);
+    const GuestWriteScope write(refAddress, sizeof(std::uint32_t));
+    if (!write.ok) GuestFault_nid_no_patch(__func__);
+    return std::atomic_ref<std::uint32_t>(*refAddress).fetch_sub(1) == 1 ? self : nullptr;
 }
 
 std::int32_t APS5_VABI TimeGetDateOrder_nid_no_patch(const GuestLocale::Facet* self) {
@@ -682,7 +700,9 @@ GuestLocale::InputIterator APS5_VABI TimeGetDoGet_nid_no_patch(const GuestLocale
         }
         break;
     case 'j':
-        OrState(state, GetTimeField(first, last, 1, 366, &time->tm_yday, dummyDigits, ctype, __func__), __func__);
+        if ((OrState(state, GetInt(first, last, 1, 366, ans, dummyDigits, ctype), __func__) & IosFailBit) == 0) {
+            Store(&time->tm_yday, ans - 1, __func__, "time");
+        }
         break;
     case 'm':
         if ((OrState(state, GetInt(first, last, 1, 12, ans, dummyDigits, ctype), __func__) & IosFailBit) == 0) {

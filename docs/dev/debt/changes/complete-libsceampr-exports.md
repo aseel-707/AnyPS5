@@ -2,7 +2,7 @@
 
 ## change [sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold]
 
-- [sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - validates `threshold` in `[0, 100]` (`SCE_KERNEL_ERROR_EINVAL` outside that range) and configures the kernel-side AMM page-table pool occupancy notification threshold in `libkernel/Apr`. Occupancy is approximated as the count of distinct 2 MiB virtual regions covered by active AMM mappings and PRT reservations (capped at 512 entries), with edge-triggered notification state updated on AMM map, unmap, remap, and PRT mutations; console threshold bounds, error codes, and kernel notification delivery are unverified.
+- [sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - validates `threshold` in `[0, 100]` (`SCE_KERNEL_ERROR_EINVAL` outside that range) while preserving `errno`, and throws `NotImplemented_nid_no_patch` for in-range thresholds because kernel notification delivery is not implemented. Console threshold bounds, error codes, and notification delivery are unverified.
 
 ## change [sceAmprAmmGetUsageStatsData]
 

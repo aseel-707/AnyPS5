@@ -1082,7 +1082,8 @@ int APS5_VABI sceAmprAmmGetVirtualAddressRanges(std::uint64_t* start, std::uint6
 
 int APS5_VABI sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(int threshold) {
     const ErrnoGuard guard;
-    return AmmSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(threshold);
+    if (threshold < 0 || threshold > 100) return SCE_KERNEL_ERROR_EINVAL;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceAmprAmmSubmitCommandBuffer(void* base, std::uint32_t offset, std::uint32_t priority) {

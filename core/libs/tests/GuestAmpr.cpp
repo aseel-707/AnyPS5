@@ -2316,7 +2316,13 @@ static void TestGuestPointerAndErrnoPreservation() {
     Require(sceAmprCommandBufferGetBufferBaseAddress(&buffer) == nullptr);
     Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
     Require(errno == EILSEQ);
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0) == 0);
+    bool thresholdNotImplemented = false;
+    try {
+        sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0);
+    } catch (const std::exception& error) {
+        thresholdNotImplemented = std::string(error.what()).find("not implemented") != std::string::npos;
+    }
+    Require(thresholdNotImplemented);
     Require(errno == EILSEQ);
     Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(101) == invalidArgument);
     Require(errno == EILSEQ);
@@ -2607,6 +2613,18 @@ void TestAmmOnQueueWorker() {
 }
 
 void TestAmmOccupancyNotificationThreshold() {
+    const auto expectNotImplemented = [](int threshold) {
+        errno = EILSEQ;
+        bool threw = false;
+        try {
+            sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(threshold);
+        } catch (const std::exception& error) {
+            threw = std::string(error.what()).find("not implemented") != std::string::npos;
+        }
+        Require(threw);
+        Require(errno == EILSEQ);
+    };
+
     errno = EILSEQ;
     Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(-1) == invalidArgument);
     Require(errno == EILSEQ);
@@ -2616,20 +2634,10 @@ void TestAmmOccupancyNotificationThreshold() {
     Require(errno == EILSEQ);
     Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(std::numeric_limits<int>::max()) == invalidArgument);
     Require(errno == EILSEQ);
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0) == 0);
-    Require(errno == EILSEQ);
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(50) == 0);
-    Require(errno == EILSEQ);
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(100) == 0);
-    Require(errno == EILSEQ);
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(1) == 0);
-    Require(errno == EILSEQ);
-
-    int configuredThreshold = -1;
-    bool thresholdReached = true;
-    std::uint64_t notificationCount = 99;
-    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
-    Require(configuredThreshold == 1 && !thresholdReached && notificationCount == 0);
+    expectNotImplemented(0);
+    expectNotImplemented(1);
+    expectNotImplemented(50);
+    expectNotImplemented(100);
 
     std::uint64_t start = 0;
     std::uint64_t end = 0;
@@ -2665,8 +2673,6 @@ void TestAmmOccupancyNotificationThreshold() {
     Require(stats.numPageTablePoolEntries == 512u);
     Require(stats.allocatedPageTablePoolEntries == 5u);
     Require(stats.highWatermarkAllocatedEntries == 5u);
-    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
-    Require(configuredThreshold == 1 && !thresholdReached && notificationCount == 0);
 
     Recorder mapSixth;
     Require(sceAmprAmmCommandBufferConstructor(&mapSixth.buffer) == 0);
@@ -2676,8 +2682,6 @@ void TestAmmOccupancyNotificationThreshold() {
     Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
     Require(stats.allocatedPageTablePoolEntries == 6u);
     Require(stats.highWatermarkAllocatedEntries == 6u);
-    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
-    Require(configuredThreshold == 1 && thresholdReached && notificationCount == 1);
 
     Recorder unmapSixth;
     Require(sceAmprAmmCommandBufferConstructor(&unmapSixth.buffer) == 0);
@@ -2687,28 +2691,6 @@ void TestAmmOccupancyNotificationThreshold() {
     Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
     Require(stats.allocatedPageTablePoolEntries == 5u);
     Require(stats.highWatermarkAllocatedEntries == 6u);
-    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
-    Require(configuredThreshold == 1 && !thresholdReached && notificationCount == 1);
-
-    Recorder remapSixth;
-    Require(sceAmprAmmCommandBufferConstructor(&remapSixth.buffer) == 0);
-    Require(sceAmprAmmCommandBufferMapDirect(&remapSixth.buffer, baseAddress + 5 * regionStride, direct + static_cast<std::int64_t>(5 * block), block, 0, cpuReadWrite) == 0);
-    submitAndWait(remapSixth);
-
-    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
-    Require(configuredThreshold == 1 && thresholdReached && notificationCount == 2);
-
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(1) == 0);
-    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
-    Require(configuredThreshold == 1 && thresholdReached && notificationCount == 2);
-
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0) == 0);
-    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
-    Require(configuredThreshold == 0 && !thresholdReached && notificationCount == 2);
-
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(1) == 0);
-    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
-    Require(configuredThreshold == 1 && thresholdReached && notificationCount == 3);
 
     Recorder unmapAll;
     Require(sceAmprAmmCommandBufferConstructor(&unmapAll.buffer) == 0);
@@ -2717,12 +2699,71 @@ void TestAmmOccupancyNotificationThreshold() {
     }
     submitAndWait(unmapAll);
 
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0) == 0);
     Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
     Require(stats.allocatedPageTablePoolEntries == 0u);
     Require(stats.highWatermarkAllocatedEntries == 6u);
-    AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(&configuredThreshold, &thresholdReached, &notificationCount);
-    Require(configuredThreshold == 0 && !thresholdReached && notificationCount == 3);
+}
+
+void TestCompactWriteAddressValidation() {
+    const auto encodeCompactWrite = [](std::uint64_t address, std::uint32_t value) {
+        std::array<std::uint32_t, 3> words{};
+        words[0] = 0x205u | ((value & 0xfu) << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u);
+        words[1] = static_cast<std::uint32_t>(address & 0xffffffffu);
+        words[2] = 0u;
+        return words;
+    };
+
+    const auto badWords = encodeCompactWrite(0x1000ull, 5u);
+    Apr::CommandBufferObject badBuffer{
+        Apr::BufferType::Generic,
+        0,
+        static_cast<std::uint32_t>(sizeof(badWords)),
+        1,
+        static_cast<std::uint32_t>(sizeof(badWords)),
+        const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(badWords.data())),
+    };
+    bool rejectedAtAdmission = false;
+    try {
+        sceKernelAprSubmitCommandBuffer(&badBuffer, 0);
+    } catch (const std::runtime_error& error) {
+        rejectedAtAdmission = std::string(error.what()).find("is not writable guest memory") != std::string::npos;
+    }
+    Require(rejectedAtAdmission);
+
+    void* pageBase = nullptr;
+    Require(sceKernelMapFlexibleMemory(&pageBase, page, 3, 0) == 0 && pageBase != nullptr);
+    const auto targetAddress = reinterpret_cast<std::uint64_t>(pageBase);
+    Require((targetAddress >> 40u) == 0u);
+    auto* targetWord = static_cast<std::uint64_t*>(pageBase);
+    *targetWord = 0;
+
+    const auto goodWords = encodeCompactWrite(targetAddress, 9u);
+    Apr::CommandBufferObject goodBuffer{
+        Apr::BufferType::Generic,
+        0,
+        static_cast<std::uint32_t>(sizeof(goodWords)),
+        1,
+        static_cast<std::uint32_t>(sizeof(goodWords)),
+        const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(goodWords.data())),
+    };
+    Require(sceKernelAprSubmitCommandBuffer(&goodBuffer, 0) == 0);
+    Require(*targetWord == 9u);
+
+    alignas(8) std::atomic<std::uint64_t> gate{0};
+    Recorder deferred;
+    Require(sceAmprCommandBufferWaitOnAddress(&deferred.buffer, reinterpret_cast<std::uint64_t*>(&gate), 1u, 0u, 0u) == 0);
+    const auto deferredWrite = encodeCompactWrite(targetAddress, 7u);
+    std::memcpy(deferred.memory.data() + deferred.buffer.offset, deferredWrite.data(), sizeof(deferredWrite));
+    deferred.buffer.offset += static_cast<std::uint32_t>(sizeof(deferredWrite));
+    ++deferred.buffer.numCommands;
+
+    std::uint32_t id = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&deferred.buffer, 0, &id) == 0 && id != 0);
+    Require(sceKernelMprotect(pageBase, page, 1) == 0);
+    gate.store(1u, std::memory_order_release);
+    Require(sceKernelAprWaitCommandBuffer(id) == invalidPointer);
+    Require(*targetWord == 9u);
+    Require(sceKernelMunmap(targetAddress, page) == 0);
 }
 
 int main() try {
@@ -2739,6 +2780,7 @@ int main() try {
     TestOffsetPastBuffer();
     TestSubmission();
     TestWriteAddressCommand();
+    TestCompactWriteAddressValidation();
     TestKernelEventQueue();
     TestMeasuredWaitsAndBufferSize();
     TestUdivti3();

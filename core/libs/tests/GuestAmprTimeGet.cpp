@@ -11,7 +11,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -295,8 +301,49 @@ void TestGetParsing() {
         Require(tm.tm_year == 76);
         Require(tm.tm_hour == 23);
         Require(tm.tm_min == 59);
-        Require(tm.tm_yday == 199);
+        Require(tm.tm_yday == 198);
         Require(tm.tm_wday == 6);
+    }
+
+    {
+        TestStreambuf stream("001");
+        std::int32_t state = GoodBit;
+        GuestTm tm{};
+        tm.tm_yday = 42;
+        RunGet(facet, stream, ios, state, tm, "%j");
+        Require((state & FailBit) == 0);
+        Require(tm.tm_yday == 0);
+    }
+
+    {
+        TestStreambuf stream("366");
+        std::int32_t state = GoodBit;
+        GuestTm tm{};
+        tm.tm_yday = 42;
+        RunGet(facet, stream, ios, state, tm, "%j");
+        Require((state & FailBit) == 0);
+        Require(tm.tm_yday == 365);
+    }
+
+    {
+        TestStreambuf stream("367");
+        std::int32_t state = GoodBit;
+        GuestTm tm{};
+        tm.tm_yday = 42;
+        RunGet(facet, stream, ios, state, tm, "%j");
+        Require((state & FailBit) != 0);
+        Require(tm.tm_yday == 42);
+    }
+
+    {
+        TestStreambuf stream("13/01/2026");
+        std::int32_t state = GoodBit;
+        GuestTm tm{};
+        tm.tm_mon = 0;
+        const auto* vtable = reinterpret_cast<const GuestLocale::TimeGetVtable*>(facet->vtable);
+        vtable->getDate(facet, stream.Begin(), TestStreambuf::End(), &ios, &state, &tm);
+        Require((state & FailBit) != 0);
+        Require(tm.tm_mon == 0);
     }
 
     {
@@ -360,6 +407,77 @@ void TestGetParsing() {
         RunGet(facet, stream, ios, state, tm, "%T");
         Require((state & FailBit) != 0);
         Require(tm.tm_hour == 7);
+    }
+
+    {
+        TestStreambuf stream("99/04/26");
+        std::int32_t state = GoodBit;
+        GuestTm tm{};
+        tm.tm_mon = 3;
+        tm.tm_mday = 11;
+        RunGet(facet, stream, ios, state, tm, "%D");
+        Require((state & FailBit) != 0);
+        Require(tm.tm_mon == 3);
+    }
+
+    {
+        constexpr std::size_t pageBytes = 4096;
+#ifdef _WIN32
+        void* page = VirtualAlloc(nullptr, pageBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(page != nullptr);
+#else
+        void* page = mmap(nullptr, pageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED);
+#endif
+        std::string digits = "7";
+        auto* roCursor = static_cast<char**>(page);
+        *roCursor = digits.data();
+        auto* roFacet = reinterpret_cast<GuestLocale::Facet*>(static_cast<std::uint8_t*>(page) + 64);
+        std::memcpy(roFacet, facet, 0x30);
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(page, pageBytes, PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(page, pageBytes, PROT_READ) == 0);
+#endif
+        GuestLocale::Streambuf roBuf{};
+        char* endPtr = digits.data() + digits.size();
+        roBuf.reserved[6] = roCursor;
+        roBuf.reservedCounts[2] = &endPtr;
+        GuestLocale::InputIterator begin{};
+        begin.words[0] = reinterpret_cast<std::uint64_t>(&roBuf);
+        std::int32_t state = GoodBit;
+        GuestTm tm{};
+        const char* format = "%H";
+        bool cursorWriteThrew = false;
+        try {
+            _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKcSE__nid_postfix(
+                facet, begin, TestStreambuf::End(), &ios, &state, &tm, format, format + 2);
+        } catch (const std::invalid_argument&) {
+            cursorWriteThrew = true;
+        }
+        Require(cursorWriteThrew);
+
+        bool retainFaulted = false;
+        try {
+            facet->vtable->retain(roFacet);
+        } catch (const std::exception& error) {
+            retainFaulted = std::string(error.what()).find("fault") != std::string::npos || std::string(error.what()).find("TimeGetRetain") != std::string::npos;
+        }
+        Require(retainFaulted);
+
+        bool releaseFaulted = false;
+        try {
+            facet->vtable->release(roFacet);
+        } catch (const std::exception& error) {
+            releaseFaulted = std::string(error.what()).find("fault") != std::string::npos || std::string(error.what()).find("TimeGetRelease") != std::string::npos;
+        }
+        Require(releaseFaulted);
+#ifdef _WIN32
+        Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(page, pageBytes) == 0);
+#endif
     }
 
     {

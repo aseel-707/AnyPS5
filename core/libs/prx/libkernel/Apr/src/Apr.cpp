@@ -596,15 +596,27 @@ std::string _addressText(std::uint64_t address) {
     return text;
 }
 
-void _storeGuestAddress(std::uint64_t address, std::uint64_t value) {
+bool _isGuestAddressWritable(std::uint64_t address) {
+    auto* target = reinterpret_cast<std::uint64_t*>(address);
+    if (target == nullptr || address % std::atomic_ref<std::uint64_t>::required_alignment != 0) return false;
+    const GuestArena::HostWrite writeAccess(target, sizeof(std::uint64_t));
+    return writeAccess.Open() && GuestWritable_nid_no_patch(target, sizeof(std::uint64_t));
+}
+
+bool _tryStoreGuestAddress(std::uint64_t address, std::uint64_t value) {
     auto* target = reinterpret_cast<std::uint64_t*>(address);
     if (target != nullptr && address % std::atomic_ref<std::uint64_t>::required_alignment == 0) {
         const GuestArena::HostWrite writeAccess(target, sizeof(value));
         if (writeAccess.Open() && GuestWritable_nid_no_patch(target, sizeof(value))) {
             std::atomic_ref<std::uint64_t>(*target).store(value, std::memory_order_release);
-            return;
+            return true;
         }
     }
+    return false;
+}
+
+void _storeGuestAddress(std::uint64_t address, std::uint64_t value) {
+    if (_tryStoreGuestAddress(address, value)) return;
     throw std::runtime_error("APR: the write address " + _addressText(address) + " is not writable guest memory");
 }
 
@@ -746,9 +758,6 @@ struct AmmState : AmmPool::Records {
     std::set<std::uintptr_t> prt;
     std::uint16_t allocatedPageTablePoolEntries = 0;
     std::uint16_t highWatermarkAllocatedEntries = 0;
-    int occupancyNotificationThreshold = 0;
-    bool occupancyThresholdReached = false;
-    std::uint64_t occupancyNotificationCount = 0;
 };
 
 void _updateAmmPageTablePoolOccupancy(AmmState& state) {
@@ -775,20 +784,6 @@ void _updateAmmPageTablePoolOccupancy(AmmState& state) {
     const auto allocated = static_cast<std::uint16_t>(std::min<std::uint32_t>(regions, AmmPageTablePoolEntries));
     state.allocatedPageTablePoolEntries = allocated;
     if (allocated > state.highWatermarkAllocatedEntries) state.highWatermarkAllocatedEntries = allocated;
-    if (state.occupancyNotificationThreshold <= 0) {
-        state.occupancyThresholdReached = false;
-        return;
-    }
-    const bool reached = static_cast<std::uint64_t>(allocated) * 100u >=
-                         static_cast<std::uint64_t>(AmmPageTablePoolEntries) * static_cast<std::uint64_t>(state.occupancyNotificationThreshold);
-    if (reached) {
-        if (!state.occupancyThresholdReached) {
-            state.occupancyThresholdReached = true;
-            ++state.occupancyNotificationCount;
-        }
-    } else {
-        state.occupancyThresholdReached = false;
-    }
 }
 
 struct AmmOccupancyGuard {
@@ -1114,6 +1109,10 @@ bool _validateCommands(const Apr::CommandBufferObject& buffer, std::uintptr_t or
         if ((first & 0xfffu) == 0x205u) {
             constexpr std::uint32_t writeBytes = 12u;
             if (writeBytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated compact write-address command");
+            std::array<std::uint32_t, 3> words{};
+            std::memcpy(words.data(), buffer.base + cursor, writeBytes);
+            const auto address = (static_cast<std::uint64_t>((words[0] >> 16) & 0xffu) << 32u) | words[1];
+            if (!_isGuestAddressWritable(address)) _reject(buffer, origin, cursor, "APR: the write address " + _addressText(address) + " is not writable guest memory");
             cursor += writeBytes;
             continue;
         }
@@ -1236,7 +1235,7 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
             std::memcpy(words.data(), buffer.base + cursor, writeBytes);
             const auto address = (static_cast<std::uint64_t>((words[0] >> 16) & 0xffu) << 32u) | words[1];
             const auto value = static_cast<std::uint64_t>((words[0] >> 12u) & 0xfu);
-            _writeAddress(Apr::WriteAddressCommand{{}, address, value, 0, 0});
+            if (!_tryStoreGuestAddress(address, value) && status == 0) status = SCE_KERNEL_ERROR_EFAULT;
             cursor += writeBytes;
             continue;
         }
@@ -1580,18 +1579,6 @@ bool AmmSubmitted_nid_no_patch(std::uint32_t id) {
     return true;
 }
 
-int AmmSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(int threshold) {
-    if (threshold < 0 || threshold > 100) return SCE_KERNEL_ERROR_EINVAL;
-    auto& state = _amm();
-    const std::lock_guard lock(state.lock);
-    if (state.occupancyNotificationThreshold != threshold) {
-        state.occupancyNotificationThreshold = threshold;
-        state.occupancyThresholdReached = false;
-    }
-    _updateAmmPageTablePoolOccupancy(state);
-    return 0;
-}
-
 void AmmGetUsageStats_nid_no_patch(std::uint16_t* totalEntries, std::uint16_t* allocatedEntries, std::uint16_t* highWatermark, std::uint32_t* ringIdleFlags) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
@@ -1599,14 +1586,6 @@ void AmmGetUsageStats_nid_no_patch(std::uint16_t* totalEntries, std::uint16_t* a
     if (allocatedEntries) *allocatedEntries = state.allocatedPageTablePoolEntries;
     if (highWatermark) *highWatermark = state.highWatermarkAllocatedEntries;
     if (ringIdleFlags) *ringIdleFlags = AmmRingIdleFlags;
-}
-
-void AmmGetPageTablePoolOccupancyNotificationState_nid_no_patch(int* threshold, bool* reached, std::uint64_t* notificationCount) {
-    auto& state = _amm();
-    const std::lock_guard lock(state.lock);
-    if (threshold) *threshold = state.occupancyNotificationThreshold;
-    if (reached) *reached = state.occupancyThresholdReached;
-    if (notificationCount) *notificationCount = state.occupancyNotificationCount;
 }
 
 int APS5_VABI sceKernelAprResolveFilepathsToIds(const char** paths, uint32_t count, uint32_t* ids, uint32_t* error_index) {
