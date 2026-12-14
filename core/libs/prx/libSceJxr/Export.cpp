@@ -39,6 +39,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 #include "Stream.hpp"
 #include "Factory.hpp"
@@ -373,7 +374,11 @@ std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const ch
     ScopeExit streamGuard{[&]() {
         if (stream != nullptr && stream->close != nullptr) stream->close(&stream);
     }};
-    result = OpenJxrFileStreamFromFilename(&stream, localFilename.c_str(), "rb", true);
+    try {
+        result = OpenJxrFileStreamFromFilename(&stream, localFilename.c_str(), "rb", true);
+    } catch (const std::system_error&) {
+        return WmpErrFileIo;
+    }
     if (result < 0) return result;
 
     void* createdDecoder = nullptr;

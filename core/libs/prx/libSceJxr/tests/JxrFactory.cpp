@@ -77,15 +77,56 @@ struct ScopedTestDirectory {
     }
 };
 
-struct ScopedFileCleanup {
-    std::filesystem::path path;
+struct ScopedTestTree {
+    std::filesystem::path originalCwd;
+    std::filesystem::path basePath;
+    std::filesystem::path guestRoot;
+    std::filesystem::path outsideDir;
 
-    ~ScopedFileCleanup() {
-        if (!path.empty()) {
-            std::error_code error;
-            std::filesystem::remove(path, error);
+    explicit ScopedTestTree(const char* prefix) {
+        std::error_code error;
+        originalCwd = std::filesystem::current_path(error);
+        if (error) {
+            std::fprintf(stderr, "JXR factory: query current directory failed\n");
+            std::abort();
+        }
+        auto tempBase = std::filesystem::temp_directory_path(error);
+        if (error || tempBase.empty()) tempBase = originalCwd;
+        const auto name = std::string(prefix) + "-" + std::to_string(CurrentProcessId()) + "-" +
+                          std::to_string(g_directoryCounter++) + "-" +
+                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        basePath = tempBase / name;
+        guestRoot = basePath / "guest-root";
+        outsideDir = basePath / "outside";
+        error.clear();
+        std::filesystem::remove_all(basePath, error);
+        error.clear();
+        if (!std::filesystem::create_directories(guestRoot, error) || error) {
+            std::fprintf(stderr, "JXR factory: create guest root directory failed\n");
+            std::abort();
+        }
+        error.clear();
+        if (!std::filesystem::create_directories(outsideDir, error) || error) {
+            std::fprintf(stderr, "JXR factory: create outside directory failed\n");
+            std::abort();
+        }
+        error.clear();
+        std::filesystem::current_path(guestRoot, error);
+        if (error) {
+            std::fprintf(stderr, "JXR factory: switch to guest root directory failed\n");
+            std::abort();
         }
     }
+
+    ~ScopedTestTree() {
+        std::error_code error;
+        if (!originalCwd.empty()) std::filesystem::current_path(originalCwd, error);
+        error.clear();
+        std::filesystem::remove_all(basePath, error);
+    }
+
+    ScopedTestTree(const ScopedTestTree&) = delete;
+    ScopedTestTree& operator=(const ScopedTestTree&) = delete;
 };
 
 bool failAllocation = false;
@@ -361,7 +402,7 @@ void WriteSampleJxrFile(Jxr::Factory* factory, const char* path, std::int32_t wi
     Require(encoder->release(&encoder) == 0 && !encoder, "release sample JXR encoder");
 }
 
-void CreateDecoderFromFileTests() {
+void CreateDecoderFromFileTests(const std::filesystem::path& outsideDir) {
     void* rawFactory = nullptr;
     Require(PKCreateFactory_nid_postfix(&rawFactory, 0x0101) == 0 && rawFactory, "factory for decoder file tests");
     auto* factory = static_cast<Jxr::Factory*>(rawFactory);
@@ -440,22 +481,19 @@ void CreateDecoderFromFileTests() {
         auto* controlDecoder = static_cast<GuestDecoder*>(controlDecoderRaw);
         Require(controlDecoder->release(&controlDecoder) == 0 && !controlDecoder, "release containment control decoder");
 
-        const auto parentDir = std::filesystem::current_path().parent_path();
-        if (parentDir != std::filesystem::current_path()) {
-            const auto outsideName = "guest_jxr_outside_" + std::to_string(CurrentProcessId()) + "_" +
-                                     std::to_string(g_directoryCounter++) + ".jxr";
-            const ScopedFileCleanup outsideGuard{parentDir / outsideName};
-            std::error_code copyError;
-            std::filesystem::copy_file(testDir.hostPath / "containment_control.jxr", outsideGuard.path,
-                                       std::filesystem::copy_options::overwrite_existing, copyError);
-            Require(!copyError && std::filesystem::exists(outsideGuard.path), "create outside valid JXR target");
-            const std::string escapedRelative = "../" + outsideName;
-            Require(codecFactory->createDecoderFromFile(escapedRelative.c_str(), &sentinel) == FileError,
-                    "relative traversal to existing outside JXR returns FileError");
-            const std::string outsideAbsolute = outsideGuard.path.string();
-            Require(codecFactory->createDecoderFromFile(outsideAbsolute.c_str(), &sentinel) == FileError,
-                    "absolute path to existing outside JXR returns FileError");
-        }
+        const auto outsideName = "outside_" + std::to_string(CurrentProcessId()) + "_" +
+                                 std::to_string(g_directoryCounter++) + ".jxr";
+        const auto outsideFile = outsideDir / outsideName;
+        std::error_code copyError;
+        std::filesystem::copy_file(testDir.hostPath / "containment_control.jxr", outsideFile,
+                                   std::filesystem::copy_options::overwrite_existing, copyError);
+        Require(!copyError && std::filesystem::exists(outsideFile), "create outside valid JXR target");
+        const std::string escapedRelative = "../outside/" + outsideName;
+        Require(codecFactory->createDecoderFromFile(escapedRelative.c_str(), &sentinel) == FileError,
+                "relative traversal to existing outside JXR returns FileError");
+        const std::string outsideAbsolute = outsideFile.string();
+        Require(codecFactory->createDecoderFromFile(outsideAbsolute.c_str(), &sentinel) == FileError,
+                "absolute path to existing outside JXR returns FileError");
         Require(liveBlocks == blocksBefore, "traversal attempt leaks blocks");
     }
 
@@ -501,14 +539,14 @@ void CreateDecoderFromFileTests() {
         Require(staleDecoder->getRawStream(staleDecoder, &decoderStream) == 0 && decoderStream,
                 "read raw stream from decoder");
 
+        const auto staleIdentity = decoderStream->state[1];
+        Require(staleIdentity != 0, "decoder stream records non-zero libc identity");
+
         fcloseall_nid_postfix();
 
-        std::vector<FileStream*> replacements;
-        for (int index = 0; index < 8; ++index) {
-            auto* replacement = fopen_nid_postfix(livePath.c_str(), "rb");
-            Require(replacement != nullptr, "open replacement stream after bulk close");
-            replacements.push_back(replacement);
-        }
+        auto* replacement = fopen_nid_postfix(livePath.c_str(), "rb");
+        Require(replacement != nullptr, "open replacement stream after bulk close");
+        decoderStream->state[0] = reinterpret_cast<std::uintptr_t>(replacement);
 
         std::uint8_t byte = 0;
         std::size_t pos = 99;
@@ -518,18 +556,18 @@ void CreateDecoderFromFileTests() {
                 "retired decoder stream seek does not move replacement stream");
         Require(decoderStream->getPosition(decoderStream, &pos) == FileError && pos == 99,
                 "retired decoder stream tell rejects retired identity");
+        Require(decoderStream->end(decoderStream) != 0,
+                "retired decoder stream eos rejects retired identity");
         Require(staleDecoder->release(&staleDecoder) == 0 && !staleDecoder,
                 "decoder release frees wrapper when backing libc stream retired");
         Require(liveBlocks == blocksBefore, "decoder release after bulk close leaks blocks");
 
-        for (FileStream* replacement : replacements) {
-            std::array<char, 4> check{};
-            Require(ftell_nid_postfix(replacement) == 0, "replacement stream position untouched");
-            Require(fread_nid_postfix(check.data(), 1, check.size(), replacement) == check.size(),
-                    "replacement stream stays readable after retired decoder release");
-            Require(std::memcmp(check.data(), payload, check.size()) == 0, "replacement payload intact");
-            Require(fclose_nid_postfix(replacement) == 0, "close replacement stream cleanly");
-        }
+        std::array<char, 4> check{};
+        Require(ftell_nid_postfix(replacement) == 0, "replacement stream position untouched");
+        Require(fread_nid_postfix(check.data(), 1, check.size(), replacement) == check.size(),
+                "replacement stream stays readable after retired decoder release");
+        Require(std::memcmp(check.data(), payload, check.size()) == 0, "replacement payload intact");
+        Require(fclose_nid_postfix(replacement) == 0, "close replacement stream cleanly");
     }
 
     const std::string overlong(1200, 'a');
@@ -596,11 +634,12 @@ void CreateDecoderFromFileTests() {
 }
 
 int main() {
+    const ScopedTestTree testTree("anyps5-guest-jxr-factory");
     InitializeHeap();
     Factory();
     Codecs();
     FileStreams();
-    CreateDecoderFromFileTests();
+    CreateDecoderFromFileTests(testTree.outsideDir);
     Require(liveBlocks == 0, "blocks leaked");
     return 0;
 }
