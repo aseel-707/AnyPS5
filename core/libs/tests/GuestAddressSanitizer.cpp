@@ -525,7 +525,7 @@ void TestErrnoPreservationAndUnimplemented() {
     Require(errno == EAGAIN);
 
     RequireNotImplemented([] { (void)__asan_describe_address(); }, "__asan_describe_address");
-    RequireNotImplemented([] { (void)__sanitizer_get_unmapped_bytes(); }, "__sanitizer_get_unmapped_bytes");
+    RequireNotImplemented([] { (void)__sanitizer_purge_allocator(); }, "__sanitizer_purge_allocator");
 }
 
 void TestRepeatedInPlaceResizeTailPoison() {
