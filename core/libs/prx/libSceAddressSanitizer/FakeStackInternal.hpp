@@ -5,12 +5,15 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
 namespace AsanFakeStack {
@@ -74,10 +77,38 @@ struct FakeStackRegistry {
     }
 };
 
+inline bool IsGuestOwned(const void* pointer, std::size_t bytes) noexcept {
+    if (pointer == nullptr || bytes == 0) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    if (!GuestArena::GuestArenaContains_nid_postfix(pointer, bytes)) return false;
+#ifdef _WIN32
+    return !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(address, bytes);
+#else
+    return !GuestArena::GuestArenaOverlapsHostRegion_nid_no_patch(address, bytes);
+#endif
+}
+
+inline void* SafeAllocateGuest(std::size_t bytes) noexcept {
+    try {
+        return GuestHeap::GuestHeapAllocate_nid_postfix(bytes);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+inline void* SafeAlignGuest(std::size_t alignment, std::size_t bytes) noexcept {
+    try {
+        return GuestHeap::GuestHeapAlign_nid_postfix(alignment, bytes);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 inline void SafeFreeGuest(void* ptr) noexcept {
     if (ptr == nullptr) return;
     try {
-        free_nid_postfix(ptr);
+        GuestHeap::GuestHeapFree_nid_postfix(ptr);
     } catch (...) {
     }
 }
@@ -127,7 +158,7 @@ inline ThreadFakeStackSlot& CurrentSlot() {
 inline std::shared_ptr<FakeStack> EnsureCurrentFakeStack() {
     auto& slot = CurrentSlot();
     if (slot.stack) return slot.stack;
-    void* handle = malloc_nid_postfix(sizeof(std::uintptr_t));
+    void* handle = SafeAllocateGuest(sizeof(std::uintptr_t));
     if (handle == nullptr) return nullptr;
     try {
         auto created = std::make_shared<FakeStack>();
@@ -168,6 +199,7 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
     std::size_t reclaimedCount = 0;
     {
         std::lock_guard lock(stack->mutex);
+        if (stack->handle == nullptr) return 0;
         const std::size_t frameCount = stack->frames.size();
         const std::size_t steps = frameCount < SweepBudget ? frameCount : SweepBudget;
         if (steps > 0) {
@@ -204,13 +236,19 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
         const auto flagAddr = reinterpret_cast<std::uintptr_t>(reusedFlagPtr);
         void* const flagSlot = reinterpret_cast<void*>(reusedEnd - sizeof(std::uintptr_t));
         bool copied = false;
-        try {
-            copied = GuestCopyOut_nid_no_patch(flagSlot, &flagAddr, sizeof(flagAddr));
-        } catch (...) {
-            copied = false;
+        if (IsGuestOwned(flagSlot, sizeof(flagAddr))) {
+            try {
+                copied = GuestCopyOut_nid_no_patch(flagSlot, &flagAddr, sizeof(flagAddr));
+            } catch (...) {
+                copied = false;
+            }
         }
         if (copied) {
-            return reusedBegin;
+            std::lock_guard lock(stack->mutex);
+            if (stack->handle != nullptr && CurrentSlot().stack.get() == stack.get() && stack->frames.find(reusedBegin) != stack->frames.end()) {
+                return reusedBegin;
+            }
+            return 0;
         }
         void* rawToFree = nullptr;
         std::unique_ptr<std::uint8_t> flagToFree;
@@ -220,7 +258,7 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
         return 0;
     }
 
-    void* raw = aligned_alloc_nid_postfix(frameSize, frameSize);
+    void* raw = SafeAlignGuest(frameSize, frameSize);
     if (raw == nullptr) return 0;
 
     const auto begin = reinterpret_cast<std::uintptr_t>(raw);
@@ -229,11 +267,15 @@ inline std::uintptr_t AllocateFrame(std::size_t classId, std::size_t size) {
         auto releaseFlag = std::make_unique<std::uint8_t>(1);
         const auto flagAddr = reinterpret_cast<std::uintptr_t>(releaseFlag.get());
         void* const flagSlot = reinterpret_cast<void*>(end - sizeof(std::uintptr_t));
-        if (!GuestCopyOut_nid_no_patch(flagSlot, &flagAddr, sizeof(flagAddr))) {
+        if (!IsGuestOwned(flagSlot, sizeof(flagAddr)) || !GuestCopyOut_nid_no_patch(flagSlot, &flagAddr, sizeof(flagAddr))) {
             SafeFreeGuest(raw);
             return 0;
         }
         std::lock_guard lock(stack->mutex);
+        if (stack->handle == nullptr || CurrentSlot().stack.get() != stack.get()) {
+            SafeFreeGuest(raw);
+            return 0;
+        }
         stack->frames.insert_or_assign(begin, FakeFrame{begin, end, classId, raw, std::move(releaseFlag)});
     } catch (...) {
         SafeFreeGuest(raw);
@@ -292,11 +334,17 @@ inline void* AddrIsInFakeStack(void* fakeStack, void* addr, void** beg, void** e
     void* begValue = reinterpret_cast<void*>(frameBegin);
     void* endValue = reinterpret_cast<void*>(frameEnd);
 
-    if (beg != nullptr && !GuestWritable_nid_no_patch(beg, sizeof(begValue))) {
-        GuestFault_nid_no_patch(funcName);
+    if (beg != nullptr) {
+        const GuestArena::HostWrite guard(beg, sizeof(begValue));
+        if (!IsGuestOwned(beg, sizeof(begValue)) || !guard.Open() || !GuestWritable_nid_no_patch(beg, sizeof(begValue))) {
+            GuestFault_nid_no_patch(funcName);
+        }
     }
-    if (end != nullptr && !GuestWritable_nid_no_patch(end, sizeof(endValue))) {
-        GuestFault_nid_no_patch(funcName);
+    if (end != nullptr) {
+        const GuestArena::HostWrite guard(end, sizeof(endValue));
+        if (!IsGuestOwned(end, sizeof(endValue)) || !guard.Open() || !GuestWritable_nid_no_patch(end, sizeof(endValue))) {
+            GuestFault_nid_no_patch(funcName);
+        }
     }
     if (beg != nullptr && !GuestCopyOut_nid_no_patch(beg, &begValue, sizeof(begValue))) {
         GuestFault_nid_no_patch(funcName);

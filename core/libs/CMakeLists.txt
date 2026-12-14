@@ -337,8 +337,9 @@ if(BUILD_TESTING)
         target_link_libraries(guest_address_sanitizer_slice4_tests PRIVATE libSceAddressSanitizer libc)
         configure_windows_unwind(guest_address_sanitizer_slice4_tests)
         add_test(NAME guest_address_sanitizer_slice4 COMMAND guest_address_sanitizer_slice4_tests)
+        add_test(NAME guest_address_sanitizer_slice4_reentry COMMAND guest_address_sanitizer_slice4_tests --reentry)
         if(WIN32)
-            set_tests_properties(guest_address_sanitizer_slice4 PROPERTIES ENVIRONMENT_MODIFICATION
+            set_tests_properties(guest_address_sanitizer_slice4 guest_address_sanitizer_slice4_reentry PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAddressSanitizer>")
         endif()
     endif()

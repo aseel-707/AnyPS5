@@ -1,7 +1,9 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -10,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
@@ -97,7 +100,35 @@ bool ThrowsNotImplemented(Fn&& fn) {
     }
 }
 
+struct GuestPtrPair {
+    void** slots = nullptr;
+
+    GuestPtrPair(void* first = nullptr, void* second = nullptr) {
+        slots = static_cast<void**>(GuestHeap::GuestHeapAllocate_nid_postfix(sizeof(void*) * 2));
+        Require(slots != nullptr);
+        Reset(first, second);
+    }
+
+    ~GuestPtrPair() {
+        if (slots != nullptr) GuestHeap::GuestHeapFree_nid_postfix(slots);
+    }
+
+    GuestPtrPair(const GuestPtrPair&) = delete;
+    GuestPtrPair& operator=(const GuestPtrPair&) = delete;
+
+    void Reset(void* first = nullptr, void* second = nullptr) {
+        slots[0] = first;
+        slots[1] = second;
+    }
+
+    void** First() const { return &slots[0]; }
+    void** Second() const { return &slots[1]; }
+    void* ReadFirst() const { return slots[0]; }
+    void* ReadSecond() const { return slots[1]; }
+};
+
 void TestSizeClasses(const std::array<StackMallocFn, 11>& allocators) {
+    GuestPtrPair out;
     for (std::size_t classId = 0; classId < 11; ++classId) {
         const std::size_t expectedSize = std::size_t{64} << classId;
         const std::size_t usableBytes = expectedSize - sizeof(std::uintptr_t);
@@ -132,34 +163,30 @@ void TestSizeClasses(const std::array<StackMallocFn, 11>& allocators) {
         Require(flagAddrAfter == flagAddrBefore);
         Require(*reinterpret_cast<const std::uint8_t*>(flagAddrAfter) == 1);
 
-        void* beg = nullptr;
-        void* end = nullptr;
+        out.Reset();
         errno = 74;
-        void* foundStart = __asan_addr_is_in_fake_stack(fakeStack, bytes, &beg, &end);
+        void* foundStart = __asan_addr_is_in_fake_stack(fakeStack, bytes, out.First(), out.Second());
         Require(errno == 74);
         Require(foundStart == bytes);
-        Require(beg == bytes);
-        Require(end == bytes + expectedSize);
+        Require(out.ReadFirst() == bytes);
+        Require(out.ReadSecond() == bytes + expectedSize);
 
-        void* begMid = nullptr;
-        void* endMid = nullptr;
-        void* foundMid = __asan_addr_is_in_fake_stack(fakeStack, bytes + expectedSize / 2, &begMid, &endMid);
+        out.Reset();
+        void* foundMid = __asan_addr_is_in_fake_stack(fakeStack, bytes + expectedSize / 2, out.First(), out.Second());
         Require(foundMid == bytes);
-        Require(begMid == bytes);
-        Require(endMid == bytes + expectedSize);
+        Require(out.ReadFirst() == bytes);
+        Require(out.ReadSecond() == bytes + expectedSize);
 
-        void* begLast = nullptr;
-        void* endLast = nullptr;
-        void* foundLast = __asan_addr_is_in_fake_stack(fakeStack, bytes + expectedSize - 1, &begLast, &endLast);
+        out.Reset();
+        void* foundLast = __asan_addr_is_in_fake_stack(fakeStack, bytes + expectedSize - 1, out.First(), out.Second());
         Require(foundLast == bytes);
-        Require(begLast == bytes);
-        Require(endLast == bytes + expectedSize);
+        Require(out.ReadFirst() == bytes);
+        Require(out.ReadSecond() == bytes + expectedSize);
 
-        void* sentinelBeg = reinterpret_cast<void*>(0x1234);
-        void* sentinelEnd = reinterpret_cast<void*>(0x5678);
-        Require(__asan_addr_is_in_fake_stack(fakeStack, bytes + expectedSize, &sentinelBeg, &sentinelEnd) == nullptr);
-        Require(sentinelBeg == reinterpret_cast<void*>(0x1234));
-        Require(sentinelEnd == reinterpret_cast<void*>(0x5678));
+        out.Reset(reinterpret_cast<void*>(0x1234), reinterpret_cast<void*>(0x5678));
+        Require(__asan_addr_is_in_fake_stack(fakeStack, bytes + expectedSize, out.First(), out.Second()) == nullptr);
+        Require(out.ReadFirst() == reinterpret_cast<void*>(0x1234));
+        Require(out.ReadSecond() == reinterpret_cast<void*>(0x5678));
 
         errno = 75;
         kStackFree[classId](0, expectedSize);
@@ -169,15 +196,14 @@ void TestSizeClasses(const std::array<StackMallocFn, 11>& allocators) {
         kStackFree[classId](frame, expectedSize);
         Require(errno == 76);
 
-        Require(__asan_addr_is_in_fake_stack(fakeStack, bytes, &sentinelBeg, &sentinelEnd) == nullptr);
+        Require(__asan_addr_is_in_fake_stack(fakeStack, bytes, out.First(), out.Second()) == nullptr);
 
         const std::uintptr_t zeroFrame = allocators[classId](0);
         Require(zeroFrame != 0);
-        void* zeroBeg = nullptr;
-        void* zeroEnd = nullptr;
-        Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(zeroFrame), &zeroBeg, &zeroEnd)
+        out.Reset();
+        Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(zeroFrame), out.First(), out.Second())
             == reinterpret_cast<void*>(zeroFrame));
-        Require(static_cast<std::byte*>(zeroEnd) - static_cast<std::byte*>(zeroBeg) == static_cast<std::ptrdiff_t>(expectedSize));
+        Require(static_cast<std::byte*>(out.ReadSecond()) - static_cast<std::byte*>(out.ReadFirst()) == static_cast<std::ptrdiff_t>(expectedSize));
         kStackFree[classId](zeroFrame, 0);
     }
 }
@@ -198,13 +224,13 @@ void TestIntrospectionAndFaults() {
 
     Require(__asan_addr_is_in_fake_stack(fakeStack, ptr, nullptr, nullptr) == reinterpret_cast<void*>(frame));
 
-    void* onlyBeg = nullptr;
-    Require(__asan_addr_is_in_fake_stack(fakeStack, ptr, &onlyBeg, nullptr) == reinterpret_cast<void*>(frame));
-    Require(onlyBeg == reinterpret_cast<void*>(frame));
+    GuestPtrPair out;
+    Require(__asan_addr_is_in_fake_stack(fakeStack, ptr, out.First(), nullptr) == reinterpret_cast<void*>(frame));
+    Require(out.ReadFirst() == reinterpret_cast<void*>(frame));
 
-    void* onlyEnd = nullptr;
-    Require(__asan_addr_is_in_fake_stack(fakeStack, ptr, nullptr, &onlyEnd) == reinterpret_cast<void*>(frame));
-    Require(onlyEnd == reinterpret_cast<void*>(frame + 256));
+    out.Reset();
+    Require(__asan_addr_is_in_fake_stack(fakeStack, ptr, nullptr, out.Second()) == reinterpret_cast<void*>(frame));
+    Require(out.ReadSecond() == reinterpret_cast<void*>(frame + 256));
 
     auto* const invalidOut = reinterpret_cast<void**>(0x10);
     errno = 81;
@@ -213,19 +239,80 @@ void TestIntrospectionAndFaults() {
     }));
     Require(errno == 81);
 
-    void* untouchedBeg = reinterpret_cast<void*>(0xBEEF);
+    out.Reset(reinterpret_cast<void*>(0xBEEF), reinterpret_cast<void*>(0xDEAD));
     errno = 82;
     Require(ThrowsGuestFault([&] {
-        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, &untouchedBeg, invalidOut);
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, out.First(), invalidOut);
     }));
     Require(errno == 82);
-    Require(untouchedBeg == reinterpret_cast<void*>(0xBEEF));
+    Require(out.ReadFirst() == reinterpret_cast<void*>(0xBEEF));
+
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, invalidOut, out.Second());
+    }));
+    Require(out.ReadSecond() == reinterpret_cast<void*>(0xDEAD));
 
     errno = 83;
     Require(ThrowsGuestFault([&] {
         (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, invalidOut, invalidOut);
     }));
     Require(errno == 83);
+
+    void* hostStackBeg = reinterpret_cast<void*>(0xCAFE);
+    void* hostStackEnd = reinterpret_cast<void*>(0xD00D);
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, &hostStackBeg, nullptr);
+    }));
+    Require(hostStackBeg == reinterpret_cast<void*>(0xCAFE));
+
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, nullptr, &hostStackEnd);
+    }));
+    Require(hostStackEnd == reinterpret_cast<void*>(0xD00D));
+
+    out.Reset(reinterpret_cast<void*>(0x1111), reinterpret_cast<void*>(0x2222));
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, out.First(), &hostStackEnd);
+    }));
+    Require(out.ReadFirst() == reinterpret_cast<void*>(0x1111));
+    Require(hostStackEnd == reinterpret_cast<void*>(0xD00D));
+
+    auto hostHeapBeg = std::make_unique<void*>(reinterpret_cast<void*>(0xF00D));
+    auto hostHeapEnd = std::make_unique<void*>(reinterpret_cast<void*>(0xBAAD));
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, hostHeapBeg.get(), out.Second());
+    }));
+    Require(*hostHeapBeg == reinterpret_cast<void*>(0xF00D));
+    Require(out.ReadSecond() == reinterpret_cast<void*>(0x2222));
+
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, out.First(), hostHeapEnd.get());
+    }));
+    Require(out.ReadFirst() == reinterpret_cast<void*>(0x1111));
+    Require(*hostHeapEnd == reinterpret_cast<void*>(0xBAAD));
+
+    void* const roPage = GuestArena::GuestArenaAllocate_nid_postfix(0x10000, 0x10000);
+    Require(roPage != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(roPage, 0x10000, 0x04u, 0x10000);
+    auto** roSlot = static_cast<void**>(roPage);
+    *roSlot = reinterpret_cast<void*>(0x7777);
+    GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(roPage), 0x10000, 0x02u);
+
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, roSlot, nullptr);
+    }));
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, nullptr, roSlot);
+    }));
+    out.Reset(reinterpret_cast<void*>(0x3333), nullptr);
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, out.First(), roSlot);
+    }));
+    Require(out.ReadFirst() == reinterpret_cast<void*>(0x3333));
+
+    GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(roPage), 0x10000, 0x04u);
+    Require(*roSlot == reinterpret_cast<void*>(0x7777));
+    GuestArena::GuestArenaRelease_nid_postfix(roPage, 0x10000);
 
     __asan_stack_free_2(frame, 200);
 }
@@ -254,12 +341,11 @@ void TestDestroyAndRecreate() {
     Require(fresh != 0);
     void* const newFakeStack = __asan_get_current_fake_stack();
     Require(newFakeStack != nullptr);
-    void* beg = nullptr;
-    void* end = nullptr;
-    Require(__asan_addr_is_in_fake_stack(newFakeStack, reinterpret_cast<void*>(fresh + 8), &beg, &end)
+    GuestPtrPair out;
+    Require(__asan_addr_is_in_fake_stack(newFakeStack, reinterpret_cast<void*>(fresh + 8), out.First(), out.Second())
         == reinterpret_cast<void*>(fresh));
-    Require(beg == reinterpret_cast<void*>(fresh));
-    Require(end == reinterpret_cast<void*>(fresh + 128));
+    Require(out.ReadFirst() == reinterpret_cast<void*>(fresh));
+    Require(out.ReadSecond() == reinterpret_cast<void*>(fresh + 128));
     __asan_stack_free_1(fresh, 100);
     __asan_destroy_fake_stack();
 }
@@ -303,20 +389,18 @@ void TestMultiThreadedIsolation() {
     const std::uintptr_t wframe = workerFrame.load(std::memory_order_acquire);
     Require(wfs != nullptr && wframe != 0);
     Require(__asan_addr_is_in_fake_stack(mainFakeStack, reinterpret_cast<void*>(wframe), nullptr, nullptr) == nullptr);
-    void* wbeg = nullptr;
-    void* wend = nullptr;
-    Require(__asan_addr_is_in_fake_stack(wfs, reinterpret_cast<void*>(wframe + 100), &wbeg, &wend)
+    GuestPtrPair wout;
+    Require(__asan_addr_is_in_fake_stack(wfs, reinterpret_cast<void*>(wframe + 100), wout.First(), wout.Second())
         == reinterpret_cast<void*>(wframe));
-    Require(wbeg == reinterpret_cast<void*>(wframe));
-    Require(wend == reinterpret_cast<void*>(wframe + 2048));
+    Require(wout.ReadFirst() == reinterpret_cast<void*>(wframe));
+    Require(wout.ReadSecond() == reinterpret_cast<void*>(wframe + 2048));
 
     __asan_stack_free_5(wframe, 1500);
-    wbeg = nullptr;
-    wend = nullptr;
-    Require(__asan_addr_is_in_fake_stack(wfs, reinterpret_cast<void*>(wframe + 100), &wbeg, &wend)
+    wout.Reset();
+    Require(__asan_addr_is_in_fake_stack(wfs, reinterpret_cast<void*>(wframe + 100), wout.First(), wout.Second())
         == reinterpret_cast<void*>(wframe));
-    Require(wbeg == reinterpret_cast<void*>(wframe));
-    Require(wend == reinterpret_cast<void*>(wframe + 2048));
+    Require(wout.ReadFirst() == reinterpret_cast<void*>(wframe));
+    Require(wout.ReadSecond() == reinterpret_cast<void*>(wframe + 2048));
 
     mainDoneChecking.store(true, std::memory_order_release);
     worker.join();
@@ -382,6 +466,7 @@ void TestClearedFlagReclamationAndReuse(const std::array<StackMallocFn, 11>& all
     void* const fakeStack = __asan_get_current_fake_stack();
     Require(fakeStack != nullptr);
 
+    GuestPtrPair out;
     std::unordered_set<std::uintptr_t> distinctSameClass;
     for (std::size_t iter = 0; iter < 200; ++iter) {
         const std::uintptr_t frame = allocators[0](64);
@@ -389,12 +474,11 @@ void TestClearedFlagReclamationAndReuse(const std::array<StackMallocFn, 11>& all
         Require(frame != liveFrame);
         distinctSameClass.insert(frame);
 
-        void* liveBeg = nullptr;
-        void* liveEnd = nullptr;
-        Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(frame + 8), &liveBeg, &liveEnd)
+        out.Reset();
+        Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(frame + 8), out.First(), out.Second())
             == reinterpret_cast<void*>(frame));
-        Require(liveBeg == reinterpret_cast<void*>(frame));
-        Require(liveEnd == reinterpret_cast<void*>(frame + 64));
+        Require(out.ReadFirst() == reinterpret_cast<void*>(frame));
+        Require(out.ReadSecond() == reinterpret_cast<void*>(frame + 64));
 
         std::uintptr_t flagAddr = 0;
         std::memcpy(&flagAddr, reinterpret_cast<const void*>(frame + 64 - sizeof(std::uintptr_t)), sizeof(flagAddr));
@@ -403,12 +487,11 @@ void TestClearedFlagReclamationAndReuse(const std::array<StackMallocFn, 11>& all
         Require(*flagPtr == 1);
         *flagPtr = 0;
 
-        void* sentinelBeg = reinterpret_cast<void*>(0x1357);
-        void* sentinelEnd = reinterpret_cast<void*>(0x2468);
-        Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(frame + 8), &sentinelBeg, &sentinelEnd)
+        out.Reset(reinterpret_cast<void*>(0x1357), reinterpret_cast<void*>(0x2468));
+        Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(frame + 8), out.First(), out.Second())
             == nullptr);
-        Require(sentinelBeg == reinterpret_cast<void*>(0x1357));
-        Require(sentinelEnd == reinterpret_cast<void*>(0x2468));
+        Require(out.ReadFirst() == reinterpret_cast<void*>(0x1357));
+        Require(out.ReadSecond() == reinterpret_cast<void*>(0x2468));
     }
     Require(distinctSameClass.size() <= 4);
     Require(*reinterpret_cast<const std::uint8_t*>(liveFlagAddr) == 1);
@@ -443,9 +526,132 @@ void TestClearedFlagReclamationAndReuse(const std::array<StackMallocFn, 11>& all
     __asan_destroy_fake_stack();
 }
 
+bool gExerciseFakeStackInCallback = false;
+bool gCallbackExercised = false;
+bool gDestroyOnHostWrite = false;
+bool gHostWriteDestroyed = false;
+
+void DestroyStackOnHostWrite(std::uintptr_t, std::size_t) {
+    if (!gDestroyOnHostWrite) return;
+    gDestroyOnHostWrite = false;
+    gHostWriteDestroyed = true;
+    __asan_destroy_fake_stack();
 }
 
-int main() {
+void* APS5_VABI CustomAllocate(std::size_t bytes) {
+    if (gExerciseFakeStackInCallback) {
+        gExerciseFakeStackInCallback = false;
+        gCallbackExercised = true;
+
+        const std::uintptr_t frame = __asan_stack_malloc_0(32);
+        Require(frame != 0);
+        void* const fakeStack = __asan_get_current_fake_stack();
+        Require(fakeStack != nullptr);
+
+        GuestPtrPair out;
+        Require(__asan_addr_is_in_fake_stack(fakeStack, reinterpret_cast<void*>(frame + 8), out.First(), out.Second())
+            == reinterpret_cast<void*>(frame));
+        Require(out.ReadFirst() == reinterpret_cast<void*>(frame));
+        Require(out.ReadSecond() == reinterpret_cast<void*>(frame + 64));
+
+        __asan_stack_free_0(frame, 32);
+        __asan_destroy_fake_stack();
+        Require(__asan_get_current_fake_stack() == nullptr);
+    }
+    return GuestHeap::GuestHeapAllocate_nid_postfix(bytes);
+}
+
+void APS5_VABI CustomFree(void* pointer) {
+    GuestHeap::GuestHeapFree_nid_postfix(pointer);
+}
+
+void* APS5_VABI CustomCalloc(std::size_t count, std::size_t bytes) {
+    const std::size_t total = count * bytes;
+    void* pointer = GuestHeap::GuestHeapAllocate_nid_postfix(total);
+    if (pointer != nullptr && total != 0) std::memset(pointer, 0, total);
+    return pointer;
+}
+
+void* APS5_VABI CustomReallocate(void* pointer, std::size_t bytes) {
+    return GuestHeap::GuestHeapReallocate_nid_postfix(pointer, bytes);
+}
+
+void* APS5_VABI CustomAlign(std::size_t alignment, std::size_t bytes) {
+    return GuestHeap::GuestHeapAlign_nid_postfix(alignment, bytes);
+}
+
+void* APS5_VABI CustomRealign(void* pointer, std::size_t bytes, std::size_t alignment) {
+    return GuestHeap::GuestHeapRealign_nid_postfix(pointer, bytes, alignment);
+}
+
+int APS5_VABI CustomPosixAlign(void** pointer, std::size_t alignment, std::size_t bytes) {
+    *pointer = GuestHeap::GuestHeapAlign_nid_postfix(alignment, bytes);
+    return *pointer == nullptr ? 12 : 0;
+}
+
+int RunReentryTests() {
+    alignas(16) std::array<std::byte, 0x40> processParams{};
+    alignas(16) std::array<std::byte, 0x38> libcParams{};
+    alignas(16) std::array<std::byte, 0x78> replacement{};
+
+    const std::uint64_t processSize = 0x40;
+    const std::uint32_t processMagic = 0x4942524f;
+    const void* libcPtr = libcParams.data();
+    std::memcpy(processParams.data(), &processSize, sizeof(processSize));
+    std::memcpy(processParams.data() + 8, &processMagic, sizeof(processMagic));
+    std::memcpy(processParams.data() + 0x38, &libcPtr, sizeof(libcPtr));
+
+    const std::uint64_t libcSize = 0x38;
+    const void* replacementPtr = replacement.data();
+    std::memcpy(libcParams.data(), &libcSize, sizeof(libcSize));
+    std::memcpy(libcParams.data() + 0x30, &replacementPtr, sizeof(replacementPtr));
+
+    const std::uint64_t replSize = 0x78;
+    const std::uint64_t replVersion = 2;
+    const std::array<void*, 10> api = {
+        reinterpret_cast<void*>(CustomAllocate),
+        reinterpret_cast<void*>(CustomFree),
+        reinterpret_cast<void*>(CustomCalloc),
+        reinterpret_cast<void*>(CustomReallocate),
+        reinterpret_cast<void*>(CustomAlign),
+        reinterpret_cast<void*>(CustomRealign),
+        reinterpret_cast<void*>(CustomPosixAlign),
+        nullptr,
+        nullptr,
+        nullptr,
+    };
+    std::memcpy(replacement.data(), &replSize, sizeof(replSize));
+    std::memcpy(replacement.data() + 8, &replVersion, sizeof(replVersion));
+    std::memcpy(replacement.data() + 0x20, api.data(), sizeof(api));
+
+    ApplicationHeapInitialize_nid_no_patch(processParams.data());
+    Require(!ApplicationHeapDefault_nid_no_patch());
+
+    gExerciseFakeStackInCallback = true;
+    void* const appAlloc = malloc_nid_postfix(32);
+    Require(appAlloc != nullptr);
+    Require(gCallbackExercised);
+    free_nid_postfix(appAlloc);
+
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(DestroyStackOnHostWrite);
+    gDestroyOnHostWrite = true;
+    const std::uintptr_t abortedFrame = __asan_stack_malloc_0(32);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(gHostWriteDestroyed);
+    Require(abortedFrame == 0);
+    Require(__asan_get_current_fake_stack() == nullptr);
+
+    const std::uintptr_t recoveredFrame = __asan_stack_malloc_0(32);
+    Require(recoveredFrame != 0);
+    __asan_stack_free_0(recoveredFrame, 32);
+    __asan_destroy_fake_stack();
+    return 0;
+}
+
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--reentry") return RunReentryTests();
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
 
