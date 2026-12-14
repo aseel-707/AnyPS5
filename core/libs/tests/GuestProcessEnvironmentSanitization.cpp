@@ -173,9 +173,14 @@ int VerifySpawnChild() {
         std::fprintf(stderr, "spawn child inherited parent ANYPS5_LOG_FILE\n");
         return 16;
     }
-    if (std::getenv("APS5_EBOOT") != nullptr) {
-        std::fprintf(stderr, "spawn child inherited parent APS5_EBOOT\n");
+    const char* eboot = std::getenv("APS5_EBOOT");
+    if (eboot == nullptr || eboot[0] == '\0') {
+        std::fprintf(stderr, "spawn child lost trusted host APS5_EBOOT\n");
         return 25;
+    }
+    if (getenv_nid_postfix("APS5_EBOOT") != nullptr) {
+        std::fprintf(stderr, "spawn child exposed APS5_EBOOT in guest environment\n");
+        return 46;
     }
     return 0;
 }
@@ -199,9 +204,18 @@ int VerifyEmptySpawnChild() {
             return 34;
         }
     }
-    if (std::getenv("ANYPS5_LOG_FILE") != nullptr || std::getenv("APS5_EBOOT") != nullptr || std::getenv("ANYPS5_STORAGE_FOLDER") != nullptr) {
+    if (std::getenv("ANYPS5_LOG_FILE") != nullptr || std::getenv("ANYPS5_STORAGE_FOLDER") != nullptr) {
         std::fprintf(stderr, "empty explicit spawn leaked parent handoff or storage var\n");
         return 35;
+    }
+    const char* eboot = std::getenv("APS5_EBOOT");
+    if (eboot == nullptr || eboot[0] == '\0') {
+        std::fprintf(stderr, "empty explicit spawn lost trusted host APS5_EBOOT\n");
+        return 47;
+    }
+    if (getenv_nid_postfix("APS5_EBOOT") != nullptr) {
+        std::fprintf(stderr, "empty explicit spawn exposed APS5_EBOOT in guest environment\n");
+        return 48;
     }
     for (const auto& probe : ForwardedOptOutProbes) {
         const char* value = std::getenv(probe.name);
@@ -229,9 +243,18 @@ int VerifyInheritingSpawnChild() {
             return 39;
         }
     }
-    if (std::getenv("ANYPS5_LOG_FILE") != nullptr || std::getenv("APS5_EBOOT") != nullptr || std::getenv("ANYPS5_STORAGE_FOLDER") != nullptr) {
+    if (std::getenv("ANYPS5_LOG_FILE") != nullptr || std::getenv("ANYPS5_STORAGE_FOLDER") != nullptr) {
         std::fprintf(stderr, "inheriting spawn leaked spawn-stripped parent var\n");
         return 40;
+    }
+    const char* eboot = std::getenv("APS5_EBOOT");
+    if (eboot == nullptr || eboot[0] == '\0') {
+        std::fprintf(stderr, "inheriting spawn lost trusted host APS5_EBOOT\n");
+        return 49;
+    }
+    if (getenv_nid_postfix("APS5_EBOOT") != nullptr) {
+        std::fprintf(stderr, "inheriting spawn exposed APS5_EBOOT in guest environment\n");
+        return 50;
     }
     for (const auto& probe : ForwardedOptOutProbes) {
         const char* value = std::getenv(probe.name);

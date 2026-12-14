@@ -190,6 +190,9 @@ inline bool IsForwardedAnyPs5HostEntry(std::string_view name, bool isEmpty, bool
     if (lower == "aps5_net_disconnected") {
         return true;
     }
+    if (lower == "aps5_eboot") {
+        return !isEmpty;
+    }
     constexpr std::array<std::string_view, 4> NonZeroOptOutNames = {
         "anyps5_no_shader_cache",
         "aps5_pipeline_cache_no_load",
@@ -200,11 +203,10 @@ inline bool IsForwardedAnyPs5HostEntry(std::string_view name, bool isEmpty, bool
         return !isEmpty && !isZero;
     }
     if (kind == LaunchKind::Replace) {
-        constexpr std::array<std::string_view, 4> ReplaceForwardedNames = {
+        constexpr std::array<std::string_view, 3> ReplaceForwardedNames = {
             "anyps5_log_file",
             "anyps5_log_keep",
             "anyps5_log_max_bytes",
-            "aps5_eboot",
         };
         return std::binary_search(ReplaceForwardedNames.begin(), ReplaceForwardedNames.end(), std::string_view(lower));
     }

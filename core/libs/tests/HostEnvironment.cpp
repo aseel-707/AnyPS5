@@ -281,12 +281,18 @@ int main() {
         "ANYPS5_LOG_FILE",
         "ANYPS5_LOG_MAX_BYTES",
         "ANYPS5_LOG_KEEP",
-        "APS5_EBOOT",
     };
     for (const char* name : replaceForwardedVariables) {
         Require(HostEnvironment::IsParentOnlyHostEntry(name, "/trusted/path", HostEnvironment::LaunchKind::Spawn), name);
         Require(!HostEnvironment::IsParentOnlyHostEntry(name, "/trusted/path", HostEnvironment::LaunchKind::Replace), name);
     }
+
+    Require(!HostEnvironment::IsParentOnlyHostEntry("APS5_EBOOT", "/trusted/eboot", HostEnvironment::LaunchKind::Spawn), "host APS5_EBOOT forwarded on Spawn");
+    Require(!HostEnvironment::IsParentOnlyHostEntry("APS5_EBOOT", "/trusted/eboot", HostEnvironment::LaunchKind::Replace), "host APS5_EBOOT forwarded on Replace");
+    Require(HostEnvironment::IsParentOnlyHostEntry("APS5_EBOOT", "", HostEnvironment::LaunchKind::Spawn), "empty host APS5_EBOOT stripped on Spawn");
+    Require(HostEnvironment::IsParentOnlyHostEntry("APS5_EBOOT", "", HostEnvironment::LaunchKind::Replace), "empty host APS5_EBOOT stripped on Replace");
+    Require(HostEnvironment::IsPolicyRequiredHostEntry("APS5_EBOOT", "/trusted/eboot", HostEnvironment::LaunchKind::Spawn), "host APS5_EBOOT is policy-required on Spawn");
+    Require(!HostEnvironment::IsPolicyRequiredHostEntry("APS5_EBOOT", "", HostEnvironment::LaunchKind::Spawn), "empty host APS5_EBOOT is not policy-required on Spawn");
 
     Require(!HostEnvironment::IsBlockedGuestEntry("APS5_REPORT", "0"), "guest APS5_REPORT=0 opt-out allowed");
     Require(!HostEnvironment::IsBlockedGuestEntry("aps5_report", "0"), "guest aps5_report=0 opt-out allowed");
@@ -455,7 +461,7 @@ int main() {
     Require(!HasName(mergedSpawn, "LD_LIBRARY_PATH"), "explicit spawn: ambient host LD_LIBRARY_PATH excluded and guest LD_LIBRARY_PATH blocked");
     Require(!HasName(mergedSpawn, "AMBIENT_HOST_SECRET"), "explicit spawn: ambient host secret excluded");
     Require(!HasName(mergedSpawn, "ANYPS5_MAIN_EXECUTABLE"), "spawn: unlisted parent ANYPS5_* stripped");
-    Require(!HasName(mergedSpawn, "APS5_EBOOT"), "spawn: parent APS5_EBOOT stripped");
+    Require(Contains(mergedSpawn, "APS5_EBOOT=/trusted/eboot"), "spawn: trusted host APS5_EBOOT preserved despite guest override");
     Require(!HasName(mergedSpawn, "ANYPS5_STORAGE_FOLDER"), "spawn: parent ANYPS5_STORAGE_FOLDER stripped");
     Require(!HasName(mergedSpawn, "APS5_DUMP_FRAMES"), "spawn: parent APS5_DUMP_FRAMES stripped");
     Require(!HasName(mergedSpawn, "APS5_DUMP_FRAMES_EVERY"), "spawn: parent APS5_DUMP_FRAMES_EVERY stripped");
@@ -502,6 +508,7 @@ int main() {
 
     const auto hostOnly = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, false);
     Require(Contains(hostOnly, "PATH=/usr/bin"), "mergeGuest=false preserves host PATH");
+    Require(Contains(hostOnly, "APS5_EBOOT=/trusted/eboot"), "mergeGuest=false preserves host APS5_EBOOT");
     Require(Contains(hostOnly, "LD_LIBRARY_PATH=/trusted/lib"), "mergeGuest=false preserves host LD_LIBRARY_PATH");
     Require(Contains(hostOnly, "AMBIENT_HOST_SECRET=top-secret-token"), "mergeGuest=false preserves host ambient var");
     Require(Contains(hostOnly, "BENIGN_HOST=from_host"), "mergeGuest=false preserves host");
