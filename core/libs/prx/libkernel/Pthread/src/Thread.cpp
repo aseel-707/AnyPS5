@@ -587,13 +587,14 @@ bool GuestThreadStack(std::uintptr_t address, std::uintptr_t* start, std::uintpt
     return false;
 }
 
-static bool insideGuestSegments(const GuestThreadState& state, std::uintptr_t stackLow, std::uintptr_t stackHigh, std::uintptr_t address, std::uintptr_t end, bool atomicHigh) {
+static bool insideGuestSegments(const GuestThreadState& state, std::uintptr_t stackLow, std::uintptr_t stackHigh, std::uintptr_t address, std::uintptr_t end) {
     const std::size_t count = state.guestSegmentCount;
     for (std::size_t i = 0; i < count; ++i) {
-        const std::uintptr_t segLow = state.guestSegments[i].low > stackLow ? state.guestSegments[i].low : stackLow;
-        const std::uintptr_t rawHigh = atomicHigh
-            ? std::atomic_ref<std::uintptr_t>(const_cast<std::uintptr_t&>(state.guestSegments[i].high)).load(std::memory_order_acquire)
-            : state.guestSegments[i].high;
+        std::uintptr_t segLow = state.guestSegments[i].low > stackLow ? state.guestSegments[i].low : stackLow;
+        if (i + 1 == count && state.hostCallBoundary > segLow) {
+            segLow = state.hostCallBoundary;
+        }
+        const std::uintptr_t rawHigh = state.guestSegments[i].high;
         if (rawHigh == 0) continue;
         const std::uintptr_t effectiveHigh = rawHigh < stackHigh ? rawHigh : stackHigh;
         if (effectiveHigh > segLow && address >= segLow && end <= effectiveHigh) return true;
@@ -601,7 +602,7 @@ static bool insideGuestSegments(const GuestThreadState& state, std::uintptr_t st
     return false;
 }
 
-static int guestThreadStackState(const void* pointer, std::size_t bytes, bool allowPeerGuestFrames) {
+extern "C" int GuestThreadStackSlotState_nid_no_patch(const void* pointer, std::size_t bytes) {
     if (pointer == nullptr || bytes == 0) return 0;
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return 0;
@@ -609,28 +610,14 @@ static int guestThreadStackState(const void* pointer, std::size_t bytes, bool al
     const auto& state = CurrentGuestState();
     if (state.current != nullptr && state.guestStackHigh > state.guestStackLow &&
         address < state.guestStackHigh && end > state.guestStackLow) {
-        if (insideGuestSegments(state, state.guestStackLow, state.guestStackHigh, address, end, false)) return 1;
+        if (insideGuestSegments(state, state.guestStackLow, state.guestStackHigh, address, end)) return 1;
         return 2;
     }
     std::lock_guard lock(stackLock);
     for (const auto& [thread, range] : liveStacks) {
-        if (address < range.high && end > range.low) {
-            if (allowPeerGuestFrames && range.state != nullptr &&
-                insideGuestSegments(*range.state, range.low, range.high, address, end, true)) {
-                return 1;
-            }
-            return 2;
-        }
+        if (address < range.high && end > range.low) return 2;
     }
     return 0;
-}
-
-extern "C" int GuestThreadStackSlotState_nid_no_patch(const void* pointer, std::size_t bytes) {
-    return guestThreadStackState(pointer, bytes, false);
-}
-
-extern "C" int GuestThreadStackBufferState_nid_no_patch(const void* pointer, std::size_t bytes) {
-    return guestThreadStackState(pointer, bytes, true);
 }
 
 bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end) {
@@ -1971,7 +1958,7 @@ void APS5_VABI __pthread_cleanup_pop_imp_nid_postfix(int execute) {
     auto* handler = CurrentGuestState().cleanupHandlers;
     if (!handler) return;
     CurrentGuestState().cleanupHandlers = handler->previous;
-    if (execute) handler->routine(handler->argument);
+    if (execute) CallGuestCallback(handler->routine, handler->argument);
     if (handler->onHeap) delete handler;
 }
 

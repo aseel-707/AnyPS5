@@ -1521,17 +1521,19 @@ void guard(const Context& context, const ColorTarget& target, const std::shared_
     const auto bytes = guardedColorBytes(target);
     collectFmaskWrites(target);
     stampUse(*use, target.address, bytes);
-    std::unique_lock lock(guardedMutex());
-    guarded().push_back({context.device, target.address, bytes, target.samples, active, nullptr, use, false, "multisampled color target", target.dccAddress != 0 ? owner : std::weak_ptr<MultisampleTarget>{}});
-    if (target.eqaaFragments != 0) guarded().push_back({context.device, target.fmaskAddress, fmaskBytes(target), target.samples, active, nullptr, use, false, fmaskPlane});
-    if (target.dccAddress != 0) {
-        guarded().push_back({context.device, target.dccAddress, MultisampledDccBytes(target), target.samples, active, metadataValid, use, false, "multisampled color target", owner});
-        if (target.cmaskAddress != 0) guarded().push_back({context.device, target.cmaskAddress, target.cmaskBytes, target.samples, active, metadataValid, use, false, "multisampled color target", owner});
-        if (nativeFmaskSamples(target.samples) && target.fmaskAddress != 0u && target.cmaskAddress != 0u) guarded().push_back({context.device, target.fmaskAddress, SurfaceGuestBytes(fmaskResource(target)), target.samples, active, metadataValid, use, false, "multisampled color target", owner});
+    {
+        std::unique_lock lock(guardedMutex());
+        guarded().push_back({context.device, target.address, bytes, target.samples, active, nullptr, use, false, "multisampled color target", target.dccAddress != 0 ? owner : std::weak_ptr<MultisampleTarget>{}});
+        if (target.eqaaFragments != 0) guarded().push_back({context.device, target.fmaskAddress, fmaskBytes(target), target.samples, active, nullptr, use, false, fmaskPlane});
+        if (target.dccAddress != 0) {
+            guarded().push_back({context.device, target.dccAddress, MultisampledDccBytes(target), target.samples, active, metadataValid, use, false, "multisampled color target", owner});
+            if (target.cmaskAddress != 0) guarded().push_back({context.device, target.cmaskAddress, target.cmaskBytes, target.samples, active, metadataValid, use, false, "multisampled color target", owner});
+            if (nativeFmaskSamples(target.samples) && target.fmaskAddress != 0u && target.cmaskAddress != 0u) guarded().push_back({context.device, target.fmaskAddress, SurfaceGuestBytes(fmaskResource(target)), target.samples, active, metadataValid, use, false, "multisampled color target", owner});
+        }
+        guardedGeneration().fetch_add(1, std::memory_order_release);
+        moveGuardSpans();
+        anyGuarded().store(true, std::memory_order_release);
     }
-    guardedGeneration().fetch_add(1, std::memory_order_release);
-    moveGuardSpans();
-    anyGuarded().store(true, std::memory_order_release);
     InstallResidentImageReadGuard_nid_no_patch();
 }
 
@@ -2604,15 +2606,17 @@ std::shared_ptr<Texture> MultisampleTargetFmaskTexture_nid_no_patch(const Contex
 }
 
 void ClearMultisampleTargets(VkDevice device) {
-    TargetsLock lock;
-    std::erase_if(targets(), [&](const auto& target) { return target->context.device == device; });
-    std::unique_lock guardLock(guardedMutex());
-    const auto removed = std::erase_if(guarded(), [&](const auto& range) { return range.device == device; });
-    if (removed != 0) {
-        guardedGeneration().fetch_add(1, std::memory_order_release);
-        moveGuardSpans();
+    {
+        TargetsLock lock;
+        std::erase_if(targets(), [&](const auto& target) { return target->context.device == device; });
+        std::unique_lock guardLock(guardedMutex());
+        const auto removed = std::erase_if(guarded(), [&](const auto& range) { return range.device == device; });
+        if (removed != 0) {
+            guardedGeneration().fetch_add(1, std::memory_order_release);
+            moveGuardSpans();
+        }
+        anyGuarded().store(!guarded().empty(), std::memory_order_release);
     }
-    anyGuarded().store(!guarded().empty(), std::memory_order_release);
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 

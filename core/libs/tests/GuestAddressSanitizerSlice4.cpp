@@ -5,6 +5,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -24,7 +25,6 @@
 #include <unordered_set>
 
 extern "C" int GuestThreadStackSlotState_nid_no_patch(const void* pointer, std::size_t bytes);
-extern "C" int GuestThreadStackBufferState_nid_no_patch(const void* pointer, std::size_t bytes);
 
 namespace {
 
@@ -493,7 +493,12 @@ void* APS5_VABI GuestStackOutputWorker(void* arg) {
     Require(peerSlot != nullptr);
     Require(GuestThreadStackSlotState_nid_no_patch(peerSlot, sizeof(void*)) == 2);
     void* peerCopy = nullptr;
-    Require(__asan_memcpy(&peerCopy, peerSlot, sizeof(peerCopy)) == &peerCopy);
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_memcpy(&peerCopy, peerSlot, sizeof(peerCopy));
+    }));
+    Require(ThrowsGuestFault([&] {
+        __sanitizer_unaligned_store64(peerSlot, 0x1122334455667788ULL);
+    }));
     Require(ThrowsGuestFault([&] {
         (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, peerSlot, nullptr);
     }));
@@ -947,8 +952,8 @@ struct NestedCallbackContext {
 void APS5_VABI NestedOuterStackCallback(void* arg) {
     auto* ctx = static_cast<NestedCallbackContext*>(arg);
     std::array<unsigned char, 64> innerBuf{};
-    Require(GuestThreadStackBufferState_nid_no_patch(ctx->outerBuf, ctx->bytes) == 1);
-    Require(GuestThreadStackBufferState_nid_no_patch(innerBuf.data(), innerBuf.size()) == 1);
+    Require(GuestThreadStackSlotState_nid_no_patch(ctx->outerBuf, ctx->bytes) == 1);
+    Require(GuestThreadStackSlotState_nid_no_patch(innerBuf.data(), innerBuf.size()) == 1);
 
     Require(__asan_memcpy(innerBuf.data(), ctx->outerBuf, ctx->bytes) == innerBuf.data());
     for (std::size_t i = 0; i < ctx->bytes; ++i) {
@@ -960,9 +965,9 @@ void APS5_VABI NestedOuterStackCallback(void* arg) {
     auto* const returnAddrSlot = reinterpret_cast<void*>(cbFrameBase + sizeof(void*));
     auto* const hostGapSlot = reinterpret_cast<void*>(cbFrameBase + 2 * sizeof(void*));
     auto* const straddleSlot = reinterpret_cast<void*>(cbFrameBase + sizeof(void*) / 2);
-    Require(GuestThreadStackBufferState_nid_no_patch(returnAddrSlot, sizeof(void*)) == 2);
-    Require(GuestThreadStackBufferState_nid_no_patch(hostGapSlot, sizeof(void*)) == 2);
-    Require(GuestThreadStackBufferState_nid_no_patch(straddleSlot, sizeof(void*)) == 2);
+    Require(GuestThreadStackSlotState_nid_no_patch(returnAddrSlot, sizeof(void*)) == 2);
+    Require(GuestThreadStackSlotState_nid_no_patch(hostGapSlot, sizeof(void*)) == 2);
+    Require(GuestThreadStackSlotState_nid_no_patch(straddleSlot, sizeof(void*)) == 2);
     Require(ThrowsGuestFault([&] { (void)__asan_memcpy(innerBuf.data(), hostGapSlot, sizeof(void*)); }));
     Require(ThrowsGuestFault([&] { (void)__asan_memset(hostGapSlot, 0xEE, sizeof(void*)); }));
     ctx->completed.store(true, std::memory_order_release);
@@ -999,8 +1004,8 @@ struct ExitTsdContext {
 void APS5_VABI ExitTsdDestructor(void* arg) {
     auto* ctx = static_cast<ExitTsdContext*>(arg);
     std::array<unsigned char, 64> innerBuf{};
-    Require(GuestThreadStackBufferState_nid_no_patch(ctx->outerBuf, ctx->bytes) == 1);
-    Require(GuestThreadStackBufferState_nid_no_patch(innerBuf.data(), innerBuf.size()) == 1);
+    Require(GuestThreadStackSlotState_nid_no_patch(ctx->outerBuf, ctx->bytes) == 1);
+    Require(GuestThreadStackSlotState_nid_no_patch(innerBuf.data(), innerBuf.size()) == 1);
 
     Require(__asan_memcpy(innerBuf.data(), ctx->outerBuf, ctx->bytes) == innerBuf.data());
     for (std::size_t i = 0; i < ctx->bytes; ++i) {
@@ -1011,12 +1016,12 @@ void APS5_VABI ExitTsdDestructor(void* arg) {
     const auto cbFrameBase = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
     const auto outerAddr = reinterpret_cast<std::uintptr_t>(ctx->outerBuf);
     auto* const hostGapSlot = reinterpret_cast<void*>(cbFrameBase + 2 * sizeof(void*));
-    Require(GuestThreadStackBufferState_nid_no_patch(hostGapSlot, sizeof(void*)) == 2);
+    Require(GuestThreadStackSlotState_nid_no_patch(hostGapSlot, sizeof(void*)) == 2);
     Require(ThrowsGuestFault([&] { (void)__asan_memcpy(innerBuf.data(), hostGapSlot, sizeof(void*)); }));
 
     Require(outerAddr > cbFrameBase + 256);
     auto* const midHostChainSlot = reinterpret_cast<void*>(cbFrameBase + 160);
-    Require(GuestThreadStackBufferState_nid_no_patch(midHostChainSlot, sizeof(void*)) == 2);
+    Require(GuestThreadStackSlotState_nid_no_patch(midHostChainSlot, sizeof(void*)) == 2);
     Require(ThrowsGuestFault([&] { (void)__asan_memcpy(innerBuf.data(), midHostChainSlot, sizeof(void*)); }));
     Require(ThrowsGuestFault([&] { (void)__asan_memset(midHostChainSlot, 0xEE, sizeof(void*)); }));
     ctx->completed->store(true, std::memory_order_release);
@@ -1047,6 +1052,49 @@ void TestPthreadExitTsdDestructorHostChainIsolation() {
     Require(scePthreadKeyDelete(arg.key) == 0);
 }
 
+void APS5_VABI CleanupHandlerCallback(void* arg) {
+    auto* ctx = static_cast<NestedCallbackContext*>(arg);
+    std::array<unsigned char, 64> innerBuf{};
+    Require(GuestThreadStackSlotState_nid_no_patch(ctx->outerBuf, ctx->bytes) == 1);
+    Require(GuestThreadStackSlotState_nid_no_patch(innerBuf.data(), innerBuf.size()) == 1);
+    Require(__asan_memcpy(innerBuf.data(), ctx->outerBuf, ctx->bytes) == innerBuf.data());
+    for (std::size_t i = 0; i < ctx->bytes; ++i) {
+        Require(innerBuf[i] == 0x6B);
+    }
+    Require(__asan_memset(ctx->outerBuf, 0x94, ctx->bytes) == ctx->outerBuf);
+
+    const auto cbFrameBase = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    auto* const hostGapSlot = reinterpret_cast<void*>(cbFrameBase + 2 * sizeof(void*));
+    Require(GuestThreadStackSlotState_nid_no_patch(hostGapSlot, sizeof(void*)) == 2);
+    Require(ThrowsGuestFault([&] { (void)__asan_memcpy(innerBuf.data(), hostGapSlot, sizeof(void*)); }));
+    Require(ThrowsGuestFault([&] { (void)__asan_memset(hostGapSlot, 0xEE, sizeof(void*)); }));
+    ctx->completed.store(true, std::memory_order_release);
+}
+
+void* APS5_VABI PthreadCleanupHandlerWorker(void* arg) {
+    auto* completed = static_cast<std::atomic<bool>*>(arg);
+    std::array<unsigned char, 64> outerBuf{};
+    outerBuf.fill(0x6B);
+    NestedCallbackContext ctx{outerBuf.data(), outerBuf.size()};
+    CleanupHandler cleanup{};
+    __pthread_cleanup_push_imp_nid_postfix(&CleanupHandlerCallback, &ctx, &cleanup);
+    __pthread_cleanup_pop_imp_nid_postfix(1);
+    Require(ctx.completed.load(std::memory_order_acquire));
+    for (std::size_t i = 0; i < outerBuf.size(); ++i) {
+        Require(outerBuf[i] == 0x94);
+    }
+    completed->store(true, std::memory_order_release);
+    return nullptr;
+}
+
+void TestPthreadCleanupHandlerGuestSegmentIsolation() {
+    std::atomic<bool> completed{false};
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, PthreadCleanupHandlerWorker, &completed, "asan-cleanup-cb") == 0);
+    Require(scePthreadJoin(thread, nullptr) == 0);
+    Require(completed.load(std::memory_order_acquire));
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1071,6 +1119,7 @@ int main(int argc, char** argv) {
     TestGuestThreadStackOutputSlots();
     TestNestedGuestCallbackOuterStackAccess();
     TestPthreadExitTsdDestructorHostChainIsolation();
+    TestPthreadCleanupHandlerGuestSegmentIsolation();
 
     Require(ThrowsNotImplemented([] { (void)__asan_handle_no_return(); }));
 

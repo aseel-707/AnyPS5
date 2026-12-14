@@ -67,6 +67,7 @@ struct Registry {
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retiring;
     std::list<std::pair<std::uintptr_t, std::size_t>> pendingUnmaps;
     std::list<std::pair<std::uintptr_t, std::size_t>> freeUnmapNodes;
+    std::uint64_t pendingUnmapsEpoch = 0;
 };
 
 Registry& registry() {
@@ -263,7 +264,16 @@ std::atomic<bool (*)(std::uintptr_t, std::size_t)> pinWaiter{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> leaseCacheDropper{nullptr};
 std::atomic<void (*)(const Mapped&, std::uint64_t)> gpuMapObserver{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> unmapObserver{nullptr};
+std::atomic<std::uint64_t> unmapObserverEpoch{0};
 std::atomic<std::uint32_t> gpuMapObserverCalls{0};
+
+void syncPendingUnmapsEpoch(Registry& state) noexcept {
+    const auto epoch = unmapObserverEpoch.load(std::memory_order_acquire);
+    if (state.pendingUnmapsEpoch != epoch) {
+        state.pendingUnmaps.clear();
+        state.pendingUnmapsEpoch = epoch;
+    }
+}
 
 void reserveUnmapNode() {
     auto& state = registry();
@@ -274,6 +284,7 @@ void reserveUnmapNode() {
 
 void drainPendingUnmaps(bool throwOnFailure) {
     auto& state = registry();
+    syncPendingUnmapsEpoch(state);
     while (!state.pendingUnmaps.empty()) {
         const auto observer = unmapObserver.load(std::memory_order_acquire);
         if (observer == nullptr) {
@@ -298,6 +309,7 @@ void drainPendingUnmaps(bool throwOnFailure) {
 
 void drainPendingUnmapsOverlapping(std::uintptr_t address, std::size_t bytes) {
     auto& state = registry();
+    syncPendingUnmapsEpoch(state);
     if (state.pendingUnmaps.empty()) return;
     drainPendingUnmaps(false);
     if (state.pendingUnmaps.empty() || bytes == 0) return;
@@ -335,6 +347,8 @@ void notifyUnmapObserver(std::uintptr_t address, std::size_t bytes) noexcept {
         } catch (...) {
         }
         auto& state = registry();
+        syncPendingUnmapsEpoch(state);
+        if (unmapObserver.load(std::memory_order_acquire) == nullptr) return;
         if (!state.freeUnmapNodes.empty()) {
             auto node = state.freeUnmapNodes.begin();
             *node = {address, bytes};
@@ -1335,8 +1349,7 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
 void GuestAllocationsSetUnmapObserver_nid_postfix(void (*callback)(std::uintptr_t, std::size_t)) {
     unmapObserver.store(callback, std::memory_order_release);
     if (callback == nullptr) {
-        std::unique_lock lock(registry().mutex);
-        registry().pendingUnmaps.clear();
+        unmapObserverEpoch.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 

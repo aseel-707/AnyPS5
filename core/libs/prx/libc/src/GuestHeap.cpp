@@ -173,7 +173,17 @@ public:
 
     void FreeDirect(void* raw, std::size_t blockBytes) noexcept {
         drainPendingDirect();
-        PendingDirect item{raw, blockBytes, true, false};
+        PendingDirect item{raw, raw, blockBytes, true, false, true};
+        if (tryReleaseDirect(item)) {
+            discardSpareDirectNode();
+        } else {
+            enqueuePendingDirect(item);
+        }
+    }
+
+    void DeferDirectRelease(void* raw, void* registered, std::size_t blockBytes, bool arenaBacked) noexcept {
+        drainPendingDirect();
+        PendingDirect item{raw, registered, blockBytes, false, false, arenaBacked};
         if (tryReleaseDirect(item)) {
             discardSpareDirectNode();
         } else {
@@ -194,7 +204,7 @@ public:
     void Free(void* raw, std::size_t blockBytes) noexcept {
         drainPendingDirect();
         if (BypassesLargeCache(blockBytes)) {
-            PendingDirect item{raw, blockBytes, false, false};
+            PendingDirect item{raw, raw, blockBytes, false, false, true};
             if (tryReleaseDirect(item)) {
                 discardSpareDirectNode();
             } else {
@@ -225,9 +235,11 @@ private:
 
     struct PendingDirect {
         void* raw = nullptr;
+        void* registered = nullptr;
         std::size_t bytes = 0;
         bool unregistered = true;
         bool resetDone = false;
+        bool arenaBacked = true;
     };
 
     ArenaHeap() {
@@ -243,8 +255,13 @@ private:
         try {
             if (!item.unregistered) {
                 GuestAllocations::Mutation mutation;
-                if (!mutation.TryRemove(item.raw)) return false;
+                if (!mutation.TryRemove(item.registered != nullptr ? item.registered : item.raw)) return false;
                 item.unregistered = true;
+            }
+            if (!item.arenaBacked) {
+                std::free(item.raw);
+                shrink(usage().system, item.bytes);
+                return true;
             }
             if (!item.resetDone) {
                 GuestArena::GuestArenaReset_nid_postfix(item.raw, item.bytes);
@@ -562,6 +579,7 @@ void* rawAllocate(std::size_t total, std::size_t& blockBytes, bool direct, bool 
     if (arenaBacked) {
         return direct ? ArenaHeap::Get().AllocateDirect(total, blockBytes, drain) : ArenaHeap::Get().Allocate(total, blockBytes, drain);
     }
+    if (drain) ArenaHeap::Get().DrainPendingDirect();
     blockBytes = total;
     void* raw = std::malloc(total);
     if (raw == nullptr) throw std::bad_alloc();
@@ -574,6 +592,7 @@ void rawFree(void* raw, std::size_t blockBytes, bool direct, bool arenaBacked) n
         if (direct) ArenaHeap::Get().FreeDirect(raw, blockBytes);
         else ArenaHeap::Get().Free(raw, blockBytes);
     } else {
+        ArenaHeap::Get().DrainPendingDirect();
         std::free(raw);
         shrink(usage().system, blockBytes);
     }
@@ -764,6 +783,35 @@ void GuestHeapFree_nid_postfix(void* pointer) {
     }
     notifyFreeObserver(pointer);
     rawFree(block.raw, block.blockBytes, true, block.arenaBacked);
+}
+
+bool GuestHeapDeferFree_nid_no_patch(void* pointer) noexcept {
+    if (pointer == nullptr) return true;
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    Block block{};
+    bool bypassLargeCache = false;
+    {
+        std::lock_guard lock(shard.lock);
+        try {
+            block = validatedBlockLocked(shard, pointer);
+        } catch (...) {
+            return false;
+        }
+        bypassLargeCache = !block.directRegistered && block.arenaBacked && ArenaHeap::Get().BypassesLargeCache(block.blockBytes);
+        shard.entries.erase(pointer);
+    }
+    shrink(usage().inUse, block.blockBytes);
+    notifyFreeObserver(pointer);
+    if (block.directRegistered || bypassLargeCache) {
+        ArenaHeap::Get().DeferDirectRelease(
+            block.raw,
+            block.directRegistered ? pointer : block.raw,
+            block.blockBytes,
+            block.arenaBacked);
+    } else {
+        rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
+    }
+    return true;
 }
 
 void GuestHeapFillAndFree_nid_no_patch(void* pointer, int fill) {

@@ -4701,17 +4701,7 @@ static std::size_t retireDepthOver(std::uintptr_t address, std::size_t bytes, bo
             if (first < last && part.address < first && last < finish) ++extraSplits;
         }
         if (extraSplits > 0u) {
-            if (replaced) {
-                range.live.reserve(range.live.size() + extraSplits);
-            } else {
-                try {
-                    range.live.reserve(range.live.size() + extraSplits);
-                } catch (...) {
-                    range.live.clear();
-                    range.active->store(false, std::memory_order_release);
-                    range.hostWritten->store(false, std::memory_order_release);
-                }
-            }
+            range.live.reserve(range.live.size() + extraSplits);
         }
     }
     for (auto& range : depthGuards()) {
@@ -5726,28 +5716,30 @@ void DiscardHtileDepthClear(const HtileClearDispatch& dispatch, std::uint64_t ht
 }
 
 void ClearDepthSurfaces(VkDevice device) {
-    std::lock_guard gpu(GuestMemory::GpuMutex());
     {
-        std::lock_guard lock(htileMasksMutex());
-        std::erase_if(htileMasks(), [&](const HtileMaskWrite& write) { return write.device == device; });
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        {
+            std::lock_guard lock(htileMasksMutex());
+            std::erase_if(htileMasks(), [&](const HtileMaskWrite& write) { return write.device == device; });
+        }
+        std::lock_guard lock(surfacesMutex());
+        drawnDepth = nullptr;
+        surfacesSerial.fetch_add(1, std::memory_order_release);
+        std::erase_if(depthOwners(), [&](const auto& entry) { return entry.first.first == device; });
+        std::erase_if(stencilOwners(), [&](const auto& entry) { return entry.first.first == device; });
+        std::erase_if(surfaces(), [&](const auto& surface) { return surface->context.device == device; });
+        std::erase_if(expandWrites(), [&](const auto& entry) { return entry.first.first == device; });
+        std::erase_if(unstoredExpands(), [&](const auto& entry) { return entry.first.first == device; });
+        std::erase_if(planeCopies(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
+        std::erase_if(layeredStorages(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
+        {
+            std::lock_guard passesLock(depthToStoragePassesMutex());
+            std::erase_if(depthToStoragePasses(), [&](const auto& pass) { return pass->Device() == device; });
+        }
+        std::unique_lock guardLock(depthGuardMutex());
+        const auto removed = std::erase_if(depthGuards(), [&](const auto& range) { return range.device == device; });
+        publishDepthGuards(removed != 0);
     }
-    std::lock_guard lock(surfacesMutex());
-    drawnDepth = nullptr;
-    surfacesSerial.fetch_add(1, std::memory_order_release);
-    std::erase_if(depthOwners(), [&](const auto& entry) { return entry.first.first == device; });
-    std::erase_if(stencilOwners(), [&](const auto& entry) { return entry.first.first == device; });
-    std::erase_if(surfaces(), [&](const auto& surface) { return surface->context.device == device; });
-    std::erase_if(expandWrites(), [&](const auto& entry) { return entry.first.first == device; });
-    std::erase_if(unstoredExpands(), [&](const auto& entry) { return entry.first.first == device; });
-    std::erase_if(planeCopies(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
-    std::erase_if(layeredStorages(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
-    {
-        std::lock_guard passesLock(depthToStoragePassesMutex());
-        std::erase_if(depthToStoragePasses(), [&](const auto& pass) { return pass->Device() == device; });
-    }
-    std::unique_lock guardLock(depthGuardMutex());
-    const auto removed = std::erase_if(depthGuards(), [&](const auto& range) { return range.device == device; });
-    publishDepthGuards(removed != 0);
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 

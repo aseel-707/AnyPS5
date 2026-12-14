@@ -48,7 +48,7 @@
 #include <windows.h>
 #endif
 
-extern "C" int GuestThreadStackBufferState_nid_no_patch(const void* pointer, std::size_t bytes);
+extern "C" int GuestThreadStackSlotState_nid_no_patch(const void* pointer, std::size_t bytes);
 
 namespace {
 
@@ -1352,13 +1352,17 @@ public:
         : ptr(ptr), rollbackPoisonNode(std::move(rollbackPoisonNode)) {}
     ~AllocationRollbackGuard() noexcept {
         if (ptr != nullptr) {
+            ErrnoGuard guard;
             try {
-                ErrnoGuard guard;
                 free_nid_postfix(ptr);
-                if (registeredGeneration.has_value()) {
-                    GetState().UnregisterAllocationIfGenerationPrepared(ptr, registeredGeneration, rollbackPoisonNode);
-                }
             } catch (...) {
+                GuestHeap::GuestHeapDeferFree_nid_no_patch(ptr);
+            }
+            if (registeredGeneration.has_value()) {
+                try {
+                    GetState().UnregisterAllocationIfGenerationPrepared(ptr, registeredGeneration, rollbackPoisonNode);
+                } catch (...) {
+                }
             }
         }
     }
@@ -1488,7 +1492,7 @@ bool IsGuestAccessibleMemory(const void* pointer, std::size_t bytes, bool requir
     const auto start = reinterpret_cast<std::uintptr_t>(pointer);
     if (bytes > UINTPTR_MAX - start) return false;
     try {
-        const int stackState = GuestThreadStackBufferState_nid_no_patch(pointer, bytes);
+        const int stackState = GuestThreadStackSlotState_nid_no_patch(pointer, bytes);
         if (stackState == 1) return true;
         if (stackState == 2) return false;
     } catch (...) {

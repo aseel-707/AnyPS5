@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 
@@ -623,6 +624,106 @@ void TestNonZeroCacheBudgetEviction() {
     Require(afterDrain == nullptr || afterDrain->backingSerial != initialBacking);
 }
 
+void TestUnmapObserverResetClearsPendingWithoutDeadlock() {
+    static std::atomic<int> seenCalls{0};
+    static std::atomic<std::uintptr_t> seenAddress{0};
+    seenCalls.store(0, std::memory_order_relaxed);
+    seenAddress.store(0, std::memory_order_relaxed);
+
+    struct ObserverGuard {
+        ~ObserverGuard() noexcept {
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(nullptr);
+        }
+    } guard;
+
+    GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix([](std::uintptr_t, std::size_t) {
+        throw std::bad_alloc();
+    });
+
+    void* const stale = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x7100000000ULL));
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(stale, 4096, true, true, true);
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(stale);
+    }
+
+    GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(nullptr);
+    GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix([](std::uintptr_t address, std::size_t) {
+        seenCalls.fetch_add(1, std::memory_order_relaxed);
+        seenAddress.store(address, std::memory_order_relaxed);
+    });
+
+    void* const fresh = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x7100010000ULL));
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(fresh, 4096, true, true, true);
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(fresh);
+    }
+    Require(seenCalls.load(std::memory_order_relaxed) == 1);
+    Require(seenAddress.load(std::memory_order_relaxed) == reinterpret_cast<std::uintptr_t>(fresh));
+}
+
+void TestGuestArenaSplitReleaseOomPreservesSpan() {
+#ifndef _WIN32
+    if (!GuestArena::GuestArenaAvailable_nid_postfix()) return;
+    constexpr std::size_t kPage = 0x4000;
+    void* base = GuestArena::GuestArenaAllocate_nid_postfix(3 * kPage, kPage);
+    Require(base != nullptr);
+    auto* const baseBytes = static_cast<unsigned char*>(base);
+    void* const middle = baseBytes + kPage;
+    const auto middleAddr = reinterpret_cast<std::uintptr_t>(middle);
+
+    bool threw = false;
+    gFailNewCountdown.store(1, std::memory_order_release);
+    try {
+        GuestArena::GuestArenaRelease_nid_postfix(middle, kPage);
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    gFailNewCountdown.store(0, std::memory_order_release);
+    Require(threw);
+
+    void* probe = GuestArena::GuestArenaAllocate_nid_postfix(kPage, kPage);
+    Require(probe != nullptr);
+    const auto probeAddr = reinterpret_cast<std::uintptr_t>(probe);
+    Require(probeAddr + kPage <= middleAddr || probeAddr >= middleAddr + kPage);
+    GuestArena::GuestArenaRelease_nid_postfix(probe, kPage);
+
+    GuestArena::GuestArenaRelease_nid_postfix(middle, kPage);
+    GuestArena::GuestArenaRelease_nid_postfix(base, kPage);
+    GuestArena::GuestArenaRelease_nid_postfix(baseBytes + 2 * kPage, kPage);
+#endif
+}
+
+void TestGuestHeapDeferFreeDefersPinnedBlock() {
+    void* direct = GuestHeap::GuestHeapAlignForGpu_nid_postfix(64, 4096);
+    Require(direct != nullptr);
+    const auto addr = reinterpret_cast<std::uintptr_t>(direct);
+    auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(addr, false);
+    Require(pin != nullptr);
+    const std::uint64_t initialBacking = pin->backingSerial;
+
+    Require(GuestHeap::GuestHeapDeferFree_nid_no_patch(direct));
+    {
+        const auto stillPinned = GuestAllocations::GuestAllocationsLookup_nid_postfix(addr, false);
+        Require(stillPinned != nullptr && stillPinned->backingSerial == initialBacking);
+    }
+
+    pin.reset();
+    void* trigger = malloc_nid_postfix(64);
+    Require(trigger != nullptr);
+    free_nid_postfix(trigger);
+
+    const auto afterDrain = GuestAllocations::GuestAllocationsLookup_nid_postfix(addr, false);
+    Require(afterDrain == nullptr || afterDrain->backingSerial != initialBacking);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -656,6 +757,9 @@ int main(int argc, char** argv) {
     TestPendingDrainReachesAllEntries();
     TestDirectArenaResetFailureRetry();
     TestPendingQueueRetainsEntriesUnderOom();
+    TestUnmapObserverResetClearsPendingWithoutDeadlock();
+    TestGuestArenaSplitReleaseOomPreservesSpan();
+    TestGuestHeapDeferFreeDefersPinnedBlock();
 #ifndef _WIN32
     const pid_t child = fork();
     Require(child >= 0);

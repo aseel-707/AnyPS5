@@ -209,6 +209,27 @@ public:
         std::lock_guard lock(_lock);
         const auto start = reinterpret_cast<std::uintptr_t>(pointer);
         const auto end = start + bytes;
+        std::size_t nodesNeeded = 0;
+        {
+            auto it = _used.upper_bound(start);
+            if (it != _used.begin()) --it;
+            for (; it != _used.end() && it->first < end; ++it) {
+                if (it->second <= start) continue;
+                if (it->first < start && it->second > end) ++nodesNeeded;
+            }
+            for (const auto& [holeStart, holeEnd] : _holes) {
+                if (holeStart < end && start < holeEnd) ++nodesNeeded;
+            }
+        }
+        std::vector<std::map<std::uintptr_t, std::uintptr_t>::node_type> spareNodes;
+        if (nodesNeeded != 0) {
+            spareNodes.reserve(nodesNeeded);
+            std::map<std::uintptr_t, std::uintptr_t> staging;
+            for (std::size_t i = 0; i < nodesNeeded; ++i) {
+                staging.emplace(i, i);
+                spareNodes.push_back(staging.extract(staging.begin()));
+            }
+        }
 #ifdef __EMSCRIPTEN__
         NoteDirtyLocked(start, end);
 #endif
@@ -223,12 +244,37 @@ public:
                 ++it;
                 continue;
             }
-            it = _used.erase(it);
-            if (rangeStart < start) _used.emplace(rangeStart, start);
-            if (rangeEnd > end) _used.emplace(end, rangeEnd);
+            if (rangeStart < start && rangeEnd > end) {
+                it->second = start;
+                auto node = std::move(spareNodes.back());
+                spareNodes.pop_back();
+                node.key() = end;
+                node.mapped() = rangeEnd;
+                _used.insert(std::move(node));
+                break;
+            }
+            if (rangeStart < start) {
+                it->second = start;
+                ++it;
+            } else if (rangeEnd > end) {
+                auto next = std::next(it);
+                auto node = _used.extract(it);
+                node.key() = end;
+                node.mapped() = rangeEnd;
+                _used.insert(std::move(node));
+                it = next;
+            } else {
+                it = _used.erase(it);
+            }
         }
         for (const auto& [holeStart, holeEnd] : _holes) {
-            if (holeStart < end && start < holeEnd) _used.emplace(holeStart, holeEnd);
+            if (holeStart < end && start < holeEnd && _used.find(holeStart) == _used.end()) {
+                auto node = std::move(spareNodes.back());
+                spareNodes.pop_back();
+                node.key() = holeStart;
+                node.mapped() = holeEnd;
+                _used.insert(std::move(node));
+            }
         }
     }
 
