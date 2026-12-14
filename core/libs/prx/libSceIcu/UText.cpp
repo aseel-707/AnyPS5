@@ -398,6 +398,21 @@ void ClearFrozenCustom(const UText* ut) {
     gFrozenCustom.erase(reinterpret_cast<std::uintptr_t>(ut));
 }
 
+void ClearStaleRegistration(const UText* ut) {
+    HandlePtr stale;
+    {
+        std::lock_guard<std::mutex> lock(gHandleMutex);
+        const auto key = reinterpret_cast<std::uintptr_t>(ut);
+        gFrozenCustom.erase(key);
+        const auto it = gHandles.find(key);
+        if (it != gHandles.end()) {
+            stale = std::move(it->second.handle);
+            gHandles.erase(it);
+        }
+    }
+    stale.reset();
+}
+
 void MarkFrozenCustom(const UText* ut) {
     std::lock_guard<std::mutex> lock(gHandleMutex);
     gFrozenCustom.insert(reinterpret_cast<std::uintptr_t>(ut));
@@ -456,6 +471,24 @@ void ValidateChunkCursor(const ResolvedHandle& resolved, const GuestUText& g, co
     if (resolved.isBuiltin) {
         if (!Icu::UTextBackend::ValidateCursor(resolved.handle.get(), ToChunkState(g))) {
             GuestFault_nid_no_patch(caller);
+        }
+        return;
+    }
+    if (g.chunkLength < 0 || g.chunkOffset < 0 || g.chunkOffset > g.chunkLength) {
+        GuestFault_nid_no_patch(caller);
+    }
+}
+
+void ValidateAndSyncChunkCursor(UText* ut, const ResolvedHandle& resolved, GuestUText& g, const char* caller) {
+    if (resolved.isBuiltin) {
+        auto state = ToChunkState(g);
+        bool refreshed = false;
+        if (!Icu::UTextBackend::ValidateAndRefreshCursor(resolved.handle.get(), &state, &refreshed)) {
+            GuestFault_nid_no_patch(caller);
+        }
+        if (refreshed) {
+            ApplyChunkState(g, state);
+            StoreUText(ut, g, caller);
         }
         return;
     }
@@ -806,6 +839,7 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
             init.extraSize = extraSpace;
             init.pExtra = static_cast<std::uint8_t*>(raw) + sizeof(GuestUText);
         }
+        ClearStaleRegistration(reinterpret_cast<UText*>(raw));
         StoreUText(reinterpret_cast<UText*>(raw), init, __func__);
         if (extraSpace > 0) {
             ZeroGuestBytes(init.pExtra, static_cast<std::size_t>(extraSpace), __func__);
@@ -824,7 +858,10 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
         CloseProvider(ut, g, __func__);
         g = LoadUText(ut, __func__);
     } else {
-        ClearFrozenCustom(ut);
+        ClearStaleRegistration(ut);
+    }
+    if (IsBuiltinFuncsTable(g.pFuncs)) {
+        g.pFuncs = nullptr;
     }
     g.flags &= ~UtextOpen;
     WriteField<std::int32_t>(ut, offsetof(GuestUText, flags), g.flags, __func__);
@@ -1115,11 +1152,11 @@ std::int64_t APS5_VABI utext_getNativeIndex_nid_postfix(const UText* ut) {
 void APS5_VABI utext_setNativeIndex_nid_postfix(UText* ut, std::int64_t nativeIndex) {
     GuestUText g = LoadUText(ut, __func__);
     const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     if (nativeIndex < g.chunkNativeStart || nativeIndex >= g.chunkNativeLimit) {
         CallAccess(ut, nativeIndex, true, __func__);
         g = LoadUText(ut, __func__);
-        ValidateChunkCursor(resolved, g, __func__);
+        ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     } else if (static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart) <= g.nativeIndexingLimit) {
         g.chunkOffset = static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
@@ -1133,7 +1170,7 @@ void APS5_VABI utext_setNativeIndex_nid_postfix(UText* ut, std::int64_t nativeIn
             if (g.chunkOffset == 0) {
                 CallAccess(ut, g.chunkNativeStart, false, __func__);
                 g = LoadUText(ut, __func__);
-                ValidateChunkCursor(resolved, g, __func__);
+                ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
             }
             if (g.chunkOffset > 0) {
                 const char16_t lead = ReadChunkUnit(g, g.chunkOffset - 1, __func__);
@@ -1149,13 +1186,13 @@ void APS5_VABI utext_setNativeIndex_nid_postfix(UText* ut, std::int64_t nativeIn
 std::int8_t APS5_VABI utext_moveIndex32_nid_postfix(UText* ut, std::int32_t delta) {
     GuestUText g = LoadUText(ut, __func__);
     const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     if (delta > 0) {
         do {
             if (g.chunkOffset >= g.chunkLength) {
                 if (!CallAccess(ut, g.chunkNativeLimit, true, __func__)) return 0;
                 g = LoadUText(ut, __func__);
-                ValidateChunkCursor(resolved, g, __func__);
+                ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
             }
             const char16_t c = ReadChunkUnit(g, g.chunkOffset, __func__);
             if (IsSurrogate(c)) {
@@ -1171,7 +1208,7 @@ std::int8_t APS5_VABI utext_moveIndex32_nid_postfix(UText* ut, std::int32_t delt
             if (g.chunkOffset <= 0) {
                 if (!CallAccess(ut, g.chunkNativeStart, false, __func__)) return 0;
                 g = LoadUText(ut, __func__);
-                ValidateChunkCursor(resolved, g, __func__);
+                ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
             }
             const char16_t c = ReadChunkUnit(g, g.chunkOffset - 1, __func__);
             if (IsSurrogate(c)) {
@@ -1189,7 +1226,7 @@ std::int8_t APS5_VABI utext_moveIndex32_nid_postfix(UText* ut, std::int32_t delt
 std::int64_t APS5_VABI utext_getPreviousNativeIndex_nid_postfix(UText* ut) {
     GuestUText g = LoadUText(ut, __func__);
     const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     const std::int32_t i = g.chunkOffset - 1;
     if (i >= 0) {
         const char16_t c = ReadChunkUnit(g, i, __func__);
@@ -1214,11 +1251,11 @@ std::int64_t APS5_VABI utext_getPreviousNativeIndex_nid_postfix(UText* ut) {
 std::int32_t APS5_VABI utext_current32_nid_postfix(UText* ut) {
     GuestUText g = LoadUText(ut, __func__);
     const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     if (g.chunkOffset == g.chunkLength) {
         if (!CallAccess(ut, g.chunkNativeLimit, true, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
-        ValidateChunkCursor(resolved, g, __func__);
+        ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     }
     const std::int32_t c = ReadChunkUnit(g, g.chunkOffset, __func__);
     if (!IsLead(c)) return c;
@@ -1228,13 +1265,13 @@ std::int32_t APS5_VABI utext_current32_nid_postfix(UText* ut) {
     } else {
         const std::int64_t nativePosition = g.chunkNativeLimit;
         if (CallAccess(ut, nativePosition, true, __func__)) {
-            const GuestUText nextG = LoadUText(ut, __func__);
-            ValidateChunkCursor(resolved, nextG, __func__);
+            GuestUText nextG = LoadUText(ut, __func__);
+            ValidateAndSyncChunkCursor(ut, resolved, nextG, __func__);
             trail = ReadChunkUnit(nextG, nextG.chunkOffset, __func__);
         }
         const bool restored = CallAccess(ut, nativePosition, false, __func__);
         g = LoadUText(ut, __func__);
-        ValidateChunkCursor(resolved, g, __func__);
+        ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
         g.chunkOffset = g.chunkLength - 1;
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
         if (!restored) return Sentinel;
@@ -1246,7 +1283,7 @@ std::int32_t APS5_VABI utext_current32_nid_postfix(UText* ut) {
 std::int32_t APS5_VABI utext_char32At_nid_postfix(UText* ut, std::int64_t nativeIndex) {
     GuestUText g = LoadUText(ut, __func__);
     const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     if (nativeIndex >= g.chunkNativeStart && nativeIndex < g.chunkNativeStart + g.nativeIndexingLimit) {
         g.chunkOffset = static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
@@ -1255,7 +1292,7 @@ std::int32_t APS5_VABI utext_char32At_nid_postfix(UText* ut, std::int64_t native
     }
     utext_setNativeIndex_nid_postfix(ut, nativeIndex);
     g = LoadUText(ut, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     if (nativeIndex >= g.chunkNativeStart && g.chunkOffset < g.chunkLength) {
         std::int32_t c = ReadChunkUnit(g, g.chunkOffset, __func__);
         if (IsSurrogate(c)) c = utext_current32_nid_postfix(ut);
@@ -1267,11 +1304,11 @@ std::int32_t APS5_VABI utext_char32At_nid_postfix(UText* ut, std::int64_t native
 std::int32_t APS5_VABI utext_next32_nid_postfix(UText* ut) {
     GuestUText g = LoadUText(ut, __func__);
     const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     if (g.chunkOffset >= g.chunkLength) {
         if (!CallAccess(ut, g.chunkNativeLimit, true, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
-        ValidateChunkCursor(resolved, g, __func__);
+        ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     }
     const std::int32_t c = ReadChunkUnit(g, g.chunkOffset, __func__);
     g.chunkOffset++;
@@ -1280,7 +1317,7 @@ std::int32_t APS5_VABI utext_next32_nid_postfix(UText* ut) {
     if (g.chunkOffset >= g.chunkLength) {
         if (!CallAccess(ut, g.chunkNativeLimit, true, __func__)) return c;
         g = LoadUText(ut, __func__);
-        ValidateChunkCursor(resolved, g, __func__);
+        ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     }
     const std::int32_t trail = ReadChunkUnit(g, g.chunkOffset, __func__);
     if (!IsTrail(trail)) return c;
@@ -1292,11 +1329,11 @@ std::int32_t APS5_VABI utext_next32_nid_postfix(UText* ut) {
 std::int32_t APS5_VABI utext_previous32_nid_postfix(UText* ut) {
     GuestUText g = LoadUText(ut, __func__);
     const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     if (g.chunkOffset <= 0) {
         if (!CallAccess(ut, g.chunkNativeStart, false, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
-        ValidateChunkCursor(resolved, g, __func__);
+        ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     }
     g.chunkOffset--;
     WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
@@ -1305,7 +1342,7 @@ std::int32_t APS5_VABI utext_previous32_nid_postfix(UText* ut) {
     if (g.chunkOffset <= 0) {
         if (!CallAccess(ut, g.chunkNativeStart, false, __func__)) return c;
         g = LoadUText(ut, __func__);
-        ValidateChunkCursor(resolved, g, __func__);
+        ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     }
     const std::int32_t lead = ReadChunkUnit(g, g.chunkOffset - 1, __func__);
     if (!IsLead(lead)) return c;
@@ -1317,11 +1354,11 @@ std::int32_t APS5_VABI utext_previous32_nid_postfix(UText* ut) {
 std::int32_t APS5_VABI utext_next32From_nid_postfix(UText* ut, std::int64_t nativeIndex) {
     GuestUText g = LoadUText(ut, __func__);
     const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     if (nativeIndex < g.chunkNativeStart || nativeIndex >= g.chunkNativeLimit) {
         if (!CallAccess(ut, nativeIndex, true, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
-        ValidateChunkCursor(resolved, g, __func__);
+        ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     } else if (nativeIndex - g.chunkNativeStart <= static_cast<std::int64_t>(g.nativeIndexingLimit)) {
         g.chunkOffset = static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
@@ -1342,11 +1379,11 @@ std::int32_t APS5_VABI utext_next32From_nid_postfix(UText* ut, std::int64_t nati
 std::int32_t APS5_VABI utext_previous32From_nid_postfix(UText* ut, std::int64_t nativeIndex) {
     GuestUText g = LoadUText(ut, __func__);
     const ResolvedHandle resolved = ResolveHandle(ut, g, __func__);
-    ValidateChunkCursor(resolved, g, __func__);
+    ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     if (nativeIndex <= g.chunkNativeStart || nativeIndex > g.chunkNativeLimit) {
         if (!CallAccess(ut, nativeIndex, false, __func__)) return Sentinel;
         g = LoadUText(ut, __func__);
-        ValidateChunkCursor(resolved, g, __func__);
+        ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
     } else if (nativeIndex - g.chunkNativeStart <= static_cast<std::int64_t>(g.nativeIndexingLimit)) {
         g.chunkOffset = static_cast<std::int32_t>(nativeIndex - g.chunkNativeStart);
         WriteField<std::int32_t>(ut, offsetof(GuestUText, chunkOffset), g.chunkOffset, __func__);
@@ -1356,7 +1393,7 @@ std::int32_t APS5_VABI utext_previous32From_nid_postfix(UText* ut, std::int64_t 
         if (g.chunkOffset == 0) {
             if (!CallAccess(ut, nativeIndex, false, __func__)) return Sentinel;
             g = LoadUText(ut, __func__);
-            ValidateChunkCursor(resolved, g, __func__);
+            ValidateAndSyncChunkCursor(ut, resolved, g, __func__);
         }
     }
     g.chunkOffset--;

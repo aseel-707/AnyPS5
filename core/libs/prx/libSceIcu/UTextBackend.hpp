@@ -32,6 +32,7 @@ std::int32_t ProviderProperties(const Handle* handle);
 bool IsWritable(const Handle* handle);
 void Freeze(Handle* handle, ChunkState* state);
 bool ValidateCursor(const Handle* handle, const ChunkState& state);
+bool ValidateAndRefreshCursor(Handle* handle, ChunkState* state, bool* refreshed);
 bool NativeLength(Handle* handle, ChunkState* state, std::int64_t* length);
 bool Access(Handle* handle, std::int64_t nativeIndex, bool forward, ChunkState* state, bool* accessed);
 bool Extract(Handle* handle, std::int64_t start, std::int64_t limit, char16_t* dest, std::int32_t destCapacity,

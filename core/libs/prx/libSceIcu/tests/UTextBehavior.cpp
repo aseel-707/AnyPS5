@@ -797,6 +797,109 @@ void TestDeepCloneChunkIndependence() {
     Require(utext_close(deepStr) == nullptr, "close deep const UnicodeString");
 }
 
+void TestShallowOfDeepCloneLifetimes() {
+    std::vector<char16_t> srcUChars = {u'A', u'B', u'C', u'D', u'E'};
+    std::int32_t status = UZeroError;
+    UText* uSrc = utext_openUChars(nullptr, srcUChars.data(), static_cast<std::int64_t>(srcUChars.size()), &status);
+    Require(status == UZeroError && uSrc != nullptr, "open uchars for shallow-of-deep test");
+    UText* uDeep = utext_clone_nid_postfix(nullptr, uSrc, 1, 1, &status);
+    Require(status == UZeroError && uDeep != nullptr, "deep clone uchars for shallow-of-deep test");
+    Require(utext_close(uSrc) == nullptr, "close original uchars");
+    std::fill(srcUChars.begin(), srcUChars.end(), u'X');
+
+    UText* uShallow = utext_clone_nid_postfix(nullptr, uDeep, 0, 1, &status);
+    Require(status == UZeroError && uShallow != nullptr, "shallow clone of deep uchars");
+    UText* uShallow2 = utext_clone_nid_postfix(nullptr, uShallow, 0, 1, &status);
+    Require(status == UZeroError && uShallow2 != nullptr, "second-level shallow clone of deep uchars");
+    Require(utext_close(uDeep) == nullptr, "close deep uchars before shallow clones");
+
+    Require(utext_next32_nid_postfix(uShallow) == u'A', "shallow of deep uchars next32 A");
+    Require(utext_char32At_nid_postfix(uShallow, 4) == u'E', "shallow of deep uchars char32At E");
+    char16_t uOut[16]{};
+    status = UZeroError;
+    const std::int32_t uLen = utext_extract_nid_postfix(uShallow, 0, 5, uOut, 16, &status);
+    Require(status == UZeroError && std::u16string(uOut, static_cast<std::size_t>(uLen)) == u"ABCDE", "shallow of deep uchars extract");
+    Require(utext_close(uShallow) == nullptr, "close first shallow uchars");
+    Require(utext_char32At_nid_postfix(uShallow2, 2) == u'C', "second-level shallow uchars survives first shallow close");
+    Require(utext_close(uShallow2) == nullptr, "close second shallow uchars");
+
+    const std::u16string shortText = u"Short";
+    const GuestUnicodeString shortStr = MakeShortUnicodeString(shortText);
+    status = UZeroError;
+    UText* sSrc = utext_openConstUnicodeString(nullptr, &shortStr, &status);
+    Require(status == UZeroError && sSrc != nullptr, "open const UnicodeString for shallow-of-deep test");
+    UText* sDeep = utext_clone_nid_postfix(nullptr, sSrc, 1, 0, &status);
+    Require(status == UZeroError && sDeep != nullptr && utext_isWritable_nid_postfix(sDeep) == 1, "deep writable const UnicodeString");
+    Require(utext_close(sSrc) == nullptr, "close original const UnicodeString");
+
+    UText* sShallow = utext_clone_nid_postfix(nullptr, sDeep, 0, 0, &status);
+    Require(status == UZeroError && sShallow != nullptr, "shallow clone of deep const UnicodeString");
+
+    const std::u16string bigRepl(64, u'M');
+    status = UZeroError;
+    const std::int32_t delta = utext_replace_nid_postfix(sDeep, 0, 5, bigRepl.data(), static_cast<std::int32_t>(bigRepl.size()), &status);
+    Require(status == UZeroError && delta == 59, "replace deep const UnicodeString forces heap reallocation");
+
+    Require(utext_nativeLength_nid_postfix(sShallow) == 64, "shallow clone observes reallocated length");
+    Require(utext_next32_nid_postfix(sShallow) == u'M', "shallow clone next32 after reallocation");
+    Require(utext_close(sDeep) == nullptr, "close deep const UnicodeString before shallow");
+
+    Require(utext_char32At_nid_postfix(sShallow, 63) == u'M', "shallow of deep const UnicodeString survives deep close");
+    char16_t sOut[80]{};
+    status = UZeroError;
+    const std::int32_t sLen = utext_extract_nid_postfix(sShallow, 0, 64, sOut, 80, &status);
+    Require(status == UZeroError && std::u16string(sOut, static_cast<std::size_t>(sLen)) == bigRepl, "shallow extract after deep close");
+    const char16_t bang[] = {u'!'};
+    status = UZeroError;
+    Require(utext_replace_nid_postfix(sShallow, 0, 1, bang, 1, &status) == 0 && status == UZeroError, "shallow replace after deep close");
+    Require(utext_char32At_nid_postfix(sShallow, 0) == u'!', "shallow updated content after deep close");
+    Require(utext_close(sShallow) == nullptr, "close shallow const UnicodeString");
+
+    const GuestUnicodeString emptyStr = MakeShortUnicodeString(u"");
+    status = UZeroError;
+    UText* emptySrc = utext_openConstUnicodeString(nullptr, &emptyStr, &status);
+    Require(status == UZeroError && emptySrc != nullptr, "open empty const UnicodeString");
+    UText* emptyDeep = utext_clone_nid_postfix(nullptr, emptySrc, 1, 0, &status);
+    Require(status == UZeroError && emptyDeep != nullptr && utext_nativeLength_nid_postfix(emptyDeep) == 0, "deep clone empty const UnicodeString succeeds");
+    Require(utext_close(emptySrc) == nullptr, "close empty source");
+    Require(utext_close(emptyDeep) == nullptr, "close empty deep clone");
+}
+
+void TestSetupResetAndStaleRegistration() {
+    GuestUTextView stack{};
+    stack.magic = UtextMagic;
+    stack.sizeOfStruct = UtextStructSize;
+    auto* stackUt = reinterpret_cast<UText*>(&stack);
+
+    const char utf8[] = "ResetMe";
+    std::int32_t status = UZeroError;
+    Require(utext_openUTF8_nid_postfix(stackUt, utf8, 7, &status) == stackUt && status == UZeroError, "open utf8 into stack utext");
+    Require(utext_setup(stackUt, 0, &status) == stackUt && status == UZeroError, "utext_setup resets open builtin stack utext");
+    Require(utext_close(stackUt) == stackUt, "utext_close after utext_setup on builtin stack utext succeeds");
+
+    std::memset(&stack, 0, sizeof(stack));
+    stack.magic = UtextMagic;
+    stack.sizeOfStruct = UtextStructSize;
+    const char16_t uchars[] = {u'X', u'Y', u'Z'};
+    status = UZeroError;
+    Require(utext_openUChars(stackUt, uchars, 3, &status) == stackUt && status == UZeroError, "open uchars into stack utext without closing");
+
+    std::memset(&stack, 0, sizeof(stack));
+    stack.magic = UtextMagic;
+    stack.sizeOfStruct = UtextStructSize;
+    status = UZeroError;
+    Require(utext_setup(stackUt, 0, &status) == stackUt && status == UZeroError, "utext_setup clears stale builtin registration for not-open stack utext");
+
+    CustomFuncs funcs{};
+    funcs.tableSize = static_cast<std::int32_t>(sizeof(CustomFuncs));
+    funcs.nativeLength = &CustomNativeLength;
+    funcs.close = &CustomClose;
+    stack.pFuncs = &funcs;
+    const int closeBefore = CustomCloseCalls;
+    Require(utext_nativeLength_nid_postfix(stackUt) == 7, "custom provider works at reused stack address");
+    Require(utext_close(stackUt) == stackUt && CustomCloseCalls == closeBefore + 1, "custom provider closes cleanly at reused stack address");
+}
+
 void TestGuestFaultsAndErrno() {
     SetUpPages();
     auto* badPtr = GuardAddress();
@@ -848,6 +951,8 @@ int main() {
         TestOutOfRangeCursorOffsets();
         TestPageBoundaryUtf8DeepClone();
         TestDeepCloneChunkIndependence();
+        TestShallowOfDeepCloneLifetimes();
+        TestSetupResetAndStaleRegistration();
         TestGuestFaultsAndErrno();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
