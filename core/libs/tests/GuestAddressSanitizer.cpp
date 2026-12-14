@@ -3,6 +3,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
@@ -61,6 +62,53 @@ namespace {
 void Require(bool condition) {
     if (!condition) std::abort();
 }
+
+class GuestHeapBuffer {
+public:
+    explicit GuestHeapBuffer(std::size_t bytes) : bufferSize(bytes), ptr(static_cast<unsigned char*>(malloc_nid_postfix(bytes))) {
+        Require(ptr != nullptr);
+        std::memset(ptr, 0, bytes);
+    }
+    ~GuestHeapBuffer() {
+        if (ptr != nullptr) free_nid_postfix(ptr);
+    }
+    GuestHeapBuffer(const GuestHeapBuffer&) = delete;
+    GuestHeapBuffer& operator=(const GuestHeapBuffer&) = delete;
+
+    unsigned char* data() noexcept { return ptr; }
+    const unsigned char* data() const noexcept { return ptr; }
+    std::size_t size() const noexcept { return bufferSize; }
+    unsigned char& operator[](std::size_t index) noexcept { return ptr[index]; }
+    const unsigned char& operator[](std::size_t index) const noexcept { return ptr[index]; }
+
+private:
+    std::size_t bufferSize;
+    unsigned char* ptr;
+};
+
+#ifndef _WIN32
+class GuestArenaRegion {
+public:
+    GuestArenaRegion(std::size_t bytes, std::size_t alignment)
+        : regionSize(bytes), ptr(GuestArena::GuestArenaAllocate_nid_postfix(bytes, alignment)) {
+        Require(ptr != nullptr);
+    }
+    ~GuestArenaRegion() {
+        if (ptr != nullptr) {
+            GuestArena::GuestArenaReset_nid_postfix(ptr, regionSize);
+            GuestArena::GuestArenaRelease_nid_postfix(ptr, regionSize);
+        }
+    }
+    GuestArenaRegion(const GuestArenaRegion&) = delete;
+    GuestArenaRegion& operator=(const GuestArenaRegion&) = delete;
+
+    void* data() noexcept { return ptr; }
+
+private:
+    std::size_t regionSize;
+    void* ptr;
+};
+#endif
 
 template <typename TFunc>
 void RequireGuestFault(TFunc&& fn, const char* expectedExport) {
@@ -188,15 +236,17 @@ void TestAllocatorAndIntrospection() {
     Require(__sanitizer_get_allocated_size(realigned) == 256);
     __asan_free(realigned);
 
-    void* pm = nullptr;
+    GuestHeapBuffer pmSlot(sizeof(void*));
+    auto* pm = reinterpret_cast<void**>(pmSlot.data());
+    *pm = nullptr;
     Require(__asan_posix_memalign(nullptr, 64, 64) == EINVAL);
-    Require(__asan_posix_memalign(&pm, 3, 64) == EINVAL);
-    Require(pm == nullptr);
-    Require(__asan_posix_memalign(&pm, 128, 80) == 0);
-    Require(pm != nullptr);
-    Require((reinterpret_cast<std::uintptr_t>(pm) % 128) == 0);
-    Require(__sanitizer_get_allocated_size(pm) == 80);
-    __asan_free(pm);
+    Require(__asan_posix_memalign(pm, 3, 64) == EINVAL);
+    Require(*pm == nullptr);
+    Require(__asan_posix_memalign(pm, 128, 80) == 0);
+    Require(*pm != nullptr);
+    Require((reinterpret_cast<std::uintptr_t>(*pm) % 128) == 0);
+    Require(__sanitizer_get_allocated_size(*pm) == 80);
+    __asan_free(*pm);
 
     Require(__sanitizer_get_current_allocated_bytes() == baseline);
 
@@ -253,8 +303,8 @@ void TestAllocatorAndIntrospection() {
 }
 
 void TestMemoryIntrinsics() {
-    std::array<unsigned char, 8192> src{};
-    std::array<unsigned char, 8192> dst{};
+    GuestHeapBuffer src(8192);
+    GuestHeapBuffer dst(8192);
     for (std::size_t i = 0; i < src.size(); ++i) {
         src[i] = static_cast<unsigned char>((i * 13 + 7) & 0xFF);
     }
@@ -265,9 +315,9 @@ void TestMemoryIntrinsics() {
 
     Require(__asan_memset(dst.data(), 0xA5, 0) == dst.data());
     Require(__asan_memset(dst.data(), 0xA5, dst.size()) == dst.data());
-    for (unsigned char b : dst) Require(b == 0xA5);
+    for (std::size_t i = 0; i < dst.size(); ++i) Require(dst[i] == 0xA5);
 
-    std::array<unsigned char, 64> overlap{};
+    GuestHeapBuffer overlap(64);
     for (std::size_t i = 0; i < overlap.size(); ++i) overlap[i] = static_cast<unsigned char>(i);
     Require(__asan_memmove(overlap.data() + 8, overlap.data(), 32) == overlap.data() + 8);
     for (std::size_t i = 0; i < 32; ++i) Require(overlap[i + 8] == static_cast<unsigned char>(i));
@@ -288,29 +338,34 @@ void TestMemoryIntrinsics() {
     Require(__asan_memset(dst.data(), 0x11, 32) == dst.data());
 
 #ifndef _WIN32
-    const long pageSize = sysconf(_SC_PAGESIZE);
-    Require(pageSize > 0);
-    void* readOnlyPage = mmap(nullptr, static_cast<std::size_t>(pageSize), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Require(readOnlyPage != MAP_FAILED);
-    RequireGuestFault([&] { __asan_memmove(readOnlyPage, readOnlyPage, 1); }, "__asan_memmove");
-    Require(munmap(readOnlyPage, static_cast<std::size_t>(pageSize)) == 0);
+    const long pageSizeLong = sysconf(_SC_PAGESIZE);
+    Require(pageSizeLong > 0);
+    const auto pageSize = static_cast<std::size_t>(pageSizeLong);
+    {
+        GuestArenaRegion roRegion(pageSize, pageSize);
+        void* readOnlyPage = mmap(roRegion.data(), pageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        Require(readOnlyPage == roRegion.data());
+        RequireGuestFault([&] { __asan_memmove(readOnlyPage, readOnlyPage, 1); }, "__asan_memmove");
+    }
 
-    std::FILE* tempFile = std::tmpfile();
-    Require(tempFile != nullptr);
-    const int fd = fileno(tempFile);
-    Require(fd >= 0);
-    Require(ftruncate(fd, pageSize) == 0);
-    void* truncPage = mmap(nullptr, static_cast<std::size_t>(pageSize), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    Require(truncPage != MAP_FAILED);
-    Require(ftruncate(fd, 0) == 0);
-    RequireGuestFault([&] { __asan_memmove(truncPage, truncPage, 1); }, "__asan_memmove");
-    Require(munmap(truncPage, static_cast<std::size_t>(pageSize)) == 0);
-    Require(std::fclose(tempFile) == 0);
+    {
+        std::FILE* tempFile = std::tmpfile();
+        Require(tempFile != nullptr);
+        const int fd = fileno(tempFile);
+        Require(fd >= 0);
+        Require(ftruncate(fd, pageSizeLong) == 0);
+        GuestArenaRegion truncRegion(pageSize, pageSize);
+        void* truncPage = mmap(truncRegion.data(), pageSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+        Require(truncPage == truncRegion.data());
+        Require(ftruncate(fd, 0) == 0);
+        RequireGuestFault([&] { __asan_memmove(truncPage, truncPage, 1); }, "__asan_memmove");
+        Require(std::fclose(tempFile) == 0);
+    }
 #endif
 }
 
 void TestUnalignedAccess() {
-    std::array<unsigned char, 32> buffer{};
+    GuestHeapBuffer buffer(32);
     __sanitizer_unaligned_store16(buffer.data() + 1, 0xBEEFu);
     Require(__sanitizer_unaligned_load16(buffer.data() + 1) == 0xBEEFu);
 
@@ -328,16 +383,17 @@ void TestUnalignedAccess() {
     RequireGuestFault([] { __sanitizer_unaligned_store64(nullptr, 1); }, "__sanitizer_unaligned_store64");
 
 #ifndef _WIN32
-    const long pageSize = sysconf(_SC_PAGESIZE);
-    Require(pageSize > 0);
-    void* guardPage = mmap(nullptr, static_cast<std::size_t>(pageSize), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Require(guardPage != MAP_FAILED);
+    const long pageSizeLong = sysconf(_SC_PAGESIZE);
+    Require(pageSizeLong > 0);
+    const auto pageSize = static_cast<std::size_t>(pageSizeLong);
+    GuestArenaRegion guardRegion(pageSize, pageSize);
+    void* guardPage = mmap(guardRegion.data(), pageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    Require(guardPage == guardRegion.data());
     RequireGuestFault([&] { (void)__sanitizer_unaligned_load16(guardPage); }, "__sanitizer_unaligned_load16");
     RequireGuestFault([&] { __sanitizer_unaligned_store32(guardPage, 7); }, "__sanitizer_unaligned_store32");
     const std::size_t beforePosixMemalign = __sanitizer_get_current_allocated_bytes();
     RequireGuestFault([&] { (void)__asan_posix_memalign(static_cast<void**>(guardPage), 64, 64); }, "__asan_posix_memalign");
     Require(__sanitizer_get_current_allocated_bytes() == beforePosixMemalign);
-    Require(munmap(guardPage, static_cast<std::size_t>(pageSize)) == 0);
 #endif
 }
 
@@ -450,8 +506,8 @@ void TestConcurrentMovedRealloc() {
 }
 
 void TestErrnoPreservationAndUnimplemented() {
+    GuestHeapBuffer data(16);
     errno = EAGAIN;
-    std::array<unsigned char, 16> data{};
     __asan_poison_memory_region(data.data(), 8);
     Require(errno == EAGAIN);
     Require(__asan_address_is_poisoned(data.data()) == 1);
@@ -616,47 +672,53 @@ void TestPartialWriteAndStraddlingPosixMemalign() {
     Require(pageSizeLong > 0);
     const std::size_t pageSize = static_cast<std::size_t>(pageSizeLong);
 
-    void* twoPages = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Require(twoPages != MAP_FAILED);
-    auto* page0 = static_cast<unsigned char*>(twoPages);
-    Require(mprotect(page0 + pageSize, pageSize, PROT_NONE) == 0);
-    std::memset(page0, 0x55, pageSize);
+    {
+        GuestArenaRegion twoRegion(pageSize * 2, pageSize);
+        void* twoPages = mmap(twoRegion.data(), pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        Require(twoPages == twoRegion.data());
+        auto* page0 = static_cast<unsigned char*>(twoPages);
+        Require(mprotect(page0 + pageSize, pageSize, PROT_NONE) == 0);
+        std::memset(page0, 0x55, pageSize);
 
-    RequireGuestFault([&] { __asan_memset(page0, 0xAA, pageSize + 16); }, "__asan_memset");
-    for (std::size_t i = 0; i < pageSize; ++i) Require(page0[i] == 0x55);
+        RequireGuestFault([&] { __asan_memset(page0, 0xAA, pageSize + 16); }, "__asan_memset");
+        for (std::size_t i = 0; i < pageSize; ++i) Require(page0[i] == 0x55);
 
-    std::vector<unsigned char> srcBuf(pageSize + 16, 0xCC);
-    RequireGuestFault([&] { __asan_memcpy(page0, srcBuf.data(), pageSize + 16); }, "__asan_memcpy");
-    for (std::size_t i = 0; i < pageSize; ++i) Require(page0[i] == 0x55);
+        GuestHeapBuffer srcBuf(pageSize + 16);
+        std::memset(srcBuf.data(), 0xCC, srcBuf.size());
+        RequireGuestFault([&] { __asan_memcpy(page0, srcBuf.data(), pageSize + 16); }, "__asan_memcpy");
+        for (std::size_t i = 0; i < pageSize; ++i) Require(page0[i] == 0x55);
+    }
 
-    Require(munmap(twoPages, pageSize * 2) == 0);
+    {
+        GuestArenaRegion roRegion(pageSize, pageSize);
+        void* roPage = mmap(roRegion.data(), pageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        Require(roPage == roRegion.data());
+        RequireGuestFault([&] { __asan_memmove(roPage, roPage, 32); }, "__asan_memmove");
+        RequireGuestFault([&] { __asan_memset(roPage, 0x11, 32); }, "__asan_memset");
+    }
 
-    void* roPage = mmap(nullptr, pageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Require(roPage != MAP_FAILED);
-    RequireGuestFault([&] { __asan_memmove(roPage, roPage, 32); }, "__asan_memmove");
-    RequireGuestFault([&] { __asan_memset(roPage, 0x11, 32); }, "__asan_memset");
-    Require(munmap(roPage, pageSize) == 0);
+    {
+        std::FILE* tempFile = std::tmpfile();
+        Require(tempFile != nullptr);
+        const int fd = fileno(tempFile);
+        Require(fd >= 0);
+        Require(ftruncate(fd, static_cast<off_t>(pageSize * 2)) == 0);
+        GuestArenaRegion mappedRegion(pageSize * 2, pageSize);
+        void* mapped = mmap(mappedRegion.data(), pageSize * 2, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+        Require(mapped == mappedRegion.data());
+        auto* mappedBytes = static_cast<unsigned char*>(mapped);
+        const std::array<unsigned char, 4> sentinel{0xDE, 0xAD, 0xBE, 0xEF};
+        std::memcpy(mappedBytes + pageSize - 4, sentinel.data(), sentinel.size());
+        Require(ftruncate(fd, static_cast<off_t>(pageSize)) == 0);
 
-    std::FILE* tempFile = std::tmpfile();
-    Require(tempFile != nullptr);
-    const int fd = fileno(tempFile);
-    Require(fd >= 0);
-    Require(ftruncate(fd, static_cast<off_t>(pageSize * 2)) == 0);
-    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    Require(mapped != MAP_FAILED);
-    auto* mappedBytes = static_cast<unsigned char*>(mapped);
-    const std::array<unsigned char, 4> sentinel{0xDE, 0xAD, 0xBE, 0xEF};
-    std::memcpy(mappedBytes + pageSize - 4, sentinel.data(), sentinel.size());
-    Require(ftruncate(fd, static_cast<off_t>(pageSize)) == 0);
+        const std::size_t beforeAlloc = __sanitizer_get_current_allocated_bytes();
+        void** straddlingSlot = reinterpret_cast<void**>(mappedBytes + pageSize - 4);
+        RequireGuestFault([&] { (void)__asan_posix_memalign(straddlingSlot, 64, 64); }, "__asan_posix_memalign");
+        Require(__sanitizer_get_current_allocated_bytes() == beforeAlloc);
+        Require(std::memcmp(mappedBytes + pageSize - 4, sentinel.data(), sentinel.size()) == 0);
 
-    const std::size_t beforeAlloc = __sanitizer_get_current_allocated_bytes();
-    void** straddlingSlot = reinterpret_cast<void**>(mappedBytes + pageSize - 4);
-    RequireGuestFault([&] { (void)__asan_posix_memalign(straddlingSlot, 64, 64); }, "__asan_posix_memalign");
-    Require(__sanitizer_get_current_allocated_bytes() == beforeAlloc);
-    Require(std::memcmp(mappedBytes + pageSize - 4, sentinel.data(), sentinel.size()) == 0);
-
-    Require(munmap(mapped, pageSize * 2) == 0);
-    Require(std::fclose(tempFile) == 0);
+        Require(std::fclose(tempFile) == 0);
+    }
 #endif
 }
 
@@ -930,34 +992,35 @@ void TestCrossPageReadTrapCopyAndTruncatedWrite() {
         const int fd = fileno(tmp);
         Require(fd >= 0);
         Require(ftruncate(fd, static_cast<off_t>(page)) == 0);
-        void* mapped = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        Require(mapped != MAP_FAILED);
+        GuestArenaRegion mappedRegion(page * 2, page);
+        void* mapped = mmap(mappedRegion.data(), page * 2, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+        Require(mapped == mappedRegion.data());
         auto* bytes = static_cast<unsigned char*>(mapped);
         bytes[page - 1] = 0xA5;
         bytes[page - 4] = 0x5A;
-        unsigned char srcBuf[16];
-        std::memset(srcBuf, 0x33, sizeof(srcBuf));
+        GuestHeapBuffer srcBuf(16);
+        std::memset(srcBuf.data(), 0x33, srcBuf.size());
 
         RequireGuestFault([&] { __asan_memset(bytes + page - 1, 0x77, 2); }, "__asan_memset");
         Require(bytes[page - 1] == 0xA5);
 
-        RequireGuestFault([&] { __asan_memcpy(bytes + page - 1, srcBuf, 2); }, "__asan_memcpy");
+        RequireGuestFault([&] { __asan_memcpy(bytes + page - 1, srcBuf.data(), 2); }, "__asan_memcpy");
         Require(bytes[page - 1] == 0xA5);
 
-        RequireGuestFault([&] { __asan_memmove(bytes + page - 1, srcBuf, 2); }, "__asan_memmove");
+        RequireGuestFault([&] { __asan_memmove(bytes + page - 1, srcBuf.data(), 2); }, "__asan_memmove");
         Require(bytes[page - 1] == 0xA5);
 
         RequireGuestFault([&] { __sanitizer_unaligned_store64(bytes + page - 4, 0x1122334455667788ULL); }, "__sanitizer_unaligned_store64");
         Require(bytes[page - 4] == 0x5A);
         Require(bytes[page - 1] == 0xA5);
 
-        Require(munmap(mapped, page * 2) == 0);
         std::fclose(tmp);
     }
 
     if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
-        void* raw = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        Require(raw != MAP_FAILED);
+        GuestArenaRegion rawRegion(page * 2, page);
+        void* raw = mmap(rawRegion.data(), page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        Require(raw == rawRegion.data());
         auto* srcBytes = static_cast<unsigned char*>(raw);
         srcBytes[page - 2] = 0x11;
         srcBytes[page - 1] = 0x22;
@@ -973,22 +1036,63 @@ void TestCrossPageReadTrapCopyAndTruncatedWrite() {
 
         const auto rawAddr = reinterpret_cast<std::uintptr_t>(raw);
         if (GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(rawAddr, page * 2)) {
-            unsigned char dstBuf[4]{};
-            Require(__asan_memcpy(dstBuf, srcBytes + page - 2, 4) == dstBuf);
+            GuestHeapBuffer dstBuf(4);
+            Require(__asan_memcpy(dstBuf.data(), srcBytes + page - 2, 4) == dstBuf.data());
             Require(dstBuf[0] == 0x11 && dstBuf[1] == 0x22 && dstBuf[2] == 0x33 && dstBuf[3] == 0x44);
             Require(resolveCount.load(std::memory_order_relaxed) > 0);
 
             Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(rawAddr, page * 2));
-            unsigned char dstBuf2[4]{};
-            Require(__asan_memmove(dstBuf2, srcBytes + page - 2, 4) == dstBuf2);
+            GuestHeapBuffer dstBuf2(4);
+            Require(__asan_memmove(dstBuf2.data(), srcBytes + page - 2, 4) == dstBuf2.data());
             Require(dstBuf2[0] == 0x11 && dstBuf2[1] == 0x22 && dstBuf2[2] == 0x33 && dstBuf2[3] == 0x44);
         }
 
         GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(rawAddr, page * 2);
         GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(nullptr);
-        Require(munmap(raw, page * 2) == 0);
     }
 #endif
+}
+
+void TestHostMemoryRejection() {
+    GuestHeapBuffer guestBuf(64);
+    std::memset(guestBuf.data(), 0x22, guestBuf.size());
+
+    auto verifyRejected = [&](unsigned char* hostPtr, void** hostSlot) {
+        std::memset(hostPtr, 0x5A, 64);
+        *hostSlot = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1234));
+        const std::size_t beforeAlloc = __sanitizer_get_current_allocated_bytes();
+
+        RequireGuestFault([&] { __asan_memcpy(hostPtr, guestBuf.data(), 16); }, "__asan_memcpy");
+        RequireGuestFault([&] { __asan_memcpy(guestBuf.data(), hostPtr, 16); }, "__asan_memcpy");
+        RequireGuestFault([&] { __asan_memmove(hostPtr, guestBuf.data(), 16); }, "__asan_memmove");
+        RequireGuestFault([&] { __asan_memmove(guestBuf.data(), hostPtr, 16); }, "__asan_memmove");
+        RequireGuestFault([&] { __asan_memset(hostPtr, 0xEE, 16); }, "__asan_memset");
+        RequireGuestFault([&] { (void)__sanitizer_unaligned_load16(hostPtr); }, "__sanitizer_unaligned_load16");
+        RequireGuestFault([&] { (void)__sanitizer_unaligned_load32(hostPtr); }, "__sanitizer_unaligned_load32");
+        RequireGuestFault([&] { (void)__sanitizer_unaligned_load64(hostPtr); }, "__sanitizer_unaligned_load64");
+        RequireGuestFault([&] { __sanitizer_unaligned_store16(hostPtr, 0xBEEFu); }, "__sanitizer_unaligned_store16");
+        RequireGuestFault([&] { __sanitizer_unaligned_store32(hostPtr, 0x12345678u); }, "__sanitizer_unaligned_store32");
+        RequireGuestFault([&] { __sanitizer_unaligned_store64(hostPtr, 0x0123456789ABCDEFull); }, "__sanitizer_unaligned_store64");
+        RequireGuestFault([&] { (void)__asan_posix_memalign(hostSlot, 64, 64); }, "__asan_posix_memalign");
+
+        for (std::size_t i = 0; i < 64; ++i) {
+            Require(hostPtr[i] == 0x5A);
+            Require(guestBuf[i] == 0x22);
+        }
+        Require(*hostSlot == reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1234)));
+        Require(__sanitizer_get_current_allocated_bytes() == beforeAlloc);
+    };
+
+    std::array<unsigned char, 64> stackBuf{};
+    void* stackSlot = nullptr;
+    verifyRejected(stackBuf.data(), &stackSlot);
+
+    auto* heapBuf = static_cast<unsigned char*>(std::malloc(64));
+    auto* heapSlot = static_cast<void**>(std::malloc(sizeof(void*)));
+    Require(heapBuf != nullptr && heapSlot != nullptr);
+    verifyRejected(heapBuf, heapSlot);
+    std::free(heapSlot);
+    std::free(heapBuf);
 }
 
 }
@@ -1019,5 +1123,6 @@ int main() {
     TestDirectArenaResetFailureRetry();
     TestPlainLibcFreeRetiresAsanStateAndPoison();
     TestCrossPageReadTrapCopyAndTruncatedWrite();
+    TestHostMemoryRejection();
     return 0;
 }

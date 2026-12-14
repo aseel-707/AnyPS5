@@ -16,6 +16,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
@@ -735,8 +736,43 @@ bool ProbeGuestWritablePages(void* dst, std::size_t size) noexcept {
     return true;
 }
 
+bool IsGuestAccessibleMemory(const void* pointer, std::size_t bytes, bool requireWritable) noexcept {
+    if (pointer == nullptr || bytes == 0) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    if (bytes > UINTPTR_MAX - start) return false;
+    try {
+        const int stackState = GuestThreadStackSlotState_nid_no_patch(pointer, bytes);
+        if (stackState == 1) return true;
+        if (stackState == 2) return false;
+    } catch (...) {
+        return false;
+    }
+    if (AsanFakeStack::IsGuestOwned(pointer, bytes)) return true;
+    const auto end = start + bytes;
+    std::uintptr_t cursor = start;
+    try {
+        while (cursor < end) {
+            const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(cursor, false);
+            if (!range) return false;
+            if (requireWritable ? !range->writable : !range->readable) return false;
+            if (range->bytes == 0 || range->address > cursor) return false;
+            const auto rangeAddress = static_cast<std::uintptr_t>(range->address);
+            const auto rangeEnd = range->bytes > UINTPTR_MAX - rangeAddress ? UINTPTR_MAX : rangeAddress + range->bytes;
+            if (rangeEnd <= cursor) return false;
+            cursor = rangeEnd >= end ? end : rangeEnd;
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
 void CopyGuestMemoryForward(void* dst, const void* src, std::size_t size, const char* funcName) {
     ErrnoGuard guard;
+    if (!IsGuestAccessibleMemory(src, size, false) ||
+        !IsGuestAccessibleMemory(dst, size, true)) {
+        GuestFault_nid_no_patch(funcName);
+    }
     if ((SpansPages(src, size) && !IsGuestRangeReadable(reinterpret_cast<std::uintptr_t>(src), size)) ||
         (SpansPages(dst, size) && !ProbeGuestWritablePages(dst, size))) {
         GuestFault_nid_no_patch(funcName);
@@ -759,6 +795,10 @@ void CopyGuestMemoryForward(void* dst, const void* src, std::size_t size, const 
 
 void CopyGuestMemoryBackward(void* dst, const void* src, std::size_t size, const char* funcName) {
     ErrnoGuard guard;
+    if (!IsGuestAccessibleMemory(src, size, false) ||
+        !IsGuestAccessibleMemory(dst, size, true)) {
+        GuestFault_nid_no_patch(funcName);
+    }
     if ((SpansPages(src, size) && !IsGuestRangeReadable(reinterpret_cast<std::uintptr_t>(src), size)) ||
         (SpansPages(dst, size) && !ProbeGuestWritablePages(dst, size))) {
         GuestFault_nid_no_patch(funcName);
@@ -784,6 +824,9 @@ template <typename TValue>
 TValue UnalignedLoad(const void* ptr, const char* funcName) {
     if (ptr == nullptr) GuestFault_nid_no_patch(funcName);
     ErrnoGuard guard;
+    if (!IsGuestAccessibleMemory(ptr, sizeof(TValue), false)) {
+        GuestFault_nid_no_patch(funcName);
+    }
     TValue value{};
     if (!GuestCopyIn_nid_no_patch(&value, ptr, sizeof(TValue))) {
         GuestFault_nid_no_patch(funcName);
@@ -795,6 +838,9 @@ template <typename TValue>
 void UnalignedStore(void* ptr, TValue value, const char* funcName) {
     if (ptr == nullptr) GuestFault_nid_no_patch(funcName);
     ErrnoGuard guard;
+    if (!IsGuestAccessibleMemory(ptr, sizeof(TValue), true)) {
+        GuestFault_nid_no_patch(funcName);
+    }
     if (SpansPages(ptr, sizeof(TValue)) && !ProbeGuestWritablePages(ptr, sizeof(TValue))) {
         GuestFault_nid_no_patch(funcName);
     }
@@ -1222,6 +1268,9 @@ void* APS5_VABI __asan_memset(void* dst, int value, std::size_t size) {
     if (size == 0) return dst;
     CheckRangeNotPoisoned(dst, size, __func__);
     ErrnoGuard guard;
+    if (!IsGuestAccessibleMemory(dst, size, true)) {
+        GuestFault_nid_no_patch(__func__);
+    }
     if (SpansPages(dst, size) && !ProbeGuestWritablePages(dst, size)) {
         GuestFault_nid_no_patch(__func__);
     }
@@ -1268,7 +1317,8 @@ int APS5_VABI __asan_posix_memalign(void** memptr, std::size_t alignment, std::s
     {
         ErrnoGuard guard;
         void* previous = nullptr;
-        if (!GuestWritable_nid_no_patch(memptr, sizeof(void*)) ||
+        if (!IsGuestAccessibleMemory(memptr, sizeof(void*), true) ||
+            !GuestWritable_nid_no_patch(memptr, sizeof(void*)) ||
             !GuestCopyIn_nid_no_patch(&previous, memptr, sizeof(previous))) {
             GuestFault_nid_no_patch(__func__);
         }
