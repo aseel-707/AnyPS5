@@ -105,10 +105,12 @@ UResourceBundle* APS5_VABI ures_open(const char* packageName, const char* locale
     const std::string hostPackage = CopyOptionalString(packageName, __func__);
     const std::string hostLocale = CopyOptionalString(locale, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    OwnedBundleGuard guard(IcuUresOpen(
-        packageName ? hostPackage.c_str() : nullptr,
-        locale ? hostLocale.c_str() : Icu::DefaultLocaleName(),
-        &localStatus));
+    std::string resolvedPackage;
+    const char* effectivePackage = Icu::ResolveResourcePackagePath(packageName, hostPackage, resolvedPackage, localStatus);
+    OwnedBundleGuard guard(
+        U_SUCCESS(localStatus)
+            ? IcuUresOpen(effectivePackage, locale ? hostLocale.c_str() : Icu::DefaultLocaleName(), &localStatus)
+            : nullptr);
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
     if (guard.bundle && U_SUCCESS(localStatus)) {
@@ -125,10 +127,12 @@ UResourceBundle* APS5_VABI ures_openDirect_nid_postfix(
     const std::string hostPackage = CopyOptionalString(packageName, __func__);
     const std::string hostLocale = CopyOptionalString(locale, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    OwnedBundleGuard guard(IcuUresOpenDirect(
-        packageName ? hostPackage.c_str() : nullptr,
-        locale ? hostLocale.c_str() : Icu::DefaultLocaleName(),
-        &localStatus));
+    std::string resolvedPackage;
+    const char* effectivePackage = Icu::ResolveResourcePackagePath(packageName, hostPackage, resolvedPackage, localStatus);
+    OwnedBundleGuard guard(
+        U_SUCCESS(localStatus)
+            ? IcuUresOpenDirect(effectivePackage, locale ? hostLocale.c_str() : Icu::DefaultLocaleName(), &localStatus)
+            : nullptr);
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
     if (guard.bundle && U_SUCCESS(localStatus)) {
@@ -148,33 +152,33 @@ UResourceBundle* APS5_VABI ures_getByKey(
     RequireWritable(status, sizeof(std::int32_t), __func__);
     const std::string hostKey = CopyOptionalString(key, __func__);
     const Icu::SourceBundleState sourceState = Icu::CaptureSourceBundleState(resourceBundle);
+    Icu::StagedFillInBundle stagedFillIn(fillIn, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
-    if (fillIn && !fillWrite.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
     UResourceBundle* result = IcuUresGetByKey(
-        resourceBundle,
+        stagedFillIn.SourceArg(resourceBundle),
         key ? hostKey.c_str() : nullptr,
-        fillIn,
+        stagedFillIn.Target(),
         &localStatus);
-    if (result && result != fillIn) {
+    const bool returnedFillIn = stagedFillIn.MatchesTarget(result);
+    if (result && !returnedFillIn) {
         Icu::DetachSharedResourceBundleVersion(result, false, resourceBundle, sourceState.version);
     }
-    OwnedBundleGuard guard(result && result != fillIn ? result : nullptr);
-    if (result && result == fillIn && U_SUCCESS(localStatus)) {
-        Icu::FinalizeDerivedResourceBundle(result, true, resourceBundle, sourceState);
+    OwnedBundleGuard guard(result && !returnedFillIn ? result : nullptr);
+    if (returnedFillIn && U_SUCCESS(localStatus)) {
+        stagedFillIn.CommitSuccess(resourceBundle, sourceState, __func__);
     } else if (fillIn && !U_SUCCESS(localStatus)) {
-        Icu::RefreshFailedFillInBundle(fillIn, resourceBundle, sourceState);
+        stagedFillIn.CommitFailure(resourceBundle, sourceState, __func__);
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
     if (result && U_SUCCESS(localStatus)) {
-        if (result != fillIn) {
+        if (!returnedFillIn) {
             Icu::FinalizeDerivedResourceBundle(result, false, resourceBundle, sourceState);
             return guard.release();
         }
-        return result;
+        return fillIn;
     }
-    return result == fillIn ? fillIn : nullptr;
+    return returnedFillIn ? fillIn : nullptr;
 }
 
 const char16_t* APS5_VABI ures_getStringByKey(
@@ -209,50 +213,54 @@ UResourceBundle* APS5_VABI ures_getByKeyWithFallback_nid_postfix(
     RequireWritable(status, sizeof(std::int32_t), __func__);
     const std::string hostKey = CopyOptionalString(inKey, __func__);
     const Icu::SourceBundleState sourceState = Icu::CaptureSourceBundleState(resB);
+    Icu::StagedFillInBundle stagedFillIn(fillIn, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
-    if (fillIn && !fillWrite.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
     UResourceBundle* result = IcuUresGetByKeyWithFallback(
-        resB,
+        stagedFillIn.SourceArg(resB),
         inKey ? hostKey.c_str() : nullptr,
-        fillIn,
+        stagedFillIn.Target(),
         &localStatus);
-    if (result && result != fillIn) {
+    const bool returnedFillIn = stagedFillIn.MatchesTarget(result);
+    if (result && !returnedFillIn) {
         Icu::DetachSharedResourceBundleVersion(result, false, resB, sourceState.version);
     }
-    OwnedBundleGuard guard(result && result != fillIn ? result : nullptr);
-    auto registerWithLifetime = [&](UResourceBundle* target, bool isStack) {
-        Icu::DetachSharedResourceBundleVersion(target, isStack, resB, sourceState.version);
-        UResourceBundle snapshot{};
-        if (isStack) {
-            ReadGuest(&snapshot, target, sizeof(snapshot), __func__);
-        } else {
-            snapshot = *target;
-        }
-        const auto keyAddr = reinterpret_cast<std::uintptr_t>(snapshot.fKey);
+    OwnedBundleGuard guard(result && !returnedFillIn ? result : nullptr);
+    auto extractKeyOverride = [&](const UResourceBundle* target, std::shared_ptr<std::string>& ownedOut, std::size_t& offsetOut) {
+        if (!inKey || !target || !target->fKey) return;
+        const auto keyAddr = reinterpret_cast<std::uintptr_t>(target->fKey);
         const auto bufStart = reinterpret_cast<std::uintptr_t>(hostKey.data());
         const auto bufEnd = bufStart + hostKey.size();
-        if (inKey && keyAddr >= bufStart && keyAddr <= bufEnd) {
-            Icu::RegisterResourceBundleHandleWithKey(target, isStack, hostKey, keyAddr - bufStart);
-        } else {
-            Icu::FinalizeDerivedResourceBundle(target, isStack, resB, sourceState);
+        if (keyAddr >= bufStart && keyAddr <= bufEnd) {
+            ownedOut = std::make_shared<std::string>(hostKey);
+            offsetOut = keyAddr - bufStart;
         }
     };
-    if (result && result == fillIn && U_SUCCESS(localStatus)) {
-        registerWithLifetime(result, true);
+    if (returnedFillIn && U_SUCCESS(localStatus)) {
+        std::shared_ptr<std::string> overrideKey;
+        std::size_t overrideOffset = 0;
+        extractKeyOverride(stagedFillIn.Target(), overrideKey, overrideOffset);
+        stagedFillIn.CommitSuccess(resB, sourceState, __func__, std::move(overrideKey), overrideOffset);
     } else if (fillIn && !U_SUCCESS(localStatus)) {
-        Icu::RefreshFailedFillInBundle(fillIn, resB, sourceState);
+        stagedFillIn.CommitFailure(resB, sourceState, __func__);
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
     if (result && U_SUCCESS(localStatus)) {
-        if (result != fillIn) {
-            registerWithLifetime(result, false);
+        if (!returnedFillIn) {
+            std::shared_ptr<std::string> overrideKey;
+            std::size_t overrideOffset = 0;
+            extractKeyOverride(result, overrideKey, overrideOffset);
+            if (overrideKey) {
+                Icu::DetachSharedResourceBundleVersion(result, false, resB, sourceState.version);
+                Icu::RegisterResourceBundleHandleWithKey(result, false, hostKey, overrideOffset);
+            } else {
+                Icu::FinalizeDerivedResourceBundle(result, false, resB, sourceState);
+            }
             return guard.release();
         }
-        return result;
+        return fillIn;
     }
-    return result == fillIn ? fillIn : nullptr;
+    return returnedFillIn ? fillIn : nullptr;
 }
 
 UResourceBundle* APS5_VABI ures_getNextResource_nid_postfix(
@@ -265,33 +273,36 @@ UResourceBundle* APS5_VABI ures_getNextResource_nid_postfix(
     RequireWritable(fillIn, sizeof(UResourceBundle), __func__);
     RequireWritable(status, sizeof(std::int32_t), __func__);
     const Icu::SourceBundleState sourceState = Icu::CaptureSourceBundleState(resourceBundle);
+    Icu::StagedFillInBundle stagedFillIn(fillIn, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    const GuestArena::HostWrite bundleWrite(resourceBundle, resourceBundle ? sizeof(UResourceBundle) : 0u);
-    if (resourceBundle && !bundleWrite.Open()) {
+    const bool sameAsFillIn = resourceBundle != nullptr && resourceBundle == fillIn;
+    const GuestArena::HostWrite bundleWrite(
+        sameAsFillIn ? nullptr : resourceBundle, (!sameAsFillIn && resourceBundle) ? sizeof(UResourceBundle) : 0u);
+    if (!sameAsFillIn && resourceBundle && !bundleWrite.Open()) {
         throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
     }
-    const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
-    if (fillIn && !fillWrite.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
-    UResourceBundle* result = IcuUresGetNextResource(resourceBundle, fillIn, &localStatus);
-    if (result && result != fillIn) {
+    UResourceBundle* result = IcuUresGetNextResource(
+        stagedFillIn.MutableSourceArg(resourceBundle), stagedFillIn.Target(), &localStatus);
+    const bool returnedFillIn = stagedFillIn.MatchesTarget(result);
+    if (result && !returnedFillIn) {
         Icu::DetachSharedResourceBundleVersion(result, false, resourceBundle, sourceState.version);
     }
-    OwnedBundleGuard guard(result && result != fillIn ? result : nullptr);
-    if (result && result == fillIn && U_SUCCESS(localStatus)) {
-        Icu::FinalizeDerivedResourceBundle(result, true, resourceBundle, sourceState);
+    OwnedBundleGuard guard(result && !returnedFillIn ? result : nullptr);
+    if (returnedFillIn && U_SUCCESS(localStatus)) {
+        stagedFillIn.CommitSuccess(resourceBundle, sourceState, __func__);
     } else if (fillIn && !U_SUCCESS(localStatus)) {
-        Icu::RefreshFailedFillInBundle(fillIn, resourceBundle, sourceState);
+        stagedFillIn.CommitFailure(resourceBundle, sourceState, __func__);
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
     if (result && U_SUCCESS(localStatus)) {
-        if (result != fillIn) {
+        if (!returnedFillIn) {
             Icu::FinalizeDerivedResourceBundle(result, false, resourceBundle, sourceState);
             return guard.release();
         }
-        return result;
+        return fillIn;
     }
-    return result == fillIn ? fillIn : nullptr;
+    return returnedFillIn ? fillIn : nullptr;
 }
 
 const char16_t* APS5_VABI ures_getNextString_nid_postfix(

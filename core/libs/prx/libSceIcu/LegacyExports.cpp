@@ -831,11 +831,15 @@ void APS5_VABI ures_openDirectFillIn_nid_postfix(UResourceBundle* bundle, const 
     const std::string package = OptionalGuestString(path);
     const std::string locale = OptionalGuestString(localeID);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
-    if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-    ures_openDirectFillIn(
-        bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
-    if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
+    std::string resolvedPackage;
+    const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
+    if (U_SUCCESS(localStatus)) {
+        const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
+        if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
+        ures_openDirectFillIn(
+            bundle, effectivePackage, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
+        if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
+    }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
 }
@@ -5850,13 +5854,14 @@ UResourceBundle* APS5_VABI ures_findSubResource_nid_postfix(const UResourceBundl
     if (fillIn) GuestWritableOrThrow(fillIn, sizeof(*fillIn));
     GuestWritableOrThrow(error, sizeof(*error));
     const Icu::SourceBundleState sourceState = Icu::CaptureSourceBundleState(bundle);
+    Icu::StagedFillInBundle stagedFillIn(fillIn, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     const GuestArena::HostWrite pathWrite(path, copy.size() + 1);
     if (!pathWrite.Open()) APS5_INVALID_ARG_EX;
-    const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(*fillIn) : 0u);
-    if (fillIn && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-    UResourceBundle* result = ures_findSubResource(bundle, path, fillIn, &localStatus);
-    if (result && result != fillIn) {
+    UResourceBundle* result = ures_findSubResource(
+        stagedFillIn.SourceArg(bundle), path, stagedFillIn.Target(), &localStatus);
+    const bool returnedFillIn = stagedFillIn.MatchesTarget(result);
+    if (result && !returnedFillIn) {
         Icu::DetachSharedResourceBundleVersion(result, false, bundle, sourceState.version);
     }
     struct OwnedGuard {
@@ -5864,22 +5869,23 @@ UResourceBundle* APS5_VABI ures_findSubResource_nid_postfix(const UResourceBundl
         ~OwnedGuard() {
             if (bundle) Icu::CloseNativeResourceBundle(bundle);
         }
-    } guard{result && result != fillIn ? result : nullptr};
-    if (result && result == fillIn && U_SUCCESS(localStatus)) {
-        Icu::FinalizeDerivedResourceBundle(result, true, bundle, sourceState);
+    } guard{result && !returnedFillIn ? result : nullptr};
+    if (returnedFillIn && U_SUCCESS(localStatus)) {
+        stagedFillIn.CommitSuccess(bundle, sourceState, __func__);
     } else if (fillIn && !U_SUCCESS(localStatus)) {
-        Icu::RefreshFailedFillInBundle(fillIn, bundle, sourceState);
+        stagedFillIn.CommitFailure(bundle, sourceState, __func__);
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
     if (result && U_SUCCESS(localStatus)) {
-        if (result != fillIn) {
+        if (!returnedFillIn) {
             Icu::FinalizeDerivedResourceBundle(result, false, bundle, sourceState);
             guard.bundle = nullptr;
+            return result;
         }
-        return result;
+        return fillIn;
     }
-    return result == fillIn ? fillIn : nullptr;
+    return returnedFillIn ? fillIn : nullptr;
 }
 
 int APS5_VABI sceIcuLegacyUnknown_irJxwJwbxlU_nid_no_patch() {
@@ -7670,11 +7676,15 @@ void APS5_VABI ures_openFillIn_nid_postfix(UResourceBundle* bundle, const char* 
     const std::string package = OptionalGuestString(path);
     const std::string locale = OptionalGuestString(localeID);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
-    if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-    ures_openFillIn(
-        bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
-    if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
+    std::string resolvedPackage;
+    const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
+    if (U_SUCCESS(localStatus)) {
+        const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
+        if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
+        ures_openFillIn(
+            bundle, effectivePackage, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
+        if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
+    }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
 }
@@ -8109,8 +8119,11 @@ UResourceBundle* APS5_VABI ures_openNoDefault_nid_postfix(const char* path, cons
     const std::string package = OptionalGuestString(path);
     const std::string locale = OptionalGuestString(localeID);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    UResourceBundle* result = ures_openNoDefault(
-        path ? package.c_str() : nullptr, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
+    std::string resolvedPackage;
+    const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
+    UResourceBundle* result = U_SUCCESS(localStatus)
+        ? ures_openNoDefault(effectivePackage, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus)
+        : nullptr;
     struct OwnedGuard {
         UResourceBundle* bundle;
         ~OwnedGuard() {

@@ -1,10 +1,10 @@
 #pragma once
 
+#include "unicode/utypes.h"
+#include "uresimp.h"
 #include <cstddef>
 #include <memory>
 #include <string>
-
-struct UResourceBundle;
 
 namespace Icu {
 
@@ -12,6 +12,42 @@ struct SourceBundleState {
     char* version = nullptr;
     std::shared_ptr<std::string> ownedKey;
 };
+
+class StagedFillInBundle {
+public:
+    StagedFillInBundle(UResourceBundle* guestFillIn, const char* caller);
+    StagedFillInBundle(const StagedFillInBundle&) = delete;
+    StagedFillInBundle& operator=(const StagedFillInBundle&) = delete;
+
+    UResourceBundle* Target();
+    const UResourceBundle* SourceArg(const UResourceBundle* source);
+    UResourceBundle* MutableSourceArg(UResourceBundle* source);
+    bool MatchesTarget(const UResourceBundle* result) const;
+    UResourceBundle* GuestHandle() const { return guest_; }
+    void CommitSuccess(
+        const UResourceBundle* source,
+        const SourceBundleState& sourceState,
+        const char* caller,
+        std::shared_ptr<std::string> overrideKey = {},
+        std::size_t overrideKeyOffset = 0);
+    void CommitFailure(
+        const UResourceBundle* source,
+        const SourceBundleState& sourceState,
+        const char* caller);
+
+private:
+    UResourceBundle* guest_ = nullptr;
+    UResourceBundle before_{};
+    UResourceBundle staged_{};
+    bool isStack_ = false;
+    bool wasRegistered_ = false;
+};
+
+const char* ResolveResourcePackagePath(
+    const char* packageName,
+    const std::string& guestPackage,
+    std::string& resolvedPackage,
+    UErrorCode& status);
 
 void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject, bool isInitialized = true);
 void RegisterResourceBundleHandleWithKey(
@@ -21,8 +57,6 @@ void DetachSharedResourceBundleVersion(
     UResourceBundle* result, bool isStackObject, const UResourceBundle* source, const char* sourceVersion);
 void FinalizeDerivedResourceBundle(
     UResourceBundle* result, bool isStackObject, const UResourceBundle* source, const SourceBundleState& sourceState);
-void RefreshFailedFillInBundle(
-    UResourceBundle* fillIn, const UResourceBundle* source, const SourceBundleState& sourceState);
 bool ValidateResourceBundleVersionBeforeGet(const UResourceBundle* bundle, const char* caller);
 void RefreshResourceBundleVersion(const UResourceBundle* bundle);
 bool IsRegisteredResourceBundleHandle(const UResourceBundle* bundle);

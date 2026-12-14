@@ -18,10 +18,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -68,6 +70,83 @@ void CopyOut(void* destination, const void* source, std::size_t bytes, int saved
     if (!copied) NotImplemented_nid_no_patch(caller);
 }
 
+bool IsSafeIcuTreeName(std::string_view tree) {
+    if (tree.empty() || tree == "." || tree == "..") return false;
+    for (const char ch : tree) {
+        if (ch == '/' || ch == '\\' || ch == ':') return false;
+    }
+    return true;
+}
+
+enum class BuiltinPackageKind {
+    NotBuiltin,
+    Valid,
+    Invalid,
+};
+
+BuiltinPackageKind ClassifyBuiltinIcuPackage(std::string_view package) {
+    constexpr std::string_view icuAlias = "ICUDATA";
+    constexpr std::string_view icuName = U_ICUDATA_NAME;
+    if (package == icuAlias || package == icuName) return BuiltinPackageKind::Valid;
+    if (package.size() > icuAlias.size() &&
+        package.starts_with(icuAlias) &&
+        package[icuAlias.size()] == U_TREE_SEPARATOR) {
+        return IsSafeIcuTreeName(package.substr(icuAlias.size() + 1u))
+            ? BuiltinPackageKind::Valid
+            : BuiltinPackageKind::Invalid;
+    }
+    if (package.size() > icuName.size() &&
+        package.starts_with(icuName) &&
+        package[icuName.size()] == U_TREE_SEPARATOR) {
+        return IsSafeIcuTreeName(package.substr(icuName.size() + 1u))
+            ? BuiltinPackageKind::Valid
+            : BuiltinPackageKind::Invalid;
+    }
+    return BuiltinPackageKind::NotBuiltin;
+}
+
+bool EscapesGuestRoot(std::string_view rawPath, bool& failedToQuery) {
+    failedToQuery = false;
+    std::size_t depth = 0;
+    const bool isAbsolute = !rawPath.empty() && (rawPath[0] == '/' || rawPath[0] == '\\');
+    if (!isAbsolute) {
+        std::filesystem::path cwdHost;
+        std::filesystem::path rootHost;
+        if (ResolvePathInDirectoryError_nid_no_patch(nullptr, ".", cwdHost) != 0 ||
+            ResolvePathInDirectoryError_nid_no_patch(nullptr, "/", rootHost) != 0) {
+            failedToQuery = true;
+            return true;
+        }
+        const std::filesystem::path rel = cwdHost.lexically_relative(rootHost);
+        if (!rel.empty()) {
+            bool first = true;
+            for (const auto& part : rel) {
+                if (first && part == "..") {
+                    depth = 0;
+                    break;
+                }
+                first = false;
+                if (part != "." && !part.empty()) ++depth;
+            }
+        }
+    }
+    std::size_t pos = 0;
+    while (pos < rawPath.size()) {
+        while (pos < rawPath.size() && (rawPath[pos] == '/' || rawPath[pos] == '\\')) ++pos;
+        const std::size_t start = pos;
+        while (pos < rawPath.size() && rawPath[pos] != '/' && rawPath[pos] != '\\') ++pos;
+        const std::string_view part = rawPath.substr(start, pos - start);
+        if (part.empty() || part == ".") continue;
+        if (part == "..") {
+            if (depth == 0) return true;
+            --depth;
+        } else {
+            ++depth;
+        }
+    }
+    return false;
+}
+
 }
 
 #undef ures_close
@@ -76,10 +155,222 @@ void CopyOut(void* destination, const void* source, std::size_t bytes, int saved
 
 namespace Icu {
 
+const char* ResolveResourcePackagePath(
+    const char* packageName,
+    const std::string& guestPackage,
+    std::string& resolvedPackage,
+    UErrorCode& status) {
+    if (!packageName) return nullptr;
+    const BuiltinPackageKind builtinKind = ClassifyBuiltinIcuPackage(guestPackage);
+    if (builtinKind == BuiltinPackageKind::Valid) {
+        resolvedPackage = guestPackage;
+        return resolvedPackage.c_str();
+    }
+    if (builtinKind == BuiltinPackageKind::Invalid) {
+        status = U_FILE_ACCESS_ERROR;
+        return nullptr;
+    }
+    bool queryFailed = false;
+    if (EscapesGuestRoot(guestPackage, queryFailed) || queryFailed) {
+        status = U_FILE_ACCESS_ERROR;
+        return nullptr;
+    }
+    std::filesystem::path hostPath;
+    if (ResolvePathInDirectoryError_nid_no_patch(nullptr, guestPackage.c_str(), hostPath) != 0) {
+        status = U_FILE_ACCESS_ERROR;
+        return nullptr;
+    }
+    resolvedPackage = hostPath.string();
+    return resolvedPackage.c_str();
+}
+
 static bool IsExistingHeapBundle(const UResourceBundle* bundle) {
     const std::lock_guard lock(BundleRegistryMutex);
     const auto it = BundleRegistry.find(bundle);
     return it != BundleRegistry.end() && !it->second.isStackObject;
+}
+
+StagedFillInBundle::StagedFillInBundle(UResourceBundle* guestFillIn, const char* caller) : guest_(guestFillIn) {
+    if (!guest_) return;
+    isStack_ = !IsExistingHeapBundle(guest_);
+    if (!isStack_) {
+        before_ = *guest_;
+        wasRegistered_ = true;
+        return;
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&before_, guest_, sizeof(before_));
+    errno = savedErrno;
+    if (!copied) {
+        throw std::invalid_argument(std::string(caller) + ": unreadable resource bundle");
+    }
+    {
+        const std::lock_guard lock(BundleRegistryMutex);
+        const auto it = BundleRegistry.find(guest_);
+        if (it != BundleRegistry.end()) {
+            if (it->second.closing) {
+                throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
+            }
+            if (before_.fData != it->second.data ||
+                before_.fMagic1 != it->second.magic1 ||
+                before_.fMagic2 != it->second.magic2 ||
+                before_.fVersion != it->second.version ||
+                before_.fResPath != it->second.resPath) {
+                throw std::runtime_error(std::string(caller) + ": corrupted resource bundle handle");
+            }
+            wasRegistered_ = true;
+        } else if (before_.fData != nullptr || before_.fVersion != nullptr || before_.fResPath != nullptr) {
+            throw std::runtime_error(std::string(caller) + ": corrupted resource bundle handle");
+        }
+    }
+    staged_ = before_;
+    const auto* guestInline = reinterpret_cast<const char*>(guest_) + offsetof(UResourceBundle, fResBuf);
+    if (staged_.fResPath == guestInline) {
+        staged_.fResPath = staged_.fResBuf;
+    }
+    before_ = staged_;
+}
+
+UResourceBundle* StagedFillInBundle::Target() {
+    if (!guest_) return nullptr;
+    return isStack_ ? &staged_ : guest_;
+}
+
+const UResourceBundle* StagedFillInBundle::SourceArg(const UResourceBundle* source) {
+    if (guest_ && isStack_ && source == guest_) return &staged_;
+    return source;
+}
+
+UResourceBundle* StagedFillInBundle::MutableSourceArg(UResourceBundle* source) {
+    if (guest_ && isStack_ && source == guest_) return &staged_;
+    return source;
+}
+
+bool StagedFillInBundle::MatchesTarget(const UResourceBundle* result) const {
+    if (!guest_) return false;
+    return result == (isStack_ ? &staged_ : guest_);
+}
+
+void StagedFillInBundle::CommitSuccess(
+    const UResourceBundle* source,
+    const SourceBundleState& sourceState,
+    const char* caller,
+    std::shared_ptr<std::string> overrideKey,
+    std::size_t overrideKeyOffset) {
+    if (!guest_) return;
+    UResourceBundle& state = isStack_ ? staged_ : *guest_;
+    if (guest_ != source && sourceState.version && state.fVersion == sourceState.version) {
+        state.fVersion = nullptr;
+    }
+    bool resPathIsHeap = false;
+    if (isStack_) {
+        resPathIsHeap = state.fResPath != nullptr && state.fResPath != state.fResBuf;
+        if (state.fResPath == state.fResBuf) {
+            state.fResPath = reinterpret_cast<char*>(guest_) + offsetof(UResourceBundle, fResBuf);
+        }
+    } else {
+        const auto* inlineBuf = reinterpret_cast<const char*>(guest_) + offsetof(UResourceBundle, fResBuf);
+        resPathIsHeap = state.fResPath != nullptr && state.fResPath != inlineBuf;
+    }
+    std::shared_ptr<std::string> finalOwnedKey;
+    if (overrideKey) {
+        state.fKey = overrideKey->c_str() + overrideKeyOffset;
+        finalOwnedKey = std::move(overrideKey);
+    } else if (sourceState.ownedKey && state.fKey) {
+        const auto keyAddr = reinterpret_cast<std::uintptr_t>(state.fKey);
+        const auto ownedStart = reinterpret_cast<std::uintptr_t>(sourceState.ownedKey->data());
+        const auto ownedEnd = ownedStart + sourceState.ownedKey->size();
+        if (keyAddr >= ownedStart && keyAddr <= ownedEnd) {
+            finalOwnedKey = sourceState.ownedKey;
+        }
+    }
+    if (isStack_) {
+        const int savedErrno = errno;
+        const bool wrote = GuestCopyOut_nid_no_patch(guest_, &state, sizeof(state));
+        errno = savedErrno;
+        if (!wrote) {
+            throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
+        }
+    }
+    BundleRegistryEntry entry{};
+    entry.isStackObject = isStack_;
+    entry.initialized = state.fData != nullptr;
+    entry.magic1 = state.fMagic1;
+    entry.magic2 = state.fMagic2;
+    entry.data = state.fData;
+    entry.version = state.fVersion;
+    entry.resPath = state.fResPath;
+    entry.resPathIsHeap = resPathIsHeap;
+    entry.ownedKey = std::move(finalOwnedKey);
+    const std::lock_guard lock(BundleRegistryMutex);
+    const auto existing = BundleRegistry.find(guest_);
+    if (existing != BundleRegistry.end() && !existing->second.isStackObject) {
+        entry.isStackObject = false;
+    }
+    BundleRegistry[guest_] = std::move(entry);
+}
+
+void StagedFillInBundle::CommitFailure(
+    const UResourceBundle* source,
+    const SourceBundleState& sourceState,
+    const char* caller) {
+    if (!guest_) return;
+    UResourceBundle& state = isStack_ ? staged_ : *guest_;
+    if (std::memcmp(&state, &before_, sizeof(UResourceBundle)) == 0) {
+        return;
+    }
+    if (guest_ != source && sourceState.version && state.fVersion == sourceState.version) {
+        state.fVersion = nullptr;
+    }
+    bool resPathIsHeap = false;
+    if (isStack_) {
+        resPathIsHeap = state.fResPath != nullptr && state.fResPath != state.fResBuf;
+        if (state.fResPath == state.fResBuf) {
+            state.fResPath = reinterpret_cast<char*>(guest_) + offsetof(UResourceBundle, fResBuf);
+        }
+        const int savedErrno = errno;
+        const bool wrote = GuestCopyOut_nid_no_patch(guest_, &state, sizeof(state));
+        errno = savedErrno;
+        if (!wrote) {
+            throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
+        }
+    } else {
+        const auto* inlineBuf = reinterpret_cast<const char*>(guest_) + offsetof(UResourceBundle, fResBuf);
+        resPathIsHeap = state.fResPath != nullptr && state.fResPath != inlineBuf;
+    }
+    if (!wasRegistered_ && state.fData == nullptr) return;
+    const std::lock_guard lock(BundleRegistryMutex);
+    auto it = BundleRegistry.find(guest_);
+    if (it == BundleRegistry.end()) {
+        if (!state.fData) return;
+        BundleRegistryEntry entry{};
+        entry.isStackObject = isStack_;
+        entry.initialized = true;
+        entry.magic1 = state.fMagic1;
+        entry.magic2 = state.fMagic2;
+        entry.data = state.fData;
+        entry.version = state.fVersion;
+        entry.resPath = state.fResPath;
+        entry.resPathIsHeap = resPathIsHeap;
+        BundleRegistry[guest_] = std::move(entry);
+        return;
+    }
+    if (it->second.closing) return;
+    it->second.initialized = state.fData != nullptr;
+    it->second.magic1 = state.fMagic1;
+    it->second.magic2 = state.fMagic2;
+    it->second.data = state.fData;
+    it->second.version = state.fVersion;
+    it->second.resPath = state.fResPath;
+    it->second.resPathIsHeap = resPathIsHeap;
+    if (sourceState.ownedKey && state.fKey) {
+        const auto keyAddr = reinterpret_cast<std::uintptr_t>(state.fKey);
+        const auto ownedStart = reinterpret_cast<std::uintptr_t>(sourceState.ownedKey->data());
+        const auto ownedEnd = ownedStart + sourceState.ownedKey->size();
+        if (keyAddr >= ownedStart && keyAddr <= ownedEnd) {
+            it->second.ownedKey = sourceState.ownedKey;
+        }
+    }
 }
 
 void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject, bool isInitialized) {
@@ -216,52 +507,6 @@ void FinalizeDerivedResourceBundle(
         const auto it = BundleRegistry.find(result);
         if (it != BundleRegistry.end()) {
             it->second.ownedKey = sourceState.ownedKey;
-        }
-    }
-}
-
-void RefreshFailedFillInBundle(
-    UResourceBundle* fillIn, const UResourceBundle* source, const SourceBundleState& sourceState) {
-    if (!fillIn) return;
-    bool registered = false;
-    bool isStackObject = false;
-    {
-        const std::lock_guard lock(BundleRegistryMutex);
-        const auto it = BundleRegistry.find(fillIn);
-        if (it == BundleRegistry.end() || it->second.closing) return;
-        registered = true;
-        isStackObject = it->second.isStackObject;
-    }
-    if (!registered) return;
-    DetachSharedResourceBundleVersion(fillIn, isStackObject, source, sourceState.version);
-    UResourceBundle snapshot{};
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(&snapshot, fillIn, sizeof(snapshot));
-    errno = savedErrno;
-    if (!copied) return;
-    const auto* inlineBuf = reinterpret_cast<const char*>(fillIn) + offsetof(UResourceBundle, fResBuf);
-    const std::lock_guard lock(BundleRegistryMutex);
-    const auto it = BundleRegistry.find(fillIn);
-    if (it == BundleRegistry.end() || it->second.closing) return;
-    if (snapshot.fData != it->second.data ||
-        snapshot.fMagic1 != it->second.magic1 ||
-        snapshot.fMagic2 != it->second.magic2 ||
-        snapshot.fVersion != it->second.version ||
-        snapshot.fResPath != it->second.resPath) {
-        it->second.initialized = snapshot.fData != nullptr;
-        it->second.magic1 = snapshot.fMagic1;
-        it->second.magic2 = snapshot.fMagic2;
-        it->second.data = snapshot.fData;
-        it->second.version = snapshot.fVersion;
-        it->second.resPath = snapshot.fResPath;
-        it->second.resPathIsHeap = snapshot.fResPath != nullptr && snapshot.fResPath != inlineBuf;
-        if (sourceState.ownedKey && snapshot.fKey) {
-            const auto keyAddr = reinterpret_cast<std::uintptr_t>(snapshot.fKey);
-            const auto ownedStart = reinterpret_cast<std::uintptr_t>(sourceState.ownedKey->data());
-            const auto ownedEnd = ownedStart + sourceState.ownedKey->size();
-            if (keyAddr >= ownedStart && keyAddr <= ownedEnd) {
-                it->second.ownedKey = sourceState.ownedKey;
-            }
         }
     }
 }

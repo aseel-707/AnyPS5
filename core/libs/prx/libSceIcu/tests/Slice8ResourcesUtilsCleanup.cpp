@@ -19,6 +19,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -248,9 +250,9 @@ std::vector<std::uint8_t> BuildLocaleResB(bool isRoot) {
     return bytes;
 }
 
-std::vector<std::uint8_t> BuildCommonPackage() {
-    const std::string nameEn = "slice8pkg/en.res";
-    const std::string nameRoot = "slice8pkg/root.res";
+std::vector<std::uint8_t> BuildCommonPackage(const std::string& packageName = "slice8pkg") {
+    const std::string nameEn = packageName + "/en.res";
+    const std::string nameRoot = packageName + "/root.res";
     const auto enData = BuildLocaleResB(false);
     const auto rootData = BuildLocaleResB(true);
 
@@ -449,6 +451,22 @@ void TestResDataExports() {
         "URES_TABLE16 offset 0 is validated");
     Require(Throws([&] { static_cast<void>(res_countArrayItems_nid_postfix(&zero16Res, 9u << TypeShift)); }),
         "URES_ARRAY16 offset 0 is validated");
+
+    ResourceData truncatedRootRes{};
+    std::int32_t truncatedRootStatus = 0;
+    const auto truncatedBytes = BuildRichResB();
+    UDataInfo truncatedInfo{};
+    std::memcpy(&truncatedInfo, truncatedBytes.data() + 4, sizeof(truncatedInfo));
+    truncatedInfo.formatVersion[0] = 1;
+    truncatedInfo.formatVersion[1] = 0;
+    res_read_nid_postfix(
+        &truncatedRootRes,
+        &truncatedInfo,
+        truncatedBytes.data() + HeaderSize,
+        8,
+        &truncatedRootStatus);
+    Require(truncatedRootStatus == static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR) && truncatedRootRes.pRoot == nullptr,
+        "res_read rejects truncated root table before publishing success");
 }
 
 void TestUresExports() {
@@ -573,6 +591,10 @@ void TestUresExports() {
     Require(Throws([&] { ures_getVersion_nid_postfix(stackVersionBundle, dummyVer); }),
         "ures_getVersion rejects tampered fVersion on cache hit");
     Require(Throws([&] { ures_close(stackVersionBundle); }), "ures_close rejects tampered fVersion");
+    std::int32_t tamperedLookupStatus = 0;
+    Require(Throws([&] {
+        static_cast<void>(ures_getByIndex_nid_postfix(items, 999, stackVersionBundle, &tamperedLookupStatus));
+    }), "ures_getByIndex rejects tampered stack fillIn without learning pointers");
     stackVersionBundle->fVersion = savedVersionPtr;
     ures_close(stackVersionBundle);
 
@@ -632,6 +654,84 @@ void TestUresExports() {
     Require(uprv_ebcdicFromAscii_nid_postfix(reinterpret_cast<const UDataSwapper*>(static_cast<std::uintptr_t>(1)),
         origResB.data(), 4, swapped.data(), &failedSwapStatus) == 0,
         "uprv_ebcdicFromAscii failed status returns 0 before touching swapper");
+}
+
+void TestUresPathConfinement() {
+    const std::filesystem::path hostTempRoot =
+        std::filesystem::temp_directory_path() / "anyps5_icu_slice8_host_escape";
+    std::error_code fsError;
+    std::filesystem::remove_all(hostTempRoot, fsError);
+    std::filesystem::create_directories(hostTempRoot, fsError);
+    Require(!fsError, "create host escape temp dir");
+
+    struct CleanupDir {
+        std::filesystem::path hostDir;
+        ~CleanupDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(hostDir, ec);
+        }
+    } cleanup{hostTempRoot};
+
+    const auto hostPkgBytes = BuildCommonPackage("escape_pkg");
+    const std::filesystem::path hostDatPath = hostTempRoot / "escape_pkg.dat";
+    {
+        std::ofstream out(hostDatPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(hostPkgBytes.data()), static_cast<std::streamsize>(hostPkgBytes.size()));
+        Require(out.good(), "write host escape package");
+    }
+
+    const std::string absHostPkg = (hostTempRoot / "escape_pkg").string();
+    const std::filesystem::path relToHost =
+        std::filesystem::relative(hostTempRoot / "escape_pkg", std::filesystem::current_path(), fsError);
+    const std::string relEscapePkg =
+        (!fsError && !relToHost.empty() && relToHost.string().find("..") != std::string::npos)
+            ? relToHost.string()
+            : std::string("../../../../../../../../tmp/anyps5_icu_slice8_host_escape/escape_pkg");
+
+    auto verifyRejected = [](const std::string& pkg, const std::string& label, std::int32_t expectedStatus) {
+        auto matches = [expectedStatus](std::int32_t st) {
+            return expectedStatus != 0 ? (st == expectedStatus) : (st > 0);
+        };
+        std::int32_t st = 0;
+        UResourceBundle* opened = ures_open(pkg.c_str(), "en", &st);
+        Require(opened == nullptr && matches(st), "ures_open must reject " + label);
+
+        st = 0;
+        UResourceBundle* direct = ures_openDirect_nid_postfix(pkg.c_str(), "en", &st);
+        Require(direct == nullptr && matches(st), "ures_openDirect must reject " + label);
+
+        st = 0;
+        UResourceBundle* noDef = ures_openNoDefault_nid_postfix(pkg.c_str(), "en", &st);
+        Require(noDef == nullptr && matches(st), "ures_openNoDefault must reject " + label);
+
+        alignas(8) std::array<std::uint8_t, 200> fillBuf{};
+        auto* fill = reinterpret_cast<UResourceBundle*>(fillBuf.data());
+        ures_initStackObject_nid_postfix(fill);
+        st = 0;
+        ures_openFillIn_nid_postfix(fill, pkg.c_str(), "en", &st);
+        Require(matches(st), "ures_openFillIn must reject " + label);
+        ures_close(fill);
+
+        ures_initStackObject_nid_postfix(fill);
+        st = 0;
+        ures_openDirectFillIn_nid_postfix(fill, pkg.c_str(), "en", &st);
+        Require(matches(st), "ures_openDirectFillIn must reject " + label);
+        ures_close(fill);
+    };
+
+    const auto fileAccessErr = static_cast<std::int32_t>(U_FILE_ACCESS_ERROR);
+    verifyRejected(absHostPkg, "absolute host path", 0);
+    verifyRejected("C:\\temp\\escape_pkg", "Windows absolute host path", fileAccessErr);
+    verifyRejected(relEscapePkg, "../ escape path", fileAccessErr);
+    verifyRejected("../escape_pkg", "leading ../ path", fileAccessErr);
+    verifyRejected("/../escape_pkg", "root ../ escape path", fileAccessErr);
+    verifyRejected("/../slice8pkg", "cached package ../ escape", fileAccessErr);
+    verifyRejected("ICUDATA-../escape", "ICUDATA tree traversal", fileAccessErr);
+
+    std::int32_t guestOpenStatus = 0;
+    UResourceBundle* guestOpened = ures_open("/slice8pkg", "en", &guestOpenStatus);
+    Require(guestOpened != nullptr && guestOpenStatus == 0, "ures_open opens valid mapped guest package");
+    ures_close(guestOpened);
 }
 
 struct KeyValue {
@@ -754,6 +854,12 @@ void TestUprvExports() {
     uprv_getCharNameCharacters(&nativeAdder);
     Require(collector.count == nativeCollector.count, "uprv_getCharNameCharacters matches native count");
 
+    GuestUSetAdder nullAddAdder = adder;
+    nullAddAdder.add = nullptr;
+    Require(Throws([&] {
+        uprv_getCharNameCharacters_nid_postfix(reinterpret_cast<const USetAdder*>(&nullAddAdder));
+    }), "uprv_getCharNameCharacters rejects null add callback");
+
     std::array<char16_t, 16> numBuf{};
     const std::int32_t decLen = uprv_itou_nid_postfix(numBuf.data(), 16, 42, 10, 5);
     Require(decLen == 5 && Utf16ToAscii(numBuf.data(), decLen) == "00042", "uprv_itou dec");
@@ -780,6 +886,20 @@ void TestUprvExports() {
     int descending = -1;
     uprv_sortArray_nid_postfix(items.data(), 6, sizeof(KeyValue), CompareKeyValue, &descending, 0, &status);
     Require(status == 0 && items[0].key == 3 && items[5].key == 1, "uprv_sortArray unstable desc");
+
+    std::int32_t comparatorErrorStatus = 0;
+    std::array<KeyValue, 2> pairItems{{{2, 0}, {1, 1}}};
+    auto setStatusComparator = +[](const void* ctx, const void* left, const void* right) APS5_VABI -> std::int32_t {
+        *const_cast<std::int32_t*>(static_cast<const std::int32_t*>(ctx)) =
+            static_cast<std::int32_t>(U_INTERNAL_PROGRAM_ERROR);
+        const auto* a = static_cast<const KeyValue*>(left);
+        const auto* b = static_cast<const KeyValue*>(right);
+        return (a->key < b->key) ? -1 : (a->key > b->key ? 1 : 0);
+    };
+    uprv_sortArray_nid_postfix(
+        pairItems.data(), 2, sizeof(KeyValue), setStatusComparator, &comparatorErrorStatus, 0, &comparatorErrorStatus);
+    Require(comparatorErrorStatus == static_cast<std::int32_t>(U_INTERNAL_PROGRAM_ERROR),
+        "uprv_sortArray preserves comparator-written caller status");
 
     std::array<KeyValue, 5> sorted{{{10, 0}, {20, 1}, {20, 2}, {30, 3}, {50, 4}}};
     KeyValue target20{20, 0};
@@ -880,6 +1000,7 @@ int main() {
     Require(memStatus == 0, "u_setMemoryFunctions");
     TestResDataExports();
     TestUresExports();
+    TestUresPathConfinement();
     TestUprvExports();
     TestUclnExports();
     return 0;

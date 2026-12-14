@@ -508,6 +508,15 @@ void APS5_VABI res_read_nid_postfix(
         } else if (localData.p16BitUnits) {
             unitsCount = 1;
         }
+        if (U_SUCCESS(localStatus)) {
+            const ValidatedResourceData candidate{localData, validatedBytes, unitsCount};
+            try {
+                ValidateResourceLayout(candidate, localData.rootRes, __func__);
+            } catch (const std::invalid_argument&) {
+                localData = ResourceData{};
+                localStatus = U_INVALID_FORMAT_ERROR;
+            }
+        }
     }
     WriteGuest(pResData, &localData, sizeof(localData), __func__);
     const auto outgoing = static_cast<std::int32_t>(localStatus);

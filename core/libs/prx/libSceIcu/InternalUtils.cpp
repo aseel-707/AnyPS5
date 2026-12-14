@@ -155,6 +155,7 @@ void APS5_VABI uprv_getCharNameCharacters_nid_postfix(const USetAdder* sa) {
     if (!sa) throw std::invalid_argument(std::string(__func__) + ": null USetAdder");
     GuestUSetAdder guestAdder{};
     ReadGuest(&guestAdder, sa, sizeof(guestAdder), __func__);
+    if (!guestAdder.add) throw std::invalid_argument(std::string(__func__) + ": null USetAdder::add");
     const AdderScope scope(guestAdder);
     uprv_getCharNameCharacters(&scope.host);
 }
@@ -164,11 +165,18 @@ std::int32_t APS5_VABI uprv_itou_nid_postfix(
     if (!buffer || capacity <= 0 || radix < 2 || radix > 36 || minwidth < 0 || minwidth > capacity) {
         throw std::invalid_argument(std::string(__func__) + ": invalid formatting arguments");
     }
-    const std::size_t maxUnits = std::min<std::size_t>(
-        static_cast<std::size_t>(capacity),
-        static_cast<std::size_t>(std::max<std::int32_t>(32, minwidth)) + 1u);
-    std::vector<char16_t> hostBuffer(maxUnits);
-    const std::int32_t boundedCapacity = static_cast<std::int32_t>(maxUnits);
+    std::int32_t expectedLength = 0;
+    std::uint32_t value = i;
+    do {
+        ++expectedLength;
+        value /= radix;
+    } while (value != 0 && expectedLength < capacity);
+    if (expectedLength < minwidth) expectedLength = minwidth;
+    const std::size_t expectedWriteUnits =
+        static_cast<std::size_t>(expectedLength < capacity ? expectedLength + 1 : expectedLength);
+    RequireWritable(buffer, expectedWriteUnits * sizeof(char16_t), __func__);
+    std::vector<char16_t> hostBuffer(expectedWriteUnits);
+    const std::int32_t boundedCapacity = static_cast<std::int32_t>(expectedWriteUnits);
     const std::int32_t length = uprv_itou(hostBuffer.data(), boundedCapacity, i, radix, minwidth);
     const std::size_t writeUnits =
         static_cast<std::size_t>(length < boundedCapacity ? length + 1 : length);
@@ -211,7 +219,9 @@ void APS5_VABI uprv_sortArray_nid_postfix(
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     uprv_sortArray(array, length, itemSize, HostComparatorTrampoline, context, sortStable, &localStatus);
     const auto outgoing = static_cast<std::int32_t>(localStatus);
-    WriteGuest(pErrorCode, &outgoing, sizeof(outgoing), __func__);
+    if (outgoing != incoming) {
+        WriteGuest(pErrorCode, &outgoing, sizeof(outgoing), __func__);
+    }
 }
 
 std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(

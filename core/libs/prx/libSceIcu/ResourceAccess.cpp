@@ -189,11 +189,12 @@ UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* re
     RequireWritable(fillIn, sizeof(UResourceBundle), __func__);
     RequireWritable(status, sizeof(std::int32_t), __func__);
     const Icu::SourceBundleState sourceState = Icu::CaptureSourceBundleState(resB);
+    Icu::StagedFillInBundle stagedFillIn(fillIn, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(UResourceBundle) : 0u);
-    if (fillIn && !fillWrite.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable guest output");
-    UResourceBundle* result = ures_getByIndex(resB, index, fillIn, &localStatus);
-    if (result && result != fillIn) {
+    UResourceBundle* result = ures_getByIndex(
+        stagedFillIn.SourceArg(resB), index, stagedFillIn.Target(), &localStatus);
+    const bool returnedFillIn = stagedFillIn.MatchesTarget(result);
+    if (result && !returnedFillIn) {
         Icu::DetachSharedResourceBundleVersion(result, false, resB, sourceState.version);
     }
     struct OwnedGuard {
@@ -201,21 +202,22 @@ UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* re
         ~OwnedGuard() {
             if (bundle) Icu::CloseNativeResourceBundle(bundle);
         }
-    } guard{result && result != fillIn ? result : nullptr};
-    if (result && result == fillIn && U_SUCCESS(localStatus)) {
-        Icu::FinalizeDerivedResourceBundle(result, true, resB, sourceState);
+    } guard{result && !returnedFillIn ? result : nullptr};
+    if (returnedFillIn && U_SUCCESS(localStatus)) {
+        stagedFillIn.CommitSuccess(resB, sourceState, __func__);
     } else if (fillIn && !U_SUCCESS(localStatus)) {
-        Icu::RefreshFailedFillInBundle(fillIn, resB, sourceState);
+        stagedFillIn.CommitFailure(resB, sourceState, __func__);
     }
     WriteStatus(status, static_cast<std::int32_t>(localStatus), __func__);
     if (result && U_SUCCESS(localStatus)) {
-        if (result != fillIn) {
+        if (!returnedFillIn) {
             Icu::FinalizeDerivedResourceBundle(result, false, resB, sourceState);
             guard.bundle = nullptr;
+            return result;
         }
-        return result;
+        return fillIn;
     }
-    return result == fillIn ? fillIn : nullptr;
+    return returnedFillIn ? fillIn : nullptr;
 }
 
 const char* APS5_VABI ures_getVersionNumberInternal_nid_postfix(const UResourceBundle* resB) {
