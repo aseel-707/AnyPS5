@@ -119,6 +119,10 @@
 #include <unordered_map>
 #include <utility>
 
+namespace NKWebKit {
+bool LookupAllocationSize(const void* ptr, std::size_t& outSize);
+}
+
 namespace {
 
 using NKWebKit::WtfAbi::String;
@@ -336,10 +340,35 @@ void DestroyInPlaceOperation(
     RequireWritableGuestBytes(self, sizeof(T), function);
     if (local.m_vptr != expectedVptr || ExtractOperationType(local) != expectedType || local.m_refCount > 1)
         return;
-    if (UnregisterLiveOperation(self, expectedKind, false)) {
-        void* const nullVptr = nullptr;
-        WriteGuestValue(reinterpret_cast<void**>(self), nullVptr, function);
+    std::lock_guard<std::mutex> lock(LiveOperationsMutex());
+    auto& operations = LiveOperations();
+    const auto it = operations.find(reinterpret_cast<std::uintptr_t>(self));
+    if (it == operations.end() || it->second.kind != expectedKind || it->second.heapAllocated)
+        return;
+    void* const nullVptr = nullptr;
+    WriteGuestValue(reinterpret_cast<void**>(self), nullVptr, function);
+    operations.erase(it);
+}
+
+template<typename T>
+void DestroyDeletingOperation(
+    T* self,
+    LiveOperationKind expectedKind,
+    const char* function) {
+    static_cast<void>(ReadGuestValue(self, function));
+    RequireWritableGuestBytes(self, sizeof(T), function);
+    std::lock_guard<std::mutex> lock(LiveOperationsMutex());
+    std::size_t allocatedSize = 0;
+    if (!NKWebKit::LookupAllocationSize(self, allocatedSize) || allocatedSize < sizeof(T))
+        GuestFault_nid_no_patch(function);
+    auto& operations = LiveOperations();
+    const auto it = operations.find(reinterpret_cast<std::uintptr_t>(self));
+    if (it != operations.end()) {
+        if (it->second.kind != expectedKind)
+            GuestFault_nid_no_patch(function);
+        operations.erase(it);
     }
+    _ZN3WTF8fastFreeEPv(self);
 }
 
 struct RawStringBuilder {
@@ -671,8 +700,8 @@ void Blend2(TransformationMatrix& to, const TransformationMatrix& from, double p
     }
 
     Decomposed2 blended;
-    blended.scaleX = fromDecomp.scaleX + (toDecomp.scaleX - fromDecomp.scaleX) * progress;
-    blended.scaleY = fromDecomp.scaleY + (toDecomp.scaleY - fromDecomp.scaleY) * progress;
+    blended.scaleX = std::lerp(fromDecomp.scaleX, toDecomp.scaleX, progress);
+    blended.scaleY = std::lerp(fromDecomp.scaleY, toDecomp.scaleY, progress);
     blended.translateX = std::lerp(fromDecomp.translateX, toDecomp.translateX, progress);
     blended.translateY = std::lerp(fromDecomp.translateY, toDecomp.translateY, progress);
     blended.angle = fromDecomp.angle + (toDecomp.angle - fromDecomp.angle) * progress;
@@ -968,9 +997,9 @@ void Blend4(TransformationMatrix& to, const TransformationMatrix& from, double p
     }
 
     Decomposed4 blended;
-    blended.scaleX = fromDecomp.scaleX + (toDecomp.scaleX - fromDecomp.scaleX) * progress;
-    blended.scaleY = fromDecomp.scaleY + (toDecomp.scaleY - fromDecomp.scaleY) * progress;
-    blended.scaleZ = fromDecomp.scaleZ + (toDecomp.scaleZ - fromDecomp.scaleZ) * progress;
+    blended.scaleX = std::lerp(fromDecomp.scaleX, toDecomp.scaleX, progress);
+    blended.scaleY = std::lerp(fromDecomp.scaleY, toDecomp.scaleY, progress);
+    blended.scaleZ = std::lerp(fromDecomp.scaleZ, toDecomp.scaleZ, progress);
     blended.skewXY = fromDecomp.skewXY + (toDecomp.skewXY - fromDecomp.skewXY) * progress;
     blended.skewXZ = fromDecomp.skewXZ + (toDecomp.skewXZ - fromDecomp.skewXZ) * progress;
     blended.skewYZ = fromDecomp.skewYZ + (toDecomp.skewYZ - fromDecomp.skewYZ) * progress;
@@ -1153,12 +1182,7 @@ void APS5_VABI _ZN7WebCore24MatrixTransformOperationD1Ev(MatrixTransformOperatio
 }
 
 void APS5_VABI _ZN7WebCore24MatrixTransformOperationD0Ev(MatrixTransformOperation* self) {
-    const auto local = ReadGuestValue(self, __func__);
-    RequireWritableGuestBytes(self, sizeof(*self), __func__);
-    if (local.m_vptr == &MatrixVtableInstance.dispatch
-        && ExtractOperationType(local) == static_cast<std::uint32_t>(TransformOperation::Type::Matrix))
-        UnregisterLiveOperation(self, LiveOperationKind::Matrix, true);
-    _ZN3WTF8fastFreeEPv(self);
+    DestroyDeletingOperation(self, LiveOperationKind::Matrix, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation10isIdentityEv(const MatrixTransformOperation* self) {
@@ -1304,12 +1328,7 @@ void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationD1Ev(Matrix3DTransformOper
 }
 
 void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationD0Ev(Matrix3DTransformOperation* self) {
-    const auto local = ReadGuestValue(self, __func__);
-    RequireWritableGuestBytes(self, sizeof(*self), __func__);
-    if (local.m_vptr == &Matrix3DVtableInstance.dispatch
-        && ExtractOperationType(local) == static_cast<std::uint32_t>(TransformOperation::Type::Matrix3D))
-        UnregisterLiveOperation(self, LiveOperationKind::Matrix3D, true);
-    _ZN3WTF8fastFreeEPv(self);
+    DestroyDeletingOperation(self, LiveOperationKind::Matrix3D, __func__);
 }
 
 TransformationMatrix* APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(TransformationMatrix* result, const Matrix3DTransformOperation* self) {

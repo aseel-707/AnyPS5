@@ -230,12 +230,12 @@ void TestMatrix2DLifecycleAndQueries() {
     _ZN7WebCore24MatrixTransformOperationC1Edddddd(&stackC1, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
     Require(stackC1.m_refCount == 1 && stackC1.m_type == static_cast<std::uint8_t>(OpType::Matrix));
     Require(stackC1.m_a == 1.0 && stackC1.m_f == 6.0);
-    _ZN7WebCore24MatrixTransformOperationD1Ev(&stackC1);
 
     MatrixTransformOperation stackC2{};
     _ZN7WebCore24MatrixTransformOperationC2Edddddd(&stackC2, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
     Require(_ZNK7WebCore24MatrixTransformOperationeqERKNS_18TransformOperationE(
         &stackC1, *reinterpret_cast<const TransformOperation*>(&stackC2)));
+    _ZN7WebCore24MatrixTransformOperationD1Ev(&stackC1);
     _ZN7WebCore24MatrixTransformOperationD2Ev(&stackC2);
 
     MatrixTransformOperation stackMatC1{};
@@ -247,6 +247,8 @@ void TestMatrix2DLifecycleAndQueries() {
     _ZN7WebCore24MatrixTransformOperationC2ERKNS_20TransformationMatrixE(&stackMatC2, src);
     Require(_ZNK7WebCore24MatrixTransformOperationeqERKNS_18TransformOperationE(
         &stackMatC1, *reinterpret_cast<const TransformOperation*>(&stackMatC2)));
+    _ZN7WebCore24MatrixTransformOperationD1Ev(&stackMatC1);
+    _ZN7WebCore24MatrixTransformOperationD2Ev(&stackMatC2);
 
     auto cloned = Clone2D(fromMat.get());
     Require(static_cast<bool>(cloned));
@@ -377,6 +379,14 @@ void TestMatrix2DBlend() {
     auto* midTransMat = reinterpret_cast<MatrixTransformOperation*>(midTrans.get());
     Require(std::isfinite(midTransMat->m_e) && std::isfinite(midTransMat->m_f));
     Require(Near(midTransMat->m_e, 0.0) && Near(midTransMat->m_f, 0.0));
+
+    auto negScale2d = Create2D(-1e308, 0.0, 0.0, 1e-307, 0.0, 0.0);
+    auto posScale2d = Create2D(1e308, 0.0, 0.0, 1e-307, 0.0, 0.0);
+    auto midScale2d = Blend2D(posScale2d.get(), reinterpret_cast<const TransformOperation*>(negScale2d.get()), 0.5, false);
+    auto* midScale2dMat = reinterpret_cast<MatrixTransformOperation*>(midScale2d.get());
+    Require(std::isfinite(midScale2dMat->m_a) && std::isfinite(midScale2dMat->m_b)
+        && std::isfinite(midScale2dMat->m_c) && std::isfinite(midScale2dMat->m_d));
+    Require(Near(midScale2dMat->m_a, 0.0) && Near(midScale2dMat->m_d, 1e-307));
 }
 
 void TestMatrix3DLifecycleAndQueries() {
@@ -554,6 +564,21 @@ void TestMatrix3DBlend() {
     TransformationMatrix mid3dOut = GetMatrix3D(static_cast<const Matrix3DTransformOperation*>(mid3dTrans.get()));
     Require(MatrixAllFinite(mid3dOut));
     Require(Near(mid3dOut.m_matrix[3][0], 0.0) && Near(mid3dOut.m_matrix[3][1], 0.0) && Near(mid3dOut.m_matrix[3][2], 0.0));
+
+    TransformationMatrix negScale3d;
+    negScale3d.m_matrix[0][0] = -1e308;
+    negScale3d.m_matrix[1][1] = 1e-307;
+    negScale3d.m_matrix[2][2] = 2.0;
+    TransformationMatrix posScale3d;
+    posScale3d.m_matrix[0][0] = 1e308;
+    posScale3d.m_matrix[1][1] = 1e-307;
+    posScale3d.m_matrix[2][2] = 2.0;
+    auto negScale3dOp = Create3D(negScale3d);
+    auto posScale3dOp = Create3D(posScale3d);
+    auto mid3dScale = Blend3D(posScale3dOp.get(), negScale3dOp.get(), 0.5, false);
+    TransformationMatrix mid3dScaleOut = GetMatrix3D(static_cast<const Matrix3DTransformOperation*>(mid3dScale.get()));
+    Require(MatrixAllFinite(mid3dScaleOut));
+    Require(Near(mid3dScaleOut.m_matrix[0][0], 0.0));
 }
 
 void TestSretAbiAndVtables() {
@@ -798,6 +823,54 @@ void TestGuestPointerFaults() {
         }
         Require(stackRetained2d.m_refCount == 1);
         _ZN7WebCore24MatrixTransformOperationD1Ev(&stackRetained2d);
+
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperationD0Ev(reinterpret_cast<MatrixTransformOperation*>(fake2dBuf));
+        }));
+        Require(std::memcmp(fake2dBuf, expected2dBuf, sizeof(fake2dBuf)) == 0);
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperationD0Ev(reinterpret_cast<Matrix3DTransformOperation*>(fake3dBuf));
+        }));
+        Require(std::memcmp(fake3dBuf, expected3dBuf, sizeof(fake3dBuf)) == 0);
+
+        MatrixTransformOperation stackD02d{};
+        _ZN7WebCore24MatrixTransformOperationC1Edddddd(&stackD02d, 1.0, 0.0, 0.0, 1.0, 7.0, 8.0);
+        Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD0Ev(&stackD02d); }));
+        Require(stackD02d.m_vptr != nullptr);
+        Require(static_cast<bool>(Clone2D(&stackD02d)));
+        _ZN7WebCore24MatrixTransformOperationD1Ev(&stackD02d);
+
+        Matrix3DTransformOperation stackD03d{};
+        _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(&stackD03d, id);
+        Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD0Ev(&stackD03d); }));
+        Require(stackD03d.m_vptr != nullptr);
+        Require(static_cast<bool>(Clone3D(&stackD03d)));
+        _ZN7WebCore26Matrix3DTransformOperationD1Ev(&stackD03d);
+
+        void* rawHeap2d = std::malloc(sizeof(MatrixTransformOperation));
+        Require(rawHeap2d != nullptr);
+        std::memset(rawHeap2d, 0x33, sizeof(MatrixTransformOperation));
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperationD0Ev(static_cast<MatrixTransformOperation*>(rawHeap2d));
+        }));
+        std::free(rawHeap2d);
+
+        void* rawHeap3d = std::malloc(sizeof(Matrix3DTransformOperation));
+        Require(rawHeap3d != nullptr);
+        std::memset(rawHeap3d, 0x44, sizeof(Matrix3DTransformOperation));
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperationD0Ev(static_cast<Matrix3DTransformOperation*>(rawHeap3d));
+        }));
+        std::free(rawHeap3d);
+
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperationD0Ev(reinterpret_cast<MatrixTransformOperation*>(live3d.get()));
+        }));
+        Require(static_cast<bool>(Clone3D(live3d.get())));
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperationD0Ev(reinterpret_cast<Matrix3DTransformOperation*>(live2d.get()));
+        }));
+        Require(static_cast<bool>(Clone2D(live2d.get())));
     }
 
 #ifndef _WIN32
@@ -823,6 +896,7 @@ void TestGuestPointerFaults() {
     Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationC1Edddddd(static_cast<MatrixTransformOperation*>(readOnly), 1, 0, 0, 1, 0, 0); }));
     Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD1Ev(static_cast<MatrixTransformOperation*>(readOnly)); }));
     Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD2Ev(static_cast<MatrixTransformOperation*>(readOnly)); }));
+    Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD0Ev(static_cast<MatrixTransformOperation*>(readOnly)); }));
     Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(op2d.get(), *static_cast<TransformationMatrix*>(readOnly), box); }));
     Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation4dumpERN3WTF10TextStreamE(op2d.get(), *static_cast<TextStream*>(readOnly)); }));
 
@@ -836,6 +910,7 @@ void TestGuestPointerFaults() {
     Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(static_cast<Matrix3DTransformOperation*>(readOnly), id); }));
     Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD1Ev(static_cast<Matrix3DTransformOperation*>(readOnly)); }));
     Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD2Ev(static_cast<Matrix3DTransformOperation*>(readOnly)); }));
+    Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD0Ev(static_cast<Matrix3DTransformOperation*>(readOnly)); }));
     Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(op3d.get(), *static_cast<TransformationMatrix*>(readOnly), box); }));
     Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation4dumpERN3WTF10TextStreamE(op3d.get(), *static_cast<TextStream*>(readOnly)); }));
 
@@ -856,6 +931,19 @@ void TestGuestPointerFaults() {
 
     munmap(readOnly, pageSize);
     munmap(noAccess, pageSize);
+
+    void* togglePage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(togglePage != MAP_FAILED);
+    auto* retryOp = static_cast<MatrixTransformOperation*>(togglePage);
+    _ZN7WebCore24MatrixTransformOperationC1Edddddd(retryOp, 1.0, 0.0, 0.0, 1.0, 9.0, 10.0);
+    Require(mprotect(togglePage, pageSize, PROT_READ) == 0);
+    Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD1Ev(retryOp); }));
+    Require(retryOp->m_vptr != nullptr);
+    Require(mprotect(togglePage, pageSize, PROT_READ | PROT_WRITE) == 0);
+    _ZN7WebCore24MatrixTransformOperationD1Ev(retryOp);
+    Require(retryOp->m_vptr == nullptr);
+    Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation5cloneEv(&outBase, retryOp); }));
+    munmap(togglePage, pageSize);
 #endif
 
     ReleaseTextStream(stream);
