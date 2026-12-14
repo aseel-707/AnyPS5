@@ -569,6 +569,142 @@ void TestInvalidGuestPointers() {
             "empty pattern IllegalArgument");
 }
 
+UStringSearch* g_reentrantSearch = nullptr;
+UCollator* g_reentrantCollator = nullptr;
+UBreakIterator* g_reentrantSearchBi = nullptr;
+int g_reentryMode = 0;
+
+std::int8_t APS5_VABI GuestSearchReentrantAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
+    if (g_reentryMode == 1 && g_reentrantSearch) {
+        (void)usearch_getMatchedLength_nid_postfix(g_reentrantSearch);
+    } else if (g_reentryMode == 2 && g_reentrantCollator) {
+        (void)ucol_getStrength_nid_postfix(g_reentrantCollator);
+    } else if (g_reentryMode == 3 && g_reentrantSearchBi) {
+        (void)ubrk_current(g_reentrantSearchBi);
+    }
+    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+    if (g_reentryMode == 0 && index >= 0 && index < 2) {
+        ut->chunkContents = static_cast<const char16_t*>(ut->context);
+        ut->chunkNativeStart = 0;
+        ut->chunkNativeLimit = 2;
+        ut->chunkLength = 2;
+        ut->nativeIndexingLimit = 2;
+        ut->chunkOffset = static_cast<std::int32_t>(index);
+        return 1;
+    }
+    return GuestAccess(utPtr, index, forward);
+}
+
+const GuestUTextFuncs g_searchReentrantUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestNativeLength,
+    GuestSearchReentrantAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+void TestCodeRabbitRegressions() {
+    std::int32_t status = 0;
+
+    RequireFault([&] { usearch_open_nid_postfix(reinterpret_cast<const char16_t*>(0x10), 0x7fffffff, u"abc", 3, "en", nullptr, &status); },
+                 "usearch_open huge bad pattern faults without upfront allocation");
+    RequireFault([&] { usearch_open_nid_postfix(u"a", 1, reinterpret_cast<const char16_t*>(0x10), 0x7fffffff, "en", nullptr, &status); },
+                 "usearch_open huge bad text faults without upfront allocation");
+
+    status = 0;
+    UStringSearch* search = usearch_open_nid_postfix(u"CAT", -1, u"the cat sat", -1, "en", nullptr, &status);
+    Require(status <= 0 && search != nullptr, "open search for borrowed collator test");
+
+    RequireFault([&] { usearch_setPattern_nid_postfix(search, reinterpret_cast<const char16_t*>(0x10), 0x7fffffff, &status); },
+                 "usearch_setPattern huge bad pattern faults without upfront allocation");
+    RequireFault([&] { usearch_setText_nid_postfix(search, reinterpret_cast<const char16_t*>(0x10), 0x7fffffff, &status); },
+                 "usearch_setText huge bad text faults without upfront allocation");
+
+    status = 0;
+    Require(usearch_next_nid_postfix(search, &status) == Done && status == 0,
+            "default tertiary collator does not match CAT to cat");
+
+    UCollator* borrowed = usearch_getCollator_nid_postfix(search);
+    Require(borrowed != nullptr, "usearch_getCollator returns registered collator");
+    Require(ucol_getStrength_nid_postfix(borrowed) == 2, "borrowed collator starts at tertiary strength");
+    ucol_setStrength_nid_postfix(borrowed, static_cast<UColAttributeValue>(0));
+    Require(ucol_getStrength_nid_postfix(borrowed) == 0, "ucol_setStrength updates borrowed collator");
+
+    usearch_reset_nid_postfix(search);
+    status = 0;
+    Require(usearch_next_nid_postfix(search, &status) == 4 && status <= 0,
+            "primary strength on borrowed collator makes CAT match cat");
+
+    RequireFault([&] { ucol_close_nid_postfix(borrowed); },
+                 "ucol_close rejects borrowed collator");
+    Require(ucol_getStrength_nid_postfix(borrowed) == 0,
+            "borrowed collator remains registered and usable after failed ucol_close");
+
+    status = 0;
+    UBreakIterator* bi = ubrk_openRules_nid_postfix(u"[A-Za-z]+ {200};\n", -1, nullptr, 0, nullptr, &status);
+    Require(status == 0 && bi != nullptr, "open break iterator for reentry and retention tests");
+    status = 0;
+    UStringSearch* biSearch = usearch_open_nid_postfix(u"cat", -1, u"catnip cat", -1, "en", bi, &status);
+    Require(status <= 0 && biSearch != nullptr, "open search with break iterator");
+
+    for (int i = 0; i < 3; ++i) {
+        status = 0;
+        usearch_setText_nid_postfix(biSearch, u"bad", -2, &status);
+        Require(status == IllegalArgument, "repeated invalid setText returns IllegalArgument");
+        status = 0;
+        usearch_setPattern_nid_postfix(biSearch, u"", 0, &status);
+        Require(status == IllegalArgument, "repeated empty setPattern returns IllegalArgument");
+    }
+    status = 0;
+    usearch_reset_nid_postfix(biSearch);
+    Require(usearch_next_nid_postfix(biSearch, &status) == 7 && status == 0,
+            "search and bound break iterator remain valid after repeated failed setters");
+
+    const std::u16string reText = u"ab cd cat";
+    GuestUTextLayout reUt = MakeGuestUText(reText);
+    reUt.chunkNativeLimit = 2;
+    reUt.chunkLength = 2;
+    reUt.nativeIndexingLimit = 2;
+    reUt.pFuncs = &g_searchReentrantUTextFuncs;
+    status = 0;
+    ubrk_setUText(bi, reinterpret_cast<UText*>(&reUt), &status);
+    Require(status == 0, "attach reentrant UText to bound break iterator");
+
+    g_reentrantSearch = biSearch;
+    g_reentrantCollator = usearch_getCollator_nid_postfix(biSearch);
+    g_reentrantSearchBi = bi;
+
+    for (int mode = 1; mode <= 3; ++mode) {
+        g_reentryMode = mode;
+        usearch_reset_nid_postfix(biSearch);
+        status = 0;
+        RequireFault([&] { usearch_next_nid_postfix(biSearch, &status); },
+                     "reentrant ICU call from bound break iterator callback faults without deadlocking");
+    }
+
+    g_reentryMode = 0;
+    g_reentrantSearch = nullptr;
+    g_reentrantCollator = nullptr;
+    g_reentrantSearchBi = nullptr;
+
+    status = 0;
+    usearch_setText_nid_postfix(biSearch, u"catnip cat", -1, &status);
+    Require(status == 0 && usearch_next_nid_postfix(biSearch, &status) == 7 && status == 0,
+            "search remains usable after reentrant callback faults");
+    ubrk_close(bi);
+}
+
 }
 
 int main() {
@@ -577,6 +713,7 @@ int main() {
     TestAttributesAndOverlap();
     TestWithBreakIterator();
     TestInvalidGuestPointers();
+    TestCodeRabbitRegressions();
     std::puts("ICU StringSearch behavior tests passed");
     return 0;
 }

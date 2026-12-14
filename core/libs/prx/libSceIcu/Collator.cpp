@@ -4,6 +4,7 @@
 #endif
 #endif
 #include "prx/libSceIcu/CollatorBackend.hpp"
+#include "prx/libSceIcu/CollatorInternal.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/Iterator.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
@@ -17,11 +18,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,23 +42,34 @@ struct NativeCollatorDeleter {
 
 struct CollatorSlot {
     void* handle;
+    bool owned = true;
     std::shared_mutex mutex;
-    explicit CollatorSlot(void* coll) noexcept : handle(coll) {}
+    explicit CollatorSlot(void* coll, bool isOwned = true) noexcept : handle(coll), owned(isOwned) {}
     ~CollatorSlot() {
-        if (handle) Icu::CollatorBackend::Close(handle);
+        if (owned && handle) Icu::CollatorBackend::Close(handle);
     }
 };
 
 using ActiveIterCollatorList = std::vector<const CollatorSlot*>;
 
 struct ActiveIterCollatorsTag {};
+struct ActiveExclusiveCollatorsTag {};
 
 ActiveIterCollatorList& ActiveIterCollators() {
     return HostThreadLocal<ActiveIterCollatorList, ActiveIterCollatorsTag>();
 }
 
+ActiveIterCollatorList& ActiveExclusiveCollators() {
+    return HostThreadLocal<ActiveIterCollatorList, ActiveExclusiveCollatorsTag>();
+}
+
 bool IsActiveIterCollator(const CollatorSlot* slot) {
     const auto& active = ActiveIterCollators();
+    return std::find(active.begin(), active.end(), slot) != active.end();
+}
+
+bool IsActiveExclusiveCollator(const CollatorSlot* slot) {
+    const auto& active = ActiveExclusiveCollators();
     return std::find(active.begin(), active.end(), slot) != active.end();
 }
 
@@ -79,12 +91,24 @@ private:
     ActiveIterCollatorList* m_active;
 };
 
-using CollatorReadLock = std::shared_lock<std::shared_mutex>;
+class CollatorReadLock {
+public:
+    CollatorReadLock(CollatorSlot& slot, const char* caller) {
+        if (IsActiveExclusiveCollator(&slot)) GuestFault_nid_no_patch(caller);
+        m_lock = std::shared_lock<std::shared_mutex>(slot.mutex);
+    }
+
+    CollatorReadLock(const CollatorReadLock&) = delete;
+    CollatorReadLock& operator=(const CollatorReadLock&) = delete;
+
+private:
+    std::shared_lock<std::shared_mutex> m_lock;
+};
 
 class CollatorWriteLock {
 public:
     CollatorWriteLock(CollatorSlot& slot, const char* caller) {
-        if (IsActiveIterCollator(&slot)) GuestFault_nid_no_patch(caller);
+        if (IsActiveIterCollator(&slot) || IsActiveExclusiveCollator(&slot)) GuestFault_nid_no_patch(caller);
         m_lock = std::unique_lock<std::shared_mutex>(slot.mutex);
     }
 
@@ -96,7 +120,7 @@ private:
 };
 
 std::mutex g_collatorsMutex;
-std::unordered_map<const void*, std::shared_ptr<CollatorSlot>> g_openCollators;
+std::map<const void*, std::shared_ptr<CollatorSlot>> g_openCollators;
 
 std::shared_ptr<CollatorSlot> AcquireCollator(const void* coll) {
     if (!coll) return nullptr;
@@ -109,7 +133,7 @@ std::shared_ptr<CollatorSlot> UnregisterCollator(const void* coll) {
     if (!coll) return nullptr;
     std::lock_guard lock(g_collatorsMutex);
     const auto it = g_openCollators.find(coll);
-    if (it == g_openCollators.end()) return nullptr;
+    if (it == g_openCollators.end() || !it->second->owned) return nullptr;
     auto slot = std::move(it->second);
     g_openCollators.erase(it);
     return slot;
@@ -324,6 +348,78 @@ Icu::CollatorBackend::GuestIteratorBridge MakeIteratorBridge(GuestIteratorState&
 
 } // namespace
 
+namespace Icu::CollatorInternal {
+
+struct StagedBorrowedCollator::Impl {
+    void* handle = nullptr;
+    std::shared_ptr<CollatorSlot> slot;
+    std::map<const void*, std::shared_ptr<CollatorSlot>>::node_type node;
+    bool committed = false;
+
+    ~Impl() noexcept {
+        if (committed && handle) {
+            std::lock_guard lock(g_collatorsMutex);
+            const auto it = g_openCollators.find(handle);
+            if (it != g_openCollators.end() && it->second == slot) {
+                g_openCollators.erase(it);
+            }
+        }
+    }
+};
+
+StagedBorrowedCollator::StagedBorrowedCollator() noexcept = default;
+StagedBorrowedCollator::StagedBorrowedCollator(std::unique_ptr<Impl> state) noexcept : impl(std::move(state)) {}
+StagedBorrowedCollator::StagedBorrowedCollator(StagedBorrowedCollator&&) noexcept = default;
+StagedBorrowedCollator& StagedBorrowedCollator::operator=(StagedBorrowedCollator&&) noexcept = default;
+StagedBorrowedCollator::~StagedBorrowedCollator() noexcept = default;
+
+void* StagedBorrowedCollator::NativeHandle() const noexcept {
+    return impl ? impl->handle : nullptr;
+}
+
+void StagedBorrowedCollator::Commit() noexcept {
+    if (!impl || impl->committed || !impl->node) return;
+    std::lock_guard lock(g_collatorsMutex);
+    g_openCollators.insert(std::move(impl->node));
+    impl->committed = true;
+}
+
+StagedBorrowedCollator StageBorrowedCollator(void* nativeCollator) {
+    if (!nativeCollator) return {};
+    auto state = std::make_unique<StagedBorrowedCollator::Impl>();
+    state->handle = nativeCollator;
+    state->slot = std::make_shared<CollatorSlot>(nativeCollator, false);
+    std::map<const void*, std::shared_ptr<CollatorSlot>> staging;
+    staging.emplace(nativeCollator, state->slot);
+    state->node = staging.extract(nativeCollator);
+    return StagedBorrowedCollator(std::move(state));
+}
+
+BorrowedCollatorLock::BorrowedCollatorLock(const StagedBorrowedCollator& collator, const char* caller) {
+    if (!collator.impl || !collator.impl->slot) return;
+    auto* slot = collator.impl->slot.get();
+    if (IsActiveIterCollator(slot) || IsActiveExclusiveCollator(slot)) GuestFault_nid_no_patch(caller);
+    slot->mutex.lock();
+    try {
+        ActiveExclusiveCollators().push_back(slot);
+    } catch (...) {
+        slot->mutex.unlock();
+        throw;
+    }
+    slot_ = slot;
+    mutex_ = &slot->mutex;
+}
+
+BorrowedCollatorLock::~BorrowedCollatorLock() noexcept {
+    if (!slot_) return;
+    auto& active = ActiveExclusiveCollators();
+    const auto it = std::find(active.rbegin(), active.rend(), static_cast<const CollatorSlot*>(slot_));
+    if (it != active.rend()) active.erase(std::next(it).base());
+    static_cast<std::shared_mutex*>(mutex_)->unlock();
+}
+
+}
+
 extern "C" {
 
 void APS5_VABI ucol_close_nid_postfix(UCollator* coll) {
@@ -340,7 +436,7 @@ std::int32_t APS5_VABI ucol_getAttribute_nid_postfix(const UCollator* coll, std:
     std::int32_t outgoing = incoming;
     std::int32_t result = UcolDefault;
     {
-        CollatorReadLock lock(slot->mutex);
+        CollatorReadLock lock(*slot, __func__);
         result = Icu::CollatorBackend::GetAttribute(slot->handle, attr, &outgoing);
     }
     WriteStatus(status, incoming, outgoing, __func__);
@@ -360,7 +456,7 @@ void APS5_VABI ucol_getContractionsAndExpansions_nid_postfix(const UCollator* co
     auto setLease = Icu::AcquireMutableNativeSets(contractions, expansions, __func__);
     std::int32_t outgoing = incoming;
     {
-        CollatorReadLock lock(slot->mutex);
+        CollatorReadLock lock(*slot, __func__);
         Icu::CollatorBackend::GetContractionsAndExpansions(slot->handle, setLease.First(), setLease.Second(),
                                                            addPrefixes != 0, &outgoing);
     }
@@ -429,12 +525,12 @@ std::int32_t APS5_VABI ucol_getReorderCodes_nid_postfix(const UCollator* coll, s
     std::int32_t outgoing = incoming;
     std::int32_t count = 0;
     if (destCapacity == 0) {
-        CollatorReadLock lock(slot->mutex);
+        CollatorReadLock lock(*slot, __func__);
         count = Icu::CollatorBackend::GetReorderCodes(slot->handle, nullptr, 0, &outgoing);
     } else if (destCapacity <= StackReorderCapacity) {
         std::int32_t stackDest[StackReorderCapacity]{};
         {
-            CollatorReadLock lock(slot->mutex);
+            CollatorReadLock lock(*slot, __func__);
             count = Icu::CollatorBackend::GetReorderCodes(slot->handle, stackDest, destCapacity, &outgoing);
         }
         if (outgoing <= 0 && count > 0) {
@@ -446,7 +542,7 @@ std::int32_t APS5_VABI ucol_getReorderCodes_nid_postfix(const UCollator* coll, s
         std::int32_t probeCount = 0;
         std::int32_t stackDest[StackReorderCapacity]{};
         {
-            CollatorReadLock lock(slot->mutex);
+            CollatorReadLock lock(*slot, __func__);
             probeCount = Icu::CollatorBackend::GetReorderCodes(slot->handle, stackDest, StackReorderCapacity, &probeStatus);
         }
         if (probeStatus != BufferOverflowError) {
@@ -460,7 +556,7 @@ std::int32_t APS5_VABI ucol_getReorderCodes_nid_postfix(const UCollator* coll, s
             const auto hostCapacity = static_cast<std::size_t>(std::min(destCapacity, probeCount));
             std::vector<std::int32_t> hostDest(hostCapacity);
             {
-                CollatorReadLock lock(slot->mutex);
+                CollatorReadLock lock(*slot, __func__);
                 count = Icu::CollatorBackend::GetReorderCodes(slot->handle, hostDest.data(),
                                                               static_cast<std::int32_t>(hostCapacity), &outgoing);
             }
@@ -481,7 +577,7 @@ const char16_t* APS5_VABI ucol_getRules_nid_postfix(const UCollator* coll, std::
     std::int32_t outLength = 0;
     const char16_t* rules = nullptr;
     {
-        CollatorReadLock lock(slot->mutex);
+        CollatorReadLock lock(*slot, __func__);
         rules = Icu::CollatorBackend::GetRules(slot->handle, &outLength);
     }
     if (!CopyOut(length, &outLength, sizeof(outLength))) GuestFault_nid_no_patch(__func__);
@@ -492,7 +588,7 @@ UColAttributeValue APS5_VABI ucol_getStrength_nid_postfix(const UCollator* coll)
     if (!coll) return UCOL_DEFAULT;
     auto slot = AcquireCollator(coll);
     if (!slot) GuestFault_nid_no_patch(__func__);
-    CollatorReadLock lock(slot->mutex);
+    CollatorReadLock lock(*slot, __func__);
     return static_cast<UColAttributeValue>(Icu::CollatorBackend::GetStrength(slot->handle));
 }
 
@@ -504,7 +600,7 @@ USet* APS5_VABI ucol_getTailoredSet_nid_postfix(const UCollator* coll, std::int3
     std::int32_t outgoing = incoming;
     USet* nativeSet = nullptr;
     {
-        CollatorReadLock lock(slot->mutex);
+        CollatorReadLock lock(*slot, __func__);
         nativeSet = Icu::CollatorBackend::GetTailoredSet(slot->handle, &outgoing);
     }
     USet* guestSet = nullptr;
@@ -595,7 +691,7 @@ std::int32_t APS5_VABI ucol_strcoll_nid_postfix(const UCollator* coll, const cha
     const auto srcLen = source ? static_cast<std::int32_t>(sourceCopy.size()) : 0;
     const auto* tgtPtr = target ? targetCopy.c_str() : nullptr;
     const auto tgtLen = target ? static_cast<std::int32_t>(targetCopy.size()) : 0;
-    CollatorReadLock lock(slot->mutex);
+    CollatorReadLock lock(*slot, __func__);
     return Icu::CollatorBackend::Strcoll(slot->handle, srcPtr, srcLen, tgtPtr, tgtLen);
 }
 
@@ -622,7 +718,7 @@ std::int32_t APS5_VABI ucol_strcollUTF8_nid_postfix(const UCollator* coll, const
     std::int32_t outgoing = incoming;
     std::int32_t result = UcolEqual;
     {
-        CollatorReadLock lock(slot->mutex);
+        CollatorReadLock lock(*slot, __func__);
         result = Icu::CollatorBackend::StrcollUTF8(slot->handle, srcPtr, srcLen, tgtPtr, tgtLen, &outgoing);
     }
     WriteStatus(status, incoming, outgoing, __func__);
@@ -648,7 +744,7 @@ std::int32_t APS5_VABI ucol_strcollIter_nid_postfix(const UCollator* coll, UChar
     std::int32_t cloneStatus = 0;
     std::unique_ptr<void, NativeCollatorDeleter> snapshot;
     {
-        CollatorReadLock lock(slot->mutex);
+        CollatorReadLock lock(*slot, __func__);
         snapshot.reset(Icu::CollatorBackend::Clone(slot->handle, &cloneStatus));
     }
     if (cloneStatus > 0 || !snapshot) {

@@ -886,6 +886,8 @@ const GuestUTextFuncs g_badBackwardOffsetUTextFuncs = {
     nullptr,
 };
 
+void TestCodeRabbitRegressions();
+
 void TestAuditRegressions() {
     const char16_t rules[] = u"[A-Za-z]+ {200};\n[0-9]+ {100};\n";
     const char16_t text[] = u"abc 123";
@@ -1304,7 +1306,187 @@ void TestAuditRegressions() {
     Require(g_clonedUTextLiveCount == 0 && g_clonedUTextHeapAllocCount > 0
                 && g_clonedUTextHeapFreeCount == g_clonedUTextHeapAllocCount,
             "all cloned guest UText instances closed and freed via utext_close");
+    TestCodeRabbitRegressions();
     u_cleanup_nid_postfix();
+}
+
+UBreakIterator* g_reentrantBi = nullptr;
+int g_reentrantCloneCalls = 0;
+bool g_reenterOnAllClones = false;
+
+void* APS5_VABI GuestReentrantClone(void* dest, const void* srcPtr, std::int8_t, std::int32_t* status) {
+    if (*status > 0) return dest;
+    if (g_reentrantBi && (g_reenterOnAllClones || g_reentrantCloneCalls == 0)) {
+        ++g_reentrantCloneCalls;
+        (void)ubrk_current(g_reentrantBi);
+    }
+    const auto* src = static_cast<const GuestUTextLayout*>(srcPtr);
+    auto* copy = dest ? static_cast<GuestUTextLayout*>(dest)
+                      : static_cast<GuestUTextLayout*>(uprv_malloc_nid_postfix(sizeof(GuestUTextLayout)));
+    if (!copy) return nullptr;
+    *copy = *src;
+    if (!dest) copy->flags = 1 | 4;
+    return copy;
+}
+
+void APS5_VABI GuestReentrantClose(void*) {}
+
+const GuestUTextFuncs g_reentrantCloneUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    GuestReentrantClone,
+    GuestNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    GuestReentrantClose,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+std::int8_t APS5_VABI GuestReentrantAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
+    if (index > 0 && g_reentrantBi) {
+        (void)ubrk_current(g_reentrantBi);
+    }
+    return GuestAccess(utPtr, index, forward);
+}
+
+const GuestUTextFuncs g_reentrantAccessUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestNativeLength,
+    GuestReentrantAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+void TestCodeRabbitRegressions() {
+    const char16_t rules[] = u"[A-Za-z]+ {200};\n[0-9]+ {100};\n";
+    const char16_t text[] = u"abc 123";
+    std::int32_t status = 0;
+
+    RequireFault([&] { ubrk_open(1, "en", reinterpret_cast<const char16_t*>(0x10), 0x7fffffff, &status); },
+                 "ubrk_open huge bad text faults without upfront allocation");
+    RequireFault([&] { ubrk_openRules_nid_postfix(reinterpret_cast<const char16_t*>(0x10), 0x7fffffff, text, 7, nullptr, &status); },
+                 "ubrk_openRules huge bad rules faults without upfront allocation");
+    RequireFault([&] { ubrk_openRules_nid_postfix(rules, -1, reinterpret_cast<const char16_t*>(0x10), 0x7fffffff, nullptr, &status); },
+                 "ubrk_openRules huge bad text faults without upfront allocation");
+    RequireFault([&] { ubrk_openBinaryRules_nid_postfix(reinterpret_cast<const std::uint8_t*>(0x10), 0x7fffffff, text, 7, &status); },
+                 "ubrk_openBinaryRules huge bad rules faults without upfront allocation");
+
+    std::array<std::uint8_t, 80> badMagic{};
+    status = 0;
+    Require(ubrk_openBinaryRules_nid_postfix(badMagic.data(), 0x7fffffff, text, 7, &status) == nullptr
+                && status == InvalidFormat,
+            "ubrk_openBinaryRules invalid magic with huge rulesLength rejected before copy");
+
+    status = 0;
+    UBreakIterator* bi = ubrk_openRules_nid_postfix(rules, -1, text, -1, nullptr, &status);
+    Require(status == 0 && bi != nullptr, "openRules for CodeRabbit regressions");
+
+    RequireFault([&] { ubrk_setText(bi, reinterpret_cast<const char16_t*>(0x10), 0x7fffffff, &status); },
+                 "ubrk_setText huge bad text faults without upfront allocation");
+
+    status = 0;
+    const std::int32_t binLen = ubrk_getBinaryRules_nid_postfix(bi, nullptr, 0, &status);
+    Require(status == 0 && binLen >= 80, "getBinaryRules preflight returns size");
+    std::vector<std::uint8_t> validBin(static_cast<std::size_t>(binLen));
+    status = 0;
+    Require(ubrk_getBinaryRules_nid_postfix(bi, validBin.data(), 0x7fffffff, &status) == binLen && status == 0,
+            "getBinaryRules huge capacity succeeds without allocating capacity bytes");
+
+    std::uint8_t dummyByte = 0x5au;
+    status = 0;
+    Require(ubrk_getBinaryRules_nid_postfix(bi, &dummyByte, 0, &status) == binLen
+                && status == BufferOverflow && dummyByte == 0x5au,
+            "getBinaryRules non-null buffer with zero capacity sets BufferOverflow");
+
+    status = 0;
+    UBreakIterator* fromOversizedLen = ubrk_openBinaryRules_nid_postfix(validBin.data(), 0x7fffffff, text, -1, &status);
+    Require(status == 0 && fromOversizedLen != nullptr,
+            "openBinaryRules reads only header.length when rulesLength is huge");
+    ubrk_close(fromOversizedLen);
+
+    Require(ubrk_first(bi) == 0 && ubrk_next(bi) == 3, "advance bi to first word break");
+    std::array<std::int32_t, 4> smallStatusVec{};
+    status = 0;
+    const std::int32_t vecCount = ubrk_getRuleStatusVec_nid_postfix(bi, smallStatusVec.data(), 0x7fffffff, &status);
+    Require(status == 0 && vecCount == 1 && smallStatusVec[0] == 200,
+            "getRuleStatusVec huge capacity succeeds without allocating capacity entries");
+
+    {
+        GuestUTextLayout hugeChunkUt = MakeGuestUText(u"ab");
+        hugeChunkUt.chunkContents = reinterpret_cast<const char16_t*>(0x10);
+        hugeChunkUt.chunkLength = 0x7fffffff;
+        hugeChunkUt.chunkNativeLimit = 0x7fffffff;
+        hugeChunkUt.nativeIndexingLimit = 0x7fffffff;
+        status = 0;
+        RequireFault([&] { ubrk_setUText(bi, reinterpret_cast<UText*>(&hugeChunkUt), &status); },
+                     "setUText huge bad chunkContents faults without upfront allocation");
+    }
+
+    {
+        const std::u16string reText = u"hello world";
+        GuestUTextLayout reCloneUt = MakeGuestUText(reText);
+        reCloneUt.pFuncs = &g_reentrantCloneUTextFuncs;
+        g_reentrantBi = bi;
+        g_reenterOnAllClones = false;
+        g_reentrantCloneCalls = 0;
+        status = 0;
+        ubrk_setUText(bi, reinterpret_cast<UText*>(&reCloneUt), &status);
+        Require(status == 0 && g_reentrantCloneCalls == 1,
+                "setUText prepares guest UText outside iterator lock");
+        g_reentrantCloneCalls = 0;
+        status = 0;
+        ubrk_refreshUText_nid_postfix(bi, reinterpret_cast<UText*>(&reCloneUt), &status);
+        Require(status == 0 && g_reentrantCloneCalls == 1,
+                "refreshUText prepares guest UText outside iterator lock");
+        g_reenterOnAllClones = true;
+        g_reentrantCloneCalls = 0;
+        status = 0;
+        RequireFault([&] { ubrk_setUText(bi, reinterpret_cast<UText*>(&reCloneUt), &status); },
+                     "under-lock BridgeClone reentry faults without deadlocking");
+        g_reenterOnAllClones = false;
+        g_reentrantBi = nullptr;
+    }
+
+    {
+        const std::u16string reText = u"ab cd";
+        GuestUTextLayout reAccessUt = MakeGuestUText(reText);
+        reAccessUt.chunkNativeLimit = 2;
+        reAccessUt.chunkLength = 2;
+        reAccessUt.nativeIndexingLimit = 2;
+        reAccessUt.pFuncs = &g_reentrantAccessUTextFuncs;
+        status = 0;
+        ubrk_setUText(bi, reinterpret_cast<UText*>(&reAccessUt), &status);
+        Require(status == 0, "setUText with reentrant access provider");
+        g_reentrantBi = bi;
+        RequireFault([&] { ubrk_last(bi); },
+                     "reentrant ubrk call from guest UText access callback faults without deadlocking");
+        g_reentrantBi = nullptr;
+        status = 0;
+        ubrk_setText(bi, u"ok", 2, &status);
+        Require(status == 0 && ubrk_last(bi) == 2,
+                "iterator remains usable after reentrant callback fault");
+    }
+
+    ubrk_close(bi);
 }
 
 }

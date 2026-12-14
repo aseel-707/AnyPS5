@@ -1,18 +1,22 @@
 #include "prx/libSceIcu/BreakIteratorBackend.hpp"
 #include "prx/libSceIcu/BreakIteratorInternal.hpp"
+#include "prx/libSceIcu/CollatorInternal.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libSceIcu/StringSearchBackend.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -49,11 +53,13 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
 
 std::string ReadGuestCString(const char* source, const char* caller) {
     std::string text;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
     for (;;) {
+        if (text.size() > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
         char chunk[0x1000];
-        const auto address = reinterpret_cast<std::uintptr_t>(source) + text.size();
+        const auto address = base + text.size();
         const std::size_t count = sizeof(chunk) - (address % sizeof(chunk));
-        if (!CopyIn(chunk, source + text.size(), count)) GuestFault_nid_no_patch(caller);
+        if (!CopyIn(chunk, reinterpret_cast<const void*>(address), count)) GuestFault_nid_no_patch(caller);
         const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count));
         text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : count);
         if (end) return text;
@@ -62,19 +68,48 @@ std::string ReadGuestCString(const char* source, const char* caller) {
 
 std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, const char* caller) {
     std::u16string text;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
     if (length >= 0) {
-        if (length == 0) return text;
-        const auto count = static_cast<std::size_t>(length);
-        if (count > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) GuestFault_nid_no_patch(caller);
-        text.resize(count);
-        if (!CopyIn(text.data(), source, count * sizeof(char16_t))) GuestFault_nid_no_patch(caller);
+        std::size_t remaining = static_cast<std::size_t>(length);
+        std::size_t byteOffset = 0;
+        char16_t chunk[2048];
+        while (remaining > 0) {
+            if (byteOffset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
+            const std::size_t units = std::min<std::size_t>(remaining, sizeof(chunk) / sizeof(char16_t));
+            const std::size_t bytes = units * sizeof(char16_t);
+            if (!CopyIn(chunk, reinterpret_cast<const void*>(base + byteOffset), bytes)) GuestFault_nid_no_patch(caller);
+            text.append(chunk, units);
+            byteOffset += bytes;
+            remaining -= units;
+        }
         return text;
     }
+    std::size_t byteOffset = 0;
     for (;;) {
-        char16_t unit = 0;
-        if (!CopyIn(&unit, source + text.size(), sizeof(unit))) GuestFault_nid_no_patch(caller);
-        if (unit == 0) return text;
-        text.push_back(unit);
+        if (byteOffset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
+        const auto address = base + byteOffset;
+        const std::size_t pageRemaining = 4096 - (address % 4096);
+        if (pageRemaining < sizeof(char16_t)) {
+            char16_t unit = 0;
+            if (!CopyIn(&unit, reinterpret_cast<const void*>(address), sizeof(unit))) GuestFault_nid_no_patch(caller);
+            if (unit == 0) return text;
+            text.push_back(unit);
+            byteOffset += sizeof(char16_t);
+            continue;
+        }
+        const std::size_t units = std::min<std::size_t>(pageRemaining / sizeof(char16_t), 256);
+        char16_t chunk[256];
+        if (!CopyIn(chunk, reinterpret_cast<const void*>(address), units * sizeof(char16_t))) {
+            GuestFault_nid_no_patch(caller);
+        }
+        for (std::size_t i = 0; i < units; ++i) {
+            if (chunk[i] == 0) {
+                text.append(chunk, i);
+                return text;
+            }
+        }
+        text.append(chunk, units);
+        byteOffset += units * sizeof(char16_t);
     }
 }
 
@@ -89,25 +124,63 @@ using OwnedSearch = std::unique_ptr<void, SearchDeleter>;
 struct SearchSlot {
     void* handle = nullptr;
     std::mutex mutex;
+    Icu::CollatorInternal::StagedBorrowedCollator borrowedCollator;
     std::shared_ptr<std::u16string> patternStorage;
-    std::shared_ptr<std::u16string> retainedPatternStorage;
+    std::vector<std::shared_ptr<std::u16string>> retainedPatternStorage;
     std::shared_ptr<std::u16string> textStorage;
-    std::shared_ptr<std::u16string> retainedTextStorage;
+    std::vector<std::shared_ptr<std::u16string>> retainedTextStorage;
     Icu::BreakIteratorInternal::ResolvedBreakIterator breakIterator;
 
     ~SearchSlot() {
+        borrowedCollator = {};
         if (handle) Icu::StringSearchBackend::Close(handle);
     }
 };
 
-std::mutex g_searchesMutex;
-std::unordered_map<const void*, std::shared_ptr<SearchSlot>> g_openSearches;
+using ActiveSearchList = std::vector<const SearchSlot*>;
 
-void RegisterSlot(void* handle, std::shared_ptr<SearchSlot> slot) {
-    if (!handle || !slot) return;
-    std::lock_guard lock(g_searchesMutex);
-    g_openSearches.emplace(handle, std::move(slot));
+struct ActiveSearchesTag {};
+
+ActiveSearchList& ActiveSearches() {
+    return HostThreadLocal<ActiveSearchList, ActiveSearchesTag>();
 }
+
+bool IsActiveSearch(const SearchSlot* slot) {
+    const auto& active = ActiveSearches();
+    return std::find(active.begin(), active.end(), slot) != active.end();
+}
+
+class SearchSlotLock {
+public:
+    SearchSlotLock(SearchSlot& slot, const char* caller) {
+        if (IsActiveSearch(&slot)) GuestFault_nid_no_patch(caller);
+        slot.mutex.lock();
+        try {
+            ActiveSearches().push_back(&slot);
+        } catch (...) {
+            slot.mutex.unlock();
+            throw;
+        }
+        slot_ = &slot;
+    }
+
+    SearchSlotLock(const SearchSlotLock&) = delete;
+    SearchSlotLock& operator=(const SearchSlotLock&) = delete;
+
+    ~SearchSlotLock() noexcept {
+        if (!slot_) return;
+        auto& active = ActiveSearches();
+        const auto it = std::find(active.rbegin(), active.rend(), slot_);
+        if (it != active.rend()) active.erase(std::next(it).base());
+        slot_->mutex.unlock();
+    }
+
+private:
+    SearchSlot* slot_ = nullptr;
+};
+
+std::mutex g_searchesMutex;
+std::map<const void*, std::shared_ptr<SearchSlot>> g_openSearches;
 
 std::shared_ptr<SearchSlot> RequireSlot(const void* search, const char* caller) {
     std::lock_guard lock(g_searchesMutex);
@@ -123,14 +196,15 @@ extern "C" {
 UCollator* APS5_VABI usearch_getCollator_nid_postfix(const UStringSearch* search) {
     if (search == nullptr) return nullptr;
     auto slot = RequireSlot(search, __func__);
-    std::lock_guard lock(slot->mutex);
-    return static_cast<UCollator*>(Icu::StringSearchBackend::GetCollator(slot->handle));
+    SearchSlotLock lock(*slot, __func__);
+    return static_cast<UCollator*>(slot->borrowedCollator.NativeHandle());
 }
 
 std::int32_t APS5_VABI usearch_getMatchedLength_nid_postfix(const UStringSearch* search) {
     if (search == nullptr) return Done;
     auto slot = RequireSlot(search, __func__);
-    std::lock_guard lock(slot->mutex);
+    SearchSlotLock lock(*slot, __func__);
+    Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
     return Icu::StringSearchBackend::GetMatchedLength(slot->handle);
 }
 
@@ -141,9 +215,9 @@ std::int32_t APS5_VABI usearch_next_nid_postfix(UStringSearch* search, std::int3
     auto local = incoming;
     std::int32_t pos = Done;
     {
-        std::lock_guard lock(slot->mutex);
-        std::unique_lock<std::mutex> biLock;
-        if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
+        SearchSlotLock lock(*slot, __func__);
+        Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
+        auto biLock = slot->breakIterator.Lock(__func__);
         pos = Icu::StringSearchBackend::Next(slot->handle, &local);
     }
     WriteStatus(status, incoming, local, __func__);
@@ -202,11 +276,16 @@ UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t* pattern, std::
         GuestFault_nid_no_patch(__func__);
     }
     if (local > 0 || !owned) return nullptr;
+    slot->borrowedCollator = Icu::CollatorInternal::StageBorrowedCollator(
+        Icu::StringSearchBackend::GetCollator(owned.get()));
+    std::map<const void*, std::shared_ptr<SearchSlot>> staging;
+    staging.emplace(owned.get(), slot);
+    auto searchNode = staging.extract(owned.get());
     if (resolvedBi.nativeHandle) {
         auto attachStatus = local;
         bool attachStatusWriteFailed = false;
         {
-            std::lock_guard biLock(*resolvedBi.mutex);
+            auto biLock = resolvedBi.Lock(__func__);
             Icu::StringSearchBackend::SetBreakIterator(owned.get(), resolvedBi.nativeHandle, &attachStatus);
             if (attachStatus != local && !CopyOut(status, &attachStatus, sizeof(attachStatus))) {
                 attachStatusWriteFailed = true;
@@ -226,16 +305,20 @@ UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t* pattern, std::
     }
     slot->handle = owned.release();
     void* handle = slot->handle;
-    RegisterSlot(handle, std::move(slot));
+    slot->borrowedCollator.Commit();
+    {
+        std::lock_guard lock(g_searchesMutex);
+        g_openSearches.insert(std::move(searchNode));
+    }
     return static_cast<UStringSearch*>(handle);
 }
 
 void APS5_VABI usearch_reset_nid_postfix(UStringSearch* search) {
     if (search == nullptr) return;
     auto slot = RequireSlot(search, __func__);
-    std::lock_guard lock(slot->mutex);
-    std::unique_lock<std::mutex> biLock;
-    if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
+    SearchSlotLock lock(*slot, __func__);
+    Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
+    auto biLock = slot->breakIterator.Lock(__func__);
     Icu::StringSearchBackend::Reset(slot->handle);
 }
 
@@ -248,9 +331,9 @@ void APS5_VABI usearch_setAttribute_nid_postfix(UStringSearch* search, std::int3
             local = Icu::IllegalArgument;
         } else {
             auto slot = RequireSlot(search, __func__);
-            std::lock_guard lock(slot->mutex);
-            std::unique_lock<std::mutex> biLock;
-            if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
+            SearchSlotLock lock(*slot, __func__);
+            Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
+            auto biLock = slot->breakIterator.Lock(__func__);
             Icu::StringSearchBackend::SetAttribute(slot->handle, attribute, value, &local);
         }
     }
@@ -268,9 +351,9 @@ void APS5_VABI usearch_setOffset_nid_postfix(UStringSearch* search, std::int32_t
     auto slot = RequireSlot(search, __func__);
     auto local = incoming;
     {
-        std::lock_guard lock(slot->mutex);
-        std::unique_lock<std::mutex> biLock;
-        if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
+        SearchSlotLock lock(*slot, __func__);
+        Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
+        auto biLock = slot->breakIterator.Lock(__func__);
         Icu::StringSearchBackend::SetOffset(slot->handle, position, &local);
     }
     WriteStatus(status, incoming, local, __func__);
@@ -300,16 +383,17 @@ void APS5_VABI usearch_setPattern_nid_postfix(UStringSearch* search, const char1
     auto newPattern = std::make_shared<std::u16string>(ReadGuestU16String(pattern, patternLength, __func__));
     auto local = incoming;
     {
-        std::lock_guard lock(slot->mutex);
-        std::unique_lock<std::mutex> biLock;
-        if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
+        SearchSlotLock lock(*slot, __func__);
+        Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
+        auto biLock = slot->breakIterator.Lock(__func__);
+        slot->retainedPatternStorage.reserve(slot->retainedPatternStorage.size() + 1);
         Icu::StringSearchBackend::SetPattern(slot->handle, newPattern->c_str(),
                                              static_cast<std::int32_t>(newPattern->size()), &local);
         if (local <= 0) {
             slot->patternStorage = std::move(newPattern);
-            slot->retainedPatternStorage.reset();
+            slot->retainedPatternStorage.clear();
         } else {
-            slot->retainedPatternStorage = std::move(slot->patternStorage);
+            if (slot->patternStorage) slot->retainedPatternStorage.push_back(std::move(slot->patternStorage));
             slot->patternStorage = std::move(newPattern);
         }
     }
@@ -328,17 +412,18 @@ void APS5_VABI usearch_setText_nid_postfix(UStringSearch* search, const char16_t
     auto newText = std::make_shared<std::u16string>(ReadGuestU16String(text, textLength, __func__));
     auto local = incoming;
     {
-        std::lock_guard lock(slot->mutex);
-        std::unique_lock<std::mutex> biLock;
-        if (slot->breakIterator.mutex) biLock = std::unique_lock<std::mutex>(*slot->breakIterator.mutex);
+        SearchSlotLock lock(*slot, __func__);
+        Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
+        auto biLock = slot->breakIterator.Lock(__func__);
+        slot->retainedTextStorage.reserve(slot->retainedTextStorage.size() + 1);
         Icu::StringSearchBackend::SetText(slot->handle, newText->c_str(),
                                           textLength == -1 ? -1 : static_cast<std::int32_t>(newText->size()), &local);
         if (local <= 0) {
             slot->textStorage = newText;
-            slot->retainedTextStorage.reset();
+            slot->retainedTextStorage.clear();
             if (slot->breakIterator.nativeHandle) slot->breakIterator.SetTextStorage(newText);
         } else {
-            slot->retainedTextStorage = slot->textStorage;
+            if (slot->textStorage) slot->retainedTextStorage.push_back(std::move(slot->textStorage));
             slot->textStorage = newText;
             if (slot->breakIterator.nativeHandle) slot->breakIterator.RetainTextStorage(newText);
         }

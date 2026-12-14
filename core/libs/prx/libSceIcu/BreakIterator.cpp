@@ -6,6 +6,8 @@
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -48,11 +50,13 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
 
 std::string ReadGuestCString(const char* source, const char* caller) {
     std::string text;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
     for (;;) {
+        if (text.size() > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
         char chunk[0x1000];
-        const auto address = reinterpret_cast<std::uintptr_t>(source) + text.size();
+        const auto address = base + text.size();
         const std::size_t count = sizeof(chunk) - (address % sizeof(chunk));
-        if (!CopyIn(chunk, source + text.size(), count)) GuestFault_nid_no_patch(caller);
+        if (!CopyIn(chunk, reinterpret_cast<const void*>(address), count)) GuestFault_nid_no_patch(caller);
         const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count));
         text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : count);
         if (end) return text;
@@ -61,19 +65,48 @@ std::string ReadGuestCString(const char* source, const char* caller) {
 
 std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, const char* caller) {
     std::u16string text;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
     if (length >= 0) {
-        if (length == 0) return text;
-        const auto count = static_cast<std::size_t>(length);
-        if (count > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) GuestFault_nid_no_patch(caller);
-        text.resize(count);
-        if (!CopyIn(text.data(), source, count * sizeof(char16_t))) GuestFault_nid_no_patch(caller);
+        std::size_t remaining = static_cast<std::size_t>(length);
+        std::size_t byteOffset = 0;
+        char16_t chunk[2048];
+        while (remaining > 0) {
+            if (byteOffset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
+            const std::size_t units = std::min<std::size_t>(remaining, sizeof(chunk) / sizeof(char16_t));
+            const std::size_t bytes = units * sizeof(char16_t);
+            if (!CopyIn(chunk, reinterpret_cast<const void*>(base + byteOffset), bytes)) GuestFault_nid_no_patch(caller);
+            text.append(chunk, units);
+            byteOffset += bytes;
+            remaining -= units;
+        }
         return text;
     }
+    std::size_t byteOffset = 0;
     for (;;) {
-        char16_t unit = 0;
-        if (!CopyIn(&unit, source + text.size(), sizeof(unit))) GuestFault_nid_no_patch(caller);
-        if (unit == 0) return text;
-        text.push_back(unit);
+        if (byteOffset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
+        const auto address = base + byteOffset;
+        const std::size_t pageRemaining = 4096 - (address % 4096);
+        if (pageRemaining < sizeof(char16_t)) {
+            char16_t unit = 0;
+            if (!CopyIn(&unit, reinterpret_cast<const void*>(address), sizeof(unit))) GuestFault_nid_no_patch(caller);
+            if (unit == 0) return text;
+            text.push_back(unit);
+            byteOffset += sizeof(char16_t);
+            continue;
+        }
+        const std::size_t units = std::min<std::size_t>(pageRemaining / sizeof(char16_t), 256);
+        char16_t chunk[256];
+        if (!CopyIn(chunk, reinterpret_cast<const void*>(address), units * sizeof(char16_t))) {
+            GuestFault_nid_no_patch(caller);
+        }
+        for (std::size_t i = 0; i < units; ++i) {
+            if (chunk[i] == 0) {
+                text.append(chunk, i);
+                return text;
+            }
+        }
+        text.append(chunk, units);
+        byteOffset += units * sizeof(char16_t);
     }
 }
 
@@ -117,6 +150,7 @@ static_assert(sizeof(RBBIStateTableHeaderLayout) == 20);
 
 constexpr std::uint32_t Rbbi8BitsRowsFlag = 4u;
 constexpr std::uint32_t MaxLookAheadResults = 65536u;
+constexpr std::int32_t BufferOverflowError = 15;
 constexpr std::uint32_t UcpTrieSig = 0x54726933u;
 constexpr std::uint32_t UcpTrieTypeFast = 0u;
 constexpr std::uint32_t UcpTrieTypeSmall = 1u;
@@ -330,6 +364,19 @@ struct BreakIteratorSlot {
     }
 };
 
+using ActiveBreakIteratorList = std::vector<const BreakIteratorSlot*>;
+
+struct ActiveBreakIteratorsTag {};
+
+ActiveBreakIteratorList& ActiveBreakIterators() {
+    return HostThreadLocal<ActiveBreakIteratorList, ActiveBreakIteratorsTag>();
+}
+
+bool IsActiveBreakIterator(const BreakIteratorSlot* slot) {
+    const auto& active = ActiveBreakIterators();
+    return std::find(active.begin(), active.end(), slot) != active.end();
+}
+
 std::mutex g_breakIteratorsMutex;
 std::unordered_map<const void*, std::shared_ptr<BreakIteratorSlot>> g_openBreakIterators;
 
@@ -366,6 +413,52 @@ std::shared_ptr<BreakIteratorSlot> RequireSlot(const void* bi, const char* calle
 
 namespace Icu::BreakIteratorInternal {
 
+ScopedLock::ScopedLock(const void* slot, const char* caller) {
+    if (!slot) return;
+    auto* biSlot = const_cast<BreakIteratorSlot*>(static_cast<const BreakIteratorSlot*>(slot));
+    if (IsActiveBreakIterator(biSlot)) GuestFault_nid_no_patch(caller);
+    biSlot->mutex.lock();
+    try {
+        ActiveBreakIterators().push_back(biSlot);
+    } catch (...) {
+        biSlot->mutex.unlock();
+        throw;
+    }
+    slot_ = biSlot;
+}
+
+ScopedLock::ScopedLock(ScopedLock&& other) noexcept : slot_(other.slot_) {
+    other.slot_ = nullptr;
+}
+
+ScopedLock& ScopedLock::operator=(ScopedLock&& other) noexcept {
+    if (this != &other) {
+        if (slot_) {
+            auto* biSlot = const_cast<BreakIteratorSlot*>(static_cast<const BreakIteratorSlot*>(slot_));
+            auto& active = ActiveBreakIterators();
+            const auto it = std::find(active.rbegin(), active.rend(), biSlot);
+            if (it != active.rend()) active.erase(std::next(it).base());
+            biSlot->mutex.unlock();
+        }
+        slot_ = other.slot_;
+        other.slot_ = nullptr;
+    }
+    return *this;
+}
+
+ScopedLock::~ScopedLock() noexcept {
+    if (!slot_) return;
+    auto* biSlot = const_cast<BreakIteratorSlot*>(static_cast<const BreakIteratorSlot*>(slot_));
+    auto& active = ActiveBreakIterators();
+    const auto it = std::find(active.rbegin(), active.rend(), biSlot);
+    if (it != active.rend()) active.erase(std::next(it).base());
+    biSlot->mutex.unlock();
+}
+
+ScopedLock ResolvedBreakIterator::Lock(const char* caller) const {
+    return ScopedLock(keepAlive.get(), caller);
+}
+
 void ResolvedBreakIterator::SetTextStorage(std::shared_ptr<std::u16string> textStorage) const {
     auto* slot = static_cast<BreakIteratorSlot*>(keepAlive.get());
     if (!slot) return;
@@ -382,7 +475,7 @@ void ResolvedBreakIterator::RetainTextStorage(std::shared_ptr<std::u16string> te
 ResolvedBreakIterator Resolve(const UBreakIterator* bi) {
     auto slot = AcquireSlot(bi);
     if (!slot) return {};
-    return {slot->handle, &slot->mutex, std::move(slot)};
+    return {slot->handle, std::move(slot)};
 }
 
 }
@@ -495,11 +588,44 @@ UBreakIterator* APS5_VABI ubrk_openBinaryRules_nid_postfix(const std::uint8_t* b
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return nullptr;
     }
-    auto rulesStorage = std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(rulesLength));
-    if (rulesLength > 0 && !CopyIn(rulesStorage->data(), binaryRules, rulesStorage->size())) {
+    if (static_cast<std::size_t>(rulesLength) < sizeof(RBBIDataHeaderLayout)) {
+        if (rulesLength > 0) {
+            std::uint8_t probe[sizeof(RBBIDataHeaderLayout)]{};
+            if (!CopyIn(probe, binaryRules, static_cast<std::size_t>(rulesLength))) {
+                GuestFault_nid_no_patch(__func__);
+            }
+        }
+        WriteStatus(status, incoming, Icu::InvalidFormat, __func__);
+        return nullptr;
+    }
+    RBBIDataHeaderLayout header{};
+    if (!CopyIn(&header, binaryRules, sizeof(header))) {
         GuestFault_nid_no_patch(__func__);
     }
-    if (!ValidateBinaryRules(rulesStorage->empty() ? nullptr : rulesStorage->data(), rulesStorage->size())) {
+    if (header.magic != 0xb1a0u || header.formatVersion[0] != 6u
+        || header.length < sizeof(RBBIDataHeaderLayout)
+        || header.length > static_cast<std::uint32_t>(rulesLength)) {
+        WriteStatus(status, incoming, Icu::InvalidFormat, __func__);
+        return nullptr;
+    }
+    auto rulesStorage = std::make_shared<std::vector<std::uint8_t>>();
+    const auto* headerBytes = reinterpret_cast<const std::uint8_t*>(&header);
+    rulesStorage->insert(rulesStorage->end(), headerBytes, headerBytes + sizeof(header));
+    const auto base = reinterpret_cast<std::uintptr_t>(binaryRules);
+    std::size_t offset = sizeof(header);
+    std::size_t remaining = static_cast<std::size_t>(header.length) - sizeof(header);
+    std::uint8_t chunk[4096];
+    while (remaining > 0) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(__func__);
+        const std::size_t count = std::min<std::size_t>(remaining, sizeof(chunk));
+        if (!CopyIn(chunk, reinterpret_cast<const void*>(base + offset), count)) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        rulesStorage->insert(rulesStorage->end(), chunk, chunk + count);
+        offset += count;
+        remaining -= count;
+    }
+    if (!ValidateBinaryRules(rulesStorage->data(), rulesStorage->size())) {
         WriteStatus(status, incoming, Icu::InvalidFormat, __func__);
         return nullptr;
     }
@@ -518,7 +644,7 @@ UBreakIterator* APS5_VABI ubrk_openBinaryRules_nid_postfix(const std::uint8_t* b
     }
     auto local = incoming;
     OwnedBreakIterator owned(Icu::BreakIteratorBackend::OpenBinaryRules(
-        rulesStorage->empty() ? nullptr : rulesStorage->data(), rulesLength, textPtr, hostTextLength, &local));
+        rulesStorage->data(), static_cast<std::int32_t>(rulesStorage->size()), textPtr, hostTextLength, &local));
     std::shared_ptr<BreakIteratorSlot> slot;
     if (local > 0) {
         owned.reset();
@@ -557,7 +683,7 @@ UBreakIterator* APS5_VABI ubrk_safeClone_nid_postfix(const UBreakIterator* bi, v
     std::vector<std::shared_ptr<std::u16string>> retainedTextStorage;
     std::shared_ptr<std::vector<std::uint8_t>> binaryRulesStorage;
     {
-        std::lock_guard lock(slot->mutex);
+        Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
         owned.reset(Icu::BreakIteratorBackend::SafeClone(slot->handle, bufferSizePtr, &local));
         textStorage = slot->textStorage;
         retainedTextStorage = slot->retainedTextStorage;
@@ -610,7 +736,7 @@ void APS5_VABI ubrk_setText(UBreakIterator* bi, const char16_t* text, std::int32
     }
     auto local = incoming;
     {
-        std::lock_guard lock(slot->mutex);
+        Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
         Icu::BreakIteratorBackend::SetText(slot->handle, textPtr, hostTextLength, &local);
         if (local <= 0) {
             slot->textStorage = std::move(textStorage);
@@ -626,14 +752,16 @@ void APS5_VABI ubrk_setUText(UBreakIterator* bi, UText* text, std::int32_t* stat
     auto slot = RequireSlot(bi, __func__);
     if (!text) GuestFault_nid_no_patch(__func__);
     auto local = incoming;
-    {
-        std::lock_guard lock(slot->mutex);
-        Icu::BreakIteratorBackend::SetUText(slot->handle, text, &local, __func__);
+    auto prepared = Icu::BreakIteratorBackend::PrepareUText(text, &local, __func__);
+    if (prepared) {
+        Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
+        Icu::BreakIteratorBackend::SetPreparedUText(slot->handle, prepared.get(), &local);
         if (local <= 0) {
             slot->textStorage.reset();
             slot->retainedTextStorage.clear();
         }
     }
+    prepared.reset();
     WriteStatus(status, incoming, local, __func__);
 }
 
@@ -642,64 +770,73 @@ void APS5_VABI ubrk_refreshUText_nid_postfix(UBreakIterator* bi, UText* text, st
     if (incoming > 0) return;
     auto slot = RequireSlot(bi, __func__);
     auto local = incoming;
-    {
-        std::lock_guard lock(slot->mutex);
-        Icu::BreakIteratorBackend::RefreshUText(slot->handle, text, &local, __func__);
+    Icu::BreakIteratorBackend::PreparedUText prepared;
+    if (text != nullptr) {
+        prepared = Icu::BreakIteratorBackend::PrepareUText(text, &local, __func__);
+        if (local > 0 || !prepared) {
+            WriteStatus(status, incoming, local, __func__);
+            return;
+        }
     }
+    {
+        Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
+        Icu::BreakIteratorBackend::RefreshPreparedUText(slot->handle, prepared.get(), &local);
+    }
+    prepared.reset();
     WriteStatus(status, incoming, local, __func__);
 }
 
 std::int32_t APS5_VABI ubrk_current(const UBreakIterator* bi) {
     auto slot = RequireSlot(bi, __func__);
-    std::lock_guard lock(slot->mutex);
+    Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
     return Icu::BreakIteratorBackend::Current(slot->handle);
 }
 
 std::int32_t APS5_VABI ubrk_next(UBreakIterator* bi) {
     auto slot = RequireSlot(bi, __func__);
-    std::lock_guard lock(slot->mutex);
+    Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
     return Icu::BreakIteratorBackend::Next(slot->handle);
 }
 
 std::int32_t APS5_VABI ubrk_previous(UBreakIterator* bi) {
     auto slot = RequireSlot(bi, __func__);
-    std::lock_guard lock(slot->mutex);
+    Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
     return Icu::BreakIteratorBackend::Previous(slot->handle);
 }
 
 std::int32_t APS5_VABI ubrk_first(UBreakIterator* bi) {
     auto slot = RequireSlot(bi, __func__);
-    std::lock_guard lock(slot->mutex);
+    Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
     return Icu::BreakIteratorBackend::First(slot->handle);
 }
 
 std::int32_t APS5_VABI ubrk_last(UBreakIterator* bi) {
     auto slot = RequireSlot(bi, __func__);
-    std::lock_guard lock(slot->mutex);
+    Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
     return Icu::BreakIteratorBackend::Last(slot->handle);
 }
 
 std::int32_t APS5_VABI ubrk_preceding(UBreakIterator* bi, std::int32_t offset) {
     auto slot = RequireSlot(bi, __func__);
-    std::lock_guard lock(slot->mutex);
+    Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
     return Icu::BreakIteratorBackend::Preceding(slot->handle, offset);
 }
 
 std::int32_t APS5_VABI ubrk_following(UBreakIterator* bi, std::int32_t offset) {
     auto slot = RequireSlot(bi, __func__);
-    std::lock_guard lock(slot->mutex);
+    Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
     return Icu::BreakIteratorBackend::Following(slot->handle, offset);
 }
 
 std::int8_t APS5_VABI ubrk_isBoundary(UBreakIterator* bi, std::int32_t offset) {
     auto slot = RequireSlot(bi, __func__);
-    std::lock_guard lock(slot->mutex);
+    Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
     return Icu::BreakIteratorBackend::IsBoundary(slot->handle, offset);
 }
 
 std::int32_t APS5_VABI ubrk_getRuleStatus(UBreakIterator* bi) {
     auto slot = RequireSlot(bi, __func__);
-    std::lock_guard lock(slot->mutex);
+    Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
     return Icu::BreakIteratorBackend::GetRuleStatus(slot->handle);
 }
 
@@ -712,16 +849,31 @@ std::int32_t APS5_VABI ubrk_getRuleStatusVec_nid_postfix(UBreakIterator* bi, std
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
-    std::vector<std::int32_t> hostVec(capacity > 0 ? static_cast<std::size_t>(capacity) : 0u);
+    std::vector<std::int32_t> hostVec;
     auto local = incoming;
     std::int32_t count = 0;
     {
-        std::lock_guard lock(slot->mutex);
-        count = Icu::BreakIteratorBackend::GetRuleStatusVec(
-            slot->handle, capacity > 0 ? hostVec.data() : nullptr, capacity, &local);
+        Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
+        if (capacity == 0) {
+            count = Icu::BreakIteratorBackend::GetRuleStatusVec(slot->handle, nullptr, 0, &local);
+        } else {
+            auto preflightStatus = incoming;
+            const std::int32_t preflightCount =
+                Icu::BreakIteratorBackend::GetRuleStatusVec(slot->handle, nullptr, 0, &preflightStatus);
+            if (preflightStatus > 0 && preflightStatus != BufferOverflowError) {
+                local = preflightStatus;
+                count = preflightCount;
+            } else {
+                const std::int32_t stageCount = preflightCount > 0 ? std::min(preflightCount, capacity) : 0;
+                if (stageCount > 0) hostVec.resize(static_cast<std::size_t>(stageCount));
+                count = Icu::BreakIteratorBackend::GetRuleStatusVec(
+                    slot->handle, stageCount > 0 ? hostVec.data() : nullptr, stageCount, &local);
+            }
+        }
     }
-    if (capacity > 0 && count > 0) {
-        const auto copyCount = static_cast<std::size_t>(count < capacity ? count : capacity);
+    if (capacity > 0 && count > 0 && !hostVec.empty()) {
+        const auto copyCount = static_cast<std::size_t>(
+            std::min<std::int32_t>(count, static_cast<std::int32_t>(hostVec.size())));
         if (!CopyOut(fillInVec, hostVec.data(), copyCount * sizeof(std::int32_t))) {
             GuestFault_nid_no_patch(__func__);
         }
@@ -742,7 +894,7 @@ const char* APS5_VABI ubrk_getLocaleByType_nid_postfix(const UBreakIterator* bi,
     auto local = incoming;
     const char* locale = nullptr;
     {
-        std::lock_guard lock(slot->mutex);
+        Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
         locale = Icu::BreakIteratorBackend::GetLocaleByType(slot->handle, type, &local);
     }
     WriteStatus(status, incoming, local, __func__);
@@ -762,15 +914,24 @@ std::int32_t APS5_VABI ubrk_getBinaryRules_nid_postfix(UBreakIterator* bi, std::
         return 0;
     }
     auto slot = RequireSlot(bi, __func__);
-    std::vector<std::uint8_t> hostRules(binaryRules != nullptr && rulesCapacity > 0
-                                            ? static_cast<std::size_t>(rulesCapacity)
-                                            : 0u);
+    std::vector<std::uint8_t> hostRules;
     auto local = incoming;
     std::int32_t length = 0;
     {
-        std::lock_guard lock(slot->mutex);
-        length = Icu::BreakIteratorBackend::GetBinaryRules(
-            slot->handle, binaryRules != nullptr ? hostRules.data() : nullptr, rulesCapacity, &local);
+        Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
+        length = Icu::BreakIteratorBackend::GetBinaryRules(slot->handle, nullptr, 0, &local);
+        if (local <= 0 && binaryRules != nullptr) {
+            if (length > rulesCapacity) {
+                std::uint8_t dummy = 0;
+                length = Icu::BreakIteratorBackend::GetBinaryRules(slot->handle, &dummy, 0, &local);
+            } else if (length > 0) {
+                hostRules.resize(static_cast<std::size_t>(length));
+                length = Icu::BreakIteratorBackend::GetBinaryRules(slot->handle, hostRules.data(), length, &local);
+            } else {
+                std::uint8_t dummy = 0;
+                length = Icu::BreakIteratorBackend::GetBinaryRules(slot->handle, &dummy, 0, &local);
+            }
+        }
     }
     if (binaryRules != nullptr && local <= 0 && length > 0 && length <= rulesCapacity) {
         if (!CopyOut(binaryRules, hostRules.data(), static_cast<std::size_t>(length))) {

@@ -5,6 +5,7 @@
 #include "unicode/brkiter.h"
 #include "unicode/ubrk.h"
 #include "unicode/utext.h"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -91,58 +92,9 @@ bool IsOptionalExecutable(Fn fn) {
     return !fn || GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(fn));
 }
 
-class BridgeFaultScope;
+using BridgeFaultScope = FaultScope;
 
 thread_local BridgeFaultScope* g_activeFaultScope = nullptr;
-
-class BridgeFaultScope {
-public:
-    BridgeFaultScope() noexcept : previous_(g_activeFaultScope) {
-        g_activeFaultScope = this;
-    }
-
-    ~BridgeFaultScope() noexcept {
-        g_activeFaultScope = previous_;
-    }
-
-    BridgeFaultScope(const BridgeFaultScope&) = delete;
-    BridgeFaultScope& operator=(const BridgeFaultScope&) = delete;
-
-    void RecordCaller(const char* caller) noexcept {
-        if (!hasFault_) {
-            hasFault_ = true;
-            caller_ = caller;
-        }
-    }
-
-    void RecordException(std::exception_ptr exception) noexcept {
-        if (!hasFault_) {
-            hasFault_ = true;
-            exception_ = std::move(exception);
-        }
-    }
-
-    bool HasFault() const noexcept { return hasFault_; }
-
-    void ThrowIfPending() {
-        if (!hasFault_) return;
-        hasFault_ = false;
-        if (exception_) {
-            std::exception_ptr ex = std::move(exception_);
-            caller_ = nullptr;
-            std::rethrow_exception(ex);
-        }
-        const char* caller = caller_;
-        caller_ = nullptr;
-        GuestFault_nid_no_patch(caller ? caller : "ubrk_setUText");
-    }
-
-private:
-    BridgeFaultScope* previous_ = nullptr;
-    const char* caller_ = nullptr;
-    std::exception_ptr exception_;
-    bool hasFault_ = false;
-};
 
 void RecordBridgeFault(const char* caller) noexcept {
     if (g_activeFaultScope) {
@@ -396,8 +348,8 @@ bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller,
     }
     std::vector<char16_t> staged;
     if (snapshot.chunkLength > 0) {
-        const auto count = static_cast<std::size_t>(snapshot.chunkLength);
-        if (count > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) {
+        std::size_t remaining = static_cast<std::size_t>(snapshot.chunkLength);
+        if (remaining > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) {
             InvalidateBridge(ut);
             if (deferFault) {
                 RecordBridgeFault(caller);
@@ -405,14 +357,31 @@ bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller,
             }
             GuestFault_nid_no_patch(caller);
         }
-        staged.resize(count);
-        if (!CopyIn(staged.data(), snapshot.chunkContents, count * sizeof(char16_t))) {
-            InvalidateBridge(ut);
-            if (deferFault) {
-                RecordBridgeFault(caller);
-                return false;
+        const auto base = reinterpret_cast<std::uintptr_t>(snapshot.chunkContents);
+        std::size_t byteOffset = 0;
+        char16_t chunk[2048];
+        while (remaining > 0) {
+            if (byteOffset > std::numeric_limits<std::uintptr_t>::max() - base) {
+                InvalidateBridge(ut);
+                if (deferFault) {
+                    RecordBridgeFault(caller);
+                    return false;
+                }
+                GuestFault_nid_no_patch(caller);
             }
-            GuestFault_nid_no_patch(caller);
+            const std::size_t units = std::min<std::size_t>(remaining, sizeof(chunk) / sizeof(char16_t));
+            const std::size_t bytes = units * sizeof(char16_t);
+            if (!CopyIn(chunk, reinterpret_cast<const void*>(base + byteOffset), bytes)) {
+                InvalidateBridge(ut);
+                if (deferFault) {
+                    RecordBridgeFault(caller);
+                    return false;
+                }
+                GuestFault_nid_no_patch(caller);
+            }
+            staged.insert(staged.end(), chunk, chunk + units);
+            byteOffset += bytes;
+            remaining -= units;
         }
     }
     auto* buffer = const_cast<HostChunkBuffer*>(static_cast<const HostChunkBuffer*>(ut->q));
@@ -709,6 +678,45 @@ OwnedUText BuildBridgeUText(void* guestUText, UErrorCode* status, const char* ca
 
 }
 
+FaultScope::FaultScope() noexcept : previous_(g_activeFaultScope) {
+    g_activeFaultScope = this;
+}
+
+FaultScope::~FaultScope() noexcept {
+    g_activeFaultScope = previous_;
+}
+
+void FaultScope::RecordCaller(const char* caller) noexcept {
+    if (!hasFault_) {
+        hasFault_ = true;
+        caller_ = caller;
+    }
+}
+
+void FaultScope::RecordException(std::exception_ptr exception) noexcept {
+    if (!hasFault_) {
+        hasFault_ = true;
+        exception_ = std::move(exception);
+    }
+}
+
+bool FaultScope::HasFault() const noexcept {
+    return hasFault_;
+}
+
+void FaultScope::ThrowIfPending() {
+    if (!hasFault_) return;
+    hasFault_ = false;
+    if (exception_) {
+        std::exception_ptr ex = std::move(exception_);
+        caller_ = nullptr;
+        std::rethrow_exception(ex);
+    }
+    const char* caller = caller_;
+    caller_ = nullptr;
+    GuestFault_nid_no_patch(caller ? caller : "ubrk_setUText");
+}
+
 void* Open(std::int32_t type, const char* locale, const char16_t* text, std::int32_t textLength, std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
     UBreakIterator* bi = ubrk_open(static_cast<UBreakIteratorType>(type), locale, text, textLength, &local);
@@ -773,34 +781,30 @@ bool UsesTextBuffer(const void* bi, const char16_t* text) {
     return matches;
 }
 
-void SetUText(void* bi, void* guestUText, std::int32_t* status, const char* caller) {
+void PreparedUTextDeleter::operator()(void* ut) const noexcept {
+    if (ut) utext_close(static_cast<UText*>(ut));
+}
+
+PreparedUText PrepareUText(void* guestUText, std::int32_t* status, const char* caller) {
     auto local = static_cast<UErrorCode>(*status);
     OwnedUText bridged = BuildBridgeUText(guestUText, &local, caller);
-    if (bridged) {
-        BridgeFaultScope faultScope;
-        ubrk_setUText(static_cast<UBreakIterator*>(bi), bridged.get(), &local);
-        bridged.reset();
-        faultScope.ThrowIfPending();
-    }
+    *status = static_cast<std::int32_t>(local);
+    return PreparedUText(bridged.release());
+}
+
+void SetPreparedUText(void* bi, void* preparedUText, std::int32_t* status) {
+    auto local = static_cast<UErrorCode>(*status);
+    BridgeFaultScope faultScope;
+    ubrk_setUText(static_cast<UBreakIterator*>(bi), static_cast<UText*>(preparedUText), &local);
+    faultScope.ThrowIfPending();
     *status = static_cast<std::int32_t>(local);
 }
 
-void RefreshUText(void* bi, void* guestUText, std::int32_t* status, const char* caller) {
+void RefreshPreparedUText(void* bi, void* preparedUText, std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
-    if (!guestUText) {
-        BridgeFaultScope faultScope;
-        ubrk_refreshUText(static_cast<UBreakIterator*>(bi), nullptr, &local);
-        faultScope.ThrowIfPending();
-        *status = static_cast<std::int32_t>(local);
-        return;
-    }
-    OwnedUText bridged = BuildBridgeUText(guestUText, &local, caller);
-    if (bridged) {
-        BridgeFaultScope faultScope;
-        ubrk_refreshUText(static_cast<UBreakIterator*>(bi), bridged.get(), &local);
-        bridged.reset();
-        faultScope.ThrowIfPending();
-    }
+    BridgeFaultScope faultScope;
+    ubrk_refreshUText(static_cast<UBreakIterator*>(bi), static_cast<UText*>(preparedUText), &local);
+    faultScope.ThrowIfPending();
     *status = static_cast<std::int32_t>(local);
 }
 
