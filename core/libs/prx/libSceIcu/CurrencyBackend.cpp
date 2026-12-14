@@ -8,8 +8,14 @@
 #include "ureslocs.h"
 #include <cstdint>
 #include <cstring>
+#include <shared_mutex>
 
 namespace Icu::CurrencyBackend {
+
+std::shared_mutex& RegistryMutex() {
+    static std::shared_mutex mutex;
+    return mutex;
+}
 
 namespace {
 

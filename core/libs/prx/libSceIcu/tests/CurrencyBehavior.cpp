@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "udataswp.h"
@@ -7,6 +8,7 @@
 #undef ucurr_openISOCurrencies
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -18,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -87,8 +90,20 @@ void RequireFaultPreservingErrno(Fn&& fn, const std::string& message) {
     bool threw = false;
     try {
         fn();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& ex) {
+        threw = std::string_view(ex.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(threw && errno == 79, message);
+}
+
+template <class Fn>
+void RequireNotImplementedPreservingErrno(Fn&& fn, const std::string& message) {
+    errno = 79;
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::runtime_error& ex) {
+        threw = std::string_view(ex.what()).find("not implemented") != std::string_view::npos;
     }
     Require(threw && errno == 79, message);
 }
@@ -289,14 +304,14 @@ void RunLocaleDateEnumerationsAndRegistration() {
     Require(ucurr_countCurrencies_nid_postfix("ja_JP", Date2025, &status) >= 1 && status <= 0,
             "countCurrencies(ja_JP, 2025) >= 1");
     status = 0;
-    RequireFaultPreservingErrno([&] { ucurr_countCurrencies_nid_postfix("en_US", Date2025, &status); },
-                                "countCurrencies(en_US, 2025) should throw on missing USN from date");
+    RequireNotImplementedPreservingErrno([&] { ucurr_countCurrencies_nid_postfix("en_US", Date2025, &status); },
+                                         "countCurrencies(en_US, 2025) should throw on missing USN from date");
     status = 0;
-    RequireFaultPreservingErrno([&] {
+    RequireNotImplementedPreservingErrno([&] {
         ucurr_forLocaleAndDate_nid_postfix("en_US", Date2025, 1, buf.data(), static_cast<std::int32_t>(buf.size()), &status);
     }, "forLocaleAndDate(en_US, 2025, 1) should throw on missing USN from date");
     status = 0;
-    RequireFaultPreservingErrno([&] {
+    RequireNotImplementedPreservingErrno([&] {
         ucurr_forLocaleAndDate_nid_postfix("en_US", Date2025, 2, buf.data(), static_cast<std::int32_t>(buf.size()), &status);
     }, "forLocaleAndDate(en_US, 2025, 2) should throw on missing USN from date");
 
@@ -357,6 +372,71 @@ void RunLocaleDateEnumerationsAndRegistration() {
         ucurr_forLocale_nid_postfix("en_US", buf.data(), static_cast<std::int32_t>(buf.size()), &status);
     Require(restoredLen == 3 && status <= 0 && std::u16string_view(buf.data(), 3) == u"USD",
             "unregistered en_US should return USD");
+
+    for (const char16_t* invalidIso : {static_cast<const char16_t*>(nullptr), u"", u"A", u"US", u"USDD"}) {
+        status = 0;
+        Require(ucurr_register_nid_postfix(invalidIso, "en_US", &status) == nullptr && status == IllegalArgument,
+                "invalid isoCode length in ucurr_register should fail with U_ILLEGAL_ARGUMENT_ERROR");
+    }
+
+    status = 0;
+    const void* key2 = ucurr_register_nid_postfix(u"EUR", "en_US", &status);
+    Require(key2 != nullptr && key2 != key && status == 0,
+            "re-registration should return a fresh non-reused opaque key");
+    status = 0;
+    Require(ucurr_unregister_nid_postfix(key, &status) == 0 && status == 0,
+            "stale key unregister should return FALSE and not disturb active registration");
+    status = 0;
+    const std::int32_t activeLen =
+        ucurr_forLocale_nid_postfix("en_US", buf.data(), static_cast<std::int32_t>(buf.size()), &status);
+    Require(activeLen == 3 && status <= 0 && std::u16string_view(buf.data(), 3) == u"EUR",
+            "active registration should remain EUR after stale unregister");
+    status = 0;
+    Require(ucurr_unregister_nid_postfix(key2, &status) == 1 && status == 0, "unregister key2 should succeed");
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
+    std::thread mutator([&] {
+        for (int i = 0; i < 80; ++i) {
+            std::int32_t st = 0;
+            const void* reg = ucurr_register_nid_postfix(u"JPY", "en_US", &st);
+            if (!reg || st != 0) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+            if (ucurr_unregister_nid_postfix(reg, &st) != 1 || st != 0) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+        }
+        stop.store(true, std::memory_order_release);
+    });
+    std::thread formatter([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            std::int32_t st = 0;
+            UNumberFormat* nf = unum_open_nid_postfix(2, nullptr, 0, "en_US", nullptr, &st);
+            if (nf && st <= 0) {
+                std::array<char16_t, 32> out{};
+                std::int32_t fmtSt = 0;
+                unum_formatDouble_nid_postfix(nf, 12.34, out.data(), static_cast<std::int32_t>(out.size()), nullptr, &fmtSt);
+                unum_close_nid_postfix(nf);
+            }
+            st = 0;
+            UNumberFormatter* numf = unumf_openForSkeletonAndLocale_nid_postfix(u"currency/USD", -1, "en_US", &st);
+            if (numf && st <= 0) {
+                UFormattedNumber* res = unumf_openResult_nid_postfix(&st);
+                if (res && st <= 0) {
+                    unumf_formatDouble_nid_postfix(numf, 12.34, res, &st);
+                    unumf_closeResult_nid_postfix(res);
+                }
+                unumf_close_nid_postfix(numf);
+            }
+        }
+    });
+    mutator.join();
+    formatter.join();
+    Require(!failed.load(std::memory_order_relaxed),
+            "concurrent ucurr_register/unregister with number formatters failed");
 }
 
 void RunErrorPathsAndGuestPointers() {

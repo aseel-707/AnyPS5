@@ -13,25 +13,26 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace {
 
 constexpr std::int32_t StringNotTerminatedWarning = -124;
 constexpr std::int32_t StackCurrencyCapacity = 64;
 
-std::shared_mutex g_registryMutex;
-std::unordered_set<const void*> g_registeredKeys;
+std::unordered_map<const void*, const void*> g_registeredKeys;
+std::uintptr_t g_nextRegistrationToken = 1;
 
 struct RegisteredKeyGuard {
-    const void* key = nullptr;
+    const void* guestKey = nullptr;
+    const void* nativeKey = nullptr;
     bool inserted = false;
     ~RegisteredKeyGuard() {
-        if (!key) return;
-        std::unique_lock lock(g_registryMutex);
-        if (inserted) g_registeredKeys.erase(key);
+        if (!nativeKey) return;
+        std::unique_lock lock(Icu::CurrencyBackend::RegistryMutex());
+        if (inserted) g_registeredKeys.erase(guestKey);
         std::int32_t cleanupStatus = 0;
-        Icu::CurrencyBackend::Unregister(key, &cleanupStatus);
+        Icu::CurrencyBackend::Unregister(nativeKey, &cleanupStatus);
     }
 };
 
@@ -81,11 +82,27 @@ std::string ReadGuestCString(const char* source, const char* caller) {
 
 std::u16string ReadGuestU16String(const char16_t* source, const char* caller) {
     std::u16string text;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    std::size_t byteOffset = 0;
     for (;;) {
-        char16_t unit = 0;
-        if (!CopyIn(&unit, source + text.size(), sizeof(unit))) GuestFault_nid_no_patch(caller);
-        if (unit == 0) return text;
-        text.push_back(unit);
+        if (byteOffset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
+        const auto address = base + byteOffset;
+        const std::size_t pageRemaining = 4096 - (address % 4096);
+        std::size_t units = pageRemaining / sizeof(char16_t);
+        if (units == 0) units = 1;
+        if (units > 128) units = 128;
+        char16_t chunk[128];
+        if (!CopyIn(chunk, reinterpret_cast<const void*>(address), units * sizeof(char16_t))) {
+            GuestFault_nid_no_patch(caller);
+        }
+        for (std::size_t i = 0; i < units; ++i) {
+            if (chunk[i] == 0) {
+                text.append(chunk, i);
+                return text;
+            }
+        }
+        text.append(chunk, units);
+        byteOffset += units * sizeof(char16_t);
     }
 }
 
@@ -140,7 +157,7 @@ std::int32_t APS5_VABI ucurr_forLocale_nid_postfix(const char* locale, char16_t*
     const std::int32_t hostCapacity = buffCapacity == 0 ? 0 : std::min(buffCapacity, StackCurrencyCapacity);
     std::int32_t len = 0;
     {
-        std::shared_lock lock(g_registryMutex);
+        std::shared_lock lock(Icu::CurrencyBackend::RegistryMutex());
         len = Icu::CurrencyBackend::ForLocale(
             resolvedLocale, hostCapacity > 0 ? hostBuffer : nullptr, hostCapacity, &outgoing);
     }
@@ -369,6 +386,10 @@ const void* APS5_VABI ucurr_register_nid_postfix(const char16_t* isoCode, const 
     if (incoming > 0) return nullptr;
     std::u16string isoCopy;
     if (isoCode) isoCopy = ReadGuestU16String(isoCode, __func__);
+    if (!isoCode || isoCopy.size() != 3) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+        return nullptr;
+    }
     std::string localeCopy;
     const char* resolvedLocale = nullptr;
     if (locale) {
@@ -380,24 +401,26 @@ const void* APS5_VABI ucurr_register_nid_postfix(const char16_t* isoCode, const 
     std::int32_t outgoing = incoming;
     RegisteredKeyGuard guard;
     {
-        std::unique_lock lock(g_registryMutex);
-        guard.key = Icu::CurrencyBackend::Register(
-            isoCode ? isoCopy.c_str() : nullptr, resolvedLocale, &outgoing);
-        if (guard.key) {
+        std::unique_lock lock(Icu::CurrencyBackend::RegistryMutex());
+        guard.nativeKey = Icu::CurrencyBackend::Register(isoCopy.c_str(), resolvedLocale, &outgoing);
+        if (guard.nativeKey) {
             try {
-                g_registeredKeys.insert(guard.key);
+                if (g_nextRegistrationToken == 0) ++g_nextRegistrationToken;
+                const void* guestKey = reinterpret_cast<const void*>(g_nextRegistrationToken++);
+                g_registeredKeys.emplace(guestKey, guard.nativeKey);
+                guard.guestKey = guestKey;
                 guard.inserted = true;
             } catch (...) {
                 std::int32_t cleanupStatus = 0;
-                Icu::CurrencyBackend::Unregister(guard.key, &cleanupStatus);
-                guard.key = nullptr;
+                Icu::CurrencyBackend::Unregister(guard.nativeKey, &cleanupStatus);
+                guard.nativeKey = nullptr;
                 throw;
             }
         }
     }
     WriteStatus(status, incoming, outgoing, __func__);
-    const void* result = guard.key;
-    guard.key = nullptr;
+    const void* result = guard.guestKey;
+    guard.nativeKey = nullptr;
     return result;
 }
 
@@ -408,11 +431,12 @@ std::int8_t APS5_VABI ucurr_unregister_nid_postfix(const void* key, std::int32_t
     std::int32_t outgoing = incoming;
     bool ok = false;
     {
-        std::unique_lock lock(g_registryMutex);
+        std::unique_lock lock(Icu::CurrencyBackend::RegistryMutex());
         const auto it = g_registeredKeys.find(key);
         if (it == g_registeredKeys.end()) return 0;
+        const void* nativeKey = it->second;
         g_registeredKeys.erase(it);
-        ok = Icu::CurrencyBackend::Unregister(key, &outgoing);
+        ok = Icu::CurrencyBackend::Unregister(nativeKey, &outgoing);
     }
     WriteStatus(status, incoming, outgoing, __func__);
     return ok ? 1 : 0;

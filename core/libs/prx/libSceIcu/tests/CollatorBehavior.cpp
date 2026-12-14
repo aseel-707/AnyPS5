@@ -6,6 +6,7 @@
 #include "uresdata.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -43,8 +45,8 @@ void RequireFaultPreservingErrno(Fn&& fn, const std::string& message) {
     bool threw = false;
     try {
         fn();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& ex) {
+        threw = std::string_view(ex.what()).find("faults on") != std::string_view::npos;
     }
     Require(threw && errno == 73, message);
 }
@@ -464,8 +466,101 @@ void RunRulesReorderSetsKeywordsAndAvailability() {
         ucol_getContractionsAndExpansions_nid_postfix(sv, contractions, nullptr, 0, &status);
     }, "ucol_getContractionsAndExpansions with closed set should fault");
 
+    RequireFaultPreservingErrno([&] {
+        ucol_strcoll_nid_postfix(sv, static_cast<const char16_t*>(badPtr), std::numeric_limits<std::int32_t>::max(), u"a", 1);
+    }, "ucol_strcoll with bad source and INT32_MAX length should fault without bad_alloc");
+    RequireFaultPreservingErrno([&] {
+        ucol_strcollUTF8_nid_postfix(sv, static_cast<const char*>(badPtr), std::numeric_limits<std::int32_t>::max(), "a", 1, &status);
+    }, "ucol_strcollUTF8 with bad source and INT32_MAX length should fault without bad_alloc");
+
+    USet* sharedSet = uset_openEmpty_nid_postfix();
+    Require(sharedSet != nullptr, "uset_openEmpty for sharedSet failed");
+    status = 0;
+    ucol_getContractionsAndExpansions_nid_postfix(dePhone, sharedSet, sharedSet, 0, &status);
+    Require(status == 0 && uset_getItemCount_nid_postfix(sharedSet) > 0,
+            "ucol_getContractionsAndExpansions with aliased set should succeed");
+    uset_close_nid_postfix(sharedSet);
+
     ucol_close_nid_postfix(dePhone);
     ucol_close_nid_postfix(sv);
+}
+
+void RunConcurrencyRegressions() {
+    std::int32_t status = 0;
+    UCollator* collA = ucol_open_nid_postfix("en", &status);
+    Require(collA != nullptr && status <= 0, "ucol_open(en) for concurrency test failed");
+    status = 0;
+    UCollator* collB = ucol_open_nid_postfix("sv", &status);
+    Require(collB != nullptr && status <= 0, "ucol_open(sv) for concurrency test failed");
+    status = 0;
+    UCollator* dePhone = ucol_open_nid_postfix("de@collation=phonebook", &status);
+    Require(dePhone != nullptr && status <= 0, "ucol_open(de@collation=phonebook) for concurrency test failed");
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
+    std::thread writer([&] {
+        for (int i = 0; !stop.load(std::memory_order_relaxed) && i < 200; ++i) {
+            ucol_setStrength_nid_postfix(collA, (i & 1) ? UCOL_PRIMARY : UCOL_TERTIARY);
+            ucol_setStrength_nid_postfix(collB, (i & 1) ? UCOL_SECONDARY : UCOL_TERTIARY);
+        }
+    });
+    std::thread readerAB([&] {
+        for (int i = 0; i < 60; ++i) {
+            ReentrantIterContext leftCtx{collB, u"alpha", 5, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
+            ReentrantIterContext rightCtx{collB, u"beta", 4, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
+            UCharIterator left = MakeReentrantIterator(&leftCtx);
+            UCharIterator right = MakeReentrantIterator(&rightCtx);
+            std::int32_t st = 0;
+            if (ucol_strcollIter_nid_postfix(collA, &left, &right, &st) >= 0 || st != 0) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+        }
+    });
+    std::thread readerBA([&] {
+        for (int i = 0; i < 60; ++i) {
+            ReentrantIterContext leftCtx{collA, u"alpha", 5, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
+            ReentrantIterContext rightCtx{collA, u"beta", 4, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
+            UCharIterator left = MakeReentrantIterator(&leftCtx);
+            UCharIterator right = MakeReentrantIterator(&rightCtx);
+            std::int32_t st = 0;
+            if (ucol_strcollIter_nid_postfix(collB, &left, &right, &st) >= 0 || st != 0) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+        }
+    });
+    readerAB.join();
+    readerBA.join();
+    stop.store(true, std::memory_order_relaxed);
+    writer.join();
+    Require(!failed.load(std::memory_order_relaxed), "cross-collator strcollIter concurrency regression failed");
+
+    for (int i = 0; i < 40; ++i) {
+        USet* contractions = uset_openEmpty_nid_postfix();
+        USet* expansions = uset_openEmpty_nid_postfix();
+        Require(contractions != nullptr && expansions != nullptr, "uset_openEmpty in stress loop failed");
+        std::atomic<bool> go{false};
+        std::thread closer([&] {
+            while (!go.load(std::memory_order_acquire)) {}
+            uset_close_nid_postfix(contractions);
+            uset_close_nid_postfix(expansions);
+        });
+        go.store(true, std::memory_order_release);
+        try {
+            std::int32_t st = 0;
+            ucol_getContractionsAndExpansions_nid_postfix(dePhone, contractions, expansions, 0, &st);
+            Require(st == 0, "ucol_getContractionsAndExpansions failed during concurrent close");
+        } catch (const std::runtime_error& ex) {
+            Require(std::string_view(ex.what()).find("faults on") != std::string_view::npos,
+                    "unexpected exception during concurrent set close");
+        }
+        closer.join();
+    }
+
+    ucol_close_nid_postfix(dePhone);
+    ucol_close_nid_postfix(collB);
+    ucol_close_nid_postfix(collA);
 }
 
 } // namespace
@@ -494,5 +589,6 @@ int main(int argc, char** argv) {
 
     RunOpenStrengthAttributesAndCompare();
     RunRulesReorderSetsKeywordsAndAvailability();
+    RunConcurrencyRegressions();
     return 0;
 }

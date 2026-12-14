@@ -1,6 +1,7 @@
 #pragma once
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstdint>
+#include <exception>
 
 struct UEnumeration;
 struct USet;
@@ -35,9 +36,12 @@ struct GuestIteratorBridge {
     ReservedFn reservedFn;
     GetStateFn getState;
     SetStateFn setState;
+    std::uint32_t validatedMask = 0;
+    std::exception_ptr* pendingException = nullptr;
 };
 
 void* Open(const char* locale, std::int32_t* status);
+void* Clone(const void* coll, std::int32_t* status);
 void Close(void* coll);
 std::int32_t GetAttribute(const void* coll, std::int32_t attr, std::int32_t* status);
 void SetAttribute(void* coll, std::int32_t attr, std::int32_t value, std::int32_t* status);

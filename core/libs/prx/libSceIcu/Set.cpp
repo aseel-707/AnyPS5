@@ -6,9 +6,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
-#include <unordered_set>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -22,15 +24,16 @@ struct GuestSet {
     std::int32_t magic = SetMagic;
     icu::UnicodeSet owned;
     const USet* borrowed{};
+    std::mutex mutex;
 };
 
 std::mutex g_ownedSetsMutex;
-std::unordered_set<const GuestSet*> g_ownedSets;
+std::unordered_map<const GuestSet*, std::shared_ptr<GuestSet>> g_ownedSets;
 
-bool RegisterOwnedSet(GuestSet* set) {
+bool RegisterOwnedSet(const std::shared_ptr<GuestSet>& set) {
     try {
         std::lock_guard lock(g_ownedSetsMutex);
-        g_ownedSets.insert(set);
+        g_ownedSets.emplace(set.get(), set);
         return true;
     } catch (const std::bad_alloc&) {
         return false;
@@ -55,35 +58,81 @@ void WriteError(std::int32_t* error, std::int32_t value, const char* caller) {
 
 }
 
+struct Icu::MutableSetPairLease::Impl {
+    std::shared_ptr<GuestSet> first;
+    std::shared_ptr<GuestSet> second;
+    std::unique_lock<std::mutex> lockA;
+    std::unique_lock<std::mutex> lockB;
+};
+
+Icu::MutableSetPairLease::MutableSetPairLease() = default;
+Icu::MutableSetPairLease::~MutableSetPairLease() = default;
+Icu::MutableSetPairLease::MutableSetPairLease(MutableSetPairLease&&) noexcept = default;
+Icu::MutableSetPairLease& Icu::MutableSetPairLease::operator=(MutableSetPairLease&&) noexcept = default;
+
+USet* Icu::MutableSetPairLease::First() const noexcept {
+    return m_impl && m_impl->first ? m_impl->first->owned.toUSet() : nullptr;
+}
+
+USet* Icu::MutableSetPairLease::Second() const noexcept {
+    return m_impl && m_impl->second ? m_impl->second->owned.toUSet() : nullptr;
+}
+
 const USet* Icu::NativeSet(const USet* set) {
     const auto& guest = Check(set);
     return guest.borrowed ? guest.borrowed : guest.owned.toUSet();
 }
 
-USet* Icu::MutableNativeSet(USet* set) {
-    if (!set) GuestFault_nid_no_patch(__func__);
-    auto* guest = reinterpret_cast<GuestSet*>(set);
+Icu::MutableSetPairLease Icu::AcquireMutableNativeSets(USet* first, USet* second, const char* caller) {
+    MutableSetPairLease lease;
+    if (!first && !second) return lease;
+    auto impl = std::make_unique<MutableSetPairLease::Impl>();
     {
         std::lock_guard lock(g_ownedSetsMutex);
-        if (g_ownedSets.find(guest) == g_ownedSets.end()) GuestFault_nid_no_patch(__func__);
+        if (first) {
+            const auto it = g_ownedSets.find(reinterpret_cast<const GuestSet*>(first));
+            if (it == g_ownedSets.end()) GuestFault_nid_no_patch(caller);
+            impl->first = it->second;
+        }
+        if (second) {
+            if (second == first) {
+                impl->second = impl->first;
+            } else {
+                const auto it = g_ownedSets.find(reinterpret_cast<const GuestSet*>(second));
+                if (it == g_ownedSets.end()) GuestFault_nid_no_patch(caller);
+                impl->second = it->second;
+            }
+        }
     }
-    return guest->owned.toUSet();
+    if (impl->first && impl->second && impl->first.get() != impl->second.get()) {
+        GuestSet* low = impl->first.get() < impl->second.get() ? impl->first.get() : impl->second.get();
+        GuestSet* high = impl->first.get() < impl->second.get() ? impl->second.get() : impl->first.get();
+        impl->lockA = std::unique_lock<std::mutex>(low->mutex);
+        impl->lockB = std::unique_lock<std::mutex>(high->mutex);
+    } else if (impl->first) {
+        impl->lockA = std::unique_lock<std::mutex>(impl->first->mutex);
+    } else if (impl->second) {
+        impl->lockA = std::unique_lock<std::mutex>(impl->second->mutex);
+    }
+    lease.m_impl = std::move(impl);
+    return lease;
 }
 
 USet* Icu::WrapOwnedSet(USet* nativeSet) {
     if (!nativeSet) return nullptr;
-    auto* wrapped = new (std::nothrow) GuestSet();
-    if (!wrapped) {
+    std::shared_ptr<GuestSet> wrapped;
+    try {
+        wrapped = std::make_shared<GuestSet>();
+    } catch (const std::bad_alloc&) {
         uset_close(nativeSet);
         return nullptr;
     }
     wrapped->owned = *icu::UnicodeSet::fromUSet(nativeSet);
     uset_close(nativeSet);
     if (wrapped->owned.isBogus() || !RegisterOwnedSet(wrapped)) {
-        delete wrapped;
         return nullptr;
     }
-    return reinterpret_cast<USet*>(wrapped);
+    return reinterpret_cast<USet*>(wrapped.get());
 }
 
 extern "C" {
@@ -115,25 +164,34 @@ const USet* APS5_VABI u_getBinaryPropertySet_nid_postfix(std::int32_t property, 
 }
 
 USet* APS5_VABI uset_openEmpty_nid_postfix() {
-    auto* created = new (std::nothrow) GuestSet();
-    if (!created) return nullptr;
-    if (!RegisterOwnedSet(created)) {
-        delete created;
+    std::shared_ptr<GuestSet> created;
+    try {
+        created = std::make_shared<GuestSet>();
+    } catch (const std::bad_alloc&) {
         return nullptr;
     }
-    return reinterpret_cast<USet*>(created);
+    if (!RegisterOwnedSet(created)) {
+        return nullptr;
+    }
+    return reinterpret_cast<USet*>(created.get());
 }
 
 void APS5_VABI uset_close_nid_postfix(USet* set) {
     if (!set) return;
     auto& target = Check(set);
     if (target.borrowed) GuestFault_nid_no_patch(__func__);
+    std::shared_ptr<GuestSet> owned;
     {
         std::lock_guard lock(g_ownedSetsMutex);
-        if (g_ownedSets.erase(&target) == 0) APS5_INVALID_ARG_EX;
+        const auto it = g_ownedSets.find(&target);
+        if (it == g_ownedSets.end()) APS5_INVALID_ARG_EX;
+        owned = std::move(it->second);
+        g_ownedSets.erase(it);
     }
-    target.magic = 0;
-    delete &target;
+    {
+        std::lock_guard lock(owned->mutex);
+        owned->magic = 0;
+    }
 }
 
 void APS5_VABI uset_add_nid_postfix(USet* set, std::int32_t codePoint) {

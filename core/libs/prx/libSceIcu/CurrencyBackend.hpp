@@ -1,10 +1,12 @@
 #pragma once
 #include <cstdint>
+#include <shared_mutex>
 
 struct UEnumeration;
 
 namespace Icu::CurrencyBackend {
 
+std::shared_mutex& RegistryMutex();
 std::int32_t ForLocale(const char* locale, char16_t* buff, std::int32_t buffCapacity, std::int32_t* ec);
 std::int32_t ForLocaleAndDate(const char* locale, double date, std::int32_t index,
                               char16_t* buff, std::int32_t buffCapacity, std::int32_t* ec, const char* caller);

@@ -4,6 +4,7 @@
 #include "unicode/ucol.h"
 #include "unicode/uiter.h"
 #include <cstdint>
+#include <exception>
 
 namespace Icu::CollatorBackend {
 
@@ -12,72 +13,154 @@ namespace {
 using HostCharIterator = ::UCharIterator;
 using HostCharIteratorOrigin = ::UCharIteratorOrigin;
 
+constexpr std::uint32_t BitGetIndex = 1u << 0;
+constexpr std::uint32_t BitMove = 1u << 1;
+constexpr std::uint32_t BitHasNext = 1u << 2;
+constexpr std::uint32_t BitHasPrevious = 1u << 3;
+constexpr std::uint32_t BitCurrent = 1u << 4;
+constexpr std::uint32_t BitNext = 1u << 5;
+constexpr std::uint32_t BitPrevious = 1u << 6;
+constexpr std::uint32_t BitReserved = 1u << 7;
+constexpr std::uint32_t BitGetState = 1u << 8;
+constexpr std::uint32_t BitSetState = 1u << 9;
+
 template<typename Fn>
-Fn RequireCallback(Fn fn) {
+Fn RequireCallback(GuestIteratorBridge* bridge, std::uint32_t bit, Fn fn) {
+    if ((bridge->validatedMask & bit) != 0) return fn;
     if (!fn || !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(fn))) {
         GuestFault_nid_no_patch("ucol_strcollIter_nid_postfix");
     }
+    bridge->validatedMask |= bit;
     return fn;
 }
 
-GuestIteratorBridge* BridgeOf(HostCharIterator* iter) {
+GuestIteratorBridge* BridgeOf(HostCharIterator* iter) noexcept {
     return static_cast<GuestIteratorBridge*>(const_cast<void*>(iter->context));
 }
 
-const GuestIteratorBridge* BridgeOf(const HostCharIterator* iter) {
-    return static_cast<const GuestIteratorBridge*>(iter->context);
+GuestIteratorBridge* BridgeOf(const HostCharIterator* iter) noexcept {
+    return static_cast<GuestIteratorBridge*>(const_cast<void*>(iter->context));
 }
 
-std::int32_t U_CALLCONV BridgeGetIndex(HostCharIterator* iter, HostCharIteratorOrigin origin) {
+bool HasPendingException(const GuestIteratorBridge* bridge) noexcept {
+    return bridge->pendingException && *bridge->pendingException;
+}
+
+void CaptureException(GuestIteratorBridge* bridge) noexcept {
+    if (bridge->pendingException && !*bridge->pendingException) {
+        *bridge->pendingException = std::current_exception();
+    }
+}
+
+std::int32_t U_CALLCONV BridgeGetIndex(HostCharIterator* iter, HostCharIteratorOrigin origin) noexcept {
     auto* bridge = BridgeOf(iter);
-    return RequireCallback(bridge->getIndex)(bridge->guest, static_cast<std::int32_t>(origin));
+    if (HasPendingException(bridge)) return -1;
+    try {
+        return RequireCallback(bridge, BitGetIndex, bridge->getIndex)(bridge->guest, static_cast<std::int32_t>(origin));
+    } catch (...) {
+        CaptureException(bridge);
+        return -1;
+    }
 }
 
-std::int32_t U_CALLCONV BridgeMove(HostCharIterator* iter, std::int32_t delta, HostCharIteratorOrigin origin) {
+std::int32_t U_CALLCONV BridgeMove(HostCharIterator* iter, std::int32_t delta, HostCharIteratorOrigin origin) noexcept {
     auto* bridge = BridgeOf(iter);
-    return RequireCallback(bridge->move)(bridge->guest, delta, static_cast<std::int32_t>(origin));
+    if (HasPendingException(bridge)) return -1;
+    try {
+        return RequireCallback(bridge, BitMove, bridge->move)(bridge->guest, delta, static_cast<std::int32_t>(origin));
+    } catch (...) {
+        CaptureException(bridge);
+        return -1;
+    }
 }
 
-UBool U_CALLCONV BridgeHasNext(HostCharIterator* iter) {
+UBool U_CALLCONV BridgeHasNext(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
-    return RequireCallback(bridge->hasNext)(bridge->guest) != 0;
+    if (HasPendingException(bridge)) return 0;
+    try {
+        return RequireCallback(bridge, BitHasNext, bridge->hasNext)(bridge->guest) != 0;
+    } catch (...) {
+        CaptureException(bridge);
+        return 0;
+    }
 }
 
-UBool U_CALLCONV BridgeHasPrevious(HostCharIterator* iter) {
+UBool U_CALLCONV BridgeHasPrevious(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
-    return RequireCallback(bridge->hasPrevious)(bridge->guest) != 0;
+    if (HasPendingException(bridge)) return 0;
+    try {
+        return RequireCallback(bridge, BitHasPrevious, bridge->hasPrevious)(bridge->guest) != 0;
+    } catch (...) {
+        CaptureException(bridge);
+        return 0;
+    }
 }
 
-std::int32_t U_CALLCONV BridgeCurrent(HostCharIterator* iter) {
+std::int32_t U_CALLCONV BridgeCurrent(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
-    return RequireCallback(bridge->current)(bridge->guest);
+    if (HasPendingException(bridge)) return -1;
+    try {
+        return RequireCallback(bridge, BitCurrent, bridge->current)(bridge->guest);
+    } catch (...) {
+        CaptureException(bridge);
+        return -1;
+    }
 }
 
-std::int32_t U_CALLCONV BridgeNext(HostCharIterator* iter) {
+std::int32_t U_CALLCONV BridgeNext(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
-    return RequireCallback(bridge->next)(bridge->guest);
+    if (HasPendingException(bridge)) return -1;
+    try {
+        return RequireCallback(bridge, BitNext, bridge->next)(bridge->guest);
+    } catch (...) {
+        CaptureException(bridge);
+        return -1;
+    }
 }
 
-std::int32_t U_CALLCONV BridgePrevious(HostCharIterator* iter) {
+std::int32_t U_CALLCONV BridgePrevious(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
-    return RequireCallback(bridge->previous)(bridge->guest);
+    if (HasPendingException(bridge)) return -1;
+    try {
+        return RequireCallback(bridge, BitPrevious, bridge->previous)(bridge->guest);
+    } catch (...) {
+        CaptureException(bridge);
+        return -1;
+    }
 }
 
-std::int32_t U_CALLCONV BridgeReserved(HostCharIterator* iter, std::int32_t something) {
+std::int32_t U_CALLCONV BridgeReserved(HostCharIterator* iter, std::int32_t something) noexcept {
     auto* bridge = BridgeOf(iter);
-    return RequireCallback(bridge->reservedFn)(bridge->guest, something);
+    if (HasPendingException(bridge)) return -1;
+    try {
+        return RequireCallback(bridge, BitReserved, bridge->reservedFn)(bridge->guest, something);
+    } catch (...) {
+        CaptureException(bridge);
+        return -1;
+    }
 }
 
-std::uint32_t U_CALLCONV BridgeGetState(const HostCharIterator* iter) {
-    const auto* bridge = BridgeOf(iter);
-    return RequireCallback(bridge->getState)(bridge->guest);
-}
-
-void U_CALLCONV BridgeSetState(HostCharIterator* iter, std::uint32_t state, UErrorCode* status) {
+std::uint32_t U_CALLCONV BridgeGetState(const HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
-    std::int32_t localStatus = status ? static_cast<std::int32_t>(*status) : 0;
-    RequireCallback(bridge->setState)(bridge->guest, state, status ? &localStatus : nullptr);
-    if (status) *status = static_cast<UErrorCode>(localStatus);
+    if (HasPendingException(bridge)) return 0xffffffffu;
+    try {
+        return RequireCallback(bridge, BitGetState, bridge->getState)(bridge->guest);
+    } catch (...) {
+        CaptureException(bridge);
+        return 0xffffffffu;
+    }
+}
+
+void U_CALLCONV BridgeSetState(HostCharIterator* iter, std::uint32_t state, UErrorCode* status) noexcept {
+    auto* bridge = BridgeOf(iter);
+    if (HasPendingException(bridge)) return;
+    try {
+        std::int32_t localStatus = status ? static_cast<std::int32_t>(*status) : 0;
+        RequireCallback(bridge, BitSetState, bridge->setState)(bridge->guest, state, status ? &localStatus : nullptr);
+        if (status) *status = static_cast<UErrorCode>(localStatus);
+    } catch (...) {
+        CaptureException(bridge);
+    }
 }
 
 HostCharIterator MakeHostIterator(GuestIteratorBridge* bridge) {
@@ -108,6 +191,13 @@ void* Open(const char* locale, std::int32_t* status) {
     UCollator* coll = ucol_open(locale, &local);
     *status = static_cast<std::int32_t>(local);
     return coll;
+}
+
+void* Clone(const void* coll, std::int32_t* status) {
+    auto local = static_cast<UErrorCode>(*status);
+    UCollator* cloned = ucol_clone(static_cast<const UCollator*>(coll), &local);
+    *status = static_cast<std::int32_t>(local);
+    return cloned;
 }
 
 void Close(void* coll) {
@@ -153,15 +243,21 @@ std::int32_t StrcollUTF8(const void* coll, const char* source, std::int32_t sour
 
 std::int32_t StrcollIter(const void* coll, GuestIteratorBridge* source, GuestIteratorBridge* target,
                          std::int32_t* status) {
+    std::exception_ptr pending;
+    source->pendingException = &pending;
+    target->pendingException = &pending;
     auto hostSource = MakeHostIterator(source);
     auto local = static_cast<UErrorCode>(*status);
+    UCollationResult result = UCOL_EQUAL;
     if (source->guest == target->guest) {
-        const auto result = ucol_strcollIter(static_cast<const UCollator*>(coll), &hostSource, &hostSource, &local);
-        *status = static_cast<std::int32_t>(local);
-        return static_cast<std::int32_t>(result);
+        result = ucol_strcollIter(static_cast<const UCollator*>(coll), &hostSource, &hostSource, &local);
+    } else {
+        auto hostTarget = MakeHostIterator(target);
+        result = ucol_strcollIter(static_cast<const UCollator*>(coll), &hostSource, &hostTarget, &local);
     }
-    auto hostTarget = MakeHostIterator(target);
-    const auto result = ucol_strcollIter(static_cast<const UCollator*>(coll), &hostSource, &hostTarget, &local);
+    source->pendingException = nullptr;
+    target->pendingException = nullptr;
+    if (pending) std::rethrow_exception(pending);
     *status = static_cast<std::int32_t>(local);
     return static_cast<std::int32_t>(result);
 }
