@@ -489,6 +489,8 @@ void* APS5_VABI GuestStackOutputWorker(void* arg) {
     void** const peerSlot = result->peer->peerSlot.load(std::memory_order_acquire);
     Require(peerSlot != nullptr);
     Require(GuestThreadStackSlotState_nid_no_patch(peerSlot, sizeof(void*)) == 2);
+    void* peerCopy = nullptr;
+    Require(__asan_memcpy(&peerCopy, peerSlot, sizeof(peerCopy)) == &peerCopy);
     Require(ThrowsGuestFault([&] {
         (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, peerSlot, nullptr);
     }));

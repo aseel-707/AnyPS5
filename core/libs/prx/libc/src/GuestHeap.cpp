@@ -63,6 +63,17 @@ void notifyFreeObserver(const void* pointer) noexcept {
     }
 }
 
+std::atomic<void (*)(const void*, std::size_t, std::size_t)>& resizeObserver() {
+    static std::atomic<void (*)(const void*, std::size_t, std::size_t)> value{nullptr};
+    return value;
+}
+
+void notifyResizeObserver(const void* pointer, std::size_t requestedBytes, std::size_t usableBytes) noexcept {
+    if (const auto observer = resizeObserver().load(std::memory_order_acquire)) {
+        observer(pointer, requestedBytes, usableBytes);
+    }
+}
+
 void grow(std::atomic<std::size_t>& current, std::atomic<std::size_t>& peak, std::size_t bytes) {
     const auto now = current.fetch_add(bytes, std::memory_order_relaxed) + bytes;
     auto seen = peak.load(std::memory_order_relaxed);
@@ -147,7 +158,7 @@ public:
 
     void FreeDirect(void* raw, std::size_t blockBytes) noexcept {
         drainPendingDirect();
-        PendingDirect item{raw, blockBytes, false};
+        PendingDirect item{raw, blockBytes, true, false};
         if (tryReleaseDirect(item)) {
             discardSpareDirectNode();
         } else {
@@ -167,6 +178,15 @@ public:
 
     void Free(void* raw, std::size_t blockBytes) noexcept {
         drainPendingDirect();
+        if (BypassesLargeCache(blockBytes)) {
+            PendingDirect item{raw, blockBytes, false, false};
+            if (tryReleaseDirect(item)) {
+                discardSpareDirectNode();
+            } else {
+                enqueuePendingDirect(item);
+            }
+            return;
+        }
         if (blockBytes > MaximumSmallBytes) {
             _large.Put(raw, blockBytes);
             return;
@@ -191,6 +211,7 @@ private:
     struct PendingDirect {
         void* raw = nullptr;
         std::size_t bytes = 0;
+        bool unregistered = true;
         bool resetDone = false;
     };
 
@@ -205,6 +226,11 @@ private:
 
     static bool tryReleaseDirect(PendingDirect& item) noexcept {
         try {
+            if (!item.unregistered) {
+                GuestAllocations::Mutation mutation;
+                if (!mutation.TryRemove(item.raw)) return false;
+                item.unregistered = true;
+            }
             if (!item.resetDone) {
                 GuestArena::GuestArenaReset_nid_postfix(item.raw, item.bytes);
                 item.resetDone = true;
@@ -647,9 +673,12 @@ bool keepsBlockSize(const Block& block, const void* pointer, std::size_t alignme
 
 void* resizeDirectInPlace(GuestAllocations::Mutation& mutation, void* pointer, std::size_t bytes, bool gpu) {
     mutation.Resize(pointer, bytes, true, true, gpu);
-    auto& shard = BlockTable::Get().ShardFor(pointer);
-    std::lock_guard lock(shard.lock);
-    shard.entries.at(pointer).requestedBytes = bytes;
+    {
+        auto& shard = BlockTable::Get().ShardFor(pointer);
+        std::lock_guard lock(shard.lock);
+        shard.entries.at(pointer).requestedBytes = bytes;
+    }
+    notifyResizeObserver(pointer, bytes, bytes);
     return pointer;
 }
 
@@ -774,15 +803,20 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
     if (pointer == nullptr) return GuestHeapAllocate_nid_postfix(bytes);
     auto& shard = BlockTable::Get().ShardFor(pointer);
     Block block{};
+    bool resizedInPlace = false;
     {
         std::lock_guard lock(shard.lock);
         block = validatedBlockLocked(shard, pointer);
         if (!block.directRegistered) {
             if (bytes == 0 || keepsBlockSize(block, pointer, MinimumAlignment, bytes)) {
                 shard.entries.at(pointer).requestedBytes = bytes;
-                return pointer;
+                resizedInPlace = true;
             }
         }
+    }
+    if (resizedInPlace) {
+        notifyResizeObserver(pointer, bytes, bytes);
+        return pointer;
     }
     if (!block.directRegistered) {
         void* result = allocate(nullptr, MinimumAlignment, bytes, false);
@@ -827,10 +861,7 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
             }
             if (rollbackNeeded) {
                 if (rollbackBlock.directRegistered) {
-                    try {
-                        mutation.Remove(result);
-                    } catch (...) {
-                    }
+                    mutation.RollbackRemove(result);
                 }
                 shrink(usage().inUse, rollbackBlock.blockBytes);
             }
@@ -851,6 +882,8 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
     if (pointer == nullptr) return GuestHeapAlign_nid_postfix(alignment, bytes);
     auto& shard = BlockTable::Get().ShardFor(pointer);
     Block block{};
+    bool resizedInPlace = false;
+    std::size_t resizedBytes = 0;
     {
         std::lock_guard lock(shard.lock);
         block = validatedBlockLocked(shard, pointer);
@@ -859,13 +892,19 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
                 if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest heap alignment");
                 if (reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0) {
                     shard.entries.at(pointer).requestedBytes = 0;
-                    return pointer;
+                    resizedInPlace = true;
+                    resizedBytes = 0;
                 }
             } else if (alignment != 0 && (alignment & (alignment - 1)) == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && keepsBlockSize(block, pointer, alignment, bytes)) {
                 shard.entries.at(pointer).requestedBytes = bytes;
-                return pointer;
+                resizedInPlace = true;
+                resizedBytes = bytes;
             }
         }
+    }
+    if (resizedInPlace) {
+        notifyResizeObserver(pointer, resizedBytes, resizedBytes);
+        return pointer;
     }
     if (!block.directRegistered) {
         if (bytes == 0) return allocate(nullptr, alignment, 0, false);
@@ -916,10 +955,7 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
             }
             if (rollbackNeeded) {
                 if (rollbackBlock.directRegistered) {
-                    try {
-                        mutation.Remove(result);
-                    } catch (...) {
-                    }
+                    mutation.RollbackRemove(result);
                 }
                 shrink(usage().inUse, rollbackBlock.blockBytes);
             }
@@ -967,6 +1003,10 @@ int GuestHeapStatsFast_nid_postfix(void* stats) {
 
 void GuestHeapSetFreeObserver_nid_no_patch(void (*observer)(const void*)) noexcept {
     freeObserver().store(observer, std::memory_order_release);
+}
+
+void GuestHeapSetResizeObserver_nid_no_patch(void (*observer)(const void*, std::size_t, std::size_t)) noexcept {
+    resizeObserver().store(observer, std::memory_order_release);
 }
 
 }

@@ -4857,9 +4857,21 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     return synced || retiredImport;
 }
 
+void DropCachedAddressSpace() {
+    if (auto dropped = Spaces().current.exchange(nullptr); dropped != nullptr) {
+        Spaces().droppedByWaiter.store(true, std::memory_order_relaxed);
+        Spaces().waiterDrops.fetch_add(1, std::memory_order_relaxed);
+        dropped.reset();
+        auto& state = Leases();
+        std::lock_guard lock(state.mutex);
+        ++state.stats.cacheDrops;
+    }
+}
+
 void ensurePinWaiter() {
     static const bool registered = [] {
         GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&WaitForLeasesAndImports);
+        GuestAllocations::GuestAllocationsSetLeaseCacheDropper_nid_no_patch(&DropCachedAddressSpace);
         return true;
     }();
     static_cast<void>(registered);

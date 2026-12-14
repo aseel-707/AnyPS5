@@ -826,12 +826,30 @@ void TestThrowingUnmapObserverConsistency() {
     const auto directAddr = reinterpret_cast<std::uintptr_t>(direct);
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
 
+    errno = 0;
+    void* failedShrink = __asan_realloc(direct, 2048);
+    Require(failedShrink == nullptr);
+    Require(errno == ENOMEM || errno == EINVAL);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
+    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 4096);
+    Require(gObservedUnmaps.empty());
+
+    errno = 0;
+    void* failedMove = __asan_realloc(direct, 32768);
+    Require(failedMove == nullptr);
+    Require(errno == ENOMEM || errno == EINVAL);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
+    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 4096);
+    Require(gObservedUnmaps.empty());
+
+    gThrowInUnmapObserver.store(false, std::memory_order_release);
     void* shrunk = __asan_realloc(direct, 2048);
     Require(shrunk == direct);
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 2048);
     Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 2048);
     Require(__asan_malloc_usable_size(direct) == 2048);
-    Require(gObservedUnmaps.empty());
+    Require(gObservedUnmaps.size() == 1);
+    Require(gObservedUnmaps[0].first == directAddr && gObservedUnmaps[0].second == 4096);
 
     void* moved = __asan_realloc(direct, 32768);
     Require(moved != nullptr && moved != direct);
@@ -839,13 +857,11 @@ void TestThrowingUnmapObserverConsistency() {
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(moved) == 32768);
     Require(GuestHeap::GuestHeapUsableSize_nid_postfix(moved) == 32768);
     Require(__asan_malloc_usable_size(moved) == 32768);
-    Require(gObservedUnmaps.empty());
+    Require(gObservedUnmaps.size() == 2);
+    Require(gObservedUnmaps[1].first == directAddr && gObservedUnmaps[1].second == 2048);
 
-    gThrowInUnmapObserver.store(false, std::memory_order_release);
     __asan_free(moved);
     Require(gObservedUnmaps.size() == 3);
-    Require(gObservedUnmaps[0].first == directAddr + 2048 && gObservedUnmaps[0].second == 2048);
-    Require(gObservedUnmaps[1].first == directAddr && gObservedUnmaps[1].second == 2048);
     Require(gObservedUnmaps[2].first == movedAddr && gObservedUnmaps[2].second == 32768);
     Require(__sanitizer_get_current_allocated_bytes() == baseline);
 }
@@ -1026,6 +1042,7 @@ void TestCrossPageReadTrapCopyAndTruncatedWrite() {
         srcBytes[page - 1] = 0x22;
         srcBytes[page] = 0x33;
         srcBytes[page + 1] = 0x44;
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(raw, page * 2);
 
         static std::atomic<int> resolveCount{0};
         resolveCount.store(0, std::memory_order_relaxed);
@@ -1035,22 +1052,86 @@ void TestCrossPageReadTrapCopyAndTruncatedWrite() {
         });
 
         const auto rawAddr = reinterpret_cast<std::uintptr_t>(raw);
-        if (GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(rawAddr, page * 2)) {
-            GuestHeapBuffer dstBuf(4);
-            Require(__asan_memcpy(dstBuf.data(), srcBytes + page - 2, 4) == dstBuf.data());
-            Require(dstBuf[0] == 0x11 && dstBuf[1] == 0x22 && dstBuf[2] == 0x33 && dstBuf[3] == 0x44);
-            Require(resolveCount.load(std::memory_order_relaxed) > 0);
+        Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(rawAddr, page * 2));
+        GuestHeapBuffer dstBuf(4);
+        Require(__asan_memcpy(dstBuf.data(), srcBytes + page - 2, 4) == dstBuf.data());
+        Require(dstBuf[0] == 0x11 && dstBuf[1] == 0x22 && dstBuf[2] == 0x33 && dstBuf[3] == 0x44);
+        Require(resolveCount.load(std::memory_order_relaxed) > 0);
 
-            Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(rawAddr, page * 2));
-            GuestHeapBuffer dstBuf2(4);
-            Require(__asan_memmove(dstBuf2.data(), srcBytes + page - 2, 4) == dstBuf2.data());
-            Require(dstBuf2[0] == 0x11 && dstBuf2[1] == 0x22 && dstBuf2[2] == 0x33 && dstBuf2[3] == 0x44);
-        }
+        Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(rawAddr, page * 2));
+        GuestHeapBuffer dstBuf2(4);
+        Require(__asan_memmove(dstBuf2.data(), srcBytes + page - 2, 4) == dstBuf2.data());
+        Require(dstBuf2[0] == 0x11 && dstBuf2[1] == 0x22 && dstBuf2[2] == 0x33 && dstBuf2[3] == 0x44);
 
         GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(rawAddr, page * 2);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(raw, page * 2);
         GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(nullptr);
     }
+
+    {
+        GuestArenaRegion srcRegion(page * 2, page);
+        void* srcMapped = mmap(srcRegion.data(), page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        Require(srcMapped == srcRegion.data());
+        std::memset(srcMapped, 0x77, page);
+        Require(mprotect(static_cast<unsigned char*>(srcMapped) + page, page, PROT_NONE) == 0);
+        GuestHeapBuffer dstBuf(page + 64);
+        std::memset(dstBuf.data(), 0xA5, dstBuf.size());
+        RequireGuestFault([&] { __asan_memcpy(dstBuf.data(), srcMapped, page + 64); }, "__asan_memcpy");
+        for (std::size_t i = 0; i < 64; ++i) Require(dstBuf[i] == 0xA5);
+        RequireGuestFault([&] { __asan_memmove(dstBuf.data(), srcMapped, page + 64); }, "__asan_memmove");
+        for (std::size_t i = 0; i < 64; ++i) Require(dstBuf[i] == 0xA5);
+        Require(mprotect(static_cast<unsigned char*>(srcMapped) + page, page, PROT_READ | PROT_WRITE) == 0);
+    }
 #endif
+}
+
+void TestPlainLibcInPlaceResizeSyncsAsanState() {
+    const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
+    void* ptr = __asan_malloc(140);
+    Require(ptr != nullptr);
+    Require(__sanitizer_get_allocated_size(ptr) == 140);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline + 140);
+
+    void* shrunk = realloc_nid_postfix(ptr, 116);
+    Require(shrunk == ptr);
+    Require(__sanitizer_get_allocated_size(ptr) == 116);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline + 116);
+    Require(__asan_address_is_poisoned(static_cast<unsigned char*>(ptr) + 100) == 0);
+    Require(__asan_address_is_poisoned(static_cast<unsigned char*>(ptr) + 124) != 0);
+
+    void* grown = realloc_nid_postfix(ptr, 136);
+    Require(grown == ptr);
+    Require(__sanitizer_get_allocated_size(ptr) == 136);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline + 136);
+    Require(__asan_address_is_poisoned(static_cast<unsigned char*>(ptr) + 124) == 0);
+    Require(__asan_address_is_poisoned(static_cast<unsigned char*>(ptr) + 138) != 0);
+
+    void* realigned = reallocalign_nid_postfix(ptr, 124, 16);
+    Require(realigned == ptr);
+    Require(__sanitizer_get_allocated_size(ptr) == 124);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline + 124);
+    Require(__asan_address_is_poisoned(static_cast<unsigned char*>(ptr) + 130) != 0);
+
+    free_nid_postfix(ptr);
+    Require(__sanitizer_get_ownership(ptr) == 0);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
+    Require(__asan_address_is_poisoned(static_cast<unsigned char*>(ptr) + 130) == 0);
+}
+
+void TestOuterPoisonPreservedOnRetirement() {
+    void* a = __asan_malloc(64);
+    void* b = __asan_malloc(64);
+    Require(a != nullptr && b != nullptr);
+    const auto aAddr = reinterpret_cast<std::uintptr_t>(a);
+    const auto bAddr = reinterpret_cast<std::uintptr_t>(b);
+    const auto lo = std::min(aAddr, bAddr) - 32;
+    const auto hi = std::max(aAddr, bAddr) + 128;
+    __asan_poison_memory_region(reinterpret_cast<void*>(lo), hi - lo);
+    free_nid_postfix(a);
+    free_nid_postfix(b);
+    Require(__asan_address_is_poisoned(reinterpret_cast<void*>(lo)) != 0);
+    Require(__asan_address_is_poisoned(reinterpret_cast<void*>(hi - 1)) != 0);
+    __asan_unpoison_memory_region(reinterpret_cast<void*>(lo), hi - lo);
 }
 
 void TestHostMemoryRejection() {
@@ -1123,6 +1204,8 @@ int main() {
     TestDirectArenaResetFailureRetry();
     TestPlainLibcFreeRetiresAsanStateAndPoison();
     TestCrossPageReadTrapCopyAndTruncatedWrite();
+    TestPlainLibcInPlaceResizeSyncsAsanState();
+    TestOuterPoisonPreservedOnRetirement();
     TestHostMemoryRejection();
     return 0;
 }

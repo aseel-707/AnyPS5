@@ -1450,18 +1450,11 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
     } else {
         RetireUnmappedDepth_nid_no_patch(address, bytes);
     }
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> retired;
-    bool clearAllSingleClears = false;
     {
         std::unique_lock lock(guardedMutex());
         bool metadataChanged = false;
         const auto recordRetired = [&](std::uint64_t start, std::uint64_t finish) {
-            if (clearAllSingleClears) return;
-            try {
-                retired.emplace_back(start, finish);
-            } catch (const std::bad_alloc&) {
-                clearAllSingleClears = true;
-            }
+            if (finish > start) forgetSingleClears(static_cast<std::uintptr_t>(start), static_cast<std::size_t>(finish - start));
         };
         const auto invalidated = std::erase_if(guarded(), [&](const auto& range) {
             const bool overlaps = address < range.address + range.bytes && range.address < address + bytes;
@@ -1489,16 +1482,6 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
         }
         anyGuarded().store(!guarded().empty(), std::memory_order_release);
     }
-    if (clearAllSingleClears) {
-        std::lock_guard lock(singleClearsMutex());
-        singleClears().clear();
-        anySingleClears().store(false, std::memory_order_release);
-        return owners;
-    }
-    if (retired.empty()) return owners;
-    std::lock_guard lock(singleClearsMutex());
-    std::erase_if(singleClears(), [&](const RecordedSingleClear& clear) { return std::ranges::any_of(retired, [&](const auto& span) { return clear.surface >= span.first && clear.surface < span.second; }); });
-    anySingleClears().store(!singleClears().empty(), std::memory_order_release);
     return owners;
 }
 
