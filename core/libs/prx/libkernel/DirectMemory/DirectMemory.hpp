@@ -59,9 +59,14 @@ size_t DirectMemoryFreeRun(uint64_t offset, uint64_t limit);
 void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int prot);
 bool FixedReserveValid(const void* addr, size_t len, size_t alignment);
 void RequireProtectTarget(const void* addr, size_t len, int prot);
-int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment);
-int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment = PS5_PAGE_SIZE, bool exclusive = false, bool allowStackReplacement = false);
-int DoMapFlexibleAnon(void** addr, size_t len, int prot, int flags);
+struct MapReceipt {
+    std::uint64_t mappingSerial = 0;
+    bool wasFixed = false;
+};
+
+int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, MapReceipt* receipt = nullptr);
+int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment = PS5_PAGE_SIZE, bool exclusive = false, bool allowStackReplacement = false, MapReceipt* receipt = nullptr);
+int DoMapFlexibleAnon(void** addr, size_t len, int prot, int flags, MapReceipt* receipt = nullptr);
 int DoMapZero(void** addr, size_t len, int prot, int flags);
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment);
 class ScopedOverlapUnmapObserver {
@@ -92,7 +97,8 @@ int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object);
 int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart = true);
 int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart = true);
 int DoMunmap(void* addr, size_t len);
-int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool* refinedReservation = nullptr);
+bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial);
+int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool* refinedReservation = nullptr, MapReceipt* receipt = nullptr);
 bool GuestProtection(uintptr_t addr, int* prot);
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end);
 bool GuestRangeMapped(std::uintptr_t start, std::uintptr_t end);
@@ -101,8 +107,7 @@ void DuplicateJitSharedMemory(int from, int to);
 bool IsJitSharedMemory(int descriptor);
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpu_entries, std::uint64_t* gpu_entries);
 #ifdef _WIN32
-using PrivateFileReadFn = int64_t (*)(void* context, void* dst, size_t bytes, int64_t offset);
-int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t alignment, int64_t offset, size_t copiedBytes, size_t filePages, PrivateFileReadFn readChunk, void* readContext, int* readErrnoOut);
+int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t alignment, void* section, size_t filePages);
 void MarkFileMappingPastEnd(void* addr, size_t len);
 bool FileMappingPastEnd(std::uintptr_t address);
 #endif

@@ -6,6 +6,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 
 #include <array>
@@ -311,6 +312,7 @@ void CheckMemoryExports() {
             threwPostUnmapDirect = true;
         }
         DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
+        Require(!failNextOverlap.load(std::memory_order_acquire), "injected direct placement failure hook did not fire");
         Require(threwPostUnmapDirect, "injected direct placement failure did not throw system_error");
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
         Require(static_cast<unsigned char*>(preserved)[0] == 0x5a,
@@ -366,6 +368,7 @@ void CheckMemoryExports() {
             threwPostUnmapSysFlex = true;
         }
         DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
+        Require(!failNextOverlap.load(std::memory_order_acquire), "injected system-flexible placement failure hook did not fire");
         Require(threwPostUnmapSysFlex, "injected system-flexible placement failure did not throw system_error");
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
         Require(static_cast<unsigned char*>(preservedSys)[0] == 0x6b,
@@ -425,7 +428,59 @@ void CheckMemoryExports() {
         Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
                 "split accounting test did not restore resident fmem count");
         Require(sceKernelReleaseDirectMemory(failPhys, dmemSize * 2) == 0, "release failPhys failed");
+        {
+            void* serialMapped = nullptr;
+            MapReceipt receipt{};
+            Require(DoMapAnon(&serialMapped, PageSize, GuestProtReadWrite, 0, PageSize, false, false, &receipt) == 0 && serialMapped != nullptr,
+                    "DoMapAnon for serial rollback test failed");
+            Require(!receipt.wasFixed && receipt.mappingSerial != 0, "DoMapAnon did not record non-fixed mapping serial");
+            std::memset(serialMapped, 0x22, PageSize);
+            void* replaced = serialMapped;
+            Require(sceKernelMapNamedSystemFlexibleMemory2(&replaced, PageSize, GuestProtReadWrite, GuestMapFixed, "serial_replace") == 0 &&
+                        replaced == serialMapped,
+                    "fixed replacement over serial-tracked mapping failed");
+            std::memset(replaced, 0x99, PageSize);
+            Require(!DoMunmapIfSerial(serialMapped, PageSize, receipt.mappingSerial),
+                    "DoMunmapIfSerial unmapped a concurrent replacement with a newer serial");
+            Require(static_cast<unsigned char*>(replaced)[0] == 0x99,
+                    "DoMunmapIfSerial clobbered concurrent replacement contents");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(replaced), PageSize) == 0,
+                    "unmap after serial rollback test failed");
+        }
 #ifdef _WIN32
+        {
+            void* winGapTarget = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&winGapTarget, PageSize * 3, GuestProtReadWrite, 0) == 0 && winGapTarget != nullptr,
+                    "initial 3-page map for Windows 2-gap-page rollback test failed");
+            auto* winGapBytes = static_cast<unsigned char*>(winGapTarget);
+            std::memset(winGapBytes, 0x3a, PageSize);
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(winGapBytes + PageSize), PageSize * 2) == 0,
+                    "unmap trailing 2 gap pages for Windows rollback test failed");
+            static std::atomic<int> commitAttempts{0};
+            commitAttempts.store(0, std::memory_order_release);
+            const auto failOnSecondPage = []() -> bool {
+                return commitAttempts.fetch_add(1, std::memory_order_acq_rel) == 1;
+            };
+            DirectMemoryFailAfterOverlapUnmapForTest(failOnSecondPage);
+            bool threwSecondGap = false;
+            try {
+                void* fixedGap = winGapTarget;
+                sceKernelMapNamedSystemFlexibleMemory2(&fixedGap, PageSize * 3, GuestProtReadWrite, GuestMapFixed, "win_gap_fail");
+            } catch (const std::system_error&) {
+                threwSecondGap = true;
+            }
+            DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
+            Require(threwSecondGap, "Windows 2nd-gap-page commit failure did not throw system_error");
+            Require(commitAttempts.load(std::memory_order_acquire) == 2,
+                    "Windows 2nd-gap-page commit hook did not fire on the 2nd gap page");
+            Require(winGapBytes[0] == 0x3a, "Windows 2nd-gap-page failure clobbered original page");
+            void* retryGap = winGapTarget;
+            Require(sceKernelMapNamedSystemFlexibleMemory2(&retryGap, PageSize * 3, GuestProtReadWrite, GuestMapFixed, "win_gap_retry") == 0 &&
+                        retryGap == winGapTarget,
+                    "Windows 2-gap-page retry after rollback failed");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(retryGap), PageSize * 3) == 0,
+                    "unmap after Windows 2-gap-page rollback test failed");
+        }
         {
             {
                 std::ofstream out("app0/slice1_priv_mmap.bin", std::ios::binary | std::ios::trunc);
@@ -435,24 +490,28 @@ void CheckMemoryExports() {
             const int fd = sceKernelOpen("/app0/slice1_priv_mmap.bin", 0, 0);
             Require(fd >= 0, "sceKernelOpen for Windows private-file replacement test failed");
             void* privTarget = nullptr;
-            Require(sceKernelMapFlexibleMemoryInternal(&privTarget, PageSize, GuestProtReadWrite, 0) == 0 && privTarget != nullptr,
+            Require(sceKernelMapFlexibleMemoryInternal(&privTarget, PageSize * 3, GuestProtReadWrite, 0) == 0 && privTarget != nullptr,
                     "initial flexible map for Windows private-file test failed");
-            std::memset(privTarget, 0x4d, PageSize);
-            static std::atomic<int> commitAttempts{0};
-            commitAttempts.store(0, std::memory_order_release);
-            const auto failOnSecondPage = []() -> bool {
-                return commitAttempts.fetch_add(1, std::memory_order_acq_rel) == 1;
+            auto* privBytes = static_cast<unsigned char*>(privTarget);
+            std::memset(privBytes, 0x4d, PageSize);
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(privBytes + PageSize), PageSize * 2) == 0,
+                    "unmap trailing 2 gap pages for Windows private-file test failed");
+            static std::atomic<bool> privHookFired{false};
+            privHookFired.store(false, std::memory_order_release);
+            const auto failPrivOnce = []() -> bool {
+                return !privHookFired.exchange(true, std::memory_order_acq_rel);
             };
-            DirectMemoryFailAfterOverlapUnmapForTest(failOnSecondPage);
+            DirectMemoryFailAfterOverlapUnmapForTest(failPrivOnce);
             constexpr int GuestMapPrivateFixed = 0x12;
             void* failedMap = mmap2_nid_postfix(privTarget, PageSize * 3, GuestProtReadWrite, GuestMapPrivateFixed, fd, 0);
             DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
-            Require(failedMap == reinterpret_cast<void*>(-1), "Windows private-file mmap2 did not fail on injected 2nd-page commit error");
-            Require(static_cast<unsigned char*>(privTarget)[0] == 0x4d, "Windows private-file mmap2 partial commit failure clobbered original contents");
+            Require(privHookFired.load(std::memory_order_acquire), "Windows private-file failure hook did not fire");
+            Require(failedMap == reinterpret_cast<void*>(-1), "Windows private-file mmap2 did not fail on injected error");
+            Require(privBytes[0] == 0x4d, "Windows private-file mmap2 failure clobbered original contents");
             VirtualQueryInfo privInfo{};
             Require(sceKernelVirtualQueryAll(privTarget, 0, &privInfo, sizeof(privInfo)) == 0 &&
                         privInfo.start == reinterpret_cast<std::uintptr_t>(privTarget),
-                    "Windows private-file mmap2 partial commit failure broke original VirtualQueryAll");
+                    "Windows private-file mmap2 failure broke original VirtualQueryAll");
             void* retryPriv = mmap2_nid_postfix(privTarget, PageSize * 3, GuestProtReadWrite, GuestMapPrivateFixed, fd, 0);
             Require(retryPriv == privTarget, "Windows private-file mmap2 retry after rolled-back failure failed");
             Require(static_cast<unsigned char*>(retryPriv)[0] == 0x7c && static_cast<unsigned char*>(retryPriv)[PageSize * 2] == 0x7c,

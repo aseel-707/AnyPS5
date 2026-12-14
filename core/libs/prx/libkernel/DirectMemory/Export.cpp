@@ -176,13 +176,7 @@ static int WriteMapSlot(void** addr, void* mapped) {
  return copied ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
-static int CommitMapSlot(void** addr, void* mapped, size_t len, int flags) {
- const int error = WriteMapSlot(addr, mapped);
- if (error != 0 && (flags & 0x10) == 0 && mapped != nullptr && len != 0) {
-  sceKernelMunmap(reinterpret_cast<uint64_t>(mapped), len);
- }
- return error;
-}
+static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt& receipt);
 
 void ApplyRangeName(uintptr_t address, VirtualQueryInfo* info) {
  std::lock_guard lock(g_rangeNameLock);
@@ -283,7 +277,7 @@ void _insertFlexibleLocked(uintptr_t start, size_t len) noexcept {
     g_flexibleRanges.insert(std::move(node));
 }
 
-int _mapFlexible(void** addr, size_t len, int prot, int flags) {
+int _mapFlexible(void** addr, size_t len, int prot, int flags, MapReceipt* receipt = nullptr) {
     const size_t configured = _configuredFlexibleSize();
     const size_t images = GuestImageSegmentBytes_nid_no_patch();
     std::lock_guard lock(g_flexibleLock);
@@ -308,7 +302,7 @@ int _mapFlexible(void** addr, size_t len, int prot, int flags) {
         return SCE_KERNEL_ERROR_ENOMEM;
     }
     _reserveFlexibleSplitNodesLocked(2);
-    const int result = DoMapFlexibleAnon(addr, len, prot, flags);
+    const int result = DoMapFlexibleAnon(addr, len, prot, flags, receipt);
     if (result == 0) {
         const auto start = reinterpret_cast<uintptr_t>(*addr);
         _releaseFlexibleLocked(start, len);
@@ -317,22 +311,44 @@ int _mapFlexible(void** addr, size_t len, int prot, int flags) {
     return result;
 }
 
-int _mapDirect(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
+int _mapDirect(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment, MapReceipt* receipt = nullptr) {
     std::lock_guard lock(g_flexibleLock);
     ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
     _reserveFlexibleSplitNodesLocked(1);
-    const int result = DoMapDirect(addr, len, prot, flags, direct_memory_start, alignment);
+    const int result = DoMapDirect(addr, len, prot, flags, direct_memory_start, alignment, receipt);
     if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
     return result;
 }
 
-int _mapSystemFlexible(void** addr, size_t len, int prot, int flags) {
+int _mapSystemFlexible(void** addr, size_t len, int prot, int flags, MapReceipt* receipt = nullptr) {
     std::lock_guard lock(g_flexibleLock);
     ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
     _reserveFlexibleSplitNodesLocked(1);
-    const int result = DoMapAnon(addr, len, prot, flags);
+    const int result = DoMapAnon(addr, len, prot, flags, PS5_PAGE_SIZE, false, false, receipt);
     if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
     return result;
+}
+
+void ForgetLockedRange(uintptr_t start, uintptr_t end);
+
+static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt& receipt) {
+    const int error = WriteMapSlot(addr, mapped);
+    if (error != 0 && !receipt.wasFixed && receipt.mappingSerial != 0 && mapped != nullptr && len != 0) {
+        const auto start = reinterpret_cast<uintptr_t>(mapped);
+        bool unmapped = false;
+        {
+            std::lock_guard lock(g_flexibleLock);
+            _reserveFlexibleSplitNodesLocked(1);
+            unmapped = DoMunmapIfSerial(mapped, len, receipt.mappingSerial);
+            if (unmapped) _releaseFlexibleLocked(start, len);
+        }
+        if (unmapped) {
+            ForgetLockedRange(start, start + len);
+            std::lock_guard lock(g_rangeNameLock);
+            EraseRangeNames(start, start + len);
+        }
+    }
+    return error;
 }
 
 void _releaseFlexible(uintptr_t start, size_t len) {
@@ -507,9 +523,10 @@ int APS5_VABI sceKernelMapDirectMemory(void** addr, size_t len, int prot, int fl
  (void)alignment;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ MapReceipt receipt{};
+ const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment, &receipt);
  if (result != 0) return result;
- return CommitMapSlot(addr, hint, len, flags);
+ return CommitMapSlot(addr, hint, len, receipt);
 }
 
 int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
@@ -518,9 +535,10 @@ int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int p
  (void)type;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ MapReceipt receipt{};
+ const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment, &receipt);
  if (result != 0) return result;
- return CommitMapSlot(addr, hint, len, flags);
+ return CommitMapSlot(addr, hint, len, receipt);
 }
 
 int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags) {
@@ -528,17 +546,19 @@ int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int pro
  constexpr int IgnoredHeapFlag = 0x8000;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr_in_out, hint)) return error;
- const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags & ~IgnoredHeapFlag);
- return result != 0 ? result : CommitMapSlot(addr_in_out, hint, len, flags);
+ MapReceipt receipt{};
+ const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags & ~IgnoredHeapFlag, &receipt);
+ return result != 0 ? result : CommitMapSlot(addr_in_out, hint, len, receipt);
 }
 
 int APS5_VABI sceKernelMapNamedDirectMemory(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment, const char* name) {
  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ MapReceipt receipt{};
+ const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment, &receipt);
  if (result != 0) return result;
- if (const int error = CommitMapSlot(addr, hint, len, flags)) return error;
+ if (const int error = CommitMapSlot(addr, hint, len, receipt)) return error;
  if (!name) return SCE_KERNEL_ERROR_EFAULT;
  constexpr std::size_t NameLimit = 32;
  if (std::string copy; CopyRangeName(name, NameLimit, copy) == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
@@ -550,9 +570,10 @@ int32_t APS5_VABI sceKernelMapNamedFlexibleMemory(void** addr_in_out, size_t len
  if (UndefinedProtection(prot) || flags == 0x8000) return SCE_KERNEL_ERROR_EINVAL;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr_in_out, hint)) return error;
- const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags);
+ MapReceipt receipt{};
+ const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags, &receipt);
  if (result != 0) return result;
- if (const int error = CommitMapSlot(addr_in_out, hint, len, flags)) return error;
+ if (const int error = CommitMapSlot(addr_in_out, hint, len, receipt)) return error;
  NameMappedRange(hint, len, name);
  return 0;
 }
@@ -632,15 +653,16 @@ int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, s
  if (const int error = ReadMapSlot(addr, hint)) return error;
  bool refinedReservation = false;
  int result = 0;
+ MapReceipt receipt{};
  {
   std::lock_guard lock(g_flexibleLock);
   ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
   _reserveFlexibleSplitNodesLocked(1);
-  result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
+  result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation, &receipt);
   if (result == 0 && !refinedReservation) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(hint), len);
  }
  if (result != 0 || refinedReservation) return result;
- return CommitMapSlot(addr, hint, len, flags);
+ return CommitMapSlot(addr, hint, len, receipt);
 }
 
 static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info) {
@@ -987,9 +1009,10 @@ int32_t APS5_VABI sceKernelMapNamedSystemFlexibleMemory(void** addr_in_out, size
     if (name != nullptr && error != 0 && error != 63) throw std::runtime_error("sceKernelMapNamedSystemFlexibleMemory: unreadable name");
     void* hint = nullptr;
     if (const int slotError = ReadMapSlot(addr_in_out, hint)) return slotError;
-    const int result = _mapSystemFlexible(addr_in_out ? &hint : nullptr, len, prot, flags);
+    MapReceipt receipt{};
+    const int result = _mapSystemFlexible(addr_in_out ? &hint : nullptr, len, prot, flags, &receipt);
     if (result != 0) return result;
-    if (const int writeError = CommitMapSlot(addr_in_out, hint, len, flags)) return writeError;
+    if (const int writeError = CommitMapSlot(addr_in_out, hint, len, receipt)) return writeError;
     if (name == nullptr) return SCE_KERNEL_ERROR_EFAULT;
     if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
     NameVirtualRange(hint, len, std::move(copy));

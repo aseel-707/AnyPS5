@@ -134,6 +134,7 @@ int DescriptorAccess(HANDLE handle, int descriptor) noexcept {
 template <typename Failed>
 void* MapPrivateFileCopy(void* address, std::size_t rounded, int protection, int placement, std::size_t alignment, HANDLE handle,
                          int descriptor, std::int64_t offset, int accessMode, Failed failed) noexcept {
+    constexpr std::size_t StreamChunkBytes = 64 * 1024;
     if (accessMode == 1) return failed(GuestNotSupported);
     LARGE_INTEGER fileBytes{};
     if (!GetFileSizeEx(handle, &fileBytes)) return failed(GuestBadDescriptor);
@@ -141,18 +142,51 @@ void* MapPrivateFileCopy(void* address, std::size_t rounded, int protection, int
     const auto start = static_cast<std::uint64_t>(offset);
     const auto filePages = start < size ? static_cast<std::size_t>(std::min<std::uint64_t>(rounded, (size - start + PS5_PAGE_SIZE - 1) & ~static_cast<std::uint64_t>(PS5_PAGE_SIZE - 1))) : std::size_t{0};
     const auto copied = start < size ? static_cast<std::size_t>(std::min<std::uint64_t>(rounded, size - start)) : std::size_t{0};
-    const auto readChunk = [](void* context, void* dst, std::size_t bytes, std::int64_t fileOffset) -> std::int64_t {
-        return sceKernelPread(*static_cast<int*>(context), dst, bytes, fileOffset);
-    };
+    struct ScopedSection {
+        HANDLE handle = nullptr;
+        bool registeredInArena = false;
+        ~ScopedSection() {
+            if (handle == nullptr) return;
+            if (registeredInArena) {
+                try { GuestArena::GuestArenaForgetSection_nid_postfix(handle); } catch (...) {}
+            }
+            CloseHandle(handle);
+        }
+    } section;
+    if (filePages != 0) {
+        section.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE,
+                                            static_cast<DWORD>(static_cast<std::uint64_t>(filePages) >> 32),
+                                            static_cast<DWORD>(static_cast<std::uint64_t>(filePages) & 0xffffffffu), nullptr);
+        if (section.handle == nullptr) return failed(GuestNoMemory);
+        for (std::size_t done = 0; done < copied;) {
+            const std::size_t viewBytes = std::min<std::size_t>(StreamChunkBytes, filePages - done);
+            const std::size_t want = std::min<std::size_t>(StreamChunkBytes, copied - done);
+            void* view = MapViewOfFile(section.handle, FILE_MAP_WRITE,
+                                       static_cast<DWORD>(static_cast<std::uint64_t>(done) >> 32),
+                                       static_cast<DWORD>(static_cast<std::uint64_t>(done) & 0xffffffffu), viewBytes);
+            if (view == nullptr) return failed(GuestNoMemory);
+            std::size_t filled = 0;
+            int readError = 0;
+            while (filled < want) {
+                const auto got = sceKernelPread(descriptor, static_cast<unsigned char*>(view) + filled, want - filled,
+                                                offset + static_cast<std::int64_t>(done + filled));
+                if (got <= 0) {
+                    readError = got < 0 ? static_cast<int>(got & 0xffff) : GuestIoError;
+                    break;
+                }
+                filled += static_cast<std::size_t>(got);
+            }
+            UnmapViewOfFile(view);
+            if (readError != 0) return failed(readError);
+            done += want;
+        }
+    }
     void* mapped = address;
-    int readErrno = 0;
     try {
         const auto flexibleLock = FlexibleAccountingLock();
-        const int result = DoMapPrivateFileCopy(&mapped, rounded, protection, placement, alignment, offset, copied, filePages, readChunk, &descriptor, &readErrno);
-        if (result != 0) {
-            if (readErrno != 0) return failed(readErrno);
-            return failed(result == SCE_KERNEL_ERROR_EFAULT ? GuestFault : GuestNoMemory);
-        }
+        section.registeredInArena = section.handle != nullptr;
+        const int result = DoMapPrivateFileCopy(&mapped, rounded, protection, placement, alignment, section.handle, filePages);
+        if (result != 0) return failed(result == SCE_KERNEL_ERROR_EFAULT ? GuestFault : GuestNoMemory);
         if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRangeLocked(flexibleLock, reinterpret_cast<std::uintptr_t>(mapped), rounded);
     } catch (const std::invalid_argument&) {
         return failed(GuestInvalid);
