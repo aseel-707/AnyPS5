@@ -2,8 +2,10 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -19,6 +22,32 @@
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+
+#ifndef _WIN32
+static std::atomic<int> gFailNewCountdown{0};
+
+void* operator new(std::size_t bytes) {
+    int remaining = gFailNewCountdown.load(std::memory_order_relaxed);
+    while (remaining > 0) {
+        if (gFailNewCountdown.compare_exchange_weak(remaining, remaining - 1, std::memory_order_acq_rel)) {
+            if (remaining == 1) {
+                throw std::bad_alloc();
+            }
+            break;
+        }
+    }
+    if (void* ptr = std::malloc(bytes != 0 ? bytes : 1)) return ptr;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* ptr) noexcept {
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
 #endif
 
 namespace {
@@ -437,9 +466,198 @@ void TestErrnoPreservationAndUnimplemented() {
     RequireNotImplemented([] { (void)__sanitizer_get_unmapped_bytes(); }, "__sanitizer_get_unmapped_bytes");
 }
 
+void TestRepeatedInPlaceResizeTailPoison() {
+    const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
+    void* p = __asan_malloc(200);
+    Require(p != nullptr);
+    Require(__asan_memset(p, 0x11, 200) == p);
+
+    void* shrunk = __asan_realloc(p, 184);
+    Require(shrunk == p);
+    Require(__sanitizer_get_allocated_size(shrunk) == 184);
+    auto* bytes = static_cast<unsigned char*>(shrunk);
+    Require(__asan_address_is_poisoned(bytes + 183) == 0);
+    Require(__asan_address_is_poisoned(bytes + 184) == 1);
+    Require(__asan_address_is_poisoned(bytes + 199) == 1);
+    RequireGuestFault([&] { __asan_memset(shrunk, 0x22, 190); }, "__asan_memset");
+
+    void* sameSize = __asan_realloc(shrunk, 184);
+    Require(sameSize == shrunk);
+    Require(__sanitizer_get_allocated_size(sameSize) == 184);
+    auto* sameBytes = static_cast<unsigned char*>(sameSize);
+    Require(__asan_address_is_poisoned(sameBytes + 183) == 0);
+    Require(__asan_address_is_poisoned(sameBytes + 184) == 1);
+    Require(__asan_address_is_poisoned(sameBytes + 199) == 1);
+    RequireGuestFault([&] { __asan_memset(sameSize, 0x33, 190); }, "__asan_memset");
+    Require(__asan_memset(sameSize, 0x33, 184) == sameSize);
+
+    void* partialGrow = __asan_realloc(sameSize, 192);
+    Require(partialGrow == sameSize);
+    Require(__sanitizer_get_allocated_size(partialGrow) == 192);
+    auto* growBytes = static_cast<unsigned char*>(partialGrow);
+    Require(__asan_region_is_poisoned(partialGrow, 192) == nullptr);
+    Require(__asan_memset(partialGrow, 0x44, 192) == partialGrow);
+    Require(__asan_address_is_poisoned(growBytes + 192) == 1);
+    Require(__asan_address_is_poisoned(growBytes + 199) == 1);
+    RequireGuestFault([&] { __asan_memset(partialGrow, 0x55, 196); }, "__asan_memset");
+
+    __asan_free(partialGrow);
+    Require(__asan_region_is_poisoned(partialGrow, 200) == nullptr);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
+}
+
+void TestPinnedLeaseRefusal() {
+    const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
+    constexpr std::size_t largeSize = 512 * 1024;
+    void* p = __asan_malloc(largeSize);
+    Require(p != nullptr);
+    auto* bytes = static_cast<unsigned char*>(p);
+    __asan_poison_memory_region(bytes + 64, 32);
+    Require(__asan_address_is_poisoned(bytes + 64) == 1);
+    Require(__asan_address_is_poisoned(bytes + 95) == 1);
+
+    auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    bool threwPinned = false;
+    try {
+        __asan_free(p);
+    } catch (const std::runtime_error&) {
+        threwPinned = true;
+    }
+    Require(threwPinned);
+    Require(__sanitizer_get_ownership(p) == 1);
+    Require(__sanitizer_get_allocated_size(p) == largeSize);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline + largeSize);
+    Require(__asan_address_is_poisoned(bytes + 64) == 1);
+    Require(__asan_address_is_poisoned(bytes + 95) == 1);
+
+    lease.clear();
+    __asan_free(p);
+    Require(__sanitizer_get_ownership(p) == 0);
+    Require(__sanitizer_get_allocated_size(p) == 0);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
+    Require(__asan_region_is_poisoned(bytes, largeSize) == nullptr);
+}
+
+void TestMetadataAllocationFailureSafety() {
+#ifndef _WIN32
+    const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
+
+    std::array<unsigned char, 128> buf{};
+    auto* base = buf.data();
+    __asan_poison_memory_region(base, buf.size());
+    Require(__asan_address_is_poisoned(base) == 1);
+    Require(__asan_address_is_poisoned(base + 127) == 1);
+
+    gFailNewCountdown.store(1, std::memory_order_release);
+    bool splitThrew = false;
+    try {
+        __asan_unpoison_memory_region(base + 32, 32);
+    } catch (const std::bad_alloc&) {
+        splitThrew = true;
+    }
+    gFailNewCountdown.store(0, std::memory_order_release);
+    Require(splitThrew);
+    for (std::size_t i = 0; i < buf.size(); ++i) {
+        Require(__asan_address_is_poisoned(base + i) == 1);
+    }
+    __asan_unpoison_memory_region(base, buf.size());
+    Require(__asan_region_is_poisoned(base, buf.size()) == nullptr);
+
+    auto requireBadAlloc = [&](auto&& fn) {
+        gFailNewCountdown.store(1, std::memory_order_release);
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        gFailNewCountdown.store(0, std::memory_order_release);
+        Require(threw);
+        Require(__sanitizer_get_current_allocated_bytes() == baseline);
+    };
+
+    requireBadAlloc([] { (void)__asan_malloc(64); });
+    requireBadAlloc([] { (void)__asan_calloc(8, 8); });
+    requireBadAlloc([] { (void)__asan_memalign(64, 64); });
+    requireBadAlloc([] { (void)__asan_aligned_alloc(64, 64); });
+    requireBadAlloc([] { (void)__asan_reallocalign(nullptr, 64, 64); });
+
+    void* orig = __asan_malloc(32);
+    Require(orig != nullptr);
+    Require(__asan_memset(orig, 0xAB, 32) == orig);
+    gFailNewCountdown.store(1, std::memory_order_release);
+    bool reallocThrew = false;
+    try {
+        (void)__asan_realloc(orig, 4096);
+    } catch (const std::bad_alloc&) {
+        reallocThrew = true;
+    }
+    gFailNewCountdown.store(0, std::memory_order_release);
+    Require(reallocThrew);
+    Require(__sanitizer_get_ownership(orig) == 1);
+    Require(__sanitizer_get_allocated_size(orig) == 32);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline + 32);
+    auto* origBytes = static_cast<unsigned char*>(orig);
+    for (std::size_t i = 0; i < 32; ++i) Require(origBytes[i] == 0xAB);
+    __asan_free(orig);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
+#endif
+}
+
+void TestPartialWriteAndStraddlingPosixMemalign() {
+#ifndef _WIN32
+    const long pageSizeLong = sysconf(_SC_PAGESIZE);
+    Require(pageSizeLong > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(pageSizeLong);
+
+    void* twoPages = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(twoPages != MAP_FAILED);
+    auto* page0 = static_cast<unsigned char*>(twoPages);
+    Require(mprotect(page0 + pageSize, pageSize, PROT_NONE) == 0);
+    std::memset(page0, 0x55, pageSize);
+
+    RequireGuestFault([&] { __asan_memset(page0, 0xAA, pageSize + 16); }, "__asan_memset");
+    for (std::size_t i = 0; i < pageSize; ++i) Require(page0[i] == 0x55);
+
+    std::vector<unsigned char> srcBuf(pageSize + 16, 0xCC);
+    RequireGuestFault([&] { __asan_memcpy(page0, srcBuf.data(), pageSize + 16); }, "__asan_memcpy");
+    for (std::size_t i = 0; i < pageSize; ++i) Require(page0[i] == 0x55);
+
+    Require(munmap(twoPages, pageSize * 2) == 0);
+
+    std::FILE* tempFile = std::tmpfile();
+    Require(tempFile != nullptr);
+    const int fd = fileno(tempFile);
+    Require(fd >= 0);
+    Require(ftruncate(fd, static_cast<off_t>(pageSize * 2)) == 0);
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    Require(mapped != MAP_FAILED);
+    auto* mappedBytes = static_cast<unsigned char*>(mapped);
+    const std::array<unsigned char, 4> sentinel{0xDE, 0xAD, 0xBE, 0xEF};
+    std::memcpy(mappedBytes + pageSize - 4, sentinel.data(), sentinel.size());
+    Require(ftruncate(fd, static_cast<off_t>(pageSize)) == 0);
+
+    const std::size_t beforeAlloc = __sanitizer_get_current_allocated_bytes();
+    void** straddlingSlot = reinterpret_cast<void**>(mappedBytes + pageSize - 4);
+    RequireGuestFault([&] { (void)__asan_posix_memalign(straddlingSlot, 64, 64); }, "__asan_posix_memalign");
+    Require(__sanitizer_get_current_allocated_bytes() == beforeAlloc);
+    Require(std::memcmp(mappedBytes + pageSize - 4, sentinel.data(), sentinel.size()) == 0);
+
+    Require(munmap(mapped, pageSize * 2) == 0);
+    Require(std::fclose(tempFile) == 0);
+#endif
+}
+
 } // namespace
 
 int main() {
+#ifndef _WIN32
+    setenv("APS5_PIN_WAIT_MS", "20", 1);
+    setenv("APS5_HEAP_CACHE_MIB", "0", 1);
+#else
+    _putenv_s("APS5_PIN_WAIT_MS", "20");
+    _putenv_s("APS5_HEAP_CACHE_MIB", "0");
+#endif
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     TestAllocatorAndIntrospection();
     TestMemoryIntrinsics();
@@ -447,5 +665,9 @@ int main() {
     TestPoisonAndContainers();
     TestConcurrentMovedRealloc();
     TestErrnoPreservationAndUnimplemented();
+    TestRepeatedInPlaceResizeTailPoison();
+    TestPinnedLeaseRefusal();
+    TestMetadataAllocationFailureSafety();
+    TestPartialWriteAndStraddlingPosixMemalign();
     return 0;
 }
