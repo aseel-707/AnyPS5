@@ -861,6 +861,18 @@ if(BUILD_TESTING)
         set_tests_properties(guest_posix_spawn PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibcInternal>")
     endif()
+    add_test_executable(guest_process_environment_sanitization_tests ${LIBS_INCLUDE_DIR}/tests/GuestProcessEnvironmentSanitization.cpp)
+    target_include_directories(guest_process_environment_sanitization_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_process_environment_sanitization_tests PRIVATE libSceLibcInternal libkernel libkernel_sys libkernel_web libc)
+    configure_windows_unwind(guest_process_environment_sanitization_tests)
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/spawn-env-sanitization)
+    add_test(NAME guest_process_environment_sanitization COMMAND guest_process_environment_sanitization_tests)
+    set_tests_properties(guest_process_environment_sanitization PROPERTIES TIMEOUT 20
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/spawn-env-sanitization)
+    if(WIN32)
+        set_tests_properties(guest_process_environment_sanitization PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibcInternal>")
+    endif()
     add_test_executable(guest_posix_spawn_optional_pid_tests ${LIBS_INCLUDE_DIR}/tests/GuestPosixSpawnOptionalPid.cpp)
     target_include_directories(guest_posix_spawn_optional_pid_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_posix_spawn_optional_pid_tests PRIVATE libSceLibcInternal libc libkernel)

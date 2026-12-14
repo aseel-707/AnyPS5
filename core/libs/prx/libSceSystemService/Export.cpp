@@ -29,6 +29,7 @@
 #include "SceTypes.hpp"
 #include "LoadExec.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostEnvironment.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
@@ -103,6 +104,25 @@ constexpr wchar_t MainExecutableVariableWide[] = L"APS5_EBOOT";
     throw std::runtime_error("sceSystemServiceLoadExec: " + message);
 }
 
+std::filesystem::path ValidatedMainExecutable(const std::filesystem::path& own, const std::filesystem::path& candidate) {
+    if (!candidate.has_filename()) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+    std::error_code error;
+    const auto canonicalDirectory = std::filesystem::canonical(own.parent_path(), error);
+    if (error) UnconvertedExecutable("cannot resolve the executable directory");
+    const auto candidateParent = candidate.has_parent_path() ? candidate.parent_path() : std::filesystem::current_path(error);
+    if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+    const auto canonicalParent = std::filesystem::canonical(candidateParent, error);
+    if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+    HostExecutable::RequireBeside(canonicalDirectory, canonicalParent / candidate.filename(), MainExecutable, UnconvertedExecutable);
+    const auto canonicalCandidate = std::filesystem::canonical(candidate, error);
+    if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+    HostExecutable::RequireBeside(canonicalDirectory, canonicalCandidate, MainExecutable, UnconvertedExecutable);
+    if (!std::filesystem::is_regular_file(canonicalCandidate, error) || error) {
+        UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+    }
+    return canonicalCandidate;
+}
+
 #if defined(_WIN32)
 struct HostLaunch {
     std::wstring executable;
@@ -115,11 +135,17 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const std::filesystem::path ownPath(own);
     std::wstring recorded(32768, L'\0');
     const DWORD recordedLength = GetEnvironmentVariableW(MainExecutableVariableWide, recorded.data(), static_cast<DWORD>(recorded.size()));
-    const std::filesystem::path main = recordedLength > 0 && recordedLength < recorded.size() ? std::filesystem::path(recorded.substr(0, recordedLength)) : ownPath;
+    const bool hasRecorded = recordedLength > 0 && recordedLength < recorded.size();
+    const std::filesystem::path configured = hasRecorded
+        ? std::filesystem::path(recorded.substr(0, recordedLength))
+        : ownPath;
     if (std::strcmp(path, MainExecutable) == 0) {
+        const std::filesystem::path main = hasRecorded
+            ? ValidatedMainExecutable(ownPath, configured)
+            : ownPath;
         launch.executable = main.wstring();
     } else {
-        const auto target = ownPath.parent_path() / (HostExecutable::Wide(HostExecutable::ConvertedName(path, UnconvertedExecutable), "sceSystemServiceLoadExec") + main.extension().wstring());
+        const auto target = ownPath.parent_path() / (HostExecutable::Wide(HostExecutable::ConvertedName(path, UnconvertedExecutable), "sceSystemServiceLoadExec") + configured.extension().wstring());
         HostExecutable::RequireBeside(ownPath.parent_path(), target, path, UnconvertedExecutable);
         if (!std::filesystem::is_regular_file(target)) {
             UnconvertedExecutable(std::string(path) + " without its converted executable; relink with --executable " + (path + std::size(ApplicationRoot) - 1));
@@ -156,20 +182,22 @@ struct HostLaunch {
 
 HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const auto own = HostExecutable::Own("sceSystemServiceLoadExec");
-    const char* recorded = std::getenv(MainExecutableVariable);
-    const std::filesystem::path main = recorded != nullptr && *recorded != '\0' ? std::filesystem::path(recorded) : own;
+    std::string recorded;
+    const bool hasRecorded = ReadHostEnvironment_nid_no_patch(MainExecutableVariable, recorded);
+    const std::filesystem::path configured = hasRecorded ? std::filesystem::path(recorded) : own;
     HostLaunch launch;
     if (std::strcmp(path, MainExecutable) == 0) {
+        const std::filesystem::path main = hasRecorded ? ValidatedMainExecutable(own, configured) : own;
         launch.executable = main.string();
     } else {
-        const auto target = own.parent_path() / (HostExecutable::ConvertedName(path, UnconvertedExecutable) + main.extension().string());
+        const auto target = own.parent_path() / (HostExecutable::ConvertedName(path, UnconvertedExecutable) + configured.extension().string());
         HostExecutable::RequireBeside(own.parent_path(), target, path, UnconvertedExecutable);
         if (!std::filesystem::is_regular_file(target)) {
             UnconvertedExecutable(std::string(path) + " without its converted executable; relink with --executable " + (path + std::size(ApplicationRoot) - 1));
         }
         launch.executable = target.string();
     }
-    if (setenv(MainExecutableVariable, own.c_str(), 0) != 0) {
+    if (!SetHostEnvironmentIfAbsent_nid_no_patch(MainExecutableVariable, own.c_str())) {
         throw std::runtime_error(std::string("sceSystemServiceLoadExec: cannot set ") + MainExecutableVariable);
     }
     launch.arguments.push_back(launch.executable);
