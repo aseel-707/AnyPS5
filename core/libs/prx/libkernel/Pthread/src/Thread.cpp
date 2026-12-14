@@ -114,8 +114,15 @@ struct GuestThreadState {
     int cancelState = GUEST_CANCEL_ENABLE;
     int cancelType = GUEST_CANCEL_DEFERRED;
     CleanupHandler* cleanupHandlers = nullptr;
+    std::uintptr_t guestStackLow = 0;
+    std::uintptr_t guestStackHigh = 0;
     std::uintptr_t guestStackTop = 0;
 };
+static void ClearCallerStackState(GuestThreadState& state) noexcept {
+    state.guestStackLow = 0;
+    state.guestStackHigh = 0;
+    state.guestStackTop = 0;
+}
 static GuestThreadState& CurrentGuestState() {
 #ifdef _WIN32
     return WindowsThreadLocal<GuestThreadState>::Get();
@@ -459,6 +466,9 @@ static void RegisterStack(PthreadPrivate* self) {
     std::uintptr_t high = 0;
     if (!CurrentStack(&low, &high))
         throw std::runtime_error("Cannot query guest thread stack");
+    auto& state = CurrentGuestState();
+    state.guestStackLow = low;
+    state.guestStackHigh = high;
     std::lock_guard lock(stackLock);
     liveStacks[self] = {low, high};
 }
@@ -568,18 +578,19 @@ extern "C" int GuestThreadStackSlotState_nid_no_patch(const void* pointer, std::
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return 0;
     const auto end = address + bytes;
     const auto& state = CurrentGuestState();
-    std::lock_guard lock(stackLock);
-    bool overlapped = false;
-    for (const auto& [thread, range] : liveStacks) {
-        if (address < range.second && end > range.first) {
-            overlapped = true;
-            if (thread == state.current && state.guestStackTop != 0) {
-                const std::uintptr_t effectiveHigh = state.guestStackTop < range.second ? state.guestStackTop : range.second;
-                if (effectiveHigh > range.first && address >= range.first && end <= effectiveHigh) return 1;
-            }
+    if (state.current != nullptr && state.guestStackHigh > state.guestStackLow &&
+        address < state.guestStackHigh && end > state.guestStackLow) {
+        if (state.guestStackTop != 0) {
+            const std::uintptr_t effectiveHigh = state.guestStackTop < state.guestStackHigh ? state.guestStackTop : state.guestStackHigh;
+            if (effectiveHigh > state.guestStackLow && address >= state.guestStackLow && end <= effectiveHigh) return 1;
         }
+        return 2;
     }
-    return overlapped ? 2 : 0;
+    std::lock_guard lock(stackLock);
+    for (const auto& [thread, range] : liveStacks) {
+        if (address < range.second && end > range.first) return 2;
+    }
+    return 0;
 }
 
 bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end) {
@@ -1121,16 +1132,14 @@ static void finishThread(PthreadPrivate* self, void* retval) {
         throw std::runtime_error("Guest thread is already finishing");
     CurrentGuestState().finishing = true;
     CurrentGuestState().exiting = true;
+    UnregisterStack(self);
     {
-        struct UnregisterGuard {
-            PthreadPrivate* self;
-            ~UnregisterGuard() noexcept {
-                try {
-                    UnregisterStack(self);
-                } catch (...) {
-                }
+        struct CallerStackGuard {
+            GuestThreadState& state;
+            ~CallerStackGuard() noexcept {
+                ClearCallerStackState(state);
             }
-        } unregisterGuard{self};
+        } callerStackGuard{CurrentGuestState()};
         if (const auto callback = threadDtors.load()) {
             auto& state = CurrentGuestState();
             const std::uintptr_t previous = state.guestStackTop;
@@ -1262,7 +1271,7 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     }
     finishThread(self, retval);
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
-    CurrentGuestState().guestStackTop = 0;
+    ClearCallerStackState(CurrentGuestState());
     CurrentGuestState().current = nullptr;
 }
 
@@ -1448,7 +1457,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     auto guest = std::move(args->guest);
     args.reset();
     RunThread(std::move(guest));
-    CurrentGuestState().guestStackTop = 0;
+    ClearCallerStackState(CurrentGuestState());
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
     ReleaseThread(self);
@@ -1487,7 +1496,7 @@ static void* StartNativeThread(void* opaque) {
     struct ThreadGuard {
         PthreadPrivate* self;
         ~ThreadGuard() {
-            CurrentGuestState().guestStackTop = 0;
+            ClearCallerStackState(CurrentGuestState());
             CurrentGuestState().current = nullptr;
             ReleaseThread(self);
         }
@@ -1756,7 +1765,7 @@ void APS5_VABI scePthreadExit(void* retval) {
     CurrentGuestState().exiting = true;
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
     finishThread(self, retval);
-    CurrentGuestState().guestStackTop = 0;
+    ClearCallerStackState(CurrentGuestState());
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
 #ifdef _WIN32

@@ -3,6 +3,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <array>
@@ -539,9 +540,14 @@ void* APS5_VABI GuestStackOutputWorker(void* arg) {
 
 struct KeyDtorStackState {
     PthreadKey key = 0;
+    std::atomic<bool> inDtor{false};
+    std::atomic<bool> allowDtorExit{false};
     std::atomic<bool> completed{false};
+    std::atomic<void*> stackPage{nullptr};
     std::atomic<const void*> observedSlot{nullptr};
 };
+
+constexpr std::uint64_t kStackPageSentinel = 0x5A5AA5A5DEADBEEFULL;
 
 void APS5_VABI KeyDtorStackOutput(void* arg) {
     auto* state = static_cast<KeyDtorStackState*>(arg);
@@ -568,6 +574,22 @@ void APS5_VABI KeyDtorStackOutput(void* arg) {
         (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, hostAboveSlot, nullptr);
     }));
 
+    void* const page = state->stackPage.load(std::memory_order_acquire);
+    Require(page != nullptr);
+    Require(reinterpret_cast<std::uintptr_t>(page) + 0x4000 < reinterpret_cast<std::uintptr_t>(&dtorBeg));
+    std::uint64_t sentinelBefore = 0;
+    std::memcpy(&sentinelBefore, page, sizeof(sentinelBefore));
+    Require(sentinelBefore == kStackPageSentinel);
+
+    state->inDtor.store(true, std::memory_order_release);
+    while (!state->allowDtorExit.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    std::uint64_t sentinelAfter = 0;
+    std::memcpy(&sentinelAfter, page, sizeof(sentinelAfter));
+    Require(sentinelAfter == kStackPageSentinel);
+
     __asan_stack_free_1(frame, 100);
     __asan_destroy_fake_stack();
     state->completed.store(true, std::memory_order_release);
@@ -575,6 +597,19 @@ void APS5_VABI KeyDtorStackOutput(void* arg) {
 
 void* APS5_VABI KeyDtorOwnerWorker(void* arg) {
     auto* state = static_cast<KeyDtorStackState*>(arg);
+    PthreadAttr attr = nullptr;
+    Require(scePthreadAttrInit(&attr) == 0);
+    Require(scePthreadAttrGet(scePthreadSelf(), &attr) == 0);
+    void* stackAddress = nullptr;
+    std::size_t stackSize = 0;
+    Require(scePthreadAttrGetstack(&attr, &stackAddress, &stackSize) == 0);
+    Require(scePthreadAttrDestroy(&attr) == 0);
+    const auto alignedPage = (reinterpret_cast<std::uintptr_t>(stackAddress) + 0x3FFF) & ~std::uintptr_t{0x3FFF};
+    Require(alignedPage + 0x4000 <= reinterpret_cast<std::uintptr_t>(stackAddress) + stackSize);
+    auto* const page = reinterpret_cast<void*>(alignedPage);
+    const std::uint64_t sentinel = kStackPageSentinel;
+    std::memcpy(page, &sentinel, sizeof(sentinel));
+    state->stackPage.store(page, std::memory_order_release);
     Require(scePthreadSetspecific(state->key, state) == 0);
     return nullptr;
 }
@@ -606,6 +641,31 @@ void TestGuestThreadStackOutputSlots() {
     Require(scePthreadKeyCreate(&dtorState.key, reinterpret_cast<pthread_key_destructor_func_t>(KeyDtorStackOutput)) == 0);
     Pthread dtorThread = nullptr;
     Require(scePthreadCreate(&dtorThread, nullptr, KeyDtorOwnerWorker, &dtorState, "asan-dtor-stack") == 0);
+
+    while (!dtorState.inDtor.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    auto* const isStackOut = static_cast<void**>(GuestHeap::GuestHeapAllocate_nid_postfix(2 * sizeof(void*)));
+    Require(isStackOut != nullptr);
+    isStackOut[0] = reinterpret_cast<void*>(0x1234);
+    isStackOut[1] = reinterpret_cast<void*>(0x5678);
+    void* const dtorSlot = const_cast<void*>(dtorState.observedSlot.load(std::memory_order_acquire));
+    Require(dtorSlot != nullptr);
+    const int isStackRc = sceKernelIsStack(dtorSlot, &isStackOut[0], &isStackOut[1]);
+    Require(isStackRc != 0 || (isStackOut[0] == nullptr && isStackOut[1] == nullptr));
+    GuestHeap::GuestHeapFree_nid_postfix(isStackOut);
+
+#ifdef _WIN32
+    void* const dtorStackPage = dtorState.stackPage.load(std::memory_order_acquire);
+    Require(dtorStackPage != nullptr);
+    *__error_nid_postfix() = 0;
+    void* const replaced = mmap_nid_postfix(dtorStackPage, 0x4000, 3, 0x1012, -1, 0);
+    Require(replaced == reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)));
+    Require(*__error_nid_postfix() == 22);
+#endif
+
+    dtorState.allowDtorExit.store(true, std::memory_order_release);
     Require(scePthreadJoin(dtorThread, &retval) == 0);
     Require(scePthreadKeyDelete(dtorState.key) == 0);
     Require(dtorState.completed.load(std::memory_order_acquire));
