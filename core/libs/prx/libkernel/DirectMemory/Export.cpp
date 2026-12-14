@@ -334,18 +334,18 @@ void ForgetLockedRange(uintptr_t start, uintptr_t end);
 static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt& receipt) {
     const int error = WriteMapSlot(addr, mapped);
     if (error != 0 && !receipt.wasFixed && receipt.mappingSerial != 0 && mapped != nullptr && len != 0) {
-        const auto start = reinterpret_cast<uintptr_t>(mapped);
-        bool unmapped = false;
-        {
-            std::lock_guard lock(g_flexibleLock);
-            _reserveFlexibleSplitNodesLocked(1);
-            unmapped = DoMunmapIfSerial(mapped, len, receipt.mappingSerial);
-            if (unmapped) _releaseFlexibleLocked(start, len);
-        }
-        if (unmapped) {
-            ForgetLockedRange(start, start + len);
-            std::lock_guard lock(g_rangeNameLock);
-            EraseRangeNames(start, start + len);
+        std::vector<std::pair<std::uintptr_t, std::size_t>> unmappedPieces;
+        std::lock_guard lock(g_flexibleLock);
+        if (DoMunmapIfSerial(mapped, len, receipt.mappingSerial, &unmappedPieces)) {
+            _reserveFlexibleSplitNodesLocked(unmappedPieces.size());
+            for (const auto& [pieceStart, pieceBytes] : unmappedPieces) {
+                _releaseFlexibleLocked(pieceStart, pieceBytes);
+                ForgetLockedRange(pieceStart, pieceStart + pieceBytes);
+            }
+            std::lock_guard nameLock(g_rangeNameLock);
+            for (const auto& [pieceStart, pieceBytes] : unmappedPieces) {
+                EraseRangeNames(pieceStart, pieceStart + pieceBytes);
+            }
         }
     }
     return error;

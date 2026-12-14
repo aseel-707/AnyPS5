@@ -446,6 +446,31 @@ void CheckMemoryExports() {
                     "DoMunmapIfSerial clobbered concurrent replacement contents");
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(replaced), PageSize) == 0,
                     "unmap after serial rollback test failed");
+            void* partialBase = nullptr;
+            MapReceipt partialReceipt{};
+            Require(DoMapAnon(&partialBase, PageSize * 2, GuestProtReadWrite, 0, PageSize, false, false, &partialReceipt) == 0 &&
+                        partialBase != nullptr && partialReceipt.mappingSerial != 0,
+                    "DoMapAnon for partial serial rollback test failed");
+            auto* partialBytes = static_cast<unsigned char*>(partialBase);
+            std::memset(partialBytes, 0x55, PageSize * 2);
+            void* partialReplaced = partialBase;
+            Require(sceKernelMapFlexibleMemoryInternal(&partialReplaced, PageSize, GuestProtReadWrite, GuestMapFixed) == 0 &&
+                        partialReplaced == partialBase,
+                    "fixed replacement of first page for partial serial rollback test failed");
+            std::memset(partialReplaced, 0xaa, PageSize);
+            std::vector<std::pair<std::uintptr_t, std::size_t>> unmappedPieces;
+            Require(DoMunmapIfSerial(partialBase, PageSize * 2, partialReceipt.mappingSerial, &unmappedPieces),
+                    "DoMunmapIfSerial did not reclaim surviving page after partial replacement");
+            Require(unmappedPieces.size() == 1 &&
+                        unmappedPieces[0].first == reinterpret_cast<std::uintptr_t>(partialBytes + PageSize) &&
+                        unmappedPieces[0].second == PageSize,
+                    "DoMunmapIfSerial reported unexpected unmapped pieces after partial replacement");
+            Require(partialBytes[0] == 0xaa,
+                    "DoMunmapIfSerial clobbered concurrently replaced first page");
+            Require(!DoMunmapIfSerial(partialBase, PageSize * 2, partialReceipt.mappingSerial),
+                    "second DoMunmapIfSerial unexpectedly matched already-unmapped range");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(partialReplaced), PageSize) == 0,
+                    "unmap of surviving replaced page failed");
         }
 #ifdef _WIN32
         {
@@ -474,6 +499,10 @@ void CheckMemoryExports() {
             Require(commitAttempts.load(std::memory_order_acquire) == 2,
                     "Windows 2nd-gap-page commit hook did not fire on the 2nd gap page");
             Require(winGapBytes[0] == 0x3a, "Windows 2nd-gap-page failure clobbered original page");
+            MEMORY_BASIC_INFORMATION gapInfo{};
+            Require(VirtualQuery(winGapBytes + PageSize, &gapInfo, sizeof(gapInfo)) == sizeof(gapInfo) &&
+                        gapInfo.State == MEM_RESERVE && gapInfo.RegionSize >= PageSize * 2,
+                    "Windows 2nd-gap-page failure left the 1st gap page committed");
             void* retryGap = winGapTarget;
             Require(sceKernelMapNamedSystemFlexibleMemory2(&retryGap, PageSize * 3, GuestProtReadWrite, GuestMapFixed, "win_gap_retry") == 0 &&
                         retryGap == winGapTarget,

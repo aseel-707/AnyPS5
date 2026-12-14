@@ -97,7 +97,7 @@ int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object);
 int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart = true);
 int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart = true);
 int DoMunmap(void* addr, size_t len);
-bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial);
+bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::vector<std::pair<std::uintptr_t, std::size_t>>* unmappedPieces = nullptr);
 int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool* refinedReservation = nullptr, MapReceipt* receipt = nullptr);
 bool GuestProtection(uintptr_t addr, int* prot);
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end);
@@ -107,7 +107,7 @@ void DuplicateJitSharedMemory(int from, int to);
 bool IsJitSharedMemory(int descriptor);
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpu_entries, std::uint64_t* gpu_entries);
 #ifdef _WIN32
-int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t alignment, void* section, size_t filePages);
+int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t alignment, const void* source, size_t copied, size_t filePages);
 void MarkFileMappingPastEnd(void* addr, size_t len);
 bool FileMappingPastEnd(std::uintptr_t address);
 #endif

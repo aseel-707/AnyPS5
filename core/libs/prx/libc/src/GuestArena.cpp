@@ -1087,7 +1087,8 @@ void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes) {
     noteAccess(pointer, bytes);
 }
 
-void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
+void GuestArenaMapDirectChecked_nid_no_patch(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, bool* mutated) {
+    if (mutated != nullptr) *mutated = false;
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("direct memory mapping", pointer, bytes);
     const TrapFence fence(pointer, bytes);
     const SectionTrapFence sectionFence(section, offset, bytes);
@@ -1095,7 +1096,7 @@ void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* sec
     std::vector<std::pair<std::uintptr_t, std::size_t>> created;
     std::exception_ptr failure;
     try {
-        WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), true, PAGE_EXECUTE_READWRITE, SIZE_MAX, &created);
+        WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), true, PAGE_EXECUTE_READWRITE, SIZE_MAX, &created, mutated);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -1109,6 +1110,10 @@ void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* sec
     }
     if (failure != nullptr) std::rethrow_exception(failure);
     noteAccess(pointer, bytes);
+}
+
+void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
+    GuestArenaMapDirectChecked_nid_no_patch(pointer, bytes, section, offset, protection, nullptr);
 }
 
 void GuestArenaMapFile_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, std::uint32_t viewProtection, std::size_t sectionBytes) {

@@ -657,25 +657,41 @@ public:
         cut(_unlearned, begin, end);
     }
 
-    void Discard(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+    std::unique_lock<std::shared_mutex> LockTransition() {
+        return std::unique_lock<std::shared_mutex>(_transitionLock);
+    }
+
+    void DiscardLocked(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
         if (end <= begin) return;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
-        const std::unique_lock transitionLock(_transitionLock);
         const std::lock_guard lock(_lock);
         std::vector<Trap> dropped;
         for (auto it = _traps.begin(); it != _traps.end();) {
-            if (it->owner == 0 && it->first < last && first < it->last) {
-                dropped.push_back(std::move(*it));
-                it = _traps.erase(it);
-            } else {
-                ++it;
+            if (it->first < last && first < it->last) {
+                if (it->owner == 0) {
+                    dropped.push_back(std::move(*it));
+                    it = _traps.erase(it);
+                    continue;
+                }
+                const auto overlapBegin = std::max(it->first, first);
+                const auto overlapEnd = std::min(it->last, last);
+                for (auto page = overlapBegin; page < overlapEnd; page += PageBytes) {
+                    it->open[(page - it->first) / PageBytes] = 1;
+                }
             }
+            ++it;
         }
         for (const auto& trap : dropped) restoreExcluding(trap, first, last, newProtection);
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
         eraseProtections(begin, end);
         cut(_unlearned, begin, end);
+    }
+
+    void Discard(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+        if (end <= begin) return;
+        const std::unique_lock transitionLock(_transitionLock);
+        DiscardLocked(begin, end, newProtection);
     }
 
     bool SetResolver(void (*resolver)(std::uintptr_t, std::uintptr_t)) {
@@ -1092,6 +1108,7 @@ private:
         if (taken.empty()) return;
         const auto resolver = _resolver.load(std::memory_order_acquire);
         for (const auto& [first, last] : taken) resolver(first, last);
+        const std::unique_lock transitionLock(_transitionLock);
         const std::lock_guard lock(_lock);
         std::vector<Trap> resolved;
         for (auto it = _traps.begin(); it != _traps.end();) {
@@ -1316,12 +1333,15 @@ public:
         return erase(begin, end);
     }
 
-    bool Discard(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+    std::unique_lock<std::shared_mutex> LockTransition() {
+        return std::unique_lock<std::shared_mutex>(_transitionLock);
+    }
+
+    bool DiscardLocked(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
         if (!_available || end <= begin) return false;
         begin = pageStart(begin);
         end = pageEnd(end);
         if (end <= begin) return false;
-        const std::unique_lock transitionLock(_transitionLock);
         const Lock lock(_lock);
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> reopenRuns;
         for (const auto& [first, last] : takeTraps(begin, end)) {
@@ -1338,11 +1358,17 @@ public:
                 }
             });
         }
-        const bool erased = erase(begin, end);
+        const bool erased = erase(begin, end, false);
         for (const auto& [runBegin, runEnd] : reopenRuns) {
             if (newProtection != PROT_NONE) ::mprotect(reinterpret_cast<void*>(runBegin), runEnd - runBegin, newProtection);
         }
         return erased;
+    }
+
+    bool Discard(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+        if (!_available || end <= begin) return false;
+        const std::unique_lock transitionLock(_transitionLock);
+        return DiscardLocked(begin, end, newProtection);
     }
 
     bool Covers(std::uintptr_t begin, std::uintptr_t end) {
@@ -2059,7 +2085,7 @@ private:
         return false;
     }
 
-    bool erase(std::uintptr_t begin, std::uintptr_t end) {
+    bool erase(std::uintptr_t begin, std::uintptr_t end, bool restorePermissions = true) {
         bool removed = false;
         auto it = _ranges.upper_bound(begin);
         if (it != _ranges.begin()) --it;
@@ -2075,9 +2101,11 @@ private:
             it = _ranges.erase(it);
             const auto cutBegin = std::max(begin, rangeBegin);
             const auto cutEnd = std::min(end, rangeEnd);
-            for (auto page = cutBegin; page < cutEnd; page += _page) {
-                const auto state = pages[(page - rangeBegin) / _page];
-                if ((state & (Protected | ReadTrapped)) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
+            if (restorePermissions) {
+                for (auto page = cutBegin; page < cutEnd; page += _page) {
+                    const auto state = pages[(page - rangeBegin) / _page];
+                    if ((state & (Protected | ReadTrapped)) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
+                }
             }
             if (rangeBegin < cutBegin) _ranges.emplace(rangeBegin, Range{cutBegin, std::vector<std::uint8_t>(pages.begin(), pages.begin() + (cutBegin - rangeBegin) / _page)});
             if (cutEnd < rangeEnd) it = _ranges.emplace(cutEnd, Range{rangeEnd, std::vector<std::uint8_t>(pages.begin() + (cutEnd - rangeBegin) / _page, pages.end())}).first;
@@ -2710,6 +2738,43 @@ bool GuestWriteWatchDiscard_nid_no_patch(const void* pointer, std::size_t bytes,
     static_cast<void>(bytes);
     static_cast<void>(newProtection);
     return false;
+#endif
+}
+
+void* GuestWriteWatchBeginReplace_nid_no_patch() {
+#if defined(APS5_LINUX_READ_TRAPS)
+    return new std::unique_lock<std::shared_mutex>(ReadTraps::Get().LockTransition());
+#elif defined(__APPLE__)
+    return new std::unique_lock<std::shared_mutex>(Watch::Get().LockTransition());
+#else
+    return nullptr;
+#endif
+}
+
+bool GuestWriteWatchDiscardReplacing_nid_no_patch(void* replaceGuard, const void* pointer, std::size_t bytes, int newProtection) {
+    if (replaceGuard == nullptr) return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
+#ifdef APS5_GUEST_WRITE_WATCH
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+#if defined(APS5_LINUX_READ_TRAPS)
+    const bool unregistered = Watch::Get().Unregister(begin, begin + bytes, false);
+    ReadTraps::Get().DiscardLocked(begin, begin + bytes, newProtection);
+    return unregistered;
+#elif defined(__APPLE__)
+    return Watch::Get().DiscardLocked(begin, begin + bytes, newProtection);
+#else
+    static_cast<void>(newProtection);
+    return Watch::Get().Unregister(begin, begin + bytes);
+#endif
+#else
+    return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
+#endif
+}
+
+void GuestWriteWatchEndReplace_nid_no_patch(void* replaceGuard) noexcept {
+#if defined(APS5_LINUX_READ_TRAPS) || defined(__APPLE__)
+    delete static_cast<std::unique_lock<std::shared_mutex>*>(replaceGuard);
+#else
+    static_cast<void>(replaceGuard);
 #endif
 }
 

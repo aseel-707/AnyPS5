@@ -144,26 +144,22 @@ void* MapPrivateFileCopy(void* address, std::size_t rounded, int protection, int
     const auto copied = start < size ? static_cast<std::size_t>(std::min<std::uint64_t>(rounded, size - start)) : std::size_t{0};
     struct ScopedSection {
         HANDLE handle = nullptr;
-        bool registeredInArena = false;
+        const void* readView = nullptr;
         ~ScopedSection() {
-            if (handle == nullptr) return;
-            if (registeredInArena) {
-                try { GuestArena::GuestArenaForgetSection_nid_postfix(handle); } catch (...) {}
-            }
-            CloseHandle(handle);
+            if (readView != nullptr) UnmapViewOfFile(readView);
+            if (handle != nullptr) CloseHandle(handle);
         }
     } section;
-    if (filePages != 0) {
-        section.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE,
-                                            static_cast<DWORD>(static_cast<std::uint64_t>(filePages) >> 32),
-                                            static_cast<DWORD>(static_cast<std::uint64_t>(filePages) & 0xffffffffu), nullptr);
+    if (copied != 0) {
+        section.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                            static_cast<DWORD>(static_cast<std::uint64_t>(copied) >> 32),
+                                            static_cast<DWORD>(static_cast<std::uint64_t>(copied) & 0xffffffffu), nullptr);
         if (section.handle == nullptr) return failed(GuestNoMemory);
         for (std::size_t done = 0; done < copied;) {
-            const std::size_t viewBytes = std::min<std::size_t>(StreamChunkBytes, filePages - done);
             const std::size_t want = std::min<std::size_t>(StreamChunkBytes, copied - done);
             void* view = MapViewOfFile(section.handle, FILE_MAP_WRITE,
                                        static_cast<DWORD>(static_cast<std::uint64_t>(done) >> 32),
-                                       static_cast<DWORD>(static_cast<std::uint64_t>(done) & 0xffffffffu), viewBytes);
+                                       static_cast<DWORD>(static_cast<std::uint64_t>(done) & 0xffffffffu), want);
             if (view == nullptr) return failed(GuestNoMemory);
             std::size_t filled = 0;
             int readError = 0;
@@ -180,12 +176,13 @@ void* MapPrivateFileCopy(void* address, std::size_t rounded, int protection, int
             if (readError != 0) return failed(readError);
             done += want;
         }
+        section.readView = MapViewOfFile(section.handle, FILE_MAP_READ, 0, 0, copied);
+        if (section.readView == nullptr) return failed(GuestNoMemory);
     }
     void* mapped = address;
     try {
         const auto flexibleLock = FlexibleAccountingLock();
-        section.registeredInArena = section.handle != nullptr;
-        const int result = DoMapPrivateFileCopy(&mapped, rounded, protection, placement, alignment, section.handle, filePages);
+        const int result = DoMapPrivateFileCopy(&mapped, rounded, protection, placement, alignment, section.readView, copied, filePages);
         if (result != 0) return failed(result == SCE_KERNEL_ERROR_EFAULT ? GuestFault : GuestNoMemory);
         if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRangeLocked(flexibleLock, reinterpret_cast<std::uintptr_t>(mapped), rounded);
     } catch (const std::invalid_argument&) {

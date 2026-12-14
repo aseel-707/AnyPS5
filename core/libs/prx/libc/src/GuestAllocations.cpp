@@ -1094,6 +1094,45 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
     if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 }
 
+bool GuestAllocationsUnmapIfSerial_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, std::uint64_t mappingSerial, const std::function<void(const void*, std::size_t, const void*, bool)>& apply) {
+    if (mappingSerial == 0 || pointer == nullptr || bytes == 0) return false;
+    GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, bytes);
+    const auto end = reinterpret_cast<std::uintptr_t>(pointer) + bytes;
+    auto cursor = reinterpret_cast<std::uintptr_t>(pointer);
+    bool any = false;
+    while (cursor < end) {
+        const auto found = registry().ranges.upper_bound(cursor);
+        const Range* containing = nullptr;
+        if (found != registry().ranges.begin()) {
+            const auto& candidate = *std::prev(found)->second;
+            if (cursor < candidate.address + candidate.bytes) containing = &candidate;
+        }
+        if (containing == nullptr) {
+            if (found == registry().ranges.end() || found->first >= end) break;
+            cursor = found->first;
+            continue;
+        }
+        const auto range = *containing;
+        const auto pieceEnd = std::min<std::uint64_t>(end, range.address + range.bytes);
+        if (!range.releasable || range.mappingSerial != mappingSerial) {
+            cursor = pieceEnd;
+            continue;
+        }
+        recordChange(mutation, reinterpret_cast<const void*>(cursor), pieceEnd - cursor);
+        const auto patch = replaceRange(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, true, false, false, false, false);
+        const bool last = !allocationRemains(range, patch);
+        for (const auto& [begin, finish] : patch.extents) recordReplaced(mutation, begin, finish);
+        StagedPatch staged(patch);
+        apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
+        staged.apply();
+        noteMapChange(mutation);
+        if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(cursor, pieceEnd - cursor);
+        any = true;
+        cursor = pieceEnd;
+    }
+    return any;
+}
+
 namespace {
 
 struct PreparedReplaceState {
