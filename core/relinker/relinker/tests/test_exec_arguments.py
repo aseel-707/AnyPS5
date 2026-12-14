@@ -86,7 +86,7 @@ def main():
         else:
             app.chmod(0o755)
             second.chmod(0o755)
-        environment = {**os.environ, 'ANYPS5_LOADEXEC_TEST_ROOT': str(output),
+        environment = {**os.environ, 'GUEST_EXEC_TEST_ROOT': str(output),
                        'LD_LIBRARY_PATH': str(libraries), 'PATH': str(libraries) + os.pathsep + os.environ['PATH']}
         events_path = output / 'events.txt'
         (output / 'pids.txt').unlink(missing_ok=True)
