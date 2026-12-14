@@ -3,6 +3,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
 
 #include <array>
 #include <atomic>
@@ -625,6 +626,12 @@ void TestPartialWriteAndStraddlingPosixMemalign() {
 
     Require(munmap(twoPages, pageSize * 2) == 0);
 
+    void* roPage = mmap(nullptr, pageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED);
+    RequireGuestFault([&] { __asan_memmove(roPage, roPage, 32); }, "__asan_memmove");
+    RequireGuestFault([&] { __asan_memset(roPage, 0x11, 32); }, "__asan_memset");
+    Require(munmap(roPage, pageSize) == 0);
+
     std::FILE* tempFile = std::tmpfile();
     Require(tempFile != nullptr);
     const int fd = fileno(tempFile);
@@ -645,6 +652,83 @@ void TestPartialWriteAndStraddlingPosixMemalign() {
 
     Require(munmap(mapped, pageSize * 2) == 0);
     Require(std::fclose(tempFile) == 0);
+#endif
+}
+
+void TestDirectInPlaceResizeOomPreservesRegistration() {
+#ifndef _WIN32
+    const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
+    void* gpuBlock = GuestHeap::GuestHeapAlignForGpu_nid_postfix(64, 128);
+    Require(gpuBlock != nullptr);
+    std::memset(gpuBlock, 0x5A, 128);
+
+    bool sawFailedResize = false;
+    for (int failAt = 1; failAt <= 10; ++failAt) {
+        gFailNewCountdown.store(failAt, std::memory_order_release);
+        void* resized = nullptr;
+        bool threw = false;
+        try {
+            resized = __asan_realloc(gpuBlock, 64);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        gFailNewCountdown.store(0, std::memory_order_release);
+        if (resized == nullptr || threw) {
+            sawFailedResize = true;
+            GuestAllocations::Mutation mutation;
+            const auto range = mutation.Find(gpuBlock);
+            Require(range.bytes == 128);
+            auto* bytes = static_cast<unsigned char*>(gpuBlock);
+            for (std::size_t i = 0; i < 128; ++i) Require(bytes[i] == 0x5A);
+        } else {
+            Require(resized == gpuBlock);
+            Require(__asan_realloc(gpuBlock, 128) == gpuBlock);
+            std::memset(gpuBlock, 0x5A, 128);
+        }
+    }
+    Require(sawFailedResize);
+    Require(__asan_realloc(gpuBlock, 64) == gpuBlock);
+    __asan_free(gpuBlock);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
+#endif
+}
+
+void TestLargeMovedResizeCacheOomSafety() {
+#ifndef _WIN32
+    const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
+    constexpr std::size_t kInitialSize = 96 * 1024;
+    constexpr std::size_t kGrownSize = 192 * 1024;
+    for (int failAt = 1; failAt <= 20; ++failAt) {
+        void* block = __asan_malloc(kInitialSize);
+        Require(block != nullptr);
+        std::memset(block, 0x3C, kInitialSize);
+
+        gFailNewCountdown.store(failAt, std::memory_order_release);
+        void* moved = nullptr;
+        bool threw = false;
+        try {
+            moved = __asan_realloc(block, kGrownSize);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        gFailNewCountdown.store(0, std::memory_order_release);
+
+        if (moved != nullptr) {
+            Require(!threw);
+            Require(__sanitizer_get_ownership(moved) == 1);
+            Require(__sanitizer_get_allocated_size(moved) == kGrownSize);
+            auto* bytes = static_cast<unsigned char*>(moved);
+            for (std::size_t i = 0; i < kInitialSize; i += 4096) Require(bytes[i] == 0x3C);
+            __asan_free(moved);
+        } else {
+            Require(__sanitizer_get_ownership(block) == 1);
+            Require(__sanitizer_get_allocated_size(block) == kInitialSize);
+            auto* bytes = static_cast<unsigned char*>(block);
+            for (std::size_t i = 0; i < kInitialSize; i += 4096) Require(bytes[i] == 0x3C);
+            __asan_free(block);
+        }
+        Require(__sanitizer_get_current_allocated_bytes() == baseline);
+    }
 #endif
 }
 
@@ -669,5 +753,7 @@ int main() {
     TestPinnedLeaseRefusal();
     TestMetadataAllocationFailureSafety();
     TestPartialWriteAndStraddlingPosixMemalign();
+    TestDirectInPlaceResizeOomPreservesRegistration();
+    TestLargeMovedResizeCacheOomSafety();
     return 0;
 }

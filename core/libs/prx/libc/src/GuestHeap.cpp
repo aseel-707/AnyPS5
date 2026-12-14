@@ -117,10 +117,13 @@ public:
         return raw;
     }
 
-    void FreeDirect(void* raw, std::size_t blockBytes) {
-        GuestArena::GuestArenaReset_nid_postfix(raw, blockBytes);
-        GuestArena::GuestArenaRelease_nid_postfix(raw, blockBytes);
-        shrink(usage().system, blockBytes);
+    void FreeDirect(void* raw, std::size_t blockBytes) noexcept {
+        try {
+            GuestArena::GuestArenaReset_nid_postfix(raw, blockBytes);
+            GuestArena::GuestArenaRelease_nid_postfix(raw, blockBytes);
+            shrink(usage().system, blockBytes);
+        } catch (...) {
+        }
     }
 
     std::size_t BlockBytesFor(std::size_t total, bool direct) const {
@@ -133,7 +136,7 @@ public:
         return blockBytes > MaximumSmallBytes && blockBytes > LargeCache::Budget();
     }
 
-    void Free(void* raw, std::size_t blockBytes) {
+    void Free(void* raw, std::size_t blockBytes) noexcept {
         if (blockBytes > MaximumSmallBytes) {
             _large.Put(raw, blockBytes);
             return;
@@ -236,28 +239,63 @@ private:
             return raw;
         }
 
-        void Put(void* raw, std::size_t bytes) {
-            std::vector<std::pair<void*, std::size_t>> evicted;
+        void Put(void* raw, std::size_t bytes) noexcept {
+            bool cached = false;
             {
                 std::lock_guard lock(_lock);
-                auto& same = _bySize[bytes];
-                _order.push_back({raw, bytes, same.size()});
-                same.push_back(std::prev(_order.end()));
-                _cachedBytes += bytes;
-                while (_cachedBytes > budget() && !_order.empty()) {
-                    const auto oldest = _order.front();
-                    auto& bucket = _bySize[oldest.bytes];
-                    const auto last = bucket.back();
-                    bucket[oldest.slot] = last;
-                    last->slot = oldest.slot;
-                    bucket.pop_back();
-                    if (bucket.empty()) _bySize.erase(oldest.bytes);
-                    _order.pop_front();
-                    _cachedBytes -= oldest.bytes;
-                    evicted.emplace_back(oldest.raw, oldest.bytes);
+                try {
+                    auto [it, inserted] = _bySize.try_emplace(bytes);
+                    try {
+                        auto& same = it->second;
+                        same.reserve(same.size() + 1);
+                        std::list<Entry> node;
+                        node.push_back({raw, bytes, same.size()});
+                        _order.splice(_order.end(), node);
+                        same.push_back(std::prev(_order.end()));
+                        _cachedBytes += bytes;
+                        cached = true;
+                    } catch (...) {
+                        if (inserted && it->second.empty()) _bySize.erase(it);
+                    }
+                } catch (...) {
                 }
             }
-            for (const auto& [evictedRaw, evictedBytes] : evicted) release(evictedRaw, evictedBytes);
+            if (!cached) {
+                try {
+                    release(raw, bytes);
+                } catch (...) {
+                }
+                return;
+            }
+            while (true) {
+                std::array<std::pair<void*, std::size_t>, 16> evicted{};
+                std::size_t count = 0;
+                {
+                    std::lock_guard lock(_lock);
+                    while (_cachedBytes > budget() && !_order.empty() && count < evicted.size()) {
+                        const auto oldest = _order.front();
+                        auto bucketIt = _bySize.find(oldest.bytes);
+                        if (bucketIt != _bySize.end()) {
+                            auto& bucket = bucketIt->second;
+                            const auto last = bucket.back();
+                            bucket[oldest.slot] = last;
+                            last->slot = oldest.slot;
+                            bucket.pop_back();
+                            if (bucket.empty()) _bySize.erase(bucketIt);
+                        }
+                        _order.pop_front();
+                        _cachedBytes -= oldest.bytes;
+                        evicted[count++] = {oldest.raw, oldest.bytes};
+                    }
+                }
+                if (count == 0) break;
+                for (std::size_t i = 0; i < count; ++i) {
+                    try {
+                        release(evicted[i].first, evicted[i].second);
+                    } catch (...) {
+                    }
+                }
+            }
         }
 
         static std::size_t Budget() {
@@ -311,7 +349,7 @@ void* rawAllocate(std::size_t total, std::size_t& blockBytes, bool direct, bool 
     return raw;
 }
 
-void rawFree(void* raw, std::size_t blockBytes, bool direct, bool arenaBacked) {
+void rawFree(void* raw, std::size_t blockBytes, bool direct, bool arenaBacked) noexcept {
     if (arenaBacked) {
         if (direct) ArenaHeap::Get().FreeDirect(raw, blockBytes);
         else ArenaHeap::Get().Free(raw, blockBytes);
@@ -429,8 +467,7 @@ bool keepsBlockSize(const Block& block, const void* pointer, std::size_t alignme
 }
 
 void* resizeDirectInPlace(GuestAllocations::Mutation& mutation, void* pointer, std::size_t bytes, bool gpu) {
-    mutation.Remove(pointer);
-    mutation.Add(pointer, bytes, true, true, gpu);
+    mutation.Resize(pointer, bytes, true, true, gpu);
     auto& shard = BlockTable::Get().ShardFor(pointer);
     std::lock_guard lock(shard.lock);
     shard.entries.at(pointer).requestedBytes = bytes;

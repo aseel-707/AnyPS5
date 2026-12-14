@@ -958,6 +958,47 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(range.address, range.bytes);
 }
 
+void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) {
+    const auto oldRange = GuestAllocationsFind_nid_postfix(mutation, pointer);
+    GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, oldRange.bytes);
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    require(address != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest allocation range");
+    require(!writable || readable, "writable guest allocation must be readable");
+    auto& ranges = registry().ranges;
+    const auto first = ranges.lower_bound(address);
+    if (first != ranges.begin()) {
+        const auto& previous = *std::prev(first)->second;
+        if (previous.allocationAddress != oldRange.address) {
+            require(previous.address + previous.bytes <= address, "overlapping guest allocation");
+        }
+    }
+    for (auto next = first; next != ranges.end(); ++next) {
+        if (next->second->allocationAddress == oldRange.address) continue;
+        require(next->first != address && address + bytes <= next->first, "overlapping guest allocation");
+        break;
+    }
+    const auto exact = ranges.find(oldRange.address);
+    const bool canUpdateInPlace = exact != ranges.end() && exact->first == address && exact->second->allocationBytes == exact->second->bytes;
+    auto replacement = std::make_shared<const Range>(Range{address, bytes, readable, writable, address, bytes, true, gpu, freshBacking(), gpu && writable});
+    std::map<std::uint64_t, std::shared_ptr<const Range>>::node_type stagedNode;
+    if (!canUpdateInPlace) {
+        std::map<std::uint64_t, std::shared_ptr<const Range>> staging;
+        staging.emplace(address, std::move(replacement));
+        stagedNode = staging.extract(staging.begin());
+    }
+    recordChange(mutation, pointer, std::max(oldRange.bytes, bytes));
+    if (canUpdateInPlace) {
+        exact->second = std::move(replacement);
+        dropListed(exact->first);
+    } else {
+        std::erase_if(ranges, [&](const auto& entry) { return entry.second->allocationAddress == oldRange.address; });
+        ranges.insert(std::move(stagedNode));
+        registry().listed.clear();
+    }
+    noteMapChange(mutation);
+    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(oldRange.address, oldRange.bytes);
+}
+
 namespace {
 
 struct RangePatch {

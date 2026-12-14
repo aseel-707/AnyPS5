@@ -15,6 +15,18 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 
 class ErrnoGuard {
@@ -519,9 +531,32 @@ void CheckRangeNotPoisoned(const void* ptr, std::size_t size, const char* funcNa
     }
 }
 
+std::uintptr_t HostPageSize() noexcept {
+    static const std::uintptr_t pageSize = []() noexcept -> std::uintptr_t {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize != 0 ? static_cast<std::uintptr_t>(info.dwPageSize) : 4096;
+#else
+        const long value = sysconf(_SC_PAGESIZE);
+        return value > 0 ? static_cast<std::uintptr_t>(value) : 4096;
+#endif
+    }();
+    return pageSize;
+}
+
+bool SpansPages(const void* ptr, std::size_t size) noexcept {
+    if (size <= 1) return false;
+    const auto page = HostPageSize();
+    const auto start = reinterpret_cast<std::uintptr_t>(ptr);
+    if (size - 1 > UINTPTR_MAX - start) return true;
+    return (start / page) != ((start + size - 1) / page);
+}
+
 void CopyGuestMemoryForward(void* dst, const void* src, std::size_t size, const char* funcName) {
     ErrnoGuard guard;
-    if (!GuestReadable_nid_no_patch(src, size) || !GuestWritable_nid_no_patch(dst, size)) {
+    if ((SpansPages(src, size) && !GuestReadable_nid_no_patch(src, size)) ||
+        (SpansPages(dst, size) && !GuestWritable_nid_no_patch(dst, size))) {
         GuestFault_nid_no_patch(funcName);
     }
     const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
@@ -542,7 +577,8 @@ void CopyGuestMemoryForward(void* dst, const void* src, std::size_t size, const 
 
 void CopyGuestMemoryBackward(void* dst, const void* src, std::size_t size, const char* funcName) {
     ErrnoGuard guard;
-    if (!GuestReadable_nid_no_patch(src, size) || !GuestWritable_nid_no_patch(dst, size)) {
+    if ((SpansPages(src, size) && !GuestReadable_nid_no_patch(src, size)) ||
+        (SpansPages(dst, size) && !GuestWritable_nid_no_patch(dst, size))) {
         GuestFault_nid_no_patch(funcName);
     }
     const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
@@ -975,16 +1011,6 @@ void* APS5_VABI __asan_memmove(void* dst, const void* src, std::size_t size) {
     CheckRangeNotPoisoned(dst, size, __func__);
     const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
     const auto srcAddr = reinterpret_cast<std::uintptr_t>(src);
-    if (dstAddr == srcAddr) {
-        {
-            ErrnoGuard guard;
-            if (!GuestWritable_nid_no_patch(dst, size)) {
-                GuestFault_nid_no_patch(__func__);
-            }
-        }
-        CopyGuestMemoryForward(dst, src, size, __func__);
-        return dst;
-    }
     if (dstAddr > srcAddr && dstAddr - srcAddr < size) {
         CopyGuestMemoryBackward(dst, src, size, __func__);
     } else {
@@ -997,7 +1023,7 @@ void* APS5_VABI __asan_memset(void* dst, int value, std::size_t size) {
     if (size == 0) return dst;
     CheckRangeNotPoisoned(dst, size, __func__);
     ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(dst, size)) {
+    if (SpansPages(dst, size) && !GuestWritable_nid_no_patch(dst, size)) {
         GuestFault_nid_no_patch(__func__);
     }
     const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
