@@ -24,9 +24,14 @@
 namespace {
 
 constexpr const char* SpawnChildFlag = "--verify-sanitized-spawn-env";
+constexpr const char* EmptySpawnChildFlag = "--verify-empty-spawn-env";
+constexpr const char* InheritingSpawnChildFlag = "--verify-inheriting-spawn-env";
+constexpr const char* GuestReportOptOutChildFlag = "--verify-guest-report-optout";
 constexpr const char* ExecChildFlag = "--verify-sanitized-exec-env";
 constexpr const char* ReportOptOutChildFlag = "--verify-report-optout";
 constexpr const char* ChildBinaryName = "env-sanitize-child.bin";
+constexpr const char* AmbientHostSecretName = "AMBIENT_HOST_SECRET";
+constexpr const char* AmbientHostSecretValue = "parent-ambient-secret-value";
 
 struct BlockedProbe {
     const char* name;
@@ -118,10 +123,6 @@ int VerifyCommonChild() {
         std::fprintf(stderr, "missing benign guest env var GUEST_BENIGN_VAR\n");
         return 13;
     }
-    if (std::getenv("PATH") == nullptr) {
-        std::fprintf(stderr, "trusted host PATH was not preserved\n");
-        return 14;
-    }
     for (const auto& probe : ParentOnlyProbes) {
         if (std::getenv(probe.name) != nullptr) {
             std::fprintf(stderr, "parent-only %s leaked into child\n", probe.name);
@@ -144,6 +145,14 @@ int VerifyCommonChild() {
 
 int VerifySpawnChild() {
     if (const int common = VerifyCommonChild(); common != 0) return common;
+    if (std::getenv(AmbientHostSecretName) != nullptr) {
+        std::fprintf(stderr, "explicit spawn leaked ambient host secret\n");
+        return 29;
+    }
+    if (std::getenv("PATH") != nullptr) {
+        std::fprintf(stderr, "explicit spawn leaked PATH\n");
+        return 30;
+    }
     if (std::getenv("ANYPS5_LOG_FILE") != nullptr) {
         std::fprintf(stderr, "spawn child inherited parent ANYPS5_LOG_FILE\n");
         return 16;
@@ -155,8 +164,98 @@ int VerifySpawnChild() {
     return 0;
 }
 
+int VerifyEmptySpawnChild() {
+    if (std::getenv(AmbientHostSecretName) != nullptr) {
+        std::fprintf(stderr, "empty explicit spawn leaked ambient host secret\n");
+        return 31;
+    }
+    if (std::getenv("PATH") != nullptr) {
+        std::fprintf(stderr, "empty explicit spawn leaked host PATH\n");
+        return 32;
+    }
+    if (std::getenv("GUEST_BENIGN_VAR") != nullptr) {
+        std::fprintf(stderr, "empty explicit spawn unexpectedly had GUEST_BENIGN_VAR\n");
+        return 33;
+    }
+    for (const auto& probe : ParentOnlyProbes) {
+        if (std::getenv(probe.name) != nullptr) {
+            std::fprintf(stderr, "empty explicit spawn leaked parent-only %s\n", probe.name);
+            return 34;
+        }
+    }
+    if (std::getenv("ANYPS5_LOG_FILE") != nullptr || std::getenv("APS5_EBOOT") != nullptr || std::getenv("ANYPS5_STORAGE_FOLDER") != nullptr) {
+        std::fprintf(stderr, "empty explicit spawn leaked parent handoff or storage var\n");
+        return 35;
+    }
+    for (const auto& probe : ForwardedOptOutProbes) {
+        const char* value = std::getenv(probe.name);
+        if (value == nullptr || std::strcmp(value, probe.value) != 0) {
+            std::fprintf(stderr, "empty explicit spawn lost host protective opt-out %s=%s\n", probe.name, probe.value);
+            return 36;
+        }
+    }
+    return 0;
+}
+
+int VerifyInheritingSpawnChild() {
+    if (std::getenv("PATH") == nullptr) {
+        std::fprintf(stderr, "inheriting spawn lost host PATH\n");
+        return 37;
+    }
+    const char* ambient = std::getenv(AmbientHostSecretName);
+    if (ambient == nullptr || std::strcmp(ambient, AmbientHostSecretValue) != 0) {
+        std::fprintf(stderr, "inheriting spawn lost ambient host var\n");
+        return 38;
+    }
+    for (const auto& probe : ParentOnlyProbes) {
+        if (std::getenv(probe.name) != nullptr) {
+            std::fprintf(stderr, "inheriting spawn leaked parent-only %s\n", probe.name);
+            return 39;
+        }
+    }
+    if (std::getenv("ANYPS5_LOG_FILE") != nullptr || std::getenv("APS5_EBOOT") != nullptr || std::getenv("ANYPS5_STORAGE_FOLDER") != nullptr) {
+        std::fprintf(stderr, "inheriting spawn leaked spawn-stripped parent var\n");
+        return 40;
+    }
+    for (const auto& probe : ForwardedOptOutProbes) {
+        const char* value = std::getenv(probe.name);
+        if (value == nullptr || std::strcmp(value, probe.value) != 0) {
+            std::fprintf(stderr, "inheriting spawn lost host protective opt-out %s=%s\n", probe.name, probe.value);
+            return 41;
+        }
+    }
+    return 0;
+}
+
+int VerifyGuestReportOptOutChild() {
+    const char* report = std::getenv("APS5_REPORT");
+    if (report == nullptr || std::strcmp(report, "0") != 0) {
+        std::fprintf(stderr, "explicit spawn stripped guest APS5_REPORT=0 opt-out\n");
+        return 42;
+    }
+    const char* benign = std::getenv("GUEST_BENIGN_VAR");
+    if (benign == nullptr || std::strcmp(benign, "guest-report-optout") != 0) {
+        std::fprintf(stderr, "explicit spawn lost benign var alongside guest APS5_REPORT=0\n");
+        return 43;
+    }
+    if (std::getenv(AmbientHostSecretName) != nullptr) {
+        std::fprintf(stderr, "explicit spawn with guest APS5_REPORT=0 leaked ambient host secret\n");
+        return 44;
+    }
+    const char* noPrune = std::getenv("APS5_SHADER_CACHE_NO_PRUNE");
+    if (noPrune == nullptr || std::strcmp(noPrune, "1") != 0) {
+        std::fprintf(stderr, "explicit spawn lost host APS5_SHADER_CACHE_NO_PRUNE=1\n");
+        return 45;
+    }
+    return 0;
+}
+
 int VerifyExecChild() {
     if (const int common = VerifyCommonChild(); common != 0) return common;
+    if (std::getenv("PATH") == nullptr) {
+        std::fprintf(stderr, "replacement exec lost host PATH\n");
+        return 14;
+    }
     const char* logFile = std::getenv("ANYPS5_LOG_FILE");
     if (logFile == nullptr || logFile[0] == '\0') {
         std::fprintf(stderr, "replacement exec lost host ANYPS5_LOG_FILE\n");
@@ -275,6 +374,15 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[index], SpawnChildFlag) == 0) {
             return VerifySpawnChild();
         }
+        if (std::strcmp(argv[index], EmptySpawnChildFlag) == 0) {
+            return VerifyEmptySpawnChild();
+        }
+        if (std::strcmp(argv[index], InheritingSpawnChildFlag) == 0) {
+            return VerifyInheritingSpawnChild();
+        }
+        if (std::strcmp(argv[index], GuestReportOptOutChildFlag) == 0) {
+            return VerifyGuestReportOptOutChild();
+        }
         if (std::strcmp(argv[index], ExecChildFlag) == 0) {
             return VerifyExecChild();
         }
@@ -298,6 +406,7 @@ int main(int argc, char** argv) {
     for (const auto& probe : ForwardedOptOutProbes) {
         Require(_putenv_s(probe.name, probe.value) == 0, probe.name);
     }
+    Require(_putenv_s(AmbientHostSecretName, AmbientHostSecretValue) == 0, "set parent AMBIENT_HOST_SECRET");
 #else
     for (const auto& probe : ParentOnlyProbes) {
         Require(::setenv(probe.name, probe.value, 1) == 0, probe.name);
@@ -308,6 +417,7 @@ int main(int argc, char** argv) {
     for (const auto& probe : ForwardedOptOutProbes) {
         Require(::setenv(probe.name, probe.value, 1) == 0, probe.name);
     }
+    Require(::setenv(AmbientHostSecretName, AmbientHostSecretValue, 1) == 0, "set parent AMBIENT_HOST_SECRET");
     {
         std::string readBack;
         Require(ReadHostEnvironment_nid_no_patch("APS5_EBOOT", readBack) && readBack == own.string(),
@@ -328,9 +438,15 @@ int main(int argc, char** argv) {
     char childProgram[] = "/app0/env-sanitize-child.bin";
     char childName[] = "env-sanitize-child.bin";
     char spawnFlagArg[] = "--verify-sanitized-spawn-env";
+    char emptySpawnFlagArg[] = "--verify-empty-spawn-env";
+    char inheritingSpawnFlagArg[] = "--verify-inheriting-spawn-env";
+    char guestReportOptOutFlagArg[] = "--verify-guest-report-optout";
     char execFlagArg[] = "--verify-sanitized-exec-env";
     char reportOptOutArg[] = "--verify-report-optout";
     char* spawnEbootArgv[] = {ebootProgram, spawnFlagArg, nullptr};
+    char* emptySpawnEbootArgv[] = {ebootProgram, emptySpawnFlagArg, nullptr};
+    char* inheritingSpawnEbootArgv[] = {ebootProgram, inheritingSpawnFlagArg, nullptr};
+    char* guestReportOptOutArgv[] = {ebootProgram, guestReportOptOutFlagArg, nullptr};
     char* spawnChildArgv[] = {childProgram, spawnFlagArg, nullptr};
     char* execEbootArgv[] = {ebootProgram, execFlagArg, nullptr};
     char* execChildArgv[] = {childProgram, execFlagArg, nullptr};
@@ -350,6 +466,43 @@ int main(int argc, char** argv) {
     int status = -1;
     Require(waitpid_nid_postfix(spawnedPid, &status, 0) == spawnedPid, "waitpid after posix_spawn");
     Require((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0, "posix_spawn child verified sanitized env");
+
+    char* emptyExplicitEnv[] = {nullptr};
+    spawnedPid = 0;
+    Require(posix_spawn_nid_postfix(&spawnedPid, ebootProgram, nullptr, nullptr, emptySpawnEbootArgv, emptyExplicitEnv) == 0,
+        "posix_spawn with empty explicit envp");
+    status = -1;
+    Require(waitpid_nid_postfix(spawnedPid, &status, 0) == spawnedPid, "waitpid after empty explicit posix_spawn");
+    Require((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0, "empty explicit posix_spawn child excluded ambient host env");
+
+    spawnedPid = 0;
+    Require(posix_spawn_nid_postfix(&spawnedPid, ebootProgram, nullptr, nullptr, inheritingSpawnEbootArgv, nullptr) == 0,
+        "inheriting posix_spawn with null envp");
+    status = -1;
+    Require(waitpid_nid_postfix(spawnedPid, &status, 0) == spawnedPid, "waitpid after inheriting posix_spawn");
+    Require((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0, "inheriting posix_spawn child preserved host opt-outs including APS5_SHADER_CACHE_NO_PRUNE");
+
+    {
+#ifdef _WIN32
+        Require(_putenv_s("APS5_REPORT", "") == 0, "unset parent APS5_REPORT");
+#else
+        Require(::unsetenv("APS5_REPORT") == 0, "unset parent APS5_REPORT");
+#endif
+        char guestReportOptOutEntry[] = "APS5_REPORT=0";
+        char guestBenignOptOutEntry[] = "GUEST_BENIGN_VAR=guest-report-optout";
+        char* guestReportOptOutEnv[] = {guestReportOptOutEntry, guestBenignOptOutEntry, nullptr};
+        spawnedPid = 0;
+        Require(posix_spawn_nid_postfix(&spawnedPid, ebootProgram, nullptr, nullptr, guestReportOptOutArgv, guestReportOptOutEnv) == 0,
+            "posix_spawn with guest APS5_REPORT=0 opt-out");
+        status = -1;
+        Require(waitpid_nid_postfix(spawnedPid, &status, 0) == spawnedPid, "waitpid after guest report opt-out posix_spawn");
+        Require((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0, "explicit posix_spawn child preserved guest APS5_REPORT=0 opt-out");
+#ifdef _WIN32
+        Require(_putenv_s("APS5_REPORT", "0") == 0, "restore parent APS5_REPORT=0");
+#else
+        Require(::setenv("APS5_REPORT", "0", 1) == 0, "restore parent APS5_REPORT=0");
+#endif
+    }
 
     Require(setenv_nid_postfix("PATH", "/app0", 1) == 0, "set guest PATH for posix_spawnp");
     Require(posix_spawnp_nid_postfix(&spawnedPid, childName, nullptr, nullptr, spawnChildArgv, invalidEntryEnv) == 14,

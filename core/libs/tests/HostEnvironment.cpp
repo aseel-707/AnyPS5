@@ -130,7 +130,8 @@ int main() {
     char h11[] = "ANYPS5_STORAGE_FOLDER=/tmp/usb-mount";
     char h12[] = "APS5_DUMP_FRAMES=4";
     char h13[] = "APS5_DUMP_FRAMES_EVERY=2";
-    char* const hostEnv[] = {h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, nullptr};
+    char h14[] = "AMBIENT_HOST_SECRET=top-secret-token";
+    char* const hostEnv[] = {h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, nullptr};
 
     char g1[] = "ANYPS5_MAIN_EXECUTABLE=/evil/eboot";
     char g2[] = "ANYPS5_SHADER_CACHE_DIR=/evil/cache";
@@ -202,6 +203,12 @@ int main() {
         Require(!HostEnvironment::IsParentOnlyHostEntry(name, "/trusted/path", HostEnvironment::LaunchKind::Replace), name);
     }
 
+    Require(!HostEnvironment::IsBlockedGuestEntry("APS5_REPORT", "0"), "guest APS5_REPORT=0 opt-out allowed");
+    Require(!HostEnvironment::IsBlockedGuestEntry("aps5_report", "0"), "guest aps5_report=0 opt-out allowed");
+    Require(HostEnvironment::IsBlockedGuestEntry("APS5_REPORT", "1"), "guest APS5_REPORT=1 opt-in blocked");
+    Require(HostEnvironment::IsBlockedGuestEntry("APS5_REPORT", ""), "guest empty APS5_REPORT blocked");
+    Require(HostEnvironment::IsBlockedGuestEntry("APS5_REPORT", "off"), "guest non-zero APS5_REPORT blocked");
+
     Require(!HostEnvironment::IsParentOnlyHostEntry("PATH", "/usr/bin", HostEnvironment::LaunchKind::Spawn), "PATH stays inheritable");
     Require(!HostEnvironment::IsParentOnlyHostEntry("APS5_REPORT", "0", HostEnvironment::LaunchKind::Spawn), "APS5_REPORT=0 opt-out stays inheritable on Spawn");
     Require(!HostEnvironment::IsParentOnlyHostEntry("aps5_report", "0", HostEnvironment::LaunchKind::Spawn), "aps5_report=0 case-insensitive opt-out stays inheritable on Spawn");
@@ -270,6 +277,7 @@ int main() {
 
     const std::vector<std::string> hostWithoutOptOuts = {
         "PATH=/usr/bin",
+        "AMBIENT_HOST_SECRET=do-not-leak",
     };
     const std::vector<std::string> guestEnablingOptOuts = {
         "ANYPS5_NO_SHADER_CACHE=1",
@@ -284,6 +292,36 @@ int main() {
     Require(!HasName(mergedGuestBlockedOptOuts, "APS5_PIPELINE_CACHE_NO_SAVE"), "guest cannot inject APS5_PIPELINE_CACHE_NO_SAVE");
     Require(!HasName(mergedGuestBlockedOptOuts, "APS5_PIPELINE_CACHE_NO_LOAD"), "guest cannot inject APS5_PIPELINE_CACHE_NO_LOAD");
     Require(!HasName(mergedGuestBlockedOptOuts, "APS5_NET_DISCONNECTED"), "guest cannot inject APS5_NET_DISCONNECTED");
+    Require(!HasName(mergedGuestBlockedOptOuts, "AMBIENT_HOST_SECRET"), "explicit spawn excludes ambient host secret");
+    Require(!HasName(mergedGuestBlockedOptOuts, "PATH"), "explicit spawn excludes ambient host PATH");
+
+    const std::vector<std::string> guestWithReportOptOut = {
+        "APS5_REPORT=0",
+        "BENIGN_GUEST=ok",
+    };
+    for (const auto kind : {HostEnvironment::LaunchKind::Spawn, HostEnvironment::LaunchKind::Replace}) {
+        const auto mergedGuestReportOptOut = HostEnvironment::MergePosixEnvironment(hostWithoutOptOuts, guestWithReportOptOut, true, kind);
+        Require(Contains(mergedGuestReportOptOut, "APS5_REPORT=0"), "guest APS5_REPORT=0 opt-out preserved");
+        Require(Contains(mergedGuestReportOptOut, "BENIGN_GUEST=ok"), "benign guest var preserved with guest APS5_REPORT=0");
+        if (kind == HostEnvironment::LaunchKind::Spawn) {
+            Require(!HasName(mergedGuestReportOptOut, "AMBIENT_HOST_SECRET"), "explicit spawn with guest APS5_REPORT=0 excludes ambient host secret");
+        }
+    }
+
+    const std::vector<std::string> emptyGuestEnv;
+    const auto emptyExplicitSpawn = HostEnvironment::MergePosixEnvironment(hostWithProtectiveOptOuts, emptyGuestEnv, true, HostEnvironment::LaunchKind::Spawn);
+    Require(Contains(emptyExplicitSpawn, "APS5_REPORT=0"), "empty explicit spawn keeps policy APS5_REPORT=0");
+    Require(Contains(emptyExplicitSpawn, "ANYPS5_NO_SHADER_CACHE=1"), "empty explicit spawn keeps policy ANYPS5_NO_SHADER_CACHE=1");
+    Require(Contains(emptyExplicitSpawn, "APS5_SHADER_CACHE_NO_PRUNE=1"), "empty explicit spawn keeps policy APS5_SHADER_CACHE_NO_PRUNE=1");
+    Require(Contains(emptyExplicitSpawn, "APS5_PIPELINE_CACHE_NO_SAVE=1"), "empty explicit spawn keeps policy APS5_PIPELINE_CACHE_NO_SAVE=1");
+    Require(Contains(emptyExplicitSpawn, "APS5_PIPELINE_CACHE_NO_LOAD=1"), "empty explicit spawn keeps policy APS5_PIPELINE_CACHE_NO_LOAD=1");
+    Require(Contains(emptyExplicitSpawn, "APS5_NET_DISCONNECTED=1"), "empty explicit spawn keeps policy APS5_NET_DISCONNECTED=1");
+    Require(!HasName(emptyExplicitSpawn, "PATH"), "empty explicit spawn excludes ambient host PATH");
+    Require(!HasName(emptyExplicitSpawn, "ANYPS5_STORAGE_FOLDER"), "empty explicit spawn excludes parent ANYPS5_STORAGE_FOLDER");
+    Require(emptyExplicitSpawn.size() == 6, "empty explicit spawn contains only policy-required entries");
+
+    const auto emptyExplicitSpawnNoPolicy = HostEnvironment::MergePosixEnvironment(hostWithoutOptOuts, emptyGuestEnv, true, HostEnvironment::LaunchKind::Spawn);
+    Require(emptyExplicitSpawnNoPolicy.empty(), "empty explicit spawn without host opt-outs yields empty child env");
 
     char reportOptOut[] = "APS5_REPORT=0";
     char reportOptIn[] = "APS5_REPORT=1";
@@ -328,8 +366,9 @@ int main() {
     Require(Contains(mergedSnapshot, "BENIGN_GUEST=ok"), "snapshot merge keeps benign guest var");
 
     const auto mergedSpawn = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, true, HostEnvironment::LaunchKind::Spawn);
-    Require(Contains(mergedSpawn, "PATH=/usr/bin"), "spawn: trusted PATH preserved");
-    Require(Contains(mergedSpawn, "LD_LIBRARY_PATH=/trusted/lib"), "spawn: trusted LD_LIBRARY_PATH preserved");
+    Require(!HasName(mergedSpawn, "PATH"), "explicit spawn: ambient host PATH excluded and guest PATH blocked");
+    Require(!HasName(mergedSpawn, "LD_LIBRARY_PATH"), "explicit spawn: ambient host LD_LIBRARY_PATH excluded and guest LD_LIBRARY_PATH blocked");
+    Require(!HasName(mergedSpawn, "AMBIENT_HOST_SECRET"), "explicit spawn: ambient host secret excluded");
     Require(!HasName(mergedSpawn, "ANYPS5_MAIN_EXECUTABLE"), "spawn: unlisted parent ANYPS5_* stripped");
     Require(!HasName(mergedSpawn, "APS5_EBOOT"), "spawn: parent APS5_EBOOT stripped");
     Require(!HasName(mergedSpawn, "ANYPS5_STORAGE_FOLDER"), "spawn: parent ANYPS5_STORAGE_FOLDER stripped");
@@ -346,7 +385,7 @@ int main() {
     Require(!HasName(mergedSpawn, "sdl_dynamic_api"), "spawn: guest sdl_dynamic_api stripped");
     Require(!HasName(mergedSpawn, "NO_EQUALS"), "spawn: malformed entry stripped");
     Require(!HasName(mergedSpawn, "BAD_UTF8"), "spawn: invalid UTF-8 entry stripped");
-    Require(Contains(mergedSpawn, "BENIGN_HOST=from_guest"), "spawn: benign host variable overridden");
+    Require(Contains(mergedSpawn, "BENIGN_HOST=from_guest"), "spawn: benign guest variable passed through");
     Require(Contains(mergedSpawn, "BENIGN_GUEST=ok"), "spawn: benign guest variable passed through");
 
     const auto mergedReplace = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, true, HostEnvironment::LaunchKind::Replace);
@@ -377,6 +416,9 @@ int main() {
     Require(Contains(mergedVector, "BENIGN_GUEST=from_vector"), "vector merge passes benign guest var");
 
     const auto hostOnly = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, false);
+    Require(Contains(hostOnly, "PATH=/usr/bin"), "mergeGuest=false preserves host PATH");
+    Require(Contains(hostOnly, "LD_LIBRARY_PATH=/trusted/lib"), "mergeGuest=false preserves host LD_LIBRARY_PATH");
+    Require(Contains(hostOnly, "AMBIENT_HOST_SECRET=top-secret-token"), "mergeGuest=false preserves host ambient var");
     Require(Contains(hostOnly, "BENIGN_HOST=from_host"), "mergeGuest=false preserves host");
     Require(!HasName(hostOnly, "BENIGN_GUEST"), "mergeGuest=false ignores guest");
     Require(!HasName(hostOnly, "APS5_PAD_RECORD"), "mergeGuest=false strips parent APS5_PAD_RECORD");
