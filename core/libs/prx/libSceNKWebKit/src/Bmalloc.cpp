@@ -7,9 +7,25 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <random>
+#include <unordered_map>
 
 namespace NKWebKit {
+
+namespace {
+
+std::mutex& LiveAllocationsMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+
+std::unordered_map<const void*, std::size_t>& LiveAllocations() {
+    static auto* allocations = new std::unordered_map<const void*, std::size_t>();
+    return *allocations;
+}
+
+}
 
 struct AllocationHeader {
     void* raw;
@@ -40,7 +56,12 @@ void* PlaceAllocation(std::size_t size, std::size_t alignment) {
     auto* header = reinterpret_cast<AllocationHeader*>(payloadAddr - overhead);
     header->raw = raw;
     header->size = size;
-    return reinterpret_cast<void*>(payloadAddr);
+    auto* payload = reinterpret_cast<void*>(payloadAddr);
+    {
+        std::lock_guard<std::mutex> lock(LiveAllocationsMutex());
+        LiveAllocations()[payload] = size;
+    }
+    return payload;
 }
 
 void* Allocate(std::size_t size, std::size_t alignment = 16) {
@@ -59,8 +80,26 @@ void Deallocate(void* ptr) {
     if (!ptr) {
         return;
     }
+    {
+        std::lock_guard<std::mutex> lock(LiveAllocationsMutex());
+        LiveAllocations().erase(ptr);
+    }
     auto* header = reinterpret_cast<AllocationHeader*>(reinterpret_cast<char*>(ptr) - sizeof(AllocationHeader));
     std::free(header->raw);
+}
+
+bool LookupAllocationSize(const void* ptr, std::size_t& outSize) {
+    if (!ptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(LiveAllocationsMutex());
+    const auto& allocations = LiveAllocations();
+    const auto it = allocations.find(ptr);
+    if (it == allocations.end()) {
+        return false;
+    }
+    outSize = it->second;
+    return true;
 }
 
 std::size_t AllocationSize(const void* ptr) {

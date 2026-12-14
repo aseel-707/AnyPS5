@@ -37,6 +37,7 @@
 
 #include "prx/libSceNKWebKit/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/AuthenticationChallengeExports.hpp"
+#include "prx/libSceNKWebKit/include/ScrollableAreaExports.hpp"
 #include "prx/libSceNKWebKit/include/ScrollbarValueExports.hpp"
 #include "prx/libSceNKWebKit/include/SessionCookieExports.hpp"
 #include "prx/libSceNKWebKit/include/ContentTypeExports.hpp"
@@ -114,6 +115,7 @@
 #include "prx/libSceNKWebKit/include/DOMExceptionExports.hpp"
 #include "prx/libSceNKWebKit/include/RegionExports.hpp"
 #include "prx/libSceNKWebKit/include/PerspectiveTransformOperationExports.hpp"
+#include "prx/libSceNKWebKit/include/SkewIdentityTransformOperationExports.hpp"
 #include "prx/libSceNKWebKit/include/ContentSearchUtilitiesExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorContentSearchRegexExports.hpp"
 #include "prx/libSceNKWebKit/include/SpeculatedTypeExports.hpp"
@@ -157,4 +159,5 @@
 #include "prx/libSceNKWebKit/include/SQLiteExports.hpp"
 #include "prx/libSceNKWebKit/include/SQLiteFileSystemDatabaseExports.hpp"
 #include "prx/libSceNKWebKit/include/DisplayListDrawGlyphsExports.hpp"
+#include "prx/libSceNKWebKit/include/SharedBufferExports.hpp"
 #include "prx/libSceNKWebKit/include/PathExports.hpp"
