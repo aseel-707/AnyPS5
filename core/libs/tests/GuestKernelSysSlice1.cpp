@@ -5,9 +5,14 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -472,6 +477,67 @@ void CheckMemoryExports() {
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(partialReplaced), PageSize) == 0,
                     "unmap of surviving replaced page failed");
         }
+#if defined(__linux__) || defined(__APPLE__)
+        {
+            void* trappedTarget = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&trappedTarget, PageSize, GuestProtReadWrite, 0) == 0 && trappedTarget != nullptr,
+                    "initial flexible map for read-trap replacement test failed");
+            std::memset(trappedTarget, 0x5c, PageSize);
+            static std::atomic<int> readTrapResolved{0};
+            readTrapResolved.store(0, std::memory_order_release);
+            const auto resolveTrap = [](std::uintptr_t begin, std::uintptr_t end) {
+                readTrapResolved.fetch_add(1, std::memory_order_acq_rel);
+                GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(begin, end - begin);
+            };
+            if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() &&
+                GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(resolveTrap)) {
+                Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(trappedTarget), PageSize),
+                        "failed to arm read trap on flexible mapping before fixed replacement");
+                void* fixedRo = trappedTarget;
+                Require(sceKernelMapNamedSystemFlexibleMemory2(&fixedRo, PageSize, GuestProtRead, GuestMapFixed, "read_trap_ro") == 0 &&
+                            fixedRo == trappedTarget,
+                        "fixed read-only replacement over read-trapped mapping failed");
+                Require(static_cast<unsigned char*>(fixedRo)[0] == 0,
+                        "fixed read-only replacement over read-trapped mapping did not zero page");
+                Require(readTrapResolved.load(std::memory_order_acquire) == 0,
+                        "fixed read-only replacement over read-trapped mapping triggered stale read trap");
+                Require(!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(fixedRo), PageSize),
+                        "fixed read-only replacement over read-trapped mapping stayed writable in write-watch state");
+#ifdef __APPLE__
+                mach_vm_address_t regionAddr = reinterpret_cast<std::uintptr_t>(fixedRo);
+                mach_vm_size_t regionSize = 0;
+                vm_region_basic_info_data_64_t regionInfo{};
+                mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t regionObject = MACH_PORT_NULL;
+                Require(mach_vm_region(mach_task_self(), &regionAddr, &regionSize, VM_REGION_BASIC_INFO_64,
+                                       reinterpret_cast<vm_region_info_t>(&regionInfo), &regionCount, &regionObject) == KERN_SUCCESS &&
+                            regionAddr <= reinterpret_cast<std::uintptr_t>(fixedRo) &&
+                            regionAddr + regionSize >= reinterpret_cast<std::uintptr_t>(fixedRo) + PageSize &&
+                            (regionInfo.protection & (VM_PROT_READ | VM_PROT_WRITE)) == VM_PROT_READ,
+                        "fixed read-only replacement over read-trapped mapping did not preserve PROT_READ on macOS");
+#elif defined(__linux__)
+                const auto targetAddr = reinterpret_cast<std::uintptr_t>(fixedRo);
+                std::ifstream maps("/proc/self/maps");
+                std::string line;
+                bool foundReadOnly = false;
+                while (std::getline(maps, line)) {
+                    unsigned long long start = 0;
+                    unsigned long long end = 0;
+                    char perms[8]{};
+                    if (std::sscanf(line.c_str(), "%llx-%llx %7s", &start, &end, perms) == 3 &&
+                        start <= targetAddr && end >= targetAddr + PageSize) {
+                        foundReadOnly = perms[0] == 'r' && perms[1] == '-';
+                        break;
+                    }
+                }
+                Require(foundReadOnly, "fixed read-only replacement over read-trapped mapping did not preserve PROT_READ on Linux");
+#endif
+                GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(nullptr);
+            }
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(trappedTarget), PageSize) == 0,
+                    "unmap after read-trap replacement test failed");
+        }
+#endif
 #ifdef _WIN32
         {
             void* winGapTarget = nullptr;

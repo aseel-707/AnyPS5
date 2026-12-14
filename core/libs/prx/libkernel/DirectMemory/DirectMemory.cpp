@@ -1444,23 +1444,27 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
                 }
                 if (sameBacking) return;
             } else {
-                EraseMappings(address, address + len);
 #ifdef _WIN32
+                EraseMappings(address, address + len);
                 if (zero) GuestArena::GuestArenaMapZero_nid_postfix(addr, len);
                 else {
                     GuestArena::GuestArenaReset_nid_postfix(addr, len);
                     if (nativeProtection != PROT_NONE) CommitArenaRange(addr, len, WinProtFromPosix(nativeProtection));
                 }
 #elif defined(__EMSCRIPTEN__)
+                EraseMappings(address, address + len);
                 GuestArena::GuestArenaReset_nid_postfix(addr, len);
                 GuestArena::GuestArenaCommit_nid_postfix(addr, len, 0x04, PS5_PAGE_SIZE);
 #else
+                StagedDirectIndex stagedErase(address, address + len, std::vector<std::pair<std::uintptr_t, DirectMapping>>{});
                 const bool unwatched = nativeProtection == PROT_NONE && InMapperWindow(addr, len);
-                const bool watched = unwatched && GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addr, len);
-                if (::mmap(addr, len, nativeProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
-                    const int error = errno;
-                    if (watched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
-                    throw std::system_error(error, std::generic_category(), "remap anonymous memory");
+                {
+                    ScopedWriteWatchReplace writeWatchReplace;
+                    if (::mmap(addr, len, nativeProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                        throw std::system_error(errno, std::generic_category(), "remap anonymous memory");
+                    }
+                    stagedErase.Commit();
+                    writeWatchReplace.Discard(addr, len, nativeProtection);
                 }
                 if (!unwatched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
 #if defined(__linux__)
