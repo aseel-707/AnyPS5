@@ -1054,7 +1054,8 @@ set(ICU_RECOVERED_SOURCES
     ResourceBundle.cpp
     ResourceUtf8.cpp
     StringSearch.cpp
-    UText.cpp)
+    UText.cpp
+    UTextBackend.cpp)
 target_sources(libSceIcu PRIVATE ${ICU_RECOVERED_SOURCES})
 
 if(BUILD_TESTING)
@@ -1555,6 +1556,17 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_icu_utext_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UTextBehavior.cpp)
+    target_include_directories(guest_icu_utext_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_utext_behavior_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_utext_behavior_tests)
+    add_test(NAME guest_icu_utext_behavior COMMAND guest_icu_utext_behavior_tests)
+    set_tests_properties(guest_icu_utext_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_utext_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
     add_test_executable(guest_icu_collator_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CollatorBehavior.cpp)
     target_include_directories(guest_icu_collator_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ICU_SOURCE_DIR}/common)
     target_link_libraries(guest_icu_collator_behavior_tests PRIVATE libSceIcu libc icu_common)

@@ -137,10 +137,14 @@ extern "C" int KeepHostStandardOutput_nid_no_patch();
 class FileStream;
 extern "C" std::recursive_mutex& FileStreamRegistryMutex_nid_no_patch();
 extern "C" FileStream*& FileStreamRegistryHead_nid_no_patch();
-void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate = {});
+void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate = {},
+    std::uint64_t* identityOut = nullptr);
 void UnlinkFileStream_nid_no_patch(FileStream* stream);
-std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false);
-void UnpinFileStream_nid_no_patch(FileStream* stream);
+std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false,
+    std::optional<std::uint64_t> expectedIdentity = std::nullopt);
+extern "C" void PinFileStreamIfValidInto_nid_no_patch(FileStream* stream, bool allowRetiredStatic,
+    bool hasExpectedIdentity, std::uint64_t expectedIdentity, std::shared_ptr<std::recursive_mutex>* gateOut);
+extern "C" void UnpinFileStream_nid_no_patch(FileStream* stream);
 void RetireFileStream_nid_no_patch(FileStream* stream);
 std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream* stream);
 void PublishFileStreamReopen_nid_no_patch(FileStream* stream, std::uint64_t reservation);
@@ -184,9 +188,9 @@ class FileStream {
     bool _registered_nid_no_patch = false;
     bool _retired_nid_no_patch = false;
 
-    friend void RegisterFileStream_nid_no_patch(FileStream*, std::shared_ptr<std::recursive_mutex>);
+    friend void RegisterFileStream_nid_no_patch(FileStream*, std::shared_ptr<std::recursive_mutex>, std::uint64_t*);
     friend void UnlinkFileStream_nid_no_patch(FileStream*);
-    friend std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream*, bool);
+    friend std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream*, bool, std::optional<std::uint64_t>);
     friend void UnpinFileStream_nid_no_patch(FileStream*);
     friend void RetireFileStream_nid_no_patch(FileStream*);
     friend std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream*);
@@ -308,8 +312,8 @@ public:
         if (_registered_nid_no_patch) UnlinkFileStream_nid_no_patch(this);
     }
 
-    void Register_nid_no_patch(std::shared_ptr<std::recursive_mutex> preallocatedGate = {}) {
-        RegisterFileStream_nid_no_patch(this, std::move(preallocatedGate));
+    void Register_nid_no_patch(std::shared_ptr<std::recursive_mutex> preallocatedGate = {}, std::uint64_t* identityOut = nullptr) {
+        RegisterFileStream_nid_no_patch(this, std::move(preallocatedGate), identityOut);
     }
 
     static std::recursive_mutex& RegistryMutex_nid_no_patch() { return FileStreamRegistryMutex_nid_no_patch(); }
@@ -901,8 +905,11 @@ public:
     bool Valid() const { return _stream != nullptr && _gate != nullptr; }
 };
 
-inline FileStreamLease_nid_no_patch AcquireFileStreamLease_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false) {
-    auto gate = PinFileStreamIfValid_nid_no_patch(stream, allowRetiredStatic);
+inline FileStreamLease_nid_no_patch AcquireFileStreamLease_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false,
+    std::optional<std::uint64_t> expectedIdentity = std::nullopt) {
+    std::shared_ptr<std::recursive_mutex> gate;
+    PinFileStreamIfValidInto_nid_no_patch(stream, allowRetiredStatic, expectedIdentity.has_value(),
+        expectedIdentity.value_or(0), &gate);
     FileStream* const pinned = gate ? stream : nullptr;
     return FileStreamLease_nid_no_patch(pinned, std::move(gate));
 }
@@ -911,8 +918,9 @@ class FileStreamOperation_nid_no_patch {
     FileStreamLease_nid_no_patch _lease;
     std::unique_lock<std::recursive_mutex> _lock;
 public:
-    explicit FileStreamOperation_nid_no_patch(FileStream* stream)
-        : _lease(AcquireFileStreamLease_nid_no_patch(stream, true)) {
+    explicit FileStreamOperation_nid_no_patch(FileStream* stream, bool allowRetiredStatic = true,
+        std::optional<std::uint64_t> expectedIdentity = std::nullopt)
+        : _lease(AcquireFileStreamLease_nid_no_patch(stream, allowRetiredStatic, expectedIdentity)) {
         if (_lease.Valid()) _lock = std::unique_lock<std::recursive_mutex>(*_lease.Gate());
     }
     FileStreamOperation_nid_no_patch(const FileStreamOperation_nid_no_patch&) = delete;
@@ -929,5 +937,7 @@ extern FileStream* __stdinp_nid_postfix;
 extern FileStream _Stdout_nid_postfix;
 extern FileStream _Stderr_nid_postfix;
 }
+
+extern "C" FileStream* OpenFileStreamWithIdentity_nid_no_patch(const char* filename, const char* mode, std::uint64_t* identityOut, bool requireSeekableRegular = false);
 
 #endif

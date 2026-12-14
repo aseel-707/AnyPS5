@@ -28,6 +28,7 @@
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -105,13 +106,59 @@ static int OpenNativeDescriptor(const std::filesystem::path& path, const std::st
 }
 #endif
 
-static std::FILE* OpenNative(const std::filesystem::path& path, const std::string& nativeMode) {
+static std::FILE* OpenNative(const std::filesystem::path& path, const std::string& nativeMode, bool requireSeekableRegular) {
 #ifdef _WIN32
-    return FileStream::StreamFromDescriptor(OpenNativeDescriptor(path, nativeMode), nativeMode.c_str(), false);
+    const int descriptor = OpenNativeDescriptor(path, nativeMode);
+    if (requireSeekableRegular && descriptor >= 0) {
+        const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
+        struct _stat64 status{};
+        const bool statOk = ::_fstat64(descriptor, &status) == 0;
+        if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_DISK ||
+            !statOk || (status.st_mode & _S_IFMT) != _S_IFREG) {
+            const bool isDir = statOk && (status.st_mode & _S_IFMT) == _S_IFDIR;
+            ::_close(descriptor);
+            errno = isDir ? EISDIR : ESPIPE;
+            return nullptr;
+        }
+    }
+    return FileStream::StreamFromDescriptor(descriptor, nativeMode.c_str(), false);
 #else
+    if (requireSeekableRegular) {
+        int descriptor = -1;
+        do {
+            descriptor = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        } while (descriptor < 0 && errno == EINTR);
+        if (descriptor < 0) return nullptr;
+        struct stat status{};
+        const bool statOk = ::fstat(descriptor, &status) == 0;
+        if (!statOk || !S_ISREG(status.st_mode)) {
+            const bool isDir = statOk && S_ISDIR(status.st_mode);
+            ::close(descriptor);
+            errno = isDir ? EISDIR : ESPIPE;
+            return nullptr;
+        }
+        const int fdFlags = ::fcntl(descriptor, F_GETFL, 0);
+        if (fdFlags >= 0 && (fdFlags & O_NONBLOCK) != 0) {
+            static_cast<void>(::fcntl(descriptor, F_SETFL, fdFlags & ~O_NONBLOCK));
+        }
+        std::FILE* const stream = ::fdopen(descriptor, nativeMode.c_str());
+        if (!stream) {
+            const int error = errno;
+            ::close(descriptor);
+            errno = error;
+            return nullptr;
+        }
+        return stream;
+    }
     return std::fopen(path.c_str(), nativeMode.c_str());
 #endif
 }
+
+#ifndef _WIN32
+static std::FILE* OpenNative(const std::filesystem::path& path, const std::string& nativeMode) {
+    return OpenNative(path, nativeMode, false);
+}
+#endif
 
 #ifdef _WIN32
 static bool MoveAppendingHandle(int descriptor, HANDLE handle, DWORD access, DWORD options) {
@@ -671,19 +718,21 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
       catch (const std::filesystem::filesystem_error&) { errno = 5; return nullptr; }
 }
 
-static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path& path, const GuestFileMode& parsed) {
+static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path& path, const GuestFileMode& parsed,
+    std::uint64_t* identityOut, bool requireSeekableRegular) {
     if (!AppArchiveOnly_nid_no_patch(path)) return std::nullopt;
     AppArchiveNode node{};
     if (!AppArchiveLookup_nid_no_patch(path, &node)) throw std::logic_error("fopen: " + path.string() + " left app0.zar while opening");
     if (parsed.exclusive) { errno = 17; return nullptr; }
     if (parsed.writes) { errno = 30; return nullptr; }
     if (node.Directory) {
+        if (requireSeekableRegular) { errno = 21; return nullptr; }
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
         if (!device) return nullptr;
         auto preallocatedGate = std::make_shared<std::recursive_mutex>();
         auto stream = std::make_unique<FileStream>(device.get(), true, FileStream::Registration::Deferred);
         stream->MarkDirectory();
-        stream->Register_nid_no_patch(std::move(preallocatedGate));
+        stream->Register_nid_no_patch(std::move(preallocatedGate), identityOut);
         device.release();
         return stream.release();
     }
@@ -710,16 +759,23 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     const int attached = ::fileno(native);
 #endif
     AppArchiveAttachMaterialized_nid_no_patch(attached, node);
-    auto stream = std::make_unique<FileStream>(handle.get(), true);
+    auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+    auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
+    stream->Register_nid_no_patch(std::move(preallocatedGate), identityOut);
     handle.release();
     return stream.release();
 }
 
-FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
-    if (!mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
+static FileStream* OpenStreamInternal(const char* filename, const char* mode, std::uint64_t* identityOut, bool requireSeekableRegular) {
+    if (identityOut) *identityOut = 0;
+    if (!mode) throw std::runtime_error(std::string("fopen_nid_postfix: ") + FOPEN_MSG_NULL_ARG);
     [[maybe_unused]] const int callerErrno = errno;
     const auto parsed = ParseFileMode(mode);
     if (!parsed) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    if (requireSeekableRegular && (parsed->writes || parsed->append || parsed->exclusive)) {
         errno = EINVAL;
         return nullptr;
     }
@@ -731,44 +787,59 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
     }
     filename = guestName.c_str();
     if (IsRandomDevicePath(filename)) {
-        if (parsed->writes) throw std::runtime_error(std::string(__func__) + ": writing to " + filename + " is not implemented");
+        if (requireSeekableRegular) {
+            errno = 29;
+            return nullptr;
+        }
+        if (parsed->writes) throw std::runtime_error(std::string("fopen_nid_postfix: writing to ") + filename + " is not implemented");
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
         if (!device) return nullptr;
         auto preallocatedGate = std::make_shared<std::recursive_mutex>();
         auto stream = std::make_unique<FileStream>(device.get(), true, FileStream::Registration::Deferred);
         stream->MarkRandomDevice();
-        stream->Register_nid_no_patch(std::move(preallocatedGate));
+        stream->Register_nid_no_patch(std::move(preallocatedGate), identityOut);
         device.release();
         return stream.release();
     }
     std::filesystem::path fpath;
     if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, fpath, false, true) : 2) { errno = error; return nullptr; }
-    if (const auto archived = OpenArchivedStream(fpath, *parsed)) return *archived;
+    if (const auto archived = OpenArchivedStream(fpath, *parsed, identityOut, requireSeekableRegular)) return *archived;
     if (parsed->native.front() != 'r')
         if (const int error = AppArchiveCreateError_nid_no_patch(fpath)) { errno = error; return nullptr; }
-    std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(OpenNative(fpath, parsed->native), std::fclose);
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(OpenNative(fpath, parsed->native, requireSeekableRegular), std::fclose);
     if (!handle) {
         const int hostError = errno;
 #ifdef _WIN32
         std::error_code status;
         if (!parsed->writes && GuestErrnoFromHost_nid_no_patch(hostError) == 13 && std::filesystem::is_directory(fpath, status)) {
+            if (requireSeekableRegular) {
+                errno = 21;
+                return nullptr;
+            }
             FileStream* directory = OpenDirectoryStream(fpath);
             if (directory) errno = callerErrno;
             return directory;
         }
 #endif
+        if (requireSeekableRegular && (hostError == EISDIR || hostError == ESPIPE)) {
+            errno = hostError == EISDIR ? 21 : 29;
+            return nullptr;
+        }
         errno = OpenFailure(fpath, parsed->writes, hostError);
         if (errno == 2) errno = NotFoundError_nid_no_patch(fpath);
         return nullptr;
     }
-    // APS5_LOG_OUT("success: \"%s\"", abs_path.c_str());
     if (parsed->append) static_cast<void>(std::fseek(handle.get(), 0, SEEK_END));
     if (parsed->writes) RecordWrittenPath_nid_no_patch(fpath);
     auto preallocatedGate = std::make_shared<std::recursive_mutex>();
     auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
-    stream->Register_nid_no_patch(std::move(preallocatedGate));
+    stream->Register_nid_no_patch(std::move(preallocatedGate), identityOut);
     handle.release();
     return stream.release();
+}
+
+FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
+    return OpenStreamInternal(filename, mode, nullptr, false);
 }
 
 int APS5_VABI fopen_s_nid_postfix(FileStream** result, const char* filename, const char* mode) {
@@ -854,9 +925,13 @@ std::uint64_t& ReservedRegistryIdsRef_nid_no_patch() {
 
 }
 
-void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate) {
+void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate,
+    std::uint64_t* identityOut) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-    if (stream->_registered_nid_no_patch) return;
+    if (stream->_registered_nid_no_patch) {
+        if (identityOut) *identityOut = stream->_registryId_nid_no_patch;
+        return;
+    }
     std::shared_ptr<std::recursive_mutex> gate;
     std::FILE* const native = stream->RawHandle_nid_no_patch();
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr && !gate; cur = cur->_nextStream_nid_no_patch) {
@@ -873,6 +948,7 @@ void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::re
     FileStreamRegistryHead_nid_no_patch() = stream;
     stream->_registered_nid_no_patch = true;
     stream->_retired_nid_no_patch = false;
+    if (identityOut) *identityOut = stream->_registryId_nid_no_patch;
 }
 
 void UnlinkFileStream_nid_no_patch(FileStream* stream) {
@@ -887,11 +963,14 @@ void UnlinkFileStream_nid_no_patch(FileStream* stream) {
     }
 }
 
-std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic) {
+std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic,
+    std::optional<std::uint64_t> expectedIdentity) {
     if (!stream) return nullptr;
+    if (expectedIdentity && *expectedIdentity == 0) return nullptr;
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr; cur = cur->_nextStream_nid_no_patch) {
         if (cur == stream) {
+            if (expectedIdentity && cur->_registryId_nid_no_patch != *expectedIdentity) return nullptr;
             if (stream->_retired_nid_no_patch && (!allowRetiredStatic || stream->IsDynamic())) return nullptr;
             if (stream->_pinCount_nid_no_patch == std::numeric_limits<std::uint32_t>::max())
                 throw std::runtime_error("FileStream: pin count overflow");
@@ -902,7 +981,18 @@ std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStre
     return nullptr;
 }
 
-void UnpinFileStream_nid_no_patch(FileStream* stream) {
+extern "C" void PinFileStreamIfValidInto_nid_no_patch(FileStream* stream, bool allowRetiredStatic,
+    bool hasExpectedIdentity, std::uint64_t expectedIdentity, std::shared_ptr<std::recursive_mutex>* gateOut) {
+    if (!gateOut) return;
+    const auto expected = hasExpectedIdentity ? std::optional<std::uint64_t>{expectedIdentity} : std::nullopt;
+    *gateOut = PinFileStreamIfValid_nid_no_patch(stream, allowRetiredStatic, expected);
+}
+
+extern "C" FileStream* OpenFileStreamWithIdentity_nid_no_patch(const char* filename, const char* mode, std::uint64_t* identityOut, bool requireSeekableRegular) {
+    return OpenStreamInternal(filename, mode, identityOut, requireSeekableRegular);
+}
+
+extern "C" void UnpinFileStream_nid_no_patch(FileStream* stream) {
     if (!stream) return;
     bool destroy = false;
     {

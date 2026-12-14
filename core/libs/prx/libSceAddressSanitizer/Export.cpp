@@ -1,4 +1,6 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
+#include "prx/libSceAddressSanitizer/FakeStackInternal.hpp"
+#include "prx/libSceAddressSanitizer/UbsanInternal.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -745,9 +747,8 @@ void SetShadowBytes(std::uintptr_t addr, std::size_t size, unsigned char value, 
 
 extern "C" {
 
-int APS5_VABI __asan_addr_is_in_fake_stack() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_addr_is_in_fake_stack(void* fake_stack, void* addr, void** beg, void** end) {
+    return AsanFakeStack::AddrIsInFakeStack(fake_stack, addr, beg, end, __func__);
 }
 
 int APS5_VABI __asan_address_is_poisoned() {
@@ -798,9 +799,8 @@ int APS5_VABI __asan_describe_address() {
     return 0;
 }
 
-int APS5_VABI __asan_destroy_fake_stack() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_destroy_fake_stack() {
+    AsanFakeStack::DestroyCurrentFakeStack();
 }
 
 int APS5_VABI __asan_exp_load1() {
@@ -933,9 +933,8 @@ std::size_t APS5_VABI __asan_get_alloc_stack(void* addr, void** trace, std::size
     return QueryStackRecord(RuntimeState().allocStacks, addr, trace, size, threadId, __func__);
 }
 
-int APS5_VABI __asan_get_current_fake_stack() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI __asan_get_current_fake_stack() {
+    return AsanFakeStack::GetCurrentFakeStack();
 }
 
 std::size_t APS5_VABI __asan_get_free_stack(void* addr, void** trace, std::size_t size, std::int32_t* threadId) {
@@ -1513,169 +1512,136 @@ void APS5_VABI __asan_set_shadow_f8(std::uintptr_t addr, std::size_t size) {
     SetShadowBytes(addr, size, 0xf8, __func__);
 }
 
-int APS5_VABI __asan_stack_free_0() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_0(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(0, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_1(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(1, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_10() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_10(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(10, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_2(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(2, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_3() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_3(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(3, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_4(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(4, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_5(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(5, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_6() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_6(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(6, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_7() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_7(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(7, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_8(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(8, ptr, size);
 }
 
-int APS5_VABI __asan_stack_free_9() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_stack_free_9(std::uintptr_t ptr, std::size_t size) {
+    AsanFakeStack::FreeFrame(9, ptr, size);
 }
 
-int APS5_VABI __asan_stack_malloc_0() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_0(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(0, size);
 }
 
-int APS5_VABI __asan_stack_malloc_1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_1(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(1, size);
 }
 
-int APS5_VABI __asan_stack_malloc_10() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_10(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(10, size);
 }
 
-int APS5_VABI __asan_stack_malloc_2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_2(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(2, size);
 }
 
-int APS5_VABI __asan_stack_malloc_3() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_3(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(3, size);
 }
 
-int APS5_VABI __asan_stack_malloc_4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_4(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(4, size);
 }
 
-int APS5_VABI __asan_stack_malloc_5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_5(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(5, size);
 }
 
-int APS5_VABI __asan_stack_malloc_6() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_6(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(6, size);
 }
 
-int APS5_VABI __asan_stack_malloc_7() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_7(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(7, size);
 }
 
-int APS5_VABI __asan_stack_malloc_8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_8(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(8, size);
 }
 
-int APS5_VABI __asan_stack_malloc_9() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_9(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(9, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_0() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_0(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(0, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_1(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(1, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_10() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_10(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(10, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_2(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(2, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_3() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_3(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(3, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_4(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(4, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_5(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(5, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_6() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_6(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(6, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_7() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_7(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(7, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_8(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(8, size);
 }
 
-int APS5_VABI __asan_stack_malloc_always_9() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::uintptr_t APS5_VABI __asan_stack_malloc_always_9(std::size_t size) {
+    return AsanFakeStack::AllocateFrame(9, size);
 }
 
 void APS5_VABI __asan_store1(std::uintptr_t addr) {
@@ -2208,274 +2174,303 @@ int APS5_VABI __sanitizer_verify_double_ended_contiguous_container() {
     return 0;
 }
 
-int APS5_VABI __ubsan_current_error_report() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+const char* APS5_VABI __ubsan_current_error_report() {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    return UbsanRuntime::SnapshotCurrentReportText();
 }
 
-int APS5_VABI __ubsan_current_error_report_size() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::size_t APS5_VABI __ubsan_current_error_report_size() {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    auto& state = UbsanRuntime::State();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.reportLength;
 }
 
-int APS5_VABI __ubsan_default_options() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+const char* APS5_VABI __ubsan_default_options() {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    return "";
 }
 
-int APS5_VABI __ubsan_get_current_report_data() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_get_current_report_data(const char** outIssueKind,
+                                               const char** outMessage,
+                                               const char** outFilename,
+                                               unsigned* outLine,
+                                               unsigned* outCol,
+                                               char** outMemoryAddr) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    if ((outIssueKind != nullptr && !GuestWritable_nid_no_patch(outIssueKind, sizeof(const char*))) ||
+        (outMessage != nullptr && !GuestWritable_nid_no_patch(outMessage, sizeof(const char*))) ||
+        (outFilename != nullptr && !GuestWritable_nid_no_patch(outFilename, sizeof(const char*))) ||
+        (outLine != nullptr && !GuestWritable_nid_no_patch(outLine, sizeof(unsigned))) ||
+        (outCol != nullptr && !GuestWritable_nid_no_patch(outCol, sizeof(unsigned))) ||
+        (outMemoryAddr != nullptr && !GuestWritable_nid_no_patch(outMemoryAddr, sizeof(char*)))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const auto& snapshot = UbsanRuntime::SnapshotCurrentReportData();
+    const char* issueKindPtr = snapshot.issueKind;
+    const char* messagePtr = snapshot.message;
+    const char* filenamePtr = snapshot.filename;
+    unsigned lineVal = snapshot.line;
+    unsigned colVal = snapshot.col;
+    char* memoryAddrVal = snapshot.memoryAddr;
+    if ((outIssueKind != nullptr && !GuestCopyOut_nid_no_patch(outIssueKind, &issueKindPtr, sizeof(const char*))) ||
+        (outMessage != nullptr && !GuestCopyOut_nid_no_patch(outMessage, &messagePtr, sizeof(const char*))) ||
+        (outFilename != nullptr && !GuestCopyOut_nid_no_patch(outFilename, &filenamePtr, sizeof(const char*))) ||
+        (outLine != nullptr && !GuestCopyOut_nid_no_patch(outLine, &lineVal, sizeof(unsigned))) ||
+        (outCol != nullptr && !GuestCopyOut_nid_no_patch(outCol, &colVal, sizeof(unsigned))) ||
+        (outMemoryAddr != nullptr && !GuestCopyOut_nid_no_patch(outMemoryAddr, &memoryAddrVal, sizeof(char*)))) {
+        GuestFault_nid_no_patch(__func__);
+    }
 }
 
-int APS5_VABI __ubsan_handle_add_overflow() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_add_overflow(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleBinaryOverflow(data, lhs, rhs, "+", false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_add_overflow_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_add_overflow_abort(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleBinaryOverflow(data, lhs, rhs, "+", true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_alignment_assumption() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_alignment_assumption(void* data, std::uintptr_t pointer, std::uintptr_t alignment, std::uintptr_t offset) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleAlignmentAssumption(data, pointer, alignment, offset, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_alignment_assumption_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_alignment_assumption_abort(void* data, std::uintptr_t pointer, std::uintptr_t alignment, std::uintptr_t offset) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleAlignmentAssumption(data, pointer, alignment, offset, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_builtin_unreachable() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_builtin_unreachable(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleUnreachable(data, "unreachable-call", "execution reached an unreachable program point", __func__);
 }
 
-int APS5_VABI __ubsan_handle_divrem_overflow() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_divrem_overflow(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleDivremOverflow(data, lhs, rhs, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_divrem_overflow_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_divrem_overflow_abort(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleDivremOverflow(data, lhs, rhs, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_dynamic_type_cache_miss() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_dynamic_type_cache_miss(void* data, std::uintptr_t pointer, std::uintptr_t hash) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleDynamicTypeCacheMiss(data, pointer, hash, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_dynamic_type_cache_miss_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_dynamic_type_cache_miss_abort(void* data, std::uintptr_t pointer, std::uintptr_t hash) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleDynamicTypeCacheMiss(data, pointer, hash, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_float_cast_overflow() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_float_cast_overflow(void* data, std::uintptr_t from) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleFloatCastOverflow(data, from, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_float_cast_overflow_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_float_cast_overflow_abort(void* data, std::uintptr_t from) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleFloatCastOverflow(data, from, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_function_type_mismatch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_function_type_mismatch(void* data, std::uintptr_t function) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleFunctionTypeMismatch(data, function, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_function_type_mismatch_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_function_type_mismatch_abort(void* data, std::uintptr_t function) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleFunctionTypeMismatch(data, function, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_function_type_mismatch_v1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_function_type_mismatch_v1(void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleFunctionTypeMismatchV1(data, function, calleeRtti, fnRtti, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_function_type_mismatch_v1_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_function_type_mismatch_v1_abort(void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleFunctionTypeMismatchV1(data, function, calleeRtti, fnRtti, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_implicit_conversion() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_implicit_conversion(void* data, std::uintptr_t src, std::uintptr_t dst) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleImplicitConversion(data, src, dst, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_implicit_conversion_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_implicit_conversion_abort(void* data, std::uintptr_t src, std::uintptr_t dst) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleImplicitConversion(data, src, dst, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_invalid_builtin() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_invalid_builtin(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleInvalidBuiltin(data, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_invalid_builtin_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_invalid_builtin_abort(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleInvalidBuiltin(data, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_load_invalid_value() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_load_invalid_value(void* data, std::uintptr_t val) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleLoadInvalidValue(data, val, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_load_invalid_value_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_load_invalid_value_abort(void* data, std::uintptr_t val) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleLoadInvalidValue(data, val, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_missing_return() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_missing_return(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleUnreachable(data, "missing-return", "execution reached the end of a value-returning function without returning a value", __func__);
 }
 
-int APS5_VABI __ubsan_handle_mul_overflow() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_mul_overflow(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleBinaryOverflow(data, lhs, rhs, "*", false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_mul_overflow_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_mul_overflow_abort(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleBinaryOverflow(data, lhs, rhs, "*", true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_negate_overflow() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_negate_overflow(void* data, std::uintptr_t oldVal) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNegateOverflow(data, oldVal, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_negate_overflow_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_negate_overflow_abort(void* data, std::uintptr_t oldVal) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNegateOverflow(data, oldVal, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nonnull_arg() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nonnull_arg(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullArg(data, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nonnull_arg_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nonnull_arg_abort(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullArg(data, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nonnull_return() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nonnull_return(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullReturn(data, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nonnull_return_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nonnull_return_abort(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullReturn(data, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nonnull_return_v1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nonnull_return_v1(void* data, void* loc) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullReturnV1(data, loc, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nonnull_return_v1_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nonnull_return_v1_abort(void* data, void* loc) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullReturnV1(data, loc, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nullability_arg() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nullability_arg(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullArg(data, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nullability_arg_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nullability_arg_abort(void* data) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullArg(data, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nullability_return_v1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nullability_return_v1(void* data, void* loc) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullReturnV1(data, loc, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_nullability_return_v1_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_nullability_return_v1_abort(void* data, void* loc) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleNonNullReturnV1(data, loc, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_out_of_bounds() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_out_of_bounds(void* data, std::uintptr_t index) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleOutOfBounds(data, index, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_out_of_bounds_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_out_of_bounds_abort(void* data, std::uintptr_t index) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleOutOfBounds(data, index, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_pointer_overflow() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_pointer_overflow(void* data, std::uintptr_t base, std::uintptr_t result) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandlePointerOverflow(data, base, result, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_pointer_overflow_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_pointer_overflow_abort(void* data, std::uintptr_t base, std::uintptr_t result) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandlePointerOverflow(data, base, result, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_shift_out_of_bounds() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_shift_out_of_bounds(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleShiftOutOfBounds(data, lhs, rhs, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_shift_out_of_bounds_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_shift_out_of_bounds_abort(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleShiftOutOfBounds(data, lhs, rhs, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_sub_overflow() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_sub_overflow(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleBinaryOverflow(data, lhs, rhs, "-", false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_sub_overflow_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_sub_overflow_abort(void* data, std::uintptr_t lhs, std::uintptr_t rhs) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleBinaryOverflow(data, lhs, rhs, "-", true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_type_mismatch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_type_mismatch(void* data, std::uintptr_t pointer) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleTypeMismatch(data, pointer, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_type_mismatch_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_type_mismatch_abort(void* data, std::uintptr_t pointer) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleTypeMismatch(data, pointer, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_type_mismatch_v1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_type_mismatch_v1(void* data, std::uintptr_t pointer) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleTypeMismatchV1(data, pointer, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_type_mismatch_v1_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_type_mismatch_v1_abort(void* data, std::uintptr_t pointer) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleTypeMismatchV1(data, pointer, true, __func__);
 }
 
-int APS5_VABI __ubsan_handle_vla_bound_not_positive() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_vla_bound_not_positive(void* data, std::uintptr_t bound) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleVlaBoundNotPositive(data, bound, false, __func__);
 }
 
-int APS5_VABI __ubsan_handle_vla_bound_not_positive_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __ubsan_handle_vla_bound_not_positive_abort(void* data, std::uintptr_t bound) {
+    const UbsanRuntime::ErrnoGuard errnoGuard;
+    UbsanRuntime::HandleVlaBoundNotPositive(data, bound, true, __func__);
 }
 
 int APS5_VABI __ubsan_vptr_type_cache() {
