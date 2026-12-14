@@ -16,6 +16,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 
@@ -176,10 +177,14 @@ private:
             const std::uintptr_t curEnd = it->second.end;
             const unsigned char curVal = it->second.value;
             if (curStart < start && curEnd > end) {
-                spare.key() = end;
-                spare.mapped() = PoisonInterval{curEnd, curVal};
-                it->second.end = start;
-                intervals.insert(std::move(spare));
+                if (!spare.empty()) {
+                    spare.key() = end;
+                    spare.mapped() = PoisonInterval{curEnd, curVal};
+                    it->second.end = start;
+                    intervals.insert(std::move(spare));
+                } else {
+                    it->second.end = start;
+                }
                 break;
             }
             if (curStart < start) {
@@ -381,7 +386,31 @@ public:
             allocations.insert(std::move(prepared.allocNode));
         }
         currentAllocatedBytes += requestedSize;
+        if (standbyPoisonNode.empty() && !prepared.poisonNode1.empty()) {
+            standbyPoisonNode = std::move(prepared.poisonNode1);
+        }
         return generation;
+    }
+
+    void RetireByAddressNoThrow(const void* ptr) noexcept {
+        if (ptr == nullptr) return;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        auto it = allocations.find(addr);
+        if (it == allocations.end()) return;
+        const std::size_t oldRequested = it->second.requestedSize;
+        const std::size_t clearSize = std::max<std::size_t>(
+            std::max(oldRequested, std::max(it->second.usableSize, it->second.highWaterRequested)), 1);
+        currentAllocatedBytes -= oldRequested;
+        allocations.erase(it);
+        if (standbyPoisonNode.empty()) {
+            try {
+                standbyPoisonNode = PoisonMap::PrepareNode();
+            } catch (...) {
+            }
+        }
+        poisonMap.UnpoisonWithNode(addr, clearSize, standbyPoisonNode);
     }
 
     void UnregisterAllocationIfGenerationPrepared(void* ptr, std::optional<std::uint64_t> expectedGeneration, PoisonMap::NodeType& poisonNode) {
@@ -558,13 +587,27 @@ public:
         return poisonMap.FirstUnpoisoned(containerEnd, storageEnd - containerEnd);
     }
 
+    SanitizerState() : standbyPoisonNode(PoisonMap::PrepareNode()) {
+        GuestHeap::GuestHeapSetFreeObserver_nid_no_patch(&OnGuestHeapFree);
+    }
+
+    ~SanitizerState() noexcept {
+        GuestHeap::GuestHeapSetFreeObserver_nid_no_patch(nullptr);
+    }
+
+    SanitizerState(const SanitizerState&) = delete;
+    SanitizerState& operator=(const SanitizerState&) = delete;
+
 private:
+    static void OnGuestHeapFree(const void* ptr) noexcept;
+
     std::atomic<bool> initialized{false};
     mutable std::mutex mutex;
     std::map<std::uintptr_t, AllocationRecord> allocations;
     std::size_t currentAllocatedBytes = 0;
     std::uint64_t nextGeneration = 1;
     PoisonMap poisonMap;
+    PoisonMap::NodeType standbyPoisonNode;
     std::optional<AccessErrorRecord> lastError;
     std::uint64_t errorCount = 0;
 };
@@ -572,6 +615,10 @@ private:
 SanitizerState& GetState() {
     static SanitizerState state;
     return state;
+}
+
+void SanitizerState::OnGuestHeapFree(const void* ptr) noexcept {
+    GetState().RetireByAddressNoThrow(ptr);
 }
 
 class AllocationRollbackGuard {
@@ -655,10 +702,43 @@ bool SpansPages(const void* ptr, std::size_t size) noexcept {
     return (start / page) != ((start + size - 1) / page);
 }
 
+bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
+    return GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(
+        addr, size,
+        [](void*, std::uintptr_t begin, std::size_t bytes) {
+            return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(begin), bytes);
+        },
+        nullptr);
+}
+
+bool ProbeGuestWritablePages(void* dst, std::size_t size) noexcept {
+    if (!GuestWritable_nid_no_patch(dst, size)) return false;
+    const auto page = HostPageSize();
+    const auto start = reinterpret_cast<std::uintptr_t>(dst);
+    if (size - 1 > UINTPTR_MAX - start) return false;
+    const auto lastByte = start + size - 1;
+    unsigned char probe = 0;
+    std::uintptr_t cursor = start;
+    while (true) {
+        if (!GuestCopyIn_nid_no_patch(&probe, reinterpret_cast<const void*>(cursor), 1)) {
+            return false;
+        }
+        const std::uintptr_t step = page - (cursor % page);
+        if (step > lastByte - cursor) break;
+        cursor += step;
+    }
+    if (cursor != lastByte) {
+        if (!GuestCopyIn_nid_no_patch(&probe, reinterpret_cast<const void*>(lastByte), 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void CopyGuestMemoryForward(void* dst, const void* src, std::size_t size, const char* funcName) {
     ErrnoGuard guard;
-    if ((SpansPages(src, size) && !GuestReadable_nid_no_patch(src, size)) ||
-        (SpansPages(dst, size) && !GuestWritable_nid_no_patch(dst, size))) {
+    if ((SpansPages(src, size) && !IsGuestRangeReadable(reinterpret_cast<std::uintptr_t>(src), size)) ||
+        (SpansPages(dst, size) && !ProbeGuestWritablePages(dst, size))) {
         GuestFault_nid_no_patch(funcName);
     }
     const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
@@ -679,8 +759,8 @@ void CopyGuestMemoryForward(void* dst, const void* src, std::size_t size, const 
 
 void CopyGuestMemoryBackward(void* dst, const void* src, std::size_t size, const char* funcName) {
     ErrnoGuard guard;
-    if ((SpansPages(src, size) && !GuestReadable_nid_no_patch(src, size)) ||
-        (SpansPages(dst, size) && !GuestWritable_nid_no_patch(dst, size))) {
+    if ((SpansPages(src, size) && !IsGuestRangeReadable(reinterpret_cast<std::uintptr_t>(src), size)) ||
+        (SpansPages(dst, size) && !ProbeGuestWritablePages(dst, size))) {
         GuestFault_nid_no_patch(funcName);
     }
     const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);
@@ -715,18 +795,12 @@ template <typename TValue>
 void UnalignedStore(void* ptr, TValue value, const char* funcName) {
     if (ptr == nullptr) GuestFault_nid_no_patch(funcName);
     ErrnoGuard guard;
+    if (SpansPages(ptr, sizeof(TValue)) && !ProbeGuestWritablePages(ptr, sizeof(TValue))) {
+        GuestFault_nid_no_patch(funcName);
+    }
     if (!GuestCopyOut_nid_no_patch(ptr, &value, sizeof(TValue))) {
         GuestFault_nid_no_patch(funcName);
     }
-}
-
-bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
-    return GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(
-        addr, size,
-        [](void*, std::uintptr_t begin, std::size_t bytes) {
-            return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(begin), bytes);
-        },
-        nullptr);
 }
 
 void CheckMemoryAccess(std::uintptr_t addr, std::size_t size, bool isWrite, bool abortOnError, const char* funcName) {
@@ -1148,7 +1222,7 @@ void* APS5_VABI __asan_memset(void* dst, int value, std::size_t size) {
     if (size == 0) return dst;
     CheckRangeNotPoisoned(dst, size, __func__);
     ErrnoGuard guard;
-    if (SpansPages(dst, size) && !GuestWritable_nid_no_patch(dst, size)) {
+    if (SpansPages(dst, size) && !ProbeGuestWritablePages(dst, size)) {
         GuestFault_nid_no_patch(__func__);
     }
     const auto dstAddr = reinterpret_cast<std::uintptr_t>(dst);

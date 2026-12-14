@@ -275,8 +275,21 @@ void TestLargeCacheEvictionLeaseNonBlockingRetry() {
 
     void* moved = nullptr;
     {
+        static std::atomic<int> pinWaitCalls{0};
+        pinWaitCalls.store(0, std::memory_order_relaxed);
+        struct PinWaiterGuard {
+            PinWaiterGuard() {
+                GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix([](std::uintptr_t, std::size_t) {
+                    pinWaitCalls.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                });
+            }
+            ~PinWaiterGuard() noexcept {
+                GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+            }
+        } pinWaiterGuard;
+
         auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-        const auto start = std::chrono::steady_clock::now();
         moved = realloc_nid_postfix(block, kGrownSize);
         Require(moved != nullptr && moved != block);
 
@@ -286,9 +299,7 @@ void TestLargeCacheEvictionLeaseNonBlockingRetry() {
         void* probe = malloc_nid_postfix(kInitialSize);
         Require(probe != nullptr && probe != block);
         free_nid_postfix(probe);
-        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - start).count();
-        Require(elapsedMs < 1000);
+        Require(pinWaitCalls.load(std::memory_order_relaxed) == 0);
     }
 
     void* trigger = malloc_nid_postfix(kInitialSize);
@@ -373,13 +384,22 @@ void TestDirectArenaResetFailureRetry() {
 
     rlimit savedLimit{};
     Require(getrlimit(RLIMIT_AS, &savedLimit) == 0);
+    struct RlimitGuard {
+        rlimit saved{};
+        bool active = false;
+        ~RlimitGuard() noexcept {
+            if (active) setrlimit(RLIMIT_AS, &saved);
+        }
+    } limitGuard{savedLimit, false};
     rlimit tightLimit = savedLimit;
     tightLimit.rlim_cur = 1;
     Require(setrlimit(RLIMIT_AS, &tightLimit) == 0);
+    limitGuard.active = true;
 
     GuestHeap::GuestHeapFree_nid_postfix(direct);
 
     Require(setrlimit(RLIMIT_AS, &savedLimit) == 0);
+    limitGuard.active = false;
 
     MallocManagedSize duringPending{};
     duringPending.size = static_cast<std::uint16_t>(sizeof(duringPending));
@@ -400,6 +420,55 @@ void TestDirectArenaResetFailureRetry() {
 #endif
 }
 
+void TestPendingQueueRetainsEntriesUnderOom() {
+#ifndef _WIN32
+    constexpr std::size_t kInitialSize = 128 * 1024;
+    constexpr std::size_t kGrownSize = 256 * 1024;
+    constexpr std::size_t kCount = 70;
+
+    std::vector<void*> blocks;
+    std::vector<std::uintptr_t> addrs;
+    std::vector<std::uint64_t> backings;
+    std::vector<std::shared_ptr<const GuestAllocations::Range>> pins;
+    blocks.reserve(kCount);
+    addrs.reserve(kCount);
+    backings.reserve(kCount);
+    pins.reserve(kCount);
+
+    for (std::size_t i = 0; i < kCount; ++i) {
+        void* blk = malloc_nid_postfix(kInitialSize);
+        Require(blk != nullptr);
+        const auto addr = reinterpret_cast<std::uintptr_t>(blk);
+        auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(addr, false);
+        Require(range != nullptr);
+        blocks.push_back(blk);
+        addrs.push_back(addr);
+        backings.push_back(range->backingSerial);
+        pins.push_back(std::move(range));
+    }
+
+    std::vector<void*> moved;
+    moved.reserve(kCount);
+    for (std::size_t i = 0; i < kCount; ++i) {
+        void* m = realloc_nid_postfix(blocks[i], kGrownSize);
+        Require(m != nullptr && m != blocks[i]);
+        moved.push_back(m);
+    }
+
+    pins.clear();
+
+    void* drainTrigger = malloc_nid_postfix(kInitialSize);
+    Require(drainTrigger != nullptr);
+    free_nid_postfix(drainTrigger);
+
+    for (std::size_t i = 0; i < kCount; ++i) {
+        const auto afterDrain = GuestAllocations::GuestAllocationsLookup_nid_postfix(addrs[i], false);
+        Require(afterDrain == nullptr || afterDrain->backingSerial != backings[i]);
+    }
+    for (void* m : moved) free_nid_postfix(m);
+#endif
+}
+
 }
 
 int main() {
@@ -417,5 +486,6 @@ int main() {
     TestLargeCacheEvictionLeaseNonBlockingRetry();
     TestPendingDrainReachesAllEntries();
     TestDirectArenaResetFailureRetry();
+    TestPendingQueueRetainsEntriesUnderOom();
     return 0;
 }

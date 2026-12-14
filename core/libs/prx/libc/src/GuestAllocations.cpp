@@ -497,10 +497,12 @@ bool backWritableImageAnonymously() {
 }
 
 void* GuestAllocationsBegin_nid_postfix() {
-    auto* state = new MutationState{std::unique_lock<std::shared_mutex>(registry().mutex), {}};
+    auto state = std::make_unique<MutationState>(MutationState{std::unique_lock<std::shared_mutex>(registry().mutex), {}});
+    state->changed.reserve(2);
+    reservePendingUnmapSlot(1);
     registry().readableLease.reset();
     registry().allLease.reset();
-    return state;
+    return state.release();
 }
 
 void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {

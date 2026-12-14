@@ -2996,10 +2996,21 @@ target_link_libraries(guest_heap_hardening_tests PRIVATE libc)
 configure_windows_unwind(guest_heap_hardening_tests)
 if(BUILD_TESTING)
     set_target_properties(guest_heap_hardening_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    if(WIN32 AND CMAKE_VERSION VERSION_LESS 3.21)
+        add_custom_command(TARGET guest_heap_hardening_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:libc>
+                $<TARGET_FILE_DIR:guest_heap_hardening_tests>
+        )
+    endif()
     add_test(NAME guest_heap_hardening COMMAND guest_heap_hardening_tests)
     set_tests_properties(guest_heap_hardening PROPERTIES TIMEOUT 60)
     if(WIN32)
-        set_tests_properties(guest_heap_hardening PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        if(CMAKE_VERSION VERSION_LESS 3.22)
+            set_tests_properties(guest_heap_hardening PROPERTIES ENVIRONMENT "PATH=$<TARGET_FILE_DIR:libc>;$ENV{PATH}")
+        else()
+            set_tests_properties(guest_heap_hardening PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
     endif()
 endif()
 

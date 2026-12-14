@@ -1451,9 +1451,18 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
         RetireUnmappedDepth_nid_no_patch(address, bytes);
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> retired;
+    bool clearAllSingleClears = false;
     {
         std::unique_lock lock(guardedMutex());
         bool metadataChanged = false;
+        const auto recordRetired = [&](std::uint64_t start, std::uint64_t finish) {
+            if (clearAllSingleClears) return;
+            try {
+                retired.emplace_back(start, finish);
+            } catch (const std::bad_alloc&) {
+                clearAllSingleClears = true;
+            }
+        };
         const auto invalidated = std::erase_if(guarded(), [&](const auto& range) {
             const bool overlaps = address < range.address + range.bytes && range.address < address + bytes;
             if (range.metadataValid && overlaps) {
@@ -1462,7 +1471,7 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
             }
             if (replaced && overlaps) {
                 range.active->store(false, std::memory_order_release);
-                if (!range.metadataValid) retired.emplace_back(range.address, range.address + range.bytes);
+                if (!range.metadataValid) recordRetired(range.address, range.address + range.bytes);
                 return true;
             }
             if (range.address < address || range.address - address > bytes || range.bytes > bytes - (range.address - address)) return false;
@@ -1471,7 +1480,7 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
         });
         const auto stale = std::erase_if(guarded(), [&](const auto& range) {
             if (range.active->load(std::memory_order_acquire)) return false;
-            if (!range.metadataValid) retired.emplace_back(range.address, range.address + range.bytes);
+            if (!range.metadataValid) recordRetired(range.address, range.address + range.bytes);
             return true;
         });
         if (metadataChanged || invalidated != 0 || stale != 0) {
@@ -1479,6 +1488,12 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
             moveGuardSpans();
         }
         anyGuarded().store(!guarded().empty(), std::memory_order_release);
+    }
+    if (clearAllSingleClears) {
+        std::lock_guard lock(singleClearsMutex());
+        singleClears().clear();
+        anySingleClears().store(false, std::memory_order_release);
+        return owners;
     }
     if (retired.empty()) return owners;
     std::lock_guard lock(singleClearsMutex());

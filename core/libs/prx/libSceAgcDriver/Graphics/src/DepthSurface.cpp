@@ -4383,7 +4383,17 @@ void noteUnmappedPlane(std::uint64_t begin, std::uint64_t end) {
     if (!overlapsStalePlane(begin, end)) return;
     auto& unmapped = unmappedPlanes();
     std::lock_guard lock(unmapped.mutex);
-    unmapped.ranges.push_back({begin, end, nextPlaneSerial()});
+    const auto serial = nextPlaneSerial();
+    try {
+        unmapped.ranges.push_back({begin, end, serial});
+    } catch (const std::bad_alloc&) {
+        if (!unmapped.ranges.empty()) {
+            auto& last = unmapped.ranges.back();
+            last.begin = std::min(last.begin, begin);
+            last.end = std::max(last.end, end);
+            last.serial = serial;
+        }
+    }
 }
 
 bool unmappedSince(std::uint64_t begin, std::uint64_t end, std::uint64_t mark) {
@@ -4692,19 +4702,54 @@ static std::size_t retireDepthOver(std::uintptr_t address, std::size_t bytes, bo
         }
     }
     for (auto& range : depthGuards()) {
-        std::vector<GuestMemory::UnchangedQuery> remaining;
-        remaining.reserve(range.live.size() + 1u);
-        for (const auto& part : range.live) {
+        std::size_t writeIndex = 0u;
+        std::size_t splitIndex = 0u;
+        bool hasSplit = false;
+        GuestMemory::UnchangedQuery splitTail{};
+        bool retiredByOom = false;
+        for (std::size_t readIndex = 0u; readIndex < range.live.size(); ++readIndex) {
+            const auto part = range.live[readIndex];
             const auto finish = part.address + part.bytes;
             const auto first = std::max<std::uint64_t>(address, part.address);
             const auto last = std::min<std::uint64_t>(end, finish);
-            if (first >= last) remaining.push_back(part);
-            else {
-                if (part.address < first) remaining.push_back({part.address, static_cast<std::size_t>(first - part.address), 0u});
-                if (last < finish) remaining.push_back({last, static_cast<std::size_t>(finish - last), 0u});
+            if (first >= last) {
+                range.live[writeIndex++] = part;
+                continue;
+            }
+            if (part.address < first && last < finish) {
+                range.live[writeIndex++] = {part.address, static_cast<std::size_t>(first - part.address), 0u};
+                if (!hasSplit) {
+                    hasSplit = true;
+                    splitIndex = writeIndex;
+                    splitTail = {last, static_cast<std::size_t>(finish - last), 0u};
+                } else {
+                    try {
+                        range.live.insert(range.live.begin() + static_cast<std::ptrdiff_t>(writeIndex), {last, static_cast<std::size_t>(finish - last), 0u});
+                        ++writeIndex;
+                        ++readIndex;
+                    } catch (const std::bad_alloc&) {
+                        retiredByOom = true;
+                        break;
+                    }
+                }
+            } else if (part.address < first) {
+                range.live[writeIndex++] = {part.address, static_cast<std::size_t>(first - part.address), 0u};
+            } else if (last < finish) {
+                range.live[writeIndex++] = {last, static_cast<std::size_t>(finish - last), 0u};
             }
         }
-        range.live = std::move(remaining);
+        if (retiredByOom) {
+            range.live.clear();
+            continue;
+        }
+        range.live.resize(writeIndex);
+        if (hasSplit) {
+            try {
+                range.live.insert(range.live.begin() + static_cast<std::ptrdiff_t>(splitIndex), splitTail);
+            } catch (const std::bad_alloc&) {
+                range.live.clear();
+            }
+        }
     }
     for (const auto& range : depthGuards()) {
         const bool retired = replaced ? std::ranges::find(replacedOwners, range.active) != replacedOwners.end()
