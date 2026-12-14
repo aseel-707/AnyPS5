@@ -377,8 +377,6 @@ static int RecordWriteAddressFromCounterPair(Apr::CommandBufferObject* buffer, v
 }
 
 static_assert(sizeof(AmmUsageStatsData) == 0x18);
-static constexpr std::uint16_t AmmPageTablePoolEntries = 512;
-static constexpr std::uint32_t AmmRingIdleFlags = 0x7;
 
 extern "C" {
 
@@ -1083,8 +1081,9 @@ int APS5_VABI sceAmprAmmGetVirtualAddressRanges(std::uint64_t* start, std::uint6
 }
 
 int APS5_VABI sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(int threshold) {
+    const ErrnoGuard guard;
+    if (threshold < 0 || threshold > 100) return SCE_KERNEL_ERROR_EINVAL;
     NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceAmprAmmSubmitCommandBuffer(void* base, std::uint32_t offset, std::uint32_t priority) {
@@ -1116,16 +1115,6 @@ int APS5_VABI sceAmprAmmSubmitCommandBuffer3(void* base, std::uint32_t offset, s
 
 int APS5_VABI sceAmprAmmWaitCommandBufferCompletion(std::uint32_t id) {
     return AmmSubmitted_nid_no_patch(id) ? 0 : SCE_KERNEL_ERROR_ESRCH;
-}
-
-int APS5_VABI _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKcSE__nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 APS5_EXPORT("0hlfW1O4Aa4", sceAmprLocaleconv);
@@ -1200,8 +1189,11 @@ int APS5_VABI sceAmprAmmGetUsageStatsData(AmmUsageStatsData* stats) {
     if (sizeInBytes > sizeof(AmmUsageStatsData)) return SCE_KERNEL_ERROR_EINVAL;
     AmmUsageStatsData out{};
     out.sizeInBytes = sizeInBytes;
-    out.numPageTablePoolEntries = AmmPageTablePoolEntries;
-    out.ringIdleFlags = AmmRingIdleFlags;
+    AmmGetUsageStats_nid_no_patch(
+        &out.numPageTablePoolEntries,
+        &out.allocatedPageTablePoolEntries,
+        &out.highWatermarkAllocatedEntries,
+        &out.ringIdleFlags);
     if (!CopyGuestOutBytes(stats, &out, static_cast<std::size_t>(sizeInBytes))) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
 }
