@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
+#include <string>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -71,8 +73,20 @@ int main(int count, char** arguments) {
     for (int index = 0; index < 23; ++index) Check(odd[index] == static_cast<unsigned char>(index + 1));
     memory->free(memory, odd);
 
+    auto refusesAsFault = [](auto&& call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what()).find("called with an input the console module faults on") != std::string::npos;
+        }
+        return false;
+    };
+
     destroy(memory);
     destroy(nullptr);
+    Check(refusesAsFault([&] { destroy(memory); }));
+    FreeType::GuestMemoryRec forged{};
+    Check(refusesAsFault([&] { destroy(&forged); }));
 
     for (int index = 0; index < 256; ++index) {
         FreeType::GuestMemoryRec* record = create();
