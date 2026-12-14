@@ -18,9 +18,13 @@
 
 - [PKFormatConverter_Initialize](../../../core/libs/prx/libSceJxr/src/GlueHelpers.cpp) is not measured on a PS5; it follows pinned jxrlib [JXRGluePFC.c](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGluePFC.c#L2190-L2202): it calls the decoder's guest `GetPixelFormat`, initializes the target/callback, then stores the decoder on success. Its APS5 callback prototype and 96-byte converter record are inferred from pinned [JXRGlue.h](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.h#L495-L563) and [JXRGlue.h](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.h#L586-L607). Closes when: console ABI/layout are verified by attributable measurement or disassembly.
 
-## change remaining additional stubs
+- [PKCodecFactory_CreateDecoderFromFile](../../../core/libs/prx/libSceJxr/Export.cpp) is not measured on a PS5: it follows pinned jxrlib [JXRGlue.c](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.c#L401-L431), resolving the extension via `GetImageDecodeIID`, opening the file through the confined guest file stream, creating and initializing the decoder, and setting `fStreamOwner` at offset 96. Unlike upstream, failed stream open, codec creation, or initialization cleans up the stream and decoder without leaking; null or invalid guest pointers throw `std::invalid_argument`. Closes when: console ABI and error handling are verified by measurement or disassembly.
 
-- The 6 remaining additional stubs in [Export.cpp](../../../core/libs/prx/libSceJxr/Export.cpp) are present in the pinned firmware 13.60 `libSceJxr` export inventory. Their parameter lists, return types and behavior are unverified. Parameterless `int` declarations are import-resolution placeholders, not verified ABI prototypes; every entry throws through `NotImplemented_nid_no_patch`. The `_nid_postfix` aliases keep the guest bindings distinct from private native helpers. No runtime functionality is implemented.
+## change [Factories]
+
+- [Factories](../../../core/libs/prx/libSceJxr/Export.cpp) (libSceJxr) follow [JXRGlue.c](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.c#L334-L480) with LP64 layouts of `PKFactory`, `PKCodecFactory` and `PKFormatConverter`; console layouts, slot order and the ignored `uVersion` are unverified except that `PKCodecFactory` is 40 bytes with `Release` at offset 0x20, as reported by BunnyFl from the firmware 13.42 disassembly of `PKCreateCodecFactory`. Slots hold the guest-ABI exports of the same names. Null output pointers throw `std::invalid_argument`. Closes when: the console's factory structures are disassembled or measured on a PS5
+
+## remove remaining additional stubs
 
 ## change [allocateTileInfo]
 

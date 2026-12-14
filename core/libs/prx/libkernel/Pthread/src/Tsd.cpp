@@ -58,7 +58,7 @@ struct ThreadValues {
                 }
                 values[key] = {};
                 if (destructor) {
-                    destructor(entry.value);
+                    CallGuestCallback(destructor, entry.value);
                     called = true;
                 }
             }
