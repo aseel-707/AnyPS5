@@ -33,15 +33,20 @@ struct BlockedProbe {
     const char* marker;
 };
 
-constexpr std::array<BlockedProbe, 15> Probes = {{
+constexpr std::array<BlockedProbe, 20> Probes = {{
     {"ANYPS5_MAIN_EXECUTABLE", "/nonexistent/inert-main-marker"},
     {"ANYPS5_SHADER_CACHE_DIR", "/nonexistent/inert-cache-marker"},
+    {"ANYPS5_NO_SHADER_CACHE", "0"},
     {"ANYPS5_STORAGE_FOLDER", "/nonexistent/inert-storage-marker"},
     {"ANYPS5_LOG_FILE", "/nonexistent/inert-log-marker"},
     {"APS5_EBOOT", "/nonexistent/inert-eboot-marker"},
     {"APS5_DUMP_FRAMES", "99"},
     {"APS5_DUMP_FRAMES_EVERY", "7"},
+    {"APS5_NET_DISCONNECTED", "0"},
+    {"APS5_PIPELINE_CACHE_NO_LOAD", "0"},
+    {"APS5_PIPELINE_CACHE_NO_SAVE", "0"},
     {"APS5_REPORT", "1"},
+    {"APS5_SHADER_CACHE_NO_PRUNE", "0"},
     {"LD_LIBRARY_PATH", "/nonexistent/inert-ldpath-marker"},
     {"LD_PRELOAD", "/nonexistent/inert-preload-marker"},
     {"DYLD_INSERT_LIBRARIES", "/nonexistent/inert-dyld-marker"},
@@ -49,6 +54,20 @@ constexpr std::array<BlockedProbe, 15> Probes = {{
     {"OPENSSL_CONF", "/nonexistent/inert-openssl-marker"},
     {"NODE_OPTIONS", "--require=/nonexistent/inert-node-marker"},
     {"SDL_DYNAMIC_API", "/nonexistent/inert-sdl-dynapi-marker"},
+}};
+
+struct ForwardedOptOutProbe {
+    const char* name;
+    const char* value;
+};
+
+constexpr std::array<ForwardedOptOutProbe, 6> ForwardedOptOutProbes = {{
+    {"APS5_REPORT", "0"},
+    {"ANYPS5_NO_SHADER_CACHE", "1"},
+    {"APS5_SHADER_CACHE_NO_PRUNE", "1"},
+    {"APS5_PIPELINE_CACHE_NO_SAVE", "1"},
+    {"APS5_PIPELINE_CACHE_NO_LOAD", "1"},
+    {"APS5_NET_DISCONNECTED", "1"},
 }};
 
 struct ParentOnlyProbe {
@@ -113,10 +132,12 @@ int VerifyCommonChild() {
         std::fprintf(stderr, "parent-only ANYPS5_STORAGE_FOLDER leaked into child\n");
         return 24;
     }
-    const char* report = std::getenv("APS5_REPORT");
-    if (report == nullptr || std::strcmp(report, "0") != 0) {
-        std::fprintf(stderr, "host APS5_REPORT=0 opt-out was lost in child\n");
-        return 17;
+    for (const auto& probe : ForwardedOptOutProbes) {
+        const char* value = std::getenv(probe.name);
+        if (value == nullptr || std::strcmp(value, probe.value) != 0) {
+            std::fprintf(stderr, "host protective opt-out %s=%s was lost in child\n", probe.name, probe.value);
+            return 17;
+        }
     }
     return 0;
 }
@@ -150,10 +171,12 @@ int VerifyExecChild() {
 }
 
 int VerifyReportOptOutChild() {
-    const char* report = std::getenv("APS5_REPORT");
-    if (report == nullptr || std::strcmp(report, "0") != 0) {
-        std::fprintf(stderr, "replacement exec lost host APS5_REPORT=0 opt-out\n");
-        return 18;
+    for (const auto& probe : ForwardedOptOutProbes) {
+        const char* value = std::getenv(probe.name);
+        if (value == nullptr || std::strcmp(value, probe.value) != 0) {
+            std::fprintf(stderr, "replacement exec lost host protective opt-out %s=%s\n", probe.name, probe.value);
+            return 18;
+        }
     }
     if (std::getenv("PATH") == nullptr) {
         std::fprintf(stderr, "replacement exec lost host PATH\n");
@@ -272,7 +295,9 @@ int main(int argc, char** argv) {
     Require(_putenv_s("ANYPS5_STORAGE_FOLDER", std::filesystem::current_path().string().c_str()) == 0, "set parent ANYPS5_STORAGE_FOLDER");
     Require(_putenv_s("APS5_EBOOT", own.string().c_str()) == 0, "set parent APS5_EBOOT");
     Require(_putenv_s("ANYPS5_LOG_FILE", parentLogFile.string().c_str()) == 0, "set parent ANYPS5_LOG_FILE");
-    Require(_putenv_s("APS5_REPORT", "0") == 0, "set parent APS5_REPORT=0");
+    for (const auto& probe : ForwardedOptOutProbes) {
+        Require(_putenv_s(probe.name, probe.value) == 0, probe.name);
+    }
 #else
     for (const auto& probe : ParentOnlyProbes) {
         Require(::setenv(probe.name, probe.value, 1) == 0, probe.name);
@@ -280,7 +305,9 @@ int main(int argc, char** argv) {
     Require(::setenv("ANYPS5_STORAGE_FOLDER", std::filesystem::current_path().c_str(), 1) == 0, "set parent ANYPS5_STORAGE_FOLDER");
     Require(::setenv("APS5_EBOOT", own.c_str(), 1) == 0, "set parent APS5_EBOOT");
     Require(::setenv("ANYPS5_LOG_FILE", parentLogFile.c_str(), 1) == 0, "set parent ANYPS5_LOG_FILE");
-    Require(::setenv("APS5_REPORT", "0", 1) == 0, "set parent APS5_REPORT=0");
+    for (const auto& probe : ForwardedOptOutProbes) {
+        Require(::setenv(probe.name, probe.value, 1) == 0, probe.name);
+    }
     {
         std::string readBack;
         Require(ReadHostEnvironment_nid_no_patch("APS5_EBOOT", readBack) && readBack == own.string(),

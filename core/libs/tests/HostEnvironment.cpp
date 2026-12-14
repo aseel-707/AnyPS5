@@ -210,6 +210,81 @@ int main() {
     Require(HostEnvironment::IsParentOnlyHostEntry("APS5_REPORT", "1", HostEnvironment::LaunchKind::Replace), "APS5_REPORT=1 opt-in is parent-only on Replace");
     Require(HostEnvironment::IsParentOnlyHostEntry("APS5_REPORT", "", HostEnvironment::LaunchKind::Spawn), "empty APS5_REPORT is parent-only");
 
+    const char* const nonZeroOptOutVariables[] = {
+        "ANYPS5_NO_SHADER_CACHE",
+        "anyps5_no_shader_cache",
+        "APS5_SHADER_CACHE_NO_PRUNE",
+        "aps5_shader_cache_no_prune",
+        "APS5_PIPELINE_CACHE_NO_SAVE",
+        "APS5_PIPELINE_CACHE_NO_LOAD",
+    };
+    for (const char* name : nonZeroOptOutVariables) {
+        Require(HostEnvironment::IsBlockedGuestVariable(name), name);
+        Require(!HostEnvironment::IsParentOnlyHostEntry(name, "1", HostEnvironment::LaunchKind::Spawn), name);
+        Require(!HostEnvironment::IsParentOnlyHostEntry(name, "1", HostEnvironment::LaunchKind::Replace), name);
+        Require(!HostEnvironment::IsParentOnlyHostEntry(name, "true", HostEnvironment::LaunchKind::Spawn), name);
+        Require(HostEnvironment::IsParentOnlyHostEntry(name, "0", HostEnvironment::LaunchKind::Spawn), name);
+        Require(HostEnvironment::IsParentOnlyHostEntry(name, "0", HostEnvironment::LaunchKind::Replace), name);
+        Require(HostEnvironment::IsParentOnlyHostEntry(name, "", HostEnvironment::LaunchKind::Spawn), name);
+        Require(HostEnvironment::IsParentOnlyHostEntry(name, "", HostEnvironment::LaunchKind::Replace), name);
+    }
+
+    Require(HostEnvironment::IsBlockedGuestVariable("APS5_NET_DISCONNECTED"), "guest APS5_NET_DISCONNECTED blocked");
+    Require(!HostEnvironment::IsParentOnlyHostEntry("APS5_NET_DISCONNECTED", "1", HostEnvironment::LaunchKind::Spawn), "host APS5_NET_DISCONNECTED=1 forwarded on Spawn");
+    Require(!HostEnvironment::IsParentOnlyHostEntry("APS5_NET_DISCONNECTED", "1", HostEnvironment::LaunchKind::Replace), "host APS5_NET_DISCONNECTED=1 forwarded on Replace");
+    Require(!HostEnvironment::IsParentOnlyHostEntry("APS5_NET_DISCONNECTED", "", HostEnvironment::LaunchKind::Spawn), "host APS5_NET_DISCONNECTED presence forwarded on Spawn");
+    Require(HostEnvironment::IsParentOnlyHostEntry("APS5_MIMALLOC_RESTARTED", "1", HostEnvironment::LaunchKind::Spawn), "APS5_MIMALLOC_RESTARTED stripped on Spawn");
+    Require(HostEnvironment::IsParentOnlyHostEntry("APS5_MIMALLOC_RESTARTED", "1", HostEnvironment::LaunchKind::Replace), "APS5_MIMALLOC_RESTARTED stripped on Replace");
+
+    const std::vector<std::string> hostWithProtectiveOptOuts = {
+        "PATH=/usr/bin",
+        "APS5_REPORT=0",
+        "ANYPS5_NO_SHADER_CACHE=1",
+        "APS5_SHADER_CACHE_NO_PRUNE=1",
+        "APS5_PIPELINE_CACHE_NO_SAVE=1",
+        "APS5_PIPELINE_CACHE_NO_LOAD=1",
+        "APS5_NET_DISCONNECTED=1",
+        "ANYPS5_STORAGE_FOLDER=/tmp/usb-host",
+    };
+    const std::vector<std::string> guestOptOutOverrides = {
+        "APS5_REPORT=1",
+        "ANYPS5_NO_SHADER_CACHE=0",
+        "APS5_SHADER_CACHE_NO_PRUNE=0",
+        "APS5_PIPELINE_CACHE_NO_SAVE=0",
+        "APS5_PIPELINE_CACHE_NO_LOAD=0",
+        "APS5_NET_DISCONNECTED=0",
+        "ANYPS5_STORAGE_FOLDER=/evil/usb",
+        "BENIGN_GUEST=ok",
+    };
+    for (const auto kind : {HostEnvironment::LaunchKind::Spawn, HostEnvironment::LaunchKind::Replace}) {
+        const auto mergedOptOuts = HostEnvironment::MergePosixEnvironment(hostWithProtectiveOptOuts, guestOptOutOverrides, true, kind);
+        Require(Contains(mergedOptOuts, "APS5_REPORT=0"), "protective opt-out APS5_REPORT=0 forwarded despite guest override");
+        Require(Contains(mergedOptOuts, "ANYPS5_NO_SHADER_CACHE=1"), "protective opt-out ANYPS5_NO_SHADER_CACHE=1 forwarded despite guest override");
+        Require(Contains(mergedOptOuts, "APS5_SHADER_CACHE_NO_PRUNE=1"), "protective opt-out APS5_SHADER_CACHE_NO_PRUNE=1 forwarded despite guest override");
+        Require(Contains(mergedOptOuts, "APS5_PIPELINE_CACHE_NO_SAVE=1"), "protective opt-out APS5_PIPELINE_CACHE_NO_SAVE=1 forwarded despite guest override");
+        Require(Contains(mergedOptOuts, "APS5_PIPELINE_CACHE_NO_LOAD=1"), "protective opt-out APS5_PIPELINE_CACHE_NO_LOAD=1 forwarded despite guest override");
+        Require(Contains(mergedOptOuts, "APS5_NET_DISCONNECTED=1"), "protective opt-out APS5_NET_DISCONNECTED=1 forwarded despite guest override");
+        Require(!HasName(mergedOptOuts, "ANYPS5_STORAGE_FOLDER"), "ANYPS5_STORAGE_FOLDER stripped from host and guest");
+        Require(Contains(mergedOptOuts, "BENIGN_GUEST=ok"), "benign guest var kept alongside protective opt-outs");
+    }
+
+    const std::vector<std::string> hostWithoutOptOuts = {
+        "PATH=/usr/bin",
+    };
+    const std::vector<std::string> guestEnablingOptOuts = {
+        "ANYPS5_NO_SHADER_CACHE=1",
+        "APS5_SHADER_CACHE_NO_PRUNE=1",
+        "APS5_PIPELINE_CACHE_NO_SAVE=1",
+        "APS5_PIPELINE_CACHE_NO_LOAD=1",
+        "APS5_NET_DISCONNECTED=1",
+    };
+    const auto mergedGuestBlockedOptOuts = HostEnvironment::MergePosixEnvironment(hostWithoutOptOuts, guestEnablingOptOuts, true, HostEnvironment::LaunchKind::Spawn);
+    Require(!HasName(mergedGuestBlockedOptOuts, "ANYPS5_NO_SHADER_CACHE"), "guest cannot inject ANYPS5_NO_SHADER_CACHE");
+    Require(!HasName(mergedGuestBlockedOptOuts, "APS5_SHADER_CACHE_NO_PRUNE"), "guest cannot inject APS5_SHADER_CACHE_NO_PRUNE");
+    Require(!HasName(mergedGuestBlockedOptOuts, "APS5_PIPELINE_CACHE_NO_SAVE"), "guest cannot inject APS5_PIPELINE_CACHE_NO_SAVE");
+    Require(!HasName(mergedGuestBlockedOptOuts, "APS5_PIPELINE_CACHE_NO_LOAD"), "guest cannot inject APS5_PIPELINE_CACHE_NO_LOAD");
+    Require(!HasName(mergedGuestBlockedOptOuts, "APS5_NET_DISCONNECTED"), "guest cannot inject APS5_NET_DISCONNECTED");
+
     char reportOptOut[] = "APS5_REPORT=0";
     char reportOptIn[] = "APS5_REPORT=1";
     char* const hostWithOptOut[] = {h1, h6, reportOptOut, nullptr};

@@ -146,11 +146,23 @@ inline bool IsAnyPs5HostVariable(std::string_view name) {
     return lower.starts_with("anyps5_") || lower.starts_with("aps5_");
 }
 
-inline bool IsForwardedAnyPs5HostEntry(std::string_view name, std::string_view value, LaunchKind kind = LaunchKind::Spawn) {
+inline bool IsForwardedAnyPs5HostEntry(std::string_view name, bool isEmpty, bool isZero, LaunchKind kind = LaunchKind::Spawn) {
     if (name.empty()) return false;
     const std::string lower = LowercaseAscii(name);
     if (lower == "aps5_report") {
-        return value == "0";
+        return isZero;
+    }
+    if (lower == "aps5_net_disconnected") {
+        return true;
+    }
+    constexpr std::array<std::string_view, 4> NonZeroOptOutNames = {
+        "anyps5_no_shader_cache",
+        "aps5_pipeline_cache_no_load",
+        "aps5_pipeline_cache_no_save",
+        "aps5_shader_cache_no_prune",
+    };
+    if (std::binary_search(NonZeroOptOutNames.begin(), NonZeroOptOutNames.end(), std::string_view(lower))) {
+        return !isEmpty && !isZero;
     }
     if (kind == LaunchKind::Replace) {
         constexpr std::array<std::string_view, 4> ReplaceForwardedNames = {
@@ -162,6 +174,10 @@ inline bool IsForwardedAnyPs5HostEntry(std::string_view name, std::string_view v
         return std::binary_search(ReplaceForwardedNames.begin(), ReplaceForwardedNames.end(), std::string_view(lower));
     }
     return false;
+}
+
+inline bool IsForwardedAnyPs5HostEntry(std::string_view name, std::string_view value, LaunchKind kind = LaunchKind::Spawn) {
+    return IsForwardedAnyPs5HostEntry(name, value.empty(), value == "0", kind);
 }
 
 inline bool IsParentOnlyHostEntry(std::string_view name, std::string_view value, LaunchKind kind = LaunchKind::Spawn) {
@@ -302,10 +318,7 @@ inline bool IsParentOnlyHostEntryWide(std::wstring_view name, std::wstring_view 
         asciiName.push_back(static_cast<char>(ch));
     }
     if (!IsAnyPs5HostVariable(asciiName)) return false;
-    if (LowercaseAscii(asciiName) == "aps5_report") {
-        return value != L"0";
-    }
-    return !IsForwardedAnyPs5HostEntry(asciiName, std::string_view{}, kind);
+    return !IsForwardedAnyPs5HostEntry(asciiName, value.empty(), value == L"0", kind);
 }
 
 inline void AppendWindowsHostEnvironment(std::vector<std::wstring>& entries, std::unordered_map<std::wstring, std::size_t>& indices, const char* function, LaunchKind kind = LaunchKind::Spawn) {
