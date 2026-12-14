@@ -35,12 +35,12 @@ void Require(bool condition, const char* message) {
 std::filesystem::path Root() {
 #ifdef _WIN32
     std::wstring value(32768, L'\0');
-    const auto length = GetEnvironmentVariableW(L"ANYPS5_LOADEXEC_TEST_ROOT", value.data(), static_cast<DWORD>(value.size()));
+    const auto length = GetEnvironmentVariableW(L"GUEST_EXEC_TEST_ROOT", value.data(), static_cast<DWORD>(value.size()));
     Require(length > 0 && length < value.size(), "missing fixture directory");
     value.resize(length);
     return value;
 #else
-    const auto* value = std::getenv("ANYPS5_LOADEXEC_TEST_ROOT");
+    const auto* value = std::getenv("GUEST_EXEC_TEST_ROOT");
     Require(value != nullptr, "missing fixture directory");
     return std::filesystem::path(reinterpret_cast<const char8_t*>(value));
 #endif
@@ -119,8 +119,8 @@ std::vector<std::string> SecondEnvironment() {
     auto loader = LoaderEnvironment();
     if (!loader.empty()) entries.push_back(loader);
     std::string root;
-    Require(Utf8Environment("ANYPS5_LOADEXEC_TEST_ROOT", root), "missing fixture directory for the environment");
-    entries.emplace_back("ANYPS5_LOADEXEC_TEST_ROOT=" + root);
+    Require(Utf8Environment("GUEST_EXEC_TEST_ROOT", root), "missing fixture directory for the environment");
+    entries.emplace_back("GUEST_EXEC_TEST_ROOT=" + root);
     return entries;
 }
 
