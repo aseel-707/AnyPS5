@@ -373,6 +373,53 @@ bool IsBuiltinHostCallback(std::uintptr_t address) {
            address == reinterpret_cast<std::uintptr_t>(&HostClose);
 }
 
+std::uintptr_t ResolveCodeTarget(std::uintptr_t address) {
+#if defined(__x86_64__) || defined(_M_X64)
+    for (int hop = 0; hop < 4; ++hop) {
+        std::size_t toRead = 10;
+        std::array<std::uint8_t, 10> bytes{};
+        {
+            ErrnoGuard guard;
+            if (!GuestCopyIn_nid_no_patch(bytes.data(), reinterpret_cast<const void*>(address), toRead)) {
+                toRead = std::min<std::size_t>(10, PageBytes - (address % PageBytes));
+                if (toRead < 5 || !GuestCopyIn_nid_no_patch(bytes.data(), reinterpret_cast<const void*>(address), toRead)) {
+                    break;
+                }
+            }
+        }
+        std::size_t offset = 0;
+        if (toRead >= 4 && bytes[0] == 0xf3 && bytes[1] == 0x0f && bytes[2] == 0x1e && bytes[3] == 0xfa) {
+            offset = 4;
+        }
+        if (offset + 6 <= toRead && bytes[offset] == 0xff && bytes[offset + 1] == 0x25) {
+            std::int32_t disp = 0;
+            std::memcpy(&disp, bytes.data() + offset + 2, sizeof(disp));
+            const std::uintptr_t slotAddr = address + offset + 6 + static_cast<std::ptrdiff_t>(disp);
+            std::uintptr_t target = 0;
+            {
+                ErrnoGuard guard;
+                if (!GuestCopyIn_nid_no_patch(&target, reinterpret_cast<const void*>(slotAddr), sizeof(target))) {
+                    break;
+                }
+            }
+            if (target == 0 || target == address) break;
+            address = target;
+            continue;
+        }
+        if (offset + 5 <= toRead && bytes[offset] == 0xe9) {
+            std::int32_t disp = 0;
+            std::memcpy(&disp, bytes.data() + offset + 1, sizeof(disp));
+            const std::uintptr_t target = address + offset + 5 + static_cast<std::ptrdiff_t>(disp);
+            if (target == 0 || target == address) break;
+            address = target;
+            continue;
+        }
+        break;
+    }
+#endif
+    return address;
+}
+
 bool IsDisallowedHostCodeAddress(std::uintptr_t address) {
 #if defined(__linux__) || defined(__APPLE__)
     Dl_info targetInfo{};
@@ -380,8 +427,9 @@ bool IsDisallowedHostCodeAddress(std::uintptr_t address) {
         return true;
     }
     const auto baseOf = [](const void* sym) -> void* {
+        const std::uintptr_t symAddr = ResolveCodeTarget(reinterpret_cast<std::uintptr_t>(sym));
         Dl_info info{};
-        return (::dladdr(sym, &info) != 0) ? info.dli_fbase : nullptr;
+        return (::dladdr(reinterpret_cast<const void*>(symAddr), &info) != 0) ? info.dli_fbase : nullptr;
     };
     static void* const selfBase = baseOf(reinterpret_cast<const void*>(&HostClose));
     static void* const libcBase = baseOf(reinterpret_cast<const void*>(&GuestExecutableAddress_nid_no_patch));
@@ -393,22 +441,25 @@ bool IsDisallowedHostCodeAddress(std::uintptr_t address) {
     if (hostCxxBase != nullptr && targetInfo.dli_fbase == hostCxxBase) return true;
     return false;
 #elif defined(_WIN32)
-    const auto moduleOf = [](const void* sym) -> HMODULE {
+    const auto moduleOf = [](std::uintptr_t symAddr) -> HMODULE {
         HMODULE mod = nullptr;
         if (!::GetModuleHandleExA(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCSTR>(sym), &mod)) {
+                reinterpret_cast<LPCSTR>(symAddr), &mod)) {
             return nullptr;
         }
         return mod;
     };
-    const HMODULE targetMod = moduleOf(reinterpret_cast<const void*>(address));
+    const auto resolvedModuleOf = [&](const void* sym) -> HMODULE {
+        return moduleOf(ResolveCodeTarget(reinterpret_cast<std::uintptr_t>(sym)));
+    };
+    const HMODULE targetMod = moduleOf(address);
     if (targetMod == nullptr) return true;
     static const HMODULE mainMod = ::GetModuleHandleA(nullptr);
-    static const HMODULE selfMod = moduleOf(reinterpret_cast<const void*>(&HostClose));
-    static const HMODULE libcMod = moduleOf(reinterpret_cast<const void*>(&GuestExecutableAddress_nid_no_patch));
-    static const HMODULE hostCMod = moduleOf(reinterpret_cast<const void*>(&std::malloc));
-    static const HMODULE hostCxxMod = moduleOf(reinterpret_cast<const void*>(&std::terminate));
+    static const HMODULE selfMod = resolvedModuleOf(reinterpret_cast<const void*>(&HostClose));
+    static const HMODULE libcMod = resolvedModuleOf(reinterpret_cast<const void*>(&GuestExecutableAddress_nid_no_patch));
+    static const HMODULE hostCMod = resolvedModuleOf(reinterpret_cast<const void*>(&std::malloc));
+    static const HMODULE hostCxxMod = resolvedModuleOf(reinterpret_cast<const void*>(&std::terminate));
     static const HMODULE kernel32Mod = ::GetModuleHandleA("kernel32.dll");
     static const HMODULE ntdllMod = ::GetModuleHandleA("ntdll.dll");
     if (selfMod != nullptr && targetMod == selfMod) return true;
@@ -437,6 +488,15 @@ Fn ValidateCustomCallback(Fn fn, bool allowNull, const char* caller) {
         if (!GuestExecutableAddress_nid_no_patch(address)) GuestFault_nid_no_patch(caller);
     }
     if (IsDisallowedHostCodeAddress(address)) GuestFault_nid_no_patch(caller);
+    const std::uintptr_t resolved = ResolveCodeTarget(address);
+    if (resolved != address) {
+        if (IsBuiltinHostCallback(resolved)) GuestFault_nid_no_patch(caller);
+        {
+            ErrnoGuard guard;
+            if (!GuestExecutableAddress_nid_no_patch(resolved)) GuestFault_nid_no_patch(caller);
+        }
+        if (IsDisallowedHostCodeAddress(resolved)) GuestFault_nid_no_patch(caller);
+    }
     return fn;
 }
 
@@ -467,14 +527,19 @@ void ClearFrozenCustom(const UText* ut) {
     gFrozenCustom.erase(reinterpret_cast<std::uintptr_t>(ut));
 }
 
-void RecordExtraAllocation(const UText* ut, void* pExtra, std::int32_t extraSize, bool extraHeapAllocated) {
+bool TryRecordExtraAllocation(const UText* ut, void* pExtra, std::int32_t extraSize, bool extraHeapAllocated) {
     std::lock_guard<std::mutex> lock(gHandleMutex);
     const auto key = reinterpret_cast<std::uintptr_t>(ut);
     if (pExtra == nullptr || extraSize <= 0) {
         gExtraAllocations.erase(key);
-        return;
+        return true;
     }
-    gExtraAllocations[key] = TrackedExtra{pExtra, extraSize, extraHeapAllocated};
+    try {
+        gExtraAllocations[key] = TrackedExtra{pExtra, extraSize, extraHeapAllocated};
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
 }
 
 void ClearExtraAllocation(const UText* ut) {
@@ -498,6 +563,62 @@ void ValidateRetainedExtra(const UText* ut, const GuestUText& g, const char* cal
         it->second.extraHeapAllocated != hasExtraFlag) {
         GuestFault_nid_no_patch(caller);
     }
+}
+
+void ValidateCloseExtra(const UText* ut, const GuestUText& g, const char* caller) {
+    const bool hasExtraFlag = (g.flags & UtextExtraHeapAllocated) != 0;
+    const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto it = gExtraAllocations.find(key);
+    if (it != gExtraAllocations.end()) {
+        if (it->second.pExtra != g.pExtra ||
+            it->second.extraSize != g.extraSize ||
+            it->second.extraHeapAllocated != hasExtraFlag) {
+            GuestFault_nid_no_patch(caller);
+        }
+        return;
+    }
+    if (hasExtraFlag && g.pExtra != nullptr) {
+        for (const auto& entry : gExtraAllocations) {
+            if (entry.second.pExtra == g.pExtra) {
+                GuestFault_nid_no_patch(caller);
+            }
+        }
+    }
+}
+
+bool ValidateAndTakeCloseExtra(const UText* ut, const GuestUText& g, const char* caller, void** extraToRelease) {
+    *extraToRelease = nullptr;
+    const bool hasExtraFlag = (g.flags & UtextExtraHeapAllocated) != 0;
+    const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto it = gExtraAllocations.find(key);
+    if (it != gExtraAllocations.end()) {
+        if (it->second.pExtra != g.pExtra ||
+            it->second.extraSize != g.extraSize ||
+            it->second.extraHeapAllocated != hasExtraFlag) {
+            GuestFault_nid_no_patch(caller);
+        }
+        if (it->second.extraHeapAllocated) {
+            *extraToRelease = it->second.pExtra;
+            gExtraAllocations.erase(it);
+            return true;
+        }
+        if ((g.flags & UtextHeapAllocated) != 0) {
+            gExtraAllocations.erase(it);
+        }
+        return false;
+    }
+    if (hasExtraFlag && g.pExtra != nullptr) {
+        for (const auto& entry : gExtraAllocations) {
+            if (entry.second.pExtra == g.pExtra) {
+                GuestFault_nid_no_patch(caller);
+            }
+        }
+        *extraToRelease = g.pExtra;
+        return true;
+    }
+    return false;
 }
 
 void ClearStaleRegistration(const UText* ut) {
@@ -943,9 +1064,15 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
         }
         ClearStaleRegistration(reinterpret_cast<UText*>(raw));
         ClearExtraAllocation(reinterpret_cast<UText*>(raw));
+        if (extraSpace > 0) {
+            if (!TryRecordExtraAllocation(reinterpret_cast<UText*>(raw), init.pExtra, extraSpace, false)) {
+                IcuReleaseMemory_nid_no_patch(raw);
+                WriteStatus(status, incoming, MemoryAllocationError, __func__);
+                return nullptr;
+            }
+        }
         StoreUText(reinterpret_cast<UText*>(raw), init, __func__);
         if (extraSpace > 0) {
-            RecordExtraAllocation(reinterpret_cast<UText*>(raw), init.pExtra, extraSpace, false);
             ZeroGuestBytes(init.pExtra, static_cast<std::size_t>(extraSpace), __func__);
         }
         return reinterpret_cast<UText*>(raw);
@@ -958,13 +1085,14 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
     }
 
     GuestUText g = LoadUText(ut, __func__);
+    ValidateRetainedExtra(ut, g, __func__);
     if ((g.flags & UtextOpen) != 0) {
         CloseProvider(ut, g, __func__);
         g = LoadUText(ut, __func__);
+        ValidateRetainedExtra(ut, g, __func__);
     } else {
         ClearStaleRegistration(ut);
     }
-    ValidateRetainedExtra(ut, g, __func__);
     if (IsBuiltinFuncsTable(g.pFuncs)) {
         g.pFuncs = nullptr;
     }
@@ -972,23 +1100,23 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
     WriteField<std::int32_t>(ut, offsetof(GuestUText, flags), g.flags, __func__);
 
     if (extraSpace > g.extraSize) {
-        if ((g.flags & UtextExtraHeapAllocated) != 0) {
-            ClearExtraAllocation(ut);
-            IcuReleaseMemory_nid_no_patch(g.pExtra);
-            g.pExtra = nullptr;
-            g.extraSize = 0;
-            g.flags &= ~UtextExtraHeapAllocated;
-        }
         void* extra = uprv_malloc_nid_postfix(static_cast<std::size_t>(extraSpace));
         if (!extra) {
-            StoreUText(ut, g, __func__);
             WriteStatus(status, incoming, MemoryAllocationError, __func__);
             return ut;
+        }
+        void* oldExtra = ((g.flags & UtextExtraHeapAllocated) != 0) ? g.pExtra : nullptr;
+        if (!TryRecordExtraAllocation(ut, extra, extraSpace, true)) {
+            IcuReleaseMemory_nid_no_patch(extra);
+            WriteStatus(status, incoming, MemoryAllocationError, __func__);
+            return ut;
+        }
+        if (oldExtra != nullptr) {
+            IcuReleaseMemory_nid_no_patch(oldExtra);
         }
         g.pExtra = extra;
         g.extraSize = extraSpace;
         g.flags |= UtextExtraHeapAllocated;
-        RecordExtraAllocation(ut, extra, extraSpace, true);
     }
 
     g.flags |= UtextOpen;
@@ -1023,12 +1151,15 @@ UText* APS5_VABI utext_close(UText* ut) {
     const std::int32_t initialFlags = ReadField<std::int32_t>(ut, offsetof(GuestUText, flags), __func__);
     if (magic != UtextMagic || (initialFlags & UtextOpen) == 0) return ut;
     const GuestUText g = LoadUText(ut, __func__);
+    ValidateCloseExtra(ut, g, __func__);
     CloseProvider(ut, g, __func__);
-    std::int32_t flags = ReadField<std::int32_t>(ut, offsetof(GuestUText, flags), __func__) & ~UtextOpen;
+    const GuestUText afterClose = LoadUText(ut, __func__);
+    void* extraToRelease = nullptr;
+    const bool releaseExtra = ValidateAndTakeCloseExtra(ut, afterClose, __func__, &extraToRelease);
+    std::int32_t flags = afterClose.flags & ~UtextOpen;
     WriteField<std::int32_t>(ut, offsetof(GuestUText, flags), flags, __func__);
-    if ((flags & UtextExtraHeapAllocated) != 0) {
-        ClearExtraAllocation(ut);
-        IcuReleaseMemory_nid_no_patch(ReadField<void*>(ut, offsetof(GuestUText, pExtra), __func__));
+    if (releaseExtra) {
+        IcuReleaseMemory_nid_no_patch(extraToRelease);
         WriteField<void*>(ut, offsetof(GuestUText, pExtra), nullptr, __func__);
         flags = ReadField<std::int32_t>(ut, offsetof(GuestUText, flags), __func__) & ~UtextExtraHeapAllocated;
         WriteField<std::int32_t>(ut, offsetof(GuestUText, flags), flags, __func__);

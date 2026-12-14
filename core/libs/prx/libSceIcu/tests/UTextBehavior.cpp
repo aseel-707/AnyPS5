@@ -81,15 +81,6 @@ void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error("icu utext behavior: " + message);
 }
 
-bool Throws(const std::function<void()>& body) {
-    try {
-        body();
-        return false;
-    } catch (const std::exception&) {
-        return true;
-    }
-}
-
 bool ThrowsGuestFault(const std::function<void()>& body) {
     try {
         body();
@@ -465,7 +456,7 @@ void TestConstUnicodeString() {
     status = UZeroError;
     Require(utext_openConstUnicodeString(nullptr, &bogus, &status) == nullptr && status == UIllegalArgumentError, "bogus UnicodeString fails");
     status = UZeroError;
-    Require(Throws([&]() { utext_openConstUnicodeString(nullptr, nullptr, &status); }), "null UnicodeString faults");
+    Require(ThrowsGuestFault([&]() { utext_openConstUnicodeString(nullptr, nullptr, &status); }), "null UnicodeString faults");
 }
 
 struct CustomFuncs {
@@ -558,23 +549,23 @@ void TestHandleForgeryAndDispatchAuthority() {
     forged.flags &= ~UtextHeapAllocated;
     auto* forgedUt = reinterpret_cast<UText*>(&forged);
 
-    Require(Throws([&]() { utext_nativeLength_nid_postfix(forgedUt); }), "forged struct nativeLength rejected");
-    Require(Throws([&]() { utext_next32_nid_postfix(forgedUt); }), "forged struct next32 rejected");
-    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(forgedUt); }), "forged struct getNativeIndex rejected");
+    Require(ThrowsGuestFault([&]() { utext_nativeLength_nid_postfix(forgedUt); }), "forged struct nativeLength rejected");
+    Require(ThrowsGuestFault([&]() { utext_next32_nid_postfix(forgedUt); }), "forged struct next32 rejected");
+    Require(ThrowsGuestFault([&]() { utext_getNativeIndex_nid_postfix(forgedUt); }), "forged struct getNativeIndex rejected");
     char16_t buf[16]{};
     status = UZeroError;
-    Require(Throws([&]() { utext_extract_nid_postfix(forgedUt, 0, 5, buf, 16, &status); }), "forged struct extract rejected");
+    Require(ThrowsGuestFault([&]() { utext_extract_nid_postfix(forgedUt, 0, 5, buf, 16, &status); }), "forged struct extract rejected");
     status = UZeroError;
-    Require(Throws([&]() { utext_clone_nid_postfix(nullptr, forgedUt, 0, 0, &status); }), "forged struct clone rejected");
-    Require(Throws([&]() { utext_close(forgedUt); }), "forged struct close rejected");
+    Require(ThrowsGuestFault([&]() { utext_clone_nid_postfix(nullptr, forgedUt, 0, 0, &status); }), "forged struct clone rejected");
+    Require(ThrowsGuestFault([&]() { utext_close(forgedUt); }), "forged struct close rejected");
 
     Require(utext_nativeLength_nid_postfix(a) == 5, "original A intact after forged close");
     Require(utext_next32_nid_postfix(a) == u'A', "original A readable after forged close");
 
     void* origPrivB = viewB->privP;
     viewB->privP = viewA->privP;
-    Require(Throws([&]() { utext_nativeLength_nid_postfix(b); }), "copied privP on B nativeLength rejected");
-    Require(Throws([&]() { utext_close(b); }), "copied privP on B close rejected");
+    Require(ThrowsGuestFault([&]() { utext_nativeLength_nid_postfix(b); }), "copied privP on B nativeLength rejected");
+    Require(ThrowsGuestFault([&]() { utext_close(b); }), "copied privP on B close rejected");
     Require(utext_nativeLength_nid_postfix(a) == 5 && utext_next32_nid_postfix(a) == u'l', "A intact after B copied privP");
     viewB->privP = origPrivB;
     Require(utext_nativeLength_nid_postfix(b) == 7, "B works after restoring privP");
@@ -586,8 +577,8 @@ void TestHandleForgeryAndDispatchAuthority() {
     hijackFuncs.close = &CustomClose;
     const int closeBefore = CustomCloseCalls;
     viewA->pFuncs = &hijackFuncs;
-    Require(Throws([&]() { utext_nativeLength_nid_postfix(a); }), "tampered pFuncs on builtin rejected");
-    Require(Throws([&]() { utext_close(a); }), "tampered pFuncs on builtin close rejected");
+    Require(ThrowsGuestFault([&]() { utext_nativeLength_nid_postfix(a); }), "tampered pFuncs on builtin rejected");
+    Require(ThrowsGuestFault([&]() { utext_close(a); }), "tampered pFuncs on builtin close rejected");
     Require(CustomCloseCalls == closeBefore, "tampered custom close never called for builtin");
     viewA->pFuncs = origFuncsA;
 
@@ -598,7 +589,7 @@ void TestHandleForgeryAndDispatchAuthority() {
     Require(status == UZeroError && customStolen != nullptr, "setup custom for stolen builtin callback");
     auto* stolenView = reinterpret_cast<GuestUTextView*>(customStolen);
     stolenView->pFuncs = &copiedBuiltinFuncs;
-    Require(Throws([&]() { utext_nativeLength_nid_postfix(customStolen); }), "custom table with stolen builtin callback rejected");
+    Require(ThrowsGuestFault([&]() { utext_nativeLength_nid_postfix(customStolen); }), "custom table with stolen builtin callback rejected");
     stolenView->pFuncs = nullptr;
     Require(utext_close(customStolen) == nullptr, "close customStolen");
 
@@ -612,8 +603,8 @@ void TestHandleForgeryAndDispatchAuthority() {
     Require(status == UZeroError && nonExecUt != nullptr, "setup custom for non-exec callback");
     auto* nonExecView = reinterpret_cast<GuestUTextView*>(nonExecUt);
     nonExecView->pFuncs = &nonExecFuncs;
-    Require(Throws([&]() { utext_nativeLength_nid_postfix(nonExecUt); }), "non-executable custom nativeLength rejected");
-    Require(Throws([&]() { utext_close(nonExecUt); }), "non-executable custom close rejected");
+    Require(ThrowsGuestFault([&]() { utext_nativeLength_nid_postfix(nonExecUt); }), "non-executable custom nativeLength rejected");
+    Require(ThrowsGuestFault([&]() { utext_close(nonExecUt); }), "non-executable custom close rejected");
     nonExecView->pFuncs = nullptr;
     Require(utext_close(nonExecUt) == nullptr, "close nonExecUt");
 
@@ -693,25 +684,25 @@ void TestOutOfRangeCursorOffsets() {
     const std::int32_t savedLength = view->chunkLength;
 
     view->chunkOffset = -1;
-    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(ut); }), "negative chunkOffset getNativeIndex rejected");
-    Require(Throws([&]() { utext_next32_nid_postfix(ut); }), "negative chunkOffset next32 rejected");
-    Require(Throws([&]() { utext_current32_nid_postfix(ut); }), "negative chunkOffset current32 rejected");
+    Require(ThrowsGuestFault([&]() { utext_getNativeIndex_nid_postfix(ut); }), "negative chunkOffset getNativeIndex rejected");
+    Require(ThrowsGuestFault([&]() { utext_next32_nid_postfix(ut); }), "negative chunkOffset next32 rejected");
+    Require(ThrowsGuestFault([&]() { utext_current32_nid_postfix(ut); }), "negative chunkOffset current32 rejected");
 
     view->chunkOffset = savedLength + 1;
-    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(ut); }), "past-end chunkOffset getNativeIndex rejected");
-    Require(Throws([&]() { utext_next32_nid_postfix(ut); }), "past-end chunkOffset next32 rejected");
+    Require(ThrowsGuestFault([&]() { utext_getNativeIndex_nid_postfix(ut); }), "past-end chunkOffset getNativeIndex rejected");
+    Require(ThrowsGuestFault([&]() { utext_next32_nid_postfix(ut); }), "past-end chunkOffset next32 rejected");
     status = UZeroError;
     char16_t buf[16]{};
-    Require(Throws([&]() { utext_extract_nid_postfix(ut, 0, 11, buf, 16, &status); }), "past-end chunkOffset extract rejected");
+    Require(ThrowsGuestFault([&]() { utext_extract_nid_postfix(ut, 0, 11, buf, 16, &status); }), "past-end chunkOffset extract rejected");
     status = UZeroError;
-    Require(Throws([&]() { utext_clone_nid_postfix(nullptr, ut, 0, 0, &status); }), "past-end chunkOffset clone rejected");
+    Require(ThrowsGuestFault([&]() { utext_clone_nid_postfix(nullptr, ut, 0, 0, &status); }), "past-end chunkOffset clone rejected");
 
     view->chunkOffset = 999999;
-    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(ut); }), "huge chunkOffset getNativeIndex rejected");
+    Require(ThrowsGuestFault([&]() { utext_getNativeIndex_nid_postfix(ut); }), "huge chunkOffset getNativeIndex rejected");
 
     view->chunkOffset = savedOffset;
     view->chunkLength = savedLength + 100;
-    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(ut); }), "tampered chunkLength rejected");
+    Require(ThrowsGuestFault([&]() { utext_getNativeIndex_nid_postfix(ut); }), "tampered chunkLength rejected");
 
     view->chunkLength = savedLength;
     Require(utext_getNativeIndex_nid_postfix(ut) == 3, "restored cursor works");
@@ -1032,6 +1023,23 @@ void TestSetupExtraStorageProvenance() {
         Require(static_cast<const std::uint8_t*>(realExtra)[i] == 0, "authentic retained extra zeroed");
     }
     Require(utext_close(heap) == nullptr, "close heap utext after provenance test");
+
+    GuestUTextView stackTracked{};
+    stackTracked.magic = UtextMagic;
+    stackTracked.sizeOfStruct = UtextStructSize;
+    status = UZeroError;
+    Require(utext_setup(reinterpret_cast<UText*>(&stackTracked), 32, &status) == reinterpret_cast<UText*>(&stackTracked) && status == UZeroError, "setup stack utext with heap extra");
+    GuestUTextView byteCopy = stackTracked;
+    byteCopy.pFuncs = nullptr;
+    const int freesBeforeCopyClose = CustomFrees;
+    Require(ThrowsGuestFault([&]() { utext_close(reinterpret_cast<UText*>(&byteCopy)); }), "close rejects byte-copied tracked extra");
+    Require(CustomFrees == freesBeforeCopyClose, "byte-copied tracked extra not freed");
+    void* trackedExtraPtr = stackTracked.pExtra;
+    stackTracked.pExtra = sentinelBuf;
+    Require(ThrowsGuestFault([&]() { utext_close(reinterpret_cast<UText*>(&stackTracked)); }), "close rejects tampered tracked extra");
+    Require(CustomFrees == freesBeforeCopyClose, "tampered tracked extra not freed");
+    stackTracked.pExtra = trackedExtraPtr;
+    Require(utext_close(reinterpret_cast<UText*>(&stackTracked)) == reinterpret_cast<UText*>(&stackTracked), "close authentic tracked stack extra");
 }
 
 void TestCustomCallbackProvenance() {
@@ -1089,25 +1097,25 @@ void TestGuestFaultsAndErrno() {
     auto* badUChars = static_cast<char16_t*>(badPtr);
 
     errno = EIO;
-    Require(Throws([&]() { utext_setup(nullptr, 0, badStatus); }), "utext_setup bad status faults");
+    Require(ThrowsGuestFault([&]() { utext_setup(nullptr, 0, badStatus); }), "utext_setup bad status faults");
     Require(errno == EIO, "errno preserved after setup fault");
 
     std::int32_t status = UZeroError;
-    Require(Throws([&]() { utext_setup(badUt, 0, &status); }), "utext_setup bad ut faults");
-    Require(Throws([&]() { utext_close(badUt); }), "utext_close bad ut faults");
-    Require(Throws([&]() { utext_openUTF8_nid_postfix(nullptr, badChars, 4, &status); }), "utext_openUTF8 bad src faults");
-    Require(Throws([&]() { utext_openUTF8_nid_postfix(nullptr, "abc", 3, badStatus); }), "utext_openUTF8 bad status faults");
-    Require(Throws([&]() { utext_openUChars(nullptr, badUChars, 2, &status); }), "utext_openUChars bad src faults");
-    Require(Throws([&]() { utext_openConstUnicodeString(nullptr, badPtr, &status); }), "utext_openConstUnicodeString bad s faults");
-    Require(Throws([&]() { utext_nativeLength_nid_postfix(badUt); }), "utext_nativeLength bad ut faults");
-    Require(Throws([&]() { utext_next32_nid_postfix(badUt); }), "utext_next32 bad ut faults");
-    Require(Throws([&]() { utext_getNativeIndex_nid_postfix(badUt); }), "utext_getNativeIndex bad ut faults");
-    Require(Throws([&]() { utext_equals_nid_postfix(badUt, badUt); }), "utext_equals bad ut faults");
+    Require(ThrowsGuestFault([&]() { utext_setup(badUt, 0, &status); }), "utext_setup bad ut faults");
+    Require(ThrowsGuestFault([&]() { utext_close(badUt); }), "utext_close bad ut faults");
+    Require(ThrowsGuestFault([&]() { utext_openUTF8_nid_postfix(nullptr, badChars, 4, &status); }), "utext_openUTF8 bad src faults");
+    Require(ThrowsGuestFault([&]() { utext_openUTF8_nid_postfix(nullptr, "abc", 3, badStatus); }), "utext_openUTF8 bad status faults");
+    Require(ThrowsGuestFault([&]() { utext_openUChars(nullptr, badUChars, 2, &status); }), "utext_openUChars bad src faults");
+    Require(ThrowsGuestFault([&]() { utext_openConstUnicodeString(nullptr, badPtr, &status); }), "utext_openConstUnicodeString bad s faults");
+    Require(ThrowsGuestFault([&]() { utext_nativeLength_nid_postfix(badUt); }), "utext_nativeLength bad ut faults");
+    Require(ThrowsGuestFault([&]() { utext_next32_nid_postfix(badUt); }), "utext_next32 bad ut faults");
+    Require(ThrowsGuestFault([&]() { utext_getNativeIndex_nid_postfix(badUt); }), "utext_getNativeIndex bad ut faults");
+    Require(ThrowsGuestFault([&]() { utext_equals_nid_postfix(badUt, badUt); }), "utext_equals bad ut faults");
 
     status = UZeroError;
     UText* ut = utext_openUTF8_nid_postfix(nullptr, "hello", 5, &status);
     Require(status == UZeroError && ut != nullptr, "open utf8 for extract fault");
-    Require(Throws([&]() { utext_extract_nid_postfix(ut, 0, 5, badUChars, 5, &status); }), "utext_extract bad dest faults");
+    Require(ThrowsGuestFault([&]() { utext_extract_nid_postfix(ut, 0, 5, badUChars, 5, &status); }), "utext_extract bad dest faults");
     Require(errno == EIO, "errno preserved after extract fault");
     Require(utext_close(ut) == nullptr, "close utf8 after fault test");
 
