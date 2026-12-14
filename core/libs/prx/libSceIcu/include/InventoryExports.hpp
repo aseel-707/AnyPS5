@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 
 struct UResourceBundle;
+struct UText;
 
 extern "C" {
 
@@ -64,8 +65,8 @@ UResourceBundle* APS5_VABI ures_getByKey(
 const char16_t* APS5_VABI ures_getStringByKey(
     const UResourceBundle* resB, const char* key, std::int32_t* len, std::int32_t* status);
 UResourceBundle* APS5_VABI ures_open(const char* packageName, const char* locale, std::int32_t* status);
-int APS5_VABI utext_openConstUnicodeString();
-int APS5_VABI utext_openUChars();
-int APS5_VABI utext_setup();
+UText* APS5_VABI utext_openConstUnicodeString(UText* ut, const void* s, std::int32_t* status);
+UText* APS5_VABI utext_openUChars(UText* ut, const char16_t* s, std::int64_t length, std::int32_t* status);
+UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* status);
 
 }

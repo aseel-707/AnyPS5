@@ -563,7 +563,7 @@ void TestUnimplementedExportsStillThrow() {
     RequireNotImplemented("__asan_malloc", []() { (void)__asan_malloc(); });
     RequireNotImplemented("__asan_handle_no_return", []() { (void)__asan_handle_no_return(); });
     RequireNotImplemented("__asan_stack_malloc_0", []() { (void)__asan_stack_malloc_0(); });
-    RequireNotImplemented("__ubsan_handle_add_overflow", []() { (void)__ubsan_handle_add_overflow(); });
+    RequireNotImplemented("__ubsan_vptr_type_cache", []() { (void)__ubsan_vptr_type_cache(); });
 }
 
 }
