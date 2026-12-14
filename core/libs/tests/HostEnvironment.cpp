@@ -55,6 +55,9 @@ int main() {
         "NLSPATH",
         "RESOLV_HOST_CONF",
         "RES_OPTIONS",
+        "SDL_DYNAMIC_API",
+        "sdl_dynamic_api",
+        "Sdl_Dynamic_Api",
         "TMPDIR",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
@@ -142,7 +145,9 @@ int main() {
     char g11[] = "ANYPS5_STORAGE_FOLDER=/evil/usb";
     char g12[] = "ANYPS5_LOG_FILE=/evil/log.txt";
     char g13[] = "APS5_DUMP_FRAMES=99";
-    char* const guestEnv[] = {g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, nullptr};
+    char g14[] = "SDL_DYNAMIC_API=/evil/libSDL2.so";
+    char g15[] = "sdl_dynamic_api=/evil/libSDL2-lower.so";
+    char* const guestEnv[] = {g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, nullptr};
 
     const char* const parentOnlyAnyPs5Variables[] = {
         "ANYPS5_STORAGE_FOLDER",
@@ -262,6 +267,8 @@ int main() {
     Require(!HasName(mergedSpawn, "APS5_FRAME_CAPTURE"), "spawn: parent APS5_FRAME_CAPTURE stripped");
     Require(!HasName(mergedSpawn, "ANYPS5_SHADER_CACHE_DIR"), "spawn: guest ANYPS5_SHADER_CACHE_DIR stripped");
     Require(!HasName(mergedSpawn, "LD_PRELOAD"), "spawn: guest LD_PRELOAD stripped");
+    Require(!HasName(mergedSpawn, "SDL_DYNAMIC_API"), "spawn: guest SDL_DYNAMIC_API stripped");
+    Require(!HasName(mergedSpawn, "sdl_dynamic_api"), "spawn: guest sdl_dynamic_api stripped");
     Require(!HasName(mergedSpawn, "NO_EQUALS"), "spawn: malformed entry stripped");
     Require(!HasName(mergedSpawn, "BAD_UTF8"), "spawn: invalid UTF-8 entry stripped");
     Require(Contains(mergedSpawn, "BENIGN_HOST=from_guest"), "spawn: benign host variable overridden");
@@ -280,14 +287,18 @@ int main() {
     Require(!HasName(mergedReplace, "APS5_DUMP_FRAMES"), "replace: parent APS5_DUMP_FRAMES stripped");
     Require(!HasName(mergedReplace, "APS5_DUMP_FRAMES_EVERY"), "replace: parent APS5_DUMP_FRAMES_EVERY stripped");
     Require(!HasName(mergedReplace, "LD_PRELOAD"), "replace: guest LD_PRELOAD stripped");
+    Require(!HasName(mergedReplace, "SDL_DYNAMIC_API"), "replace: guest SDL_DYNAMIC_API stripped");
+    Require(!HasName(mergedReplace, "sdl_dynamic_api"), "replace: guest sdl_dynamic_api stripped");
     Require(Contains(mergedReplace, "BENIGN_GUEST=ok"), "replace: benign guest variable passed through");
 
     const std::vector<std::string> copiedGuest = {
         "APS5_PAD_RECORD=/evil/pad.txt",
+        "SDL_DYNAMIC_API=/evil/libSDL2.so",
         "BENIGN_GUEST=from_vector",
     };
     const auto mergedVector = HostEnvironment::MergePosixEnvironment(hostEnv, copiedGuest, true);
     Require(!HasName(mergedVector, "APS5_PAD_RECORD"), "vector merge strips parent and guest APS5_PAD_RECORD");
+    Require(!HasName(mergedVector, "SDL_DYNAMIC_API"), "vector merge strips guest SDL_DYNAMIC_API");
     Require(Contains(mergedVector, "BENIGN_GUEST=from_vector"), "vector merge passes benign guest var");
 
     const auto hostOnly = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, false);

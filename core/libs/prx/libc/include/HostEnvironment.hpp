@@ -99,7 +99,7 @@ inline bool IsBlockedGuestVariable(std::string_view name) {
     for (const std::string_view prefix : BlockedPrefixes) {
         if (lower.starts_with(prefix)) return true;
     }
-    constexpr std::array<std::string_view, 35> BlockedNames = {
+    constexpr std::array<std::string_view, 36> BlockedNames = {
         "appdata",
         "bash_env",
         "comspec",
@@ -121,6 +121,7 @@ inline bool IsBlockedGuestVariable(std::string_view name) {
         "pathext",
         "res_options",
         "resolv_host_conf",
+        "sdl_dynamic_api",
         "ssl_cert_dir",
         "ssl_cert_file",
         "systemroot",

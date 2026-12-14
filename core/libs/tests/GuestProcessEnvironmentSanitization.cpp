@@ -33,7 +33,7 @@ struct BlockedProbe {
     const char* marker;
 };
 
-constexpr std::array<BlockedProbe, 14> Probes = {{
+constexpr std::array<BlockedProbe, 15> Probes = {{
     {"ANYPS5_MAIN_EXECUTABLE", "/nonexistent/inert-main-marker"},
     {"ANYPS5_SHADER_CACHE_DIR", "/nonexistent/inert-cache-marker"},
     {"ANYPS5_STORAGE_FOLDER", "/nonexistent/inert-storage-marker"},
@@ -48,6 +48,7 @@ constexpr std::array<BlockedProbe, 14> Probes = {{
     {"PATH", "/nonexistent/inert-path-marker"},
     {"OPENSSL_CONF", "/nonexistent/inert-openssl-marker"},
     {"NODE_OPTIONS", "--require=/nonexistent/inert-node-marker"},
+    {"SDL_DYNAMIC_API", "/nonexistent/inert-sdl-dynapi-marker"},
 }};
 
 struct ParentOnlyProbe {
