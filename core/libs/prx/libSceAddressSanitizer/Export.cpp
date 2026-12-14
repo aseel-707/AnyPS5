@@ -28,8 +28,13 @@
 #include "prx/libc/include/MallocManagedSize.hpp"
 
 #if defined(__linux__) || defined(__APPLE__)
+#include <csignal>
+#include <ctime>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
 #elif defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -193,9 +198,84 @@ ResolvedAddress ResolveHostAddress(const void* address) {
     return resolved;
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+class ScopedSigpipeSuppress {
+public:
+    ScopedSigpipeSuppress() noexcept {
+        const int savedErrno = errno;
+        sigemptyset(&pipeSet);
+        sigaddset(&pipeSet, SIGPIPE);
+        if (::pthread_sigmask(SIG_BLOCK, &pipeSet, &oldMask) == 0) {
+            maskBlocked = true;
+            wasBlocked = sigismember(&oldMask, SIGPIPE) == 1;
+            sigset_t pendingBefore{};
+            sigemptyset(&pendingBefore);
+            if (::sigpending(&pendingBefore) == 0 && sigismember(&pendingBefore, SIGPIPE) == 1) {
+                wasPending = true;
+            }
+        }
+        errno = savedErrno;
+    }
+
+    ~ScopedSigpipeSuppress() noexcept {
+        if (!maskBlocked) return;
+        const int savedErrno = errno;
+        if (!wasPending) {
+#if defined(__linux__)
+            timespec zeroTimeout{};
+            while (::sigtimedwait(&pipeSet, nullptr, &zeroTimeout) == -1 && errno == EINTR) {}
+#else
+            sigset_t pendingAfter{};
+            sigemptyset(&pendingAfter);
+            if (::sigpending(&pendingAfter) == 0 && sigismember(&pendingAfter, SIGPIPE) == 1) {
+                int sig = 0;
+                while (::sigwait(&pipeSet, &sig) == EINTR) {}
+            }
+#endif
+        }
+        if (!wasBlocked) {
+            ::pthread_sigmask(SIG_SETMASK, &oldMask, nullptr);
+        }
+        errno = savedErrno;
+    }
+
+    ScopedSigpipeSuppress(const ScopedSigpipeSuppress&) = delete;
+    ScopedSigpipeSuppress& operator=(const ScopedSigpipeSuppress&) = delete;
+
+private:
+    sigset_t pipeSet{};
+    sigset_t oldMask{};
+    bool maskBlocked = false;
+    bool wasBlocked = false;
+    bool wasPending = false;
+};
+
+bool WriteAllPosixFd(int fd, const char* data, std::size_t length) {
+    if (fd < 0) return false;
+    ScopedSigpipeSuppress sigpipeGuard;
+    std::size_t written = 0;
+    while (written < length) {
+        const ssize_t result = ::write(fd, data + written, length - written);
+        if (result < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (result == 0) return false;
+        written += static_cast<std::size_t>(result);
+    }
+    return true;
+}
+#endif
+
 void ReportOutputFailure(const char* detail, const std::string& target) {
+#if defined(__linux__) || defined(__APPLE__)
+    const std::string message =
+        std::string("libSceAddressSanitizer: report output failed (") + detail + "): " + target + "\n";
+    WriteAllPosixFd(::fileno(stderr), message.data(), message.size());
+#else
     std::fprintf(stderr, "libSceAddressSanitizer: report output failed (%s): %s\n", detail, target.c_str());
     std::fflush(stderr);
+#endif
 }
 
 void WriteReportOutput(const std::string& text) {
@@ -206,9 +286,14 @@ void WriteReportOutput(const std::string& text) {
         path = RuntimeState().reportPath;
     }
     if (path == "stdout") {
+#if defined(__linux__) || defined(__APPLE__)
+        const bool ok = WriteAllPosixFd(::fileno(stdout), text.data(), text.size());
+#else
         const bool writeOk = std::fwrite(text.data(), 1, text.size(), stdout) == text.size();
         const bool flushOk = std::fflush(stdout) == 0;
-        if (!writeOk || !flushOk) {
+        const bool ok = writeOk && flushOk;
+#endif
+        if (!ok) {
             {
                 std::lock_guard<std::mutex> lock(RuntimeState().mutex);
                 ++RuntimeState().reportWriteFailureCount;
@@ -218,9 +303,14 @@ void WriteReportOutput(const std::string& text) {
         return;
     }
     if (path.empty() || path == "stderr") {
+#if defined(__linux__) || defined(__APPLE__)
+        const bool ok = WriteAllPosixFd(::fileno(stderr), text.data(), text.size());
+#else
         const bool writeOk = std::fwrite(text.data(), 1, text.size(), stderr) == text.size();
         const bool flushOk = std::fflush(stderr) == 0;
-        if (!writeOk || !flushOk) {
+        const bool ok = writeOk && flushOk;
+#endif
+        if (!ok) {
             std::lock_guard<std::mutex> lock(RuntimeState().mutex);
             ++RuntimeState().reportWriteFailureCount;
         }
@@ -235,6 +325,9 @@ void WriteReportOutput(const std::string& text) {
         ReportOutputFailure("resolve guest path", path);
         return;
     }
+#if defined(__linux__) || defined(__APPLE__)
+    ScopedSigpipeSuppress sigpipeGuard;
+#endif
 #if defined(_WIN32)
     std::FILE* file = _wfopen(native.c_str(), L"ab");
 #else

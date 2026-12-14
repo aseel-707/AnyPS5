@@ -19,6 +19,9 @@
 #include <vector>
 
 #if defined(__linux__) || defined(__APPLE__)
+#include <csignal>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -417,6 +420,80 @@ void TestReportPathStackAndSymbolize() {
     Require(errno == 41);
 }
 
+void TestBrokenPipeReportTolerance() {
+#if defined(__linux__) || defined(__APPLE__)
+    struct sigaction defaultAction{};
+    defaultAction.sa_handler = SIG_DFL;
+    sigemptyset(&defaultAction.sa_mask);
+    struct sigaction savedAction{};
+    Require(::sigaction(SIGPIPE, &defaultAction, &savedAction) == 0);
+
+    sigset_t pipeSet{};
+    sigemptyset(&pipeSet);
+    sigaddset(&pipeSet, SIGPIPE);
+    sigset_t savedMask{};
+    Require(::pthread_sigmask(SIG_UNBLOCK, &pipeSet, &savedMask) == 0);
+
+    int pipeFds[2] = {-1, -1};
+    Require(::pipe(pipeFds) == 0);
+    Require(::close(pipeFds[0]) == 0);
+
+    const int savedStderr = ::dup(STDERR_FILENO);
+    const int savedStdout = ::dup(STDOUT_FILENO);
+    Require(savedStderr >= 0 && savedStdout >= 0);
+    Require(::dup2(pipeFds[1], STDERR_FILENO) >= 0);
+
+    errno = 43;
+    __sanitizer_set_report_path("stderr");
+    __sanitizer_print_stack_trace();
+    Require(errno == 43);
+
+    {
+        MountedReportCapture capture("ignored.log");
+        const std::filesystem::path dirPath = capture.HostFile().parent_path() / "as_dir";
+        Require(std::filesystem::create_directories(dirPath));
+        const std::string dirGuestPath = capture.GuestMount() + "/as_dir";
+        errno = 43;
+        __sanitizer_set_report_path(dirGuestPath.c_str());
+        __sanitizer_print_stack_trace();
+        Require(errno == 43);
+
+        __sanitizer_set_report_path("/nonexistent_asan_slice7_broken_pipe_mount/report.log");
+        __sanitizer_print_stack_trace();
+        Require(errno == 43);
+    }
+
+    Require(::dup2(pipeFds[1], STDOUT_FILENO) >= 0);
+    errno = 43;
+    __sanitizer_set_report_path("stdout");
+    __sanitizer_print_stack_trace();
+    Require(errno == 43);
+
+    __sanitizer_set_report_path(nullptr);
+    Require(::dup2(savedStderr, STDERR_FILENO) >= 0);
+    Require(::dup2(savedStdout, STDOUT_FILENO) >= 0);
+    Require(::close(savedStderr) == 0);
+    Require(::close(savedStdout) == 0);
+    Require(::close(pipeFds[1]) == 0);
+
+    struct sigaction afterAction{};
+    Require(::sigaction(SIGPIPE, nullptr, &afterAction) == 0);
+    Require(afterAction.sa_handler == SIG_DFL);
+
+    sigset_t afterMask{};
+    Require(::pthread_sigmask(SIG_SETMASK, nullptr, &afterMask) == 0);
+    Require(sigismember(&afterMask, SIGPIPE) == 0);
+
+    sigset_t pendingMask{};
+    sigemptyset(&pendingMask);
+    Require(::sigpending(&pendingMask) == 0);
+    Require(sigismember(&pendingMask, SIGPIPE) == 0);
+
+    Require(::pthread_sigmask(SIG_SETMASK, &savedMask, nullptr) == 0);
+    Require(::sigaction(SIGPIPE, &savedAction, nullptr) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -428,5 +505,6 @@ int main() {
     TestHooksStacksAndPointerPairs();
     TestHeapStatsAndUnmappedBytes();
     TestReportPathStackAndSymbolize();
+    TestBrokenPipeReportTolerance();
     return 0;
 }
