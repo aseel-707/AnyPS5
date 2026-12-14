@@ -1039,7 +1039,7 @@ void* APS5_VABI PthreadExitTsdWorker(void* arg) {
 
 void TestPthreadExitTsdDestructorHostChainIsolation() {
     ExitWorkerArg arg{};
-    Require(scePthreadKeyCreate(&arg.key, &ExitTsdDestructor) == 0);
+    Require(scePthreadKeyCreate(&arg.key, reinterpret_cast<pthread_key_destructor_func_t>(ExitTsdDestructor)) == 0);
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, PthreadExitTsdWorker, &arg, "asan-exit-tsd") == 0);
     Require(scePthreadJoin(thread, nullptr) == 0);
