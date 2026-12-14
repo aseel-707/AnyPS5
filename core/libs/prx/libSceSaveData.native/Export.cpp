@@ -179,33 +179,26 @@ static bool dir_name_match(const char* str, const char* pattern) {
     if (pattern == nullptr || pattern[0] == '\0') {
         return true;
     }
-    while (*str != '\0' && *pattern != '\0') {
+    const char* starPattern = nullptr;
+    const char* starStr = nullptr;
+    while (*str != '\0') {
         if (*pattern == '%') {
-            for (const char* s = str;; s++) {
-                if (dir_name_match(s, pattern + 1)) {
-                    return true;
-                }
-                if (*s == '\0') {
-                    break;
-                }
-            }
+            starPattern = ++pattern;
+            starStr = str;
+        } else if (*pattern == '_' || *pattern == *str) {
+            ++pattern;
+            ++str;
+        } else if (starPattern != nullptr) {
+            pattern = starPattern;
+            str = ++starStr;
+        } else {
             return false;
         }
-        if (*pattern == '_') {
-            str++;
-            pattern++;
-            continue;
-        }
-        if (*pattern != *str) {
-            return false;
-        }
-        str++;
-        pattern++;
     }
     while (*pattern == '%') {
-        pattern++;
+        ++pattern;
     }
-    return *str == '\0' && *pattern == '\0';
+    return *pattern == '\0';
 }
 
 static void flush_path(const std::string& path, bool directory) {
@@ -974,12 +967,15 @@ static void write_restore_state(const std::string& oldEntry, const std::string& 
         state |= path_exists(live + transaction_suffixes[i]) ? 1 << i : 0;
         state |= path_exists(staged + transaction_suffixes[i]) ? 1 << (i + transaction_suffixes.size()) : 0;
     }
+    const std::string tempPath = oldEntry + "/state.tmp";
     const std::string path = oldEntry + "/state";
-    std::ofstream file(path, std::ios::binary);
+    std::ofstream file(tempPath, std::ios::binary | std::ios::trunc);
     file.put(static_cast<char>(state));
     file.close();
-    if (!file) throw std::filesystem::filesystem_error("SaveData: cannot write restore state", path, std::make_error_code(std::errc::io_error));
-    flush_path(path, false);
+    if (!file) throw std::filesystem::filesystem_error("SaveData: cannot write restore state", tempPath, std::make_error_code(std::errc::io_error));
+    flush_path(tempPath, false);
+    file_step("restore.state", path);
+    rename_path(tempPath, path);
     flush_path(oldEntry, true);
 }
 
@@ -991,9 +987,19 @@ static void recover_restore_entry(const std::string& dirName) {
     if (plain_type(oldEntry) != std::filesystem::file_type::directory) {
         throw std::filesystem::filesystem_error("SaveData: invalid restore entry", oldEntry, std::make_error_code(std::errc::io_error));
     }
+    const std::string stagedEntry = backup_entry(RESTORE_STAGING_DIR, dirName);
     const std::string statePath = oldEntry + "/state";
     const auto stateType = plain_type(statePath);
     if (stateType == std::filesystem::file_type::not_found) {
+        require_plain_paths(dirName, {RESTORE_STAGING_DIR, RESTORE_OLD_DIR});
+        RemoveTree(oldEntry);
+        if (plain_type(stagedEntry) != std::filesystem::file_type::not_found) {
+            RemoveTree(stagedEntry);
+        }
+        flush_path(RESTORE_OLD_DIR, true);
+        if (plain_type(RESTORE_STAGING_DIR) == std::filesystem::file_type::directory) {
+            flush_path(RESTORE_STAGING_DIR, true);
+        }
         return;
     }
     if (stateType != std::filesystem::file_type::regular) {
@@ -1006,7 +1012,6 @@ static void recover_restore_entry(const std::string& dirName) {
         throw std::filesystem::filesystem_error("SaveData: invalid restore state", statePath, std::make_error_code(std::errc::io_error));
     }
     file.close();
-    const std::string stagedEntry = backup_entry(RESTORE_STAGING_DIR, dirName);
     const std::string liveBase = save_root() + "/" + dirName;
     const std::string oldBase = entry_save(oldEntry);
     const std::string stagedBase = entry_save(stagedEntry);
@@ -1280,6 +1285,8 @@ static void restoreSave(const std::string& dirName) {
     RemoveTree(oldEntry);
     make_directories(stagedEntry);
     make_directories(oldEntry);
+    flush_path(RESTORE_OLD_DIR, true);
+    flush_path(".", true);
     FileSwap swap;
     try {
         copy_tree("restore.copy", backup, staged);
@@ -1311,9 +1318,16 @@ static void restoreSave(const std::string& dirName) {
         throw;
     }
     flush_path(save_root(), true);
-    std::error_code ignored;
-    std::filesystem::remove(oldEntry + "/state", ignored);
+    const std::string statePath = oldEntry + "/state";
+    file_step("restore.commit", statePath);
+    std::error_code removeError;
+    const bool removed = std::filesystem::remove(statePath, removeError);
+    if (removeError || !removed) {
+        throw std::filesystem::filesystem_error("SaveData: cannot commit restore state", statePath, removeError ? removeError : std::make_error_code(std::errc::io_error));
+    }
+    file_step("restore.commit.flush", oldEntry);
     flush_path(oldEntry, true);
+    std::error_code ignored;
     RemoveTree(oldEntry, ignored);
     RemoveTree(stagedEntry, ignored);
 }
@@ -3146,6 +3160,9 @@ static int restoreBackupData(const SaveDataRestoreBackupData* restore, std::stri
     }
     const std::string target = save_root() + "/" + dirName;
     std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
     const int recovery = recover_publication_if_needed();
     if (recovery != SAVE_DATA_OK) return recovery;
     std::error_code error;

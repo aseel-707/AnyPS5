@@ -52,6 +52,12 @@ void WriteStateByte(const std::filesystem::path& path, int state) {
     Check(static_cast<bool>(file), "writes state " + path.string());
 }
 
+const char* g_fail_step = nullptr;
+
+bool FailConfiguredStep(const char* step, const char*) {
+    return g_fail_step == nullptr || std::strcmp(step, g_fail_step) != 0;
+}
+
 void TestUninitializedErrors() {
     SceSaveDataDirName dir{};
     std::strcpy(dir.data, "uninit-save");
@@ -175,6 +181,32 @@ void TestMountInternalSysAndSearch() {
     Check(sceSaveDataDirNameSearchInternal(nullptr, &searchResult) == SaveDataErrorParameter, "DirNameSearchInternal null cond");
     Check(sceSaveDataDirNameSearchInternal(&cond, nullptr) == SaveDataErrorParameter, "DirNameSearchInternal null result");
     Check(sceSaveDataDirNameSearchInternal(reinterpret_cast<const SaveDataDirNameSearchCond*>(0x10), &searchResult) == SaveDataErrorParameter, "DirNameSearchInternal unmapped cond");
+
+    SceSaveDataDirName wildcardSaveDir{};
+    std::strcpy(wildcardSaveDir.data, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    SaveDataMountPs4 wildcardMount{};
+    wildcardMount.user_id = 7;
+    wildcardMount.title_id = &runningTitle;
+    wildcardMount.dir_name = &wildcardSaveDir;
+    wildcardMount.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult wildcardMountResult{};
+    Check(sceSaveDataMountInternal(&wildcardMount, &wildcardMountResult) == SaveDataOk, "MountInternal creates 31-char wildcard test save");
+    Check(sceSaveDataUmountSys(&wildcardMountResult.mount_point) == SaveDataOk, "UmountSys unmounts wildcard test save");
+
+    SceSaveDataDirName adversarialPattern{};
+    std::strcpy(adversarialPattern.data, "%a%a%a%a%a%a%a%a%a%a%a%a%a%a%ab");
+    cond.dir_name = &adversarialPattern;
+    searchResult.hit_num = 99;
+    searchResult.set_num = 99;
+    Check(sceSaveDataDirNameSearchInternal(&cond, &searchResult) == SaveDataOk, "DirNameSearchInternal completes bounded wildcard mismatch");
+    Check(searchResult.hit_num == 0 && searchResult.set_num == 0, "DirNameSearchInternal bounded wildcard mismatch returns 0 hits");
+
+    SceSaveDataDirName matchingPattern{};
+    std::strcpy(matchingPattern.data, "%a%a_a%");
+    cond.dir_name = &matchingPattern;
+    Check(sceSaveDataDirNameSearchInternal(&cond, &searchResult) == SaveDataOk, "DirNameSearchInternal matches bounded wildcard pattern");
+    Check(searchResult.hit_num == 1 && searchResult.set_num == 1, "DirNameSearchInternal matching wildcard returns 1 hit");
+    Check(std::strcmp(foundNames[0].data, wildcardSaveDir.data) == 0, "DirNameSearchInternal matching wildcard returns expected dir");
 }
 
 void TestBackupVariantsAndRestoreRecovery() {
@@ -286,6 +318,42 @@ void TestBackupVariantsAndRestoreRecovery() {
     std::error_code cleanupError;
     std::filesystem::remove_all(oldEntry, cleanupError);
     std::filesystem::remove_all(stagedEntry, cleanupError);
+
+    WriteText(liveData, "v5-unpublished-marker");
+    std::filesystem::create_directories(oldEntry);
+    std::filesystem::create_directories(stagedEntry);
+    WriteText(oldEntry / "state.tmp", "");
+    Check(sceSaveDataTerminate() == SaveDataOk, "terminate before unpublished restore marker recovery");
+    Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg recovers unpublished restore marker");
+    Check(ReadText(liveData) == "v5-unpublished-marker", "InitializeForCdlg keeps live save when marker was unpublished");
+    Check(!std::filesystem::exists(oldEntry) && !std::filesystem::exists(stagedEntry), "InitializeForCdlg cleans unpublished restore workspaces");
+
+    WriteText(liveData, "v6-commit-fail");
+    g_fail_step = "restore.commit";
+    SaveDataSetFileStepHook_nid_no_patch(FailConfiguredStep);
+    Check(sceSaveDataRestoreBackupDataForCdlg(&restore) == SaveDataErrorInternal, "RestoreBackupDataForCdlg fails when commit marker removal fails");
+    SaveDataSetFileStepHook_nid_no_patch(nullptr);
+    g_fail_step = nullptr;
+    Check(std::filesystem::exists(oldEntry / "state"), "failed commit preserves rollback state marker");
+    Check(ReadText(oldEntry / "save" / "payload.bin") == "v6-commit-fail", "failed commit preserves displaced rollback payload");
+    Check(std::filesystem::exists(oldEntry / "save.param"), "failed commit preserves displaced rollback param");
+    Check(sceSaveDataTerminate() == SaveDataOk, "terminate after failed restore commit");
+    Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg recovers coherent save after failed restore commit");
+    Check(ReadText(liveData) == "v6-commit-fail", "InitializeForCdlg restores coherent displaced payload after failed commit");
+    Check(!std::filesystem::exists(oldEntry) && !std::filesystem::exists(stagedEntry), "InitializeForCdlg cleans rollback workspaces after failed commit");
+
+    WriteText(liveData, "v7-commit-flush-fail");
+    g_fail_step = "restore.commit.flush";
+    SaveDataSetFileStepHook_nid_no_patch(FailConfiguredStep);
+    Check(sceSaveDataRestoreBackupDataForCdlg(&restore) == SaveDataErrorInternal, "RestoreBackupDataForCdlg fails when commit flush fails");
+    SaveDataSetFileStepHook_nid_no_patch(nullptr);
+    g_fail_step = nullptr;
+    Check(!std::filesystem::exists(oldEntry / "state"), "commit flush failure occurs after marker unlink");
+    Check(std::filesystem::exists(oldEntry / "save"), "commit flush failure preserves old workspace until recovery");
+    Check(sceSaveDataTerminate() == SaveDataOk, "terminate after failed restore commit flush");
+    Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg succeeds after commit flush failure");
+    Check(ReadText(liveData) == "v1-payload", "InitializeForCdlg preserves committed restore when marker was unlinked");
+    Check(!std::filesystem::exists(oldEntry) && !std::filesystem::exists(stagedEntry), "InitializeForCdlg cleans leftover workspaces after marker unlink");
 
     SceSaveDataDirName missingDir{};
     std::strcpy(missingDir.data, "missing-backup");
