@@ -9,8 +9,8 @@
 
 namespace NKWebKit::WebCoreAbi {
 
-constexpr std::uint32_t NodeFlagIsTextNode = 1u << 0;
-constexpr std::uint32_t NodeFlagIsCommentNode = 1u << 1;
+constexpr std::uint32_t NodeFlagIsCharacterData = 1u << 0;
+constexpr std::uint32_t NodeFlagIsTextNode = 1u << 1;
 constexpr std::uint32_t NodeFlagIsDocumentNode = 1u << 8;
 
 constexpr std::int32_t NodeTypeElement = 1;
@@ -24,6 +24,7 @@ constexpr std::int32_t NodeTypeDocumentFragment = 11;
 
 constexpr std::int32_t ExceptionCodeIndexSizeError = 0;
 constexpr std::int32_t ExceptionCodeWrongDocumentError = 2;
+constexpr std::int32_t ExceptionCodeNotFoundError = 5;
 constexpr std::int32_t ExceptionCodeNotSupportedError = 6;
 constexpr std::int32_t ExceptionCodeInvalidNodeTypeError = 20;
 

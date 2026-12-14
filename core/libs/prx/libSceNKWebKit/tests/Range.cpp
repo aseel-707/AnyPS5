@@ -31,13 +31,14 @@ using NKWebKit::WebCoreAbi::CharacterData;
 using NKWebKit::WebCoreAbi::ContainerNode;
 using NKWebKit::WebCoreAbi::ExceptionCodeIndexSizeError;
 using NKWebKit::WebCoreAbi::ExceptionCodeInvalidNodeTypeError;
+using NKWebKit::WebCoreAbi::ExceptionCodeNotFoundError;
 using NKWebKit::WebCoreAbi::ExceptionCodeNotSupportedError;
 using NKWebKit::WebCoreAbi::ExceptionCodeWrongDocumentError;
 using NKWebKit::WebCoreAbi::ExceptionOrBool;
 using NKWebKit::WebCoreAbi::ExceptionOrInt16;
 using NKWebKit::WebCoreAbi::ExceptionOrVoid;
 using NKWebKit::WebCoreAbi::Node;
-using NKWebKit::WebCoreAbi::NodeFlagIsCommentNode;
+using NKWebKit::WebCoreAbi::NodeFlagIsCharacterData;
 using NKWebKit::WebCoreAbi::NodeFlagIsContainerNode;
 using NKWebKit::WebCoreAbi::NodeFlagIsDocumentNode;
 using NKWebKit::WebCoreAbi::NodeFlagIsElementNode;
@@ -221,7 +222,7 @@ public:
         std::memset(&created, 0, sizeof(created));
         created.characterData.vtable = const_cast<NodeVtable*>(&testNodeVtable);
         created.characterData.refCountAndParentBit = OneRef;
-        created.characterData.nodeFlags = NodeFlagIsTextNode;
+        created.characterData.nodeFlags = NodeFlagIsCharacterData | NodeFlagIsTextNode;
         StringImpl* impl = MakeAsciiImpl(ascii);
         strings.push_back(impl);
         created.characterData.data = impl;
@@ -234,7 +235,7 @@ public:
         std::memset(&created, 0, sizeof(created));
         created.characterData.vtable = const_cast<NodeVtable*>(&testNodeVtable);
         created.characterData.refCountAndParentBit = OneRef;
-        created.characterData.nodeFlags = NodeFlagIsTextNode;
+        created.characterData.nodeFlags = NodeFlagIsCharacterData | NodeFlagIsTextNode;
         StringImpl* impl = MakeUtf16Impl(utf16);
         strings.push_back(impl);
         created.characterData.data = impl;
@@ -247,7 +248,7 @@ public:
         std::memset(&created, 0, sizeof(created));
         created.characterData.vtable = const_cast<NodeVtable*>(&testNodeVtable);
         created.characterData.refCountAndParentBit = OneRef;
-        created.characterData.nodeFlags = NodeFlagIsCommentNode;
+        created.characterData.nodeFlags = NodeFlagIsCharacterData;
         StringImpl* impl = MakeAsciiImpl(ascii);
         strings.push_back(impl);
         created.characterData.data = impl;
@@ -386,16 +387,45 @@ void TestSetStartEndCollapseAndSelection() {
     Require(!ex.hasValue && ex.exception.code == ExceptionCodeInvalidNodeTypeError);
     Require(badDoctype == doctype);
 
+    const std::uint32_t docRefBeforeCrossDoc = doc->refCountAndParentBit;
+    const std::uint32_t otherDocRefBeforeCrossDoc = otherDoc->refCountAndParentBit;
     otherText->refCountAndParentBit += OneRef;
     Node* otherRef = otherText;
     Require(_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range.ptr, &otherRef, 1) == &ex);
     Require(ex.hasValue);
     Require(otherRef == nullptr);
+    Require(range.ptr->ownerDocument == otherDoc);
+    Require(doc->refCountAndParentBit == docRefBeforeCrossDoc - OneRef);
+    Require(otherDoc->refCountAndParentBit == otherDocRefBeforeCrossDoc + OneRef);
     Require(range.ptr->start.containerNode == otherText && range.ptr->start.offsetInContainer.value == 1);
     Require(range.ptr->end.containerNode == otherText && range.ptr->end.offsetInContainer.value == 1);
 
     Require(_ZN7WebCore5Range14setStartBeforeERNS_4NodeE(&ex, range.ptr, t1) == &ex);
     Require(ex.hasValue);
+    Require(range.ptr->ownerDocument == doc);
+    Require(doc->refCountAndParentBit == docRefBeforeCrossDoc);
+    Require(otherDoc->refCountAndParentBit == otherDocRefBeforeCrossDoc);
+    Require(range.ptr->start.containerNode == div && range.ptr->start.offsetInContainer.value == 0);
+    Require(range.ptr->end.containerNode == div && range.ptr->end.offsetInContainer.value == 0);
+
+    Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&ex, range.ptr, otherText) == &ex);
+    Require(ex.hasValue);
+    Require(range.ptr->ownerDocument == otherDoc);
+
+    Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, div) == &ex);
+    Require(ex.hasValue);
+    Require(range.ptr->ownerDocument == doc);
+
+    otherText->refCountAndParentBit += OneRef;
+    Node* otherEndRef = otherText;
+    Require(_ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range.ptr, &otherEndRef, 2) == &ex);
+    Require(ex.hasValue);
+    Require(otherEndRef == nullptr);
+    Require(range.ptr->ownerDocument == otherDoc);
+
+    Require(_ZN7WebCore5Range14setStartBeforeERNS_4NodeE(&ex, range.ptr, t1) == &ex);
+    Require(ex.hasValue);
+    Require(range.ptr->ownerDocument == doc);
     Require(range.ptr->start.containerNode == div && range.ptr->start.offsetInContainer.value == 0);
     Require(range.ptr->end.containerNode == div && range.ptr->end.offsetInContainer.value == 0);
 
@@ -537,11 +567,14 @@ void TestComparisonsAndPredicates() {
     Require(_ZNK7WebCore5Range11compareNodeERNS_4NodeE(&cmp, rInner.ptr, root) == &cmp);
     Require(cmp.hasValue && cmp.value == RangeCompareNodeBeforeAndAfter);
     Require(_ZNK7WebCore5Range11compareNodeERNS_4NodeE(&cmp, rInner.ptr, doc) == &cmp);
-    Require(cmp.hasValue && cmp.value == RangeCompareNodeBeforeAndAfter);
+    Require(!cmp.hasValue && cmp.exception.code == ExceptionCodeNotFoundError);
     Require(_ZNK7WebCore5Range11compareNodeERNS_4NodeE(&cmp, rInner.ptr, otherEl) == &cmp);
-    Require(!cmp.hasValue && cmp.exception.code == ExceptionCodeWrongDocumentError);
+    Require(cmp.hasValue && cmp.value == RangeCompareNodeBefore);
     Require(_ZNK7WebCore5Range11compareNodeERNS_4NodeE(&cmp, rInner.ptr, otherDoc) == &cmp);
-    Require(!cmp.hasValue && cmp.exception.code == ExceptionCodeWrongDocumentError);
+    Require(cmp.hasValue && cmp.value == RangeCompareNodeBefore);
+    Node* detachedEl = dom.MakeElement();
+    Require(_ZNK7WebCore5Range11compareNodeERNS_4NodeE(&cmp, rInner.ptr, detachedEl) == &cmp);
+    Require(cmp.hasValue && cmp.value == RangeCompareNodeBefore);
 
     ExceptionOrBool intersects{};
     Require(_ZNK7WebCore5Range14intersectsNodeERNS_4NodeE(&intersects, rInner.ptr, left) == &intersects);
@@ -616,6 +649,74 @@ void TestToString() {
     Require(ToU16(str) == u"ello \u3042World");
     Require((str->hashAndFlags & StringFlag8Bit) == 0);
     Release(str);
+
+    Node* fallbackDoc = dom.MakeDocument();
+    Node* fallbackRoot = dom.MakeElement();
+    Node* fallbackText = dom.MakeText("keep");
+    Node* fallbackComment = dom.MakeComment("skip");
+    fallbackDoc->vtable = nullptr;
+    fallbackRoot->vtable = nullptr;
+    fallbackText->vtable = nullptr;
+    fallbackComment->vtable = nullptr;
+    DomFixture::Append(fallbackDoc, fallbackRoot);
+    DomFixture::Append(fallbackRoot, fallbackText);
+    DomFixture::Append(fallbackRoot, fallbackComment);
+
+    ScopedRange fallbackRange(fallbackDoc);
+    Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, fallbackRange.ptr, fallbackRoot) == &ex && ex.hasValue);
+    str = nullptr;
+    Require(_ZNK7WebCore5Range8toStringEv(&str, fallbackRange.ptr) == &str);
+    Require(ToU16(str) == u"keep");
+    Release(str);
+
+    Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, fallbackRange.ptr, fallbackComment) == &ex && ex.hasValue);
+    Require(fallbackRange.ptr->end.offsetInContainer.value == 4);
+
+    constexpr std::size_t LargeTextLength = 4u * 1024u * 1024u + 1u;
+    std::string largeAscii(LargeTextLength, 'a');
+    largeAscii.front() = 'X';
+    largeAscii.back() = 'Z';
+    Node* largeText = dom.MakeText(largeAscii);
+    DomFixture::Append(doc, largeText);
+    Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, largeText) == &ex && ex.hasValue);
+    str = nullptr;
+    Require(_ZNK7WebCore5Range8toStringEv(&str, range.ptr) == &str);
+    Require(str != nullptr && str->length == LargeTextLength);
+    Require((str->hashAndFlags & StringFlag8Bit) != 0);
+    const auto* largeBytes = static_cast<const unsigned char*>(str->data);
+    Require(largeBytes[0] == 'X' && largeBytes[LargeTextLength - 1] == 'Z');
+    Release(str);
+}
+
+void TestLargeChildListValidation() {
+    DomFixture dom;
+    Node* doc = dom.MakeDocument();
+    Node* parent = dom.MakeElement();
+    DomFixture::Append(doc, parent);
+    constexpr std::size_t ChildCount = 65537;
+    std::vector<TestNode> children(ChildCount);
+    for (std::size_t i = 0; i < ChildCount; ++i) {
+        std::memset(&children[i], 0, sizeof(TestNode));
+        children[i].container.vtable = const_cast<NodeVtable*>(&testNodeVtable);
+        children[i].container.refCountAndParentBit = OneRef;
+        children[i].container.nodeFlags = NodeFlagIsContainerNode | NodeFlagIsElementNode;
+        children[i].type = NodeTypeElement;
+        DomFixture::Append(parent, &children[i].container);
+    }
+
+    ScopedRange range(doc);
+    ExceptionOrVoid ex{};
+    parent->refCountAndParentBit += OneRef;
+    Node* startRef = parent;
+    Require(_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range.ptr, &startRef, 0) == &ex);
+    Require(ex.hasValue && startRef == nullptr);
+    Require(range.ptr->start.containerNode == parent && range.ptr->start.offsetInContainer.value == 0);
+
+    parent->refCountAndParentBit += OneRef;
+    Node* endRef = parent;
+    Require(_ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range.ptr, &endRef, 2) == &ex);
+    Require(ex.hasValue && endRef == nullptr);
+    Require(range.ptr->end.containerNode == parent && range.ptr->end.offsetInContainer.value == 2);
 }
 
 void TestConcurrency() {
@@ -632,6 +733,10 @@ void TestConcurrency() {
                 DomFixture::Append(div, txt);
                 for (int i = 0; i < 50; ++i) {
                     ScopedRange r(doc);
+                    StringImpl* emptyStr = nullptr;
+                    _ZNK7WebCore5Range8toStringEv(&emptyStr, r.ptr);
+                    if (!emptyStr || emptyStr->length != 0) failed.store(true);
+                    Release(emptyStr);
                     ExceptionOrVoid ex{};
                     _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, r.ptr, txt);
                     if (!ex.hasValue) failed.store(true);
@@ -706,6 +811,12 @@ void TestGuestFaultsAndUnimplementedStubs() {
     RequireGuestFault([&] { _ZNK7WebCore5Range8toStringEv(roStr, range.ptr); }, "toString");
     RequireGuestFault([&] { _ZNK7WebCore5Range8toStringEv(&strOut, unmappedRange); }, "toString");
 
+    NodeVtable nonExecVtable{};
+    nonExecVtable.nodeType = reinterpret_cast<std::int32_t(APS5_VABI*)(const Node*)>(roPage.Address());
+    Node* badExecNode = dom.MakeElement();
+    badExecNode->vtable = &nonExecVtable;
+    RequireGuestFault([&] { _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&voidEx, range.ptr, badExecNode); }, "selectNodeContents");
+
     RequireNotImplemented([] { _ZN7WebCore5Range14deleteContentsEv(); });
     RequireNotImplemented([] { _ZN7WebCore5Range15extractContentsEv(); });
     RequireNotImplemented([] { _ZN7WebCore5Range13cloneContentsEv(); });
@@ -726,6 +837,7 @@ int main() {
     TestSetStartEndCollapseAndSelection();
     TestComparisonsAndPredicates();
     TestToString();
+    TestLargeChildListValidation();
     TestConcurrency();
     TestGuestFaultsAndUnimplementedStubs();
     return 0;

@@ -39,7 +39,7 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
-#include <unordered_set>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -48,13 +48,14 @@ using NKWebKit::WebCoreAbi::CharacterData;
 using NKWebKit::WebCoreAbi::ContainerNode;
 using NKWebKit::WebCoreAbi::ExceptionCodeIndexSizeError;
 using NKWebKit::WebCoreAbi::ExceptionCodeInvalidNodeTypeError;
+using NKWebKit::WebCoreAbi::ExceptionCodeNotFoundError;
 using NKWebKit::WebCoreAbi::ExceptionCodeNotSupportedError;
 using NKWebKit::WebCoreAbi::ExceptionCodeWrongDocumentError;
 using NKWebKit::WebCoreAbi::ExceptionOrBool;
 using NKWebKit::WebCoreAbi::ExceptionOrInt16;
 using NKWebKit::WebCoreAbi::ExceptionOrVoid;
 using NKWebKit::WebCoreAbi::Node;
-using NKWebKit::WebCoreAbi::NodeFlagIsCommentNode;
+using NKWebKit::WebCoreAbi::NodeFlagIsCharacterData;
 using NKWebKit::WebCoreAbi::NodeFlagIsContainerNode;
 using NKWebKit::WebCoreAbi::NodeFlagIsDocumentNode;
 using NKWebKit::WebCoreAbi::NodeFlagIsElementNode;
@@ -85,16 +86,12 @@ using NKWebKit::WtfAbi::StringImpl;
 constexpr std::uint32_t RefCountIncrement = 2;
 constexpr std::uint32_t StringFlag8Bit = 1u << 2;
 constexpr std::size_t MaxTreeSteps = 65536;
-constexpr std::size_t MaxToStringCodeUnits = 4u * 1024u * 1024u;
+constexpr std::size_t MaxWtfStringCodeUnits = 0x7FFFFFFFu;
+constexpr std::size_t TextCopyChunkUnits = 16384;
 
 std::mutex& RangeMutex() {
     static std::mutex mutex;
     return mutex;
-}
-
-std::unordered_set<const Range*>& LiveRanges() {
-    static std::unordered_set<const Range*> ranges;
-    return ranges;
 }
 
 template<typename T>
@@ -183,10 +180,16 @@ std::int32_t NodeTypeOf(const Node* node, const char* function) {
     const Node copy = ReadGuest(node, function);
     if (copy.vtable) {
         const NodeVtable vtable = ReadGuest(static_cast<const NodeVtable*>(copy.vtable), function);
-        if (vtable.nodeType) return vtable.nodeType(node);
+        if (vtable.nodeType) {
+            const int savedErrno = errno;
+            const bool executable = GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(vtable.nodeType));
+            errno = savedErrno;
+            if (!executable) GuestFault_nid_no_patch(function);
+            return vtable.nodeType(node);
+        }
     }
     if (copy.nodeFlags & NodeFlagIsTextNode) return NodeTypeText;
-    if (copy.nodeFlags & NodeFlagIsCommentNode) return NodeTypeComment;
+    if (copy.nodeFlags & NodeFlagIsCharacterData) return NodeTypeComment;
     if (copy.nodeFlags & NodeFlagIsDocumentNode) return NodeTypeDocument;
     if (copy.nodeFlags & NodeFlagIsElementNode) return NodeTypeElement;
     if (copy.nodeFlags & NodeFlagIsContainerNode) return NodeTypeDocumentFragment;
@@ -342,9 +345,25 @@ std::optional<std::int16_t> ComparePositions(
 }
 
 std::optional<std::int32_t> CheckNodeWithOffset(const Node* node, std::uint32_t offset, const char* function) {
-    if (NodeTypeOf(node, function) == NodeTypeDocumentType) return ExceptionCodeInvalidNodeTypeError;
-    if (offset > NodeLength(node, function)) return ExceptionCodeIndexSizeError;
+    const std::int32_t type = NodeTypeOf(node, function);
+    if (type == NodeTypeDocumentType) return ExceptionCodeInvalidNodeTypeError;
+    if (IsCharacterDataType(type)) {
+        const CharacterData data = ReadGuest(static_cast<const CharacterData*>(node), function);
+        const std::uint32_t length = data.data ? ReadGuest(data.data, function).length : 0;
+        if (offset > length) return ExceptionCodeIndexSizeError;
+        return std::nullopt;
+    }
+    if (offset == 0) return std::nullopt;
+    const Node copy = ReadGuest(node, function);
+    if (!(copy.nodeFlags & NodeFlagIsContainerNode)) return ExceptionCodeIndexSizeError;
+    if (!ChildAt(node, offset - 1, function)) return ExceptionCodeIndexSizeError;
     return std::nullopt;
+}
+
+Node* OwnerDocumentFor(Node* container, Node* fallbackDocument, const char* function) {
+    const Node* root = RootOf(container, function);
+    if (root && NodeTypeOf(root, function) == NodeTypeDocument) return const_cast<Node*>(root);
+    return fallbackDocument;
 }
 
 Node* CheckNodeBeforeAfter(const Node* node, const char* function) {
@@ -427,6 +446,11 @@ void ApplyBoundaryUpdate(
     collectBoundary(previous.start, toDeref);
     collectBoundary(previous.end, toDeref);
 
+    if (updated.ownerDocument != previous.ownerDocument) {
+        if (updated.ownerDocument) toRef.push_back(updated.ownerDocument);
+        if (previous.ownerDocument) toDeref.push_back(previous.ownerDocument);
+    }
+
     bool skippedAdopted = false;
     if (adoptedContainer) {
         for (auto it = toRef.begin(); it != toRef.end(); ++it) {
@@ -483,6 +507,7 @@ void SetStartImpl(
     const RangeBoundaryPoint newStart = MakeBoundaryPoint(container, offset, childBefore);
 
     Range updated = current;
+    updated.ownerDocument = OwnerDocumentFor(container, current.ownerDocument, function);
     updated.start = newStart;
 
     bool collapseEnd = false;
@@ -516,6 +541,7 @@ void SetEndImpl(
     const RangeBoundaryPoint newEnd = MakeBoundaryPoint(container, offset, childBefore);
 
     Range updated = current;
+    updated.ownerDocument = OwnerDocumentFor(container, current.ownerDocument, function);
     updated.end = newEnd;
 
     bool collapseStart = false;
@@ -557,6 +583,33 @@ struct FastMallocGuard {
         if (ptr) {
             try {
                 _ZN3WTF8fastFreeEPv(ptr);
+            } catch (...) {
+            }
+        }
+    }
+};
+
+struct NodeRefRollbackGuard {
+    const char* function{nullptr};
+    std::vector<Node*> acquired;
+    bool active{true};
+    ~NodeRefRollbackGuard() {
+        if (!active) return;
+        for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
+            try {
+                DerefNode(*it, function);
+            } catch (...) {
+            }
+        }
+    }
+};
+
+struct StringImplGuard {
+    StringImpl* ptr{nullptr};
+    ~StringImplGuard() {
+        if (ptr) {
+            try {
+                NKWebKit::WtfAbi::Release(ptr);
             } catch (...) {
             }
         }
@@ -630,21 +683,32 @@ void AppendTextSlice(
     const std::uint32_t clampedEnd = std::min(endOffset, impl.length);
     if (clampedEnd <= startOffset) return;
     const std::size_t count = clampedEnd - startOffset;
-    if (count > MaxToStringCodeUnits || out.size() > MaxToStringCodeUnits - count) {
-        GuestFault_nid_no_patch(function);
+    if (count > MaxWtfStringCodeUnits || out.size() > MaxWtfStringCodeUnits - count) {
+        throw std::length_error("WebCore::Range::toString: string exceeds maximum length");
     }
     const bool is8Bit = (impl.hashAndFlags & StringFlag8Bit) != 0;
+    out.reserve(out.size() + count);
     if (is8Bit) {
-        std::vector<unsigned char> chunk(count);
-        const auto* src = static_cast<const unsigned char*>(impl.data) + startOffset;
-        ReadGuestBytes(chunk.data(), src, count, function);
-        for (unsigned char ch : chunk) out.push_back(static_cast<char16_t>(ch));
+        unsigned char chunk[TextCopyChunkUnits];
+        std::size_t done = 0;
+        while (done < count) {
+            const std::size_t step = std::min(TextCopyChunkUnits, count - done);
+            const auto* src = static_cast<const unsigned char*>(impl.data) + startOffset + done;
+            ReadGuestBytes(chunk, src, step, function);
+            for (std::size_t i = 0; i < step; ++i) out.push_back(static_cast<char16_t>(chunk[i]));
+            done += step;
+        }
     } else {
         all8Bit = false;
-        std::vector<char16_t> chunk(count);
-        const auto* src = static_cast<const char16_t*>(impl.data) + startOffset;
-        ReadGuestBytes(chunk.data(), src, count * sizeof(char16_t), function);
-        out.insert(out.end(), chunk.begin(), chunk.end());
+        char16_t chunk[TextCopyChunkUnits];
+        std::size_t done = 0;
+        while (done < count) {
+            const std::size_t step = std::min(TextCopyChunkUnits, count - done);
+            const auto* src = static_cast<const char16_t*>(impl.data) + startOffset + done;
+            ReadGuestBytes(chunk, src, step * sizeof(char16_t), function);
+            out.insert(out.end(), chunk, chunk + step);
+            done += step;
+        }
     }
 }
 
@@ -670,21 +734,22 @@ Range** APS5_VABI _ZN7WebCore5Range6createERNS_8DocumentE(Range** result, Node* 
     constructed.end = MakeBoundaryPoint(document, 0, nullptr);
 
     RequireWritableGuest(range, __func__);
-    RefNode(document, __func__);
-    RefNode(document, __func__);
-    RefNode(document, __func__);
+    NodeRefRollbackGuard refGuard{__func__, {}, true};
+    refGuard.acquired.reserve(3);
+    for (int i = 0; i < 3; ++i) {
+        RefNode(document, __func__);
+        refGuard.acquired.push_back(document);
+    }
     WriteGuest(range, constructed, __func__);
-    LiveRanges().insert(range);
-    guard.ptr = nullptr;
-
     WriteGuest(result, range, __func__);
+    refGuard.active = false;
+    guard.ptr = nullptr;
     return result;
 }
 
 void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
     std::lock_guard<std::mutex> lock(RangeMutex());
     const Range copy = ReadGuest(self, __func__);
-    LiveRanges().erase(self);
 
     std::vector<Node*> toDeref;
     if (copy.start.containerNode) toDeref.push_back(copy.start.containerNode);
@@ -806,6 +871,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
     }
     const std::uint32_t index = NodeIndex(refNode, __func__);
     Range updated = current;
+    updated.ownerDocument = OwnerDocumentFor(parent, current.ownerDocument, __func__);
     updated.start = MakeBoundaryPoint(parent, index, ChildBeforeFor(parent, index, __func__));
     updated.end = MakeBoundaryPoint(parent, index + 1, refNode);
     ApplyBoundaryUpdate(self, current, updated, nullptr, nullptr, __func__);
@@ -824,6 +890,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(
     }
     const std::uint32_t length = NodeLength(refNode, __func__);
     Range updated = current;
+    updated.ownerDocument = OwnerDocumentFor(refNode, current.ownerDocument, __func__);
     updated.start = MakeBoundaryPoint(refNode, 0, nullptr);
     updated.end = MakeBoundaryPoint(refNode, length, ChildBeforeFor(refNode, length, __func__));
     ApplyBoundaryUpdate(self, current, updated, nullptr, nullptr, __func__);
@@ -858,12 +925,16 @@ Range** APS5_VABI _ZNK7WebCore5Range10cloneRangeEv(Range** result, const Range* 
     copy.refCount = 1;
     RequireWritableGuest(cloned, __func__);
 
-    for (Node* node : toRef) RefNode(node, __func__);
+    NodeRefRollbackGuard refGuard{__func__, {}, true};
+    refGuard.acquired.reserve(toRef.size());
+    for (Node* node : toRef) {
+        RefNode(node, __func__);
+        refGuard.acquired.push_back(node);
+    }
     WriteGuest(cloned, copy, __func__);
-    LiveRanges().insert(cloned);
-    guard.ptr = nullptr;
-
     WriteGuest(result, cloned, __func__);
+    refGuard.active = false;
+    guard.ptr = nullptr;
     return result;
 }
 
@@ -982,13 +1053,20 @@ ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range11compareNodeERNS_4NodeE(
     const Range copy = ReadGuest(self, __func__);
     if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
 
+    const Node* refRoot = RootOf(refNode, __func__);
+    if (NodeTypeOf(refRoot, __func__) != NodeTypeDocument) {
+        WriteInt16Value(result, RangeCompareNodeBefore, __func__);
+        return result;
+    }
+    const Node* ownerDoc = copy.ownerDocument ? copy.ownerDocument : RootOf(copy.start.containerNode, __func__);
+    if (refRoot != ownerDoc) {
+        WriteInt16Value(result, RangeCompareNodeBefore, __func__);
+        return result;
+    }
+
     Node* parent = ReadGuest(refNode, __func__).parentNode;
     if (!parent) {
-        if (RootOf(copy.start.containerNode, __func__) == refNode) {
-            WriteInt16Value(result, RangeCompareNodeBeforeAndAfter, __func__);
-            return result;
-        }
-        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, __func__);
+        WriteInt16Exception(result, ExceptionCodeNotFoundError, __func__);
         return result;
     }
 
@@ -996,13 +1074,13 @@ ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range11compareNodeERNS_4NodeE(
     const auto cmpStart = ComparePositions(
         parent, index, copy.start.containerNode, BoundaryOffset(copy.start, __func__), __func__);
     if (!cmpStart) {
-        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, __func__);
+        WriteInt16Value(result, RangeCompareNodeBefore, __func__);
         return result;
     }
     const auto cmpEnd = ComparePositions(
         parent, index + 1, copy.end.containerNode, BoundaryOffset(copy.end, __func__), __func__);
     if (!cmpEnd) {
-        WriteInt16Exception(result, ExceptionCodeWrongDocumentError, __func__);
+        WriteInt16Value(result, RangeCompareNodeBefore, __func__);
         return result;
     }
 
@@ -1071,8 +1149,9 @@ StringImpl** APS5_VABI _ZNK7WebCore5Range8toStringEv(StringImpl** result, const 
     const std::uint32_t endOffset = BoundaryOffset(copy.end, __func__);
 
     if (copy.start.containerNode == copy.end.containerNode && startOffset == endOffset) {
-        StringImpl* empty = EmptyStringImpl();
-        WriteGuest(result, empty, __func__);
+        StringImplGuard outGuard{EmptyStringImpl()};
+        WriteGuest(result, outGuard.ptr, __func__);
+        outGuard.ptr = nullptr;
         return result;
     }
 
@@ -1105,21 +1184,22 @@ StringImpl** APS5_VABI _ZNK7WebCore5Range8toStringEv(StringImpl** result, const 
         }
     }
 
-    StringImpl* outImpl = nullptr;
+    StringImplGuard outGuard{};
     if (collected.empty()) {
-        outImpl = EmptyStringImpl();
+        outGuard.ptr = EmptyStringImpl();
     } else if (all8Bit) {
         void* chars = nullptr;
-        outImpl = CreateUninitialized(static_cast<unsigned>(collected.size()), true, chars);
+        outGuard.ptr = CreateUninitialized(static_cast<unsigned>(collected.size()), true, chars);
         auto* dst = static_cast<unsigned char*>(chars);
         for (std::size_t i = 0; i < collected.size(); ++i) dst[i] = static_cast<unsigned char>(collected[i]);
     } else {
         void* chars = nullptr;
-        outImpl = CreateUninitialized(static_cast<unsigned>(collected.size()), false, chars);
+        outGuard.ptr = CreateUninitialized(static_cast<unsigned>(collected.size()), false, chars);
         std::memcpy(chars, collected.data(), collected.size() * sizeof(char16_t));
     }
 
-    WriteGuest(result, outImpl, __func__);
+    WriteGuest(result, outGuard.ptr, __func__);
+    outGuard.ptr = nullptr;
     return result;
 }
 
