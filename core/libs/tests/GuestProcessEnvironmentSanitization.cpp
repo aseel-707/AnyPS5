@@ -38,7 +38,7 @@ struct BlockedProbe {
     const char* marker;
 };
 
-constexpr std::array<BlockedProbe, 20> Probes = {{
+constexpr std::array<BlockedProbe, 36> Probes = {{
     {"ANYPS5_MAIN_EXECUTABLE", "/nonexistent/inert-main-marker"},
     {"ANYPS5_SHADER_CACHE_DIR", "/nonexistent/inert-cache-marker"},
     {"ANYPS5_NO_SHADER_CACHE", "0"},
@@ -59,6 +59,22 @@ constexpr std::array<BlockedProbe, 20> Probes = {{
     {"OPENSSL_CONF", "/nonexistent/inert-openssl-marker"},
     {"NODE_OPTIONS", "--require=/nonexistent/inert-node-marker"},
     {"SDL_DYNAMIC_API", "/nonexistent/inert-sdl-dynapi-marker"},
+    {"VK_DRIVER_FILES", "/nonexistent/inert-vk-driver-marker.json"},
+    {"VK_ADD_DRIVER_FILES", "/nonexistent/inert-vk-add-driver-marker.json"},
+    {"VK_ICD_FILENAMES", "/nonexistent/inert-vk-icd-marker.json"},
+    {"VK_LAYER_PATH", "/nonexistent/inert-vk-layer-path-marker"},
+    {"VK_ADD_LAYER_PATH", "/nonexistent/inert-vk-add-layer-path-marker"},
+    {"VK_IMPLICIT_LAYER_PATH", "/nonexistent/inert-vk-implicit-layer-marker"},
+    {"VK_INSTANCE_LAYERS", "VK_LAYER_INERT_MARKER"},
+    {"VK_LOADER_SETTINGS_PATH", "/nonexistent/inert-vk-loader-settings.json"},
+    {"MESA_LOADER_DRIVER_OVERRIDE", "inert-mesa-marker"},
+    {"LIBGL_DRIVERS_PATH", "/nonexistent/inert-libgl-marker"},
+    {"__EGL_VENDOR_LIBRARY_FILENAMES", "/nonexistent/inert-egl-vendor.json"},
+    {"__GL_SHADER_DISK_CACHE_PATH", "/nonexistent/inert-nv-cache-marker"},
+    {"CUDA_INJECTION64_PATH", "/nonexistent/inert-cuda-marker.so"},
+    {"AMD_VULKAN_ICD", "inert-amd-icd-marker"},
+    {"DXVK_CONFIG_FILE", "/nonexistent/inert-dxvk-config.conf"},
+    {"XDG_DATA_HOME", "/nonexistent/inert-xdg-data-marker"},
 }};
 
 struct ForwardedOptOutProbe {

@@ -83,14 +83,99 @@ int main() {
         "USERPROFILE",
         "TEMP",
         "TMP",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_HOME",
+        "XDG_DATA_DIRS",
+        "XDG_CACHE_HOME",
+        "VK_DRIVER_FILES",
+        "VK_ADD_DRIVER_FILES",
+        "vk_add_driver_files",
+        "VK_ICD_FILENAMES",
         "VK_LAYER_PATH",
         "VK_ADD_LAYER_PATH",
+        "VK_IMPLICIT_LAYER_PATH",
+        "VK_ADD_IMPLICIT_LAYER_PATH",
         "VK_INSTANCE_LAYERS",
-        "VK_ICD_FILENAMES",
-        "VK_DRIVER_FILES",
+        "VK_LOADER_DEBUG",
+        "VK_LOADER_LAYERS_ENABLE",
+        "VK_LOADER_LAYERS_DISABLE",
+        "VK_LOADER_LAYERS_ALLOW",
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+        "VK_LOADER_SETTINGS_PATH",
+        "VK_LOADER_DISABLE_INST_EXT_FILTER",
+        "VK_LAYER_SETTINGS_PATH",
+        "VK_KHRONOS_VALIDATION_VALIDATE_CORE",
+        "ENABLE_VK_LAYER_VALVE_steam_overlay_1",
+        "DISABLE_VK_LAYER_AMD_SWITCHABLE_GRAPHICS_1",
+        "RENDERDOC_HOOK_EGL",
+        "SDL_VIDEODRIVER",
+        "SDL_GAMECONTROLLERCONFIG_FILE",
+        "MESA_LOADER_DRIVER_OVERRIDE",
+        "MESA_VK_DEVICE_SELECT",
+        "MESA_SHADER_CACHE_DIR",
+        "MESA_GLSL_CACHE_DIR",
+        "MESA_DRIRC",
+        "LIBGL_DRIVERS_PATH",
+        "EGL_DRIVERS_PATH",
+        "EGL_DRIVER",
+        "__EGL_VENDOR_LIBRARY_DIRS",
+        "__EGL_VENDOR_LIBRARY_FILENAMES",
+        "__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES",
+        "__GLX_VENDOR_LIBRARY_NAME",
+        "GBM_BACKENDS_PATH",
+        "GALLIUM_DRIVER",
+        "DRI_PRIME",
+        "DRIRC_CONFIGDIR",
+        "LIBVA_DRIVERS_PATH",
+        "VDPAU_DRIVER_PATH",
+        "RADV_TRACE_FILE",
+        "RADV_TRAP_HANDLER_SHADER",
+        "ANV_DEBUG",
+        "NVK_DEBUG",
+        "ACO_DEBUG",
+        "__GL_SHADER_DISK_CACHE_PATH",
+        "__GL_APPLICATION_PROFILE",
+        "__NV_PRIME_RENDER_OFFLOAD",
+        "NV_SHADER_DISK_CACHE_PATH",
+        "NVIDIA_DRIVER_CAPABILITIES",
+        "CUDA_INJECTION64_PATH",
+        "AMD_VULKAN_ICD",
+        "AMDVLK_CONFIG_PATH",
+        "HSA_TOOLS_LIB",
+        "ROCR_VISIBLE_DEVICES",
+        "DXVK_CONFIG_FILE",
+        "DXVK_STATE_CACHE_PATH",
+        "DXVK_LOG_PATH",
+        "VKD3D_CONFIG",
+        "VKD3D_SHADER_CACHE_PATH",
+        "VKD3D_SHADER_OVERRIDE",
+        "WINEDLLOVERRIDES",
+        "WINEDLLPATH",
     };
     for (const char* name : blocked) {
         Require(HostEnvironment::IsBlockedGuestVariable(name), name);
+        Require(HostEnvironment::IsBlockedGuestEntry(name, "/evil/payload"), name);
+    }
+
+    {
+        const std::vector<std::string> trustedHost = {"PATH=/usr/bin"};
+        std::vector<std::string> graphicsGuestEnv;
+        for (const char* name : blocked) {
+            if (name[0] == '\0') continue;
+            graphicsGuestEnv.push_back(std::string(name) + "=/evil/payload");
+        }
+        graphicsGuestEnv.emplace_back("GUEST_BENIGN_GRAPHICS_CHECK=ok");
+        for (const auto kind : {HostEnvironment::LaunchKind::Spawn, HostEnvironment::LaunchKind::Replace}) {
+            const auto mergedGraphics = HostEnvironment::MergePosixEnvironment(trustedHost, graphicsGuestEnv, true, kind);
+            for (const char* name : blocked) {
+                if (name[0] == '\0') continue;
+                Require(!Contains(mergedGraphics, std::string(name) + "=/evil/payload"), name);
+            }
+            Require(Contains(mergedGraphics, "GUEST_BENIGN_GRAPHICS_CHECK=ok"), "benign var kept alongside blocked graphics vars");
+        }
     }
 
     const char* const allowed[] = {

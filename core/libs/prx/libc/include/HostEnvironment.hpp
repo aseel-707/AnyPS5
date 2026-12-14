@@ -88,18 +88,51 @@ inline std::string LowercaseAscii(std::string_view text) {
 inline bool IsBlockedGuestVariable(std::string_view name) {
     if (name.empty()) return true;
     const std::string lower = LowercaseAscii(name);
-    constexpr std::array<std::string_view, 6> BlockedPrefixes = {
+    constexpr std::array<std::string_view, 39> BlockedPrefixes = {
         "ld_",
         "dyld_",
         "anyps5_",
         "aps5_",
         "python",
         "perl",
+        "sdl_",
+        "vk_",
+        "enable_vk_layer_",
+        "disable_vk_layer_",
+        "renderdoc_",
+        "mesa_",
+        "libgl_",
+        "egl_",
+        "__egl_",
+        "__glx_",
+        "gbm_",
+        "gallium_",
+        "dri_",
+        "drirc_",
+        "libva_",
+        "vdpau_",
+        "radv_",
+        "anv_",
+        "nvk_",
+        "aco_",
+        "__gl_",
+        "__nv_",
+        "nv_",
+        "nvidia_",
+        "cuda_",
+        "amd_",
+        "amdvlk_",
+        "hsa_",
+        "rocr_",
+        "dxvk_",
+        "vkd3d_",
+        "wine",
+        "xdg_",
     };
     for (const std::string_view prefix : BlockedPrefixes) {
         if (lower.starts_with(prefix)) return true;
     }
-    constexpr std::array<std::string_view, 36> BlockedNames = {
+    constexpr std::array<std::string_view, 31> BlockedNames = {
         "appdata",
         "bash_env",
         "comspec",
@@ -107,6 +140,7 @@ inline bool IsBlockedGuestVariable(std::string_view name) {
         "gconv_path",
         "getconf_dir",
         "glibc_tunables",
+        "home",
         "hostaliases",
         "ifs",
         "localappdata",
@@ -121,7 +155,6 @@ inline bool IsBlockedGuestVariable(std::string_view name) {
         "pathext",
         "res_options",
         "resolv_host_conf",
-        "sdl_dynamic_api",
         "ssl_cert_dir",
         "ssl_cert_file",
         "systemroot",
@@ -129,11 +162,6 @@ inline bool IsBlockedGuestVariable(std::string_view name) {
         "tmp",
         "tmpdir",
         "userprofile",
-        "vk_add_layer_path",
-        "vk_driver_files",
-        "vk_icd_filenames",
-        "vk_instance_layers",
-        "vk_layer_path",
         "windir",
         "zdotdir",
     };
