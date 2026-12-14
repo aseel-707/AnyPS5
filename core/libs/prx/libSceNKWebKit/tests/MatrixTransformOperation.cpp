@@ -198,8 +198,7 @@ void ReleaseTextStream(TextStream& stream) {
         stream.text.buffer = nullptr;
     }
     if (stream.text.string.impl) {
-        if (--stream.text.string.impl->refCount == 0)
-            _ZN3WTF8fastFreeEPv(stream.text.string.impl);
+        NKWebKit::WtfAbi::Release(stream.text.string.impl);
         stream.text.string.impl = nullptr;
     }
     stream.text.characters8 = nullptr;
@@ -371,6 +370,13 @@ void TestMatrix2DBlend() {
     Require(std::isfinite(hugeBlendMat->m_a) && std::isfinite(hugeBlendMat->m_d));
     Require(std::fabs(hugeBlendMat->m_a - 2.5e154) <= 1e148);
     Require(Near(hugeBlendMat->m_d, 0.75));
+
+    auto negTrans = Create2D(1.0, 0.0, 0.0, 1.0, -1e308, -1e308);
+    auto posTrans = Create2D(1.0, 0.0, 0.0, 1.0, 1e308, 1e308);
+    auto midTrans = Blend2D(posTrans.get(), reinterpret_cast<const TransformOperation*>(negTrans.get()), 0.5, false);
+    auto* midTransMat = reinterpret_cast<MatrixTransformOperation*>(midTrans.get());
+    Require(std::isfinite(midTransMat->m_e) && std::isfinite(midTransMat->m_f));
+    Require(Near(midTransMat->m_e, 0.0) && Near(midTransMat->m_f, 0.0));
 }
 
 void TestMatrix3DLifecycleAndQueries() {
@@ -537,6 +543,17 @@ void TestMatrix3DBlend() {
     Require(MatrixAllFinite(huge3dOut));
     Require(std::fabs(huge3dOut.m_matrix[0][0] - 2.5e154) <= 1e148);
     Require(Near(huge3dOut.m_matrix[3][2], 5.0));
+
+    TransformationMatrix neg3d;
+    _ZN7WebCore20TransformationMatrix11translate3dEddd(&neg3d, -1e308, -1e308, -1e308);
+    TransformationMatrix pos3d;
+    _ZN7WebCore20TransformationMatrix11translate3dEddd(&pos3d, 1e308, 1e308, 1e308);
+    auto neg3dOp = Create3D(neg3d);
+    auto pos3dOp = Create3D(pos3d);
+    auto mid3dTrans = Blend3D(pos3dOp.get(), neg3dOp.get(), 0.5, false);
+    TransformationMatrix mid3dOut = GetMatrix3D(static_cast<const Matrix3DTransformOperation*>(mid3dTrans.get()));
+    Require(MatrixAllFinite(mid3dOut));
+    Require(Near(mid3dOut.m_matrix[3][0], 0.0) && Near(mid3dOut.m_matrix[3][1], 0.0) && Near(mid3dOut.m_matrix[3][2], 0.0));
 }
 
 void TestSretAbiAndVtables() {
@@ -618,6 +635,78 @@ void TestGuestPointerFaults() {
     Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation27isAffectedByTransformOriginEv(nullptr); }));
     Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation5cloneEv(&outBase, nullptr); }));
     Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation4dumpERN3WTF10TextStreamE(nullptr, stream); }));
+
+    {
+        TransformOperation mismatch{};
+        mismatch.m_type = OpType::Translate;
+        auto* const sentinel = reinterpret_cast<TransformOperation*>(std::uintptr_t{0x1234});
+
+        alignas(16) unsigned char fake2dBuf[sizeof(MatrixTransformOperation)];
+        std::memset(fake2dBuf, 0x5A, sizeof(fake2dBuf));
+        unsigned char expected2dBuf[sizeof(MatrixTransformOperation)];
+        std::memcpy(expected2dBuf, fake2dBuf, sizeof(fake2dBuf));
+        TransformOperation* outRet2d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet2d, reinterpret_cast<MatrixTransformOperation*>(fake2dBuf), &mismatch, 0.5, false);
+        }));
+        Require(outRet2d == sentinel);
+        Require(std::memcmp(fake2dBuf, expected2dBuf, sizeof(fake2dBuf)) == 0);
+
+        alignas(16) unsigned char fake3dBuf[sizeof(Matrix3DTransformOperation)];
+        std::memset(fake3dBuf, 0xA5, sizeof(fake3dBuf));
+        unsigned char expected3dBuf[sizeof(Matrix3DTransformOperation)];
+        std::memcpy(expected3dBuf, fake3dBuf, sizeof(fake3dBuf));
+        TransformOperation* outRet3d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet3d, reinterpret_cast<Matrix3DTransformOperation*>(fake3dBuf), &mismatch, 0.5, false);
+        }));
+        Require(outRet3d == sentinel);
+        Require(std::memcmp(fake3dBuf, expected3dBuf, sizeof(fake3dBuf)) == 0);
+
+        MatrixTransformOperation dead2d{};
+        _ZN7WebCore24MatrixTransformOperationC1Edddddd(&dead2d, 1.0, 0.0, 0.0, 1.0, 2.0, 3.0);
+        _ZN7WebCore24MatrixTransformOperationD1Ev(&dead2d);
+        const std::uint32_t dead2dRefBefore = dead2d.m_refCount;
+        outRet2d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet2d, &dead2d, &mismatch, 0.5, false);
+        }));
+        Require(outRet2d == sentinel);
+        Require(dead2d.m_refCount == dead2dRefBefore);
+
+        Matrix3DTransformOperation dead3d{};
+        _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(&dead3d, id);
+        _ZN7WebCore26Matrix3DTransformOperationD1Ev(&dead3d);
+        const std::uint32_t dead3dRefBefore = dead3d.m_refCount;
+        outRet3d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet3d, &dead3d, &mismatch, 0.5, false);
+        }));
+        Require(outRet3d == sentinel);
+        Require(dead3d.m_refCount == dead3dRefBefore);
+
+        auto live2d = Create2D(1.0, 0.0, 0.0, 1.0, 4.0, 5.0);
+        auto live3d = Create3D(id);
+        outRet2d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet2d, reinterpret_cast<MatrixTransformOperation*>(live3d.get()), &mismatch, 0.5, false);
+        }));
+        Require(outRet2d == sentinel);
+        Require(live3d->m_refCount == 1);
+
+        outRet3d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet3d, reinterpret_cast<Matrix3DTransformOperation*>(live2d.get()), &mismatch, 0.5, false);
+        }));
+        Require(outRet3d == sentinel);
+        Require(live2d->m_refCount == 1);
+    }
 
 #ifndef _WIN32
     const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
