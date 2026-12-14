@@ -33,7 +33,7 @@ namespace {
 
 std::atomic<std::uint8_t> g_flag1WXQlxMpnNA{0};
 
-int SyscallFromSce(int result) {
+int KernelStatusToPosix(int result) {
     if (result == 0) return 0;
     *__error_nid_postfix() = result & 0xFFFF;
     return -1;
@@ -56,35 +56,51 @@ int APS5_VABI __sys_debug_init_nid_postfix() {
 }
 
 int APS5_VABI __sys_dl_get_info_2_nid_postfix(KernelModule handle, ModuleInfo* info) {
-    return SyscallFromSce(sceKernelGetModuleInfo2(handle, info));
+    return KernelStatusToPosix(sceKernelGetModuleInfo2(handle, info));
+}
+
+int GuestDlGetInfo_nid_no_patch(KernelModule handle, ModuleInfo* info) {
+    return KernelStatusToPosix(sceKernelGetModuleInfo(handle, info));
 }
 
 int APS5_VABI __sys_dl_get_info_nid_postfix(KernelModule handle, ModuleInfo* info) {
-    return SyscallFromSce(sceKernelGetModuleInfo(handle, info));
+    return GuestDlGetInfo_nid_no_patch(handle, info);
+}
+
+int GuestDlGetList_nid_no_patch(KernelModule* handles, std::size_t count, std::size_t* actual) {
+    return KernelStatusToPosix(sceKernelGetModuleList(handles, count, actual));
 }
 
 int APS5_VABI __sys_dl_get_list_nid_postfix(KernelModule* handles, std::size_t count, std::size_t* actual) {
-    return SyscallFromSce(sceKernelGetModuleList(handles, count, actual));
+    return GuestDlGetList_nid_no_patch(handles, count, actual);
 }
 
 int APS5_VABI __sys_dl_get_metadata_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int GuestDynlibGetInfo2_nid_no_patch(KernelModule handle, ModuleInfo* info) {
+    return KernelStatusToPosix(sceKernelGetModuleInfo2(handle, info));
+}
+
 int APS5_VABI __sys_dynlib_get_info2_nid_postfix(KernelModule handle, ModuleInfo* info) {
-    return SyscallFromSce(sceKernelGetModuleInfo2(handle, info));
+    return GuestDynlibGetInfo2_nid_no_patch(handle, info);
 }
 
 int APS5_VABI __sys_dynlib_get_info_for_libdbg_nid_postfix(KernelModule handle, ModuleInfoEx* info) {
-    return SyscallFromSce(sceKernelGetModuleInfoInternal(handle, info));
+    return KernelStatusToPosix(sceKernelGetModuleInfoInternal(handle, info));
+}
+
+int GuestDynlibGetList2_nid_no_patch(KernelModule* handles, std::size_t count, std::size_t* actual) {
+    return KernelStatusToPosix(sceKernelGetModuleList2(handles, count, actual));
 }
 
 int APS5_VABI __sys_dynlib_get_list2_nid_postfix(KernelModule* handles, std::size_t count, std::size_t* actual) {
-    return SyscallFromSce(sceKernelGetModuleList2(handles, count, actual));
+    return GuestDynlibGetList2_nid_no_patch(handles, count, actual);
 }
 
 int APS5_VABI __sys_dynlib_get_list_for_libdbg_nid_postfix(KernelModule* handles, std::size_t count, std::size_t* actual) {
-    return SyscallFromSce(sceKernelGetModuleList(handles, count, actual));
+    return KernelStatusToPosix(sceKernelGetModuleList(handles, count, actual));
 }
 
 int APS5_VABI __sys_dynlib_load_prx_nid_postfix() {
@@ -107,23 +123,12 @@ std::uint64_t APS5_VABI __sys_is_development_mode_nid_postfix() {
     return GuestIsDevelopmentMode_nid_no_patch();
 }
 
+int GuestKqueueEx_nid_no_patch(const char* name, int flags) {
+    return KernelKqueueEx_nid_no_patch(name, flags);
+}
+
 int APS5_VABI __sys_kqueueex_nid_postfix(const char* name, int flags) {
-    constexpr int GuestEinval = 22;
-    if (name != nullptr) {
-        std::string copied;
-        const int savedErrno = errno;
-        const int status = CopyGuestString_nid_no_patch(name, 256, copied);
-        errno = savedErrno;
-        if (status != 0) {
-            *__error_nid_postfix() = status;
-            return -1;
-        }
-    }
-    if (flags != 0 && flags != 1) {
-        *__error_nid_postfix() = GuestEinval;
-        return -1;
-    }
-    return kqueue_nid_postfix();
+    return GuestKqueueEx_nid_no_patch(name, flags);
 }
 
 int APS5_VABI __sys_nanosleep_nid_postfix(const KernelTimespec* rqtp, KernelTimespec* rmtp) {

@@ -182,12 +182,12 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { ucol_open_nid_postfix("en", &status); });
-        Require(status == incoming);
+        Require(ucol_open_nid_postfix("en", &status) == nullptr);
+        Require(status > 0);
 
         status = incoming;
-        RequireThrows([&] { ucol_open_nid_postfix("und", &status); });
-        Require(status == incoming);
+        Require(ucol_open_nid_postfix("und", &status) == nullptr);
+        Require(status > 0);
     }
 
     RequireThrows([&] { ucol_open_nid_postfix("en", nullptr); });
@@ -314,6 +314,10 @@ static_assert(std::is_same_v<decltype(&ucol_getContractionsAndExpansions_nid_pos
 static_assert(std::is_same_v<decltype(&ucol_getKeywordValues_nid_postfix), UEnumeration* (APS5_VABI*)(const char*, std::int32_t*)>);
 static_assert(std::is_same_v<decltype(&ucol_getKeywordValuesForLocale_nid_postfix), UEnumeration* (APS5_VABI*)(const char*, const char*, std::int8_t, std::int32_t*)>);
 static_assert(std::is_same_v<decltype(&ucol_getRules_nid_postfix), const char16_t* (APS5_VABI*)(const UCollator*, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ucol_getStrength_nid_postfix), UColAttributeValue (APS5_VABI*)(const UCollator*)>);
+static_assert(std::is_same_v<decltype(&ucol_setStrength_nid_postfix), void (APS5_VABI*)(UCollator*, UColAttributeValue)>);
+static_assert(std::is_same_v<decltype(&ucol_strcoll_nid_postfix), std::int32_t (APS5_VABI*)(const UCollator*, const char16_t*, std::int32_t, const char16_t*, std::int32_t)>);
+static_assert(std::is_same_v<decltype(&ucol_strcollUTF8_nid_postfix), std::int32_t (APS5_VABI*)(const UCollator*, const char*, std::int32_t, const char*, std::int32_t, std::int32_t*)>);
 static_assert(std::is_same_v<decltype(&ucol_strcollIter_nid_postfix), std::int32_t (APS5_VABI*)(const UCollator*, UCharIterator*, UCharIterator*, std::int32_t*)>);
 
 namespace {
@@ -362,11 +366,20 @@ void Run() {
         status = incoming;
         RequireThrows([&] { ucol_getContractionsAndExpansions_nid_postfix(coll, set, set, 1, &status); });
         RequireThrows([&] { ucol_getContractionsAndExpansions_nid_postfix(coll, nullptr, nullptr, 0, &status); });
-        RequireThrows([&] { ucol_getKeywordValues_nid_postfix("collation", &status); });
-        RequireThrows([&] { ucol_getKeywordValuesForLocale_nid_postfix("collation", "de", 1, &status); });
-        RequireThrows([&] { ucol_getKeywordValuesForLocale_nid_postfix(nullptr, nullptr, 0, &status); });
         RequireThrows([&] { ucol_strcollIter_nid_postfix(coll, iterator, iterator, &status); });
         Require(status == incoming);
+
+        status = incoming;
+        Require(ucol_getKeywordValues_nid_postfix("collation", &status) == nullptr);
+        Require(status > 0);
+
+        status = incoming;
+        Require(ucol_getKeywordValuesForLocale_nid_postfix("collation", "de", 1, &status) == nullptr);
+        Require(status > 0);
+
+        status = incoming;
+        Require(ucol_getKeywordValuesForLocale_nid_postfix(nullptr, nullptr, 0, &status) == nullptr);
+        Require(status > 0);
     }
     RequireThrows([&] { ucol_getContractionsAndExpansions_nid_postfix(coll, set, set, 1, nullptr); });
     RequireThrows([] { ucol_getKeywordValues_nid_postfix("collation", nullptr); });

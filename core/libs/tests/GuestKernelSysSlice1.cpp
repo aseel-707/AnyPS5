@@ -582,12 +582,16 @@ void CheckProcessAndSystemExports() {
     const int kq = __sys_kqueueex_nid_postfix("slice1_kq", 0);
     Require(kq >= 0, "__sys_kqueueex failed");
     Require(close_nid_postfix(kq) == 0, "close after __sys_kqueueex failed");
-    const int kqNull = __sys_kqueueex_nid_postfix(nullptr, 1);
-    Require(kqNull >= 0, "__sys_kqueueex null name flags=1 failed");
-    Require(close_nid_postfix(kqNull) == 0, "close after __sys_kqueueex(null, 1) failed");
-    *__error_nid_postfix() = 0;
-    Require(__sys_kqueueex_nid_postfix(nullptr, 2) == -1 && *__error_nid_postfix() == 22,
-            "__sys_kqueueex invalid flags did not set EINVAL");
+    const int kqNull = __sys_kqueueex_nid_postfix(nullptr, 0);
+    Require(kqNull >= 0, "__sys_kqueueex null name flags=0 failed");
+    Require(close_nid_postfix(kqNull) == 0, "close after __sys_kqueueex(null, 0) failed");
+    bool kqFlagsThrew = false;
+    try {
+        __sys_kqueueex_nid_postfix(nullptr, 1);
+    } catch (const std::runtime_error&) {
+        kqFlagsThrew = true;
+    }
+    Require(kqFlagsThrew, "__sys_kqueueex non-zero flags did not throw");
     *__error_nid_postfix() = 0;
     Require(__sys_kqueueex_nid_postfix(reinterpret_cast<const char*>(0x10), 0) == -1 && *__error_nid_postfix() == 14,
             "__sys_kqueueex bad name pointer did not set EFAULT");
