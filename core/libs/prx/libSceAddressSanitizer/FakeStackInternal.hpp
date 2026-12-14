@@ -16,7 +16,7 @@
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
-extern "C" bool GuestThreadStackContains_nid_no_patch(const void* pointer, std::size_t bytes);
+extern "C" int GuestThreadStackSlotState_nid_no_patch(const void* pointer, std::size_t bytes);
 
 namespace AsanFakeStack {
 
@@ -92,12 +92,15 @@ inline bool IsGuestOwned(const void* pointer, std::size_t bytes) noexcept {
 }
 
 inline bool IsGuestOutputSlot(const void* pointer, std::size_t bytes) noexcept {
-    if (IsGuestOwned(pointer, bytes)) return true;
+    if (pointer == nullptr || bytes == 0) return false;
     try {
-        return GuestThreadStackContains_nid_no_patch(pointer, bytes);
+        const int stackState = GuestThreadStackSlotState_nid_no_patch(pointer, bytes);
+        if (stackState == 1) return true;
+        if (stackState == 2) return false;
     } catch (...) {
         return false;
     }
+    return IsGuestOwned(pointer, bytes);
 }
 
 inline void* SafeAllocateGuest(std::size_t bytes) noexcept {

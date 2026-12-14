@@ -20,7 +20,7 @@
 #include <thread>
 #include <unordered_set>
 
-extern "C" bool GuestThreadStackContains_nid_no_patch(const void* pointer, std::size_t bytes);
+extern "C" int GuestThreadStackSlotState_nid_no_patch(const void* pointer, std::size_t bytes);
 
 namespace {
 
@@ -414,7 +414,27 @@ void TestMultiThreadedIsolation() {
     __asan_destroy_fake_stack();
 }
 
+struct PeerGuestStackState {
+    std::atomic<void**> peerSlot{nullptr};
+    std::atomic<bool> ready{false};
+    std::atomic<bool> done{false};
+};
+
+void* APS5_VABI PeerGuestStackWorker(void* arg) {
+    auto* state = static_cast<PeerGuestStackState*>(arg);
+    void* peerLocal = reinterpret_cast<void*>(0x6666);
+    Require(GuestThreadStackSlotState_nid_no_patch(&peerLocal, sizeof(peerLocal)) == 1);
+    state->peerSlot.store(&peerLocal, std::memory_order_release);
+    state->ready.store(true, std::memory_order_release);
+    while (!state->done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    Require(peerLocal == reinterpret_cast<void*>(0x6666));
+    return nullptr;
+}
+
 struct GuestStackOutputResult {
+    PeerGuestStackState* peer = nullptr;
     std::atomic<bool> completed{false};
     std::atomic<const void*> observedSlot{nullptr};
 };
@@ -429,8 +449,8 @@ void* APS5_VABI GuestStackOutputWorker(void* arg) {
 
     void* stackBeg = nullptr;
     void* stackEnd = nullptr;
-    Require(GuestThreadStackContains_nid_no_patch(&stackBeg, sizeof(stackBeg)));
-    Require(GuestThreadStackContains_nid_no_patch(&stackEnd, sizeof(stackEnd)));
+    Require(GuestThreadStackSlotState_nid_no_patch(&stackBeg, sizeof(stackBeg)) == 1);
+    Require(GuestThreadStackSlotState_nid_no_patch(&stackEnd, sizeof(stackEnd)) == 1);
     result->observedSlot.store(&stackBeg, std::memory_order_release);
 
     errno = 86;
@@ -455,12 +475,61 @@ void* APS5_VABI GuestStackOutputWorker(void* arg) {
     Require(stackBeg == reinterpret_cast<void*>(0x4444));
 
     auto hostHeapOut = std::make_unique<void*>(reinterpret_cast<void*>(0x5555));
-    Require(!GuestThreadStackContains_nid_no_patch(hostHeapOut.get(), sizeof(*hostHeapOut)));
+    Require(GuestThreadStackSlotState_nid_no_patch(hostHeapOut.get(), sizeof(*hostHeapOut)) == 0);
     Require(ThrowsGuestFault([&] {
         (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, &stackBeg, hostHeapOut.get());
     }));
     Require(stackBeg == reinterpret_cast<void*>(0x4444));
     Require(*hostHeapOut == reinterpret_cast<void*>(0x5555));
+
+    while (!result->peer->ready.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    void** const peerSlot = result->peer->peerSlot.load(std::memory_order_acquire);
+    Require(peerSlot != nullptr);
+    Require(GuestThreadStackSlotState_nid_no_patch(peerSlot, sizeof(void*)) == 2);
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, peerSlot, nullptr);
+    }));
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, &stackBeg, peerSlot);
+    }));
+    Require(stackBeg == reinterpret_cast<void*>(0x4444));
+
+    const auto entryFrameBase = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    auto* const returnAddrSlot = reinterpret_cast<void**>(entryFrameBase + sizeof(void*));
+    auto* const hostAboveSlot = reinterpret_cast<void**>(entryFrameBase + 2 * sizeof(void*));
+    auto* const straddleSlot = reinterpret_cast<void**>(entryFrameBase + sizeof(void*) / 2);
+
+    std::uintptr_t returnAddrBefore = 0;
+    std::uintptr_t hostAboveBefore = 0;
+    std::memcpy(&returnAddrBefore, returnAddrSlot, sizeof(returnAddrBefore));
+    std::memcpy(&hostAboveBefore, hostAboveSlot, sizeof(hostAboveBefore));
+
+    Require(GuestThreadStackSlotState_nid_no_patch(returnAddrSlot, sizeof(void*)) == 2);
+    Require(GuestThreadStackSlotState_nid_no_patch(hostAboveSlot, sizeof(void*)) == 2);
+    Require(GuestThreadStackSlotState_nid_no_patch(straddleSlot, sizeof(void*)) == 2);
+
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, hostAboveSlot, nullptr);
+    }));
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, &stackBeg, hostAboveSlot);
+    }));
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, returnAddrSlot, nullptr);
+    }));
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, straddleSlot, nullptr);
+    }));
+
+    std::uintptr_t returnAddrAfter = 0;
+    std::uintptr_t hostAboveAfter = 0;
+    std::memcpy(&returnAddrAfter, returnAddrSlot, sizeof(returnAddrAfter));
+    std::memcpy(&hostAboveAfter, hostAboveSlot, sizeof(hostAboveAfter));
+    Require(returnAddrAfter == returnAddrBefore);
+    Require(hostAboveAfter == hostAboveBefore);
+    Require(stackBeg == reinterpret_cast<void*>(0x4444));
 
     __asan_stack_free_2(frame, 200);
     __asan_destroy_fake_stack();
@@ -468,19 +537,81 @@ void* APS5_VABI GuestStackOutputWorker(void* arg) {
     return nullptr;
 }
 
+struct KeyDtorStackState {
+    PthreadKey key = 0;
+    std::atomic<bool> completed{false};
+    std::atomic<const void*> observedSlot{nullptr};
+};
+
+void APS5_VABI KeyDtorStackOutput(void* arg) {
+    auto* state = static_cast<KeyDtorStackState*>(arg);
+    const std::uintptr_t frame = __asan_stack_malloc_1(100);
+    Require(frame != 0);
+    void* const fakeStack = __asan_get_current_fake_stack();
+    Require(fakeStack != nullptr);
+    auto* const ptr = reinterpret_cast<void*>(frame + 8);
+
+    void* dtorBeg = nullptr;
+    void* dtorEnd = nullptr;
+    Require(GuestThreadStackSlotState_nid_no_patch(&dtorBeg, sizeof(dtorBeg)) == 1);
+    Require(GuestThreadStackSlotState_nid_no_patch(&dtorEnd, sizeof(dtorEnd)) == 1);
+    state->observedSlot.store(&dtorBeg, std::memory_order_release);
+
+    Require(__asan_addr_is_in_fake_stack(fakeStack, ptr, &dtorBeg, &dtorEnd) == reinterpret_cast<void*>(frame));
+    Require(dtorBeg == reinterpret_cast<void*>(frame));
+    Require(dtorEnd == reinterpret_cast<void*>(frame + 128));
+
+    const auto dtorFrameBase = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    auto* const hostAboveSlot = reinterpret_cast<void**>(dtorFrameBase + 2 * sizeof(void*));
+    Require(GuestThreadStackSlotState_nid_no_patch(hostAboveSlot, sizeof(void*)) == 2);
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, hostAboveSlot, nullptr);
+    }));
+
+    __asan_stack_free_1(frame, 100);
+    __asan_destroy_fake_stack();
+    state->completed.store(true, std::memory_order_release);
+}
+
+void* APS5_VABI KeyDtorOwnerWorker(void* arg) {
+    auto* state = static_cast<KeyDtorStackState*>(arg);
+    Require(scePthreadSetspecific(state->key, state) == 0);
+    return nullptr;
+}
+
 void TestGuestThreadStackOutputSlots() {
     void* hostLocal = nullptr;
-    Require(!GuestThreadStackContains_nid_no_patch(&hostLocal, sizeof(hostLocal)));
+    Require(GuestThreadStackSlotState_nid_no_patch(&hostLocal, sizeof(hostLocal)) == 0);
+
+    PeerGuestStackState peerState;
+    Pthread peerThread = nullptr;
+    Require(scePthreadCreate(&peerThread, nullptr, PeerGuestStackWorker, &peerState, "asan-peer-stack") == 0);
 
     GuestStackOutputResult result;
+    result.peer = &peerState;
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, GuestStackOutputWorker, &result, "asan-stack-out") == 0);
     void* retval = nullptr;
     Require(scePthreadJoin(thread, &retval) == 0);
+
+    peerState.done.store(true, std::memory_order_release);
+    Require(scePthreadJoin(peerThread, &retval) == 0);
+
     Require(result.completed.load(std::memory_order_acquire));
     const void* const exitedSlot = result.observedSlot.load(std::memory_order_acquire);
     Require(exitedSlot != nullptr);
-    Require(!GuestThreadStackContains_nid_no_patch(exitedSlot, sizeof(void*)));
+    Require(GuestThreadStackSlotState_nid_no_patch(exitedSlot, sizeof(void*)) == 0);
+
+    KeyDtorStackState dtorState;
+    Require(scePthreadKeyCreate(&dtorState.key, reinterpret_cast<pthread_key_destructor_func_t>(KeyDtorStackOutput)) == 0);
+    Pthread dtorThread = nullptr;
+    Require(scePthreadCreate(&dtorThread, nullptr, KeyDtorOwnerWorker, &dtorState, "asan-dtor-stack") == 0);
+    Require(scePthreadJoin(dtorThread, &retval) == 0);
+    Require(scePthreadKeyDelete(dtorState.key) == 0);
+    Require(dtorState.completed.load(std::memory_order_acquire));
+    const void* const exitedDtorSlot = dtorState.observedSlot.load(std::memory_order_acquire);
+    Require(exitedDtorSlot != nullptr);
+    Require(GuestThreadStackSlotState_nid_no_patch(exitedDtorSlot, sizeof(void*)) == 0);
 }
 
 void TestReleaseFlagSlot(const std::array<StackMallocFn, 11>& allocators) {
