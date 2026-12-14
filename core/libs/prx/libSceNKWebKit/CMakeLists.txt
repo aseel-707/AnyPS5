@@ -130,7 +130,7 @@ if(BUILD_TESTING)
     add_test_executable(nkwebkit_range_fault_injection_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/allocation/RangeFaultInjection.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Range.cpp)
     target_include_directories(nkwebkit_range_fault_injection_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    configure_windows_unwind(nkwebkit_range_fault_injection_tests)
+    configure_host_test_executable(nkwebkit_range_fault_injection_tests)
     add_test(NAME nkwebkit_range_fault_injection COMMAND nkwebkit_range_fault_injection_tests)
     set_tests_properties(nkwebkit_range_fault_injection PROPERTIES TIMEOUT 20)
 endif()

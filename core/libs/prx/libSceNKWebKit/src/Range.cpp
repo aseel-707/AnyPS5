@@ -33,6 +33,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -88,10 +90,25 @@ constexpr std::uint32_t StringFlag8Bit = 1u << 2;
 constexpr std::size_t MaxTreeSteps = 65536;
 constexpr std::size_t MaxWtfStringCodeUnits = 0x7FFFFFFFu;
 constexpr std::size_t TextCopyChunkUnits = 16384;
+constexpr std::size_t RangeReleaseSlotCount = 5;
+
+struct PendingRangeRelease {
+    std::array<Node*, RangeReleaseSlotCount> releasedNodes{};
+    std::uint8_t mask{0};
+};
 
 std::mutex& RangeMutex() {
     static std::mutex mutex;
     return mutex;
+}
+
+std::unordered_map<const Range*, PendingRangeRelease>& PendingDestructorReleases() {
+    static std::unordered_map<const Range*, PendingRangeRelease> pending;
+    return pending;
+}
+
+void ClearPendingDestructorReleases(const Range* self) {
+    PendingDestructorReleases().erase(self);
 }
 
 template<typename T>
@@ -482,15 +499,16 @@ struct BoundaryUpdateRollbackGuard {
 
     ~BoundaryUpdateRollbackGuard() {
         if (!active) return;
-        if (slotCleared && adoptedSlot) {
-            try {
-                WriteGuest(adoptedSlot, adoptedContainer, function);
-            } catch (...) {
-            }
-        }
         if (selfUpdated && self) {
             try {
                 WriteGuest(self, previous, function);
+            } catch (...) {
+                return;
+            }
+        }
+        if (slotCleared && adoptedSlot) {
+            try {
+                WriteGuest(adoptedSlot, adoptedContainer, function);
             } catch (...) {
             }
         }
@@ -591,6 +609,7 @@ void ApplyBoundaryUpdate(
 
     WriteGuest(self, updated, function);
     guard.selfUpdated = true;
+    ClearPendingDestructorReleases(self);
 
     if (adoptedSlot && adopted) {
         Node* nullNode = nullptr;
@@ -861,6 +880,7 @@ Range** APS5_VABI _ZN7WebCore5Range6createERNS_8DocumentE(Range** result, Node* 
         refGuard.acquired.push_back(document);
     }
     WriteGuest(range, constructed, __func__);
+    ClearPendingDestructorReleases(range);
     WriteGuest(result, range, __func__);
     refGuard.active = false;
     guard.ptr = nullptr;
@@ -877,7 +897,7 @@ void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
         Node* node;
     };
 
-    const ReleaseSlot slots[] = {
+    const ReleaseSlot slots[RangeReleaseSlotCount] = {
         {offsetof(Range, start) + offsetof(RangeBoundaryPoint, containerNode), copy.start.containerNode},
         {offsetof(Range, start) + offsetof(RangeBoundaryPoint, childBeforeBoundary), copy.start.childBeforeBoundary},
         {offsetof(Range, end) + offsetof(RangeBoundaryPoint, containerNode), copy.end.containerNode},
@@ -885,18 +905,36 @@ void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
         {offsetof(Range, ownerDocument), copy.ownerDocument},
     };
 
+    auto& pendingMap = PendingDestructorReleases();
+    std::uint8_t alreadyReleasedMask = 0;
+    if (auto pendingIt = pendingMap.find(self); pendingIt != pendingMap.end()) {
+        for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
+            const std::uint8_t bit = static_cast<std::uint8_t>(1u << i);
+            if ((pendingIt->second.mask & bit) != 0) {
+                if (slots[i].node != nullptr && slots[i].node == pendingIt->second.releasedNodes[i]) {
+                    alreadyReleasedMask |= bit;
+                } else {
+                    pendingIt->second.mask = static_cast<std::uint8_t>(pendingIt->second.mask & ~bit);
+                    pendingIt->second.releasedNodes[i] = nullptr;
+                }
+            }
+        }
+        if (pendingIt->second.mask == 0) pendingMap.erase(pendingIt);
+    }
+
     std::vector<NodeDelta> toDeref;
-    for (const ReleaseSlot& slot : slots) {
-        if (!slot.node) continue;
+    for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
+        if (!slots[i].node) continue;
+        if ((alreadyReleasedMask & static_cast<std::uint8_t>(1u << i)) != 0) continue;
         bool found = false;
         for (NodeDelta& entry : toDeref) {
-            if (entry.node == slot.node) {
+            if (entry.node == slots[i].node) {
                 ++entry.delta;
                 found = true;
                 break;
             }
         }
-        if (!found) toDeref.push_back(NodeDelta{slot.node, 1});
+        if (!found) toDeref.push_back(NodeDelta{slots[i].node, 1});
     }
 
     for (const NodeDelta& entry : toDeref) {
@@ -908,19 +946,40 @@ void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
     }
 
     Node* nullNode = nullptr;
-    for (const ReleaseSlot& slot : slots) {
-        if (!slot.node) continue;
-        DerefNode(slot.node, __func__);
+    for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
+        if (!slots[i].node) continue;
+        const std::uint8_t bit = static_cast<std::uint8_t>(1u << i);
+        const bool alreadyReleased = (alreadyReleasedMask & bit) != 0;
+        if (!alreadyReleased) {
+            DerefNode(slots[i].node, __func__);
+        }
         try {
-            WriteGuest(RangeNodeSlot(self, slot.offset), nullNode, __func__);
+            WriteGuest(RangeNodeSlot(self, slots[i].offset), nullNode, __func__);
         } catch (...) {
-            try {
-                AddRefCount(slot.node, 1, __func__);
-            } catch (...) {
+            if (!alreadyReleased) {
+                bool restored = false;
+                try {
+                    AddRefCount(slots[i].node, 1, __func__);
+                    restored = true;
+                } catch (...) {
+                }
+                if (!restored) {
+                    PendingRangeRelease& entry = pendingMap[self];
+                    entry.releasedNodes[i] = slots[i].node;
+                    entry.mask |= bit;
+                }
             }
             throw;
         }
+        if (alreadyReleased) {
+            if (auto it = pendingMap.find(self); it != pendingMap.end()) {
+                it->second.mask = static_cast<std::uint8_t>(it->second.mask & ~bit);
+                it->second.releasedNodes[i] = nullptr;
+                if (it->second.mask == 0) pendingMap.erase(it);
+            }
+        }
     }
+    pendingMap.erase(self);
 }
 
 void APS5_VABI _ZN7WebCore5RangeD1Ev(Range* self) {
@@ -1081,6 +1140,7 @@ Range** APS5_VABI _ZNK7WebCore5Range10cloneRangeEv(Range** result, const Range* 
         refGuard.acquired.push_back(node);
     }
     WriteGuest(cloned, copy, __func__);
+    ClearPendingDestructorReleases(cloned);
     WriteGuest(result, cloned, __func__);
     refGuard.active = false;
     guard.ptr = nullptr;

@@ -38,6 +38,7 @@ int failCopyOutAt = -1;
 int copyOutCalls = 0;
 std::function<void(const void*, std::size_t)> onCopyIn;
 std::function<void(void*, std::size_t)> onCopyOut;
+std::function<bool(void*, std::size_t)> shouldFailCopyOut;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -51,6 +52,7 @@ void ResetFaultInjection() {
     copyOutCalls = 0;
     onCopyIn = nullptr;
     onCopyOut = nullptr;
+    shouldFailCopyOut = nullptr;
 }
 
 template<typename Fn>
@@ -518,6 +520,212 @@ void TestDestructionDuplicateNodePartialFailureAndRetry() {
     }
 }
 
+void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership() {
+    ResetFaultInjection();
+    DomFixture dom;
+    Node* doc1 = dom.MakeDocument();
+    Node* doc2 = dom.MakeDocument();
+    Node* el1 = dom.MakeElement();
+    Node* el2 = dom.MakeElement();
+    Node* childA = dom.MakeElement();
+    Node* childB = dom.MakeElement();
+    DomFixture::Append(doc1, el1);
+    DomFixture::Append(el1, childA);
+    DomFixture::Append(doc2, el2);
+    DomFixture::Append(el2, childB);
+
+    Range* range = nullptr;
+    Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
+
+    ExceptionOrVoid setupEx{};
+    Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
+
+    el2->refCountAndParentBit += OneRef;
+    Node* adoptedSlot = el2;
+    const std::uint32_t doc1Ref = doc1->refCountAndParentBit;
+    const std::uint32_t doc2Ref = doc2->refCountAndParentBit;
+    const std::uint32_t el1Ref = el1->refCountAndParentBit;
+    const std::uint32_t el2Ref = el2->refCountAndParentBit;
+    const std::uint32_t childARef = childA->refCountAndParentBit;
+    const std::uint32_t childBRef = childB->refCountAndParentBit;
+
+    ExceptionOrVoid ex{};
+    ex.hasValue = false;
+    ex.exception.code = 88;
+
+    bool failedResult = false;
+    bool failedRestore = false;
+    ResetFaultInjection();
+    shouldFailCopyOut = [&](void* dst, std::size_t bytes) {
+        if (dst == &ex && bytes == sizeof(ExceptionOrVoid)) {
+            failedResult = true;
+            return true;
+        }
+        if (failedResult && dst == range && bytes == sizeof(Range)) {
+            failedRestore = true;
+            return true;
+        }
+        return false;
+    };
+
+    RequireGuestFault([&] {
+        _ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range, &adoptedSlot, 1);
+    }, "_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj");
+    ResetFaultInjection();
+
+    Require(failedResult && failedRestore);
+    Require(!ex.hasValue && ex.exception.code == 88);
+    Require(adoptedSlot == nullptr);
+    Require(range->ownerDocument == doc2);
+    Require(range->start.containerNode == el2 && range->start.childBeforeBoundary == childB);
+    Require(range->end.containerNode == el2 && range->end.childBeforeBoundary == childB);
+    Require(doc1->refCountAndParentBit == doc1Ref - OneRef);
+    Require(doc2->refCountAndParentBit == doc2Ref + OneRef);
+    Require(el1->refCountAndParentBit == el1Ref - 2 * OneRef);
+    Require(el2->refCountAndParentBit == el2Ref + OneRef);
+    Require(childA->refCountAndParentBit == childARef - OneRef);
+    Require(childB->refCountAndParentBit == childBRef + 2 * OneRef);
+
+    _ZN7WebCore5RangeD1Ev(range);
+    Require(doc1->refCountAndParentBit == doc1Ref - OneRef);
+    Require(doc2->refCountAndParentBit == doc2Ref);
+    Require(el1->refCountAndParentBit == el1Ref - 2 * OneRef);
+    Require(el2->refCountAndParentBit == el2Ref - OneRef);
+    Require(childA->refCountAndParentBit == childARef - OneRef);
+    Require(childB->refCountAndParentBit == childBRef);
+    _ZN3WTF8fastFreeEPv(range);
+}
+
+void TestDestructionSlotClearAndRefRestoreBothFailDoesNotDoubleDerefOnRetry() {
+    {
+        ResetFaultInjection();
+        DomFixture dom;
+        Node* doc = dom.MakeDocument();
+        Node* elA = dom.MakeElement();
+        Node* elB = dom.MakeElement();
+        Node* childA = dom.MakeElement();
+        Node* childB = dom.MakeElement();
+        DomFixture::Append(doc, elA);
+        DomFixture::Append(elA, childA);
+        DomFixture::Append(doc, elB);
+        DomFixture::Append(elB, childB);
+
+        Range* range = nullptr;
+        Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc) == &range && range != nullptr);
+
+        ExceptionOrVoid ex{};
+        elA->refCountAndParentBit += OneRef;
+        Node* startRef = elA;
+        Require(_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range, &startRef, 1) == &ex && ex.hasValue);
+        elB->refCountAndParentBit += OneRef;
+        Node* endRef = elB;
+        Require(_ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range, &endRef, 1) == &ex && ex.hasValue);
+
+        const std::uint32_t docRef = doc->refCountAndParentBit;
+        const std::uint32_t elARef = elA->refCountAndParentBit;
+        const std::uint32_t childARef = childA->refCountAndParentBit;
+        const std::uint32_t elBRef = elB->refCountAndParentBit;
+        const std::uint32_t childBRef = childB->refCountAndParentBit;
+
+        bool failedSlotClear = false;
+        bool failedRefRestore = false;
+        ResetFaultInjection();
+        shouldFailCopyOut = [&](void* dst, std::size_t) {
+            if (dst == &range->end.containerNode) {
+                failedSlotClear = true;
+                return true;
+            }
+            if (failedSlotClear && dst == &elB->refCountAndParentBit) {
+                failedRefRestore = true;
+                return true;
+            }
+            return false;
+        };
+
+        RequireGuestFault([&] {
+            _ZN7WebCore5RangeD2Ev(range);
+        }, "_ZN7WebCore5RangeD2Ev");
+        ResetFaultInjection();
+
+        Require(failedSlotClear && failedRefRestore);
+        Require(range->start.containerNode == nullptr);
+        Require(range->start.childBeforeBoundary == nullptr);
+        Require(range->end.containerNode == elB);
+        Require(range->end.childBeforeBoundary == childB);
+        Require(range->ownerDocument == doc);
+        Require(elA->refCountAndParentBit == elARef - OneRef);
+        Require(childA->refCountAndParentBit == childARef - OneRef);
+        Require(elB->refCountAndParentBit == elBRef - OneRef);
+        Require(childB->refCountAndParentBit == childBRef);
+        Require(doc->refCountAndParentBit == docRef);
+
+        shouldFailCopyOut = [&](void* dst, std::size_t) {
+            return dst == &range->end.containerNode;
+        };
+        RequireGuestFault([&] {
+            _ZN7WebCore5RangeD2Ev(range);
+        }, "_ZN7WebCore5RangeD2Ev");
+        ResetFaultInjection();
+
+        Require(range->end.containerNode == elB);
+        Require(elB->refCountAndParentBit == elBRef - OneRef);
+
+        _ZN7WebCore5RangeD2Ev(range);
+        Require(range->end.containerNode == nullptr);
+        Require(range->end.childBeforeBoundary == nullptr);
+        Require(range->ownerDocument == nullptr);
+        Require(elA->refCountAndParentBit == elARef - OneRef);
+        Require(childA->refCountAndParentBit == childARef - OneRef);
+        Require(elB->refCountAndParentBit == elBRef - OneRef);
+        Require(childB->refCountAndParentBit == childBRef - OneRef);
+        Require(doc->refCountAndParentBit == docRef - OneRef);
+        _ZN3WTF8fastFreeEPv(range);
+    }
+
+    {
+        ResetFaultInjection();
+        DomFixture dom;
+        Node* doc = dom.MakeDocument();
+
+        Range* range = nullptr;
+        Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc) == &range && range != nullptr);
+        const std::uint32_t docRef = doc->refCountAndParentBit;
+
+        bool failedSlotClear = false;
+        bool failedRefRestore = false;
+        ResetFaultInjection();
+        shouldFailCopyOut = [&](void* dst, std::size_t) {
+            if (dst == &range->end.containerNode) {
+                failedSlotClear = true;
+                return true;
+            }
+            if (failedSlotClear && dst == &doc->refCountAndParentBit) {
+                failedRefRestore = true;
+                return true;
+            }
+            return false;
+        };
+
+        RequireGuestFault([&] {
+            _ZN7WebCore5RangeD1Ev(range);
+        }, "_ZN7WebCore5RangeD2Ev");
+        ResetFaultInjection();
+
+        Require(failedSlotClear && failedRefRestore);
+        Require(range->start.containerNode == nullptr);
+        Require(range->end.containerNode == doc);
+        Require(range->ownerDocument == doc);
+        Require(doc->refCountAndParentBit == docRef - 2 * OneRef);
+
+        _ZN7WebCore5RangeD1Ev(range);
+        Require(range->start.containerNode == nullptr);
+        Require(range->end.containerNode == nullptr);
+        Require(range->ownerDocument == nullptr);
+        Require(doc->refCountAndParentBit == docRef - 3 * OneRef);
+        _ZN3WTF8fastFreeEPv(range);
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -547,6 +755,7 @@ bool GuestCopyIn_nid_no_patch(void* destination, const void* source, std::size_t
 
 bool GuestCopyOut_nid_no_patch(void* destination, const void* source, std::size_t bytes) {
     if (!destination || !source) return false;
+    if (shouldFailCopyOut && shouldFailCopyOut(destination, bytes)) return false;
     const int step = copyOutCalls++;
     if (failCopyOutAt >= 0 && step == failCopyOutAt) {
         failCopyOutAt = -1;
@@ -606,7 +815,9 @@ int main() {
     TestBoundaryEditSetStartCommitOrNothing();
     TestBoundaryEditSetEndCollapseAndSelectCommitOrNothing();
     TestBoundaryEditConcurrentLastRefRollback();
+    TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership();
     TestDestructionRecordsCompletedReleasesAcrossRetries();
     TestDestructionDuplicateNodePartialFailureAndRetry();
+    TestDestructionSlotClearAndRefRestoreBothFailDoesNotDoubleDerefOnRetry();
     return 0;
 }
