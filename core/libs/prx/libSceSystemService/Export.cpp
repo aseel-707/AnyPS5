@@ -29,6 +29,7 @@
 #include "SceTypes.hpp"
 #include "LoadExec.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostEnvironment.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
@@ -138,10 +139,10 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const std::filesystem::path configured = hasRecorded
         ? std::filesystem::path(recorded.substr(0, recordedLength))
         : ownPath;
-    const std::filesystem::path main = hasRecorded
-        ? ValidatedMainExecutable(ownPath, configured)
-        : ownPath;
     if (std::strcmp(path, MainExecutable) == 0) {
+        const std::filesystem::path main = hasRecorded
+            ? ValidatedMainExecutable(ownPath, configured)
+            : ownPath;
         launch.executable = main.wstring();
     } else {
         const auto target = ownPath.parent_path() / (HostExecutable::Wide(HostExecutable::ConvertedName(path, UnconvertedExecutable), "sceSystemServiceLoadExec") + configured.extension().wstring());
@@ -181,12 +182,12 @@ struct HostLaunch {
 
 HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const auto own = HostExecutable::Own("sceSystemServiceLoadExec");
-    const char* recorded = std::getenv(MainExecutableVariable);
-    const bool hasRecorded = recorded != nullptr && *recorded != '\0';
+    std::string recorded;
+    const bool hasRecorded = ReadHostEnvironment_nid_no_patch(MainExecutableVariable, recorded);
     const std::filesystem::path configured = hasRecorded ? std::filesystem::path(recorded) : own;
-    const std::filesystem::path main = hasRecorded ? ValidatedMainExecutable(own, configured) : own;
     HostLaunch launch;
     if (std::strcmp(path, MainExecutable) == 0) {
+        const std::filesystem::path main = hasRecorded ? ValidatedMainExecutable(own, configured) : own;
         launch.executable = main.string();
     } else {
         const auto target = own.parent_path() / (HostExecutable::ConvertedName(path, UnconvertedExecutable) + configured.extension().string());
@@ -196,7 +197,7 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
         }
         launch.executable = target.string();
     }
-    if (setenv(MainExecutableVariable, own.c_str(), 0) != 0) {
+    if (!SetHostEnvironmentIfAbsent_nid_no_patch(MainExecutableVariable, own.c_str())) {
         throw std::runtime_error(std::string("sceSystemServiceLoadExec: cannot set ") + MainExecutableVariable);
     }
     launch.arguments.push_back(launch.executable);

@@ -308,7 +308,7 @@ int ApplyChildRedirection(ChildStreams& streams, const PosixSpawnFileAction& act
 }
 
 std::vector<wchar_t> ChildEnvironment(bool hasGuestEnvironment, const std::vector<std::string>& guestEnvironment) {
-    auto entries = HostEnvironment::BuildWindowsEnvironmentEntries(guestEnvironment, hasGuestEnvironment, "posix_spawn");
+    auto entries = HostEnvironment::BuildWindowsEnvironmentEntries(guestEnvironment, hasGuestEnvironment, "posix_spawn", HostEnvironment::LaunchKind::Spawn);
     entries.push_back(std::wstring(LoadExecSkipVariable) + L"1");
     return HostEnvironment::EncodeWindowsEnvironmentBlock(std::move(entries));
 }
@@ -519,7 +519,7 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
             if (result != 0) break;
         }
     if (result == 0) {
-        auto merged = HostEnvironment::BuildPosixEnvironment(guestEnvironment, hasGuestEnvironment);
+        auto merged = HostEnvironment::BuildPosixEnvironment(guestEnvironment, hasGuestEnvironment, HostEnvironment::LaunchKind::Spawn);
         std::vector<char*> hostEnvironment;
         hostEnvironment.reserve(merged.size() + 1);
         for (auto& entry : merged) hostEnvironment.push_back(entry.data());

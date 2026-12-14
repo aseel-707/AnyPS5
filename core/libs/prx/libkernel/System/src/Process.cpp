@@ -460,7 +460,7 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
         command += HostExecutable::QuotedArgument(HostExecutable::Wide(argument, "exec"));
     }
     if (command.size() >= 32767) throw std::runtime_error("exec: command line is too long");
-    auto entries = HostEnvironment::BuildWindowsEnvironmentEntries(environment, !implicitEnvironment, "exec");
+    auto entries = HostEnvironment::BuildWindowsEnvironmentEntries(environment, !implicitEnvironment, "exec", HostEnvironment::LaunchKind::Replace);
     std::unique_ptr<void, void (*)(HANDLE)> parent(nullptr, ExecCloseHandle);
     {
         HANDLE shared = nullptr;
@@ -501,6 +501,7 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
     entries.push_back(std::wstring(SkipVariable) + L"1");
     auto block = HostEnvironment::EncodeWindowsEnvironmentBlock(std::move(entries));
     const auto directory = HostExecutable::LaunchDirectory("exec");
+    LogFileRelease_nid_no_patch();
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, TRUE,
                         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), directory.c_str(),
@@ -890,11 +891,12 @@ int ExecProgram(const char* file, char* const* arguments, char* const* environme
         ::close(descriptor);
         return fail(errnoAccess);
     }
-    auto merged = HostEnvironment::BuildPosixEnvironment(entries, !implicitEnvironment);
+    auto merged = HostEnvironment::BuildPosixEnvironment(entries, !implicitEnvironment, HostEnvironment::LaunchKind::Replace);
     std::vector<char*> replacement;
     replacement.reserve(merged.size() + 1);
     for (auto& entry : merged) replacement.push_back(entry.data());
     replacement.push_back(nullptr);
+    LogFileRelease_nid_no_patch();
     fexecve(descriptor, arguments, replacement.data());
     const int replaced = errno;
     ::close(descriptor);

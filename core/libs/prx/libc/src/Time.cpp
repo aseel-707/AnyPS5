@@ -1042,6 +1042,22 @@ void SnapshotHostEnvironment_nid_no_patch(std::vector<std::string>& entries) {
         entries.emplace_back(current[index]);
     }
 }
+
+bool ReadHostEnvironment_nid_no_patch(const char* name, std::string& value) {
+    value.clear();
+    if (name == nullptr) return false;
+    std::lock_guard<std::recursive_mutex> lock(zoneMutex());
+    const char* current = std::getenv(name);
+    if (current == nullptr || *current == '\0') return false;
+    value = current;
+    return true;
+}
+
+bool SetHostEnvironmentIfAbsent_nid_no_patch(const char* name, const char* value) {
+    if (name == nullptr || value == nullptr) return false;
+    std::lock_guard<std::recursive_mutex> lock(zoneMutex());
+    return ::setenv(name, value, 0) == 0;
+}
 #endif
 
 }

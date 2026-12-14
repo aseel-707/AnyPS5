@@ -19,9 +19,16 @@
 extern "C" bool SnapshotHostEnvironmentWide_nid_no_patch(std::vector<std::wstring>& entries);
 #else
 extern "C" void SnapshotHostEnvironment_nid_no_patch(std::vector<std::string>& entries);
+extern "C" bool ReadHostEnvironment_nid_no_patch(const char* name, std::string& value);
+extern "C" bool SetHostEnvironmentIfAbsent_nid_no_patch(const char* name, const char* value);
 #endif
 
 namespace HostEnvironment {
+
+enum class LaunchKind {
+    Spawn,
+    Replace,
+};
 
 inline bool IsValidUtf8(std::string_view text) {
     const std::size_t size = text.size();
@@ -132,24 +139,38 @@ inline bool IsBlockedGuestVariable(std::string_view name) {
     return std::binary_search(BlockedNames.begin(), BlockedNames.end(), std::string_view(lower));
 }
 
-inline bool IsParentOnlyHostVariable(std::string_view name) {
+inline bool IsParentOnlyHostVariable(std::string_view name, LaunchKind kind = LaunchKind::Spawn) {
     if (name.empty()) return false;
     const std::string lower = LowercaseAscii(name);
-    constexpr std::array<std::string_view, 8> ParentOnlyNames = {
-        "anyps5_log_file",
-        "anyps5_log_keep",
-        "anyps5_log_max_bytes",
+    constexpr std::array<std::string_view, 7> AlwaysParentOnlyNames = {
         "aps5_capture_trace",
         "aps5_capture_trace_path",
+        "aps5_dump_frames",
+        "aps5_dump_frames_every",
         "aps5_dump_submits",
         "aps5_frame_capture",
         "aps5_pad_record",
     };
-    return std::binary_search(ParentOnlyNames.begin(), ParentOnlyNames.end(), std::string_view(lower));
+    if (std::binary_search(AlwaysParentOnlyNames.begin(), AlwaysParentOnlyNames.end(), std::string_view(lower))) {
+        return true;
+    }
+    if (kind == LaunchKind::Spawn) {
+        constexpr std::array<std::string_view, 5> SpawnParentOnlyNames = {
+            "anyps5_log_file",
+            "anyps5_log_keep",
+            "anyps5_log_max_bytes",
+            "anyps5_storage_folder",
+            "aps5_eboot",
+        };
+        if (std::binary_search(SpawnParentOnlyNames.begin(), SpawnParentOnlyNames.end(), std::string_view(lower))) {
+            return true;
+        }
+    }
+    return false;
 }
 
-inline bool IsParentOnlyHostEntry(std::string_view name, std::string_view value) {
-    if (IsParentOnlyHostVariable(name)) return true;
+inline bool IsParentOnlyHostEntry(std::string_view name, std::string_view value, LaunchKind kind = LaunchKind::Spawn) {
+    if (IsParentOnlyHostVariable(name, kind)) return true;
     return LowercaseAscii(name) == "aps5_report" && value != "0";
 }
 
@@ -162,11 +183,11 @@ inline bool IsValidGuestEntry(std::string_view entry, std::string_view& name) {
     return true;
 }
 
-inline void AppendPosixHostEntry(std::string_view entry, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices) {
+inline void AppendPosixHostEntry(std::string_view entry, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices, LaunchKind kind = LaunchKind::Spawn) {
     const std::size_t separator = entry.find('=');
     const std::string_view keyView = separator == std::string_view::npos ? entry : entry.substr(0, separator);
     const std::string_view valueView = separator == std::string_view::npos ? std::string_view{} : entry.substr(separator + 1);
-    if (IsParentOnlyHostEntry(keyView, valueView)) return;
+    if (IsParentOnlyHostEntry(keyView, valueView, kind)) return;
     const std::string key(keyView);
     if (const auto existing = indices.find(key); existing != indices.end()) {
         merged[existing->second] = std::string(entry);
@@ -176,16 +197,16 @@ inline void AppendPosixHostEntry(std::string_view entry, std::vector<std::string
     }
 }
 
-inline void AppendPosixHostEnvironment(char* const* hostEnvironment, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices) {
+inline void AppendPosixHostEnvironment(char* const* hostEnvironment, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices, LaunchKind kind = LaunchKind::Spawn) {
     if (hostEnvironment == nullptr) return;
     for (std::size_t index = 0; hostEnvironment[index] != nullptr; ++index) {
-        AppendPosixHostEntry(hostEnvironment[index], merged, indices);
+        AppendPosixHostEntry(hostEnvironment[index], merged, indices, kind);
     }
 }
 
-inline void AppendPosixHostEnvironment(const std::vector<std::string>& hostEnvironment, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices) {
+inline void AppendPosixHostEnvironment(const std::vector<std::string>& hostEnvironment, std::vector<std::string>& merged, std::unordered_map<std::string, std::size_t>& indices, LaunchKind kind = LaunchKind::Spawn) {
     for (const auto& entry : hostEnvironment) {
-        AppendPosixHostEntry(entry, merged, indices);
+        AppendPosixHostEntry(entry, merged, indices, kind);
     }
 }
 
@@ -202,10 +223,10 @@ inline void AppendPosixGuestEntry(std::string_view entry, std::vector<std::strin
     }
 }
 
-inline std::vector<std::string> MergePosixEnvironment(const std::vector<std::string>& hostEnvironment, const std::vector<std::string>& guestEnvironment, bool mergeGuest) {
+inline std::vector<std::string> MergePosixEnvironment(const std::vector<std::string>& hostEnvironment, const std::vector<std::string>& guestEnvironment, bool mergeGuest, LaunchKind kind = LaunchKind::Spawn) {
     std::vector<std::string> merged;
     std::unordered_map<std::string, std::size_t> indices;
-    AppendPosixHostEnvironment(hostEnvironment, merged, indices);
+    AppendPosixHostEnvironment(hostEnvironment, merged, indices, kind);
     if (mergeGuest) {
         for (const auto& entry : guestEnvironment) {
             AppendPosixGuestEntry(entry, merged, indices);
@@ -214,10 +235,10 @@ inline std::vector<std::string> MergePosixEnvironment(const std::vector<std::str
     return merged;
 }
 
-inline std::vector<std::string> MergePosixEnvironment(const std::vector<std::string>& hostEnvironment, char* const* guestEnvironment, bool mergeGuest) {
+inline std::vector<std::string> MergePosixEnvironment(const std::vector<std::string>& hostEnvironment, char* const* guestEnvironment, bool mergeGuest, LaunchKind kind = LaunchKind::Spawn) {
     std::vector<std::string> merged;
     std::unordered_map<std::string, std::size_t> indices;
-    AppendPosixHostEnvironment(hostEnvironment, merged, indices);
+    AppendPosixHostEnvironment(hostEnvironment, merged, indices, kind);
     if (mergeGuest && guestEnvironment != nullptr) {
         for (std::size_t index = 0; guestEnvironment[index] != nullptr; ++index) {
             AppendPosixGuestEntry(guestEnvironment[index], merged, indices);
@@ -226,10 +247,10 @@ inline std::vector<std::string> MergePosixEnvironment(const std::vector<std::str
     return merged;
 }
 
-inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironment, const std::vector<std::string>& guestEnvironment, bool mergeGuest) {
+inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironment, const std::vector<std::string>& guestEnvironment, bool mergeGuest, LaunchKind kind = LaunchKind::Spawn) {
     std::vector<std::string> merged;
     std::unordered_map<std::string, std::size_t> indices;
-    AppendPosixHostEnvironment(hostEnvironment, merged, indices);
+    AppendPosixHostEnvironment(hostEnvironment, merged, indices, kind);
     if (mergeGuest) {
         for (const auto& entry : guestEnvironment) {
             AppendPosixGuestEntry(entry, merged, indices);
@@ -238,10 +259,10 @@ inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironme
     return merged;
 }
 
-inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironment, char* const* guestEnvironment, bool mergeGuest) {
+inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironment, char* const* guestEnvironment, bool mergeGuest, LaunchKind kind = LaunchKind::Spawn) {
     std::vector<std::string> merged;
     std::unordered_map<std::string, std::size_t> indices;
-    AppendPosixHostEnvironment(hostEnvironment, merged, indices);
+    AppendPosixHostEnvironment(hostEnvironment, merged, indices, kind);
     if (mergeGuest && guestEnvironment != nullptr) {
         for (std::size_t index = 0; guestEnvironment[index] != nullptr; ++index) {
             AppendPosixGuestEntry(guestEnvironment[index], merged, indices);
@@ -251,16 +272,16 @@ inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironme
 }
 
 #ifndef _WIN32
-inline std::vector<std::string> BuildPosixEnvironment(const std::vector<std::string>& guestEnvironment, bool mergeGuest) {
+inline std::vector<std::string> BuildPosixEnvironment(const std::vector<std::string>& guestEnvironment, bool mergeGuest, LaunchKind kind = LaunchKind::Spawn) {
     std::vector<std::string> hostSnapshot;
     SnapshotHostEnvironment_nid_no_patch(hostSnapshot);
-    return MergePosixEnvironment(hostSnapshot, guestEnvironment, mergeGuest);
+    return MergePosixEnvironment(hostSnapshot, guestEnvironment, mergeGuest, kind);
 }
 
-inline std::vector<std::string> BuildPosixEnvironment(char* const* guestEnvironment, bool mergeGuest) {
+inline std::vector<std::string> BuildPosixEnvironment(char* const* guestEnvironment, bool mergeGuest, LaunchKind kind = LaunchKind::Spawn) {
     std::vector<std::string> hostSnapshot;
     SnapshotHostEnvironment_nid_no_patch(hostSnapshot);
-    return MergePosixEnvironment(hostSnapshot, guestEnvironment, mergeGuest);
+    return MergePosixEnvironment(hostSnapshot, guestEnvironment, mergeGuest, kind);
 }
 #endif
 
@@ -278,22 +299,22 @@ inline std::wstring LowercaseAsciiWide(std::wstring_view text) {
     return lower;
 }
 
-inline bool IsParentOnlyHostVariableWide(std::wstring_view name) {
+inline bool IsParentOnlyHostVariableWide(std::wstring_view name, LaunchKind kind = LaunchKind::Spawn) {
     std::string ascii;
     ascii.reserve(name.size());
     for (const wchar_t ch : name) {
         if (ch < 0 || ch > 0x7f) return false;
         ascii.push_back(static_cast<char>(ch));
     }
-    return IsParentOnlyHostVariable(ascii);
+    return IsParentOnlyHostVariable(ascii, kind);
 }
 
-inline bool IsParentOnlyHostEntryWide(std::wstring_view name, std::wstring_view value) {
-    if (IsParentOnlyHostVariableWide(name)) return true;
+inline bool IsParentOnlyHostEntryWide(std::wstring_view name, std::wstring_view value, LaunchKind kind = LaunchKind::Spawn) {
+    if (IsParentOnlyHostVariableWide(name, kind)) return true;
     return LowercaseAsciiWide(name) == L"aps5_report" && value != L"0";
 }
 
-inline void AppendWindowsHostEnvironment(std::vector<std::wstring>& entries, std::unordered_map<std::wstring, std::size_t>& indices, const char* function) {
+inline void AppendWindowsHostEnvironment(std::vector<std::wstring>& entries, std::unordered_map<std::wstring, std::size_t>& indices, const char* function, LaunchKind kind = LaunchKind::Spawn) {
     constexpr wchar_t ParentPrefix[] = L"ANYPS5_LOADEXEC_PARENT=";
     constexpr wchar_t SkipPrefix[] = L"ANYPS5_LOADEXEC_ARGV_SKIP=";
     std::vector<std::wstring> inherited;
@@ -309,7 +330,7 @@ inline void AppendWindowsHostEnvironment(std::vector<std::wstring>& entries, std
         if (separator != std::wstring::npos && separator > 0) {
             const std::wstring key = LowercaseAsciiWide(std::wstring_view(entry).substr(0, separator));
             const std::wstring_view value = std::wstring_view(entry).substr(separator + 1);
-            if (IsParentOnlyHostEntryWide(key, value)) continue;
+            if (IsParentOnlyHostEntryWide(key, value, kind)) continue;
             if (const auto existing = indices.find(key); existing != indices.end()) {
                 entries[existing->second] = entry;
             } else {
@@ -338,10 +359,10 @@ inline void AppendWindowsGuestEntry(std::string_view entry, std::vector<std::wst
     }
 }
 
-inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(const std::vector<std::string>& guestEnvironment, bool mergeGuest, const char* function) {
+inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(const std::vector<std::string>& guestEnvironment, bool mergeGuest, const char* function, LaunchKind kind = LaunchKind::Spawn) {
     std::vector<std::wstring> entries;
     std::unordered_map<std::wstring, std::size_t> indices;
-    AppendWindowsHostEnvironment(entries, indices, function);
+    AppendWindowsHostEnvironment(entries, indices, function, kind);
     if (mergeGuest) {
         for (const auto& entry : guestEnvironment) {
             AppendWindowsGuestEntry(entry, entries, indices, function);
@@ -350,10 +371,10 @@ inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(const std::vecto
     return entries;
 }
 
-inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(char* const* guestEnvironment, bool mergeGuest, const char* function) {
+inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(char* const* guestEnvironment, bool mergeGuest, const char* function, LaunchKind kind = LaunchKind::Spawn) {
     std::vector<std::wstring> entries;
     std::unordered_map<std::wstring, std::size_t> indices;
-    AppendWindowsHostEnvironment(entries, indices, function);
+    AppendWindowsHostEnvironment(entries, indices, function, kind);
     if (mergeGuest && guestEnvironment != nullptr) {
         for (std::size_t index = 0; guestEnvironment[index] != nullptr; ++index) {
             AppendWindowsGuestEntry(guestEnvironment[index], entries, indices, function);

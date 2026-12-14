@@ -124,7 +124,10 @@ int main() {
     char h8[] = "ANYPS5_LOG_MAX_BYTES=65536";
     char h9[] = "ANYPS5_LOG_KEEP=3";
     char h10[] = "APS5_FRAME_CAPTURE=/tmp/frames";
-    char* const hostEnv[] = {h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, nullptr};
+    char h11[] = "ANYPS5_STORAGE_FOLDER=/tmp/usb-mount";
+    char h12[] = "APS5_DUMP_FRAMES=4";
+    char h13[] = "APS5_DUMP_FRAMES_EVERY=2";
+    char* const hostEnv[] = {h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, nullptr};
 
     char g1[] = "ANYPS5_MAIN_EXECUTABLE=/evil/eboot";
     char g2[] = "ANYPS5_SHADER_CACHE_DIR=/evil/cache";
@@ -136,15 +139,28 @@ int main() {
     char g8[] = "BAD_UTF8=\xff\xfe";
     char g9[] = "BENIGN_HOST=from_guest";
     char g10[] = "BENIGN_GUEST=ok";
-    char* const guestEnv[] = {g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, nullptr};
+    char g11[] = "ANYPS5_STORAGE_FOLDER=/evil/usb";
+    char g12[] = "ANYPS5_LOG_FILE=/evil/log.txt";
+    char g13[] = "APS5_DUMP_FRAMES=99";
+    char* const guestEnv[] = {g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, nullptr};
 
     Require(HostEnvironment::IsParentOnlyHostVariable("APS5_PAD_RECORD"), "APS5_PAD_RECORD parent-only");
     Require(HostEnvironment::IsParentOnlyHostVariable("aps5_pad_record"), "aps5_pad_record case-insensitive");
-    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_FILE"), "ANYPS5_LOG_FILE parent-only");
-    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_MAX_BYTES"), "ANYPS5_LOG_MAX_BYTES parent-only");
-    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_KEEP"), "ANYPS5_LOG_KEEP parent-only");
+    Require(HostEnvironment::IsParentOnlyHostVariable("APS5_DUMP_FRAMES"), "APS5_DUMP_FRAMES parent-only");
+    Require(HostEnvironment::IsParentOnlyHostVariable("APS5_DUMP_FRAMES_EVERY"), "APS5_DUMP_FRAMES_EVERY parent-only");
+    Require(HostEnvironment::IsParentOnlyHostVariable("APS5_DUMP_FRAMES", HostEnvironment::LaunchKind::Replace), "APS5_DUMP_FRAMES parent-only on Replace");
+    Require(HostEnvironment::IsParentOnlyHostVariable("APS5_PAD_RECORD", HostEnvironment::LaunchKind::Replace), "APS5_PAD_RECORD parent-only on Replace");
+    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_FILE", HostEnvironment::LaunchKind::Spawn), "ANYPS5_LOG_FILE parent-only on Spawn");
+    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_MAX_BYTES", HostEnvironment::LaunchKind::Spawn), "ANYPS5_LOG_MAX_BYTES parent-only on Spawn");
+    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_KEEP", HostEnvironment::LaunchKind::Spawn), "ANYPS5_LOG_KEEP parent-only on Spawn");
+    Require(HostEnvironment::IsParentOnlyHostVariable("ANYPS5_STORAGE_FOLDER", HostEnvironment::LaunchKind::Spawn), "ANYPS5_STORAGE_FOLDER parent-only on Spawn");
+    Require(HostEnvironment::IsParentOnlyHostVariable("APS5_EBOOT", HostEnvironment::LaunchKind::Spawn), "APS5_EBOOT parent-only on Spawn");
+    Require(!HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_FILE", HostEnvironment::LaunchKind::Replace), "ANYPS5_LOG_FILE preserved on Replace");
+    Require(!HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_MAX_BYTES", HostEnvironment::LaunchKind::Replace), "ANYPS5_LOG_MAX_BYTES preserved on Replace");
+    Require(!HostEnvironment::IsParentOnlyHostVariable("ANYPS5_LOG_KEEP", HostEnvironment::LaunchKind::Replace), "ANYPS5_LOG_KEEP preserved on Replace");
+    Require(!HostEnvironment::IsParentOnlyHostVariable("ANYPS5_STORAGE_FOLDER", HostEnvironment::LaunchKind::Replace), "ANYPS5_STORAGE_FOLDER preserved on Replace");
+    Require(!HostEnvironment::IsParentOnlyHostVariable("APS5_EBOOT", HostEnvironment::LaunchKind::Replace), "APS5_EBOOT preserved on Replace");
     Require(HostEnvironment::IsParentOnlyHostVariable("APS5_FRAME_CAPTURE"), "APS5_FRAME_CAPTURE parent-only");
-    Require(!HostEnvironment::IsParentOnlyHostVariable("APS5_EBOOT"), "APS5_EBOOT stays inheritable");
     Require(!HostEnvironment::IsParentOnlyHostVariable("PATH"), "PATH stays inheritable");
     Require(!HostEnvironment::IsParentOnlyHostEntry("APS5_REPORT", "0"), "APS5_REPORT=0 opt-out stays inheritable");
     Require(!HostEnvironment::IsParentOnlyHostEntry("aps5_report", "0"), "aps5_report=0 case-insensitive opt-out stays inheritable");
@@ -175,22 +191,39 @@ int main() {
     Require(!HasName(mergedSnapshot, "APS5_PAD_RECORD"), "snapshot merge strips APS5_PAD_RECORD");
     Require(Contains(mergedSnapshot, "BENIGN_GUEST=ok"), "snapshot merge keeps benign guest var");
 
-    const auto merged = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, true);
-    Require(Contains(merged, "PATH=/usr/bin"), "trusted PATH preserved");
-    Require(Contains(merged, "ANYPS5_MAIN_EXECUTABLE=/trusted/eboot"), "trusted ANYPS5_MAIN_EXECUTABLE preserved");
-    Require(Contains(merged, "APS5_EBOOT=/trusted/eboot"), "trusted APS5_EBOOT preserved");
-    Require(Contains(merged, "LD_LIBRARY_PATH=/trusted/lib"), "trusted LD_LIBRARY_PATH preserved");
-    Require(!HasName(merged, "APS5_PAD_RECORD"), "parent APS5_PAD_RECORD stripped");
-    Require(!HasName(merged, "ANYPS5_LOG_FILE"), "parent ANYPS5_LOG_FILE stripped");
-    Require(!HasName(merged, "ANYPS5_LOG_MAX_BYTES"), "parent ANYPS5_LOG_MAX_BYTES stripped");
-    Require(!HasName(merged, "ANYPS5_LOG_KEEP"), "parent ANYPS5_LOG_KEEP stripped");
-    Require(!HasName(merged, "APS5_FRAME_CAPTURE"), "parent APS5_FRAME_CAPTURE stripped");
-    Require(!HasName(merged, "ANYPS5_SHADER_CACHE_DIR"), "guest ANYPS5_SHADER_CACHE_DIR stripped");
-    Require(!HasName(merged, "LD_PRELOAD"), "guest LD_PRELOAD stripped");
-    Require(!HasName(merged, "NO_EQUALS"), "malformed entry stripped");
-    Require(!HasName(merged, "BAD_UTF8"), "invalid UTF-8 entry stripped");
-    Require(Contains(merged, "BENIGN_HOST=from_guest"), "benign host variable overridden");
-    Require(Contains(merged, "BENIGN_GUEST=ok"), "benign guest variable passed through");
+    const auto mergedSpawn = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, true, HostEnvironment::LaunchKind::Spawn);
+    Require(Contains(mergedSpawn, "PATH=/usr/bin"), "spawn: trusted PATH preserved");
+    Require(Contains(mergedSpawn, "ANYPS5_MAIN_EXECUTABLE=/trusted/eboot"), "spawn: trusted ANYPS5_MAIN_EXECUTABLE preserved");
+    Require(Contains(mergedSpawn, "LD_LIBRARY_PATH=/trusted/lib"), "spawn: trusted LD_LIBRARY_PATH preserved");
+    Require(!HasName(mergedSpawn, "APS5_EBOOT"), "spawn: parent APS5_EBOOT stripped");
+    Require(!HasName(mergedSpawn, "ANYPS5_STORAGE_FOLDER"), "spawn: parent ANYPS5_STORAGE_FOLDER stripped");
+    Require(!HasName(mergedSpawn, "APS5_DUMP_FRAMES"), "spawn: parent APS5_DUMP_FRAMES stripped");
+    Require(!HasName(mergedSpawn, "APS5_DUMP_FRAMES_EVERY"), "spawn: parent APS5_DUMP_FRAMES_EVERY stripped");
+    Require(!HasName(mergedSpawn, "APS5_PAD_RECORD"), "spawn: parent APS5_PAD_RECORD stripped");
+    Require(!HasName(mergedSpawn, "ANYPS5_LOG_FILE"), "spawn: parent ANYPS5_LOG_FILE stripped");
+    Require(!HasName(mergedSpawn, "ANYPS5_LOG_MAX_BYTES"), "spawn: parent ANYPS5_LOG_MAX_BYTES stripped");
+    Require(!HasName(mergedSpawn, "ANYPS5_LOG_KEEP"), "spawn: parent ANYPS5_LOG_KEEP stripped");
+    Require(!HasName(mergedSpawn, "APS5_FRAME_CAPTURE"), "spawn: parent APS5_FRAME_CAPTURE stripped");
+    Require(!HasName(mergedSpawn, "ANYPS5_SHADER_CACHE_DIR"), "spawn: guest ANYPS5_SHADER_CACHE_DIR stripped");
+    Require(!HasName(mergedSpawn, "LD_PRELOAD"), "spawn: guest LD_PRELOAD stripped");
+    Require(!HasName(mergedSpawn, "NO_EQUALS"), "spawn: malformed entry stripped");
+    Require(!HasName(mergedSpawn, "BAD_UTF8"), "spawn: invalid UTF-8 entry stripped");
+    Require(Contains(mergedSpawn, "BENIGN_HOST=from_guest"), "spawn: benign host variable overridden");
+    Require(Contains(mergedSpawn, "BENIGN_GUEST=ok"), "spawn: benign guest variable passed through");
+
+    const auto mergedReplace = HostEnvironment::MergePosixEnvironment(hostEnv, guestEnv, true, HostEnvironment::LaunchKind::Replace);
+    Require(Contains(mergedReplace, "PATH=/usr/bin"), "replace: trusted PATH preserved");
+    Require(Contains(mergedReplace, "APS5_EBOOT=/trusted/eboot"), "replace: trusted APS5_EBOOT preserved");
+    Require(Contains(mergedReplace, "ANYPS5_STORAGE_FOLDER=/tmp/usb-mount"), "replace: trusted ANYPS5_STORAGE_FOLDER preserved");
+    Require(Contains(mergedReplace, "ANYPS5_LOG_FILE=/tmp/parent.log"), "replace: trusted ANYPS5_LOG_FILE preserved");
+    Require(Contains(mergedReplace, "ANYPS5_LOG_MAX_BYTES=65536"), "replace: trusted ANYPS5_LOG_MAX_BYTES preserved");
+    Require(Contains(mergedReplace, "ANYPS5_LOG_KEEP=3"), "replace: trusted ANYPS5_LOG_KEEP preserved");
+    Require(!HasName(mergedReplace, "APS5_PAD_RECORD"), "replace: parent APS5_PAD_RECORD stripped");
+    Require(!HasName(mergedReplace, "APS5_FRAME_CAPTURE"), "replace: parent APS5_FRAME_CAPTURE stripped");
+    Require(!HasName(mergedReplace, "APS5_DUMP_FRAMES"), "replace: parent APS5_DUMP_FRAMES stripped");
+    Require(!HasName(mergedReplace, "APS5_DUMP_FRAMES_EVERY"), "replace: parent APS5_DUMP_FRAMES_EVERY stripped");
+    Require(!HasName(mergedReplace, "LD_PRELOAD"), "replace: guest LD_PRELOAD stripped");
+    Require(Contains(mergedReplace, "BENIGN_GUEST=ok"), "replace: benign guest variable passed through");
 
     const std::vector<std::string> copiedGuest = {
         "APS5_PAD_RECORD=/evil/pad.txt",
@@ -205,6 +238,8 @@ int main() {
     Require(!HasName(hostOnly, "BENIGN_GUEST"), "mergeGuest=false ignores guest");
     Require(!HasName(hostOnly, "APS5_PAD_RECORD"), "mergeGuest=false strips parent APS5_PAD_RECORD");
     Require(!HasName(hostOnly, "ANYPS5_LOG_FILE"), "mergeGuest=false strips parent ANYPS5_LOG_FILE");
+    Require(!HasName(hostOnly, "ANYPS5_STORAGE_FOLDER"), "mergeGuest=false strips parent ANYPS5_STORAGE_FOLDER");
+    Require(!HasName(hostOnly, "APS5_DUMP_FRAMES"), "mergeGuest=false strips parent APS5_DUMP_FRAMES");
 
     std::puts("host_environment tests passed");
     return 0;

@@ -123,6 +123,31 @@ int StartThirdFromAliasedDirectory(const std::filesystem::path& own) {
     return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
 }
 
+int StartThirdWhenRecordedMainRemoved(const std::filesystem::path& own) {
+    const std::string stem = "anyps5-load-exec-missingmain-" + std::to_string(::getpid());
+    const auto directory = own.parent_path();
+    const auto missingMain = directory / (stem + ".elf");
+    const auto second = directory / (stem + ".second.bin.elf");
+    const auto third = directory / (stem + ".third.bin.elf");
+    std::error_code error;
+    for (const auto& path : {missingMain, second, third}) std::filesystem::remove(path, error);
+    for (const auto& link : {second, third}) std::filesystem::create_hard_link(own, link);
+    const std::string guest = "/app0/" + stem + "/third.bin";
+    const pid_t child = ::fork();
+    Require(child >= 0, "fork");
+    if (child == 0) {
+        if (::setenv("APS5_EBOOT", missingMain.c_str(), 1) != 0) ::_exit(72);
+        ::execl(second.c_str(), second.c_str(), Secondary, guest.c_str(), static_cast<char*>(nullptr));
+        ::_exit(73);
+    }
+    int status = 0;
+    const bool waited = ::waitpid(child, &status, 0) == child;
+    for (const auto& path : {second, third}) std::filesystem::remove(path, error);
+    Require(waited, "waiting for secondary executable with missing recorded main");
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
+
 int ExpectRejectedMainExecutable(const std::filesystem::path& own, const std::string& ebootValue) {
     const pid_t child = ::fork();
     Require(child >= 0, "fork");
@@ -156,6 +181,7 @@ int main(int argc, char** argv) {
     Require(StartThirdFromSecond(own, "") == 0, "a secondary executable did not start another one beside a main executable without an extension");
     Require(StartThirdFromAliasedMain(own) == 0, "a secondary executable did not preserve the configured extension of an aliased APS5_EBOOT");
     Require(StartThirdFromAliasedDirectory(own) == 0, "a secondary executable rejected an APS5_EBOOT through a directory alias");
+    Require(StartThirdWhenRecordedMainRemoved(own) == 0, "a secondary executable failed when the recorded main image was absent");
     Require(ExpectRejectedMainExecutable(own, "/bin/sh") == 75, "APS5_EBOOT outside executable directory was not rejected");
     Require(ExpectRejectedMainExecutable(own, "/nonexistent/inert-main-marker") == 75, "nonexistent APS5_EBOOT outside directory was not rejected");
     Require(ExpectRejectedMainExecutable(own, (own.parent_path() / "missing-eboot-marker").string()) == 75, "nonexistent APS5_EBOOT inside directory was not rejected");
