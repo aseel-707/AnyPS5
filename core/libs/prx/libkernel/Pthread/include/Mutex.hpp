@@ -9,6 +9,7 @@ public:
     static int Timedlock(PthreadMutex* mutex, const KernelTimespec* abstime);
     static bool IsOwned(const PthreadMutex* mutex);
     static int LoadAttribute(const PthreadMutexattr* attr, PthreadMutexattr& handle);
+    static void EnsureStaticInitialized(PthreadMutex* mutex);
     static bool SpinAcquire(PthreadMutex mutex, std::timed_mutex& native);
     static bool SpinAcquire(PthreadMutex mutex, std::recursive_timed_mutex& native);
 
@@ -46,6 +47,8 @@ int APS5_VABI scePthreadMutexGetspinloops(PthreadMutex* mutex, int* count);
 int APS5_VABI scePthreadMutexSetspinloops(PthreadMutex* mutex, int count);
 int APS5_VABI scePthreadMutexGetyieldloops(PthreadMutex* mutex, int* count);
 int APS5_VABI scePthreadMutexSetyieldloops(PthreadMutex* mutex, int count);
+int APS5_VABI CheckedPthreadMutexTimedlock_nid_no_patch(PthreadMutex* mutex, KernelUseconds usec, PthreadMutex* pinned);
+int APS5_VABI CheckedPthreadMutexUnlock_nid_no_patch(PthreadMutex pinned);
 
 }
 
