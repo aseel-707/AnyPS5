@@ -151,6 +151,7 @@ Range GuestAllocationsFind_nid_postfix(void* mutation, const void* pointer);
 std::shared_ptr<const Range> GuestAllocationsMutationLookup_nid_no_patch(void* mutation, std::uintptr_t address);
 std::size_t GuestAllocationsUsableSize_nid_no_patch(const void* pointer);
 void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer);
+bool GuestAllocationsTryRemove_nid_no_patch(void* mutation, const void* pointer);
 void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu);
 void GuestAllocationsProtect_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, const std::function<void()>& apply);
 void GuestAllocationsProtectGpu_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable, const std::function<void()>& apply);
@@ -202,6 +203,7 @@ public:
     Range Find(const void* pointer) const { return GuestAllocationsFind_nid_postfix(handle, pointer); }
     std::shared_ptr<const Range> Lookup(std::uintptr_t address) const { return GuestAllocationsMutationLookup_nid_no_patch(handle, address); }
     void Remove(const void* pointer) { GuestAllocationsRemove_nid_postfix(handle, pointer); }
+    bool TryRemove(const void* pointer) { return GuestAllocationsTryRemove_nid_no_patch(handle, pointer); }
     void Resize(void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) { GuestAllocationsResize_nid_no_patch(handle, pointer, bytes, readable, writable, gpu); }
     void Unmap(const void* pointer, std::size_t bytes, const std::function<void(const void*, std::size_t, const void*, bool)>& apply) { GuestAllocationsUnmap_nid_postfix(handle, pointer, bytes, apply); }
     void Protect(const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, const std::function<void()>& apply) { GuestAllocationsProtect_nid_postfix(handle, pointer, bytes, readable, writable, gpu, apply); }

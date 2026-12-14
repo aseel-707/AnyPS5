@@ -268,11 +268,61 @@ std::atomic<void (*)(std::uintptr_t, std::size_t)> unmapObserver{nullptr};
 std::atomic<std::uint32_t> gpuMapObserverCalls{0};
 
 void reservePendingUnmapSlot(std::size_t count = 1) {
+    if (count == 0) return;
     auto& pending = registry().pendingUnmaps;
     if (pending.capacity() - pending.size() < count) {
         const std::size_t needed = pending.size() + count;
         const std::size_t doubled = pending.capacity() ? pending.capacity() * 2 : 8;
         pending.reserve(std::max(needed, doubled));
+    }
+}
+
+std::size_t countSplitPendingUnmapsLocked(std::uintptr_t address, std::size_t bytes) noexcept {
+    if (bytes == 0) return 0;
+    const auto end = address + bytes;
+    std::size_t splits = 0;
+    for (const auto& entry : registry().pendingUnmaps) {
+        const auto pStart = entry.address;
+        const auto pEnd = pStart + entry.bytes;
+        if (pStart < address && pEnd > end) ++splits;
+    }
+    return splits;
+}
+
+void subtractPendingUnmapsLocked(std::uintptr_t address, std::size_t bytes) noexcept {
+    if (bytes == 0) return;
+    const auto end = address + bytes;
+    auto& pending = registry().pendingUnmaps;
+    std::size_t index = 0;
+    while (index < pending.size()) {
+        const auto pStart = pending[index].address;
+        const auto pEnd = pStart + pending[index].bytes;
+        if (pEnd <= address || pStart >= end) {
+            ++index;
+            continue;
+        }
+        if (pStart >= address && pEnd <= end) {
+            pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(index));
+            continue;
+        }
+        if (pStart < address && pEnd > end) {
+            const PendingUnmap right{end, static_cast<std::size_t>(pEnd - end)};
+            pending[index].bytes = static_cast<std::size_t>(address - pStart);
+            if (pending.size() < pending.capacity()) {
+                pending.insert(pending.begin() + static_cast<std::ptrdiff_t>(index + 1), right);
+                index += 2;
+            } else {
+                ++index;
+            }
+            continue;
+        }
+        if (pStart < address) {
+            pending[index].bytes = static_cast<std::size_t>(address - pStart);
+        } else {
+            pending[index].address = end;
+            pending[index].bytes = static_cast<std::size_t>(pEnd - end);
+        }
+        ++index;
     }
 }
 
@@ -295,7 +345,7 @@ void drainPendingUnmapsLocked() noexcept {
     if (index > 0) pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(index));
 }
 
-void notifyUnmapNoThrow(std::uintptr_t address, std::size_t bytes) noexcept {
+void notifyUnmapNoThrow(std::uintptr_t address, std::size_t bytes, std::uintptr_t retryAddress, std::size_t retryBytes) noexcept {
     auto observer = unmapObserver.load(std::memory_order_acquire);
     if (observer == nullptr) {
         registry().pendingUnmaps.clear();
@@ -308,15 +358,15 @@ void notifyUnmapNoThrow(std::uintptr_t address, std::size_t bytes) noexcept {
         return;
     }
     auto& pending = registry().pendingUnmaps;
-    if (!pending.empty()) {
-        if (pending.size() < pending.capacity()) pending.push_back({address, bytes});
-        return;
-    }
     try {
         observer(address, bytes);
     } catch (...) {
-        if (pending.size() < pending.capacity()) pending.push_back({address, bytes});
+        if (retryBytes != 0 && pending.size() < pending.capacity()) pending.push_back({retryAddress, retryBytes});
     }
+}
+
+void notifyUnmapNoThrow(std::uintptr_t address, std::size_t bytes) noexcept {
+    notifyUnmapNoThrow(address, bytes, address, bytes);
 }
 
 std::chrono::milliseconds pinWait() {
@@ -748,7 +798,10 @@ void GuestAllocationsAddGpu_nid_no_patch(void* mutation, void* pointer, std::siz
         const auto& previous = *std::prev(next)->second;
         require(previous.address + previous.bytes <= address, "overlapping guest allocation");
     }
+    drainPendingUnmapsLocked();
+    reservePendingUnmapSlot(countSplitPendingUnmapsLocked(address, bytes));
     ranges.emplace(address, std::make_shared<const Range>(Range{address, bytes, readable, writable, address, bytes, true, gpu, freshBacking(), gpuWritable}));
+    subtractPendingUnmapsLocked(address, bytes);
     dropListed(address);
     noteMapChange(mutation);
 }
@@ -1017,6 +1070,39 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     notifyUnmapNoThrow(range.address, range.bytes);
 }
 
+bool GuestAllocationsTryRemove_nid_no_patch(void* mutation, const void* pointer) {
+    const auto range = GuestAllocationsFind_nid_postfix(mutation, pointer);
+    auto& ranges = registry().ranges;
+    registry().readableLease.reset();
+    registry().allLease.reset();
+    dropListedOverlapping(range.address, range.bytes);
+    const auto end = range.address + range.bytes;
+    auto it = ranges.upper_bound(range.address);
+    if (it != ranges.begin()) --it;
+    for (; it != ranges.end(); ++it) {
+        const auto& [base, entry] = *it;
+        if (base >= end && base != range.address) break;
+        if (((range.address < base + entry->bytes && base < end) || base == range.address) && entry.use_count() != 1) {
+            return false;
+        }
+    }
+    auto* state = static_cast<MutationState*>(mutation);
+    if (state != nullptr && range.bytes != 0) state->unpinned.emplace_back(range.address, range.bytes);
+    recordChange(mutation, pointer, range.bytes);
+    reservePendingUnmapSlot(1);
+    const auto exact = ranges.find(range.address);
+    if (exact != ranges.end() && exact->second->allocationBytes == exact->second->bytes) {
+        dropListed(exact->first);
+        ranges.erase(exact);
+    } else {
+        std::erase_if(ranges, [&](const auto& entry) { return entry.second->allocationAddress == range.address; });
+        registry().listed.clear();
+    }
+    noteMapChange(mutation);
+    notifyUnmapNoThrow(range.address, range.bytes);
+    return true;
+}
+
 void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) {
     const auto oldRange = GuestAllocationsFind_nid_postfix(mutation, pointer);
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, oldRange.bytes);
@@ -1045,8 +1131,9 @@ void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::siz
         staging.emplace(address, std::move(replacement));
         stagedNode = staging.extract(staging.begin());
     }
+    drainPendingUnmapsLocked();
     recordChange(mutation, pointer, std::max(oldRange.bytes, bytes));
-    reservePendingUnmapSlot(1);
+    reservePendingUnmapSlot(1 + countSplitPendingUnmapsLocked(address, bytes));
     if (canUpdateInPlace) {
         exact->second = std::move(replacement);
         dropListed(exact->first);
@@ -1055,8 +1142,11 @@ void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::siz
         ranges.insert(std::move(stagedNode));
         registry().listed.clear();
     }
+    subtractPendingUnmapsLocked(address, bytes);
     noteMapChange(mutation);
-    notifyUnmapNoThrow(oldRange.address, oldRange.bytes);
+    const std::uintptr_t tailAddress = address + bytes;
+    const std::size_t tailBytes = oldRange.bytes > bytes ? oldRange.bytes - bytes : 0;
+    notifyUnmapNoThrow(oldRange.address, oldRange.bytes, tailAddress, tailBytes);
 }
 
 namespace {

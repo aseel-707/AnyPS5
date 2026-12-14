@@ -781,7 +781,7 @@ void TestThrowingUnmapObserverConsistency() {
     gThrowInUnmapObserver.store(false, std::memory_order_release);
     __asan_free(moved);
     Require(gObservedUnmaps.size() == 3);
-    Require(gObservedUnmaps[0].first == directAddr && gObservedUnmaps[0].second == 4096);
+    Require(gObservedUnmaps[0].first == directAddr + 2048 && gObservedUnmaps[0].second == 2048);
     Require(gObservedUnmaps[1].first == directAddr && gObservedUnmaps[1].second == 2048);
     Require(gObservedUnmaps[2].first == movedAddr && gObservedUnmaps[2].second == 32768);
     Require(__sanitizer_get_current_allocated_bytes() == baseline);

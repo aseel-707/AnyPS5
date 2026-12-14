@@ -204,48 +204,39 @@ private:
 
     void drainPendingDirect() noexcept {
         if (_pendingDirectCount.load(std::memory_order_acquire) == 0) return;
-        std::size_t remaining = 0;
+        std::vector<PendingDirect> snapshot;
         {
             std::lock_guard lock(_pendingDirectLock);
-            remaining = _pendingDirect.size();
+            if (_pendingDirect.empty()) return;
+            snapshot.swap(_pendingDirect);
+            _pendingDirectCount.store(0, std::memory_order_release);
         }
-        while (remaining > 0) {
-            std::array<PendingDirect, 16> batch{};
-            std::size_t count = 0;
-            {
-                std::lock_guard lock(_pendingDirectLock);
-                const std::size_t take = std::min(remaining, std::min(batch.size(), _pendingDirect.size()));
-                for (std::size_t i = 0; i < take; ++i) {
-                    batch[i] = _pendingDirect.back();
-                    _pendingDirect.pop_back();
-                }
-                count = take;
-                remaining = remaining > take ? remaining - take : 0;
-                _pendingDirectCount.store(_pendingDirect.size(), std::memory_order_release);
+        std::size_t failed = 0;
+        for (std::size_t i = 0; i < snapshot.size(); ++i) {
+            if (!tryReleaseDirect(snapshot[i])) {
+                snapshot[failed++] = snapshot[i];
             }
-            if (count == 0) break;
-            std::size_t failed = 0;
-            for (std::size_t i = 0; i < count; ++i) {
-                if (!tryReleaseDirect(batch[i])) {
-                    batch[failed++] = batch[i];
+        }
+        snapshot.resize(failed);
+        std::lock_guard lock(_pendingDirectLock);
+        if (_pendingDirect.empty()) {
+            _pendingDirect.swap(snapshot);
+        } else if (!snapshot.empty()) {
+            try {
+                if (_pendingDirect.capacity() - _pendingDirect.size() < snapshot.size()) {
+                    const std::size_t needed = _pendingDirect.size() + snapshot.size();
+                    const std::size_t doubled = _pendingDirect.capacity() ? _pendingDirect.capacity() * 2 : 64;
+                    _pendingDirect.reserve(std::max(needed, doubled));
                 }
-            }
-            if (failed > 0) {
-                std::lock_guard lock(_pendingDirectLock);
-                try {
-                    if (_pendingDirect.capacity() - _pendingDirect.size() < failed) {
-                        const std::size_t needed = _pendingDirect.size() + failed;
-                        const std::size_t doubled = _pendingDirect.capacity() ? _pendingDirect.capacity() * 2 : 64;
-                        _pendingDirect.reserve(std::max(needed, doubled));
-                    }
-                    for (std::size_t i = 0; i < failed; ++i) {
-                        _pendingDirect.push_back(batch[i]);
-                    }
-                    _pendingDirectCount.store(_pendingDirect.size(), std::memory_order_release);
-                } catch (...) {
+                _pendingDirect.insert(_pendingDirect.end(), snapshot.begin(), snapshot.end());
+            } catch (...) {
+                if (snapshot.capacity() - snapshot.size() >= _pendingDirect.size()) {
+                    snapshot.insert(snapshot.end(), _pendingDirect.begin(), _pendingDirect.end());
+                    _pendingDirect.swap(snapshot);
                 }
             }
         }
+        _pendingDirectCount.store(_pendingDirect.size(), std::memory_order_release);
     }
 
     std::size_t classIndex(std::size_t bytes) const {
@@ -417,8 +408,7 @@ private:
             try {
                 if (!item.unregistered) {
                     GuestAllocations::Mutation mutation;
-                    mutation.RequireUnpinned(item.raw, item.bytes);
-                    mutation.Remove(item.raw);
+                    if (!mutation.TryRemove(item.raw)) return false;
                     item.unregistered = true;
                 }
                 if (!item.resetDone) {
@@ -447,48 +437,39 @@ private:
 
         void drainPendingReleases() noexcept {
             if (_pendingReleaseCount.load(std::memory_order_acquire) == 0) return;
-            std::size_t remaining = 0;
+            std::vector<PendingRelease> snapshot;
             {
                 std::lock_guard lock(_lock);
-                remaining = _pendingRelease.size();
+                if (_pendingRelease.empty()) return;
+                snapshot.swap(_pendingRelease);
+                _pendingReleaseCount.store(0, std::memory_order_release);
             }
-            while (remaining > 0) {
-                std::array<PendingRelease, 16> batch{};
-                std::size_t count = 0;
-                {
-                    std::lock_guard lock(_lock);
-                    const std::size_t take = std::min(remaining, std::min(batch.size(), _pendingRelease.size()));
-                    for (std::size_t i = 0; i < take; ++i) {
-                        batch[i] = _pendingRelease.back();
-                        _pendingRelease.pop_back();
-                    }
-                    count = take;
-                    remaining = remaining > take ? remaining - take : 0;
-                    _pendingReleaseCount.store(_pendingRelease.size(), std::memory_order_release);
+            std::size_t failed = 0;
+            for (std::size_t i = 0; i < snapshot.size(); ++i) {
+                if (!tryRelease(snapshot[i])) {
+                    snapshot[failed++] = snapshot[i];
                 }
-                if (count == 0) break;
-                std::size_t failed = 0;
-                for (std::size_t i = 0; i < count; ++i) {
-                    if (!tryRelease(batch[i])) {
-                        batch[failed++] = batch[i];
+            }
+            snapshot.resize(failed);
+            std::lock_guard lock(_lock);
+            if (_pendingRelease.empty()) {
+                _pendingRelease.swap(snapshot);
+            } else if (!snapshot.empty()) {
+                try {
+                    if (_pendingRelease.capacity() - _pendingRelease.size() < snapshot.size()) {
+                        const std::size_t needed = _pendingRelease.size() + snapshot.size();
+                        const std::size_t doubled = _pendingRelease.capacity() ? _pendingRelease.capacity() * 2 : 64;
+                        _pendingRelease.reserve(std::max(needed, doubled));
                     }
-                }
-                if (failed > 0) {
-                    std::lock_guard lock(_lock);
-                    try {
-                        if (_pendingRelease.capacity() - _pendingRelease.size() < failed) {
-                            const std::size_t needed = _pendingRelease.size() + failed;
-                            const std::size_t doubled = _pendingRelease.capacity() ? _pendingRelease.capacity() * 2 : 64;
-                            _pendingRelease.reserve(std::max(needed, doubled));
-                        }
-                        for (std::size_t i = 0; i < failed; ++i) {
-                            _pendingRelease.push_back(batch[i]);
-                        }
-                        _pendingReleaseCount.store(_pendingRelease.size(), std::memory_order_release);
-                    } catch (...) {
+                    _pendingRelease.insert(_pendingRelease.end(), snapshot.begin(), snapshot.end());
+                } catch (...) {
+                    if (snapshot.capacity() - snapshot.size() >= _pendingRelease.size()) {
+                        snapshot.insert(snapshot.end(), _pendingRelease.begin(), _pendingRelease.end());
+                        _pendingRelease.swap(snapshot);
                     }
                 }
             }
+            _pendingReleaseCount.store(_pendingRelease.size(), std::memory_order_release);
         }
 
         std::mutex _lock;
