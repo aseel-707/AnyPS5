@@ -672,6 +672,42 @@ const GuestUTextFuncs g_searchReentrantUTextFuncs = {
     nullptr,
 };
 
+std::atomic<bool> g_crossSearchActive{false};
+std::atomic<int> g_crossSearchCallbackCalls{0};
+UStringSearch* g_crossSearchA = nullptr;
+UStringSearch* g_crossSearchB = nullptr;
+
+std::int64_t APS5_VABI GuestCrossSearchNativeLength(void* utPtr) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    if (g_crossSearchActive.load(std::memory_order_acquire)) {
+        g_crossSearchCallbackCalls.fetch_add(1, std::memory_order_relaxed);
+        UStringSearch* other = ut->b == 1 ? g_crossSearchB : g_crossSearchA;
+        if (other) {
+            usearch_reset_nid_postfix(other);
+        }
+    }
+    return ut->a;
+}
+
+const GuestUTextFuncs g_crossSearchUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestCrossSearchNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
 void TestCodeRabbitRegressions() {
     std::int32_t status = 0;
 
@@ -786,13 +822,18 @@ void TestCodeRabbitRegressions() {
             g_concurrentBreakThreadId = std::this_thread::get_id();
             g_concurrentActive.store(true, std::memory_order_release);
             while (!startFlag.load(std::memory_order_acquire)) {}
-            try {
-                for (int i = 0; i < 200; ++i) {
+            for (int i = 0; i < 200; ++i) {
+                try {
                     (void)ubrk_first(concBi);
                     (void)ubrk_last(concBi);
+                } catch (const std::runtime_error& e) {
+                    if (std::string_view(e.what()).find("called with an input the console module faults on")
+                        == std::string_view::npos) {
+                        failed.store(true, std::memory_order_release);
+                    }
+                } catch (...) {
+                    failed.store(true, std::memory_order_release);
                 }
-            } catch (...) {
-                failed.store(true, std::memory_order_release);
             }
             g_concurrentActive.store(false, std::memory_order_release);
         });
@@ -836,6 +877,84 @@ void TestCodeRabbitRegressions() {
         Require(g_concurrentCallbackCalls.load(std::memory_order_relaxed) > 0,
                 "concurrent UText callback invoked borrowed collator under iterator lock");
         ubrk_close(concBi);
+    }
+
+    {
+        status = 0;
+        UBreakIterator* biA = ubrk_openRules_nid_postfix(u"[A-Za-z]+ {200};\n", -1, nullptr, 0, nullptr, &status);
+        Require(status == 0 && biA != nullptr, "open biA for cross-iterator search deadlock test");
+        status = 0;
+        UBreakIterator* biB = ubrk_openRules_nid_postfix(u"[A-Za-z]+ {200};\n", -1, nullptr, 0, nullptr, &status);
+        Require(status == 0 && biB != nullptr, "open biB for cross-iterator search deadlock test");
+
+        status = 0;
+        UStringSearch* searchA = usearch_open_nid_postfix(u"cat", -1, u"ab cd cat", -1, "en", biA, &status);
+        Require(status <= 0 && searchA != nullptr, "open searchA bound to biA");
+        status = 0;
+        UStringSearch* searchB = usearch_open_nid_postfix(u"cat", -1, u"ab cd cat", -1, "en", biB, &status);
+        Require(status <= 0 && searchB != nullptr, "open searchB bound to biB");
+
+        const std::u16string crossText = u"ab cd cat";
+        GuestUTextLayout utA = MakeGuestUText(crossText);
+        utA.b = 1;
+        utA.pFuncs = &g_crossSearchUTextFuncs;
+        GuestUTextLayout utB = MakeGuestUText(crossText);
+        utB.b = 2;
+        utB.pFuncs = &g_crossSearchUTextFuncs;
+        status = 0;
+        ubrk_setUText(biA, reinterpret_cast<UText*>(&utA), &status);
+        Require(status == 0, "attach cross-search UText to biA");
+        status = 0;
+        ubrk_setUText(biB, reinterpret_cast<UText*>(&utB), &status);
+        Require(status == 0, "attach cross-search UText to biB");
+
+        g_crossSearchA = searchA;
+        g_crossSearchB = searchB;
+        g_crossSearchCallbackCalls.store(0, std::memory_order_relaxed);
+        std::atomic<bool> startFlag{false};
+        std::atomic<bool> unexpectedError{false};
+        g_crossSearchActive.store(true, std::memory_order_release);
+
+        auto worker = [&](UBreakIterator* self) {
+            while (!startFlag.load(std::memory_order_acquire)) {}
+            for (int i = 0; i < 200; ++i) {
+                try {
+                    (void)ubrk_last(self);
+                } catch (const std::runtime_error& e) {
+                    if (std::string_view(e.what()).find("called with an input the console module faults on")
+                        == std::string_view::npos) {
+                        unexpectedError.store(true, std::memory_order_release);
+                    }
+                } catch (...) {
+                    unexpectedError.store(true, std::memory_order_release);
+                }
+            }
+        };
+
+        std::thread tA(worker, biA);
+        std::thread tB(worker, biB);
+        startFlag.store(true, std::memory_order_release);
+        tA.join();
+        tB.join();
+        g_crossSearchActive.store(false, std::memory_order_release);
+        g_crossSearchA = nullptr;
+        g_crossSearchB = nullptr;
+
+        Require(!unexpectedError.load(std::memory_order_acquire),
+                "cross-iterator ubrk_last -> usearch_reset completes or faults cleanly without deadlock");
+        Require(g_crossSearchCallbackCalls.load(std::memory_order_relaxed) > 0,
+                "cross-iterator search callbacks executed");
+
+        status = 0;
+        usearch_setText_nid_postfix(searchA, u"catnip cat", -1, &status);
+        Require(status == 0 && usearch_next_nid_postfix(searchA, &status) == 7 && status == 0,
+                "searchA remains usable after cross-iterator contention test");
+        status = 0;
+        usearch_setText_nid_postfix(searchB, u"catnip cat", -1, &status);
+        Require(status == 0 && usearch_next_nid_postfix(searchB, &status) == 7 && status == 0,
+                "searchB remains usable after cross-iterator contention test");
+        ubrk_close(biA);
+        ubrk_close(biB);
     }
 
     status = 0;

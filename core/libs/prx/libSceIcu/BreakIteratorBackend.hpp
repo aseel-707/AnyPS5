@@ -46,6 +46,7 @@ void Close(void* bi);
 void SetText(void* bi, const char16_t* text, std::int32_t textLength, std::int32_t* status);
 bool UsesTextBuffer(const void* bi, const char16_t* text);
 PreparedUText PrepareUText(void* guestUText, std::int32_t* status, const char* caller);
+bool IsInGuestCallback() noexcept;
 void SetPreparedUText(void* bi, void* preparedUText, std::int32_t* status);
 void RefreshPreparedUText(void* bi, void* preparedUText, std::int32_t* status);
 std::int32_t Current(const void* bi);

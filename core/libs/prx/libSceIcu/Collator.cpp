@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #endif
+#include "prx/libSceIcu/BreakIteratorBackend.hpp"
 #include "prx/libSceIcu/CollatorBackend.hpp"
 #include "prx/libSceIcu/CollatorInternal.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
@@ -95,6 +96,11 @@ class CollatorReadLock {
 public:
     CollatorReadLock(CollatorSlot& slot, const char* caller) {
         if (IsActiveExclusiveCollator(&slot)) GuestFault_nid_no_patch(caller);
+        if (Icu::BreakIteratorBackend::IsInGuestCallback()) {
+            m_lock = std::shared_lock<std::shared_mutex>(slot.mutex, std::try_to_lock);
+            if (!m_lock.owns_lock()) GuestFault_nid_no_patch(caller);
+            return;
+        }
         m_lock = std::shared_lock<std::shared_mutex>(slot.mutex);
     }
 
@@ -109,6 +115,11 @@ class CollatorWriteLock {
 public:
     CollatorWriteLock(CollatorSlot& slot, const char* caller) {
         if (IsActiveIterCollator(&slot) || IsActiveExclusiveCollator(&slot)) GuestFault_nid_no_patch(caller);
+        if (Icu::BreakIteratorBackend::IsInGuestCallback()) {
+            m_lock = std::unique_lock<std::shared_mutex>(slot.mutex, std::try_to_lock);
+            if (!m_lock.owns_lock()) GuestFault_nid_no_patch(caller);
+            return;
+        }
         m_lock = std::unique_lock<std::shared_mutex>(slot.mutex);
     }
 
@@ -399,7 +410,11 @@ BorrowedCollatorLock::BorrowedCollatorLock(const StagedBorrowedCollator& collato
     if (!collator.impl || !collator.impl->slot) return;
     auto* slot = collator.impl->slot.get();
     if (IsActiveIterCollator(slot) || IsActiveExclusiveCollator(slot)) GuestFault_nid_no_patch(caller);
-    slot->mutex.lock();
+    if (Icu::BreakIteratorBackend::IsInGuestCallback()) {
+        if (!slot->mutex.try_lock()) GuestFault_nid_no_patch(caller);
+    } else {
+        slot->mutex.lock();
+    }
     try {
         ActiveExclusiveCollators().push_back(slot);
     } catch (...) {

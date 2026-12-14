@@ -148,6 +148,7 @@ struct RBBIStateTableHeaderLayout {
 
 static_assert(sizeof(RBBIStateTableHeaderLayout) == 20);
 
+constexpr std::uint32_t RbbiBofRequiredFlag = 2u;
 constexpr std::uint32_t Rbbi8BitsRowsFlag = 4u;
 constexpr std::uint32_t MaxLookAheadResults = 65536u;
 constexpr std::int32_t BufferOverflowError = 15;
@@ -282,6 +283,103 @@ std::uint16_t ReadRowEntry(const std::uint8_t* row, std::size_t index, bool use8
     return value;
 }
 
+bool LookAheadOrderingValid(const std::uint8_t* tableBase, std::uint32_t numStates, std::uint32_t rowLen,
+                            std::uint32_t catCount, std::uint32_t lookAheadResultsSize, bool use8Bits,
+                            bool bofRequired) {
+    std::vector<std::uint16_t> acceptingSlots;
+    std::vector<std::uint8_t> seenSlot(lookAheadResultsSize, 0u);
+    for (std::uint32_t state = 0; state < numStates; ++state) {
+        const std::uint8_t* row = tableBase + static_cast<std::size_t>(state) * rowLen;
+        const std::uint16_t accepting = ReadRowEntry(row, 0, use8Bits);
+        if (accepting > 1u && !seenSlot[accepting]) {
+            seenSlot[accepting] = 1u;
+            acceptingSlots.push_back(accepting);
+        }
+    }
+    if (acceptingSlots.empty()) return true;
+    std::vector<std::int8_t> slotBit(lookAheadResultsSize, -1);
+    std::vector<std::int8_t> acceptingBit(numStates, -1);
+    std::vector<std::uint64_t> lookAheadMask(numStates, 0u);
+    std::vector<std::uint64_t> uninitOut(numStates, 0u);
+    std::vector<std::uint8_t> inQueue(numStates, 0u);
+    std::vector<std::uint32_t> queue(numStates, 0u);
+    for (std::size_t base = 0; base < acceptingSlots.size(); base += 64u) {
+        const std::size_t batchCount = std::min<std::size_t>(64u, acceptingSlots.size() - base);
+        const std::uint64_t allMask =
+            batchCount == 64u ? ~std::uint64_t{0} : ((std::uint64_t{1} << batchCount) - 1u);
+        for (std::size_t i = 0; i < batchCount; ++i) {
+            slotBit[acceptingSlots[base + i]] = static_cast<std::int8_t>(i);
+        }
+        for (std::uint32_t state = 0; state < numStates; ++state) {
+            const std::uint8_t* row = tableBase + static_cast<std::size_t>(state) * rowLen;
+            const std::uint16_t accepting = ReadRowEntry(row, 0, use8Bits);
+            const std::uint16_t lookAhead = ReadRowEntry(row, 1, use8Bits);
+            acceptingBit[state] = accepting > 1u ? slotBit[accepting] : static_cast<std::int8_t>(-1);
+            lookAheadMask[state] = (lookAhead > 1u && slotBit[lookAhead] >= 0)
+                                       ? (std::uint64_t{1} << static_cast<unsigned>(slotBit[lookAhead]))
+                                       : std::uint64_t{0};
+        }
+        std::fill(uninitOut.begin(), uninitOut.end(), std::uint64_t{0});
+        std::fill(inQueue.begin(), inQueue.end(), std::uint8_t{0});
+        std::size_t qHead = 0;
+        std::size_t qTail = 0;
+        std::size_t qCount = 0;
+        auto pushState = [&](std::uint32_t s) {
+            queue[qTail] = s;
+            qTail = (qTail + 1u) % numStates;
+            ++qCount;
+            inQueue[s] = 1u;
+        };
+        bool valid = true;
+        if (bofRequired) {
+            const std::uint8_t* startRow = tableBase + static_cast<std::size_t>(1u) * rowLen;
+            const std::uint16_t bofState = ReadRowEntry(startRow, 3u + 2u, use8Bits);
+            if (acceptingBit[bofState] >= 0) {
+                valid = false;
+            } else if (bofState != 0u) {
+                const std::uint64_t outMask = allMask & ~lookAheadMask[bofState];
+                if (outMask != 0u) {
+                    uninitOut[bofState] = outMask;
+                    pushState(bofState);
+                }
+            }
+        } else {
+            uninitOut[1u] = allMask;
+            pushState(1u);
+        }
+        while (valid && qCount > 0) {
+            const std::uint32_t state = queue[qHead];
+            qHead = (qHead + 1u) % numStates;
+            --qCount;
+            inQueue[state] = 0u;
+            const std::uint64_t mask = uninitOut[state];
+            const std::uint8_t* row = tableBase + static_cast<std::size_t>(state) * rowLen;
+            for (std::uint32_t cat = 0; cat < catCount; ++cat) {
+                const std::uint16_t nextState = ReadRowEntry(row, 3u + cat, use8Bits);
+                if (acceptingBit[nextState] >= 0
+                    && (mask & (std::uint64_t{1} << static_cast<unsigned>(acceptingBit[nextState]))) != 0u) {
+                    valid = false;
+                    break;
+                }
+                if (nextState == 0u) continue;
+                const std::uint64_t nextMask = mask & ~lookAheadMask[nextState];
+                const std::uint64_t added = nextMask & ~uninitOut[nextState];
+                if (added != 0u) {
+                    uninitOut[nextState] |= added;
+                    if (!inQueue[nextState]) {
+                        pushState(nextState);
+                    }
+                }
+            }
+        }
+        for (std::size_t i = 0; i < batchCount; ++i) {
+            slotBit[acceptingSlots[base + i]] = -1;
+        }
+        if (!valid) return false;
+    }
+    return true;
+}
+
 bool StateTableValid(const std::uint8_t* data, std::uint32_t offset, std::uint32_t len, std::uint64_t bound,
                      std::uint32_t catCount, const std::uint8_t* statusBase, std::uint32_t statusCount,
                      bool isForward) {
@@ -316,6 +414,13 @@ bool StateTableValid(const std::uint8_t* data, std::uint32_t offset, std::uint32
         for (std::uint32_t cat = 0; cat < catCount; ++cat) {
             const std::uint16_t nextState = ReadRowEntry(row, 3u + cat, use8Bits);
             if (nextState >= table.numStates) return false;
+        }
+    }
+    if (isForward && table.lookAheadResultsSize > 0u) {
+        const bool bofRequired = (table.flags & RbbiBofRequiredFlag) != 0u;
+        if (!LookAheadOrderingValid(tableBase, table.numStates, table.rowLen, catCount, table.lookAheadResultsSize,
+                                    use8Bits, bofRequired)) {
+            return false;
         }
     }
     return true;
@@ -377,6 +482,55 @@ bool IsActiveBreakIterator(const BreakIteratorSlot* slot) {
     return std::find(active.begin(), active.end(), slot) != active.end();
 }
 
+void LockBreakIteratorMutex(BreakIteratorSlot& slot, const char* caller) {
+    if (Icu::BreakIteratorBackend::IsInGuestCallback()) {
+        if (!slot.mutex.try_lock()) GuestFault_nid_no_patch(caller);
+        return;
+    }
+    slot.mutex.lock();
+}
+
+class ActiveBreakIteratorGuard {
+public:
+    ActiveBreakIteratorGuard(const BreakIteratorSlot* slot, const char* caller) {
+        if (!slot) return;
+        if (IsActiveBreakIterator(slot)) GuestFault_nid_no_patch(caller);
+        ActiveBreakIterators().push_back(slot);
+        slot_ = slot;
+    }
+
+    ActiveBreakIteratorGuard(const ActiveBreakIteratorGuard&) = delete;
+    ActiveBreakIteratorGuard& operator=(const ActiveBreakIteratorGuard&) = delete;
+
+    ~ActiveBreakIteratorGuard() noexcept {
+        if (!slot_) return;
+        auto& active = ActiveBreakIterators();
+        const auto it = std::find(active.rbegin(), active.rend(), slot_);
+        if (it != active.rend()) active.erase(std::next(it).base());
+    }
+
+private:
+    const BreakIteratorSlot* slot_ = nullptr;
+};
+
+class SlotMutexLock {
+public:
+    SlotMutexLock(BreakIteratorSlot& slot, const char* caller) {
+        LockBreakIteratorMutex(slot, caller);
+        slot_ = &slot;
+    }
+
+    SlotMutexLock(const SlotMutexLock&) = delete;
+    SlotMutexLock& operator=(const SlotMutexLock&) = delete;
+
+    ~SlotMutexLock() noexcept {
+        if (slot_) slot_->mutex.unlock();
+    }
+
+private:
+    BreakIteratorSlot* slot_ = nullptr;
+};
+
 std::mutex g_breakIteratorsMutex;
 std::unordered_map<const void*, std::shared_ptr<BreakIteratorSlot>> g_openBreakIterators;
 
@@ -417,7 +571,7 @@ ScopedLock::ScopedLock(const void* slot, const char* caller) {
     if (!slot) return;
     auto* biSlot = const_cast<BreakIteratorSlot*>(static_cast<const BreakIteratorSlot*>(slot));
     if (IsActiveBreakIterator(biSlot)) GuestFault_nid_no_patch(caller);
-    biSlot->mutex.lock();
+    LockBreakIteratorMutex(*biSlot, caller);
     try {
         ActiveBreakIterators().push_back(biSlot);
     } catch (...) {
@@ -719,6 +873,8 @@ UBreakIterator* APS5_VABI ubrk_safeClone_nid_postfix(const UBreakIterator* bi, v
 
 void APS5_VABI ubrk_close(UBreakIterator* bi) {
     if (!bi) return;
+    auto activeSlot = AcquireSlot(bi);
+    if (!activeSlot || IsActiveBreakIterator(activeSlot.get())) GuestFault_nid_no_patch(__func__);
     auto slot = UnregisterSlot(bi);
     if (!slot) GuestFault_nid_no_patch(__func__);
 }
@@ -758,11 +914,11 @@ void APS5_VABI ubrk_setUText(UBreakIterator* bi, UText* text, std::int32_t* stat
     if (incoming > 0) return;
     auto slot = RequireSlot(bi, __func__);
     if (!text) GuestFault_nid_no_patch(__func__);
-    if (IsActiveBreakIterator(slot.get())) GuestFault_nid_no_patch(__func__);
+    ActiveBreakIteratorGuard activeGuard(slot.get(), __func__);
     auto local = incoming;
     auto prepared = Icu::BreakIteratorBackend::PrepareUText(text, &local, __func__);
     if (prepared) {
-        Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
+        SlotMutexLock lock(*slot, __func__);
         Icu::BreakIteratorBackend::SetPreparedUText(slot->handle, prepared.get(), &local);
         if (local <= 0) {
             slot->textStorage.reset();
@@ -777,7 +933,7 @@ void APS5_VABI ubrk_refreshUText_nid_postfix(UBreakIterator* bi, UText* text, st
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return;
     auto slot = RequireSlot(bi, __func__);
-    if (IsActiveBreakIterator(slot.get())) GuestFault_nid_no_patch(__func__);
+    ActiveBreakIteratorGuard activeGuard(slot.get(), __func__);
     auto local = incoming;
     Icu::BreakIteratorBackend::PreparedUText prepared;
     if (text != nullptr) {
@@ -788,7 +944,7 @@ void APS5_VABI ubrk_refreshUText_nid_postfix(UBreakIterator* bi, UText* text, st
         }
     }
     {
-        Icu::BreakIteratorInternal::ScopedLock lock(slot.get(), __func__);
+        SlotMutexLock lock(*slot, __func__);
         Icu::BreakIteratorBackend::RefreshPreparedUText(slot->handle, prepared.get(), &local);
     }
     prepared.reset();

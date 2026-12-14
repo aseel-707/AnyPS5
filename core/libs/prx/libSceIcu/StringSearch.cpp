@@ -154,7 +154,11 @@ class SearchSlotLock {
 public:
     SearchSlotLock(SearchSlot& slot, const char* caller) {
         if (IsActiveSearch(&slot)) GuestFault_nid_no_patch(caller);
-        slot.mutex.lock();
+        if (Icu::BreakIteratorBackend::IsInGuestCallback()) {
+            if (!slot.mutex.try_lock()) GuestFault_nid_no_patch(caller);
+        } else {
+            slot.mutex.lock();
+        }
         try {
             ActiveSearches().push_back(&slot);
         } catch (...) {

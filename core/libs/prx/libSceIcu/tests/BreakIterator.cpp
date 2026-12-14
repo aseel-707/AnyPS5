@@ -4,6 +4,7 @@
 #include "unicode/udata.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -1313,15 +1315,28 @@ void TestAuditRegressions() {
 UBreakIterator* g_reentrantBi = nullptr;
 UText* g_reentrantTargetUText = nullptr;
 int g_reentrantCloneCalls = 0;
+int g_reentrantCloneMode = 0;
 int g_reentrantPrepareCloneCalls = 0;
 int g_reentrantAccessMode = 0;
-bool g_reenterOnAllClones = false;
 
 void* APS5_VABI GuestReentrantClone(void* dest, const void* srcPtr, std::int8_t, std::int32_t* status) {
     if (*status > 0) return dest;
-    if (g_reentrantBi && (g_reenterOnAllClones || g_reentrantCloneCalls == 0)) {
+    if (g_reentrantBi) {
         ++g_reentrantCloneCalls;
-        (void)ubrk_current(g_reentrantBi);
+        if (g_reentrantCloneMode == 0) {
+            (void)ubrk_current(g_reentrantBi);
+        } else if (g_reentrantCloneMode == 1 && g_reentrantTargetUText) {
+            std::int32_t nestedStatus = 0;
+            ubrk_setUText(g_reentrantBi, g_reentrantTargetUText, &nestedStatus);
+        } else if (g_reentrantCloneMode == 2 && g_reentrantTargetUText) {
+            std::int32_t nestedStatus = 0;
+            ubrk_refreshUText_nid_postfix(g_reentrantBi, g_reentrantTargetUText, &nestedStatus);
+        } else if (g_reentrantCloneMode == 3) {
+            std::int32_t nestedStatus = 0;
+            ubrk_setText(g_reentrantBi, u"nested", 6, &nestedStatus);
+        } else if (g_reentrantCloneMode == 4) {
+            ubrk_close(g_reentrantBi);
+        }
     }
     const auto* src = static_cast<const GuestUTextLayout*>(srcPtr);
     auto* copy = dest ? static_cast<GuestUTextLayout*>(dest)
@@ -1331,6 +1346,42 @@ void* APS5_VABI GuestReentrantClone(void* dest, const void* srcPtr, std::int8_t,
     if (!dest) copy->flags = 1 | 4;
     return copy;
 }
+
+std::atomic<bool> g_crossBiActive{false};
+std::atomic<int> g_crossBiCallbackCalls{0};
+UBreakIterator* g_crossBiA = nullptr;
+UBreakIterator* g_crossBiB = nullptr;
+
+std::int64_t APS5_VABI GuestCrossBiNativeLength(void* utPtr) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    if (g_crossBiActive.load(std::memory_order_acquire)) {
+        g_crossBiCallbackCalls.fetch_add(1, std::memory_order_relaxed);
+        UBreakIterator* other = ut->b == 1 ? g_crossBiB : g_crossBiA;
+        if (other) {
+            (void)ubrk_last(other);
+        }
+    }
+    return ut->a;
+}
+
+const GuestUTextFuncs g_crossBiUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestCrossBiNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
 
 void* APS5_VABI GuestCountingFailClone(void* dest, const void*, std::int8_t, std::int32_t* status) {
     ++g_reentrantPrepareCloneCalls;
@@ -1481,25 +1532,37 @@ void TestCodeRabbitRegressions() {
         const std::u16string reText = u"hello world";
         GuestUTextLayout reCloneUt = MakeGuestUText(reText);
         reCloneUt.pFuncs = &g_reentrantCloneUTextFuncs;
+        const std::u16string probeText = u"probe";
+        GuestUTextLayout probeUt = MakeGuestUText(probeText);
+        probeUt.pFuncs = &g_countingFailCloneUTextFuncs;
+        g_reentrantTargetUText = reinterpret_cast<UText*>(&probeUt);
         g_reentrantBi = bi;
-        g_reenterOnAllClones = false;
-        g_reentrantCloneCalls = 0;
-        status = 0;
-        ubrk_setUText(bi, reinterpret_cast<UText*>(&reCloneUt), &status);
-        Require(status == 0 && g_reentrantCloneCalls == 1,
-                "setUText prepares guest UText outside iterator lock");
-        g_reentrantCloneCalls = 0;
-        status = 0;
-        ubrk_refreshUText_nid_postfix(bi, reinterpret_cast<UText*>(&reCloneUt), &status);
-        Require(status == 0 && g_reentrantCloneCalls == 1,
-                "refreshUText prepares guest UText outside iterator lock");
-        g_reenterOnAllClones = true;
-        g_reentrantCloneCalls = 0;
-        status = 0;
-        RequireFault([&] { ubrk_setUText(bi, reinterpret_cast<UText*>(&reCloneUt), &status); },
-                     "under-lock BridgeClone reentry faults without deadlocking");
-        g_reenterOnAllClones = false;
+
+        for (int mode = 0; mode <= 4; ++mode) {
+            g_reentrantCloneMode = mode;
+            g_reentrantCloneCalls = 0;
+            g_reentrantPrepareCloneCalls = 0;
+            status = 0;
+            RequireFault([&] { ubrk_setUText(bi, reinterpret_cast<UText*>(&reCloneUt), &status); },
+                         "same-iterator reentry during setUText PrepareUText faults");
+            Require(g_reentrantCloneCalls == 1 && g_reentrantPrepareCloneCalls == 0,
+                    "nested reentry during setUText PrepareUText rejected before inner PrepareUText");
+
+            g_reentrantCloneCalls = 0;
+            g_reentrantPrepareCloneCalls = 0;
+            status = 0;
+            RequireFault([&] { ubrk_refreshUText_nid_postfix(bi, reinterpret_cast<UText*>(&reCloneUt), &status); },
+                         "same-iterator reentry during refreshUText PrepareUText faults");
+            Require(g_reentrantCloneCalls == 1 && g_reentrantPrepareCloneCalls == 0,
+                    "nested reentry during refreshUText PrepareUText rejected before inner PrepareUText");
+        }
+        g_reentrantCloneMode = 0;
+        g_reentrantTargetUText = nullptr;
         g_reentrantBi = nullptr;
+        status = 0;
+        ubrk_setText(bi, u"still ok", 8, &status);
+        Require(status == 0 && ubrk_last(bi) == 8,
+                "iterator remains registered and usable after PrepareUText reentry faults");
     }
 
     {
@@ -1553,6 +1616,147 @@ void TestCodeRabbitRegressions() {
         ubrk_setText(bi, u"ok", 2, &status);
         Require(status == 0 && ubrk_last(bi) == 2,
                 "iterator remains usable after reentrant callback fault");
+    }
+
+    {
+        status = 0;
+        UBreakIterator* biA = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+        Require(status == 0 && biA != nullptr, "open biA for cross-iterator deadlock test");
+        status = 0;
+        UBreakIterator* biB = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+        Require(status == 0 && biB != nullptr, "open biB for cross-iterator deadlock test");
+        const std::u16string crossText = u"ab cd ef";
+        GuestUTextLayout utA = MakeGuestUText(crossText);
+        utA.b = 1;
+        utA.pFuncs = &g_crossBiUTextFuncs;
+        GuestUTextLayout utB = MakeGuestUText(crossText);
+        utB.b = 2;
+        utB.pFuncs = &g_crossBiUTextFuncs;
+        status = 0;
+        ubrk_setUText(biA, reinterpret_cast<UText*>(&utA), &status);
+        Require(status == 0, "setUText biA");
+        status = 0;
+        ubrk_setUText(biB, reinterpret_cast<UText*>(&utB), &status);
+        Require(status == 0, "setUText biB");
+
+        g_crossBiA = biA;
+        g_crossBiB = biB;
+        g_crossBiCallbackCalls.store(0, std::memory_order_relaxed);
+        std::atomic<bool> startFlag{false};
+        std::atomic<bool> unexpectedError{false};
+        g_crossBiActive.store(true, std::memory_order_release);
+
+        auto worker = [&](UBreakIterator* self) {
+            while (!startFlag.load(std::memory_order_acquire)) {}
+            for (int i = 0; i < 200; ++i) {
+                try {
+                    (void)ubrk_last(self);
+                } catch (const std::runtime_error& e) {
+                    if (std::string_view(e.what()).find("called with an input the console module faults on")
+                        == std::string_view::npos) {
+                        unexpectedError.store(true, std::memory_order_release);
+                    }
+                } catch (...) {
+                    unexpectedError.store(true, std::memory_order_release);
+                }
+            }
+        };
+
+        std::thread tA(worker, biA);
+        std::thread tB(worker, biB);
+        startFlag.store(true, std::memory_order_release);
+        tA.join();
+        tB.join();
+        g_crossBiActive.store(false, std::memory_order_release);
+        g_crossBiA = nullptr;
+        g_crossBiB = nullptr;
+
+        Require(!unexpectedError.load(std::memory_order_acquire),
+                "cross-iterator nested callbacks complete or fault cleanly without deadlock");
+        Require(g_crossBiCallbackCalls.load(std::memory_order_relaxed) > 0,
+                "cross-iterator callbacks executed");
+        Require(ubrk_last(biA) == 8 && ubrk_last(biB) == 8,
+                "both iterators remain usable after cross-iterator contention test");
+        ubrk_close(biA);
+        ubrk_close(biB);
+    }
+
+    {
+        const char16_t lookAheadRules[] = u"[A-Za-z]+ / [0-9]+;\n";
+        status = 0;
+        UBreakIterator* laBi = ubrk_openRules_nid_postfix(lookAheadRules, -1, u"abc123", -1, nullptr, &status);
+        Require(status == 0 && laBi != nullptr, "openRules with lookahead rule succeeds");
+        status = 0;
+        const std::int32_t laBinLen = ubrk_getBinaryRules_nid_postfix(laBi, nullptr, 0, &status);
+        Require(status == 0 && laBinLen >= 80, "getBinaryRules for lookahead rule");
+        std::vector<std::uint8_t> laBin(static_cast<std::size_t>(laBinLen));
+        status = 0;
+        Require(ubrk_getBinaryRules_nid_postfix(laBi, laBin.data(), laBinLen, &status) == laBinLen && status == 0,
+                "copy lookahead binary rules");
+        ubrk_close(laBi);
+
+        status = 0;
+        UBreakIterator* laRoundTrip = ubrk_openBinaryRules_nid_postfix(laBin.data(), laBinLen, u"abc123", -1, &status);
+        Require(status == 0 && laRoundTrip != nullptr, "valid lookahead binary rules accepted");
+        Require(ubrk_first(laRoundTrip) == 0 && ubrk_next(laRoundTrip) == 3,
+                "valid lookahead binary rules find break before digits");
+        ubrk_close(laRoundTrip);
+
+        std::uint32_t fTableOff = 0;
+        std::memcpy(&fTableOff, laBin.data() + 16, sizeof(fTableOff));
+        std::uint32_t numStates = 0;
+        std::uint32_t rowLen = 0;
+        std::uint32_t lookAheadResultsSize = 0;
+        std::uint32_t flags = 0;
+        std::memcpy(&numStates, laBin.data() + fTableOff + 0, sizeof(numStates));
+        std::memcpy(&rowLen, laBin.data() + fTableOff + 4, sizeof(rowLen));
+        std::memcpy(&lookAheadResultsSize, laBin.data() + fTableOff + 12, sizeof(lookAheadResultsSize));
+        std::memcpy(&flags, laBin.data() + fTableOff + 16, sizeof(flags));
+        Require(lookAheadResultsSize > 2u, "lookahead binary rules have lookAheadResultsSize > 2");
+        const bool use8Bits = (flags & 4u) != 0u;
+
+        std::vector<std::uint8_t> uninitLa = laBin;
+        std::uint8_t* tableBase = uninitLa.data() + fTableOff + 20u;
+        bool clearedAny = false;
+        for (std::uint32_t s = 0; s < numStates; ++s) {
+            std::uint8_t* row = tableBase + static_cast<std::size_t>(s) * rowLen;
+            if (use8Bits) {
+                if (row[1] > 1u) {
+                    row[1] = 0u;
+                    clearedAny = true;
+                }
+            } else {
+                std::uint16_t la = 0;
+                std::memcpy(&la, row + 2u, sizeof(la));
+                if (la > 1u) {
+                    const std::uint16_t zero = 0u;
+                    std::memcpy(row + 2u, &zero, sizeof(zero));
+                    clearedAny = true;
+                }
+            }
+        }
+        Require(clearedAny, "cleared lookahead writer slots in fTable");
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(uninitLa.data(), laBinLen, u"abc123", -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "binary rules reaching accepting lookahead state without prior lookAhead write rejected");
+
+        std::vector<std::uint8_t> sameStateLa = uninitLa;
+        std::uint8_t* sameBase = sameStateLa.data() + fTableOff + 20u;
+        for (std::uint32_t s = 0; s < numStates; ++s) {
+            std::uint8_t* row = sameBase + static_cast<std::size_t>(s) * rowLen;
+            if (use8Bits) {
+                if (row[0] > 1u) row[1] = row[0];
+            } else {
+                std::uint16_t acc = 0;
+                std::memcpy(&acc, row, sizeof(acc));
+                if (acc > 1u) std::memcpy(row + 2u, &acc, sizeof(acc));
+            }
+        }
+        status = 0;
+        Require(ubrk_openBinaryRules_nid_postfix(sameStateLa.data(), laBinLen, u"abc123", -1, &status) == nullptr
+                    && status == InvalidFormat,
+                "binary rules with fLookAhead only on the accepting state itself rejected");
     }
 
     ubrk_close(bi);
