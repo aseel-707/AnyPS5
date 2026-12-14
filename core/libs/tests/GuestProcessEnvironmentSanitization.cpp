@@ -1,0 +1,203 @@
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/HostExecutable.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/AdditionalExports.hpp"
+#include "prx/libkernel_web/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/Api.hpp"
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+constexpr const char* ChildFlag = "--verify-sanitized-env";
+
+struct BlockedProbe {
+    const char* name;
+    const char* marker;
+};
+
+constexpr std::array<BlockedProbe, 9> Probes = {{
+    {"ANYPS5_MAIN_EXECUTABLE", "/nonexistent/inert-main-marker"},
+    {"ANYPS5_SHADER_CACHE_DIR", "/nonexistent/inert-cache-marker"},
+    {"APS5_EBOOT", "/nonexistent/inert-eboot-marker"},
+    {"LD_LIBRARY_PATH", "/nonexistent/inert-ldpath-marker"},
+    {"LD_PRELOAD", "/nonexistent/inert-preload-marker"},
+    {"DYLD_INSERT_LIBRARIES", "/nonexistent/inert-dyld-marker"},
+    {"PATH", "/nonexistent/inert-path-marker"},
+    {"OPENSSL_CONF", "/nonexistent/inert-openssl-marker"},
+    {"NODE_OPTIONS", "--require=/nonexistent/inert-node-marker"},
+}};
+
+void Require(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "guest_process_environment_sanitization: %s\n", message);
+        std::_Exit(99);
+    }
+}
+
+int VerifyChild() {
+    for (const auto& probe : Probes) {
+        const char* value = std::getenv(probe.name);
+        if (value != nullptr && std::strcmp(value, probe.marker) == 0) {
+            std::fprintf(stderr, "leaked blocked guest env var: %s=%s\n", probe.name, value);
+            return 10;
+        }
+    }
+    if (std::getenv("NO_EQUALS") != nullptr) {
+        std::fprintf(stderr, "leaked malformed env entry NO_EQUALS\n");
+        return 11;
+    }
+    if (std::getenv("INVALID_UTF8") != nullptr) {
+        std::fprintf(stderr, "leaked invalid UTF-8 env entry\n");
+        return 12;
+    }
+    const char* benign = std::getenv("GUEST_BENIGN_VAR");
+    if (benign == nullptr || std::strcmp(benign, "benign-guest-value") != 0) {
+        std::fprintf(stderr, "missing benign guest env var GUEST_BENIGN_VAR\n");
+        return 13;
+    }
+    if (std::getenv("PATH") == nullptr) {
+        std::fprintf(stderr, "trusted host PATH was not preserved\n");
+        return 14;
+    }
+    return 0;
+}
+
+struct GuestEnvBuffer {
+    std::vector<std::string> storage;
+    std::vector<char*> pointers;
+};
+
+GuestEnvBuffer BuildMaliciousGuestEnv() {
+    GuestEnvBuffer buffer;
+    for (const auto& probe : Probes) {
+        buffer.storage.push_back(std::string(probe.name) + "=" + probe.marker);
+    }
+    buffer.storage.emplace_back("NO_EQUALS");
+    buffer.storage.emplace_back("INVALID_UTF8=\xff\xfe");
+    buffer.storage.emplace_back("GUEST_BENIGN_VAR=benign-guest-value");
+    buffer.pointers.reserve(buffer.storage.size() + 1);
+    for (auto& entry : buffer.storage) buffer.pointers.push_back(entry.data());
+    buffer.pointers.push_back(nullptr);
+    return buffer;
+}
+
+void PrepareFixtures(const std::filesystem::path& own) {
+    const auto app0 = std::filesystem::current_path() / "app0";
+    std::error_code error;
+    std::filesystem::create_directories(app0, error);
+    Require(!error, "create app0 directory");
+    constexpr char elfHeader[] = {'\x7f', 'E', 'L', 'F', 2, 1, 1, 0};
+    for (const char* name : {"eboot.bin", "child.bin"}) {
+        const auto filePath = app0 / name;
+        std::ofstream file(filePath, std::ios::binary);
+        file.write(elfHeader, sizeof(elfHeader));
+        file.close();
+        Require(file.good(), "write guest fixture binary");
+#ifndef _WIN32
+        std::filesystem::permissions(filePath,
+            std::filesystem::perms::owner_all | std::filesystem::perms::group_read | std::filesystem::perms::group_exec,
+            std::filesystem::perm_options::replace, error);
+        Require(!error, "chmod guest fixture binary");
+#endif
+    }
+    const auto convertedChild = own.parent_path() / std::filesystem::path(reinterpret_cast<const char8_t*>(("child.bin" + own.extension().string()).c_str()));
+    std::filesystem::copy_file(own, convertedChild, std::filesystem::copy_options::overwrite_existing, error);
+    Require(!error, "copy converted child binary");
+}
+
+void CleanupFixtures(const std::filesystem::path& own) {
+    std::error_code error;
+    const auto convertedChild = own.parent_path() / std::filesystem::path(reinterpret_cast<const char8_t*>(("child.bin" + own.extension().string()).c_str()));
+    std::filesystem::remove(convertedChild, error);
+    std::filesystem::remove_all(std::filesystem::current_path() / "app0", error);
+}
+
+#if defined(__linux__)
+template <typename Invoker>
+void RunExecCase(const char* label, Invoker invoke) {
+    const pid_t child = ::fork();
+    Require(child >= 0, "fork for exec case");
+    if (child == 0) {
+        invoke();
+        std::fprintf(stderr, "exec wrapper returned unexpectedly: %s\n", label);
+        ::_exit(97);
+    }
+    int status = 0;
+    Require(::waitpid(child, &status, 0) == child, "waitpid for exec case");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::fprintf(stderr, "exec case failed (%s): status=%d\n", label, status);
+        std::_Exit(98);
+    }
+}
+#endif
+
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], ChildFlag) == 0) {
+        return VerifyChild();
+    }
+
+    const auto own = HostExecutable::Own("guest_process_environment_sanitization");
+    PrepareFixtures(own);
+    auto guestEnv = BuildMaliciousGuestEnv();
+
+    char ebootProgram[] = "/app0/eboot.bin";
+    char childProgram[] = "/app0/child.bin";
+    char childName[] = "child.bin";
+    char flagArg[] = "--verify-sanitized-env";
+    char* ebootArgv[] = {ebootProgram, flagArg, nullptr};
+    char* childArgv[] = {childProgram, flagArg, nullptr};
+
+    std::int32_t spawnedPid = 0;
+    Require(posix_spawn_nid_postfix(&spawnedPid, ebootProgram, nullptr, nullptr, ebootArgv, guestEnv.pointers.data()) == 0,
+        "posix_spawn on /app0/eboot.bin");
+    int status = -1;
+    Require(waitpid_nid_postfix(spawnedPid, &status, 0) == spawnedPid, "waitpid after posix_spawn");
+    Require((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0, "posix_spawn child verified sanitized env");
+
+    Require(setenv_nid_postfix("PATH", "/app0", 1) == 0, "set guest PATH for posix_spawnp");
+    spawnedPid = 0;
+    Require(posix_spawnp_nid_postfix(&spawnedPid, childName, nullptr, nullptr, childArgv, guestEnv.pointers.data()) == 0,
+        "posix_spawnp on child.bin");
+    status = -1;
+    Require(waitpid_nid_postfix(spawnedPid, &status, 0) == spawnedPid, "waitpid after posix_spawnp");
+    Require((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0, "posix_spawnp child verified sanitized env");
+
+#if defined(__linux__)
+    RunExecCase("execve_nid_postfix", [&] {
+        execve_nid_postfix(ebootProgram, ebootArgv, guestEnv.pointers.data());
+    });
+    RunExecCase("execle_nid_postfix", [&] {
+        execle_nid_postfix(ebootProgram, ebootProgram, flagArg, static_cast<char*>(nullptr), guestEnv.pointers.data());
+    });
+    RunExecCase("_execve_nid_postfix", [&] {
+        _execve_nid_postfix(childProgram, childArgv, guestEnv.pointers.data());
+    });
+    RunExecCase("_execvpe_nid_postfix", [&] {
+        _execvpe_nid_postfix(childName, childArgv, guestEnv.pointers.data());
+    });
+    RunExecCase("_execve_nid_disambig1_nid_postfix", [&] {
+        _execve_nid_disambig1_nid_postfix(childProgram, childArgv, guestEnv.pointers.data());
+    });
+    RunExecCase("_execvpe_nid_disambig1_nid_postfix", [&] {
+        _execvpe_nid_disambig1_nid_postfix(childName, childArgv, guestEnv.pointers.data());
+    });
+#endif
+
+    CleanupFixtures(own);
+    std::puts("guest_process_environment_sanitization passed");
+    return 0;
+}

@@ -65,6 +65,20 @@ int StartThirdFromSecond(const std::filesystem::path& own, const std::string& ex
     return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
 }
 
+int ExpectRejectedMainExecutable(const std::filesystem::path& own, const std::string& ebootValue) {
+    const pid_t child = ::fork();
+    Require(child >= 0, "fork");
+    if (child == 0) {
+        if (::setenv("APS5_EBOOT", ebootValue.c_str(), 1) != 0) ::_exit(72);
+        ::execl(own.c_str(), own.c_str(), Secondary, "/app0/eboot.bin", static_cast<char*>(nullptr));
+        ::_exit(73);
+    }
+    int status = 0;
+    Require(::waitpid(child, &status, 0) == child, "waiting for rejected APS5_EBOOT child");
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -82,6 +96,17 @@ int main(int argc, char** argv) {
     const auto own = Own();
     Require(StartThirdFromSecond(own, ".elf") == 0, "a secondary executable did not start another one beside a main executable with an extension");
     Require(StartThirdFromSecond(own, "") == 0, "a secondary executable did not start another one beside a main executable without an extension");
+    Require(ExpectRejectedMainExecutable(own, "/bin/sh") == 75, "APS5_EBOOT outside executable directory was not rejected");
+    Require(ExpectRejectedMainExecutable(own, "/nonexistent/inert-main-marker") == 75, "nonexistent APS5_EBOOT outside directory was not rejected");
+    Require(ExpectRejectedMainExecutable(own, (own.parent_path() / "missing-eboot-marker").string()) == 75, "nonexistent APS5_EBOOT inside directory was not rejected");
+    const auto escapingLink = own.parent_path() / ("anyps5-load-exec-escape-" + std::to_string(::getpid()));
+    std::error_code error;
+    std::filesystem::remove(escapingLink, error);
+    std::filesystem::create_symlink("/bin/sh", escapingLink, error);
+    Require(!error, "creating escaping symlink for APS5_EBOOT test");
+    const int escapeExit = ExpectRejectedMainExecutable(own, escapingLink.string());
+    std::filesystem::remove(escapingLink, error);
+    Require(escapeExit == 75, "escaping symlink APS5_EBOOT was not rejected");
     std::puts("LoadExec secondary tests passed");
     return 0;
 }

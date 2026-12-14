@@ -5,6 +5,7 @@
 #include "prx/libc/include/ChildProcesses.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostEnvironment.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/HostErrno.hpp"
 #ifdef _WIN32
@@ -253,40 +254,9 @@ int ApplyChildRedirection(ChildStreams& streams, const PosixSpawnFileAction& act
 }
 
 std::vector<wchar_t> ChildEnvironment(char* const* environment) {
-    std::vector<std::wstring> entries;
-    const auto missesMarkers = [](const std::wstring& entry) {
-        return entry.compare(0, std::size(LoadExecParentVariable) - 1, LoadExecParentVariable) != 0 &&
-            entry.compare(0, std::size(LoadExecSkipVariable) - 1, LoadExecSkipVariable) != 0;
-    };
-    if (environment != nullptr)
-        for (std::size_t index = 0; environment[index] != nullptr; ++index) {
-            const std::wstring entry = HostExecutable::Wide(environment[index], "posix_spawn");
-            if (missesMarkers(entry))
-                entries.push_back(entry);
-        }
-    else {
-        const LPWCH block = GetEnvironmentStringsW();
-        for (const wchar_t* text = block; *text != L'\0'; ) {
-            std::size_t length = 0;
-            while (text[length] != L'\0') ++length;
-            if (length > 0) {
-                const std::wstring entry(text, length);
-                if (missesMarkers(entry))
-                    entries.push_back(entry);
-            }
-            text += length + 1;
-        }
-        FreeEnvironmentStringsW(block);
-    }
+    auto entries = HostEnvironment::BuildWindowsEnvironmentEntries(environment, environment != nullptr, "posix_spawn");
     entries.push_back(std::wstring(LoadExecSkipVariable) + L"1");
-    std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) { return _wcsicmp(left.c_str(), right.c_str()) < 0; });
-    std::vector<wchar_t> block;
-    for (const auto& entry : entries) {
-        block.insert(block.end(), entry.begin(), entry.end());
-        block.push_back(0);
-    }
-    block.push_back(0);
-    return block;
+    return HostEnvironment::EncodeWindowsEnvironmentBlock(std::move(entries));
 }
 
 int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileActions* const* actions,
@@ -493,14 +463,13 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
             if (result != 0) break;
         }
     if (result == 0) {
-        char* const* hostEnvironment = environment;
-#if defined(__linux__)
-        if (hostEnvironment == nullptr) hostEnvironment = environ;
-#elif defined(__APPLE__)
-        if (hostEnvironment == nullptr) hostEnvironment = *_NSGetEnviron();
-#endif
+        auto merged = HostEnvironment::BuildPosixEnvironment(environment, environment != nullptr);
+        std::vector<char*> hostEnvironment;
+        hostEnvironment.reserve(merged.size() + 1);
+        for (auto& entry : merged) hostEnvironment.push_back(entry.data());
+        hostEnvironment.push_back(nullptr);
         pid_t childPid = -1;
-        result = HostSpawnError(posix_spawn(&childPid, target.c_str(), usedActions, usedAttributes, arguments, hostEnvironment));
+        result = HostSpawnError(posix_spawn(&childPid, target.c_str(), usedActions, usedAttributes, arguments, hostEnvironment.data()));
         if (result == 0 && processId != nullptr) *processId = static_cast<std::int32_t>(childPid);
     }
     if (usedActions != nullptr) posix_spawn_file_actions_destroy(usedActions);

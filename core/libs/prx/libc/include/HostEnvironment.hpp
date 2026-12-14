@@ -1,0 +1,271 @@
+#ifndef CORE_LIBS_PRX_LIBC_INCLUDE_HOSTENVIRONMENT_HPP
+#define CORE_LIBS_PRX_LIBC_INCLUDE_HOSTENVIRONMENT_HPP
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#include "prx/libc/include/HostExecutable.hpp"
+#include <cwchar>
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <crt_externs.h>
+#else
+extern "C" {
+extern char** environ;
+}
+#endif
+
+namespace HostEnvironment {
+
+inline bool IsValidUtf8(std::string_view text) {
+    const std::size_t size = text.size();
+    for (std::size_t index = 0; index < size;) {
+        const auto byte = static_cast<unsigned char>(text[index]);
+        if (byte == 0) return false;
+        if (byte <= 0x7fu) {
+            ++index;
+            continue;
+        }
+        if (byte >= 0xc2u && byte <= 0xdfu) {
+            if (index + 1 >= size) return false;
+            const auto b1 = static_cast<unsigned char>(text[index + 1]);
+            if ((b1 & 0xc0u) != 0x80u) return false;
+            index += 2;
+            continue;
+        }
+        if (byte >= 0xe0u && byte <= 0xefu) {
+            if (index + 2 >= size) return false;
+            const auto b1 = static_cast<unsigned char>(text[index + 1]);
+            const auto b2 = static_cast<unsigned char>(text[index + 2]);
+            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u) return false;
+            if (byte == 0xe0u && b1 < 0xa0u) return false;
+            if (byte == 0xedu && b1 >= 0xa0u) return false;
+            index += 3;
+            continue;
+        }
+        if (byte >= 0xf0u && byte <= 0xf4u) {
+            if (index + 3 >= size) return false;
+            const auto b1 = static_cast<unsigned char>(text[index + 1]);
+            const auto b2 = static_cast<unsigned char>(text[index + 2]);
+            const auto b3 = static_cast<unsigned char>(text[index + 3]);
+            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u || (b3 & 0xc0u) != 0x80u) return false;
+            if (byte == 0xf0u && b1 < 0x90u) return false;
+            if (byte == 0xf4u && b1 > 0x8fu) return false;
+            index += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+inline std::string LowercaseAscii(std::string_view text) {
+    std::string lower;
+    lower.reserve(text.size());
+    for (const char ch : text) {
+        if (ch >= 'A' && ch <= 'Z') {
+            lower.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else {
+            lower.push_back(ch);
+        }
+    }
+    return lower;
+}
+
+inline bool IsBlockedGuestVariable(std::string_view name) {
+    if (name.empty()) return true;
+    const std::string lower = LowercaseAscii(name);
+    constexpr std::array<std::string_view, 6> BlockedPrefixes = {
+        "ld_",
+        "dyld_",
+        "anyps5_",
+        "aps5_",
+        "python",
+        "perl",
+    };
+    for (const std::string_view prefix : BlockedPrefixes) {
+        if (lower.starts_with(prefix)) return true;
+    }
+    constexpr std::array<std::string_view, 35> BlockedNames = {
+        "appdata",
+        "bash_env",
+        "comspec",
+        "env",
+        "gconv_path",
+        "getconf_dir",
+        "glibc_tunables",
+        "hostaliases",
+        "ifs",
+        "localappdata",
+        "localdomain",
+        "malloc_check_",
+        "malloc_trace",
+        "nlspath",
+        "node_options",
+        "openssl_conf",
+        "openssl_engines",
+        "path",
+        "pathext",
+        "res_options",
+        "resolv_host_conf",
+        "ssl_cert_dir",
+        "ssl_cert_file",
+        "systemroot",
+        "temp",
+        "tmp",
+        "tmpdir",
+        "userprofile",
+        "vk_add_layer_path",
+        "vk_driver_files",
+        "vk_icd_filenames",
+        "vk_instance_layers",
+        "vk_layer_path",
+        "windir",
+        "zdotdir",
+    };
+    return std::binary_search(BlockedNames.begin(), BlockedNames.end(), std::string_view(lower));
+}
+
+inline bool IsValidGuestEntry(std::string_view entry, std::string_view& name) {
+    if (entry.empty()) return false;
+    if (!IsValidUtf8(entry)) return false;
+    const std::size_t separator = entry.find('=');
+    if (separator == std::string_view::npos || separator == 0) return false;
+    name = entry.substr(0, separator);
+    return true;
+}
+
+inline std::vector<std::string> MergePosixEnvironment(char* const* hostEnvironment, char* const* guestEnvironment, bool mergeGuest) {
+    std::vector<std::string> merged;
+    std::unordered_map<std::string, std::size_t> indices;
+    if (hostEnvironment != nullptr) {
+        for (std::size_t index = 0; hostEnvironment[index] != nullptr; ++index) {
+            const std::string_view entry = hostEnvironment[index];
+            const std::size_t separator = entry.find('=');
+            const std::string key(separator == std::string_view::npos ? entry : entry.substr(0, separator));
+            if (const auto existing = indices.find(key); existing != indices.end()) {
+                merged[existing->second] = std::string(entry);
+            } else {
+                indices.emplace(key, merged.size());
+                merged.emplace_back(entry);
+            }
+        }
+    }
+    if (mergeGuest && guestEnvironment != nullptr) {
+        for (std::size_t index = 0; guestEnvironment[index] != nullptr; ++index) {
+            const std::string_view entry = guestEnvironment[index];
+            std::string_view name;
+            if (!IsValidGuestEntry(entry, name)) continue;
+            if (IsBlockedGuestVariable(name)) continue;
+            const std::string key(name);
+            if (const auto existing = indices.find(key); existing != indices.end()) {
+                merged[existing->second] = std::string(entry);
+            } else {
+                indices.emplace(key, merged.size());
+                merged.emplace_back(entry);
+            }
+        }
+    }
+    return merged;
+}
+
+#ifndef _WIN32
+inline char* const* TrustedPosixEnvironment() {
+#ifdef __APPLE__
+    return *_NSGetEnviron();
+#else
+    return environ;
+#endif
+}
+
+inline std::vector<std::string> BuildPosixEnvironment(char* const* guestEnvironment, bool mergeGuest) {
+    return MergePosixEnvironment(TrustedPosixEnvironment(), guestEnvironment, mergeGuest);
+}
+#endif
+
+#ifdef _WIN32
+inline std::wstring LowercaseAsciiWide(std::wstring_view text) {
+    std::wstring lower;
+    lower.reserve(text.size());
+    for (const wchar_t ch : text) {
+        if (ch >= L'A' && ch <= L'Z') {
+            lower.push_back(static_cast<wchar_t>(ch - L'A' + L'a'));
+        } else {
+            lower.push_back(ch);
+        }
+    }
+    return lower;
+}
+
+inline std::vector<std::wstring> BuildWindowsEnvironmentEntries(char* const* guestEnvironment, bool mergeGuest, const char* function) {
+    constexpr wchar_t ParentPrefix[] = L"ANYPS5_LOADEXEC_PARENT=";
+    constexpr wchar_t SkipPrefix[] = L"ANYPS5_LOADEXEC_ARGV_SKIP=";
+    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> inherited(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
+    if (!inherited) throw std::runtime_error(std::string(function) + ": cannot read the process environment");
+    std::vector<std::wstring> entries;
+    std::unordered_map<std::wstring, std::size_t> indices;
+    for (const wchar_t* at = inherited.get(); *at != L'\0';) {
+        const std::wstring entry(at);
+        at += entry.size() + 1;
+        if (_wcsnicmp(entry.c_str(), ParentPrefix, std::size(ParentPrefix) - 1) == 0 ||
+            _wcsnicmp(entry.c_str(), SkipPrefix, std::size(SkipPrefix) - 1) == 0) {
+            continue;
+        }
+        const std::size_t separator = entry.find(L'=');
+        if (separator != std::wstring::npos && separator > 0) {
+            const std::wstring key = LowercaseAsciiWide(std::wstring_view(entry).substr(0, separator));
+            if (const auto existing = indices.find(key); existing != indices.end()) {
+                entries[existing->second] = entry;
+            } else {
+                indices.emplace(key, entries.size());
+                entries.push_back(entry);
+            }
+        } else {
+            entries.push_back(entry);
+        }
+    }
+    if (mergeGuest && guestEnvironment != nullptr) {
+        for (std::size_t index = 0; guestEnvironment[index] != nullptr; ++index) {
+            const std::string_view entry = guestEnvironment[index];
+            std::string_view name;
+            if (!IsValidGuestEntry(entry, name)) continue;
+            if (IsBlockedGuestVariable(name)) continue;
+            std::wstring wide = HostExecutable::Wide(std::string(entry), function);
+            const std::size_t separator = wide.find(L'=');
+            if (separator == std::wstring::npos || separator == 0) continue;
+            const std::wstring key = LowercaseAsciiWide(std::wstring_view(wide).substr(0, separator));
+            if (const auto existing = indices.find(key); existing != indices.end()) {
+                entries[existing->second] = std::move(wide);
+            } else {
+                indices.emplace(key, entries.size());
+                entries.push_back(std::move(wide));
+            }
+        }
+    }
+    return entries;
+}
+
+inline std::vector<wchar_t> EncodeWindowsEnvironmentBlock(std::vector<std::wstring> entries) {
+    std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) { return _wcsicmp(left.c_str(), right.c_str()) < 0; });
+    std::vector<wchar_t> block;
+    for (const auto& entry : entries) {
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+#endif
+
+}
+
+#endif

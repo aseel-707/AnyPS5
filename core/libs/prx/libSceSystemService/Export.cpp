@@ -103,6 +103,20 @@ constexpr wchar_t MainExecutableVariableWide[] = L"APS5_EBOOT";
     throw std::runtime_error("sceSystemServiceLoadExec: " + message);
 }
 
+std::filesystem::path ValidatedMainExecutable(const std::filesystem::path& own, const std::filesystem::path& candidate) {
+    HostExecutable::RequireBeside(own.parent_path(), candidate, MainExecutable, UnconvertedExecutable);
+    std::error_code error;
+    const auto canonicalDirectory = std::filesystem::canonical(own.parent_path(), error);
+    if (error) UnconvertedExecutable("cannot resolve the executable directory");
+    const auto canonicalCandidate = std::filesystem::canonical(candidate, error);
+    if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+    HostExecutable::RequireBeside(canonicalDirectory, canonicalCandidate, MainExecutable, UnconvertedExecutable);
+    if (!std::filesystem::is_regular_file(canonicalCandidate, error) || error) {
+        UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+    }
+    return canonicalCandidate;
+}
+
 #if defined(_WIN32)
 struct HostLaunch {
     std::wstring executable;
@@ -115,7 +129,9 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const std::filesystem::path ownPath(own);
     std::wstring recorded(32768, L'\0');
     const DWORD recordedLength = GetEnvironmentVariableW(MainExecutableVariableWide, recorded.data(), static_cast<DWORD>(recorded.size()));
-    const std::filesystem::path main = recordedLength > 0 && recordedLength < recorded.size() ? std::filesystem::path(recorded.substr(0, recordedLength)) : ownPath;
+    const std::filesystem::path main = recordedLength > 0 && recordedLength < recorded.size()
+        ? ValidatedMainExecutable(ownPath, std::filesystem::path(recorded.substr(0, recordedLength)))
+        : ownPath;
     if (std::strcmp(path, MainExecutable) == 0) {
         launch.executable = main.wstring();
     } else {
@@ -157,7 +173,9 @@ struct HostLaunch {
 HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const auto own = HostExecutable::Own("sceSystemServiceLoadExec");
     const char* recorded = std::getenv(MainExecutableVariable);
-    const std::filesystem::path main = recorded != nullptr && *recorded != '\0' ? std::filesystem::path(recorded) : own;
+    const std::filesystem::path main = recorded != nullptr && *recorded != '\0'
+        ? ValidatedMainExecutable(own, std::filesystem::path(recorded))
+        : own;
     HostLaunch launch;
     if (std::strcmp(path, MainExecutable) == 0) {
         launch.executable = main.string();
