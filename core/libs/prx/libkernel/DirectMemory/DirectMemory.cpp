@@ -1633,6 +1633,72 @@ void EraseReservations(const void* addr, size_t len) {
     }
 }
 
+static std::map<std::uintptr_t, ProtectedRange>::node_type MakeProtectionSplitNode() {
+    std::map<std::uintptr_t, ProtectedRange> tmp;
+    return tmp.extract(tmp.emplace(0, ProtectedRange{0, 0}).first);
+}
+
+static void EraseProtectionsNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, ProtectedRange>::node_type& splitNode) noexcept {
+    std::lock_guard lock(g_protectionLock);
+    auto it = g_protections.lower_bound(start);
+    if (it != g_protections.begin() && std::prev(it)->second.end > start) --it;
+    while (it != g_protections.end() && it->first < end) {
+        const auto rangeStart = it->first;
+        const auto range = it->second;
+        if (rangeStart < start && range.end > end) {
+            it->second.end = start;
+            splitNode.key() = end;
+            splitNode.mapped() = ProtectedRange{range.end, range.prot};
+            g_protections.insert(std::move(splitNode));
+            break;
+        }
+        if (rangeStart < start) {
+            it->second.end = start;
+            ++it;
+        } else if (range.end > end) {
+            auto node = g_protections.extract(it++);
+            node.key() = end;
+            g_protections.insert(std::move(node));
+            break;
+        } else {
+            it = g_protections.erase(it);
+        }
+    }
+}
+
+static std::map<std::uintptr_t, ReservationRange>::node_type MakeReservationSplitNode() {
+    std::map<std::uintptr_t, ReservationRange> tmp;
+    return tmp.extract(tmp.emplace(0, ReservationRange{0, 0}).first);
+}
+
+static void EraseReservationsNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, ReservationRange>::node_type& splitNode) noexcept {
+    std::lock_guard lock(g_reservationLock);
+    auto it = g_reservations.lower_bound(start);
+    if (it != g_reservations.begin() && std::prev(it)->second.end > start) --it;
+    while (it != g_reservations.end() && it->first < end) {
+        const auto rangeStart = it->first;
+        const auto range = it->second;
+        if (rangeStart < start && range.end > end) {
+            it->second.end = start;
+            splitNode.key() = end;
+            splitNode.mapped() = range;
+            g_reservations.insert(std::move(splitNode));
+            break;
+        }
+        if (rangeStart < start) {
+            it->second.end = start;
+            ++it;
+        } else if (range.end > end) {
+            auto node = g_reservations.extract(it++);
+            node.key() = end;
+            g_reservations.insert(std::move(node));
+            break;
+        } else {
+            it = g_reservations.erase(it);
+        }
+    }
+}
+
 static std::uint64_t ReservationMappingSerial([[maybe_unused]] const GuestAllocations::Mutation& mutation,
                                                [[maybe_unused]] const void* addr, [[maybe_unused]] size_t len) {
 #ifdef _WIN32
@@ -1810,8 +1876,14 @@ private:
         for (std::size_t i = markedCount; i > 0; --i) {
             const auto [gapStart, gapBytes] = gaps[i - 1];
             const std::size_t committed = committedBytes[i - 1];
-            for (std::size_t off = 0; off < committed; off += PS5_PAGE_SIZE) {
-                try { GuestArena::GuestArenaReset_nid_postfix(reinterpret_cast<void*>(gapStart + off), PS5_PAGE_SIZE); } catch (...) {}
+            if (committed != 0) {
+                try {
+                    GuestArena::GuestArenaReset_nid_postfix(reinterpret_cast<void*>(gapStart), gapBytes);
+                } catch (...) {
+                    for (std::size_t off = 0; off < committed; off += PS5_PAGE_SIZE) {
+                        try { GuestArena::GuestArenaReset_nid_postfix(reinterpret_cast<void*>(gapStart + off), PS5_PAGE_SIZE); } catch (...) {}
+                    }
+                }
             }
             try { arena.Release(reinterpret_cast<void*>(gapStart), gapBytes); } catch (...) {}
         }
@@ -2521,10 +2593,13 @@ static void PopulatePrivateFilePages(void* target, size_t len, int nativeProtect
                 throw std::system_error(EFAULT, std::generic_category(), "copy private file mapping");
             }
             if (winProt != PAGE_READWRITE) {
-                if (inArena) GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(target), filePages, winProt);
-                DWORD previous = 0;
-                if (!VirtualProtect(target, filePages, winProt, &previous)) {
-                    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "protect private file mapping");
+                if (inArena) {
+                    GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(target), filePages, winProt);
+                } else {
+                    DWORD previous = 0;
+                    if (!VirtualProtect(target, filePages, winProt, &previous)) {
+                        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "protect private file mapping");
+                    }
                 }
             }
         } else if (nativeProtection != PROT_NONE) {
@@ -2861,9 +2936,14 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
     const bool any = mutation.UnmapIfSerial(addr, len, mappingSerial, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
         const auto pieceStart = reinterpret_cast<std::uintptr_t>(piece);
+        const auto pieceEnd = pieceStart + pieceBytes;
+        if (unmappedPieces != nullptr) unmappedPieces->reserve(unmappedPieces->size() + 1);
+        if (t_overlapUnmapPrepare != nullptr) t_overlapUnmapPrepare(1);
+        auto reservationSplit = MakeReservationSplitNode();
+        auto protectionSplit = MakeProtectionSplitNode();
         {
             std::lock_guard lock(g_directLock);
-            EraseMappings(pieceStart, pieceStart + pieceBytes);
+            StagedDirectIndex stagedErase(pieceStart, pieceEnd, {});
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
             Unmap(pieceAddress, pieceBytes);
 #else
@@ -2871,9 +2951,10 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
             else if (last) munmap_release(const_cast<void*>(allocation));
             else munmap(pieceAddress, pieceBytes);
 #endif
+            stagedErase.Commit();
         }
-        EraseReservations(pieceAddress, pieceBytes);
-        RecordProtection(pieceAddress, pieceBytes, -1);
+        EraseReservationsNoexcept(pieceStart, pieceEnd, reservationSplit);
+        EraseProtectionsNoexcept(pieceStart, pieceEnd, protectionSplit);
         if (unmappedPieces != nullptr) unmappedPieces->emplace_back(pieceStart, pieceBytes);
         if (t_overlapUnmapObserver != nullptr) t_overlapUnmapObserver(pieceStart, pieceBytes);
     });

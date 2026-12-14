@@ -1096,7 +1096,6 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
 
 bool GuestAllocationsUnmapIfSerial_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, std::uint64_t mappingSerial, const std::function<void(const void*, std::size_t, const void*, bool)>& apply) {
     if (mappingSerial == 0 || pointer == nullptr || bytes == 0) return false;
-    GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, bytes);
     const auto end = reinterpret_cast<std::uintptr_t>(pointer) + bytes;
     auto cursor = reinterpret_cast<std::uintptr_t>(pointer);
     bool any = false;
@@ -1118,17 +1117,36 @@ bool GuestAllocationsUnmapIfSerial_nid_no_patch(void* mutation, const void* poin
             cursor = pieceEnd;
             continue;
         }
-        recordChange(mutation, reinterpret_cast<const void*>(cursor), pieceEnd - cursor);
-        const auto patch = replaceRange(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, true, false, false, false, false);
-        const bool last = !allocationRemains(range, patch);
+        GuestAllocationsRequireUnpinned_nid_postfix(mutation, reinterpret_cast<const void*>(cursor), pieceEnd - cursor);
+        const auto refound = registry().ranges.upper_bound(cursor);
+        const Range* recontaining = nullptr;
+        if (refound != registry().ranges.begin()) {
+            const auto& candidate = *std::prev(refound)->second;
+            if (cursor < candidate.address + candidate.bytes) recontaining = &candidate;
+        }
+        if (recontaining == nullptr) {
+            if (refound == registry().ranges.end() || refound->first >= end) break;
+            cursor = refound->first;
+            continue;
+        }
+        const auto rerange = *recontaining;
+        const auto repieceEnd = std::min<std::uint64_t>(end, rerange.address + rerange.bytes);
+        if (!rerange.releasable || rerange.mappingSerial != mappingSerial) {
+            cursor = repieceEnd;
+            continue;
+        }
+        if (repieceEnd > pieceEnd) continue;
+        recordChange(mutation, reinterpret_cast<const void*>(cursor), repieceEnd - cursor);
+        const auto patch = replaceRange(reinterpret_cast<const void*>(cursor), repieceEnd - cursor, true, false, false, false, false);
+        const bool last = !allocationRemains(rerange, patch);
         for (const auto& [begin, finish] : patch.extents) recordReplaced(mutation, begin, finish);
         StagedPatch staged(patch);
-        apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
+        apply(reinterpret_cast<const void*>(cursor), repieceEnd - cursor, reinterpret_cast<const void*>(rerange.allocationAddress), last);
         staged.apply();
         noteMapChange(mutation);
-        if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(cursor, pieceEnd - cursor);
+        if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(cursor, repieceEnd - cursor);
         any = true;
-        cursor = pieceEnd;
+        cursor = repieceEnd;
     }
     return any;
 }

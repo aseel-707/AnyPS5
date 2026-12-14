@@ -547,6 +547,15 @@ void CheckMemoryExports() {
                     "Windows private-file mmap2 retry did not map file contents");
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(retryPriv), PageSize * 3) == 0,
                     "unmap after Windows private-file mmap2 test failed");
+            constexpr int GuestProtReadOnly = 0x1;
+            constexpr int GuestMapPrivate = 0x2;
+            void* roPriv = mmap2_nid_postfix(nullptr, PageSize * 2, GuestProtReadOnly, GuestMapPrivate, fd, 0);
+            Require(roPriv != reinterpret_cast<void*>(-1) && roPriv != nullptr,
+                    "Windows multi-page PROT_READ private-file mmap2 failed");
+            Require(static_cast<unsigned char*>(roPriv)[0] == 0x7c && static_cast<unsigned char*>(roPriv)[PageSize] == 0x7c,
+                    "Windows multi-page PROT_READ private-file mmap2 did not map file contents");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(roPriv), PageSize * 2) == 0,
+                    "unmap after Windows multi-page PROT_READ private-file mmap2 failed");
             Require(sceKernelClose(fd) == 0, "sceKernelClose for Windows private-file test failed");
         }
 #endif
