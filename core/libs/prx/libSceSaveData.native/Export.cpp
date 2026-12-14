@@ -258,6 +258,26 @@ static void rename_path(const std::filesystem::path& from, const std::filesystem
     require_no_error(error, "SaveData: cannot rename", from, to);
 }
 
+static void rename_path_durable(const std::filesystem::path& from, const std::filesystem::path& to) {
+#ifdef _WIN32
+    if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        throw std::filesystem::filesystem_error("SaveData: cannot rename", from, to, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+    }
+#else
+    rename_path(from, to);
+#endif
+}
+
+static void flush_commit_marker(const std::string& oldEntry, const std::string& committedPath) {
+#ifdef _WIN32
+    (void)oldEntry;
+    flush_path(committedPath, false);
+#else
+    (void)committedPath;
+    flush_path(oldEntry, true);
+#endif
+}
+
 static bool path_is_directory(const std::filesystem::path& path) {
     std::error_code error;
     const auto status = std::filesystem::status(path, error);
@@ -1025,14 +1045,15 @@ static void cleanup_committed_restore_workspace(const std::string& oldEntry, con
         }
     }
     ignored.clear();
-    if (std::filesystem::symlink_status(stagedEntry, ignored).type() != std::filesystem::file_type::not_found) {
-        try {
+    try {
+        if (plain_type(RESTORE_STAGING_DIR) == std::filesystem::file_type::directory &&
+            std::filesystem::symlink_status(stagedEntry, ignored).type() != std::filesystem::file_type::not_found) {
             require_inside(RESTORE_STAGING_DIR, stagedEntry);
             require_plain_tree(stagedEntry);
             ignored.clear();
             RemoveTree(stagedEntry, ignored);
-        } catch (const std::filesystem::filesystem_error&) {
         }
+    } catch (const std::filesystem::filesystem_error&) {
     }
 }
 
@@ -1056,7 +1077,7 @@ static void recover_restore_entry(const std::string& dirName) {
         }
         if (committedType == std::filesystem::file_type::regular) {
             file_step("restore.recover.commit.flush", oldEntry);
-            flush_path(oldEntry, true);
+            flush_commit_marker(oldEntry, committedPath);
             cleanup_committed_restore_workspace(oldEntry, stagedEntry);
             return;
         }
@@ -1172,8 +1193,10 @@ static int recover_publication_if_needed(bool acquireRestoreLock = true) {
 static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
     if (mounts.empty()) return recover_publication_if_needed();
     try {
+        const RestoreLock restoreLock;
         const PublicationLock lock;
         recover_publication();
+        recover_restore();
         TransactionDirectory publication;
         const std::string prepared = publication.path + "/prepared";
         make_directories(prepared);
@@ -1410,9 +1433,9 @@ static void restoreSave(const std::string& dirName) {
     const std::string statePath = oldEntry + "/state";
     const std::string committedPath = oldEntry + "/committed";
     file_step("restore.commit", statePath);
-    rename_path(statePath, committedPath);
+    rename_path_durable(statePath, committedPath);
     file_step("restore.commit.flush", oldEntry);
-    flush_path(oldEntry, true);
+    flush_commit_marker(oldEntry, committedPath);
     cleanup_committed_restore_workspace(oldEntry, stagedEntry);
 }
 
@@ -2751,7 +2774,6 @@ int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
     event.type = SAVE_DATA_EVENT_TYPE_BACKUP;
     event.user_id = request.user_id;
     event.error_code = SAVE_DATA_ERROR_INTERNAL;
-    g_backupProgress = 0.0f;
     try {
         const RestoreLock restoreLock;
         const int recovery = recover_publication_if_needed(false);
@@ -2763,6 +2785,7 @@ int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
             return SAVE_DATA_ERROR_BUSY;
         }
         if (error) return SAVE_DATA_ERROR_INTERNAL;
+        g_backupProgress = 0.0f;
         if (std::filesystem::is_directory(path, error)) {
             try {
                 backupSave(dirName);

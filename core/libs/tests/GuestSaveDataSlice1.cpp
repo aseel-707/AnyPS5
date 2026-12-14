@@ -563,7 +563,7 @@ void TestBackupVariantsAndRestoreRecovery() {
     }
 
 #ifndef _WIN32
-    {
+    if (::geteuid() != 0) {
         WriteText(oldEntry / "save" / "payload.bin", "committed-unreadable");
         WriteStateByte(oldEntry / "committed", stateMask);
         std::filesystem::permissions(oldEntry / "save", std::filesystem::perms::none);
@@ -586,6 +586,21 @@ void TestBackupVariantsAndRestoreRecovery() {
         Check(sceSaveDataTerminate() == SaveDataOk, "terminate after restoring unreadable committed workspace permissions");
         Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg cleans committed workspace after permissions restored");
         Check(!std::filesystem::exists(oldEntry), "committed workspace removed once readable");
+    }
+
+    {
+        const std::filesystem::path externalTarget = std::filesystem::path("external-staging-target");
+        WriteText(externalTarget / "backup-slice1" / "keep.bin", "do-not-delete");
+        std::error_code linkErr;
+        std::filesystem::remove_all("_sd_restore_tmp", linkErr);
+        std::filesystem::create_directory_symlink(externalTarget, "_sd_restore_tmp");
+        WriteText(oldEntry / "save" / "payload.bin", "committed-symlink-staging");
+        WriteStateByte(oldEntry / "committed", stateMask);
+        Check(sceSaveDataTerminate() == SaveDataOk, "terminate before symlinked staging root cleanup test");
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg succeeds with symlinked staging root");
+        Check(ReadText(externalTarget / "backup-slice1" / "keep.bin") == "do-not-delete", "committed cleanup does not delete through symlinked _sd_restore_tmp");
+        std::filesystem::remove("_sd_restore_tmp", linkErr);
+        std::filesystem::remove_all(externalTarget, linkErr);
     }
 #endif
 
@@ -611,6 +626,75 @@ void TestBackupVariantsAndRestoreRecovery() {
         Check(sceSaveDataGetEventResult(nullptr, &okEv) == SaveDataOk && okEv.error_code == SaveDataOk, "sceSaveDataBackup event succeeds after lock release");
         TestFileLock afterHolder;
         Check(afterHolder.tryLock("_sd_transaction/restore.lock"), "restore.lock is released after sceSaveDataBackup returns");
+        afterHolder.release();
+
+        float progressBeforeBusy = -1.0f;
+        Check(sceSaveDataGetProgress(&progressBeforeBusy) == SaveDataOk && progressBeforeBusy == 1.0f, "backup progress is 1.0 before BUSY backup");
+        SaveDataMountPs4 busyMount{};
+        busyMount.user_id = 7;
+        busyMount.dir_name = &dir;
+        busyMount.mount_mode = MountReadWrite;
+        SaveDataMountResult busyMounted{};
+        Check(sceSaveDataMountInternal(&busyMount, &busyMounted) == SaveDataOk, "mount save before BUSY backup");
+        Check(sceSaveDataBackup(&lockedBackup) == SaveDataErrorBusy, "sceSaveDataBackup returns BUSY for mounted save");
+        float progressAfterBusy = -1.0f;
+        Check(sceSaveDataGetProgress(&progressAfterBusy) == SaveDataOk && progressAfterBusy == 1.0f, "BUSY sceSaveDataBackup preserves previous backup progress");
+        Check(sceSaveDataUmountSys(&busyMounted.mount_point) == SaveDataOk, "unmount save after BUSY backup");
+    }
+
+    {
+        const int resource = sceSaveDataCreateTransactionResource(0);
+        Check(resource > 0, "create transaction resource for commit vs pending restore test");
+        SceSaveDataDirName txDir{};
+        std::strcpy(txDir.data, "tx-commit-slot");
+        SaveDataMount3 txMount{};
+        txMount.user_id = 7;
+        txMount.dir_name = &txDir;
+        txMount.blocks = 48;
+        txMount.mount_mode = MountReadWrite | 0x10u | MountCreate2;
+        txMount.resource = resource;
+        SaveDataMountResult txMounted{};
+        Check(sceSaveDataMount3(&txMount, &txMounted) == SaveDataOk, "mount transactional save");
+        SaveDataPrepareParam prepare{};
+        prepare.resource = resource;
+        Check(sceSaveDataPrepare(&txMounted.mount_point, &prepare) == SaveDataOk, "prepare transactional save");
+        SaveDataParam txParam{};
+        std::strcpy(txParam.title, "v3-committed");
+        Check(sceSaveDataSetParam(&txMounted.mount_point, 0, &txParam, sizeof(txParam)) == SaveDataOk, "set transactional save param");
+
+        const std::filesystem::path txOld = std::filesystem::path("_sd_restore_old") / "tx-commit-slot";
+        const std::filesystem::path txStaged = std::filesystem::path("_sd_restore_tmp") / "tx-commit-slot";
+        WriteText(txOld / "save" / "payload.bin", "v2-old");
+        WriteText(txOld / "save.param", "v2-param");
+        WriteText(txOld / "save.blocks", "48");
+        WriteStateByte(txOld / "state", 0x3f);
+        std::filesystem::create_directories(txStaged);
+
+        TestFileLock commitBlocker;
+        Check(commitBlocker.tryLock("_sd_transaction/restore.lock"), "acquire restore.lock before nonempty commit");
+        SaveDataCommitParam commit{};
+        commit.resource = resource;
+        Check(sceSaveDataCommit(&commit) == SaveDataErrorInternal, "nonempty sceSaveDataCommit fails while restore.lock is held");
+        commitBlocker.release();
+
+        Check(sceSaveDataCommit(&commit) == SaveDataOk, "nonempty sceSaveDataCommit settles pending restore and publishes");
+        Check(!std::filesystem::exists(txOld), "nonempty sceSaveDataCommit clears pending restore workspace");
+        Check(sceSaveDataUmount2(0x10001, &txMounted.mount_point) == SaveDataOk, "unmount transactional save after commit");
+        Check(sceSaveDataDeleteTransactionResource(resource) == SaveDataOk, "delete transaction resource");
+
+        Check(sceSaveDataTerminate() == SaveDataOk, "terminate after nonempty commit");
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "re-initialize after nonempty commit");
+        SaveDataMountPs4 verifyMount{};
+        verifyMount.user_id = 7;
+        verifyMount.dir_name = &txDir;
+        verifyMount.mount_mode = MountReadWrite;
+        SaveDataMountResult verifyMounted{};
+        Check(sceSaveDataMountInternal(&verifyMount, &verifyMounted) == SaveDataOk, "remount committed save after restart");
+        SaveDataParam readParam{};
+        std::size_t gotSize = 0;
+        Check(sceSaveDataGetParam(&verifyMounted.mount_point, 0, &readParam, sizeof(readParam), &gotSize) == SaveDataOk, "read param of committed save after restart");
+        Check(std::strcmp(readParam.title, "v3-committed") == 0, "committed save survives restart without rollback to v2");
+        Check(sceSaveDataUmountSys(&verifyMounted.mount_point) == SaveDataOk, "unmount verified committed save");
     }
 }
 
