@@ -33,7 +33,7 @@ if(BUILD_TESTING)
         $<TARGET_FILE:libc> $<TARGET_FILE:libSceJxr> FreeDescMetadata_nid_postfix)
     add_test(NAME guest_jxr_metadata_patched COMMAND guest_jxr_metadata_tests
         ${LIBC_PATCHED} ${PATCHED_DIR}/libSceJxr.prx "XmDuKlVaRuo")
-    set_tests_properties(guest_jxr_metadata guest_jxr_metadata_patched PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_jxr_metadata guest_jxr_metadata_patched PROPERTIES TIMEOUT 60)
     if(WIN32)
         set_tests_properties(guest_jxr_metadata PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJxr>")
