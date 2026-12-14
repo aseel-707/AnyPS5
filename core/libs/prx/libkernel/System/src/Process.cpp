@@ -34,6 +34,7 @@
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
+#include "prx/libc/include/HostEnvironment.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
@@ -453,48 +454,13 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
                                      char* const* environment) {
     constexpr wchar_t ParentVariable[] = L"ANYPS5_LOADEXEC_PARENT=";
     constexpr wchar_t SkipVariable[] = L"ANYPS5_LOADEXEC_ARGV_SKIP=";
-    const wchar_t* parentPrefix = ParentVariable;
-    const wchar_t* skipPrefix = SkipVariable;
-    const std::size_t parentPrefixLength = std::size(ParentVariable) - 1;
-    const std::size_t skipPrefixLength = std::size(SkipVariable) - 1;
     std::wstring command = HostExecutable::QuotedArgument(target.wstring());
     for (const auto& argument : arguments) {
         if (!command.empty()) command += L' ';
         command += HostExecutable::QuotedArgument(HostExecutable::Wide(argument, "exec"));
     }
     if (command.size() >= 32767) throw std::runtime_error("exec: command line is too long");
-    std::vector<std::wstring> entries;
-    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> inherited(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
-    if (!inherited) throw std::runtime_error("exec: cannot read the process environment");
-    for (const wchar_t* at = inherited.get(); *at;) {
-        const std::wstring entry(at);
-        at += entry.size() + 1;
-        entries.push_back(std::move(entry));
-    }
-    if (!implicitEnvironment) {
-        const auto name = [](const std::wstring& entry) {
-            const std::size_t separator = entry.find(L'=');
-            return separator == std::wstring::npos ? entry : entry.substr(0, separator);
-        };
-        for (std::size_t index = 0; environment[index] != nullptr; ++index) {
-            std::wstring replaced = HostExecutable::Wide(environment[index], "exec");
-            const std::wstring replacedName = name(replaced);
-            for (std::size_t existing = 0; existing < entries.size();) {
-                if (name(entries[existing]) == replacedName) {
-                    entries.erase(entries.begin() + existing);
-                    continue;
-                }
-                ++existing;
-            }
-            entries.push_back(std::move(replaced));
-        }
-    }
-    entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                 [parentPrefix, parentPrefixLength, skipPrefix, skipPrefixLength](const std::wstring& entry) {
-                                     return _wcsnicmp(entry.c_str(), parentPrefix, parentPrefixLength) == 0 ||
-                                            _wcsnicmp(entry.c_str(), skipPrefix, skipPrefixLength) == 0;
-                                 }),
-                  entries.end());
+    auto entries = HostEnvironment::BuildWindowsEnvironmentEntries(environment, !implicitEnvironment, "exec", HostEnvironment::LaunchKind::Replace);
     std::unique_ptr<void, void (*)(HANDLE)> parent(nullptr, ExecCloseHandle);
     {
         HANDLE shared = nullptr;
@@ -533,14 +499,9 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
     value << ParentVariable << std::hex << reinterpret_cast<std::uintptr_t>(parent.get());
     entries.push_back(value.str());
     entries.push_back(std::wstring(SkipVariable) + L"1");
-    std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) { return _wcsicmp(left.c_str(), right.c_str()) < 0; });
-    std::vector<wchar_t> block;
-    for (const auto& entry : entries) {
-        block.insert(block.end(), entry.begin(), entry.end());
-        block.push_back(0);
-    }
-    block.push_back(0);
+    auto block = HostEnvironment::EncodeWindowsEnvironmentBlock(std::move(entries));
     const auto directory = HostExecutable::LaunchDirectory("exec");
+    LogFileRelease_nid_no_patch();
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, TRUE,
                         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), directory.c_str(),
@@ -930,26 +891,12 @@ int ExecProgram(const char* file, char* const* arguments, char* const* environme
         ::close(descriptor);
         return fail(errnoAccess);
     }
-    std::vector<std::string> merged;
-    if (!implicitEnvironment)
-        for (std::size_t index = 0; entries[index] != nullptr; ++index) merged.emplace_back(entries[index]);
-    for (std::size_t index = 0; environ[index] != nullptr; ++index) {
-        const std::string_view entry = environ[index];
-        const std::size_t separator = entry.find('=');
-        const std::string_view name = separator == std::string_view::npos ? entry : entry.substr(0, separator);
-        bool overridden = false;
-        for (const auto& guest : merged) {
-            const std::size_t guestSeparator = guest.find('=');
-            if ((guestSeparator == std::string::npos ? std::string_view(guest) : std::string_view(guest).substr(0, guestSeparator)) == name) {
-                overridden = true;
-                break;
-            }
-        }
-        if (!overridden) merged.emplace_back(environ[index]);
-    }
+    auto merged = HostEnvironment::BuildPosixEnvironment(entries, !implicitEnvironment, HostEnvironment::LaunchKind::Replace);
     std::vector<char*> replacement;
+    replacement.reserve(merged.size() + 1);
     for (auto& entry : merged) replacement.push_back(entry.data());
     replacement.push_back(nullptr);
+    LogFileRelease_nid_no_patch();
     fexecve(descriptor, arguments, replacement.data());
     const int replaced = errno;
     ::close(descriptor);

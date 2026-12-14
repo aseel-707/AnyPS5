@@ -44,4 +44,17 @@ void APS5_VABI cairo_path_extents(CairoContext* context, double* x1, double* y1,
                                  double* x2, double* y2);
 void APS5_VABI cairo_append_path(CairoContext* context, const CairoPath* path);
 void APS5_VABI cairo_path_destroy(CairoPath* path);
+
+void CairoNewPath_nid_no_patch(CairoContext* context);
+void CairoMoveTo_nid_no_patch(CairoContext* context, double x, double y);
+void CairoLineTo_nid_no_patch(CairoContext* context, double x, double y);
+void CairoCurveTo_nid_no_patch(CairoContext* context, double x1, double y1,
+                               double x2, double y2, double x3, double y3);
+void CairoClosePath_nid_no_patch(CairoContext* context);
+void CairoGetCurrentPoint_nid_no_patch(CairoContext* context, double* x, double* y);
+CairoPath* CairoCopyPath_nid_no_patch(CairoContext* context);
+void CairoPathExtents_nid_no_patch(CairoContext* context, double* x1, double* y1,
+                                   double* x2, double* y2);
+void CairoAppendPath_nid_no_patch(CairoContext* context, const CairoPath* path);
+void CairoPathDestroy_nid_no_patch(CairoPath* path);
 }

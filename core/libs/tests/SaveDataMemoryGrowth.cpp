@@ -7,10 +7,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
+#include <system_error>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 static void Check(bool value, int line) {
@@ -27,11 +31,40 @@ static std::vector<char> Read(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
+static unsigned long long CurrentProcessId() {
+#ifdef _WIN32
+    return static_cast<unsigned long long>(GetCurrentProcessId());
+#else
+    return static_cast<unsigned long long>(getpid());
+#endif
+}
+
+static std::filesystem::path CreateUniqueTempDirectory() {
+    const auto base = std::filesystem::temp_directory_path();
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto pid = CurrentProcessId();
+    std::random_device entropy;
+    std::mt19937_64 rng((static_cast<unsigned long long>(stamp) ^ (pid << 32)) ^
+        ((static_cast<unsigned long long>(entropy()) << 32) | entropy()));
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const auto candidate = base /
+            ("anyps5-save-growth-" + std::to_string(stamp) + "-" + std::to_string(pid) + "-" +
+             std::to_string(attempt) + "-" + std::to_string(rng()));
+        std::error_code error;
+        if (std::filesystem::create_directory(candidate, error)) {
+            return candidate;
+        }
+        if (error && error != std::errc::file_exists) {
+            break;
+        }
+    }
+    Require(false);
+    return {};
+}
+
 int main(int argc, char**) {
     const auto previousDirectory = std::filesystem::current_path();
-    const auto root = std::filesystem::temp_directory_path() /
-        ("anyps5-save-growth-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Require(std::filesystem::create_directory(root));
+    const auto root = CreateUniqueTempDirectory();
     std::filesystem::current_path(root);
     const auto path = std::filesystem::path("_sd_mem/u7531/slot0.bin");
     std::filesystem::create_directories(path.parent_path());

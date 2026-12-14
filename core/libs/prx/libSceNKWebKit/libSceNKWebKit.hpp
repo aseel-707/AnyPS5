@@ -160,4 +160,5 @@
 #include "prx/libSceNKWebKit/include/SQLiteFileSystemDatabaseExports.hpp"
 #include "prx/libSceNKWebKit/include/DisplayListDrawGlyphsExports.hpp"
 #include "prx/libSceNKWebKit/include/SharedBufferExports.hpp"
+#include "prx/libSceNKWebKit/include/PathExports.hpp"
 #include "prx/libSceNKWebKit/include/RangeExports.hpp"
