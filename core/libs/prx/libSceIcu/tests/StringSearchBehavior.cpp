@@ -38,6 +38,8 @@ constexpr std::int32_t ElementComparisonAttr = 2;
 constexpr std::int32_t OffVal = 0;
 constexpr std::int32_t OnVal = 1;
 constexpr std::int32_t AttributeValueCount = 5;
+constexpr std::int32_t BufferOverflow = 15;
+constexpr std::uint32_t GuestUTextMagic = 0x345ad82cu;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -104,6 +106,147 @@ private:
     void* data = nullptr;
     std::size_t bytes = 0;
 };
+
+struct GuestUTextFuncs {
+    std::int32_t tableSize;
+    std::int32_t reserved1;
+    std::int32_t reserved2;
+    std::int32_t reserved3;
+    void* (APS5_VABI* clone)(void*, const void*, std::int8_t, std::int32_t*);
+    std::int64_t (APS5_VABI* nativeLength)(void*);
+    std::int8_t (APS5_VABI* access)(void*, std::int64_t, std::int8_t);
+    std::int32_t (APS5_VABI* extract)(void*, std::int64_t, std::int64_t, char16_t*, std::int32_t, std::int32_t*);
+    std::int32_t (APS5_VABI* replace)(void*, std::int64_t, std::int64_t, const char16_t*, std::int32_t, std::int32_t*);
+    void (APS5_VABI* copy)(void*, std::int64_t, std::int64_t, std::int64_t, std::int8_t, std::int32_t*);
+    std::int64_t (APS5_VABI* mapOffsetToNative)(const void*);
+    std::int32_t (APS5_VABI* mapNativeIndexToUTF16)(const void*, std::int64_t);
+    void (APS5_VABI* close)(void*);
+    void (APS5_VABI* spare1)(void*);
+    void (APS5_VABI* spare2)(void*);
+    void (APS5_VABI* spare3)(void*);
+};
+
+struct GuestUTextLayout {
+    std::uint32_t magic;
+    std::int32_t flags;
+    std::int32_t providerProperties;
+    std::int32_t sizeOfStruct;
+    std::int64_t chunkNativeLimit;
+    std::int32_t extraSize;
+    std::int32_t nativeIndexingLimit;
+    std::int64_t chunkNativeStart;
+    std::int32_t chunkOffset;
+    std::int32_t chunkLength;
+    const char16_t* chunkContents;
+    const GuestUTextFuncs* pFuncs;
+    void* pExtra;
+    const void* context;
+    const void* p;
+    const void* q;
+    const void* r;
+    void* privP;
+    std::int64_t a;
+    std::int32_t b;
+    std::int32_t c;
+    std::int64_t privA;
+    std::int32_t privB;
+    std::int32_t privC;
+};
+
+std::int64_t APS5_VABI GuestNativeLength(void* utPtr) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    return ut->a;
+}
+
+std::int8_t APS5_VABI GuestAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
+    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+    const std::int64_t length = ut->a;
+    ut->chunkContents = static_cast<const char16_t*>(ut->context);
+    ut->chunkNativeStart = 0;
+    ut->chunkNativeLimit = length;
+    ut->chunkLength = static_cast<std::int32_t>(length);
+    ut->nativeIndexingLimit = static_cast<std::int32_t>(length);
+    if (forward) {
+        if (index < 0) index = 0;
+        if (index >= length) {
+            ut->chunkOffset = static_cast<std::int32_t>(length);
+            return 0;
+        }
+        ut->chunkOffset = static_cast<std::int32_t>(index);
+        return 1;
+    }
+    if (index <= 0) {
+        ut->chunkOffset = 0;
+        return 0;
+    }
+    if (index > length) index = length;
+    ut->chunkOffset = static_cast<std::int32_t>(index);
+    return 1;
+}
+
+std::int32_t APS5_VABI GuestExtract(void* utPtr, std::int64_t start, std::int64_t limit, char16_t* dest,
+                                    std::int32_t destCapacity, std::int32_t* status) {
+    if (*status > 0) return 0;
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    const std::int64_t length = ut->a;
+    if (start < 0) start = 0;
+    if (limit > length) limit = length;
+    if (limit < start) limit = start;
+    const auto count = static_cast<std::int32_t>(limit - start);
+    if (dest && destCapacity > 0 && count > 0) {
+        const auto toCopy = count < destCapacity ? count : destCapacity;
+        std::memcpy(dest, static_cast<const char16_t*>(ut->context) + start,
+                    static_cast<std::size_t>(toCopy) * sizeof(char16_t));
+    }
+    if (count > destCapacity) *status = BufferOverflow;
+    return count;
+}
+
+std::int64_t APS5_VABI GuestMapOffsetToNative(const void* utPtr) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    return ut->chunkNativeStart + ut->chunkOffset;
+}
+
+std::int32_t APS5_VABI GuestMapNativeIndexToUTF16(const void* utPtr, std::int64_t nativeIndex) {
+    const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    return static_cast<std::int32_t>(nativeIndex - ut->chunkNativeStart);
+}
+
+const GuestUTextFuncs g_guestUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+GuestUTextLayout MakeGuestUText(std::u16string_view text) {
+    GuestUTextLayout ut{};
+    ut.magic = GuestUTextMagic;
+    ut.flags = 4;
+    ut.sizeOfStruct = static_cast<std::int32_t>(sizeof(GuestUTextLayout));
+    ut.context = text.data();
+    ut.a = static_cast<std::int64_t>(text.size());
+    ut.chunkContents = text.data();
+    ut.chunkNativeStart = 0;
+    ut.chunkNativeLimit = static_cast<std::int64_t>(text.size());
+    ut.chunkLength = static_cast<std::int32_t>(text.size());
+    ut.nativeIndexingLimit = static_cast<std::int32_t>(text.size());
+    ut.chunkOffset = 0;
+    ut.pFuncs = &g_guestUTextFuncs;
+    return ut;
+}
 
 std::vector<std::uint8_t> ReadFileBytes(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
@@ -357,6 +500,51 @@ void TestWithBreakIterator() {
     Require(ubrk_last(standaloneBi) == 10,
             "standalone break iterator text restored after post-bind failed usearch_open");
     ubrk_close(standaloneBi);
+
+    status = 0;
+    UBreakIterator* utextBi = ubrk_openRules_nid_postfix(u"[A-Za-z]+ {200};\n", -1, nullptr, 0, nullptr, &status);
+    Require(status == 0 && utextBi != nullptr, "open break iterator for guest UText test");
+    const std::u16string guestText = u"alpha beta";
+    GuestUTextLayout guestUt = MakeGuestUText(guestText);
+    status = 0;
+    ubrk_setUText(utextBi, reinterpret_cast<UText*>(&guestUt), &status);
+    Require(status == 0, "setUText on break iterator");
+    Require(ubrk_first(utextBi) == 0 && ubrk_next(utextBi) == 5, "advance guest UText break iterator to 5");
+    {
+        ReadOnlyPage roPage;
+        auto* roStatus = roPage.Set<std::int32_t>(0);
+        roPage.Protect();
+        RequireFault(
+            [&] {
+                usearch_open_nid_postfix(u"diff", -1, u"something different", -1, "en_US_NONEXISTENT", utextBi,
+                                         roStatus);
+            },
+            "status write failure with guest UText break iterator faults cleanly");
+    }
+    Require(ubrk_current(utextBi) == 5, "guest UText break iterator cursor preserved after failed usearch_open");
+    Require(ubrk_last(utextBi) == 10, "guest UText break iterator length preserved after failed usearch_open");
+    Require(ubrk_first(utextBi) == 0 && ubrk_next(utextBi) == 5 && ubrk_next(utextBi) == 6 && ubrk_next(utextBi) == 10,
+            "guest UText break iterator boundaries preserved after failed usearch_open");
+    ubrk_close(utextBi);
+
+    status = 0;
+    UBreakIterator* emptyBi = ubrk_openRules_nid_postfix(u"[A-Za-z]+ {200};\n", -1, nullptr, 0, nullptr, &status);
+    Require(status == 0 && emptyBi != nullptr, "open empty break iterator");
+    Require(ubrk_last(emptyBi) == 0 && ubrk_current(emptyBi) == 0, "empty break iterator initially empty");
+    {
+        ReadOnlyPage roPage;
+        auto* roStatus = roPage.Set<std::int32_t>(0);
+        roPage.Protect();
+        RequireFault(
+            [&] {
+                usearch_open_nid_postfix(u"diff", -1, u"something different", -1, "en_US_NONEXISTENT", emptyBi,
+                                         roStatus);
+            },
+            "status write failure with empty break iterator faults cleanly");
+    }
+    Require(ubrk_last(emptyBi) == 0 && ubrk_current(emptyBi) == 0 && ubrk_next(emptyBi) == Done,
+            "empty break iterator state preserved after failed usearch_open");
+    ubrk_close(emptyBi);
 }
 
 void TestInvalidGuestPointers() {

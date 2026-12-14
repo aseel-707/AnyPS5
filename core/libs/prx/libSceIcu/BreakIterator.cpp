@@ -366,12 +366,6 @@ std::shared_ptr<BreakIteratorSlot> RequireSlot(const void* bi, const char* calle
 
 namespace Icu::BreakIteratorInternal {
 
-std::shared_ptr<std::u16string> ResolvedBreakIterator::GetTextStorage() const {
-    auto* slot = static_cast<BreakIteratorSlot*>(keepAlive.get());
-    if (!slot) return nullptr;
-    return slot->textStorage;
-}
-
 void ResolvedBreakIterator::SetTextStorage(std::shared_ptr<std::u16string> textStorage) const {
     auto* slot = static_cast<BreakIteratorSlot*>(keepAlive.get());
     if (!slot) return;

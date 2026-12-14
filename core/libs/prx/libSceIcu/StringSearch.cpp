@@ -195,51 +195,36 @@ UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t* pattern, std::
         }
     }
     auto local = incoming;
-    OwnedSearch owned;
-    bool statusWriteFailed = false;
-    {
-        std::unique_lock<std::mutex> biLock;
-        if (resolvedBi.mutex) biLock = std::unique_lock<std::mutex>(*resolvedBi.mutex);
-        std::shared_ptr<std::u16string> previousText = resolvedBi.GetTextStorage();
-        const std::int32_t previousPos =
-            resolvedBi.nativeHandle ? Icu::BreakIteratorBackend::Current(resolvedBi.nativeHandle) : 0;
-        owned.reset(Icu::StringSearchBackend::Open(patternPtr, hostPatternLength, textPtr, hostTextLength,
-                                                   hostLocale.c_str(), resolvedBi.nativeHandle, &local));
-        const bool boundBreakIterator =
-            resolvedBi.nativeHandle && slot->textStorage
-            && Icu::BreakIteratorBackend::UsesTextBuffer(resolvedBi.nativeHandle, textPtr);
-        if (local != incoming && !CopyOut(status, &local, sizeof(local))) {
-            statusWriteFailed = true;
-            owned.reset();
-        }
-        if (statusWriteFailed || local > 0 || !owned) {
-            owned.reset();
-            if (boundBreakIterator) {
-                if (previousText) {
-                    std::int32_t restoreStatus = 0;
-                    Icu::BreakIteratorBackend::SetText(resolvedBi.nativeHandle, previousText->c_str(),
-                                                       static_cast<std::int32_t>(previousText->size()),
-                                                       &restoreStatus);
-                    if (restoreStatus <= 0) {
-                        if (previousPos > 0) {
-                            Icu::BreakIteratorBackend::IsBoundary(resolvedBi.nativeHandle, previousPos);
-                        }
-                    } else {
-                        resolvedBi.RetainTextStorage(slot->textStorage);
-                    }
-                } else {
+    OwnedSearch owned(Icu::StringSearchBackend::Open(patternPtr, hostPatternLength, textPtr, hostTextLength,
+                                                     hostLocale.c_str(), nullptr, &local));
+    if (local != incoming && !CopyOut(status, &local, sizeof(local))) {
+        owned.reset();
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (local > 0 || !owned) return nullptr;
+    if (resolvedBi.nativeHandle) {
+        auto attachStatus = local;
+        bool attachStatusWriteFailed = false;
+        {
+            std::lock_guard biLock(*resolvedBi.mutex);
+            Icu::StringSearchBackend::SetBreakIterator(owned.get(), resolvedBi.nativeHandle, &attachStatus);
+            if (attachStatus != local && !CopyOut(status, &attachStatus, sizeof(attachStatus))) {
+                attachStatusWriteFailed = true;
+            }
+            if (attachStatusWriteFailed || attachStatus > 0) {
+                owned.reset();
+                if (slot->textStorage
+                    && Icu::BreakIteratorBackend::UsesTextBuffer(resolvedBi.nativeHandle, textPtr)) {
                     resolvedBi.RetainTextStorage(slot->textStorage);
                 }
-            }
-        } else {
-            if (boundBreakIterator) {
+            } else {
                 resolvedBi.SetTextStorage(slot->textStorage);
             }
-            slot->handle = owned.release();
         }
+        if (attachStatusWriteFailed) GuestFault_nid_no_patch(__func__);
+        if (attachStatus > 0) return nullptr;
     }
-    if (statusWriteFailed) GuestFault_nid_no_patch(__func__);
-    if (!slot->handle) return nullptr;
+    slot->handle = owned.release();
     void* handle = slot->handle;
     RegisterSlot(handle, std::move(slot));
     return static_cast<UStringSearch*>(handle);

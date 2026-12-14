@@ -44,6 +44,13 @@ void SetAttribute(void* search, std::int32_t attribute, std::int32_t value, std:
     *status = static_cast<std::int32_t>(local);
 }
 
+void SetBreakIterator(void* search, void* breakIterator, std::int32_t* status) {
+    auto local = static_cast<UErrorCode>(*status);
+    usearch_setBreakIterator(static_cast<UStringSearch*>(search), static_cast<UBreakIterator*>(breakIterator),
+                             &local);
+    *status = static_cast<std::int32_t>(local);
+}
+
 void SetOffset(void* search, std::int32_t position, std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
     usearch_setOffset(static_cast<UStringSearch*>(search), position, &local);
