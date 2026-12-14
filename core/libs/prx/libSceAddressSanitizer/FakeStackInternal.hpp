@@ -16,6 +16,8 @@
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
+extern "C" bool GuestThreadStackContains_nid_no_patch(const void* pointer, std::size_t bytes);
+
 namespace AsanFakeStack {
 
 constexpr std::size_t NumSizeClasses = 11;
@@ -87,6 +89,15 @@ inline bool IsGuestOwned(const void* pointer, std::size_t bytes) noexcept {
 #else
     return !GuestArena::GuestArenaOverlapsHostRegion_nid_no_patch(address, bytes);
 #endif
+}
+
+inline bool IsGuestOutputSlot(const void* pointer, std::size_t bytes) noexcept {
+    if (IsGuestOwned(pointer, bytes)) return true;
+    try {
+        return GuestThreadStackContains_nid_no_patch(pointer, bytes);
+    } catch (...) {
+        return false;
+    }
 }
 
 inline void* SafeAllocateGuest(std::size_t bytes) noexcept {
@@ -331,14 +342,20 @@ inline void* AddrIsInFakeStack(void* fakeStack, void* addr, void** beg, void** e
     void* endValue = reinterpret_cast<void*>(frameEnd);
 
     if (beg != nullptr) {
+        if (!IsGuestOutputSlot(beg, sizeof(begValue))) {
+            GuestFault_nid_no_patch(funcName);
+        }
         const GuestArena::HostWrite guard(beg, sizeof(begValue));
-        if (!IsGuestOwned(beg, sizeof(begValue)) || !guard.Open() || !GuestWritable_nid_no_patch(beg, sizeof(begValue))) {
+        if (!guard.Open() || !GuestWritable_nid_no_patch(beg, sizeof(begValue))) {
             GuestFault_nid_no_patch(funcName);
         }
     }
     if (end != nullptr) {
+        if (!IsGuestOutputSlot(end, sizeof(endValue))) {
+            GuestFault_nid_no_patch(funcName);
+        }
         const GuestArena::HostWrite guard(end, sizeof(endValue));
-        if (!IsGuestOwned(end, sizeof(endValue)) || !guard.Open() || !GuestWritable_nid_no_patch(end, sizeof(endValue))) {
+        if (!guard.Open() || !GuestWritable_nid_no_patch(end, sizeof(endValue))) {
             GuestFault_nid_no_patch(funcName);
         }
     }

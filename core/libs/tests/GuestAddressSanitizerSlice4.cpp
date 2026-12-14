@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -18,6 +19,8 @@
 #include <string_view>
 #include <thread>
 #include <unordered_set>
+
+extern "C" bool GuestThreadStackContains_nid_no_patch(const void* pointer, std::size_t bytes);
 
 namespace {
 
@@ -411,6 +414,75 @@ void TestMultiThreadedIsolation() {
     __asan_destroy_fake_stack();
 }
 
+struct GuestStackOutputResult {
+    std::atomic<bool> completed{false};
+    std::atomic<const void*> observedSlot{nullptr};
+};
+
+void* APS5_VABI GuestStackOutputWorker(void* arg) {
+    auto* result = static_cast<GuestStackOutputResult*>(arg);
+    const std::uintptr_t frame = __asan_stack_malloc_2(200);
+    Require(frame != 0);
+    void* const fakeStack = __asan_get_current_fake_stack();
+    Require(fakeStack != nullptr);
+    auto* const ptr = reinterpret_cast<void*>(frame + 16);
+
+    void* stackBeg = nullptr;
+    void* stackEnd = nullptr;
+    Require(GuestThreadStackContains_nid_no_patch(&stackBeg, sizeof(stackBeg)));
+    Require(GuestThreadStackContains_nid_no_patch(&stackEnd, sizeof(stackEnd)));
+    result->observedSlot.store(&stackBeg, std::memory_order_release);
+
+    errno = 86;
+    Require(__asan_addr_is_in_fake_stack(fakeStack, ptr, &stackBeg, &stackEnd) == reinterpret_cast<void*>(frame));
+    Require(errno == 86);
+    Require(stackBeg == reinterpret_cast<void*>(frame));
+    Require(stackEnd == reinterpret_cast<void*>(frame + 256));
+
+    stackBeg = nullptr;
+    Require(__asan_addr_is_in_fake_stack(fakeStack, ptr, &stackBeg, nullptr) == reinterpret_cast<void*>(frame));
+    Require(stackBeg == reinterpret_cast<void*>(frame));
+
+    stackEnd = nullptr;
+    Require(__asan_addr_is_in_fake_stack(fakeStack, ptr, nullptr, &stackEnd) == reinterpret_cast<void*>(frame));
+    Require(stackEnd == reinterpret_cast<void*>(frame + 256));
+
+    stackBeg = reinterpret_cast<void*>(0x4444);
+    auto* const invalidOut = reinterpret_cast<void**>(0x10);
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, &stackBeg, invalidOut);
+    }));
+    Require(stackBeg == reinterpret_cast<void*>(0x4444));
+
+    auto hostHeapOut = std::make_unique<void*>(reinterpret_cast<void*>(0x5555));
+    Require(!GuestThreadStackContains_nid_no_patch(hostHeapOut.get(), sizeof(*hostHeapOut)));
+    Require(ThrowsGuestFault([&] {
+        (void)__asan_addr_is_in_fake_stack(fakeStack, ptr, &stackBeg, hostHeapOut.get());
+    }));
+    Require(stackBeg == reinterpret_cast<void*>(0x4444));
+    Require(*hostHeapOut == reinterpret_cast<void*>(0x5555));
+
+    __asan_stack_free_2(frame, 200);
+    __asan_destroy_fake_stack();
+    result->completed.store(true, std::memory_order_release);
+    return nullptr;
+}
+
+void TestGuestThreadStackOutputSlots() {
+    void* hostLocal = nullptr;
+    Require(!GuestThreadStackContains_nid_no_patch(&hostLocal, sizeof(hostLocal)));
+
+    GuestStackOutputResult result;
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, GuestStackOutputWorker, &result, "asan-stack-out") == 0);
+    void* retval = nullptr;
+    Require(scePthreadJoin(thread, &retval) == 0);
+    Require(result.completed.load(std::memory_order_acquire));
+    const void* const exitedSlot = result.observedSlot.load(std::memory_order_acquire);
+    Require(exitedSlot != nullptr);
+    Require(!GuestThreadStackContains_nid_no_patch(exitedSlot, sizeof(void*)));
+}
+
 void TestReleaseFlagSlot(const std::array<StackMallocFn, 11>& allocators) {
     std::array<std::uintptr_t, 11> liveFrames{};
     std::array<std::uintptr_t, 11> liveFlags{};
@@ -691,6 +763,7 @@ int main(int argc, char** argv) {
     TestIntrospectionAndFaults();
     TestDestroyAndRecreate();
     TestMultiThreadedIsolation();
+    TestGuestThreadStackOutputSlots();
 
     Require(ThrowsNotImplemented([] { (void)__asan_handle_no_return(); }));
 

@@ -561,6 +561,18 @@ bool GuestThreadStack(std::uintptr_t address, std::uintptr_t* start, std::uintpt
     return false;
 }
 
+extern "C" bool GuestThreadStackContains_nid_no_patch(const void* pointer, std::size_t bytes) {
+    if (pointer == nullptr || bytes == 0) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const auto end = address + bytes;
+    std::lock_guard lock(stackLock);
+    for (const auto& [thread, range] : liveStacks) {
+        if (address >= range.first && end <= range.second) return true;
+    }
+    return false;
+}
+
 bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end) {
 #if defined(__linux__)
     std::lock_guard lock(guestStackMappingsLock);
