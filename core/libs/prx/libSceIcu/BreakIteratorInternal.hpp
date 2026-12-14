@@ -25,6 +25,7 @@ struct ResolvedBreakIterator {
     std::shared_ptr<void> keepAlive;
 
     ScopedLock Lock(const char* caller) const;
+    bool IsActive() const;
     void SetTextStorage(std::shared_ptr<std::u16string> textStorage) const;
     void RetainTextStorage(std::shared_ptr<std::u16string> textStorage) const;
 };

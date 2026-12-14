@@ -4,6 +4,7 @@
 #include "unicode/udata.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -581,6 +583,9 @@ std::int8_t APS5_VABI GuestSearchReentrantAccess(void* utPtr, std::int64_t index
         (void)ucol_getStrength_nid_postfix(g_reentrantCollator);
     } else if (g_reentryMode == 3 && g_reentrantSearchBi) {
         (void)ubrk_current(g_reentrantSearchBi);
+    } else if (g_reentryMode == 4 && g_reentrantSearchBi) {
+        std::int32_t nestedStatus = 0;
+        (void)usearch_open_nid_postfix(u"cat", -1, u"cat", -1, "en", g_reentrantSearchBi, &nestedStatus);
     }
     auto* ut = static_cast<GuestUTextLayout*>(utPtr);
     if (g_reentryMode == 0 && index >= 0 && index < 2) {
@@ -594,6 +599,59 @@ std::int8_t APS5_VABI GuestSearchReentrantAccess(void* utPtr, std::int64_t index
     }
     return GuestAccess(utPtr, index, forward);
 }
+
+std::atomic<bool> g_concurrentActive{false};
+std::atomic<int> g_concurrentCallbackCalls{0};
+std::thread::id g_concurrentBreakThreadId{};
+UCollator* g_concurrentCollator = nullptr;
+UStringSearch* g_concurrentSearch = nullptr;
+
+std::int8_t APS5_VABI GuestConcurrentAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
+    if (g_concurrentActive.load(std::memory_order_acquire)
+        && std::this_thread::get_id() == g_concurrentBreakThreadId) {
+        if (g_concurrentCollator) {
+            const auto strength = ucol_getStrength_nid_postfix(g_concurrentCollator);
+            ucol_setStrength_nid_postfix(g_concurrentCollator,
+                                         static_cast<UColAttributeValue>(strength == 0 ? 2 : 0));
+        }
+        if (g_concurrentSearch) {
+            (void)usearch_getMatchedLength_nid_postfix(g_concurrentSearch);
+        }
+        g_concurrentCallbackCalls.fetch_add(1, std::memory_order_relaxed);
+    }
+    auto* ut = static_cast<GuestUTextLayout*>(utPtr);
+    const auto* data = static_cast<const char16_t*>(ut->context);
+    const std::int64_t total = ut->a;
+    if (index < 0 || index >= total) return 0;
+    const std::int64_t start = index >= 2 ? 2 : 0;
+    const std::int64_t limit = start == 0 ? std::min<std::int64_t>(2, total) : total;
+    ut->chunkContents = data + start;
+    ut->chunkNativeStart = start;
+    ut->chunkNativeLimit = limit;
+    ut->chunkLength = static_cast<std::int32_t>(limit - start);
+    ut->nativeIndexingLimit = ut->chunkLength;
+    ut->chunkOffset = static_cast<std::int32_t>(index - start);
+    return 1;
+}
+
+const GuestUTextFuncs g_concurrentUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    nullptr,
+    GuestNativeLength,
+    GuestConcurrentAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
 
 const GuestUTextFuncs g_searchReentrantUTextFuncs = {
     static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
@@ -685,7 +743,7 @@ void TestCodeRabbitRegressions() {
     g_reentrantCollator = usearch_getCollator_nid_postfix(biSearch);
     g_reentrantSearchBi = bi;
 
-    for (int mode = 1; mode <= 3; ++mode) {
+    for (int mode = 1; mode <= 4; ++mode) {
         g_reentryMode = mode;
         usearch_reset_nid_postfix(biSearch);
         status = 0;
@@ -697,6 +755,88 @@ void TestCodeRabbitRegressions() {
     g_reentrantSearch = nullptr;
     g_reentrantCollator = nullptr;
     g_reentrantSearchBi = nullptr;
+
+    {
+        status = 0;
+        UBreakIterator* concBi = ubrk_openRules_nid_postfix(u"[A-Za-z]+ {200};\n", -1, nullptr, 0, nullptr, &status);
+        Require(status == 0 && concBi != nullptr, "open break iterator for concurrent lock-order test");
+        status = 0;
+        UStringSearch* concSearch = usearch_open_nid_postfix(u"cat", -1, u"ab cd cat", -1, "en", concBi, &status);
+        Require(status <= 0 && concSearch != nullptr, "open search for concurrent lock-order test");
+        UCollator* concColl = usearch_getCollator_nid_postfix(concSearch);
+        Require(concColl != nullptr, "borrowed collator for concurrent lock-order test");
+
+        const std::u16string concText = u"ab cd cat";
+        GuestUTextLayout concUt = MakeGuestUText(concText);
+        concUt.chunkNativeLimit = 2;
+        concUt.chunkLength = 2;
+        concUt.nativeIndexingLimit = 2;
+        concUt.pFuncs = &g_concurrentUTextFuncs;
+        status = 0;
+        ubrk_setUText(concBi, reinterpret_cast<UText*>(&concUt), &status);
+        Require(status == 0, "attach concurrent UText to bound break iterator");
+
+        g_concurrentCollator = concColl;
+        g_concurrentSearch = concSearch;
+        g_concurrentCallbackCalls.store(0, std::memory_order_relaxed);
+        std::atomic<bool> startFlag{false};
+        std::atomic<bool> failed{false};
+
+        std::thread breakThread([&] {
+            g_concurrentBreakThreadId = std::this_thread::get_id();
+            g_concurrentActive.store(true, std::memory_order_release);
+            while (!startFlag.load(std::memory_order_acquire)) {}
+            try {
+                for (int i = 0; i < 200; ++i) {
+                    (void)ubrk_first(concBi);
+                    (void)ubrk_last(concBi);
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_release);
+            }
+            g_concurrentActive.store(false, std::memory_order_release);
+        });
+
+        std::thread searchThread([&] {
+            while (!startFlag.load(std::memory_order_acquire)) {}
+            try {
+                for (int i = 0; i < 200; ++i) {
+                    std::int32_t tStatus = 0;
+                    usearch_reset_nid_postfix(concSearch);
+                    (void)usearch_next_nid_postfix(concSearch, &tStatus);
+                    if (tStatus > 0) failed.store(true, std::memory_order_release);
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_release);
+            }
+        });
+
+        std::thread collatorThread([&] {
+            while (!startFlag.load(std::memory_order_acquire)) {}
+            try {
+                for (int i = 0; i < 200; ++i) {
+                    const auto s = ucol_getStrength_nid_postfix(concColl);
+                    ucol_setStrength_nid_postfix(concColl, static_cast<UColAttributeValue>(s == 0 ? 2 : 0));
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_release);
+            }
+        });
+
+        while (!g_concurrentActive.load(std::memory_order_acquire)) {}
+        startFlag.store(true, std::memory_order_release);
+        breakThread.join();
+        searchThread.join();
+        collatorThread.join();
+
+        g_concurrentCollator = nullptr;
+        g_concurrentSearch = nullptr;
+        Require(!failed.load(std::memory_order_acquire),
+                "concurrent bound iterator UText->collator and search calls complete without deadlock or fault");
+        Require(g_concurrentCallbackCalls.load(std::memory_order_relaxed) > 0,
+                "concurrent UText callback invoked borrowed collator under iterator lock");
+        ubrk_close(concBi);
+    }
 
     status = 0;
     usearch_setText_nid_postfix(biSearch, u"catnip cat", -1, &status);

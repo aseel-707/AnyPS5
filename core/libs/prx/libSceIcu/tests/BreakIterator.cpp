@@ -1311,7 +1311,10 @@ void TestAuditRegressions() {
 }
 
 UBreakIterator* g_reentrantBi = nullptr;
+UText* g_reentrantTargetUText = nullptr;
 int g_reentrantCloneCalls = 0;
+int g_reentrantPrepareCloneCalls = 0;
+int g_reentrantAccessMode = 0;
 bool g_reenterOnAllClones = false;
 
 void* APS5_VABI GuestReentrantClone(void* dest, const void* srcPtr, std::int8_t, std::int32_t* status) {
@@ -1327,6 +1330,12 @@ void* APS5_VABI GuestReentrantClone(void* dest, const void* srcPtr, std::int8_t,
     *copy = *src;
     if (!dest) copy->flags = 1 | 4;
     return copy;
+}
+
+void* APS5_VABI GuestCountingFailClone(void* dest, const void*, std::int8_t, std::int32_t* status) {
+    ++g_reentrantPrepareCloneCalls;
+    if (status) *status = UnsupportedError;
+    return dest;
 }
 
 void APS5_VABI GuestReentrantClose(void*) {}
@@ -1350,9 +1359,36 @@ const GuestUTextFuncs g_reentrantCloneUTextFuncs = {
     nullptr,
 };
 
+const GuestUTextFuncs g_countingFailCloneUTextFuncs = {
+    static_cast<std::int32_t>(sizeof(GuestUTextFuncs)),
+    0,
+    0,
+    0,
+    GuestCountingFailClone,
+    GuestNativeLength,
+    GuestAccess,
+    GuestExtract,
+    nullptr,
+    nullptr,
+    GuestMapOffsetToNative,
+    GuestMapNativeIndexToUTF16,
+    GuestReentrantClose,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
 std::int8_t APS5_VABI GuestReentrantAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
     if (index > 0 && g_reentrantBi) {
-        (void)ubrk_current(g_reentrantBi);
+        if (g_reentrantAccessMode == 0) {
+            (void)ubrk_current(g_reentrantBi);
+        } else if (g_reentrantAccessMode == 1 && g_reentrantTargetUText) {
+            std::int32_t nestedStatus = 0;
+            ubrk_setUText(g_reentrantBi, g_reentrantTargetUText, &nestedStatus);
+        } else if (g_reentrantAccessMode == 2 && g_reentrantTargetUText) {
+            std::int32_t nestedStatus = 0;
+            ubrk_refreshUText_nid_postfix(g_reentrantBi, g_reentrantTargetUText, &nestedStatus);
+        }
     }
     return GuestAccess(utPtr, index, forward);
 }
@@ -1477,9 +1513,42 @@ void TestCodeRabbitRegressions() {
         ubrk_setUText(bi, reinterpret_cast<UText*>(&reAccessUt), &status);
         Require(status == 0, "setUText with reentrant access provider");
         g_reentrantBi = bi;
+        g_reentrantAccessMode = 0;
         RequireFault([&] { ubrk_last(bi); },
                      "reentrant ubrk call from guest UText access callback faults without deadlocking");
         g_reentrantBi = nullptr;
+
+        const std::u16string probeText = u"probe";
+        GuestUTextLayout probeUt = MakeGuestUText(probeText);
+        probeUt.pFuncs = &g_countingFailCloneUTextFuncs;
+        g_reentrantTargetUText = reinterpret_cast<UText*>(&probeUt);
+
+        status = 0;
+        ubrk_setUText(bi, reinterpret_cast<UText*>(&reAccessUt), &status);
+        Require(status == 0, "re-attach reentrant access provider for setUText reentry test");
+        g_reentrantPrepareCloneCalls = 0;
+        g_reentrantAccessMode = 1;
+        g_reentrantBi = bi;
+        RequireFault([&] { ubrk_last(bi); },
+                     "reentrant ubrk_setUText from access callback faults before PrepareUText");
+        Require(g_reentrantPrepareCloneCalls == 0,
+                "reentrant ubrk_setUText rejected before calling guest UText clone");
+        g_reentrantBi = nullptr;
+
+        status = 0;
+        ubrk_setUText(bi, reinterpret_cast<UText*>(&reAccessUt), &status);
+        Require(status == 0, "re-attach reentrant access provider for refreshUText reentry test");
+        g_reentrantPrepareCloneCalls = 0;
+        g_reentrantAccessMode = 2;
+        g_reentrantBi = bi;
+        RequireFault([&] { ubrk_last(bi); },
+                     "reentrant ubrk_refreshUText from access callback faults before PrepareUText");
+        Require(g_reentrantPrepareCloneCalls == 0,
+                "reentrant ubrk_refreshUText rejected before calling guest UText clone");
+        g_reentrantAccessMode = 0;
+        g_reentrantTargetUText = nullptr;
+        g_reentrantBi = nullptr;
+
         status = 0;
         ubrk_setText(bi, u"ok", 2, &status);
         Require(status == 0 && ubrk_last(bi) == 2,

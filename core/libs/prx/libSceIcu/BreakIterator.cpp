@@ -459,6 +459,11 @@ ScopedLock ResolvedBreakIterator::Lock(const char* caller) const {
     return ScopedLock(keepAlive.get(), caller);
 }
 
+bool ResolvedBreakIterator::IsActive() const {
+    const auto* slot = static_cast<const BreakIteratorSlot*>(keepAlive.get());
+    return slot != nullptr && IsActiveBreakIterator(slot);
+}
+
 void ResolvedBreakIterator::SetTextStorage(std::shared_ptr<std::u16string> textStorage) const {
     auto* slot = static_cast<BreakIteratorSlot*>(keepAlive.get());
     if (!slot) return;
@@ -671,6 +676,7 @@ UBreakIterator* APS5_VABI ubrk_safeClone_nid_postfix(const UBreakIterator* bi, v
         return nullptr;
     }
     auto slot = RequireSlot(bi, __func__);
+    if (IsActiveBreakIterator(slot.get())) GuestFault_nid_no_patch(__func__);
     std::int32_t hostBufferSize = 0;
     std::int32_t* bufferSizePtr = nullptr;
     if (pBufferSize != nullptr) {
@@ -721,6 +727,7 @@ void APS5_VABI ubrk_setText(UBreakIterator* bi, const char16_t* text, std::int32
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return;
     auto slot = RequireSlot(bi, __func__);
+    if (IsActiveBreakIterator(slot.get())) GuestFault_nid_no_patch(__func__);
     std::shared_ptr<std::u16string> textStorage;
     const char16_t* textPtr = nullptr;
     std::int32_t hostTextLength = textLength;
@@ -751,6 +758,7 @@ void APS5_VABI ubrk_setUText(UBreakIterator* bi, UText* text, std::int32_t* stat
     if (incoming > 0) return;
     auto slot = RequireSlot(bi, __func__);
     if (!text) GuestFault_nid_no_patch(__func__);
+    if (IsActiveBreakIterator(slot.get())) GuestFault_nid_no_patch(__func__);
     auto local = incoming;
     auto prepared = Icu::BreakIteratorBackend::PrepareUText(text, &local, __func__);
     if (prepared) {
@@ -769,6 +777,7 @@ void APS5_VABI ubrk_refreshUText_nid_postfix(UBreakIterator* bi, UText* text, st
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return;
     auto slot = RequireSlot(bi, __func__);
+    if (IsActiveBreakIterator(slot.get())) GuestFault_nid_no_patch(__func__);
     auto local = incoming;
     Icu::BreakIteratorBackend::PreparedUText prepared;
     if (text != nullptr) {

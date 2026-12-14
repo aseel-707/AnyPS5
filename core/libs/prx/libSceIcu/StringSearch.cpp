@@ -179,6 +179,17 @@ private:
     SearchSlot* slot_ = nullptr;
 };
 
+struct SearchOperationLocks {
+    Icu::BreakIteratorInternal::ScopedLock breakIteratorLock;
+    SearchSlotLock searchLock;
+    Icu::CollatorInternal::BorrowedCollatorLock collatorLock;
+
+    SearchOperationLocks(SearchSlot& slot, const char* caller)
+        : breakIteratorLock(slot.breakIterator.Lock(caller)),
+          searchLock(slot, caller),
+          collatorLock(slot.borrowedCollator, caller) {}
+};
+
 std::mutex g_searchesMutex;
 std::map<const void*, std::shared_ptr<SearchSlot>> g_openSearches;
 
@@ -215,9 +226,7 @@ std::int32_t APS5_VABI usearch_next_nid_postfix(UStringSearch* search, std::int3
     auto local = incoming;
     std::int32_t pos = Done;
     {
-        SearchSlotLock lock(*slot, __func__);
-        Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
-        auto biLock = slot->breakIterator.Lock(__func__);
+        SearchOperationLocks locks(*slot, __func__);
         pos = Icu::StringSearchBackend::Next(slot->handle, &local);
     }
     WriteStatus(status, incoming, local, __func__);
@@ -238,7 +247,7 @@ UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t* pattern, std::
     Icu::BreakIteratorInternal::ResolvedBreakIterator resolvedBi;
     if (breakIterator != nullptr) {
         resolvedBi = Icu::BreakIteratorInternal::Resolve(breakIterator);
-        if (!resolvedBi.nativeHandle) GuestFault_nid_no_patch(__func__);
+        if (!resolvedBi.nativeHandle || resolvedBi.IsActive()) GuestFault_nid_no_patch(__func__);
     }
     auto slot = std::make_shared<SearchSlot>();
     slot->breakIterator = resolvedBi;
@@ -316,9 +325,7 @@ UStringSearch* APS5_VABI usearch_open_nid_postfix(const char16_t* pattern, std::
 void APS5_VABI usearch_reset_nid_postfix(UStringSearch* search) {
     if (search == nullptr) return;
     auto slot = RequireSlot(search, __func__);
-    SearchSlotLock lock(*slot, __func__);
-    Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
-    auto biLock = slot->breakIterator.Lock(__func__);
+    SearchOperationLocks locks(*slot, __func__);
     Icu::StringSearchBackend::Reset(slot->handle);
 }
 
@@ -331,9 +338,7 @@ void APS5_VABI usearch_setAttribute_nid_postfix(UStringSearch* search, std::int3
             local = Icu::IllegalArgument;
         } else {
             auto slot = RequireSlot(search, __func__);
-            SearchSlotLock lock(*slot, __func__);
-            Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
-            auto biLock = slot->breakIterator.Lock(__func__);
+            SearchOperationLocks locks(*slot, __func__);
             Icu::StringSearchBackend::SetAttribute(slot->handle, attribute, value, &local);
         }
     }
@@ -351,9 +356,7 @@ void APS5_VABI usearch_setOffset_nid_postfix(UStringSearch* search, std::int32_t
     auto slot = RequireSlot(search, __func__);
     auto local = incoming;
     {
-        SearchSlotLock lock(*slot, __func__);
-        Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
-        auto biLock = slot->breakIterator.Lock(__func__);
+        SearchOperationLocks locks(*slot, __func__);
         Icu::StringSearchBackend::SetOffset(slot->handle, position, &local);
     }
     WriteStatus(status, incoming, local, __func__);
@@ -380,12 +383,11 @@ void APS5_VABI usearch_setPattern_nid_postfix(UStringSearch* search, const char1
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return;
     }
+    if (slot->breakIterator.IsActive() || IsActiveSearch(slot.get())) GuestFault_nid_no_patch(__func__);
     auto newPattern = std::make_shared<std::u16string>(ReadGuestU16String(pattern, patternLength, __func__));
     auto local = incoming;
     {
-        SearchSlotLock lock(*slot, __func__);
-        Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
-        auto biLock = slot->breakIterator.Lock(__func__);
+        SearchOperationLocks locks(*slot, __func__);
         slot->retainedPatternStorage.reserve(slot->retainedPatternStorage.size() + 1);
         Icu::StringSearchBackend::SetPattern(slot->handle, newPattern->c_str(),
                                              static_cast<std::int32_t>(newPattern->size()), &local);
@@ -409,12 +411,11 @@ void APS5_VABI usearch_setText_nid_postfix(UStringSearch* search, const char16_t
         return;
     }
     auto slot = RequireSlot(search, __func__);
+    if (slot->breakIterator.IsActive() || IsActiveSearch(slot.get())) GuestFault_nid_no_patch(__func__);
     auto newText = std::make_shared<std::u16string>(ReadGuestU16String(text, textLength, __func__));
     auto local = incoming;
     {
-        SearchSlotLock lock(*slot, __func__);
-        Icu::CollatorInternal::BorrowedCollatorLock collLock(slot->borrowedCollator, __func__);
-        auto biLock = slot->breakIterator.Lock(__func__);
+        SearchOperationLocks locks(*slot, __func__);
         slot->retainedTextStorage.reserve(slot->retainedTextStorage.size() + 1);
         Icu::StringSearchBackend::SetText(slot->handle, newText->c_str(),
                                           textLength == -1 ? -1 : static_cast<std::int32_t>(newText->size()), &local);
