@@ -257,10 +257,20 @@ std::uint64_t logChanges(std::span<const std::pair<std::uint64_t, std::uint64_t>
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> invalidator{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> pinWaiter{nullptr};
-std::atomic<void (*)()> leaseCacheDropper{nullptr};
+std::atomic<void (*)(std::uintptr_t, std::size_t)> leaseCacheDropper{nullptr};
 std::atomic<void (*)(const Mapped&, std::uint64_t)> gpuMapObserver{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> unmapObserver{nullptr};
 std::atomic<std::uint32_t> gpuMapObserverCalls{0};
+
+void notifyUnmapObserver(std::uintptr_t address, std::size_t bytes) noexcept {
+    if (bytes == 0) return;
+    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) {
+        try {
+            observer(address, bytes);
+        } catch (...) {
+        }
+    }
+}
 
 std::chrono::milliseconds pinWait() {
     static const std::chrono::milliseconds value{[] {
@@ -482,7 +492,7 @@ void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t, s
     pinWaiter.store(callback, std::memory_order_release);
 }
 
-void GuestAllocationsSetLeaseCacheDropper_nid_no_patch(void (*callback)()) noexcept {
+void GuestAllocationsSetLeaseCacheDropper_nid_no_patch(void (*callback)(std::uintptr_t, std::size_t)) noexcept {
     leaseCacheDropper.store(callback, std::memory_order_release);
 }
 
@@ -952,7 +962,6 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     const auto range = GuestAllocationsFind_nid_postfix(mutation, pointer);
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, range.bytes);
     recordChange(mutation, pointer, range.bytes);
-    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(range.address, range.bytes);
     auto& ranges = registry().ranges;
     const auto exact = ranges.find(range.address);
     if (exact != ranges.end() && exact->second->allocationBytes == exact->second->bytes) {
@@ -963,6 +972,7 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
         registry().listed.clear();
     }
     noteMapChange(mutation);
+    notifyUnmapObserver(range.address, range.bytes);
 }
 
 void GuestAllocationsRollbackRemove_nid_no_patch(void* mutation, const void* pointer) noexcept {
@@ -1033,19 +1043,18 @@ bool GuestAllocationsTryRemove_nid_no_patch(void* mutation, const void* pointer)
         if (state != nullptr && state->lock.owns_lock()) {
             state->lock.unlock();
             try {
-                dropper();
+                dropper(range.address, range.bytes);
             } catch (...) {
                 state->lock.lock();
                 throw;
             }
             state->lock.lock();
         } else {
-            dropper();
+            dropper(range.address, range.bytes);
         }
     }
     if (state != nullptr && range.bytes != 0) state->unpinned.emplace_back(range.address, range.bytes);
     recordChange(mutation, pointer, range.bytes);
-    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(range.address, range.bytes);
     auto& ranges = registry().ranges;
     const auto exact = ranges.find(range.address);
     if (exact != ranges.end() && exact->second->allocationBytes == exact->second->bytes) {
@@ -1056,6 +1065,7 @@ bool GuestAllocationsTryRemove_nid_no_patch(void* mutation, const void* pointer)
         registry().listed.clear();
     }
     noteMapChange(mutation);
+    notifyUnmapObserver(range.address, range.bytes);
     return true;
 }
 
@@ -1088,7 +1098,6 @@ void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::siz
         stagedNode = staging.extract(staging.begin());
     }
     recordChange(mutation, pointer, std::max(oldRange.bytes, bytes));
-    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(oldRange.address, oldRange.bytes);
     if (canUpdateInPlace) {
         exact->second = std::move(replacement);
         dropListed(exact->first);
@@ -1098,6 +1107,9 @@ void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::siz
         registry().listed.clear();
     }
     noteMapChange(mutation);
+    if (bytes < oldRange.bytes) {
+        notifyUnmapObserver(oldRange.address + bytes, oldRange.bytes - bytes);
+    }
 }
 
 namespace {
@@ -1225,10 +1237,10 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         const bool last = !allocationRemains(range, patch);
         for (const auto& [begin, finish] : patch.extents) recordReplaced(mutation, begin, finish);
         StagedPatch staged(patch);
-        if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(cursor, pieceEnd - cursor);
         apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
         staged.apply();
         noteMapChange(mutation);
+        notifyUnmapObserver(cursor, pieceEnd - cursor);
         any = true;
         cursor = pieceEnd;
     }

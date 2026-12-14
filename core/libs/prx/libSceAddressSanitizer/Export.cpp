@@ -1053,11 +1053,10 @@ public:
                 }
             }
         };
-        if (newRequestedSize > 0) {
-            poisonMap.UnpoisonWithNode(addr, newRequestedSize, it->second.resizeNode1);
-        }
-        if (newRequestedSize < highWater) {
-            poisonMap.PoisonWithNodes(addr + newRequestedSize, highWater - newRequestedSize, it->second.resizeNode2, it->second.resizeNode3);
+        if (newRequestedSize > oldRequested) {
+            poisonMap.UnpoisonWithNode(addr + oldRequested, newRequestedSize - oldRequested, it->second.resizeNode1);
+        } else if (newRequestedSize < oldRequested) {
+            poisonMap.PoisonWithNodes(addr + newRequestedSize, oldRequested - newRequestedSize, it->second.resizeNode2, it->second.resizeNode3);
         }
         replenish(it->second.resizeNode1);
         replenish(it->second.resizeNode2);
@@ -1099,11 +1098,10 @@ public:
                 if (it->second.resizeNode2.empty()) it->second.resizeNode2 = std::move(prepared.resizeNode2);
                 if (it->second.resizeNode3.empty()) it->second.resizeNode3 = std::move(prepared.resizeNode3);
                 currentAllocatedBytes += newRequestedSize;
-                if (newRequestedSize > 0) {
-                    poisonMap.UnpoisonWithNode(addr, newRequestedSize, prepared.poisonNode1);
-                }
-                if (newRequestedSize < highWater) {
-                    poisonMap.PoisonWithNodes(addr + newRequestedSize, highWater - newRequestedSize, prepared.poisonNode2, prepared.poisonNode3);
+                if (newRequestedSize > oldRequested) {
+                    poisonMap.UnpoisonWithNode(addr + oldRequested, newRequestedSize - oldRequested, prepared.poisonNode1);
+                } else if (newRequestedSize < oldRequested) {
+                    poisonMap.PoisonWithNodes(addr + newRequestedSize, oldRequested - newRequestedSize, prepared.poisonNode2, prepared.poisonNode3);
                 }
             } else {
                 prepared.allocNode.key() = addr;

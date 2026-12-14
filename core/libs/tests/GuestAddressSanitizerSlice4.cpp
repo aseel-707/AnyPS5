@@ -5,6 +5,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <array>
 #include <atomic>
@@ -22,6 +23,7 @@
 #include <unordered_set>
 
 extern "C" int GuestThreadStackSlotState_nid_no_patch(const void* pointer, std::size_t bytes);
+extern "C" int GuestThreadStackBufferState_nid_no_patch(const void* pointer, std::size_t bytes);
 
 namespace {
 
@@ -935,6 +937,58 @@ int RunReentryTests() {
     return 0;
 }
 
+struct NestedCallbackContext {
+    unsigned char* outerBuf = nullptr;
+    std::size_t bytes = 0;
+    std::atomic<bool> completed{false};
+};
+
+void APS5_VABI NestedOuterStackCallback(void* arg) {
+    auto* ctx = static_cast<NestedCallbackContext*>(arg);
+    std::array<unsigned char, 64> innerBuf{};
+    Require(GuestThreadStackBufferState_nid_no_patch(ctx->outerBuf, ctx->bytes) == 1);
+    Require(GuestThreadStackBufferState_nid_no_patch(innerBuf.data(), innerBuf.size()) == 1);
+
+    Require(__asan_memcpy(innerBuf.data(), ctx->outerBuf, ctx->bytes) == innerBuf.data());
+    for (std::size_t i = 0; i < ctx->bytes; ++i) {
+        Require(innerBuf[i] == 0xA5);
+    }
+    Require(__asan_memset(ctx->outerBuf, 0x5A, ctx->bytes) == ctx->outerBuf);
+
+    const auto cbFrameBase = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    auto* const returnAddrSlot = reinterpret_cast<void*>(cbFrameBase + sizeof(void*));
+    auto* const hostGapSlot = reinterpret_cast<void*>(cbFrameBase + 2 * sizeof(void*));
+    auto* const straddleSlot = reinterpret_cast<void*>(cbFrameBase + sizeof(void*) / 2);
+    Require(GuestThreadStackBufferState_nid_no_patch(returnAddrSlot, sizeof(void*)) == 2);
+    Require(GuestThreadStackBufferState_nid_no_patch(hostGapSlot, sizeof(void*)) == 2);
+    Require(GuestThreadStackBufferState_nid_no_patch(straddleSlot, sizeof(void*)) == 2);
+    Require(ThrowsGuestFault([&] { (void)__asan_memcpy(innerBuf.data(), hostGapSlot, sizeof(void*)); }));
+    Require(ThrowsGuestFault([&] { (void)__asan_memset(hostGapSlot, 0xEE, sizeof(void*)); }));
+    ctx->completed.store(true, std::memory_order_release);
+}
+
+void* APS5_VABI NestedOuterStackWorker(void* arg) {
+    auto* completed = static_cast<std::atomic<bool>*>(arg);
+    std::array<unsigned char, 64> outerBuf{};
+    outerBuf.fill(0xA5);
+    NestedCallbackContext ctx{outerBuf.data(), outerBuf.size()};
+    CallGuestCallback(&NestedOuterStackCallback, &ctx);
+    Require(ctx.completed.load(std::memory_order_acquire));
+    for (std::size_t i = 0; i < outerBuf.size(); ++i) {
+        Require(outerBuf[i] == 0x5A);
+    }
+    completed->store(true, std::memory_order_release);
+    return nullptr;
+}
+
+void TestNestedGuestCallbackOuterStackAccess() {
+    std::atomic<bool> completed{false};
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, NestedOuterStackWorker, &completed, "asan-nested-cb") == 0);
+    Require(scePthreadJoin(thread, nullptr) == 0);
+    Require(completed.load(std::memory_order_acquire));
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -957,6 +1011,7 @@ int main(int argc, char** argv) {
     TestDestroyAndRecreate();
     TestMultiThreadedIsolation();
     TestGuestThreadStackOutputSlots();
+    TestNestedGuestCallbackOuterStackAccess();
 
     Require(ThrowsNotImplemented([] { (void)__asan_handle_no_return(); }));
 

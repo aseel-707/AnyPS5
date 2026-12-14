@@ -91,8 +91,12 @@ public:
         return heap;
     }
 
-    void* Allocate(std::size_t total, std::size_t& blockBytes) {
+    void DrainPendingDirect() noexcept {
         drainPendingDirect();
+    }
+
+    void* Allocate(std::size_t total, std::size_t& blockBytes, bool drain = true) {
+        if (drain) drainPendingDirect();
         if (total > MaximumSmallBytes &&
             total > std::numeric_limits<std::size_t>::max() - (LargeGranuleBytes - 1))
             throw std::length_error("guest heap allocation overflow");
@@ -140,8 +144,8 @@ public:
         return block;
     }
 
-    void* AllocateDirect(std::size_t total, std::size_t& blockBytes) {
-        drainPendingDirect();
+    void* AllocateDirect(std::size_t total, std::size_t& blockBytes, bool drain = true) {
+        if (drain) drainPendingDirect();
         if (total > std::numeric_limits<std::size_t>::max() - (PageBytes - 1))
             throw std::length_error("guest heap allocation overflow");
         blockBytes = alignUp(total, PageBytes);
@@ -543,9 +547,9 @@ private:
     std::atomic<std::size_t> _pendingDirectCount{0};
 };
 
-void* rawAllocate(std::size_t total, std::size_t& blockBytes, bool direct, bool arenaBacked) {
+void* rawAllocate(std::size_t total, std::size_t& blockBytes, bool direct, bool arenaBacked, bool drain = true) {
     if (arenaBacked) {
-        return direct ? ArenaHeap::Get().AllocateDirect(total, blockBytes) : ArenaHeap::Get().Allocate(total, blockBytes);
+        return direct ? ArenaHeap::Get().AllocateDirect(total, blockBytes, drain) : ArenaHeap::Get().Allocate(total, blockBytes, drain);
     }
     blockBytes = total;
     void* raw = std::malloc(total);
@@ -624,7 +628,7 @@ void* allocate(GuestAllocations::Mutation* activeMutation, std::size_t alignment
     const bool arenaBacked = GuestArena::GuestArenaAvailable_nid_postfix();
     const bool directRegistered = gpu || !arenaBacked;
     std::size_t blockBytes = 0;
-    void* raw = rawAllocate(bytes + HeaderBytes + padding, blockBytes, directRegistered, arenaBacked);
+    void* raw = rawAllocate(bytes + HeaderBytes + padding, blockBytes, directRegistered, arenaBacked, activeMutation == nullptr);
     const auto address = alignUp(reinterpret_cast<std::uintptr_t>(raw) + HeaderBytes, alignment);
     auto* pointer = reinterpret_cast<void*>(address);
     reinterpret_cast<void**>(pointer)[-2] = raw;
@@ -830,6 +834,7 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
         rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
         return result;
     }
+    if (block.arenaBacked) ArenaHeap::Get().DrainPendingDirect();
     void* result = nullptr;
     Block oldBlock{};
     Block rollbackBlock{};
@@ -919,6 +924,7 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
         rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
         return result;
     }
+    if (block.arenaBacked) ArenaHeap::Get().DrainPendingDirect();
     void* result = nullptr;
     Block oldBlock{};
     Block rollbackBlock{};

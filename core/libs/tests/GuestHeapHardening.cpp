@@ -21,6 +21,7 @@
 
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -167,15 +168,10 @@ void TestThrowingUnmapObserverResizeAndReuseScoping() {
     const auto directAddr = reinterpret_cast<std::uintptr_t>(direct);
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
 
-    bool threwOnShrink = false;
-    try {
-        static_cast<void>(GuestHeap::GuestHeapReallocate_nid_postfix(direct, 2048));
-    } catch (const std::bad_alloc&) {
-        threwOnShrink = true;
-    }
-    Require(threwOnShrink);
-    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
-    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 4096);
+    void* shrunkThrowing = GuestHeap::GuestHeapReallocate_nid_postfix(direct, 3072);
+    Require(shrunkThrowing == direct);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 3072);
+    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 3072);
     Require(gObservedUnmaps.empty());
 
     gThrowInUnmapObserver.store(false, std::memory_order_release);
@@ -184,14 +180,27 @@ void TestThrowingUnmapObserverResizeAndReuseScoping() {
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 2048);
     Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 2048);
     Require(gObservedUnmaps.size() == 1);
-    Require(gObservedUnmaps[0].first == directAddr && gObservedUnmaps[0].second == 4096);
+    Require(gObservedUnmaps[0].first == directAddr + 2048 && gObservedUnmaps[0].second == 1024);
 
     gObservedUnmaps.clear();
     void* grown = GuestHeap::GuestHeapReallocate_nid_postfix(direct, 4096);
     Require(grown == direct);
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
-    Require(gObservedUnmaps.size() == 1);
-    Require(gObservedUnmaps[0].first == directAddr && gObservedUnmaps[0].second == 2048);
+    Require(gObservedUnmaps.empty());
+
+    gObservedUnmaps.clear();
+    bool applyThrew = false;
+    try {
+        GuestAllocations::Mutation mutation;
+        mutation.Unmap(direct, 4096, [](const void*, std::size_t, const void*, bool) {
+            throw std::runtime_error("simulated arena reset failure");
+        });
+    } catch (const std::runtime_error&) {
+        applyThrew = true;
+    }
+    Require(applyThrew);
+    Require(gObservedUnmaps.empty());
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
 
     gObservedUnmaps.clear();
     GuestHeap::GuestHeapFree_nid_postfix(direct);
@@ -208,8 +217,12 @@ void TestTryRemoveDropsCachedLease() {
     static GuestAllocations::Lease cachedLease;
     static std::atomic<int> dropperCalls{0};
     static std::atomic<int> waiterCalls{0};
+    static std::atomic<std::uintptr_t> droppedAddr{0};
+    static std::atomic<std::size_t> droppedBytes{0};
     dropperCalls.store(0, std::memory_order_relaxed);
     waiterCalls.store(0, std::memory_order_relaxed);
+    droppedAddr.store(0, std::memory_order_relaxed);
+    droppedBytes.store(0, std::memory_order_relaxed);
     cachedLease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
 
     struct Guards {
@@ -218,8 +231,10 @@ void TestTryRemoveDropsCachedLease() {
                 waiterCalls.fetch_add(1, std::memory_order_relaxed);
                 return false;
             });
-            GuestAllocations::GuestAllocationsSetLeaseCacheDropper_nid_no_patch([] {
+            GuestAllocations::GuestAllocationsSetLeaseCacheDropper_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
                 dropperCalls.fetch_add(1, std::memory_order_relaxed);
+                droppedAddr.store(address, std::memory_order_relaxed);
+                droppedBytes.store(bytes, std::memory_order_relaxed);
                 cachedLease.clear();
             });
         }
@@ -234,6 +249,8 @@ void TestTryRemoveDropsCachedLease() {
     Require(moved != nullptr && moved != block);
     Require(dropperCalls.load(std::memory_order_relaxed) == 1);
     Require(waiterCalls.load(std::memory_order_relaxed) == 0);
+    Require(droppedAddr.load(std::memory_order_relaxed) != 0);
+    Require(droppedBytes.load(std::memory_order_relaxed) >= kSize);
     Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false) == nullptr);
     free_nid_postfix(moved);
 }
@@ -281,42 +298,39 @@ void TestOverBudgetSpanUsesDirectReleaseNodeUnderOom() {
 }
 
 void TestDirectReallocRollbackUnregistersReplacement() {
-    gObservedUnmaps.clear();
-    gThrowInUnmapObserver.store(true, std::memory_order_release);
-    GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(&RecordingUnmapObserver);
-    struct ObserverReset {
-        ~ObserverReset() {
-            gThrowInUnmapObserver.store(false, std::memory_order_release);
-            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(nullptr);
-        }
-    } observerReset;
-
     void* direct = GuestHeap::GuestHeapAlignForGpu_nid_postfix(64, 4096);
     Require(direct != nullptr);
     const auto beforeCount = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix().size();
 
-    bool threwRealloc = false;
-    try {
-        static_cast<void>(GuestHeap::GuestHeapReallocate_nid_postfix(direct, 32768));
-    } catch (const std::bad_alloc&) {
-        threwRealloc = true;
+    {
+        GuestAllocations::Mutation mutation;
+        void* fake = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x7000000000ULL));
+        mutation.Add(fake, 4096, true, true, true);
+        mutation.RollbackRemove(fake);
     }
-    Require(threwRealloc);
     Require(GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix().size() == beforeCount);
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
 
-    bool threwRealign = false;
-    try {
-        static_cast<void>(GuestHeap::GuestHeapRealign_nid_postfix(direct, 32768, 256));
-    } catch (const std::bad_alloc&) {
-        threwRealign = true;
-    }
-    Require(threwRealign);
-    Require(GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix().size() == beforeCount);
-    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
+    constexpr std::size_t kPendingSize = 128 * 1024;
+    void* pending = malloc_nid_postfix(kPendingSize);
+    Require(pending != nullptr);
+    const auto pendingAddr = reinterpret_cast<std::uintptr_t>(pending);
+    auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(pendingAddr, false);
+    Require(pin != nullptr);
+    const std::uint64_t pendingBacking = pin->backingSerial;
+    void* pendingMoved = realloc_nid_postfix(pending, kPendingSize * 2);
+    Require(pendingMoved != nullptr && pendingMoved != pending);
+    pin.reset();
 
-    gThrowInUnmapObserver.store(false, std::memory_order_release);
-    GuestHeap::GuestHeapFree_nid_postfix(direct);
+    void* resizedDirect = GuestHeap::GuestHeapReallocate_nid_postfix(direct, 32768);
+    Require(resizedDirect != nullptr);
+    {
+        const auto afterDirectRealloc = GuestAllocations::GuestAllocationsLookup_nid_postfix(pendingAddr, false);
+        Require(afterDirectRealloc == nullptr || afterDirectRealloc->backingSerial != pendingBacking);
+    }
+
+    free_nid_postfix(pendingMoved);
+    GuestHeap::GuestHeapFree_nid_postfix(resizedDirect);
 }
 
 void TestLargeCacheEvictionLeaseNonBlockingRetry() {
@@ -509,11 +523,28 @@ void TestPendingQueueRetainsEntriesUnderOom() {
 
     std::vector<void*> moved;
     moved.reserve(kCount);
+    bool failureReached = false;
     for (std::size_t i = 0; i < kCount; ++i) {
-        void* m = realloc_nid_postfix(blocks[i], kGrownSize);
+        if (i < 16) {
+            gFailNewCountdown.store(static_cast<int>(i + 1), std::memory_order_release);
+        }
+        void* m = nullptr;
+        try {
+            m = realloc_nid_postfix(blocks[i], kGrownSize);
+        } catch (const std::bad_alloc&) {
+            failureReached = true;
+        }
+        const int remaining = gFailNewCountdown.exchange(0, std::memory_order_acq_rel);
+        if (i < 16 && remaining == 0) {
+            failureReached = true;
+        }
+        if (m == nullptr) {
+            m = realloc_nid_postfix(blocks[i], kGrownSize);
+        }
         Require(m != nullptr && m != blocks[i]);
         moved.push_back(m);
     }
+    Require(failureReached);
 
     pins.clear();
 
@@ -529,9 +560,61 @@ void TestPendingQueueRetainsEntriesUnderOom() {
 #endif
 }
 
+void TestNonZeroCacheBudgetEviction() {
+    constexpr std::size_t kSpanSize = 256 * 1024;
+    void* pinned = malloc_nid_postfix(kSpanSize);
+    Require(pinned != nullptr);
+    const auto pinnedAddr = reinterpret_cast<std::uintptr_t>(pinned);
+    auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(pinnedAddr, false);
+    Require(pin != nullptr);
+    const std::uint64_t initialBacking = pin->backingSerial;
+
+    free_nid_postfix(pinned);
+
+    std::vector<void*> fillers;
+    fillers.reserve(6);
+    for (std::size_t i = 0; i < 6; ++i) {
+        void* p = malloc_nid_postfix(kSpanSize + (i + 1) * 64 * 1024);
+        Require(p != nullptr);
+        fillers.push_back(p);
+    }
+    for (void* p : fillers) {
+        free_nid_postfix(p);
+    }
+
+    {
+        const auto stillPinned = GuestAllocations::GuestAllocationsLookup_nid_postfix(pinnedAddr, false);
+        Require(stillPinned != nullptr && stillPinned->backingSerial == initialBacking);
+    }
+    void* probe = malloc_nid_postfix(kSpanSize);
+    Require(probe != nullptr && probe != pinned);
+    free_nid_postfix(probe);
+
+    pin.reset();
+
+    void* drain = malloc_nid_postfix(kSpanSize);
+    Require(drain != nullptr);
+    free_nid_postfix(drain);
+
+    const auto afterDrain = GuestAllocations::GuestAllocationsLookup_nid_postfix(pinnedAddr, false);
+    Require(afterDrain == nullptr || afterDrain->backingSerial != initialBacking);
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--nonzero-cache-eviction") == 0) {
+#ifndef _WIN32
+        setenv("APS5_PIN_WAIT_MS", "5000", 1);
+        setenv("APS5_HEAP_CACHE_MIB", "1", 1);
+#else
+        _putenv_s("APS5_PIN_WAIT_MS", "5000");
+        _putenv_s("APS5_HEAP_CACHE_MIB", "1");
+#endif
+        ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+        TestNonZeroCacheBudgetEviction();
+        return 0;
+    }
 #ifndef _WIN32
     setenv("APS5_PIN_WAIT_MS", "5000", 1);
     setenv("APS5_HEAP_CACHE_MIB", "0", 1);
@@ -550,5 +633,18 @@ int main() {
     TestPendingDrainReachesAllEntries();
     TestDirectArenaResetFailureRetry();
     TestPendingQueueRetainsEntriesUnderOom();
+#ifndef _WIN32
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        char flag[] = "--nonzero-cache-eviction";
+        char* childArgv[] = {argv[0], flag, nullptr};
+        execv(argv[0], childArgv);
+        _exit(127);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child);
+    Require(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
     return 0;
 }

@@ -826,20 +826,11 @@ void TestThrowingUnmapObserverConsistency() {
     const auto directAddr = reinterpret_cast<std::uintptr_t>(direct);
     Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
 
-    errno = 0;
-    void* failedShrink = __asan_realloc(direct, 2048);
-    Require(failedShrink == nullptr);
-    Require(errno == ENOMEM || errno == EINVAL);
-    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
-    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 4096);
-    Require(gObservedUnmaps.empty());
-
-    errno = 0;
-    void* failedMove = __asan_realloc(direct, 32768);
-    Require(failedMove == nullptr);
-    Require(errno == ENOMEM || errno == EINVAL);
-    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
-    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 4096);
+    void* shrunkThrowing = __asan_realloc(direct, 3072);
+    Require(shrunkThrowing == direct);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 3072);
+    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 3072);
+    Require(__asan_malloc_usable_size(direct) == 3072);
     Require(gObservedUnmaps.empty());
 
     gThrowInUnmapObserver.store(false, std::memory_order_release);
@@ -849,7 +840,7 @@ void TestThrowingUnmapObserverConsistency() {
     Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 2048);
     Require(__asan_malloc_usable_size(direct) == 2048);
     Require(gObservedUnmaps.size() == 1);
-    Require(gObservedUnmaps[0].first == directAddr && gObservedUnmaps[0].second == 4096);
+    Require(gObservedUnmaps[0].first == directAddr + 2048 && gObservedUnmaps[0].second == 1024);
 
     void* moved = __asan_realloc(direct, 32768);
     Require(moved != nullptr && moved != direct);
@@ -1116,6 +1107,30 @@ void TestPlainLibcInPlaceResizeSyncsAsanState() {
     Require(__sanitizer_get_ownership(ptr) == 0);
     Require(__sanitizer_get_current_allocated_bytes() == baseline);
     Require(__asan_address_is_poisoned(static_cast<unsigned char*>(ptr) + 130) == 0);
+
+    void* interior = __asan_malloc(140);
+    Require(interior != nullptr);
+    auto* interiorBytes = static_cast<unsigned char*>(interior);
+    __asan_poison_memory_region(interiorBytes + 16, 8);
+    Require(__asan_address_is_poisoned(interiorBytes + 16) != 0);
+
+    void* sameSize = realloc_nid_postfix(interior, 140);
+    Require(sameSize == interior);
+    Require(__asan_address_is_poisoned(interiorBytes + 16) != 0);
+    Require(__asan_address_is_poisoned(interiorBytes + 8) == 0);
+
+    void* shrunkInterior = realloc_nid_postfix(interior, 116);
+    Require(shrunkInterior == interior);
+    Require(__asan_address_is_poisoned(interiorBytes + 16) != 0);
+    Require(__asan_address_is_poisoned(interiorBytes + 124) != 0);
+
+    void* grownInterior = realloc_nid_postfix(interior, 136);
+    Require(grownInterior == interior);
+    Require(__asan_address_is_poisoned(interiorBytes + 16) != 0);
+    Require(__asan_address_is_poisoned(interiorBytes + 124) == 0);
+
+    free_nid_postfix(interior);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
 }
 
 void TestOuterPoisonPreservedOnRetirement() {

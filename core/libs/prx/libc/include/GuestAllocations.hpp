@@ -178,7 +178,7 @@ bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<
 // nothing to wait for counts against the same bound as a plain spin). Without one the mutation spins
 // until the lease is dropped by another thread.
 void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t address, std::size_t bytes));
-void GuestAllocationsSetLeaseCacheDropper_nid_no_patch(void (*callback)()) noexcept;
+void GuestAllocationsSetLeaseCacheDropper_nid_no_patch(void (*callback)(std::uintptr_t address, std::size_t bytes)) noexcept;
 void GuestAllocationsSetGpuMapObserver_nid_postfix(void (*callback)(const Mapped& ranges, std::uint64_t generation));
 void GuestAllocationsSetUnmapObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes));
 bool GuestAllocationsUnmapObservedForTest_nid_postfix();

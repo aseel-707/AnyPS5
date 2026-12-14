@@ -107,6 +107,12 @@ static std::atomic<thread_dtors_func_t> threadDtors{nullptr};
 static std::atomic<get_thread_atexit_count_func_t> threadAtexitCount{nullptr};
 static std::atomic<thread_atexit_report_func_t> threadAtexitReport{nullptr};
 
+struct GuestStackSegment {
+    std::uintptr_t low = 0;
+    std::uintptr_t high = 0;
+};
+static constexpr std::size_t MaxGuestStackSegments = 64;
+
 struct GuestThreadState {
     PthreadPrivate* current = nullptr;
     bool finishing = false;
@@ -116,12 +122,13 @@ struct GuestThreadState {
     CleanupHandler* cleanupHandlers = nullptr;
     std::uintptr_t guestStackLow = 0;
     std::uintptr_t guestStackHigh = 0;
-    std::uintptr_t guestStackTop = 0;
+    GuestStackSegment guestSegments[MaxGuestStackSegments]{};
+    std::size_t guestSegmentCount = 0;
 };
 static void ClearCallerStackState(GuestThreadState& state) noexcept {
     state.guestStackLow = 0;
     state.guestStackHigh = 0;
-    state.guestStackTop = 0;
+    state.guestSegmentCount = 0;
 }
 static GuestThreadState& CurrentGuestState() {
 #ifdef _WIN32
@@ -134,7 +141,7 @@ static GuestThreadState& CurrentGuestState() {
 struct LiveStackEntry {
     std::uintptr_t low = 0;
     std::uintptr_t high = 0;
-    std::uintptr_t* guestStackTop = nullptr;
+    GuestThreadState* state = nullptr;
 };
 static std::mutex& stackLock = *new std::mutex();
 static auto& liveStacks = *new std::map<PthreadPrivate*, LiveStackEntry>();
@@ -475,7 +482,7 @@ static void RegisterStack(PthreadPrivate* self) {
     state.guestStackLow = low;
     state.guestStackHigh = high;
     std::lock_guard lock(stackLock);
-    liveStacks[self] = {low, high, &state.guestStackTop};
+    liveStacks[self] = {low, high, &state};
 }
 
 static void RestoreStackPages(std::uintptr_t start, std::size_t bytes) noexcept {
@@ -578,6 +585,20 @@ bool GuestThreadStack(std::uintptr_t address, std::uintptr_t* start, std::uintpt
     return false;
 }
 
+static bool insideGuestSegments(const GuestThreadState& state, std::uintptr_t stackLow, std::uintptr_t stackHigh, std::uintptr_t address, std::uintptr_t end, bool atomicHigh) {
+    const std::size_t count = state.guestSegmentCount;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uintptr_t segLow = state.guestSegments[i].low > stackLow ? state.guestSegments[i].low : stackLow;
+        const std::uintptr_t rawHigh = atomicHigh
+            ? std::atomic_ref<std::uintptr_t>(const_cast<std::uintptr_t&>(state.guestSegments[i].high)).load(std::memory_order_acquire)
+            : state.guestSegments[i].high;
+        if (rawHigh == 0) continue;
+        const std::uintptr_t effectiveHigh = rawHigh < stackHigh ? rawHigh : stackHigh;
+        if (effectiveHigh > segLow && address >= segLow && end <= effectiveHigh) return true;
+    }
+    return false;
+}
+
 static int guestThreadStackState(const void* pointer, std::size_t bytes, bool allowPeerGuestFrames) {
     if (pointer == nullptr || bytes == 0) return 0;
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
@@ -586,21 +607,15 @@ static int guestThreadStackState(const void* pointer, std::size_t bytes, bool al
     const auto& state = CurrentGuestState();
     if (state.current != nullptr && state.guestStackHigh > state.guestStackLow &&
         address < state.guestStackHigh && end > state.guestStackLow) {
-        if (state.guestStackTop != 0) {
-            const std::uintptr_t effectiveHigh = state.guestStackTop < state.guestStackHigh ? state.guestStackTop : state.guestStackHigh;
-            if (effectiveHigh > state.guestStackLow && address >= state.guestStackLow && end <= effectiveHigh) return 1;
-        }
+        if (insideGuestSegments(state, state.guestStackLow, state.guestStackHigh, address, end, false)) return 1;
         return 2;
     }
     std::lock_guard lock(stackLock);
     for (const auto& [thread, range] : liveStacks) {
         if (address < range.high && end > range.low) {
-            if (allowPeerGuestFrames && range.guestStackTop != nullptr) {
-                const std::uintptr_t top = std::atomic_ref<std::uintptr_t>(*range.guestStackTop).load(std::memory_order_acquire);
-                if (top != 0) {
-                    const std::uintptr_t effectiveHigh = top < range.high ? top : range.high;
-                    if (effectiveHigh > range.low && address >= range.low && end <= effectiveHigh) return 1;
-                }
+            if (allowPeerGuestFrames && range.state != nullptr &&
+                insideGuestSegments(*range.state, range.low, range.high, address, end, true)) {
+                return 1;
             }
             return 2;
         }
@@ -1137,15 +1152,52 @@ asm(".text\n"
     .cfi_endproc
 )" APS5_ASM_FUNCTION_END("Aps5CallGuestCallback_nid_no_patch"));
 
+struct GuestStackSegmentScope {
+    GuestThreadState& state;
+    std::size_t previousCount = 0;
+    GuestStackSegment previousTop{};
+    bool modified = false;
+    std::uintptr_t* topSlot = nullptr;
+
+    GuestStackSegmentScope(GuestThreadState& target, std::uintptr_t hostGapHigh) : state(target) {
+        std::lock_guard lock(stackLock);
+        previousCount = state.guestSegmentCount;
+        if (previousCount == 0) {
+            state.guestSegments[0] = {state.guestStackLow, 0};
+            state.guestSegmentCount = 1;
+            topSlot = &state.guestSegments[0].high;
+            modified = true;
+        } else if (previousCount < MaxGuestStackSegments) {
+            previousTop = state.guestSegments[previousCount - 1];
+            const std::uintptr_t outerLow = hostGapHigh > previousTop.low ? hostGapHigh : previousTop.low;
+            state.guestSegments[previousCount - 1] = {outerLow, previousTop.high};
+            state.guestSegments[previousCount] = {previousTop.low, 0};
+            state.guestSegmentCount = previousCount + 1;
+            topSlot = &state.guestSegments[previousCount].high;
+            modified = true;
+        } else {
+            previousTop = state.guestSegments[previousCount - 1];
+            state.guestSegments[previousCount - 1] = {previousTop.low, 0};
+            topSlot = &state.guestSegments[previousCount - 1].high;
+            modified = true;
+        }
+    }
+
+    ~GuestStackSegmentScope() noexcept {
+        if (!modified) return;
+        std::lock_guard lock(stackLock);
+        if (previousCount > 0) {
+            state.guestSegments[previousCount - 1] = previousTop;
+        }
+        state.guestSegmentCount = previousCount;
+    }
+};
+
 void CallGuestCallback(void (APS5_VABI* callback)(void*), void* arg) {
     auto& state = CurrentGuestState();
-    const std::uintptr_t previous = state.guestStackTop;
-    struct Restore {
-        std::uintptr_t& slot;
-        std::uintptr_t previous;
-        ~Restore() noexcept { std::atomic_ref<std::uintptr_t>(slot).store(previous, std::memory_order_release); }
-    } restore{state.guestStackTop, previous};
-    Aps5CallGuestCallback_nid_no_patch(reinterpret_cast<void*>(callback), arg, &state.guestStackTop);
+    const auto hostGapHigh = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) + 2 * sizeof(void*);
+    GuestStackSegmentScope scope(state, hostGapHigh);
+    Aps5CallGuestCallback_nid_no_patch(reinterpret_cast<void*>(callback), arg, scope.topSlot);
 }
 
 static void finishThread(PthreadPrivate* self, void* retval) {
@@ -1165,13 +1217,9 @@ static void finishThread(PthreadPrivate* self, void* retval) {
         } callerStackGuard{CurrentGuestState()};
         if (const auto callback = threadDtors.load()) {
             auto& state = CurrentGuestState();
-            const std::uintptr_t previous = state.guestStackTop;
-            struct Restore {
-                std::uintptr_t& slot;
-                std::uintptr_t previous;
-                ~Restore() noexcept { std::atomic_ref<std::uintptr_t>(slot).store(previous, std::memory_order_release); }
-            } restore{state.guestStackTop, previous};
-            Aps5CallGuestCallback_nid_no_patch(reinterpret_cast<void*>(callback), nullptr, &state.guestStackTop);
+            const auto hostGapHigh = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) + 2 * sizeof(void*);
+            GuestStackSegmentScope scope(state, hostGapHigh);
+            Aps5CallGuestCallback_nid_no_patch(reinterpret_cast<void*>(callback), nullptr, scope.topSlot);
         }
         ThreadLifecycle::RunKeyDtors();
     }
@@ -1284,13 +1332,9 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     void* retval = nullptr;
     {
         auto& state = CurrentGuestState();
-        const std::uintptr_t previous = state.guestStackTop;
-        struct Restore {
-            std::uintptr_t& slot;
-            std::uintptr_t previous;
-            ~Restore() noexcept { std::atomic_ref<std::uintptr_t>(slot).store(previous, std::memory_order_release); }
-        } restore{state.guestStackTop, previous};
-        retval = Aps5CallGuestEntry_nid_no_patch(entry, arg, &state.guestStackTop);
+        const auto hostGapHigh = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) + 2 * sizeof(void*);
+        GuestStackSegmentScope scope(state, hostGapHigh);
+        retval = Aps5CallGuestEntry_nid_no_patch(entry, arg, scope.topSlot);
     }
     finishThread(self, retval);
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));

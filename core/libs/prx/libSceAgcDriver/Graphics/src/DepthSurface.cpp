@@ -4700,7 +4700,19 @@ static std::size_t retireDepthOver(std::uintptr_t address, std::size_t bytes, bo
             const auto last = std::min<std::uint64_t>(end, finish);
             if (first < last && part.address < first && last < finish) ++extraSplits;
         }
-        if (extraSplits > 0u) range.live.reserve(range.live.size() + extraSplits);
+        if (extraSplits > 0u) {
+            if (replaced) {
+                range.live.reserve(range.live.size() + extraSplits);
+            } else {
+                try {
+                    range.live.reserve(range.live.size() + extraSplits);
+                } catch (...) {
+                    range.live.clear();
+                    range.active->store(false, std::memory_order_release);
+                    range.hostWritten->store(false, std::memory_order_release);
+                }
+            }
+        }
     }
     for (auto& range : depthGuards()) {
         std::size_t writeIndex = 0u;
