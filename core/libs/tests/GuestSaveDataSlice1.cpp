@@ -100,10 +100,20 @@ struct TestFileLock {
     ~TestFileLock() { release(); }
 };
 
+int g_backup_copy_steps = 0;
+bool g_backup_copy_all_locked = true;
+
 bool FailConfiguredStep(const char* step, const char*) {
     if (std::strcmp(step, "restore.copy") == 0) {
         TestFileLock probe;
         g_lock_observed_busy = !probe.tryLock("_sd_transaction/restore.lock");
+    }
+    if (std::strcmp(step, "backup.copy") == 0) {
+        TestFileLock probe;
+        ++g_backup_copy_steps;
+        if (probe.tryLock("_sd_transaction/restore.lock")) {
+            g_backup_copy_all_locked = false;
+        }
     }
     return g_fail_step == nullptr || std::strcmp(step, g_fail_step) != 0;
 }
@@ -535,6 +545,72 @@ void TestBackupVariantsAndRestoreRecovery() {
         holder.release();
         Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg recovers restore once lock is released");
         Check(ReadText(liveData) == "v9-lock-recovery", "displaced save restored after lock release");
+    }
+
+    {
+        WriteText(oldEntry / "save" / "payload.bin", "committed-flush-fail");
+        WriteStateByte(oldEntry / "committed", stateMask);
+        Check(sceSaveDataTerminate() == SaveDataOk, "terminate before committed recovery flush failure test");
+        g_fail_step = "restore.recover.commit.flush";
+        SaveDataSetFileStepHook_nid_no_patch(FailConfiguredStep);
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataErrorInternal, "InitializeForCdlg fails when committed workspace flush fails");
+        SaveDataSetFileStepHook_nid_no_patch(nullptr);
+        g_fail_step = nullptr;
+        Check(std::filesystem::exists(oldEntry / "committed"), "failed committed flush keeps commit marker");
+        Check(ReadText(oldEntry / "save" / "payload.bin") == "committed-flush-fail", "failed committed flush keeps displaced payload");
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg succeeds once committed workspace flush succeeds");
+        Check(!std::filesystem::exists(oldEntry), "committed workspace cleaned after successful flush");
+    }
+
+#ifndef _WIN32
+    {
+        WriteText(oldEntry / "save" / "payload.bin", "committed-unreadable");
+        WriteStateByte(oldEntry / "committed", stateMask);
+        std::filesystem::permissions(oldEntry / "save", std::filesystem::perms::none);
+        Check(sceSaveDataTerminate() == SaveDataOk, "terminate before unreadable committed workspace test");
+        const int initRc = sceSaveDataInitializeForCdlg(nullptr);
+        Check(initRc == SaveDataOk, "InitializeForCdlg succeeds when committed workspace cleanup hits unreadable directory");
+        Check(std::filesystem::exists(oldEntry / "committed"), "unreadable committed workspace retains commit marker");
+        if (initRc == SaveDataOk) {
+            SceSaveDataDirName unrelatedDir{};
+            std::strcpy(unrelatedDir.data, "unrelated-slot");
+            SaveDataMountPs4 unrelatedMount{};
+            unrelatedMount.user_id = 7;
+            unrelatedMount.dir_name = &unrelatedDir;
+            unrelatedMount.mount_mode = MountReadWrite | MountCreate2;
+            SaveDataMountResult unrelatedMounted{};
+            Check(sceSaveDataMountInternal(&unrelatedMount, &unrelatedMounted) == SaveDataOk, "unrelated save mounts despite unreadable committed workspace");
+            Check(sceSaveDataUmountSys(&unrelatedMounted.mount_point) == SaveDataOk, "unrelated save unmounts cleanly");
+        }
+        std::filesystem::permissions(oldEntry / "save", std::filesystem::perms::owner_all);
+        Check(sceSaveDataTerminate() == SaveDataOk, "terminate after restoring unreadable committed workspace permissions");
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg cleans committed workspace after permissions restored");
+        Check(!std::filesystem::exists(oldEntry), "committed workspace removed once readable");
+    }
+#endif
+
+    {
+        TestFileLock holder;
+        Check(holder.tryLock("_sd_transaction/restore.lock"), "external lock acquires restore.lock without pending workspace");
+        SaveDataBackup lockedBackup{};
+        lockedBackup.user_id = 7;
+        lockedBackup.dir_name = &dir;
+        Check(sceSaveDataBackup(&lockedBackup) == SaveDataErrorInternal, "sceSaveDataBackup rejects concurrent backup while restore.lock is held");
+        SaveDataEvent noEv{};
+        Check(sceSaveDataGetEventResult(nullptr, &noEv) == SaveDataErrorNotFound, "locked sceSaveDataBackup queues no event");
+        holder.release();
+
+        g_backup_copy_steps = 0;
+        g_backup_copy_all_locked = true;
+        g_fail_step = nullptr;
+        SaveDataSetFileStepHook_nid_no_patch(FailConfiguredStep);
+        Check(sceSaveDataBackup(&lockedBackup) == SaveDataOk, "sceSaveDataBackup succeeds once restore.lock is released");
+        SaveDataSetFileStepHook_nid_no_patch(nullptr);
+        Check(g_backup_copy_steps >= 2 && g_backup_copy_all_locked, "sceSaveDataBackup holds restore.lock across payload and param reads");
+        SaveDataEvent okEv{};
+        Check(sceSaveDataGetEventResult(nullptr, &okEv) == SaveDataOk && okEv.error_code == SaveDataOk, "sceSaveDataBackup event succeeds after lock release");
+        TestFileLock afterHolder;
+        Check(afterHolder.tryLock("_sd_transaction/restore.lock"), "restore.lock is released after sceSaveDataBackup returns");
     }
 }
 
