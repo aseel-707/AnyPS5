@@ -4,19 +4,24 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _WIN32
+#include <process.h>
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -30,8 +35,58 @@ namespace {
 constexpr std::int64_t OutOfMemory = -101;
 constexpr std::int64_t UnsupportedFormat = -106;
 constexpr std::int64_t FileError = -102;
-constexpr const char* FilePath = "guest_jxr_factory_file.bin";
-constexpr const char* MissingPath = "guest_jxr_factory_missing.bin";
+
+std::atomic<unsigned> g_directoryCounter{0};
+
+unsigned long CurrentProcessId() {
+#ifdef _WIN32
+    return static_cast<unsigned long>(_getpid());
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+struct ScopedTestDirectory {
+    std::filesystem::path hostPath;
+    std::string guestRelative;
+
+    explicit ScopedTestDirectory(const char* prefix) {
+        const auto name = std::string(prefix) + "-" + std::to_string(CurrentProcessId()) + "-" +
+                          std::to_string(g_directoryCounter++) + "-" +
+                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        hostPath = std::filesystem::current_path() / name;
+        guestRelative = name;
+        std::error_code error;
+        std::filesystem::remove_all(hostPath, error);
+        if (!std::filesystem::create_directory(hostPath, error) || error) {
+            std::fprintf(stderr, "JXR factory: create temporary directory failed\n");
+            std::abort();
+        }
+    }
+
+    ~ScopedTestDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(hostPath, error);
+    }
+
+    ScopedTestDirectory(const ScopedTestDirectory&) = delete;
+    ScopedTestDirectory& operator=(const ScopedTestDirectory&) = delete;
+
+    std::string Child(const char* name) const {
+        return guestRelative + "/" + name;
+    }
+};
+
+struct ScopedFileCleanup {
+    std::filesystem::path path;
+
+    ~ScopedFileCleanup() {
+        if (!path.empty()) {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+    }
+};
 
 bool failAllocation = false;
 int failAfterCallocs = -1;
@@ -210,13 +265,14 @@ void FileStreams() {
     Require(PKCreateFactory_nid_postfix(&raw, 0x0101) == 0 && raw, "factory creation fails");
     auto* factory = static_cast<Jxr::Factory*>(raw);
     const int blocks = liveBlocks;
-    std::remove(FilePath);
-    std::remove(MissingPath);
+    const ScopedTestDirectory testDir("guest-jxr-file-stream");
+    const std::string filePath = testDir.Child("file.bin");
+    const std::string missingPath = testDir.Child("missing.bin");
 
     auto* stream = reinterpret_cast<Jxr::Stream*>(1);
-    Require(factory->createStreamFromFilename(&stream, FilePath, "w+b") == 0 && stream, "file stream creation fails");
+    Require(factory->createStreamFromFilename(&stream, filePath.c_str(), "w+b") == 0 && stream, "file stream creation fails");
     Require(liveBlocks == blocks + 1, "file stream is not one guest block");
-    Require(stream->state[0] != 0 && stream->state[1] == 0 && stream->state[2] == 0 && stream->state[3] == 0, "file stream state");
+    Require(stream->state[0] != 0 && stream->state[1] != 0 && stream->state[2] == 0 && stream->state[3] == 0, "file stream state");
     Require(stream->memory == 0, "file stream is marked as memory");
     Require(HasFileSlots(stream), "file stream slots");
     const std::array<std::uint8_t, 6> data{9, 8, 7, 6, 5, 4};
@@ -232,36 +288,35 @@ void FileStreams() {
     Require(liveBlocks == blocks, "file stream close leaks");
 
     stream = nullptr;
-    Require(factory->createStreamFromFilename(&stream, FilePath, "rb") == 0 && stream && HasFileSlots(stream), "file stream reopen fails");
+    Require(factory->createStreamFromFilename(&stream, filePath.c_str(), "rb") == 0 && stream && HasFileSlots(stream), "file stream reopen fails");
     read = {};
     Require(stream->read(stream, read.data(), read.size()) == 0 && read == data, "file stream content is not kept");
     Require(stream->write(stream, data.data(), 1) == FileError, "read-only file stream writes");
     Require(stream->close(&stream) == 0 && !stream && liveBlocks == blocks, "read-only file stream close");
 
     stream = reinterpret_cast<Jxr::Stream*>(1);
-    Require(factory->createStreamFromFilename(&stream, MissingPath, "rb") == FileError, "missing file code");
-    Require(stream && stream != reinterpret_cast<Jxr::Stream*>(1) && stream->state[0] == 0 && HasFileSlots(stream), "missing file stream");
+    Require(factory->createStreamFromFilename(&stream, missingPath.c_str(), "rb") == FileError, "missing file code");
+    Require(stream && stream != reinterpret_cast<Jxr::Stream*>(1) && stream->state[0] == 0 && stream->state[1] == 0 && HasFileSlots(stream), "missing file stream");
     Require(liveBlocks == blocks + 1, "missing file stream is not kept");
     Require(stream->close(&stream) == 0 && !stream && liveBlocks == blocks, "missing file stream close");
-    Require(factory->createStreamFromFilename(&stream, FilePath, "z") == FileError && stream && stream->state[0] == 0, "invalid mode code");
+    Require(factory->createStreamFromFilename(&stream, filePath.c_str(), "z") == FileError && stream && stream->state[0] == 0 && stream->state[1] == 0, "invalid mode code");
     Require(stream->close(&stream) == 0 && !stream && liveBlocks == blocks, "invalid mode stream close");
 
     failAllocation = true;
     stream = reinterpret_cast<Jxr::Stream*>(1);
-    Require(factory->createStreamFromFilename(&stream, MissingPath, "wb") == OutOfMemory && !stream, "file stream allocation failure code");
+    Require(factory->createStreamFromFilename(&stream, missingPath.c_str(), "wb") == OutOfMemory && !stream, "file stream allocation failure code");
     failAllocation = false;
-    Require(std::remove(MissingPath) != 0, "file is opened after the allocation fails");
+    Require(!std::filesystem::exists(testDir.hostPath / "missing.bin"), "file is opened after the allocation fails");
 
-    RequireInvalidArgument([&] { factory->createStreamFromFilename(nullptr, FilePath, "rb"); }, "null file stream pointer is accepted");
+    RequireInvalidArgument([&] { factory->createStreamFromFilename(nullptr, filePath.c_str(), "rb"); }, "null file stream pointer is accepted");
     Require(liveBlocks == blocks, "null file stream pointer allocates");
-    Require(factory->createStreamFromFilename(&stream, FilePath, "rb") == 0 && stream, "file stream for close checks");
+    Require(factory->createStreamFromFilename(&stream, filePath.c_str(), "rb") == 0 && stream, "file stream for close checks");
     auto* close = stream->close;
     RequireInvalidArgument([&] { close(nullptr); }, "null close pointer is accepted");
     Jxr::Stream* empty = nullptr;
     RequireInvalidArgument([&] { close(&empty); }, "null stream is closed");
     Require(close(&stream) == 0 && !stream && liveBlocks == blocks, "file stream close after checks");
 
-    Require(std::remove(FilePath) == 0, "file stream file is missing");
     Require(factory->release(&factory) == 0 && !factory, "factory release fails");
 }
 
@@ -319,14 +374,12 @@ void CreateDecoderFromFileTests() {
                          "PKCodecFactory_CreateDecoderFromFile_nid_postfix"),
             "createDecoderFromFile slot points to export");
 
-    constexpr const char* sampleJxr = "guest_jxr_factory_sample.jxr";
-    constexpr const char* sampleWdp = "guest_jxr_factory_sample.wdp";
-    constexpr const char* sampleHdp = "guest_jxr_factory_sample.hdp";
-    constexpr const char* corruptJxr = "guest_jxr_factory_corrupt.jxr";
-    std::remove(sampleJxr);
-    std::remove(sampleWdp);
-    std::remove(sampleHdp);
-    std::remove(corruptJxr);
+    const ScopedTestDirectory testDir("guest-jxr-factory");
+    const std::string sampleJxr = testDir.Child("sample.jxr");
+    const std::string sampleWdp = testDir.Child("sample.wdp");
+    const std::string sampleHdp = testDir.Child("sample.hdp");
+    const std::string corruptJxr = testDir.Child("corrupt.jxr");
+    const std::string missingJxr = testDir.Child("nonexistent_image.jxr");
 
     constexpr std::int32_t width = 16;
     constexpr std::int32_t height = 16;
@@ -341,10 +394,10 @@ void CreateDecoderFromFileTests() {
     }
 
     const int blocksBefore = liveBlocks;
-    for (const char* path : {sampleJxr, sampleWdp, sampleHdp}) {
-        WriteSampleJxrFile(factory, path, width, height, sourcePixels);
+    for (const std::string& path : {sampleJxr, sampleWdp, sampleHdp}) {
+        WriteSampleJxrFile(factory, path.c_str(), width, height, sourcePixels);
         void* rawDecoder = nullptr;
-        Require(codecFactory->createDecoderFromFile(path, &rawDecoder) == 0 && rawDecoder,
+        Require(codecFactory->createDecoderFromFile(path.c_str(), &rawDecoder) == 0 && rawDecoder,
                 "CreateDecoderFromFile succeeds on valid JXR file");
         auto* decoder = static_cast<GuestDecoder*>(rawDecoder);
         Require(decoder->streamOwner != 0 && decoder->stream != nullptr, "decoder owns its file stream");
@@ -363,7 +416,6 @@ void CreateDecoderFromFileTests() {
         Require(decodedPixels == sourcePixels, "lossless roundtrip pixels match");
         Require(decoder->release(&decoder) == 0 && !decoder, "decoder Release closes owned stream");
         Require(liveBlocks == blocksBefore, "CreateDecoderFromFile + Release leaks blocks");
-        Require(std::remove(path) == 0, "cleanup sample file");
     }
 
     void* sentinel = reinterpret_cast<void*>(0x1234);
@@ -374,13 +426,111 @@ void CreateDecoderFromFileTests() {
             "empty filename returns UnsupportedFormat");
     Require(codecFactory->createDecoderFromFile("image.png", &sentinel) == UnsupportedFormat,
             "unsupported extension returns UnsupportedFormat");
-    Require(codecFactory->createDecoderFromFile("nonexistent_image.jxr", &sentinel) == FileError,
+    Require(!std::filesystem::exists(testDir.hostPath / "nonexistent_image.jxr"), "missing fixture unexpectedly exists");
+    Require(codecFactory->createDecoderFromFile(missingJxr.c_str(), &sentinel) == FileError,
             "missing file returns FileError");
     Require(liveBlocks == blocksBefore, "missing file leaks blocks");
 
-    Require(codecFactory->createDecoderFromFile("../../../../../../etc/passwd.jxr", &sentinel) == FileError,
-            "traversal outside confined root returns FileError");
-    Require(liveBlocks == blocksBefore, "traversal attempt leaks blocks");
+    {
+        const std::string controlPath = testDir.Child("containment_control.jxr");
+        WriteSampleJxrFile(factory, controlPath.c_str(), width, height, sourcePixels);
+        void* controlDecoderRaw = nullptr;
+        Require(codecFactory->createDecoderFromFile(controlPath.c_str(), &controlDecoderRaw) == 0 && controlDecoderRaw,
+                "in-root control JXR succeeds");
+        auto* controlDecoder = static_cast<GuestDecoder*>(controlDecoderRaw);
+        Require(controlDecoder->release(&controlDecoder) == 0 && !controlDecoder, "release containment control decoder");
+
+        const auto parentDir = std::filesystem::current_path().parent_path();
+        if (parentDir != std::filesystem::current_path()) {
+            const auto outsideName = "guest_jxr_outside_" + std::to_string(CurrentProcessId()) + "_" +
+                                     std::to_string(g_directoryCounter++) + ".jxr";
+            const ScopedFileCleanup outsideGuard{parentDir / outsideName};
+            std::error_code copyError;
+            std::filesystem::copy_file(testDir.hostPath / "containment_control.jxr", outsideGuard.path,
+                                       std::filesystem::copy_options::overwrite_existing, copyError);
+            Require(!copyError && std::filesystem::exists(outsideGuard.path), "create outside valid JXR target");
+            const std::string escapedRelative = "../" + outsideName;
+            Require(codecFactory->createDecoderFromFile(escapedRelative.c_str(), &sentinel) == FileError,
+                    "relative traversal to existing outside JXR returns FileError");
+            const std::string outsideAbsolute = outsideGuard.path.string();
+            Require(codecFactory->createDecoderFromFile(outsideAbsolute.c_str(), &sentinel) == FileError,
+                    "absolute path to existing outside JXR returns FileError");
+        }
+        Require(liveBlocks == blocksBefore, "traversal attempt leaks blocks");
+    }
+
+    {
+        std::error_code dirError;
+        const std::string dirJxr = testDir.Child("directory.jxr");
+        Require(std::filesystem::create_directory(testDir.hostPath / "directory.jxr", dirError) && !dirError,
+                "create directory fixture with jxr extension");
+        Require(codecFactory->createDecoderFromFile(dirJxr.c_str(), &sentinel) == FileError,
+                "directory image source fails without crashing");
+        Require(liveBlocks == blocksBefore, "directory image source leaks blocks");
+    }
+
+#ifndef _WIN32
+    {
+        const std::string fifoName = "pipe.jxr";
+        const std::filesystem::path fifoHost = testDir.hostPath / fifoName;
+        Require(::mkfifo(fifoHost.c_str(), 0600) == 0, "create non-seekable FIFO image source");
+        const std::string fifoGuest = testDir.Child(fifoName.c_str());
+        void* fifoDecoder = sentinel;
+        Require(codecFactory->createDecoderFromFile(fifoGuest.c_str(), &fifoDecoder) == FileError,
+                "FIFO image source returns FileError without blocking");
+        Require(fifoDecoder == sentinel, "FIFO failure leaves decoder output unchanged");
+        Require(liveBlocks == blocksBefore, "FIFO failure leaks blocks");
+    }
+#endif
+
+    {
+        const std::string livePath = testDir.Child("bulk_close_reuse.txt");
+        auto* prep = fopen_nid_postfix(livePath.c_str(), "wb");
+        Require(prep != nullptr, "prepare live verification file");
+        const char payload[] = "LIVE";
+        Require(fwrite_nid_postfix(payload, 1, sizeof(payload) - 1, prep) == sizeof(payload) - 1, "write live payload");
+        Require(fclose_nid_postfix(prep) == 0, "close prep file");
+
+        const std::string staleJxr = testDir.Child("stale_identity.jxr");
+        WriteSampleJxrFile(factory, staleJxr.c_str(), width, height, sourcePixels);
+        void* staleRaw = nullptr;
+        Require(codecFactory->createDecoderFromFile(staleJxr.c_str(), &staleRaw) == 0 && staleRaw,
+                "open decoder for bulk-close identity test");
+        auto* staleDecoder = static_cast<GuestDecoder*>(staleRaw);
+        Jxr::Stream* decoderStream = nullptr;
+        Require(staleDecoder->getRawStream(staleDecoder, &decoderStream) == 0 && decoderStream,
+                "read raw stream from decoder");
+
+        fcloseall_nid_postfix();
+
+        std::vector<FileStream*> replacements;
+        for (int index = 0; index < 8; ++index) {
+            auto* replacement = fopen_nid_postfix(livePath.c_str(), "rb");
+            Require(replacement != nullptr, "open replacement stream after bulk close");
+            replacements.push_back(replacement);
+        }
+
+        std::uint8_t byte = 0;
+        std::size_t pos = 99;
+        Require(decoderStream->read(decoderStream, &byte, 1) == FileError,
+                "retired decoder stream read does not hit replacement stream");
+        Require(decoderStream->setPosition(decoderStream, 1) == FileError,
+                "retired decoder stream seek does not move replacement stream");
+        Require(decoderStream->getPosition(decoderStream, &pos) == FileError && pos == 99,
+                "retired decoder stream tell rejects retired identity");
+        Require(staleDecoder->release(&staleDecoder) == 0 && !staleDecoder,
+                "decoder release frees wrapper when backing libc stream retired");
+        Require(liveBlocks == blocksBefore, "decoder release after bulk close leaks blocks");
+
+        for (FileStream* replacement : replacements) {
+            std::array<char, 4> check{};
+            Require(ftell_nid_postfix(replacement) == 0, "replacement stream position untouched");
+            Require(fread_nid_postfix(check.data(), 1, check.size(), replacement) == check.size(),
+                    "replacement stream stays readable after retired decoder release");
+            Require(std::memcmp(check.data(), payload, check.size()) == 0, "replacement payload intact");
+            Require(fclose_nid_postfix(replacement) == 0, "close replacement stream cleanly");
+        }
+    }
 
     const std::string overlong(1200, 'a');
     const std::string overlongJxr = overlong + ".jxr";
@@ -390,40 +540,38 @@ void CreateDecoderFromFileTests() {
 
     {
         Jxr::Stream* badStream = nullptr;
-        Require(factory->createStreamFromFilename(&badStream, corruptJxr, "wb") == 0 && badStream,
+        Require(factory->createStreamFromFilename(&badStream, corruptJxr.c_str(), "wb") == 0 && badStream,
                 "create corrupt JXR file");
         const std::array<std::uint8_t, 8> garbage{1, 2, 3, 4, 5, 6, 7, 8};
         Require(badStream->write(badStream, garbage.data(), garbage.size()) == 0, "write corrupt JXR file");
         Require(badStream->close(&badStream) == 0 && !badStream, "close corrupt JXR file");
         void* badDecoder = sentinel;
-        Require(codecFactory->createDecoderFromFile(corruptJxr, &badDecoder) < 0,
+        Require(codecFactory->createDecoderFromFile(corruptJxr.c_str(), &badDecoder) < 0,
                 "corrupt JXR file fails initialization");
         Require(badDecoder == sentinel, "corrupt JXR failure leaves output unchanged");
         Require(liveBlocks == blocksBefore, "corrupt JXR failure leaks blocks");
-        Require(std::remove(corruptJxr) == 0, "cleanup corrupt JXR file");
     }
 
     failAllocation = true;
     void* oomDecoder = sentinel;
-    Require(codecFactory->createDecoderFromFile("oom.jxr", &oomDecoder) == OutOfMemory,
+    Require(codecFactory->createDecoderFromFile(sampleJxr.c_str(), &oomDecoder) == OutOfMemory,
             "OOM during stream allocation returns OutOfMemory");
     failAllocation = false;
     Require(liveBlocks == blocksBefore, "OOM leaks blocks");
 
     {
-        WriteSampleJxrFile(factory, sampleJxr, width, height, sourcePixels);
+        WriteSampleJxrFile(factory, sampleJxr.c_str(), width, height, sourcePixels);
         failAfterCallocs = 1;
         void* codecOomDecoder = sentinel;
-        Require(codecFactory->createDecoderFromFile(sampleJxr, &codecOomDecoder) == OutOfMemory && !codecOomDecoder,
+        Require(codecFactory->createDecoderFromFile(sampleJxr.c_str(), &codecOomDecoder) == OutOfMemory && !codecOomDecoder,
                 "OOM during decoder allocation returns OutOfMemory");
         failAfterCallocs = -1;
         Require(liveBlocks == blocksBefore, "OOM during decoder allocation leaks stream");
-        Require(std::remove(sampleJxr) == 0, "cleanup OOM sample file");
     }
 
     RequireInvalidArgument([&] { codecFactory->createDecoderFromFile(nullptr, &sentinel); },
                            "null filename is accepted");
-    RequireInvalidArgument([&] { codecFactory->createDecoderFromFile("sample.jxr", nullptr); },
+    RequireInvalidArgument([&] { codecFactory->createDecoderFromFile(sampleJxr.c_str(), nullptr); },
                            "null decoder output is accepted");
 
 #ifndef _WIN32

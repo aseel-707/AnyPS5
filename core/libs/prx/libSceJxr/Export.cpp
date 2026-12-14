@@ -27,6 +27,7 @@
 //*@@@---@@@@******************************************************************
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/FileStream.hpp"
 #include "prx/libSceJxr/include/Api.hpp"
 #include "src/EncoderMetadata.hpp"
 #include <algorithm>
@@ -36,6 +37,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include "Stream.hpp"
@@ -121,11 +123,18 @@ std::int64_t AllocateZeroed(void** out, std::size_t size, void** createdOut = nu
 std::int64_t APS5_VABI CloseWS_File_nid_no_patch(Jxr::Stream** stream) {
     if (!stream || !*stream) APS5_INVALID_ARG_EX;
     auto* file = reinterpret_cast<FileStream*>((*stream)->state[0]);
-    if (file) fclose_nid_postfix(file);
+    const auto identity = static_cast<std::uint64_t>((*stream)->state[1]);
+    if (file) {
+        const auto expected = identity != 0 ? std::optional<std::uint64_t>{identity} : std::nullopt;
+        const FileStreamOperation_nid_no_patch operation(file, identity == 0, expected);
+        if (operation.Open()) {
+            fclose_nid_postfix(file);
+        }
+    }
     return WMPFree_nid_postfix(reinterpret_cast<void**>(stream));
 }
 
-std::int64_t APS5_VABI CreateStreamFromFilename_nid_no_patch(Jxr::Stream** stream, const char* filename, const char* mode) {
+std::int64_t OpenJxrFileStreamFromFilename(Jxr::Stream** stream, const char* filename, const char* mode, bool requireSeekableRegular) {
     const auto result = WMPAlloc_nid_postfix(reinterpret_cast<void**>(stream), sizeof(Jxr::Stream));
     if (result < 0) return result;
     auto* created = *stream;
@@ -135,9 +144,15 @@ std::int64_t APS5_VABI CreateStreamFromFilename_nid_no_patch(Jxr::Stream** strea
     created->write = WriteWS_File_nid_postfix;
     created->setPosition = SetPosWS_File_nid_postfix;
     created->getPosition = GetPosWS_File_nid_postfix;
-    auto* file = fopen_nid_postfix(filename, mode);
+    std::uint64_t identity = 0;
+    auto* file = OpenFileStreamWithIdentity_nid_no_patch(filename, mode, &identity, requireSeekableRegular);
     created->state[0] = reinterpret_cast<std::uintptr_t>(file);
+    created->state[1] = file ? static_cast<std::uintptr_t>(identity) : 0;
     return file ? WmpErrSuccess : WmpErrFileIo;
+}
+
+std::int64_t APS5_VABI CreateStreamFromFilename_nid_no_patch(Jxr::Stream** stream, const char* filename, const char* mode) {
+    return OpenJxrFileStreamFromFilename(stream, filename, mode, false);
 }
 
 std::int64_t APS5_VABI CloseWS_Memory_nid_no_patch(Jxr::Stream** stream) {
@@ -358,7 +373,7 @@ std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const ch
     ScopeExit streamGuard{[&]() {
         if (stream != nullptr && stream->close != nullptr) stream->close(&stream);
     }};
-    result = CreateStreamFromFilename_nid_no_patch(&stream, localFilename.c_str(), "rb");
+    result = OpenJxrFileStreamFromFilename(&stream, localFilename.c_str(), "rb", true);
     if (result < 0) return result;
 
     void* createdDecoder = nullptr;
