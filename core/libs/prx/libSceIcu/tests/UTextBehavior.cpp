@@ -1040,6 +1040,96 @@ void TestSetupExtraStorageProvenance() {
     Require(CustomFrees == freesBeforeCopyClose, "tampered tracked extra not freed");
     stackTracked.pExtra = trackedExtraPtr;
     Require(utext_close(reinterpret_cast<UText*>(&stackTracked)) == reinterpret_cast<UText*>(&stackTracked), "close authentic tracked stack extra");
+
+    status = UZeroError;
+    UText* growHeap = utext_setup(nullptr, 16, &status);
+    Require(status == UZeroError && growHeap != nullptr, "setup heap utext for growth failure test");
+    status = UZeroError;
+    Require(utext_setup(growHeap, 32, &status) == growHeap && status == UZeroError, "grow heap utext to separate extra");
+    auto* growView = reinterpret_cast<GuestUTextView*>(growHeap);
+    void* grownExtraPtr = growView->pExtra;
+    Require((growView->flags & UtextExtraHeapAllocated) != 0 && growView->extraSize == 32, "grown extra tracked");
+    const int freesBeforeFailedGrow = CustomFrees;
+    FailAllocs = true;
+    status = UZeroError;
+    Require(utext_setup(growHeap, 64, &status) == growHeap && status == UMemoryAllocationError, "failed growth reports memory error");
+    FailAllocs = false;
+    Require((growView->flags & UtextOpen) != 0, "failed growth keeps UText open");
+    Require(growView->pExtra == grownExtraPtr && growView->extraSize == 32, "failed growth keeps existing extra");
+    Require(CustomFrees == freesBeforeFailedGrow, "failed growth does not prematurely free existing extra");
+    Require(utext_close(growHeap) == nullptr, "close heap utext succeeds after failed growth");
+    Require(CustomFrees == freesBeforeFailedGrow + 2, "close after failed growth frees both extra and heap UText");
+
+#ifdef _WIN32
+    const std::size_t roPageSize = 4096;
+    void* roPage = VirtualAlloc(nullptr, roPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(roPage != nullptr, "allocate page for read-only close test");
+#else
+    const std::size_t roPageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+    void* roPage = mmap(nullptr, roPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED, "map page for read-only close test");
+#endif
+    auto* roView = static_cast<GuestUTextView*>(roPage);
+    std::memset(roView, 0, sizeof(GuestUTextView));
+    roView->magic = UtextMagic;
+    roView->sizeOfStruct = UtextStructSize;
+    auto* roUt = reinterpret_cast<UText*>(roView);
+    status = UZeroError;
+    Require(utext_setup(roUt, 32, &status) == roUt && status == UZeroError, "setup ro-page utext with separate extra");
+    void* roExtraPtr = roView->pExtra;
+    const int freesBeforeRoClose = CustomFrees;
+#ifdef _WIN32
+    DWORD roOldProt = 0;
+    Require(VirtualProtect(roPage, roPageSize, PAGE_READONLY, &roOldProt) != 0, "make close target read-only");
+#else
+    Require(mprotect(roPage, roPageSize, PROT_READ) == 0, "make close target read-only");
+#endif
+    Require(ThrowsGuestFault([&]() { utext_close(roUt); }), "close faults on read-only UText");
+    Require(CustomFrees == freesBeforeRoClose, "read-only close does not free extra");
+#ifdef _WIN32
+    Require(VirtualProtect(roPage, roPageSize, PAGE_READWRITE, &roOldProt) != 0, "restore close target writable");
+#else
+    Require(mprotect(roPage, roPageSize, PROT_READ | PROT_WRITE) == 0, "restore close target writable");
+#endif
+    status = UZeroError;
+    Require(utext_setup(roUt, 16, &status) == roUt && status == UZeroError, "setup reuses extra after failed read-only close");
+    Require(roView->pExtra == roExtraPtr && roView->extraSize == 32, "extra pointer preserved after failed read-only close");
+    Require(utext_close(roUt) == roUt, "close ro-page utext after restoring writability");
+    Require(CustomFrees == freesBeforeRoClose + 1, "ro-page extra freed on valid close");
+#ifdef _WIN32
+    VirtualFree(roPage, 0, MEM_RELEASE);
+#else
+    munmap(roPage, roPageSize);
+#endif
+
+    status = UZeroError;
+    UText* liveHeap = utext_setup(nullptr, 16, &status);
+    Require(status == UZeroError && liveHeap != nullptr, "setup live heap utext for cross-alias check");
+    GuestUTextView forgedTargetingHeap{};
+    forgedTargetingHeap.magic = UtextMagic;
+    forgedTargetingHeap.sizeOfStruct = UtextStructSize;
+    forgedTargetingHeap.flags = UtextOpen | UtextExtraHeapAllocated;
+    forgedTargetingHeap.pExtra = liveHeap;
+    forgedTargetingHeap.extraSize = 16;
+    const int freesBeforeAliasHeap = CustomFrees;
+    Require(ThrowsGuestFault([&]() { utext_close(reinterpret_cast<UText*>(&forgedTargetingHeap)); }), "close rejects forged pExtra targeting live heap UText");
+    Require(CustomFrees == freesBeforeAliasHeap, "live heap UText not freed by forged pExtra");
+
+    GuestUTextView hostForExtra{};
+    hostForExtra.magic = UtextMagic;
+    hostForExtra.sizeOfStruct = UtextStructSize;
+    status = UZeroError;
+    Require(utext_setup(reinterpret_cast<UText*>(&hostForExtra), 160, &status) == reinterpret_cast<UText*>(&hostForExtra) && status == UZeroError, "setup utext with 160-byte extra");
+    auto* forgedInsideExtra = static_cast<GuestUTextView*>(hostForExtra.pExtra);
+    std::memset(forgedInsideExtra, 0, sizeof(GuestUTextView));
+    forgedInsideExtra->magic = UtextMagic;
+    forgedInsideExtra->sizeOfStruct = UtextStructSize;
+    forgedInsideExtra->flags = UtextOpen | UtextHeapAllocated;
+    const int freesBeforeAliasExtra = CustomFrees;
+    Require(ThrowsGuestFault([&]() { utext_close(reinterpret_cast<UText*>(forgedInsideExtra)); }), "close rejects forged heap UText built at live extra buffer");
+    Require(CustomFrees == freesBeforeAliasExtra, "live extra buffer not freed as forged heap UText");
+    Require(utext_close(reinterpret_cast<UText*>(&hostForExtra)) == reinterpret_cast<UText*>(&hostForExtra), "close authentic hostForExtra");
+    Require(utext_close(liveHeap) == nullptr, "close authentic liveHeap");
 }
 
 void TestCustomCallbackProvenance() {

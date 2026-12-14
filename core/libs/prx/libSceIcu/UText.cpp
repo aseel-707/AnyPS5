@@ -147,11 +147,13 @@ struct TrackedExtra {
     void* pExtra = nullptr;
     std::int32_t extraSize = 0;
     bool extraHeapAllocated = false;
+    bool hasActive = true;
 };
 
 std::mutex gHandleMutex;
 std::unordered_map<std::uintptr_t, BoundHandle> gHandles;
 std::unordered_map<std::uintptr_t, TrackedExtra> gExtraAllocations;
+std::unordered_set<std::uintptr_t> gHeapUTexts;
 std::unordered_set<std::uintptr_t> gFrozenCustom;
 std::uint64_t gNextToken = 0x4943555400000001ull;
 
@@ -218,6 +220,13 @@ void RequireGuestReadable(const void* source, std::size_t bytes, const char* cal
     if (!source) GuestFault_nid_no_patch(caller);
     ErrnoGuard guard;
     if (!GuestReadable_nid_no_patch(source, bytes)) GuestFault_nid_no_patch(caller);
+}
+
+void RequireGuestWritable(void* destination, std::size_t bytes, const char* caller) {
+    if (bytes == 0) return;
+    if (!destination) GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    if (!GuestWritable_nid_no_patch(destination, bytes)) GuestFault_nid_no_patch(caller);
 }
 
 void ValidateTerminatedUTF8(const char* source, const char* caller) {
@@ -527,6 +536,21 @@ void ClearFrozenCustom(const UText* ut) {
     gFrozenCustom.erase(reinterpret_cast<std::uintptr_t>(ut));
 }
 
+bool TryRecordHeapUText(const UText* ut) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    try {
+        gHeapUTexts.insert(reinterpret_cast<std::uintptr_t>(ut));
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+void ClearHeapUText(const UText* ut) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    gHeapUTexts.erase(reinterpret_cast<std::uintptr_t>(ut));
+}
+
 bool TryRecordExtraAllocation(const UText* ut, void* pExtra, std::int32_t extraSize, bool extraHeapAllocated) {
     std::lock_guard<std::mutex> lock(gHandleMutex);
     const auto key = reinterpret_cast<std::uintptr_t>(ut);
@@ -535,12 +559,60 @@ bool TryRecordExtraAllocation(const UText* ut, void* pExtra, std::int32_t extraS
         return true;
     }
     try {
-        gExtraAllocations[key] = TrackedExtra{pExtra, extraSize, extraHeapAllocated};
+        gExtraAllocations[key] = TrackedExtra{pExtra, extraSize, extraHeapAllocated, true};
         return true;
     } catch (const std::bad_alloc&) {
         return false;
     }
 }
+
+bool TryEnsureExtraSlot(const UText* ut, bool* insertedSlot) {
+    *insertedSlot = false;
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    if (gExtraAllocations.find(key) != gExtraAllocations.end()) return true;
+    try {
+        gExtraAllocations.emplace(key, TrackedExtra{nullptr, 0, false, false});
+        *insertedSlot = true;
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+void CommitStagedExtraAllocation(const UText* ut, void* pExtra, std::int32_t extraSize) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    const auto it = gExtraAllocations.find(key);
+    if (it != gExtraAllocations.end()) {
+        it->second = TrackedExtra{pExtra, extraSize, true, true};
+    } else {
+        gExtraAllocations[key] = TrackedExtra{pExtra, extraSize, true, true};
+    }
+}
+
+void ReleaseInactiveExtraSlot(const UText* ut) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    const auto it = gExtraAllocations.find(key);
+    if (it != gExtraAllocations.end() && !it->second.hasActive) {
+        gExtraAllocations.erase(it);
+    }
+}
+
+struct StagedExtraGuard {
+    const UText* ut = nullptr;
+    void* extra = nullptr;
+    bool insertedSlot = false;
+    void Disarm() {
+        extra = nullptr;
+        insertedSlot = false;
+    }
+    ~StagedExtraGuard() {
+        if (insertedSlot) ReleaseInactiveExtraSlot(ut);
+        if (extra != nullptr) IcuReleaseMemory_nid_no_patch(extra);
+    }
+};
 
 void ClearExtraAllocation(const UText* ut) {
     std::lock_guard<std::mutex> lock(gHandleMutex);
@@ -552,12 +624,15 @@ void ValidateRetainedExtra(const UText* ut, const GuestUText& g, const char* cal
     const bool claimsExtra = g.pExtra != nullptr || g.extraSize != 0 || hasExtraFlag;
     std::lock_guard<std::mutex> lock(gHandleMutex);
     const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    const auto it = gExtraAllocations.find(key);
     if (!claimsExtra) {
-        gExtraAllocations.erase(key);
+        if (it != gExtraAllocations.end() && it->second.hasActive) {
+            gExtraAllocations.erase(it);
+        }
         return;
     }
-    const auto it = gExtraAllocations.find(key);
     if (it == gExtraAllocations.end() ||
+        !it->second.hasActive ||
         it->second.pExtra != g.pExtra ||
         it->second.extraSize != g.extraSize ||
         it->second.extraHeapAllocated != hasExtraFlag) {
@@ -565,35 +640,44 @@ void ValidateRetainedExtra(const UText* ut, const GuestUText& g, const char* cal
     }
 }
 
-void ValidateCloseExtra(const UText* ut, const GuestUText& g, const char* caller) {
+void ValidateCloseState(const UText* ut, const GuestUText& g, const char* caller) {
     const bool hasExtraFlag = (g.flags & UtextExtraHeapAllocated) != 0;
     const auto key = reinterpret_cast<std::uintptr_t>(ut);
     std::lock_guard<std::mutex> lock(gHandleMutex);
     const auto it = gExtraAllocations.find(key);
-    if (it != gExtraAllocations.end()) {
+    if (it != gExtraAllocations.end() && it->second.hasActive) {
         if (it->second.pExtra != g.pExtra ||
             it->second.extraSize != g.extraSize ||
             it->second.extraHeapAllocated != hasExtraFlag) {
             GuestFault_nid_no_patch(caller);
         }
-        return;
-    }
-    if (hasExtraFlag && g.pExtra != nullptr) {
+    } else if (hasExtraFlag && g.pExtra != nullptr) {
+        const auto extraAddr = reinterpret_cast<std::uintptr_t>(g.pExtra);
+        if (gHeapUTexts.find(extraAddr) != gHeapUTexts.end()) {
+            GuestFault_nid_no_patch(caller);
+        }
         for (const auto& entry : gExtraAllocations) {
-            if (entry.second.pExtra == g.pExtra) {
+            if (entry.second.hasActive && entry.second.pExtra == g.pExtra) {
+                GuestFault_nid_no_patch(caller);
+            }
+        }
+    }
+    if ((g.flags & UtextHeapAllocated) != 0 && gHeapUTexts.find(key) == gHeapUTexts.end()) {
+        for (const auto& entry : gExtraAllocations) {
+            if (entry.second.hasActive && reinterpret_cast<std::uintptr_t>(entry.second.pExtra) == key) {
                 GuestFault_nid_no_patch(caller);
             }
         }
     }
 }
 
-bool ValidateAndTakeCloseExtra(const UText* ut, const GuestUText& g, const char* caller, void** extraToRelease) {
+bool ConsumeCloseExtra(const UText* ut, const GuestUText& g, const char* caller, void** extraToRelease) {
     *extraToRelease = nullptr;
     const bool hasExtraFlag = (g.flags & UtextExtraHeapAllocated) != 0;
     const auto key = reinterpret_cast<std::uintptr_t>(ut);
     std::lock_guard<std::mutex> lock(gHandleMutex);
     const auto it = gExtraAllocations.find(key);
-    if (it != gExtraAllocations.end()) {
+    if (it != gExtraAllocations.end() && it->second.hasActive) {
         if (it->second.pExtra != g.pExtra ||
             it->second.extraSize != g.extraSize ||
             it->second.extraHeapAllocated != hasExtraFlag) {
@@ -604,14 +688,15 @@ bool ValidateAndTakeCloseExtra(const UText* ut, const GuestUText& g, const char*
             gExtraAllocations.erase(it);
             return true;
         }
-        if ((g.flags & UtextHeapAllocated) != 0) {
-            gExtraAllocations.erase(it);
-        }
         return false;
     }
     if (hasExtraFlag && g.pExtra != nullptr) {
+        const auto extraAddr = reinterpret_cast<std::uintptr_t>(g.pExtra);
+        if (gHeapUTexts.find(extraAddr) != gHeapUTexts.end()) {
+            GuestFault_nid_no_patch(caller);
+        }
         for (const auto& entry : gExtraAllocations) {
-            if (entry.second.pExtra == g.pExtra) {
+            if (entry.second.hasActive && entry.second.pExtra == g.pExtra) {
                 GuestFault_nid_no_patch(caller);
             }
         }
@@ -1064,8 +1149,15 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
         }
         ClearStaleRegistration(reinterpret_cast<UText*>(raw));
         ClearExtraAllocation(reinterpret_cast<UText*>(raw));
+        ClearHeapUText(reinterpret_cast<UText*>(raw));
+        if (!TryRecordHeapUText(reinterpret_cast<UText*>(raw))) {
+            IcuReleaseMemory_nid_no_patch(raw);
+            WriteStatus(status, incoming, MemoryAllocationError, __func__);
+            return nullptr;
+        }
         if (extraSpace > 0) {
             if (!TryRecordExtraAllocation(reinterpret_cast<UText*>(raw), init.pExtra, extraSpace, false)) {
+                ClearHeapUText(reinterpret_cast<UText*>(raw));
                 IcuReleaseMemory_nid_no_patch(raw);
                 WriteStatus(status, incoming, MemoryAllocationError, __func__);
                 return nullptr;
@@ -1086,6 +1178,22 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
 
     GuestUText g = LoadUText(ut, __func__);
     ValidateRetainedExtra(ut, g, __func__);
+    RequireGuestWritable(ut, sizeof(GuestUText), __func__);
+
+    StagedExtraGuard staged{ut, nullptr, false};
+    if (extraSpace > g.extraSize) {
+        void* extra = uprv_malloc_nid_postfix(static_cast<std::size_t>(extraSpace));
+        if (!extra) {
+            WriteStatus(status, incoming, MemoryAllocationError, __func__);
+            return ut;
+        }
+        staged.extra = extra;
+        if (!TryEnsureExtraSlot(ut, &staged.insertedSlot)) {
+            WriteStatus(status, incoming, MemoryAllocationError, __func__);
+            return ut;
+        }
+    }
+
     if ((g.flags & UtextOpen) != 0) {
         CloseProvider(ut, g, __func__);
         g = LoadUText(ut, __func__);
@@ -1096,25 +1204,16 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
     if (IsBuiltinFuncsTable(g.pFuncs)) {
         g.pFuncs = nullptr;
     }
-    g.flags &= ~UtextOpen;
-    WriteField<std::int32_t>(ut, offsetof(GuestUText, flags), g.flags, __func__);
 
-    if (extraSpace > g.extraSize) {
-        void* extra = uprv_malloc_nid_postfix(static_cast<std::size_t>(extraSpace));
-        if (!extra) {
-            WriteStatus(status, incoming, MemoryAllocationError, __func__);
-            return ut;
-        }
+    if (staged.extra != nullptr) {
         void* oldExtra = ((g.flags & UtextExtraHeapAllocated) != 0) ? g.pExtra : nullptr;
-        if (!TryRecordExtraAllocation(ut, extra, extraSpace, true)) {
-            IcuReleaseMemory_nid_no_patch(extra);
-            WriteStatus(status, incoming, MemoryAllocationError, __func__);
-            return ut;
-        }
+        void* newExtra = staged.extra;
+        CommitStagedExtraAllocation(ut, newExtra, extraSpace);
+        staged.Disarm();
         if (oldExtra != nullptr) {
             IcuReleaseMemory_nid_no_patch(oldExtra);
         }
-        g.pExtra = extra;
+        g.pExtra = newExtra;
         g.extraSize = extraSpace;
         g.flags |= UtextExtraHeapAllocated;
     }
@@ -1151,13 +1250,15 @@ UText* APS5_VABI utext_close(UText* ut) {
     const std::int32_t initialFlags = ReadField<std::int32_t>(ut, offsetof(GuestUText, flags), __func__);
     if (magic != UtextMagic || (initialFlags & UtextOpen) == 0) return ut;
     const GuestUText g = LoadUText(ut, __func__);
-    ValidateCloseExtra(ut, g, __func__);
+    RequireGuestWritable(ut, sizeof(GuestUText), __func__);
+    ValidateCloseState(ut, g, __func__);
     CloseProvider(ut, g, __func__);
     const GuestUText afterClose = LoadUText(ut, __func__);
-    void* extraToRelease = nullptr;
-    const bool releaseExtra = ValidateAndTakeCloseExtra(ut, afterClose, __func__, &extraToRelease);
+    ValidateCloseState(ut, afterClose, __func__);
     std::int32_t flags = afterClose.flags & ~UtextOpen;
     WriteField<std::int32_t>(ut, offsetof(GuestUText, flags), flags, __func__);
+    void* extraToRelease = nullptr;
+    const bool releaseExtra = ConsumeCloseExtra(ut, afterClose, __func__, &extraToRelease);
     if (releaseExtra) {
         IcuReleaseMemory_nid_no_patch(extraToRelease);
         WriteField<void*>(ut, offsetof(GuestUText, pExtra), nullptr, __func__);
@@ -1167,8 +1268,9 @@ UText* APS5_VABI utext_close(UText* ut) {
     }
     WriteField<const GuestUTextFuncs*>(ut, offsetof(GuestUText, pFuncs), nullptr, __func__);
     if ((flags & UtextHeapAllocated) != 0) {
-        ClearExtraAllocation(ut);
         WriteField<std::uint32_t>(ut, offsetof(GuestUText, magic), 0, __func__);
+        ClearExtraAllocation(ut);
+        ClearHeapUText(ut);
         IcuReleaseMemory_nid_no_patch(ut);
         return nullptr;
     }
