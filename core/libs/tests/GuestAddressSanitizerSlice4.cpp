@@ -464,7 +464,7 @@ int main() {
     TestDestroyAndRecreate();
     TestMultiThreadedIsolation();
 
-    Require(ThrowsNotImplemented([] { (void)__asan_init(); }));
+    Require(ThrowsNotImplemented([] { (void)__asan_handle_no_return(); }));
 
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     return 0;
