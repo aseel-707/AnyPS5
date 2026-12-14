@@ -1,6 +1,7 @@
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 
 #ifdef _WIN32
@@ -28,6 +30,11 @@
 #endif
 
 namespace {
+
+constexpr std::size_t kShadowScale = 3;
+constexpr std::size_t kShadowGranule = std::size_t{1} << kShadowScale;
+constexpr std::size_t kShadowOffset = 0x00007fff8000ULL;
+constexpr std::size_t kAllocaRedzoneSize = 32;
 
 class ErrnoGuard {
 public:
@@ -47,157 +54,82 @@ struct AllocationRecord {
     std::uint64_t generation;
 };
 
+struct AccessErrorRecord {
+    std::uintptr_t address;
+    std::size_t size;
+    bool isWrite;
+};
+
 class PoisonMap {
 public:
-    using IntervalMap = std::map<std::uintptr_t, std::uintptr_t>;
+    static constexpr unsigned char kFullPoison = 0xFF;
+
+    struct PoisonInterval {
+        std::uintptr_t end;
+        unsigned char value;
+    };
+
+    using IntervalMap = std::map<std::uintptr_t, PoisonInterval>;
     using NodeType = IntervalMap::node_type;
 
     static NodeType PrepareNode() {
         IntervalMap staging;
-        staging.emplace(0, 0);
+        staging.emplace(0, PoisonInterval{0, 0});
         return staging.extract(staging.begin());
     }
 
     void Poison(std::uintptr_t start, std::size_t size) {
-        if (size == 0) return;
-        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
-        if (end <= start) return;
-        auto it = intervals.lower_bound(start);
-        if (it != intervals.begin()) {
-            auto prev = std::prev(it);
-            if (prev->second >= start) it = prev;
-        }
-        if (it == intervals.end() || it->first > end) {
-            intervals.emplace(start, end);
-            return;
-        }
-        std::uintptr_t mergedStart = std::min(start, it->first);
-        std::uintptr_t mergedEnd = std::max(end, it->second);
-        auto next = std::next(it);
-        NodeType reused = intervals.extract(it);
-        it = next;
-        while (it != intervals.end() && it->first <= mergedEnd) {
-            mergedEnd = std::max(mergedEnd, it->second);
-            it = intervals.erase(it);
-        }
-        reused.key() = mergedStart;
-        reused.mapped() = mergedEnd;
-        intervals.insert(std::move(reused));
+        SetRange(start, size, kFullPoison);
     }
 
-    void PoisonWithNode(std::uintptr_t start, std::size_t size, NodeType& spare) noexcept {
-        if (size == 0) return;
-        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
-        if (end <= start) return;
-        auto it = intervals.lower_bound(start);
-        if (it != intervals.begin()) {
-            auto prev = std::prev(it);
-            if (prev->second >= start) it = prev;
-        }
-        if (it == intervals.end() || it->first > end) {
-            spare.key() = start;
-            spare.mapped() = end;
-            intervals.insert(std::move(spare));
-            return;
-        }
-        std::uintptr_t mergedStart = std::min(start, it->first);
-        std::uintptr_t mergedEnd = std::max(end, it->second);
-        auto next = std::next(it);
-        NodeType reused = intervals.extract(it);
-        it = next;
-        while (it != intervals.end() && it->first <= mergedEnd) {
-            mergedEnd = std::max(mergedEnd, it->second);
-            it = intervals.erase(it);
-        }
-        reused.key() = mergedStart;
-        reused.mapped() = mergedEnd;
-        intervals.insert(std::move(reused));
+    void PoisonWithNodes(std::uintptr_t start, std::size_t size, NodeType& spare1, NodeType& spare2) noexcept {
+        SetRangeWithNodes(start, size, kFullPoison, spare1, spare2);
     }
 
     void Unpoison(std::uintptr_t start, std::size_t size) {
-        if (size == 0) return;
-        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
-        if (end <= start) return;
-        auto it = intervals.lower_bound(start);
-        if (it != intervals.begin()) {
-            auto prev = std::prev(it);
-            if (prev->second > start) it = prev;
-        }
-        while (it != intervals.end() && it->first < end) {
-            const std::uintptr_t curStart = it->first;
-            const std::uintptr_t curEnd = it->second;
-            if (curStart < start && curEnd > end) {
-                NodeType rightNode = PrepareNode();
-                rightNode.key() = end;
-                rightNode.mapped() = curEnd;
-                it->second = start;
-                intervals.insert(std::move(rightNode));
-                break;
-            }
-            if (curStart < start) {
-                it->second = start;
-                ++it;
-            } else if (curEnd > end) {
-                NodeType moved = intervals.extract(it);
-                moved.key() = end;
-                intervals.insert(std::move(moved));
-                break;
-            } else {
-                it = intervals.erase(it);
-            }
-        }
+        SetRange(start, size, 0);
     }
 
     void UnpoisonWithNode(std::uintptr_t start, std::size_t size, NodeType& spare) noexcept {
         if (size == 0) return;
         const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
         if (end <= start) return;
-        auto it = intervals.lower_bound(start);
-        if (it != intervals.begin()) {
-            auto prev = std::prev(it);
-            if (prev->second > start) it = prev;
-        }
-        while (it != intervals.end() && it->first < end) {
-            const std::uintptr_t curStart = it->first;
-            const std::uintptr_t curEnd = it->second;
-            if (curStart < start && curEnd > end) {
-                spare.key() = end;
-                spare.mapped() = curEnd;
-                it->second = start;
-                intervals.insert(std::move(spare));
-                break;
-            }
-            if (curStart < start) {
-                it->second = start;
-                ++it;
-            } else if (curEnd > end) {
-                NodeType moved = intervals.extract(it);
-                moved.key() = end;
-                intervals.insert(std::move(moved));
-                break;
-            } else {
-                it = intervals.erase(it);
-            }
-        }
+        ClearRangeWithNode(start, end, spare);
+    }
+
+    void SetPartial(std::uintptr_t start, std::size_t size, unsigned char addressableBytes) {
+        SetRange(start, size, addressableBytes);
     }
 
     bool IsPoisoned(std::uintptr_t addr) const {
         auto it = intervals.upper_bound(addr);
         if (it == intervals.begin()) return false;
         auto prev = std::prev(it);
-        return prev->second > addr;
+        if (prev->second.end <= addr) return false;
+        const unsigned char val = prev->second.value;
+        if (val >= kShadowGranule) return true;
+        return (addr & (kShadowGranule - 1)) >= val;
     }
 
     std::optional<std::uintptr_t> FirstPoisoned(std::uintptr_t start, std::size_t size) const {
         if (size == 0) return std::nullopt;
         const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
         if (end <= start) return std::nullopt;
-        auto it = intervals.upper_bound(start);
+        auto it = intervals.lower_bound(start);
         if (it != intervals.begin()) {
             auto prev = std::prev(it);
-            if (prev->second > start) return start;
+            if (prev->second.end > start) it = prev;
         }
-        if (it != intervals.end() && it->first < end) return it->first;
+        for (; it != intervals.end() && it->first < end; ++it) {
+            const std::uintptr_t lo = std::max(start, it->first);
+            const std::uintptr_t hi = std::min(end, it->second.end);
+            if (lo >= hi) continue;
+            const unsigned char val = it->second.value;
+            if (val >= kShadowGranule) return lo;
+            const std::size_t rem = static_cast<std::size_t>(lo & (kShadowGranule - 1));
+            if (rem >= val) return lo;
+            if (static_cast<std::size_t>(val - rem) < hi - lo) return lo + (val - rem);
+        }
         return std::nullopt;
     }
 
@@ -205,16 +137,101 @@ public:
         if (size == 0) return std::nullopt;
         const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
         if (end <= start) return std::nullopt;
-        auto it = intervals.upper_bound(start);
+        std::uintptr_t cur = start;
+        auto it = intervals.lower_bound(start);
         if (it != intervals.begin()) {
             auto prev = std::prev(it);
-            if (prev->second >= end) return std::nullopt;
-            if (prev->second > start) return prev->second;
+            if (prev->second.end > start) it = prev;
         }
-        return start;
+        while (cur < end) {
+            if (it == intervals.end() || it->first > cur) return cur;
+            const std::uintptr_t segEnd = std::min(end, it->second.end);
+            const unsigned char val = it->second.value;
+            if (val >= kShadowGranule) {
+                cur = segEnd;
+                ++it;
+                continue;
+            }
+            const std::size_t rem = static_cast<std::size_t>(cur & (kShadowGranule - 1));
+            if (rem < val) return cur;
+            const std::size_t toNextGranule = kShadowGranule - rem;
+            if (toNextGranule < segEnd - cur) return cur + toNextGranule;
+            cur = segEnd;
+            ++it;
+        }
+        return std::nullopt;
     }
 
 private:
+    void ClearRangeWithNode(std::uintptr_t start, std::uintptr_t end, NodeType& spare) noexcept {
+        auto it = intervals.lower_bound(start);
+        if (it != intervals.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second.end > start) it = prev;
+        }
+        while (it != intervals.end() && it->first < end) {
+            const std::uintptr_t curStart = it->first;
+            const std::uintptr_t curEnd = it->second.end;
+            const unsigned char curVal = it->second.value;
+            if (curStart < start && curEnd > end) {
+                spare.key() = end;
+                spare.mapped() = PoisonInterval{curEnd, curVal};
+                it->second.end = start;
+                intervals.insert(std::move(spare));
+                break;
+            }
+            if (curStart < start) {
+                it->second.end = start;
+                ++it;
+            } else if (curEnd > end) {
+                NodeType moved = intervals.extract(it);
+                moved.key() = end;
+                intervals.insert(std::move(moved));
+                break;
+            } else {
+                it = intervals.erase(it);
+            }
+        }
+    }
+
+    void SetRangeWithNodes(std::uintptr_t start, std::size_t size, unsigned char value, NodeType& spare1, NodeType& spare2) noexcept {
+        if (size == 0) return;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return;
+        ClearRangeWithNode(start, end, spare1);
+        if (value == 0) return;
+        auto next = intervals.lower_bound(start);
+        if (next != intervals.begin()) {
+            auto prev = std::prev(next);
+            if (prev->second.end == start && prev->second.value == value) {
+                prev->second.end = end;
+                if (next != intervals.end() && next->first == end && next->second.value == value) {
+                    prev->second.end = next->second.end;
+                    intervals.erase(next);
+                }
+                return;
+            }
+        }
+        if (next != intervals.end() && next->first == end && next->second.value == value) {
+            NodeType moved = intervals.extract(next);
+            moved.key() = start;
+            intervals.insert(std::move(moved));
+            return;
+        }
+        spare2.key() = start;
+        spare2.mapped() = PoisonInterval{end, value};
+        intervals.insert(std::move(spare2));
+    }
+
+    void SetRange(std::uintptr_t start, std::size_t size, unsigned char value) {
+        if (size == 0) return;
+        const std::uintptr_t end = size > UINTPTR_MAX - start ? UINTPTR_MAX : start + size;
+        if (end <= start) return;
+        NodeType spare1 = PrepareNode();
+        NodeType spare2 = value != 0 ? PrepareNode() : NodeType{};
+        SetRangeWithNodes(start, size, value, spare1, spare2);
+    }
+
     IntervalMap intervals;
 };
 
@@ -227,6 +244,7 @@ public:
         AllocationNode allocNode;
         PoisonMap::NodeType poisonNode1;
         PoisonMap::NodeType poisonNode2;
+        PoisonMap::NodeType poisonNode3;
     };
 
     static AllocationNode PrepareAllocationNode() {
@@ -240,6 +258,7 @@ public:
         return PreparedAllocation{
             PrepareAllocationNode(),
             PoisonMap::PrepareNode(),
+            PoisonMap::NodeType{},
             PoisonMap::NodeType{}
         };
     }
@@ -249,6 +268,7 @@ public:
         return PreparedAllocation{
             PrepareAllocationNode(),
             PoisonMap::PrepareNode(),
+            PoisonMap::PrepareNode(),
             PoisonMap::PrepareNode()
         };
     }
@@ -256,6 +276,80 @@ public:
     static PoisonMap::NodeType PrepareForFree() {
         ErrnoGuard guard;
         return PoisonMap::PrepareNode();
+    }
+
+    void MarkInitialized() noexcept {
+        initialized.store(true, std::memory_order_release);
+    }
+
+    void PoisonAlloca(std::uintptr_t addr, std::size_t size, const char* funcName) {
+        if (addr < kAllocaRedzoneSize || size > UINTPTR_MAX - addr) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t end = addr + size;
+        if (end > UINTPTR_MAX - (kAllocaRedzoneSize - 1)) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t alignedEnd =
+            (end + (kAllocaRedzoneSize - 1)) & ~static_cast<std::uintptr_t>(kAllocaRedzoneSize - 1);
+        if (alignedEnd > UINTPTR_MAX - kAllocaRedzoneSize) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t rightEnd = alignedEnd + kAllocaRedzoneSize;
+        ErrnoGuard guard;
+        auto node1 = PoisonMap::PrepareNode();
+        auto node2 = PoisonMap::PrepareNode();
+        auto node3 = PoisonMap::PrepareNode();
+        auto node4 = PoisonMap::PrepareNode();
+        auto node5 = PoisonMap::PrepareNode();
+        std::lock_guard<std::mutex> lock(mutex);
+        poisonMap.PoisonWithNodes(addr - kAllocaRedzoneSize, kAllocaRedzoneSize, node1, node2);
+        poisonMap.UnpoisonWithNode(addr, size, node3);
+        poisonMap.PoisonWithNodes(end, rightEnd - end, node4, node5);
+    }
+
+    void UnpoisonAllocas(std::uintptr_t top, std::uintptr_t bottom) {
+        if (top == 0 || top >= bottom) return;
+        ErrnoGuard guard;
+        auto node = PoisonMap::PrepareNode();
+        std::lock_guard<std::mutex> lock(mutex);
+        poisonMap.UnpoisonWithNode(top, bottom - top, node);
+    }
+
+    void ApplyShadowBytes(std::uintptr_t shadowAddr, std::size_t shadowSize, unsigned char value, const char* funcName) {
+        if (shadowSize == 0) return;
+        if (shadowAddr < kShadowOffset || shadowSize > UINTPTR_MAX - shadowAddr) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t shadowRel = shadowAddr - kShadowOffset;
+        constexpr std::uintptr_t kMaxShadowRel = UINTPTR_MAX >> kShadowScale;
+        if (shadowRel > kMaxShadowRel || shadowSize > kMaxShadowRel - shadowRel) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        const std::uintptr_t appStart = shadowRel << kShadowScale;
+        const std::size_t appSize = shadowSize << kShadowScale;
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (value == 0) {
+            poisonMap.Unpoison(appStart, appSize);
+        } else if (value < kShadowGranule) {
+            poisonMap.SetPartial(appStart, appSize, value);
+        } else {
+            poisonMap.Poison(appStart, appSize);
+        }
+    }
+
+    bool IsRangePoisoned(std::uintptr_t addr, std::size_t size) const {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        return poisonMap.FirstPoisoned(addr, size).has_value();
+    }
+
+    void RecordAccessError(std::uintptr_t addr, std::size_t size, bool isWrite) {
+        ErrnoGuard guard;
+        std::lock_guard<std::mutex> lock(mutex);
+        lastError = AccessErrorRecord{addr, size, isWrite};
+        ++errorCount;
     }
 
     std::optional<std::uint64_t> GetAllocationGeneration(const void* ptr) const {
@@ -321,7 +415,7 @@ public:
                     poisonMap.UnpoisonWithNode(addr, newRequestedSize, prepared.poisonNode1);
                 }
                 if (newRequestedSize < highWater) {
-                    poisonMap.PoisonWithNode(addr + newRequestedSize, highWater - newRequestedSize, prepared.poisonNode2);
+                    poisonMap.PoisonWithNodes(addr + newRequestedSize, highWater - newRequestedSize, prepared.poisonNode2, prepared.poisonNode3);
                 }
             } else {
                 prepared.allocNode.key() = addr;
@@ -428,9 +522,10 @@ public:
         ErrnoGuard guard;
         auto node1 = PoisonMap::PrepareNode();
         auto node2 = PoisonMap::PrepareNode();
+        auto node3 = PoisonMap::PrepareNode();
         std::lock_guard<std::mutex> lock(mutex);
         poisonMap.UnpoisonWithNode(beg, newMid - beg, node1);
-        poisonMap.PoisonWithNode(newMid, end - newMid, node2);
+        poisonMap.PoisonWithNodes(newMid, end - newMid, node2, node3);
     }
 
     void AnnotateDoubleEnded(std::uintptr_t storageBeg, std::uintptr_t storageEnd, std::uintptr_t newBeg, std::uintptr_t newEnd) {
@@ -438,10 +533,12 @@ public:
         auto node1 = PoisonMap::PrepareNode();
         auto node2 = PoisonMap::PrepareNode();
         auto node3 = PoisonMap::PrepareNode();
+        auto node4 = PoisonMap::PrepareNode();
+        auto node5 = PoisonMap::PrepareNode();
         std::lock_guard<std::mutex> lock(mutex);
-        poisonMap.PoisonWithNode(storageBeg, newBeg - storageBeg, node1);
-        poisonMap.UnpoisonWithNode(newBeg, newEnd - newBeg, node2);
-        poisonMap.PoisonWithNode(newEnd, storageEnd - newEnd, node3);
+        poisonMap.PoisonWithNodes(storageBeg, newBeg - storageBeg, node1, node2);
+        poisonMap.UnpoisonWithNode(newBeg, newEnd - newBeg, node3);
+        poisonMap.PoisonWithNodes(newEnd, storageEnd - newEnd, node4, node5);
     }
 
     std::optional<std::uintptr_t> FindBadContiguous(std::uintptr_t beg, std::uintptr_t mid, std::uintptr_t end) const {
@@ -460,11 +557,14 @@ public:
     }
 
 private:
+    std::atomic<bool> initialized{false};
     mutable std::mutex mutex;
     std::map<std::uintptr_t, AllocationRecord> allocations;
     std::size_t currentAllocatedBytes = 0;
     std::uint64_t nextGeneration = 1;
     PoisonMap poisonMap;
+    std::optional<AccessErrorRecord> lastError;
+    std::uint64_t errorCount = 0;
 };
 
 SanitizerState& GetState() {
@@ -618,7 +718,37 @@ void UnalignedStore(void* ptr, TValue value, const char* funcName) {
     }
 }
 
-} // namespace
+bool IsGuestRangeReadable(std::uintptr_t addr, std::size_t size) {
+    return GuestWriteWatch::GuestWriteWatchCheckReadable_nid_postfix(
+        addr, size,
+        [](void*, std::uintptr_t begin, std::size_t bytes) {
+            return GuestReadable_nid_no_patch(reinterpret_cast<const void*>(begin), bytes);
+        },
+        nullptr);
+}
+
+void CheckMemoryAccess(std::uintptr_t addr, std::size_t size, bool isWrite, bool abortOnError, const char* funcName) {
+    if (size == 0) return;
+    bool valid = addr != 0 && size <= UINTPTR_MAX - addr && !GetState().IsRangePoisoned(addr, size);
+    if (valid) {
+        ErrnoGuard guard;
+        valid = isWrite
+            ? GuestWritable_nid_no_patch(reinterpret_cast<void*>(addr), size)
+            : IsGuestRangeReadable(addr, size);
+    }
+    if (!valid) {
+        GetState().RecordAccessError(addr, size, isWrite);
+        if (abortOnError) {
+            GuestFault_nid_no_patch(funcName);
+        }
+    }
+}
+
+void SetShadowBytes(std::uintptr_t addr, std::size_t size, unsigned char value, const char* funcName) {
+    GetState().ApplyShadowBytes(addr, size, value, funcName);
+}
+
+}
 
 extern "C" {
 
@@ -647,14 +777,12 @@ void* APS5_VABI __asan_aligned_alloc(std::size_t alignment, std::size_t size) {
     return result;
 }
 
-int APS5_VABI __asan_alloca_poison() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_alloca_poison(std::uintptr_t addr, std::size_t size) {
+    GetState().PoisonAlloca(addr, size, __func__);
 }
 
-int APS5_VABI __asan_allocas_unpoison() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_allocas_unpoison(std::uintptr_t top, std::uintptr_t bottom) {
+    GetState().UnpoisonAllocas(top, bottom);
 }
 
 int APS5_VABI __asan_before_dynamic_init() {
@@ -876,9 +1004,21 @@ int APS5_VABI __asan_get_report_sp() {
     return 0;
 }
 
-int APS5_VABI __asan_get_shadow_mapping() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_get_shadow_mapping(std::size_t* shadowScale, std::size_t* shadowOffset) {
+    if (shadowScale == nullptr || shadowOffset == nullptr) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    ErrnoGuard guard;
+    if (!GuestWritable_nid_no_patch(shadowScale, sizeof(std::size_t)) ||
+        !GuestWritable_nid_no_patch(shadowOffset, sizeof(std::size_t))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const std::size_t scale = kShadowScale;
+    const std::size_t offset = kShadowOffset;
+    if (!GuestCopyOut_nid_no_patch(shadowScale, &scale, sizeof(scale)) ||
+        !GuestCopyOut_nid_no_patch(shadowOffset, &offset, sizeof(offset))) {
+        GuestFault_nid_no_patch(__func__);
+    }
 }
 
 int APS5_VABI __asan_handle_no_return() {
@@ -886,74 +1026,60 @@ int APS5_VABI __asan_handle_no_return() {
     return 0;
 }
 
-int APS5_VABI __asan_init() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_init() {
+    GetState().MarkInitialized();
 }
 
-int APS5_VABI __asan_init_v5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_init_v5() {
+    GetState().MarkInitialized();
 }
 
-int APS5_VABI __asan_load1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load1(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 1, false, true, __func__);
 }
 
-int APS5_VABI __asan_load16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load16(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 16, false, true, __func__);
 }
 
-int APS5_VABI __asan_load16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load16_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 16, false, false, __func__);
 }
 
-int APS5_VABI __asan_load1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load1_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 1, false, false, __func__);
 }
 
-int APS5_VABI __asan_load2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load2(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 2, false, true, __func__);
 }
 
-int APS5_VABI __asan_load2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load2_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 2, false, false, __func__);
 }
 
-int APS5_VABI __asan_load4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load4(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 4, false, true, __func__);
 }
 
-int APS5_VABI __asan_load4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load4_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 4, false, false, __func__);
 }
 
-int APS5_VABI __asan_load8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load8(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 8, false, true, __func__);
 }
 
-int APS5_VABI __asan_load8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_load8_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 8, false, false, __func__);
 }
 
-int APS5_VABI __asan_loadN() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_loadN(std::uintptr_t addr, std::size_t size) {
+    CheckMemoryAccess(addr, size, false, true, __func__);
 }
 
-int APS5_VABI __asan_loadN_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_loadN_noabort(std::uintptr_t addr, std::size_t size) {
+    CheckMemoryAccess(addr, size, false, false, __func__);
 }
 
 int APS5_VABI __asan_load_cxx_array_cookie() {
@@ -1417,69 +1543,56 @@ int APS5_VABI __asan_set_error_report_callback() {
     return 0;
 }
 
-int APS5_VABI __asan_set_shadow_00() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_00(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x00, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_01() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_01(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x01, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_02() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_02(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x02, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_03() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_03(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x03, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_04() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_04(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x04, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_05() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_05(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x05, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_06() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_06(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x06, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_07() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_07(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0x07, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f1(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf1, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f2(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf2, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f3() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f3(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf3, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f5() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f5(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf5, __func__);
 }
 
-int APS5_VABI __asan_set_shadow_f8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_set_shadow_f8(std::uintptr_t addr, std::size_t size) {
+    SetShadowBytes(addr, size, 0xf8, __func__);
 }
 
 int APS5_VABI __asan_stack_free_0() {
@@ -1647,64 +1760,52 @@ int APS5_VABI __asan_stack_malloc_always_9() {
     return 0;
 }
 
-int APS5_VABI __asan_store1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store1(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 1, true, true, __func__);
 }
 
-int APS5_VABI __asan_store16() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store16(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 16, true, true, __func__);
 }
 
-int APS5_VABI __asan_store16_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store16_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 16, true, false, __func__);
 }
 
-int APS5_VABI __asan_store1_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store1_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 1, true, false, __func__);
 }
 
-int APS5_VABI __asan_store2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store2(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 2, true, true, __func__);
 }
 
-int APS5_VABI __asan_store2_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store2_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 2, true, false, __func__);
 }
 
-int APS5_VABI __asan_store4() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store4(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 4, true, true, __func__);
 }
 
-int APS5_VABI __asan_store4_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store4_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 4, true, false, __func__);
 }
 
-int APS5_VABI __asan_store8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store8(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 8, true, true, __func__);
 }
 
-int APS5_VABI __asan_store8_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_store8_noabort(std::uintptr_t addr) {
+    CheckMemoryAccess(addr, 8, true, false, __func__);
 }
 
-int APS5_VABI __asan_storeN() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_storeN(std::uintptr_t addr, std::size_t size) {
+    CheckMemoryAccess(addr, size, true, true, __func__);
 }
 
-int APS5_VABI __asan_storeN_noabort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_storeN_noabort(std::uintptr_t addr, std::size_t size) {
+    CheckMemoryAccess(addr, size, true, false, __func__);
 }
 
 void APS5_VABI __asan_unpoison_intra_object_redzone(std::uintptr_t ptr, std::size_t size) {
@@ -1739,19 +1840,16 @@ int APS5_VABI __asan_update_allocation_context() {
     return 0;
 }
 
-int APS5_VABI __asan_version_mismatch_check_v6() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_version_mismatch_check_v6() {
+    GetState().MarkInitialized();
 }
 
-int APS5_VABI __asan_version_mismatch_check_v7() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_version_mismatch_check_v7() {
+    GetState().MarkInitialized();
 }
 
-int APS5_VABI __asan_version_mismatch_check_v8() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI __asan_version_mismatch_check_v8() {
+    GetState().MarkInitialized();
 }
 
 int APS5_VABI __sancov_default_options() {

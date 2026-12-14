@@ -1,11 +1,33 @@
 #pragma once
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstdint>
+#include <memory>
 
 struct USet;
 
 namespace Icu {
+
+class MutableSetPairLease {
+public:
+    MutableSetPairLease();
+    ~MutableSetPairLease();
+    MutableSetPairLease(MutableSetPairLease&&) noexcept;
+    MutableSetPairLease& operator=(MutableSetPairLease&&) noexcept;
+    MutableSetPairLease(const MutableSetPairLease&) = delete;
+    MutableSetPairLease& operator=(const MutableSetPairLease&) = delete;
+
+    USet* First() const noexcept;
+    USet* Second() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+    friend MutableSetPairLease AcquireMutableNativeSets(USet* first, USet* second, const char* caller);
+};
+
 const USet* NativeSet(const USet* set);
+MutableSetPairLease AcquireMutableNativeSets(USet* first, USet* second, const char* caller);
+USet* WrapOwnedSet(USet* nativeSet);
 }
 
 extern "C" {

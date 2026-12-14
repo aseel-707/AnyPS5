@@ -38,6 +38,7 @@ std::uint64_t GuestWriteWatchReadTrapGeneration_nid_postfix();
 bool GuestWriteWatchAwaitsReadTrap_nid_postfix(std::uint64_t thread);
 bool GuestWriteWatchBeginUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestWriteWatchEndUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
+bool GuestWriteWatchCheckReadable_nid_postfix(std::uintptr_t address, std::size_t bytes, bool (*hostReadable)(void* context, std::uintptr_t begin, std::size_t length), void* context);
 
 }
 

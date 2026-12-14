@@ -467,7 +467,7 @@ void TestErrnoPreservationAndUnimplemented() {
     __asan_free(p);
     Require(errno == EAGAIN);
 
-    RequireNotImplemented([] { (void)__asan_init(); }, "__asan_init");
+    RequireNotImplemented([] { (void)__asan_describe_address(); }, "__asan_describe_address");
     RequireNotImplemented([] { (void)__sanitizer_get_unmapped_bytes(); }, "__sanitizer_get_unmapped_bytes");
 }
 
