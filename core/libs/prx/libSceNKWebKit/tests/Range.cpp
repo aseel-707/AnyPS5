@@ -686,6 +686,21 @@ void TestToString() {
     const auto* largeBytes = static_cast<const unsigned char*>(str->data);
     Require(largeBytes[0] == 'X' && largeBytes[LargeTextLength - 1] == 'Z');
     Release(str);
+
+    Node* manyParent = dom.MakeElement();
+    DomFixture::Append(doc, manyParent);
+    constexpr std::size_t ManyTextNodes = 4096;
+    for (std::size_t i = 0; i < ManyTextNodes; ++i) {
+        DomFixture::Append(manyParent, dom.MakeText("ab"));
+    }
+    Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, manyParent) == &ex && ex.hasValue);
+    str = nullptr;
+    Require(_ZNK7WebCore5Range8toStringEv(&str, range.ptr) == &str);
+    Require(str != nullptr && str->length == ManyTextNodes * 2);
+    Require((str->hashAndFlags & StringFlag8Bit) != 0);
+    const auto* manyBytes = static_cast<const unsigned char*>(str->data);
+    Require(manyBytes[0] == 'a' && manyBytes[1] == 'b' && manyBytes[ManyTextNodes * 2 - 2] == 'a' && manyBytes[ManyTextNodes * 2 - 1] == 'b');
+    Release(str);
 }
 
 void TestLargeChildListValidation() {
@@ -816,6 +831,27 @@ void TestGuestFaultsAndUnimplementedStubs() {
     Node* badExecNode = dom.MakeElement();
     badExecNode->vtable = &nonExecVtable;
     RequireGuestFault([&] { _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&voidEx, range.ptr, badExecNode); }, "selectNodeContents");
+
+    Node* overflowDoc = dom.MakeDocument();
+    overflowDoc->refCountAndParentBit = 0xFFFFFFFAu;
+    const std::uint32_t docRefBeforeOverflow = doc->refCountAndParentBit;
+    RequireGuestFault([&] { _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&voidEx, range.ptr, overflowDoc); }, "selectNodeContents");
+    Require(overflowDoc->refCountAndParentBit == 0xFFFFFFFAu);
+    Require(doc->refCountAndParentBit == docRefBeforeOverflow);
+    Require(range.ptr->ownerDocument == doc);
+
+    outRange = nullptr;
+    RequireGuestFault([&] { _ZN7WebCore5Range6createERNS_8DocumentE(&outRange, overflowDoc); }, "_ZN7WebCore5Range6createERNS_8DocumentE");
+    Require(overflowDoc->refCountAndParentBit == 0xFFFFFFFAu);
+    Require(outRange == nullptr);
+
+    const std::uint32_t savedDocRef = doc->refCountAndParentBit;
+    doc->refCountAndParentBit = 0xFFFFFFFAu;
+    outRange = nullptr;
+    RequireGuestFault([&] { _ZNK7WebCore5Range10cloneRangeEv(&outRange, range.ptr); }, "cloneRange");
+    Require(doc->refCountAndParentBit == 0xFFFFFFFAu);
+    Require(outRange == nullptr);
+    doc->refCountAndParentBit = savedDocRef;
 
     RequireNotImplemented([] { _ZN7WebCore5Range14deleteContentsEv(); });
     RequireNotImplemented([] { _ZN7WebCore5Range15extractContentsEv(); });

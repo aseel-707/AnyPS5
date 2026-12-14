@@ -149,16 +149,40 @@ std::uint32_t* RefCountField(Node* node) {
         reinterpret_cast<unsigned char*>(node) + offsetof(Node, refCountAndParentBit));
 }
 
-void PreflightRefNode(Node* node, const char* function) {
-    if (!node) return;
-    static_cast<void>(ReadGuest(RefCountField(node), function));
+void PreflightRefNodeCount(Node* node, std::size_t count, const char* function) {
+    if (!node || count == 0) return;
+    const std::uint32_t current = ReadGuest(RefCountField(node), function);
+    const std::uint64_t total = static_cast<std::uint64_t>(current)
+        + static_cast<std::uint64_t>(count) * RefCountIncrement;
+    if (total > UINT32_MAX) GuestFault_nid_no_patch(function);
     RequireWritableGuest(RefCountField(node), function);
+}
+
+void PreflightRefNodes(const std::vector<Node*>& toRef, const char* function) {
+    for (std::size_t i = 0; i < toRef.size(); ++i) {
+        Node* node = toRef[i];
+        if (!node) continue;
+        bool seen = false;
+        for (std::size_t j = 0; j < i; ++j) {
+            if (toRef[j] == node) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        std::size_t added = 0;
+        for (std::size_t j = i; j < toRef.size(); ++j) {
+            if (toRef[j] == node) ++added;
+        }
+        PreflightRefNodeCount(node, added, function);
+    }
 }
 
 void RefNode(Node* node, const char* function) {
     if (!node) return;
     std::uint32_t* field = RefCountField(node);
     const std::uint32_t current = ReadGuest(field, function);
+    if (current > UINT32_MAX - RefCountIncrement) GuestFault_nid_no_patch(function);
     const std::uint32_t updated = current + RefCountIncrement;
     WriteGuest(field, updated, function);
 }
@@ -462,7 +486,7 @@ void ApplyBoundaryUpdate(
         }
     }
 
-    for (Node* node : toRef) PreflightRefNode(node, function);
+    PreflightRefNodes(toRef, function);
 
     for (Node* node : toDeref) {
         const std::uint32_t base = ReadGuest(RefCountField(node), function);
@@ -669,6 +693,15 @@ void CompareBoundaryPointsImpl(
     WriteInt16Value(result, *cmp, function);
 }
 
+void ReserveGeometrically(std::vector<char16_t>& out, std::size_t needed) {
+    if (needed <= out.capacity()) return;
+    const std::size_t currentCap = out.capacity();
+    const std::size_t doubled = currentCap <= MaxWtfStringCodeUnits / 2
+        ? currentCap * 2
+        : MaxWtfStringCodeUnits;
+    out.reserve(std::min(MaxWtfStringCodeUnits, std::max(needed, doubled)));
+}
+
 void AppendTextSlice(
     const Node* node,
     std::uint32_t startOffset,
@@ -687,7 +720,6 @@ void AppendTextSlice(
         throw std::length_error("WebCore::Range::toString: string exceeds maximum length");
     }
     const bool is8Bit = (impl.hashAndFlags & StringFlag8Bit) != 0;
-    out.reserve(out.size() + count);
     if (is8Bit) {
         unsigned char chunk[TextCopyChunkUnits];
         std::size_t done = 0;
@@ -695,6 +727,7 @@ void AppendTextSlice(
             const std::size_t step = std::min(TextCopyChunkUnits, count - done);
             const auto* src = static_cast<const unsigned char*>(impl.data) + startOffset + done;
             ReadGuestBytes(chunk, src, step, function);
+            ReserveGeometrically(out, out.size() + step);
             for (std::size_t i = 0; i < step; ++i) out.push_back(static_cast<char16_t>(chunk[i]));
             done += step;
         }
@@ -706,6 +739,7 @@ void AppendTextSlice(
             const std::size_t step = std::min(TextCopyChunkUnits, count - done);
             const auto* src = static_cast<const char16_t*>(impl.data) + startOffset + done;
             ReadGuestBytes(chunk, src, step * sizeof(char16_t), function);
+            ReserveGeometrically(out, out.size() + step);
             out.insert(out.end(), chunk, chunk + step);
             done += step;
         }
@@ -720,7 +754,7 @@ Range** APS5_VABI _ZN7WebCore5Range6createERNS_8DocumentE(Range** result, Node* 
     std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(document, __func__));
-    PreflightRefNode(document, __func__);
+    PreflightRefNodeCount(document, 3, __func__);
 
     void* memory = _ZN3WTF10fastMallocEm(sizeof(Range));
     if (!memory) GuestFault_nid_no_patch(__func__);
@@ -914,7 +948,7 @@ Range** APS5_VABI _ZNK7WebCore5Range10cloneRangeEv(Range** result, const Range* 
     if (source.start.childBeforeBoundary) toRef.push_back(source.start.childBeforeBoundary);
     if (source.end.containerNode) toRef.push_back(source.end.containerNode);
     if (source.end.childBeforeBoundary) toRef.push_back(source.end.childBeforeBoundary);
-    for (Node* node : toRef) PreflightRefNode(node, __func__);
+    PreflightRefNodes(toRef, __func__);
 
     void* memory = _ZN3WTF10fastMallocEm(sizeof(Range));
     if (!memory) GuestFault_nid_no_patch(__func__);
