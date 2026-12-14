@@ -54,13 +54,7 @@ struct ErrnoGuard {
 
 void _initializeStatic(PthreadMutex* mutex, const char* funcName) {
     if (!mutex) throw std::runtime_error(std::string(funcName) + ": null mutex");
-    std::atomic_ref<PthreadMutex> slot(*mutex);
-    PthreadMutex current = slot.load(std::memory_order_acquire);
-    if (!_isStaticInitializer(current)) return;
-    auto* created = new PthreadMutexPrivate();
-    created->SetType(reinterpret_cast<std::uintptr_t>(current) == POSIX_ADAPTIVE_MUTEX_INITIALIZER ? MutexType::Adaptive : MutexType::ErrorCheck);
-    if (!slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire))
-        delete created;
+    MutexOperations::EnsureStaticInitialized(mutex);
 }
 
 }

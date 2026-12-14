@@ -39,12 +39,12 @@ constexpr std::size_t Chunk = 4096;
 
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    if (!copied) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!copied) GuestFaultAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    if (!copied) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!copied) GuestFaultAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 GuestStreamRec ReadStream(const GuestStreamRec* stream, const char* caller) {
@@ -82,7 +82,7 @@ std::uint64_t APS5_VABI StreamIo(GuestStreamRec* stream, std::uint64_t offset, s
     auto& file = *static_cast<std::ifstream*>(record.descriptor);
     file.clear();
     if (record.pos != offset) {
-        if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) NotImplemented_nid_no_patch("FT_Stream_Open");
+        if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) return count ? 0 : 1;
         file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     }
     if (!count || !file) return 0;
@@ -106,7 +106,7 @@ extern "C" {
 
 int APS5_VABI FT_Stream_Open_nid_postfix(GuestStreamRec* stream, const char* filepathname) {
     if (!stream) return InvalidStreamHandle;
-    if (!filepathname) NotImplemented_nid_no_patch(__func__);
+    if (!filepathname) GuestFault_nid_no_patch(__func__);
     GuestStreamRec record = ReadStream(stream, __func__);
     record.descriptor = nullptr;
     record.pathname = const_cast<char*>(filepathname);
@@ -126,7 +126,11 @@ int APS5_VABI FT_Stream_Open_nid_postfix(GuestStreamRec* stream, const char* fil
     if (!*file) return CannotOpenResource;
     file->seekg(0, std::ios::end);
     const std::streamoff size = file->tellg();
-    if (size < 0) NotImplemented_nid_no_patch(__func__);
+    if (size < 0) {
+        record.size = 0;
+        CopyOut(stream, &record, sizeof(record), __func__);
+        return CannotOpenStream;
+    }
     record.size = static_cast<std::uint64_t>(size);
     if (!record.size) {
         CopyOut(stream, &record, sizeof(record), __func__);
@@ -142,7 +146,7 @@ int APS5_VABI FT_Stream_Open_nid_postfix(GuestStreamRec* stream, const char* fil
 }
 
 int APS5_VABI FT_Stream_New_nid_postfix(GuestRaccessLibrary* library, const GuestStreamOpenArgs* args, GuestStreamRec** astream) {
-    if (!astream) NotImplemented_nid_no_patch(__func__);
+    if (!astream) GuestFault_nid_no_patch(__func__);
     GuestStreamRec* stream = nullptr;
     CopyOut(astream, &stream, sizeof(stream), __func__);
     if (!library) return InvalidLibraryHandle;
@@ -150,7 +154,7 @@ int APS5_VABI FT_Stream_New_nid_postfix(GuestRaccessLibrary* library, const Gues
     GuestRaccessLibrary owner{};
     CopyIn(&owner, library, sizeof(owner), __func__);
     GuestMemoryRec* memory = owner.memory;
-    if (!memory) NotImplemented_nid_no_patch(__func__);
+    if (!memory) GuestFault_nid_no_patch(__func__);
     GuestStreamOpenArgs open{};
     CopyIn(&open, args, sizeof(open), __func__);
     int error = 0;

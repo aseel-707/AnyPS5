@@ -1,11 +1,14 @@
+#include "prx/libSceIcu/CurrencyBackend.hpp"
 #include "prx/libSceIcu/NumberFormatterBackend.hpp"
 #include "unicode/unumberformatter.h"
 #include <cstdint>
+#include <shared_mutex>
 
 namespace Icu::NumberFormatterBackend {
 
 void* OpenForSkeletonAndLocale(const char16_t* skeleton, std::int32_t skeletonLen, const char* locale,
                                std::int32_t* status) {
+    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     UNumberFormatter* formatter = unumf_openForSkeletonAndLocale(skeleton, skeletonLen, locale, &local);
     *status = static_cast<std::int32_t>(local);
@@ -29,6 +32,7 @@ void CloseResult(void* result) {
 
 void FormatDecimal(const void* formatter, const char* value, std::int32_t valueLen, void* result,
                    std::int32_t* status) {
+    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     unumf_formatDecimal(static_cast<const UNumberFormatter*>(formatter), value, valueLen,
                         static_cast<UFormattedNumber*>(result), &local);
@@ -36,6 +40,7 @@ void FormatDecimal(const void* formatter, const char* value, std::int32_t valueL
 }
 
 void FormatDouble(const void* formatter, double value, void* result, std::int32_t* status) {
+    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     unumf_formatDouble(static_cast<const UNumberFormatter*>(formatter), value,
                        static_cast<UFormattedNumber*>(result), &local);
