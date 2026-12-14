@@ -136,4 +136,9 @@ int APS5_VABI cairo_surface_status(CairoSurface* surface) {
     return aps5_cairo_surface_status(Backend(surface));
 }
 
+int CairoSurfaceStatus_nid_no_patch(CairoSurface* surface) {
+    if (!surface) return CAIRO_STATUS_NULL_POINTER;
+    return aps5_cairo_surface_status(Backend(surface));
+}
+
 }

@@ -19,6 +19,7 @@
 namespace {
 
 constexpr int CairoFormatArgb32 = 0;
+constexpr int CairoStatusSuccess = 0;
 constexpr int CairoPathMoveTo = 0;
 constexpr int CairoPathLineTo = 1;
 constexpr int CairoPathCurveTo = 2;
@@ -105,6 +106,16 @@ struct CairoPathDeleter {
 
 using ScopedCairoPath = std::unique_ptr<CairoPath, CairoPathDeleter>;
 
+struct FastMallocDeleter {
+    void operator()(void* ptr) const noexcept {
+        if (ptr) {
+            _ZN3WTF8fastFreeEPv(ptr);
+        }
+    }
+};
+
+using ScopedFastMalloc = std::unique_ptr<void, FastMallocDeleter>;
+
 struct PathRegistry {
     std::mutex mutex;
     std::unordered_map<std::uintptr_t, std::unique_ptr<CairoPathState>> entries;
@@ -115,20 +126,105 @@ PathRegistry& Registry() {
     return instance;
 }
 
-WebCore::CairoPath* AllocatePathHandle(const char* func) {
+CairoPathState* LookupLocked(PathRegistry& registry, WebCore::CairoPath* handle) {
+    if (!handle) return nullptr;
+    auto it = registry.entries.find(reinterpret_cast<std::uintptr_t>(handle));
+    if (it == registry.entries.end()) return nullptr;
+    return it->second.get();
+}
+
+bool IsRegisteredHandle(WebCore::CairoPath* handle) {
+    if (!handle) return false;
+    auto& registry = Registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    return LookupLocked(registry, handle) != nullptr;
+}
+
+void ReleaseRegisteredHandleNoThrow(WebCore::CairoPath* handle) noexcept {
+    if (!handle) return;
+    const auto key = reinterpret_cast<std::uintptr_t>(handle);
+    std::unique_ptr<CairoPathState> owned;
+    bool found = false;
+    {
+        auto& registry = Registry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto it = registry.entries.find(key);
+        if (it != registry.entries.end()) {
+            owned = std::move(it->second);
+            registry.entries.erase(it);
+            found = true;
+        }
+    }
+    owned.reset();
+    if (found) {
+        _ZN3WTF8fastFreeEPv(handle);
+    }
+}
+
+struct ScopedPathHandle {
+    WebCore::CairoPath* handle{nullptr};
+
+    ScopedPathHandle() = default;
+    explicit ScopedPathHandle(WebCore::CairoPath* ptr) : handle(ptr) {}
+    ScopedPathHandle(ScopedPathHandle&& other) noexcept : handle(other.release()) {}
+    ScopedPathHandle& operator=(ScopedPathHandle&& other) noexcept {
+        if (this != &other) {
+            reset();
+            handle = other.release();
+        }
+        return *this;
+    }
+    ScopedPathHandle(const ScopedPathHandle&) = delete;
+    ScopedPathHandle& operator=(const ScopedPathHandle&) = delete;
+    ~ScopedPathHandle() { reset(); }
+
+    WebCore::CairoPath* get() const noexcept { return handle; }
+    WebCore::CairoPath* release() noexcept {
+        WebCore::CairoPath* ptr = handle;
+        handle = nullptr;
+        return ptr;
+    }
+    void reset() noexcept {
+        if (!handle) return;
+        ReleaseRegisteredHandleNoThrow(handle);
+        handle = nullptr;
+    }
+};
+
+struct PathRollbackGuard {
+    WebCore::Path* target{nullptr};
+    WebCore::Path previous{nullptr};
+    bool active{false};
+
+    ~PathRollbackGuard() noexcept {
+        if (!active || !target) return;
+        try {
+            CopyOut(target, previous);
+        } catch (...) {
+        }
+    }
+};
+
+ScopedPathHandle AllocatePathHandle(const char* func) {
     auto state = std::make_unique<CairoPathState>();
-    if (!state->surface || !state->context) {
+    if (!state->surface || CairoSurfaceStatus_nid_no_patch(state->surface) != CairoStatusSuccess ||
+        !state->context || CairoStatus_nid_no_patch(state->context) != CairoStatusSuccess) {
         GuestFault_nid_no_patch(func);
     }
-    void* guestHandle = _ZN3WTF10fastMallocEm(CairoPathHandleSize);
+    ScopedFastMalloc guestHandle(_ZN3WTF10fastMallocEm(CairoPathHandleSize));
     if (!guestHandle) {
         GuestFault_nid_no_patch(func);
     }
-    const auto key = reinterpret_cast<std::uintptr_t>(guestHandle);
-    auto& registry = Registry();
-    std::lock_guard<std::mutex> lock(registry.mutex);
-    registry.entries.emplace(key, std::move(state));
-    return static_cast<WebCore::CairoPath*>(guestHandle);
+    const auto key = reinterpret_cast<std::uintptr_t>(guestHandle.get());
+    {
+        auto& registry = Registry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto [it, inserted] = registry.entries.emplace(key, std::move(state));
+        if (!inserted) {
+            GuestFault_nid_no_patch(func);
+        }
+    }
+    return ScopedPathHandle(static_cast<WebCore::CairoPath*>(guestHandle.release()));
 }
 
 void ReleasePathHandle(WebCore::CairoPath* handle, const char* func) {
@@ -149,15 +245,8 @@ void ReleasePathHandle(WebCore::CairoPath* handle, const char* func) {
     _ZN3WTF8fastFreeEPv(handle);
 }
 
-CairoPathState* LookupLocked(PathRegistry& registry, WebCore::CairoPath* handle) {
-    if (!handle) return nullptr;
-    auto it = registry.entries.find(reinterpret_cast<std::uintptr_t>(handle));
-    if (it == registry.entries.end()) return nullptr;
-    return it->second.get();
-}
-
-WebCore::CairoPath* ClonePathHandle(WebCore::CairoPath* sourceHandle, const char* func) {
-    if (!sourceHandle) return nullptr;
+ScopedPathHandle ClonePathHandle(WebCore::CairoPath* sourceHandle, const char* func) {
+    if (!sourceHandle) return {};
     ScopedCairoPath copiedPath;
     {
         auto& registry = Registry();
@@ -168,16 +257,20 @@ WebCore::CairoPath* ClonePathHandle(WebCore::CairoPath* sourceHandle, const char
         }
         copiedPath.reset(CairoCopyPath_nid_no_patch(sourceState->context));
     }
-    WebCore::CairoPath* newHandle = AllocatePathHandle(func);
+    if (!copiedPath || copiedPath->status != CairoStatusSuccess) {
+        GuestFault_nid_no_patch(func);
+    }
+    ScopedPathHandle newHandle = AllocatePathHandle(func);
     {
         auto& registry = Registry();
         std::lock_guard<std::mutex> lock(registry.mutex);
-        CairoPathState* newState = LookupLocked(registry, newHandle);
+        CairoPathState* newState = LookupLocked(registry, newHandle.get());
         if (!newState) {
             GuestFault_nid_no_patch(func);
         }
-        if (copiedPath) {
-            CairoAppendPath_nid_no_patch(newState->context, copiedPath.get());
+        CairoAppendPath_nid_no_patch(newState->context, copiedPath.get());
+        if (CairoStatus_nid_no_patch(newState->context) != CairoStatusSuccess) {
+            GuestFault_nid_no_patch(func);
         }
     }
     return newHandle;
@@ -190,14 +283,14 @@ WebCore::CairoPath* EnsureHandle(WebCore::Path* self, WebCore::Path& selfCopy, c
     if (!WritableObject<WebCore::Path>(self)) {
         GuestFault_nid_no_patch(func);
     }
-    WebCore::CairoPath* handle = AllocatePathHandle(func);
-    WebCore::Path updated{handle};
+    ScopedPathHandle handle = AllocatePathHandle(func);
+    const WebCore::Path updated{handle.get()};
     if (!CopyOut(self, updated)) {
-        ReleasePathHandle(handle, func);
         GuestFault_nid_no_patch(func);
     }
-    selfCopy.m_path = handle;
-    return handle;
+    WebCore::CairoPath* published = handle.release();
+    selfCopy.m_path = published;
+    return published;
 }
 
 bool IsRectEmpty(const WebCore::FloatRect& rect) {
@@ -207,7 +300,11 @@ bool IsRectEmpty(const WebCore::FloatRect& rect) {
 bool IsRoundedRectRenderable(const WebCore::FloatRoundedRect& roundedRect) {
     const auto& rect = roundedRect.m_rect;
     const auto& radii = roundedRect.m_radii;
-    return radii.m_topLeft.m_width + radii.m_topRight.m_width <= rect.m_size.m_width
+    return radii.m_topLeft.m_width >= 0.0f && radii.m_topLeft.m_height >= 0.0f
+        && radii.m_bottomLeft.m_width >= 0.0f && radii.m_bottomLeft.m_height >= 0.0f
+        && radii.m_topRight.m_width >= 0.0f && radii.m_topRight.m_height >= 0.0f
+        && radii.m_bottomRight.m_width >= 0.0f && radii.m_bottomRight.m_height >= 0.0f
+        && radii.m_topLeft.m_width + radii.m_topRight.m_width <= rect.m_size.m_width
         && radii.m_bottomLeft.m_width + radii.m_bottomRight.m_width <= rect.m_size.m_width
         && radii.m_topLeft.m_height + radii.m_bottomLeft.m_height <= rect.m_size.m_height
         && radii.m_topRight.m_height + radii.m_bottomRight.m_height <= rect.m_size.m_height;
@@ -274,12 +371,12 @@ void ConstructCopy(WebCore::Path* self, const WebCore::Path* other, const char* 
     if (!WritableObject<WebCore::Path>(self)) {
         GuestFault_nid_no_patch(func);
     }
-    WebCore::CairoPath* cloned = ClonePathHandle(otherCopy.m_path, func);
-    const WebCore::Path result{cloned};
+    ScopedPathHandle cloned = ClonePathHandle(otherCopy.m_path, func);
+    const WebCore::Path result{cloned.get()};
     if (!CopyOut(self, result)) {
-        ReleasePathHandle(cloned, func);
         GuestFault_nid_no_patch(func);
     }
+    cloned.release();
 }
 
 void ConstructMove(WebCore::Path* self, WebCore::Path* other, const char* func) {
@@ -296,21 +393,18 @@ void ConstructMove(WebCore::Path* self, WebCore::Path* other, const char* func) 
     if (!WritableObject<WebCore::Path>(self) || !WritableObject<WebCore::Path>(other)) {
         GuestFault_nid_no_patch(func);
     }
-    if (otherCopy.m_path) {
-        auto& registry = Registry();
-        std::lock_guard<std::mutex> lock(registry.mutex);
-        if (!LookupLocked(registry, otherCopy.m_path)) {
-            GuestFault_nid_no_patch(func);
-        }
+    if (otherCopy.m_path && !IsRegisteredHandle(otherCopy.m_path)) {
+        GuestFault_nid_no_patch(func);
     }
     const WebCore::Path empty{nullptr};
     if (!CopyOut(self, otherCopy)) {
         GuestFault_nid_no_patch(func);
     }
+    PathRollbackGuard rollback{self, empty, true};
     if (!CopyOut(other, empty)) {
-        CopyOut(self, empty);
         GuestFault_nid_no_patch(func);
     }
+    rollback.active = false;
 }
 
 void DestructPath(WebCore::Path* self, const char* func) {
@@ -318,12 +412,15 @@ void DestructPath(WebCore::Path* self, const char* func) {
     if (!CopyIn(self, selfCopy)) {
         GuestFault_nid_no_patch(func);
     }
-    if (selfCopy.m_path) {
-        ReleasePathHandle(selfCopy.m_path, func);
+    if (selfCopy.m_path && !IsRegisteredHandle(selfCopy.m_path)) {
+        GuestFault_nid_no_patch(func);
     }
     const WebCore::Path empty{nullptr};
     if (!CopyOut(self, empty)) {
         GuestFault_nid_no_patch(func);
+    }
+    if (selfCopy.m_path) {
+        ReleasePathHandle(selfCopy.m_path, func);
     }
 }
 
@@ -375,12 +472,15 @@ WebCore::Path* APS5_VABI _ZN7WebCore4PathaSERKS0_(WebCore::Path* self, const Web
     if (!WritableObject<WebCore::Path>(self)) {
         GuestFault_nid_no_patch(__func__);
     }
-    WebCore::CairoPath* cloned = ClonePathHandle(otherCopy.m_path, __func__);
-    const WebCore::Path updated{cloned};
-    if (!CopyOut(self, updated)) {
-        ReleasePathHandle(cloned, __func__);
+    if (selfCopy.m_path && !IsRegisteredHandle(selfCopy.m_path)) {
         GuestFault_nid_no_patch(__func__);
     }
+    ScopedPathHandle cloned = ClonePathHandle(otherCopy.m_path, __func__);
+    const WebCore::Path updated{cloned.get()};
+    if (!CopyOut(self, updated)) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    cloned.release();
     if (selfCopy.m_path) {
         ReleasePathHandle(selfCopy.m_path, __func__);
     }
@@ -399,21 +499,19 @@ WebCore::Path* APS5_VABI _ZN7WebCore4PathaSEOS0_(WebCore::Path* self, WebCore::P
     if (!WritableObject<WebCore::Path>(self) || !WritableObject<WebCore::Path>(other)) {
         GuestFault_nid_no_patch(__func__);
     }
-    if (otherCopy.m_path) {
-        auto& registry = Registry();
-        std::lock_guard<std::mutex> lock(registry.mutex);
-        if (!LookupLocked(registry, otherCopy.m_path)) {
-            GuestFault_nid_no_patch(__func__);
-        }
+    if ((selfCopy.m_path && !IsRegisteredHandle(selfCopy.m_path)) ||
+        (otherCopy.m_path && !IsRegisteredHandle(otherCopy.m_path))) {
+        GuestFault_nid_no_patch(__func__);
     }
     const WebCore::Path empty{nullptr};
     if (!CopyOut(self, otherCopy)) {
         GuestFault_nid_no_patch(__func__);
     }
+    PathRollbackGuard rollback{self, selfCopy, true};
     if (!CopyOut(other, empty)) {
-        CopyOut(self, selfCopy);
         GuestFault_nid_no_patch(__func__);
     }
+    rollback.active = false;
     if (selfCopy.m_path && selfCopy.m_path != otherCopy.m_path) {
         ReleasePathHandle(selfCopy.m_path, __func__);
     }

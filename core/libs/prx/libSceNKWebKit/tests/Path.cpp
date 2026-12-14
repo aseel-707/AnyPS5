@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 #ifdef _WIN32
@@ -106,7 +107,73 @@ struct GuardedPages {
 
     void* NoAccess() const { return base; }
     void* ReadOnly() const { return base + pageSize; }
+    void* Writable() const { return base + pageSize * 2; }
+
+    void SetWritablePageProtection(bool writable) {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(Writable(), pageSize, writable ? PAGE_READWRITE : PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(Writable(), pageSize, writable ? (PROT_READ | PROT_WRITE) : PROT_READ) == 0);
+#endif
+    }
 };
+
+struct RawPathElementRecord {
+    float coords[6]{};
+    std::uint8_t type{0};
+};
+
+struct RawElementCollector {
+    WebCore::PathApplierCallableWrapper base;
+    std::vector<RawPathElementRecord> records;
+};
+
+static void APS5_VABI RawCollectorCall(WebCore::PathApplierCallableWrapper* self, const WebCore::PathElement& element) {
+    auto* collector = reinterpret_cast<RawElementCollector*>(self);
+    const auto* bytes = reinterpret_cast<const unsigned char*>(&element);
+    RawPathElementRecord record{};
+    std::memcpy(record.coords, bytes, sizeof(record.coords));
+    std::memcpy(&record.type, bytes + 24, sizeof(record.type));
+    collector->records.push_back(record);
+}
+
+static const WebCore::PathApplierCallableWrapperVtable RawCollectorVtable{
+    CollectorDestroy,
+    CollectorDestroy,
+    RawCollectorCall,
+};
+
+static void TestPathElementRawAbiLayout() {
+    WebCore::Path path{};
+    _ZN7WebCore4PathC1Ev(&path);
+    const WebCore::FloatPoint p0{10.0f, 2.0f};
+    const WebCore::FloatPoint p1{20.0f, 30.0f};
+    const WebCore::FloatPoint c1{1.0f, 2.0f};
+    const WebCore::FloatPoint c2{3.0f, 4.0f};
+    const WebCore::FloatPoint c3{5.0f, 6.0f};
+    _ZN7WebCore4Path6moveToERKNS_10FloatPointE(&path, &p0);
+    _ZN7WebCore4Path9addLineToERKNS_10FloatPointE(&path, &p1);
+    _ZN7WebCore4Path16addBezierCurveToERKNS_10FloatPointES3_S3_(&path, &c1, &c2, &c3);
+    _ZN7WebCore4Path12closeSubpathEv(&path);
+
+    RawElementCollector collector{{&RawCollectorVtable}, {}};
+    WebCore::PathApplierFunction fn{&collector.base};
+    _ZNK7WebCore4Path5applyERKN3WTF8FunctionIFvRKNS_11PathElementEEEE(&path, &fn);
+
+    Require(collector.records.size() >= 4);
+    Require(collector.records[0].type == 0);
+    Require(Near(collector.records[0].coords[0], 10.0f) && Near(collector.records[0].coords[1], 2.0f));
+    Require(collector.records[1].type == 1);
+    Require(Near(collector.records[1].coords[0], 20.0f) && Near(collector.records[1].coords[1], 30.0f));
+    Require(collector.records[2].type == 3);
+    Require(Near(collector.records[2].coords[0], 1.0f) && Near(collector.records[2].coords[1], 2.0f));
+    Require(Near(collector.records[2].coords[2], 3.0f) && Near(collector.records[2].coords[3], 4.0f));
+    Require(Near(collector.records[2].coords[4], 5.0f) && Near(collector.records[2].coords[5], 6.0f));
+    Require(collector.records[3].type == 4);
+
+    _ZN7WebCore4PathD1Ev(&path);
+}
 
 static void TestDefaultAndNullBehavior() {
     for (auto ctor : {&_ZN7WebCore4PathC1Ev, &_ZN7WebCore4PathC2Ev}) {
@@ -272,6 +339,21 @@ static void TestRoundedRects() {
     Require(Near(partialBounds.m_location.m_x, 5.0f) && Near(partialBounds.m_location.m_y, 10.0f));
     Require(Near(partialBounds.m_size.m_width, 40.0f) && Near(partialBounds.m_size.m_height, 30.0f));
     _ZN7WebCore4PathD1Ev(&partialRounded);
+
+    WebCore::Path negativeCorner{};
+    _ZN7WebCore4PathC1Ev(&negativeCorner);
+    WebCore::FloatRoundedRect negRounded{};
+    negRounded.m_rect = WebCore::FloatRect{{0.0f, 0.0f}, {20.0f, 10.0f}};
+    negRounded.m_radii.m_topLeft = WebCore::FloatSize{-1.0f, 4.0f};
+    _ZN7WebCore4Path14addRoundedRectERKNS_16FloatRoundedRectENS0_19RoundedRectStrategyE(
+        &negativeCorner, &negRounded, WebCore::PreferBezierRoundedRect);
+    for (const auto& element : CollectElements(negativeCorner)) {
+        Require(element.type != WebCore::PathElementType::AddCurveToPoint);
+    }
+    const auto negBounds = _ZNK7WebCore4Path16fastBoundingRectEv(&negativeCorner);
+    Require(Near(negBounds.m_location.m_x, 0.0f) && Near(negBounds.m_location.m_y, 0.0f));
+    Require(Near(negBounds.m_size.m_width, 20.0f) && Near(negBounds.m_size.m_height, 10.0f));
+    _ZN7WebCore4PathD1Ev(&negativeCorner);
 }
 
 static void TestCopyAndMoveSemantics() {
@@ -390,6 +472,23 @@ static void TestGuestPointerSafety() {
     Require(ExpectFault([&] { _ZNK7WebCore4Path16fastBoundingRectEv(&forged); }));
     Require(ExpectFault([&] { _ZN7WebCore4Path5clearEv(&forged); }));
     Require(ExpectFault([&] { _ZN7WebCore4PathD1Ev(&forged); }));
+    Require(ExpectFault([&] { _ZN7WebCore4PathaSERKS0_(&forged, &valid); }));
+    Require(forged.m_path == reinterpret_cast<WebCore::CairoPath*>(0xDEADBEEF));
+    Require(ExpectFault([&] { _ZN7WebCore4PathaSEOS0_(&forged, &valid); }));
+    Require(forged.m_path == reinterpret_cast<WebCore::CairoPath*>(0xDEADBEEF));
+    Require(!_ZNK7WebCore4Path6isNullEv(&valid));
+
+    auto* protectedPath = static_cast<WebCore::Path*>(pages.Writable());
+    _ZN7WebCore4PathC1Ev(protectedPath);
+    _ZN7WebCore4Path6moveToERKNS_10FloatPointE(protectedPath, &pt);
+    Require(_ZNK7WebCore4Path12elementCountEv(protectedPath) == 1);
+    pages.SetWritablePageProtection(false);
+    Require(ExpectFault([&] { _ZN7WebCore4PathD1Ev(protectedPath); }));
+    pages.SetWritablePageProtection(true);
+    Require(!_ZNK7WebCore4Path6isNullEv(protectedPath));
+    Require(_ZNK7WebCore4Path12elementCountEv(protectedPath) == 1);
+    _ZN7WebCore4PathD1Ev(protectedPath);
+    Require(_ZNK7WebCore4Path6isNullEv(protectedPath));
 
     _ZN7WebCore4PathD1Ev(&valid);
 }
@@ -397,6 +496,7 @@ static void TestGuestPointerSafety() {
 int main() {
     TestDefaultAndNullBehavior();
     TestLinesCloseAndClear();
+    TestPathElementRawAbiLayout();
     TestQuadAndCubicCurves();
     TestRoundedRects();
     TestCopyAndMoveSemantics();

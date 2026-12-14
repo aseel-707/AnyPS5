@@ -46,6 +46,7 @@ int APS5_VABI cairo_surface_status(CairoSurface* surface);
 int APS5_VABI cairo_surface_write_to_png_stream(CairoSurface* surface, CairoWriteFunc write, void* closure);
 
 CairoSurface* CairoImageSurfaceCreate_nid_no_patch(int format, int width, int height);
+int CairoSurfaceStatus_nid_no_patch(CairoSurface* surface);
 void CairoSurfaceDestroy_nid_no_patch(CairoSurface* surface);
 
 }

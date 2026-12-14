@@ -488,6 +488,11 @@ CairoContext* CairoCreate_nid_no_patch(CairoSurface* target) {
     return Guest(aps5_cairo_create(reinterpret_cast<cairo_surface_t*>(target)));
 }
 
+int CairoStatus_nid_no_patch(CairoContext* context) {
+    if (!context) return CAIRO_STATUS_NULL_POINTER;
+    return aps5_cairo_status(Backend(context));
+}
+
 void CairoDestroy_nid_no_patch(CairoContext* context) {
     aps5_cairo_destroy(Backend(context));
 }

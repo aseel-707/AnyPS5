@@ -16,7 +16,7 @@ enum PathRoundedRectStrategy : int {
     PreferBezierRoundedRect = 1,
 };
 
-enum class PathElementType : int {
+enum class PathElementType : std::uint8_t {
     MoveToPoint = 0,
     AddLineToPoint = 1,
     AddQuadCurveToPoint = 2,
@@ -25,8 +25,8 @@ enum class PathElementType : int {
 };
 
 struct PathElement {
-    PathElementType type{PathElementType::MoveToPoint};
     FloatPoint points[3]{};
+    PathElementType type{PathElementType::MoveToPoint};
 };
 
 struct PathApplierCallableWrapper;
@@ -54,9 +54,11 @@ static_assert(alignof(Path) == 8);
 static_assert(offsetof(Path, m_path) == 0);
 static_assert(std::is_standard_layout_v<Path>);
 static_assert(sizeof(PathRoundedRectStrategy) == 4);
-static_assert(sizeof(PathElementType) == 4);
+static_assert(sizeof(PathElementType) == 1);
 static_assert(sizeof(PathElement) == 28);
-static_assert(offsetof(PathElement, points) == 4);
+static_assert(alignof(PathElement) == 4);
+static_assert(offsetof(PathElement, points) == 0);
+static_assert(offsetof(PathElement, type) == 24);
 static_assert(sizeof(PathApplierCallableWrapperVtable) == 24);
 static_assert(offsetof(PathApplierCallableWrapperVtable, call) == 16);
 static_assert(sizeof(PathApplierCallableWrapper) == 8);
