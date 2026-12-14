@@ -152,6 +152,10 @@ struct SharedGuestUText {
     std::mutex mutex;
     std::uint64_t nextChunkToken = 0;
     std::uint64_t activeChunkToken = 0;
+    std::int64_t activeChunkNativeStart = 0;
+    std::int64_t activeChunkNativeLimit = 0;
+    std::int32_t activeChunkLength = 0;
+    std::int32_t activeChunkUtf16Base = 0;
     std::atomic<std::int32_t> refCount{1};
 };
 
@@ -389,18 +393,8 @@ OwnedShared CreateSharedFromGuest(void* guestUText, bool deep, UErrorCode* statu
     return shared;
 }
 
-bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller, bool deferFault,
-                        bool checkAccess = false, std::int64_t accessedIndex = 0, bool accessForward = true,
-                        bool accessOk = false) {
-    UText snapshot{};
-    if (!CopyIn(&snapshot, shared->guestText, sizeof(snapshot))) {
-        InvalidateBridge(ut);
-        if (deferFault) {
-            RecordBridgeFault(caller);
-            return false;
-        }
-        GuestFault_nid_no_patch(caller);
-    }
+bool IsChunkMetadataValid(const UText& snapshot, bool checkAccess, std::int64_t accessedIndex, bool accessForward,
+                          bool accessOk) noexcept {
     bool validMeta = snapshot.chunkLength >= 0 && snapshot.chunkLength <= MaxChunkLength
                      && snapshot.chunkOffset >= 0 && snapshot.chunkOffset <= snapshot.chunkLength
                      && snapshot.nativeIndexingLimit >= 0 && snapshot.nativeIndexingLimit <= snapshot.chunkLength
@@ -424,7 +418,22 @@ bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller,
             }
         }
     }
-    if (!validMeta) {
+    return validMeta;
+}
+
+bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller, bool deferFault,
+                        bool checkAccess = false, std::int64_t accessedIndex = 0, bool accessForward = true,
+                        bool accessOk = false) {
+    UText snapshot{};
+    if (!CopyIn(&snapshot, shared->guestText, sizeof(snapshot))) {
+        InvalidateBridge(ut);
+        if (deferFault) {
+            RecordBridgeFault(caller);
+            return false;
+        }
+        GuestFault_nid_no_patch(caller);
+    }
+    if (!IsChunkMetadataValid(snapshot, checkAccess, accessedIndex, accessForward, accessOk)) {
         InvalidateBridge(ut);
         if (deferFault) {
             RecordBridgeFault(caller);
@@ -474,6 +483,10 @@ bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller,
     buffer->chars.swap(staged);
     const std::uint64_t token = ++shared->nextChunkToken;
     shared->activeChunkToken = token;
+    shared->activeChunkNativeStart = snapshot.chunkNativeStart;
+    shared->activeChunkNativeLimit = snapshot.chunkNativeLimit;
+    shared->activeChunkLength = snapshot.chunkLength;
+    shared->activeChunkUtf16Base = 0;
     buffer->chunkToken = token;
     buffer->hasAccessOrigin = checkAccess;
     if (checkAccess) {
@@ -491,13 +504,76 @@ bool SyncChunkFromGuest(UText* ut, SharedGuestUText* shared, const char* caller,
     return true;
 }
 
-bool RestoreSharedChunk(const UText* ut, SharedGuestUText* shared, const char* caller) {
+struct RestoreRequirement {
+    bool checkOffset = false;
+    std::int32_t offset = 0;
+    bool checkNativeIndex = false;
+    std::int64_t nativeIndex = 0;
+};
+
+bool ChunkSatisfiesRequirement(std::int64_t nativeStart, std::int64_t nativeLimit, std::int32_t chunkLength,
+                               std::int32_t utf16Base, const RestoreRequirement& req) noexcept {
+    if (req.checkOffset && (req.offset < utf16Base || req.offset - utf16Base > chunkLength)) {
+        return false;
+    }
+    if (req.checkNativeIndex && (req.nativeIndex < nativeStart || req.nativeIndex > nativeLimit)) {
+        return false;
+    }
+    return true;
+}
+
+bool ChunkPrefixMatchesHost(const UText& restored, const HostChunkBuffer& buffer, std::int32_t utf16Base,
+                            std::int32_t hostChunkLength) {
+    if (hostChunkLength < 0 || utf16Base < 0 || utf16Base > hostChunkLength
+        || static_cast<std::size_t>(hostChunkLength) != buffer.chars.size()) {
+        return false;
+    }
+    const std::int32_t remainingHost = hostChunkLength - utf16Base;
+    const std::int32_t commonLen = std::min(restored.chunkLength, remainingHost);
+    if (commonLen <= 0) {
+        return true;
+    }
+    if (!restored.chunkContents) {
+        return false;
+    }
+    std::size_t remaining = static_cast<std::size_t>(commonLen);
+    if (remaining > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) {
+        return false;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(restored.chunkContents);
+    std::size_t byteOffset = 0;
+    std::size_t comparedUnits = static_cast<std::size_t>(utf16Base);
+    char16_t chunk[2048];
+    while (remaining > 0) {
+        if (byteOffset > std::numeric_limits<std::uintptr_t>::max() - base) {
+            return false;
+        }
+        const std::size_t units = std::min<std::size_t>(remaining, sizeof(chunk) / sizeof(char16_t));
+        const std::size_t bytes = units * sizeof(char16_t);
+        if (!CopyIn(chunk, reinterpret_cast<const void*>(base + byteOffset), bytes)) {
+            return false;
+        }
+        if (std::memcmp(chunk, buffer.chars.data() + comparedUnits, bytes) != 0) {
+            return false;
+        }
+        byteOffset += bytes;
+        comparedUnits += units;
+        remaining -= units;
+    }
+    return true;
+}
+
+bool RestoreSharedChunk(const UText* ut, SharedGuestUText* shared, const char* caller, const RestoreRequirement& req,
+                        std::int32_t& outUtf16Base) {
     const auto* buffer = static_cast<const HostChunkBuffer*>(ut->q);
     if (!buffer || buffer->chunkToken == 0) {
         RecordBridgeFault(caller);
         return false;
     }
-    if (shared->activeChunkToken == buffer->chunkToken) {
+    if (shared->activeChunkToken == buffer->chunkToken
+        && ChunkSatisfiesRequirement(shared->activeChunkNativeStart, shared->activeChunkNativeLimit,
+                                     shared->activeChunkLength, shared->activeChunkUtf16Base, req)) {
+        outUtf16Base = shared->activeChunkUtf16Base;
         return true;
     }
     if (!IsExecutable(shared->funcs.access)) {
@@ -520,14 +596,42 @@ bool RestoreSharedChunk(const UText* ut, SharedGuestUText* shared, const char* c
     const bool okMismatch = buffer->hasAccessOrigin ? ((ok != 0) != buffer->lastAccessOk)
                                                     : (ut->chunkLength > 0 && ok == 0);
     if (okMismatch
+        || !IsChunkMetadataValid(restored, true, accessIndex, accessForward != 0, ok != 0)
         || restored.chunkNativeStart != ut->chunkNativeStart
-        || restored.chunkNativeLimit != ut->chunkNativeLimit
-        || restored.chunkLength != ut->chunkLength
-        || restored.nativeIndexingLimit != ut->nativeIndexingLimit) {
+        || !ChunkPrefixMatchesHost(restored, *buffer, 0, ut->chunkLength)) {
         RecordBridgeFault(caller);
         return false;
     }
+    std::int32_t utf16Base = 0;
+    while (!ChunkSatisfiesRequirement(restored.chunkNativeStart, restored.chunkNativeLimit, restored.chunkLength,
+                                      utf16Base, req)) {
+        if (restored.chunkLength <= 0 || restored.chunkNativeLimit <= restored.chunkNativeStart
+            || restored.chunkLength >= ut->chunkLength - utf16Base
+            || restored.chunkNativeLimit >= ut->chunkNativeLimit) {
+            RecordBridgeFault(caller);
+            return false;
+        }
+        utf16Base += restored.chunkLength;
+        const std::int64_t nextNative = restored.chunkNativeLimit;
+        std::int8_t stepOk = 0;
+        {
+            const GuestCallbackScope callbackScope;
+            stepOk = shared->funcs.access(shared->guestText, nextNative, 1);
+        }
+        if (stepOk == 0 || !CopyIn(&restored, shared->guestText, sizeof(restored))
+            || !IsChunkMetadataValid(restored, true, nextNative, true, true)
+            || restored.chunkNativeStart != nextNative
+            || !ChunkPrefixMatchesHost(restored, *buffer, utf16Base, ut->chunkLength)) {
+            RecordBridgeFault(caller);
+            return false;
+        }
+    }
     shared->activeChunkToken = buffer->chunkToken;
+    shared->activeChunkNativeStart = restored.chunkNativeStart;
+    shared->activeChunkNativeLimit = restored.chunkNativeLimit;
+    shared->activeChunkLength = restored.chunkLength;
+    shared->activeChunkUtf16Base = utf16Base;
+    outUtf16Base = utf16Base;
     return true;
 }
 
@@ -563,6 +667,10 @@ UText* U_CALLCONV BridgeClone(UText* dest, const UText* src, UBool deep, UErrorC
             if (newShared.get() != srcShared) {
                 newBuffer->chunkToken = ++newShared->nextChunkToken;
                 newShared->activeChunkToken = newBuffer->chunkToken;
+                newShared->activeChunkNativeStart = src->chunkNativeStart;
+                newShared->activeChunkNativeLimit = src->chunkNativeLimit;
+                newShared->activeChunkLength = src->chunkLength;
+                newShared->activeChunkUtf16Base = 0;
             }
         }
         UText* result = utext_setup(dest, 0, status);
@@ -671,14 +779,16 @@ int32_t U_CALLCONV BridgeMapNativeIndexToUTF16(const UText* ut, int64_t nativeIn
             RecordBridgeFault("ubrk_setUText");
             return 0;
         }
-        if (ut->chunkLength == 0) {
-            if (nativeIndex < ut->chunkNativeStart || nativeIndex > ut->chunkNativeLimit) {
-                RecordBridgeFault("ubrk_setUText");
-                return 0;
-            }
+        if (nativeIndex < ut->chunkNativeStart || nativeIndex > ut->chunkNativeLimit) {
+            RecordBridgeFault("ubrk_setUText");
             return 0;
         }
-        if (!RestoreSharedChunk(ut, shared, "ubrk_setUText")) {
+        if (ut->chunkLength == 0) {
+            return 0;
+        }
+        const RestoreRequirement req{false, 0, true, nativeIndex};
+        std::int32_t utf16Base = 0;
+        if (!RestoreSharedChunk(ut, shared, "ubrk_setUText", req, utf16Base)) {
             return 0;
         }
         std::int32_t offset = 0;
@@ -686,11 +796,11 @@ int32_t U_CALLCONV BridgeMapNativeIndexToUTF16(const UText* ut, int64_t nativeIn
             const GuestCallbackScope callbackScope;
             offset = shared->funcs.mapNativeIndexToUTF16(shared->guestText, nativeIndex);
         }
-        if (offset < 0 || offset > ut->chunkLength) {
+        if (offset < 0 || offset > shared->activeChunkLength || offset > ut->chunkLength - utf16Base) {
             RecordBridgeFault("ubrk_setUText");
             return 0;
         }
-        return offset;
+        return utf16Base + offset;
     } catch (...) {
         RecordBridgeException();
         return 0;
@@ -802,10 +912,12 @@ int64_t U_CALLCONV BridgeMapOffsetToNative(const UText* ut) {
         if (ut->chunkLength == 0 && ut->chunkOffset == 0 && ut->chunkNativeStart == ut->chunkNativeLimit) {
             return ut->chunkNativeStart;
         }
-        if (!RestoreSharedChunk(ut, shared, "ubrk_setUText")) {
+        const RestoreRequirement req{true, ut->chunkOffset, false, 0};
+        std::int32_t utf16Base = 0;
+        if (!RestoreSharedChunk(ut, shared, "ubrk_setUText", req, utf16Base)) {
             return 0;
         }
-        const std::int32_t offset = ut->chunkOffset;
+        const std::int32_t offset = ut->chunkOffset - utf16Base;
         if (!CopyOut(static_cast<std::uint8_t*>(shared->guestText) + offsetof(UText, chunkOffset), &offset,
                      sizeof(offset))) {
             RecordBridgeFault("ubrk_setUText");
