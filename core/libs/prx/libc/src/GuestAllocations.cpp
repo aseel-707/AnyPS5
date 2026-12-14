@@ -54,6 +54,11 @@ struct ListedBlock {
 
 constexpr std::size_t ListedBlockRanges = 64;
 
+struct PendingUnmap {
+    std::uintptr_t address;
+    std::size_t bytes;
+};
+
 struct Registry {
     std::shared_mutex mutex;
     std::map<std::uint64_t, std::shared_ptr<const Range>> ranges;
@@ -64,6 +69,7 @@ struct Registry {
     std::vector<ListedBlock> listed;
     std::uint64_t backingSerials = 0;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retiring;
+    std::vector<PendingUnmap> pendingUnmaps;
 };
 
 Registry& registry() {
@@ -260,6 +266,58 @@ std::atomic<bool (*)(std::uintptr_t, std::size_t)> pinWaiter{nullptr};
 std::atomic<void (*)(const Mapped&, std::uint64_t)> gpuMapObserver{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> unmapObserver{nullptr};
 std::atomic<std::uint32_t> gpuMapObserverCalls{0};
+
+void reservePendingUnmapSlot(std::size_t count = 1) {
+    auto& pending = registry().pendingUnmaps;
+    if (pending.capacity() - pending.size() < count) {
+        const std::size_t needed = pending.size() + count;
+        const std::size_t doubled = pending.capacity() ? pending.capacity() * 2 : 8;
+        pending.reserve(std::max(needed, doubled));
+    }
+}
+
+void drainPendingUnmapsLocked() noexcept {
+    auto& pending = registry().pendingUnmaps;
+    std::size_t index = 0;
+    while (index < pending.size()) {
+        const auto observer = unmapObserver.load(std::memory_order_acquire);
+        if (observer == nullptr) {
+            pending.clear();
+            return;
+        }
+        try {
+            observer(pending[index].address, pending[index].bytes);
+            ++index;
+        } catch (...) {
+            break;
+        }
+    }
+    if (index > 0) pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(index));
+}
+
+void notifyUnmapNoThrow(std::uintptr_t address, std::size_t bytes) noexcept {
+    auto observer = unmapObserver.load(std::memory_order_acquire);
+    if (observer == nullptr) {
+        registry().pendingUnmaps.clear();
+        return;
+    }
+    drainPendingUnmapsLocked();
+    observer = unmapObserver.load(std::memory_order_acquire);
+    if (observer == nullptr) {
+        registry().pendingUnmaps.clear();
+        return;
+    }
+    auto& pending = registry().pendingUnmaps;
+    if (!pending.empty()) {
+        if (pending.size() < pending.capacity()) pending.push_back({address, bytes});
+        return;
+    }
+    try {
+        observer(address, bytes);
+    } catch (...) {
+        if (pending.size() < pending.capacity()) pending.push_back({address, bytes});
+    }
+}
 
 std::chrono::milliseconds pinWait() {
     static const std::chrono::milliseconds value{[] {
@@ -945,6 +1003,7 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     const auto range = GuestAllocationsFind_nid_postfix(mutation, pointer);
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, range.bytes);
     recordChange(mutation, pointer, range.bytes);
+    reservePendingUnmapSlot(1);
     auto& ranges = registry().ranges;
     const auto exact = ranges.find(range.address);
     if (exact != ranges.end() && exact->second->allocationBytes == exact->second->bytes) {
@@ -955,7 +1014,7 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
         registry().listed.clear();
     }
     noteMapChange(mutation);
-    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(range.address, range.bytes);
+    notifyUnmapNoThrow(range.address, range.bytes);
 }
 
 void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) {
@@ -987,6 +1046,7 @@ void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::siz
         stagedNode = staging.extract(staging.begin());
     }
     recordChange(mutation, pointer, std::max(oldRange.bytes, bytes));
+    reservePendingUnmapSlot(1);
     if (canUpdateInPlace) {
         exact->second = std::move(replacement);
         dropListed(exact->first);
@@ -996,7 +1056,7 @@ void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::siz
         registry().listed.clear();
     }
     noteMapChange(mutation);
-    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(oldRange.address, oldRange.bytes);
+    notifyUnmapNoThrow(oldRange.address, oldRange.bytes);
 }
 
 namespace {
@@ -1124,15 +1184,16 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         const bool last = !allocationRemains(range, patch);
         for (const auto& [begin, finish] : patch.extents) recordReplaced(mutation, begin, finish);
         StagedPatch staged(patch);
+        reservePendingUnmapSlot(2);
         apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
         staged.apply();
         noteMapChange(mutation);
-        if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(cursor, pieceEnd - cursor);
+        notifyUnmapNoThrow(cursor, pieceEnd - cursor);
         any = true;
         cursor = pieceEnd;
     }
     require(any, "unmap address is not registered");
-    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    notifyUnmapNoThrow(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 }
 
 void GuestAllocationsSetUnmapObserver_nid_postfix(void (*callback)(std::uintptr_t, std::size_t)) {

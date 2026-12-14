@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libc/include/MallocManagedSize.hpp"
 
 #include <array>
 #include <atomic>
@@ -23,6 +24,9 @@
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <sys/resource.h>
 #endif
 
 #ifndef _WIN32
@@ -732,6 +736,142 @@ void TestLargeMovedResizeCacheOomSafety() {
 #endif
 }
 
+std::atomic<bool> gThrowInUnmapObserver{false};
+std::vector<std::pair<std::uintptr_t, std::size_t>> gObservedUnmaps;
+
+void RecordingUnmapObserver(std::uintptr_t address, std::size_t bytes) {
+    if (gThrowInUnmapObserver.load(std::memory_order_acquire)) {
+        throw std::bad_alloc();
+    }
+    gObservedUnmaps.emplace_back(address, bytes);
+}
+
+void TestThrowingUnmapObserverConsistency() {
+    const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
+    gObservedUnmaps.clear();
+    gThrowInUnmapObserver.store(true, std::memory_order_release);
+    GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(&RecordingUnmapObserver);
+    struct ObserverReset {
+        ~ObserverReset() {
+            gThrowInUnmapObserver.store(false, std::memory_order_release);
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(nullptr);
+        }
+    } observerReset;
+
+    void* direct = GuestHeap::GuestHeapAlignForGpu_nid_postfix(64, 4096);
+    Require(direct != nullptr);
+    const auto directAddr = reinterpret_cast<std::uintptr_t>(direct);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 4096);
+
+    void* shrunk = __asan_realloc(direct, 2048);
+    Require(shrunk == direct);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(direct) == 2048);
+    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(direct) == 2048);
+    Require(__asan_malloc_usable_size(direct) == 2048);
+    Require(gObservedUnmaps.empty());
+
+    void* moved = __asan_realloc(direct, 32768);
+    Require(moved != nullptr && moved != direct);
+    const auto movedAddr = reinterpret_cast<std::uintptr_t>(moved);
+    Require(GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(moved) == 32768);
+    Require(GuestHeap::GuestHeapUsableSize_nid_postfix(moved) == 32768);
+    Require(__asan_malloc_usable_size(moved) == 32768);
+    Require(gObservedUnmaps.empty());
+
+    gThrowInUnmapObserver.store(false, std::memory_order_release);
+    __asan_free(moved);
+    Require(gObservedUnmaps.size() == 3);
+    Require(gObservedUnmaps[0].first == directAddr && gObservedUnmaps[0].second == 4096);
+    Require(gObservedUnmaps[1].first == directAddr && gObservedUnmaps[1].second == 2048);
+    Require(gObservedUnmaps[2].first == movedAddr && gObservedUnmaps[2].second == 32768);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
+}
+
+void TestLargeCacheEvictionLeaseRetry() {
+    const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
+    constexpr std::size_t kInitialSize = 128 * 1024;
+    constexpr std::size_t kGrownSize = 256 * 1024;
+
+    void* block = __asan_malloc(kInitialSize);
+    Require(block != nullptr);
+    const auto blockAddr = reinterpret_cast<std::uintptr_t>(block);
+    std::uint64_t initialBacking = 0;
+    {
+        const auto initialRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false);
+        Require(initialRange != nullptr);
+        initialBacking = initialRange->backingSerial;
+    }
+
+    void* moved = nullptr;
+    {
+        auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        moved = __asan_realloc(block, kGrownSize);
+        Require(moved != nullptr && moved != block);
+        Require(__sanitizer_get_ownership(moved) == 1);
+        Require(__sanitizer_get_allocated_size(moved) == kGrownSize);
+
+        const auto pinnedRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false);
+        Require(pinnedRange != nullptr && pinnedRange->backingSerial == initialBacking);
+
+        void* probe = __asan_malloc(kInitialSize);
+        Require(probe != nullptr && probe != block);
+        __asan_free(probe);
+    }
+
+    void* trigger = __asan_malloc(kInitialSize);
+    Require(trigger != nullptr);
+    {
+        const auto afterDrain = GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false);
+        Require(afterDrain == nullptr || afterDrain->backingSerial != initialBacking);
+    }
+    __asan_free(trigger);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false) == nullptr);
+    __asan_free(moved);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
+}
+
+void TestDirectArenaResetFailureRetry() {
+#ifdef __linux__
+    const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
+    constexpr std::size_t kDirectSize = 128 * 1024;
+    void* direct = GuestHeap::GuestHeapAlignForGpu_nid_postfix(64, kDirectSize);
+    Require(direct != nullptr);
+
+    MallocManagedSize before{};
+    before.size = static_cast<std::uint16_t>(sizeof(before));
+    before.version = 1;
+    Require(ApplicationHeapStatsFast_nid_no_patch(&before) == 0);
+
+    rlimit savedLimit{};
+    Require(getrlimit(RLIMIT_AS, &savedLimit) == 0);
+    rlimit tightLimit = savedLimit;
+    tightLimit.rlim_cur = 1;
+    Require(setrlimit(RLIMIT_AS, &tightLimit) == 0);
+
+    __asan_free(direct);
+
+    Require(setrlimit(RLIMIT_AS, &savedLimit) == 0);
+
+    MallocManagedSize duringPending{};
+    duringPending.size = static_cast<std::uint16_t>(sizeof(duringPending));
+    duringPending.version = 1;
+    Require(ApplicationHeapStatsFast_nid_no_patch(&duringPending) == 0);
+    Require(duringPending.currentSystemSize == before.currentSystemSize);
+
+    void* trigger = __asan_malloc(64);
+    Require(trigger != nullptr);
+    __asan_free(trigger);
+
+    MallocManagedSize afterDrain{};
+    afterDrain.size = static_cast<std::uint16_t>(sizeof(afterDrain));
+    afterDrain.version = 1;
+    Require(ApplicationHeapStatsFast_nid_no_patch(&afterDrain) == 0);
+    Require(afterDrain.currentSystemSize < before.currentSystemSize);
+    Require(before.currentSystemSize - afterDrain.currentSystemSize >= kDirectSize);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline);
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -755,5 +895,8 @@ int main() {
     TestPartialWriteAndStraddlingPosixMemalign();
     TestDirectInPlaceResizeOomPreservesRegistration();
     TestLargeMovedResizeCacheOomSafety();
+    TestThrowingUnmapObserverConsistency();
+    TestLargeCacheEvictionLeaseRetry();
+    TestDirectArenaResetFailureRetry();
     return 0;
 }
