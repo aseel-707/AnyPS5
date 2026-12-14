@@ -1558,12 +1558,15 @@ constexpr char16_t g_sharedChunk1[] = u"def ";
 constexpr char16_t g_sharedChunkCombined[] = u"abc def ";
 constexpr char16_t g_sharedChunkTampered[] = u"xyz def ";
 constexpr char16_t g_sharedChunkShort[] = u"ab";
+constexpr char16_t g_sharedChunkMidOverlap[] = u"bc ";
+constexpr char16_t g_sharedChunkTailShort[] = u"de";
 int g_sharedMapOffsetCalls = 0;
 int g_sharedMapNativeCalls = 0;
+int g_sharedUnexpectedMapperCalls = 0;
 int g_sharedChunkMode = 0;
 
 std::int64_t APS5_VABI GuestSharedChunkNativeLength(void*) {
-    return 20;
+    return g_sharedChunkMode == 8 || g_sharedChunkMode == 9 ? 12 : 20;
 }
 
 std::int8_t APS5_VABI GuestSharedChunkAccess(void* utPtr, std::int64_t index, std::int8_t forward) {
@@ -1584,10 +1587,18 @@ std::int8_t APS5_VABI GuestSharedChunkAccess(void* utPtr, std::int64_t index, st
         ut->nativeIndexingLimit = 0;
         ut->chunkOffset = offset;
     };
-    auto loadCombined = [&](const char16_t* chars, std::int32_t offset) {
+    auto loadChunk1Direct = [&](std::int32_t offset) {
+        ut->chunkContents = g_sharedChunk1;
+        ut->chunkNativeStart = 8;
+        ut->chunkNativeLimit = 12;
+        ut->chunkLength = 4;
+        ut->nativeIndexingLimit = 4;
+        ut->chunkOffset = offset;
+    };
+    auto loadCombined = [&](const char16_t* chars, std::int32_t offset, std::int64_t limit = 20) {
         ut->chunkContents = chars;
         ut->chunkNativeStart = 0;
-        ut->chunkNativeLimit = 20;
+        ut->chunkNativeLimit = limit;
         ut->chunkLength = 8;
         ut->nativeIndexingLimit = 0;
         ut->chunkOffset = offset;
@@ -1600,8 +1611,62 @@ std::int8_t APS5_VABI GuestSharedChunkAccess(void* utPtr, std::int64_t index, st
         ut->nativeIndexingLimit = 0;
         ut->chunkOffset = offset;
     };
+    auto loadMidOverlap = [&](std::int32_t offset) {
+        ut->chunkContents = g_sharedChunkMidOverlap;
+        ut->chunkNativeStart = 2;
+        ut->chunkNativeLimit = 8;
+        ut->chunkLength = 3;
+        ut->nativeIndexingLimit = 0;
+        ut->chunkOffset = offset;
+    };
+    auto loadTailShort = [&](std::int32_t offset) {
+        ut->chunkContents = g_sharedChunkTailShort;
+        ut->chunkNativeStart = 8;
+        ut->chunkNativeLimit = 14;
+        ut->chunkLength = 2;
+        ut->nativeIndexingLimit = 0;
+        ut->chunkOffset = offset;
+    };
     if (g_sharedChunkMode == 1) {
         loadChunk1(0);
+        return 1;
+    }
+    if (g_sharedChunkMode == 8 || g_sharedChunkMode == 9) {
+        if (forward) {
+            if (index < 0) index = 0;
+            if (index >= 12) {
+                loadChunk1Direct(4);
+                return 0;
+            }
+            if (g_sharedChunkMode == 8) {
+                const std::int32_t off = index < 8 ? static_cast<std::int32_t>(index / 2)
+                                                   : 4 + static_cast<std::int32_t>(index - 8);
+                loadCombined(g_sharedChunkCombined, off, 12);
+                return 1;
+            }
+            if (index < 8) {
+                loadChunk0(static_cast<std::int32_t>(index / 2));
+                return 1;
+            }
+            loadChunk1Direct(static_cast<std::int32_t>(index - 8));
+            return 1;
+        }
+        if (index <= 0) {
+            loadChunk0(0);
+            return 0;
+        }
+        if (index > 12) index = 12;
+        if (g_sharedChunkMode == 8) {
+            const std::int32_t off = index <= 8 ? static_cast<std::int32_t>(index / 2)
+                                                : 4 + static_cast<std::int32_t>(index - 8);
+            loadCombined(g_sharedChunkCombined, off, 12);
+            return 1;
+        }
+        if (index <= 8) {
+            loadChunk0(static_cast<std::int32_t>(index / 2));
+            return 1;
+        }
+        loadChunk1Direct(static_cast<std::int32_t>(index - 8));
         return 1;
     }
     if (forward) {
@@ -1619,11 +1684,27 @@ std::int8_t APS5_VABI GuestSharedChunkAccess(void* utPtr, std::int64_t index, st
                 loadCombined(g_sharedChunkTampered, static_cast<std::int32_t>(index / 2));
                 return 1;
             }
-            if (g_sharedChunkMode == 4 && index < 4) {
+            if ((g_sharedChunkMode == 4 || g_sharedChunkMode == 5 || g_sharedChunkMode == 7) && index < 4) {
                 loadShort(static_cast<std::int32_t>(index / 2));
                 return 1;
             }
+            if (g_sharedChunkMode == 5) {
+                loadMidOverlap(static_cast<std::int32_t>((index - 2) / 2));
+                return 1;
+            }
+            if (g_sharedChunkMode == 7) {
+                loadMidOverlap(0);
+                return 1;
+            }
             loadChunk0(static_cast<std::int32_t>(index / 2));
+            return 1;
+        }
+        if (g_sharedChunkMode == 6) {
+            if (index < 14) {
+                loadTailShort(static_cast<std::int32_t>((index - 8) / 3));
+                return 1;
+            }
+            loadCombined(g_sharedChunkCombined, 4 + static_cast<std::int32_t>((index - 8) / 3));
             return 1;
         }
         loadChunk1(static_cast<std::int32_t>((index - 8) / 3));
@@ -1653,11 +1734,20 @@ std::int8_t APS5_VABI GuestSharedChunkAccess(void* utPtr, std::int64_t index, st
 std::int64_t APS5_VABI GuestSharedChunkMapOffsetToNative(const void* utPtr) {
     ++g_sharedMapOffsetCalls;
     const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    if (ut->chunkOffset <= ut->nativeIndexingLimit) {
+        ++g_sharedUnexpectedMapperCalls;
+    }
     if (ut->chunkNativeStart == 0) {
         if (ut->chunkOffset <= 4) {
             return static_cast<std::int64_t>(ut->chunkOffset) * 2;
         }
+        if (ut->chunkNativeLimit == 12) {
+            return 8 + static_cast<std::int64_t>(ut->chunkOffset - 4);
+        }
         return 8 + static_cast<std::int64_t>(ut->chunkOffset - 4) * 3;
+    }
+    if (ut->chunkNativeStart == 2) {
+        return 2 + static_cast<std::int64_t>(ut->chunkOffset) * 2;
     }
     return ut->chunkNativeStart + static_cast<std::int64_t>(ut->chunkOffset) * 3;
 }
@@ -1665,11 +1755,20 @@ std::int64_t APS5_VABI GuestSharedChunkMapOffsetToNative(const void* utPtr) {
 std::int32_t APS5_VABI GuestSharedChunkMapNativeIndexToUTF16(const void* utPtr, std::int64_t nativeIndex) {
     ++g_sharedMapNativeCalls;
     const auto* ut = static_cast<const GuestUTextLayout*>(utPtr);
+    if (nativeIndex - ut->chunkNativeStart <= static_cast<std::int64_t>(ut->nativeIndexingLimit)) {
+        ++g_sharedUnexpectedMapperCalls;
+    }
     if (ut->chunkNativeStart == 0) {
         if (nativeIndex <= 8) {
             return static_cast<std::int32_t>(nativeIndex / 2);
         }
+        if (ut->chunkNativeLimit == 12) {
+            return 4 + static_cast<std::int32_t>(nativeIndex - 8);
+        }
         return 4 + static_cast<std::int32_t>((nativeIndex - 8) / 3);
+    }
+    if (ut->chunkNativeStart == 2) {
+        return static_cast<std::int32_t>((nativeIndex - 2) / 2);
     }
     return static_cast<std::int32_t>((nativeIndex - ut->chunkNativeStart) / 3);
 }
@@ -2265,22 +2364,165 @@ void TestCodeRabbitRegressions() {
         {
             g_sharedChunkMode = 2;
             status = 0;
-            UBreakIterator* biShortParent = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
-            Require(status == 0 && biShortParent != nullptr, "open biShortParent for insufficient contracted replay test");
+            UBreakIterator* biOverlapOriginParent = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+            Require(status == 0 && biOverlapOriginParent != nullptr,
+                    "open biOverlapOriginParent for origin-overlapping step replay test");
             status = 0;
-            ubrk_setUText(biShortParent, reinterpret_cast<UText*>(&combinedParentUt), &status);
-            Require(status == 0, "setUText biShortParent");
+            ubrk_setUText(biOverlapOriginParent, reinterpret_cast<UText*>(&combinedParentUt), &status);
+            Require(status == 0, "setUText biOverlapOriginParent");
             status = 0;
-            UBreakIterator* biShortClone = ubrk_safeClone_nid_postfix(biShortParent, nullptr, nullptr, &status);
-            Require(status == 0 && biShortClone != nullptr, "safeClone biShortClone");
-            Require(ubrk_first(biShortParent) == 0, "biShortParent caches combined chunk [0, 20]");
-            Require(ubrk_last(biShortClone) == 20, "biShortClone moves shared guest UText to chunk 1");
+            UBreakIterator* biOverlapOriginClone =
+                ubrk_safeClone_nid_postfix(biOverlapOriginParent, nullptr, nullptr, &status);
+            Require(status == 0 && biOverlapOriginClone != nullptr, "safeClone biOverlapOriginClone");
+            Require(ubrk_first(biOverlapOriginParent) == 0, "biOverlapOriginParent caches combined chunk [0, 20]");
+            Require(ubrk_last(biOverlapOriginClone) == 20, "biOverlapOriginClone moves shared guest UText to chunk 1");
             g_sharedChunkMode = 4;
-            RequireFault([&] { (void)ubrk_next(biShortParent); },
-                         "contracted replayed chunk [0, 4] not covering requested offset 3 faults cleanly");
+            const int offsetCallsBefore = g_sharedMapOffsetCalls;
+            Require(ubrk_next(biOverlapOriginParent) == 6,
+                    "step returning overlapping earlier-starting chunk [0, 8] from origin maps offset cleanly");
+            Require(g_sharedMapOffsetCalls > offsetCallsBefore,
+                    "origin-overlapping step exercised guest mapOffsetToNative");
             g_sharedChunkMode = 0;
-            ubrk_close(biShortClone);
-            ubrk_close(biShortParent);
+            ubrk_close(biOverlapOriginClone);
+            ubrk_close(biOverlapOriginParent);
+        }
+
+        {
+            g_sharedChunkMode = 2;
+            status = 0;
+            UBreakIterator* biMidOverlapParent = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+            Require(status == 0 && biMidOverlapParent != nullptr,
+                    "open biMidOverlapParent for mid-overlapping step replay test");
+            status = 0;
+            ubrk_setUText(biMidOverlapParent, reinterpret_cast<UText*>(&combinedParentUt), &status);
+            Require(status == 0, "setUText biMidOverlapParent");
+            status = 0;
+            UBreakIterator* biMidOverlapClone =
+                ubrk_safeClone_nid_postfix(biMidOverlapParent, nullptr, nullptr, &status);
+            Require(status == 0 && biMidOverlapClone != nullptr, "safeClone biMidOverlapClone");
+            Require(ubrk_first(biMidOverlapParent) == 0, "biMidOverlapParent caches combined chunk [0, 20]");
+            Require(ubrk_last(biMidOverlapClone) == 20, "biMidOverlapClone moves shared guest UText to chunk 1");
+            g_sharedChunkMode = 5;
+            const int offsetCallsBefore = g_sharedMapOffsetCalls;
+            Require(ubrk_next(biMidOverlapParent) == 6,
+                    "step returning overlapping chunk [2, 8] starting between origin and nextNative maps offset cleanly");
+            Require(g_sharedMapOffsetCalls > offsetCallsBefore,
+                    "mid-overlapping step exercised guest mapOffsetToNative");
+            g_sharedChunkMode = 0;
+            ubrk_close(biMidOverlapClone);
+            ubrk_close(biMidOverlapParent);
+        }
+
+        {
+            g_sharedChunkMode = 2;
+            status = 0;
+            UBreakIterator* biMidOverlapNativeParent =
+                ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+            Require(status == 0 && biMidOverlapNativeParent != nullptr,
+                    "open biMidOverlapNativeParent for mid-overlapping native-index replay test");
+            status = 0;
+            ubrk_setUText(biMidOverlapNativeParent, reinterpret_cast<UText*>(&combinedParentUt), &status);
+            Require(status == 0, "setUText biMidOverlapNativeParent");
+            status = 0;
+            UBreakIterator* biMidOverlapNativeClone =
+                ubrk_safeClone_nid_postfix(biMidOverlapNativeParent, nullptr, nullptr, &status);
+            Require(status == 0 && biMidOverlapNativeClone != nullptr, "safeClone biMidOverlapNativeClone");
+            Require(ubrk_first(biMidOverlapNativeParent) == 0, "biMidOverlapNativeParent caches combined chunk [0, 20]");
+            Require(ubrk_last(biMidOverlapNativeClone) == 20, "biMidOverlapNativeClone moves shared guest UText to chunk 1");
+            g_sharedChunkMode = 5;
+            const int nativeCallsBefore = g_sharedMapNativeCalls;
+            Require(ubrk_following(biMidOverlapNativeParent, 6) == 8,
+                    "step returning overlapping chunk [2, 8] maps native index cleanly");
+            Require(g_sharedMapNativeCalls > nativeCallsBefore,
+                    "mid-overlapping step exercised guest mapNativeIndexToUTF16");
+            g_sharedChunkMode = 0;
+            ubrk_close(biMidOverlapNativeClone);
+            ubrk_close(biMidOverlapNativeParent);
+        }
+
+        {
+            GuestUTextLayout chunk1ParentUt = parentUt;
+            chunk1ParentUt.chunkContents = g_sharedChunk1;
+            chunk1ParentUt.chunkNativeStart = 8;
+            chunk1ParentUt.chunkNativeLimit = 20;
+            chunk1ParentUt.chunkLength = 4;
+            g_sharedChunkMode = 0;
+            status = 0;
+            UBreakIterator* biBeforeOriginParent = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+            Require(status == 0 && biBeforeOriginParent != nullptr,
+                    "open biBeforeOriginParent for before-origin overlapping step replay test");
+            status = 0;
+            ubrk_setUText(biBeforeOriginParent, reinterpret_cast<UText*>(&chunk1ParentUt), &status);
+            Require(status == 0, "setUText biBeforeOriginParent");
+            status = 0;
+            UBreakIterator* biBeforeOriginClone =
+                ubrk_safeClone_nid_postfix(biBeforeOriginParent, nullptr, nullptr, &status);
+            Require(status == 0 && biBeforeOriginClone != nullptr, "safeClone biBeforeOriginClone");
+            Require(ubrk_next(biBeforeOriginClone) == 6,
+                    "biBeforeOriginClone moves shared guest UText back to chunk 0");
+            g_sharedChunkMode = 6;
+            const int nativeCallsBefore = g_sharedMapNativeCalls;
+            const int offsetCallsBefore = g_sharedMapOffsetCalls;
+            Require(ubrk_preceding(biBeforeOriginParent, 17) == 8,
+                    "step returning overlapping chunk [0, 20] starting before cached origin maps cleanly");
+            Require(g_sharedMapNativeCalls > nativeCallsBefore && g_sharedMapOffsetCalls > offsetCallsBefore,
+                    "before-origin overlapping step exercised both guest mapping callbacks");
+            g_sharedChunkMode = 0;
+            ubrk_close(biBeforeOriginClone);
+            ubrk_close(biBeforeOriginParent);
+        }
+
+        {
+            g_sharedChunkMode = 2;
+            status = 0;
+            UBreakIterator* biBadStepParent = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+            Require(status == 0 && biBadStepParent != nullptr, "open biBadStepParent for bad step offset test");
+            status = 0;
+            ubrk_setUText(biBadStepParent, reinterpret_cast<UText*>(&combinedParentUt), &status);
+            Require(status == 0, "setUText biBadStepParent");
+            status = 0;
+            UBreakIterator* biBadStepClone = ubrk_safeClone_nid_postfix(biBadStepParent, nullptr, nullptr, &status);
+            Require(status == 0 && biBadStepClone != nullptr, "safeClone biBadStepClone");
+            Require(ubrk_first(biBadStepParent) == 0, "biBadStepParent caches combined chunk [0, 20]");
+            Require(ubrk_last(biBadStepClone) == 20, "biBadStepClone moves shared guest UText to chunk 1");
+            g_sharedChunkMode = 7;
+            RequireFault([&] { (void)ubrk_next(biBadStepParent); },
+                         "overlapping step chunk with inconsistent chunkOffset faults cleanly");
+            g_sharedChunkMode = 0;
+            ubrk_close(biBadStepClone);
+            ubrk_close(biBadStepParent);
+        }
+
+        {
+            GuestUTextLayout directSuffixParentUt = combinedParentUt;
+            directSuffixParentUt.chunkNativeLimit = 12;
+            g_sharedChunkMode = 8;
+            g_sharedUnexpectedMapperCalls = 0;
+            status = 0;
+            UBreakIterator* biDirectParent = ubrk_openRules_nid_postfix(rules, -1, nullptr, 0, nullptr, &status);
+            Require(status == 0 && biDirectParent != nullptr, "open biDirectParent for direct-indexing replay test");
+            status = 0;
+            ubrk_setUText(biDirectParent, reinterpret_cast<UText*>(&directSuffixParentUt), &status);
+            Require(status == 0, "setUText biDirectParent");
+            status = 0;
+            UBreakIterator* biDirectClone = ubrk_safeClone_nid_postfix(biDirectParent, nullptr, nullptr, &status);
+            Require(status == 0 && biDirectClone != nullptr, "safeClone biDirectClone");
+            Require(ubrk_first(biDirectParent) == 0, "biDirectParent caches combined [0, 12] with nativeIndexingLimit 0");
+            Require(ubrk_last(biDirectClone) == 12, "biDirectClone moves shared guest UText to end");
+            g_sharedChunkMode = 9;
+            Require(ubrk_following(biDirectParent, 9) == 11,
+                    "restored 1:1 direct-indexing subdivision maps native index and offset cleanly");
+            Require(g_sharedUnexpectedMapperCalls == 0,
+                    "guest mappers were not called for positions within restored nativeIndexingLimit");
+            Require(ubrk_first(biDirectClone) == 0, "biDirectClone moves shared guest UText back to chunk 0");
+            const int offsetCallsBeforeNext = g_sharedMapOffsetCalls;
+            Require(ubrk_next(biDirectParent) == 12,
+                    "subsequent ubrk_next in restored 1:1 direct-indexing subdivision advances to 12");
+            Require(g_sharedMapOffsetCalls == offsetCallsBeforeNext && g_sharedUnexpectedMapperCalls == 0,
+                    "restored 1:1 direct-indexing subdivision bypassed guest mapOffsetToNative");
+            g_sharedChunkMode = 0;
+            ubrk_close(biDirectClone);
+            ubrk_close(biDirectParent);
         }
 
         status = 0;
