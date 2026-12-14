@@ -106,7 +106,7 @@ static int OpenNativeDescriptor(const std::filesystem::path& path, const std::st
 }
 #endif
 
-static std::FILE* OpenNative(const std::filesystem::path& path, const std::string& nativeMode, bool requireSeekableRegular = false) {
+static std::FILE* OpenNative(const std::filesystem::path& path, const std::string& nativeMode, bool requireSeekableRegular) {
 #ifdef _WIN32
     const int descriptor = OpenNativeDescriptor(path, nativeMode);
     if (requireSeekableRegular && descriptor >= 0) {
@@ -153,6 +153,12 @@ static std::FILE* OpenNative(const std::filesystem::path& path, const std::strin
     return std::fopen(path.c_str(), nativeMode.c_str());
 #endif
 }
+
+#ifndef _WIN32
+static std::FILE* OpenNative(const std::filesystem::path& path, const std::string& nativeMode) {
+    return OpenNative(path, nativeMode, false);
+}
+#endif
 
 #ifdef _WIN32
 static bool MoveAppendingHandle(int descriptor, HANDLE handle, DWORD access, DWORD options) {
@@ -975,11 +981,18 @@ std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStre
     return nullptr;
 }
 
-FileStream* OpenFileStreamWithIdentity_nid_no_patch(const char* filename, const char* mode, std::uint64_t* identityOut, bool requireSeekableRegular) {
+extern "C" void PinFileStreamIfValidInto_nid_no_patch(FileStream* stream, bool allowRetiredStatic,
+    bool hasExpectedIdentity, std::uint64_t expectedIdentity, std::shared_ptr<std::recursive_mutex>* gateOut) {
+    if (!gateOut) return;
+    const auto expected = hasExpectedIdentity ? std::optional<std::uint64_t>{expectedIdentity} : std::nullopt;
+    *gateOut = PinFileStreamIfValid_nid_no_patch(stream, allowRetiredStatic, expected);
+}
+
+extern "C" FileStream* OpenFileStreamWithIdentity_nid_no_patch(const char* filename, const char* mode, std::uint64_t* identityOut, bool requireSeekableRegular) {
     return OpenStreamInternal(filename, mode, identityOut, requireSeekableRegular);
 }
 
-void UnpinFileStream_nid_no_patch(FileStream* stream) {
+extern "C" void UnpinFileStream_nid_no_patch(FileStream* stream) {
     if (!stream) return;
     bool destroy = false;
     {
