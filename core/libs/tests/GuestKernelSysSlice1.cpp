@@ -3,6 +3,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "ProcessParametersFixture.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
@@ -311,7 +312,7 @@ void CheckMemoryExports() {
         }
         DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
         Require(threwPostUnmapDirect, "injected direct placement failure did not throw system_error");
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
         Require(static_cast<unsigned char*>(preserved)[0] == 0x5a,
                 "failed fixed direct replacement destroyed overlapping flexible mapping contents");
         Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availPreserved,
@@ -319,10 +320,24 @@ void CheckMemoryExports() {
         Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedPreserved,
                 "failed fixed direct replacement altered resident fmem count");
         {
+            static std::atomic<bool> observerInvoked{false};
+            static std::atomic<std::uintptr_t> observerAddr{0};
+            observerInvoked.store(false, std::memory_order_release);
+            observerAddr.store(reinterpret_cast<std::uintptr_t>(preserved), std::memory_order_release);
+            const auto unmapObserver = [](std::uintptr_t addr, std::size_t bytes) {
+                if (addr == observerAddr.load(std::memory_order_acquire)) {
+                    (void)DirectMemoryAliased_nid_postfix(addr, bytes);
+                    observerInvoked.store(true, std::memory_order_release);
+                }
+            };
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(unmapObserver);
             void* retryFixed = preserved;
-            Require(sceKernelInternalMapNamedDirectMemory(&retryFixed, dmemSize * 2, GuestProtReadWrite, GuestMapFixed, failPhys, dmemSize, "retry_dmem") == 0 &&
-                        retryFixed == preserved,
+            const int retryResult = sceKernelInternalMapNamedDirectMemory(&retryFixed, dmemSize * 2, GuestProtReadWrite, GuestMapFixed, failPhys, dmemSize, "retry_dmem");
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(nullptr);
+            Require(retryResult == 0 && retryFixed == preserved,
                     "retry fixed direct replacement after rolled-back failure failed");
+            Require(observerInvoked.load(std::memory_order_acquire),
+                    "unmap observer was not invoked during partial-overlap direct replacement");
             Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
                     "retry fixed direct replacement did not release replaced flexible accounting");
             Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
@@ -352,7 +367,7 @@ void CheckMemoryExports() {
         }
         DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
         Require(threwPostUnmapSysFlex, "injected system-flexible placement failure did not throw system_error");
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
         Require(static_cast<unsigned char*>(preservedSys)[0] == 0x6b,
                 "failed fixed system-flexible replacement destroyed overlapping flexible mapping contents");
         Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore - PageSize,
@@ -410,6 +425,43 @@ void CheckMemoryExports() {
         Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
                 "split accounting test did not restore resident fmem count");
         Require(sceKernelReleaseDirectMemory(failPhys, dmemSize * 2) == 0, "release failPhys failed");
+#ifdef _WIN32
+        {
+            {
+                std::ofstream out("app0/slice1_priv_mmap.bin", std::ios::binary | std::ios::trunc);
+                std::vector<char> payload(PageSize * 3, static_cast<char>(0x7c));
+                out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            }
+            const int fd = sceKernelOpen("/app0/slice1_priv_mmap.bin", 0, 0);
+            Require(fd >= 0, "sceKernelOpen for Windows private-file replacement test failed");
+            void* privTarget = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&privTarget, PageSize, GuestProtReadWrite, 0) == 0 && privTarget != nullptr,
+                    "initial flexible map for Windows private-file test failed");
+            std::memset(privTarget, 0x4d, PageSize);
+            static std::atomic<int> commitAttempts{0};
+            commitAttempts.store(0, std::memory_order_release);
+            const auto failOnSecondPage = []() -> bool {
+                return commitAttempts.fetch_add(1, std::memory_order_acq_rel) == 1;
+            };
+            DirectMemoryFailAfterOverlapUnmapForTest(failOnSecondPage);
+            constexpr int GuestMapPrivateFixed = 0x12;
+            void* failedMap = mmap2_nid_postfix(privTarget, PageSize * 3, GuestProtReadWrite, GuestMapPrivateFixed, fd, 0);
+            DirectMemoryFailAfterOverlapUnmapForTest(nullptr);
+            Require(failedMap == reinterpret_cast<void*>(-1), "Windows private-file mmap2 did not fail on injected 2nd-page commit error");
+            Require(static_cast<unsigned char*>(privTarget)[0] == 0x4d, "Windows private-file mmap2 partial commit failure clobbered original contents");
+            VirtualQueryInfo privInfo{};
+            Require(sceKernelVirtualQueryAll(privTarget, 0, &privInfo, sizeof(privInfo)) == 0 &&
+                        privInfo.start == reinterpret_cast<std::uintptr_t>(privTarget),
+                    "Windows private-file mmap2 partial commit failure broke original VirtualQueryAll");
+            void* retryPriv = mmap2_nid_postfix(privTarget, PageSize * 3, GuestProtReadWrite, GuestMapPrivateFixed, fd, 0);
+            Require(retryPriv == privTarget, "Windows private-file mmap2 retry after rolled-back failure failed");
+            Require(static_cast<unsigned char*>(retryPriv)[0] == 0x7c && static_cast<unsigned char*>(retryPriv)[PageSize * 2] == 0x7c,
+                    "Windows private-file mmap2 retry did not map file contents");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(retryPriv), PageSize * 3) == 0,
+                    "unmap after Windows private-file mmap2 test failed");
+            Require(sceKernelClose(fd) == 0, "sceKernelClose for Windows private-file test failed");
+        }
+#endif
     }
 
     int cpuTotal = 0;

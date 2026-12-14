@@ -1094,6 +1094,106 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
     if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 }
 
+namespace {
+
+struct PreparedReplaceState {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+    bool gpu = false;
+    std::vector<std::uint64_t> erased;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> extents;
+    std::vector<std::pair<std::uintptr_t, std::size_t>> pieces;
+    decltype(Registry::ranges) stagedSurviving;
+    decltype(Registry::ranges) stagedNew;
+    bool committed = false;
+    bool notified = false;
+};
+
+}
+
+void* GuestAllocationsPrepareReplace_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable) {
+    GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, bytes);
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    require(address != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest allocation range");
+    require(!writable || readable, "writable guest allocation must be readable");
+    require(!gpuWritable || gpu, "gpu-writable guest allocation must be gpu-accessible");
+    const auto end = address + bytes;
+    auto prepared = std::make_unique<PreparedReplaceState>();
+    prepared->address = address;
+    prepared->bytes = bytes;
+    prepared->gpu = gpu;
+    const auto& ranges = registry().ranges;
+    auto it = ranges.upper_bound(address);
+    if (it != ranges.begin()) --it;
+    for (; it != ranges.end() && it->first < end; ++it) {
+        const auto& range = *it->second;
+        const auto base = range.address;
+        const auto finish = base + range.bytes;
+        if (finish <= address) continue;
+        require(range.releasable, "guest image memory cannot be unmapped");
+        prepared->erased.push_back(base);
+        prepared->extents.emplace_back(base, finish);
+        const auto cutStart = std::max<std::uint64_t>(base, address);
+        const auto cutEnd = std::min<std::uint64_t>(finish, end);
+        prepared->pieces.emplace_back(static_cast<std::uintptr_t>(cutStart), static_cast<std::size_t>(cutEnd - cutStart));
+        const auto insertSlice = [&](std::uint64_t first, std::uint64_t last) {
+            if (first >= last) return;
+            auto slice = range;
+            slice.address = first;
+            slice.bytes = static_cast<std::size_t>(last - first);
+            prepared->stagedSurviving.emplace(first, std::make_shared<const Range>(slice));
+        };
+        insertSlice(base, cutStart);
+        insertSlice(cutEnd, finish);
+    }
+    prepared->stagedNew.emplace(address, std::make_shared<const Range>(Range{address, bytes, readable, writable, address, bytes, true, gpu, freshBacking(), gpuWritable}));
+    auto* state = static_cast<MutationState*>(mutation);
+    state->changed.reserve(state->changed.size() + 1);
+    state->replaced.reserve(state->replaced.size() + prepared->extents.size());
+    if (gpu) state->gpuMapped.reserve(state->gpuMapped.size() + 1);
+    return prepared.release();
+}
+
+void GuestAllocationsCommitReplace_nid_no_patch(void* mutation, void* preparedHandle, bool insertNew, void (*onUnmapPiece)(std::uintptr_t, std::size_t) noexcept) noexcept {
+    auto* prepared = static_cast<PreparedReplaceState*>(preparedHandle);
+    if (prepared == nullptr || prepared->committed) return;
+    auto& ranges = registry().ranges;
+    for (const auto key : prepared->erased) {
+        dropListed(key);
+        ranges.erase(key);
+    }
+    for (const auto& [key, range] : prepared->stagedSurviving) dropListed(key);
+    ranges.merge(prepared->stagedSurviving);
+    if (insertNew) {
+        for (const auto& [key, range] : prepared->stagedNew) dropListed(key);
+        ranges.merge(prepared->stagedNew);
+    }
+    auto* state = static_cast<MutationState*>(mutation);
+    state->changed.emplace_back(prepared->address, prepared->bytes);
+    for (const auto& extent : prepared->extents) state->replaced.push_back(extent);
+    if (insertNew && prepared->gpu) state->gpuMapped.emplace_back(prepared->address, prepared->bytes);
+    state->mapChanged = true;
+    prepared->committed = true;
+    if (onUnmapPiece != nullptr) {
+        for (const auto& [pieceStart, pieceBytes] : prepared->pieces) onUnmapPiece(pieceStart, pieceBytes);
+    }
+}
+
+void GuestAllocationsNotifyReplaceUnmap_nid_no_patch(void* preparedHandle) {
+    auto* prepared = static_cast<PreparedReplaceState*>(preparedHandle);
+    if (prepared == nullptr || !prepared->committed || prepared->notified) return;
+    prepared->notified = true;
+    if (prepared->pieces.empty()) return;
+    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) {
+        for (const auto& [pieceStart, pieceBytes] : prepared->pieces) observer(pieceStart, pieceBytes);
+        observer(prepared->address, prepared->bytes);
+    }
+}
+
+void GuestAllocationsDestroyReplace_nid_no_patch(void* preparedHandle) noexcept {
+    delete static_cast<PreparedReplaceState*>(preparedHandle);
+}
+
 void GuestAllocationsSetUnmapObserver_nid_postfix(void (*callback)(std::uintptr_t, std::size_t)) {
     unmapObserver.store(callback, std::memory_order_release);
 }

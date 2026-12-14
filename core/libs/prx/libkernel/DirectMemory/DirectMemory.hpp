@@ -101,7 +101,8 @@ void DuplicateJitSharedMemory(int from, int to);
 bool IsJitSharedMemory(int descriptor);
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpu_entries, std::uint64_t* gpu_entries);
 #ifdef _WIN32
-int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t alignment, const unsigned char* data, size_t dataBytes, size_t filePages);
+using PrivateFileReadFn = int64_t (*)(void* context, void* dst, size_t bytes, int64_t offset);
+int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t alignment, int64_t offset, size_t copiedBytes, size_t filePages, PrivateFileReadFn readChunk, void* readContext, int* readErrnoOut);
 void MarkFileMappingPastEnd(void* addr, size_t len);
 bool FileMappingPastEnd(std::uintptr_t address);
 #endif

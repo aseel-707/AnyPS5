@@ -176,6 +176,14 @@ static int WriteMapSlot(void** addr, void* mapped) {
  return copied ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
+static int CommitMapSlot(void** addr, void* mapped, size_t len, int flags) {
+ const int error = WriteMapSlot(addr, mapped);
+ if (error != 0 && (flags & 0x10) == 0 && mapped != nullptr && len != 0) {
+  sceKernelMunmap(reinterpret_cast<uint64_t>(mapped), len);
+ }
+ return error;
+}
+
 void ApplyRangeName(uintptr_t address, VirtualQueryInfo* info) {
  std::lock_guard lock(g_rangeNameLock);
  auto next = g_rangeNames.upper_bound(address);
@@ -501,7 +509,7 @@ int APS5_VABI sceKernelMapDirectMemory(void** addr, size_t len, int prot, int fl
  if (const int error = ReadMapSlot(addr, hint)) return error;
  const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
  if (result != 0) return result;
- return WriteMapSlot(addr, hint);
+ return CommitMapSlot(addr, hint, len, flags);
 }
 
 int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
@@ -512,7 +520,7 @@ int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int p
  if (const int error = ReadMapSlot(addr, hint)) return error;
  const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
  if (result != 0) return result;
- return WriteMapSlot(addr, hint);
+ return CommitMapSlot(addr, hint, len, flags);
 }
 
 int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags) {
@@ -521,7 +529,7 @@ int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int pro
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr_in_out, hint)) return error;
  const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags & ~IgnoredHeapFlag);
- return result != 0 ? result : WriteMapSlot(addr_in_out, hint);
+ return result != 0 ? result : CommitMapSlot(addr_in_out, hint, len, flags);
 }
 
 int APS5_VABI sceKernelMapNamedDirectMemory(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment, const char* name) {
@@ -530,7 +538,7 @@ int APS5_VABI sceKernelMapNamedDirectMemory(void** addr, size_t len, int prot, i
  if (const int error = ReadMapSlot(addr, hint)) return error;
  const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
  if (result != 0) return result;
- if (const int error = WriteMapSlot(addr, hint)) return error;
+ if (const int error = CommitMapSlot(addr, hint, len, flags)) return error;
  if (!name) return SCE_KERNEL_ERROR_EFAULT;
  constexpr std::size_t NameLimit = 32;
  if (std::string copy; CopyRangeName(name, NameLimit, copy) == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
@@ -544,8 +552,9 @@ int32_t APS5_VABI sceKernelMapNamedFlexibleMemory(void** addr_in_out, size_t len
  if (const int error = ReadMapSlot(addr_in_out, hint)) return error;
  const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags);
  if (result != 0) return result;
+ if (const int error = CommitMapSlot(addr_in_out, hint, len, flags)) return error;
  NameMappedRange(hint, len, name);
- return WriteMapSlot(addr_in_out, hint);
+ return 0;
 }
 
 int32_t APS5_VABI sceKernelMapNamedFlexibleMemoryInternal(void** addr_in_out, size_t len, int prot, int flags, const char* name) {
@@ -631,7 +640,7 @@ int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, s
   if (result == 0 && !refinedReservation) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(hint), len);
  }
  if (result != 0 || refinedReservation) return result;
- return WriteMapSlot(addr, hint);
+ return CommitMapSlot(addr, hint, len, flags);
 }
 
 static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info) {
@@ -980,7 +989,7 @@ int32_t APS5_VABI sceKernelMapNamedSystemFlexibleMemory(void** addr_in_out, size
     if (const int slotError = ReadMapSlot(addr_in_out, hint)) return slotError;
     const int result = _mapSystemFlexible(addr_in_out ? &hint : nullptr, len, prot, flags);
     if (result != 0) return result;
-    if (const int writeError = WriteMapSlot(addr_in_out, hint)) return writeError;
+    if (const int writeError = CommitMapSlot(addr_in_out, hint, len, flags)) return writeError;
     if (name == nullptr) return SCE_KERNEL_ERROR_EFAULT;
     if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
     NameVirtualRange(hint, len, std::move(copy));

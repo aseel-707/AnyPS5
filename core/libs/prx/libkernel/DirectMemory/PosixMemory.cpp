@@ -141,22 +141,18 @@ void* MapPrivateFileCopy(void* address, std::size_t rounded, int protection, int
     const auto start = static_cast<std::uint64_t>(offset);
     const auto filePages = start < size ? static_cast<std::size_t>(std::min<std::uint64_t>(rounded, (size - start + PS5_PAGE_SIZE - 1) & ~static_cast<std::uint64_t>(PS5_PAGE_SIZE - 1))) : std::size_t{0};
     const auto copied = start < size ? static_cast<std::size_t>(std::min<std::uint64_t>(rounded, size - start)) : std::size_t{0};
-    std::vector<unsigned char> buffer;
-    try {
-        buffer.resize(copied);
-    } catch (const std::bad_alloc&) {
-        return failed(GuestNoMemory);
-    }
-    for (std::size_t done = 0; done < copied;) {
-        const auto read = sceKernelPread(descriptor, buffer.data() + done, copied - done, static_cast<std::int64_t>(start + done));
-        if (read <= 0) return failed(read < 0 ? static_cast<int>(read & 0xffff) : GuestIoError);
-        done += static_cast<std::size_t>(read);
-    }
+    const auto readChunk = [](void* context, void* dst, std::size_t bytes, std::int64_t fileOffset) -> std::int64_t {
+        return sceKernelPread(*static_cast<int*>(context), dst, bytes, fileOffset);
+    };
     void* mapped = address;
+    int readErrno = 0;
     try {
         const auto flexibleLock = FlexibleAccountingLock();
-        if (DoMapPrivateFileCopy(&mapped, rounded, protection, placement, alignment, buffer.data(), buffer.size(), filePages) != 0)
-            return failed(GuestNoMemory);
+        const int result = DoMapPrivateFileCopy(&mapped, rounded, protection, placement, alignment, offset, copied, filePages, readChunk, &descriptor, &readErrno);
+        if (result != 0) {
+            if (readErrno != 0) return failed(readErrno);
+            return failed(result == SCE_KERNEL_ERROR_EFAULT ? GuestFault : GuestNoMemory);
+        }
         if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRangeLocked(flexibleLock, reinterpret_cast<std::uintptr_t>(mapped), rounded);
     } catch (const std::invalid_argument&) {
         return failed(GuestInvalid);

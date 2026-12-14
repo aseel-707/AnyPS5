@@ -657,6 +657,26 @@ public:
         cut(_unlearned, begin, end);
     }
 
+    void Discard(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin) return;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
+        const std::lock_guard lock(_lock);
+        std::vector<Trap> dropped;
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (it->owner == 0 && it->first < last && first < it->last) {
+                dropped.push_back(std::move(*it));
+                it = _traps.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto& trap : dropped) restoreExcluding(trap, first, last);
+        if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
+        eraseProtections(begin, end);
+        cut(_unlearned, begin, end);
+    }
+
     bool SetResolver(void (*resolver)(std::uintptr_t, std::uintptr_t)) {
         if (resolver == nullptr || !Watch::Get().Available()) return false;
         std::call_once(_started, [this] { start(); });
@@ -1140,6 +1160,10 @@ private:
     }
 
     void restore(const Trap& removed) {
+        restoreExcluding(removed, 0, 0);
+    }
+
+    void restoreExcluding(const Trap& removed, std::uintptr_t skipBegin, std::uintptr_t skipEnd) {
         std::uintptr_t runStart = 0;
         std::uintptr_t runEnd = 0;
         const auto flush = [&] {
@@ -1147,7 +1171,8 @@ private:
             runStart = runEnd = 0;
         };
         for (auto page = removed.first; page < removed.last; page += PageBytes) {
-            const bool reopen = removed.open[(page - removed.first) / PageBytes] == 0 && !closed(page);
+            const bool skipped = skipEnd > skipBegin && page >= skipBegin && page < skipEnd;
+            const bool reopen = !skipped && removed.open[(page - removed.first) / PageBytes] == 0 && !closed(page);
             if (!reopen) {
                 flush();
                 continue;
@@ -1277,6 +1302,19 @@ public:
         if (end <= begin) return false;
         const Lock lock(_lock);
         dropTraps(begin, end);
+        return erase(begin, end);
+    }
+
+    bool Discard(std::uintptr_t begin, std::uintptr_t end) {
+        if (!_available || end <= begin) return false;
+        begin = pageStart(begin);
+        end = pageEnd(end);
+        if (end <= begin) return false;
+        const Lock lock(_lock);
+        for (const auto& [first, last] : takeTraps(begin, end)) {
+            if (first < begin) untrap(first, begin);
+            if (last > end) untrap(end, last);
+        }
         return erase(begin, end);
     }
 
@@ -2608,6 +2646,28 @@ bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t byte
 #endif
 #if defined(APS5_LINUX_READ_TRAPS)
     return Watch::Get().Unregister(begin, begin + bytes, keepAliases);
+#else
+    return Watch::Get().Unregister(begin, begin + bytes);
+#endif
+#elif defined(APS5_WINDOWS_READ_TRAPS)
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    ReadTraps::Get().Forget(begin, begin + bytes);
+    return false;
+#else
+    static_cast<void>(pointer);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
+bool GuestWriteWatchDiscard_nid_no_patch(const void* pointer, std::size_t bytes) {
+#ifdef APS5_GUEST_WRITE_WATCH
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+#if defined(APS5_LINUX_READ_TRAPS)
+    ReadTraps::Get().Discard(begin, begin + bytes);
+    return Watch::Get().Unregister(begin, begin + bytes, false);
+#elif defined(__APPLE__)
+    return Watch::Get().Discard(begin, begin + bytes);
 #else
     return Watch::Get().Unregister(begin, begin + bytes);
 #endif
