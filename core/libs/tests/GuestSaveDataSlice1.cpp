@@ -586,6 +586,28 @@ void TestBackupVariantsAndRestoreRecovery() {
         Check(sceSaveDataTerminate() == SaveDataOk, "terminate after restoring unreadable committed workspace permissions");
         Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg cleans committed workspace after permissions restored");
         Check(!std::filesystem::exists(oldEntry), "committed workspace removed once readable");
+
+        std::filesystem::create_directories(oldEntry);
+        std::filesystem::permissions("_sd_restore_old", std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+        Check(sceSaveDataTerminate() == SaveDataOk, "terminate before non-removable empty markerless workspace test");
+        const int emptyWorkspaceInitRc = sceSaveDataInitializeForCdlg(nullptr);
+        Check(emptyWorkspaceInitRc == SaveDataOk, "InitializeForCdlg succeeds when empty markerless workspace cannot be unlinked");
+        Check(std::filesystem::exists(oldEntry), "non-removable empty markerless workspace remains until parent is writable");
+        if (emptyWorkspaceInitRc == SaveDataOk) {
+            SceSaveDataDirName unrelatedDir{};
+            std::strcpy(unrelatedDir.data, "unrelated-slot");
+            SaveDataMountPs4 unrelatedMount{};
+            unrelatedMount.user_id = 7;
+            unrelatedMount.dir_name = &unrelatedDir;
+            unrelatedMount.mount_mode = MountReadWrite | MountCreate2;
+            SaveDataMountResult unrelatedMounted{};
+            Check(sceSaveDataMountInternal(&unrelatedMount, &unrelatedMounted) == SaveDataOk, "unrelated save mounts despite non-removable empty markerless workspace");
+            Check(sceSaveDataUmountSys(&unrelatedMounted.mount_point) == SaveDataOk, "unrelated save unmounts cleanly after empty markerless workspace");
+        }
+        std::filesystem::permissions("_sd_restore_old", std::filesystem::perms::owner_all);
+        Check(sceSaveDataTerminate() == SaveDataOk, "terminate after restoring _sd_restore_old permissions");
+        Check(sceSaveDataInitializeForCdlg(nullptr) == SaveDataOk, "InitializeForCdlg cleans empty markerless workspace once parent is writable");
+        Check(!std::filesystem::exists(oldEntry), "empty markerless workspace removed once parent is writable");
     }
 
     {

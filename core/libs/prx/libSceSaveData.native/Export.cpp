@@ -258,22 +258,24 @@ static void rename_path(const std::filesystem::path& from, const std::filesystem
     require_no_error(error, "SaveData: cannot rename", from, to);
 }
 
-static void rename_path_durable(const std::filesystem::path& from, const std::filesystem::path& to) {
+static void rename_path_durable(const std::filesystem::path& from, const std::filesystem::path& to, bool replaceExisting = false) {
 #ifdef _WIN32
-    if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) {
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (!MoveFileExW(from.c_str(), to.c_str(), flags)) {
         throw std::filesystem::filesystem_error("SaveData: cannot rename", from, to, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
     }
 #else
+    (void)replaceExisting;
     rename_path(from, to);
 #endif
 }
 
-static void flush_commit_marker(const std::string& oldEntry, const std::string& committedPath) {
+static void flush_restore_marker(const std::string& oldEntry, const std::string& markerPath) {
 #ifdef _WIN32
     (void)oldEntry;
-    flush_path(committedPath, false);
+    flush_path(markerPath, false);
 #else
-    (void)committedPath;
+    (void)markerPath;
     flush_path(oldEntry, true);
 #endif
 }
@@ -1009,8 +1011,8 @@ static void write_restore_state(const std::string& oldEntry, const std::string& 
     if (!file) throw std::filesystem::filesystem_error("SaveData: cannot write restore state", tempPath, std::make_error_code(std::errc::io_error));
     flush_path(tempPath, false);
     file_step("restore.state", path);
-    rename_path(tempPath, path);
-    flush_path(oldEntry, true);
+    rename_path_durable(tempPath, path, true);
+    flush_restore_marker(oldEntry, path);
 }
 
 static void cleanup_committed_restore_workspace(const std::string& oldEntry, const std::string& stagedEntry) {
@@ -1077,7 +1079,7 @@ static void recover_restore_entry(const std::string& dirName) {
         }
         if (committedType == std::filesystem::file_type::regular) {
             file_step("restore.recover.commit.flush", oldEntry);
-            flush_commit_marker(oldEntry, committedPath);
+            flush_restore_marker(oldEntry, committedPath);
             cleanup_committed_restore_workspace(oldEntry, stagedEntry);
             return;
         }
@@ -1088,13 +1090,18 @@ static void recover_restore_entry(const std::string& dirName) {
                 throw std::filesystem::filesystem_error("SaveData: restore workspace contains displaced save without a state marker", oldEntry, std::make_error_code(std::errc::io_error));
             }
         }
-        RemoveTree(oldEntry);
+        std::error_code ignored;
+        RemoveTree(oldEntry, ignored);
         if (plain_type(stagedEntry) != std::filesystem::file_type::not_found) {
-            RemoveTree(stagedEntry);
+            ignored.clear();
+            RemoveTree(stagedEntry, ignored);
         }
-        flush_path(RESTORE_OLD_DIR, true);
-        if (plain_type(RESTORE_STAGING_DIR) == std::filesystem::file_type::directory) {
-            flush_path(RESTORE_STAGING_DIR, true);
+        try {
+            flush_path(RESTORE_OLD_DIR, true);
+            if (plain_type(RESTORE_STAGING_DIR) == std::filesystem::file_type::directory) {
+                flush_path(RESTORE_STAGING_DIR, true);
+            }
+        } catch (const std::filesystem::filesystem_error&) {
         }
         return;
     }
@@ -1435,7 +1442,7 @@ static void restoreSave(const std::string& dirName) {
     file_step("restore.commit", statePath);
     rename_path_durable(statePath, committedPath);
     file_step("restore.commit.flush", oldEntry);
-    flush_commit_marker(oldEntry, committedPath);
+    flush_restore_marker(oldEntry, committedPath);
     cleanup_committed_restore_workspace(oldEntry, stagedEntry);
 }
 
