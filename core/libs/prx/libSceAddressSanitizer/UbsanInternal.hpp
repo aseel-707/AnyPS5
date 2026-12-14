@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 
@@ -146,6 +148,18 @@ struct GuestSiClassTypeInfo {
     std::uintptr_t baseType;
 };
 
+struct GuestVmiClassTypeInfoHeader {
+    std::uintptr_t vptr;
+    const char* name;
+    std::uint32_t flags;
+    std::uint32_t baseCount;
+};
+
+struct GuestBaseClassTypeInfo {
+    std::uintptr_t baseType;
+    std::intptr_t offsetFlags;
+};
+
 struct ParsedLocation {
     std::string filename;
     unsigned line = 0;
@@ -195,9 +209,45 @@ struct ReportState {
     char* memoryAddr = nullptr;
 };
 
+struct ReportTextSnapshot {
+    char report[4096]{};
+    std::size_t reportLength = 0;
+};
+
+struct ReportDataSnapshot {
+    char issueKind[128]{};
+    char message[2048]{};
+    char filename[1024]{};
+    unsigned line = 0;
+    unsigned col = 0;
+    char* memoryAddr = nullptr;
+};
+
 inline ReportState& State() {
     static ReportState state;
     return state;
+}
+
+inline const char* SnapshotCurrentReportText() {
+    static thread_local ReportTextSnapshot snapshot;
+    auto& state = State();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    std::memcpy(snapshot.report, state.report, sizeof(snapshot.report));
+    snapshot.reportLength = state.reportLength;
+    return snapshot.report;
+}
+
+inline const ReportDataSnapshot& SnapshotCurrentReportData() {
+    static thread_local ReportDataSnapshot snapshot;
+    auto& state = State();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    std::memcpy(snapshot.issueKind, state.issueKind, sizeof(snapshot.issueKind));
+    std::memcpy(snapshot.message, state.message, sizeof(snapshot.message));
+    std::memcpy(snapshot.filename, state.filename, sizeof(snapshot.filename));
+    snapshot.line = state.line;
+    snapshot.col = state.col;
+    snapshot.memoryAddr = state.memoryAddr;
+    return snapshot;
 }
 
 inline std::size_t CopyIntoBuffer(char* destination, std::size_t capacity, const std::string& source) noexcept {
@@ -276,15 +326,48 @@ inline bool ExtractUnsignedInt(const ParsedType& type, std::uintptr_t raw, std::
     return true;
 }
 
+inline void ReadWideInt128OrFault(std::uintptr_t raw, std::uint64_t (&words)[2], const char* funcName) {
+    if (raw == 0 || !GuestCopyIn_nid_no_patch(words, reinterpret_cast<const void*>(raw), sizeof(words))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+}
+
+inline void ReadLongDoubleOrFault(std::uintptr_t raw, long double& out, const char* funcName) {
+    if (raw == 0 || !GuestCopyIn_nid_no_patch(&out, reinterpret_cast<const void*>(raw), sizeof(out))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+}
+
+inline double DecodeBinary16(std::uint16_t bits) noexcept {
+    const bool sign = ((bits >> 15u) & 1u) != 0;
+    const unsigned exp = (bits >> 10u) & 0x1fu;
+    const unsigned frac = bits & 0x3ffu;
+    double value = 0.0;
+    if (exp == 0u) {
+        if (frac == 0u) {
+            value = 0.0;
+        } else {
+            value = std::ldexp(static_cast<double>(frac), -24);
+        }
+    } else if (exp == 31u) {
+        if (frac == 0u) {
+            value = std::numeric_limits<double>::infinity();
+        } else {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+    } else {
+        value = std::ldexp(static_cast<double>(1024u + frac), static_cast<int>(exp) - 25);
+    }
+    return sign ? -value : value;
+}
+
 inline std::string FormatValue(const ParsedType& type, std::uintptr_t raw, const char* funcName) {
     char buf[64];
     if (type.IsInteger()) {
         const unsigned width = type.IntegerBitWidth();
         if (width > 64) {
             std::uint64_t words[2]{};
-            if (raw == 0 || !GuestCopyIn_nid_no_patch(words, reinterpret_cast<const void*>(raw), sizeof(words))) {
-                GuestFault_nid_no_patch(funcName);
-            }
+            ReadWideInt128OrFault(raw, words, funcName);
             std::snprintf(buf, sizeof(buf), "0x%016llx%016llx",
                           static_cast<unsigned long long>(words[1]),
                           static_cast<unsigned long long>(words[0]));
@@ -305,6 +388,11 @@ inline std::string FormatValue(const ParsedType& type, std::uintptr_t raw, const
         }
     } else if (type.IsFloat()) {
         const unsigned width = type.FloatBitWidth();
+        if (width == 16) {
+            const double val = DecodeBinary16(static_cast<std::uint16_t>(raw));
+            std::snprintf(buf, sizeof(buf), "%.9g", val);
+            return buf;
+        }
         if (width == 32) {
             const auto bits = static_cast<std::uint32_t>(raw);
             float f = 0.0f;
@@ -321,9 +409,7 @@ inline std::string FormatValue(const ParsedType& type, std::uintptr_t raw, const
         }
         if (width > 64) {
             long double ld = 0.0L;
-            if (raw == 0 || !GuestCopyIn_nid_no_patch(&ld, reinterpret_cast<const void*>(raw), sizeof(ld))) {
-                GuestFault_nid_no_patch(funcName);
-            }
+            ReadLongDoubleOrFault(raw, ld, funcName);
             std::snprintf(buf, sizeof(buf), "%.17Lg", ld);
             return buf;
         }
@@ -405,12 +491,24 @@ inline void HandleDivremOverflow(void* data, std::uintptr_t lhs, std::uintptr_t 
     const auto loc = ParseLocation(desc.loc, funcName);
     const auto type = ParseType(desc.type, funcName);
     if (type.IsFloat()) {
+        if (type.FloatBitWidth() > 64) {
+            long double lhsVal = 0.0L;
+            long double rhsVal = 0.0L;
+            ReadLongDoubleOrFault(lhs, lhsVal, funcName);
+            ReadLongDoubleOrFault(rhs, rhsVal, funcName);
+        }
         RecordReport(loc, "float-divide-by-zero", "division by zero", 0);
     } else {
         bool isZero = false;
         if (type.IsInteger()) {
-            std::uint64_t uval = 0;
-            if (ExtractUnsignedInt(type, rhs, uval)) isZero = (uval == 0);
+            if (type.IntegerBitWidth() > 64) {
+                std::uint64_t rhsWords[2]{};
+                ReadWideInt128OrFault(rhs, rhsWords, funcName);
+                isZero = (rhsWords[0] == 0 && rhsWords[1] == 0);
+            } else {
+                std::uint64_t uval = 0;
+                if (ExtractUnsignedInt(type, rhs, uval)) isZero = (uval == 0);
+            }
         } else if (rhs == 0) {
             isZero = true;
         }
@@ -433,19 +531,42 @@ inline void HandleShiftOutOfBounds(void* data, std::uintptr_t lhs, std::uintptr_
     const auto lhsType = ParseType(desc.lhsType, funcName);
     const auto rhsType = ParseType(desc.rhsType, funcName);
     const unsigned lhsBitWidth = lhsType.IntegerBitWidth();
+    const bool lhsIsWide = lhsType.IsInteger() && lhsBitWidth > 64;
+    const bool rhsIsWide = rhsType.IsInteger() && rhsType.IntegerBitWidth() > 64;
+    std::uint64_t lhsWords[2]{};
+    std::uint64_t rhsWords[2]{};
+    if (lhsIsWide) ReadWideInt128OrFault(lhs, lhsWords, funcName);
+    if (rhsIsWide) ReadWideInt128OrFault(rhs, rhsWords, funcName);
+
+    bool rhsIsNegative = false;
+    bool rhsTooLarge = false;
+    if (rhsIsWide) {
+        rhsIsNegative = rhsType.IsSignedInteger() && (rhsWords[1] & (std::uint64_t{1} << 63)) != 0;
+        rhsTooLarge = !rhsIsNegative && (rhsWords[1] != 0 || rhsWords[0] >= lhsBitWidth);
+    } else {
+        std::int64_t rhsSigned = 0;
+        std::uint64_t rhsUnsigned = 0;
+        rhsIsNegative = rhsType.IsSignedInteger() && ExtractSignedInt(rhsType, rhs, rhsSigned) && rhsSigned < 0;
+        const bool hasRhsUnsigned = ExtractUnsignedInt(rhsType, rhs, rhsUnsigned);
+        rhsTooLarge = !rhsIsNegative && (!hasRhsUnsigned || rhsUnsigned >= lhsBitWidth);
+    }
+
+    bool lhsIsNegative = false;
+    if (lhsIsWide) {
+        lhsIsNegative = lhsType.IsSignedInteger() && (lhsWords[1] & (std::uint64_t{1} << 63)) != 0;
+    } else {
+        std::int64_t lhsSigned = 0;
+        lhsIsNegative = lhsType.IsSignedInteger() && ExtractSignedInt(lhsType, lhs, lhsSigned) && lhsSigned < 0;
+    }
+
     std::string msg;
-    std::int64_t rhsSigned = 0;
-    std::uint64_t rhsUnsigned = 0;
-    std::int64_t lhsSigned = 0;
-    const bool rhsIsNegative = rhsType.IsSignedInteger() && ExtractSignedInt(rhsType, rhs, rhsSigned) && rhsSigned < 0;
-    const bool hasRhsUnsigned = ExtractUnsignedInt(rhsType, rhs, rhsUnsigned);
     if (rhsIsNegative) {
-        msg = "shift exponent " + std::to_string(rhsSigned) + " is negative";
-    } else if (!hasRhsUnsigned || rhsUnsigned >= lhsBitWidth) {
+        msg = "shift exponent " + FormatValue(rhsType, rhs, funcName) + " is negative";
+    } else if (rhsTooLarge) {
         msg = "shift exponent " + FormatValue(rhsType, rhs, funcName) + " is too large for " +
               std::to_string(lhsBitWidth) + "-bit type '" + lhsType.name + "'";
-    } else if (lhsType.IsSignedInteger() && ExtractSignedInt(lhsType, lhs, lhsSigned) && lhsSigned < 0) {
-        msg = "left shift of negative value " + std::to_string(lhsSigned);
+    } else if (lhsIsNegative) {
+        msg = "left shift of negative value " + FormatValue(lhsType, lhs, funcName);
     } else {
         msg = "left shift of " + FormatValue(lhsType, lhs, funcName) + " by " +
               FormatValue(rhsType, rhs, funcName) + " places cannot be represented in type '" +
@@ -671,43 +792,128 @@ inline bool TypeInfoMatches(std::uintptr_t lhsTypeInfo, std::uintptr_t rhsTypeIn
     return lhsName == rhsName;
 }
 
+inline bool ReadGuestTypeInfoNameOrFault(std::uintptr_t typeInfoAddr, std::string& outName, const char* funcName) {
+    GuestItaniumTypeInfo info{};
+    if (!GuestCopyIn_nid_no_patch(&info, reinterpret_cast<const void*>(typeInfoAddr), sizeof(info))) {
+        GuestFault_nid_no_patch(funcName);
+    }
+    if (info.name == nullptr) return false;
+    std::string name;
+    const int status = CopyGuestString_nid_no_patch(info.name, 512, name);
+    if (status == 14) GuestFault_nid_no_patch(funcName);
+    if (status != 0 || name.empty()) return false;
+    outName = std::move(name);
+    return true;
+}
+
+inline bool TypeInfoMatchesOrFault(std::uintptr_t lhsTypeInfo, std::uintptr_t rhsTypeInfo, const char* funcName) {
+    if (lhsTypeInfo == 0 || rhsTypeInfo == 0) return false;
+    if (lhsTypeInfo == rhsTypeInfo) return true;
+    std::string lhsName;
+    std::string rhsName;
+    if (!ReadGuestTypeInfoNameOrFault(lhsTypeInfo, lhsName, funcName)) return false;
+    if (!ReadGuestTypeInfoNameOrFault(rhsTypeInfo, rhsName, funcName)) return false;
+    if (lhsName[0] == '*' || rhsName[0] == '*') return false;
+    return lhsName == rhsName;
+}
+
 inline bool TryReadVtablePrefix(std::uintptr_t vptr, GuestVtablePrefix& outPrefix) {
     if (vptr < 2 * sizeof(std::uintptr_t)) return false;
     const std::uintptr_t prefixAddr = vptr - 2 * sizeof(std::uintptr_t);
     return GuestCopyIn_nid_no_patch(&outPrefix, reinterpret_cast<const void*>(prefixAddr), sizeof(outPrefix));
 }
 
-inline bool IsSiClassTypeInfo(std::uintptr_t typeInfoVptr) {
+inline bool TryReadTypeInfoMetaName(std::uintptr_t typeInfoVptr, std::string& outMetaName) {
     GuestVtablePrefix metaPrefix{};
     if (!TryReadVtablePrefix(typeInfoVptr, metaPrefix)) return false;
-    std::string metaName;
-    if (!TryReadGuestTypeInfoName(metaPrefix.typeInfo, metaName)) return false;
-    return metaName == "N10__cxxabiv120__si_class_type_infoE";
+    return TryReadGuestTypeInfoName(metaPrefix.typeInfo, outMetaName);
 }
 
-inline bool DynamicTypeMatchesOrDerivesFrom(std::uintptr_t dynamicTypeInfo, std::uintptr_t expectedTypeInfo) {
-    if (dynamicTypeInfo == 0 || expectedTypeInfo == 0) return false;
-    std::uintptr_t current = dynamicTypeInfo;
-    for (unsigned depth = 0; depth < 64 && current != 0; ++depth) {
-        if (TypeInfoMatches(current, expectedTypeInfo)) return true;
-        GuestItaniumTypeInfo info{};
-        if (!GuestCopyIn_nid_no_patch(&info, reinterpret_cast<const void*>(current), sizeof(info))) {
-            return false;
-        }
-        if (!IsSiClassTypeInfo(info.vptr)) return false;
+inline bool TryApplySignedOffset(std::uintptr_t baseAddr, std::ptrdiff_t offset, std::uintptr_t& outAddr) noexcept {
+    if (offset >= 0) {
+        const auto uoff = static_cast<std::uintptr_t>(offset);
+        if (uoff > std::numeric_limits<std::uintptr_t>::max() - baseAddr) return false;
+        outAddr = baseAddr + uoff;
+        return true;
+    }
+    if (offset == std::numeric_limits<std::ptrdiff_t>::min()) return false;
+    const auto uoff = static_cast<std::uintptr_t>(-offset);
+    if (uoff > baseAddr) return false;
+    outAddr = baseAddr - uoff;
+    return true;
+}
+
+inline bool DynamicTypeMatchesAtAddress(std::uintptr_t currentObjAddr,
+                                        std::uintptr_t currentTypeInfo,
+                                        std::uintptr_t targetAddr,
+                                        std::uintptr_t expectedTypeInfo,
+                                        unsigned depth,
+                                        unsigned& budget) {
+    if (currentTypeInfo == 0 || expectedTypeInfo == 0 || depth >= 64 || budget == 0) return false;
+    --budget;
+    if (currentObjAddr == targetAddr && TypeInfoMatches(currentTypeInfo, expectedTypeInfo)) return true;
+
+    GuestItaniumTypeInfo info{};
+    if (!GuestCopyIn_nid_no_patch(&info, reinterpret_cast<const void*>(currentTypeInfo), sizeof(info))) {
+        return false;
+    }
+    std::string metaName;
+    if (!TryReadTypeInfoMetaName(info.vptr, metaName)) return false;
+
+    if (metaName == "N10__cxxabiv120__si_class_type_infoE") {
         GuestSiClassTypeInfo siInfo{};
-        if (!GuestCopyIn_nid_no_patch(&siInfo, reinterpret_cast<const void*>(current), sizeof(siInfo))) {
+        if (!GuestCopyIn_nid_no_patch(&siInfo, reinterpret_cast<const void*>(currentTypeInfo), sizeof(siInfo))) {
             return false;
         }
-        if (siInfo.baseType == current) return false;
-        current = siInfo.baseType;
+        if (siInfo.baseType == currentTypeInfo) return false;
+        return DynamicTypeMatchesAtAddress(currentObjAddr, siInfo.baseType, targetAddr, expectedTypeInfo, depth + 1, budget);
+    }
+
+    if (metaName == "N10__cxxabiv121__vmi_class_type_infoE") {
+        GuestVmiClassTypeInfoHeader vmiHeader{};
+        if (!GuestCopyIn_nid_no_patch(&vmiHeader, reinterpret_cast<const void*>(currentTypeInfo), sizeof(vmiHeader))) {
+            return false;
+        }
+        if (vmiHeader.baseCount == 0 || vmiHeader.baseCount > 1024) return false;
+        for (std::uint32_t i = 0; i < vmiHeader.baseCount && budget > 0; ++i) {
+            const std::uintptr_t entryAddr = currentTypeInfo + sizeof(GuestVmiClassTypeInfoHeader) +
+                                             static_cast<std::uintptr_t>(i) * sizeof(GuestBaseClassTypeInfo);
+            GuestBaseClassTypeInfo baseEntry{};
+            if (!GuestCopyIn_nid_no_patch(&baseEntry, reinterpret_cast<const void*>(entryAddr), sizeof(baseEntry))) {
+                return false;
+            }
+            if (baseEntry.baseType == 0 || baseEntry.baseType == currentTypeInfo) continue;
+            const bool isVirtual = (baseEntry.offsetFlags & 1) != 0;
+            const std::ptrdiff_t rawOffset = static_cast<std::ptrdiff_t>(baseEntry.offsetFlags >> 8);
+            std::uintptr_t nextObjAddr = 0;
+            if (!isVirtual) {
+                if (rawOffset < 0) continue;
+                if (!TryApplySignedOffset(currentObjAddr, rawOffset, nextObjAddr)) continue;
+            } else {
+                std::uintptr_t subVptr = 0;
+                if (!GuestCopyIn_nid_no_patch(&subVptr, reinterpret_cast<const void*>(currentObjAddr), sizeof(subVptr))) {
+                    continue;
+                }
+                std::uintptr_t vbaseOffsetSlot = 0;
+                if (!TryApplySignedOffset(subVptr, rawOffset, vbaseOffsetSlot)) continue;
+                std::ptrdiff_t vbaseOffset = 0;
+                if (!GuestCopyIn_nid_no_patch(&vbaseOffset, reinterpret_cast<const void*>(vbaseOffsetSlot), sizeof(vbaseOffset))) {
+                    continue;
+                }
+                if (!TryApplySignedOffset(currentObjAddr, vbaseOffset, nextObjAddr)) continue;
+            }
+            if (DynamicTypeMatchesAtAddress(nextObjAddr, baseEntry.baseType, targetAddr, expectedTypeInfo, depth + 1, budget)) {
+                return true;
+            }
+        }
     }
     return false;
 }
 
-inline void HandleFunctionTypeMismatch(void* data, std::uintptr_t function, bool aborting, const char* funcName) {
-    GuestFunctionTypeMismatchData desc{};
-    ReadGuestStructOrFault(desc, data, funcName);
+inline void RecordFunctionTypeMismatch(const GuestFunctionTypeMismatchData& desc,
+                                       std::uintptr_t function,
+                                       bool aborting,
+                                       const char* funcName) {
     const auto loc = ParseLocation(desc.loc, funcName);
     const auto type = ParseType(desc.type, funcName);
     const std::string msg = "call to function " + FormatHex(function) +
@@ -716,11 +922,19 @@ inline void HandleFunctionTypeMismatch(void* data, std::uintptr_t function, bool
     FinishHandler(aborting, funcName);
 }
 
+inline void HandleFunctionTypeMismatch(void* data, std::uintptr_t function, bool aborting, const char* funcName) {
+    GuestFunctionTypeMismatchData desc{};
+    ReadGuestStructOrFault(desc, data, funcName);
+    RecordFunctionTypeMismatch(desc, function, aborting, funcName);
+}
+
 inline void HandleFunctionTypeMismatchV1(void* data, std::uintptr_t function,
                                          std::uintptr_t calleeRtti, std::uintptr_t fnRtti,
                                          bool aborting, const char* funcName) {
-    if (TypeInfoMatches(calleeRtti, fnRtti)) return;
-    HandleFunctionTypeMismatch(data, function, aborting, funcName);
+    GuestFunctionTypeMismatchData desc{};
+    ReadGuestStructOrFault(desc, data, funcName);
+    if (TypeInfoMatchesOrFault(calleeRtti, fnRtti, funcName)) return;
+    RecordFunctionTypeMismatch(desc, function, aborting, funcName);
 }
 
 inline void HandleDynamicTypeCacheMiss(void* data, std::uintptr_t pointer, std::uintptr_t hash,
@@ -730,11 +944,17 @@ inline void HandleDynamicTypeCacheMiss(void* data, std::uintptr_t pointer, std::
     ReadGuestStructOrFault(desc, data, funcName);
     if (pointer != 0 && desc.typeInfo != nullptr) {
         std::uintptr_t vptr = 0;
-        if (GuestCopyIn_nid_no_patch(&vptr, reinterpret_cast<const void*>(pointer), sizeof(vptr))) {
-            GuestVtablePrefix prefix{};
-            if (TryReadVtablePrefix(vptr, prefix) &&
-                prefix.offsetToTop <= 0 &&
-                DynamicTypeMatchesOrDerivesFrom(prefix.typeInfo, reinterpret_cast<std::uintptr_t>(desc.typeInfo))) {
+        if (!GuestCopyIn_nid_no_patch(&vptr, reinterpret_cast<const void*>(pointer), sizeof(vptr))) {
+            GuestFault_nid_no_patch(funcName);
+        }
+        GuestVtablePrefix prefix{};
+        std::uintptr_t completeObjAddr = 0;
+        if (TryReadVtablePrefix(vptr, prefix) &&
+            prefix.offsetToTop <= 0 &&
+            TryApplySignedOffset(pointer, prefix.offsetToTop, completeObjAddr)) {
+            unsigned budget = 256;
+            if (DynamicTypeMatchesAtAddress(completeObjAddr, prefix.typeInfo, pointer,
+                                            reinterpret_cast<std::uintptr_t>(desc.typeInfo), 0, budget)) {
                 return;
             }
         }

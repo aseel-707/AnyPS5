@@ -8,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <typeinfo>
 
 #ifdef _WIN32
@@ -146,6 +147,19 @@ struct TestSiClassTypeInfo {
     std::uintptr_t baseType;
 };
 
+struct TestBaseClassTypeInfo {
+    std::uintptr_t baseType;
+    std::intptr_t offsetFlags;
+};
+
+struct TestVmiClassTypeInfo2 {
+    std::uintptr_t vptr;
+    const char* name;
+    std::uint32_t flags;
+    std::uint32_t baseCount;
+    TestBaseClassTypeInfo bases[2];
+};
+
 struct TestItaniumVtable {
     std::ptrdiff_t offsetToTop;
     std::uintptr_t typeInfo;
@@ -156,14 +170,36 @@ struct TestPolymorphicObject {
     std::uintptr_t vptr;
 };
 
+struct TestMultiPolymorphicObject {
+    std::uintptr_t primaryVptr;
+    std::uintptr_t secondaryVptr;
+};
+
 #if !defined(_WIN32)
 struct RealBase {
     virtual ~RealBase() = default;
     virtual int Value() const { return 1; }
+    int baseField = 1;
+};
+
+struct RealSecondBase {
+    virtual ~RealSecondBase() = default;
+    virtual int SecondValue() const { return 10; }
+    int secondField = 2;
 };
 
 struct RealDerived : RealBase {
     int Value() const override { return 2; }
+};
+
+struct RealMultiDerived : RealBase, RealSecondBase {
+    int Value() const override { return 3; }
+    int SecondValue() const override { return 30; }
+};
+
+struct RealVirtDerived : virtual RealBase {
+    int Value() const override { return 4; }
+    int virtField = 4;
 };
 
 struct RealUnrelated {
@@ -252,6 +288,8 @@ void TestInitialState() {
 void TestRecoverableHandlers() {
     const TestTypeDescriptor<4> intType{0, (5u << 1u) | 1u, "int"};
     const TestTypeDescriptor<13> uintType{0, (5u << 1u) | 0u, "unsigned int"};
+    const TestTypeDescriptor<9> int128Type{0, (7u << 1u) | 1u, "__int128"};
+    const TestTypeDescriptor<9> halfType{1, 16u, "_Float16"};
     const TestTypeDescriptor<6> floatType{1, 32u, "float"};
     const TestTypeDescriptor<7> doubleType{1, 64u, "double"};
     const TestTypeDescriptor<5> boolType{0, (3u << 1u) | 0u, "bool"};
@@ -290,6 +328,7 @@ void TestRecoverableHandlers() {
         VerifyCurrentReport("signed-integer-overflow", "division of -2147483648 by -1", "math.cpp", 10, 5, 0, "divrem_overflow min/-1 report");
 
         TestOverflowData floatDivData{{"math.cpp", 11, 5}, &floatType};
+        TestOverflowData floatNegZeroDivData{{"math.cpp", 13, 5}, &floatType};
         const float fOne = 1.0f;
         const float fPosZero = 0.0f;
         const float fNegZero = -0.0f;
@@ -302,11 +341,12 @@ void TestRecoverableHandlers() {
         __ubsan_handle_divrem_overflow(&floatDivData, fOneBits, fPosZeroBits);
         Require(errno == 22, "divrem_overflow float +0.0 keeps errno");
         VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 11, 5, 0, "divrem_overflow float +0.0 report");
-        __ubsan_handle_divrem_overflow(&floatDivData, fOneBits, fNegZeroBits);
+        __ubsan_handle_divrem_overflow(&floatNegZeroDivData, fOneBits, fNegZeroBits);
         Require(errno == 22, "divrem_overflow float -0.0 keeps errno");
-        VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 11, 5, 0, "divrem_overflow float -0.0 report");
+        VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 13, 5, 0, "divrem_overflow float -0.0 report");
 
         TestOverflowData doubleDivData{{"math.cpp", 12, 5}, &doubleType};
+        TestOverflowData doubleNegZeroDivData{{"math.cpp", 14, 5}, &doubleType};
         const double dOne = 1.0;
         const double dPosZero = 0.0;
         const double dNegZero = -0.0;
@@ -319,9 +359,18 @@ void TestRecoverableHandlers() {
         __ubsan_handle_divrem_overflow(&doubleDivData, dOneBits, dPosZeroBits);
         Require(errno == 22, "divrem_overflow double +0.0 keeps errno");
         VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 12, 5, 0, "divrem_overflow double +0.0 report");
-        __ubsan_handle_divrem_overflow(&doubleDivData, dOneBits, dNegZeroBits);
+        __ubsan_handle_divrem_overflow(&doubleNegZeroDivData, dOneBits, dNegZeroBits);
         Require(errno == 22, "divrem_overflow double -0.0 keeps errno");
-        VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 12, 5, 0, "divrem_overflow double -0.0 report");
+        VerifyCurrentReport("float-divide-by-zero", "division by zero", "math.cpp", 14, 5, 0, "divrem_overflow double -0.0 report");
+
+        TestOverflowData int128DivData{{"math.cpp", 15, 5}, &int128Type};
+        const std::uint64_t lhs128[2]{42u, 0u};
+        const std::uint64_t zero128[2]{0u, 0u};
+        __ubsan_handle_divrem_overflow(&int128DivData,
+                                       reinterpret_cast<std::uintptr_t>(lhs128),
+                                       reinterpret_cast<std::uintptr_t>(zero128));
+        Require(errno == 22, "divrem_overflow int128 zero keeps errno");
+        VerifyCurrentReport("integer-divide-by-zero", "division by zero", "math.cpp", 15, 5, 0, "divrem_overflow int128 zero report");
     }
 
     {
@@ -342,6 +391,23 @@ void TestRecoverableHandlers() {
         __ubsan_handle_shift_out_of_bounds(&data, 1u, 31u);
         Require(errno == 23, "shift_out_of_bounds unrepresentable keeps errno");
         VerifyCurrentReport("shift-out-of-bounds", "left shift of 1 by 31 places cannot be represented in type 'int'", "shift.cpp", 20, 3, 0, "shift_out_of_bounds unrepresentable report");
+
+        TestShiftOutOfBoundsData wideExpData{{"shift.cpp", 21, 3}, &intType, &int128Type};
+        const std::uint64_t one128[2]{1u, 0u};
+        const std::uint64_t negOne128[2]{~std::uint64_t{0}, ~std::uint64_t{0}};
+        const std::uint64_t thirtyTwo128[2]{32u, 0u};
+        __ubsan_handle_shift_out_of_bounds(&wideExpData, static_cast<std::uintptr_t>(-1LL), reinterpret_cast<std::uintptr_t>(one128));
+        VerifyCurrentReport("shift-out-of-bounds", "left shift of negative value -1", "shift.cpp", 21, 3, 0, "shift_out_of_bounds wide valid exponent negative lhs");
+
+        __ubsan_handle_shift_out_of_bounds(&wideExpData, 1u, reinterpret_cast<std::uintptr_t>(negOne128));
+        VerifyCurrentReport("shift-out-of-bounds", "is negative", "shift.cpp", 21, 3, 0, "shift_out_of_bounds wide negative exponent");
+
+        __ubsan_handle_shift_out_of_bounds(&wideExpData, 1u, reinterpret_cast<std::uintptr_t>(thirtyTwo128));
+        VerifyCurrentReport("shift-out-of-bounds", "is too large for 32-bit type 'int'", "shift.cpp", 21, 3, 0, "shift_out_of_bounds wide oversized exponent");
+
+        TestShiftOutOfBoundsData wideLhsData{{"shift.cpp", 22, 3}, &int128Type, &intType};
+        __ubsan_handle_shift_out_of_bounds(&wideLhsData, reinterpret_cast<std::uintptr_t>(negOne128), 1u);
+        VerifyCurrentReport("shift-out-of-bounds", "left shift of negative value 0xffffffffffffffffffffffffffffffff", "shift.cpp", 22, 3, 0, "shift_out_of_bounds wide negative lhs");
     }
 
     {
@@ -369,6 +435,11 @@ void TestRecoverableHandlers() {
         __ubsan_handle_float_cast_overflow(&data, bits);
         Require(errno == 26, "float_cast_overflow keeps errno");
         VerifyCurrentReport("float-cast-overflow", "outside the range of representable values of type 'int'", "cast.cpp", 50, 9, 0, "float_cast_overflow report");
+
+        TestFloatCastOverflowData halfData{{"cast.cpp", 51, 9}, &halfType, &intType};
+        __ubsan_handle_float_cast_overflow(&halfData, 0x78e2u);
+        Require(errno == 26, "float_cast_overflow _Float16 keeps errno");
+        VerifyCurrentReport("float-cast-overflow", "40000 is outside the range of representable values of type 'int'", "cast.cpp", 51, 9, 0, "float_cast_overflow _Float16 report");
     }
 
     {
@@ -444,14 +515,15 @@ void TestRecoverableHandlers() {
 
     {
         TestNonNullArgData data{{"nnarg.cpp", 120, 9}, {"nnarg.cpp", 1, 1}, 2};
+        TestNonNullArgData nullabilityData{{"nnarg.cpp", 121, 9}, {"nnarg.cpp", 1, 1}, 2};
         errno = 34;
         __ubsan_handle_nonnull_arg(&data);
         Require(errno == 34, "nonnull_arg keeps errno");
         VerifyCurrentReport("invalid-null-argument", "argument 2", "nnarg.cpp", 120, 9, 0, "nonnull_arg report");
 
-        __ubsan_handle_nullability_arg(&data);
+        __ubsan_handle_nullability_arg(&nullabilityData);
         Require(errno == 34, "nullability_arg keeps errno");
-        VerifyCurrentReport("invalid-null-argument", "argument 2", "nnarg.cpp", 120, 9, 0, "nullability_arg report");
+        VerifyCurrentReport("invalid-null-argument", "argument 2", "nnarg.cpp", 121, 9, 0, "nullability_arg report");
     }
 
     {
@@ -465,14 +537,15 @@ void TestRecoverableHandlers() {
     {
         TestNonNullReturnDataV1 data{{"nnret1.cpp", 131, 1}};
         TestSourceLocation retLoc{"nnret1.cpp", 135, 10};
+        TestSourceLocation nullabilityRetLoc{"nnret1.cpp", 136, 10};
         errno = 36;
         __ubsan_handle_nonnull_return_v1(&data, &retLoc);
         Require(errno == 36, "nonnull_return_v1 keeps errno");
         VerifyCurrentReport("invalid-null-return-value", "null pointer returned", "nnret1.cpp", 135, 10, 0, "nonnull_return_v1 report");
 
-        __ubsan_handle_nullability_return_v1(&data, &retLoc);
+        __ubsan_handle_nullability_return_v1(&data, &nullabilityRetLoc);
         Require(errno == 36, "nullability_return_v1 keeps errno");
-        VerifyCurrentReport("invalid-null-return-value", "null pointer returned", "nnret1.cpp", 135, 10, 0, "nullability_return_v1 report");
+        VerifyCurrentReport("invalid-null-return-value", "null pointer returned", "nnret1.cpp", 136, 10, 0, "nullability_return_v1 report");
     }
 
     {
@@ -567,11 +640,75 @@ void TestRecoverableHandlers() {
             __ubsan_handle_dynamic_type_cache_miss_abort(&validData, reinterpret_cast<std::uintptr_t>(&unrelatedObj), 0x4444u);
         }, "dynamic_type_cache_miss_abort mismatched object faults");
 
+        const TestItaniumTypeInfo vmiMetaTypeInfo{0, "N10__cxxabiv121__vmi_class_type_infoE"};
+        const TestItaniumVtable vmiMetaVtable{0, reinterpret_cast<std::uintptr_t>(&vmiMetaTypeInfo), 0};
+        const std::uintptr_t vmiMetaVptr = reinterpret_cast<std::uintptr_t>(&vmiMetaVtable.firstMethod);
+
+        const TestItaniumTypeInfo primaryBaseRtti{0, "11PrimaryBase"};
+        const TestItaniumTypeInfo secondaryBaseRtti{0, "13SecondaryBase"};
+        const TestVmiClassTypeInfo2 multiDerivedRtti{
+            vmiMetaVptr,
+            "12MultiDerived",
+            0,
+            2,
+            {
+                {reinterpret_cast<std::uintptr_t>(&primaryBaseRtti), (static_cast<std::intptr_t>(0) << 8) | 2},
+                {reinterpret_cast<std::uintptr_t>(&secondaryBaseRtti), (static_cast<std::intptr_t>(sizeof(std::uintptr_t)) << 8) | 2},
+            },
+        };
+
+        const TestItaniumVtable multiPrimaryVtable{0, reinterpret_cast<std::uintptr_t>(&multiDerivedRtti), 0};
+        const TestItaniumVtable multiSecondaryVtable{-static_cast<std::ptrdiff_t>(sizeof(std::uintptr_t)),
+                                                     reinterpret_cast<std::uintptr_t>(&multiDerivedRtti), 0};
+
+        TestMultiPolymorphicObject multiObj{
+            reinterpret_cast<std::uintptr_t>(&multiPrimaryVtable.firstMethod),
+            reinterpret_cast<std::uintptr_t>(&multiSecondaryVtable.firstMethod),
+        };
+        const auto primarySubobjAddr = reinterpret_cast<std::uintptr_t>(&multiObj.primaryVptr);
+        const auto secondarySubobjAddr = reinterpret_cast<std::uintptr_t>(&multiObj.secondaryVptr);
+
+        TestDynamicTypeCacheMissData expectPrimary{{"vptr_mi.cpp", 155, 1}, &baseType, &primaryBaseRtti, 4};
+        TestDynamicTypeCacheMissData expectSecondary{{"vptr_mi.cpp", 156, 1}, &baseType, &secondaryBaseRtti, 4};
+        TestDynamicTypeCacheMissData expectMultiDerived{{"vptr_mi.cpp", 157, 1}, &baseType, &multiDerivedRtti, 4};
+
+        __ubsan_handle_dynamic_type_cache_miss_abort(&expectPrimary, primarySubobjAddr, 0x7001u);
+        __ubsan_handle_dynamic_type_cache_miss_abort(&expectMultiDerived, primarySubobjAddr, 0x7002u);
+        __ubsan_handle_dynamic_type_cache_miss_abort(&expectSecondary, secondarySubobjAddr, 0x7003u);
+
+        RequireGuestFaultKeepingErrno([&] {
+            __ubsan_handle_dynamic_type_cache_miss_abort(&expectMultiDerived, secondarySubobjAddr, 0x7004u);
+        }, "dynamic_type_cache_miss_abort rejects derived expectation at secondary base subobject");
+        VerifyCurrentReport("dynamic-type-mismatch", "which does not point to an object of type 'Base'", "vptr_mi.cpp", 157, 1,
+                            secondarySubobjAddr, "secondary subobject does not match derived type");
+
+        RequireGuestFaultKeepingErrno([&] {
+            __ubsan_handle_dynamic_type_cache_miss_abort(&expectSecondary, primarySubobjAddr, 0x7005u);
+        }, "dynamic_type_cache_miss_abort rejects secondary base expectation at primary offset");
+
+        RequireGuestFaultKeepingErrno([&] {
+            __ubsan_handle_dynamic_type_cache_miss_abort(&expectPrimary, secondarySubobjAddr, 0x7006u);
+        }, "dynamic_type_cache_miss_abort rejects primary base expectation at secondary offset");
+
 #if !defined(_WIN32)
         RealDerived realDerived;
+        RealMultiDerived realMultiDerived;
+        RealVirtDerived realVirtDerived;
         RealUnrelated realUnrelated;
         TestDynamicTypeCacheMissData realData{{"vptr_real.cpp", 160, 1}, &baseType, &typeid(RealBase), 4};
+        TestDynamicTypeCacheMissData realSecondData{{"vptr_real.cpp", 161, 1}, &baseType, &typeid(RealSecondBase), 4};
+        TestDynamicTypeCacheMissData realMultiData{{"vptr_real.cpp", 162, 1}, &baseType, &typeid(RealMultiDerived), 4};
+        TestDynamicTypeCacheMissData realVirtData{{"vptr_real.cpp", 163, 1}, &baseType, &typeid(RealVirtDerived), 4};
         __ubsan_handle_dynamic_type_cache_miss_abort(&realData, reinterpret_cast<std::uintptr_t>(&realDerived), 0x5555u);
+        __ubsan_handle_dynamic_type_cache_miss_abort(&realData, reinterpret_cast<std::uintptr_t>(static_cast<RealBase*>(&realMultiDerived)), 0x5556u);
+        __ubsan_handle_dynamic_type_cache_miss_abort(&realSecondData, reinterpret_cast<std::uintptr_t>(static_cast<RealSecondBase*>(&realMultiDerived)), 0x5557u);
+        __ubsan_handle_dynamic_type_cache_miss_abort(&realData, reinterpret_cast<std::uintptr_t>(static_cast<RealBase*>(&realVirtDerived)), 0x5558u);
+        RequireGuestFaultKeepingErrno([&] {
+            __ubsan_handle_dynamic_type_cache_miss_abort(&realMultiData, reinterpret_cast<std::uintptr_t>(static_cast<RealSecondBase*>(&realMultiDerived)), 0x5559u);
+        }, "dynamic_type_cache_miss_abort rejects RealMultiDerived at RealSecondBase subobject");
+        RequireGuestFaultKeepingErrno([&] {
+            __ubsan_handle_dynamic_type_cache_miss_abort(&realVirtData, reinterpret_cast<std::uintptr_t>(static_cast<RealBase*>(&realVirtDerived)), 0x555au);
+        }, "dynamic_type_cache_miss_abort rejects RealVirtDerived at virtual RealBase subobject");
         RequireGuestFaultKeepingErrno([&] {
             __ubsan_handle_dynamic_type_cache_miss_abort(&realData, reinterpret_cast<std::uintptr_t>(&realUnrelated), 0x6666u);
         }, "dynamic_type_cache_miss_abort real unrelated object faults");
@@ -698,6 +835,52 @@ void TestInvalidGuestPointers() {
     Require(errno == 19, "null filename and null type are tolerated");
     VerifyCurrentReport("unsigned-integer-overflow", "<unknown type>", "<unknown>", 0, 0, 0, "null filename and null type report");
 
+    const TestTypeDescriptor<12> longDoubleType{1, 80u, "long double"};
+    const TestTypeDescriptor<9> int128Type{0, (7u << 1u) | 1u, "__int128"};
+    const TestTypeDescriptor<4> intType{0, (5u << 1u) | 1u, "int"};
+    const TestTypeDescriptor<11> fnType{0xffff, 0, "void (int)"};
+    const TestTypeDescriptor<5> baseType{0xffff, 0, "Base"};
+
+    const long double ldOne = 1.0L;
+    TestOverflowData ldDivData{{"ld.cpp", 1, 1}, &longDoubleType};
+    RequireGuestFaultKeepingErrno([&] {
+        __ubsan_handle_divrem_overflow(&ldDivData, reinterpret_cast<std::uintptr_t>(unmapped), reinterpret_cast<std::uintptr_t>(&ldOne));
+    }, "long double divrem with unreadable lhs faults");
+    RequireGuestFaultKeepingErrno([&] {
+        __ubsan_handle_divrem_overflow(&ldDivData, reinterpret_cast<std::uintptr_t>(&ldOne), reinterpret_cast<std::uintptr_t>(unmapped));
+    }, "long double divrem with unreadable rhs faults");
+
+    TestShiftOutOfBoundsData wideShiftBadLhs{{"sh128.cpp", 2, 1}, &int128Type, &intType};
+    RequireGuestFaultKeepingErrno([&] {
+        __ubsan_handle_shift_out_of_bounds(&wideShiftBadLhs, reinterpret_cast<std::uintptr_t>(unmapped), 128u);
+    }, "128-bit shift with unreadable lhs faults on oversized exponent path");
+
+    const TestItaniumTypeInfo matchRttiA{0, "FviE"};
+    const TestItaniumTypeInfo matchRttiB{0, "FviE"};
+    RequireGuestFaultKeepingErrno([&] {
+        __ubsan_handle_function_type_mismatch_v1(nullptr, 0x1000u,
+                                                 reinterpret_cast<std::uintptr_t>(&matchRttiA),
+                                                 reinterpret_cast<std::uintptr_t>(&matchRttiB));
+    }, "function_type_mismatch_v1 null data faults even with matching RTTI");
+    RequireGuestFaultKeepingErrno([&] {
+        __ubsan_handle_function_type_mismatch_v1_abort(nullptr, 0x1000u,
+                                                       reinterpret_cast<std::uintptr_t>(&matchRttiA),
+                                                       reinterpret_cast<std::uintptr_t>(&matchRttiB));
+    }, "function_type_mismatch_v1_abort null data faults even with matching RTTI");
+
+    TestFunctionTypeMismatchData validFnData{{"fn_bad_rtti.cpp", 3, 1}, &fnType};
+    RequireGuestFaultKeepingErrno([&] {
+        __ubsan_handle_function_type_mismatch_v1(&validFnData, 0x1000u,
+                                                 reinterpret_cast<std::uintptr_t>(&matchRttiA),
+                                                 reinterpret_cast<std::uintptr_t>(unmapped));
+    }, "function_type_mismatch_v1 unreadable RTTI faults");
+
+    const TestItaniumTypeInfo baseRtti{0, "4Base"};
+    TestDynamicTypeCacheMissData vptrBadObj{{"vptr_bad.cpp", 4, 1}, &baseType, &baseRtti, 4};
+    RequireGuestFaultKeepingErrno([&] {
+        __ubsan_handle_dynamic_type_cache_miss(&vptrBadObj, reinterpret_cast<std::uintptr_t>(unmapped), 0x1u);
+    }, "dynamic_type_cache_miss unreadable object vptr faults");
+
 #ifdef _WIN32
     VirtualFree(unmapped, 0, MEM_RELEASE);
     VirtualFree(readOnly, 0, MEM_RELEASE);
@@ -705,6 +888,39 @@ void TestInvalidGuestPointers() {
     munmap(unmapped, pageSize);
     munmap(readOnly, pageSize);
 #endif
+}
+
+void TestReportSnapshotStability() {
+    const TestTypeDescriptor<4> intType{0, (5u << 1u) | 1u, "int"};
+    TestOverflowData reportAData{{"snap_a.cpp", 10, 1}, &intType};
+    __ubsan_handle_add_overflow(&reportAData, 2147483647u, 1u);
+
+    const char* textA = __ubsan_current_error_report();
+    const char* kindA = nullptr;
+    const char* msgA = nullptr;
+    const char* fileA = nullptr;
+    unsigned lineA = 0;
+    unsigned colA = 0;
+    char* addrA = nullptr;
+    __ubsan_get_current_report_data(&kindA, &msgA, &fileA, &lineA, &colA, &addrA);
+
+    std::thread publisher([] {
+        TestPointerOverflowData reportBData{{"snap_b.cpp", 20, 2}};
+        __ubsan_handle_pointer_overflow(&reportBData, 0x1234u, 0x10u);
+    });
+    publisher.join();
+
+    Require(textA != nullptr && std::strstr(textA, "snap_a.cpp") != nullptr &&
+            std::strstr(textA, "2147483647 + 1") != nullptr,
+            "previous __ubsan_current_error_report pointer remains stable after concurrent publication");
+    Require(kindA != nullptr && std::strcmp(kindA, "signed-integer-overflow") == 0 &&
+            msgA != nullptr && std::strstr(msgA, "2147483647 + 1") != nullptr &&
+            fileA != nullptr && std::strcmp(fileA, "snap_a.cpp") == 0 &&
+            lineA == 10 && colA == 1 && addrA == nullptr,
+            "previous __ubsan_get_current_report_data pointers remain stable after concurrent publication");
+
+    VerifyCurrentReport("pointer-overflow", "overflowed", "snap_b.cpp", 20, 2, 0x1234u,
+                        "subsequent query reflects newly published report");
 }
 
 void TestUntouchedExportsStillNotImplemented() {
@@ -720,6 +936,7 @@ int main() {
     TestRecoverableHandlers();
     TestAbortHandlers();
     TestInvalidGuestPointers();
+    TestReportSnapshotStability();
     TestUntouchedExportsStillNotImplemented();
     return 0;
 }

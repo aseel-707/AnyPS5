@@ -1239,9 +1239,7 @@ int APS5_VABI __sanitizer_verify_double_ended_contiguous_container() {
 
 const char* APS5_VABI __ubsan_current_error_report() {
     const UbsanRuntime::ErrnoGuard errnoGuard;
-    auto& state = UbsanRuntime::State();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.report;
+    return UbsanRuntime::SnapshotCurrentReportText();
 }
 
 std::size_t APS5_VABI __ubsan_current_error_report_size() {
@@ -1271,22 +1269,13 @@ void APS5_VABI __ubsan_get_current_report_data(const char** outIssueKind,
         (outMemoryAddr != nullptr && !GuestWritable_nid_no_patch(outMemoryAddr, sizeof(char*)))) {
         GuestFault_nid_no_patch(__func__);
     }
-    const char* issueKindPtr = nullptr;
-    const char* messagePtr = nullptr;
-    const char* filenamePtr = nullptr;
-    unsigned lineVal = 0;
-    unsigned colVal = 0;
-    char* memoryAddrVal = nullptr;
-    {
-        auto& state = UbsanRuntime::State();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        issueKindPtr = state.issueKind;
-        messagePtr = state.message;
-        filenamePtr = state.filename;
-        lineVal = state.line;
-        colVal = state.col;
-        memoryAddrVal = state.memoryAddr;
-    }
+    const auto& snapshot = UbsanRuntime::SnapshotCurrentReportData();
+    const char* issueKindPtr = snapshot.issueKind;
+    const char* messagePtr = snapshot.message;
+    const char* filenamePtr = snapshot.filename;
+    unsigned lineVal = snapshot.line;
+    unsigned colVal = snapshot.col;
+    char* memoryAddrVal = snapshot.memoryAddr;
     if ((outIssueKind != nullptr && !GuestCopyOut_nid_no_patch(outIssueKind, &issueKindPtr, sizeof(const char*))) ||
         (outMessage != nullptr && !GuestCopyOut_nid_no_patch(outMessage, &messagePtr, sizeof(const char*))) ||
         (outFilename != nullptr && !GuestCopyOut_nid_no_patch(outFilename, &filenamePtr, sizeof(const char*))) ||
