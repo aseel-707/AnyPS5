@@ -881,6 +881,182 @@ void TestGuestFaultsAndUnimplementedStubs() {
     RequireNotImplemented([] { _ZNK7WebCore5Range20absoluteBoundingRectEN3WTF9OptionSetINS0_20BoundingRectBehaviorEEE(); });
 }
 
+struct ReentrantCallbackState {
+    Range* otherRange{nullptr};
+    Range* sameRange{nullptr};
+    Node* targetNode{nullptr};
+    int calls{0};
+};
+
+ReentrantCallbackState gReentrantState{};
+
+std::int32_t APS5_VABI ReentrantNodeType(const Node*) {
+    if (gReentrantState.calls == 0) {
+        ++gReentrantState.calls;
+        ExceptionOrVoid innerEx{};
+        if (gReentrantState.otherRange && gReentrantState.targetNode) {
+            Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&innerEx, gReentrantState.otherRange, gReentrantState.targetNode) == &innerEx);
+            Require(innerEx.hasValue);
+        }
+        if (gReentrantState.sameRange && gReentrantState.targetNode) {
+            Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&innerEx, gReentrantState.sameRange, gReentrantState.targetNode) == &innerEx);
+            Require(innerEx.hasValue);
+        }
+    }
+    return NodeTypeElement;
+}
+
+void TestReentrantNodeTypeCallback() {
+    DomFixture dom;
+    Node* doc = dom.MakeDocument();
+    Node* el1 = dom.MakeElement();
+    Node* el2 = dom.MakeElement();
+    DomFixture::Append(doc, el1);
+    DomFixture::Append(doc, el2);
+
+    NodeVtable reentrantVtable{};
+    reentrantVtable.nodeType = ReentrantNodeType;
+    el1->vtable = &reentrantVtable;
+
+    ScopedRange rangeA(doc);
+    ScopedRange rangeB(doc);
+
+    gReentrantState = ReentrantCallbackState{rangeB.ptr, rangeA.ptr, el2, 0};
+    ExceptionOrVoid ex{};
+    Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, rangeA.ptr, el1) == &ex && ex.hasValue);
+    Require(gReentrantState.calls == 1);
+    Require(rangeB.ptr->start.containerNode == el2 && rangeB.ptr->end.containerNode == el2);
+    Require(rangeA.ptr->start.containerNode == el1 && rangeA.ptr->end.containerNode == el1);
+    gReentrantState = ReentrantCallbackState{};
+}
+
+void TestConcurrentRangeAndTreeWalkerRefCounts() {
+    DomFixture dom;
+    Node* doc = dom.MakeDocument();
+    Node* shared = dom.MakeElement();
+    Node* other = dom.MakeElement();
+    DomFixture::Append(doc, shared);
+    DomFixture::Append(doc, other);
+
+    const std::uint32_t initialSharedRef = shared->refCountAndParentBit;
+    const std::uint32_t initialOtherRef = other->refCountAndParentBit;
+
+    ScopedRange range(doc);
+
+    NKWebKit::WebCoreAbi::TreeWalker walker{};
+    walker.refCount = 1;
+    walker.root = doc;
+    walker.whatToShow = 0xFFFFFFFFu;
+    walker.current = other;
+    other->refCountAndParentBit += OneRef;
+
+    std::atomic<bool> failed{false};
+    std::thread rangeThread([&] {
+        for (int i = 0; i < 400; ++i) {
+            ExceptionOrVoid ex{};
+            Node* target = (i % 2 == 0) ? shared : other;
+            if (_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, target) != &ex || !ex.hasValue) {
+                failed.store(true);
+                return;
+            }
+        }
+    });
+    std::thread walkerThread([&] {
+        for (int i = 0; i < 400; ++i) {
+            Node* target = (i % 2 == 0) ? shared : other;
+            _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, target);
+        }
+    });
+    rangeThread.join();
+    walkerThread.join();
+    Require(!failed.load());
+
+    _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, doc);
+    ExceptionOrVoid resetEx{};
+    Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&resetEx, range.ptr, doc) == &resetEx && resetEx.hasValue);
+    _ZN7WebCore5Range8collapseEb(range.ptr, true);
+    Require(shared->refCountAndParentBit == initialSharedRef);
+    Require(other->refCountAndParentBit == initialOtherRef);
+}
+
+void TestTreeWalkerFailedLastRefDoesNotPublishReplacement() {
+    DomFixture dom;
+    Node* doc = dom.MakeDocument();
+    Node* doomed = dom.MakeElement();
+    Node* replacement = dom.MakeElement();
+    DomFixture::Append(doc, doomed);
+    DomFixture::Append(doc, replacement);
+
+    doomed->refCountAndParentBit = OneRef;
+    const std::uint32_t replacementRef = replacement->refCountAndParentBit;
+
+    NKWebKit::WebCoreAbi::TreeWalker walker{};
+    walker.refCount = 1;
+    walker.root = doc;
+    walker.whatToShow = 0xFFFFFFFFu;
+    walker.current = doomed;
+
+    RequireNotImplemented([&] {
+        _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, replacement);
+    });
+    Require(walker.current == doomed);
+    Require(doomed->refCountAndParentBit == OneRef);
+    Require(replacement->refCountAndParentBit == replacementRef);
+}
+
+void TestConcurrentRangeToStringAndStorageMapRetain() {
+    DomFixture dom;
+    Node* doc = dom.MakeDocument();
+    Node* text = dom.MakeText("shared-range-string");
+    DomFixture::Append(doc, text);
+
+    ScopedRange range(doc);
+    ExceptionOrVoid ex{};
+    Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, text) == &ex && ex.hasValue);
+
+    StringImpl* str = nullptr;
+    Require(_ZNK7WebCore5Range8toStringEv(&str, range.ptr) == &str && str != nullptr);
+    const unsigned initialRef = str->refCount;
+
+    {
+        NKWebKit::WebCoreAbi::StorageMap storage{};
+        storage.impl = NKWebKit::WebCoreAbi::CreateStorageMapImpl();
+        storage.quotaSize = NKWebKit::WebCoreAbi::StorageMapNoQuota;
+        std::atomic_ref<unsigned>(str->refCount).fetch_add(4U, std::memory_order_relaxed);
+        NKWebKit::WtfAbi::String key{str};
+        NKWebKit::WtfAbi::String val{str};
+        NKWebKit::WtfAbi::String oldVal{nullptr};
+        bool quotaExceeded = false;
+        _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(&storage, &key, &val, &oldVal, &quotaExceeded);
+        Require(!quotaExceeded);
+
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&] {
+                for (int i = 0; i < 500; ++i) {
+                    NKWebKit::WtfAbi::String got = _ZNK7WebCore10StorageMap7getItemERKN3WTF6StringE(&storage, &key);
+                    if (got.impl != str) {
+                        failed.store(true);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        Require(!failed.load());
+
+        NKWebKit::WtfAbi::String removed{nullptr};
+        _ZN7WebCore10StorageMap10removeItemERKN3WTF6StringERS2_(&storage, &key, &removed);
+        if (storage.impl) {
+            NKWebKit::WebCoreAbi::DerefStorageMapImpl(storage.impl);
+            storage.impl = nullptr;
+        }
+    }
+    Require(str->refCount == initialRef);
+    NKWebKit::WtfAbi::Release(str);
+}
+
 }  // namespace
 
 int main() {
@@ -890,6 +1066,10 @@ int main() {
     TestToString();
     TestLargeChildListValidation();
     TestConcurrency();
+    TestReentrantNodeTypeCallback();
+    TestConcurrentRangeAndTreeWalkerRefCounts();
+    TestTreeWalkerFailedLastRefDoesNotPublishReplacement();
+    TestConcurrentRangeToStringAndStorageMapRetain();
     TestGuestFaultsAndUnimplementedStubs();
     return 0;
 }

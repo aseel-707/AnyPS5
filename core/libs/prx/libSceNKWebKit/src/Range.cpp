@@ -31,6 +31,7 @@
 #include "prx/libSceNKWebKit/include/RangeExports.hpp"
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/NodeRefCount.hpp"
 
 #include <algorithm>
 #include <array>
@@ -85,7 +86,6 @@ using NKWebKit::WtfAbi::CreateUninitialized;
 using NKWebKit::WtfAbi::EmptyStringImpl;
 using NKWebKit::WtfAbi::StringImpl;
 
-constexpr std::uint32_t RefCountIncrement = 2;
 constexpr std::uint32_t StringFlag8Bit = 1u << 2;
 constexpr std::size_t MaxTreeSteps = 65536;
 constexpr std::size_t MaxWtfStringCodeUnits = 0x7FFFFFFFu;
@@ -161,18 +161,8 @@ void WriteGuest(T* pointer, const T& value, const char* function) {
     if (!ok) GuestFault_nid_no_patch(function);
 }
 
-std::uint32_t* RefCountField(Node* node) {
-    return reinterpret_cast<std::uint32_t*>(
-        reinterpret_cast<unsigned char*>(node) + offsetof(Node, refCountAndParentBit));
-}
-
 void PreflightRefNodeCount(Node* node, std::size_t count, const char* function) {
-    if (!node || count == 0) return;
-    const std::uint32_t current = ReadGuest(RefCountField(node), function);
-    const std::uint64_t total = static_cast<std::uint64_t>(current)
-        + static_cast<std::uint64_t>(count) * RefCountIncrement;
-    if (total > UINT32_MAX) GuestFault_nid_no_patch(function);
-    RequireWritableGuest(RefCountField(node), function);
+    NKWebKit::WebCoreAbi::PreflightAddNodeRefCount(node, count, function);
 }
 
 void PreflightRefNodes(const std::vector<Node*>& toRef, const char* function) {
@@ -196,29 +186,11 @@ void PreflightRefNodes(const std::vector<Node*>& toRef, const char* function) {
 }
 
 void AddRefCount(Node* node, std::uint64_t count, const char* function) {
-    if (!node || count == 0) return;
-    std::uint32_t* field = RefCountField(node);
-    const std::uint32_t current = ReadGuest(field, function);
-    const std::uint64_t delta = count * RefCountIncrement;
-    if (delta > UINT32_MAX || current > UINT32_MAX - static_cast<std::uint32_t>(delta)) {
-        GuestFault_nid_no_patch(function);
-    }
-    const std::uint32_t updated = current + static_cast<std::uint32_t>(delta);
-    WriteGuest(field, updated, function);
+    NKWebKit::WebCoreAbi::AddNodeRefCount(node, count, function);
 }
 
 void SubRefCount(Node* node, std::uint64_t count, bool allowZero, const char* function) {
-    if (!node || count == 0) return;
-    std::uint32_t* field = RefCountField(node);
-    const std::uint32_t current = ReadGuest(field, function);
-    const std::uint64_t delta = count * RefCountIncrement;
-    if (delta > current) GuestFault_nid_no_patch(function);
-    const std::uint32_t updated = current - static_cast<std::uint32_t>(delta);
-    if (!allowZero && updated == 0) {
-        _ZN7WebCore4Node14removedLastRefEv();
-        return;
-    }
-    WriteGuest(field, updated, function);
+    NKWebKit::WebCoreAbi::SubNodeRefCount(node, count, allowZero, function);
 }
 
 void RefNode(Node* node, const char* function) {
@@ -489,26 +461,35 @@ struct BoundaryUpdateRollbackGuard {
     const char* function{nullptr};
     Range* self{nullptr};
     Range previous{};
+    ExceptionOrVoid* result{nullptr};
+    ExceptionOrVoid previousResult{};
     Node** adoptedSlot{nullptr};
     Node* adoptedContainer{nullptr};
     std::vector<NodeDelta> appliedAdds;
     std::vector<NodeDelta> appliedRemoves;
-    bool selfUpdated{false};
-    bool slotCleared{false};
+    bool resultWriteAttempted{false};
+    bool slotWriteAttempted{false};
+    bool selfWriteAttempted{false};
     bool active{true};
 
     ~BoundaryUpdateRollbackGuard() {
         if (!active) return;
-        if (selfUpdated && self) {
+        if (selfWriteAttempted && self) {
             try {
                 WriteGuest(self, previous, function);
             } catch (...) {
                 return;
             }
         }
-        if (slotCleared && adoptedSlot) {
+        if (slotWriteAttempted && adoptedSlot) {
             try {
                 WriteGuest(adoptedSlot, adoptedContainer, function);
+            } catch (...) {
+            }
+        }
+        if (resultWriteAttempted && result) {
+            try {
+                WriteGuest(result, previousResult, function);
             } catch (...) {
             }
         }
@@ -535,7 +516,11 @@ void ApplyBoundaryUpdate(
     Node* adoptedContainer,
     Node** adoptedSlot,
     const char* function) {
-    if (result) RequireWritableGuest(result, function);
+    ExceptionOrVoid previousResult{};
+    if (result) {
+        previousResult = ReadGuest(result, function);
+        RequireWritableGuest(result, function);
+    }
     RequireWritableGuest(self, function);
     if (adoptedSlot) RequireWritableGuest(adoptedSlot, function);
 
@@ -580,16 +565,12 @@ void ApplyBoundaryUpdate(
         if (entry.delta > 0) {
             PreflightRefNodeCount(entry.node, static_cast<std::size_t>(entry.delta), function);
         } else if (entry.delta < 0) {
-            const std::uint32_t base = ReadGuest(RefCountField(entry.node), function);
-            const std::uint64_t need = static_cast<std::uint64_t>(-entry.delta) * RefCountIncrement;
-            if (base < need) GuestFault_nid_no_patch(function);
-            if (base - need == 0) _ZN7WebCore4Node14removedLastRefEv();
-            RequireWritableGuest(RefCountField(entry.node), function);
+            NKWebKit::WebCoreAbi::PreflightSubNodeRefCount(entry.node, static_cast<std::size_t>(-entry.delta), function);
         }
     }
 
     BoundaryUpdateRollbackGuard guard{
-        function, self, previous, adoptedSlot, adoptedContainer, {}, {}, false, false, true};
+        function, self, previous, result, previousResult, adoptedSlot, adoptedContainer, {}, {}, false, false, false, true};
     guard.appliedAdds.reserve(deltas.size());
     guard.appliedRemoves.reserve(deltas.size());
 
@@ -607,17 +588,20 @@ void ApplyBoundaryUpdate(
         }
     }
 
-    WriteGuest(self, updated, function);
-    guard.selfUpdated = true;
-    ClearPendingDestructorReleases(self);
+    if (result) {
+        guard.resultWriteAttempted = true;
+        WriteVoidSuccess(result, function);
+    }
 
     if (adoptedSlot && adopted) {
         Node* nullNode = nullptr;
+        guard.slotWriteAttempted = true;
         WriteGuest(adoptedSlot, nullNode, function);
-        guard.slotCleared = true;
     }
 
-    if (result) WriteVoidSuccess(result, function);
+    guard.selfWriteAttempted = true;
+    WriteGuest(self, updated, function);
+    ClearPendingDestructorReleases(self);
     guard.active = false;
 }
 
@@ -625,7 +609,7 @@ void SetStartImpl(
     ExceptionOrVoid* result, Range* self, Node* container, std::uint32_t offset,
     Node** adoptedSlot, const char* function) {
     RequireWritableGuest(result, function);
-    const Range current = ReadGuest(self, function);
+    static_cast<void>(ReadGuest(self, function));
     RequireWritableGuest(self, function);
     if (adoptedSlot) RequireWritableGuest(adoptedSlot, function);
 
@@ -635,10 +619,13 @@ void SetStartImpl(
     }
 
     Node* childBefore = ChildBeforeFor(container, offset, function);
+    Node* targetOwnerDoc = OwnerDocumentFor(container, nullptr, function);
     const RangeBoundaryPoint newStart = MakeBoundaryPoint(container, offset, childBefore);
 
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    const Range current = ReadGuest(self, function);
     Range updated = current;
-    updated.ownerDocument = OwnerDocumentFor(container, current.ownerDocument, function);
+    updated.ownerDocument = targetOwnerDoc ? targetOwnerDoc : current.ownerDocument;
     updated.start = newStart;
 
     bool collapseEnd = false;
@@ -658,7 +645,7 @@ void SetEndImpl(
     ExceptionOrVoid* result, Range* self, Node* container, std::uint32_t offset,
     Node** adoptedSlot, const char* function) {
     RequireWritableGuest(result, function);
-    const Range current = ReadGuest(self, function);
+    static_cast<void>(ReadGuest(self, function));
     RequireWritableGuest(self, function);
     if (adoptedSlot) RequireWritableGuest(adoptedSlot, function);
 
@@ -668,10 +655,13 @@ void SetEndImpl(
     }
 
     Node* childBefore = ChildBeforeFor(container, offset, function);
+    Node* targetOwnerDoc = OwnerDocumentFor(container, nullptr, function);
     const RangeBoundaryPoint newEnd = MakeBoundaryPoint(container, offset, childBefore);
 
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    const Range current = ReadGuest(self, function);
     Range updated = current;
-    updated.ownerDocument = OwnerDocumentFor(container, current.ownerDocument, function);
+    updated.ownerDocument = targetOwnerDoc ? targetOwnerDoc : current.ownerDocument;
     updated.end = newEnd;
 
     bool collapseStart = false;
@@ -938,12 +928,31 @@ void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
     }
 
     for (const NodeDelta& entry : toDeref) {
-        const std::uint32_t base = ReadGuest(RefCountField(entry.node), __func__);
-        const std::uint64_t need = static_cast<std::uint64_t>(entry.delta) * RefCountIncrement;
-        if (base < need) GuestFault_nid_no_patch(__func__);
-        if (base - need == 0) _ZN7WebCore4Node14removedLastRefEv();
-        RequireWritableGuest(RefCountField(entry.node), __func__);
+        NKWebKit::WebCoreAbi::PreflightSubNodeRefCount(entry.node, static_cast<std::size_t>(entry.delta), __func__);
     }
+
+    bool hasAnySlot = false;
+    for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
+        if (slots[i].node) {
+            hasAnySlot = true;
+            break;
+        }
+    }
+    if (!hasAnySlot) {
+        pendingMap.erase(self);
+        return;
+    }
+
+    auto [pendingIt, inserted] = pendingMap.try_emplace(self);
+    static_cast<void>(inserted);
+    struct PendingEntryCleanup {
+        std::unordered_map<const Range*, PendingRangeRelease>& map;
+        std::unordered_map<const Range*, PendingRangeRelease>::iterator it;
+        bool active{true};
+        ~PendingEntryCleanup() {
+            if (active && it->second.mask == 0) map.erase(it);
+        }
+    } pendingCleanup{pendingMap, pendingIt, true};
 
     Node* nullNode = nullptr;
     for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
@@ -964,22 +973,19 @@ void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
                 } catch (...) {
                 }
                 if (!restored) {
-                    PendingRangeRelease& entry = pendingMap[self];
-                    entry.releasedNodes[i] = slots[i].node;
-                    entry.mask |= bit;
+                    pendingIt->second.releasedNodes[i] = slots[i].node;
+                    pendingIt->second.mask |= bit;
                 }
             }
             throw;
         }
         if (alreadyReleased) {
-            if (auto it = pendingMap.find(self); it != pendingMap.end()) {
-                it->second.mask = static_cast<std::uint8_t>(it->second.mask & ~bit);
-                it->second.releasedNodes[i] = nullptr;
-                if (it->second.mask == 0) pendingMap.erase(it);
-            }
+            pendingIt->second.mask = static_cast<std::uint8_t>(pendingIt->second.mask & ~bit);
+            pendingIt->second.releasedNodes[i] = nullptr;
         }
     }
-    pendingMap.erase(self);
+    pendingMap.erase(pendingIt);
+    pendingCleanup.active = false;
 }
 
 void APS5_VABI _ZN7WebCore5RangeD1Ev(Range* self) {
@@ -988,7 +994,6 @@ void APS5_VABI _ZN7WebCore5RangeD1Ev(Range* self) {
 
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(
     ExceptionOrVoid* result, Range* self, Node** refNode, std::uint32_t offset) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     Node* node = ReadGuest(refNode, __func__);
     if (!node) GuestFault_nid_no_patch(__func__);
     SetStartImpl(result, self, node, offset, refNode, __func__);
@@ -997,7 +1002,6 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13
 
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(
     ExceptionOrVoid* result, Range* self, Node** refNode, std::uint32_t offset) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     Node* node = ReadGuest(refNode, __func__);
     if (!node) GuestFault_nid_no_patch(__func__);
     SetEndImpl(result, self, node, offset, refNode, __func__);
@@ -1006,7 +1010,6 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13Du
 
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
@@ -1020,7 +1023,6 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(
 
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range13setStartAfterERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
@@ -1034,7 +1036,6 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range13setStartAfterERNS_4NodeE(
 
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range12setEndBeforeERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
@@ -1048,7 +1049,6 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range12setEndBeforeERNS_4NodeE(
 
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range11setEndAfterERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
@@ -1071,18 +1071,22 @@ void APS5_VABI _ZN7WebCore5Range8collapseEb(Range* self, bool toStart) {
 
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
-    const Range current = ReadGuest(self, __func__);
+    static_cast<void>(ReadGuest(self, __func__));
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
         WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
         return result;
     }
     const std::uint32_t index = NodeIndex(refNode, __func__);
+    Node* childBefore = ChildBeforeFor(parent, index, __func__);
+    Node* targetOwnerDoc = OwnerDocumentFor(parent, nullptr, __func__);
+
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    const Range current = ReadGuest(self, __func__);
     Range updated = current;
-    updated.ownerDocument = OwnerDocumentFor(parent, current.ownerDocument, __func__);
-    updated.start = MakeBoundaryPoint(parent, index, ChildBeforeFor(parent, index, __func__));
+    updated.ownerDocument = targetOwnerDoc ? targetOwnerDoc : current.ownerDocument;
+    updated.start = MakeBoundaryPoint(parent, index, childBefore);
     updated.end = MakeBoundaryPoint(parent, index + 1, refNode);
     ApplyBoundaryUpdate(result, self, current, updated, nullptr, nullptr, __func__);
     return result;
@@ -1090,24 +1094,27 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
 
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
-    const Range current = ReadGuest(self, __func__);
+    static_cast<void>(ReadGuest(self, __func__));
     if (NodeTypeOf(refNode, __func__) == NodeTypeDocumentType) {
         WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
         return result;
     }
     const std::uint32_t length = NodeLength(refNode, __func__);
+    Node* childBefore = ChildBeforeFor(refNode, length, __func__);
+    Node* targetOwnerDoc = OwnerDocumentFor(refNode, nullptr, __func__);
+
+    std::lock_guard<std::mutex> lock(RangeMutex());
+    const Range current = ReadGuest(self, __func__);
     Range updated = current;
-    updated.ownerDocument = OwnerDocumentFor(refNode, current.ownerDocument, __func__);
+    updated.ownerDocument = targetOwnerDoc ? targetOwnerDoc : current.ownerDocument;
     updated.start = MakeBoundaryPoint(refNode, 0, nullptr);
-    updated.end = MakeBoundaryPoint(refNode, length, ChildBeforeFor(refNode, length, __func__));
+    updated.end = MakeBoundaryPoint(refNode, length, childBefore);
     ApplyBoundaryUpdate(result, self, current, updated, nullptr, nullptr, __func__);
     return result;
 }
 
 void APS5_VABI _ZN7WebCore5Range6detachEv(Range* self) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireReadableGuest(self, sizeof(Range), __func__);
 }
 
@@ -1148,7 +1155,6 @@ Range** APS5_VABI _ZNK7WebCore5Range10cloneRangeEv(Range** result, const Range* 
 }
 
 bool APS5_VABI _ZNK7WebCore5Range19boundaryPointsValidEv(const Range* self) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     const Range copy = ReadGuest(self, __func__);
     if (!copy.start.containerNode || !copy.end.containerNode) return false;
     const std::uint32_t startOffset = BoundaryOffset(copy.start, __func__);
@@ -1158,28 +1164,24 @@ bool APS5_VABI _ZNK7WebCore5Range19boundaryPointsValidEv(const Range* self) {
 }
 
 Node* APS5_VABI _ZNK7WebCore5Range9firstNodeEv(const Range* self) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     const Range copy = ReadGuest(self, __func__);
     return FirstNodeOf(copy, __func__);
 }
 
 ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range21compareBoundaryPointsENS0_10CompareHowERKS0_(
     ExceptionOrInt16* result, const Range* self, std::uint32_t how, const Range* sourceRange) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     CompareBoundaryPointsImpl(result, self, how, sourceRange, __func__);
     return result;
 }
 
 ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range32compareBoundaryPointsForBindingsEtRKS0_(
     ExceptionOrInt16* result, const Range* self, std::uint16_t how, const Range* sourceRange) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     CompareBoundaryPointsImpl(result, self, how, sourceRange, __func__);
     return result;
 }
 
 ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range12comparePointERNS_4NodeEj(
     ExceptionOrInt16* result, const Range* self, Node* refNode, std::uint32_t offset) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     const Range copy = ReadGuest(self, __func__);
     if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
@@ -1222,7 +1224,6 @@ ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range12comparePointERNS_4NodeEj(
 
 ExceptionOrBool* APS5_VABI _ZN7WebCore5Range14isPointInRangeERNS_4NodeEj(
     ExceptionOrBool* result, Range* self, Node* refNode, std::uint32_t offset) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     const Range copy = ReadGuest(self, __func__);
     if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
@@ -1257,7 +1258,6 @@ ExceptionOrBool* APS5_VABI _ZN7WebCore5Range14isPointInRangeERNS_4NodeEj(
 
 ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range11compareNodeERNS_4NodeE(
     ExceptionOrInt16* result, const Range* self, Node* refNode) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     const Range copy = ReadGuest(self, __func__);
     if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
@@ -1305,7 +1305,6 @@ ExceptionOrInt16* APS5_VABI _ZNK7WebCore5Range11compareNodeERNS_4NodeE(
 
 ExceptionOrBool* APS5_VABI _ZNK7WebCore5Range14intersectsNodeERNS_4NodeE(
     ExceptionOrBool* result, const Range* self, Node* refNode) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     const Range copy = ReadGuest(self, __func__);
     if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);
@@ -1332,7 +1331,6 @@ ExceptionOrBool* APS5_VABI _ZNK7WebCore5Range14intersectsNodeERNS_4NodeE(
 }
 
 bool APS5_VABI _ZNK7WebCore5Range8containsERKS0_(const Range* self, const Range* other) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     const Range lhs = ReadGuest(self, __func__);
     const Range rhs = ReadGuest(other, __func__);
     if (!lhs.start.containerNode || !lhs.end.containerNode || !rhs.start.containerNode || !rhs.end.containerNode) {
@@ -1349,7 +1347,6 @@ bool APS5_VABI _ZNK7WebCore5Range8containsERKS0_(const Range* self, const Range*
 }
 
 StringImpl** APS5_VABI _ZNK7WebCore5Range8toStringEv(StringImpl** result, const Range* self) {
-    std::lock_guard<std::mutex> lock(RangeMutex());
     RequireWritableGuest(result, __func__);
     const Range copy = ReadGuest(self, __func__);
     if (!copy.start.containerNode || !copy.end.containerNode) GuestFault_nid_no_patch(__func__);

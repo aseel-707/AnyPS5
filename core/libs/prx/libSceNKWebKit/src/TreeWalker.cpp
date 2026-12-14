@@ -56,6 +56,7 @@
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/NodeRefCount.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -75,7 +76,6 @@ using NKWebKit::WebCoreAbi::NodeVtable;
 using NKWebKit::WebCoreAbi::TreeWalker;
 using NKWebKit::WtfAbi::StringImpl;
 
-constexpr std::uint32_t RefCountIncrement = 2;
 constexpr std::uint16_t FilterAccept = 1;
 constexpr std::uint16_t FilterReject = 2;
 constexpr std::uint16_t FilterSkip = 3;
@@ -84,13 +84,11 @@ constexpr std::int32_t ExistingExceptionError = 36;
 constexpr std::int32_t CallbackExceptionThrown = 1;
 
 void RefNode(Node* node) {
-    node->refCountAndParentBit += RefCountIncrement;
+    NKWebKit::WebCoreAbi::AddNodeRefCount(node, 1, __func__);
 }
 
 void DerefNode(Node* node) {
-    const std::uint32_t updatedRefCount = node->refCountAndParentBit - RefCountIncrement;
-    if (!updatedRefCount) NotImplemented_nid_no_patch("_ZN7WebCore4Node14removedLastRefEv");
-    node->refCountAndParentBit = updatedRefCount;
+    NKWebKit::WebCoreAbi::SubNodeRefCount(node, 1, false, __func__);
 }
 
 class NodePtr {
@@ -201,15 +199,10 @@ void SetException(ExceptionOrNode& result, const FilterResult& filterResult) {
     result.hasValue = false;
 }
 
-void RequireReleasable(const Node* old, const Node* replacement) {
-    if (old != replacement && old->refCountAndParentBit - RefCountIncrement == 0) NotImplemented_nid_no_patch("_ZN7WebCore4Node14removedLastRefEv");
-}
-
 void ReplaceCurrent(TreeWalker& walker, NodePtr& node) {
     Node* old = walker.current;
-    RequireReleasable(old, node.Get());
-    walker.current = node.Release();
     DerefNode(old);
+    walker.current = node.Release();
 }
 
 TreeWalker& Walker(TreeWalker* self, ExceptionOrNode* result, const char* function) {
@@ -385,10 +378,10 @@ void APS5_VABI _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(TreeWalker* se
     if (!self) throw std::invalid_argument("TreeWalker::setCurrentNode: null TreeWalker");
     if (!node) throw std::invalid_argument("TreeWalker::setCurrentNode: null node");
     Node* old = self->current;
-    RequireReleasable(old, node);
-    RefNode(node);
-    self->current = node;
+    if (old == node) return;
+    NodePtr replacement(node);
     DerefNode(old);
+    self->current = replacement.Release();
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker10parentNodeEv(ExceptionOrNode* result, TreeWalker* self) {
