@@ -114,6 +114,10 @@ Icu::MutableSetPairLease Icu::AcquireMutableNativeSets(USet* first, USet* second
     } else if (impl->second) {
         impl->lockA = std::unique_lock<std::mutex>(impl->second->mutex);
     }
+    if ((impl->first && impl->first->magic != SetMagic) ||
+        (impl->second && impl->second->magic != SetMagic)) {
+        GuestFault_nid_no_patch(caller);
+    }
     lease.m_impl = std::move(impl);
     return lease;
 }

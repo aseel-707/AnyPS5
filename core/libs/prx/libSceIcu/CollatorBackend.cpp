@@ -1,8 +1,8 @@
 #include "prx/libSceIcu/CollatorBackend.hpp"
 #include "prx/libSceIcu/HostEnumeration.hpp"
-#include "prx/libc/include/General.hpp"
 #include "unicode/ucol.h"
 #include "unicode/uiter.h"
+#include "unicode/uniset.h"
 #include <cstdint>
 #include <exception>
 
@@ -13,25 +13,12 @@ namespace {
 using HostCharIterator = ::UCharIterator;
 using HostCharIteratorOrigin = ::UCharIteratorOrigin;
 
-constexpr std::uint32_t BitGetIndex = 1u << 0;
-constexpr std::uint32_t BitMove = 1u << 1;
-constexpr std::uint32_t BitHasNext = 1u << 2;
-constexpr std::uint32_t BitHasPrevious = 1u << 3;
-constexpr std::uint32_t BitCurrent = 1u << 4;
-constexpr std::uint32_t BitNext = 1u << 5;
-constexpr std::uint32_t BitPrevious = 1u << 6;
-constexpr std::uint32_t BitReserved = 1u << 7;
-constexpr std::uint32_t BitGetState = 1u << 8;
-constexpr std::uint32_t BitSetState = 1u << 9;
+bool IsRepresentableAttribute(std::int32_t attr) noexcept {
+    return attr >= UCOL_FRENCH_COLLATION && attr <= UCOL_ATTRIBUTE_COUNT;
+}
 
-template<typename Fn>
-Fn RequireCallback(GuestIteratorBridge* bridge, std::uint32_t bit, Fn fn) {
-    if ((bridge->validatedMask & bit) != 0) return fn;
-    if (!fn || !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(fn))) {
-        GuestFault_nid_no_patch("ucol_strcollIter_nid_postfix");
-    }
-    bridge->validatedMask |= bit;
-    return fn;
+bool IsRepresentableAttributeValue(std::int32_t value) noexcept {
+    return value >= UCOL_DEFAULT && value <= UCOL_ATTRIBUTE_VALUE_COUNT;
 }
 
 GuestIteratorBridge* BridgeOf(HostCharIterator* iter) noexcept {
@@ -56,7 +43,7 @@ std::int32_t U_CALLCONV BridgeGetIndex(HostCharIterator* iter, HostCharIteratorO
     auto* bridge = BridgeOf(iter);
     if (HasPendingException(bridge)) return -1;
     try {
-        return RequireCallback(bridge, BitGetIndex, bridge->getIndex)(bridge->guest, static_cast<std::int32_t>(origin));
+        return bridge->ops->getIndex(bridge->state, static_cast<std::int32_t>(origin));
     } catch (...) {
         CaptureException(bridge);
         return -1;
@@ -67,7 +54,7 @@ std::int32_t U_CALLCONV BridgeMove(HostCharIterator* iter, std::int32_t delta, H
     auto* bridge = BridgeOf(iter);
     if (HasPendingException(bridge)) return -1;
     try {
-        return RequireCallback(bridge, BitMove, bridge->move)(bridge->guest, delta, static_cast<std::int32_t>(origin));
+        return bridge->ops->move(bridge->state, delta, static_cast<std::int32_t>(origin));
     } catch (...) {
         CaptureException(bridge);
         return -1;
@@ -78,7 +65,7 @@ UBool U_CALLCONV BridgeHasNext(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
     if (HasPendingException(bridge)) return 0;
     try {
-        return RequireCallback(bridge, BitHasNext, bridge->hasNext)(bridge->guest) != 0;
+        return bridge->ops->hasNext(bridge->state) != 0;
     } catch (...) {
         CaptureException(bridge);
         return 0;
@@ -89,7 +76,7 @@ UBool U_CALLCONV BridgeHasPrevious(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
     if (HasPendingException(bridge)) return 0;
     try {
-        return RequireCallback(bridge, BitHasPrevious, bridge->hasPrevious)(bridge->guest) != 0;
+        return bridge->ops->hasPrevious(bridge->state) != 0;
     } catch (...) {
         CaptureException(bridge);
         return 0;
@@ -100,7 +87,7 @@ std::int32_t U_CALLCONV BridgeCurrent(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
     if (HasPendingException(bridge)) return -1;
     try {
-        return RequireCallback(bridge, BitCurrent, bridge->current)(bridge->guest);
+        return bridge->ops->current(bridge->state);
     } catch (...) {
         CaptureException(bridge);
         return -1;
@@ -111,7 +98,7 @@ std::int32_t U_CALLCONV BridgeNext(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
     if (HasPendingException(bridge)) return -1;
     try {
-        return RequireCallback(bridge, BitNext, bridge->next)(bridge->guest);
+        return bridge->ops->next(bridge->state);
     } catch (...) {
         CaptureException(bridge);
         return -1;
@@ -122,7 +109,7 @@ std::int32_t U_CALLCONV BridgePrevious(HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
     if (HasPendingException(bridge)) return -1;
     try {
-        return RequireCallback(bridge, BitPrevious, bridge->previous)(bridge->guest);
+        return bridge->ops->previous(bridge->state);
     } catch (...) {
         CaptureException(bridge);
         return -1;
@@ -133,7 +120,7 @@ std::int32_t U_CALLCONV BridgeReserved(HostCharIterator* iter, std::int32_t some
     auto* bridge = BridgeOf(iter);
     if (HasPendingException(bridge)) return -1;
     try {
-        return RequireCallback(bridge, BitReserved, bridge->reservedFn)(bridge->guest, something);
+        return bridge->ops->reservedFn(bridge->state, something);
     } catch (...) {
         CaptureException(bridge);
         return -1;
@@ -144,7 +131,7 @@ std::uint32_t U_CALLCONV BridgeGetState(const HostCharIterator* iter) noexcept {
     auto* bridge = BridgeOf(iter);
     if (HasPendingException(bridge)) return 0xffffffffu;
     try {
-        return RequireCallback(bridge, BitGetState, bridge->getState)(bridge->guest);
+        return bridge->ops->getState(bridge->state);
     } catch (...) {
         CaptureException(bridge);
         return 0xffffffffu;
@@ -156,7 +143,7 @@ void U_CALLCONV BridgeSetState(HostCharIterator* iter, std::uint32_t state, UErr
     if (HasPendingException(bridge)) return;
     try {
         std::int32_t localStatus = status ? static_cast<std::int32_t>(*status) : 0;
-        RequireCallback(bridge, BitSetState, bridge->setState)(bridge->guest, state, status ? &localStatus : nullptr);
+        bridge->ops->setState(bridge->state, state, status ? &localStatus : nullptr);
         if (status) *status = static_cast<UErrorCode>(localStatus);
     } catch (...) {
         CaptureException(bridge);
@@ -206,6 +193,10 @@ void Close(void* coll) {
 
 std::int32_t GetAttribute(const void* coll, std::int32_t attr, std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
+    if (U_SUCCESS(local) && !IsRepresentableAttribute(attr)) {
+        *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
+        return static_cast<std::int32_t>(UCOL_DEFAULT);
+    }
     const auto value = ucol_getAttribute(static_cast<const UCollator*>(coll), static_cast<UColAttribute>(attr), &local);
     *status = static_cast<std::int32_t>(local);
     return static_cast<std::int32_t>(value);
@@ -213,6 +204,10 @@ std::int32_t GetAttribute(const void* coll, std::int32_t attr, std::int32_t* sta
 
 void SetAttribute(void* coll, std::int32_t attr, std::int32_t value, std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
+    if (U_SUCCESS(local) && (!IsRepresentableAttribute(attr) || !IsRepresentableAttributeValue(value))) {
+        *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
+        return;
+    }
     ucol_setAttribute(static_cast<UCollator*>(coll), static_cast<UColAttribute>(attr),
                       static_cast<UColAttributeValue>(value), &local);
     *status = static_cast<std::int32_t>(local);
@@ -223,6 +218,7 @@ std::int32_t GetStrength(const void* coll) {
 }
 
 void SetStrength(void* coll, std::int32_t strength) {
+    if (!IsRepresentableAttributeValue(strength)) return;
     ucol_setStrength(static_cast<UCollator*>(coll), static_cast<UCollationStrength>(strength));
 }
 
@@ -286,6 +282,11 @@ void GetContractionsAndExpansions(const void* coll, USet* contractions, USet* ex
     auto local = static_cast<UErrorCode>(*status);
     ucol_getContractionsAndExpansions(static_cast<const UCollator*>(coll), contractions, expansions,
                                       addPrefixes ? 1 : 0, &local);
+    if (U_SUCCESS(local)) {
+        const bool contractionsBogus = contractions && icu::UnicodeSet::fromUSet(contractions)->isBogus();
+        const bool expansionsBogus = expansions && icu::UnicodeSet::fromUSet(expansions)->isBogus();
+        if (contractionsBogus || expansionsBogus) local = U_MEMORY_ALLOCATION_ERROR;
+    }
     *status = static_cast<std::int32_t>(local);
 }
 

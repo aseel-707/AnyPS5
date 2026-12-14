@@ -19,7 +19,14 @@ std::shared_mutex& RegistryMutex() {
 
 namespace {
 
-void GuardCurrencyMapDates(const char* locale, const char* caller) {
+double DecodeCurrencyDate(const std::int32_t* dateArray) noexcept {
+    std::int64_t date64 = static_cast<std::int64_t>(static_cast<std::uint64_t>(dateArray[0]) << 32);
+    date64 |= static_cast<std::int64_t>(dateArray[1]) & INT64_C(0x00000000FFFFFFFF);
+    return static_cast<double>(date64);
+}
+
+void GuardCurrencyMapDates(const char* locale, double date, std::int32_t targetIndex, bool forDateLookup,
+                           const char* caller) {
     UErrorCode regionStatus = U_ZERO_ERROR;
     icu::CharString id = ulocimp_getRegionForSupplementalData(locale, false, regionStatus);
     if (U_FAILURE(regionStatus) || id.isEmpty()) return;
@@ -34,6 +41,8 @@ void GuardCurrencyMapDates(const char* locale, const char* caller) {
     icu::LocalUResourceBundlePointer countryArray(ures_getByKey(cm.getAlias(), id.data(), nullptr, &localStatus));
     if (U_FAILURE(localStatus)) return;
     const std::int32_t size = ures_getSize(countryArray.getAlias());
+    if (forDateLookup && (targetIndex <= 0 || targetIndex > size)) return;
+    std::int32_t currIndex = 0;
     for (std::int32_t i = 0; i < size; ++i) {
         UErrorCode entryStatus = U_ZERO_ERROR;
         icu::LocalUResourceBundlePointer currencyRes(ures_getByIndex(countryArray.getAlias(), i, nullptr, &entryStatus));
@@ -47,6 +56,7 @@ void GuardCurrencyMapDates(const char* locale, const char* caller) {
         if (U_FAILURE(fromStatus) || !fromArray || fromLength < 2) {
             NotImplemented_nid_no_patch(caller);
         }
+        const double fromDate = DecodeCurrencyDate(fromArray);
         if (ures_getSize(currencyRes.getAlias()) > 2) {
             UErrorCode toStatus = U_ZERO_ERROR;
             std::int32_t toLength = 0;
@@ -57,6 +67,12 @@ void GuardCurrencyMapDates(const char* locale, const char* caller) {
             if (U_FAILURE(toStatus) || !toArray || toLength < 2) {
                 NotImplemented_nid_no_patch(caller);
             }
+            const double toDate = DecodeCurrencyDate(toArray);
+            if (forDateLookup && fromDate <= date && date < toDate) {
+                if (++currIndex == targetIndex) return;
+            }
+        } else if (forDateLookup && fromDate <= date) {
+            if (++currIndex == targetIndex) return;
         }
     }
 }
@@ -73,7 +89,9 @@ std::int32_t ForLocale(const char* locale, char16_t* buff, std::int32_t buffCapa
 std::int32_t ForLocaleAndDate(const char* locale, double date, std::int32_t index,
                               char16_t* buff, std::int32_t buffCapacity, std::int32_t* ec, const char* caller) {
     auto local = static_cast<UErrorCode>(*ec);
-    if (U_SUCCESS(local)) GuardCurrencyMapDates(locale, caller);
+    if (U_SUCCESS(local) && ((buff && buffCapacity) || !buffCapacity)) {
+        GuardCurrencyMapDates(locale, date, index, true, caller);
+    }
     const auto len = ucurr_forLocaleAndDate(locale, date, index, buff, buffCapacity, &local);
     *ec = static_cast<std::int32_t>(local);
     return len;
@@ -81,7 +99,7 @@ std::int32_t ForLocaleAndDate(const char* locale, double date, std::int32_t inde
 
 std::int32_t CountCurrencies(const char* locale, double date, std::int32_t* ec, const char* caller) {
     auto local = static_cast<UErrorCode>(*ec);
-    if (U_SUCCESS(local)) GuardCurrencyMapDates(locale, caller);
+    if (U_SUCCESS(local)) GuardCurrencyMapDates(locale, date, 0, false, caller);
     const auto count = ucurr_countCurrencies(locale, date, &local);
     *ec = static_cast<std::int32_t>(local);
     return count;

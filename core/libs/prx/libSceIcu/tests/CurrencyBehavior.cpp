@@ -307,9 +307,15 @@ void RunLocaleDateEnumerationsAndRegistration() {
     RequireNotImplementedPreservingErrno([&] { ucurr_countCurrencies_nid_postfix("en_US", Date2025, &status); },
                                          "countCurrencies(en_US, 2025) should throw on missing USN from date");
     status = 0;
-    RequireNotImplementedPreservingErrno([&] {
+    const std::int32_t usDateLen =
         ucurr_forLocaleAndDate_nid_postfix("en_US", Date2025, 1, buf.data(), static_cast<std::int32_t>(buf.size()), &status);
-    }, "forLocaleAndDate(en_US, 2025, 1) should throw on missing USN from date");
+    Require(usDateLen == 3 && status <= 0 && std::u16string_view(buf.data(), 3) == u"USD",
+            "forLocaleAndDate(en_US, 2025, 1) should return USD before reaching USN");
+    status = 0;
+    const std::int32_t usZeroLen =
+        ucurr_forLocaleAndDate_nid_postfix("en_US", Date2025, 0, buf.data(), static_cast<std::int32_t>(buf.size()), &status);
+    Require(usZeroLen == 0 && status <= 0,
+            "forLocaleAndDate(en_US, 2025, 0) should return 0 without reading dates");
     status = 0;
     RequireNotImplementedPreservingErrno([&] {
         ucurr_forLocaleAndDate_nid_postfix("en_US", Date2025, 2, buf.data(), static_cast<std::int32_t>(buf.size()), &status);
@@ -394,49 +400,78 @@ void RunLocaleDateEnumerationsAndRegistration() {
     status = 0;
     Require(ucurr_unregister_nid_postfix(key2, &status) == 1 && status == 0, "unregister key2 should succeed");
 
+    std::atomic<int> ready{0};
+    std::atomic<int> formatterOps{0};
     std::atomic<bool> stop{false};
     std::atomic<bool> failed{false};
     std::thread mutator([&] {
-        for (int i = 0; i < 80; ++i) {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+        for (int i = 0; (i < 80 || formatterOps.load(std::memory_order_acquire) < 40) &&
+                        !failed.load(std::memory_order_acquire);
+             ++i) {
             std::int32_t st = 0;
             const void* reg = ucurr_register_nid_postfix(u"JPY", "en_US", &st);
             if (!reg || st != 0) {
-                failed.store(true, std::memory_order_relaxed);
+                failed.store(true, std::memory_order_release);
                 break;
             }
             if (ucurr_unregister_nid_postfix(reg, &st) != 1 || st != 0) {
-                failed.store(true, std::memory_order_relaxed);
+                failed.store(true, std::memory_order_release);
                 break;
             }
         }
         stop.store(true, std::memory_order_release);
     });
     std::thread formatter([&] {
-        while (!stop.load(std::memory_order_acquire)) {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+        while (!stop.load(std::memory_order_acquire) && !failed.load(std::memory_order_acquire)) {
             std::int32_t st = 0;
             UNumberFormat* nf = unum_open_nid_postfix(2, nullptr, 0, "en_US", nullptr, &st);
-            if (nf && st <= 0) {
-                std::array<char16_t, 32> out{};
-                std::int32_t fmtSt = 0;
-                unum_formatDouble_nid_postfix(nf, 12.34, out.data(), static_cast<std::int32_t>(out.size()), nullptr, &fmtSt);
-                unum_close_nid_postfix(nf);
+            if (!nf || st > 0) {
+                if (nf) unum_close_nid_postfix(nf);
+                failed.store(true, std::memory_order_release);
+                break;
+            }
+            std::array<char16_t, 32> out{};
+            std::int32_t fmtSt = 0;
+            unum_formatDouble_nid_postfix(nf, 12.34, out.data(), static_cast<std::int32_t>(out.size()), nullptr, &fmtSt);
+            unum_close_nid_postfix(nf);
+            if (fmtSt > 0) {
+                failed.store(true, std::memory_order_release);
+                break;
             }
             st = 0;
             UNumberFormatter* numf = unumf_openForSkeletonAndLocale_nid_postfix(u"currency/USD", -1, "en_US", &st);
-            if (numf && st <= 0) {
-                UFormattedNumber* res = unumf_openResult_nid_postfix(&st);
-                if (res && st <= 0) {
-                    unumf_formatDouble_nid_postfix(numf, 12.34, res, &st);
-                    unumf_closeResult_nid_postfix(res);
-                }
-                unumf_close_nid_postfix(numf);
+            if (!numf || st > 0) {
+                if (numf) unumf_close_nid_postfix(numf);
+                failed.store(true, std::memory_order_release);
+                break;
             }
+            UFormattedNumber* res = unumf_openResult_nid_postfix(&st);
+            if (!res || st > 0) {
+                if (res) unumf_closeResult_nid_postfix(res);
+                unumf_close_nid_postfix(numf);
+                failed.store(true, std::memory_order_release);
+                break;
+            }
+            unumf_formatDouble_nid_postfix(numf, 12.34, res, &st);
+            unumf_closeResult_nid_postfix(res);
+            unumf_close_nid_postfix(numf);
+            if (st > 0) {
+                failed.store(true, std::memory_order_release);
+                break;
+            }
+            formatterOps.fetch_add(1, std::memory_order_release);
         }
     });
     mutator.join();
     formatter.join();
     Require(!failed.load(std::memory_order_relaxed),
             "concurrent ucurr_register/unregister with number formatters failed");
+    Require(formatterOps.load(std::memory_order_relaxed) >= 40,
+            "formatter worker did not execute during concurrent registration");
 }
 
 void RunErrorPathsAndGuestPointers() {
@@ -491,8 +526,8 @@ int main(int argc, char** argv) {
     const std::filesystem::path coreDir(argv[1]);
     const std::filesystem::path currDir(argv[2]);
     std::vector<ArchiveEntry> entries;
-    for (const char* file : {"supplementalData.res", "currencyNumericCodes.res", "pool.res",
-                             "root.res", "en.res", "en_US.res", "de.res", "ja.res"}) {
+    for (const char* file : {"supplementalData.res", "currencyNumericCodes.res", "numberingSystems.res",
+                             "plurals.res", "pool.res", "root.res", "en.res", "en_US.res", "de.res", "ja.res"}) {
         entries.push_back({std::string(U_ICUDATA_NAME) + "/" + file,
                            SwapResToNative(ReadFileBytes(coreDir / file))});
     }

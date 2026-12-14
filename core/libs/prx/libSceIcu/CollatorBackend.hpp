@@ -1,5 +1,4 @@
 #pragma once
-#include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstdint>
 #include <exception>
 
@@ -8,35 +7,28 @@ struct USet;
 
 namespace Icu::CollatorBackend {
 
-struct GuestIteratorBridge {
-    using GetIndexFn = std::int32_t (APS5_VABI *)(void*, std::int32_t);
-    using MoveFn = std::int32_t (APS5_VABI *)(void*, std::int32_t, std::int32_t);
-    using HasNextFn = std::int8_t (APS5_VABI *)(void*);
-    using HasPreviousFn = std::int8_t (APS5_VABI *)(void*);
-    using CurrentFn = std::int32_t (APS5_VABI *)(void*);
-    using NextFn = std::int32_t (APS5_VABI *)(void*);
-    using PreviousFn = std::int32_t (APS5_VABI *)(void*);
-    using ReservedFn = std::int32_t (APS5_VABI *)(void*, std::int32_t);
-    using GetStateFn = std::uint32_t (APS5_VABI *)(const void*);
-    using SetStateFn = void (APS5_VABI *)(void*, std::uint32_t, std::int32_t*);
+struct GuestIteratorOps {
+    std::int32_t (*getIndex)(void* state, std::int32_t origin);
+    std::int32_t (*move)(void* state, std::int32_t delta, std::int32_t origin);
+    std::int8_t (*hasNext)(void* state);
+    std::int8_t (*hasPrevious)(void* state);
+    std::int32_t (*current)(void* state);
+    std::int32_t (*next)(void* state);
+    std::int32_t (*previous)(void* state);
+    std::int32_t (*reservedFn)(void* state, std::int32_t something);
+    std::uint32_t (*getState)(void* state);
+    void (*setState)(void* state, std::uint32_t stateValue, std::int32_t* status);
+};
 
-    void* guest;
+struct GuestIteratorBridge {
+    const void* guest;
+    void* state;
+    const GuestIteratorOps* ops;
     std::int32_t length;
     std::int32_t start;
     std::int32_t index;
     std::int32_t limit;
     std::int32_t reservedField;
-    GetIndexFn getIndex;
-    MoveFn move;
-    HasNextFn hasNext;
-    HasPreviousFn hasPrevious;
-    CurrentFn current;
-    NextFn next;
-    PreviousFn previous;
-    ReservedFn reservedFn;
-    GetStateFn getState;
-    SetStateFn setState;
-    std::uint32_t validatedMask = 0;
     std::exception_ptr* pendingException = nullptr;
 };
 

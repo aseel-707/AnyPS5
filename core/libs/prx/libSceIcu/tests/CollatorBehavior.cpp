@@ -295,6 +295,13 @@ void RunOpenStrengthAttributesAndCompare() {
     status = 0;
     ucol_setAttribute_nid_postfix(en, UCOL_STRENGTH, static_cast<UColAttributeValue>(9999), &status);
     Require(status == IllegalArgument, "invalid attribute value should set U_ILLEGAL_ARGUMENT_ERROR");
+    status = 0;
+    Require(ucol_getAttribute_nid_postfix(en, 9999, &status) == UCOL_DEFAULT && status == IllegalArgument,
+            "invalid attribute id should set U_ILLEGAL_ARGUMENT_ERROR");
+    const auto priorStrength = ucol_getStrength_nid_postfix(en);
+    ucol_setStrength_nid_postfix(en, static_cast<UColAttributeValue>(9999));
+    Require(ucol_getStrength_nid_postfix(en) == priorStrength,
+            "out-of-range ucol_setStrength should leave strength unchanged");
 
     Require(ucol_strcoll_nid_postfix(en, u"\u00f6", -1, u"z", -1) < 0, "en: o-umlaut < z");
     Require(ucol_strcoll_nid_postfix(sv, u"z", -1, u"\u00f6", -1) < 0, "sv: z < o-umlaut");
@@ -496,45 +503,105 @@ void RunConcurrencyRegressions() {
     UCollator* dePhone = ucol_open_nid_postfix("de@collation=phonebook", &status);
     Require(dePhone != nullptr && status <= 0, "ucol_open(de@collation=phonebook) for concurrency test failed");
 
-    std::atomic<bool> stop{false};
-    std::atomic<bool> failed{false};
-    std::thread writer([&] {
-        for (int i = 0; !stop.load(std::memory_order_relaxed) && i < 200; ++i) {
-            ucol_setStrength_nid_postfix(collA, (i & 1) ? UCOL_PRIMARY : UCOL_TERTIARY);
-            ucol_setStrength_nid_postfix(collB, (i & 1) ? UCOL_SECONDARY : UCOL_TERTIARY);
-        }
-    });
-    std::thread readerAB([&] {
-        for (int i = 0; i < 60; ++i) {
-            ReentrantIterContext leftCtx{collB, u"alpha", 5, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
-            ReentrantIterContext rightCtx{collB, u"beta", 4, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
-            UCharIterator left = MakeReentrantIterator(&leftCtx);
-            UCharIterator right = MakeReentrantIterator(&rightCtx);
-            std::int32_t st = 0;
-            if (ucol_strcollIter_nid_postfix(collA, &left, &right, &st) >= 0 || st != 0) {
-                failed.store(true, std::memory_order_relaxed);
-                break;
+    struct CycleIterContext {
+        UCollator* otherCollator = nullptr;
+        UColAttributeValue newStrength = UCOL_PRIMARY;
+        std::atomic<int>* barrier = nullptr;
+        const char16_t* text = nullptr;
+        std::int32_t length = 0;
+        std::int32_t index = 0;
+        bool synced = false;
+    };
+    const auto cycleNext = [](UCharIterator* iter) APS5_VABI -> std::int32_t {
+        auto* ctx = static_cast<CycleIterContext*>(const_cast<void*>(iter->context));
+        if (!ctx->synced && ctx->barrier) {
+            ctx->synced = true;
+            ctx->barrier->fetch_add(1, std::memory_order_acq_rel);
+            while (ctx->barrier->load(std::memory_order_acquire) < 2) {
+                std::this_thread::yield();
             }
+            ucol_setStrength_nid_postfix(ctx->otherCollator, ctx->newStrength);
+            (void)ucol_getStrength_nid_postfix(ctx->otherCollator);
         }
-    });
-    std::thread readerBA([&] {
-        for (int i = 0; i < 60; ++i) {
-            ReentrantIterContext leftCtx{collA, u"alpha", 5, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
-            ReentrantIterContext rightCtx{collA, u"beta", 4, 0, UCOL_DEFAULT, UCOL_DEFAULT, 0, false};
-            UCharIterator left = MakeReentrantIterator(&leftCtx);
-            UCharIterator right = MakeReentrantIterator(&rightCtx);
+        if (ctx->index >= ctx->length) return -1;
+        const std::int32_t ch = static_cast<std::int32_t>(ctx->text[ctx->index++]);
+        iter->index = ctx->index;
+        return ch;
+    };
+    const auto makeCycleIter = [&](CycleIterContext* ctx) {
+        UCharIterator iter{};
+        iter.context = ctx;
+        iter.length = ctx->length;
+        iter.limit = ctx->length;
+        iter.getIndex = [](UCharIterator* it, UCharIteratorOrigin origin) APS5_VABI -> std::int32_t {
+            auto* c = static_cast<CycleIterContext*>(const_cast<void*>(it->context));
+            if (origin == UITER_START) return 0;
+            if (origin == UITER_CURRENT) return c->index;
+            return c->length;
+        };
+        iter.move = [](UCharIterator* it, std::int32_t delta, UCharIteratorOrigin origin) APS5_VABI -> std::int32_t {
+            auto* c = static_cast<CycleIterContext*>(const_cast<void*>(it->context));
+            std::int32_t pos = 0;
+            if (origin == UITER_CURRENT) pos = c->index;
+            else if (origin == UITER_LIMIT || origin == UITER_LENGTH) pos = c->length;
+            pos = std::clamp(pos + delta, 0, c->length);
+            c->index = pos;
+            it->index = pos;
+            return pos;
+        };
+        iter.hasNext = [](UCharIterator* it) APS5_VABI -> std::int8_t {
+            auto* c = static_cast<CycleIterContext*>(const_cast<void*>(it->context));
+            return c->index < c->length ? 1 : 0;
+        };
+        iter.hasPrevious = [](UCharIterator* it) APS5_VABI -> std::int8_t {
+            auto* c = static_cast<CycleIterContext*>(const_cast<void*>(it->context));
+            return c->index > 0 ? 1 : 0;
+        };
+        iter.current = [](UCharIterator* it) APS5_VABI -> std::int32_t {
+            auto* c = static_cast<CycleIterContext*>(const_cast<void*>(it->context));
+            return c->index < c->length ? static_cast<std::int32_t>(c->text[c->index]) : -1;
+        };
+        iter.next = cycleNext;
+        iter.previous = [](UCharIterator* it) APS5_VABI -> std::int32_t {
+            auto* c = static_cast<CycleIterContext*>(const_cast<void*>(it->context));
+            if (c->index <= 0) return -1;
+            const std::int32_t ch = static_cast<std::int32_t>(c->text[--c->index]);
+            it->index = c->index;
+            return ch;
+        };
+        return iter;
+    };
+
+    for (int round = 0; round < 16; ++round) {
+        std::atomic<int> barrier{0};
+        std::atomic<bool> failed{false};
+        const auto targetStrengthA = (round & 1) ? UCOL_PRIMARY : UCOL_TERTIARY;
+        const auto targetStrengthB = (round & 1) ? UCOL_SECONDARY : UCOL_TERTIARY;
+        std::thread workerA([&] {
+            CycleIterContext leftCtx{collB, targetStrengthB, &barrier, u"alpha", 5, 0, false};
+            CycleIterContext rightCtx{nullptr, UCOL_TERTIARY, nullptr, u"beta", 4, 0, true};
+            UCharIterator left = makeCycleIter(&leftCtx);
+            UCharIterator right = makeCycleIter(&rightCtx);
             std::int32_t st = 0;
-            if (ucol_strcollIter_nid_postfix(collB, &left, &right, &st) >= 0 || st != 0) {
+            if (ucol_strcollIter_nid_postfix(collA, &left, &right, &st) >= 0 || st != 0 || !leftCtx.synced) {
                 failed.store(true, std::memory_order_relaxed);
-                break;
             }
-        }
-    });
-    readerAB.join();
-    readerBA.join();
-    stop.store(true, std::memory_order_relaxed);
-    writer.join();
-    Require(!failed.load(std::memory_order_relaxed), "cross-collator strcollIter concurrency regression failed");
+        });
+        std::thread workerB([&] {
+            CycleIterContext leftCtx{collA, targetStrengthA, &barrier, u"alpha", 5, 0, false};
+            CycleIterContext rightCtx{nullptr, UCOL_TERTIARY, nullptr, u"beta", 4, 0, true};
+            UCharIterator left = makeCycleIter(&leftCtx);
+            UCharIterator right = makeCycleIter(&rightCtx);
+            std::int32_t st = 0;
+            if (ucol_strcollIter_nid_postfix(collB, &left, &right, &st) >= 0 || st != 0 || !leftCtx.synced) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        });
+        workerA.join();
+        workerB.join();
+        Require(!failed.load(std::memory_order_relaxed),
+                "synchronized cross-collator strcollIter lock-cycle regression failed");
+    }
 
     for (int i = 0; i < 40; ++i) {
         USet* contractions = uset_openEmpty_nid_postfix();
@@ -547,15 +614,22 @@ void RunConcurrencyRegressions() {
             uset_close_nid_postfix(expansions);
         });
         go.store(true, std::memory_order_release);
+        bool faulted = false;
+        std::string faultMessage;
+        std::int32_t st = 0;
         try {
-            std::int32_t st = 0;
             ucol_getContractionsAndExpansions_nid_postfix(dePhone, contractions, expansions, 0, &st);
-            Require(st == 0, "ucol_getContractionsAndExpansions failed during concurrent close");
         } catch (const std::runtime_error& ex) {
-            Require(std::string_view(ex.what()).find("faults on") != std::string_view::npos,
-                    "unexpected exception during concurrent set close");
+            faulted = true;
+            faultMessage = ex.what();
         }
         closer.join();
+        if (faulted) {
+            Require(faultMessage.find("faults on") != std::string::npos,
+                    "unexpected exception during concurrent set close: " + faultMessage);
+        } else {
+            Require(st == 0, "ucol_getContractionsAndExpansions failed during concurrent close");
+        }
     }
 
     ucol_close_nid_postfix(dePhone);

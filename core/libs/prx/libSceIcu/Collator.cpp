@@ -220,26 +220,105 @@ std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, c
     }
 }
 
-Icu::CollatorBackend::GuestIteratorBridge LoadIterator(UCharIterator* guest, const char* caller) {
-    UCharIterator copy{};
-    if (!CopyIn(&copy, guest, sizeof(copy))) GuestFault_nid_no_patch(caller);
+struct GuestIteratorState {
+    UCharIterator* guest;
+    UCharIterator snapshot;
+    std::uint32_t validatedMask = 0;
+};
+
+constexpr std::uint32_t BitGetIndex = 1u << 0;
+constexpr std::uint32_t BitMove = 1u << 1;
+constexpr std::uint32_t BitHasNext = 1u << 2;
+constexpr std::uint32_t BitHasPrevious = 1u << 3;
+constexpr std::uint32_t BitCurrent = 1u << 4;
+constexpr std::uint32_t BitNext = 1u << 5;
+constexpr std::uint32_t BitPrevious = 1u << 6;
+constexpr std::uint32_t BitReserved = 1u << 7;
+constexpr std::uint32_t BitGetState = 1u << 8;
+constexpr std::uint32_t BitSetState = 1u << 9;
+
+template<typename Fn>
+Fn RequireGuestCallback(GuestIteratorState* state, std::uint32_t bit, Fn fn) {
+    if ((state->validatedMask & bit) != 0) return fn;
+    if (!fn || !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(fn))) {
+        GuestFault_nid_no_patch("ucol_strcollIter_nid_postfix");
+    }
+    state->validatedMask |= bit;
+    return fn;
+}
+
+std::int32_t CallGuestGetIndex(void* rawState, std::int32_t origin) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    return RequireGuestCallback(state, BitGetIndex, state->snapshot.getIndex)(
+        state->guest, static_cast<UCharIteratorOrigin>(origin));
+}
+
+std::int32_t CallGuestMove(void* rawState, std::int32_t delta, std::int32_t origin) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    return RequireGuestCallback(state, BitMove, state->snapshot.move)(
+        state->guest, delta, static_cast<UCharIteratorOrigin>(origin));
+}
+
+std::int8_t CallGuestHasNext(void* rawState) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    return RequireGuestCallback(state, BitHasNext, state->snapshot.hasNext)(state->guest);
+}
+
+std::int8_t CallGuestHasPrevious(void* rawState) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    return RequireGuestCallback(state, BitHasPrevious, state->snapshot.hasPrevious)(state->guest);
+}
+
+std::int32_t CallGuestCurrent(void* rawState) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    return RequireGuestCallback(state, BitCurrent, state->snapshot.current)(state->guest);
+}
+
+std::int32_t CallGuestNext(void* rawState) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    return RequireGuestCallback(state, BitNext, state->snapshot.next)(state->guest);
+}
+
+std::int32_t CallGuestPrevious(void* rawState) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    return RequireGuestCallback(state, BitPrevious, state->snapshot.previous)(state->guest);
+}
+
+std::int32_t CallGuestReserved(void* rawState, std::int32_t something) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    return RequireGuestCallback(state, BitReserved, state->snapshot.reservedFn)(state->guest, something);
+}
+
+std::uint32_t CallGuestGetState(void* rawState) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    return RequireGuestCallback(state, BitGetState, state->snapshot.getState)(state->guest);
+}
+
+void CallGuestSetState(void* rawState, std::uint32_t stateValue, std::int32_t* status) {
+    auto* state = static_cast<GuestIteratorState*>(rawState);
+    RequireGuestCallback(state, BitSetState, state->snapshot.setState)(state->guest, stateValue, status);
+}
+
+constexpr Icu::CollatorBackend::GuestIteratorOps GuestIterOps{
+    CallGuestGetIndex, CallGuestMove, CallGuestHasNext, CallGuestHasPrevious, CallGuestCurrent,
+    CallGuestNext, CallGuestPrevious, CallGuestReserved, CallGuestGetState, CallGuestSetState};
+
+GuestIteratorState LoadIteratorState(UCharIterator* guest, const char* caller) {
+    GuestIteratorState state{guest, {}, 0};
+    if (!CopyIn(&state.snapshot, guest, sizeof(state.snapshot))) GuestFault_nid_no_patch(caller);
+    return state;
+}
+
+Icu::CollatorBackend::GuestIteratorBridge MakeIteratorBridge(GuestIteratorState& state) noexcept {
     Icu::CollatorBackend::GuestIteratorBridge bridge{};
-    bridge.guest = guest;
-    bridge.length = copy.length;
-    bridge.start = copy.start;
-    bridge.index = copy.index;
-    bridge.limit = copy.limit;
-    bridge.reservedField = copy.reservedField;
-    bridge.getIndex = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::GetIndexFn>(copy.getIndex);
-    bridge.move = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::MoveFn>(copy.move);
-    bridge.hasNext = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::HasNextFn>(copy.hasNext);
-    bridge.hasPrevious = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::HasPreviousFn>(copy.hasPrevious);
-    bridge.current = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::CurrentFn>(copy.current);
-    bridge.next = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::NextFn>(copy.next);
-    bridge.previous = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::PreviousFn>(copy.previous);
-    bridge.reservedFn = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::ReservedFn>(copy.reservedFn);
-    bridge.getState = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::GetStateFn>(copy.getState);
-    bridge.setState = reinterpret_cast<Icu::CollatorBackend::GuestIteratorBridge::SetStateFn>(copy.setState);
+    bridge.guest = state.guest;
+    bridge.state = &state;
+    bridge.ops = &GuestIterOps;
+    bridge.length = state.snapshot.length;
+    bridge.start = state.snapshot.start;
+    bridge.index = state.snapshot.index;
+    bridge.limit = state.snapshot.limit;
+    bridge.reservedField = state.snapshot.reservedField;
     return bridge;
 }
 
@@ -561,8 +640,11 @@ std::int32_t APS5_VABI ucol_strcollIter_nid_postfix(const UCollator* coll, UChar
     }
     auto slot = AcquireCollator(coll);
     if (!slot) GuestFault_nid_no_patch(__func__);
-    auto sourceBridge = LoadIterator(sIter, __func__);
-    auto targetBridge = LoadIterator(tIter, __func__);
+    auto sourceState = LoadIteratorState(sIter, __func__);
+    if (sIter == tIter) return UcolEqual;
+    auto targetState = LoadIteratorState(tIter, __func__);
+    auto sourceBridge = MakeIteratorBridge(sourceState);
+    auto targetBridge = MakeIteratorBridge(targetState);
     std::int32_t cloneStatus = 0;
     std::unique_ptr<void, NativeCollatorDeleter> snapshot;
     {
