@@ -11,13 +11,21 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -135,8 +143,15 @@ struct ResolvedHandle {
     HandlePtr handle;
 };
 
+struct TrackedExtra {
+    void* pExtra = nullptr;
+    std::int32_t extraSize = 0;
+    bool extraHeapAllocated = false;
+};
+
 std::mutex gHandleMutex;
 std::unordered_map<std::uintptr_t, BoundHandle> gHandles;
+std::unordered_map<std::uintptr_t, TrackedExtra> gExtraAllocations;
 std::unordered_set<std::uintptr_t> gFrozenCustom;
 std::uint64_t gNextToken = 0x4943555400000001ull;
 
@@ -358,6 +373,57 @@ bool IsBuiltinHostCallback(std::uintptr_t address) {
            address == reinterpret_cast<std::uintptr_t>(&HostClose);
 }
 
+bool IsDisallowedHostCodeAddress(std::uintptr_t address) {
+#if defined(__linux__) || defined(__APPLE__)
+    Dl_info targetInfo{};
+    if (::dladdr(reinterpret_cast<const void*>(address), &targetInfo) == 0 || targetInfo.dli_fbase == nullptr) {
+        return true;
+    }
+    const auto baseOf = [](const void* sym) -> void* {
+        Dl_info info{};
+        return (::dladdr(sym, &info) != 0) ? info.dli_fbase : nullptr;
+    };
+    static void* const selfBase = baseOf(reinterpret_cast<const void*>(&HostClose));
+    static void* const libcBase = baseOf(reinterpret_cast<const void*>(&GuestExecutableAddress_nid_no_patch));
+    static void* const hostCBase = baseOf(reinterpret_cast<const void*>(&std::malloc));
+    static void* const hostCxxBase = baseOf(reinterpret_cast<const void*>(&std::terminate));
+    if (selfBase != nullptr && targetInfo.dli_fbase == selfBase) return true;
+    if (libcBase != nullptr && targetInfo.dli_fbase == libcBase) return true;
+    if (hostCBase != nullptr && targetInfo.dli_fbase == hostCBase) return true;
+    if (hostCxxBase != nullptr && targetInfo.dli_fbase == hostCxxBase) return true;
+    return false;
+#elif defined(_WIN32)
+    const auto moduleOf = [](const void* sym) -> HMODULE {
+        HMODULE mod = nullptr;
+        if (!::GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(sym), &mod)) {
+            return nullptr;
+        }
+        return mod;
+    };
+    const HMODULE targetMod = moduleOf(reinterpret_cast<const void*>(address));
+    if (targetMod == nullptr) return true;
+    static const HMODULE mainMod = ::GetModuleHandleA(nullptr);
+    static const HMODULE selfMod = moduleOf(reinterpret_cast<const void*>(&HostClose));
+    static const HMODULE libcMod = moduleOf(reinterpret_cast<const void*>(&GuestExecutableAddress_nid_no_patch));
+    static const HMODULE hostCMod = moduleOf(reinterpret_cast<const void*>(&std::malloc));
+    static const HMODULE hostCxxMod = moduleOf(reinterpret_cast<const void*>(&std::terminate));
+    static const HMODULE kernel32Mod = ::GetModuleHandleA("kernel32.dll");
+    static const HMODULE ntdllMod = ::GetModuleHandleA("ntdll.dll");
+    if (selfMod != nullptr && targetMod == selfMod) return true;
+    if (libcMod != nullptr && targetMod == libcMod) return true;
+    if (kernel32Mod != nullptr && targetMod == kernel32Mod) return true;
+    if (ntdllMod != nullptr && targetMod == ntdllMod) return true;
+    if (hostCMod != nullptr && hostCMod != mainMod && targetMod == hostCMod) return true;
+    if (hostCxxMod != nullptr && hostCxxMod != mainMod && targetMod == hostCxxMod) return true;
+    return false;
+#else
+    (void)address;
+    return false;
+#endif
+}
+
 template <typename Fn>
 Fn ValidateCustomCallback(Fn fn, bool allowNull, const char* caller) {
     if (fn == nullptr) {
@@ -366,8 +432,11 @@ Fn ValidateCustomCallback(Fn fn, bool allowNull, const char* caller) {
     }
     const auto address = reinterpret_cast<std::uintptr_t>(fn);
     if (IsBuiltinHostCallback(address)) GuestFault_nid_no_patch(caller);
-    ErrnoGuard guard;
-    if (!GuestExecutableAddress_nid_no_patch(address)) GuestFault_nid_no_patch(caller);
+    {
+        ErrnoGuard guard;
+        if (!GuestExecutableAddress_nid_no_patch(address)) GuestFault_nid_no_patch(caller);
+    }
+    if (IsDisallowedHostCodeAddress(address)) GuestFault_nid_no_patch(caller);
     return fn;
 }
 
@@ -396,6 +465,39 @@ void RegisterHandle(const UText* ut, std::uint64_t token, Icu::UTextBackend::Pro
 void ClearFrozenCustom(const UText* ut) {
     std::lock_guard<std::mutex> lock(gHandleMutex);
     gFrozenCustom.erase(reinterpret_cast<std::uintptr_t>(ut));
+}
+
+void RecordExtraAllocation(const UText* ut, void* pExtra, std::int32_t extraSize, bool extraHeapAllocated) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    if (pExtra == nullptr || extraSize <= 0) {
+        gExtraAllocations.erase(key);
+        return;
+    }
+    gExtraAllocations[key] = TrackedExtra{pExtra, extraSize, extraHeapAllocated};
+}
+
+void ClearExtraAllocation(const UText* ut) {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    gExtraAllocations.erase(reinterpret_cast<std::uintptr_t>(ut));
+}
+
+void ValidateRetainedExtra(const UText* ut, const GuestUText& g, const char* caller) {
+    const bool hasExtraFlag = (g.flags & UtextExtraHeapAllocated) != 0;
+    const bool claimsExtra = g.pExtra != nullptr || g.extraSize != 0 || hasExtraFlag;
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto key = reinterpret_cast<std::uintptr_t>(ut);
+    if (!claimsExtra) {
+        gExtraAllocations.erase(key);
+        return;
+    }
+    const auto it = gExtraAllocations.find(key);
+    if (it == gExtraAllocations.end() ||
+        it->second.pExtra != g.pExtra ||
+        it->second.extraSize != g.extraSize ||
+        it->second.extraHeapAllocated != hasExtraFlag) {
+        GuestFault_nid_no_patch(caller);
+    }
 }
 
 void ClearStaleRegistration(const UText* ut) {
@@ -840,8 +942,10 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
             init.pExtra = static_cast<std::uint8_t*>(raw) + sizeof(GuestUText);
         }
         ClearStaleRegistration(reinterpret_cast<UText*>(raw));
+        ClearExtraAllocation(reinterpret_cast<UText*>(raw));
         StoreUText(reinterpret_cast<UText*>(raw), init, __func__);
         if (extraSpace > 0) {
+            RecordExtraAllocation(reinterpret_cast<UText*>(raw), init.pExtra, extraSpace, false);
             ZeroGuestBytes(init.pExtra, static_cast<std::size_t>(extraSpace), __func__);
         }
         return reinterpret_cast<UText*>(raw);
@@ -860,6 +964,7 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
     } else {
         ClearStaleRegistration(ut);
     }
+    ValidateRetainedExtra(ut, g, __func__);
     if (IsBuiltinFuncsTable(g.pFuncs)) {
         g.pFuncs = nullptr;
     }
@@ -868,6 +973,7 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
 
     if (extraSpace > g.extraSize) {
         if ((g.flags & UtextExtraHeapAllocated) != 0) {
+            ClearExtraAllocation(ut);
             IcuReleaseMemory_nid_no_patch(g.pExtra);
             g.pExtra = nullptr;
             g.extraSize = 0;
@@ -882,6 +988,7 @@ UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* s
         g.pExtra = extra;
         g.extraSize = extraSpace;
         g.flags |= UtextExtraHeapAllocated;
+        RecordExtraAllocation(ut, extra, extraSpace, true);
     }
 
     g.flags |= UtextOpen;
@@ -920,6 +1027,7 @@ UText* APS5_VABI utext_close(UText* ut) {
     std::int32_t flags = ReadField<std::int32_t>(ut, offsetof(GuestUText, flags), __func__) & ~UtextOpen;
     WriteField<std::int32_t>(ut, offsetof(GuestUText, flags), flags, __func__);
     if ((flags & UtextExtraHeapAllocated) != 0) {
+        ClearExtraAllocation(ut);
         IcuReleaseMemory_nid_no_patch(ReadField<void*>(ut, offsetof(GuestUText, pExtra), __func__));
         WriteField<void*>(ut, offsetof(GuestUText, pExtra), nullptr, __func__);
         flags = ReadField<std::int32_t>(ut, offsetof(GuestUText, flags), __func__) & ~UtextExtraHeapAllocated;
@@ -928,6 +1036,7 @@ UText* APS5_VABI utext_close(UText* ut) {
     }
     WriteField<const GuestUTextFuncs*>(ut, offsetof(GuestUText, pFuncs), nullptr, __func__);
     if ((flags & UtextHeapAllocated) != 0) {
+        ClearExtraAllocation(ut);
         WriteField<std::uint32_t>(ut, offsetof(GuestUText, magic), 0, __func__);
         IcuReleaseMemory_nid_no_patch(ut);
         return nullptr;

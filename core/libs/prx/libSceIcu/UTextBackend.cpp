@@ -43,27 +43,31 @@ bool ValidateChunkBounds(const UText* ut, const ChunkState& state) {
     return true;
 }
 
-bool RefreshOwnedChunk(const Handle* handle) {
-    if (!handle || !handle->ut) return false;
-    if (handle->kind != ProviderKind::ConstUnicodeString || !handle->ownedString) return false;
-    const char16_t* liveBuf = handle->ownedString->getBuffer();
-    const std::int32_t liveLen = handle->ownedString->length();
-    if (handle->ut->chunkContents == liveBuf && handle->ut->chunkLength == liveLen &&
-        handle->ut->chunkNativeLimit == liveLen && handle->ut->nativeIndexingLimit == liveLen) {
+bool RefreshOwnedChunkUText(UText* ut, ProviderKind kind, const icu::UnicodeString* ownedString) {
+    if (!ut || kind != ProviderKind::ConstUnicodeString || !ownedString) return false;
+    const char16_t* liveBuf = ownedString->getBuffer();
+    const std::int32_t liveLen = ownedString->length();
+    if (ut->chunkContents == liveBuf && ut->chunkLength == liveLen &&
+        ut->chunkNativeLimit == liveLen && ut->nativeIndexingLimit == liveLen) {
         return false;
     }
-    handle->ut->chunkContents = liveBuf;
-    handle->ut->chunkLength = liveLen;
-    handle->ut->chunkNativeStart = 0;
-    handle->ut->chunkNativeLimit = liveLen;
-    handle->ut->nativeIndexingLimit = liveLen;
-    if (handle->ut->chunkOffset > liveLen) {
-        handle->ut->chunkOffset = liveLen;
+    ut->chunkContents = liveBuf;
+    ut->chunkLength = liveLen;
+    ut->chunkNativeStart = 0;
+    ut->chunkNativeLimit = liveLen;
+    ut->nativeIndexingLimit = liveLen;
+    if (ut->chunkOffset > liveLen) {
+        ut->chunkOffset = liveLen;
     }
-    if (handle->ut->chunkOffset < 0) {
-        handle->ut->chunkOffset = 0;
+    if (ut->chunkOffset < 0) {
+        ut->chunkOffset = 0;
     }
     return true;
+}
+
+bool RefreshOwnedChunk(const Handle* handle) {
+    if (!handle) return false;
+    return RefreshOwnedChunkUText(handle->ut, handle->kind, handle->ownedString.get());
 }
 
 bool ValidateAndImportCursor(const Handle* handle, const ChunkState& state) {
@@ -158,23 +162,46 @@ Handle* Clone(const Handle* source, const ChunkState& sourceState, bool deep, Ch
         *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
         return nullptr;
     }
-    if (!ValidateAndImportCursor(source, sourceState)) {
+    if (!ValidateChunkBounds(source->ut, sourceState)) {
         if (validState) *validState = false;
         return nullptr;
     }
-    RefreshOwnedChunk(source);
-    if (deep && source->kind == ProviderKind::Utf8) {
-        const std::int64_t nativeLen = utext_nativeLength(source->ut);
+    using UTextGuard = std::unique_ptr<UText, decltype(&utext_close)>;
+    UTextGuard shallow(utext_clone(nullptr, source->ut, false, false, &local), &utext_close);
+    *status = static_cast<std::int32_t>(local);
+    if (U_FAILURE(local) || !shallow) {
+        return nullptr;
+    }
+    shallow->chunkOffset = sourceState.chunkOffset;
+    RefreshOwnedChunkUText(shallow.get(), source->kind, source->ownedString.get());
+    if (!deep) {
+        auto* handle = new (std::nothrow) Handle{
+            shallow.get(),
+            source->kind,
+            source->ownedString,
+            source->ownedUtf8,
+            source->ownedUChars,
+        };
+        if (!handle) {
+            *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
+            return nullptr;
+        }
+        shallow.release();
+        ExportState(handle->ut, destState);
+        return handle;
+    }
+    if (source->kind == ProviderKind::Utf8) {
+        const std::int64_t nativeLen = utext_nativeLength(shallow.get());
         if (nativeLen < 0 || nativeLen > INT32_MAX) {
             *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
             return nullptr;
         }
-        const std::int64_t currentIndex = utext_getNativeIndex(source->ut);
+        const std::int64_t currentIndex = utext_getNativeIndex(shallow.get());
         std::shared_ptr<std::string> ownedUtf8;
         try {
             ownedUtf8 = std::make_shared<std::string>();
             if (nativeLen > 0) {
-                const auto* srcPtr = static_cast<const char*>(source->ut->context);
+                const auto* srcPtr = static_cast<const char*>(shallow->context);
                 if (!srcPtr) {
                     *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
                     return nullptr;
@@ -185,34 +212,33 @@ Handle* Clone(const Handle* source, const ChunkState& sourceState, bool deep, Ch
             *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
             return nullptr;
         }
-        UText* cloned = utext_openUTF8(nullptr, ownedUtf8->c_str(), nativeLen, &local);
+        UTextGuard cloned(utext_openUTF8(nullptr, ownedUtf8->c_str(), nativeLen, &local), &utext_close);
         *status = static_cast<std::int32_t>(local);
         if (U_FAILURE(local) || !cloned) {
-            if (cloned) utext_close(cloned);
             return nullptr;
         }
-        utext_setNativeIndex(cloned, currentIndex);
-        auto* handle = new (std::nothrow) Handle{cloned, ProviderKind::Utf8, nullptr, std::move(ownedUtf8), nullptr};
+        utext_setNativeIndex(cloned.get(), currentIndex);
+        auto* handle = new (std::nothrow) Handle{cloned.get(), ProviderKind::Utf8, nullptr, std::move(ownedUtf8), nullptr};
         if (!handle) {
-            utext_close(cloned);
             *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
             return nullptr;
         }
-        ExportState(cloned, destState);
+        cloned.release();
+        ExportState(handle->ut, destState);
         return handle;
     }
-    if (deep && source->kind == ProviderKind::UChars) {
-        const std::int64_t nativeLen = utext_nativeLength(source->ut);
+    if (source->kind == ProviderKind::UChars) {
+        const std::int64_t nativeLen = utext_nativeLength(shallow.get());
         if (nativeLen < 0 || nativeLen > INT32_MAX) {
             *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
             return nullptr;
         }
-        const std::int64_t currentIndex = utext_getNativeIndex(source->ut);
+        const std::int64_t currentIndex = utext_getNativeIndex(shallow.get());
         std::shared_ptr<std::u16string> ownedUChars;
         try {
             ownedUChars = std::make_shared<std::u16string>();
             if (nativeLen > 0) {
-                const auto* srcPtr = static_cast<const char16_t*>(source->ut->context);
+                const auto* srcPtr = static_cast<const char16_t*>(shallow->context);
                 if (!srcPtr) {
                     *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
                     return nullptr;
@@ -223,75 +249,51 @@ Handle* Clone(const Handle* source, const ChunkState& sourceState, bool deep, Ch
             *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
             return nullptr;
         }
-        UText* cloned = utext_openUChars(nullptr, ownedUChars->c_str(), nativeLen, &local);
+        UTextGuard cloned(utext_openUChars(nullptr, ownedUChars->c_str(), nativeLen, &local), &utext_close);
         *status = static_cast<std::int32_t>(local);
         if (U_FAILURE(local) || !cloned) {
-            if (cloned) utext_close(cloned);
             return nullptr;
         }
-        utext_setNativeIndex(cloned, currentIndex);
-        auto* handle = new (std::nothrow) Handle{cloned, ProviderKind::UChars, nullptr, nullptr, std::move(ownedUChars)};
+        utext_setNativeIndex(cloned.get(), currentIndex);
+        auto* handle = new (std::nothrow) Handle{cloned.get(), ProviderKind::UChars, nullptr, nullptr, std::move(ownedUChars)};
         if (!handle) {
-            utext_close(cloned);
             *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
             return nullptr;
         }
-        ExportState(cloned, destState);
+        cloned.release();
+        ExportState(handle->ut, destState);
         return handle;
     }
-    if (deep && source->kind == ProviderKind::ConstUnicodeString) {
-        const auto* srcString = static_cast<const icu::UnicodeString*>(source->ut->context);
-        if (!srcString) {
-            *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
-            return nullptr;
-        }
-        const std::int64_t currentIndex = utext_getNativeIndex(source->ut);
-        std::shared_ptr<icu::UnicodeString> ownedString;
-        try {
-            ownedString = std::make_shared<icu::UnicodeString>(*srcString);
-        } catch (const std::bad_alloc&) {
-            *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
-            return nullptr;
-        }
-        if (!ownedString || ownedString->isBogus()) {
-            *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
-            return nullptr;
-        }
-        UText* cloned = utext_openUnicodeString(nullptr, ownedString.get(), &local);
-        *status = static_cast<std::int32_t>(local);
-        if (U_FAILURE(local) || !cloned) {
-            if (cloned) utext_close(cloned);
-            return nullptr;
-        }
-        utext_setNativeIndex(cloned, currentIndex);
-        auto* handle = new (std::nothrow) Handle{cloned, ProviderKind::ConstUnicodeString, std::move(ownedString), nullptr, nullptr};
-        if (!handle) {
-            utext_close(cloned);
-            *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
-            return nullptr;
-        }
-        ExportState(cloned, destState);
-        return handle;
-    }
-    UText* cloned = utext_clone(nullptr, source->ut, false, false, &local);
-    *status = static_cast<std::int32_t>(local);
-    if (U_FAILURE(local) || !cloned) {
-        if (cloned) utext_close(cloned);
+    const auto* srcString = static_cast<const icu::UnicodeString*>(shallow->context);
+    if (!srcString) {
+        *status = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
         return nullptr;
     }
-    auto* handle = new (std::nothrow) Handle{
-        cloned,
-        source->kind,
-        source->ownedString,
-        source->ownedUtf8,
-        source->ownedUChars,
-    };
-    if (!handle) {
-        utext_close(cloned);
+    const std::int64_t currentIndex = utext_getNativeIndex(shallow.get());
+    std::shared_ptr<icu::UnicodeString> ownedString;
+    try {
+        ownedString = std::make_shared<icu::UnicodeString>(*srcString);
+    } catch (const std::bad_alloc&) {
         *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
         return nullptr;
     }
-    ExportState(cloned, destState);
+    if (!ownedString || ownedString->isBogus()) {
+        *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
+        return nullptr;
+    }
+    UTextGuard cloned(utext_openUnicodeString(nullptr, ownedString.get(), &local), &utext_close);
+    *status = static_cast<std::int32_t>(local);
+    if (U_FAILURE(local) || !cloned) {
+        return nullptr;
+    }
+    utext_setNativeIndex(cloned.get(), currentIndex);
+    auto* handle = new (std::nothrow) Handle{cloned.get(), ProviderKind::ConstUnicodeString, std::move(ownedString), nullptr, nullptr};
+    if (!handle) {
+        *status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
+        return nullptr;
+    }
+    cloned.release();
+    ExportState(handle->ut, destState);
     return handle;
 }
 

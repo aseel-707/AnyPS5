@@ -90,6 +90,15 @@ bool Throws(const std::function<void()>& body) {
     }
 }
 
+bool ThrowsGuestFault(const std::function<void()>& body) {
+    try {
+        body();
+        return false;
+    } catch (const std::exception& error) {
+        return std::string(error.what()).find("called with an input the console module faults on") != std::string::npos;
+    }
+}
+
 GuestUnicodeString MakeShortUnicodeString(const std::u16string& text) {
     Require(text.size() <= 27, "short unicode string fits stack buffer");
     GuestUnicodeString s{};
@@ -900,6 +909,177 @@ void TestSetupResetAndStaleRegistration() {
     Require(utext_close(stackUt) == stackUt && CustomCloseCalls == closeBefore + 1, "custom provider closes cleanly at reused stack address");
 }
 
+void TestClonePreservesSourceState() {
+    const char16_t nulUChars[] = {u'A', u'B', u'C', 0};
+    std::int32_t status = UZeroError;
+    UText* uSrc = utext_openUChars(nullptr, nulUChars, -1, &status);
+    Require(status == UZeroError && uSrc != nullptr, "open nul-terminated uchars");
+
+    status = UZeroError;
+    UText* uDeep = utext_clone_nid_postfix(nullptr, uSrc, 1, 1, &status);
+    Require(status == UZeroError && uDeep != nullptr, "deep clone nul-terminated uchars");
+    Require(utext_next32_nid_postfix(uSrc) == u'A', "nul uchars source next32 A after deep clone");
+    Require(utext_next32_nid_postfix(uSrc) == u'B', "nul uchars source next32 B after deep clone");
+    Require(utext_next32_nid_postfix(uSrc) == u'C', "nul uchars source next32 C after deep clone");
+    Require(utext_next32_nid_postfix(uSrc) == USentinel, "nul uchars source end after deep clone");
+    Require(utext_next32_nid_postfix(uDeep) == u'A', "deep clone nul uchars next32 A");
+    Require(utext_close(uDeep) == nullptr, "close deep nul uchars");
+    Require(utext_close(uSrc) == nullptr, "close source nul uchars");
+
+    status = UZeroError;
+    UText* uFailSrc = utext_openUChars(nullptr, nulUChars, -1, &status);
+    Require(status == UZeroError && uFailSrc != nullptr, "open nul uchars for OOM clone test");
+    FailAllocs = true;
+    status = UZeroError;
+    UText* uFailClone = utext_clone_nid_postfix(nullptr, uFailSrc, 1, 1, &status);
+    FailAllocs = false;
+    Require(uFailClone == nullptr && status == UMemoryAllocationError, "OOM deep clone fails with memory allocation error");
+    Require(utext_next32_nid_postfix(uFailSrc) == u'A', "nul uchars source remains usable after failed deep clone");
+    Require(utext_close(uFailSrc) == nullptr, "close nul uchars after failed deep clone");
+
+    const char nulUtf8[] = "Hi";
+    status = UZeroError;
+    UText* utf8Src = utext_openUTF8_nid_postfix(nullptr, nulUtf8, -1, &status);
+    Require(status == UZeroError && utf8Src != nullptr, "open nul-terminated utf8");
+    UText* utf8Deep = utext_clone_nid_postfix(nullptr, utf8Src, 1, 1, &status);
+    Require(status == UZeroError && utf8Deep != nullptr, "deep clone nul-terminated utf8");
+    Require(utext_isLengthExpensive_nid_postfix(utf8Src) == 1, "nul utf8 source metadata unchanged by deep clone");
+    Require(utext_next32_nid_postfix(utf8Src) == u'H', "nul utf8 source next32 H after deep clone");
+    Require(utext_next32_nid_postfix(utf8Deep) == u'H', "deep clone nul utf8 next32 H");
+    Require(utext_close(utf8Deep) == nullptr, "close deep nul utf8");
+    Require(utext_close(utf8Src) == nullptr, "close source nul utf8");
+
+    const std::u16string shortText = u"Short";
+    const GuestUnicodeString shortStr = MakeShortUnicodeString(shortText);
+    status = UZeroError;
+    UText* sSrc = utext_openConstUnicodeString(nullptr, &shortStr, &status);
+    Require(status == UZeroError && sSrc != nullptr, "open const UnicodeString for shared growth clone test");
+    UText* sDeep = utext_clone_nid_postfix(nullptr, sSrc, 1, 0, &status);
+    Require(status == UZeroError && sDeep != nullptr, "deep clone const UnicodeString");
+    Require(utext_close(sSrc) == nullptr, "close const UnicodeString source");
+    UText* sShallow = utext_clone_nid_postfix(nullptr, sDeep, 0, 0, &status);
+    Require(status == UZeroError && sShallow != nullptr, "shallow clone before shared growth");
+
+    const std::u16string bigRepl(64, u'M');
+    status = UZeroError;
+    Require(utext_replace_nid_postfix(sDeep, 0, 5, bigRepl.data(), static_cast<std::int32_t>(bigRepl.size()), &status) == 59 && status == UZeroError, "grow shared UnicodeString");
+
+    status = UZeroError;
+    UText* sShallow2 = utext_clone_nid_postfix(nullptr, sShallow, 0, 0, &status);
+    Require(status == UZeroError && sShallow2 != nullptr, "shallow clone of stale shallow source succeeds");
+    status = UZeroError;
+    UText* sDeep2 = utext_clone_nid_postfix(nullptr, sShallow, 1, 0, &status);
+    Require(status == UZeroError && sDeep2 != nullptr, "deep clone of stale shallow source succeeds");
+    Require(utext_next32_nid_postfix(sShallow) == u'M', "stale shallow source remains usable after cloning");
+    Require(utext_nativeLength_nid_postfix(sShallow) == 64, "stale shallow source reports grown length");
+    Require(utext_next32_nid_postfix(sShallow2) == u'M', "new shallow clone reads grown buffer");
+    Require(utext_nativeLength_nid_postfix(sDeep2) == 64, "new deep clone copied grown buffer");
+    Require(utext_close(sDeep2) == nullptr, "close sDeep2");
+    Require(utext_close(sShallow2) == nullptr, "close sShallow2");
+    Require(utext_close(sShallow) == nullptr, "close sShallow");
+    Require(utext_close(sDeep) == nullptr, "close sDeep");
+}
+
+void TestSetupExtraStorageProvenance() {
+    std::uint8_t sentinelBuf[64];
+    std::memset(sentinelBuf, 0xA5, sizeof(sentinelBuf));
+
+    GuestUTextView forgedStack{};
+    forgedStack.magic = UtextMagic;
+    forgedStack.sizeOfStruct = UtextStructSize;
+    forgedStack.pExtra = sentinelBuf;
+    forgedStack.extraSize = 32;
+    std::int32_t status = UZeroError;
+    Require(ThrowsGuestFault([&]() { utext_setup(reinterpret_cast<UText*>(&forgedStack), 0, &status); }), "setup rejects forged stack pExtra");
+    for (std::uint8_t byte : sentinelBuf) {
+        Require(byte == 0xA5, "forged stack pExtra target memory untouched");
+    }
+
+    GuestUTextView forgedHeapExtra{};
+    forgedHeapExtra.magic = UtextMagic;
+    forgedHeapExtra.sizeOfStruct = UtextStructSize;
+    forgedHeapExtra.flags = UtextExtraHeapAllocated;
+    forgedHeapExtra.pExtra = sentinelBuf;
+    forgedHeapExtra.extraSize = 16;
+    const int freesBefore = CustomFrees;
+    status = UZeroError;
+    Require(ThrowsGuestFault([&]() { utext_setup(reinterpret_cast<UText*>(&forgedHeapExtra), 64, &status); }), "setup rejects forged UtextExtraHeapAllocated");
+    Require(CustomFrees == freesBefore, "forged UtextExtraHeapAllocated never freed");
+
+    status = UZeroError;
+    UText* heap = utext_setup(nullptr, 16, &status);
+    Require(status == UZeroError && heap != nullptr, "setup heap utext with 16 extra");
+    auto* heapView = reinterpret_cast<GuestUTextView*>(heap);
+    void* realExtra = heapView->pExtra;
+    std::memset(realExtra, 0x5A, 16);
+
+    heapView->pExtra = sentinelBuf;
+    status = UZeroError;
+    Require(ThrowsGuestFault([&]() { utext_setup(heap, 0, &status); }), "setup rejects tampered heap pExtra");
+    for (std::uint8_t byte : sentinelBuf) {
+        Require(byte == 0xA5, "tampered heap pExtra target untouched");
+    }
+    heapView->pExtra = realExtra;
+
+    heapView->extraSize = 32;
+    status = UZeroError;
+    Require(ThrowsGuestFault([&]() { utext_setup(heap, 0, &status); }), "setup rejects tampered heap extraSize");
+    heapView->extraSize = 16;
+
+    status = UZeroError;
+    Require(utext_setup(heap, 8, &status) == heap && status == UZeroError, "setup accepts authentic retained extra");
+    for (int i = 0; i < 16; ++i) {
+        Require(static_cast<const std::uint8_t*>(realExtra)[i] == 0, "authentic retained extra zeroed");
+    }
+    Require(utext_close(heap) == nullptr, "close heap utext after provenance test");
+}
+
+void TestCustomCallbackProvenance() {
+    std::int32_t status = UZeroError;
+    UText* ut = utext_setup(nullptr, 0, &status);
+    Require(status == UZeroError && ut != nullptr, "setup custom for callback provenance");
+    auto* view = reinterpret_cast<GuestUTextView*>(ut);
+
+    CustomFuncs icuExportFuncs{};
+    icuExportFuncs.tableSize = static_cast<std::int32_t>(sizeof(CustomFuncs));
+    icuExportFuncs.nativeLength = reinterpret_cast<std::int64_t (APS5_VABI*)(UText*)>(&utext_close);
+    view->pFuncs = &icuExportFuncs;
+    Require(ThrowsGuestFault([&]() { utext_nativeLength_nid_postfix(ut); }), "custom callback into libSceIcu rejected");
+
+    CustomFuncs hostCrtFuncs{};
+    hostCrtFuncs.tableSize = static_cast<std::int32_t>(sizeof(CustomFuncs));
+    hostCrtFuncs.nativeLength = reinterpret_cast<std::int64_t (APS5_VABI*)(UText*)>(&std::free);
+    view->pFuncs = &hostCrtFuncs;
+    Require(ThrowsGuestFault([&]() { utext_nativeLength_nid_postfix(ut); }), "custom callback into host C runtime rejected");
+
+#ifdef _WIN32
+    void* anonExec = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    Require(anonExec != nullptr, "allocate anonymous executable page");
+    static_cast<std::uint8_t*>(anonExec)[0] = 0xC3;
+    DWORD oldProt = 0;
+    Require(VirtualProtect(anonExec, 4096, PAGE_EXECUTE_READ, &oldProt) != 0, "protect anonymous executable page");
+#else
+    const std::size_t execPageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+    void* anonExec = mmap(nullptr, execPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(anonExec != MAP_FAILED, "map anonymous executable page");
+    static_cast<std::uint8_t*>(anonExec)[0] = 0xC3;
+    Require(mprotect(anonExec, execPageSize, PROT_READ | PROT_EXEC) == 0, "protect anonymous executable page");
+#endif
+    CustomFuncs anonExecFuncs{};
+    anonExecFuncs.tableSize = static_cast<std::int32_t>(sizeof(CustomFuncs));
+    anonExecFuncs.nativeLength = reinterpret_cast<std::int64_t (APS5_VABI*)(UText*)>(anonExec);
+    view->pFuncs = &anonExecFuncs;
+    Require(ThrowsGuestFault([&]() { utext_nativeLength_nid_postfix(ut); }), "custom callback into anonymous executable mapping rejected");
+
+    view->pFuncs = nullptr;
+    Require(utext_close(ut) == nullptr, "close custom provenance utext");
+#ifdef _WIN32
+    VirtualFree(anonExec, 0, MEM_RELEASE);
+#else
+    munmap(anonExec, execPageSize);
+#endif
+}
+
 void TestGuestFaultsAndErrno() {
     SetUpPages();
     auto* badPtr = GuardAddress();
@@ -953,6 +1133,9 @@ int main() {
         TestDeepCloneChunkIndependence();
         TestShallowOfDeepCloneLifetimes();
         TestSetupResetAndStaleRegistration();
+        TestClonePreservesSourceState();
+        TestSetupExtraStorageProvenance();
+        TestCustomCallbackProvenance();
         TestGuestFaultsAndErrno();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
