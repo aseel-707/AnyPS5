@@ -24,18 +24,21 @@ static std::vector<EventRegistration>* getEventList(VideoOutConfig& cfg, int16_t
 
 static int registerVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind, void* udata, bool firmwareCodes = false, bool mainBusOnly = false) {
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
+    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    {
+        std::lock_guard lock(cfg->mutex);
+        cfg->CheckAlive();
+        if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+        if (mainBusOnly && cfg->busType != VIDEO_OUT_BUS_TYPE_MAIN) return VIDEO_OUT_ERROR_NOT_MAIN_BUS;
     }
-    if (mainBusOnly && cfg->busType != VIDEO_OUT_BUS_TYPE_MAIN) return VIDEO_OUT_ERROR_NOT_MAIN_BUS;
     if (eq == 0 || !EqueuePin_nid_postfix(eq)) {
         if (firmwareCodes) return VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE");
     }
     std::unique_lock lock(cfg->mutex);
-    cfg->Check();
+    cfg->CheckAlive();
+    if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto* registrations = getEventList(*cfg, eventKind);
     const auto existing = std::find_if(registrations->begin(), registrations->end(), [eq](const auto& item) { return item.eq == eq; });
     const bool replace = existing != registrations->end();
@@ -94,21 +97,25 @@ static int registerVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind,
 
 static int deleteVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind, bool firmwareCodes = false, bool mainBusOnly = false) {
     auto* driver = VideoOutDriver::TryGet();
-    if (driver == nullptr || !driver->HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    auto cfg = driver->GetConfig(handle);
-    if (mainBusOnly && cfg != nullptr && cfg->busType != VIDEO_OUT_BUS_TYPE_MAIN) return VIDEO_OUT_ERROR_NOT_MAIN_BUS;
+    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
+    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    {
+        std::lock_guard lock(cfg->mutex);
+        cfg->CheckAlive();
+        if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+        if (mainBusOnly && cfg->busType != VIDEO_OUT_BUS_TYPE_MAIN) return VIDEO_OUT_ERROR_NOT_MAIN_BUS;
+    }
     if (eq == 0 || !EqueuePin_nid_postfix(eq)) {
         if (firmwareCodes) return VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE");
     }
-    if (cfg != nullptr) {
-        std::unique_lock lock(cfg->mutex);
-        cfg->Check();
-        auto* events = getEventList(*cfg, eventKind);
-        const auto registered = std::find_if(events->begin(), events->end(), [eq](const EventRegistration& r) { return r.eq == eq; });
-        if (registered == events->end()) return firmwareCodes ? VIDEO_OUT_ERROR_INVALID_EVENT : 0;
-        events->erase(registered);
-    }
+    std::unique_lock lock(cfg->mutex);
+    cfg->CheckAlive();
+    if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    auto* events = getEventList(*cfg, eventKind);
+    const auto registered = std::find_if(events->begin(), events->end(), [eq](const EventRegistration& r) { return r.eq == eq; });
+    if (registered == events->end()) return firmwareCodes ? VIDEO_OUT_ERROR_INVALID_EVENT : 0;
+    events->erase(registered);
     const int result = EqueueDeleteEvent_nid_postfix(eq, static_cast<uintptr_t>(eventKind), EVFILT_VIDEO_OUT);
     if (result == SCE_KERNEL_ERROR_EBADF) {
         if (firmwareCodes) return VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;

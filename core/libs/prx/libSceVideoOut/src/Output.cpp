@@ -114,7 +114,7 @@ int VideoOutOutputSupport_nid_no_patch(uint64_t mode, const VideoOutOutputOption
     return result != 0 ? result : 1;
 }
 
-static int validateOutputConfig(int handle, uint64_t mode, const VideoOutOutputOptions* options, void* reservedPtr, uint64_t reserved) {
+static int validateOutputConfig(int handle, uint64_t mode, const VideoOutOutputOptions* options, void* reservedPtr, uint64_t reserved, std::shared_ptr<VideoOutConfig>* outCfg = nullptr) {
     auto* driver = VideoOutDriver::TryGet();
     auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
@@ -133,6 +133,7 @@ static int validateOutputConfig(int handle, uint64_t mode, const VideoOutOutputO
         if (!copied) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
         validatedOptions = &localOptions;
     }
+    if (outCfg != nullptr) *outCfg = cfg;
     return VideoOutOutputSupport_nid_no_patch(mode, validatedOptions, driver->GetDisplayRefreshRate());
 }
 
@@ -607,14 +608,14 @@ int APS5_VABI sceVideoOutIsOutputSupported(int handle, uint64_t mode, const Vide
 }
 
 int APS5_VABI sceVideoOutConfigureOutput(int handle, uint64_t mode, const VideoOutOutputOptions* options, void* reservedPtr, uint64_t reserved) try {
-    const int supported = sceVideoOutIsOutputSupported(handle, mode, options, reservedPtr, reserved);
+    std::shared_ptr<VideoOutConfig> cfg;
+    int supported = validateOutputConfig(handle, mode, options, reservedPtr, reserved, &cfg);
+    if (supported == VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE && VideoOutHostResolutionLimited()) supported = 0;
     if (supported < 0) {
         return supported;
     }
     if (mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ && (GetAppAttribute3_nid_no_patch() & 0x40u) == 0) return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
     if (supported == 0) return VIDEO_OUT_ERROR_UNAVAILABLE_OUTPUT_MODE;
-    auto* driver = VideoOutDriver::TryGet();
-    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     std::unique_lock lock(cfg->mutex);
     cfg->CheckAlive();
