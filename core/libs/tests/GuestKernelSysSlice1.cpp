@@ -958,6 +958,35 @@ void CheckMemoryExports() {
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(collectTarget), PageSize) == 0,
                     "unmap after macOS concurrent collect replacement test failed");
         }
+        {
+            void* faultTarget = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&faultTarget, PageSize, GuestProtReadWrite, 0) == 0 && faultTarget != nullptr,
+                    "initial flexible map for macOS discarded-fault transition test failed");
+            if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+                auto* bytes = static_cast<unsigned char*>(faultTarget);
+                bytes[0] = 0x5c;
+                const auto ignoreWritten = [](void*, std::uintptr_t, std::uintptr_t) {};
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(
+                            reinterpret_cast<std::uintptr_t>(faultTarget), PageSize, ignoreWritten, nullptr),
+                        "initial Collect to arm page for macOS discarded-fault test failed");
+                Require(::mmap(faultTarget, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == faultTarget,
+                        "fixed RW mmap for macOS discarded-fault test failed");
+                Require(GuestWriteWatch::GuestWriteWatchDiscard_nid_no_patch(faultTarget, PageSize, PROT_READ | PROT_WRITE),
+                        "GuestWriteWatchDiscard for macOS discarded-fault test failed");
+                Require(GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(faultTarget)),
+                        "HandleFault did not treat discarded writable page as in transition on macOS");
+                GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(faultTarget, PageSize);
+                Require(::mmap(faultTarget, PageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == faultTarget,
+                        "fixed RO mmap for macOS discarded-fault test failed");
+                Require(GuestWriteWatch::GuestWriteWatchDiscard_nid_no_patch(faultTarget, PageSize, PROT_READ),
+                        "GuestWriteWatchDiscard RO for macOS discarded-fault test failed");
+                Require(!GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(faultTarget)),
+                        "HandleFault unexpectedly accepted write fault on discarded read-only page on macOS");
+                GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(faultTarget, PageSize);
+            }
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(faultTarget), PageSize) == 0,
+                    "unmap after macOS discarded-fault transition test failed");
+        }
 #endif
 #endif
 #ifdef _WIN32

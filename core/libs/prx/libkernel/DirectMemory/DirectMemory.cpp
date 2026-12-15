@@ -1812,8 +1812,8 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
         directLock.unlock();
         try {
             writeWatchReplace.Discard(addr, len, nativeProtection);
-            writeWatchReplace.Release();
             if (!unwatched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
+            writeWatchReplace.Release();
 #if defined(__linux__)
             if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(addr, len, prot);
 #endif
@@ -2257,7 +2257,7 @@ static bool ReleaseFailedPlacementStaged(void* mapped, size_t len, bool inArena,
 }
 
 static bool ReleaseFailedPlacementFresh(void* mapped, size_t len, bool inArena, std::map<std::uintptr_t, ReservationRange>::node_type& reservationSplit, std::map<std::uintptr_t, ProtectedRange>::node_type& protectionSplit) noexcept {
-    if (!TryResetOrUnmapNative(mapped, len, inArena)) return false;
+    if (!TryResetOrUnmapNative(mapped, len, inArena, mapped, true)) return false;
     const auto start = reinterpret_cast<std::uintptr_t>(mapped);
     const auto end = start + len;
 #if defined(__linux__)
@@ -2828,6 +2828,8 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
             directLock.unlock();
             try {
                 writeWatchReplace.Discard(placed, len, nativeProtection);
+                GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(placed, len);
+                writeWatchReplace.Release();
             } catch (...) {
                 writeWatchReplace.Release();
                 if (!FinishFailedOverlapReplacementStaged(prepared, placed, len, inArena, arenaRelease, reservationSplit, protectionSplit)) {
@@ -2841,7 +2843,6 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
             }
         }
         try {
-            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(placed, len);
 #if defined(__linux__)
             if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(placed, len, prot);
 #endif

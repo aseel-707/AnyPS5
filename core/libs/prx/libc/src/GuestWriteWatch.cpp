@@ -1320,6 +1320,7 @@ public:
         });
         dropTraps(begin, end);
         erase(begin, end);
+        clearRecentDiscard(begin, end);
         _ranges.emplace(begin, Range{end, std::move(pages)});
     }
 
@@ -1330,6 +1331,7 @@ public:
         if (end <= begin) return false;
         const Lock lock(_lock);
         dropTraps(begin, end);
+        clearRecentDiscard(begin, end);
         return erase(begin, end);
     }
 
@@ -1359,6 +1361,11 @@ public:
             });
         }
         const bool erased = erase(begin, end, false);
+        if (newProtection == PROT_NONE) {
+            clearRecentDiscard(begin, end);
+        } else if (erased && (newProtection < 0 || (newProtection & (PROT_READ | PROT_WRITE)) != 0)) {
+            recordRecentDiscard(begin, end);
+        }
         for (const auto& [runBegin, runEnd] : reopenRuns) {
             if (newProtection != PROT_NONE) ::mprotect(reinterpret_cast<void*>(runBegin), runEnd - runBegin, newProtection);
         }
@@ -1460,6 +1467,7 @@ public:
         if (end <= begin) return true;
         std::vector<std::uintptr_t> trapped;
         {
+            const std::shared_lock transitionLock(_transitionLock);
             const Lock lock(_lock);
             if (!trapCovers(begin, end) && !resolvingCovers(begin, end, Owner::Others)) {
                 untrap(begin, end);
@@ -1745,7 +1753,9 @@ private:
         constexpr unsigned DataAbort = 0x24;
         constexpr unsigned ExceptionClassShift = 26;
         constexpr unsigned WriteAccess = 1u << 6;
-        return (state->__es.__esr >> ExceptionClassShift) == DataAbort && (state->__es.__esr & WriteAccess) != 0;
+        constexpr unsigned FaultStatusMask = 0x3fu;
+        constexpr unsigned AlignmentFault = 0x21u;
+        return (state->__es.__esr >> ExceptionClassShift) == DataAbort && (state->__es.__esr & WriteAccess) != 0 && (state->__es.__esr & FaultStatusMask) != AlignmentFault;
 #else
         return false;
 #endif
@@ -1769,14 +1779,62 @@ private:
         if (previous.sa_handler == SIG_DFL) ::raise(signal);
     }
 
+    void recordRecentDiscard(std::uintptr_t begin, std::uintptr_t end) noexcept {
+        if (end <= begin) return;
+        _recentDiscards[_recentDiscardCursor] = {begin, end};
+        _recentDiscardCursor = (_recentDiscardCursor + 1) % RecentDiscardsCapacity;
+    }
+
+    void clearRecentDiscard(std::uintptr_t begin, std::uintptr_t end) noexcept {
+        if (end <= begin) return;
+        for (std::size_t i = 0; i < RecentDiscardsCapacity; ++i) {
+            auto& entry = _recentDiscards[i];
+            if (entry.end <= begin || end <= entry.begin) continue;
+            if (begin <= entry.begin && end >= entry.end) {
+                entry = {0, 0};
+            } else if (begin <= entry.begin) {
+                entry.begin = end;
+            } else if (end >= entry.end) {
+                entry.end = begin;
+            } else {
+                const auto tailEnd = entry.end;
+                entry.end = begin;
+                if (_recentDiscardCursor == i) _recentDiscardCursor = (_recentDiscardCursor + 1) % RecentDiscardsCapacity;
+                recordRecentDiscard(end, tailEnd);
+            }
+        }
+    }
+
+    bool recentlyDiscarded(std::uintptr_t page) const noexcept {
+        for (const auto& entry : _recentDiscards) {
+            if (page >= entry.begin && page < entry.end) return true;
+        }
+        return false;
+    }
+
+    bool retryDiscarded(std::uintptr_t address, std::uintptr_t page, bool write) const {
+        if (!recentlyDiscarded(page)) return false;
+        mach_vm_address_t regionAddress = page;
+        mach_vm_size_t regionSize = 0;
+        vm_region_basic_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &regionAddress, &regionSize, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) return false;
+        const vm_prot_t needed = write ? VM_PROT_WRITE : VM_PROT_READ;
+        if (regionAddress > page || page >= regionAddress + regionSize || (info.protection & needed) == 0) return false;
+        std::uint8_t value = 0;
+        mach_vm_size_t copied = 0;
+        return mach_vm_read_overwrite(mach_task_self(), address, sizeof(value), reinterpret_cast<mach_vm_address_t>(&value), &copied) == KERN_SUCCESS && copied == sizeof(value);
+    }
+
     bool record(std::uintptr_t address) {
         const auto page = pageStart(address);
         const std::shared_lock transitionLock(_transitionLock);
         const FaultLock lock(_lock);
         auto it = _ranges.upper_bound(page);
-        if (it == _ranges.begin()) return false;
+        if (it == _ranges.begin()) return retryDiscarded(address, page, true);
         --it;
-        if (page >= it->second.end) return false;
+        if (page >= it->second.end) return retryDiscarded(address, page, true);
         auto& pages = it->second.pages;
         const auto index = static_cast<std::size_t>((page - it->first) / _page);
         auto& state = pages[index];
@@ -1808,7 +1866,7 @@ private:
             const std::shared_lock transitionLock(_transitionLock);
             const FaultLock lock(_lock);
             auto* state = pageState(page);
-            if (state == nullptr) return false;
+            if (state == nullptr) return retryDiscarded(address, page, write);
             if ((*state & ReadTrapped) == 0) return retryUntrapped(page, *state, write);
             const bool own = resolvingCovers(page, page + _page, Owner::Self) || pthread_equal(pthread_self(), _resolverThread);
             const auto bypass = _bypass.load(std::memory_order_acquire);
@@ -1879,6 +1937,7 @@ private:
                 waitForResolving(page, page + _page);
                 resolve(page, page + _page);
                 {
+                    const std::shared_lock transitionLock(_transitionLock);
                     const Lock lock(_lock);
                     untrap(page, page + _page);
                 }
@@ -1924,6 +1983,7 @@ private:
             taken.push_back(deferred);
             resolver(deferred.first, deferred.second);
         }
+        const std::shared_lock transitionLock(_transitionLock);
         const Lock lock(_lock);
         for (const auto& [first, last] : taken) {
             const auto found = std::find_if(_resolving.begin(), _resolving.end(), [&](const Resolving& entry) { return entry.begin == first && entry.end == last && pthread_equal(entry.owner, self); });
@@ -2121,11 +2181,18 @@ private:
         return removed;
     }
 
+    static constexpr std::size_t RecentDiscardsCapacity = 64;
+    struct DiscardedRange {
+        std::uintptr_t begin = 0;
+        std::uintptr_t end = 0;
+    };
     const std::uintptr_t _page = static_cast<std::uintptr_t>(::getpagesize());
     std::size_t _faultAhead = 32;
     bool _available = false;
     std::shared_mutex _transitionLock;
     Mutex _lock;
+    std::array<DiscardedRange, RecentDiscardsCapacity> _recentDiscards{};
+    std::size_t _recentDiscardCursor = 0;
     std::map<std::uintptr_t, Range> _ranges;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _ownStores;
