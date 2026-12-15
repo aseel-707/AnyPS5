@@ -1732,23 +1732,39 @@ void TestUresPathConfinement() {
 
         std::filesystem::path guestRoot;
         Require(ResolvePathInDirectoryError_nid_no_patch(nullptr, ".", guestRoot) == 0, "resolve guest cwd");
-        const auto dirA = guestRoot / "slice8_clash_a";
-        const auto dirB = guestRoot / "slice8_clash_b";
-        const auto dirReserved = guestRoot / "slice8_reserved";
-        std::filesystem::create_directories(dirA);
-        std::filesystem::create_directories(dirB);
-        std::filesystem::create_directories(dirReserved);
+        std::string uniqueDirName;
+        std::filesystem::path uniqueRoot;
+        bool createdUniqueRoot = false;
+        const auto pidToken =
+#ifdef _WIN32
+            static_cast<unsigned long long>(GetCurrentProcessId());
+#else
+            static_cast<unsigned long long>(getpid());
+#endif
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            uniqueDirName = "slice8_fixture_" + std::to_string(pidToken) + "_" + std::to_string(attempt);
+            uniqueRoot = guestRoot / uniqueDirName;
+            std::error_code createEc;
+            if (std::filesystem::create_directory(uniqueRoot, createEc) && !createEc) {
+                createdUniqueRoot = true;
+                break;
+            }
+        }
+        Require(createdUniqueRoot, "exclusively create unique fixture parent directory");
         struct DirGuard {
-            std::filesystem::path a;
-            std::filesystem::path b;
-            std::filesystem::path r;
+            std::filesystem::path root;
             ~DirGuard() {
                 std::error_code ec;
-                std::filesystem::remove_all(a, ec);
-                std::filesystem::remove_all(b, ec);
-                std::filesystem::remove_all(r, ec);
+                std::filesystem::remove_all(root, ec);
             }
-        } dirGuard{dirA, dirB, dirReserved};
+        } dirGuard{uniqueRoot};
+
+        const auto dirA = uniqueRoot / "a";
+        const auto dirB = uniqueRoot / "b";
+        const auto dirReserved = uniqueRoot / "reserved";
+        Require(std::filesystem::create_directory(dirA), "create dirA");
+        Require(std::filesystem::create_directory(dirB), "create dirB");
+        Require(std::filesystem::create_directory(dirReserved), "create dirReserved");
 
         auto writeFile = [](const std::filesystem::path& p, const std::vector<std::uint8_t>& data) {
             std::ofstream out(p, std::ios::binary | std::ios::trunc);
@@ -1770,13 +1786,72 @@ void TestUresPathConfinement() {
             return text;
         };
 
+        const std::string pkgA = uniqueDirName + "/a/slice8clash";
+        const std::string pkgB = uniqueDirName + "/b/slice8clash";
         Require(openGreeting("slice8clash") == "FromAppData", "bare name selects AppData package");
-        Require(openGreeting("slice8_clash_a/slice8clash") == "FromDirA", "dirA path selects dirA bytes despite AppData clash");
-        Require(openGreeting("slice8_clash_b/slice8clash") == "FromDirB", "dirB path selects dirB bytes despite same basename");
+        Require(openGreeting(pkgA.c_str()) == "FromDirA", "dirA path selects dirA bytes despite AppData clash");
+        Require(openGreeting(pkgB.c_str()) == "FromDirB", "dirB path selects dirB bytes despite same basename");
 
         writeFile(dirA / "slice8clash.dat", dirAUpdatedBytes);
-        Require(openGreeting("slice8_clash_a/slice8clash") == "FromDirAUpdated",
+        Require(openGreeting(pkgA.c_str()) == "FromDirAUpdated",
             "reopening modified .dat selects updated bytes");
+
+        {
+            const Icu::ScopedRetainedDatBudgetForTest tightBudget(dirABytes.size() * 2u + 512u);
+            const auto budgetBytes1 = BuildCustomCommonPackage(
+                "slice8budget",
+                {{"en.res", buildGreetingResB("BudgetOne")}, {"root.res", buildGreetingResB("BudgetRoot1")}});
+            const auto budgetBytes2 = BuildCustomCommonPackage(
+                "slice8budget",
+                {{"en.res", buildGreetingResB("BudgetTwo")}, {"root.res", buildGreetingResB("BudgetRoot2")}});
+            const auto budgetPath = dirA / "slice8budget.dat";
+            const std::string budgetPkg = uniqueDirName + "/a/slice8budget";
+            writeFile(budgetPath, budgetBytes1);
+            Require(openGreeting(budgetPkg.c_str()) == "BudgetOne", "first budget package opens within budget");
+            Require(openGreeting(budgetPkg.c_str()) == "BudgetOne", "identical bytes reuse cache without consuming budget");
+            writeFile(budgetPath, budgetBytes2);
+            std::int32_t budgetStatus = 0;
+            UResourceBundle* overBudget = ures_open(budgetPkg.c_str(), "en", &budgetStatus);
+            Require(overBudget == nullptr && budgetStatus == static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR),
+                "reopening changed package beyond retained-byte budget returns U_MEMORY_ALLOCATION_ERROR");
+        }
+
+        {
+            std::vector<std::uint8_t> aliasedToc(HeaderSize + 4u + 16u * 8u + 128u, 0u);
+            PutHeader(aliasedToc, 0, "CmnD");
+            const std::size_t toc = HeaderSize;
+            constexpr std::uint32_t entryCount = 16u;
+            Put32(aliasedToc, toc, entryCount);
+            const std::uint32_t sharedNameOffset = 4u + entryCount * 8u;
+            const std::string longName = "slice8aliasbomb/" + std::string(96u, 'x') + ".res";
+            std::memcpy(aliasedToc.data() + toc + sharedNameOffset, longName.data(), longName.size() + 1u);
+            const std::uint32_t dataOff = static_cast<std::uint32_t>(sharedNameOffset + longName.size() + 1u);
+            for (std::uint32_t i = 0; i < entryCount; ++i) {
+                Put32(aliasedToc, toc + 4u + i * 8u, sharedNameOffset);
+                Put32(aliasedToc, toc + 8u + i * 8u, dataOff);
+            }
+            writeFile(dirA / "slice8aliasbomb.dat", aliasedToc);
+            std::int32_t bombStatus = 0;
+            const std::string bombPkg = uniqueDirName + "/a/slice8aliasbomb";
+            UResourceBundle* bombBundle = ures_open(bombPkg.c_str(), "en", &bombStatus);
+            Require(bombBundle == nullptr && bombStatus == static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR),
+                "aliased TOC names exceeding cumulative budget are rejected");
+        }
+
+        {
+            const auto internalAliasPkg = BuildCustomCommonPackage(
+                "slice8internalalias",
+                {{"en.res", BuildResourceAliasResB("ext", "/__anyps5_dat_1/en/greeting")},
+                 {"root.res", buildGreetingResB("InternalAliasRoot")}});
+            static std::vector<std::uint8_t> persistentInternalAlias = internalAliasPkg;
+            std::int32_t regInternalAlias = 0;
+            udata_setAppData_nid_postfix("slice8internalalias", persistentInternalAlias.data(), &regInternalAlias);
+            Require(regInternalAlias == 0, "udata_setAppData slice8internalalias");
+            std::int32_t stInternalAlias = 0;
+            UResourceBundle* internalAliasBundle = ures_openDirect_nid_postfix("slice8internalalias", "en", &stInternalAlias);
+            Require(internalAliasBundle == nullptr && stInternalAlias == fileAccessErr,
+                "alias targeting reserved internal package name is rejected");
+        }
 
         const auto icuNativeDat = BuildCustomCommonPackage(
             U_ICUDATA_NAME,
@@ -1791,14 +1866,15 @@ void TestUresPathConfinement() {
         writeFile(dirReserved / "icudt68l.dat", icu68Dat);
         writeFile(dirReserved / "ICUDATA.dat", icuAliasDat);
 
+        const std::string reservedPrefix = uniqueDirName + "/reserved/";
         const std::vector<std::string> reservedPaths = {
-            std::string("slice8_reserved/") + U_ICUDATA_NAME,
-            std::string("slice8_reserved/") + U_ICUDATA_NAME + ".dat",
-            std::string("slice8_reserved/") + U_ICUDATA_NAME + "-coll",
-            "slice8_reserved/icudt68l",
-            "slice8_reserved/icudt68l.dat",
-            "slice8_reserved/ICUDATA",
-            "slice8_reserved/ICUDATA.dat",
+            reservedPrefix + U_ICUDATA_NAME,
+            reservedPrefix + U_ICUDATA_NAME + ".dat",
+            reservedPrefix + U_ICUDATA_NAME + "-coll",
+            reservedPrefix + "icudt68l",
+            reservedPrefix + "icudt68l.dat",
+            reservedPrefix + "ICUDATA",
+            reservedPrefix + "ICUDATA.dat",
         };
         for (const auto& reservedPkg : reservedPaths) {
             std::int32_t st = 0;
@@ -1893,7 +1969,8 @@ void TestUresPathConfinement() {
 
         {
             std::int32_t st = 0;
-            UResourceBundle* rejected = ures_open("slice8_clash_a/slice8_rejected_primary", "en", &st);
+            const std::string rejectedPrimaryPkg = uniqueDirName + "/a/slice8_rejected_primary";
+            UResourceBundle* rejected = ures_open(rejectedPrimaryPkg.c_str(), "en", &st);
             Require(rejected == nullptr && st == fileAccessErr,
                 "rejected multi-alias bundle open fails with U_FILE_ACCESS_ERROR");
             UErrorCode nativeErr = U_ZERO_ERROR;
@@ -1916,7 +1993,8 @@ void TestUresPathConfinement() {
 
         {
             std::int32_t st = 0;
-            UResourceBundle* rejected = ures_open("slice8_clash_a/slice8_trans_primary", "en", &st);
+            const std::string transPrimaryPkg = uniqueDirName + "/a/slice8_trans_primary";
+            UResourceBundle* rejected = ures_open(transPrimaryPkg.c_str(), "en", &st);
             Require(rejected == nullptr && st == fileAccessErr,
                 "rejected transitive-alias bundle open fails with U_FILE_ACCESS_ERROR");
             UErrorCode nativeErr = U_ZERO_ERROR;
@@ -1935,7 +2013,8 @@ void TestUresPathConfinement() {
 
         {
             std::int32_t st = 0;
-            UResourceBundle* valid = ures_open("slice8_clash_a/slice8_valid_primary", "en", &st);
+            const std::string validPrimaryPkg = uniqueDirName + "/a/slice8_valid_primary";
+            UResourceBundle* valid = ures_open(validPrimaryPkg.c_str(), "en", &st);
             Require(valid != nullptr && st == 0,
                 "subsequent valid open with updated secondary package bytes succeeds after earlier rejected open");
             std::int32_t linkLen = 0;
@@ -1966,11 +2045,12 @@ void TestUresPathConfinement() {
         writeFile(dirA / "slice8_trunc_toc.dat", truncToc);
         writeFile(truncAliasPath, trunc12);
 
+        const std::string dirAPrefix = uniqueDirName + "/a/";
         const std::vector<std::string> truncatedPackages = {
-            "slice8_clash_a/slice8_trunc_4",
-            "slice8_clash_a/slice8_trunc_12",
-            "slice8_clash_a/slice8_trunc_hdr",
-            "slice8_clash_a/slice8_trunc_toc",
+            dirAPrefix + "slice8_trunc_4",
+            dirAPrefix + "slice8_trunc_12",
+            dirAPrefix + "slice8_trunc_hdr",
+            dirAPrefix + "slice8_trunc_toc",
         };
         const auto invalidFmtErr = static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR);
         for (const auto& truncPkg : truncatedPackages) {
@@ -1991,9 +2071,79 @@ void TestUresPathConfinement() {
         writeFile(dirA / "slice8_ref_trunc_alias.dat", refTruncAliasDat);
         {
             std::int32_t st = 0;
-            UResourceBundle* b = ures_open("slice8_clash_a/slice8_ref_trunc_alias", "en", &st);
+            const std::string refTruncAliasPkg = uniqueDirName + "/a/slice8_ref_trunc_alias";
+            UResourceBundle* b = ures_open(refTruncAliasPkg.c_str(), "en", &st);
             Require(b == nullptr && st == fileAccessErr,
                 "ures_open cleanly rejects truncated secondary alias .dat file");
+        }
+
+        {
+            auto buildFuncEqResB = [](std::string_view defaultVal) {
+                std::vector<std::uint8_t> bytes(512, 0);
+                PutHeader(bytes, 0, "ResB");
+                const std::size_t root = HeaderSize;
+                std::size_t cursor = root + 4;
+                const auto kCal = PutKey(bytes, root, cursor, "calendar");
+                const auto kDef = PutKey(bytes, root, cursor, "default");
+                const auto kVal = PutKey(bytes, root, cursor, defaultVal);
+                cursor = Align4(cursor);
+                const std::uint32_t rDef = PutStringResource(bytes, root, cursor, defaultVal, TypeString);
+                const std::uint32_t rVal = PutStringResource(bytes, root, cursor, "ok", TypeString);
+                cursor = Align4(cursor);
+                const std::size_t subStart = cursor;
+                Put16(bytes, cursor, 2);
+                Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kDef));
+                Put16(bytes, cursor + 4, static_cast<std::uint16_t>(kVal));
+                Put16(bytes, cursor + 6, 0);
+                cursor += 8;
+                Put32(bytes, cursor, rDef);
+                Put32(bytes, cursor + 4, rVal);
+                cursor += 8;
+                const std::uint32_t rCal = (TypeTable << TypeShift) | static_cast<std::uint32_t>((subStart - root) / 4);
+                cursor = Align4(cursor);
+                const std::size_t tableStart = cursor;
+                Put16(bytes, cursor, 1);
+                Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kCal));
+                cursor += 4;
+                Put32(bytes, cursor, rCal);
+                cursor += 4;
+                Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
+                bytes.resize(Align4(cursor));
+                return bytes;
+            };
+            static std::vector<std::uint8_t> persistentFuncEq = BuildCustomCommonPackage(
+                "slice8funceq",
+                {{"de.res", buildFuncEqResB("german")}, {"root.res", buildFuncEqResB("gregorian")}});
+            std::int32_t regFuncEq = 0;
+            udata_setAppData_nid_postfix("slice8funceq", persistentFuncEq.data(), &regFuncEq);
+            Require(regFuncEq == 0, "udata_setAppData slice8funceq");
+
+            std::int32_t defStatus = 0;
+            uloc_setDefault_nid_postfix("de_DE", &defStatus);
+            Require(defStatus <= 0, "uloc_setDefault de_DE");
+            struct ResetDefaultGuard {
+                ~ResetDefaultGuard() {
+                    std::int32_t st = 0;
+                    uloc_setDefault_nid_postfix(nullptr, &st);
+                }
+            } resetDefaultGuard;
+
+            std::array<char, 64> nullOut{};
+            std::array<char, 64> emptyOut{};
+            std::int32_t nullStatus = 0;
+            std::int32_t emptyStatus = 0;
+            const std::int32_t nullLen = ures_getFunctionalEquivalent_nid_postfix(
+                nullOut.data(), static_cast<std::int32_t>(nullOut.size()),
+                "slice8funceq", "calendar", "calendar", nullptr, nullptr, 0, &nullStatus);
+            const std::int32_t emptyLen = ures_getFunctionalEquivalent_nid_postfix(
+                emptyOut.data(), static_cast<std::int32_t>(emptyOut.size()),
+                "slice8funceq", "calendar", "calendar", "", nullptr, 0, &emptyStatus);
+            Require(nullStatus <= 0 && nullLen > 0, "ures_getFunctionalEquivalent null locid uses default");
+            Require(emptyStatus <= 0 && emptyLen > 0, "ures_getFunctionalEquivalent empty locid succeeds");
+            Require(std::string_view(nullOut.data()) == "de@calendar=german",
+                "ures_getFunctionalEquivalent null locid resolves default locale de_DE");
+            Require(std::string_view(emptyOut.data()) == "root@calendar=gregorian",
+                "ures_getFunctionalEquivalent explicit empty locid resolves root locale");
         }
     }
 }
@@ -2329,10 +2479,12 @@ void TestUprvExports() {
     Require(hugeCapLen == 4 && Utf16ToAscii(hugeCapBuf.data(), hugeCapLen) == "0042",
         "uprv_itou bounds host buffer for huge capacity");
 
+    Require(setenv_nid_postfix("TZ", "EST5", 1) == 0, "setenv TZ=EST5");
+    uprv_tzset_nid_postfix();
+    Require(uprv_timezone_nid_postfix() == 5 * 3600, "uprv_tzset applies guest TZ=EST5");
     Require(setenv_nid_postfix("TZ", "UTC0", 1) == 0, "setenv TZ=UTC0");
     uprv_tzset_nid_postfix();
-    const std::int32_t tz = uprv_timezone_nid_postfix();
-    Require(tz == 0, "uprv_tzset applies guest TZ=UTC0");
+    Require(uprv_timezone_nid_postfix() == 0, "uprv_tzset applies guest TZ=UTC0");
     Require(uprv_tzname_nid_postfix(0) != nullptr, "uprv_tzname(0)");
     Require(uprv_tzname_nid_postfix(1) != nullptr, "uprv_tzname(1)");
     Require(Throws([&] { static_cast<void>(uprv_tzname_nid_postfix(-1)); }), "uprv_tzname(-1) throws");

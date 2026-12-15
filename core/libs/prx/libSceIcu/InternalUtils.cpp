@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -263,11 +264,23 @@ void APS5_VABI uprv_sortArray_nid_postfix(
     RequireReadable(array, totalBytes, __func__);
     RequireWritable(array, totalBytes, __func__);
     (void)sortStable;
-    std::vector<std::size_t> order(uLength);
-    for (std::size_t idx = 0; idx < uLength; ++idx) {
+    std::vector<std::uint32_t> order;
+    std::vector<std::uint32_t> scratch;
+    std::vector<std::uint8_t> temp;
+    std::vector<std::uint8_t> moveBuf;
+    try {
+        order.resize(uLength);
+        scratch.resize(uLength);
+        temp.resize(uItemSize);
+        moveBuf.resize(uItemSize);
+    } catch (const std::bad_alloc&) {
+        const std::int32_t memErr = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
+        WriteGuest(pErrorCode, &memErr, sizeof(memErr), __func__);
+        return;
+    }
+    for (std::uint32_t idx = 0; idx < static_cast<std::uint32_t>(uLength); ++idx) {
         order[idx] = idx;
     }
-    std::vector<std::size_t> scratch(uLength);
     const auto* base = static_cast<const std::uint8_t*>(array);
     for (std::size_t width = 1; width < uLength; width *= 2) {
         for (std::size_t left = 0; left < uLength; left += 2 * width) {
@@ -277,8 +290,8 @@ void APS5_VABI uprv_sortArray_nid_postfix(
             std::size_t j = mid;
             std::size_t k = left;
             while (i < mid && j < right) {
-                const void* lhs = base + order[i] * uItemSize;
-                const void* rhs = base + order[j] * uItemSize;
+                const void* lhs = base + static_cast<std::size_t>(order[i]) * uItemSize;
+                const void* rhs = base + static_cast<std::size_t>(order[j]) * uItemSize;
                 if (cmp(context, lhs, rhs) <= 0) {
                     scratch[k++] = order[i++];
                 } else {
@@ -290,13 +303,21 @@ void APS5_VABI uprv_sortArray_nid_postfix(
         }
         order.swap(scratch);
     }
-    std::vector<std::uint8_t> staged(totalBytes);
-    ReadGuest(staged.data(), array, totalBytes, __func__);
-    std::vector<std::uint8_t> sorted(totalBytes);
-    for (std::size_t dst = 0; dst < uLength; ++dst) {
-        std::memcpy(sorted.data() + dst * uItemSize, staged.data() + order[dst] * uItemSize, uItemSize);
+    auto* mutableBase = static_cast<std::uint8_t*>(array);
+    for (std::uint32_t start = 0; start < static_cast<std::uint32_t>(uLength); ++start) {
+        if (order[start] == start) continue;
+        ReadGuest(temp.data(), base + static_cast<std::size_t>(start) * uItemSize, uItemSize, __func__);
+        std::uint32_t dst = start;
+        while (order[dst] != start) {
+            const std::uint32_t src = order[dst];
+            ReadGuest(moveBuf.data(), base + static_cast<std::size_t>(src) * uItemSize, uItemSize, __func__);
+            WriteGuest(mutableBase + static_cast<std::size_t>(dst) * uItemSize, moveBuf.data(), uItemSize, __func__);
+            order[dst] = dst;
+            dst = src;
+        }
+        WriteGuest(mutableBase + static_cast<std::size_t>(dst) * uItemSize, temp.data(), uItemSize, __func__);
+        order[dst] = dst;
     }
-    WriteGuest(array, sorted.data(), totalBytes, __func__);
 }
 
 std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(

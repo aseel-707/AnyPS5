@@ -7324,12 +7324,15 @@ std::int32_t APS5_VABI ures_getFunctionalEquivalent_nid_postfix(char* result, st
     const GuestArena::HostWrite availableWrite(isAvailable, isAvailable != nullptr ? sizeof(*isAvailable) : 0u);
     if (isAvailable != nullptr && (!availableWrite.Open() || !GuestWritable_nid_no_patch(isAvailable, sizeof(*isAvailable)))) APS5_INVALID_ARG_EX;
     std::string locCopy;
+    bool hasLocale = false;
     if (locid != nullptr) {
         locCopy = GuestString(locid);
+        hasLocale = true;
     } else if (const char* defaultLocale = Icu::DefaultLocaleName(); defaultLocale != nullptr) {
         locCopy = defaultLocale;
+        hasLocale = true;
     }
-    const char* effectiveLocId = locCopy.empty() ? nullptr : locCopy.c_str();
+    const char* effectiveLocId = hasLocale ? locCopy.c_str() : nullptr;
     Icu::EnsureNoFileAccess();
     const std::string package = OptionalGuestString(path);
     UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);

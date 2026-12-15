@@ -91,11 +91,17 @@ std::mutex BundleRegistryMutex;
 std::unordered_map<const UResourceBundle*, HostBundleRecord> BundleRegistry;
 std::uint64_t NextBundleGeneration = 1;
 
+constexpr std::string_view InternalDatPackagePrefix = "__anyps5_dat_";
+constexpr std::size_t DefaultMaxRetainedDatBytes = 64u * 1024u * 1024u;
+
 std::mutex AppDataPackageMutex;
 std::unordered_set<std::string> RegisteredAppDataPackages;
+std::unordered_set<std::string> ReservedInternalPackageNames;
 std::unordered_map<std::size_t, std::vector<AdmittedDatPackage>> AdmittedDatPackages;
 std::unordered_map<std::string, AliasAdmittedPackage> AliasAdmittedPackages;
 std::uint64_t NextAdmittedDatPackageId = 1;
+std::size_t TotalRetainedDatBytes = 0;
+std::size_t MaxRetainedDatBytes = DefaultMaxRetainedDatBytes;
 
 void DestroyHostBundle(UResourceBundle* hostBundle, bool hostAllocatedByIcu) noexcept {
     if (!hostBundle) return;
@@ -122,6 +128,10 @@ std::size_t HashPackageKey(std::string_view prefix, const std::vector<std::uint8
 
 bool IsReservedIcuDataBasename(std::string_view base) noexcept {
     return base == "icudt68l" || base == U_ICUDATA_NAME || base == "ICUDATA";
+}
+
+bool IsReservedInternalPackageName(std::string_view name) noexcept {
+    return name.starts_with(InternalDatPackagePrefix);
 }
 
 bool ValidateCommonDataBuffer(const std::vector<std::uint8_t>& rawBytes) {
@@ -158,6 +168,8 @@ bool ValidateCommonDataBuffer(const std::vector<std::uint8_t>& rawBytes) {
         return false;
     }
     const std::size_t tocTableEnd = 4u + static_cast<std::size_t>(count) * 8u;
+    std::size_t totalScannedNameBytes = 0;
+    const std::size_t maxScannedNameBytes = tocAvailable;
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::size_t entryPos = tocOffset + 4u + static_cast<std::size_t>(i) * 8u;
         std::uint32_t nameOffset = 0;
@@ -168,23 +180,59 @@ bool ValidateCommonDataBuffer(const std::vector<std::uint8_t>& rawBytes) {
             dataOffset < tocTableEnd || dataOffset > tocAvailable) {
             return false;
         }
-        std::size_t absNameEnd = tocOffset + nameOffset;
-        while (absNameEnd < rawBytes.size() && rawBytes[absNameEnd] != 0u) {
-            ++absNameEnd;
-        }
-        if (absNameEnd >= rawBytes.size()) {
+        const std::size_t absNameStart = tocOffset + nameOffset;
+        const std::size_t remainingBudget = maxScannedNameBytes - totalScannedNameBytes;
+        if (remainingBudget == 0u) {
             return false;
         }
+        std::size_t nameLen = 0;
+        while (absNameStart + nameLen < rawBytes.size() && rawBytes[absNameStart + nameLen] != 0u) {
+            if (nameLen >= remainingBudget - 1u) {
+                return false;
+            }
+            ++nameLen;
+        }
+        if (absNameStart + nameLen >= rawBytes.size()) {
+            return false;
+        }
+        totalScannedNameBytes += nameLen + 1u;
     }
     return true;
+}
+
+int CompareSplitName(
+    std::string_view leftPrefix,
+    std::string_view leftSuffix,
+    std::string_view rightPrefix,
+    std::string_view rightSuffix) noexcept {
+    std::size_t li = 0;
+    std::size_t ri = 0;
+    const std::size_t leftTotal = leftPrefix.size() + leftSuffix.size();
+    const std::size_t rightTotal = rightPrefix.size() + rightSuffix.size();
+    while (li < leftTotal && ri < rightTotal) {
+        const unsigned char lc = static_cast<unsigned char>(
+            li < leftPrefix.size() ? leftPrefix[li] : leftSuffix[li - leftPrefix.size()]);
+        const unsigned char rc = static_cast<unsigned char>(
+            ri < rightPrefix.size() ? rightPrefix[ri] : rightSuffix[ri - rightPrefix.size()]);
+        if (lc != rc) return lc < rc ? -1 : 1;
+        ++li;
+        ++ri;
+    }
+    if (leftTotal == rightTotal) return 0;
+    return leftTotal < rightTotal ? -1 : 1;
 }
 
 bool RewriteCommonDataPackagePrefix(
     const std::vector<std::uint8_t>& rawBytes,
     std::string_view oldPrefix,
     std::string_view newPrefix,
-    std::vector<std::uint8_t>& outBytes) {
-    if (!ValidateCommonDataBuffer(rawBytes)) return false;
+    std::size_t maxOutputBytes,
+    std::vector<std::uint8_t>& outBytes,
+    UErrorCode& status) {
+    if (!ValidateCommonDataBuffer(rawBytes)) {
+        status = U_INVALID_FORMAT_ERROR;
+        return false;
+    }
     const auto* header = reinterpret_cast<const DataHeader*>(rawBytes.data());
     const std::size_t headerSize = udata_getHeaderSize(header);
     const std::size_t tocOffset = headerSize;
@@ -192,22 +240,31 @@ bool RewriteCommonDataPackagePrefix(
     std::uint32_t count = 0;
     std::memcpy(&count, rawBytes.data() + tocOffset, sizeof(count));
     if (count == 0u) {
+        if (rawBytes.size() > maxOutputBytes) {
+            status = U_MEMORY_ALLOCATION_ERROR;
+            return false;
+        }
         outBytes = rawBytes;
         return true;
     }
     if (static_cast<std::size_t>(count) > (tocAvailable - 4u) / 8u) {
+        status = U_INVALID_FORMAT_ERROR;
         return false;
     }
     const std::size_t tocTableEnd = 4u + static_cast<std::size_t>(count) * 8u;
-    struct ParsedEntry {
-        std::string name;
+    struct EntryRef {
+        std::uint32_t nameOffset = 0;
+        std::uint32_t nameLen = 0;
         std::uint32_t dataOffset = 0;
+        bool replacePrefix = false;
     };
-    std::vector<ParsedEntry> entries;
+    std::vector<EntryRef> entries;
     entries.reserve(count);
     std::uint32_t minDataOffset = std::numeric_limits<std::uint32_t>::max();
     const std::string oldWithSlash = std::string(oldPrefix) + "/";
     const std::string newWithSlash = std::string(newPrefix) + "/";
+    std::size_t totalScannedNameBytes = 0;
+    std::size_t namesBytes = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::size_t entryPos = tocOffset + 4u + static_cast<std::size_t>(i) * 8u;
         std::uint32_t nameOffset = 0;
@@ -215,33 +272,49 @@ bool RewriteCommonDataPackagePrefix(
         std::memcpy(&nameOffset, rawBytes.data() + entryPos, sizeof(nameOffset));
         std::memcpy(&dataOffset, rawBytes.data() + entryPos + 4u, sizeof(dataOffset));
         if (nameOffset < tocTableEnd || nameOffset >= tocAvailable || dataOffset < tocTableEnd || dataOffset > tocAvailable) {
+            status = U_INVALID_FORMAT_ERROR;
             return false;
         }
         const std::size_t absNameStart = tocOffset + nameOffset;
-        std::size_t absNameEnd = absNameStart;
-        while (absNameEnd < rawBytes.size() && rawBytes[absNameEnd] != 0u) {
-            ++absNameEnd;
-        }
-        if (absNameEnd >= rawBytes.size()) {
+        const std::size_t remainingBudget = tocAvailable - totalScannedNameBytes;
+        if (remainingBudget == 0u) {
+            status = U_INVALID_FORMAT_ERROR;
             return false;
         }
-        std::string entryName(
-            reinterpret_cast<const char*>(rawBytes.data() + absNameStart),
-            absNameEnd - absNameStart);
-        if (entryName.starts_with(oldWithSlash)) {
-            entryName = newWithSlash + entryName.substr(oldWithSlash.size());
+        std::size_t nameLen = 0;
+        while (absNameStart + nameLen < rawBytes.size() && rawBytes[absNameStart + nameLen] != 0u) {
+            if (nameLen >= remainingBudget - 1u) {
+                status = U_INVALID_FORMAT_ERROR;
+                return false;
+            }
+            ++nameLen;
         }
+        if (absNameStart + nameLen >= rawBytes.size()) {
+            status = U_INVALID_FORMAT_ERROR;
+            return false;
+        }
+        totalScannedNameBytes += nameLen + 1u;
+        const std::string_view entryView(
+            reinterpret_cast<const char*>(rawBytes.data() + absNameStart),
+            nameLen);
+        const bool replacePrefix = entryView.starts_with(oldWithSlash);
+        const std::size_t rewrittenLen = replacePrefix
+            ? (newWithSlash.size() + (nameLen - oldWithSlash.size()))
+            : nameLen;
+        if (rewrittenLen + 1u > maxOutputBytes || namesBytes > maxOutputBytes - (rewrittenLen + 1u)) {
+            status = U_MEMORY_ALLOCATION_ERROR;
+            return false;
+        }
+        namesBytes += rewrittenLen + 1u;
         if (dataOffset < minDataOffset) {
             minDataOffset = dataOffset;
         }
-        entries.push_back(ParsedEntry{std::move(entryName), dataOffset});
-    }
-    std::sort(entries.begin(), entries.end(), [](const ParsedEntry& a, const ParsedEntry& b) {
-        return a.name < b.name;
-    });
-    std::size_t namesBytes = 0;
-    for (const auto& entry : entries) {
-        namesBytes += entry.name.size() + 1u;
+        entries.push_back(EntryRef{
+            nameOffset,
+            static_cast<std::uint32_t>(nameLen),
+            dataOffset,
+            replacePrefix,
+        });
     }
     std::size_t newDataStart = tocTableEnd + namesBytes;
     const std::size_t targetMod = minDataOffset % 16u;
@@ -252,8 +325,28 @@ bool RewriteCommonDataPackagePrefix(
     const std::size_t payloadBytes = tocAvailable - minDataOffset;
     if (newDataStart > std::numeric_limits<std::uint32_t>::max() ||
         payloadBytes > std::numeric_limits<std::uint32_t>::max() - newDataStart) {
+        status = U_INVALID_FORMAT_ERROR;
         return false;
     }
+    if (tocOffset > maxOutputBytes ||
+        newDataStart > maxOutputBytes - tocOffset ||
+        payloadBytes > maxOutputBytes - tocOffset - newDataStart) {
+        status = U_MEMORY_ALLOCATION_ERROR;
+        return false;
+    }
+    std::sort(entries.begin(), entries.end(), [&](const EntryRef& a, const EntryRef& b) {
+        const std::string_view rawA(
+            reinterpret_cast<const char*>(rawBytes.data() + tocOffset + a.nameOffset),
+            a.nameLen);
+        const std::string_view rawB(
+            reinterpret_cast<const char*>(rawBytes.data() + tocOffset + b.nameOffset),
+            b.nameLen);
+        const std::string_view prefA = a.replacePrefix ? std::string_view(newWithSlash) : std::string_view();
+        const std::string_view suffA = a.replacePrefix ? rawA.substr(oldWithSlash.size()) : rawA;
+        const std::string_view prefB = b.replacePrefix ? std::string_view(newWithSlash) : std::string_view();
+        const std::string_view suffB = b.replacePrefix ? rawB.substr(oldWithSlash.size()) : rawB;
+        return CompareSplitName(prefA, suffA, prefB, suffB) < 0;
+    });
     outBytes.assign(tocOffset + newDataStart + payloadBytes, 0u);
     std::memcpy(outBytes.data(), rawBytes.data(), headerSize);
     std::memcpy(outBytes.data() + tocOffset, &count, sizeof(count));
@@ -265,8 +358,23 @@ bool RewriteCommonDataPackagePrefix(
         const std::size_t entryPos = tocOffset + 4u + static_cast<std::size_t>(i) * 8u;
         std::memcpy(outBytes.data() + entryPos, &newNameOffset, sizeof(newNameOffset));
         std::memcpy(outBytes.data() + entryPos + 4u, &newDataOffset, sizeof(newDataOffset));
-        std::memcpy(outBytes.data() + tocOffset + nameCursor, entry.name.data(), entry.name.size() + 1u);
-        nameCursor += entry.name.size() + 1u;
+        const std::string_view rawName(
+            reinterpret_cast<const char*>(rawBytes.data() + tocOffset + entry.nameOffset),
+            entry.nameLen);
+        if (entry.replacePrefix) {
+            const std::string_view suffix = rawName.substr(oldWithSlash.size());
+            std::memcpy(outBytes.data() + tocOffset + nameCursor, newWithSlash.data(), newWithSlash.size());
+            nameCursor += newWithSlash.size();
+            if (!suffix.empty()) {
+                std::memcpy(outBytes.data() + tocOffset + nameCursor, suffix.data(), suffix.size());
+                nameCursor += suffix.size();
+            }
+        } else if (!rawName.empty()) {
+            std::memcpy(outBytes.data() + tocOffset + nameCursor, rawName.data(), rawName.size());
+            nameCursor += rawName.size();
+        }
+        outBytes[tocOffset + nameCursor] = 0u;
+        ++nameCursor;
     }
     if (payloadBytes > 0u) {
         std::memcpy(
@@ -279,7 +387,11 @@ bool RewriteCommonDataPackagePrefix(
     UDataMemory_setData(&checkMem, outBytes.data());
     UErrorCode checkStatus = U_ZERO_ERROR;
     udata_checkCommonData(&checkMem, &checkStatus);
-    return U_SUCCESS(checkStatus);
+    if (U_FAILURE(checkStatus)) {
+        status = checkStatus;
+        return false;
+    }
+    return true;
 }
 
 std::string_view ExtractPackageBasename(std::string_view packageName) {
@@ -465,6 +577,10 @@ bool ReadAndValidateGuestDatFile(
         status = U_INVALID_FORMAT_ERROR;
         return false;
     }
+    if (static_cast<std::uint64_t>(endPos) > DefaultMaxRetainedDatBytes) {
+        status = U_MEMORY_ALLOCATION_ERROR;
+        return false;
+    }
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(endPos));
     input.seekg(0, std::ios::beg);
     input.read(reinterpret_cast<char*>(bytes.data()), endPos);
@@ -507,27 +623,49 @@ bool AdmitGuestDatPackage(const std::string& guestDatPath, std::string& internal
     }
     std::string internalName;
     do {
-        internalName = "__anyps5_dat_" + std::to_string(NextAdmittedDatPackageId++);
+        internalName = std::string(InternalDatPackagePrefix) + std::to_string(NextAdmittedDatPackageId++);
     } while (RegisteredAppDataPackages.find(internalName) != RegisteredAppDataPackages.end() ||
-             AliasAdmittedPackages.find(internalName) != AliasAdmittedPackages.end());
+             AliasAdmittedPackages.find(internalName) != AliasAdmittedPackages.end() ||
+             ReservedInternalPackageNames.find(internalName) != ReservedInternalPackageNames.end());
+    if (rawBytes.size() > MaxRetainedDatBytes || TotalRetainedDatBytes > MaxRetainedDatBytes - rawBytes.size()) {
+        status = U_MEMORY_ALLOCATION_ERROR;
+        return false;
+    }
+    const std::size_t remainingForRewritten = MaxRetainedDatBytes - TotalRetainedDatBytes - rawBytes.size();
     auto rewritten = std::make_unique<std::vector<std::uint8_t>>();
-    if (!RewriteCommonDataPackagePrefix(rawBytes, pkgBasename, internalName, *rewritten)) {
-        status = U_INVALID_FORMAT_ERROR;
+    if (!RewriteCommonDataPackagePrefix(rawBytes, pkgBasename, internalName, remainingForRewritten, *rewritten, status)) {
         return false;
     }
-    UErrorCode regStatus = U_ZERO_ERROR;
-    udata_setAppData(internalName.c_str(), rewritten->data(), &regStatus);
-    if (U_FAILURE(regStatus)) {
-        status = regStatus;
+    const std::size_t additionalBytes = rawBytes.size() + rewritten->size();
+    if (additionalBytes > MaxRetainedDatBytes || TotalRetainedDatBytes > MaxRetainedDatBytes - additionalBytes) {
+        status = U_MEMORY_ALLOCATION_ERROR;
         return false;
     }
-    bucket.push_back(AdmittedDatPackage{
-        internalName,
-        pkgBasename,
-        std::move(rawBytes),
-        std::move(rewritten),
-    });
     internalNameOut = internalName;
+    ReservedInternalPackageNames.insert(internalName);
+    try {
+        bucket.push_back(AdmittedDatPackage{
+            internalName,
+            pkgBasename,
+            std::move(rawBytes),
+            std::move(rewritten),
+        });
+    } catch (...) {
+        ReservedInternalPackageNames.erase(internalName);
+        internalNameOut.clear();
+        throw;
+    }
+    const void* dataPtr = bucket.back().rewrittenBytes->data();
+    UErrorCode regStatus = U_ZERO_ERROR;
+    udata_setAppData(internalName.c_str(), dataPtr, &regStatus);
+    if (U_FAILURE(regStatus) || regStatus == U_USING_DEFAULT_WARNING) {
+        bucket.pop_back();
+        ReservedInternalPackageNames.erase(internalName);
+        internalNameOut.clear();
+        status = U_FAILURE(regStatus) ? regStatus : U_FILE_ACCESS_ERROR;
+        return false;
+    }
+    TotalRetainedDatBytes += additionalBytes;
     return true;
 }
 
@@ -538,6 +676,10 @@ bool StageAliasGuestDatPackage(
     const std::string& expectedPkgName,
     StagedAliasPackageMap& stagedPackages,
     UErrorCode& status) {
+    if (IsReservedInternalPackageName(expectedPkgName)) {
+        status = U_FILE_ACCESS_ERROR;
+        return false;
+    }
     std::string pkgBasename;
     std::vector<std::uint8_t> rawBytes;
     if (!ReadAndValidateGuestDatFile(guestDatPath, pkgBasename, rawBytes, status)) {
@@ -557,7 +699,8 @@ bool StageAliasGuestDatPackage(
     }
     {
         const std::lock_guard lock(AppDataPackageMutex);
-        if (RegisteredAppDataPackages.find(expectedPkgName) != RegisteredAppDataPackages.end()) {
+        if (RegisteredAppDataPackages.find(expectedPkgName) != RegisteredAppDataPackages.end() ||
+            ReservedInternalPackageNames.find(expectedPkgName) != ReservedInternalPackageNames.end()) {
             status = U_FILE_ACCESS_ERROR;
             return false;
         }
@@ -579,35 +722,71 @@ bool CommitStagedAliasPackages(StagedAliasPackageMap& stagedPackages, UErrorCode
         return true;
     }
     const std::lock_guard lock(AppDataPackageMutex);
+    std::size_t additionalBytes = 0;
     for (const auto& [pkgName, rawBytes] : stagedPackages) {
-        if (RegisteredAppDataPackages.find(pkgName) != RegisteredAppDataPackages.end()) {
+        if (IsReservedInternalPackageName(pkgName) ||
+            RegisteredAppDataPackages.find(pkgName) != RegisteredAppDataPackages.end() ||
+            ReservedInternalPackageNames.find(pkgName) != ReservedInternalPackageNames.end()) {
             status = U_FILE_ACCESS_ERROR;
             return false;
         }
         const auto existing = AliasAdmittedPackages.find(pkgName);
-        if (existing != AliasAdmittedPackages.end() && *existing->second.bytes != rawBytes) {
-            status = U_FILE_ACCESS_ERROR;
-            return false;
-        }
-    }
-    std::size_t registeredCount = 0;
-    for (auto& [pkgName, rawBytes] : stagedPackages) {
-        if (AliasAdmittedPackages.find(pkgName) != AliasAdmittedPackages.end()) {
+        if (existing != AliasAdmittedPackages.end()) {
+            if (*existing->second.bytes != rawBytes) {
+                status = U_FILE_ACCESS_ERROR;
+                return false;
+            }
             continue;
         }
-        auto owned = std::make_unique<std::vector<std::uint8_t>>(std::move(rawBytes));
-        UErrorCode regStatus = U_ZERO_ERROR;
-        udata_setAppData(pkgName.c_str(), owned->data(), &regStatus);
-        if (U_FAILURE(regStatus)) {
-            if (registeredCount > 0) {
-                std::fprintf(stderr, "libSceIcu: cannot roll back staged alias package registration after failure on %s\n",
-                    pkgName.c_str());
-                std::abort();
-            }
-            status = regStatus;
+        if (rawBytes.size() > MaxRetainedDatBytes || additionalBytes > MaxRetainedDatBytes - rawBytes.size()) {
+            status = U_MEMORY_ALLOCATION_ERROR;
             return false;
         }
-        AliasAdmittedPackages.emplace(pkgName, AliasAdmittedPackage{std::move(owned)});
+        additionalBytes += rawBytes.size();
+    }
+    if (additionalBytes > MaxRetainedDatBytes || TotalRetainedDatBytes > MaxRetainedDatBytes - additionalBytes) {
+        status = U_MEMORY_ALLOCATION_ERROR;
+        return false;
+    }
+    using AliasMapIterator = std::unordered_map<std::string, AliasAdmittedPackage>::iterator;
+    std::vector<AliasMapIterator> insertedEntries;
+    try {
+        insertedEntries.reserve(stagedPackages.size());
+        for (auto& [pkgName, rawBytes] : stagedPackages) {
+            if (AliasAdmittedPackages.find(pkgName) != AliasAdmittedPackages.end()) {
+                continue;
+            }
+            auto owned = std::make_unique<std::vector<std::uint8_t>>(std::move(rawBytes));
+            auto [it, inserted] = AliasAdmittedPackages.emplace(pkgName, AliasAdmittedPackage{std::move(owned)});
+            if (inserted) {
+                insertedEntries.push_back(it);
+            }
+        }
+    } catch (...) {
+        for (auto it : insertedEntries) {
+            AliasAdmittedPackages.erase(it);
+        }
+        throw;
+    }
+    std::size_t registeredCount = 0;
+    for (std::size_t idx = 0; idx < insertedEntries.size(); ++idx) {
+        auto it = insertedEntries[idx];
+        UErrorCode regStatus = U_ZERO_ERROR;
+        udata_setAppData(it->first.c_str(), it->second.bytes->data(), &regStatus);
+        if (U_FAILURE(regStatus) || regStatus == U_USING_DEFAULT_WARNING) {
+            const std::string failedName = it->first;
+            for (std::size_t j = idx; j < insertedEntries.size(); ++j) {
+                AliasAdmittedPackages.erase(insertedEntries[j]);
+            }
+            if (registeredCount > 0) {
+                std::fprintf(stderr, "libSceIcu: cannot roll back staged alias package registration after failure on %s\n",
+                    failedName.c_str());
+                std::abort();
+            }
+            status = U_FAILURE(regStatus) ? regStatus : U_FILE_ACCESS_ERROR;
+            return false;
+        }
+        TotalRetainedDatBytes += it->second.bytes->size();
         ++registeredCount;
     }
     return true;
@@ -781,6 +960,21 @@ bool IsRegisteredAppDataPackage(std::string_view packageName) {
     return RegisteredAppDataPackages.find(std::string(packageName)) != RegisteredAppDataPackages.end();
 }
 
+ScopedRetainedDatBudgetForTest::ScopedRetainedDatBudgetForTest(std::size_t additionalBudgetBytes) {
+    const std::lock_guard lock(AppDataPackageMutex);
+    previousBudget_ = MaxRetainedDatBytes;
+    if (additionalBudgetBytes > std::numeric_limits<std::size_t>::max() - TotalRetainedDatBytes) {
+        MaxRetainedDatBytes = std::numeric_limits<std::size_t>::max();
+    } else {
+        MaxRetainedDatBytes = TotalRetainedDatBytes + additionalBudgetBytes;
+    }
+}
+
+ScopedRetainedDatBudgetForTest::~ScopedRetainedDatBudgetForTest() noexcept {
+    const std::lock_guard lock(AppDataPackageMutex);
+    MaxRetainedDatBytes = previousBudget_;
+}
+
 const char* ResolveResourcePackagePath(
     const char* packageName,
     const std::string& guestPackage,
@@ -949,7 +1143,7 @@ bool ResolveAliasSecondaryPackage(
     }
     const std::size_t treeSep = aliasPkg.find(U_TREE_SEPARATOR);
     const std::string pkgPart = treeSep == std::string::npos ? aliasPkg : aliasPkg.substr(0u, treeSep);
-    if (pkgPart.empty() || IsReservedIcuDataBasename(pkgPart)) {
+    if (pkgPart.empty() || IsReservedIcuDataBasename(pkgPart) || IsReservedInternalPackageName(pkgPart)) {
         status = U_FILE_ACCESS_ERROR;
         return false;
     }
@@ -969,7 +1163,7 @@ bool ResolveAliasSecondaryPackage(
         }
         UErrorCode admitStatus = U_ZERO_ERROR;
         if (!StageAliasGuestDatPackage(datName, pkgPart, stagedPackages, admitStatus) || U_FAILURE(admitStatus)) {
-            status = U_FILE_ACCESS_ERROR;
+            status = admitStatus == U_MEMORY_ALLOCATION_ERROR ? admitStatus : U_FILE_ACCESS_ERROR;
             return false;
         }
     }
