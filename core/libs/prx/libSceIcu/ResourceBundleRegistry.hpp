@@ -20,6 +20,7 @@ struct SourceBundleState {
 class StagedFillInBundle {
 public:
     StagedFillInBundle(UResourceBundle* guestFillIn, const char* caller);
+    ~StagedFillInBundle();
     StagedFillInBundle(const StagedFillInBundle&) = delete;
     StagedFillInBundle& operator=(const StagedFillInBundle&) = delete;
 
@@ -40,12 +41,15 @@ public:
         const char* caller);
 
 private:
+    void ReleaseReservation() noexcept;
+
     UResourceBundle* guest_ = nullptr;
     UResourceBundle before_{};
     UResourceBundle staged_{};
     std::optional<GuestArena::HostWrite> heapFillWrite_;
     bool isStack_ = false;
     bool wasRegistered_ = false;
+    bool reserved_ = false;
     std::uint64_t expectedGeneration_ = 0;
 };
 
@@ -57,6 +61,14 @@ const char* ResolveResourcePackagePath(
 const char* ResolveResourceLocaleName(
     const char* locale,
     const std::string& guestLocale,
+    bool isDirect,
+    std::string& validatedBaseLocale,
+    UErrorCode& status);
+bool ValidateResourceBundleOpenChain(
+    const char* effectivePackage,
+    const char* validatedBaseLocale,
+    bool isDirect,
+    bool allowDefaultFallback,
     UErrorCode& status);
 
 void RegisterAppDataPackage(const std::string& packageName);

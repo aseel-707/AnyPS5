@@ -106,8 +106,17 @@ UResourceBundle* APS5_VABI ures_open(const char* packageName, const char* locale
     const std::string hostLocale = CopyOptionalString(locale, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
+    std::string validatedBaseLocale;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(packageName, hostPackage, resolvedPackage, localStatus);
-    const char* effectiveLocale = Icu::ResolveResourceLocaleName(locale, hostLocale, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(locale, hostLocale, false, validatedBaseLocale, localStatus);
+    if (U_SUCCESS(localStatus)) {
+        Icu::ValidateResourceBundleOpenChain(
+            effectivePackage,
+            validatedBaseLocale.c_str(),
+            false,
+            true,
+            localStatus);
+    }
     OwnedBundleGuard guard(
         U_SUCCESS(localStatus)
             ? IcuUresOpen(effectivePackage, effectiveLocale, &localStatus)
@@ -129,8 +138,17 @@ UResourceBundle* APS5_VABI ures_openDirect_nid_postfix(
     const std::string hostLocale = CopyOptionalString(locale, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
+    std::string validatedBaseLocale;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(packageName, hostPackage, resolvedPackage, localStatus);
-    const char* effectiveLocale = Icu::ResolveResourceLocaleName(locale, hostLocale, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(locale, hostLocale, true, validatedBaseLocale, localStatus);
+    if (U_SUCCESS(localStatus)) {
+        Icu::ValidateResourceBundleOpenChain(
+            effectivePackage,
+            validatedBaseLocale.c_str(),
+            true,
+            false,
+            localStatus);
+    }
     OwnedBundleGuard guard(
         U_SUCCESS(localStatus)
             ? IcuUresOpenDirect(effectivePackage, effectiveLocale, &localStatus)

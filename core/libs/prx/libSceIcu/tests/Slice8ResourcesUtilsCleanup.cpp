@@ -304,6 +304,72 @@ std::vector<std::uint8_t> BuildLocaleResB(bool isRoot) {
     return bytes;
 }
 
+std::vector<std::uint8_t> BuildAliasResB(std::string_view aliasTarget) {
+    std::vector<std::uint8_t> bytes(512u + aliasTarget.size() * 2u, 0);
+    PutHeader(bytes, 0, "ResB");
+    const std::size_t root = HeaderSize;
+    std::size_t cursor = root + 4;
+    const auto kAlias = PutKey(bytes, root, cursor, "%%ALIAS");
+    cursor = Align4(cursor);
+    const std::uint32_t rAlias = PutStringResource(bytes, root, cursor, aliasTarget, TypeString);
+    cursor = Align4(cursor);
+    const std::size_t tableStart = cursor;
+    Put16(bytes, cursor, 1);
+    Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kAlias));
+    cursor += 4;
+    Put32(bytes, cursor, rAlias);
+    cursor += 4;
+    Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
+    bytes.resize(Align4(cursor));
+    return bytes;
+}
+
+std::vector<std::uint8_t> BuildCustomCommonPackage(
+    const std::string& packageName,
+    const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& rawItems) {
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> items;
+    items.reserve(rawItems.size());
+    for (const auto& [name, data] : rawItems) {
+        items.emplace_back(packageName + "/" + name, data);
+    }
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+
+    const std::size_t toc = HeaderSize;
+    std::size_t namesSize = 0;
+    std::size_t payloadsSize = 0;
+    for (const auto& [fullName, data] : items) {
+        namesSize += fullName.size() + 1u;
+        payloadsSize += ((data.size() + 15u) & ~std::size_t{15u});
+    }
+    const std::size_t namesStart = toc + 4u + items.size() * 8u;
+    std::vector<std::uint8_t> pkg(namesStart + namesSize + 32u + payloadsSize, 0);
+    PutHeader(pkg, 0, "CmnD");
+    Put32(pkg, toc, static_cast<std::uint32_t>(items.size()));
+
+    std::vector<std::size_t> nameOffsets;
+    nameOffsets.reserve(items.size());
+    std::size_t nameCursor = namesStart;
+    for (const auto& [fullName, _] : items) {
+        nameOffsets.push_back(nameCursor - toc);
+        std::memcpy(pkg.data() + nameCursor, fullName.data(), fullName.size() + 1u);
+        nameCursor += fullName.size() + 1u;
+    }
+
+    std::size_t dataCursor = (nameCursor + 15u) & ~std::size_t{15u};
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& data = items[i].second;
+        Put32(pkg, toc + 4u + i * 8u, static_cast<std::uint32_t>(nameOffsets[i]));
+        Put32(pkg, toc + 8u + i * 8u, static_cast<std::uint32_t>(dataCursor - toc));
+        std::memcpy(pkg.data() + dataCursor, data.data(), data.size());
+        dataCursor = (dataCursor + data.size() + 15u) & ~std::size_t{15u};
+    }
+
+    pkg.resize(dataCursor);
+    return pkg;
+}
+
 std::vector<std::uint8_t> BuildCommonPackage(
     const std::string& packageName = "slice8pkg", const std::string& treeName = {}) {
     const std::string prefix = treeName.empty() ? packageName : (packageName + "/" + treeName);
@@ -993,59 +1059,71 @@ void TestUresExports() {
     ures_close(prefixTreeBundle);
 
     {
-        UResourceBundle closedDuringCommit{};
-        ures_initStackObject_nid_postfix(&closedDuringCommit);
-        Icu::StagedFillInBundle staged(&closedDuringCommit, "test_commit_after_close");
-        staged.Target()->fSize = 42;
-        ures_close(&closedDuringCommit);
-        const Icu::SourceBundleState emptyState{};
-        Require(Throws([&] { staged.CommitSuccess(nullptr, emptyState, "test_commit_after_close"); }),
-            "StagedFillInBundle::CommitSuccess aborts after concurrent close");
-        Require(closedDuringCommit.fSize == 0, "aborted CommitSuccess does not overwrite closed guest bytes");
-        Require(!Icu::IsRegisteredResourceBundleHandle(&closedDuringCommit),
-            "aborted CommitSuccess does not resurrect closed handle");
+        alignas(8) std::array<std::uint8_t, 200> reservedStackStorage{};
+        auto& reservedStack = *reinterpret_cast<UResourceBundle*>(reservedStackStorage.data());
+        ures_initStackObject_nid_postfix(&reservedStack);
+        {
+            Icu::StagedFillInBundle staged(&reservedStack, "test_reserve_stack");
+            Require(Throws([&] { ures_close(&reservedStack); }),
+                "ures_close rejects reserved stack fill-in handle");
+            Require(Throws([&] { ures_initStackObject_nid_postfix(&reservedStack); }),
+                "ures_initStackObject rejects reserved stack fill-in handle");
+            Require(Throws([&] { Icu::StagedFillInBundle second(&reservedStack, "test_reserve_stack_dup"); }),
+                "second StagedFillInBundle rejects reserved stack fill-in handle");
+            const Icu::SourceBundleState emptyState{};
+            staged.CommitFailure(nullptr, emptyState, "test_reserve_stack");
+        }
+        ures_close(&reservedStack);
     }
 
     {
-        UResourceBundle closedDuringFailure{};
-        ures_initStackObject_nid_postfix(&closedDuringFailure);
-        Icu::StagedFillInBundle staged(&closedDuringFailure, "test_fail_after_close");
-        staged.Target()->fSize = 99;
-        ures_close(&closedDuringFailure);
-        const Icu::SourceBundleState emptyState{};
-        Require(Throws([&] { staged.CommitFailure(nullptr, emptyState, "test_fail_after_close"); }),
-            "StagedFillInBundle::CommitFailure aborts after concurrent close");
-        Require(closedDuringFailure.fSize == 0, "aborted CommitFailure does not overwrite closed guest bytes");
-        Require(!Icu::IsRegisteredResourceBundleHandle(&closedDuringFailure),
-            "aborted CommitFailure does not resurrect closed handle");
+        std::int32_t heapStatus = 0;
+        UResourceBundle* reservedHeap = ures_open("slice8pkg", "en", &heapStatus);
+        Require(reservedHeap != nullptr && heapStatus == 0, "ures_open for heap reservation test");
+        {
+            Icu::StagedFillInBundle staged(reservedHeap, "test_reserve_heap");
+            Require(Throws([&] { ures_close(reservedHeap); }),
+                "ures_close rejects reserved heap fill-in handle");
+            Require(Throws([&] { Icu::StagedFillInBundle second(reservedHeap, "test_reserve_heap_dup"); }),
+                "second StagedFillInBundle rejects reserved heap fill-in handle");
+        }
+        ures_close(reservedHeap);
     }
 
     {
-        UResourceBundle reusedBundle{};
-        ures_initStackObject_nid_postfix(&reusedBundle);
-        Icu::StagedFillInBundle staged(&reusedBundle, "test_commit_after_reuse");
-        staged.Target()->fSize = 77;
-        ures_close(&reusedBundle);
-        ures_initStackObject_nid_postfix(&reusedBundle);
-        const Icu::SourceBundleState emptyState{};
-        Require(Throws([&] { staged.CommitSuccess(nullptr, emptyState, "test_commit_after_reuse"); }),
-            "StagedFillInBundle::CommitSuccess aborts when bundle generation changed");
-        Require(reusedBundle.fSize == 0, "aborted CommitSuccess does not clobber reused bundle bytes");
-        Require(Icu::IsRegisteredResourceBundleHandle(&reusedBundle),
-            "reused bundle remains registered after aborted CommitSuccess");
-        ures_close(&reusedBundle);
-    }
-
-    {
-        UResourceBundle unregisteredBundle{};
-        Icu::StagedFillInBundle staged(&unregisteredBundle, "test_commit_after_concurrent_register");
-        staged.Target()->fSize = 55;
+        alignas(8) std::array<std::uint8_t, 200> unregisteredStorage{};
+        auto& unregisteredBundle = *reinterpret_cast<UResourceBundle*>(unregisteredStorage.data());
+        {
+            Icu::StagedFillInBundle staged(&unregisteredBundle, "test_reserve_unregistered");
+            Require(!Icu::IsRegisteredResourceBundleHandle(&unregisteredBundle),
+                "placeholder reservation is not reported as registered");
+            Require(Throws([&] { ures_close(&unregisteredBundle); }),
+                "ures_close rejects reserved unregistered fill-in handle");
+            Require(Throws([&] { ures_initStackObject_nid_postfix(&unregisteredBundle); }),
+                "ures_initStackObject rejects reserved unregistered fill-in handle");
+            Require(Throws([&] { Icu::StagedFillInBundle second(&unregisteredBundle, "test_reserve_unreg_dup"); }),
+                "second StagedFillInBundle rejects reserved unregistered fill-in handle");
+        }
+        Require(!Icu::IsRegisteredResourceBundleHandle(&unregisteredBundle),
+            "released unregistered reservation leaves handle unregistered");
         ures_initStackObject_nid_postfix(&unregisteredBundle);
-        const Icu::SourceBundleState emptyState{};
-        Require(Throws([&] { staged.CommitSuccess(nullptr, emptyState, "test_commit_after_concurrent_register"); }),
-            "StagedFillInBundle::CommitSuccess aborts when unregistered address was registered concurrently");
-        Require(unregisteredBundle.fSize == 0, "aborted CommitSuccess does not clobber concurrently registered bytes");
         ures_close(&unregisteredBundle);
+    }
+
+    {
+        alignas(8) std::array<std::uint8_t, 200> reusedStorage{};
+        auto& reusedBundle = *reinterpret_cast<UResourceBundle*>(reusedStorage.data());
+        ures_initStackObject_nid_postfix(&reusedBundle);
+        {
+            Icu::StagedFillInBundle staged(&reusedBundle, "test_commit_success_releases");
+            staged.Target()->fSize = 77;
+            const Icu::SourceBundleState emptyState{};
+            staged.CommitSuccess(nullptr, emptyState, "test_commit_success_releases");
+        }
+        Require(reusedBundle.fSize == 77, "CommitSuccess updates guest stack bundle");
+        Require(Icu::IsRegisteredResourceBundleHandle(&reusedBundle),
+            "bundle remains registered after CommitSuccess");
+        ures_close(&reusedBundle);
     }
 
     const auto origResB = BuildRichResB();
@@ -1297,6 +1375,108 @@ void TestUresPathConfinement() {
     UResourceBundle* emptyDirect = ures_openDirect_nid_postfix("slice8pkg", "", &guestOpenStatus);
     Require(emptyDirect != nullptr && guestOpenStatus == 0, "ures_openDirect empty item opens root");
     ures_close(emptyDirect);
+
+    {
+        constexpr const char* kwLocale = "en@timezone=America/Los_Angeles";
+        std::int32_t kwStatus = 0;
+        UResourceBundle* kwOpen = ures_open("slice8pkg", kwLocale, &kwStatus);
+        Require(kwOpen != nullptr && kwStatus == 0, "ures_open preserves keyword-bearing locale");
+        std::int32_t kwLen = 0;
+        const char16_t* kwStr = ures_getStringByKey(kwOpen, "greeting", &kwLen, &kwStatus);
+        Require(kwStr != nullptr && kwStatus == 0 && Utf16ToAscii(kwStr, kwLen) == "Hello",
+            "ures_open keyword-bearing locale reads en");
+        ures_close(kwOpen);
+
+        kwStatus = 0;
+        UResourceBundle* kwNoDef = ures_openNoDefault_nid_postfix("slice8pkg", kwLocale, &kwStatus);
+        Require(kwNoDef != nullptr && kwStatus == 0, "ures_openNoDefault preserves keyword-bearing locale");
+        ures_close(kwNoDef);
+
+        alignas(8) std::array<std::uint8_t, 200> kwFillBuf{};
+        auto* kwFill = reinterpret_cast<UResourceBundle*>(kwFillBuf.data());
+        ures_initStackObject_nid_postfix(kwFill);
+        kwStatus = 0;
+        ures_openFillIn_nid_postfix(kwFill, "slice8pkg", kwLocale, &kwStatus);
+        Require(kwStatus == 0, "ures_openFillIn preserves keyword-bearing locale");
+        ures_close(kwFill);
+
+        kwStatus = 0;
+        UResourceBundle* kwDirect = ures_openDirect_nid_postfix("slice8pkg", kwLocale, &kwStatus);
+        Require(kwDirect == nullptr && kwStatus == fileAccessErr,
+            "ures_openDirect still rejects slash in raw item name");
+
+        ures_initStackObject_nid_postfix(kwFill);
+        kwStatus = 0;
+        ures_openDirectFillIn_nid_postfix(kwFill, "slice8pkg", kwLocale, &kwStatus);
+        Require(kwStatus == fileAccessErr,
+            "ures_openDirectFillIn still rejects slash in raw item name");
+        ures_close(kwFill);
+    }
+
+    {
+        const std::string escapeAliasTarget = "../escape_item";
+        const std::string oversizedAliasTarget(120u, 'a');
+        static const std::vector<std::uint8_t> aliasPkgBytes = BuildCustomCommonPackage(
+            "slice8aliaspkg",
+            {
+                {"root.res", BuildLocaleResB(true)},
+                {"en.res", BuildLocaleResB(false)},
+                {"fr.res", BuildAliasResB("en")},
+                {"de.res", BuildAliasResB(escapeAliasTarget)},
+                {"es.res", BuildAliasResB("de")},
+                {"it.res", BuildAliasResB(oversizedAliasTarget)},
+                {"ja.res", BuildAliasResB("ko")},
+                {"ko.res", BuildAliasResB("ja")},
+            });
+        std::int32_t regStatus = 0;
+        udata_setAppData_nid_postfix("slice8aliaspkg", aliasPkgBytes.data(), &regStatus);
+        Require(regStatus == 0, "udata_setAppData slice8aliaspkg status=" + std::to_string(regStatus));
+
+        std::int32_t okStatus = 0;
+        UResourceBundle* okAlias = ures_openDirect_nid_postfix("slice8aliaspkg", "fr", &okStatus);
+        Require(okAlias != nullptr && okStatus == 0,
+            "valid in-package %%ALIAS opens status=" + std::to_string(okStatus));
+        std::int32_t okLen = 0;
+        const char16_t* okGreeting = ures_getStringByKey(okAlias, "greeting", &okLen, &okStatus);
+        Require(okGreeting != nullptr && okStatus == 0 && Utf16ToAscii(okGreeting, okLen) == "Hello",
+            "valid in-package %%ALIAS reads target bundle");
+        ures_close(okAlias);
+
+        auto verifyAliasRejected = [](const char* item, std::int32_t expectedStatus, const std::string& label) {
+            std::int32_t st = 0;
+            UResourceBundle* direct = ures_openDirect_nid_postfix("slice8aliaspkg", item, &st);
+            Require(direct == nullptr && st == expectedStatus, "ures_openDirect rejects " + label);
+
+            st = 0;
+            UResourceBundle* opened = ures_open("slice8aliaspkg", item, &st);
+            Require(opened == nullptr && st == expectedStatus, "ures_open rejects " + label);
+
+            st = 0;
+            UResourceBundle* noDef = ures_openNoDefault_nid_postfix("slice8aliaspkg", item, &st);
+            Require(noDef == nullptr && st == expectedStatus, "ures_openNoDefault rejects " + label);
+
+            alignas(8) std::array<std::uint8_t, 200> fillBuf{};
+            auto* fill = reinterpret_cast<UResourceBundle*>(fillBuf.data());
+            ures_initStackObject_nid_postfix(fill);
+            st = 0;
+            ures_openDirectFillIn_nid_postfix(fill, "slice8aliaspkg", item, &st);
+            Require(st == expectedStatus, "ures_openDirectFillIn rejects " + label);
+            ures_close(fill);
+
+            ures_initStackObject_nid_postfix(fill);
+            st = 0;
+            ures_openFillIn_nid_postfix(fill, "slice8aliaspkg", item, &st);
+            Require(st == expectedStatus, "ures_openFillIn rejects " + label);
+            ures_close(fill);
+        };
+
+        const auto invalidFmtErr = static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR);
+        const auto tooManyAliasesErr = static_cast<std::int32_t>(U_TOO_MANY_ALIASES_ERROR);
+        verifyAliasRejected("de", fileAccessErr, "out-of-package %%ALIAS");
+        verifyAliasRejected("es", fileAccessErr, "multi-hop out-of-package %%ALIAS");
+        verifyAliasRejected("it", invalidFmtErr, "oversized %%ALIAS");
+        verifyAliasRejected("ja", tooManyAliasesErr, "cyclic %%ALIAS");
+    }
 }
 
 struct KeyValue {

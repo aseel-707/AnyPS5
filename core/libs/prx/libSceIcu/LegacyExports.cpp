@@ -832,13 +832,21 @@ void APS5_VABI ures_openDirectFillIn_nid_postfix(UResourceBundle* bundle, const 
     const std::string locale = OptionalGuestString(localeID);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
+    std::string validatedBaseLocale;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
-    const char* effectiveLocale = Icu::ResolveResourceLocaleName(localeID, locale, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(localeID, locale, true, validatedBaseLocale, localStatus);
     if (U_SUCCESS(localStatus)) {
-        const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
-        if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-        ures_openDirectFillIn(bundle, effectivePackage, effectiveLocale, &localStatus);
-        if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
+        Icu::ValidateResourceBundleOpenChain(effectivePackage, validatedBaseLocale.c_str(), true, false, localStatus);
+    }
+    if (U_SUCCESS(localStatus)) {
+        Icu::StagedFillInBundle stagedFillIn(bundle, __func__);
+        ures_openDirectFillIn(stagedFillIn.Target(), effectivePackage, effectiveLocale, &localStatus);
+        const Icu::SourceBundleState emptySource{};
+        if (bundle && U_SUCCESS(localStatus)) {
+            stagedFillIn.CommitSuccess(nullptr, emptySource, __func__);
+        } else if (bundle) {
+            stagedFillIn.CommitFailure(nullptr, emptySource, __func__);
+        }
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
@@ -5520,29 +5528,33 @@ UResourceBundle* APS5_VABI ures_findResource_nid_postfix(const char* path, UReso
     if (fillIn) GuestWritableOrThrow(fillIn, sizeof(*fillIn));
     GuestWritableOrThrow(error, sizeof(*error));
     const std::string copy = GuestString(path);
+    Icu::StagedFillInBundle stagedFillIn(fillIn, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    const GuestArena::HostWrite fillWrite(fillIn, fillIn ? sizeof(*fillIn) : 0u);
-    if (fillIn && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-    UResourceBundle* result = ures_findResource(copy.c_str(), fillIn, &localStatus);
+    UResourceBundle* result = ures_findResource(copy.c_str(), stagedFillIn.Target(), &localStatus);
+    const bool returnedFillIn = stagedFillIn.MatchesTarget(result);
     struct OwnedGuard {
         UResourceBundle* bundle;
         ~OwnedGuard() {
             if (bundle) Icu::CloseNativeResourceBundle(bundle);
         }
-    } guard{result && result != fillIn ? result : nullptr};
-    if (result && result == fillIn && U_SUCCESS(localStatus)) {
-        Icu::RegisterResourceBundleHandle(result, true);
+    } guard{result && !returnedFillIn ? result : nullptr};
+    const Icu::SourceBundleState emptySource{};
+    if (returnedFillIn && U_SUCCESS(localStatus)) {
+        stagedFillIn.CommitSuccess(nullptr, emptySource, __func__);
+    } else if (fillIn && !U_SUCCESS(localStatus)) {
+        stagedFillIn.CommitFailure(nullptr, emptySource, __func__);
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
     if (result && U_SUCCESS(localStatus)) {
-        if (result != fillIn) {
+        if (!returnedFillIn) {
             Icu::RegisterResourceBundleHandle(result, false);
             guard.bundle = nullptr;
+            return result;
         }
-        return result;
+        return fillIn;
     }
-    return result == fillIn ? fillIn : nullptr;
+    return returnedFillIn ? fillIn : nullptr;
 }
 
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EE12aliasInsteadEPci_nid_postfix() {
@@ -7677,13 +7689,21 @@ void APS5_VABI ures_openFillIn_nid_postfix(UResourceBundle* bundle, const char* 
     const std::string locale = OptionalGuestString(localeID);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
+    std::string validatedBaseLocale;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
-    const char* effectiveLocale = Icu::ResolveResourceLocaleName(localeID, locale, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(localeID, locale, false, validatedBaseLocale, localStatus);
     if (U_SUCCESS(localStatus)) {
-        const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
-        if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-        ures_openFillIn(bundle, effectivePackage, effectiveLocale, &localStatus);
-        if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
+        Icu::ValidateResourceBundleOpenChain(effectivePackage, validatedBaseLocale.c_str(), false, true, localStatus);
+    }
+    if (U_SUCCESS(localStatus)) {
+        Icu::StagedFillInBundle stagedFillIn(bundle, __func__);
+        ures_openFillIn(stagedFillIn.Target(), effectivePackage, effectiveLocale, &localStatus);
+        const Icu::SourceBundleState emptySource{};
+        if (bundle && U_SUCCESS(localStatus)) {
+            stagedFillIn.CommitSuccess(nullptr, emptySource, __func__);
+        } else if (bundle) {
+            stagedFillIn.CommitFailure(nullptr, emptySource, __func__);
+        }
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     if (!GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;
@@ -8120,8 +8140,12 @@ UResourceBundle* APS5_VABI ures_openNoDefault_nid_postfix(const char* path, cons
     const std::string locale = OptionalGuestString(localeID);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
+    std::string validatedBaseLocale;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
-    const char* effectiveLocale = Icu::ResolveResourceLocaleName(localeID, locale, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(localeID, locale, false, validatedBaseLocale, localStatus);
+    if (U_SUCCESS(localStatus)) {
+        Icu::ValidateResourceBundleOpenChain(effectivePackage, validatedBaseLocale.c_str(), false, false, localStatus);
+    }
     UResourceBundle* result = U_SUCCESS(localStatus)
         ? ures_openNoDefault(effectivePackage, effectiveLocale, &localStatus)
         : nullptr;

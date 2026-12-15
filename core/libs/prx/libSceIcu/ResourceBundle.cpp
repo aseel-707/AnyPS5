@@ -12,7 +12,9 @@
 #include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "unicode/uloc.h"
 #include "unicode/ures.h"
+#include "uinvchar.h"
 #include "uresimp.h"
 #include <array>
 #include <cerrno>
@@ -28,6 +30,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -38,6 +41,8 @@ struct BundleRegistryEntry {
     bool isStackObject = false;
     bool initialized = false;
     bool closing = false;
+    bool reserved = false;
+    bool placeholder = false;
     bool resPathIsHeap = false;
     std::uint64_t generation = 0;
     std::uint32_t magic1 = 0;
@@ -119,12 +124,41 @@ bool IsSafeIcuTreeName(std::string_view tree) {
     return true;
 }
 
+constexpr std::int32_t MaxNativeBundleAliasLength = 99;
+constexpr std::size_t MaxBundleAliasDepth = 16;
+
 bool IsSafeResourceItemName(std::string_view name) {
     if (name.empty()) return true;
     if (name == "." || name == "..") return false;
     for (const char ch : name) {
         if (ch == '/' || ch == '\\' || ch == ':') return false;
     }
+    return true;
+}
+
+bool ExtractBaseLocaleName(const char* locale, std::string& baseOut) {
+    baseOut.clear();
+    if (!locale) return true;
+    std::string buffer(static_cast<std::size_t>(ULOC_FULLNAME_CAPACITY), '\0');
+    UErrorCode err = U_ZERO_ERROR;
+    std::int32_t needed = uloc_getBaseName(locale, buffer.data(), static_cast<std::int32_t>(buffer.size()), &err);
+    if (err == U_BUFFER_OVERFLOW_ERROR || err == U_STRING_NOT_TERMINATED_WARNING) {
+        if (needed < 0) return false;
+        buffer.assign(static_cast<std::size_t>(needed) + 1u, '\0');
+        err = U_ZERO_ERROR;
+        needed = uloc_getBaseName(locale, buffer.data(), static_cast<std::int32_t>(buffer.size()), &err);
+    }
+    if (U_FAILURE(err) || needed < 0) return false;
+    buffer.resize(static_cast<std::size_t>(needed));
+    baseOut = std::move(buffer);
+    return true;
+}
+
+bool ChopLocaleSegment(std::string& name) {
+    if (name.empty() || name == "root") return false;
+    const std::size_t pos = name.find_last_of('_');
+    if (pos == std::string::npos) return false;
+    name.erase(pos);
     return true;
 }
 
@@ -276,41 +310,235 @@ const char* ResolveResourcePackagePath(
 const char* ResolveResourceLocaleName(
     const char* locale,
     const std::string& guestLocale,
+    bool isDirect,
+    std::string& validatedBaseLocale,
     UErrorCode& status) {
+    validatedBaseLocale.clear();
     if (U_FAILURE(status)) return nullptr;
     const char* effectiveLocale = locale ? guestLocale.c_str() : DefaultLocaleName();
-    if (effectiveLocale && !IsSafeResourceItemName(effectiveLocale)) {
+    if (!effectiveLocale) return nullptr;
+    if (isDirect) {
+        if (!IsSafeResourceItemName(effectiveLocale)) {
+            status = U_FILE_ACCESS_ERROR;
+            return nullptr;
+        }
+        validatedBaseLocale = effectiveLocale;
+        return effectiveLocale;
+    }
+    const std::string_view rawView(effectiveLocale);
+    const std::size_t atPos = rawView.find('@');
+    const std::string_view rawBase = atPos == std::string_view::npos ? rawView : rawView.substr(0u, atPos);
+    if (!IsSafeResourceItemName(rawBase)) {
+        status = U_FILE_ACCESS_ERROR;
+        return nullptr;
+    }
+    if (!ExtractBaseLocaleName(effectiveLocale, validatedBaseLocale)) {
+        status = U_ILLEGAL_ARGUMENT_ERROR;
+        return nullptr;
+    }
+    if (!IsSafeResourceItemName(validatedBaseLocale)) {
         status = U_FILE_ACCESS_ERROR;
         return nullptr;
     }
     return effectiveLocale;
 }
 
+bool ValidateResourceBundleOpenChain(
+    const char* effectivePackage,
+    const char* validatedBaseLocale,
+    bool isDirect,
+    bool allowDefaultFallback,
+    UErrorCode& status) {
+    if (U_FAILURE(status)) return false;
+    std::vector<std::string> pending;
+    std::unordered_set<std::string> visited;
+
+    auto enqueueParents = [&pending](const std::string& item) {
+        std::string cur = item;
+        while (ChopLocaleSegment(cur)) {
+            if (cur.empty()) {
+                pending.emplace_back("und");
+                break;
+            }
+            pending.push_back(cur);
+        }
+        if (item != "root") {
+            pending.emplace_back("root");
+        }
+    };
+
+    const std::string startName =
+        (validatedBaseLocale && *validatedBaseLocale != '\0') ? std::string(validatedBaseLocale) : std::string("root");
+    pending.push_back(startName);
+    if (!isDirect) {
+        enqueueParents(startName);
+        if (allowDefaultFallback) {
+            std::string defaultBase;
+            const char* defaultLoc = DefaultLocaleName();
+            if (defaultLoc && ExtractBaseLocaleName(defaultLoc, defaultBase)) {
+                const std::string defaultName = defaultBase.empty() ? std::string("root") : defaultBase;
+                pending.push_back(defaultName);
+                enqueueParents(defaultName);
+            }
+        }
+    }
+
+    while (!pending.empty()) {
+        std::string current = std::move(pending.back());
+        pending.pop_back();
+        if (visited.find(current) != visited.end()) continue;
+
+        std::unordered_set<std::string> aliasChain;
+        std::size_t aliasDepth = 0;
+        while (true) {
+            if (!IsSafeResourceItemName(current)) {
+                status = U_FILE_ACCESS_ERROR;
+                return false;
+            }
+            if (!aliasChain.insert(current).second) {
+                status = U_TOO_MANY_ALIASES_ERROR;
+                return false;
+            }
+            if (visited.find(current) != visited.end()) break;
+            visited.insert(current);
+            if (!isDirect) {
+                enqueueParents(current);
+            }
+
+            ResourceData resData{};
+            UErrorCode loadStatus = U_ZERO_ERROR;
+            res_load(&resData, effectivePackage, current.c_str(), &loadStatus);
+            struct ResUnloadGuard {
+                ResourceData* data;
+                ~ResUnloadGuard() {
+                    if (data) res_unload(data);
+                }
+            } unloadGuard{&resData};
+            if (U_FAILURE(loadStatus)) {
+                break;
+            }
+            if (isDirect && !resData.noFallback && current != "root") {
+                enqueueParents(current);
+            }
+
+            ResourceData poolData{};
+            ResUnloadGuard poolUnloadGuard{nullptr};
+            if (resData.usesPoolBundle) {
+                if (visited.find("pool") == visited.end()) {
+                    pending.emplace_back("pool");
+                }
+                UErrorCode poolStatus = U_ZERO_ERROR;
+                res_load(&poolData, effectivePackage, "pool", &poolStatus);
+                poolUnloadGuard.data = &poolData;
+                if (U_FAILURE(poolStatus) || !poolData.isPoolBundle || !poolData.pRoot || !resData.pRoot) {
+                    break;
+                }
+                const std::int32_t* poolIndexes = poolData.pRoot + 1;
+                if (resData.pRoot[1 + URES_INDEX_POOL_CHECKSUM] != poolIndexes[URES_INDEX_POOL_CHECKSUM]) {
+                    break;
+                }
+                resData.poolBundleKeys =
+                    reinterpret_cast<const char*>(poolIndexes + (poolIndexes[URES_INDEX_LENGTH] & 0xff));
+                resData.poolBundleStrings = poolData.p16BitUnits;
+            }
+
+            const Resource aliasRes = res_getResource(&resData, "%%ALIAS");
+            if (aliasRes == RES_BOGUS) {
+                break;
+            }
+            std::int32_t aliasLen = 0;
+            const char16_t* alias = res_getStringNoTrace(&resData, aliasRes, &aliasLen);
+            if (!alias || aliasLen <= 0) {
+                break;
+            }
+            if (aliasLen > MaxNativeBundleAliasLength) {
+                status = U_INVALID_FORMAT_ERROR;
+                return false;
+            }
+            std::string aliasName(static_cast<std::size_t>(aliasLen), '\0');
+            for (std::int32_t i = 0; i < aliasLen; ++i) {
+                const char16_t ch = alias[i];
+                if (ch == 0 || ch > 0x7f) {
+                    status = U_INVALID_FORMAT_ERROR;
+                    return false;
+                }
+                aliasName[static_cast<std::size_t>(i)] = static_cast<char>(ch);
+            }
+            if (!uprv_isInvariantUString(alias, aliasLen)) {
+                status = U_INVALID_FORMAT_ERROR;
+                return false;
+            }
+            if (!IsSafeResourceItemName(aliasName)) {
+                status = U_FILE_ACCESS_ERROR;
+                return false;
+            }
+            ++aliasDepth;
+            if (aliasDepth > MaxBundleAliasDepth) {
+                status = U_TOO_MANY_ALIASES_ERROR;
+                return false;
+            }
+            current = std::move(aliasName);
+        }
+    }
+    return true;
+}
+
 static bool IsExistingHeapBundle(const UResourceBundle* bundle) {
     const std::lock_guard lock(BundleRegistryMutex);
     const auto it = BundleRegistry.find(bundle);
-    return it != BundleRegistry.end() && !it->second.isStackObject;
+    return it != BundleRegistry.end() && !it->second.placeholder && !it->second.isStackObject;
+}
+
+void StagedFillInBundle::ReleaseReservation() noexcept {
+    if (!reserved_ || !guest_) return;
+    const std::lock_guard lock(BundleRegistryMutex);
+    const auto it = BundleRegistry.find(guest_);
+    if (it != BundleRegistry.end() && it->second.generation == expectedGeneration_) {
+        if (it->second.placeholder) {
+            BundleRegistry.erase(it);
+        } else {
+            it->second.reserved = false;
+        }
+    }
+    reserved_ = false;
+}
+
+StagedFillInBundle::~StagedFillInBundle() {
+    ReleaseReservation();
 }
 
 StagedFillInBundle::StagedFillInBundle(UResourceBundle* guestFillIn, const char* caller) : guest_(guestFillIn) {
     if (!guest_) return;
-    bool foundHeap = false;
+    struct CtorRollbackGuard {
+        StagedFillInBundle* self;
+        bool committed = false;
+        ~CtorRollbackGuard() {
+            if (!committed) self->ReleaseReservation();
+        }
+    } rollbackGuard{this};
+
+    bool foundRegistered = false;
+    BundleRegistryEntry expectedEntry{};
     {
         const std::lock_guard lock(BundleRegistryMutex);
         const auto it = BundleRegistry.find(guest_);
-        if (it != BundleRegistry.end() && !it->second.isStackObject) {
-            if (it->second.closing) {
+        if (it != BundleRegistry.end()) {
+            if (it->second.closing || it->second.reserved || it->second.placeholder) {
                 throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
             }
-            foundHeap = true;
+            it->second.reserved = true;
+            reserved_ = true;
             wasRegistered_ = true;
+            isStack_ = it->second.isStackObject;
             expectedGeneration_ = it->second.generation;
+            expectedEntry = it->second;
+            foundRegistered = true;
         }
     }
-    isStack_ = !foundHeap;
-    if (!isStack_) {
+    if (foundRegistered && !isStack_) {
         heapFillWrite_.emplace(guest_, sizeof(UResourceBundle));
         before_ = *guest_;
+        rollbackGuard.committed = true;
         return;
     }
     const int savedErrno = errno;
@@ -319,25 +547,41 @@ StagedFillInBundle::StagedFillInBundle(UResourceBundle* guestFillIn, const char*
     if (!copied) {
         throw std::invalid_argument(std::string(caller) + ": unreadable resource bundle");
     }
-    {
-        const std::lock_guard lock(BundleRegistryMutex);
-        const auto it = BundleRegistry.find(guest_);
-        if (it != BundleRegistry.end()) {
-            if (it->second.closing || !it->second.isStackObject) {
-                throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
-            }
-            if (before_.fData != it->second.data ||
-                before_.fMagic1 != it->second.magic1 ||
-                before_.fMagic2 != it->second.magic2 ||
-                before_.fVersion != it->second.version ||
-                before_.fResPath != it->second.resPath) {
-                throw std::runtime_error(std::string(caller) + ": corrupted resource bundle handle");
-            }
-            wasRegistered_ = true;
-            expectedGeneration_ = it->second.generation;
-        } else if (before_.fData != nullptr || before_.fVersion != nullptr || before_.fResPath != nullptr) {
+    if (foundRegistered) {
+        const bool isFreshZeroedStack =
+            before_.fData == nullptr &&
+            before_.fMagic1 == 0 &&
+            before_.fMagic2 == 0 &&
+            before_.fVersion == nullptr &&
+            before_.fResPath == nullptr;
+        if (!isFreshZeroedStack &&
+            (before_.fData != expectedEntry.data ||
+             before_.fMagic1 != expectedEntry.magic1 ||
+             before_.fMagic2 != expectedEntry.magic2 ||
+             before_.fVersion != expectedEntry.version ||
+             before_.fResPath != expectedEntry.resPath)) {
             throw std::runtime_error(std::string(caller) + ": corrupted resource bundle handle");
         }
+    } else {
+        if (before_.fData != nullptr || before_.fVersion != nullptr || before_.fResPath != nullptr) {
+            throw std::runtime_error(std::string(caller) + ": corrupted resource bundle handle");
+        }
+        const std::lock_guard lock(BundleRegistryMutex);
+        if (BundleRegistry.find(guest_) != BundleRegistry.end()) {
+            throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
+        }
+        BundleRegistryEntry placeholder{};
+        placeholder.isStackObject = true;
+        placeholder.initialized = false;
+        placeholder.closing = false;
+        placeholder.reserved = true;
+        placeholder.placeholder = true;
+        placeholder.generation = NextBundleGeneration++;
+        expectedGeneration_ = placeholder.generation;
+        BundleRegistry.emplace(guest_, std::move(placeholder));
+        reserved_ = true;
+        wasRegistered_ = false;
+        isStack_ = true;
     }
     staged_ = before_;
     const auto* guestInline = reinterpret_cast<const char*>(guest_) + offsetof(UResourceBundle, fResBuf);
@@ -354,6 +598,7 @@ StagedFillInBundle::StagedFillInBundle(UResourceBundle* guestFillIn, const char*
         staged_.fResPath = staged_.fResBuf;
     }
     before_ = staged_;
+    rollbackGuard.committed = true;
 }
 
 UResourceBundle* StagedFillInBundle::Target() {
@@ -414,27 +659,11 @@ void StagedFillInBundle::CommitSuccess(
     entry.ownedKey = std::move(finalOwnedKey);
     const std::lock_guard lock(BundleRegistryMutex);
     const auto existing = BundleRegistry.find(guest_);
-    if (wasRegistered_) {
-        if (existing == BundleRegistry.end() ||
-            existing->second.closing ||
-            existing->second.generation != expectedGeneration_ ||
-            existing->second.isStackObject != isStack_) {
-            throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
-        }
-        if (isStack_) {
-            const int savedErrno = errno;
-            const bool wrote = GuestCopyOut_nid_no_patch(guest_, &state, sizeof(state));
-            errno = savedErrno;
-            if (!wrote) {
-                throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
-            }
-        }
-        entry.isStackObject = existing->second.isStackObject;
-        entry.generation = existing->second.generation;
-        existing->second = std::move(entry);
-        return;
-    }
-    if (existing != BundleRegistry.end()) {
+    if (existing == BundleRegistry.end() ||
+        !existing->second.reserved ||
+        existing->second.closing ||
+        existing->second.generation != expectedGeneration_ ||
+        existing->second.isStackObject != isStack_) {
         throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
     }
     if (isStack_) {
@@ -445,8 +674,12 @@ void StagedFillInBundle::CommitSuccess(
             throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
         }
     }
-    entry.generation = NextBundleGeneration++;
-    BundleRegistry[guest_] = std::move(entry);
+    entry.isStackObject = existing->second.isStackObject;
+    entry.generation = existing->second.generation;
+    entry.reserved = false;
+    entry.placeholder = false;
+    existing->second = std::move(entry);
+    reserved_ = false;
 }
 
 void StagedFillInBundle::CommitFailure(
@@ -456,6 +689,7 @@ void StagedFillInBundle::CommitFailure(
     if (!guest_) return;
     UResourceBundle& state = isStack_ ? staged_ : *guest_;
     if (std::memcmp(&state, &before_, sizeof(UResourceBundle)) == 0) {
+        ReleaseReservation();
         return;
     }
     if (guest_ != source && sourceState.version && state.fVersion == sourceState.version) {
@@ -473,33 +707,11 @@ void StagedFillInBundle::CommitFailure(
     }
     const std::lock_guard lock(BundleRegistryMutex);
     auto it = BundleRegistry.find(guest_);
-    if (wasRegistered_) {
-        if (it == BundleRegistry.end() ||
-            it->second.closing ||
-            it->second.generation != expectedGeneration_ ||
-            it->second.isStackObject != isStack_) {
-            throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
-        }
-        if (isStack_) {
-            const int savedErrno = errno;
-            const bool wrote = GuestCopyOut_nid_no_patch(guest_, &state, sizeof(state));
-            errno = savedErrno;
-            if (!wrote) {
-                throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
-            }
-        }
-        PopulateBundleRegistryEntry(it->second, state, it->second.isStackObject, true, resPathIsHeap);
-        if (sourceState.ownedKey && state.fKey) {
-            const auto keyAddr = reinterpret_cast<std::uintptr_t>(state.fKey);
-            const auto ownedStart = reinterpret_cast<std::uintptr_t>(sourceState.ownedKey->data());
-            const auto ownedEnd = ownedStart + sourceState.ownedKey->size();
-            if (keyAddr >= ownedStart && keyAddr <= ownedEnd) {
-                it->second.ownedKey = sourceState.ownedKey;
-            }
-        }
-        return;
-    }
-    if (it != BundleRegistry.end()) {
+    if (it == BundleRegistry.end() ||
+        !it->second.reserved ||
+        it->second.closing ||
+        it->second.generation != expectedGeneration_ ||
+        it->second.isStackObject != isStack_) {
         throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
     }
     if (isStack_) {
@@ -510,11 +722,23 @@ void StagedFillInBundle::CommitFailure(
             throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
         }
     }
-    if (!state.fData) return;
-    BundleRegistryEntry entry{};
-    PopulateBundleRegistryEntry(entry, state, isStack_, true, resPathIsHeap);
-    entry.generation = NextBundleGeneration++;
-    BundleRegistry[guest_] = std::move(entry);
+    if (!wasRegistered_ && !state.fData) {
+        BundleRegistry.erase(it);
+        reserved_ = false;
+        return;
+    }
+    PopulateBundleRegistryEntry(it->second, state, it->second.isStackObject, true, resPathIsHeap);
+    it->second.reserved = false;
+    it->second.placeholder = false;
+    if (sourceState.ownedKey && state.fKey) {
+        const auto keyAddr = reinterpret_cast<std::uintptr_t>(state.fKey);
+        const auto ownedStart = reinterpret_cast<std::uintptr_t>(sourceState.ownedKey->data());
+        const auto ownedEnd = ownedStart + sourceState.ownedKey->size();
+        if (keyAddr >= ownedStart && keyAddr <= ownedEnd) {
+            it->second.ownedKey = sourceState.ownedKey;
+        }
+    }
+    reserved_ = false;
 }
 
 void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject, bool isInitialized) {
@@ -538,8 +762,13 @@ void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject, b
         snapshot.fResPath != nullptr && snapshot.fResPath != inlineBuf);
     const std::lock_guard lock(BundleRegistryMutex);
     const auto existing = BundleRegistry.find(bundle);
-    if (existing != BundleRegistry.end() && !existing->second.isStackObject) {
-        entry.isStackObject = false;
+    if (existing != BundleRegistry.end()) {
+        if (existing->second.closing || existing->second.reserved) {
+            throw std::runtime_error("RegisterResourceBundleHandle: resource bundle handle is busy or closing");
+        }
+        if (!existing->second.isStackObject) {
+            entry.isStackObject = false;
+        }
     }
     entry.generation = NextBundleGeneration++;
     BundleRegistry[bundle] = std::move(entry);
@@ -661,7 +890,7 @@ bool ValidateResourceBundleVersionBeforeGet(const UResourceBundle* bundle, const
         const std::lock_guard lock(BundleRegistryMutex);
         const auto it = BundleRegistry.find(bundle);
         if (it == BundleRegistry.end()) return false;
-        if (it->second.closing) {
+        if (it->second.closing || it->second.reserved || it->second.placeholder) {
             throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
         }
         registeredVersion = it->second.version;
@@ -688,7 +917,7 @@ void RefreshResourceBundleVersion(const UResourceBundle* bundle) {
     if (!copied) return;
     const std::lock_guard lock(BundleRegistryMutex);
     const auto it = BundleRegistry.find(bundle);
-    if (it != BundleRegistry.end() && !it->second.closing && it->second.version == nullptr) {
+    if (it != BundleRegistry.end() && !it->second.closing && !it->second.placeholder && it->second.version == nullptr) {
         it->second.version = snapshot.fVersion;
     }
 }
@@ -697,14 +926,14 @@ bool IsRegisteredResourceBundleHandle(const UResourceBundle* bundle) {
     if (!bundle) return false;
     const std::lock_guard lock(BundleRegistryMutex);
     const auto it = BundleRegistry.find(bundle);
-    return it != BundleRegistry.end() && !it->second.closing;
+    return it != BundleRegistry.end() && !it->second.closing && !it->second.placeholder;
 }
 
 bool IsInitializedResourceBundleHandle(const UResourceBundle* bundle) {
     if (!bundle) return false;
     const std::lock_guard lock(BundleRegistryMutex);
     const auto it = BundleRegistry.find(bundle);
-    return it != BundleRegistry.end() && !it->second.closing && it->second.initialized;
+    return it != BundleRegistry.end() && !it->second.closing && !it->second.placeholder && it->second.initialized;
 }
 
 bool SnapshotValidatedResourceBundle(
@@ -715,7 +944,7 @@ bool SnapshotValidatedResourceBundle(
     {
         const std::lock_guard lock(BundleRegistryMutex);
         const auto it = BundleRegistry.find(bundle);
-        if (it == BundleRegistry.end() || it->second.closing) return false;
+        if (it == BundleRegistry.end() || it->second.closing || it->second.reserved || it->second.placeholder) return false;
         entry = it->second;
     }
     isInitialized = entry.initialized;
@@ -774,7 +1003,7 @@ void APS5_VABI ures_close(UResourceBundle* resB) {
     {
         const std::lock_guard lock(BundleRegistryMutex);
         const auto it = BundleRegistry.find(resB);
-        if (it == BundleRegistry.end() || it->second.closing) {
+        if (it == BundleRegistry.end() || it->second.closing || it->second.reserved || it->second.placeholder) {
             throw std::runtime_error(std::string(__func__) + ": unknown resource bundle handle");
         }
         it->second.closing = true;
@@ -843,6 +1072,13 @@ void APS5_VABI ures_close(UResourceBundle* resB) {
 }
 
 void APS5_VABI ures_initStackObject_nid_postfix(UResourceBundle* resB) {
+    {
+        const std::lock_guard lock(BundleRegistryMutex);
+        const auto it = BundleRegistry.find(resB);
+        if (it != BundleRegistry.end() && (it->second.closing || it->second.reserved)) {
+            throw std::runtime_error(std::string(__func__) + ": resource bundle handle is busy or closing");
+        }
+    }
     const std::array<std::byte, Icu68ResourceBundleSize> cleared{};
     const int savedErrno = errno;
     const bool written = GuestWritable_nid_no_patch(resB, cleared.size()) && GuestCopyOut_nid_no_patch(resB, cleared.data(), cleared.size());
