@@ -60,6 +60,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -93,6 +94,7 @@ void DerefNode(Node* node) {
 
 class NodePtr {
     Node* node;
+    int uncaughtOnEntry{std::uncaught_exceptions()};
 
 public:
     explicit NodePtr(Node* value) : node(value) {
@@ -103,7 +105,15 @@ public:
     NodePtr& operator=(const NodePtr&) = delete;
 
     ~NodePtr() noexcept(false) {
-        if (node) DerefNode(node);
+        if (!node) return;
+        if (std::uncaught_exceptions() > uncaughtOnEntry) {
+            try {
+                NKWebKit::WebCoreAbi::SubNodeRefCount(node, 1, true, __func__);
+            } catch (...) {
+            }
+            return;
+        }
+        DerefNode(node);
     }
 
     void Assign(Node* value) {

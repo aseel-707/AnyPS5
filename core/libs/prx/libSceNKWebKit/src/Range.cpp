@@ -475,17 +475,37 @@ struct BoundaryUpdateRollbackGuard {
     ~BoundaryUpdateRollbackGuard() {
         if (!active) return;
         if (selfWriteAttempted && self) {
+            bool selfRestored = false;
             try {
                 WriteGuest(self, previous, function);
+                selfRestored = true;
             } catch (...) {
-                return;
+                Range observed{};
+                const int savedErrno = errno;
+                const bool copied = GuestCopyIn_nid_no_patch(&observed, self, sizeof(Range));
+                errno = savedErrno;
+                if (copied && std::memcmp(&observed, &previous, sizeof(Range)) == 0) {
+                    selfRestored = true;
+                }
             }
+            if (!selfRestored) return;
         }
+        bool adoptedSlotConsumed = false;
         if (slotWriteAttempted && adoptedSlot) {
+            bool slotRestored = false;
             try {
                 WriteGuest(adoptedSlot, adoptedContainer, function);
+                slotRestored = true;
             } catch (...) {
+                Node* observedSlot = nullptr;
+                const int savedErrno = errno;
+                const bool copied = GuestCopyIn_nid_no_patch(&observedSlot, adoptedSlot, sizeof(Node*));
+                errno = savedErrno;
+                if (copied && observedSlot == adoptedContainer) {
+                    slotRestored = true;
+                }
             }
+            adoptedSlotConsumed = !slotRestored;
         }
         if (resultWriteAttempted && result) {
             try {
@@ -502,6 +522,12 @@ struct BoundaryUpdateRollbackGuard {
         for (auto it = appliedAdds.rbegin(); it != appliedAdds.rend(); ++it) {
             try {
                 SubRefCount(it->node, static_cast<std::uint64_t>(it->delta), true, function);
+            } catch (...) {
+            }
+        }
+        if (adoptedSlotConsumed && adoptedContainer) {
+            try {
+                DerefNode(adoptedContainer, function);
             } catch (...) {
             }
         }
@@ -1012,6 +1038,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
+    RequireWritableGuest(self, __func__);
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
         WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
@@ -1025,6 +1052,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range13setStartAfterERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
+    RequireWritableGuest(self, __func__);
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
         WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
@@ -1038,6 +1066,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range12setEndBeforeERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
+    RequireWritableGuest(self, __func__);
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
         WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
@@ -1051,6 +1080,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range11setEndAfterERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
+    RequireWritableGuest(self, __func__);
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
         WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
@@ -1073,6 +1103,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
+    RequireWritableGuest(self, __func__);
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
         WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
@@ -1096,6 +1127,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadGuest(self, __func__));
+    RequireWritableGuest(self, __func__);
     if (NodeTypeOf(refNode, __func__) == NodeTypeDocumentType) {
         WriteVoidException(result, ExceptionCodeInvalidNodeTypeError, __func__);
         return result;
