@@ -66,6 +66,57 @@
 namespace GuestWriteWatch {
 namespace {
 
+#if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
+template <typename TTrap>
+bool TrapBefore(const TTrap& left, const TTrap& right) noexcept {
+    if (left.first != right.first) return left.first < right.first;
+    if (left.last != right.last) return left.last < right.last;
+    if (left.begin != right.begin) return left.begin < right.begin;
+    return left.end < right.end;
+}
+
+template <typename TTrap>
+void UpdateMaxLastFrom(std::vector<TTrap>& traps, std::size_t index) noexcept {
+    if (index >= traps.size()) return;
+    std::uintptr_t running = index > 0 ? traps[index - 1].maxLast : 0;
+    for (std::size_t i = index; i < traps.size(); ++i) {
+        running = std::max(running, traps[i].last);
+        traps[i].maxLast = running;
+    }
+}
+
+template <typename TTrap>
+void InsertSortedTrap(std::vector<TTrap>& traps, TTrap&& trap) {
+    const auto pos = std::lower_bound(traps.begin(), traps.end(), trap, &TrapBefore<TTrap>);
+    const auto index = static_cast<std::size_t>(pos - traps.begin());
+    traps.insert(pos, std::move(trap));
+    UpdateMaxLastFrom(traps, index);
+}
+
+template <typename TTrap>
+void CollectTrappedIntervals(const std::vector<TTrap>& traps, std::uintptr_t pageBytes, std::uintptr_t begin, std::uintptr_t end, std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& intervals) {
+    if (end <= begin || traps.empty()) return;
+    const auto first = begin & ~(pageBytes - 1);
+    const auto pageEnd = [pageBytes](std::uintptr_t address) { return (address + pageBytes - 1) & ~(pageBytes - 1); };
+    auto it = std::upper_bound(traps.begin(), traps.end(), first, [](std::uintptr_t address, const TTrap& trap) {
+        return address < trap.maxLast;
+    });
+    for (; it != traps.end() && it->first < end; ++it) {
+        if (it->last <= first) continue;
+        const auto trapFirst = std::max(it->first, first);
+        const auto trapLast = it->last <= end ? it->last : pageEnd(end);
+        for (auto page = trapFirst; page < trapLast; page += pageBytes) {
+            if (it->open[(page - it->first) / pageBytes] != 0) continue;
+            if (!intervals.empty() && intervals.back().second == page) {
+                intervals.back().second = page + pageBytes;
+            } else {
+                intervals.emplace_back(page, page + pageBytes);
+            }
+        }
+    }
+}
+#endif
+
 #if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
 constexpr std::uintptr_t PageBytes = 4096;
 
@@ -634,7 +685,10 @@ public:
     void Registered(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
         const std::lock_guard lock(_lock);
-        if (std::erase_if(_traps, [&](const Trap& trap) { return trap.owner == 0 && trap.first < pageEnd(end) && pageStart(begin) < trap.last; }) != 0) _dropped.fetch_add(1, std::memory_order_release);
+        if (std::erase_if(_traps, [&](const Trap& trap) { return trap.owner == 0 && trap.first < pageEnd(end) && pageStart(begin) < trap.last; }) != 0) {
+            UpdateMaxLastFrom(_traps, 0);
+            _dropped.fetch_add(1, std::memory_order_release);
+        }
         eraseProtections(begin, end);
         cut(_unlearned, begin, end);
         _unlearned.emplace(begin, end);
@@ -652,6 +706,7 @@ public:
                 ++it;
             }
         }
+        if (!dropped.empty()) UpdateMaxLastFrom(_traps, 0);
         for (const auto& trap : dropped) restore(trap);
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
         eraseProtections(begin, end);
@@ -683,6 +738,7 @@ public:
             }
             ++it;
         }
+        if (!dropped.empty()) UpdateMaxLastFrom(_traps, 0);
         for (const auto& trap : dropped) restoreExcluding(trap, first, last, newProtection);
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
         eraseProtections(begin, end);
@@ -709,23 +765,10 @@ public:
 
     void Trapped(std::uintptr_t begin, std::uintptr_t end, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (end <= begin || !_trapping.load(std::memory_order_acquire)) return;
-        const auto first = pageStart(begin);
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> intervals;
         {
             const std::lock_guard lock(_lock);
-            for (const auto& trap : _traps) {
-                if (trap.last <= first || end <= trap.first) continue;
-                const auto trapFirst = std::max(trap.first, first);
-                const auto trapLast = trap.last <= end ? trap.last : pageEnd(end);
-                for (auto page = trapFirst; page < trapLast; page += PageBytes) {
-                    if (trap.open[(page - trap.first) / PageBytes] != 0) continue;
-                    if (!intervals.empty() && intervals.back().second == page) {
-                        intervals.back().second = page + PageBytes;
-                    } else {
-                        intervals.emplace_back(page, page + PageBytes);
-                    }
-                }
-            }
+            CollectTrappedIntervals(_traps, PageBytes, begin, end, intervals);
         }
         if (intervals.empty()) return;
         std::sort(intervals.begin(), intervals.end());
@@ -751,7 +794,7 @@ public:
         }
         if (!Watch::Get().Covers(first, last)) return false;
         learn(first, last);
-        Trap trap{begin, end, first, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
+        Trap trap{begin, end, first, last, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
         const std::unique_lock transitionLock(_transitionLock);
         const std::lock_guard lock(_lock);
         if (held()) return true;
@@ -760,7 +803,7 @@ public:
         if (!protectionIs(first, last, PROT_READ | PROT_WRITE)) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& held) { return held.owner != 0 && held.first < last && first < held.last; })) return false;
         if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) return false;
-        _traps.push_back(std::move(trap));
+        InsertSortedTrap(_traps, std::move(trap));
         _trapping.store(true, std::memory_order_release);
         return true;
     }
@@ -775,8 +818,10 @@ public:
         const std::lock_guard lock(_lock);
         const auto found = std::find_if(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; });
         if (found == _traps.end()) return;
+        const auto index = static_cast<std::size_t>(found - _traps.begin());
         const auto released = std::move(*found);
         _traps.erase(found);
+        UpdateMaxLastFrom(_traps, index);
         _dropped.fetch_add(1, std::memory_order_release);
         restore(released);
     }
@@ -921,6 +966,7 @@ private:
         std::uintptr_t end;
         std::uintptr_t first;
         std::uintptr_t last;
+        std::uintptr_t maxLast;
         pid_t owner;
         std::uint64_t batch;
         std::vector<std::uint8_t> open;
@@ -1120,6 +1166,7 @@ private:
                 ++it;
             }
         }
+        if (!resolved.empty()) UpdateMaxLastFrom(_traps, 0);
         for (const auto& trap : resolved) restore(trap);
     }
 
@@ -2569,6 +2616,7 @@ public:
                 ++it;
             }
         }
+        if (!dropped.empty()) UpdateMaxLastFrom(_traps, 0);
         for (const auto& trap : dropped) restore(trap);
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
     }
@@ -2587,23 +2635,10 @@ public:
 
     void Trapped(std::uintptr_t begin, std::uintptr_t end, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (end <= begin || !_trapping.load(std::memory_order_acquire)) return;
-        const auto first = pageStart(begin);
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> intervals;
         {
             const std::lock_guard lock(_lock);
-            for (const auto& trap : _traps) {
-                if (trap.last <= first || end <= trap.first) continue;
-                const auto trapFirst = std::max(trap.first, first);
-                const auto trapLast = trap.last <= end ? trap.last : pageEnd(end);
-                for (auto page = trapFirst; page < trapLast; page += PageBytes) {
-                    if (trap.open[(page - trap.first) / PageBytes] != 0) continue;
-                    if (!intervals.empty() && intervals.back().second == page) {
-                        intervals.back().second = page + PageBytes;
-                    } else {
-                        intervals.emplace_back(page, page + PageBytes);
-                    }
-                }
-            }
+            CollectTrappedIntervals(_traps, PageBytes, begin, end, intervals);
         }
         if (intervals.empty()) return;
         std::sort(intervals.begin(), intervals.end());
@@ -2628,7 +2663,7 @@ public:
             if (held()) return true;
         }
         if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first) || GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first)) return false;
-        Trap trap{begin, end, first, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
+        Trap trap{begin, end, first, last, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
         const std::unique_lock transitionLock(_transitionLock);
         const std::lock_guard lock(_lock);
         if (held()) return true;
@@ -2640,7 +2675,7 @@ public:
             protect(first, last, PAGE_READWRITE);
             return false;
         }
-        _traps.push_back(std::move(trap));
+        InsertSortedTrap(_traps, std::move(trap));
         _trapping.store(true, std::memory_order_release);
         return true;
     }
@@ -2655,8 +2690,10 @@ public:
         const std::lock_guard lock(_lock);
         const auto found = std::find_if(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; });
         if (found == _traps.end()) return;
+        const auto index = static_cast<std::size_t>(found - _traps.begin());
         const auto released = std::move(*found);
         _traps.erase(found);
+        UpdateMaxLastFrom(_traps, index);
         _dropped.fetch_add(1, std::memory_order_release);
         restore(released);
     }
@@ -2788,6 +2825,7 @@ private:
         std::uintptr_t end;
         std::uintptr_t first;
         std::uintptr_t last;
+        std::uintptr_t maxLast;
         DWORD owner;
         std::uint64_t batch;
         std::vector<std::uint8_t> open;
@@ -2916,6 +2954,7 @@ private:
                 ++it;
             }
         }
+        if (!resolved.empty()) UpdateMaxLastFrom(_traps, 0);
         for (const auto& trap : resolved) restore(trap);
     }
 
@@ -2929,8 +2968,10 @@ private:
                 continue;
             }
             if (std::find(taken.begin(), storedEnd, std::pair{it->begin, it->end}) != storedEnd) {
+                const auto index = static_cast<std::size_t>(it - _traps.begin());
                 const auto removed = std::move(*it);
                 it = _traps.erase(it);
+                UpdateMaxLastFrom(_traps, index);
                 restore(removed);
                 continue;
             }
