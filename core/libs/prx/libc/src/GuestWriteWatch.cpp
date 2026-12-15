@@ -1295,6 +1295,7 @@ public:
         if (end <= begin) return;
         std::vector<std::uint8_t> pages((end - begin) / _page, Written | Fresh);
         std::vector<bool> queried(pages.size(), false);
+        auto discardNode = makeDiscardNode();
         const Lock lock(_lock);
         for (auto cursor = begin; cursor < end;) {
             mach_vm_address_t address = cursor;
@@ -1321,7 +1322,7 @@ public:
         });
         dropTraps(begin, end);
         erase(begin, end);
-        clearRecentDiscard(begin, end);
+        clearDiscarded(begin, end, discardNode);
         _ranges.emplace(begin, Range{end, std::move(pages)});
     }
 
@@ -1330,9 +1331,10 @@ public:
         begin = pageStart(begin);
         end = pageEnd(end);
         if (end <= begin) return false;
+        auto discardNode = makeDiscardNode();
         const Lock lock(_lock);
         dropTraps(begin, end);
-        clearRecentDiscard(begin, end);
+        clearDiscarded(begin, end, discardNode);
         return erase(begin, end);
     }
 
@@ -1345,6 +1347,7 @@ public:
         begin = pageStart(begin);
         end = pageEnd(end);
         if (end <= begin) return false;
+        auto discardNode = makeDiscardNode();
         const Lock lock(_lock);
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> reopenRuns;
         for (const auto& [first, last] : takeTraps(begin, end)) {
@@ -1363,9 +1366,9 @@ public:
         }
         const bool erased = erase(begin, end, false);
         if (newProtection == PROT_NONE) {
-            clearRecentDiscard(begin, end);
+            clearDiscarded(begin, end, discardNode);
         } else if (erased && (newProtection < 0 || (newProtection & (PROT_READ | PROT_WRITE)) != 0)) {
-            recordRecentDiscard(begin, end);
+            recordDiscarded(begin, end, discardNode);
         }
         for (const auto& [runBegin, runEnd] : reopenRuns) {
             if (newProtection != PROT_NONE) ::mprotect(reinterpret_cast<void*>(runBegin), runEnd - runBegin, newProtection);
@@ -1780,41 +1783,74 @@ private:
         if (previous.sa_handler == SIG_DFL) ::raise(signal);
     }
 
-    void recordRecentDiscard(std::uintptr_t begin, std::uintptr_t end) noexcept {
-        if (end <= begin) return;
-        _recentDiscards[_recentDiscardCursor] = {begin, end};
-        _recentDiscardCursor = (_recentDiscardCursor + 1) % RecentDiscardsCapacity;
+    static std::map<std::uintptr_t, std::uintptr_t>::node_type makeDiscardNode() {
+        std::map<std::uintptr_t, std::uintptr_t> tmp;
+        return tmp.extract(tmp.emplace(0, 0).first);
     }
 
-    void clearRecentDiscard(std::uintptr_t begin, std::uintptr_t end) noexcept {
+    void recordDiscarded(std::uintptr_t begin, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& node) noexcept {
         if (end <= begin) return;
-        for (std::size_t i = 0; i < RecentDiscardsCapacity; ++i) {
-            auto& entry = _recentDiscards[i];
-            if (entry.end <= begin || end <= entry.begin) continue;
-            if (begin <= entry.begin && end >= entry.end) {
-                entry = {0, 0};
-            } else if (begin <= entry.begin) {
-                entry.begin = end;
-            } else if (end >= entry.end) {
-                entry.end = begin;
+        auto it = _discarded.lower_bound(begin);
+        if (it != _discarded.begin() && std::prev(it)->second >= begin) --it;
+        std::uintptr_t mergedBegin = begin;
+        std::uintptr_t mergedEnd = end;
+        auto first = it;
+        while (it != _discarded.end() && it->first <= mergedEnd) {
+            mergedBegin = std::min(mergedBegin, it->first);
+            mergedEnd = std::max(mergedEnd, it->second);
+            ++it;
+        }
+        if (first != it) {
+            auto reused = _discarded.extract(first++);
+            _discarded.erase(first, it);
+            reused.key() = mergedBegin;
+            reused.mapped() = mergedEnd;
+            _discarded.insert(std::move(reused));
+        } else if (node) {
+            node.key() = mergedBegin;
+            node.mapped() = mergedEnd;
+            _discarded.insert(std::move(node));
+        }
+    }
+
+    void clearDiscarded(std::uintptr_t begin, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& splitNode) noexcept {
+        if (end <= begin) return;
+        auto it = _discarded.lower_bound(begin);
+        if (it != _discarded.begin() && std::prev(it)->second > begin) --it;
+        while (it != _discarded.end() && it->first < end) {
+            const auto rangeBegin = it->first;
+            const auto rangeEnd = it->second;
+            if (rangeBegin < begin && rangeEnd > end) {
+                it->second = begin;
+                if (splitNode) {
+                    splitNode.key() = end;
+                    splitNode.mapped() = rangeEnd;
+                    _discarded.insert(std::move(splitNode));
+                }
+                break;
+            }
+            if (rangeBegin < begin) {
+                it->second = begin;
+                ++it;
+            } else if (rangeEnd > end) {
+                auto reused = _discarded.extract(it++);
+                reused.key() = end;
+                reused.mapped() = rangeEnd;
+                _discarded.insert(std::move(reused));
+                break;
             } else {
-                const auto tailEnd = entry.end;
-                entry.end = begin;
-                if (_recentDiscardCursor == i) _recentDiscardCursor = (_recentDiscardCursor + 1) % RecentDiscardsCapacity;
-                recordRecentDiscard(end, tailEnd);
+                it = _discarded.erase(it);
             }
         }
     }
 
-    bool recentlyDiscarded(std::uintptr_t page) const noexcept {
-        for (const auto& entry : _recentDiscards) {
-            if (page >= entry.begin && page < entry.end) return true;
-        }
-        return false;
+    bool isDiscarded(std::uintptr_t page) const noexcept {
+        auto it = _discarded.upper_bound(page);
+        return it != _discarded.begin() && page < std::prev(it)->second;
     }
 
     bool retryDiscarded(std::uintptr_t address, std::uintptr_t page, bool write) const {
-        if (!recentlyDiscarded(page)) return false;
+        if (!isDiscarded(page)) return false;
         mach_vm_address_t regionAddress = page;
         mach_vm_size_t regionSize = 0;
         vm_region_basic_info_data_64_t info{};
@@ -2183,18 +2219,12 @@ private:
         return removed;
     }
 
-    static constexpr std::size_t RecentDiscardsCapacity = 64;
-    struct DiscardedRange {
-        std::uintptr_t begin = 0;
-        std::uintptr_t end = 0;
-    };
     const std::uintptr_t _page = static_cast<std::uintptr_t>(::getpagesize());
     std::size_t _faultAhead = 32;
     bool _available = false;
     std::shared_mutex _transitionLock;
     Mutex _lock;
-    std::array<DiscardedRange, RecentDiscardsCapacity> _recentDiscards{};
-    std::size_t _recentDiscardCursor = 0;
+    std::map<std::uintptr_t, std::uintptr_t> _discarded;
     std::map<std::uintptr_t, Range> _ranges;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _ownStores;

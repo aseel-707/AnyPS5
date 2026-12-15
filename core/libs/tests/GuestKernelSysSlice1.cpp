@@ -904,6 +904,103 @@ void CheckMemoryExports() {
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(trappedTarget), PageSize) == 0,
                     "unmap after read-trap replacement test failed");
         }
+#if defined(__linux__) || defined(__APPLE__)
+        {
+            std::int64_t partialPhysA = -1;
+            std::int64_t partialPhysB = -1;
+            Require(sceKernelAllocateDirectMemory2(0, totalDmem, PageSize, PageSize, 0, &partialPhysA) == 0 && partialPhysA >= 0,
+                    "sceKernelAllocateDirectMemory2 A for partial run failure test failed");
+            Require(sceKernelAllocateDirectMemory2(partialPhysA + static_cast<std::int64_t>(PageSize), totalDmem, PageSize, PageSize, 0, &partialPhysB) == 0 &&
+                        partialPhysB == partialPhysA + static_cast<std::int64_t>(PageSize),
+                    "sceKernelAllocateDirectMemory2 adjacent B for partial run failure test failed");
+            void* partialTarget = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&partialTarget, PageSize * 2, GuestProtReadWrite, 0) == 0 && partialTarget != nullptr,
+                    "initial 2-page flexible map for partial run failure test failed");
+            auto* partialBytes = static_cast<unsigned char*>(partialTarget);
+            std::memset(partialBytes, 0x5e, PageSize * 2);
+            const auto partialStart = reinterpret_cast<std::uintptr_t>(partialTarget);
+            const auto partialEnd = partialStart + PageSize * 2;
+            const bool watchAvail = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
+            if (watchAvail) {
+                const auto ignoreWritten = [](void*, std::uintptr_t, std::uintptr_t) {};
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(partialStart, PageSize * 2, ignoreWritten, nullptr),
+                        "initial Collect to arm pages for partial run failure test failed");
+            }
+            static std::atomic<bool> partialRunHookFired{false};
+            static std::uintptr_t partialFaultAddr = 0;
+            static std::atomic<bool> partialFaultStarted{false};
+            static std::atomic<bool> partialFaultFinished{false};
+            static std::atomic<bool> partialFaultResult{true};
+            static std::thread partialFaultThread;
+            partialRunHookFired.store(false, std::memory_order_release);
+            partialFaultAddr = partialStart;
+            partialFaultStarted.store(false, std::memory_order_release);
+            partialFaultFinished.store(false, std::memory_order_release);
+            partialFaultResult.store(true, std::memory_order_release);
+            DirectMemoryFailOnRunMapForTest([](std::size_t runIndex) -> bool {
+                if (runIndex != 1) return false;
+                partialRunHookFired.store(true, std::memory_order_release);
+#ifdef __APPLE__
+                if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+                    partialFaultThread = std::thread([] {
+                        partialFaultStarted.store(true, std::memory_order_release);
+                        const bool handled = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(partialFaultAddr);
+                        partialFaultResult.store(handled, std::memory_order_release);
+                        partialFaultFinished.store(true, std::memory_order_release);
+                    });
+                    while (!partialFaultStarted.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    Require(!partialFaultFinished.load(std::memory_order_acquire),
+                            "HandleFault ran while partial AddMapping transition guard was held on macOS");
+                }
+#endif
+                return true;
+            });
+            bool threwPartialRun = false;
+            try {
+                void* fixedPartial = partialTarget;
+                sceKernelInternalMapNamedDirectMemory(&fixedPartial, PageSize * 2, GuestProtReadWrite, GuestMapFixed, partialPhysA, PageSize, "partial_fail_dmem");
+            } catch (const std::system_error&) {
+                threwPartialRun = true;
+            }
+            DirectMemoryFailOnRunMapForTest(nullptr);
+            if (partialFaultThread.joinable()) partialFaultThread.join();
+            Require(partialRunHookFired.load(std::memory_order_acquire),
+                    "partial run map failure hook did not fire on second physical run");
+            Require(threwPartialRun, "partial run map failure did not throw system_error");
+            Require(!GuestRangeMapped(partialStart, partialEnd),
+                    "partial run map failure left replaced range registered");
+            if (watchAvail) {
+                Require(!GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(partialStart, PageSize * 2),
+                        "partial run map failure left stale write-watch coverage");
+#ifdef __APPLE__
+                Require(partialFaultFinished.load(std::memory_order_acquire),
+                        "waiting HandleFault did not finish after partial run recovery on macOS");
+                Require(!partialFaultResult.load(std::memory_order_acquire),
+                        "waiting HandleFault applied stale protection during partial run recovery on macOS");
+                mach_vm_address_t regionAddr = partialStart;
+                mach_vm_size_t regionSize = 0;
+                vm_region_basic_info_data_64_t regionInfo{};
+                mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t regionObject = MACH_PORT_NULL;
+                if (mach_vm_region(mach_task_self(), &regionAddr, &regionSize, VM_REGION_BASIC_INFO_64,
+                                   reinterpret_cast<vm_region_info_t>(&regionInfo), &regionCount, &regionObject) == KERN_SUCCESS &&
+                    regionAddr <= partialStart && regionAddr + regionSize >= partialStart + PageSize) {
+                    Require(regionInfo.protection == VM_PROT_NONE,
+                            "partial run recovery did not keep first replacement run PROT_NONE on macOS");
+                }
+#endif
+            }
+            Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                    "partial run map failure did not restore flexible availability");
+            Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 && mappedAfterSys == mappedBefore,
+                    "partial run map failure did not restore resident fmem count");
+            Require(sceKernelReleaseDirectMemory(partialPhysA, PageSize) == 0, "release partialPhysA failed");
+            Require(sceKernelReleaseDirectMemory(partialPhysB, PageSize) == 0, "release partialPhysB failed");
+        }
+#endif
 #ifdef __APPLE__
         {
             void* collectTarget = nullptr;
@@ -986,6 +1083,52 @@ void CheckMemoryExports() {
             }
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(faultTarget), PageSize) == 0,
                     "unmap after macOS discarded-fault transition test failed");
+        }
+        {
+            {
+                std::ofstream out("app0/slice1_discard_evict.bin", std::ios::binary | std::ios::trunc);
+                std::vector<char> payload(PageSize, static_cast<char>(0x42));
+                out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            }
+            const int evictFd = sceKernelOpen("/app0/slice1_discard_evict.bin", 0, 0);
+            Require(evictFd >= 0, "sceKernelOpen for macOS discard-eviction test failed");
+            void* fileTarget = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&fileTarget, PageSize, GuestProtReadWrite, 0) == 0 && fileTarget != nullptr,
+                    "initial flexible map for macOS discard-eviction test failed");
+            constexpr std::size_t EvictPages = 70;
+            void* otherTarget = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&otherTarget, PageSize * EvictPages * 2, GuestProtReadWrite, 0) == 0 && otherTarget != nullptr,
+                    "second flexible map for macOS discard-eviction test failed");
+            if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+                static_cast<unsigned char*>(fileTarget)[0] = 0x21;
+                const auto ignoreWritten = [](void*, std::uintptr_t, std::uintptr_t) {};
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(
+                            reinterpret_cast<std::uintptr_t>(fileTarget), PageSize, ignoreWritten, nullptr),
+                        "initial Collect for macOS discard-eviction test failed");
+                constexpr int GuestMapPrivateFixed = 0x12;
+                void* fileMapped = mmap2_nid_postfix(fileTarget, PageSize, GuestProtReadWrite, GuestMapPrivateFixed, evictFd, 0);
+                Require(fileMapped == fileTarget, "fixed file overlap replacement for macOS discard-eviction test failed");
+                auto* otherBytes = static_cast<unsigned char*>(otherTarget);
+                for (std::size_t i = 0; i < EvictPages; ++i) {
+                    void* page = otherBytes + (i * 2) * PageSize;
+                    Require(GuestWriteWatch::GuestWriteWatchDiscard_nid_no_patch(page, PageSize, PROT_READ | PROT_WRITE),
+                            "subsequent Discard in macOS discard-eviction test failed");
+                }
+                Require(GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(fileTarget)),
+                        "HandleFault rejected delayed write fault on file-overlap replacement after 70 later discards on macOS");
+                Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(fileTarget), PageSize) == 0,
+                        "unmap fileTarget in macOS discard-eviction test failed");
+                fileTarget = nullptr;
+                Require(!GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(fileMapped)),
+                        "HandleFault accepted write fault after unmapping file-overlap replacement on macOS");
+            }
+            if (fileTarget != nullptr) {
+                Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(fileTarget), PageSize) == 0,
+                        "unmap fileTarget cleanup in macOS discard-eviction test failed");
+            }
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(otherTarget), PageSize * EvictPages * 2) == 0,
+                    "unmap otherTarget in macOS discard-eviction test failed");
+            Require(sceKernelClose(evictFd) == 0, "sceKernelClose in macOS discard-eviction test failed");
         }
 #endif
 #endif
