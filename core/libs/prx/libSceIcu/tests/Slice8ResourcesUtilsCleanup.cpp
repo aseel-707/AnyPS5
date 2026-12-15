@@ -33,6 +33,13 @@
 #include <type_traits>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 void Require(bool condition, const std::string& message) {
@@ -46,6 +53,22 @@ bool Throws(const std::function<void()>& body) {
     } catch (const std::exception&) {
         return true;
     }
+}
+
+bool ThrowsGuestFault(const std::function<void()>& body) {
+    try {
+        body();
+        return false;
+    } catch (const std::exception& error) {
+        return std::string_view(error.what()).find("called with an input the console module faults on") !=
+            std::string_view::npos;
+    }
+}
+
+bool PointerInRange(const void* ptr, const void* start, std::size_t bytes) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const auto begin = reinterpret_cast<std::uintptr_t>(start);
+    return addr >= begin && addr <= begin + bytes;
 }
 
 constexpr std::size_t HeaderSize = 32;
@@ -561,6 +584,145 @@ void TestResDataExports() {
         "URES_TABLE32 rejects key starting outside local key region");
     Require(Throws([&] { static_cast<void>(res_getResource_nid_postfix(&t32Res, "bad")); }),
         "res_getResource rejects URES_TABLE32 key terminated outside local key region");
+
+    const std::uint8_t* resBase = resBytes.data() + HeaderSize;
+    const std::size_t resLen = resBytes.size() - HeaderSize;
+    Require(PointerInRange(strPtr, resBase, resLen), "res_getStringNoTrace rebases pointer to guest buffer");
+    Require(PointerInRange(outKey, resBase, resLen), "res_getTableItemByIndex rebases key pointer to guest buffer");
+    Require(PointerInRange(nullIdxKey, resBase, resLen), "res_getTableItemByKey rebases key pointer to guest buffer");
+    Require(PointerInRange(binPtr, resBase, resLen), "res_getBinaryNoTrace rebases pointer to guest buffer");
+    Require(PointerInRange(ivecPtr, resBase, resLen), "res_getIntVectorNoTrace rebases pointer to guest buffer");
+    Require(PointerInRange(aliasPtr, resBase, resLen), "res_getAlias rebases pointer to guest buffer");
+
+    auto mutableBytes = BuildRichResB();
+    UDataInfo mutInfo{};
+    std::memcpy(&mutInfo, mutableBytes.data() + 4, sizeof(mutInfo));
+    ResourceData mutRes{};
+    std::int32_t mutStatus = 0;
+    const std::uint8_t* mutBase = mutableBytes.data() + HeaderSize;
+    const std::size_t mutLen = mutableBytes.size() - HeaderSize;
+    res_read_nid_postfix(&mutRes, &mutInfo, mutBase, static_cast<std::int32_t>(mutLen), &mutStatus);
+    Require(mutStatus == 0, "res_read mutableBytes");
+    const std::uint32_t mutRoot = mutRes.rootRes;
+    const std::uint32_t mutStr = res_getResource_nid_postfix(&mutRes, "str");
+    const std::uint32_t mutArr = res_getResource_nid_postfix(&mutRes, "arr");
+    const std::uint32_t mutBin = res_getResource_nid_postfix(&mutRes, "bin");
+    const std::uint32_t mutIvec = res_getResource_nid_postfix(&mutRes, "ivec");
+    const std::uint32_t mutAlias = res_getResource_nid_postfix(&mutRes, "al");
+    const std::size_t mutTableOff = HeaderSize + static_cast<std::size_t>(mutRoot & 0x0fffffffu) * 4u;
+    const std::size_t mutStrOff = HeaderSize + static_cast<std::size_t>(mutStr & 0x0fffffffu) * 4u;
+    const std::size_t mutArrOff = HeaderSize + static_cast<std::size_t>(mutArr & 0x0fffffffu) * 4u;
+    const std::size_t mutBinOff = HeaderSize + static_cast<std::size_t>(mutBin & 0x0fffffffu) * 4u;
+    const std::size_t mutIvecOff = HeaderSize + static_cast<std::size_t>(mutIvec & 0x0fffffffu) * 4u;
+    const std::size_t mutAliasOff = HeaderSize + static_cast<std::size_t>(mutAlias & 0x0fffffffu) * 4u;
+    const auto originalMutableBytes = mutableBytes;
+
+    std::atomic<bool> stopMutating{false};
+    std::thread mutator([&] {
+        bool corrupt = false;
+        while (!stopMutating.load(std::memory_order_relaxed)) {
+            corrupt = !corrupt;
+            if (corrupt) {
+                Put16(mutableBytes, mutTableOff, 0xFFFFu);
+                Put16(mutableBytes, mutTableOff + 2u, 0xFFFEu);
+                Put32(mutableBytes, mutStrOff, 0x7FFFFFFFu);
+                Put32(mutableBytes, mutArrOff, 0x7FFFFFFFu);
+                Put32(mutableBytes, mutBinOff, 0x7FFFFFFFu);
+                Put32(mutableBytes, mutIvecOff, 0x7FFFFFFFu);
+                Put32(mutableBytes, mutAliasOff, 0x7FFFFFFFu);
+                Put32(mutableBytes, HeaderSize + (1u + URES_INDEX_BUNDLE_TOP) * 4u, 0x10000000u);
+            } else {
+                std::memcpy(mutableBytes.data() + mutTableOff, originalMutableBytes.data() + mutTableOff, 4u);
+                std::memcpy(mutableBytes.data() + mutStrOff, originalMutableBytes.data() + mutStrOff, 4u);
+                std::memcpy(mutableBytes.data() + mutArrOff, originalMutableBytes.data() + mutArrOff, 4u);
+                std::memcpy(mutableBytes.data() + mutBinOff, originalMutableBytes.data() + mutBinOff, 4u);
+                std::memcpy(mutableBytes.data() + mutIvecOff, originalMutableBytes.data() + mutIvecOff, 4u);
+                std::memcpy(mutableBytes.data() + mutAliasOff, originalMutableBytes.data() + mutAliasOff, 4u);
+                std::memcpy(
+                    mutableBytes.data() + HeaderSize + (1u + URES_INDEX_BUNDLE_TOP) * 4u,
+                    originalMutableBytes.data() + HeaderSize + (1u + URES_INDEX_BUNDLE_TOP) * 4u,
+                    4u);
+            }
+        }
+    });
+
+    for (int iter = 0; iter < 500; ++iter) {
+        try {
+            static_cast<void>(res_getResource_nid_postfix(&mutRes, "str"));
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            static_cast<void>(res_countArrayItems_nid_postfix(&mutRes, mutArr));
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            static_cast<void>(res_getArrayItem_nid_postfix(&mutRes, mutArr, 0));
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            const char* k = nullptr;
+            const std::uint32_t r = res_getTableItemByIndex_nid_postfix(&mutRes, mutRoot, 0, &k);
+            if (r != RES_BOGUS && k != nullptr) {
+                Require(PointerInRange(k, mutBase, mutLen), "concurrent res_getTableItemByIndex key in guest buffer");
+            }
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            const char* k = "str";
+            std::int32_t kIdx = -1;
+            const std::uint32_t r = res_getTableItemByKey_nid_postfix(&mutRes, mutRoot, &kIdx, &k);
+            if (r != RES_BOGUS && k != nullptr) {
+                Require(PointerInRange(k, mutBase, mutLen), "concurrent res_getTableItemByKey key in guest buffer");
+            }
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            std::int32_t l = 0;
+            const char16_t* p = res_getStringNoTrace_nid_postfix(&mutRes, mutStr, &l);
+            if (p != nullptr && l > 0) {
+                Require(PointerInRange(p, mutBase, mutLen), "concurrent res_getStringNoTrace ptr in guest buffer");
+            }
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            std::int32_t l = 0;
+            const std::uint8_t* p = res_getBinaryNoTrace_nid_postfix(&mutRes, mutBin, &l);
+            if (p != nullptr && l > 0) {
+                Require(PointerInRange(p, mutBase, mutLen), "concurrent res_getBinaryNoTrace ptr in guest buffer");
+            }
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            std::int32_t l = 0;
+            const std::int32_t* p = res_getIntVectorNoTrace_nid_postfix(&mutRes, mutIvec, &l);
+            if (p != nullptr && l > 0) {
+                Require(PointerInRange(p, mutBase, mutLen), "concurrent res_getIntVectorNoTrace ptr in guest buffer");
+            }
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            std::int32_t l = 0;
+            const char16_t* p = res_getAlias_nid_postfix(&mutRes, mutAlias, &l);
+            if (p != nullptr && l > 0) {
+                Require(PointerInRange(p, mutBase, mutLen), "concurrent res_getAlias ptr in guest buffer");
+            }
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            ResourceData raceReadRes{};
+            std::int32_t raceReadStatus = 0;
+            res_read_nid_postfix(&raceReadRes, &mutInfo, mutBase, static_cast<std::int32_t>(mutLen), &raceReadStatus);
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            ResourceData raceReadUnknownLen{};
+            std::int32_t raceReadStatus = 0;
+            res_read_nid_postfix(&raceReadUnknownLen, &mutInfo, mutBase, -1, &raceReadStatus);
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    stopMutating.store(true, std::memory_order_relaxed);
+    mutator.join();
 }
 
 void TestUresExports() {
@@ -1182,9 +1344,41 @@ void TestUclnExports() {
     ucln_cleanupOne_nid_postfix(999);
     ucln_registerCleanup_nid_postfix(-1, CleanupFuncA);
     ucln_registerCleanup_nid_postfix(999, CleanupFuncA);
-    Require(Throws([&] {
+    Require(ThrowsGuestFault([&] {
         ucln_registerCleanup_nid_postfix(4, reinterpret_cast<std::int8_t (APS5_VABI*)()>(static_cast<std::uintptr_t>(1)));
     }), "ucln_registerCleanup rejects non-executable callback");
+    Require(ThrowsGuestFault([&] {
+        ucln_registerCleanup_nid_postfix(4, reinterpret_cast<std::int8_t (APS5_VABI*)()>(&u_cleanup_nid_postfix));
+    }), "ucln_registerCleanup rejects host libSceIcu callback");
+    Require(ThrowsGuestFault([&] {
+        ucln_registerCleanup_nid_postfix(4, reinterpret_cast<std::int8_t (APS5_VABI*)()>(&GuestExecutableAddress_nid_no_patch));
+    }), "ucln_registerCleanup rejects host libc callback");
+    Require(ThrowsGuestFault([&] {
+        ucln_registerCleanup_nid_postfix(4, reinterpret_cast<std::int8_t (APS5_VABI*)()>(&std::free));
+    }), "ucln_registerCleanup rejects host C runtime callback");
+
+#ifdef _WIN32
+    void* anonExec = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    Require(anonExec != nullptr, "allocate anonymous executable page for ucln test");
+    static_cast<std::uint8_t*>(anonExec)[0] = 0xC3;
+    DWORD oldProt = 0;
+    Require(VirtualProtect(anonExec, 4096, PAGE_EXECUTE_READ, &oldProt) != 0, "protect anonymous executable page");
+#else
+    const std::size_t execPageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+    void* anonExec = mmap(nullptr, execPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(anonExec != MAP_FAILED, "map anonymous executable page for ucln test");
+    static_cast<std::uint8_t*>(anonExec)[0] = 0xC3;
+    Require(mprotect(anonExec, execPageSize, PROT_READ | PROT_EXEC) == 0, "protect anonymous executable page");
+#endif
+    Require(ThrowsGuestFault([&] {
+        ucln_registerCleanup_nid_postfix(4, reinterpret_cast<std::int8_t (APS5_VABI*)()>(anonExec));
+    }), "ucln_registerCleanup rejects anonymous executable mapping callback");
+#ifdef _WIN32
+    VirtualFree(anonExec, 0, MEM_RELEASE);
+#else
+    munmap(anonExec, execPageSize);
+#endif
+    Require(CleanupCounterA == 0, "rejected host callback registrations did not invoke CleanupFuncA");
 
     u_setDataDirectory_nid_postfix("/tmp/icu-test-dir");
     ucln_registerCleanup_nid_postfix(3, CleanupFuncThrows);

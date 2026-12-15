@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -23,6 +24,26 @@ struct ValidatedResourceData {
     ResourceData data{};
     std::size_t byteLength = 0;
     std::size_t p16BitUnitsCount = 0;
+};
+
+struct HostResourceSnapshot {
+    std::vector<std::uint8_t> bytes;
+    ResourceData data{};
+    const std::uint8_t* guestBase = nullptr;
+    std::size_t byteLength = 0;
+    std::size_t p16BitUnitsCount = 0;
+
+    template <typename T>
+    const T* RebaseToGuest(const T* hostPtr) const {
+        if (!hostPtr || !guestBase || bytes.empty()) return hostPtr;
+        const auto addr = reinterpret_cast<std::uintptr_t>(hostPtr);
+        const auto start = reinterpret_cast<std::uintptr_t>(bytes.data());
+        const auto end = start + byteLength;
+        if (addr >= start && addr <= end) {
+            return reinterpret_cast<const T*>(guestBase + (addr - start));
+        }
+        return hostPtr;
+    }
 };
 
 std::mutex ResourceDataRegistryMutex;
@@ -69,7 +90,7 @@ void RegisterValidatedResourceData(const ValidatedResourceData& entry) {
     ResourceDataRegistry[entry.data.pRoot] = entry;
 }
 
-ValidatedResourceData ReadValidatedResourceData(const ResourceData* pResData, const char* caller) {
+HostResourceSnapshot SnapshotValidatedResourceData(const ResourceData* pResData, const char* caller) {
     if (!pResData) throw std::invalid_argument(std::string(caller) + ": null ResourceData");
     ResourceData local{};
     ReadGuest(&local, pResData, sizeof(local), caller);
@@ -93,11 +114,29 @@ ValidatedResourceData ReadValidatedResourceData(const ResourceData* pResData, co
         local.rootRes != entry.data.rootRes) {
         throw std::invalid_argument(std::string(caller) + ": tampered ResourceData");
     }
-    RequireReadable(local.pRoot, entry.byteLength, caller);
-    return entry;
+    HostResourceSnapshot snapshot;
+    snapshot.guestBase = reinterpret_cast<const std::uint8_t*>(entry.data.pRoot);
+    snapshot.byteLength = entry.byteLength;
+    snapshot.p16BitUnitsCount = entry.p16BitUnitsCount;
+    snapshot.bytes.resize(std::max<std::size_t>(entry.byteLength, sizeof(std::int32_t)));
+    if (entry.byteLength > 0) {
+        ReadGuest(snapshot.bytes.data(), entry.data.pRoot, entry.byteLength, caller);
+    }
+    snapshot.data = entry.data;
+    snapshot.data.pRoot = reinterpret_cast<const std::int32_t*>(snapshot.bytes.data());
+    if (entry.data.p16BitUnits) {
+        const auto guestStart = reinterpret_cast<std::uintptr_t>(snapshot.guestBase);
+        const auto guestEnd = guestStart + entry.byteLength;
+        const auto unitsAddr = reinterpret_cast<std::uintptr_t>(entry.data.p16BitUnits);
+        if (unitsAddr >= guestStart && unitsAddr <= guestEnd) {
+            snapshot.data.p16BitUnits = reinterpret_cast<const std::uint16_t*>(
+                snapshot.bytes.data() + (unitsAddr - guestStart));
+        }
+    }
+    return snapshot;
 }
 
-void ValidateKey16(const ValidatedResourceData& entry, std::uint16_t keyOffset, const char* caller) {
+void ValidateKey16(const HostResourceSnapshot& entry, std::uint16_t keyOffset, const char* caller) {
     if (entry.data.localKeyLimit <= 0) {
         throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
     }
@@ -110,7 +149,7 @@ void ValidateKey16(const ValidatedResourceData& entry, std::uint16_t keyOffset, 
     }
 }
 
-void ValidateKey32(const ValidatedResourceData& entry, std::int32_t keyOffset, const char* caller) {
+void ValidateKey32(const HostResourceSnapshot& entry, std::int32_t keyOffset, const char* caller) {
     if (keyOffset < 0 || entry.data.localKeyLimit <= 0) {
         throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
     }
@@ -123,7 +162,7 @@ void ValidateKey32(const ValidatedResourceData& entry, std::int32_t keyOffset, c
     }
 }
 
-void ValidateResourceLayout(const ValidatedResourceData& entry, Resource res, const char* caller) {
+void ValidateResourceLayout(const HostResourceSnapshot& entry, Resource res, const char* caller) {
     if (res == RES_BOGUS) return;
     const std::uint32_t type = RES_GET_TYPE(res);
     const std::uint32_t offset = RES_GET_OFFSET(res);
@@ -247,7 +286,7 @@ void ValidateResourceLayout(const ValidatedResourceData& entry, Resource res, co
 }
 
 void ValidateTableKeyAtIndex(
-    const ValidatedResourceData& entry, Resource table, std::int32_t indexS, const char* caller) {
+    const HostResourceSnapshot& entry, Resource table, std::int32_t indexS, const char* caller) {
     if (table == RES_BOGUS || indexS < 0) return;
     const std::uint32_t type = RES_GET_TYPE(table);
     const std::uint32_t offset = RES_GET_OFFSET(table);
@@ -299,7 +338,7 @@ void ValidateTableKeyAtIndex(
 }
 
 void ValidateTableBinarySearchPath(
-    const ValidatedResourceData& entry, Resource table, const char* key, const char* caller) {
+    const HostResourceSnapshot& entry, Resource table, const char* key, const char* caller) {
     if (table == RES_BOGUS || !key) return;
     const std::uint32_t type = RES_GET_TYPE(table);
     const std::uint32_t offset = RES_GET_OFFSET(table);
@@ -440,17 +479,23 @@ void APS5_VABI res_read_nid_postfix(
         WriteGuest(errorCode, &illegalArg, sizeof(illegalArg), __func__);
         return;
     }
+    HostResourceSnapshot snapshot;
+    snapshot.guestBase = static_cast<const std::uint8_t*>(inBytes);
     std::size_t validatedBytes = 0;
+    std::int32_t hostLength = length;
     if (length >= 0) {
         const auto declaredBytes = static_cast<std::size_t>(length);
-        RequireReadable(inBytes, std::max<std::size_t>(declaredBytes, sizeof(std::int32_t)), __func__);
+        const std::size_t copyBytes = std::max<std::size_t>(declaredBytes, sizeof(std::int32_t));
+        RequireReadable(inBytes, copyBytes, __func__);
+        snapshot.bytes.resize(copyBytes);
+        ReadGuest(snapshot.bytes.data(), inBytes, copyBytes, __func__);
         validatedBytes = declaredBytes;
     } else {
-        RequireReadable(inBytes, sizeof(std::int32_t), __func__);
-        validatedBytes = sizeof(std::int32_t);
         if (localInfo.formatVersion[0] == 1 && localInfo.formatVersion[1] == 0) {
+            snapshot.bytes.resize(sizeof(std::int32_t));
+            ReadGuest(snapshot.bytes.data(), inBytes, sizeof(std::int32_t), __func__);
             std::uint32_t rootWord = 0;
-            ReadGuest(&rootWord, inBytes, sizeof(rootWord), __func__);
+            std::memcpy(&rootWord, snapshot.bytes.data(), sizeof(rootWord));
             if (RES_GET_OFFSET(rootWord) != 0) {
                 const ResourceData cleared{};
                 WriteGuest(pResData, &cleared, sizeof(cleared), __func__);
@@ -458,21 +503,23 @@ void APS5_VABI res_read_nid_postfix(
                 WriteGuest(errorCode, &unsupported, sizeof(unsupported), __func__);
                 return;
             }
+            validatedBytes = sizeof(std::int32_t);
+            hostLength = static_cast<std::int32_t>(validatedBytes);
         } else {
-            RequireReadable(inBytes, 2u * sizeof(std::int32_t), __func__);
             std::int32_t index0 = 0;
             ReadGuest(&index0, static_cast<const std::uint8_t*>(inBytes) + sizeof(std::int32_t), sizeof(index0), __func__);
             const std::int32_t indexLength = index0 & 0xff;
+            validatedBytes = 2u * sizeof(std::int32_t);
             if (indexLength > URES_INDEX_MAX_TABLE_LENGTH) {
                 const std::size_t indexBytes = (1u + static_cast<std::size_t>(indexLength)) * sizeof(std::int32_t);
-                RequireReadable(inBytes, indexBytes, __func__);
                 validatedBytes = indexBytes;
                 std::int32_t bundleTop = 0;
                 ReadGuest(&bundleTop,
                     static_cast<const std::uint8_t*>(inBytes) + (1u + URES_INDEX_BUNDLE_TOP) * sizeof(std::int32_t),
                     sizeof(bundleTop), __func__);
                 if (bundleTop <= 0 ||
-                    static_cast<std::size_t>(bundleTop) > std::numeric_limits<std::size_t>::max() / sizeof(std::int32_t)) {
+                    static_cast<std::size_t>(bundleTop) >
+                        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) / sizeof(std::int32_t)) {
                     const ResourceData cleared{};
                     WriteGuest(pResData, &cleared, sizeof(cleared), __func__);
                     const std::int32_t invalidFormat = static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR);
@@ -480,155 +527,171 @@ void APS5_VABI res_read_nid_postfix(
                     return;
                 }
                 const auto topBytes = static_cast<std::size_t>(bundleTop) * sizeof(std::int32_t);
-                RequireReadable(inBytes, topBytes, __func__);
                 if (topBytes > validatedBytes) validatedBytes = topBytes;
             }
+            RequireReadable(inBytes, validatedBytes, __func__);
+            snapshot.bytes.resize(validatedBytes);
+            ReadGuest(snapshot.bytes.data(), inBytes, validatedBytes, __func__);
+            hostLength = static_cast<std::int32_t>(validatedBytes);
         }
     }
-    ResourceData localData{};
+    snapshot.byteLength = validatedBytes;
+    ResourceData hostData{};
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    res_read(&localData, &localInfo, inBytes, length, &localStatus);
-    if (U_SUCCESS(localStatus) && localData.usesPoolBundle) {
-        localData = ResourceData{};
+    res_read(&hostData, &localInfo, snapshot.bytes.data(), hostLength, &localStatus);
+    if (U_SUCCESS(localStatus) && hostData.usesPoolBundle) {
+        hostData = ResourceData{};
         localStatus = U_UNSUPPORTED_ERROR;
     }
     std::size_t unitsCount = 0;
-    if (U_SUCCESS(localStatus) && localData.pRoot) {
+    if (U_SUCCESS(localStatus) && hostData.pRoot) {
         const bool hasDerived16BitUnits =
             !(localInfo.formatVersion[0] == 1 && localInfo.formatVersion[1] == 0) &&
             validatedBytes >= (1u + URES_INDEX_16BIT_TOP + 1u) * sizeof(std::int32_t) &&
-            ((localData.pRoot[1 + URES_INDEX_LENGTH] & 0xff) > URES_INDEX_16BIT_TOP) &&
-            (localData.pRoot[1 + URES_INDEX_16BIT_TOP] > localData.pRoot[1 + URES_INDEX_KEYS_TOP]);
-        const auto rootStart = reinterpret_cast<std::uintptr_t>(localData.pRoot);
+            ((hostData.pRoot[1 + URES_INDEX_LENGTH] & 0xff) > URES_INDEX_16BIT_TOP) &&
+            (hostData.pRoot[1 + URES_INDEX_16BIT_TOP] > hostData.pRoot[1 + URES_INDEX_KEYS_TOP]);
+        const auto rootStart = reinterpret_cast<std::uintptr_t>(hostData.pRoot);
         const auto rootEnd = rootStart + validatedBytes;
-        const auto unitsAddr = reinterpret_cast<std::uintptr_t>(localData.p16BitUnits);
-        if (localData.p16BitUnits && unitsAddr >= rootStart && unitsAddr <= rootEnd) {
+        const auto unitsAddr = reinterpret_cast<std::uintptr_t>(hostData.p16BitUnits);
+        if (hostData.p16BitUnits && unitsAddr >= rootStart && unitsAddr <= rootEnd) {
             unitsCount = (rootEnd - unitsAddr) / sizeof(std::uint16_t);
         } else if (hasDerived16BitUnits) {
-            localData = ResourceData{};
+            hostData = ResourceData{};
             localStatus = U_INVALID_FORMAT_ERROR;
-        } else if (localData.p16BitUnits) {
+        } else if (hostData.p16BitUnits) {
             unitsCount = 1;
         }
         if (U_SUCCESS(localStatus)) {
-            const ValidatedResourceData candidate{localData, validatedBytes, unitsCount};
+            snapshot.data = hostData;
+            snapshot.p16BitUnitsCount = unitsCount;
             try {
-                ValidateResourceLayout(candidate, localData.rootRes, __func__);
+                ValidateResourceLayout(snapshot, hostData.rootRes, __func__);
             } catch (const std::invalid_argument&) {
-                localData = ResourceData{};
+                hostData = ResourceData{};
                 localStatus = U_INVALID_FORMAT_ERROR;
             }
         }
     }
-    WriteGuest(pResData, &localData, sizeof(localData), __func__);
+    ResourceData guestData = hostData;
+    if (U_SUCCESS(localStatus) && hostData.pRoot) {
+        guestData.pRoot = reinterpret_cast<const std::int32_t*>(inBytes);
+        guestData.p16BitUnits = snapshot.RebaseToGuest(hostData.p16BitUnits);
+    }
+    WriteGuest(pResData, &guestData, sizeof(guestData), __func__);
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(errorCode, &outgoing, sizeof(outgoing), __func__);
-    if (U_SUCCESS(localStatus) && localData.pRoot) {
-        RegisterValidatedResourceData({localData, validatedBytes, unitsCount});
+    if (U_SUCCESS(localStatus) && guestData.pRoot) {
+        RegisterValidatedResourceData({guestData, validatedBytes, unitsCount});
     }
 }
 
 std::uint32_t APS5_VABI res_getResource_nid_postfix(const ResourceData* pResData, const char* key) {
-    const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceLayout(entry, entry.data.rootRes, __func__);
+    const HostResourceSnapshot snapshot = SnapshotValidatedResourceData(pResData, __func__);
+    ValidateResourceLayout(snapshot, snapshot.data.rootRes, __func__);
     if (!key) return RES_BOGUS;
     const std::string hostKey = ReadGuestString(key, __func__);
-    ValidateTableBinarySearchPath(entry, entry.data.rootRes, hostKey.c_str(), __func__);
-    return static_cast<std::uint32_t>(res_getResource(&entry.data, hostKey.c_str()));
+    ValidateTableBinarySearchPath(snapshot, snapshot.data.rootRes, hostKey.c_str(), __func__);
+    return static_cast<std::uint32_t>(res_getResource(&snapshot.data, hostKey.c_str()));
 }
 
 std::int32_t APS5_VABI res_countArrayItems_nid_postfix(const ResourceData* pResData, std::uint32_t res) {
-    const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
-    return res_countArrayItems(&entry.data, static_cast<Resource>(res));
+    const HostResourceSnapshot snapshot = SnapshotValidatedResourceData(pResData, __func__);
+    ValidateResourceLayout(snapshot, static_cast<Resource>(res), __func__);
+    return res_countArrayItems(&snapshot.data, static_cast<Resource>(res));
 }
 
 std::uint32_t APS5_VABI res_getArrayItem_nid_postfix(
     const ResourceData* pResData, std::uint32_t array, std::int32_t indexS) {
-    const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceLayout(entry, static_cast<Resource>(array), __func__);
-    return static_cast<std::uint32_t>(res_getArrayItem(&entry.data, static_cast<Resource>(array), indexS));
+    const HostResourceSnapshot snapshot = SnapshotValidatedResourceData(pResData, __func__);
+    ValidateResourceLayout(snapshot, static_cast<Resource>(array), __func__);
+    return static_cast<std::uint32_t>(res_getArrayItem(&snapshot.data, static_cast<Resource>(array), indexS));
 }
 
 std::uint32_t APS5_VABI res_getTableItemByIndex_nid_postfix(
     const ResourceData* pResData, std::uint32_t table, std::int32_t indexS, const char** key) {
-    const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceLayout(entry, static_cast<Resource>(table), __func__);
-    ValidateTableKeyAtIndex(entry, static_cast<Resource>(table), indexS, __func__);
+    const HostResourceSnapshot snapshot = SnapshotValidatedResourceData(pResData, __func__);
+    ValidateResourceLayout(snapshot, static_cast<Resource>(table), __func__);
+    ValidateTableKeyAtIndex(snapshot, static_cast<Resource>(table), indexS, __func__);
     const char* localKey = nullptr;
     if (key) ReadGuest(&localKey, key, sizeof(localKey), __func__);
     const Resource result = res_getTableItemByIndex(
-        &entry.data, static_cast<Resource>(table), indexS, key ? &localKey : nullptr);
-    if (key && result != RES_BOGUS) WriteGuest(key, &localKey, sizeof(localKey), __func__);
+        &snapshot.data, static_cast<Resource>(table), indexS, key ? &localKey : nullptr);
+    if (key && result != RES_BOGUS) {
+        const char* guestKey = snapshot.RebaseToGuest(localKey);
+        WriteGuest(key, &guestKey, sizeof(guestKey), __func__);
+    }
     return static_cast<std::uint32_t>(result);
 }
 
 std::uint32_t APS5_VABI res_getTableItemByKey_nid_postfix(
     const ResourceData* pResData, std::uint32_t table, std::int32_t* indexS, const char** key) {
-    const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceLayout(entry, static_cast<Resource>(table), __func__);
+    const HostResourceSnapshot snapshot = SnapshotValidatedResourceData(pResData, __func__);
+    ValidateResourceLayout(snapshot, static_cast<Resource>(table), __func__);
     if (!key) return RES_BOGUS;
     const char* guestKeyPtr = nullptr;
     ReadGuest(&guestKeyPtr, key, sizeof(guestKeyPtr), __func__);
     if (!guestKeyPtr) return RES_BOGUS;
     const std::string hostKey = ReadGuestString(guestKeyPtr, __func__);
-    ValidateTableBinarySearchPath(entry, static_cast<Resource>(table), hostKey.c_str(), __func__);
+    ValidateTableBinarySearchPath(snapshot, static_cast<Resource>(table), hostKey.c_str(), __func__);
     const char* localKey = hostKey.c_str();
     std::int32_t localIndex = 0;
     if (indexS) ReadGuest(&localIndex, indexS, sizeof(localIndex), __func__);
     const Resource result = res_getTableItemByKey(
-        &entry.data, static_cast<Resource>(table), &localIndex, &localKey);
+        &snapshot.data, static_cast<Resource>(table), &localIndex, &localKey);
     if (indexS) WriteGuest(indexS, &localIndex, sizeof(localIndex), __func__);
-    if (localKey != hostKey.c_str()) WriteGuest(key, &localKey, sizeof(localKey), __func__);
+    if (localKey != hostKey.c_str()) {
+        const char* guestKey = snapshot.RebaseToGuest(localKey);
+        WriteGuest(key, &guestKey, sizeof(guestKey), __func__);
+    }
     return static_cast<std::uint32_t>(result);
 }
 
 const char16_t* APS5_VABI res_getStringNoTrace_nid_postfix(
     const ResourceData* pResData, std::uint32_t res, std::int32_t* pLength) {
-    const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
+    const HostResourceSnapshot snapshot = SnapshotValidatedResourceData(pResData, __func__);
+    ValidateResourceLayout(snapshot, static_cast<Resource>(res), __func__);
     std::int32_t localLength = 0;
     if (pLength) ReadGuest(&localLength, pLength, sizeof(localLength), __func__);
     const char16_t* result = reinterpret_cast<const char16_t*>(
-        res_getStringNoTrace(&entry.data, static_cast<Resource>(res), pLength ? &localLength : nullptr));
+        res_getStringNoTrace(&snapshot.data, static_cast<Resource>(res), pLength ? &localLength : nullptr));
     if (pLength) WriteGuest(pLength, &localLength, sizeof(localLength), __func__);
-    return result;
+    return snapshot.RebaseToGuest(result);
 }
 
 const std::uint8_t* APS5_VABI res_getBinaryNoTrace_nid_postfix(
     const ResourceData* pResData, std::uint32_t res, std::int32_t* pLength) {
-    const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
+    const HostResourceSnapshot snapshot = SnapshotValidatedResourceData(pResData, __func__);
+    ValidateResourceLayout(snapshot, static_cast<Resource>(res), __func__);
     std::int32_t localLength = 0;
     if (pLength) ReadGuest(&localLength, pLength, sizeof(localLength), __func__);
     const std::uint8_t* result =
-        res_getBinaryNoTrace(&entry.data, static_cast<Resource>(res), pLength ? &localLength : nullptr);
+        res_getBinaryNoTrace(&snapshot.data, static_cast<Resource>(res), pLength ? &localLength : nullptr);
     if (pLength) WriteGuest(pLength, &localLength, sizeof(localLength), __func__);
-    return result;
+    return snapshot.RebaseToGuest(result);
 }
 
 const std::int32_t* APS5_VABI res_getIntVectorNoTrace_nid_postfix(
     const ResourceData* pResData, std::uint32_t res, std::int32_t* pLength) {
-    const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
+    const HostResourceSnapshot snapshot = SnapshotValidatedResourceData(pResData, __func__);
+    ValidateResourceLayout(snapshot, static_cast<Resource>(res), __func__);
     std::int32_t localLength = 0;
     if (pLength) ReadGuest(&localLength, pLength, sizeof(localLength), __func__);
     const std::int32_t* result =
-        res_getIntVectorNoTrace(&entry.data, static_cast<Resource>(res), pLength ? &localLength : nullptr);
+        res_getIntVectorNoTrace(&snapshot.data, static_cast<Resource>(res), pLength ? &localLength : nullptr);
     if (pLength) WriteGuest(pLength, &localLength, sizeof(localLength), __func__);
-    return result;
+    return snapshot.RebaseToGuest(result);
 }
 
 const char16_t* APS5_VABI res_getAlias_nid_postfix(
     const ResourceData* pResData, std::uint32_t res, std::int32_t* pLength) {
-    const ValidatedResourceData entry = ReadValidatedResourceData(pResData, __func__);
-    ValidateResourceLayout(entry, static_cast<Resource>(res), __func__);
+    const HostResourceSnapshot snapshot = SnapshotValidatedResourceData(pResData, __func__);
+    ValidateResourceLayout(snapshot, static_cast<Resource>(res), __func__);
     std::int32_t localLength = 0;
     if (pLength) ReadGuest(&localLength, pLength, sizeof(localLength), __func__);
     const char16_t* result = reinterpret_cast<const char16_t*>(
-        res_getAlias(&entry.data, static_cast<Resource>(res), pLength ? &localLength : nullptr));
+        res_getAlias(&snapshot.data, static_cast<Resource>(res), pLength ? &localLength : nullptr));
     if (pLength) WriteGuest(pLength, &localLength, sizeof(localLength), __func__);
-    return result;
+    return snapshot.RebaseToGuest(result);
 }
 
 }
