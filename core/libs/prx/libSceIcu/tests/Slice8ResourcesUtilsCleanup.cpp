@@ -8,6 +8,7 @@
 #include "uresdata.h"
 #include "uresimp.h"
 #include "uset_imp.h"
+#include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 
 #undef ures_open
 #undef ures_close
@@ -964,6 +965,10 @@ void TestUresExports() {
     status = 0;
     udata_setAppData_nid_postfix("example-data", hyphenPackageData.data(), &status);
     Require(status == 0, "udata_setAppData literal hyphenated package failed");
+    static const auto prefixTreePackageData = BuildCommonPackage("example", "sub");
+    status = 0;
+    udata_setAppData_nid_postfix("example", prefixTreePackageData.data(), &status);
+    Require(status == 0, "udata_setAppData prefix package failed");
     UResourceBundle* hyphenBundle = ures_open("example-data", "en", &status);
     Require(hyphenBundle != nullptr && status == 0, "ures_open literal hyphenated AppData package failed");
     std::int32_t hyphenLen = 0;
@@ -978,6 +983,70 @@ void TestUresExports() {
     Require(hyphenRootVer != nullptr && std::string_view(hyphenRootVer) == "1.2.3.4",
         "ures_openDirect literal hyphenated AppData package version");
     ures_close(hyphenDirect);
+    status = 0;
+    UResourceBundle* prefixTreeBundle = ures_open("example-sub", "en", &status);
+    Require(prefixTreeBundle != nullptr && status == 0, "ures_open prefix pkg-tree alongside literal hyphenated package failed");
+    std::int32_t prefixTreeLen = 0;
+    const char16_t* prefixTreeGreeting = ures_getStringByKey(prefixTreeBundle, "greeting", &prefixTreeLen, &status);
+    Require(prefixTreeGreeting != nullptr && status == 0 && Utf16ToAscii(prefixTreeGreeting, prefixTreeLen) == "Hello",
+        "ures_open prefix pkg-tree greeting");
+    ures_close(prefixTreeBundle);
+
+    {
+        UResourceBundle closedDuringCommit{};
+        ures_initStackObject_nid_postfix(&closedDuringCommit);
+        Icu::StagedFillInBundle staged(&closedDuringCommit, "test_commit_after_close");
+        staged.Target()->fSize = 42;
+        ures_close(&closedDuringCommit);
+        const Icu::SourceBundleState emptyState{};
+        Require(Throws([&] { staged.CommitSuccess(nullptr, emptyState, "test_commit_after_close"); }),
+            "StagedFillInBundle::CommitSuccess aborts after concurrent close");
+        Require(closedDuringCommit.fSize == 0, "aborted CommitSuccess does not overwrite closed guest bytes");
+        Require(!Icu::IsRegisteredResourceBundleHandle(&closedDuringCommit),
+            "aborted CommitSuccess does not resurrect closed handle");
+    }
+
+    {
+        UResourceBundle closedDuringFailure{};
+        ures_initStackObject_nid_postfix(&closedDuringFailure);
+        Icu::StagedFillInBundle staged(&closedDuringFailure, "test_fail_after_close");
+        staged.Target()->fSize = 99;
+        ures_close(&closedDuringFailure);
+        const Icu::SourceBundleState emptyState{};
+        Require(Throws([&] { staged.CommitFailure(nullptr, emptyState, "test_fail_after_close"); }),
+            "StagedFillInBundle::CommitFailure aborts after concurrent close");
+        Require(closedDuringFailure.fSize == 0, "aborted CommitFailure does not overwrite closed guest bytes");
+        Require(!Icu::IsRegisteredResourceBundleHandle(&closedDuringFailure),
+            "aborted CommitFailure does not resurrect closed handle");
+    }
+
+    {
+        UResourceBundle reusedBundle{};
+        ures_initStackObject_nid_postfix(&reusedBundle);
+        Icu::StagedFillInBundle staged(&reusedBundle, "test_commit_after_reuse");
+        staged.Target()->fSize = 77;
+        ures_close(&reusedBundle);
+        ures_initStackObject_nid_postfix(&reusedBundle);
+        const Icu::SourceBundleState emptyState{};
+        Require(Throws([&] { staged.CommitSuccess(nullptr, emptyState, "test_commit_after_reuse"); }),
+            "StagedFillInBundle::CommitSuccess aborts when bundle generation changed");
+        Require(reusedBundle.fSize == 0, "aborted CommitSuccess does not clobber reused bundle bytes");
+        Require(Icu::IsRegisteredResourceBundleHandle(&reusedBundle),
+            "reused bundle remains registered after aborted CommitSuccess");
+        ures_close(&reusedBundle);
+    }
+
+    {
+        UResourceBundle unregisteredBundle{};
+        Icu::StagedFillInBundle staged(&unregisteredBundle, "test_commit_after_concurrent_register");
+        staged.Target()->fSize = 55;
+        ures_initStackObject_nid_postfix(&unregisteredBundle);
+        const Icu::SourceBundleState emptyState{};
+        Require(Throws([&] { staged.CommitSuccess(nullptr, emptyState, "test_commit_after_concurrent_register"); }),
+            "StagedFillInBundle::CommitSuccess aborts when unregistered address was registered concurrently");
+        Require(unregisteredBundle.fSize == 0, "aborted CommitSuccess does not clobber concurrently registered bytes");
+        ures_close(&unregisteredBundle);
+    }
 
     const auto origResB = BuildRichResB();
     std::vector<std::uint8_t> swapped(origResB.size(), 0);

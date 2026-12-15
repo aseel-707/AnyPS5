@@ -4,6 +4,7 @@
 #include "unicode/utypes.h"
 #include "uresimp.h"
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,6 +46,7 @@ private:
     std::optional<GuestArena::HostWrite> heapFillWrite_;
     bool isStack_ = false;
     bool wasRegistered_ = false;
+    std::uint64_t expectedGeneration_ = 0;
 };
 
 const char* ResolveResourcePackagePath(

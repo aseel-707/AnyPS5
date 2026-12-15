@@ -38,6 +38,7 @@ struct BundleRegistryEntry {
     bool initialized = false;
     bool closing = false;
     bool resPathIsHeap = false;
+    std::uint64_t generation = 0;
     std::uint32_t magic1 = 0;
     std::uint32_t magic2 = 0;
     const char* key = nullptr;
@@ -78,6 +79,7 @@ void PopulateBundleRegistryEntry(
 
 std::mutex BundleRegistryMutex;
 std::unordered_map<const UResourceBundle*, BundleRegistryEntry> BundleRegistry;
+std::uint64_t NextBundleGeneration = 1;
 std::mutex AppDataPackageMutex;
 std::unordered_set<std::string> RegisteredAppDataPackages;
 
@@ -226,17 +228,12 @@ const char* ResolveResourcePackagePath(
             resolvedPackage = guestPackage;
             return resolvedPackage.c_str();
         }
-        bool queryFailed = false;
-        if (EscapesGuestRoot(guestPackage, queryFailed) || queryFailed) {
+        std::filesystem::path rootHost;
+        if (ResolvePathInDirectoryError_nid_no_patch(nullptr, "/", rootHost) != 0) {
             status = U_FILE_ACCESS_ERROR;
             return nullptr;
         }
-        std::filesystem::path hostPath;
-        if (ResolvePathInDirectoryError_nid_no_patch(nullptr, guestPackage.c_str(), hostPath) != 0) {
-            status = U_FILE_ACCESS_ERROR;
-            return nullptr;
-        }
-        resolvedPackage = hostPath.string();
+        resolvedPackage = (rootHost / guestPackage).string();
         return resolvedPackage.c_str();
     }
     const std::size_t treeSep = guestPackage.find(U_TREE_SEPARATOR);
@@ -274,11 +271,23 @@ static bool IsExistingHeapBundle(const UResourceBundle* bundle) {
 
 StagedFillInBundle::StagedFillInBundle(UResourceBundle* guestFillIn, const char* caller) : guest_(guestFillIn) {
     if (!guest_) return;
-    isStack_ = !IsExistingHeapBundle(guest_);
+    bool foundHeap = false;
+    {
+        const std::lock_guard lock(BundleRegistryMutex);
+        const auto it = BundleRegistry.find(guest_);
+        if (it != BundleRegistry.end() && !it->second.isStackObject) {
+            if (it->second.closing) {
+                throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
+            }
+            foundHeap = true;
+            wasRegistered_ = true;
+            expectedGeneration_ = it->second.generation;
+        }
+    }
+    isStack_ = !foundHeap;
     if (!isStack_) {
         heapFillWrite_.emplace(guest_, sizeof(UResourceBundle));
         before_ = *guest_;
-        wasRegistered_ = true;
         return;
     }
     const int savedErrno = errno;
@@ -291,7 +300,7 @@ StagedFillInBundle::StagedFillInBundle(UResourceBundle* guestFillIn, const char*
         const std::lock_guard lock(BundleRegistryMutex);
         const auto it = BundleRegistry.find(guest_);
         if (it != BundleRegistry.end()) {
-            if (it->second.closing) {
+            if (it->second.closing || !it->second.isStackObject) {
                 throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
             }
             if (before_.fData != it->second.data ||
@@ -302,6 +311,7 @@ StagedFillInBundle::StagedFillInBundle(UResourceBundle* guestFillIn, const char*
                 throw std::runtime_error(std::string(caller) + ": corrupted resource bundle handle");
             }
             wasRegistered_ = true;
+            expectedGeneration_ = it->second.generation;
         } else if (before_.fData != nullptr || before_.fVersion != nullptr || before_.fResPath != nullptr) {
             throw std::runtime_error(std::string(caller) + ": corrupted resource bundle handle");
         }
@@ -376,6 +386,34 @@ void StagedFillInBundle::CommitSuccess(
             finalOwnedKey = sourceState.ownedKey;
         }
     }
+    BundleRegistryEntry entry{};
+    PopulateBundleRegistryEntry(entry, state, isStack_, true, resPathIsHeap);
+    entry.ownedKey = std::move(finalOwnedKey);
+    const std::lock_guard lock(BundleRegistryMutex);
+    const auto existing = BundleRegistry.find(guest_);
+    if (wasRegistered_) {
+        if (existing == BundleRegistry.end() ||
+            existing->second.closing ||
+            existing->second.generation != expectedGeneration_ ||
+            existing->second.isStackObject != isStack_) {
+            throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
+        }
+        if (isStack_) {
+            const int savedErrno = errno;
+            const bool wrote = GuestCopyOut_nid_no_patch(guest_, &state, sizeof(state));
+            errno = savedErrno;
+            if (!wrote) {
+                throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
+            }
+        }
+        entry.isStackObject = existing->second.isStackObject;
+        entry.generation = existing->second.generation;
+        existing->second = std::move(entry);
+        return;
+    }
+    if (existing != BundleRegistry.end()) {
+        throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
+    }
     if (isStack_) {
         const int savedErrno = errno;
         const bool wrote = GuestCopyOut_nid_no_patch(guest_, &state, sizeof(state));
@@ -384,14 +422,7 @@ void StagedFillInBundle::CommitSuccess(
             throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
         }
     }
-    BundleRegistryEntry entry{};
-    PopulateBundleRegistryEntry(entry, state, isStack_, true, resPathIsHeap);
-    entry.ownedKey = std::move(finalOwnedKey);
-    const std::lock_guard lock(BundleRegistryMutex);
-    const auto existing = BundleRegistry.find(guest_);
-    if (existing != BundleRegistry.end() && !existing->second.isStackObject) {
-        entry.isStackObject = false;
-    }
+    entry.generation = NextBundleGeneration++;
     BundleRegistry[guest_] = std::move(entry);
 }
 
@@ -413,36 +444,54 @@ void StagedFillInBundle::CommitFailure(
         if (state.fResPath == state.fResBuf) {
             state.fResPath = reinterpret_cast<char*>(guest_) + offsetof(UResourceBundle, fResBuf);
         }
+    } else {
+        const auto* inlineBuf = reinterpret_cast<const char*>(guest_) + offsetof(UResourceBundle, fResBuf);
+        resPathIsHeap = state.fResPath != nullptr && state.fResPath != inlineBuf;
+    }
+    const std::lock_guard lock(BundleRegistryMutex);
+    auto it = BundleRegistry.find(guest_);
+    if (wasRegistered_) {
+        if (it == BundleRegistry.end() ||
+            it->second.closing ||
+            it->second.generation != expectedGeneration_ ||
+            it->second.isStackObject != isStack_) {
+            throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
+        }
+        if (isStack_) {
+            const int savedErrno = errno;
+            const bool wrote = GuestCopyOut_nid_no_patch(guest_, &state, sizeof(state));
+            errno = savedErrno;
+            if (!wrote) {
+                throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
+            }
+        }
+        PopulateBundleRegistryEntry(it->second, state, it->second.isStackObject, true, resPathIsHeap);
+        if (sourceState.ownedKey && state.fKey) {
+            const auto keyAddr = reinterpret_cast<std::uintptr_t>(state.fKey);
+            const auto ownedStart = reinterpret_cast<std::uintptr_t>(sourceState.ownedKey->data());
+            const auto ownedEnd = ownedStart + sourceState.ownedKey->size();
+            if (keyAddr >= ownedStart && keyAddr <= ownedEnd) {
+                it->second.ownedKey = sourceState.ownedKey;
+            }
+        }
+        return;
+    }
+    if (it != BundleRegistry.end()) {
+        throw std::runtime_error(std::string(caller) + ": unknown resource bundle handle");
+    }
+    if (isStack_) {
         const int savedErrno = errno;
         const bool wrote = GuestCopyOut_nid_no_patch(guest_, &state, sizeof(state));
         errno = savedErrno;
         if (!wrote) {
             throw std::invalid_argument(std::string(caller) + ": unwritable resource bundle");
         }
-    } else {
-        const auto* inlineBuf = reinterpret_cast<const char*>(guest_) + offsetof(UResourceBundle, fResBuf);
-        resPathIsHeap = state.fResPath != nullptr && state.fResPath != inlineBuf;
     }
-    if (!wasRegistered_ && state.fData == nullptr) return;
-    const std::lock_guard lock(BundleRegistryMutex);
-    auto it = BundleRegistry.find(guest_);
-    if (it == BundleRegistry.end()) {
-        if (!state.fData) return;
-        BundleRegistryEntry entry{};
-        PopulateBundleRegistryEntry(entry, state, isStack_, true, resPathIsHeap);
-        BundleRegistry[guest_] = std::move(entry);
-        return;
-    }
-    if (it->second.closing) return;
-    PopulateBundleRegistryEntry(it->second, state, it->second.isStackObject, true, resPathIsHeap);
-    if (sourceState.ownedKey && state.fKey) {
-        const auto keyAddr = reinterpret_cast<std::uintptr_t>(state.fKey);
-        const auto ownedStart = reinterpret_cast<std::uintptr_t>(sourceState.ownedKey->data());
-        const auto ownedEnd = ownedStart + sourceState.ownedKey->size();
-        if (keyAddr >= ownedStart && keyAddr <= ownedEnd) {
-            it->second.ownedKey = sourceState.ownedKey;
-        }
-    }
+    if (!state.fData) return;
+    BundleRegistryEntry entry{};
+    PopulateBundleRegistryEntry(entry, state, isStack_, true, resPathIsHeap);
+    entry.generation = NextBundleGeneration++;
+    BundleRegistry[guest_] = std::move(entry);
 }
 
 void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject, bool isInitialized) {
@@ -469,6 +518,7 @@ void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject, b
     if (existing != BundleRegistry.end() && !existing->second.isStackObject) {
         entry.isStackObject = false;
     }
+    entry.generation = NextBundleGeneration++;
     BundleRegistry[bundle] = std::move(entry);
 }
 
@@ -490,7 +540,7 @@ void RegisterResourceBundleHandleWithKey(
     RegisterResourceBundleHandle(bundle, effectiveIsStack, true);
     const std::lock_guard lock(BundleRegistryMutex);
     const auto it = BundleRegistry.find(bundle);
-    if (it != BundleRegistry.end()) {
+    if (it != BundleRegistry.end() && !it->second.closing) {
         it->second.ownedKey = std::move(keyStorage);
     }
 }
