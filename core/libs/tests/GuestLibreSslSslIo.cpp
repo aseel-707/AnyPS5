@@ -1277,7 +1277,7 @@ void TestVerifyParamAndCrlGuards() {
         };
         static_cast<void>(leafAndInter);
         runServerChainHandshake("www1.chain.example", true);
-        runServerChainHandshake("www.chain.example", false);
+        runServerChainHandshake("www.chain.example", true);
     }
 
     {
@@ -1358,6 +1358,113 @@ void TestVerifyParamAndCrlGuards() {
         runBadWildcardHandshake("evil.com.", false);
         runBadWildcardHandshake("evil..com", false);
         runBadWildcardHandshake("1.2.3.4", false);
+    }
+
+    {
+        static constexpr char InteriorWildcardCertPem[] =
+            "-----BEGIN CERTIFICATE-----\n"
+            "MIIBcTCCARegAwIBAgICA+kwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVd2lsZGVk\n"
+            "Z2UuZXhhbXBsZS50ZXN0MB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAwMFow\n"
+            "IDEeMBwGA1UEAwwVd2lsZGVkZ2UuZXhhbXBsZS50ZXN0MFkwEwYHKoZIzj0CAQYI\n"
+            "KoZIzj0DAQcDQgAEdlt4nU5vvV1GEOP6KeIWjBCWyyQcg9wUNIRpFucgHzkzHn5W\n"
+            "v8zT+/ysYSGKHpP8QO76LhhrM4LfzHx7RUm9saNBMD8wDwYDVR0TAQH/BAUwAwEB\n"
+            "/zAsBgNVHREEJTAjghBmKm8uZXhhbXBsZS50ZXN0gg9nKi5leGFtcGxlLnRlc3Qw\n"
+            "CgYIKoZIzj0EAwIDSAAwRQIgE6B4lmATZ1zKBnewD0skxvjB2XKACESag6ESf7Sk\n"
+            "GcMCIQCxxQ52WU1VVWO8fMrX2t1ISd3YeymCZx3rpa8YzKehJw==\n"
+            "-----END CERTIFICATE-----\n";
+        static constexpr unsigned char InteriorWildcardKeyDer[] = {
+            0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20, 0xf0, 0xe6, 0xcf, 0xec, 0x7f, 0x96, 0xbb, 0x30, 0xf1,
+            0x66, 0x4c, 0x50, 0x97, 0x97, 0x54, 0xf0, 0x21, 0x0f, 0x9d, 0x73, 0xbe, 0xfa, 0x50, 0xd9, 0x99,
+            0x41, 0x65, 0x66, 0x91, 0x39, 0xed, 0xf9, 0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+            0x03, 0x01, 0x07, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x76, 0x5b, 0x78, 0x9d, 0x4e, 0x6f, 0xbd,
+            0x5d, 0x46, 0x10, 0xe3, 0xfa, 0x29, 0xe2, 0x16, 0x8c, 0x10, 0x96, 0xcb, 0x24, 0x1c, 0x83, 0xdc,
+            0x14, 0x34, 0x84, 0x69, 0x16, 0xe7, 0x20, 0x1f, 0x39, 0x33, 0x1e, 0x7e, 0x56, 0xbf, 0xcc, 0xd3,
+            0xfb, 0xfc, 0xac, 0x61, 0x21, 0x8a, 0x1e, 0x93, 0xfc, 0x40, 0xee, 0xfa, 0x2e, 0x18, 0x6b, 0x33,
+            0x82, 0xdf, 0xcc, 0x7c, 0x7b, 0x45, 0x49, 0xbd, 0xb1,
+        };
+        static constexpr char FullWildcardCertPem[] =
+            "-----BEGIN CERTIFICATE-----\n"
+            "MIIBXTCCAQSgAwIBAgICA+owCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVZnVsbHdp\n"
+            "bGQuZXhhbXBsZS50ZXN0MB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAwMFow\n"
+            "IDEeMBwGA1UEAwwVZnVsbHdpbGQuZXhhbXBsZS50ZXN0MFkwEwYHKoZIzj0CAQYI\n"
+            "KoZIzj0DAQcDQgAECNbSoKmtt/bgOCfppgooXbd3MfeObyCus6IgNW+XyzvqekA/\n"
+            "m35aJ8akxoZ0Yb5/h9AMp+D8HiUW7YuWIezubaMuMCwwDwYDVR0TAQH/BAUwAwEB\n"
+            "/zAZBgNVHREEEjAQgg4qLmV4YW1wbGUudGVzdDAKBggqhkjOPQQDAgNHADBEAiAj\n"
+            "nE9VM5+qWNYiVJ2cIKnmGUrDURwdKAgH1yo7kInsZAIgRi7YXGDS4vwyH2NKzXyi\n"
+            "RQy6mRchMVDo08uIcTxiQvo=\n"
+            "-----END CERTIFICATE-----\n";
+        static constexpr unsigned char FullWildcardKeyDer[] = {
+            0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20, 0xdc, 0x88, 0x25, 0xf5, 0xd2, 0x24, 0xaa, 0x2b, 0xe1,
+            0x45, 0x0b, 0xb5, 0x8b, 0xeb, 0x31, 0x3d, 0x35, 0xf7, 0x0c, 0xb7, 0x83, 0x20, 0x43, 0x7c, 0xe0,
+            0x4c, 0xbf, 0x55, 0x5f, 0x57, 0xe1, 0xab, 0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+            0x03, 0x01, 0x07, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x08, 0xd6, 0xd2, 0xa0, 0xa9, 0xad, 0xb7,
+            0xf6, 0xe0, 0x38, 0x27, 0xe9, 0xa6, 0x0a, 0x28, 0x5d, 0xb7, 0x77, 0x31, 0xf7, 0x8e, 0x6f, 0x20,
+            0xae, 0xb3, 0xa2, 0x20, 0x35, 0x6f, 0x97, 0xcb, 0x3b, 0xea, 0x7a, 0x40, 0x3f, 0x9b, 0x7e, 0x5a,
+            0x27, 0xc6, 0xa4, 0xc6, 0x86, 0x74, 0x61, 0xbe, 0x7f, 0x87, 0xd0, 0x0c, 0xa7, 0xe0, 0xfc, 0x1e,
+            0x25, 0x16, 0xed, 0x8b, 0x96, 0x21, 0xec, 0xee, 0x6d,
+        };
+        const auto runSelfSignedWildcardHandshake = [&](const char* certPem, const unsigned char* keyDer,
+                                                        std::size_t keyDerLen, const char* verifyHost,
+                                                        bool expectSuccess) {
+            int fds[2]{-1, -1};
+            Require(socketpair_nid_postfix(1, 1, 0, fds) == 0);
+            std::thread serverThread([&]() {
+                LibreSslCtx* sctx = SSL_CTX_new_nid_postfix(SSLv23_server_method_nid_postfix());
+                Require(sctx != nullptr);
+                LibreSsl::Bio* certBio = BIO_new_mem_buf_nid_postfix(
+                    const_cast<char*>(certPem), static_cast<int>(std::strlen(certPem)));
+                Require(certBio != nullptr);
+                LibreSslX509* serverCert = PEM_read_bio_X509_nid_postfix(certBio, nullptr, nullptr, nullptr);
+                Require(serverCert != nullptr);
+                BIO_free_nid_postfix(certBio);
+                Require(SSL_CTX_use_certificate_nid_postfix(sctx, serverCert) == 1);
+                X509_free_nid_postfix(serverCert);
+                Require(SSL_CTX_use_PrivateKey_ASN1_nid_postfix(
+                            408, sctx, keyDer, static_cast<std::int64_t>(keyDerLen)) == 1);
+
+                LibreSslSsl* sssl = SSL_new_nid_postfix(sctx);
+                Require(sssl != nullptr && SSL_set_fd_nid_postfix(sssl, fds[1]) == 1);
+                if (expectSuccess) {
+                    Require(SSL_accept_nid_postfix(sssl) == 1);
+                } else {
+                    bool failed = false;
+                    try {
+                        failed = SSL_accept_nid_postfix(sssl) != 1;
+                    } catch (const std::runtime_error&) {
+                        failed = true;
+                    }
+                    Require(failed);
+                }
+                SSL_free_nid_postfix(sssl);
+                SSL_CTX_free_nid_postfix(sctx);
+                close_nid_postfix(fds[1]);
+            });
+            Client client(fds[0]);
+            Require(SSL_CTX_load_verify_mem_nid_postfix(client.ctx, const_cast<char*>(certPem),
+                                                        static_cast<int>(std::strlen(certPem))) == 1);
+            SSL_set_verify_nid_postfix(client.ssl, LibreSslTls::SslVerifyPeer, nullptr);
+            auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+            Require(param != nullptr);
+            Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, verifyHost, 0) == 1);
+            const int connected = SSL_connect_nid_postfix(client.ssl);
+            if (expectSuccess) {
+                Require(connected == 1);
+                Require(SSL_get_verify_result_nid_postfix(client.ssl) == 0);
+            } else {
+                Require(connected == -1 && SSL_get_error_nid_postfix(client.ssl, connected) == SslErrorSsl);
+                Require(SSL_get_verify_result_nid_postfix(client.ssl) == VerifyErrorHostnameMismatch);
+            }
+            close_nid_postfix(fds[0]);
+            serverThread.join();
+        };
+        runSelfSignedWildcardHandshake(InteriorWildcardCertPem, InteriorWildcardKeyDer,
+                                       sizeof(InteriorWildcardKeyDer), "foo.example.test", false);
+        runSelfSignedWildcardHandshake(InteriorWildcardCertPem, InteriorWildcardKeyDer,
+                                       sizeof(InteriorWildcardKeyDer), "goo.example.test", true);
+        runSelfSignedWildcardHandshake(InteriorWildcardCertPem, InteriorWildcardKeyDer,
+                                       sizeof(InteriorWildcardKeyDer), "g.example.test", true);
+        runSelfSignedWildcardHandshake(FullWildcardCertPem, FullWildcardKeyDer,
+                                       sizeof(FullWildcardKeyDer), "xn--bcher-kva.example.test", true);
     }
 }
 

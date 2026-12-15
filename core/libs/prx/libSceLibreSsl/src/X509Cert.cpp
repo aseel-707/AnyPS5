@@ -78,6 +78,7 @@ constexpr std::uint64_t X509VFlagCrlCheck = 0x4;
 constexpr std::uint64_t X509VFlagCrlCheckAll = 0x8;
 constexpr std::uint32_t X509CheckFlagAlwaysCheckSubject = 0x1;
 constexpr std::uint32_t X509CheckFlagNoWildcards = 0x2;
+constexpr std::uint32_t X509CheckFlagNoPartialWildcards = 0x4;
 constexpr std::uint32_t X509CheckFlagNeverCheckSubject = 0x20;
 constexpr int X509FiletypePem = 1;
 constexpr int X509FiletypeAsn1 = 2;
@@ -408,58 +409,138 @@ X509Algor* ParseAlgor(const unsigned char* data, std::size_t len) {
     return algor;
 }
 
-std::vector<unsigned char> NormalizeNameString(const unsigned char* data, std::size_t len) {
+void AppendUtf8CodePoint(std::vector<unsigned char>& out, std::uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back(static_cast<unsigned char>(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(static_cast<unsigned char>(0xc0u | (cp >> 6)));
+        out.push_back(static_cast<unsigned char>(0x80u | (cp & 0x3fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(static_cast<unsigned char>(0xe0u | (cp >> 12)));
+        out.push_back(static_cast<unsigned char>(0x80u | ((cp >> 6) & 0x3fu)));
+        out.push_back(static_cast<unsigned char>(0x80u | (cp & 0x3fu)));
+    } else if (cp <= 0x10ffffu) {
+        out.push_back(static_cast<unsigned char>(0xf0u | (cp >> 18)));
+        out.push_back(static_cast<unsigned char>(0x80u | ((cp >> 12) & 0x3fu)));
+        out.push_back(static_cast<unsigned char>(0x80u | ((cp >> 6) & 0x3fu)));
+        out.push_back(static_cast<unsigned char>(0x80u | (cp & 0x3fu)));
+    }
+}
+
+bool IsDirectoryStringType(int asn1Type) {
+    return asn1Type == 12 || asn1Type == 19 || asn1Type == 20 || asn1Type == 28 || asn1Type == 30;
+}
+
+std::vector<unsigned char> ConvertAsn1StringToUtf8(int asn1Type, const unsigned char* data, std::size_t len) {
+    std::vector<unsigned char> utf8;
+    if (!data || len == 0) return utf8;
+    if (asn1Type == 30) {
+        utf8.reserve(len);
+        for (std::size_t i = 0; i + 1 < len; i += 2) {
+            const std::uint32_t cp = (static_cast<std::uint32_t>(data[i]) << 8) | data[i + 1];
+            AppendUtf8CodePoint(utf8, cp);
+        }
+        return utf8;
+    }
+    if (asn1Type == 28) {
+        utf8.reserve(len);
+        for (std::size_t i = 0; i + 3 < len; i += 4) {
+            const std::uint32_t cp = (static_cast<std::uint32_t>(data[i]) << 24) |
+                                     (static_cast<std::uint32_t>(data[i + 1]) << 16) |
+                                     (static_cast<std::uint32_t>(data[i + 2]) << 8) |
+                                     static_cast<std::uint32_t>(data[i + 3]);
+            AppendUtf8CodePoint(utf8, cp);
+        }
+        return utf8;
+    }
+    if (asn1Type == 20) {
+        utf8.reserve(len);
+        for (std::size_t i = 0; i < len; ++i) AppendUtf8CodePoint(utf8, data[i]);
+        return utf8;
+    }
+    utf8.assign(data, data + len);
+    return utf8;
+}
+
+bool IsAsciiSpace(unsigned char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
+}
+
+std::vector<unsigned char> NormalizeNameString(int asn1Type, const unsigned char* data, std::size_t len) {
+    std::vector<unsigned char> utf8 = ConvertAsn1StringToUtf8(asn1Type, data, len);
     std::vector<unsigned char> normalized;
-    if (!data || len == 0) return normalized;
-    std::string_view sv(reinterpret_cast<const char*>(data), len);
+    if (utf8.empty()) return normalized;
     std::size_t start = 0;
-    while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start]))) ++start;
-    std::size_t finish = sv.size();
-    while (finish > start && std::isspace(static_cast<unsigned char>(sv[finish - 1]))) --finish;
+    while (start < utf8.size() && IsAsciiSpace(utf8[start])) ++start;
+    std::size_t finish = utf8.size();
+    while (finish > start && IsAsciiSpace(utf8[finish - 1])) --finish;
     bool inSpace = false;
     for (std::size_t k = start; k < finish; ++k) {
-        const unsigned char ch = static_cast<unsigned char>(sv[k]);
-        if (std::isspace(ch)) {
+        const unsigned char ch = utf8[k];
+        if (IsAsciiSpace(ch)) {
             if (!inSpace) {
                 normalized.push_back(' ');
                 inSpace = true;
             }
         } else {
-            normalized.push_back(static_cast<unsigned char>(std::tolower(ch)));
+            normalized.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch - 'A' + 'a') : ch);
             inSpace = false;
         }
     }
     return normalized;
 }
 
+std::vector<unsigned char> EncodeCanonicalAtv(const unsigned char* oidData, std::size_t oidLen, int asn1Type,
+                                              const unsigned char* valData, std::size_t valLen) {
+    std::vector<unsigned char> atvBody;
+    AppendDerTlv(atvBody, 0x06, oidData, oidLen);
+    if (IsDirectoryStringType(asn1Type)) {
+        const std::vector<unsigned char> normalized = NormalizeNameString(asn1Type, valData, valLen);
+        AppendDerTlv(atvBody, 0x0c, normalized.data(), normalized.size());
+    } else {
+        AppendDerTlv(atvBody, static_cast<unsigned char>(asn1Type & 0x1f), valData, valLen);
+    }
+    std::vector<unsigned char> atv;
+    AppendDerTlv(atv, 0x30, atvBody.data(), atvBody.size());
+    return atv;
+}
+
+void FlushCanonicalRdn(std::vector<unsigned char>& out, std::vector<std::vector<unsigned char>>& rdnEntries) {
+    if (rdnEntries.empty()) return;
+    std::sort(rdnEntries.begin(), rdnEntries.end(),
+              [](const std::vector<unsigned char>& a, const std::vector<unsigned char>& b) {
+                  const std::size_t n = std::min(a.size(), b.size());
+                  if (n > 0) {
+                      const int cmp = std::memcmp(a.data(), b.data(), n);
+                      if (cmp != 0) return cmp < 0;
+                  }
+                  return a.size() < b.size();
+              });
+    std::vector<unsigned char> rdnBuf;
+    for (const auto& entry : rdnEntries) rdnBuf.insert(rdnBuf.end(), entry.begin(), entry.end());
+    AppendDerTlv(out, 0x31, rdnBuf.data(), rdnBuf.size());
+    rdnEntries.clear();
+}
+
 std::vector<unsigned char> CanonicalizeName(const LibreSslX509Name* name) {
     std::vector<unsigned char> out;
     if (!name || !name->entries) return out;
     int currentSet = -1;
-    std::vector<unsigned char> rdnBuf;
-    const auto flushRdn = [&]() {
-        if (!rdnBuf.empty()) {
-            AppendDerTlv(out, 0x31, rdnBuf.data(), rdnBuf.size());
-            rdnBuf.clear();
-        }
-    };
+    std::vector<std::vector<unsigned char>> rdnEntries;
     for (int i = 0; i < name->entries->num; ++i) {
         const auto* entry = reinterpret_cast<const LibreSslX509NameEntry*>(name->entries->data[i]);
         if (!entry || !entry->object || !entry->value) continue;
         if (entry->set != currentSet) {
-            flushRdn();
+            FlushCanonicalRdn(out, rdnEntries);
             currentSet = entry->set;
         }
         const auto* obj = static_cast<const LibreSslAsn1Object*>(entry->object);
         const auto* val = static_cast<const Asn1String*>(entry->value);
-        const std::vector<unsigned char> normalized =
-            NormalizeNameString(val->data, val->length > 0 ? static_cast<std::size_t>(val->length) : 0);
-        std::vector<unsigned char> atv;
-        AppendDerTlv(atv, 0x06, obj->data, static_cast<std::size_t>(std::max(0, obj->length)));
-        AppendDerTlv(atv, 0x0c, normalized.data(), normalized.size());
-        AppendDerTlv(rdnBuf, 0x30, atv.data(), atv.size());
+        rdnEntries.push_back(EncodeCanonicalAtv(
+            obj->data, static_cast<std::size_t>(std::max(0, obj->length)), val->type,
+            val->data, val->length > 0 ? static_cast<std::size_t>(val->length) : 0));
     }
-    flushRdn();
+    FlushCanonicalRdn(out, rdnEntries);
     return out;
 }
 
@@ -478,7 +559,7 @@ std::vector<unsigned char> CanonicalizeNameDer(const unsigned char* rawDer, std:
             out.clear();
             return out;
         }
-        std::vector<unsigned char> rdnBuf;
+        std::vector<std::vector<unsigned char>> rdnEntries;
         const unsigned char* rdnCursor = rdn.content;
         const unsigned char* const rdnEnd = rdn.content + rdn.contentLen;
         while (rdnCursor < rdnEnd) {
@@ -495,13 +576,10 @@ std::vector<unsigned char> CanonicalizeNameDer(const unsigned char* rawDer, std:
                 out.clear();
                 return out;
             }
-            const std::vector<unsigned char> normalized = NormalizeNameString(valElem.content, valElem.contentLen);
-            std::vector<unsigned char> encodedAtv;
-            AppendDerTlv(encodedAtv, 0x06, oidElem.content, oidElem.contentLen);
-            AppendDerTlv(encodedAtv, 0x0c, normalized.data(), normalized.size());
-            AppendDerTlv(rdnBuf, 0x30, encodedAtv.data(), encodedAtv.size());
+            rdnEntries.push_back(EncodeCanonicalAtv(
+                oidElem.content, oidElem.contentLen, valElem.tag & 0x1f, valElem.content, valElem.contentLen));
         }
-        if (!rdnBuf.empty()) AppendDerTlv(out, 0x31, rdnBuf.data(), rdnBuf.size());
+        FlushCanonicalRdn(out, rdnEntries);
     }
     return out;
 }
@@ -1268,7 +1346,7 @@ bool IsIpAddressLiteral(std::string_view host) {
     return false;
 }
 
-bool MatchDnsPattern(std::string_view pattern, std::string_view host, bool allowWildcards) {
+bool MatchDnsPattern(std::string_view pattern, std::string_view host, bool allowWildcards, bool allowPartialWildcards) {
     if (pattern.empty() || host.empty()) return false;
     if (pattern.find('\0') != std::string_view::npos || host.find('\0') != std::string_view::npos) return false;
     if (EqualsAsciiCaseInsensitive(pattern, host)) return true;
@@ -1279,17 +1357,20 @@ bool MatchDnsPattern(std::string_view pattern, std::string_view host, bool allow
     if (pattern.find('*', star + 1) != std::string_view::npos) return false;
     const std::size_t patternDot = pattern.find('.');
     if (patternDot == std::string_view::npos || star > patternDot) return false;
+    if (star != 0 && star + 1 != patternDot) return false;
     if (!HasAtLeastTwoNonEmptyLabels(pattern.substr(patternDot + 1))) return false;
     const std::string_view patternLabel = pattern.substr(0, patternDot);
+    const bool isFullLabelWildcard = (patternLabel == "*");
+    if (!isFullLabelWildcard && !allowPartialWildcards) return false;
     if (StartsWithPunycodePrefix(patternLabel)) return false;
     const std::size_t hostDot = host.find('.');
     if (hostDot == std::string_view::npos || hostDot == 0) return false;
     if (!EqualsAsciiCaseInsensitive(pattern.substr(patternDot), host.substr(hostDot))) return false;
     const std::string_view hostLabel = host.substr(0, hostDot);
-    if (StartsWithPunycodePrefix(hostLabel)) return false;
+    if (!isFullLabelWildcard && StartsWithPunycodePrefix(hostLabel)) return false;
     const std::string_view prefix = patternLabel.substr(0, star);
     const std::string_view suffix = patternLabel.substr(star + 1);
-    if (hostLabel.size() <= prefix.size() + suffix.size()) return false;
+    if (isFullLabelWildcard ? hostLabel.empty() : (hostLabel.size() < prefix.size() + suffix.size())) return false;
     if (!EqualsAsciiCaseInsensitive(hostLabel.substr(0, prefix.size()), prefix)) return false;
     if (!EqualsAsciiCaseInsensitive(hostLabel.substr(hostLabel.size() - suffix.size()), suffix)) return false;
     return true;
@@ -1319,6 +1400,7 @@ bool CheckLeafIpSan(const LibreSslX509* leaf, const unsigned char* ip, std::size
 bool CheckLeafHostname(const LibreSslX509* leaf, std::string_view host, std::uint32_t hostFlags) {
     if (!leaf || host.empty()) return false;
     const bool allowWildcards = (hostFlags & X509CheckFlagNoWildcards) == 0;
+    const bool allowPartialWildcards = (hostFlags & X509CheckFlagNoPartialWildcards) == 0;
     bool sawDnsSan = false;
     const X509Extension* ext = FindExtension(leaf, NidSubjectAltName, 0, nullptr);
     if (ext && ext->value && ext->value->data && ext->value->length > 0) {
@@ -1332,7 +1414,7 @@ bool CheckLeafHostname(const LibreSslX509* leaf, std::string_view host, std::uin
                 const auto* str = static_cast<const Asn1String*>(gn->value);
                 if (str->data && str->length > 0) {
                     const std::string_view candidate(reinterpret_cast<const char*>(str->data), static_cast<std::size_t>(str->length));
-                    if (MatchDnsPattern(candidate, host, allowWildcards)) {
+                    if (MatchDnsPattern(candidate, host, allowWildcards, allowPartialWildcards)) {
                         matched = true;
                         break;
                     }
@@ -1355,7 +1437,7 @@ bool CheckLeafHostname(const LibreSslX509* leaf, std::string_view host, std::uin
         const auto* val = static_cast<const Asn1String*>(entry->value);
         if (val->data && val->length > 0) {
             const std::string_view cn(reinterpret_cast<const char*>(val->data), static_cast<std::size_t>(val->length));
-            if (MatchDnsPattern(cn, host, allowWildcards)) return true;
+            if (MatchDnsPattern(cn, host, allowWildcards, allowPartialWildcards)) return true;
         }
     }
     return false;
@@ -1413,19 +1495,39 @@ bool IsLocallyTrustedLeaf(const mbedtls_x509_crt* crt, const mbedtls_x509_crt* t
 bool CheckDirectTrustedLeafCrl(const mbedtls_x509_crt* cert, const mbedtls_x509_crl* crls, std::uint32_t& flags) {
     if (!cert || !crls) return false;
     bool sawMatchingIssuer = false;
-    bool checkedValidCrl = false;
+    const bool canSignCrl = (mbedtls_x509_crt_check_key_usage(cert, MBEDTLS_X509_KU_CRL_SIGN) == 0);
+    std::vector<const mbedtls_x509_crl*> currentCrls;
+    std::vector<const mbedtls_x509_crl*> outOfWindowCrls;
     for (const mbedtls_x509_crl* crl = crls; crl != nullptr; crl = crl->next) {
         if (!crl->raw.p) continue;
         if (!MbedtlsNameEquals(&crl->issuer, &cert->issuer)) continue;
         sawMatchingIssuer = true;
+        if (!canSignCrl) continue;
         if (!VerifyCrlSignature(crl, cert)) continue;
-        checkedValidCrl = true;
-        if (mbedtls_x509_time_is_past(&crl->next_update)) flags |= MBEDTLS_X509_BADCRL_EXPIRED;
-        if (mbedtls_x509_time_is_future(&crl->this_update)) flags |= MBEDTLS_X509_BADCRL_FUTURE;
-        if (mbedtls_x509_crt_is_revoked(cert, crl) == 1) flags |= MBEDTLS_X509_BADCERT_REVOKED;
+        const bool expired = mbedtls_x509_time_is_past(&crl->next_update) != 0;
+        const bool future = mbedtls_x509_time_is_future(&crl->this_update) != 0;
+        if (!expired && !future) {
+            currentCrls.push_back(crl);
+        } else {
+            outOfWindowCrls.push_back(crl);
+        }
     }
-    if (sawMatchingIssuer && !checkedValidCrl) flags |= MBEDTLS_X509_BADCRL_NOT_TRUSTED;
-    return checkedValidCrl;
+    if (!currentCrls.empty()) {
+        for (const mbedtls_x509_crl* crl : currentCrls) {
+            if (mbedtls_x509_crt_is_revoked(cert, crl) == 1) flags |= MBEDTLS_X509_BADCERT_REVOKED;
+        }
+        return true;
+    }
+    if (!outOfWindowCrls.empty()) {
+        for (const mbedtls_x509_crl* crl : outOfWindowCrls) {
+            if (mbedtls_x509_time_is_past(&crl->next_update)) flags |= MBEDTLS_X509_BADCRL_EXPIRED;
+            if (mbedtls_x509_time_is_future(&crl->this_update)) flags |= MBEDTLS_X509_BADCRL_FUTURE;
+            if (mbedtls_x509_crt_is_revoked(cert, crl) == 1) flags |= MBEDTLS_X509_BADCERT_REVOKED;
+        }
+        return true;
+    }
+    if (sawMatchingIssuer) flags |= MBEDTLS_X509_BADCRL_NOT_TRUSTED;
+    return false;
 }
 
 bool ReadAllBioContent(LibreSsl::Bio* bio, std::string& out, const char* caller) {
