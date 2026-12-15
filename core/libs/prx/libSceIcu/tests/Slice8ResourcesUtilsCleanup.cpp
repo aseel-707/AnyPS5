@@ -303,9 +303,11 @@ std::vector<std::uint8_t> BuildLocaleResB(bool isRoot) {
     return bytes;
 }
 
-std::vector<std::uint8_t> BuildCommonPackage(const std::string& packageName = "slice8pkg") {
-    const std::string nameEn = packageName + "/en.res";
-    const std::string nameRoot = packageName + "/root.res";
+std::vector<std::uint8_t> BuildCommonPackage(
+    const std::string& packageName = "slice8pkg", const std::string& treeName = {}) {
+    const std::string prefix = treeName.empty() ? packageName : (packageName + "/" + treeName);
+    const std::string nameEn = prefix + "/en.res";
+    const std::string nameRoot = prefix + "/root.res";
     const auto enData = BuildLocaleResB(false);
     const auto rootData = BuildLocaleResB(true);
 
@@ -815,6 +817,23 @@ void TestUresExports() {
     Require(ures_countArrayItems_nid_postfix(nestedFillIn, "missing", &countStatus) == 0 &&
             countStatus == static_cast<std::int32_t>(U_MISSING_RESOURCE_ERROR),
         "ures_countArrayItems missing key on stack fill-in");
+    {
+        UResourceDataEntry* savedData = nestedFillIn->fData;
+        nestedFillIn->fData = reinterpret_cast<UResourceDataEntry*>(static_cast<std::uintptr_t>(0x1234));
+        countStatus = 0;
+        Require(ThrowsGuestFault([&] {
+            static_cast<void>(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &countStatus));
+        }), "ures_countArrayItems rejects tampered fData on stack fill-in");
+        nestedFillIn->fData = savedData;
+
+        UResourceDataEntry* savedValid = nestedFillIn->fValidLocaleDataEntry;
+        nestedFillIn->fValidLocaleDataEntry = reinterpret_cast<UResourceDataEntry*>(static_cast<std::uintptr_t>(0x5678));
+        countStatus = 0;
+        Require(ThrowsGuestFault([&] {
+            static_cast<void>(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &countStatus));
+        }), "ures_countArrayItems rejects tampered fValidLocaleDataEntry on stack fill-in");
+        nestedFillIn->fValidLocaleDataEntry = savedValid;
+    }
     ures_close(nestedFillIn);
     status = 0;
 
@@ -905,6 +924,29 @@ void TestUresExports() {
     Require(rootVer != nullptr && std::string_view(rootVer) == "1.2.3.4", "ures_openDirect version");
     ures_close(direct);
 
+    static const auto treePackageData = BuildCommonPackage("slice8treepkg", "sub");
+    status = 0;
+    udata_setAppData_nid_postfix("slice8treepkg", treePackageData.data(), &status);
+    Require(status == 0, "udata_setAppData tree package failed");
+    UResourceBundle* treeBundle = ures_open("slice8treepkg-sub", "en", &status);
+    Require(treeBundle != nullptr && status == 0, "ures_open AppData pkg-tree failed");
+    std::int32_t treeLen = 0;
+    const char16_t* treeGreeting = ures_getStringByKey(treeBundle, "greeting", &treeLen, &status);
+    Require(treeGreeting != nullptr && status == 0 && Utf16ToAscii(treeGreeting, treeLen) == "Hello",
+        "ures_open AppData pkg-tree greeting");
+    ures_close(treeBundle);
+    status = 0;
+    UResourceBundle* treeDirect = ures_openDirect_nid_postfix("slice8treepkg-sub", "root", &status);
+    Require(treeDirect != nullptr && status == 0, "ures_openDirect AppData pkg-tree failed");
+    const char* treeRootVer = ures_getVersionNumber_nid_postfix(treeDirect);
+    Require(treeRootVer != nullptr && std::string_view(treeRootVer) == "1.2.3.4",
+        "ures_openDirect AppData pkg-tree version");
+    ures_close(treeDirect);
+    status = 0;
+    UResourceBundle* badTree = ures_open("slice8treepkg-../escape", "en", &status);
+    Require(badTree == nullptr && status == static_cast<std::int32_t>(U_FILE_ACCESS_ERROR),
+        "ures_open rejects unsafe AppData tree name");
+
     const auto origResB = BuildRichResB();
     std::vector<std::uint8_t> swapped(origResB.size(), 0);
     std::vector<std::uint8_t> roundTripped(origResB.size(), 0);
@@ -925,6 +967,50 @@ void TestUresExports() {
     Require(status == 0 && writtenBack == static_cast<std::int32_t>(origResB.size()), "ures_swap reverse");
     udata_closeSwapper_nid_postfix(toNative);
     Require(roundTripped == origResB, "ures_swap roundtrip mismatch");
+
+    {
+        status = 0;
+        Icu::DataSwapper* validatorSwapper = udata_openSwapper_nid_postfix(
+            U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, !U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, &status);
+        Require(validatorSwapper != nullptr && status == 0, "udata_openSwapper bounds test");
+        auto* rawSwapper = reinterpret_cast<const UDataSwapper*>(validatorSwapper);
+
+        auto expectRejectedSwap = [&](const std::vector<std::uint8_t>& badBundle, const std::string& label) {
+            std::vector<std::uint8_t> outBuf(badBundle.size(), 0xA5u);
+            std::int32_t swapErr = 0;
+            const std::int32_t ret = ures_swap_nid_postfix(
+                rawSwapper, badBundle.data(), static_cast<std::int32_t>(badBundle.size()), outBuf.data(), &swapErr);
+            Require(ret == 0 && swapErr == static_cast<std::int32_t>(U_INDEX_OUTOFBOUNDS_ERROR),
+                label + " status=" + std::to_string(swapErr));
+            for (const std::uint8_t b : outBuf) {
+                Require(b == 0xA5u, label + " must not write outData on rejection");
+            }
+        };
+
+        auto badRootOff = origResB;
+        Put32(badRootOff, HeaderSize, (TypeTable << TypeShift) | 0x000fffffu);
+        expectRejectedSwap(badRootOff, "ures_swap rejects out-of-bounds root offset");
+
+        auto badKeysTop = origResB;
+        Put32(badKeysTop, HeaderSize + 8, 0x000fffffu);
+        expectRejectedSwap(badKeysTop, "ures_swap rejects keysTop exceeding top");
+
+        auto badArrCount = origResB;
+        const std::uint32_t rootVal = *reinterpret_cast<const std::uint32_t*>(badArrCount.data() + HeaderSize);
+        const std::size_t tablePos = HeaderSize + static_cast<std::size_t>(rootVal & 0x0fffffffu) * 4u;
+        const std::uint32_t arrItem = *reinterpret_cast<const std::uint32_t*>(badArrCount.data() + tablePos + 12u + 4u);
+        const std::size_t arrPos = HeaderSize + static_cast<std::size_t>(arrItem & 0x0fffffffu) * 4u;
+        Put32(badArrCount, arrPos, 0x00ffffffu);
+        expectRejectedSwap(badArrCount, "ures_swap rejects out-of-bounds array count");
+
+        auto badStrLen = origResB;
+        const std::uint32_t strItem = *reinterpret_cast<const std::uint32_t*>(badStrLen.data() + tablePos + 12u + 16u);
+        const std::size_t strPos = HeaderSize + static_cast<std::size_t>(strItem & 0x0fffffffu) * 4u;
+        Put32(badStrLen, strPos, 0x00ffffffu);
+        expectRejectedSwap(badStrLen, "ures_swap rejects out-of-bounds string length");
+
+        udata_closeSwapper_nid_postfix(validatorSwapper);
+    }
 
     std::int32_t failedSwapStatus = 1;
     Require(ures_swap_nid_postfix(reinterpret_cast<const UDataSwapper*>(static_cast<std::uintptr_t>(1)),
@@ -1304,6 +1390,61 @@ std::int8_t APS5_VABI CleanupFuncCallsGlobal() {
     return 1;
 }
 
+std::mutex CrossSlotMutex;
+std::condition_variable CrossSlotCv;
+int CrossSlotArrived = 0;
+std::atomic<bool> CrossSlotRegisterReplacements{false};
+std::atomic<bool> CrossSlot4Finished{false};
+std::atomic<bool> CrossSlot5Finished{false};
+std::atomic<int> CrossSlot4ReplacementCalls{0};
+std::atomic<int> CrossSlot5ReplacementCalls{0};
+std::atomic<bool> CrossSlot4ReplacementAfterOriginal{false};
+std::atomic<bool> CrossSlot5ReplacementAfterOriginal{false};
+
+std::int8_t APS5_VABI CrossSlot4Replacement() {
+    CrossSlot4ReplacementAfterOriginal.store(
+        CrossSlot4Finished.load(std::memory_order_acquire), std::memory_order_release);
+    CrossSlot4ReplacementCalls.fetch_add(1, std::memory_order_relaxed);
+    return 1;
+}
+
+std::int8_t APS5_VABI CrossSlot5Replacement() {
+    CrossSlot5ReplacementAfterOriginal.store(
+        CrossSlot5Finished.load(std::memory_order_acquire), std::memory_order_release);
+    CrossSlot5ReplacementCalls.fetch_add(1, std::memory_order_relaxed);
+    return 1;
+}
+
+std::int8_t APS5_VABI CrossSlotFunc4() {
+    {
+        std::unique_lock lock(CrossSlotMutex);
+        ++CrossSlotArrived;
+        CrossSlotCv.notify_all();
+        CrossSlotCv.wait(lock, [] { return CrossSlotArrived >= 2; });
+    }
+    if (CrossSlotRegisterReplacements.load(std::memory_order_acquire)) {
+        ucln_registerCleanup_nid_postfix(4, CrossSlot4Replacement);
+    }
+    ucln_cleanupOne_nid_postfix(5);
+    CrossSlot4Finished.store(true, std::memory_order_release);
+    return 1;
+}
+
+std::int8_t APS5_VABI CrossSlotFunc5() {
+    {
+        std::unique_lock lock(CrossSlotMutex);
+        ++CrossSlotArrived;
+        CrossSlotCv.notify_all();
+        CrossSlotCv.wait(lock, [] { return CrossSlotArrived >= 2; });
+    }
+    if (CrossSlotRegisterReplacements.load(std::memory_order_acquire)) {
+        ucln_registerCleanup_nid_postfix(5, CrossSlot5Replacement);
+    }
+    ucln_cleanupOne_nid_postfix(4);
+    CrossSlot5Finished.store(true, std::memory_order_release);
+    return 1;
+}
+
 void ResetBlockingCleanupState() {
     const std::lock_guard lock(BlockingCleanupMutex);
     BlockingCleanupEntered = false;
@@ -1490,6 +1631,51 @@ void TestUclnExports() {
             "reentrant u_cleanup inside ucln_cleanupOne defers allocator reset until callback returns");
         Require(!CustomAllocatorActive(),
             "deferred u_cleanup resets allocator hooks after ucln_cleanupOne callback returns");
+    }
+
+    {
+        {
+            const std::lock_guard lock(CrossSlotMutex);
+            CrossSlotArrived = 0;
+        }
+        CrossSlotRegisterReplacements.store(false, std::memory_order_relaxed);
+        CrossSlot4Finished.store(false, std::memory_order_relaxed);
+        CrossSlot5Finished.store(false, std::memory_order_relaxed);
+        ucln_registerCleanup_nid_postfix(4, CrossSlotFunc4);
+        ucln_registerCleanup_nid_postfix(5, CrossSlotFunc5);
+        std::thread t4([] { ucln_cleanupOne_nid_postfix(4); });
+        std::thread t5([] { ucln_cleanupOne_nid_postfix(5); });
+        t4.join();
+        t5.join();
+        Require(CrossSlot4Finished.load(std::memory_order_acquire) &&
+                CrossSlot5Finished.load(std::memory_order_acquire),
+            "cross-slot nested cleanup without replacements completes without deadlock");
+    }
+
+    {
+        {
+            const std::lock_guard lock(CrossSlotMutex);
+            CrossSlotArrived = 0;
+        }
+        CrossSlotRegisterReplacements.store(true, std::memory_order_relaxed);
+        CrossSlot4Finished.store(false, std::memory_order_relaxed);
+        CrossSlot5Finished.store(false, std::memory_order_relaxed);
+        CrossSlot4ReplacementCalls.store(0, std::memory_order_relaxed);
+        CrossSlot5ReplacementCalls.store(0, std::memory_order_relaxed);
+        CrossSlot4ReplacementAfterOriginal.store(false, std::memory_order_relaxed);
+        CrossSlot5ReplacementAfterOriginal.store(false, std::memory_order_relaxed);
+        ucln_registerCleanup_nid_postfix(4, CrossSlotFunc4);
+        ucln_registerCleanup_nid_postfix(5, CrossSlotFunc5);
+        std::thread t4([] { ucln_cleanupOne_nid_postfix(4); });
+        std::thread t5([] { ucln_cleanupOne_nid_postfix(5); });
+        t4.join();
+        t5.join();
+        Require(CrossSlot4ReplacementCalls.load(std::memory_order_acquire) == 1 &&
+                CrossSlot5ReplacementCalls.load(std::memory_order_acquire) == 1,
+            "deferred cross-slot cleanup drains replacements");
+        Require(CrossSlot4ReplacementAfterOriginal.load(std::memory_order_acquire) &&
+                CrossSlot5ReplacementAfterOriginal.load(std::memory_order_acquire),
+            "deferred cross-slot replacements run strictly after original callbacks finish");
     }
 }
 

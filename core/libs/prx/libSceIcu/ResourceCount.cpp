@@ -349,21 +349,19 @@ extern "C" std::int32_t APS5_VABI ures_countArrayItems_nid_postfix(
         SetStatus(status, IllegalArgumentError, __func__);
         return 0;
     }
-    if (Icu::IsRegisteredResourceBundleHandle(resourceBundle)) {
-        if (!Icu::IsInitializedResourceBundleHandle(resourceBundle)) {
+    UResourceBundle bundleSnapshot{};
+    bool isInitialized = false;
+    if (Icu::SnapshotValidatedResourceBundle(resourceBundle, bundleSnapshot, isInitialized, __func__)) {
+        if (!isInitialized) {
             SetStatus(status, IllegalArgumentError, __func__);
             return 0;
         }
-        const int savedErrno = errno;
-        const bool bundleReadable = GuestReadable_nid_no_patch(resourceBundle, sizeof(UResourceBundle));
-        errno = savedErrno;
-        if (!bundleReadable) throw std::invalid_argument(std::string(__func__) + ": unreadable guest resource bundle");
         std::string keyStorage;
         if (resourceKey) keyStorage = CopyText(resourceKey, __func__);
         UResourceBundle resData;
         IcuUresInitStackObject(&resData);
         UErrorCode localStatus = static_cast<UErrorCode>(originalStatus);
-        IcuUresGetByKey(resourceBundle, resourceKey ? keyStorage.c_str() : nullptr, &resData, &localStatus);
+        IcuUresGetByKey(&bundleSnapshot, resourceKey ? keyStorage.c_str() : nullptr, &resData, &localStatus);
         std::int32_t result = 0;
         if (U_SUCCESS(localStatus) && resData.fData != nullptr && resData.getResData().data != nullptr) {
             result = res_countArrayItems(&resData.getResData(), resData.fRes);

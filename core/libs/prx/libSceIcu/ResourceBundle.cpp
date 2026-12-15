@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -39,14 +40,51 @@ struct BundleRegistryEntry {
     bool resPathIsHeap = false;
     std::uint32_t magic1 = 0;
     std::uint32_t magic2 = 0;
+    const char* key = nullptr;
     UResourceDataEntry* data = nullptr;
     char* version = nullptr;
+    UResourceDataEntry* validLocaleDataEntry = nullptr;
     char* resPath = nullptr;
+    std::int32_t resPathLen = 0;
+    Resource res = 0;
+    UBool hasFallback = 0;
+    UBool isTopLevel = 0;
+    std::int32_t size = 0;
     std::shared_ptr<std::string> ownedKey;
 };
 
+void PopulateBundleRegistryEntry(
+    BundleRegistryEntry& entry,
+    const UResourceBundle& state,
+    bool isStackObject,
+    bool isInitialized,
+    bool resPathIsHeap) {
+    entry.isStackObject = isStackObject;
+    entry.initialized = isInitialized && state.fData != nullptr;
+    entry.magic1 = state.fMagic1;
+    entry.magic2 = state.fMagic2;
+    entry.key = state.fKey;
+    entry.data = state.fData;
+    entry.version = state.fVersion;
+    entry.validLocaleDataEntry = state.fValidLocaleDataEntry;
+    entry.resPath = state.fResPath;
+    entry.resPathLen = state.fResPathLen;
+    entry.res = state.fRes;
+    entry.hasFallback = state.fHasFallback;
+    entry.isTopLevel = state.fIsTopLevel;
+    entry.size = state.fSize;
+    entry.resPathIsHeap = resPathIsHeap;
+}
+
 std::mutex BundleRegistryMutex;
 std::unordered_map<const UResourceBundle*, BundleRegistryEntry> BundleRegistry;
+std::mutex AppDataPackageMutex;
+std::unordered_set<std::string> RegisteredAppDataPackages;
+
+std::string_view ExtractPackageBasename(std::string_view packageName) {
+    const std::size_t slash = packageName.find_last_of("/\\");
+    return slash == std::string_view::npos ? packageName : packageName.substr(slash + 1u);
+}
 
 constexpr std::size_t Icu68ResourceBundleSize = 200;
 constexpr std::size_t Icu68ResourceDataEntryOffset = 8;
@@ -155,6 +193,19 @@ bool EscapesGuestRoot(std::string_view rawPath, bool& failedToQuery) {
 
 namespace Icu {
 
+void RegisterAppDataPackage(const std::string& packageName) {
+    const std::string_view base = ExtractPackageBasename(packageName);
+    if (base.empty()) return;
+    const std::lock_guard lock(AppDataPackageMutex);
+    RegisteredAppDataPackages.emplace(base);
+}
+
+bool IsRegisteredAppDataPackage(std::string_view packageName) {
+    if (packageName.empty()) return false;
+    const std::lock_guard lock(AppDataPackageMutex);
+    return RegisteredAppDataPackages.find(std::string(packageName)) != RegisteredAppDataPackages.end();
+}
+
 const char* ResolveResourcePackagePath(
     const char* packageName,
     const std::string& guestPackage,
@@ -169,6 +220,23 @@ const char* ResolveResourcePackagePath(
     if (builtinKind == BuiltinPackageKind::Invalid) {
         status = U_FILE_ACCESS_ERROR;
         return nullptr;
+    }
+    if (guestPackage.find_first_of("/\\") == std::string::npos && IsRegisteredAppDataPackage(guestPackage)) {
+        resolvedPackage = guestPackage;
+        return resolvedPackage.c_str();
+    }
+    const std::size_t treeSep = guestPackage.find(U_TREE_SEPARATOR);
+    if (treeSep != std::string::npos) {
+        const std::string_view pkgPart(guestPackage.data(), treeSep);
+        if (pkgPart.find_first_of("/\\") == std::string_view::npos && IsRegisteredAppDataPackage(pkgPart)) {
+            const std::string_view treePart = std::string_view(guestPackage).substr(treeSep + 1u);
+            if (!IsSafeIcuTreeName(treePart)) {
+                status = U_FILE_ACCESS_ERROR;
+                return nullptr;
+            }
+            resolvedPackage = guestPackage;
+            return resolvedPackage.c_str();
+        }
     }
     bool queryFailed = false;
     if (EscapesGuestRoot(guestPackage, queryFailed) || queryFailed) {
@@ -294,14 +362,7 @@ void StagedFillInBundle::CommitSuccess(
         }
     }
     BundleRegistryEntry entry{};
-    entry.isStackObject = isStack_;
-    entry.initialized = state.fData != nullptr;
-    entry.magic1 = state.fMagic1;
-    entry.magic2 = state.fMagic2;
-    entry.data = state.fData;
-    entry.version = state.fVersion;
-    entry.resPath = state.fResPath;
-    entry.resPathIsHeap = resPathIsHeap;
+    PopulateBundleRegistryEntry(entry, state, isStack_, true, resPathIsHeap);
     entry.ownedKey = std::move(finalOwnedKey);
     const std::lock_guard lock(BundleRegistryMutex);
     const auto existing = BundleRegistry.find(guest_);
@@ -345,25 +406,12 @@ void StagedFillInBundle::CommitFailure(
     if (it == BundleRegistry.end()) {
         if (!state.fData) return;
         BundleRegistryEntry entry{};
-        entry.isStackObject = isStack_;
-        entry.initialized = true;
-        entry.magic1 = state.fMagic1;
-        entry.magic2 = state.fMagic2;
-        entry.data = state.fData;
-        entry.version = state.fVersion;
-        entry.resPath = state.fResPath;
-        entry.resPathIsHeap = resPathIsHeap;
+        PopulateBundleRegistryEntry(entry, state, isStack_, true, resPathIsHeap);
         BundleRegistry[guest_] = std::move(entry);
         return;
     }
     if (it->second.closing) return;
-    it->second.initialized = state.fData != nullptr;
-    it->second.magic1 = state.fMagic1;
-    it->second.magic2 = state.fMagic2;
-    it->second.data = state.fData;
-    it->second.version = state.fVersion;
-    it->second.resPath = state.fResPath;
-    it->second.resPathIsHeap = resPathIsHeap;
+    PopulateBundleRegistryEntry(it->second, state, it->second.isStackObject, true, resPathIsHeap);
     if (sourceState.ownedKey && state.fKey) {
         const auto keyAddr = reinterpret_cast<std::uintptr_t>(state.fKey);
         const auto ownedStart = reinterpret_cast<std::uintptr_t>(sourceState.ownedKey->data());
@@ -387,14 +435,12 @@ void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject, b
     }
     const auto* inlineBuf = reinterpret_cast<const char*>(bundle) + offsetof(UResourceBundle, fResBuf);
     BundleRegistryEntry entry{};
-    entry.isStackObject = effectiveIsStack;
-    entry.initialized = isInitialized && snapshot.fData != nullptr;
-    entry.magic1 = snapshot.fMagic1;
-    entry.magic2 = snapshot.fMagic2;
-    entry.data = snapshot.fData;
-    entry.version = snapshot.fVersion;
-    entry.resPath = snapshot.fResPath;
-    entry.resPathIsHeap = snapshot.fResPath != nullptr && snapshot.fResPath != inlineBuf;
+    PopulateBundleRegistryEntry(
+        entry,
+        snapshot,
+        effectiveIsStack,
+        isInitialized,
+        snapshot.fResPath != nullptr && snapshot.fResPath != inlineBuf);
     const std::lock_guard lock(BundleRegistryMutex);
     const auto existing = BundleRegistry.find(bundle);
     if (existing != BundleRegistry.end() && !existing->second.isStackObject) {
@@ -563,6 +609,48 @@ bool IsInitializedResourceBundleHandle(const UResourceBundle* bundle) {
     const std::lock_guard lock(BundleRegistryMutex);
     const auto it = BundleRegistry.find(bundle);
     return it != BundleRegistry.end() && !it->second.closing && it->second.initialized;
+}
+
+bool SnapshotValidatedResourceBundle(
+    const UResourceBundle* bundle, UResourceBundle& snapshot, bool& isInitialized, const char* caller) {
+    isInitialized = false;
+    if (!bundle) return false;
+    BundleRegistryEntry entry{};
+    {
+        const std::lock_guard lock(BundleRegistryMutex);
+        const auto it = BundleRegistry.find(bundle);
+        if (it == BundleRegistry.end() || it->second.closing) return false;
+        entry = it->second;
+    }
+    isInitialized = entry.initialized;
+    if (!isInitialized) return true;
+    if (entry.isStackObject) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&snapshot, bundle, sizeof(snapshot));
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(caller);
+    } else {
+        snapshot = *bundle;
+    }
+    if (snapshot.fKey != entry.key ||
+        snapshot.fData != entry.data ||
+        snapshot.fVersion != entry.version ||
+        snapshot.fValidLocaleDataEntry != entry.validLocaleDataEntry ||
+        snapshot.fResPath != entry.resPath ||
+        snapshot.fResPathLen != entry.resPathLen ||
+        snapshot.fRes != entry.res ||
+        snapshot.fHasFallback != entry.hasFallback ||
+        snapshot.fIsTopLevel != entry.isTopLevel ||
+        snapshot.fMagic1 != entry.magic1 ||
+        snapshot.fMagic2 != entry.magic2 ||
+        snapshot.fSize != entry.size) {
+        GuestFault_nid_no_patch(caller);
+    }
+    const auto* inlineBuf = reinterpret_cast<const char*>(bundle) + offsetof(UResourceBundle, fResBuf);
+    if (snapshot.fResPath == inlineBuf) {
+        snapshot.fResPath = snapshot.fResBuf;
+    }
+    return true;
 }
 
 void CloseNativeResourceBundle(UResourceBundle* bundle) {

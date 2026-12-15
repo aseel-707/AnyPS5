@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace Icu {
 
@@ -52,6 +53,9 @@ const char* ResolveResourcePackagePath(
     std::string& resolvedPackage,
     UErrorCode& status);
 
+void RegisterAppDataPackage(const std::string& packageName);
+bool IsRegisteredAppDataPackage(std::string_view packageName);
+
 void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject, bool isInitialized = true);
 void RegisterResourceBundleHandleWithKey(
     UResourceBundle* bundle, bool isStackObject, std::string ownedKey, std::size_t keyOffset);
@@ -64,6 +68,8 @@ bool ValidateResourceBundleVersionBeforeGet(const UResourceBundle* bundle, const
 void RefreshResourceBundleVersion(const UResourceBundle* bundle);
 bool IsRegisteredResourceBundleHandle(const UResourceBundle* bundle);
 bool IsInitializedResourceBundleHandle(const UResourceBundle* bundle);
+bool SnapshotValidatedResourceBundle(
+    const UResourceBundle* bundle, UResourceBundle& snapshot, bool& isInitialized, const char* caller);
 void CloseNativeResourceBundle(UResourceBundle* bundle);
 
 }

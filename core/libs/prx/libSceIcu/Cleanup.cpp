@@ -40,6 +40,7 @@ struct ErrnoGuard {
 struct CleanupSlot {
     GuestCleanupFunc func = nullptr;
     std::size_t activeCount = 0;
+    bool pendingCleanup = false;
 };
 
 std::mutex CleanupMutex;
@@ -184,16 +185,31 @@ void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* c
     GuestCleanupFunc callback = nullptr;
     {
         std::unique_lock lock(CleanupMutex);
-        CleanupCv.wait(lock, [&] {
-            return !GlobalResetInProgress &&
-                RegisteredCleanups[index].activeCount == ThreadSlotActive[index];
-        });
-        auto& slot = RegisteredCleanups[index];
-        if (!slot.func) return;
-        callback = slot.func;
-        slot.func = nullptr;
-        ++slot.activeCount;
-        ++TotalActiveCleanups;
+        if (ThreadTotalActive > 0) {
+            auto& slot = RegisteredCleanups[index];
+            if (slot.activeCount != ThreadSlotActive[index]) {
+                slot.pendingCleanup = true;
+                return;
+            }
+            if (!slot.func) return;
+            callback = slot.func;
+            slot.func = nullptr;
+            slot.pendingCleanup = false;
+            ++slot.activeCount;
+            ++TotalActiveCleanups;
+        } else {
+            CleanupCv.wait(lock, [&] {
+                return !GlobalResetInProgress &&
+                    RegisteredCleanups[index].activeCount == ThreadSlotActive[index];
+            });
+            auto& slot = RegisteredCleanups[index];
+            if (!slot.func) return;
+            callback = slot.func;
+            slot.func = nullptr;
+            slot.pendingCleanup = false;
+            ++slot.activeCount;
+            ++TotalActiveCleanups;
+        }
     }
     ++ThreadSlotActive[index];
     ++ThreadTotalActive;
@@ -212,11 +228,27 @@ void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* c
                 CleanupCv.notify_all();
             }
         } guard{index};
-        try {
-            RequireGuestCleanupCallback(callback, caller);
-            callback();
-        } catch (...) {
-            callbackException = std::current_exception();
+        for (;;) {
+            try {
+                RequireGuestCleanupCallback(callback, caller);
+                callback();
+            } catch (...) {
+                if (!callbackException) callbackException = std::current_exception();
+            }
+            callback = nullptr;
+            {
+                const std::lock_guard lock(CleanupMutex);
+                auto& slot = RegisteredCleanups[index];
+                if (!slot.pendingCleanup || slot.activeCount != ThreadSlotActive[index]) {
+                    break;
+                }
+                slot.pendingCleanup = false;
+                if (!slot.func) {
+                    break;
+                }
+                callback = slot.func;
+                slot.func = nullptr;
+            }
         }
     }
     if (runDeferredGlobal && ThreadTotalActive == 0 && ThreadGlobalCleanupDepth == 0) {
