@@ -277,16 +277,11 @@ void _insertFlexibleLocked(uintptr_t start, size_t len) noexcept {
     g_flexibleRanges.insert(std::move(node));
 }
 
-void _chargeFlexibleLocked(uintptr_t start, size_t len) noexcept {
-    _releaseFlexibleLocked(start, len);
-    _insertFlexibleLocked(start, len);
-}
-
 int _mapFlexible(void** addr, size_t len, int prot, int flags, MapReceipt* receipt = nullptr) {
     const size_t configured = _configuredFlexibleSize();
     const size_t images = GuestImageSegmentBytes_nid_no_patch();
     std::lock_guard lock(g_flexibleLock);
-    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked, &_chargeFlexibleLocked);
+    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
     size_t replaced = 0;
     constexpr int MapFixed = 0x10;
     constexpr int MapNoOverwrite = 0x80;
@@ -347,7 +342,12 @@ static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt
             ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
             try {
                 (void)DoMunmapIfSerial(mapped, len, receipt.mappingSerial, &unmappedPieces);
+            } catch (const std::exception& cleanupError) {
+                std::fprintf(stderr, "DirectMemory: CommitMapSlot serial rollback failed for %p+0x%zx (%s)\n", mapped, len, cleanupError.what());
+                std::abort();
             } catch (...) {
+                std::fprintf(stderr, "DirectMemory: CommitMapSlot serial rollback failed for %p+0x%zx\n", mapped, len);
+                std::abort();
             }
         }
         if (!unmappedPieces.empty()) {
@@ -355,27 +355,27 @@ static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt
             try {
                 lockedSplits.reserve(unmappedPieces.size());
                 for (std::size_t i = 0; i < unmappedPieces.size(); ++i) lockedSplits.push_back(MakeLockedRangeSplitNode());
+            } catch (const std::exception& cleanupError) {
+                std::fprintf(stderr, "DirectMemory: CommitMapSlot locked-range rollback preparation failed for %p+0x%zx (%s)\n", mapped, len, cleanupError.what());
+                std::abort();
             } catch (...) {
-                lockedSplits.clear();
+                std::fprintf(stderr, "DirectMemory: CommitMapSlot locked-range rollback preparation failed for %p+0x%zx\n", mapped, len);
+                std::abort();
             }
-            if (lockedSplits.size() == unmappedPieces.size()) {
-                for (std::size_t i = 0; i < unmappedPieces.size(); ++i) {
-                    const auto [pieceStart, pieceBytes] = unmappedPieces[i];
-                    ForgetLockedRangeNoexcept(pieceStart, pieceStart + pieceBytes, lockedSplits[i]);
-                }
-            } else {
-                for (const auto& [pieceStart, pieceBytes] : unmappedPieces) {
-                    try {
-                        ForgetLockedRange(pieceStart, pieceStart + pieceBytes);
-                    } catch (...) {
-                    }
-                }
+            for (std::size_t i = 0; i < unmappedPieces.size(); ++i) {
+                const auto [pieceStart, pieceBytes] = unmappedPieces[i];
+                ForgetLockedRangeNoexcept(pieceStart, pieceStart + pieceBytes, lockedSplits[i]);
             }
             std::lock_guard nameLock(g_rangeNameLock);
             for (const auto& [pieceStart, pieceBytes] : unmappedPieces) {
                 try {
                     EraseRangeNames(pieceStart, pieceStart + pieceBytes);
+                } catch (const std::exception& cleanupError) {
+                    std::fprintf(stderr, "DirectMemory: CommitMapSlot range-name cleanup failed for %p+0x%zx (%s)\n", reinterpret_cast<const void*>(pieceStart), pieceBytes, cleanupError.what());
+                    std::abort();
                 } catch (...) {
+                    std::fprintf(stderr, "DirectMemory: CommitMapSlot range-name cleanup failed for %p+0x%zx\n", reinterpret_cast<const void*>(pieceStart), pieceBytes);
+                    std::abort();
                 }
             }
         }

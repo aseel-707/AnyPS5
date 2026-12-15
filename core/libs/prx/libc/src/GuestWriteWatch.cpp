@@ -2990,8 +2990,12 @@ bool GuestWriteWatchCommitDiscard_nid_no_patch(void* preparedDiscard, void* repl
     try {
         if (replaceGuard != nullptr) return GuestWriteWatchDiscardReplacing_nid_no_patch(replaceGuard, pointer, bytes, newProtection);
         return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "GuestWriteWatch: discard failed for %p+0x%zx (%s)\n", pointer, bytes, error.what());
+        std::abort();
     } catch (...) {
-        return false;
+        std::fprintf(stderr, "GuestWriteWatch: discard failed for %p+0x%zx\n", pointer, bytes);
+        std::abort();
     }
 #endif
 }

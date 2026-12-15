@@ -15,7 +15,10 @@
 #include <mach/mach_vm.h>
 #endif
 #if !defined(_WIN32)
+#include <csignal>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include <array>
@@ -513,32 +516,17 @@ void CheckMemoryExports() {
                                 r2 != nullptr && r2->mappingSerial == originalSerial,
                             "mprotect unexpectedly changed mappingSerial on protected slices");
                 }
-                static std::atomic<bool> failMultiSerialCleanup{false};
-                const auto failMultiSerialOnce = []() -> bool {
-                    return failMultiSerialCleanup.exchange(false, std::memory_order_acq_rel);
-                };
-                DirectMemoryFailAfterSerialUnmapForTest(failMultiSerialOnce);
-                failMultiSerialCleanup.store(true, std::memory_order_release);
                 std::vector<std::pair<std::uintptr_t, std::size_t>> mprotectReported;
-                bool threwMultiCleanupFailure = false;
                 {
                     auto accountingGuard = FlexibleAccountingLock();
-                    try {
-                        (void)DoMunmapIfSerial(mprotectSerialBase, PageSize * 3, originalSerial, &mprotectReported);
-                    } catch (const std::bad_alloc&) {
-                        threwMultiCleanupFailure = true;
-                    }
+                    Require(DoMunmapIfSerial(mprotectSerialBase, PageSize * 3, originalSerial, &mprotectReported),
+                            "DoMunmapIfSerial failed on mprotect-split pages");
                 }
-                DirectMemoryFailAfterSerialUnmapForTest(nullptr);
-                Require(!failMultiSerialCleanup.load(std::memory_order_acquire),
-                        "injected multi-piece serial-unmap failure hook did not fire");
-                Require(threwMultiCleanupFailure,
-                        "injected multi-piece serial-unmap failure did not propagate");
                 Require(mprotectReported.size() == 3 &&
                             mprotectReported[0].first == mp0 && mprotectReported[0].second == PageSize &&
                             mprotectReported[1].first == mp1 && mprotectReported[1].second == PageSize &&
                             mprotectReported[2].first == mp2 && mprotectReported[2].second == PageSize,
-                        "DoMunmapIfSerial did not continue unmapping all mprotect-split pieces after per-piece failure");
+                        "DoMunmapIfSerial did not unmap all mprotect-split pieces");
                 Require(!GuestRangeMapped(mp0, mp3),
                         "multi-piece serial-unmap left mprotect-split pages registered");
                 Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
@@ -577,51 +565,36 @@ void CheckMemoryExports() {
                             replaceThird == splitBytes + PageSize * 2,
                         "fixed replacement on third page for partial-range cleanup failure test failed");
                 std::memset(splitBytes + PageSize * 2, 0x33, PageSize);
-                static std::atomic<bool> failSerialCleanup{false};
-                const auto failSerialOnce = []() -> bool {
-                    return failSerialCleanup.exchange(false, std::memory_order_acq_rel);
-                };
-                DirectMemoryFailAfterSerialUnmapForTest(failSerialOnce);
-                failSerialCleanup.store(true, std::memory_order_release);
                 std::vector<std::pair<std::uintptr_t, std::size_t>> reportedPieces;
-                bool threwCleanupFailure = false;
                 {
                     auto accountingGuard = FlexibleAccountingLock();
-                    try {
-                        (void)DoMunmapIfSerial(splitSerialBase, PageSize * 3, originalSerial, &reportedPieces);
-                    } catch (const std::bad_alloc&) {
-                        threwCleanupFailure = true;
-                    }
+                    Require(DoMunmapIfSerial(splitSerialBase, PageSize * 3, originalSerial, &reportedPieces),
+                            "DoMunmapIfSerial failed on interior fragment");
                 }
-                DirectMemoryFailAfterSerialUnmapForTest(nullptr);
-                Require(!failSerialCleanup.load(std::memory_order_acquire),
-                        "injected serial-unmap post-removal failure hook did not fire");
-                Require(threwCleanupFailure,
-                        "injected serial-unmap post-removal failure did not propagate");
                 Require(reportedPieces.size() == 1 && reportedPieces[0].first == p1 && reportedPieces[0].second == PageSize,
-                        "serial-unmap post-removal failure did not report unmapped interior fragment");
+                        "serial-unmap did not report unmapped interior fragment");
                 Require(GuestRangeMapped(p0, p1) && !GuestRangeMapped(p1, p2) && GuestRangeMapped(p2, p3),
-                        "serial-unmap post-removal failure left inconsistent registry state");
+                        "serial-unmap left inconsistent registry state");
                 Require(splitBytes[0] == 0x11 && splitBytes[PageSize * 2] == 0x33,
-                        "serial-unmap post-removal failure clobbered surviving pages");
+                        "serial-unmap clobbered surviving pages");
                 if (GuestArena::GuestArenaAvailable_nid_postfix()) {
                     std::uintptr_t usedStart = 0;
                     std::uintptr_t usedEnd = 0;
                     Require(GuestArena::GuestArenaNextUsed_nid_no_patch(p0, &usedStart, &usedEnd) &&
                                 usedStart <= p0 && usedEnd == p1,
-                            "serial-unmap post-removal failure did not split arena prefix");
+                            "serial-unmap did not split arena prefix");
                     Require(!GuestArena::GuestArenaNextUsed_nid_no_patch(p1, &usedStart, &usedEnd) || usedStart >= p2,
-                            "serial-unmap post-removal failure left unmapped interior fragment marked used in arena");
+                            "serial-unmap left unmapped interior fragment marked used in arena");
                     Require(GuestArena::GuestArenaNextUsed_nid_no_patch(p2, &usedStart, &usedEnd) &&
                                 usedStart == p2 && usedEnd >= p3,
-                            "serial-unmap post-removal failure dropped arena suffix");
+                            "serial-unmap dropped arena suffix");
                 }
                 Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 &&
                             availAfterSys == availBefore - PageSize * 2,
-                        "serial-unmap post-removal failure left unmapped fragment charged in flexible availability");
+                        "serial-unmap left unmapped fragment charged in flexible availability");
                 Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 &&
                             mappedAfterSys == mappedBefore + 2,
-                        "serial-unmap post-removal failure left unmapped fragment in resident fmem count");
+                        "serial-unmap left unmapped fragment in resident fmem count");
                 Require(sceKernelMunmap(p0, PageSize) == 0, "unmap surviving prefix page failed");
                 Require(sceKernelMunmap(p2, PageSize) == 0, "unmap surviving suffix page failed");
                 Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
@@ -765,64 +738,49 @@ void CheckMemoryExports() {
                 }
                 Require(sceKernelMprotect(outsideBytes, PageSize, GuestProtRead) == 0,
                         "mprotect split for outside-arena sibling release test failed");
-                static std::atomic<int> s_failFirstPieceCount{0};
+#if !defined(_WIN32)
+                std::fflush(stdout);
+                std::fflush(stderr);
+                const pid_t serialAbortPid = ::fork();
+                Require(serialAbortPid >= 0, "fork for serial-unmap cleanup-abort test failed");
+                if (serialAbortPid == 0) {
+                    DirectMemoryFailBeforeSerialUnmapForTest([]() -> bool { return true; });
+                    std::vector<std::pair<std::uintptr_t, std::size_t>> childReported;
+                    (void)DoMunmapIfSerial(outsideBase, PageSize * 2, outsideSerial, &childReported);
+                    ::_exit(0);
+                }
+                int serialAbortStatus = 0;
+                Require(::waitpid(serialAbortPid, &serialAbortStatus, 0) == serialAbortPid,
+                        "waitpid for serial-unmap cleanup-abort test failed");
+                Require(WIFSIGNALED(serialAbortStatus) && WTERMSIG(serialAbortStatus) == SIGABRT,
+                        "native serial-unmap failure did not abort the process");
+#endif
                 static std::atomic<int> s_outsideReleaseCount{0};
                 static std::atomic<void*> s_lastReleasedOutsideAlloc{nullptr};
-                s_failFirstPieceCount.store(0, std::memory_order_release);
                 s_outsideReleaseCount.store(0, std::memory_order_release);
                 s_lastReleasedOutsideAlloc.store(nullptr, std::memory_order_release);
-                DirectMemoryFailBeforeSerialUnmapForTest([]() -> bool {
-                    return s_failFirstPieceCount.fetch_add(1, std::memory_order_acq_rel) == 0;
-                });
                 DirectMemoryObserveSerialReleaseForTest([](void* allocation) {
                     s_lastReleasedOutsideAlloc.store(allocation, std::memory_order_release);
                     s_outsideReleaseCount.fetch_add(1, std::memory_order_acq_rel);
                 });
-                std::vector<std::pair<std::uintptr_t, std::size_t>> outsideReported1;
-                bool outsideThrew = false;
-                try {
-                    (void)DoMunmapIfSerial(outsideBase, PageSize * 2, outsideSerial, &outsideReported1);
-                } catch (const std::system_error&) {
-                    outsideThrew = true;
-                }
-                DirectMemoryFailBeforeSerialUnmapForTest(nullptr);
-                Require(outsideThrew, "injected native serial-unmap failure on piece 0 did not throw");
-                Require(outsideReported1.size() == 1 &&
-                            outsideReported1[0].first == op1 && outsideReported1[0].second == PageSize,
-                        "partial outside-arena serial unmap did not report only committed piece 1");
-                Require(GuestRangeMapped(op0, op1) && !GuestRangeMapped(op1, op2),
-                        "partial outside-arena serial unmap did not keep piece 0 registered and piece 1 unmapped");
-                Require(outsideBytes[0] == 0x61,
-                        "partial outside-arena serial unmap clobbered or freed failed piece 0 pages");
-                Require(s_outsideReleaseCount.load(std::memory_order_acquire) == 0,
-                        "outside-arena allocation was released while sibling piece 0 failed to commit");
-#ifdef _WIN32
-                MEMORY_BASIC_INFORMATION mbi0{};
-                Require(VirtualQuery(outsideBytes, &mbi0, sizeof(mbi0)) == sizeof(mbi0) &&
-                            mbi0.State == MEM_COMMIT,
-                        "Windows failed piece 0 was not kept MEM_COMMIT");
-                MEMORY_BASIC_INFORMATION mbi1{};
-                Require(VirtualQuery(outsideBytes + PageSize, &mbi1, sizeof(mbi1)) == sizeof(mbi1) &&
-                            mbi1.State == MEM_RESERVE,
-                        "Windows committed sibling piece 1 was not kept MEM_RESERVE while piece 0 remained");
-#endif
-                std::vector<std::pair<std::uintptr_t, std::size_t>> outsideReported2;
-                Require(DoMunmapIfSerial(outsideBase, PageSize * 2, outsideSerial, &outsideReported2),
-                        "retry DoMunmapIfSerial for surviving piece 0 failed");
+                std::vector<std::pair<std::uintptr_t, std::size_t>> outsideReported;
+                Require(DoMunmapIfSerial(outsideBase, PageSize * 2, outsideSerial, &outsideReported),
+                        "DoMunmapIfSerial for outside-arena split range failed");
                 DirectMemoryObserveSerialReleaseForTest(nullptr);
-                Require(outsideReported2.size() == 1 &&
-                            outsideReported2[0].first == op0 && outsideReported2[0].second == PageSize,
-                        "retry DoMunmapIfSerial did not report piece 0");
+                Require(outsideReported.size() == 2 &&
+                            outsideReported[0].first == op0 && outsideReported[0].second == PageSize &&
+                            outsideReported[1].first == op1 && outsideReported[1].second == PageSize,
+                        "outside-arena DoMunmapIfSerial did not report both split pieces");
                 Require(!GuestRangeMapped(op0, op2),
-                        "retry DoMunmapIfSerial left outside-arena pages registered");
+                        "outside-arena DoMunmapIfSerial left pages registered");
                 Require(s_outsideReleaseCount.load(std::memory_order_acquire) == 1 &&
                             s_lastReleasedOutsideAlloc.load(std::memory_order_acquire) == outsideBase,
-                        "outside-arena allocation was not released after final sibling piece committed");
+                        "outside-arena allocation was not released once after all sibling pieces unmapped");
 #ifdef _WIN32
                 MEMORY_BASIC_INFORMATION mbiAfter{};
                 Require(VirtualQuery(outsideBase, &mbiAfter, sizeof(mbiAfter)) == sizeof(mbiAfter) &&
                             mbiAfter.State == MEM_FREE,
-                        "Windows outside-arena allocation was not MEM_FREE after all sibling pieces committed");
+                        "Windows outside-arena allocation was not MEM_FREE after all sibling pieces unmapped");
 #endif
             }
 #if defined(__linux__)
@@ -1166,65 +1124,32 @@ void CheckMemoryExports() {
                         "initial Collect for failed-reset direct-remap test failed");
             }
 
-            static std::atomic<bool> failedSecondRun{false};
-            static std::atomic<bool> failedResetHook{false};
-            failedSecondRun.store(false, std::memory_order_release);
-            failedResetHook.store(false, std::memory_order_release);
-            DirectMemoryFailOnRunMapForTest([](std::size_t runIndex) -> bool {
-                if (runIndex == 1 && !failedSecondRun.exchange(true, std::memory_order_acq_rel)) return true;
-                return false;
-            });
-            DirectMemoryFailResetForTest([]() -> bool {
-                return !failedResetHook.exchange(true, std::memory_order_acq_rel);
-            });
-            bool threwPartialRemap = false;
-            try {
+#if !defined(_WIN32)
+            std::fflush(stdout);
+            std::fflush(stderr);
+            const pid_t resetAbortPid = ::fork();
+            Require(resetAbortPid >= 0, "fork for failed-reset direct-remap abort test failed");
+            if (resetAbortPid == 0) {
+                DirectMemoryFailOnRunMapForTest([](std::size_t runIndex) -> bool {
+                    return runIndex == 1;
+                });
+                DirectMemoryFailResetForTest([]() -> bool {
+                    return true;
+                });
                 void* fixedTarget = remapTarget;
-                sceKernelInternalMapDirectMemory(&fixedTarget, PageSize * 2, GuestProtReadWrite, GuestMapFixed, physB0, 0);
-            } catch (const std::system_error&) {
-                threwPartialRemap = true;
+                (void)sceKernelInternalMapDirectMemory(&fixedTarget, PageSize * 2, GuestProtReadWrite, GuestMapFixed, physB0, 0);
+                ::_exit(0);
             }
-            DirectMemoryFailResetForTest(nullptr);
-            DirectMemoryFailOnRunMapForTest(nullptr);
-            Require(threwPartialRemap, "partial direct remap with failed reset did not throw system_error");
-            Require(failedSecondRun.load(std::memory_order_acquire), "second-run failure hook did not fire");
-            Require(failedResetHook.load(std::memory_order_acquire), "reset failure hook did not fire");
-
-            std::uintptr_t qStart0 = 0;
-            std::uintptr_t qEnd0 = 0;
-            std::uint64_t qOff0 = 0;
-            int qType0 = 0;
-            Require(QueryDirectMapping(targetAddr, &qStart0, &qEnd0, &qOff0, &qType0) &&
-                        qStart0 == targetAddr && qEnd0 == targetAddr + PageSize &&
-                        qOff0 == static_cast<std::uint64_t>(physB0),
-                    "failed-reset direct remap kept stale physical association on mutated page 0");
-            std::uintptr_t qStart1 = 0;
-            std::uintptr_t qEnd1 = 0;
-            std::uint64_t qOff1 = 0;
-            int qType1 = 0;
-            Require(QueryDirectMapping(targetAddr + PageSize, &qStart1, &qEnd1, &qOff1, &qType1) &&
-                        qStart1 == targetAddr + PageSize && qEnd1 == targetAddr + PageSize * 2 &&
-                        qOff1 == static_cast<std::uint64_t>(physA + PageSize),
-                    "failed-reset direct remap altered physical association on untouched page 1");
-            Require(remapBytes[0] == 0x33 && remapBytes[PageSize] == 0x22,
-                    "failed-reset direct remap page contents mismatch");
-            if (watchAvailable) {
-                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(targetAddr + PageSize, PageSize),
-                        "failed-reset direct remap discarded write-watch state on untouched page 1");
-                remapBytes[PageSize] = 0x24;
-                Require(remapBytes[PageSize] == 0x24, "write to untouched armed page 1 failed after failed-reset direct remap");
-            }
-
+            int resetAbortStatus = 0;
+            Require(::waitpid(resetAbortPid, &resetAbortStatus, 0) == resetAbortPid,
+                    "waitpid for failed-reset direct-remap abort test failed");
+            Require(WIFSIGNALED(resetAbortStatus) && WTERMSIG(resetAbortStatus) == SIGABRT,
+                    "partial direct remap with failed reset did not abort the process");
+#endif
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(remapTarget), PageSize * 2) == 0,
+                    "unmap remapTarget after failed-reset direct-remap test failed");
             Require(sceKernelReleaseDirectMemory(physA, PageSize * 2) == 0,
-                    "release physA after failed-reset direct remap failed");
-            Require(GuestRangeMapped(targetAddr, targetAddr + PageSize),
-                    "releasing old physA unmapped page 0 now backed by physB0");
-            Require(remapBytes[0] == 0x33,
-                    "releasing old physA corrupted page 0 now backed by physB0");
-            Require(!GuestRangeMapped(targetAddr + PageSize, targetAddr + PageSize * 2),
-                    "releasing old physA did not unmap untouched page 1");
-            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(remapTarget), PageSize) == 0,
-                    "unmap surviving page 0 after failed-reset direct remap failed");
+                    "release physA after failed-reset direct-remap test failed");
             Require(sceKernelReleaseDirectMemory(physB0, PageSize) == 0, "release physB0 failed");
             Require(sceKernelReleaseDirectMemory(physB1, PageSize) == 0, "release physB1 failed");
         }

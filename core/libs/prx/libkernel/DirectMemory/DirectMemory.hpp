@@ -57,7 +57,6 @@ void DirectMemoryFailAfterOverlapUnmapForTest(bool (*fail)());
 void DirectMemoryFailOnRunMapForTest(bool (*fail)(std::size_t));
 void DirectMemoryFailResetForTest(bool (*fail)());
 void DirectMemoryFailBeforeSerialUnmapForTest(bool (*fail)());
-void DirectMemoryFailAfterSerialUnmapForTest(bool (*fail)());
 void DirectMemoryObserveSerialReleaseForTest(void (*observer)(void*));
 int DirectMemoryLargestFree(int64_t searchStart, int64_t searchEnd, size_t alignment, int64_t* startOut, size_t* sizeOut);
 size_t DirectMemoryFreeRun(uint64_t offset, uint64_t limit);
@@ -76,14 +75,13 @@ int DoMapZero(void** addr, size_t len, int prot, int flags);
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment);
 class ScopedOverlapUnmapObserver {
 public:
-    ScopedOverlapUnmapObserver(void (*prepare)(size_t), void (*callback)(std::uintptr_t, size_t) noexcept, void (*commit)(std::uintptr_t, size_t) noexcept = nullptr) noexcept;
+    ScopedOverlapUnmapObserver(void (*prepare)(size_t), void (*callback)(std::uintptr_t, size_t) noexcept) noexcept;
     ~ScopedOverlapUnmapObserver() noexcept;
     ScopedOverlapUnmapObserver(const ScopedOverlapUnmapObserver&) = delete;
     ScopedOverlapUnmapObserver& operator=(const ScopedOverlapUnmapObserver&) = delete;
 private:
     void (*previousPrepare)(size_t);
     void (*previous)(std::uintptr_t, size_t) noexcept;
-    void (*previousCommit)(std::uintptr_t, size_t) noexcept;
 };
 class FlexibleAccountingGuard {
 public:
