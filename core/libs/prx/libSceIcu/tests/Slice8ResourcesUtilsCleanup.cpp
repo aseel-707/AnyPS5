@@ -833,6 +833,19 @@ void TestUresExports() {
             static_cast<void>(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &countStatus));
         }), "ures_countArrayItems rejects tampered fValidLocaleDataEntry on stack fill-in");
         nestedFillIn->fValidLocaleDataEntry = savedValid;
+
+        Require(nestedFillIn->fResPath == nestedFillIn->fResBuf &&
+                nestedFillIn->fResPathLen > 0 &&
+                static_cast<std::size_t>(nestedFillIn->fResPathLen) < sizeof(nestedFillIn->fResBuf),
+            "nested stack fill-in uses inline fResBuf");
+        std::array<char, sizeof(nestedFillIn->fResBuf)> savedBuf{};
+        std::memcpy(savedBuf.data(), nestedFillIn->fResBuf, sizeof(nestedFillIn->fResBuf));
+        std::memset(nestedFillIn->fResBuf, 'X', sizeof(nestedFillIn->fResBuf));
+        countStatus = 0;
+        Require(ThrowsGuestFault([&] {
+            static_cast<void>(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &countStatus));
+        }), "ures_countArrayItems rejects unterminated inline fResBuf on stack fill-in");
+        std::memcpy(nestedFillIn->fResBuf, savedBuf.data(), sizeof(nestedFillIn->fResBuf));
     }
     ures_close(nestedFillIn);
     status = 0;
@@ -947,6 +960,25 @@ void TestUresExports() {
     Require(badTree == nullptr && status == static_cast<std::int32_t>(U_FILE_ACCESS_ERROR),
         "ures_open rejects unsafe AppData tree name");
 
+    static const auto hyphenPackageData = BuildCommonPackage("example-data");
+    status = 0;
+    udata_setAppData_nid_postfix("example-data", hyphenPackageData.data(), &status);
+    Require(status == 0, "udata_setAppData literal hyphenated package failed");
+    UResourceBundle* hyphenBundle = ures_open("example-data", "en", &status);
+    Require(hyphenBundle != nullptr && status == 0, "ures_open literal hyphenated AppData package failed");
+    std::int32_t hyphenLen = 0;
+    const char16_t* hyphenGreeting = ures_getStringByKey(hyphenBundle, "greeting", &hyphenLen, &status);
+    Require(hyphenGreeting != nullptr && status == 0 && Utf16ToAscii(hyphenGreeting, hyphenLen) == "Hello",
+        "ures_open literal hyphenated AppData package greeting");
+    ures_close(hyphenBundle);
+    status = 0;
+    UResourceBundle* hyphenDirect = ures_openDirect_nid_postfix("example-data", "root", &status);
+    Require(hyphenDirect != nullptr && status == 0, "ures_openDirect literal hyphenated AppData package failed");
+    const char* hyphenRootVer = ures_getVersionNumber_nid_postfix(hyphenDirect);
+    Require(hyphenRootVer != nullptr && std::string_view(hyphenRootVer) == "1.2.3.4",
+        "ures_openDirect literal hyphenated AppData package version");
+    ures_close(hyphenDirect);
+
     const auto origResB = BuildRichResB();
     std::vector<std::uint8_t> swapped(origResB.size(), 0);
     std::vector<std::uint8_t> roundTripped(origResB.size(), 0);
@@ -1008,6 +1040,47 @@ void TestUresExports() {
         const std::size_t strPos = HeaderSize + static_cast<std::size_t>(strItem & 0x0fffffffu) * 4u;
         Put32(badStrLen, strPos, 0x00ffffffu);
         expectRejectedSwap(badStrLen, "ures_swap rejects out-of-bounds string length");
+
+        {
+            static std::atomic<int> statefulReads{0};
+            statefulReads.store(0, std::memory_order_relaxed);
+            struct StatefulSwapper {
+                std::int8_t inIsBigEndian;
+                std::uint8_t inCharset;
+                std::int8_t outIsBigEndian;
+                std::uint8_t outCharset;
+                std::uint16_t (APS5_VABI* readUInt16)(std::uint16_t);
+                std::uint32_t (APS5_VABI* readUInt32)(std::uint32_t);
+                void* compareInvChars;
+                void* writeUInt16;
+                void* writeUInt32;
+                void* swapArray16;
+                void* swapArray32;
+                void* swapArray64;
+                void* swapInvChars;
+                void* printError;
+                void* printErrorContext;
+            };
+            StatefulSwapper malicious{};
+            std::memcpy(&malicious, validatorSwapper, sizeof(malicious));
+            malicious.readUInt32 = [](std::uint32_t v) APS5_VABI -> std::uint32_t {
+                const int call = statefulReads.fetch_add(1, std::memory_order_relaxed);
+                return call > 5 ? 0x00ffffffu : v;
+            };
+            std::vector<std::uint8_t> safeOut(origResB.size(), 0);
+            std::int32_t swapErr = 0;
+            const std::int32_t safeWritten = ures_swap_nid_postfix(
+                reinterpret_cast<const UDataSwapper*>(&malicious),
+                origResB.data(),
+                static_cast<std::int32_t>(origResB.size()),
+                safeOut.data(),
+                &swapErr);
+            Require(swapErr == 0 && safeWritten == static_cast<std::int32_t>(origResB.size()),
+                "ures_swap ignores stateful guest readUInt32 callback");
+            Require(statefulReads.load(std::memory_order_relaxed) == 0,
+                "ures_swap never invokes guest readUInt32 callback");
+            Require(safeOut == swapped, "ures_swap output matches trusted host swapper");
+        }
 
         udata_closeSwapper_nid_postfix(validatorSwapper);
     }

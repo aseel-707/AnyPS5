@@ -222,7 +222,21 @@ const char* ResolveResourcePackagePath(
         return nullptr;
     }
     if (guestPackage.find_first_of("/\\") == std::string::npos && IsRegisteredAppDataPackage(guestPackage)) {
-        resolvedPackage = guestPackage;
+        if (guestPackage.find(U_TREE_SEPARATOR) == std::string::npos) {
+            resolvedPackage = guestPackage;
+            return resolvedPackage.c_str();
+        }
+        bool queryFailed = false;
+        if (EscapesGuestRoot(guestPackage, queryFailed) || queryFailed) {
+            status = U_FILE_ACCESS_ERROR;
+            return nullptr;
+        }
+        std::filesystem::path hostPath;
+        if (ResolvePathInDirectoryError_nid_no_patch(nullptr, guestPackage.c_str(), hostPath) != 0) {
+            status = U_FILE_ACCESS_ERROR;
+            return nullptr;
+        }
+        resolvedPackage = hostPath.string();
         return resolvedPackage.c_str();
     }
     const std::size_t treeSep = guestPackage.find(U_TREE_SEPARATOR);
@@ -295,6 +309,15 @@ StagedFillInBundle::StagedFillInBundle(UResourceBundle* guestFillIn, const char*
     staged_ = before_;
     const auto* guestInline = reinterpret_cast<const char*>(guest_) + offsetof(UResourceBundle, fResBuf);
     if (staged_.fResPath == guestInline) {
+        if (staged_.fResPathLen < 0 ||
+            static_cast<std::size_t>(staged_.fResPathLen) >= sizeof(staged_.fResBuf)) {
+            throw std::runtime_error(std::string(caller) + ": corrupted resource bundle handle");
+        }
+        const auto expectedLen = static_cast<std::size_t>(staged_.fResPathLen);
+        const void* nul = std::memchr(staged_.fResBuf, '\0', expectedLen + 1u);
+        if (nul != staged_.fResBuf + expectedLen) {
+            throw std::runtime_error(std::string(caller) + ": corrupted resource bundle handle");
+        }
         staged_.fResPath = staged_.fResBuf;
     }
     before_ = staged_;
@@ -648,6 +671,15 @@ bool SnapshotValidatedResourceBundle(
     }
     const auto* inlineBuf = reinterpret_cast<const char*>(bundle) + offsetof(UResourceBundle, fResBuf);
     if (snapshot.fResPath == inlineBuf) {
+        if (snapshot.fResPathLen < 0 ||
+            static_cast<std::size_t>(snapshot.fResPathLen) >= sizeof(snapshot.fResBuf)) {
+            GuestFault_nid_no_patch(caller);
+        }
+        const auto expectedLen = static_cast<std::size_t>(snapshot.fResPathLen);
+        const void* nul = std::memchr(snapshot.fResBuf, '\0', expectedLen + 1u);
+        if (nul != snapshot.fResBuf + expectedLen) {
+            GuestFault_nid_no_patch(caller);
+        }
         snapshot.fResPath = snapshot.fResBuf;
     }
     return true;

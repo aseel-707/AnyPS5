@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -477,13 +478,30 @@ std::int32_t APS5_VABI ures_swap_nid_postfix(const UDataSwapper* swapper, const 
     }
     const Session session(swapper, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    std::unique_ptr<UDataSwapper, decltype(&udata_closeSwapper)> trustedSwapper(
+        udata_openSwapper(
+            session.Host()->inIsBigEndian,
+            session.Host()->inCharset,
+            session.Host()->outIsBigEndian,
+            session.Host()->outCharset,
+            &localStatus),
+        udata_closeSwapper);
+    if (!trustedSwapper || U_FAILURE(localStatus)) {
+        const auto outgoing = static_cast<std::int32_t>(
+            U_FAILURE(localStatus) ? localStatus : U_ILLEGAL_ARGUMENT_ERROR);
+        WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
+        return 0;
+    }
+    trustedSwapper->printError = session.Host()->printError;
+    trustedSwapper->printErrorContext = session.Host()->printErrorContext;
+    const UDataSwapper* ds = trustedSwapper.get();
     std::int32_t result = 0;
     if (length == -1) {
         DataHeader header{};
         ReadGuest(&header, inData, sizeof(header), __func__);
         std::size_t preflightBytes = sizeof(DataHeader);
         const std::uint16_t headerSize = static_cast<std::uint16_t>(
-            udata_readInt16(session.Host(), static_cast<std::int16_t>(header.dataHeader.headerSize)));
+            udata_readInt16(ds, static_cast<std::int16_t>(header.dataHeader.headerSize)));
         if (header.dataHeader.magic1 == 0xda && header.dataHeader.magic2 == 0x27 && headerSize >= sizeof(DataHeader)) {
             const auto headerBytes = static_cast<std::size_t>(headerSize);
             preflightBytes = headerBytes + sizeof(std::int32_t);
@@ -492,7 +510,7 @@ std::int32_t APS5_VABI ures_swap_nid_postfix(const UDataSwapper* swapper, const 
                 std::int32_t rawIndex0 = 0;
                 ReadGuest(&rawIndex0, static_cast<const std::uint8_t*>(inData) + headerBytes + sizeof(std::int32_t),
                     sizeof(rawIndex0), __func__);
-                const std::int32_t indexLength = udata_readInt32(session.Host(), rawIndex0) & 0xff;
+                const std::int32_t indexLength = udata_readInt32(ds, rawIndex0) & 0xff;
                 if (indexLength > 0) {
                     preflightBytes = headerBytes + (1u + static_cast<std::size_t>(indexLength)) * sizeof(std::int32_t);
                 }
@@ -500,18 +518,46 @@ std::int32_t APS5_VABI ures_swap_nid_postfix(const UDataSwapper* swapper, const 
         }
         std::vector<std::uint8_t> hostIn(preflightBytes);
         ReadGuest(hostIn.data(), inData, preflightBytes, __func__);
-        result = ures_swap(session.Host(), hostIn.data(), -1, nullptr, &localStatus);
+        DataHeader copiedHeader{};
+        std::memcpy(&copiedHeader, hostIn.data(), sizeof(copiedHeader));
+        const auto copiedHeaderSize = static_cast<std::size_t>(static_cast<std::uint16_t>(
+            udata_readInt16(ds, static_cast<std::int16_t>(copiedHeader.dataHeader.headerSize))));
+        bool preflightBounded = true;
+        if (copiedHeader.dataHeader.magic1 == 0xda && copiedHeader.dataHeader.magic2 == 0x27 &&
+            copiedHeaderSize >= sizeof(DataHeader)) {
+            if (copiedHeaderSize + sizeof(std::int32_t) > hostIn.size()) {
+                preflightBounded = false;
+            } else if (!(copiedHeader.info.formatVersion[0] == 1 && copiedHeader.info.formatVersion[1] == 0)) {
+                if (copiedHeaderSize + 2u * sizeof(std::int32_t) > hostIn.size()) {
+                    preflightBounded = false;
+                } else {
+                    const std::int32_t copiedIndexLength =
+                        ReadSwappedInt32(ds, hostIn.data() + copiedHeaderSize + sizeof(std::int32_t)) & 0xff;
+                    if (copiedIndexLength > 0 &&
+                        copiedHeaderSize + (1u + static_cast<std::size_t>(copiedIndexLength)) * sizeof(std::int32_t) >
+                            hostIn.size()) {
+                        preflightBounded = false;
+                    }
+                }
+            }
+        }
+        if (preflightBounded) {
+            result = ures_swap(ds, hostIn.data(), -1, nullptr, &localStatus);
+        } else {
+            localStatus = U_INDEX_OUTOFBOUNDS_ERROR;
+            result = 0;
+        }
     } else if (length == 0) {
         std::uint8_t dummy = 0;
-        result = ures_swap(session.Host(), &dummy, 0, &dummy, &localStatus);
+        result = ures_swap(ds, &dummy, 0, &dummy, &localStatus);
     } else {
         const auto byteCount = static_cast<std::size_t>(length);
         RequireWritable(outData, byteCount, __func__);
         std::vector<std::uint8_t> hostIn(byteCount);
         ReadGuest(hostIn.data(), inData, byteCount, __func__);
-        if (ValidateResBundleForSwap(session.Host(), hostIn, localStatus)) {
+        if (ValidateResBundleForSwap(ds, hostIn, localStatus)) {
             std::vector<std::uint8_t> hostOut(byteCount);
-            result = ures_swap(session.Host(), hostIn.data(), length, hostOut.data(), &localStatus);
+            result = ures_swap(ds, hostIn.data(), length, hostOut.data(), &localStatus);
             if (U_SUCCESS(localStatus) && result > 0) {
                 const std::size_t writeBytes = std::min<std::size_t>(static_cast<std::size_t>(result), byteCount);
                 WriteGuest(outData, hostOut.data(), writeBytes, __func__);
