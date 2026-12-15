@@ -724,6 +724,140 @@ void TestGuestHeapDeferFreeDefersPinnedBlock() {
     Require(afterDrain == nullptr || afterDrain->backingSerial != initialBacking);
 }
 
+void TestResizePreservesPiecePermissionsAndUnmappedHoles() {
+    constexpr std::size_t kPage = 16384;
+    void* direct = GuestHeap::GuestHeapAlignForGpu_nid_postfix(64, 3 * kPage + 12288);
+    Require(direct != nullptr);
+    const auto base = reinterpret_cast<std::uintptr_t>(direct);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Protect(reinterpret_cast<void*>(base), kPage, true, false, true, false, [] {});
+        mutation.Unmap(reinterpret_cast<void*>(base + kPage), kPage, [](const void*, std::size_t, const void*, bool) {});
+        mutation.Protect(reinterpret_cast<void*>(base + 3 * kPage), 12288, true, true, false, false, [] {});
+    }
+
+    void* shrunk = GuestHeap::GuestHeapRealign_nid_postfix(direct, 3 * kPage + 4096, 64);
+    Require(shrunk == direct);
+    {
+        const auto p0 = GuestAllocations::GuestAllocationsLookup_nid_postfix(base, false);
+        Require(p0 != nullptr && p0->address == base && p0->bytes == kPage);
+        Require(p0->readable && !p0->writable && p0->gpu && !p0->gpuWritable);
+        Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(base + kPage, false) == nullptr);
+        const auto p2 = GuestAllocations::GuestAllocationsLookup_nid_postfix(base + 2 * kPage, false);
+        Require(p2 != nullptr && p2->address == base + 2 * kPage && p2->bytes == kPage);
+        Require(p2->readable && p2->writable && p2->gpu && p2->gpuWritable);
+        const auto p3 = GuestAllocations::GuestAllocationsLookup_nid_postfix(base + 3 * kPage, false);
+        Require(p3 != nullptr && p3->address == base + 3 * kPage && p3->bytes == 4096);
+        Require(p3->readable && p3->writable && !p3->gpu && !p3->gpuWritable);
+        Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(base + 3 * kPage + 4096, false) == nullptr);
+    }
+
+    void* grown = GuestHeap::GuestHeapRealign_nid_postfix(shrunk, 3 * kPage + 8192, 64);
+    Require(grown == direct);
+    {
+        const auto p0 = GuestAllocations::GuestAllocationsLookup_nid_postfix(base, false);
+        Require(p0 != nullptr && p0->address == base && p0->bytes == kPage);
+        Require(p0->readable && !p0->writable && p0->gpu && !p0->gpuWritable);
+        Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(base + kPage, false) == nullptr);
+        const auto p3 = GuestAllocations::GuestAllocationsLookup_nid_postfix(base + 3 * kPage, false);
+        Require(p3 != nullptr && p3->address == base + 3 * kPage && p3->bytes == 4096);
+        Require(p3->readable && p3->writable && !p3->gpu && !p3->gpuWritable);
+        const auto tail = GuestAllocations::GuestAllocationsLookup_nid_postfix(base + 3 * kPage + 4096, false);
+        Require(tail != nullptr && tail->address == base + 3 * kPage + 4096 && tail->bytes == 4096);
+        Require(tail->readable && tail->writable && tail->gpu && tail->gpuWritable);
+    }
+
+    GuestHeap::GuestHeapFree_nid_postfix(grown);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(base, false) == nullptr);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(base + 3 * kPage, false) == nullptr);
+}
+
+void TestUnmapNotifiesWholeSpanAcrossPieces() {
+    static std::vector<std::pair<std::uintptr_t, std::size_t>> events;
+    events.clear();
+    struct ObserverGuard {
+        ObserverGuard() {
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix([](std::uintptr_t address, std::size_t bytes) {
+                events.emplace_back(address, bytes);
+            });
+        }
+        ~ObserverGuard() noexcept {
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(nullptr);
+        }
+    } guard;
+
+    constexpr std::size_t kHalf = 16384;
+    void* const fake = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x7200000000ULL));
+    const auto base = reinterpret_cast<std::uintptr_t>(fake);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(fake, 2 * kHalf, true, true, true);
+        mutation.Protect(reinterpret_cast<void*>(base + kHalf), kHalf, true, false, true, [] {});
+        mutation.Unmap(fake, 2 * kHalf, [](const void*, std::size_t, const void*, bool) {});
+    }
+
+    Require(events.size() == 3);
+    Require(events[0] == std::pair<std::uintptr_t, std::size_t>(base, kHalf));
+    Require(events[1] == std::pair<std::uintptr_t, std::size_t>(base + kHalf, kHalf));
+    Require(events[2] == std::pair<std::uintptr_t, std::size_t>(base, 2 * kHalf));
+}
+
+void TestPrepareReplaceDrainsQueuedUnmaps() {
+    static std::atomic<bool> shouldThrow{true};
+    static std::vector<std::pair<std::uintptr_t, std::size_t>> delivered;
+    shouldThrow.store(true, std::memory_order_relaxed);
+    delivered.clear();
+
+    struct ObserverGuard {
+        ObserverGuard() {
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix([](std::uintptr_t address, std::size_t bytes) {
+                if (shouldThrow.load(std::memory_order_relaxed)) throw std::runtime_error("observer failure");
+                delivered.emplace_back(address, bytes);
+            });
+        }
+        ~ObserverGuard() noexcept {
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(nullptr);
+        }
+    } guard;
+
+    constexpr std::size_t kSize = 16384;
+    void* const fake = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x7300000000ULL));
+    const auto base = reinterpret_cast<std::uintptr_t>(fake);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(fake, kSize, true, true, true);
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(fake);
+    }
+    Require(delivered.empty());
+
+    bool replaceThrew = false;
+    try {
+        GuestAllocations::Mutation mutation;
+        auto prepared = mutation.PrepareReplace(fake, kSize, true, true, false, false);
+        static_cast<void>(prepared);
+    } catch (const std::runtime_error&) {
+        replaceThrew = true;
+    }
+    Require(replaceThrew);
+    Require(delivered.empty());
+
+    shouldThrow.store(false, std::memory_order_relaxed);
+    {
+        GuestAllocations::Mutation mutation;
+        auto prepared = mutation.PrepareReplace(fake, kSize, true, true, false, false);
+        Require(delivered.size() == 1);
+        Require(delivered[0] == std::pair<std::uintptr_t, std::size_t>(base, kSize));
+        prepared.Commit();
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(fake);
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -760,6 +894,9 @@ int main(int argc, char** argv) {
     TestUnmapObserverResetClearsPendingWithoutDeadlock();
     TestGuestArenaSplitReleaseOomPreservesSpan();
     TestGuestHeapDeferFreeDefersPinnedBlock();
+    TestResizePreservesPiecePermissionsAndUnmappedHoles();
+    TestUnmapNotifiesWholeSpanAcrossPieces();
+    TestPrepareReplaceDrainsQueuedUnmaps();
 #ifndef _WIN32
     const pid_t child = fork();
     Require(child >= 0);
