@@ -17,6 +17,7 @@
 #include <new>
 #include <stdexcept>
 #include <system_error>
+#include <vector>
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -133,44 +134,61 @@ int DescriptorAccess(HANDLE handle, int descriptor) noexcept {
 template <typename Failed>
 void* MapPrivateFileCopy(void* address, std::size_t rounded, int protection, int placement, std::size_t alignment, HANDLE handle,
                          int descriptor, std::int64_t offset, int accessMode, Failed failed) noexcept {
+    constexpr std::size_t StreamChunkBytes = 64 * 1024;
     if (accessMode == 1) return failed(GuestNotSupported);
     LARGE_INTEGER fileBytes{};
     if (!GetFileSizeEx(handle, &fileBytes)) return failed(GuestBadDescriptor);
     const auto size = static_cast<std::uint64_t>(fileBytes.QuadPart);
     const auto start = static_cast<std::uint64_t>(offset);
     const auto filePages = start < size ? static_cast<std::size_t>(std::min<std::uint64_t>(rounded, (size - start + PS5_PAGE_SIZE - 1) & ~static_cast<std::uint64_t>(PS5_PAGE_SIZE - 1))) : std::size_t{0};
+    const auto copied = start < size ? static_cast<std::size_t>(std::min<std::uint64_t>(rounded, size - start)) : std::size_t{0};
+    struct ScopedSection {
+        HANDLE handle = nullptr;
+        const void* readView = nullptr;
+        ~ScopedSection() {
+            if (readView != nullptr) UnmapViewOfFile(readView);
+            if (handle != nullptr) CloseHandle(handle);
+        }
+    } section;
+    if (copied != 0) {
+        section.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                            static_cast<DWORD>(static_cast<std::uint64_t>(copied) >> 32),
+                                            static_cast<DWORD>(static_cast<std::uint64_t>(copied) & 0xffffffffu), nullptr);
+        if (section.handle == nullptr) return failed(GuestNoMemory);
+        for (std::size_t done = 0; done < copied;) {
+            const std::size_t want = std::min<std::size_t>(StreamChunkBytes, copied - done);
+            void* view = MapViewOfFile(section.handle, FILE_MAP_WRITE,
+                                       static_cast<DWORD>(static_cast<std::uint64_t>(done) >> 32),
+                                       static_cast<DWORD>(static_cast<std::uint64_t>(done) & 0xffffffffu), want);
+            if (view == nullptr) return failed(GuestNoMemory);
+            std::size_t filled = 0;
+            int readError = 0;
+            while (filled < want) {
+                const auto got = sceKernelPread(descriptor, static_cast<unsigned char*>(view) + filled, want - filled,
+                                                offset + static_cast<std::int64_t>(done + filled));
+                if (got <= 0) {
+                    readError = got < 0 ? static_cast<int>(got & 0xffff) : GuestIoError;
+                    break;
+                }
+                filled += static_cast<std::size_t>(got);
+            }
+            UnmapViewOfFile(view);
+            if (readError != 0) return failed(readError);
+            done += want;
+        }
+        section.readView = MapViewOfFile(section.handle, FILE_MAP_READ, 0, 0, copied);
+        if (section.readView == nullptr) return failed(GuestNoMemory);
+    }
     void* mapped = address;
     try {
-        if (DoMapAnon(&mapped, rounded, 3, placement, alignment, false) != 0) return failed(GuestNoMemory);
-        if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRange(reinterpret_cast<std::uintptr_t>(mapped), rounded);
+        const auto flexibleLock = FlexibleAccountingLock();
+        const int result = DoMapPrivateFileCopy(&mapped, rounded, protection, placement, alignment, section.readView, copied, filePages);
+        if (result != 0) return failed(result == SCE_KERNEL_ERROR_EFAULT ? GuestFault : GuestNoMemory);
+        if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRangeLocked(flexibleLock, reinterpret_cast<std::uintptr_t>(mapped), rounded);
     } catch (const std::invalid_argument&) {
         return failed(GuestInvalid);
     } catch (const std::exception&) {
         return failed(GuestNoMemory);
-    }
-    const auto copied = start < size ? std::min<std::uint64_t>(rounded, size - start) : std::uint64_t{0};
-    for (std::uint64_t done = 0; done < copied;) {
-        const auto read = sceKernelPread(descriptor, static_cast<unsigned char*>(mapped) + done, static_cast<std::size_t>(copied - done), static_cast<std::int64_t>(start + done));
-        if (read <= 0) {
-            munmap_nid_postfix(mapped, rounded);
-
-            return failed(read < 0 ? static_cast<int>(read & 0xffff) : GuestIoError);
-        }
-        done += static_cast<std::uint64_t>(read);
-    }
-    if (filePages != rounded) {
-        try {
-            MarkFileMappingPastEnd(static_cast<unsigned char*>(mapped) + filePages, rounded - filePages);
-        } catch (const std::exception&) {
-            munmap_nid_postfix(mapped, rounded);
-            return failed(GuestNoMemory);
-        }
-    }
-    if (protection != 3 && mprotect_nid_postfix(mapped, rounded, protection) != 0) {
-        const int error = *__error_nid_postfix();
-        munmap_nid_postfix(mapped, rounded);
-
-        return failed(error);
     }
     return mapped;
 }
@@ -220,9 +238,10 @@ void* Map(void* address, std::size_t length, int protection,
         const int placement = fixedAnonymous ? GuestMapFixed : 0;
         void* mapped = address;
         try {
+            const auto flexibleLock = FlexibleAccountingLock();
             const auto result = DoMapAnon(&mapped, rounded, protection, placement, alignment, false, fixedAnonymous);
             if (result != 0) return failed(result == SCE_KERNEL_ERROR_EINVAL ? GuestInvalid : GuestNoMemory);
-            if (fixedAnonymous) ReleaseFlexibleMappingRange(start, rounded);
+            if (fixedAnonymous) ReleaseFlexibleMappingRangeLocked(flexibleLock, start, rounded);
             return mapped;
         } catch (const std::invalid_argument&) {
             return failed(fixedAnonymous ? GuestInvalid : GuestNoMemory);
@@ -317,9 +336,10 @@ void* Map(void* address, std::size_t length, int protection,
     void* mapped = nullptr;
     try {
         mapped = address;
+        const auto flexibleLock = FlexibleAccountingLock();
         const auto result = DoMapFileBacked_nid_no_patch(&mapped, rounded, protection, kind | placement, mappingDescriptor, static_cast<std::uint64_t>(mappingOffset), alignment);
         if (result != 0) return failed(result == SCE_KERNEL_ERROR_EINVAL ? GuestInvalid : GuestNoMemory);
-        if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRange(reinterpret_cast<std::uintptr_t>(mapped), rounded);
+        if ((placement & GuestMapFixed) != 0) ReleaseFlexibleMappingRangeLocked(flexibleLock, reinterpret_cast<std::uintptr_t>(mapped), rounded);
         return mapped;
     } catch (const std::invalid_argument&) {
         return failed(GuestInvalid);
