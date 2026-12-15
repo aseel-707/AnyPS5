@@ -1180,8 +1180,14 @@ class CtestResolutionsTests(unittest.TestCase):
         self.assertEqual(self.resolve(tests), {"env_application_separator": ("alpha", 1), "env_wrapper_separator": ("beta", 2)})
 
     def test_selection_matches_the_owner_or_a_referenced_target(self):
-        self.assertEqual(self.resolve(self.ctest_entries(), selected={"beta"}), {"b1": ("beta", 2), "c1": ("alpha", 4)})
+        self.assertEqual(self.resolve(self.ctest_entries(), selected={"beta"}), {"b1": ("beta", 2), "c1": ("beta", 4)})
         self.assertEqual(self.resolve(self.ctest_entries(), selected=set()), {})
+
+    def test_script_test_resolves_to_the_selected_target_it_runs_after_an_unselected_tool(self):
+        tests = [{"name": "lifecycle", "command": [
+            "/usr/bin/python3", "/src/tests/test_lifecycle.py", "/build/bin/alpha", "/build/bin/beta", "/build/lib"]}]
+        self.assertEqual(self.resolve(tests, selected={"beta"}), {"lifecycle": ("beta", 1)})
+        self.assertEqual(self.resolve(tests), {"lifecycle": ("alpha", 1)})
 
     def test_fixture_consumers_can_set_up_fixtures(self):
         tests = [

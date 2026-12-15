@@ -369,6 +369,8 @@ def ctest_resolutions(build_dir, targets_by_name, selected=None):
             if not part.startswith("-") and ("/" in part or "\\" in part or Path(part).suffix.casefold() == ".exe")
         }
         if owner is not None and (selected is None or owner in selected or references & selected):
+            if selected is not None and owner not in selected:
+                owner = min(references & selected)
             resolutions[test["name"]] = (owner, index)
 
     for index in fixture_consumers(tests, {index for _, index in resolutions.values()}):
