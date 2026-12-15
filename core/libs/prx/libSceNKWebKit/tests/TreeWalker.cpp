@@ -472,6 +472,19 @@ void TestDetachedCurrent() {
         Require(!w.isActive);
     }
 
+    child->refCountAndParentBit = 0;
+    for (Step step : {NextNode, FirstChild, LastChild}) {
+        RequireThrows<std::runtime_error>([&] {
+            ExceptionOrNode result{};
+            step(&result, &w);
+        });
+        Require(w.current == detached);
+        Require(detached->refCountAndParentBit == OneRef);
+        Require(child->refCountAndParentBit == 0);
+        Require(!w.isActive);
+    }
+    child->refCountAndParentBit = OneRef | ParentBit;
+
     SetCurrent(w, detached);
     Require(w.current == detached);
     Require(detached->refCountAndParentBit == OneRef);

@@ -461,6 +461,7 @@ struct BoundaryUpdateRollbackGuard {
     const char* function{nullptr};
     Range* self{nullptr};
     Range previous{};
+    Range updated{};
     ExceptionOrVoid* result{nullptr};
     ExceptionOrVoid previousResult{};
     Node** adoptedSlot{nullptr};
@@ -472,47 +473,119 @@ struct BoundaryUpdateRollbackGuard {
     bool selfWriteAttempted{false};
     bool active{true};
 
+    bool RestoreAdoptedSlot() const {
+        if (!slotWriteAttempted || !adoptedSlot) return false;
+        try {
+            WriteGuest(adoptedSlot, adoptedContainer, function);
+            return true;
+        } catch (...) {
+            Node* observedSlot = nullptr;
+            const int savedErrno = errno;
+            const bool copied = GuestCopyIn_nid_no_patch(&observedSlot, adoptedSlot, sizeof(Node*));
+            errno = savedErrno;
+            return copied && observedSlot == adoptedContainer;
+        }
+    }
+
+    void RestoreResult() const {
+        if (!resultWriteAttempted || !result) return;
+        try {
+            WriteGuest(result, previousResult, function);
+        } catch (...) {
+        }
+    }
+
     ~BoundaryUpdateRollbackGuard() {
         if (!active) return;
         if (selfWriteAttempted && self) {
             bool selfRestored = false;
+            bool haveObserved = false;
+            Range observed{};
             try {
                 WriteGuest(self, previous, function);
                 selfRestored = true;
             } catch (...) {
-                Range observed{};
                 const int savedErrno = errno;
-                const bool copied = GuestCopyIn_nid_no_patch(&observed, self, sizeof(Range));
+                haveObserved = GuestCopyIn_nid_no_patch(&observed, self, sizeof(Range));
                 errno = savedErrno;
-                if (copied && std::memcmp(&observed, &previous, sizeof(Range)) == 0) {
+                if (haveObserved && std::memcmp(&observed, &previous, sizeof(Range)) == 0) {
                     selfRestored = true;
                 }
             }
-            if (!selfRestored) return;
-        }
-        bool adoptedSlotConsumed = false;
-        if (slotWriteAttempted && adoptedSlot) {
-            bool slotRestored = false;
-            try {
-                WriteGuest(adoptedSlot, adoptedContainer, function);
-                slotRestored = true;
-            } catch (...) {
-                Node* observedSlot = nullptr;
-                const int savedErrno = errno;
-                const bool copied = GuestCopyIn_nid_no_patch(&observedSlot, adoptedSlot, sizeof(Node*));
-                errno = savedErrno;
-                if (copied && observedSlot == adoptedContainer) {
-                    slotRestored = true;
+            if (!selfRestored) {
+                if (!haveObserved) return;
+                const bool slotRestored = RestoreAdoptedSlot();
+                RestoreResult();
+
+                const std::array<Node*, RangeReleaseSlotCount> prevSlots{
+                    previous.start.containerNode,
+                    previous.start.childBeforeBoundary,
+                    previous.end.containerNode,
+                    previous.end.childBeforeBoundary,
+                    previous.ownerDocument,
+                };
+                const std::array<Node*, RangeReleaseSlotCount> updSlots{
+                    updated.start.containerNode,
+                    updated.start.childBeforeBoundary,
+                    updated.end.containerNode,
+                    updated.end.childBeforeBoundary,
+                    updated.ownerDocument,
+                };
+                const std::array<Node*, RangeReleaseSlotCount> obsSlots{
+                    observed.start.containerNode,
+                    observed.start.childBeforeBoundary,
+                    observed.end.containerNode,
+                    observed.end.childBeforeBoundary,
+                    observed.ownerDocument,
+                };
+
+                std::array<NodeDelta, RangeReleaseSlotCount * 2 + 1> reconcile{};
+                std::size_t reconcileCount = 0;
+                auto addReconcile = [&](Node* node, std::int64_t change) {
+                    if (!node || change == 0) return;
+                    for (std::size_t i = 0; i < reconcileCount; ++i) {
+                        if (reconcile[i].node == node) {
+                            reconcile[i].delta += change;
+                            return;
+                        }
+                    }
+                    if (reconcileCount < reconcile.size()) {
+                        reconcile[reconcileCount++] = NodeDelta{node, change};
+                    }
+                };
+
+                for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
+                    if (obsSlots[i] && (obsSlots[i] == prevSlots[i] || obsSlots[i] == updSlots[i])) {
+                        addReconcile(obsSlots[i], 1);
+                    }
+                    addReconcile(updSlots[i], -1);
                 }
+                if (slotRestored && adoptedContainer) {
+                    addReconcile(adoptedContainer, 1);
+                }
+
+                for (std::size_t i = 0; i < reconcileCount; ++i) {
+                    if (reconcile[i].delta > 0) {
+                        try {
+                            AddRefCount(reconcile[i].node, static_cast<std::uint64_t>(reconcile[i].delta), function);
+                        } catch (...) {
+                        }
+                    }
+                }
+                for (std::size_t i = 0; i < reconcileCount; ++i) {
+                    if (reconcile[i].delta < 0) {
+                        try {
+                            SubRefCount(reconcile[i].node, static_cast<std::uint64_t>(-reconcile[i].delta), true, function);
+                        } catch (...) {
+                        }
+                    }
+                }
+                return;
             }
-            adoptedSlotConsumed = !slotRestored;
         }
-        if (resultWriteAttempted && result) {
-            try {
-                WriteGuest(result, previousResult, function);
-            } catch (...) {
-            }
-        }
+        const bool slotRestored = RestoreAdoptedSlot();
+        const bool adoptedSlotConsumed = slotWriteAttempted && adoptedSlot && !slotRestored;
+        RestoreResult();
         for (auto it = appliedRemoves.rbegin(); it != appliedRemoves.rend(); ++it) {
             try {
                 AddRefCount(it->node, static_cast<std::uint64_t>(it->delta), function);
@@ -527,7 +600,7 @@ struct BoundaryUpdateRollbackGuard {
         }
         if (adoptedSlotConsumed && adoptedContainer) {
             try {
-                DerefNode(adoptedContainer, function);
+                SubRefCount(adoptedContainer, 1, true, function);
             } catch (...) {
             }
         }
@@ -596,7 +669,7 @@ void ApplyBoundaryUpdate(
     }
 
     BoundaryUpdateRollbackGuard guard{
-        function, self, previous, result, previousResult, adoptedSlot, adoptedContainer, {}, {}, false, false, false, true};
+        function, self, previous, updated, result, previousResult, adoptedSlot, adoptedContainer, {}, {}, false, false, false, true};
     guard.appliedAdds.reserve(deltas.size());
     guard.appliedRemoves.reserve(deltas.size());
 
