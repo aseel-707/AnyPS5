@@ -46,6 +46,9 @@ bool GuestArenaNextUsed_nid_no_patch(std::uintptr_t address, std::uintptr_t* sta
 bool GuestArenaOverlapsSystemReserved_nid_no_patch(std::uintptr_t start, std::size_t bytes);
 void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes);
+void* GuestArenaPrepareRelease_nid_no_patch(const void* pointer, std::size_t bytes);
+void GuestArenaCommitRelease_nid_no_patch(void* prepared) noexcept;
+void GuestArenaDestroyRelease_nid_no_patch(void* prepared) noexcept;
 // The reserved range, and whether it was reserved with page write watching (Windows MEM_WRITE_WATCH).
 void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes);
 bool GuestArenaWriteWatched_nid_postfix();

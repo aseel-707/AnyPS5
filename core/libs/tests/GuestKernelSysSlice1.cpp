@@ -4,6 +4,7 @@
 #include "ProcessParametersFixture.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -476,6 +477,83 @@ void CheckMemoryExports() {
                     "second DoMunmapIfSerial unexpectedly matched already-unmapped range");
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(partialReplaced), PageSize) == 0,
                     "unmap of surviving replaced page failed");
+            {
+                void* splitSerialBase = nullptr;
+                Require(sceKernelMapFlexibleMemoryInternal(&splitSerialBase, PageSize * 3, GuestProtReadWrite, 0) == 0 &&
+                            splitSerialBase != nullptr,
+                        "initial 3-page flexible map for partial-range cleanup failure test failed");
+                auto* splitBytes = static_cast<unsigned char*>(splitSerialBase);
+                std::memset(splitBytes, 0x11, PageSize);
+                std::memset(splitBytes + PageSize, 0x22, PageSize);
+                std::memset(splitBytes + PageSize * 2, 0x33, PageSize);
+                const auto p0 = reinterpret_cast<std::uintptr_t>(splitBytes);
+                const auto p1 = p0 + PageSize;
+                const auto p2 = p0 + PageSize * 2;
+                const auto p3 = p0 + PageSize * 3;
+                std::uint64_t originalSerial = 0;
+                {
+                    const auto initialRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(p0, false);
+                    Require(initialRange != nullptr && initialRange->mappingSerial != 0,
+                            "lookup for 3-page flexible mapping serial failed");
+                    originalSerial = initialRange->mappingSerial;
+                }
+                Require(sceKernelMprotect(splitBytes, PageSize, GuestProtRead) == 0,
+                        "mprotect on first page for partial-range cleanup failure test failed");
+                Require(sceKernelMprotect(splitBytes + PageSize * 2, PageSize, GuestProtRead) == 0,
+                        "mprotect on third page for partial-range cleanup failure test failed");
+                static std::atomic<bool> failSerialCleanup{false};
+                const auto failSerialOnce = []() -> bool {
+                    return failSerialCleanup.exchange(false, std::memory_order_acq_rel);
+                };
+                DirectMemoryFailAfterSerialUnmapForTest(failSerialOnce);
+                failSerialCleanup.store(true, std::memory_order_release);
+                std::vector<std::pair<std::uintptr_t, std::size_t>> reportedPieces;
+                bool threwCleanupFailure = false;
+                {
+                    auto accountingGuard = FlexibleAccountingLock();
+                    try {
+                        (void)DoMunmapIfSerial(splitSerialBase, PageSize * 3, originalSerial, &reportedPieces);
+                    } catch (const std::bad_alloc&) {
+                        threwCleanupFailure = true;
+                    }
+                }
+                DirectMemoryFailAfterSerialUnmapForTest(nullptr);
+                Require(!failSerialCleanup.load(std::memory_order_acquire),
+                        "injected serial-unmap post-removal failure hook did not fire");
+                Require(threwCleanupFailure,
+                        "injected serial-unmap post-removal failure did not propagate");
+                Require(reportedPieces.size() == 1 && reportedPieces[0].first == p1 && reportedPieces[0].second == PageSize,
+                        "serial-unmap post-removal failure did not report unmapped interior fragment");
+                Require(GuestRangeMapped(p0, p1) && !GuestRangeMapped(p1, p2) && GuestRangeMapped(p2, p3),
+                        "serial-unmap post-removal failure left inconsistent registry state");
+                Require(splitBytes[0] == 0x11 && splitBytes[PageSize * 2] == 0x33,
+                        "serial-unmap post-removal failure clobbered surviving pages");
+                if (GuestArena::GuestArenaAvailable_nid_postfix()) {
+                    std::uintptr_t usedStart = 0;
+                    std::uintptr_t usedEnd = 0;
+                    Require(GuestArena::GuestArenaNextUsed_nid_no_patch(p0, &usedStart, &usedEnd) &&
+                                usedStart <= p0 && usedEnd == p1,
+                            "serial-unmap post-removal failure did not split arena prefix");
+                    Require(!GuestArena::GuestArenaNextUsed_nid_no_patch(p1, &usedStart, &usedEnd) || usedStart >= p2,
+                            "serial-unmap post-removal failure left unmapped interior fragment marked used in arena");
+                    Require(GuestArena::GuestArenaNextUsed_nid_no_patch(p2, &usedStart, &usedEnd) &&
+                                usedStart == p2 && usedEnd >= p3,
+                            "serial-unmap post-removal failure dropped arena suffix");
+                }
+                Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 &&
+                            availAfterSys == availBefore - PageSize * 2,
+                        "serial-unmap post-removal failure left unmapped fragment charged in flexible availability");
+                Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 &&
+                            mappedAfterSys == mappedBefore + 2,
+                        "serial-unmap post-removal failure left unmapped fragment in resident fmem count");
+                Require(sceKernelMunmap(p0, PageSize) == 0, "unmap surviving prefix page failed");
+                Require(sceKernelMunmap(p2, PageSize) == 0, "unmap surviving suffix page failed");
+                Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                        "partial-range cleanup failure test did not restore flexible availability");
+                Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 &&
+                            mappedAfterSys == mappedBefore,
+                        "partial-range cleanup failure test did not restore resident fmem count");
+            }
         }
 #if defined(__linux__) || defined(__APPLE__)
         {

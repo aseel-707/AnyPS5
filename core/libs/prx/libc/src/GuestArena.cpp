@@ -24,6 +24,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -205,12 +206,55 @@ public:
         _used.emplace(start, start + bytes);
     }
 
-    void Release(const void* pointer, std::size_t bytes) {
-        std::lock_guard lock(_lock);
-        const auto start = reinterpret_cast<std::uintptr_t>(pointer);
-        const auto end = start + bytes;
+    struct PreparedRelease {
+        std::uintptr_t start = 0;
+        std::uintptr_t end = 0;
+        std::map<std::uintptr_t, std::uintptr_t>::node_type splitNode;
+        std::vector<std::map<std::uintptr_t, std::uintptr_t>::node_type> holeNodes;
 #ifdef __EMSCRIPTEN__
-        NoteDirtyLocked(start, end);
+        std::map<std::uintptr_t, std::uintptr_t>::node_type dirtyNode;
+#endif
+    };
+
+    std::unique_ptr<PreparedRelease> PrepareRelease(const void* pointer, std::size_t bytes) {
+        auto prepared = std::make_unique<PreparedRelease>();
+        prepared->start = reinterpret_cast<std::uintptr_t>(pointer);
+        prepared->end = prepared->start + bytes;
+        {
+            std::map<std::uintptr_t, std::uintptr_t> temp;
+            temp.emplace(0, 0);
+            prepared->splitNode = temp.extract(temp.begin());
+#ifdef __EMSCRIPTEN__
+            temp.emplace(0, 0);
+            prepared->dirtyNode = temp.extract(temp.begin());
+#endif
+        }
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> overlappingHoles;
+        {
+            std::lock_guard lock(_lock);
+            for (const auto& [holeStart, holeEnd] : _holes) {
+                if (holeStart < prepared->end && prepared->start < holeEnd) {
+                    overlappingHoles.emplace_back(holeStart, holeEnd);
+                }
+            }
+        }
+        if (!overlappingHoles.empty()) {
+            prepared->holeNodes.reserve(overlappingHoles.size());
+            std::map<std::uintptr_t, std::uintptr_t> temp;
+            for (const auto& [holeStart, holeEnd] : overlappingHoles) {
+                auto [inserted, ok] = temp.emplace(holeStart, holeEnd);
+                if (ok) prepared->holeNodes.push_back(temp.extract(inserted));
+            }
+        }
+        return prepared;
+    }
+
+    void CommitRelease(PreparedRelease& prepared) noexcept {
+        std::lock_guard lock(_lock);
+        const auto start = prepared.start;
+        const auto end = prepared.end;
+#ifdef __EMSCRIPTEN__
+        NoteDirtyNoexceptLocked(start, end, prepared.dirtyNode);
 #endif
         _occupiedPrefixEnd = std::min(_occupiedPrefixEnd, std::max(_base, start));
         _occupiedDefaultPrefixEnd = std::min(_occupiedDefaultPrefixEnd, std::max(DefaultAllocationStart, start));
@@ -223,13 +267,36 @@ public:
                 ++it;
                 continue;
             }
-            it = _used.erase(it);
-            if (rangeStart < start) _used.emplace(rangeStart, start);
-            if (rangeEnd > end) _used.emplace(end, rangeEnd);
+            if (rangeStart < start && rangeEnd > end) {
+                it->second = start;
+                if (prepared.splitNode) {
+                    prepared.splitNode.key() = end;
+                    prepared.splitNode.mapped() = rangeEnd;
+                    it = _used.insert(std::move(prepared.splitNode)).position;
+                }
+                ++it;
+            } else if (rangeStart < start) {
+                it->second = start;
+                ++it;
+            } else if (rangeEnd > end) {
+                auto next = std::next(it);
+                auto node = _used.extract(it);
+                node.key() = end;
+                node.mapped() = rangeEnd;
+                _used.insert(std::move(node));
+                it = next;
+            } else {
+                it = _used.erase(it);
+            }
         }
-        for (const auto& [holeStart, holeEnd] : _holes) {
-            if (holeStart < end && start < holeEnd) _used.emplace(holeStart, holeEnd);
+        for (auto& holeNode : prepared.holeNodes) {
+            if (holeNode) _used.insert(std::move(holeNode));
         }
+    }
+
+    void Release(const void* pointer, std::size_t bytes) {
+        auto prepared = PrepareRelease(pointer, bytes);
+        CommitRelease(*prepared);
     }
 
 private:
@@ -415,6 +482,26 @@ private:
         _dirty.emplace(start, end);
     }
 
+    void NoteDirtyNoexceptLocked(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& node) noexcept {
+        auto it = _dirty.upper_bound(start);
+        if (it != _dirty.begin() && std::prev(it)->second >= start) --it;
+        std::map<std::uintptr_t, std::uintptr_t>::node_type reused;
+        while (it != _dirty.end() && it->first <= end) {
+            start = std::min(start, it->first);
+            end = std::max(end, it->second);
+            auto next = std::next(it);
+            if (!reused) reused = _dirty.extract(it);
+            else _dirty.erase(it);
+            it = next;
+        }
+        auto& target = reused ? reused : node;
+        if (target) {
+            target.key() = start;
+            target.mapped() = end;
+            _dirty.insert(std::move(target));
+        }
+    }
+
 public:
     void NoteDirty(const void* pointer, std::size_t bytes) {
         std::lock_guard lock(_lock);
@@ -567,6 +654,21 @@ void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes) {
 
 void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes) {
     Arena::Get().Release(pointer, bytes);
+}
+
+void* GuestArenaPrepareRelease_nid_no_patch(const void* pointer, std::size_t bytes) {
+    return Arena::Get().PrepareRelease(pointer, bytes).release();
+}
+
+void GuestArenaCommitRelease_nid_no_patch(void* prepared) noexcept {
+    if (prepared == nullptr) return;
+    auto* state = static_cast<Arena::PreparedRelease*>(prepared);
+    Arena::Get().CommitRelease(*state);
+    delete state;
+}
+
+void GuestArenaDestroyRelease_nid_no_patch(void* prepared) noexcept {
+    delete static_cast<Arena::PreparedRelease*>(prepared);
 }
 
 void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes) {

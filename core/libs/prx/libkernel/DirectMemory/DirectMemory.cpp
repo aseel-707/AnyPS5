@@ -1392,6 +1392,7 @@ static void EraseReservationsNoexcept(std::uintptr_t start, std::uintptr_t end, 
 thread_local void (*t_overlapUnmapPrepare)(size_t) = nullptr;
 thread_local void (*t_overlapUnmapObserver)(std::uintptr_t, size_t) noexcept = nullptr;
 std::atomic<bool (*)()> g_failAfterOverlapUnmap{nullptr};
+std::atomic<bool (*)()> g_failAfterSerialUnmap{nullptr};
 
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     constexpr int GuestMapFixed = 0x10;
@@ -2944,10 +2945,28 @@ int DoMunmap(void* addr, size_t len) {
     return 0;
 }
 
+struct ScopedPreparedArenaRelease {
+    void* handle = nullptr;
+    ScopedPreparedArenaRelease(const void* pointer, std::size_t bytes)
+        : handle(pointer != nullptr && bytes != 0 ? GuestArena::GuestArenaPrepareRelease_nid_no_patch(pointer, bytes) : nullptr) {}
+    ~ScopedPreparedArenaRelease() noexcept {
+        if (handle != nullptr) GuestArena::GuestArenaDestroyRelease_nid_no_patch(handle);
+    }
+    ScopedPreparedArenaRelease(const ScopedPreparedArenaRelease&) = delete;
+    ScopedPreparedArenaRelease& operator=(const ScopedPreparedArenaRelease&) = delete;
+    void Commit() noexcept {
+        if (handle != nullptr) {
+            GuestArena::GuestArenaCommitRelease_nid_no_patch(handle);
+            handle = nullptr;
+        }
+    }
+};
+
 bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::vector<std::pair<std::uintptr_t, std::size_t>>* unmappedPieces) {
     if (mappingSerial == 0 || len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || !addr) return false;
     GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
     GuestAllocations::Mutation mutation;
+    std::exception_ptr postUnmapFailure;
     const bool any = mutation.UnmapIfSerial(addr, len, mappingSerial, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
         const auto pieceStart = reinterpret_cast<std::uintptr_t>(piece);
@@ -2956,23 +2975,51 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
         if (t_overlapUnmapPrepare != nullptr) t_overlapUnmapPrepare(1);
         auto reservationSplit = MakeReservationSplitNode();
         auto protectionSplit = MakeProtectionSplitNode();
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+        const bool inArena = GuestArena::GuestArenaContains_nid_postfix(pieceAddress, pieceBytes);
+#else
+        const bool inArena = KernelArena::Get().Contains(pieceAddress, pieceBytes);
+#endif
+        ScopedPreparedArenaRelease arenaRelease(inArena ? pieceAddress : nullptr, inArena ? pieceBytes : 0);
         {
             std::lock_guard lock(g_directLock);
             StagedDirectIndex stagedErase(pieceStart, pieceEnd, {});
+#if defined(__linux__)
+            ForgetFlexibleFiles(pieceStart, pieceEnd);
+#endif
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
-            Unmap(pieceAddress, pieceBytes);
+            if (ArenaAvailable() && inArena)
+                GuestArena::GuestArenaReset_nid_postfix(pieceAddress, pieceBytes);
+            else if (munmap(pieceAddress, pieceBytes) != 0)
+                throw std::system_error(errno, std::generic_category(), "munmap failed");
 #else
-            if (KernelArena::Get().Contains(pieceAddress, pieceBytes)) munmap(pieceAddress, pieceBytes);
-            else if (last) munmap_release(const_cast<void*>(allocation));
-            else munmap(pieceAddress, pieceBytes);
+            ErasePastEnd(pieceAddress, pieceBytes);
+            if (inArena)
+                GuestArena::GuestArenaReset_nid_postfix(pieceAddress, pieceBytes);
+            else if (last)
+                munmap_release(const_cast<void*>(allocation));
+            else if (!VirtualFree(pieceAddress, pieceBytes, MEM_DECOMMIT))
+                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "VirtualFree decommit failed");
 #endif
             stagedErase.Commit();
+            arenaRelease.Commit();
         }
         EraseReservationsNoexcept(pieceStart, pieceEnd, reservationSplit);
         EraseProtectionsNoexcept(pieceStart, pieceEnd, protectionSplit);
         if (unmappedPieces != nullptr) unmappedPieces->emplace_back(pieceStart, pieceBytes);
         if (t_overlapUnmapObserver != nullptr) t_overlapUnmapObserver(pieceStart, pieceBytes);
+        try {
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pieceAddress, pieceBytes);
+#endif
+            if (const auto fail = g_failAfterSerialUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
+                throw std::bad_alloc();
+            }
+        } catch (...) {
+            if (!postUnmapFailure) postUnmapFailure = std::current_exception();
+        }
     });
+    if (postUnmapFailure) std::rethrow_exception(postUnmapFailure);
     return any;
 }
 
@@ -3320,6 +3367,10 @@ void DirectMemoryPauseBeforeRetypeForTest(void (*pause)()) {
 
 void DirectMemoryFailAfterOverlapUnmapForTest(bool (*fail)()) {
     g_failAfterOverlapUnmap.store(fail, std::memory_order_release);
+}
+
+void DirectMemoryFailAfterSerialUnmapForTest(bool (*fail)()) {
+    g_failAfterSerialUnmap.store(fail, std::memory_order_release);
 }
 
 bool DirectMemoryReleaseClaimed(std::uint64_t first, std::uint64_t last, std::uint64_t* claimEnd) {
