@@ -104,6 +104,8 @@ struct PendingRangeRelease {
     std::uint8_t mask{0};
     bool recoveryPending{false};
     bool useOwnedLedger{false};
+    bool hasPreviousSnapshot{false};
+    Range previousSnapshot{};
     std::array<OwnedNodeEntry, MaxLedgerNodes> owned{};
     std::size_t ownedCount{0};
 };
@@ -202,10 +204,18 @@ T ReadGuest(const T* pointer, const char* function) {
 }
 
 Range ReadCoherentRangeLocked(const Range* self, const char* function) {
-    const auto& pending = PendingDestructorReleases();
+    auto& pending = PendingDestructorReleases();
     if (const auto it = pending.find(self);
         it != pending.end()
         && (it->second.recoveryPending || it->second.mask != 0 || it->second.useOwnedLedger)) {
+        if (it->second.mask == 0 && it->second.useOwnedLedger && it->second.hasPreviousSnapshot) {
+            const Range observed = ReadGuest(self, function);
+            if (std::memcmp(&observed, &it->second.previousSnapshot, sizeof(Range)) == 0
+                && OwnedMatchesSlots(it->second.owned, it->second.ownedCount, RangeSlotsOf(observed))) {
+                pending.erase(it);
+                return observed;
+            }
+        }
         GuestFault_nid_no_patch(function);
     }
     return ReadGuest(self, function);
@@ -671,6 +681,8 @@ struct BoundaryUpdateRollbackGuard {
                 pendingIt->second.mask = 0;
                 pendingIt->second.recoveryPending = true;
                 pendingIt->second.useOwnedLedger = true;
+                pendingIt->second.hasPreviousSnapshot = true;
+                pendingIt->second.previousSnapshot = previous;
                 pendingIt->second.owned = owned;
                 pendingIt->second.ownedCount = ownedCount;
             } else {
@@ -791,14 +803,6 @@ void ApplyBoundaryUpdate(
         }
     }
 
-    if (adoptedSlot && adopted) {
-        Node* nullNode = nullptr;
-        guard.slotWriteAttempted = true;
-        WriteGuest(adoptedSlot, nullNode, function);
-        guard.slotCleared = true;
-        AdjustOwned(guard.owned, guard.ownedCount, adoptedContainer, 1);
-    }
-
     guard.selfWriteAttempted = true;
     WriteGuest(self, updated, function);
 
@@ -808,6 +812,14 @@ void ApplyBoundaryUpdate(
             SubRefCount(deltas[i].node, count, false, function);
             AdjustOwned(guard.owned, guard.ownedCount, deltas[i].node, deltas[i].delta);
         }
+    }
+
+    if (adoptedSlot && adopted) {
+        Node* nullNode = nullptr;
+        guard.slotWriteAttempted = true;
+        WriteGuest(adoptedSlot, nullNode, function);
+        guard.slotCleared = true;
+        AdjustOwned(guard.owned, guard.ownedCount, adoptedContainer, 1);
     }
 
     if (result) {
