@@ -8,6 +8,7 @@
 */
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/uresbund.cpp
 
+#include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -113,6 +114,15 @@ void CopyOut(void* destination, const void* source, std::size_t bytes, int saved
 bool IsSafeIcuTreeName(std::string_view tree) {
     if (tree.empty() || tree == "." || tree == "..") return false;
     for (const char ch : tree) {
+        if (ch == '/' || ch == '\\' || ch == ':') return false;
+    }
+    return true;
+}
+
+bool IsSafeResourceItemName(std::string_view name) {
+    if (name.empty()) return true;
+    if (name == "." || name == "..") return false;
+    for (const char ch : name) {
         if (ch == '/' || ch == '\\' || ch == ':') return false;
     }
     return true;
@@ -261,6 +271,19 @@ const char* ResolveResourcePackagePath(
     }
     resolvedPackage = hostPath.string();
     return resolvedPackage.c_str();
+}
+
+const char* ResolveResourceLocaleName(
+    const char* locale,
+    const std::string& guestLocale,
+    UErrorCode& status) {
+    if (U_FAILURE(status)) return nullptr;
+    const char* effectiveLocale = locale ? guestLocale.c_str() : DefaultLocaleName();
+    if (effectiveLocale && !IsSafeResourceItemName(effectiveLocale)) {
+        status = U_FILE_ACCESS_ERROR;
+        return nullptr;
+    }
+    return effectiveLocale;
 }
 
 static bool IsExistingHeapBundle(const UResourceBundle* bundle) {

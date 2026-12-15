@@ -107,9 +107,10 @@ UResourceBundle* APS5_VABI ures_open(const char* packageName, const char* locale
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(packageName, hostPackage, resolvedPackage, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(locale, hostLocale, localStatus);
     OwnedBundleGuard guard(
         U_SUCCESS(localStatus)
-            ? IcuUresOpen(effectivePackage, locale ? hostLocale.c_str() : Icu::DefaultLocaleName(), &localStatus)
+            ? IcuUresOpen(effectivePackage, effectiveLocale, &localStatus)
             : nullptr);
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);
@@ -129,9 +130,10 @@ UResourceBundle* APS5_VABI ures_openDirect_nid_postfix(
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(packageName, hostPackage, resolvedPackage, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(locale, hostLocale, localStatus);
     OwnedBundleGuard guard(
         U_SUCCESS(localStatus)
-            ? IcuUresOpenDirect(effectivePackage, locale ? hostLocale.c_str() : Icu::DefaultLocaleName(), &localStatus)
+            ? IcuUresOpenDirect(effectivePackage, effectiveLocale, &localStatus)
             : nullptr);
     const auto outgoing = static_cast<std::int32_t>(localStatus);
     WriteGuest(status, &outgoing, sizeof(outgoing), __func__);

@@ -1187,6 +1187,14 @@ void TestUresPathConfinement() {
         Require(out.good(), "write host escape package");
     }
 
+    const auto hostResBytes = BuildLocaleResB(false);
+    const std::filesystem::path hostResPath = hostTempRoot / "escape_item.res";
+    {
+        std::ofstream out(hostResPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(hostResBytes.data()), static_cast<std::streamsize>(hostResBytes.size()));
+        Require(out.good(), "write host escape individual resource");
+    }
+
     const std::string absHostPkg = (hostTempRoot / "escape_pkg").string();
     const std::filesystem::path relToHost =
         std::filesystem::relative(hostTempRoot / "escape_pkg", std::filesystem::current_path(), fsError);
@@ -1194,6 +1202,12 @@ void TestUresPathConfinement() {
         (!fsError && !relToHost.empty() && relToHost.string().find("..") != std::string::npos)
             ? relToHost.string()
             : std::string("../../../../../../../../tmp/anyps5_icu_slice8_host_escape/escape_pkg");
+    const std::filesystem::path relItemToHost =
+        std::filesystem::relative(hostTempRoot / "escape_item", std::filesystem::current_path(), fsError);
+    const std::string relEscapeItem =
+        (!fsError && !relItemToHost.empty() && relItemToHost.string().find("..") != std::string::npos)
+            ? ("../" + relItemToHost.string())
+            : std::string("../../../../../../../../../tmp/anyps5_icu_slice8_host_escape/escape_item");
 
     auto verifyRejected = [](const std::string& pkg, const std::string& label, std::int32_t expectedStatus) {
         auto matches = [expectedStatus](std::int32_t st) {
@@ -1235,10 +1249,54 @@ void TestUresPathConfinement() {
     verifyRejected("/../slice8pkg", "cached package ../ escape", fileAccessErr);
     verifyRejected("ICUDATA-../escape", "ICUDATA tree traversal", fileAccessErr);
 
+    auto verifyLocaleRejected = [fileAccessErr](const std::string& localeName, const std::string& label) {
+        std::int32_t st = 0;
+        UResourceBundle* direct = ures_openDirect_nid_postfix("/slice8pkg", localeName.c_str(), &st);
+        Require(direct == nullptr && st == fileAccessErr, "ures_openDirect must reject locale " + label);
+
+        st = 0;
+        UResourceBundle* opened = ures_open("/slice8pkg", localeName.c_str(), &st);
+        Require(opened == nullptr && st == fileAccessErr, "ures_open must reject locale " + label);
+
+        st = 0;
+        UResourceBundle* noDef = ures_openNoDefault_nid_postfix("/slice8pkg", localeName.c_str(), &st);
+        Require(noDef == nullptr && st == fileAccessErr, "ures_openNoDefault must reject locale " + label);
+
+        alignas(8) std::array<std::uint8_t, 200> fillBuf{};
+        auto* fill = reinterpret_cast<UResourceBundle*>(fillBuf.data());
+        ures_initStackObject_nid_postfix(fill);
+        st = 0;
+        ures_openDirectFillIn_nid_postfix(fill, "/slice8pkg", localeName.c_str(), &st);
+        Require(st == fileAccessErr, "ures_openDirectFillIn must reject locale " + label);
+        ures_close(fill);
+
+        ures_initStackObject_nid_postfix(fill);
+        st = 0;
+        ures_openFillIn_nid_postfix(fill, "/slice8pkg", localeName.c_str(), &st);
+        Require(st == fileAccessErr, "ures_openFillIn must reject locale " + label);
+        ures_close(fill);
+    };
+
+    verifyLocaleRejected(relEscapeItem, "../ traversal to host .res");
+    verifyLocaleRejected("../escape_item", "leading ../");
+    verifyLocaleRejected("..\\escape_item", "leading ..\\");
+    verifyLocaleRejected("sub/escape_item", "forward slash");
+    verifyLocaleRejected("sub\\escape_item", "backslash");
+    verifyLocaleRejected("/etc/passwd", "absolute posix path");
+    verifyLocaleRejected("C:\\escape_item", "Windows drive path");
+    verifyLocaleRejected("C:escape_item", "Windows drive prefix");
+    verifyLocaleRejected("..", "dot-dot");
+    verifyLocaleRejected(".", "dot");
+
     std::int32_t guestOpenStatus = 0;
     UResourceBundle* guestOpened = ures_open("/slice8pkg", "en", &guestOpenStatus);
     Require(guestOpened != nullptr && guestOpenStatus == 0, "ures_open opens valid mapped guest package");
     ures_close(guestOpened);
+
+    guestOpenStatus = 0;
+    UResourceBundle* emptyDirect = ures_openDirect_nid_postfix("slice8pkg", "", &guestOpenStatus);
+    Require(emptyDirect != nullptr && guestOpenStatus == 0, "ures_openDirect empty item opens root");
+    ures_close(emptyDirect);
 }
 
 struct KeyValue {

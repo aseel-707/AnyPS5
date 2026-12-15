@@ -54,6 +54,10 @@ const char* ResolveResourcePackagePath(
     const std::string& guestPackage,
     std::string& resolvedPackage,
     UErrorCode& status);
+const char* ResolveResourceLocaleName(
+    const char* locale,
+    const std::string& guestLocale,
+    UErrorCode& status);
 
 void RegisterAppDataPackage(const std::string& packageName);
 bool IsRegisteredAppDataPackage(std::string_view packageName);

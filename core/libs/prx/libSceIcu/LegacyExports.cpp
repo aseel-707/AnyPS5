@@ -833,11 +833,11 @@ void APS5_VABI ures_openDirectFillIn_nid_postfix(UResourceBundle* bundle, const 
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(localeID, locale, localStatus);
     if (U_SUCCESS(localStatus)) {
         const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
         if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-        ures_openDirectFillIn(
-            bundle, effectivePackage, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
+        ures_openDirectFillIn(bundle, effectivePackage, effectiveLocale, &localStatus);
         if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
@@ -7678,11 +7678,11 @@ void APS5_VABI ures_openFillIn_nid_postfix(UResourceBundle* bundle, const char* 
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(localeID, locale, localStatus);
     if (U_SUCCESS(localStatus)) {
         const GuestArena::HostWrite fillWrite(bundle, bundle ? sizeof(*bundle) : 0u);
         if (bundle && !fillWrite.Open()) APS5_INVALID_ARG_EX;
-        ures_openFillIn(
-            bundle, effectivePackage, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus);
+        ures_openFillIn(bundle, effectivePackage, effectiveLocale, &localStatus);
         if (bundle && U_SUCCESS(localStatus)) Icu::RegisterResourceBundleHandle(bundle, true);
     }
     const auto outgoing = static_cast<std::int32_t>(localStatus);
@@ -8121,8 +8121,9 @@ UResourceBundle* APS5_VABI ures_openNoDefault_nid_postfix(const char* path, cons
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
+    const char* effectiveLocale = Icu::ResolveResourceLocaleName(localeID, locale, localStatus);
     UResourceBundle* result = U_SUCCESS(localStatus)
-        ? ures_openNoDefault(effectivePackage, localeID ? locale.c_str() : Icu::DefaultLocaleName(), &localStatus)
+        ? ures_openNoDefault(effectivePackage, effectiveLocale, &localStatus)
         : nullptr;
     struct OwnedGuard {
         UResourceBundle* bundle;
