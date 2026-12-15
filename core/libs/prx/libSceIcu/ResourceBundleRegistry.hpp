@@ -114,17 +114,6 @@ bool ValidateResourceBundleOpenChain(
 void RegisterAppDataPackage(const std::string& packageName);
 bool IsRegisteredAppDataPackage(std::string_view packageName);
 
-class ScopedRetainedDatBudgetForTest {
-public:
-    explicit ScopedRetainedDatBudgetForTest(std::size_t additionalBudgetBytes);
-    ~ScopedRetainedDatBudgetForTest() noexcept;
-    ScopedRetainedDatBudgetForTest(const ScopedRetainedDatBudgetForTest&) = delete;
-    ScopedRetainedDatBudgetForTest& operator=(const ScopedRetainedDatBudgetForTest&) = delete;
-
-private:
-    std::size_t previousBudget_ = 0;
-};
-
 UResourceBundle* RegisterNewHeapBundle(UResourceBundle* nativeBundle, std::shared_ptr<std::string> ownedKey = {});
 bool IsRegisteredResourceBundleHandle(const UResourceBundle* bundle);
 bool IsInitializedResourceBundleHandle(const UResourceBundle* bundle);

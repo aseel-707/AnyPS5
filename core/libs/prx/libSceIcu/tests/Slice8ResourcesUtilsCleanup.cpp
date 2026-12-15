@@ -1446,8 +1446,8 @@ void TestUresPathConfinement() {
 
     std::int32_t guestOpenStatus = 0;
     UResourceBundle* missingExplicitPath = ures_open("/slice8pkg", "en", &guestOpenStatus);
-    Require(missingExplicitPath == nullptr && guestOpenStatus == static_cast<std::int32_t>(U_MISSING_RESOURCE_ERROR),
-        "explicit path without .dat must not fall back to udata_setAppData by basename");
+    Require(missingExplicitPath == nullptr && guestOpenStatus == fileAccessErr,
+        "explicit path must not fall back to udata_setAppData by basename");
 
     guestOpenStatus = 0;
     UResourceBundle* emptyDirect = ures_openDirect_nid_postfix("slice8pkg", "", &guestOpenStatus);
@@ -1575,60 +1575,41 @@ void TestUresPathConfinement() {
         std::filesystem::path guestRootHost;
         Require(ResolvePathInDirectoryError_nid_no_patch(nullptr, "/", guestRootHost) == 0,
             "resolve guest root for resource-level alias secondary package tests");
-        const std::filesystem::path admittedDatPath = guestRootHost / "slice8sec_admitted.dat";
-        const std::filesystem::path chainDatPath = guestRootHost / "slice8sec_chain.dat";
-        const std::filesystem::path outsideDatPath = hostTempRoot / "slice8sec_outside.dat";
-        struct CleanupFiles {
-            std::filesystem::path a;
-            std::filesystem::path b;
-            ~CleanupFiles() {
+        const std::filesystem::path guestDatPath = guestRootHost / "slice8sec_guestfile.dat";
+        struct CleanupFile {
+            std::filesystem::path path;
+            ~CleanupFile() {
                 std::error_code ec;
-                std::filesystem::remove(a, ec);
-                std::filesystem::remove(b, ec);
+                std::filesystem::remove(path, ec);
             }
-        } cleanupDatFiles{admittedDatPath, chainDatPath};
+        } cleanupDatFile{guestDatPath};
 
-        const auto admittedPkgBytes = BuildCommonPackage("slice8sec_admitted");
+        // A valid package file inside the guest root must still be refused:
+        // game-supplied ICU data files are never loaded.
+        const auto guestFileBytes = BuildCommonPackage("slice8sec_guestfile");
         {
-            std::ofstream out(admittedDatPath, std::ios::binary);
-            out.write(reinterpret_cast<const char*>(admittedPkgBytes.data()),
-                static_cast<std::streamsize>(admittedPkgBytes.size()));
-            Require(out.good(), "write admitted secondary .dat inside guest root");
+            std::ofstream out(guestDatPath, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(guestFileBytes.data()),
+                static_cast<std::streamsize>(guestFileBytes.size()));
+            Require(out.good(), "write secondary .dat inside guest root");
         }
 
-        const auto chainPkgBytes = BuildCustomCommonPackage(
-            "slice8sec_chain",
-            {
-                {"root.res", BuildLocaleResB(true)},
-                {"en.res", BuildResourceAliasResB("ext", "/unadmitted_tertiary/en/greeting")},
-            });
-        {
-            std::ofstream out(chainDatPath, std::ios::binary);
-            out.write(reinterpret_cast<const char*>(chainPkgBytes.data()),
-                static_cast<std::streamsize>(chainPkgBytes.size()));
-            Require(out.good(), "write chaining secondary .dat inside guest root");
-        }
-
-        const auto outsidePkgBytes = BuildCommonPackage("slice8sec_outside");
-        {
-            std::ofstream out(outsideDatPath, std::ios::binary);
-            out.write(reinterpret_cast<const char*>(outsidePkgBytes.data()),
-                static_cast<std::streamsize>(outsidePkgBytes.size()));
-            Require(out.good(), "write unadmitted secondary .dat outside guest root");
-        }
+        static const std::vector<std::uint8_t> registeredSecBytes = BuildCommonPackage("slice8sec_registered");
+        std::int32_t regStatus = 0;
+        udata_setAppData_nid_postfix("slice8sec_registered", registeredSecBytes.data(), &regStatus);
+        Require(regStatus == 0, "udata_setAppData slice8sec_registered status=" + std::to_string(regStatus));
 
         static const std::vector<std::uint8_t> resAliasPkgBytes = BuildCustomCommonPackage(
             "slice8resaliaspkg",
             {
                 {"root.res", BuildLocaleResB(true)},
-                {"en.res", BuildResourceAliasResB("ext", "/slice8sec_outside/en/greeting")},
-                {"de.res", BuildResourceAliasResB("ext", "/unadmitted_secondary/en/greeting", true)},
-                {"fr.res", BuildResourceAliasResB("ext", "/slice8sec_admitted/en/greeting")},
-                {"es.res", BuildResourceAliasResB("ext", "/slice8sec_chain/en/ext")},
-                {"it.res", BuildResourceAliasResB("ext", "/slice8sec_admitted/../escape/greeting")},
+                {"en.res", BuildResourceAliasResB("ext", "/slice8sec_guestfile/en/greeting")},
+                {"de.res", BuildResourceAliasResB("ext", "/unregistered_secondary/en/greeting", true)},
+                {"fr.res", BuildResourceAliasResB("ext", "/slice8sec_registered/en/greeting")},
+                {"it.res", BuildResourceAliasResB("ext", "/slice8sec_registered/../escape/greeting")},
                 {"pt.res", BuildResourceAliasResB("ext", "/bad:pkg/en/greeting")},
             });
-        std::int32_t regStatus = 0;
+        regStatus = 0;
         udata_setAppData_nid_postfix("slice8resaliaspkg", resAliasPkgBytes.data(), &regStatus);
         Require(regStatus == 0, "udata_setAppData slice8resaliaspkg status=" + std::to_string(regStatus));
 
@@ -1660,35 +1641,30 @@ void TestUresPathConfinement() {
             ures_close(fill);
         };
 
-        verifyResAliasRejected("en", "resource-level alias to unadmitted secondary package");
-        verifyResAliasRejected("de", "nested array resource-level alias to unadmitted secondary package");
-        verifyResAliasRejected("es", "transitive resource-level alias to unadmitted tertiary package");
+        verifyResAliasRejected("en", "resource-level alias to a guest .dat file that is not registered in memory");
+        verifyResAliasRejected("de", "nested array resource-level alias to unregistered secondary package");
         verifyResAliasRejected("it", "resource-level alias with traversal locale");
         verifyResAliasRejected("pt", "resource-level alias with unsafe package characters");
 
+        UErrorCode nativeErr = U_ZERO_ERROR;
+        UDataMemory* nativeMem = udata_open("slice8sec_guestfile", "res", "en", &nativeErr);
+        if (nativeMem) udata_close(nativeMem);
+        Require(nativeMem == nullptr && U_FAILURE(nativeErr),
+            "rejected alias must not register the guest .dat file with ICU");
+
         std::int32_t okStatus = 0;
-        UResourceBundle* admittedAlias = ures_openDirect_nid_postfix("slice8resaliaspkg", "fr", &okStatus);
-        Require(admittedAlias != nullptr && okStatus == 0,
-            "resource-level alias to admitted guest-root .dat opens status=" + std::to_string(okStatus));
+        UResourceBundle* registeredAlias = ures_openDirect_nid_postfix("slice8resaliaspkg", "fr", &okStatus);
+        Require(registeredAlias != nullptr && okStatus == 0,
+            "resource-level alias to in-memory registered package opens status=" + std::to_string(okStatus));
         std::int32_t extLen = 0;
-        const char16_t* extStr = ures_getStringByKey(admittedAlias, "ext", &extLen, &okStatus);
+        const char16_t* extStr = ures_getStringByKey(registeredAlias, "ext", &extLen, &okStatus);
         Require(extStr != nullptr && okStatus == 0 && Utf16ToAscii(extStr, extLen) == "Hello",
-            "resource-level alias resolves string from admitted guest-root .dat");
-        ures_close(admittedAlias);
+            "resource-level alias resolves string from in-memory registered package");
+        ures_close(registeredAlias);
 
         std::int32_t findStatus = 0;
-        UResourceBundle* badFound = ures_findResource_nid_postfix("/slice8sec_outside/en/greeting", nullptr, &findStatus);
-        Require(badFound == nullptr && findStatus > 0, "ures_findResource rejects unadmitted secondary package");
-
-        findStatus = 0;
-        UResourceBundle* goodFound = ures_findResource_nid_postfix("/slice8sec_admitted/en/greeting", nullptr, &findStatus);
-        Require(goodFound != nullptr && findStatus == 0,
-            "ures_findResource opens admitted guest-root .dat status=" + std::to_string(findStatus));
-        std::int32_t foundLen = 0;
-        const char16_t* foundStr = ures_getString_nid_postfix(goodFound, &foundLen, &findStatus);
-        Require(foundStr != nullptr && findStatus == 0 && Utf16ToAscii(foundStr, foundLen) == "Hello",
-            "ures_findResource reads string from admitted guest-root .dat");
-        ures_close(goodFound);
+        UResourceBundle* badFound = ures_findResource_nid_postfix("/slice8sec_guestfile/en/greeting", nullptr, &findStatus);
+        Require(badFound == nullptr && findStatus > 0, "ures_findResource rejects guest .dat secondary package");
     }
 
     {
@@ -1789,53 +1765,36 @@ void TestUresPathConfinement() {
         const std::string pkgA = uniqueDirName + "/a/slice8clash";
         const std::string pkgB = uniqueDirName + "/b/slice8clash";
         Require(openGreeting("slice8clash") == "FromAppData", "bare name selects AppData package");
-        Require(openGreeting(pkgA.c_str()) == "FromDirA", "dirA path selects dirA bytes despite AppData clash");
-        Require(openGreeting(pkgB.c_str()) == "FromDirB", "dirB path selects dirB bytes despite same basename");
-
-        writeFile(dirA / "slice8clash.dat", dirAUpdatedBytes);
-        Require(openGreeting(pkgA.c_str()) == "FromDirAUpdated",
-            "reopening modified .dat selects updated bytes");
-
-        {
-            const Icu::ScopedRetainedDatBudgetForTest tightBudget(dirABytes.size() * 2u + 512u);
-            const auto budgetBytes1 = BuildCustomCommonPackage(
-                "slice8budget",
-                {{"en.res", buildGreetingResB("BudgetOne")}, {"root.res", buildGreetingResB("BudgetRoot1")}});
-            const auto budgetBytes2 = BuildCustomCommonPackage(
-                "slice8budget",
-                {{"en.res", buildGreetingResB("BudgetTwo")}, {"root.res", buildGreetingResB("BudgetRoot2")}});
-            const auto budgetPath = dirA / "slice8budget.dat";
-            const std::string budgetPkg = uniqueDirName + "/a/slice8budget";
-            writeFile(budgetPath, budgetBytes1);
-            Require(openGreeting(budgetPkg.c_str()) == "BudgetOne", "first budget package opens within budget");
-            Require(openGreeting(budgetPkg.c_str()) == "BudgetOne", "identical bytes reuse cache without consuming budget");
-            writeFile(budgetPath, budgetBytes2);
-            std::int32_t budgetStatus = 0;
-            UResourceBundle* overBudget = ures_open(budgetPkg.c_str(), "en", &budgetStatus);
-            Require(overBudget == nullptr && budgetStatus == static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR),
-                "reopening changed package beyond retained-byte budget returns U_MEMORY_ALLOCATION_ERROR");
+        for (const auto& filePkg : {pkgA, pkgB, pkgA + ".dat"}) {
+            std::int32_t st = 0;
+            UResourceBundle* b = ures_open(filePkg.c_str(), "en", &st);
+            Require(b == nullptr && st == fileAccessErr,
+                "ures_open refuses guest .dat file route even when the file exists: " + filePkg);
+            st = 0;
+            UResourceBundle* d = ures_openDirect_nid_postfix(filePkg.c_str(), "en", &st);
+            Require(d == nullptr && st == fileAccessErr,
+                "ures_openDirect refuses guest .dat file route even when the file exists: " + filePkg);
         }
+        Require(openGreeting("slice8clash") == "FromAppData", "AppData package unchanged after refused file routes");
 
         {
-            std::vector<std::uint8_t> aliasedToc(HeaderSize + 4u + 16u * 8u + 128u, 0u);
-            PutHeader(aliasedToc, 0, "CmnD");
-            const std::size_t toc = HeaderSize;
-            constexpr std::uint32_t entryCount = 16u;
-            Put32(aliasedToc, toc, entryCount);
-            const std::uint32_t sharedNameOffset = 4u + entryCount * 8u;
-            const std::string longName = "slice8aliasbomb/" + std::string(96u, 'x') + ".res";
-            std::memcpy(aliasedToc.data() + toc + sharedNameOffset, longName.data(), longName.size() + 1u);
-            const std::uint32_t dataOff = static_cast<std::uint32_t>(sharedNameOffset + longName.size() + 1u);
-            for (std::uint32_t i = 0; i < entryCount; ++i) {
-                Put32(aliasedToc, toc + 4u + i * 8u, sharedNameOffset);
-                Put32(aliasedToc, toc + 8u + i * 8u, dataOff);
-            }
-            writeFile(dirA / "slice8aliasbomb.dat", aliasedToc);
-            std::int32_t bombStatus = 0;
-            const std::string bombPkg = uniqueDirName + "/a/slice8aliasbomb";
-            UResourceBundle* bombBundle = ures_open(bombPkg.c_str(), "en", &bombStatus);
-            Require(bombBundle == nullptr && bombStatus == static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR),
-                "aliased TOC names exceeding cumulative budget are rejected");
+            const auto plainDatPath = guestRoot / "slice8_plain_guest.dat";
+            struct PlainFileGuard {
+                std::filesystem::path path;
+                ~PlainFileGuard() {
+                    std::error_code ec;
+                    std::filesystem::remove(path, ec);
+                }
+            } plainGuard{plainDatPath};
+            writeFile(plainDatPath, dirABytes);
+            std::int32_t st = 0;
+            UResourceBundle* b = ures_open("slice8_plain_guest", "en", &st);
+            Require(b == nullptr && st == static_cast<std::int32_t>(U_MISSING_RESOURCE_ERROR),
+                "bare unregistered package name is not loaded from a guest .dat file");
+            st = 0;
+            UResourceBundle* d = ures_openDirect_nid_postfix("slice8_plain_guest", "en", &st);
+            Require(d == nullptr && st == static_cast<std::int32_t>(U_MISSING_RESOURCE_ERROR),
+                "ures_openDirect does not load a bare unregistered package from a guest .dat file");
         }
 
         {
@@ -1912,169 +1871,35 @@ void TestUresPathConfinement() {
             "secondHandle remains valid after stale close of firstHandle");
         ures_close(secondHandle);
 
-        auto buildTwoAliasResB = [](std::string_view key1, std::string_view target1,
-                                    std::string_view key2, std::string_view target2) {
-            std::vector<std::uint8_t> bytes(512u + key1.size() + key2.size() + (target1.size() + target2.size()) * 2u, 0);
-            PutHeader(bytes, 0, "ResB");
-            const std::size_t root = HeaderSize;
-            std::size_t cursor = root + 4;
-            const auto k1 = PutKey(bytes, root, cursor, key1);
-            const auto k2 = PutKey(bytes, root, cursor, key2);
-            cursor = Align4(cursor);
-            const std::uint32_t r1 = PutStringResource(bytes, root, cursor, target1, TypeAlias);
-            const std::uint32_t r2 = PutStringResource(bytes, root, cursor, target2, TypeAlias);
-            cursor = Align4(cursor);
-            const std::size_t tableStart = cursor;
-            Put16(bytes, cursor, 2);
-            Put16(bytes, cursor + 2, static_cast<std::uint16_t>(k1));
-            Put16(bytes, cursor + 4, static_cast<std::uint16_t>(k2));
-            Put16(bytes, cursor + 6, 0);
-            cursor += 8;
-            Put32(bytes, cursor, r1);
-            Put32(bytes, cursor + 4, r2);
-            cursor += 8;
-            Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
-            bytes.resize(Align4(cursor));
-            return bytes;
-        };
-
         const auto stagedSecPath = guestRoot / "slice8_staged_sec.dat";
-        const auto transSecPath = guestRoot / "slice8_trans_sec.dat";
-        const auto truncAliasPath = guestRoot / "slice8_trunc_alias.dat";
         struct ExtraFileGuard {
-            std::filesystem::path f1;
-            std::filesystem::path f2;
-            std::filesystem::path f3;
+            std::filesystem::path path;
             ~ExtraFileGuard() {
                 std::error_code ec;
-                std::filesystem::remove(f1, ec);
-                std::filesystem::remove(f2, ec);
-                std::filesystem::remove(f3, ec);
+                std::filesystem::remove(path, ec);
             }
-        } extraGuard{stagedSecPath, transSecPath, truncAliasPath};
-
-        const auto stagedSecV1 = BuildCustomCommonPackage(
+        } extraGuard{stagedSecPath};
+        writeFile(stagedSecPath, BuildCustomCommonPackage(
             "slice8_staged_sec",
-            {{"en.res", buildGreetingResB("StagedV1")}, {"root.res", buildGreetingResB("StagedRootV1")}});
-        const auto stagedSecV2 = BuildCustomCommonPackage(
-            "slice8_staged_sec",
-            {{"en.res", buildGreetingResB("StagedV2")}, {"root.res", buildGreetingResB("StagedRootV2")}});
-        writeFile(stagedSecPath, stagedSecV1);
+            {{"en.res", buildGreetingResB("StagedV1")}, {"root.res", buildGreetingResB("StagedRootV1")}}));
 
-        const auto rejectedPrimaryDat = BuildCustomCommonPackage(
-            "slice8_rejected_primary",
-            {{"en.res", buildTwoAliasResB("a1", "/slice8_staged_sec/en/greeting", "a2", "/slice8_missing_sec/en/greeting")},
-             {"root.res", buildGreetingResB("PrimaryRoot")}});
-        writeFile(dirA / "slice8_rejected_primary.dat", rejectedPrimaryDat);
-
+        static std::vector<std::uint8_t> persistentMemPrimary = BuildCustomCommonPackage(
+            "slice8_mem_primary",
+            {{"en.res", BuildResourceAliasResB("link", "/slice8_staged_sec/en/greeting")},
+             {"root.res", buildGreetingResB("MemPrimaryRoot")}});
+        std::int32_t regMemPrimary = 0;
+        udata_setAppData_nid_postfix("slice8_mem_primary", persistentMemPrimary.data(), &regMemPrimary);
+        Require(regMemPrimary == 0, "udata_setAppData slice8_mem_primary");
         {
             std::int32_t st = 0;
-            const std::string rejectedPrimaryPkg = uniqueDirName + "/a/slice8_rejected_primary";
-            UResourceBundle* rejected = ures_open(rejectedPrimaryPkg.c_str(), "en", &st);
+            UResourceBundle* rejected = ures_open("slice8_mem_primary", "en", &st);
             Require(rejected == nullptr && st == fileAccessErr,
-                "rejected multi-alias bundle open fails with U_FILE_ACCESS_ERROR");
+                "in-memory bundle aliasing a guest .dat secondary package fails with U_FILE_ACCESS_ERROR");
             UErrorCode nativeErr = U_ZERO_ERROR;
             UDataMemory* nativeMem = udata_open("slice8_staged_sec", "res", "en", &nativeErr);
             if (nativeMem) udata_close(nativeMem);
             Require(nativeMem == nullptr && U_FAILURE(nativeErr),
-                "rejected multi-alias open must not leave first secondary package registered in ICU");
-        }
-
-        const auto transSecDat = BuildCustomCommonPackage(
-            "slice8_trans_sec",
-            {{"en.res", BuildResourceAliasResB("badlink", "/slice8_missing_sec/en/greeting")},
-             {"root.res", buildGreetingResB("TransRoot")}});
-        writeFile(transSecPath, transSecDat);
-        const auto transPrimaryDat = BuildCustomCommonPackage(
-            "slice8_trans_primary",
-            {{"en.res", BuildResourceAliasResB("link", "/slice8_trans_sec/en/badlink")},
-             {"root.res", buildGreetingResB("TransPrimaryRoot")}});
-        writeFile(dirA / "slice8_trans_primary.dat", transPrimaryDat);
-
-        {
-            std::int32_t st = 0;
-            const std::string transPrimaryPkg = uniqueDirName + "/a/slice8_trans_primary";
-            UResourceBundle* rejected = ures_open(transPrimaryPkg.c_str(), "en", &st);
-            Require(rejected == nullptr && st == fileAccessErr,
-                "rejected transitive-alias bundle open fails with U_FILE_ACCESS_ERROR");
-            UErrorCode nativeErr = U_ZERO_ERROR;
-            UDataMemory* nativeMem = udata_open("slice8_trans_sec", "res", "en", &nativeErr);
-            if (nativeMem) udata_close(nativeMem);
-            Require(nativeMem == nullptr && U_FAILURE(nativeErr),
-                "rejected transitive-alias open must not leave intermediate secondary package registered in ICU");
-        }
-
-        writeFile(stagedSecPath, stagedSecV2);
-        const auto validPrimaryDat = BuildCustomCommonPackage(
-            "slice8_valid_primary",
-            {{"en.res", BuildResourceAliasResB("link", "/slice8_staged_sec/en/greeting")},
-             {"root.res", buildGreetingResB("ValidPrimaryRoot")}});
-        writeFile(dirA / "slice8_valid_primary.dat", validPrimaryDat);
-
-        {
-            std::int32_t st = 0;
-            const std::string validPrimaryPkg = uniqueDirName + "/a/slice8_valid_primary";
-            UResourceBundle* valid = ures_open(validPrimaryPkg.c_str(), "en", &st);
-            Require(valid != nullptr && st == 0,
-                "subsequent valid open with updated secondary package bytes succeeds after earlier rejected open");
-            std::int32_t linkLen = 0;
-            const char16_t* linkStr = ures_getStringByKey(valid, "link", &linkLen, &st);
-            Require(linkStr != nullptr && st == 0 && Utf16ToAscii(linkStr, linkLen) == "StagedV2",
-                "subsequent valid open binds to V2 secondary package bytes");
-            ures_close(valid);
-        }
-
-        const std::vector<std::uint8_t> trunc4 = {0x20, 0x00, 0xda, 0x27};
-        const std::vector<std::uint8_t> trunc12 = {0x20, 0x00, 0xda, 0x27, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00};
-        std::vector<std::uint8_t> truncHdr(24, 0);
-        Put16(truncHdr, 0, 64);
-        truncHdr[2] = 0xda;
-        truncHdr[3] = 0x27;
-        Put16(truncHdr, 4, 20);
-        truncHdr[8] = U_IS_BIG_ENDIAN;
-        truncHdr[9] = U_CHARSET_FAMILY;
-        truncHdr[10] = U_SIZEOF_UCHAR;
-        std::memcpy(truncHdr.data() + 12, "CmnD", 4);
-        truncHdr[16] = 1;
-        std::vector<std::uint8_t> truncToc(34, 0);
-        PutHeader(truncToc, 0, "CmnD");
-
-        writeFile(dirA / "slice8_trunc_4.dat", trunc4);
-        writeFile(dirA / "slice8_trunc_12.dat", trunc12);
-        writeFile(dirA / "slice8_trunc_hdr.dat", truncHdr);
-        writeFile(dirA / "slice8_trunc_toc.dat", truncToc);
-        writeFile(truncAliasPath, trunc12);
-
-        const std::string dirAPrefix = uniqueDirName + "/a/";
-        const std::vector<std::string> truncatedPackages = {
-            dirAPrefix + "slice8_trunc_4",
-            dirAPrefix + "slice8_trunc_12",
-            dirAPrefix + "slice8_trunc_hdr",
-            dirAPrefix + "slice8_trunc_toc",
-        };
-        const auto invalidFmtErr = static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR);
-        for (const auto& truncPkg : truncatedPackages) {
-            std::int32_t st = 0;
-            UResourceBundle* b = ures_open(truncPkg.c_str(), "en", &st);
-            Require(b == nullptr && st == invalidFmtErr,
-                "ures_open cleanly rejects truncated .dat file: " + truncPkg);
-            st = 0;
-            UResourceBundle* d = ures_openDirect_nid_postfix(truncPkg.c_str(), "en", &st);
-            Require(d == nullptr && st == invalidFmtErr,
-                "ures_openDirect cleanly rejects truncated .dat file: " + truncPkg);
-        }
-
-        const auto refTruncAliasDat = BuildCustomCommonPackage(
-            "slice8_ref_trunc_alias",
-            {{"en.res", BuildResourceAliasResB("link", "/slice8_trunc_alias/en/greeting")},
-             {"root.res", buildGreetingResB("RefTruncRoot")}});
-        writeFile(dirA / "slice8_ref_trunc_alias.dat", refTruncAliasDat);
-        {
-            std::int32_t st = 0;
-            const std::string refTruncAliasPkg = uniqueDirName + "/a/slice8_ref_trunc_alias";
-            UResourceBundle* b = ures_open(refTruncAliasPkg.c_str(), "en", &st);
-            Require(b == nullptr && st == fileAccessErr,
-                "ures_open cleanly rejects truncated secondary alias .dat file");
+                "rejected alias must not leave the guest .dat secondary package registered in ICU");
         }
 
         {
