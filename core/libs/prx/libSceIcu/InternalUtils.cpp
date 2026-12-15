@@ -3,6 +3,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "cmemory.h"
 #include "putilimp.h"
 #include "uarrsort.h"
@@ -356,7 +357,11 @@ std::int32_t APS5_VABI uprv_timezone_nid_postfix() {
 
 const char* APS5_VABI uprv_tzname_nid_postfix(std::int32_t n) {
     if (n < 0 || n > 1) throw std::invalid_argument(std::string(__func__) + ": invalid timezone index");
-    thread_local std::string names[2];
+    struct TzNames {
+        std::string names[2];
+    };
+    struct TzNamesTag {};
+    auto& names = HostThreadLocal<TzNames, TzNamesTag>().names;
     const char* name = uprv_tzname(n);
     if (!name) return nullptr;
 #if U_PLATFORM_USES_ONLY_WIN32_API
