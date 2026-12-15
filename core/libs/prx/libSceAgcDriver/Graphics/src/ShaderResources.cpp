@@ -1787,11 +1787,16 @@ struct StorageKeyHash {
     }
 };
 
+struct StorageRefreshState {
+    AgcDriver::Mutex mutex;
+    bool detached = false;
+};
+
 struct CachedStorageTexture {
     StorageKey key;
     std::uint32_t mip;
     std::shared_ptr<StorageTexture> texture;
-    std::shared_ptr<AgcDriver::Mutex> refreshMutex;
+    std::shared_ptr<StorageRefreshState> refresh;
     std::uint64_t accounted = 0;
     std::uint64_t lastPresent = 0;
     std::uint64_t lastSubmission = 0;
@@ -2110,7 +2115,8 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     std::vector<std::shared_ptr<StorageTexture>> evicted;
     std::shared_ptr<StorageTexture> texture;
     std::shared_ptr<StorageTexture> detached;
-    std::shared_ptr<AgcDriver::Mutex> refreshMutex;
+    std::shared_ptr<StorageRefreshState> refresh;
+    std::shared_ptr<StorageRefreshState> detachedRefresh;
     {
         std::lock_guard lock(cache.mutex);
         const CacheHold held(storageCacheHeld);
@@ -2121,6 +2127,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         }
         auto it = findStorage(cache, key);
         if (it != cache.entries.end() && MetadataMoved(*it->texture, resource)) {
+            detachedRefresh = it->refresh;
             detached = evictStorage(cache, it, false);
             evicted.push_back(detached);
             it = cache.entries.end();
@@ -2131,15 +2138,17 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             it->lastSubmission = Recorder::SubmittedBatches();
             touchStorageHold(cache, *it);
             texture = it->texture;
-            refreshMutex = it->refreshMutex;
+            refresh = it->refresh;
             if (TextureCountersReported()) counters.storageHits.fetch_add(1, std::memory_order_relaxed);
         }
     }
     if (texture != nullptr) {
-        if (refreshMutex != nullptr) {
-            std::lock_guard refreshLock(*refreshMutex);
-            if (layers) texture->RefreshLayers(layers->first, layers->second);
-            else texture->Refresh();
+        if (refresh != nullptr) {
+            std::lock_guard refreshLock(refresh->mutex);
+            if (!refresh->detached) {
+                if (layers) texture->RefreshLayers(layers->first, layers->second);
+                else texture->Refresh();
+            }
         } else {
             if (layers) texture->RefreshLayers(layers->first, layers->second);
             else texture->Refresh();
@@ -2148,17 +2157,24 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     } else {
         if (guestBytes == 0) guestBytes = SurfaceGuestBytes(resource);
         bool flushed = false;
-        auto handOver = StorageTexture::PrepareCreation(context, resource, guestBytes, std::move(detached), flushed);
-        if (flushed && profile) start = LookupOutcomes::Add(LookupOutcomes::PendingFlush, start);
         std::shared_ptr<StorageTexture> created;
         {
-            const CacheHold reclaimable(storageCacheReclaimable);
-            auto made = resource;
-            made.dimension = StorageDimension(made);
-            created = StorageTexture::Create(context, *context.detiler, made, mip);
+            std::unique_lock<AgcDriver::Mutex> detachedLock;
+            if (detachedRefresh != nullptr) {
+                detachedLock = std::unique_lock(detachedRefresh->mutex);
+                detachedRefresh->detached = true;
+            }
+            auto handOver = StorageTexture::PrepareCreation(context, resource, guestBytes, std::move(detached), flushed);
+            if (flushed && profile) start = LookupOutcomes::Add(LookupOutcomes::PendingFlush, start);
+            {
+                const CacheHold reclaimable(storageCacheReclaimable);
+                auto made = resource;
+                made.dimension = StorageDimension(made);
+                created = StorageTexture::Create(context, *context.detiler, made, mip);
+            }
+            created->AdoptHandOver(std::move(handOver));
         }
-        created->AdoptHandOver(std::move(handOver));
-        CachedStorageTexture entry{key, mip, std::move(created), std::make_shared<AgcDriver::Mutex>()};
+        CachedStorageTexture entry{key, mip, std::move(created), std::make_shared<StorageRefreshState>()};
         entry.lastPresent = Recorder::Presents();
         entry.lastSubmission = Recorder::SubmittedBatches();
         static const bool keepNew = std::getenv("APS5_NO_KEEP_NEW_STORAGE") == nullptr;
@@ -2676,7 +2692,7 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
     const auto resource = StorageSurface(context, viewed);
     auto& cache = StorageTextures();
     std::shared_ptr<StorageTexture> texture;
-    std::shared_ptr<AgcDriver::Mutex> refreshMutex;
+    std::shared_ptr<StorageRefreshState> refresh;
     {
         std::lock_guard lock(cache.mutex);
         const CacheHold held(storageCacheHeld);
@@ -2686,11 +2702,11 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
         cache.entries.splice(cache.entries.begin(), cache.entries, it);
         touchStorageHold(cache, *it);
         texture = it->texture;
-        refreshMutex = it->refreshMutex;
+        refresh = it->refresh;
     }
-    if (refreshMutex != nullptr) {
-        std::lock_guard refreshLock(*refreshMutex);
-        texture->Refresh();
+    if (refresh != nullptr) {
+        std::lock_guard refreshLock(refresh->mutex);
+        if (!refresh->detached) texture->Refresh();
     } else {
         texture->Refresh();
     }

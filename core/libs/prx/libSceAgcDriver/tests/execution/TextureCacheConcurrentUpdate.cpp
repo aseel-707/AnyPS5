@@ -366,6 +366,41 @@ int main() {
         }
         Require(clearedUpdate != nullptr, "texture update during concurrent cache operation returned null");
 
+        ClearCachedTextures(contextA.device);
+        ClearCachedTextures(contextB.device);
+        FillSurface(surfaceA, 0x55550005u);
+        ArmRendezvous(addressA, 0, 2u);
+        std::shared_ptr<Texture> sameKey1;
+        std::shared_ptr<Texture> sameKey2;
+        errorA = nullptr;
+        errorB = nullptr;
+        {
+            std::thread thread1([&] {
+                try {
+                    sameKey1 = CachedSampledTexture(contextA, wordsA);
+                } catch (...) {
+                    errorA = std::current_exception();
+                }
+            });
+            std::thread thread2([&] {
+                try {
+                    sameKey2 = CachedSampledTexture(contextA, wordsA);
+                } catch (...) {
+                    errorB = std::current_exception();
+                }
+            });
+            thread1.join();
+            thread2.join();
+        }
+        if (errorA) std::rethrow_exception(errorA);
+        if (errorB) std::rethrow_exception(errorB);
+        CheckRendezvous("concurrent same-key build");
+        Require(sameKey1 != nullptr && sameKey2 != nullptr, "concurrent same-key build returned null");
+        Require(sameKey1 != sameKey2, "concurrent same-key build did not build distinct textures");
+        Require(sameKey1->View() != VK_NULL_HANDLE && sameKey2->View() != VK_NULL_HANDLE, "evicted texture from concurrent same-key build lost its Vulkan view");
+        Require(sameKey1->Released() != sameKey2->Released(), "concurrent same-key build did not mark exactly the evicted texture as released");
+        Require(TextureCacheUsage().sampledEntries == 1u, "concurrent same-key build left duplicate cache entries");
+
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
