@@ -62,8 +62,8 @@ struct OwnedOp {
 constexpr std::uint32_t kSkewX = 9;
 constexpr std::uint32_t kSkewY = 10;
 constexpr std::uint32_t kSkew = 11;
-constexpr std::uint32_t kPerspective = 19;
-constexpr std::uint32_t kIdentity = 20;
+constexpr std::uint32_t kPerspective = static_cast<std::uint32_t>(WebCore::TransformOperation::Type::Perspective);
+constexpr std::uint32_t kIdentity = static_cast<std::uint32_t>(WebCore::TransformOperation::Type::Identity);
 
 void Check(bool condition, int line) {
     if (!condition) {
