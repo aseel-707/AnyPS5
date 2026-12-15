@@ -55,6 +55,7 @@ void DirectMemoryRetypeLocked(const std::unique_lock<std::mutex>& pool, int64_t 
 void DirectMemoryPauseBeforeRetypeForTest(void (*pause)());
 void DirectMemoryFailAfterOverlapUnmapForTest(bool (*fail)());
 void DirectMemoryFailOnRunMapForTest(bool (*fail)(std::size_t));
+void DirectMemoryFailResetForTest(bool (*fail)());
 void DirectMemoryFailBeforeSerialUnmapForTest(bool (*fail)());
 void DirectMemoryFailAfterSerialUnmapForTest(bool (*fail)());
 void DirectMemoryObserveSerialReleaseForTest(void (*observer)(void*));

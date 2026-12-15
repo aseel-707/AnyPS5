@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <type_traits>
@@ -1338,48 +1339,115 @@ public:
         return erase(begin, end);
     }
 
+    struct Range {
+        std::uintptr_t end;
+        std::vector<std::uint8_t> pages;
+    };
+
+    struct PreparedDiscard {
+        std::map<std::uintptr_t, std::uintptr_t>::node_type discardNode;
+        std::map<std::uintptr_t, Range>::node_type rangeSplitNode;
+    };
+
     std::unique_lock<std::shared_mutex> LockTransition() {
         return std::unique_lock<std::shared_mutex>(_transitionLock);
     }
 
-    bool DiscardLocked(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+    PreparedDiscard* PrepareDiscard(std::uintptr_t begin, std::uintptr_t end) {
+        if (!_available || end <= begin) return nullptr;
+        begin = pageStart(begin);
+        end = pageEnd(end);
+        if (end <= begin) return nullptr;
+        auto prepared = std::make_unique<PreparedDiscard>();
+        prepared->discardNode = makeDiscardNode();
+        prepared->rangeSplitNode = makeRangeNode();
+        std::size_t maxSuffixPages = 0;
+        {
+            const Lock lock(_lock);
+            auto it = _ranges.upper_bound(begin);
+            if (it != _ranges.begin()) --it;
+            for (; it != _ranges.end() && it->first < end; ++it) {
+                if (it->second.end <= begin) continue;
+                const auto cutStart = std::max(begin, it->first);
+                if (it->second.end > cutStart) {
+                    maxSuffixPages = std::max(maxSuffixPages, static_cast<std::size_t>((it->second.end - cutStart) / _page));
+                }
+            }
+        }
+        if (maxSuffixPages > 0) prepared->rangeSplitNode.mapped().pages.reserve(maxSuffixPages);
+        return prepared.release();
+    }
+
+    bool DiscardLockedNoexcept(PreparedDiscard* prepared, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
         if (!_available || end <= begin) return false;
         begin = pageStart(begin);
         end = pageEnd(end);
         if (end <= begin) return false;
-        auto discardNode = makeDiscardNode();
         const Lock lock(_lock);
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> reopenRuns;
-        for (const auto& [first, last] : takeTraps(begin, end)) {
-            if (first < begin) untrap(first, begin);
-            if (last > end) untrap(end, last);
+        std::uintptr_t untrapLeft = begin;
+        std::uintptr_t untrapRight = end;
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (it->first >= end || it->second <= begin) {
+                ++it;
+                continue;
+            }
+            if (it->first < untrapLeft) untrapLeft = it->first;
+            if (it->second > untrapRight) untrapRight = it->second;
+            it = _traps.erase(it);
         }
+        if (untrapLeft < begin) untrapNoAlloc(untrapLeft, begin);
+        if (untrapRight > end) untrapNoAlloc(end, untrapRight);
         if (newProtection >= 0) {
-            forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
+            std::uintptr_t runBegin = 0;
+            std::uintptr_t runEnd = 0;
+            const auto flushReopen = [&]() noexcept {
+                if (runEnd > runBegin && newProtection != PROT_NONE) {
+                    ::mprotect(reinterpret_cast<void*>(runBegin), runEnd - runBegin, newProtection);
+                }
+                runBegin = 0;
+                runEnd = 0;
+            };
+            forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) noexcept {
                 if ((state & ReadTrapped) == 0) return;
                 state &= static_cast<std::uint8_t>(~ReadTrapped);
-                if (!trapCovers(page, page + _page) && !resolvingCovers(page, page + _page, Owner::Any)) {
-                    if (!reopenRuns.empty() && reopenRuns.back().second == page) reopenRuns.back().second = page + _page;
-                    else reopenRuns.emplace_back(page, page + _page);
+                if (newProtection != PROT_NONE && !trapCovers(page, page + _page) && !resolvingCovers(page, page + _page, Owner::Any)) {
+                    if (runEnd == page) runEnd = page + _page;
+                    else {
+                        flushReopen();
+                        runBegin = page;
+                        runEnd = page + _page;
+                    }
                 }
             });
+            flushReopen();
         }
-        const bool erased = erase(begin, end, false);
+        const bool erased = eraseNoexcept(begin, end, prepared != nullptr ? &prepared->rangeSplitNode : nullptr);
+        std::map<std::uintptr_t, std::uintptr_t>::node_type emptyNode;
+        auto& discardNode = prepared != nullptr ? prepared->discardNode : emptyNode;
         if (newProtection == PROT_NONE) {
             clearDiscarded(begin, end, discardNode);
         } else if (erased && (newProtection < 0 || (newProtection & (PROT_READ | PROT_WRITE)) != 0)) {
             recordDiscarded(begin, end, discardNode);
         }
-        for (const auto& [runBegin, runEnd] : reopenRuns) {
-            if (newProtection != PROT_NONE) ::mprotect(reinterpret_cast<void*>(runBegin), runEnd - runBegin, newProtection);
-        }
         return erased;
+    }
+
+    bool DiscardNoexcept(PreparedDiscard* prepared, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        if (!_available || end <= begin) return false;
+        const std::unique_lock transitionLock(_transitionLock);
+        return DiscardLockedNoexcept(prepared, begin, end, newProtection);
+    }
+
+    bool DiscardLocked(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+        if (!_available || end <= begin) return false;
+        std::unique_ptr<PreparedDiscard> prepared(PrepareDiscard(begin, end));
+        return DiscardLockedNoexcept(prepared.get(), begin, end, newProtection);
     }
 
     bool Discard(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
         if (!_available || end <= begin) return false;
-        const std::unique_lock transitionLock(_transitionLock);
-        return DiscardLocked(begin, end, newProtection);
+        std::unique_ptr<PreparedDiscard> prepared(PrepareDiscard(begin, end));
+        return DiscardNoexcept(prepared.get(), begin, end, newProtection);
     }
 
     bool Covers(std::uintptr_t begin, std::uintptr_t end) {
@@ -1689,11 +1757,6 @@ private:
         unsigned count = 0;
     };
 
-    struct Range {
-        std::uintptr_t end;
-        std::vector<std::uint8_t> pages;
-    };
-
     struct Mutex {
         Mutex() {
             pthread_mutexattr_t attributes;
@@ -1786,6 +1849,11 @@ private:
     static std::map<std::uintptr_t, std::uintptr_t>::node_type makeDiscardNode() {
         std::map<std::uintptr_t, std::uintptr_t> tmp;
         return tmp.extract(tmp.emplace(0, 0).first);
+    }
+
+    static std::map<std::uintptr_t, Range>::node_type makeRangeNode() {
+        std::map<std::uintptr_t, Range> tmp;
+        return tmp.extract(tmp.emplace(0, Range{0, {}}).first);
     }
 
     void recordDiscarded(std::uintptr_t begin, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& node) noexcept {
@@ -2112,20 +2180,21 @@ private:
         return std::any_of(_traps.begin(), _traps.end(), [&](const auto& trap) { return trap.first < end && begin < trap.second; });
     }
 
-    void untrap(std::uintptr_t begin, std::uintptr_t end) {
+    void untrapNoAlloc(std::uintptr_t begin, std::uintptr_t end) noexcept {
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> remaining;
-        for (const auto& trap : _traps)
-            if (trap.first < last && first < trap.second) remaining.push_back(trap);
-        forEachPage(first, last, [&](std::uintptr_t page, std::uint8_t& state) {
+        forEachPage(first, last, [&](std::uintptr_t page, std::uint8_t& state) noexcept {
             if ((state & ReadTrapped) == 0) return;
-            if (std::any_of(remaining.begin(), remaining.end(), [&](const auto& trap) { return trap.first < page + _page && page < trap.second; })) return;
+            if (trapCovers(page, page + _page)) return;
             if (resolvingCovers(page, page + _page, Owner::Others)) return;
             state = static_cast<std::uint8_t>(state & ~ReadTrapped);
             ::mprotect(reinterpret_cast<void*>(page), _page, untrappedProtection(state));
             ++_untrapGeneration;
         });
+    }
+
+    void untrap(std::uintptr_t begin, std::uintptr_t end) {
+        untrapNoAlloc(begin, end);
     }
 
     static int untrappedProtection(std::uint8_t state) {
@@ -2189,6 +2258,57 @@ private:
             if (cursor >= end) return true;
         }
         return false;
+    }
+
+    bool eraseNoexcept(std::uintptr_t begin, std::uintptr_t end, std::map<std::uintptr_t, Range>::node_type* splitNode) noexcept {
+        bool removed = false;
+        auto it = _ranges.upper_bound(begin);
+        if (it != _ranges.begin()) --it;
+        while (it != _ranges.end() && it->first < end) {
+            const auto rangeBegin = it->first;
+            const auto rangeEnd = it->second.end;
+            if (rangeEnd <= begin) {
+                ++it;
+                continue;
+            }
+            removed = true;
+            const auto cutBegin = std::max(begin, rangeBegin);
+            const auto cutEnd = std::min(end, rangeEnd);
+            if (rangeBegin < cutBegin && cutEnd < rangeEnd) {
+                const auto leftCount = static_cast<std::size_t>((cutBegin - rangeBegin) / _page);
+                const auto rightOffset = static_cast<std::size_t>((cutEnd - rangeBegin) / _page);
+                const auto rightCount = static_cast<std::size_t>((rangeEnd - cutEnd) / _page);
+                if (splitNode != nullptr && *splitNode && splitNode->mapped().pages.capacity() >= rightCount) {
+                    auto& rightPages = splitNode->mapped().pages;
+                    rightPages.assign(it->second.pages.begin() + rightOffset, it->second.pages.end());
+                    splitNode->key() = cutEnd;
+                    splitNode->mapped().end = rangeEnd;
+                    it->second.end = cutBegin;
+                    it->second.pages.resize(leftCount);
+                    _ranges.insert(std::move(*splitNode));
+                } else {
+                    it->second.end = cutBegin;
+                    it->second.pages.resize(leftCount);
+                }
+                break;
+            }
+            if (rangeBegin < cutBegin) {
+                it->second.end = cutBegin;
+                it->second.pages.resize(static_cast<std::size_t>((cutBegin - rangeBegin) / _page));
+                ++it;
+            } else if (cutEnd < rangeEnd) {
+                const auto dropCount = static_cast<std::size_t>((cutEnd - rangeBegin) / _page);
+                auto node = _ranges.extract(it++);
+                auto& pages = node.mapped().pages;
+                pages.erase(pages.begin(), pages.begin() + dropCount);
+                node.key() = cutEnd;
+                _ranges.insert(std::move(node));
+                break;
+            } else {
+                it = _ranges.erase(it);
+            }
+        }
+        return removed;
     }
 
     bool erase(std::uintptr_t begin, std::uintptr_t end, bool restorePermissions = true) {
@@ -2845,6 +2965,42 @@ bool GuestWriteWatchDiscard_nid_no_patch(const void* pointer, std::size_t bytes,
     static_cast<void>(bytes);
     static_cast<void>(newProtection);
     return false;
+#endif
+}
+
+void* GuestWriteWatchPrepareDiscard_nid_no_patch(const void* pointer, std::size_t bytes) {
+#if defined(__APPLE__)
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    return Watch::Get().PrepareDiscard(begin, begin + bytes);
+#else
+    static_cast<void>(pointer);
+    static_cast<void>(bytes);
+    return nullptr;
+#endif
+}
+
+bool GuestWriteWatchCommitDiscard_nid_no_patch(void* preparedDiscard, void* replaceGuard, const void* pointer, std::size_t bytes, int newProtection) noexcept {
+#if defined(__APPLE__)
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    auto* prepared = static_cast<Watch::PreparedDiscard*>(preparedDiscard);
+    if (replaceGuard != nullptr) return Watch::Get().DiscardLockedNoexcept(prepared, begin, begin + bytes, newProtection);
+    return Watch::Get().DiscardNoexcept(prepared, begin, begin + bytes, newProtection);
+#else
+    static_cast<void>(preparedDiscard);
+    try {
+        if (replaceGuard != nullptr) return GuestWriteWatchDiscardReplacing_nid_no_patch(replaceGuard, pointer, bytes, newProtection);
+        return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
+    } catch (...) {
+        return false;
+    }
+#endif
+}
+
+void GuestWriteWatchDestroyPreparedDiscard_nid_no_patch(void* preparedDiscard) noexcept {
+#if defined(__APPLE__)
+    delete static_cast<Watch::PreparedDiscard*>(preparedDiscard);
+#else
+    static_cast<void>(preparedDiscard);
 #endif
 }
 

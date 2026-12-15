@@ -1131,6 +1131,129 @@ void CheckMemoryExports() {
             Require(sceKernelClose(evictFd) == 0, "sceKernelClose in macOS discard-eviction test failed");
         }
 #endif
+        {
+            std::int64_t physA = -1;
+            std::int64_t physB0 = -1;
+            std::int64_t physB1 = -1;
+            Require(sceKernelAllocateDirectMemory2(0, totalDmem, PageSize * 2, PageSize, 0, &physA) == 0,
+                    "allocate physA for failed-reset direct-remap test failed");
+            Require(sceKernelAllocateDirectMemory2(0, totalDmem, PageSize, PageSize, 0, &physB0) == 0,
+                    "allocate physB0 for failed-reset direct-remap test failed");
+            Require(sceKernelAllocateDirectMemory2(physB0 + static_cast<std::int64_t>(PageSize), totalDmem, PageSize, PageSize, 0, &physB1) == 0,
+                    "allocate physB1 for failed-reset direct-remap test failed");
+            Require(physB1 == physB0 + static_cast<std::int64_t>(PageSize),
+                    "physB0 and physB1 were not contiguous for failed-reset direct-remap test");
+
+            void* aliasB0 = nullptr;
+            Require(sceKernelInternalMapDirectMemory(&aliasB0, PageSize, GuestProtReadWrite, 0, physB0, PageSize) == 0 && aliasB0 != nullptr,
+                    "alias map physB0 for failed-reset direct-remap test failed");
+            std::memset(aliasB0, 0x33, PageSize);
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasB0), PageSize) == 0,
+                    "unmap aliasB0 for failed-reset direct-remap test failed");
+
+            void* remapTarget = nullptr;
+            Require(sceKernelInternalMapDirectMemory(&remapTarget, PageSize * 2, GuestProtReadWrite, 0, physA, PageSize) == 0 && remapTarget != nullptr,
+                    "initial direct map physA for failed-reset direct-remap test failed");
+            auto* remapBytes = static_cast<unsigned char*>(remapTarget);
+            std::memset(remapBytes, 0x11, PageSize);
+            std::memset(remapBytes + PageSize, 0x22, PageSize);
+            const auto targetAddr = reinterpret_cast<std::uintptr_t>(remapTarget);
+
+            const bool watchAvailable = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
+            if (watchAvailable) {
+                const auto ignoreWritten = [](void*, std::uintptr_t, std::uintptr_t) {};
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(targetAddr, PageSize * 2, ignoreWritten, nullptr),
+                        "initial Collect for failed-reset direct-remap test failed");
+            }
+
+            static std::atomic<bool> failedSecondRun{false};
+            static std::atomic<bool> failedResetHook{false};
+            failedSecondRun.store(false, std::memory_order_release);
+            failedResetHook.store(false, std::memory_order_release);
+            DirectMemoryFailOnRunMapForTest([](std::size_t runIndex) -> bool {
+                if (runIndex == 1 && !failedSecondRun.exchange(true, std::memory_order_acq_rel)) return true;
+                return false;
+            });
+            DirectMemoryFailResetForTest([]() -> bool {
+                return !failedResetHook.exchange(true, std::memory_order_acq_rel);
+            });
+            bool threwPartialRemap = false;
+            try {
+                void* fixedTarget = remapTarget;
+                sceKernelInternalMapDirectMemory(&fixedTarget, PageSize * 2, GuestProtReadWrite, GuestMapFixed, physB0, 0);
+            } catch (const std::system_error&) {
+                threwPartialRemap = true;
+            }
+            DirectMemoryFailResetForTest(nullptr);
+            DirectMemoryFailOnRunMapForTest(nullptr);
+            Require(threwPartialRemap, "partial direct remap with failed reset did not throw system_error");
+            Require(failedSecondRun.load(std::memory_order_acquire), "second-run failure hook did not fire");
+            Require(failedResetHook.load(std::memory_order_acquire), "reset failure hook did not fire");
+
+            std::uintptr_t qStart0 = 0;
+            std::uintptr_t qEnd0 = 0;
+            std::uint64_t qOff0 = 0;
+            int qType0 = 0;
+            Require(QueryDirectMapping(targetAddr, &qStart0, &qEnd0, &qOff0, &qType0) &&
+                        qStart0 == targetAddr && qEnd0 == targetAddr + PageSize &&
+                        qOff0 == static_cast<std::uint64_t>(physB0),
+                    "failed-reset direct remap kept stale physical association on mutated page 0");
+            std::uintptr_t qStart1 = 0;
+            std::uintptr_t qEnd1 = 0;
+            std::uint64_t qOff1 = 0;
+            int qType1 = 0;
+            Require(QueryDirectMapping(targetAddr + PageSize, &qStart1, &qEnd1, &qOff1, &qType1) &&
+                        qStart1 == targetAddr + PageSize && qEnd1 == targetAddr + PageSize * 2 &&
+                        qOff1 == static_cast<std::uint64_t>(physA + PageSize),
+                    "failed-reset direct remap altered physical association on untouched page 1");
+            Require(remapBytes[0] == 0x33 && remapBytes[PageSize] == 0x22,
+                    "failed-reset direct remap page contents mismatch");
+            if (watchAvailable) {
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(targetAddr + PageSize, PageSize),
+                        "failed-reset direct remap discarded write-watch state on untouched page 1");
+                remapBytes[PageSize] = 0x24;
+                Require(remapBytes[PageSize] == 0x24, "write to untouched armed page 1 failed after failed-reset direct remap");
+            }
+
+            Require(sceKernelReleaseDirectMemory(physA, PageSize * 2) == 0,
+                    "release physA after failed-reset direct remap failed");
+            Require(GuestRangeMapped(targetAddr, targetAddr + PageSize),
+                    "releasing old physA unmapped page 0 now backed by physB0");
+            Require(remapBytes[0] == 0x33,
+                    "releasing old physA corrupted page 0 now backed by physB0");
+            Require(!GuestRangeMapped(targetAddr + PageSize, targetAddr + PageSize * 2),
+                    "releasing old physA did not unmap untouched page 1");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(remapTarget), PageSize) == 0,
+                    "unmap surviving page 0 after failed-reset direct remap failed");
+            Require(sceKernelReleaseDirectMemory(physB0, PageSize) == 0, "release physB0 failed");
+            Require(sceKernelReleaseDirectMemory(physB1, PageSize) == 0, "release physB1 failed");
+        }
+        {
+            void* watchSplitBase = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&watchSplitBase, PageSize * 3, GuestProtReadWrite, 0) == 0 && watchSplitBase != nullptr,
+                    "map 3-page flexible range for prepared write-watch discard test failed");
+            auto* watchSplitBytes = static_cast<unsigned char*>(watchSplitBase);
+            const auto watchSplitAddr = reinterpret_cast<std::uintptr_t>(watchSplitBase);
+            if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(watchSplitAddr, PageSize * 3),
+                        "3-page flexible range not covered by write watch");
+                void* preparedDiscard = GuestWriteWatch::GuestWriteWatchPrepareDiscard_nid_no_patch(watchSplitBytes + PageSize, PageSize);
+                void* replaceGuard = GuestWriteWatch::GuestWriteWatchBeginReplace_nid_no_patch();
+                Require(GuestWriteWatch::GuestWriteWatchCommitDiscard_nid_no_patch(
+                            preparedDiscard, replaceGuard, watchSplitBytes + PageSize, PageSize, PROT_NONE),
+                        "GuestWriteWatchCommitDiscard failed on interior page");
+                GuestWriteWatch::GuestWriteWatchEndReplace_nid_no_patch(replaceGuard);
+                GuestWriteWatch::GuestWriteWatchDestroyPreparedDiscard_nid_no_patch(preparedDiscard);
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(watchSplitAddr, PageSize),
+                        "prepared interior discard dropped watch on prefix page");
+                Require(!GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(watchSplitAddr + PageSize, PageSize),
+                        "prepared interior discard left watch active on middle page");
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(watchSplitAddr + PageSize * 2, PageSize),
+                        "prepared interior discard dropped watch on suffix page");
+            }
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(watchSplitBase), PageSize * 3) == 0,
+                    "unmap 3-page flexible range for prepared write-watch discard test failed");
+        }
 #endif
 #ifdef _WIN32
         {
