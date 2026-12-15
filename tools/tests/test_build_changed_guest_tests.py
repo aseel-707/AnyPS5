@@ -1080,6 +1080,23 @@ class ChangeClassification(unittest.TestCase):
                 set(),
             )
 
+    def test_module_guard_tests_run_for_any_changed_prx_library(self):
+        registered = {"prx_thread_local_destructors": ["cmake", "-P", "core/libs/tests/ThreadLocalDestructors.cmake"]}
+        with mock.patch.object(build_changed_guest_tests, "registered_test_commands", return_value=registered):
+            self.assertEqual(
+                build_changed_guest_tests.module_guard_tests(Path("build"), ["core/libs/prx/libSceIcu/InternalUtils.cpp"]),
+                {"prx_thread_local_destructors"},
+            )
+            self.assertEqual(
+                build_changed_guest_tests.module_guard_tests(Path("build"), ["docs/readme.md"]),
+                set(),
+            )
+        with mock.patch.object(build_changed_guest_tests, "registered_test_commands", return_value={}):
+            self.assertEqual(
+                build_changed_guest_tests.module_guard_tests(Path("build"), ["core/libs/prx/libSceIcu/InternalUtils.cpp"]),
+                set(),
+            )
+
     def test_test_owner_of_an_empty_command_is_none(self):
         self.assertIsNone(build_changed_guest_tests.test_owner([], {"guest": "guest"}))
 

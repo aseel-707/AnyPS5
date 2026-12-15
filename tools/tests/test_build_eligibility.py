@@ -51,7 +51,7 @@ async function run(scenario) {
     paginate: async () => scenario.files.map((file) => typeof file === 'string' ? { filename: file } : file)
   };
   const context = {
-    eventName: scenario.manual ? 'workflow_dispatch' : 'pull_request',
+    eventName: scenario.event ?? (scenario.manual ? 'workflow_dispatch' : 'pull_request'),
     actor: 'maintainer',
     repo: { owner: 'owner', repo: 'project' },
     payload: { pull_request: { number: 7, head: { sha: 'head' }, user: { login: 'author' } } }
@@ -119,9 +119,10 @@ class RelinkerEligibilityTests(unittest.TestCase):
             stream.close()
         cls.temp.cleanup()
 
-    def run_gate(self, commits, search, files=("core/relinker/main.cpp",), manual=False, workflow=None):
+    def run_gate(self, commits, search, files=("core/relinker/main.cpp",), manual=False, workflow=None, event=None):
         self.process.stdin.write(json.dumps({
             "commits": commits, "search": search, "files": list(files), "manual": manual, "workflow": workflow,
+            "event": event,
         }) + "\n")
         self.process.stdin.flush()
         response = queue.Queue(maxsize=1)
@@ -145,10 +146,26 @@ class RelinkerEligibilityTests(unittest.TestCase):
         self.assertIs(result["outputs"]["relinker"], True)
         self.assertEqual(result["calls"], [["listCommits", "main", "author"]])
 
-    def test_pull_requests_run_one_macos_architecture_and_manual_runs_both(self):
-        macos = lambda result: [host.get("architectures", "native") for host in json.loads(result["outputs"]["relinker-hosts"]) if host["os"].startswith("macos")]
-        self.assertEqual(macos(self.run_gate([{"sha": "a"}], None)), ["native"])
-        self.assertEqual(macos(self.run_gate([{"sha": "a"}], None, manual=True)), ["native", "x86_64"])
+    def test_pull_requests_skip_macos_and_manual_runs_both_architectures(self):
+        macos = lambda output: [host.get("architectures", "native") for host in json.loads(output) if host["os"].startswith("macos")]
+        pull = self.run_gate([{"sha": "a"}], None)["outputs"]
+        manual = self.run_gate([{"sha": "a"}], None, manual=True)["outputs"]
+        self.assertEqual(macos(pull["relinker-hosts"]), [])
+        self.assertEqual(macos(pull["register-context-hosts"]), [])
+        self.assertEqual(macos(manual["relinker-hosts"]), ["native", "x86_64"])
+        self.assertEqual(macos(manual["register-context-hosts"]), ["", "", "x86_64", "x86_64"])
+
+    def test_weekly_schedule_runs_every_macos_job_on_main(self):
+        result = self.run_gate([], None, event="schedule")
+        outputs = result["outputs"]
+        self.assertEqual(result["calls"], [])
+        self.assertEqual(outputs["sha"], "main")
+        for job in ("relinker", "register-context", "write-watch", "edge-watch", "pipe-write"):
+            self.assertIs(outputs[job], True, job)
+        self.assertIs(outputs["mingw-host-tests"], False)
+        self.assertIs(outputs["full"], False)
+        self.assertTrue(all(host["os"].startswith("macos") for host in json.loads(outputs["relinker-hosts"])))
+        self.assertIn("macos-15", [host["os"] for host in json.loads(outputs["register-context-hosts"])])
 
     def test_author_with_only_merged_pull_requests_runs_the_relinker(self):
         result = self.run_gate([], {"total_count": 12, "incomplete_results": False, "items": []})
@@ -179,8 +196,10 @@ class RelinkerEligibilityTests(unittest.TestCase):
     def test_pull_request_without_relinker_files_checks_no_author(self):
         result = self.run_gate([], None, files=("core/libs/tests/write_watch/a.cpp",))
         self.assertIs(result["outputs"]["relinker"], False)
-        self.assertIs(result["outputs"]["write-watch"], True)
+        self.assertIs(result["outputs"]["write-watch"], False)
         self.assertEqual(result["calls"], [])
+        manual = self.run_gate([], None, files=("core/libs/tests/write_watch/a.cpp",), manual=True)
+        self.assertIs(manual["outputs"]["write-watch"], True)
 
     def test_input_mapper_files_only_run_the_relinker_with_other_build_inputs(self):
         mapper = "tools/input-mapper/app.js"
@@ -198,7 +217,7 @@ class RelinkerEligibilityTests(unittest.TestCase):
     def test_write_watch_backing_test_runs_the_write_watch_job(self):
         for path in ("core/libs/tests/WriteWatchBacking.cpp", "core/libs/tests/WriteWatch.cpp"):
             with self.subTest(path=path):
-                self.assertIs(self.run_gate([], None, files=(path,))["outputs"]["write-watch"], True)
+                self.assertIs(self.run_gate([], None, files=(path,), manual=True)["outputs"]["write-watch"], True)
 
     def test_relinker_build_inputs_outside_the_relinker_run_the_relinker(self):
         for path in ("core/libs/nid/src/NidCompute.cpp", "core/libs/nid/src/Sha1.cpp",
