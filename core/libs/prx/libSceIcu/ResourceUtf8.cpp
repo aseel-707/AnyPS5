@@ -9,17 +9,26 @@
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/uresbund.cpp
 
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 #include "prx/libc/include/General.hpp"
+#include "unicode/ures.h"
 #include "unicode/ustring.h"
 #include "unicode/utf16.h"
 #include "unicode/utf8.h"
+#include "uresimp.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
+
+constexpr auto& IcuUresGetUTF8String = ures_getUTF8String;
+constexpr auto& IcuUresGetUTF8StringByIndex = ures_getUTF8StringByIndex;
+constexpr auto& IcuUresGetUTF8StringByKey = ures_getUTF8StringByKey;
 
 constexpr std::size_t Icu68ResourceOffset = 172;
 constexpr std::size_t Icu68RootOffset = 48;
@@ -224,6 +233,62 @@ const char* ToUtf8(const std::vector<char16_t>& units, char* dest, std::int32_t*
     return dest + offset;
 }
 
+template <typename InvokeFn>
+const char* ForwardRegisteredUtf8(
+    char* dest,
+    std::int32_t* length,
+    std::int8_t forceCopy,
+    std::int32_t* status,
+    std::int32_t currentStatus,
+    int savedErrno,
+    const char* caller,
+    InvokeFn&& invoke) {
+    std::int32_t localLength = 0;
+    if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, caller);
+    UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
+    const char* result = nullptr;
+    if (!length || !dest || localLength <= 0) {
+        result = invoke(dest, length ? &localLength : nullptr, forceCopy != 0, &localStatus);
+    } else {
+        std::int32_t preflightLength = 0;
+        UErrorCode preflightStatus = static_cast<UErrorCode>(currentStatus);
+        const char* preflightResult = invoke(nullptr, &preflightLength, false, &preflightStatus);
+        if (U_SUCCESS(preflightStatus) && preflightResult != nullptr && forceCopy == 0) {
+            localLength = preflightLength;
+            localStatus = preflightStatus;
+            result = preflightResult;
+        } else if (preflightStatus != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(preflightStatus)) {
+            localStatus = preflightStatus;
+            result = nullptr;
+        } else if (localLength < preflightLength) {
+            localLength = preflightLength;
+            localStatus = U_BUFFER_OVERFLOW_ERROR;
+            result = nullptr;
+        } else {
+            const std::size_t stageBytes = std::min<std::size_t>(
+                static_cast<std::size_t>(localLength),
+                static_cast<std::size_t>(preflightLength) + 1u);
+            std::vector<char> hostDest(stageBytes);
+            std::int32_t stageCapacity = static_cast<std::int32_t>(stageBytes);
+            result = invoke(hostDest.data(), &stageCapacity, forceCopy != 0, &localStatus);
+            localLength = stageCapacity;
+            if (result == hostDest.data()) {
+                const std::size_t copyBytes = std::min<std::size_t>(
+                    hostDest.size(),
+                    static_cast<std::size_t>(localLength) + (localStatus == U_ZERO_ERROR ? 1u : 0u));
+                if (copyBytes > 0) {
+                    CopyOut(dest, hostDest.data(), copyBytes, savedErrno, caller);
+                }
+                result = dest;
+            }
+        }
+    }
+    if (length) CopyOut(length, &localLength, sizeof(localLength), savedErrno, caller);
+    const auto outgoing = static_cast<std::int32_t>(localStatus);
+    CopyOut(status, &outgoing, sizeof(outgoing), savedErrno, caller);
+    return result;
+}
+
 }
 
 extern "C" {
@@ -236,6 +301,17 @@ const char* APS5_VABI ures_getUTF8String_nid_postfix(const UResourceBundle* resB
     CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        if (!isInitialized) return Fail(status, IllegalArgument, savedErrno, __func__);
+        const UResourceBundle* hostBundle = lease.HostBundle();
+        return ForwardRegisteredUtf8(
+            dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
+            [hostBundle](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
+                return IcuUresGetUTF8String(hostBundle, outDest, outLen, outForceCopy, outStatus);
+            });
+    }
 
     std::uint32_t resource;
     CopyIn(&resource, reinterpret_cast<const std::uint8_t*>(resB) + Icu68ResourceOffset, sizeof(resource), savedErrno,
@@ -259,6 +335,17 @@ const char* APS5_VABI ures_getUTF8StringByIndex_nid_postfix(const UResourceBundl
     CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        if (!isInitialized) return Fail(status, IllegalArgument, savedErrno, __func__);
+        const UResourceBundle* hostBundle = lease.HostBundle();
+        return ForwardRegisteredUtf8(
+            dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
+            [hostBundle, index](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
+                return IcuUresGetUTF8StringByIndex(hostBundle, index, outDest, outLen, outForceCopy, outStatus);
+            });
+    }
 
     std::int32_t size = 0;
     CopyIn(&size, reinterpret_cast<const std::uint8_t*>(resB) + Icu68SizeOffset, sizeof(size), savedErrno, __func__);
@@ -297,6 +384,20 @@ const char* APS5_VABI ures_getUTF8StringByKey_nid_postfix(const UResourceBundle*
     CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        if (!isInitialized) return Fail(status, IllegalArgument, savedErrno, __func__);
+        std::string hostKey;
+        if (key) ReadGuestString(key, hostKey, savedErrno, __func__);
+        const UResourceBundle* hostBundle = lease.HostBundle();
+        return ForwardRegisteredUtf8(
+            dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
+            [hostBundle, key, &hostKey](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
+                return IcuUresGetUTF8StringByKey(
+                    hostBundle, key ? hostKey.c_str() : nullptr, outDest, outLen, outForceCopy, outStatus);
+            });
+    }
 
     std::uint32_t resource;
     CopyIn(&resource, reinterpret_cast<const std::uint8_t*>(resB) + Icu68ResourceOffset, sizeof(resource), savedErrno,

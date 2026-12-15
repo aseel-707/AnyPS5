@@ -95,6 +95,20 @@ int main() {
     Require(defaultCallStatus == explicitCallStatus);
     Require(defaultAvail == explicitAvail);
     Require(std::memcmp(defaultActual.data(), explicitActual.data(), defaultActual.size()) == 0);
+    std::array<char, 64> emptyActual{};
+    std::array<char, 64> emptyExpected{};
+    std::int8_t emptyActualAvail = -1;
+    std::int8_t emptyExpectedAvail = -1;
+    std::int32_t emptyActualStatus = 0;
+    UErrorCode emptyExpectedStatus = U_ZERO_ERROR;
+    const auto emptyActualLen = ures_getFunctionalEquivalent_nid_postfix(
+        emptyActual.data(), static_cast<std::int32_t>(emptyActual.size()), nullptr, "calendar", "calendar", "", &emptyActualAvail, 0, &emptyActualStatus);
+    const auto emptyExpectedLen = ures_getFunctionalEquivalent(
+        emptyExpected.data(), static_cast<std::int32_t>(emptyExpected.size()), nullptr, "calendar", "calendar", "", &emptyExpectedAvail, 0, &emptyExpectedStatus);
+    Require(emptyActualLen == emptyExpectedLen);
+    Require(emptyActualStatus == static_cast<std::int32_t>(emptyExpectedStatus));
+    Require(emptyActualAvail == emptyExpectedAvail);
+    Require(std::memcmp(emptyActual.data(), emptyExpected.data(), emptyActual.size()) == 0);
     defaultStatus = 0;
     uloc_setDefault_nid_postfix(nullptr, &defaultStatus);
 

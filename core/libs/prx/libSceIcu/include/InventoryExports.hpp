@@ -6,6 +6,7 @@
 struct UBreakIterator;
 struct UText;
 
+struct UResourceBundle;
 struct UText;
 
 extern "C" {
@@ -63,9 +64,11 @@ std::int32_t APS5_VABI uloc_toLanguageTag(const char* localeID, char* langtag, s
 const char* APS5_VABI uprv_getDefaultLocaleID_nid_postfix();
 double APS5_VABI uprv_getRawUTCtime_nid_postfix();
 double APS5_VABI uprv_getUTCtime_nid_postfix();
-int APS5_VABI ures_getByKey();
-int APS5_VABI ures_getStringByKey();
-int APS5_VABI ures_open();
+UResourceBundle* APS5_VABI ures_getByKey(
+    const UResourceBundle* resourceBundle, const char* key, UResourceBundle* fillIn, std::int32_t* status);
+const char16_t* APS5_VABI ures_getStringByKey(
+    const UResourceBundle* resB, const char* key, std::int32_t* len, std::int32_t* status);
+UResourceBundle* APS5_VABI ures_open(const char* packageName, const char* locale, std::int32_t* status);
 UText* APS5_VABI utext_openConstUnicodeString(UText* ut, const void* s, std::int32_t* status);
 UText* APS5_VABI utext_openUChars(UText* ut, const char16_t* s, std::int64_t length, std::int32_t* status);
 UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* status);
