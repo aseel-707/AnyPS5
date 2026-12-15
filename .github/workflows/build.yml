@@ -1285,6 +1285,7 @@ jobs:
           key: linux-clang-ffmpeg-${{ steps.submodules.outputs.ffmpeg }}
       - name: Configure with Clang
         run: |
+          mkdir -p build/.cmake/api/v1/query && touch build/.cmake/api/v1/query/codemodel-v2
           read -r -a configure <<< "$CONFIGURE"
           cmake -S . -B build "${configure[@]}"
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true' && github.event_name == 'push'
