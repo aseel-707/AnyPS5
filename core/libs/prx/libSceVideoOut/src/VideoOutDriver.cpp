@@ -396,9 +396,16 @@ void FlipRequest::Fail(std::exception_ptr error) noexcept {
     queue->changed.NotifyAll();
 }
 
+static std::atomic<VideoOutDriver*> s_driverInstance{nullptr};
+
 VideoOutDriver& VideoOutDriver::Get() {
     static VideoOutDriver instance;
+    s_driverInstance.store(&instance, std::memory_order_release);
     return instance;
+}
+
+VideoOutDriver* VideoOutDriver::TryGet() noexcept {
+    return s_driverInstance.load(std::memory_order_acquire);
 }
 
 VideoOutDriver::VideoOutDriver() {
@@ -525,6 +532,7 @@ int VideoOutDriver::Open(int busType) {
 bool VideoOutDriver::Close(int handle) {
     std::lock_guard lock(mutex);
     if (LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
+    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX || outputs[handle] == nullptr) return false;
     return close(handle);
 }
 
@@ -569,6 +577,17 @@ std::shared_ptr<VideoOutConfig> VideoOutDriver::GetConfig(int handle) {
     std::lock_guard cfgLock(cfg->mutex);
     checkConfig(*cfg);
     return cfg;
+}
+
+std::shared_ptr<VideoOutConfig> VideoOutDriver::TryGetConfig(int handle) {
+    {
+        std::lock_guard lock(flipQueue->mutex);
+        if (flipQueue->failure) std::rethrow_exception(flipQueue->failure);
+        if (flipQueue->stopping || LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
+    }
+    std::lock_guard lock(mutex);
+    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return nullptr;
+    return contexts[handle];
 }
 
 bool VideoOutDriver::IsOpen(int handle) {
@@ -721,6 +740,7 @@ void VideoOutDriver::vblankEnd(std::uint64_t tick) {
         cfg->vblankStatus.processTime = sceKernelGetProcessTime();
         cfg->vblankStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
         cfg->vblankStatus.reserved = sceKernelReadTsc();
+        for (auto& cursor : cfg->cursors) cursor.updatePending = false;
         triggerEvents(*cfg, VIDEO_OUT_EVENT_VBLANK, reinterpret_cast<void*>(cfg->vblankStatus.count));
         cfg->vblankCond.notify_all();
     }

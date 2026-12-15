@@ -41,7 +41,9 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -127,6 +129,20 @@ void APS5_VABI _ZN6webrtc12AudioEncoder28OnReceivedTargetAudioBitrateEi_nid_post
 
 void APS5_VABI _ZN6webrtc12AudioEncoder26OnReceivedUplinkAllocationENS_23BitrateAllocationUpdateE_nid_postfix(WebRtcAudioEncoder* encoder, WebRtcBitrateAllocationUpdate update) {
     CallUplinkBandwidth(encoder, static_cast<int>(update.targetBitrateBps), WebRtcOptionalInt64{DivideRoundToNearest(update.bwePeriodUs, 1000), true}, "OnReceivedUplinkAllocation");
+}
+
+WebRtcPointerVector* APS5_VABI _ZN6webrtc12AudioEncoder24ReclaimContainedEncodersB8__sce_v2Ev_nid_postfix(WebRtcPointerVector* result, WebRtcAudioEncoder*) {
+    constexpr const char* message = "AudioEncoder::ReclaimContainedEncoders requires a writable result";
+    if (!result)
+        throw std::invalid_argument(message);
+    const WebRtcPointerVector empty{nullptr, nullptr, nullptr};
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(result, sizeof(*result));
+    const bool written = writable && GuestCopyOut_nid_no_patch(result, &empty, sizeof(empty));
+    errno = savedErrno;
+    if (!written)
+        throw std::invalid_argument(message);
+    return result;
 }
 
 }

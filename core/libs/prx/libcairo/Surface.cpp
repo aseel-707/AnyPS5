@@ -38,6 +38,10 @@ CairoSurface* APS5_VABI cairo_image_surface_create(int format, int width, int he
     return Guest(aps5_cairo_image_surface_create(static_cast<cairo_format_t>(format), width, height));
 }
 
+CairoSurface* CairoImageSurfaceCreate_nid_no_patch(int format, int width, int height) {
+    return Guest(aps5_cairo_image_surface_create(static_cast<cairo_format_t>(format), width, height));
+}
+
 CairoSurface* APS5_VABI cairo_image_surface_create_for_data(unsigned char* data, int format,
                                                             int width, int height, int stride) {
     return Guest(aps5_cairo_image_surface_create_for_data(data, static_cast<cairo_format_t>(format),
@@ -128,6 +132,11 @@ int APS5_VABI cairo_surface_set_user_data(CairoSurface* surface, const CairoUser
 }
 
 int APS5_VABI cairo_surface_status(CairoSurface* surface) {
+    if (!surface) return CAIRO_STATUS_NULL_POINTER;
+    return aps5_cairo_surface_status(Backend(surface));
+}
+
+int CairoSurfaceStatus_nid_no_patch(CairoSurface* surface) {
     if (!surface) return CAIRO_STATUS_NULL_POINTER;
     return aps5_cairo_surface_status(Backend(surface));
 }

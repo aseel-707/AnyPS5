@@ -114,7 +114,15 @@ struct GuestThreadState {
     int cancelState = GUEST_CANCEL_ENABLE;
     int cancelType = GUEST_CANCEL_DEFERRED;
     CleanupHandler* cleanupHandlers = nullptr;
+    std::uintptr_t guestStackLow = 0;
+    std::uintptr_t guestStackHigh = 0;
+    std::uintptr_t guestStackTop = 0;
 };
+static void ClearCallerStackState(GuestThreadState& state) noexcept {
+    state.guestStackLow = 0;
+    state.guestStackHigh = 0;
+    state.guestStackTop = 0;
+}
 static GuestThreadState& CurrentGuestState() {
 #ifdef _WIN32
     return WindowsThreadLocal<GuestThreadState>::Get();
@@ -458,6 +466,9 @@ static void RegisterStack(PthreadPrivate* self) {
     std::uintptr_t high = 0;
     if (!CurrentStack(&low, &high))
         throw std::runtime_error("Cannot query guest thread stack");
+    auto& state = CurrentGuestState();
+    state.guestStackLow = low;
+    state.guestStackHigh = high;
     std::lock_guard lock(stackLock);
     liveStacks[self] = {low, high};
 }
@@ -559,6 +570,27 @@ bool GuestThreadStack(std::uintptr_t address, std::uintptr_t* start, std::uintpt
         }
     }
     return false;
+}
+
+extern "C" int GuestThreadStackSlotState_nid_no_patch(const void* pointer, std::size_t bytes) {
+    if (pointer == nullptr || bytes == 0) return 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return 0;
+    const auto end = address + bytes;
+    const auto& state = CurrentGuestState();
+    if (state.current != nullptr && state.guestStackHigh > state.guestStackLow &&
+        address < state.guestStackHigh && end > state.guestStackLow) {
+        if (state.guestStackTop != 0) {
+            const std::uintptr_t effectiveHigh = state.guestStackTop < state.guestStackHigh ? state.guestStackTop : state.guestStackHigh;
+            if (effectiveHigh > state.guestStackLow && address >= state.guestStackLow && end <= effectiveHigh) return 1;
+        }
+        return 2;
+    }
+    std::lock_guard lock(stackLock);
+    for (const auto& [thread, range] : liveStacks) {
+        if (address < range.second && end > range.first) return 2;
+    }
+    return 0;
 }
 
 bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end) {
@@ -1061,6 +1093,38 @@ void ThreadLifecycle::SetThreadAtexitReport(thread_atexit_report_func_t callback
         throw std::runtime_error("Thread atexit report callback is already registered");
 }
 
+extern "C" void APS5_VABI Aps5CallGuestCallback_nid_no_patch(void* callback, void* arg, std::uintptr_t* guestStackTop);
+
+asm(".text\n"
+    APS5_ASM_FUNCTION("Aps5CallGuestCallback_nid_no_patch") R"(
+    .cfi_startproc
+    push %rbp
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %rbp, 0
+    mov %rsp, %rbp
+    lea -8(%rsp), %rcx
+    mov %rcx, (%rdx)
+    mov %rdi, %rax
+    mov %rsi, %rdi
+    call *%rax
+    pop %rbp
+    .cfi_adjust_cfa_offset -8
+    .cfi_restore %rbp
+    ret
+    .cfi_endproc
+)" APS5_ASM_FUNCTION_END("Aps5CallGuestCallback_nid_no_patch"));
+
+void CallGuestCallback(void (APS5_VABI* callback)(void*), void* arg) {
+    auto& state = CurrentGuestState();
+    const std::uintptr_t previous = state.guestStackTop;
+    struct Restore {
+        std::uintptr_t& slot;
+        std::uintptr_t previous;
+        ~Restore() noexcept { slot = previous; }
+    } restore{state.guestStackTop, previous};
+    Aps5CallGuestCallback_nid_no_patch(reinterpret_cast<void*>(callback), arg, &state.guestStackTop);
+}
+
 static void finishThread(PthreadPrivate* self, void* retval) {
     if (!self || self != CurrentGuestState().current)
         throw std::runtime_error("Finishing an unregistered guest thread");
@@ -1069,9 +1133,25 @@ static void finishThread(PthreadPrivate* self, void* retval) {
     CurrentGuestState().finishing = true;
     CurrentGuestState().exiting = true;
     UnregisterStack(self);
-    if (const auto callback = threadDtors.load())
-        callback();
-    ThreadLifecycle::RunKeyDtors();
+    {
+        struct CallerStackGuard {
+            GuestThreadState& state;
+            ~CallerStackGuard() noexcept {
+                ClearCallerStackState(state);
+            }
+        } callerStackGuard{CurrentGuestState()};
+        if (const auto callback = threadDtors.load()) {
+            auto& state = CurrentGuestState();
+            const std::uintptr_t previous = state.guestStackTop;
+            struct Restore {
+                std::uintptr_t& slot;
+                std::uintptr_t previous;
+                ~Restore() noexcept { slot = previous; }
+            } restore{state.guestStackTop, previous};
+            Aps5CallGuestCallback_nid_no_patch(reinterpret_cast<void*>(callback), nullptr, &state.guestStackTop);
+        }
+        ThreadLifecycle::RunKeyDtors();
+    }
     ThreadLifecycle::ReleaseRobustUmutexes();
     {
         auto& registry = CpuClocks();
@@ -1117,7 +1197,7 @@ void ThreadCancel::EndWait() {
     BeginWait(nullptr);
 }
 
-extern "C" void* APS5_VABI Aps5CallGuestEntry_nid_no_patch(PthreadEntry entry, void* arg);
+extern "C" void* APS5_VABI Aps5CallGuestEntry_nid_no_patch(PthreadEntry entry, void* arg, std::uintptr_t* guestStackTop);
 
 asm(".text\n"
     APS5_ASM_FUNCTION("Aps5CallGuestEntry_nid_no_patch") R"(
@@ -1134,6 +1214,8 @@ asm(".text\n"
     .cfi_adjust_cfa_offset 16
     movl $0x9fc0, (%rsp)
     ldmxcsr (%rsp)
+    lea -8(%rsp), %rcx
+    mov %rcx, (%rdx)
     mov %rdi, %rax
     mov %rsi, %rdi
     call *%rax
@@ -1176,8 +1258,20 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     pthread_sigmask(SIG_SETMASK, &signalMask, nullptr);
 #endif
 #endif
-    finishThread(self, Aps5CallGuestEntry_nid_no_patch(entry, arg));
+    void* retval = nullptr;
+    {
+        auto& state = CurrentGuestState();
+        const std::uintptr_t previous = state.guestStackTop;
+        struct Restore {
+            std::uintptr_t& slot;
+            std::uintptr_t previous;
+            ~Restore() noexcept { slot = previous; }
+        } restore{state.guestStackTop, previous};
+        retval = Aps5CallGuestEntry_nid_no_patch(entry, arg, &state.guestStackTop);
+    }
+    finishThread(self, retval);
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
+    ClearCallerStackState(CurrentGuestState());
     CurrentGuestState().current = nullptr;
 }
 
@@ -1363,6 +1457,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     auto guest = std::move(args->guest);
     args.reset();
     RunThread(std::move(guest));
+    ClearCallerStackState(CurrentGuestState());
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
     ReleaseThread(self);
@@ -1401,6 +1496,7 @@ static void* StartNativeThread(void* opaque) {
     struct ThreadGuard {
         PthreadPrivate* self;
         ~ThreadGuard() {
+            ClearCallerStackState(CurrentGuestState());
             CurrentGuestState().current = nullptr;
             ReleaseThread(self);
         }
@@ -1669,6 +1765,7 @@ void APS5_VABI scePthreadExit(void* retval) {
     CurrentGuestState().exiting = true;
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
     finishThread(self, retval);
+    ClearCallerStackState(CurrentGuestState());
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
 #ifdef _WIN32
