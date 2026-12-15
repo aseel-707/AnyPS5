@@ -3234,7 +3234,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
 }
 
 #ifdef _WIN32
-static void PopulatePrivateFilePages(void* target, size_t len, int nativeProtection, DWORD winProt, const void* source, size_t copied, size_t filePages, bool resetTarget) {
+static bool PopulatePrivateFilePages(void* target, size_t len, int nativeProtection, DWORD winProt, const void* source, size_t copied, size_t filePages, bool resetTarget) {
     if (filePages != 0) {
         const bool inArena = KernelArena::Get().Contains(target, filePages);
         if (resetTarget && inArena) GuestArena::GuestArenaReset_nid_postfix(target, filePages);
@@ -3244,7 +3244,7 @@ static void PopulatePrivateFilePages(void* target, size_t len, int nativeProtect
                 throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "commit private file mapping");
             }
             if (!GuestArena::GuestArenaStoreGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(target), source, copied)) {
-                throw std::system_error(EFAULT, std::generic_category(), "copy private file mapping");
+                return false;
             }
             if (winProt != PAGE_READWRITE) {
                 if (inArena) {
@@ -3268,6 +3268,7 @@ static void PopulatePrivateFilePages(void* target, size_t len, int nativeProtect
         if (resetTarget && KernelArena::Get().Contains(tail, len - filePages)) GuestArena::GuestArenaReset_nid_postfix(tail, len - filePages);
         MarkFileMappingPastEnd(tail, len - filePages);
     }
+    return true;
 }
 
 int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t alignment, const void* source, size_t copied, size_t filePages) {
@@ -3299,9 +3300,7 @@ int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t al
         }
         std::unique_lock directLock(g_directLock);
         StagedDirectIndex stagedErase(placedStart, placedEnd, std::vector<std::pair<std::uintptr_t, DirectMapping>>{});
-        try {
-            PopulatePrivateFilePages(placed, len, nativeProtection, winProt, source, copied, filePages, true);
-        } catch (...) {
+        const auto rollbackOverlap = [&]() noexcept {
             gaps.Commit();
             if (TryResetOrUnmapNative(placed, len, true)) {
                 stagedErase.Commit();
@@ -3313,7 +3312,17 @@ int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t al
                 EraseProtectionsNoexcept(placedStart, placedEnd, protectionSplit);
                 try { prepared.NotifyUnmap(); } catch (...) {}
             }
+        };
+        bool copiedOk = false;
+        try {
+            copiedOk = PopulatePrivateFilePages(placed, len, nativeProtection, winProt, source, copied, filePages, true);
+        } catch (...) {
+            rollbackOverlap();
             throw;
+        }
+        if (!copiedOk) {
+            rollbackOverlap();
+            return SCE_KERNEL_ERROR_EFAULT;
         }
         stagedErase.Commit();
         if (filePages != 0) ErasePastEndNoexcept(placedStart, placedStart + filePages, pastEndSplit);
@@ -3338,14 +3347,22 @@ int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t al
     const auto mappedEnd = mappedStart + len;
     const bool inArena = KernelArena::Get().Contains(mapped, len);
     std::optional<GuestAllocations::Mutation::PreparedReplace> prepared;
-    try {
-        prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
-        PopulatePrivateFilePages(mapped, len, nativeProtection, winProt, source, copied, filePages, false);
-    } catch (...) {
+    const auto rollbackFresh = [&]() noexcept {
         if (ReleaseFailedPlacementFresh(mapped, len, inArena, reservationSplit, protectionSplit)) {
             ErasePastEndNoexcept(mappedStart, mappedEnd, pastEndSplit);
         }
+    };
+    bool copiedOk = false;
+    try {
+        prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
+        copiedOk = PopulatePrivateFilePages(mapped, len, nativeProtection, winProt, source, copied, filePages, false);
+    } catch (...) {
+        rollbackFresh();
         throw;
+    }
+    if (!copiedOk) {
+        rollbackFresh();
+        return SCE_KERNEL_ERROR_EFAULT;
     }
     prepared->Commit(t_overlapUnmapObserver);
     EraseReservationsNoexcept(mappedStart, mappedEnd, reservationSplit);

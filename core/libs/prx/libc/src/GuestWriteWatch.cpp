@@ -1145,6 +1145,7 @@ private:
                 waitForResolving(first, last);
                 resolve(first, last);
             }
+            const std::shared_lock transitionLock(_transitionLock);
             const std::lock_guard lock(_lock);
             if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner != self && trap.first < last && first < trap.last; })) continue;
             return function();
@@ -2042,6 +2043,7 @@ private:
                 waitForResolving(begin, end);
                 resolve(begin, end);
             }
+            const std::shared_lock transitionLock(_transitionLock);
             const Lock lock(_lock);
             if (trapCovers(pageStart(begin), pageEnd(end)) || resolvingCovers(pageStart(begin), pageEnd(end), Owner::Others)) continue;
             if (restore) untrap(begin, end);
