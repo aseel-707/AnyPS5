@@ -121,16 +121,15 @@ int DecodeV3CompressedHalf(const std::uint8_t* encoded, std::size_t encodedLen,
                            std::uint8_t* decoded, std::size_t dstPos, std::size_t decodedLen,
                            unsigned flags) {
     if (encodedLen == 0 || encodedLen > HalfBlock) return InvalidTable;
-    const unsigned mode = flags & 0x3u;
-    const bool restart = (flags & 0x4u) != 0;
-    const std::size_t historyFloor = restart ? dstPos : 0;
-    if (mode == 2u) {
+    const bool isNewLz = (flags & 0x2u) != 0;
+    if (!isNewLz) {
         return DecodeKrakenEntropyOnly(encoded, encodedLen, decoded, dstPos, decodedLen) ? 0 : InvalidTable;
     }
-    if (mode <= 1u) {
-        return DecodeKrakenNewLz(mode, encoded, encodedLen, decoded, dstPos, decodedLen, historyFloor) ? 0 : InvalidTable;
-    }
-    return InvalidTable;
+    const bool restart = dstPos == 0 || (flags & 0x4u) != 0;
+    const unsigned litMode = (flags & 0x1u) != 0 ? 0u : 1u;
+    const std::size_t historyFloor = restart ? dstPos : 0;
+    return DecodeKrakenNewLz(litMode, encoded, encodedLen, decoded, dstPos, decodedLen,
+                             restart, historyFloor) ? 0 : InvalidTable;
 }
 
 int DecodeBlock(const void* source, void* destination, const BlockCommand& block, std::uint64_t size,
@@ -360,6 +359,7 @@ int APS5_VABI scePfsGetSingleBlockReadCommand(const void* header, const void* bl
     if (!CopyIn(pair, table + blockIndex * 2, sizeof(pair))) return InvalidArgument;
     const std::uint64_t start = pair[0] & OffsetMask48;
     const std::uint64_t next = pair[1] & OffsetMask48;
+    if (next <= start || next - start > HalfBlock) return InvalidTable;
     fields[1] = start;
     fields[0] = next - start;
     fields[2] = next - start;
@@ -368,7 +368,9 @@ int APS5_VABI scePfsGetSingleBlockReadCommand(const void* header, const void* bl
     if (static_cast<std::uint32_t>(blockIndex * 2 + 2) <= count) {
         std::uint64_t after = 0;
         if (!CopyIn(&after, table + blockIndex * 2 + 2, sizeof(after))) return InvalidArgument;
-        fields[0] = (after & OffsetMask48) - start;
+        const std::uint64_t end = after & OffsetMask48;
+        if (end <= next || end - next > HalfBlock) return InvalidTable;
+        fields[0] = end - start;
     }
     fields[5] = static_cast<std::uint64_t>(static_cast<std::int64_t>(blockIndex));
     return CopyOut(command, fields, sizeof(fields)) ? 0 : InvalidArgument;

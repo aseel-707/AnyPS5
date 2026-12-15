@@ -452,10 +452,6 @@ void ValidateV3() {
     Require(scePfsValidate(&image, 2) == UnsupportedFormat);
 }
 
-void AppendBe16(std::vector<std::uint8_t>& out, std::uint16_t value) {
-    out.push_back(static_cast<std::uint8_t>(value >> 8));
-    out.push_back(static_cast<std::uint8_t>(value & 0xffu));
-}
 
 void AppendBe24(std::vector<std::uint8_t>& out, std::uint32_t value) {
     out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xffu));
@@ -463,714 +459,648 @@ void AppendBe24(std::vector<std::uint8_t>& out, std::uint32_t value) {
     out.push_back(static_cast<std::uint8_t>(value & 0xffu));
 }
 
-void AppendBe32(std::vector<std::uint8_t>& out, std::uint32_t value) {
-    out.push_back(static_cast<std::uint8_t>((value >> 24) & 0xffu));
-    out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xffu));
-    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xffu));
+void AppendLe16(std::vector<std::uint8_t>& out, std::uint16_t value) {
     out.push_back(static_cast<std::uint8_t>(value & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xffu));
 }
 
-void AppendVarint(std::vector<std::uint8_t>& out, std::uint32_t value) {
-    while (value >= 0x80u) {
-        out.push_back(static_cast<std::uint8_t>((value & 0x7fu) | 0x80u));
-        value >>= 7;
-    }
-    out.push_back(static_cast<std::uint8_t>(value));
+void AppendLe24(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    out.push_back(static_cast<std::uint8_t>(value & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xffu));
 }
 
-std::uint32_t TestCrc24(const std::uint8_t* data, std::size_t size) {
-    std::uint32_t crc = 0xffffffffu;
-    for (std::size_t i = 0; i < size; ++i) {
-        crc ^= data[i];
-        for (int bit = 0; bit < 8; ++bit) {
-            const std::uint32_t mask = -(crc & 1u);
-            crc = (crc >> 1) ^ (0xedb88320u & mask);
-        }
-    }
-    return (~crc) & 0xffffffu;
-}
+struct TestBitWriterMsb {
+    std::vector<std::uint8_t> bytes;
+    std::uint8_t cur = 0;
+    unsigned bits = 0;
 
-std::vector<std::uint8_t> EncodeEntropyRaw(const std::uint8_t* data, std::size_t size) {
-    std::vector<std::uint8_t> out;
-    if (size < 0x1000) {
-        out.push_back(static_cast<std::uint8_t>(0x80u | ((size >> 8) & 0x0fu)));
-        out.push_back(static_cast<std::uint8_t>(size & 0xffu));
-    } else {
-        out.push_back(static_cast<std::uint8_t>((size >> 16) & 0x0fu));
-        out.push_back(static_cast<std::uint8_t>((size >> 8) & 0xffu));
-        out.push_back(static_cast<std::uint8_t>(size & 0xffu));
-    }
-    out.insert(out.end(), data, data + size);
-    return out;
-}
-
-std::vector<std::uint8_t> EncodeEntropyRle(std::size_t size, std::uint8_t value) {
-    std::vector<std::uint8_t> out;
-    if (size < 0x1000) {
-        out.push_back(static_cast<std::uint8_t>(0x80u | (5u << 4) | ((size >> 8) & 0x0fu)));
-        out.push_back(static_cast<std::uint8_t>(size & 0xffu));
-    } else {
-        out.push_back(static_cast<std::uint8_t>((5u << 4) | ((size >> 16) & 0x0fu)));
-        out.push_back(static_cast<std::uint8_t>((size >> 8) & 0xffu));
-        out.push_back(static_cast<std::uint8_t>(size & 0xffu));
-    }
-    out.push_back(value);
-    return out;
-}
-
-std::vector<std::uint8_t> EncodeEntropyFixed2BitHuff(const std::uint8_t* data, std::size_t size,
-                                                     const std::array<std::uint8_t, 4>& alphabet,
-                                                     bool threeStream, bool forceLongForm = false) {
-    Require(size > 0);
-    std::array<std::uint8_t, 256> symToCode{};
-    symToCode.fill(0xff);
-    for (std::uint8_t i = 0; i < 4; ++i) symToCode[alphabet[i]] = i;
-
-    auto packBits = [&](const std::uint8_t* ptr, std::size_t count, bool reverseBytes) {
-        std::vector<std::uint8_t> packed;
-        std::uint8_t cur = 0;
-        unsigned bits = 0;
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::uint8_t code = symToCode[ptr[i]];
-            Require(code != 0xff);
-            cur = static_cast<std::uint8_t>((cur << 2) | code);
-            bits += 2;
-            if (bits == 8) {
-                packed.push_back(cur);
+    void Put(std::uint32_t v, unsigned n) {
+        for (unsigned i = 0; i < n; ++i) {
+            cur = static_cast<std::uint8_t>((cur << 1) | ((v >> (n - 1u - i)) & 1u));
+            if (++bits == 8u) {
+                bytes.push_back(cur);
                 cur = 0;
                 bits = 0;
             }
         }
-        if (bits != 0) packed.push_back(static_cast<std::uint8_t>(cur << (8 - bits)));
-        if (reverseBytes) std::reverse(packed.begin(), packed.end());
-        return packed;
-    };
+    }
 
-    std::vector<std::uint8_t> body;
-    std::uint8_t hdrCur = 0;
-    unsigned hdrBits = 0;
-    auto pushHdrBits = [&](std::uint32_t value, unsigned count) {
-        for (unsigned i = 0; i < count; ++i) {
-            const std::uint8_t bit = static_cast<std::uint8_t>((value >> (count - 1 - i)) & 1u);
-            hdrCur = static_cast<std::uint8_t>((hdrCur << 1) | bit);
-            ++hdrBits;
-            if (hdrBits == 8) {
-                body.push_back(hdrCur);
-                hdrCur = 0;
-                hdrBits = 0;
+    void Flush() {
+        if (bits != 0u) {
+            bytes.push_back(static_cast<std::uint8_t>(cur << (8u - bits)));
+            cur = 0;
+            bits = 0;
+        }
+    }
+};
+
+struct TestBitWriterLsb {
+    std::vector<std::uint8_t> bytes;
+    std::uint8_t cur = 0;
+    unsigned bits = 0;
+
+    void Put(std::uint32_t v, unsigned n) {
+        for (unsigned i = 0; i < n; ++i) {
+            cur = static_cast<std::uint8_t>(cur | (((v >> i) & 1u) << bits));
+            if (++bits == 8u) {
+                bytes.push_back(cur);
+                cur = 0;
+                bits = 0;
             }
         }
-    };
-    pushHdrBits(0, 1);
-    pushHdrBits(0, 1);
-    pushHdrBits(4, 8);
-    for (std::uint8_t sym : alphabet) {
-        pushHdrBits(sym, 8);
-        pushHdrBits(2, 4);
-    }
-    if (hdrBits != 0) body.push_back(static_cast<std::uint8_t>(hdrCur << (8 - hdrBits)));
-
-    if (!threeStream) {
-        const auto s = packBits(data, size, false);
-        body.insert(body.end(), s.begin(), s.end());
-    } else {
-        const std::size_t n0 = size / 3;
-        const std::size_t n1 = (size - n0) / 2;
-        const std::size_t n2 = size - n0 - n1;
-        const auto s0 = packBits(data, n0, false);
-        const auto s1 = packBits(data + n0, n1, true);
-        const auto s2 = packBits(data + n0 + n1, n2, false);
-        AppendBe16(body, static_cast<std::uint16_t>(s0.size()));
-        AppendBe16(body, static_cast<std::uint16_t>(s1.size()));
-        body.insert(body.end(), s0.begin(), s0.end());
-        body.insert(body.end(), s1.begin(), s1.end());
-        body.insert(body.end(), s2.begin(), s2.end());
     }
 
-    const unsigned type = threeStream ? 2u : 1u;
-    const bool useShortForm = !forceLongForm && size <= 1024 && body.size() <= 1023;
+    void Flush() {
+        if (bits != 0u) {
+            bytes.push_back(cur);
+            cur = 0;
+            bits = 0;
+        }
+    }
+};
+
+std::uint32_t ReverseTestBits(std::uint32_t v, unsigned n) {
+    std::uint32_t r = 0;
+    for (unsigned i = 0; i < n; ++i) r = (r << 1) | ((v >> i) & 1u);
+    return r;
+}
+
+std::vector<std::uint8_t> FrameKrakenQuantum(const std::vector<std::uint8_t>& payload, bool restart = true) {
     std::vector<std::uint8_t> out;
-    if (useShortForm) {
-        const std::uint32_t v = (static_cast<std::uint32_t>(size - 1) << 10) | static_cast<std::uint32_t>(body.size());
-        out.push_back(static_cast<std::uint8_t>(0x80u | (type << 4) | ((v >> 16) & 0x0fu)));
-        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffu));
-        out.push_back(static_cast<std::uint8_t>(v & 0xffu));
-    } else {
-        const std::uint32_t decodedMinus1 = static_cast<std::uint32_t>(size - 1);
-        const std::uint32_t word = ((decodedMinus1 & 0x3fffu) << 18) | static_cast<std::uint32_t>(body.size());
-        out.push_back(static_cast<std::uint8_t>((type << 4) | ((decodedMinus1 >> 14) & 0x0fu)));
-        AppendBe32(out, word);
-    }
+    out.push_back(restart ? 0x8cu : 0x0cu);
+    out.push_back(0x06u);
+    AppendBe24(out, static_cast<std::uint32_t>(payload.size() - 1u));
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+std::vector<std::uint8_t> MarkNewLzSubchunk(std::uint8_t mode, const std::vector<std::uint8_t>& body) {
+    const std::uint32_t hdr = 0x800000u |
+        ((static_cast<std::uint32_t>(mode) & 0xfu) << 19) |
+        (static_cast<std::uint32_t>(body.size()) & 0x7ffffu);
+    std::vector<std::uint8_t> out;
+    AppendBe24(out, hdr);
     out.insert(out.end(), body.begin(), body.end());
     return out;
 }
 
-std::vector<std::uint8_t> EncodeEntropyMultiArray(std::size_t totalSize, const std::vector<std::vector<std::uint8_t>>& parts) {
+std::vector<std::uint8_t> RawEntropyShortOrLong(const std::vector<std::uint8_t>& data, bool forceLong = false) {
     std::vector<std::uint8_t> out;
-    if (totalSize < 0x1000) {
-        out.push_back(static_cast<std::uint8_t>(0x80u | (6u << 4) | ((totalSize >> 8) & 0x0fu)));
-        out.push_back(static_cast<std::uint8_t>(totalSize & 0xffu));
+    if (!forceLong && data.size() < 0x1000u) {
+        out.push_back(static_cast<std::uint8_t>(0x80u | ((data.size() >> 8) & 0x0fu)));
+        out.push_back(static_cast<std::uint8_t>(data.size() & 0xffu));
     } else {
-        out.push_back(static_cast<std::uint8_t>((6u << 4) | ((totalSize >> 16) & 0x0fu)));
-        out.push_back(static_cast<std::uint8_t>((totalSize >> 8) & 0xffu));
-        out.push_back(static_cast<std::uint8_t>(totalSize & 0xffu));
+        out.push_back(static_cast<std::uint8_t>((data.size() >> 16) & 0x0fu));
+        out.push_back(static_cast<std::uint8_t>((data.size() >> 8) & 0xffu));
+        out.push_back(static_cast<std::uint8_t>(data.size() & 0xffu));
     }
-    out.push_back(static_cast<std::uint8_t>(parts.size()));
-    for (const auto& part : parts) out.insert(out.end(), part.begin(), part.end());
+    out.insert(out.end(), data.begin(), data.end());
     return out;
 }
 
-void AppendNormalQuantum(std::vector<std::uint8_t>& stream, const std::vector<std::uint8_t>& payload, bool useChecksums) {
-    Require(!payload.empty());
-    AppendBe24(stream, static_cast<std::uint32_t>(payload.size() - 1));
-    if (useChecksums) AppendBe24(stream, TestCrc24(payload.data(), payload.size()));
-    stream.insert(stream.end(), payload.begin(), payload.end());
+std::vector<std::uint8_t> LongEntropyFrame(std::uint8_t type, std::size_t decodedLen,
+                                           const std::vector<std::uint8_t>& body) {
+    const std::uint32_t dm1 = static_cast<std::uint32_t>(decodedLen - 1u);
+    const std::uint32_t w = ((dm1 & 0x3fffu) << 18) | static_cast<std::uint32_t>(body.size());
+    std::vector<std::uint8_t> out;
+    out.push_back(static_cast<std::uint8_t>((type << 4) | ((dm1 >> 14) & 0x0fu)));
+    out.push_back(static_cast<std::uint8_t>((w >> 24) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((w >> 16) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((w >> 8) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>(w & 0xffu));
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
 }
 
-void AppendSubChunk(std::vector<std::uint8_t>& quantumPayload, const std::vector<std::uint8_t>& subPayload, unsigned flags) {
-    Require(!subPayload.empty());
-    const std::uint32_t hdr = (flags << 18) | static_cast<std::uint32_t>(subPayload.size() - 1);
-    AppendBe24(quantumPayload, hdr);
-    quantumPayload.insert(quantumPayload.end(), subPayload.begin(), subPayload.end());
-}
-
-std::vector<std::uint8_t> EncodeBareNewLz(const std::vector<std::uint8_t>& lits,
-                                          const std::vector<std::uint8_t>& cmds,
-                                          const std::vector<std::uint8_t>& offs,
-                                          const std::vector<std::uint8_t>& extras) {
-    std::vector<std::uint8_t> payload;
-    const auto litEnc = EncodeEntropyRaw(lits.data(), lits.size());
-    const auto cmdEnc = EncodeEntropyRaw(cmds.data(), cmds.size());
-    const auto offsEnc = EncodeEntropyRaw(offs.data(), offs.size());
-    payload.insert(payload.end(), litEnc.begin(), litEnc.end());
-    payload.insert(payload.end(), cmdEnc.begin(), cmdEnc.end());
-    payload.insert(payload.end(), offsEnc.begin(), offsEnc.end());
-    payload.insert(payload.end(), extras.begin(), extras.end());
-    return payload;
-}
-
-std::vector<std::uint8_t> WrapFramedSubChunk(const std::vector<std::uint8_t>& subPayload, unsigned subFlags,
-                                             bool restart, bool useChecksums) {
-    std::vector<std::uint8_t> quantumPayload;
-    AppendSubChunk(quantumPayload, subPayload, subFlags);
-    std::vector<std::uint8_t> stream;
-    stream.push_back(restart ? 0xcc : 0x8c);
-    stream.push_back(useChecksums ? 0x86 : 0x06);
-    AppendNormalQuantum(stream, quantumPayload, useChecksums);
-    return stream;
-}
-
-std::vector<std::uint8_t> MakeKrakenRichHalf(std::vector<std::uint8_t>& expectedOut, bool useChecksums) {
-    constexpr std::size_t half = 0x20000;
-    expectedOut.assign(half, 0);
-    const std::array<std::uint8_t, 4> alphabet{'A', 'B', 'C', 'D'};
-    for (std::size_t i = 0; i < 0x10000; ++i) expectedOut[i] = alphabet[(i * 7 + (i >> 3)) & 3u];
-    for (std::size_t i = 0; i < 0x8000; ++i) expectedOut[0x10000 + i] = alphabet[(i * 11 + 1) & 3u];
-    std::memset(expectedOut.data() + 0x18000, 0x33, 0x4000);
-    std::memset(expectedOut.data() + 0x1c000, 0x77, 0x4000);
-
-    const auto p0 = EncodeEntropyFixed2BitHuff(expectedOut.data(), 0x10000, alphabet, false);
-    const auto p1 = EncodeEntropyFixed2BitHuff(expectedOut.data() + 0x10000, 0x8000, alphabet, true);
-    const auto p2 = EncodeEntropyRle(0x4000, 0x33);
-    const auto p3 = EncodeEntropyRle(0x4000, 0x77);
-    const auto multi = EncodeEntropyMultiArray(half, {p0, p1, p2, p3});
-    const auto stream = WrapFramedSubChunk(multi, 2u, true, useChecksums);
-    Require(stream.size() < half);
-    return stream;
-}
-
-std::vector<std::uint8_t> MakeKrakenLzHalf(std::vector<std::uint8_t>& expectedOut, bool useChecksums) {
-    constexpr std::size_t half = 0x20000;
-    expectedOut.assign(half, 0);
-    std::vector<std::uint8_t> lits{'H', 'e', 'l', 'l', 'o', ' ', 'P', 'F', 'S', '!'};
-    std::vector<std::uint8_t> cmds;
-    std::vector<std::uint8_t> offs;
-    std::vector<std::uint8_t> extras;
-    cmds.push_back(static_cast<std::uint8_t>((3u << 6) | (15u << 2) | 3u));
-    AppendVarint(extras, static_cast<std::uint32_t>(lits.size() - 3));
-    const std::size_t match1 = half - lits.size() - 20;
-    AppendVarint(extras, static_cast<std::uint32_t>(match1 - 17));
-    offs.push_back(0);
-    extras.push_back(static_cast<std::uint8_t>(lits.size() - 1));
-    cmds.push_back(static_cast<std::uint8_t>((0u << 6) | (15u << 2) | 0u));
-    AppendVarint(extras, 20u - 17u);
-    for (std::size_t i = 0; i < lits.size(); ++i) expectedOut[i] = lits[i];
-    for (std::size_t i = 0; i < match1; ++i) expectedOut[lits.size() + i] = expectedOut[i];
-    for (std::size_t i = 0; i < 20; ++i) expectedOut[lits.size() + match1 + i] = expectedOut[match1 + i];
-
-    const auto lz = EncodeBareNewLz(lits, cmds, offs, extras);
-    const auto stream = WrapFramedSubChunk(lz, 0u, true, useChecksums);
-    Require(stream.size() < half);
-    return stream;
-}
-
-std::vector<std::uint8_t> MakeKrakenSingleMemsetStream(std::uint8_t fill, bool specialForm = false) {
-    std::vector<std::uint8_t> stream;
-    stream.push_back(0xcc);
-    stream.push_back(0x06);
-    if (specialForm) {
-        AppendBe24(stream, (1u << 18) | 0x3ffffu);
-        stream.push_back(fill);
-    } else {
-        AppendNormalQuantum(stream, std::vector<std::uint8_t>{fill}, false);
+std::vector<std::uint8_t> PackHuff3Streams(const std::uint8_t* data, std::size_t n,
+                                           const std::uint8_t* symCode, const std::uint8_t* symLen) {
+    TestBitWriterLsb s0;
+    TestBitWriterLsb s1;
+    TestBitWriterLsb s2;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint8_t s = data[i];
+        const std::uint32_t c = ReverseTestBits(symCode[s], symLen[s]);
+        if (i % 3u == 0u) s0.Put(c, symLen[s]);
+        else if (i % 3u == 1u) s1.Put(c, symLen[s]);
+        else s2.Put(c, symLen[s]);
     }
-    return stream;
+    s0.Flush();
+    s1.Flush();
+    s2.Flush();
+    std::reverse(s1.bytes.begin(), s1.bytes.end());
+    std::vector<std::uint8_t> out;
+    AppendLe16(out, static_cast<std::uint16_t>(s0.bytes.size()));
+    out.insert(out.end(), s0.bytes.begin(), s0.bytes.end());
+    out.insert(out.end(), s2.bytes.begin(), s2.bytes.end());
+    out.insert(out.end(), s1.bytes.begin(), s1.bytes.end());
+    return out;
 }
 
-void CompressedReadsV2() {
-    constexpr std::uint64_t half = 0x20000;
-    std::vector<std::uint8_t> h0Exp;
-    const auto h0Enc = MakeKrakenRichHalf(h0Exp, true);
-    std::vector<std::uint8_t> h1Exp(half);
-    for (std::size_t i = 0; i < half; ++i) h1Exp[i] = static_cast<std::uint8_t>(i * 17 + 3);
-    std::vector<std::uint8_t> h2Exp(half);
-    for (std::size_t i = 0; i < half; ++i) h2Exp[i] = static_cast<std::uint8_t>(i * 29 + 11);
-    std::vector<std::uint8_t> h3Exp;
-    const auto h3Enc = MakeKrakenLzHalf(h3Exp, false);
-    std::vector<std::uint8_t> h4Exp(half, 0x42);
-    const auto h4Enc = MakeKrakenSingleMemsetStream(0x42, true);
-
-    std::vector<std::uint8_t> expected;
-    expected.insert(expected.end(), h0Exp.begin(), h0Exp.end());
-    expected.insert(expected.end(), h1Exp.begin(), h1Exp.end());
-    expected.insert(expected.end(), h2Exp.begin(), h2Exp.end());
-    expected.insert(expected.end(), h3Exp.begin(), h3Exp.end());
-    expected.insert(expected.end(), h4Exp.begin(), h4Exp.end());
-
-    const std::array<const std::vector<std::uint8_t>*, 5> halves{&h0Enc, &h1Exp, &h2Exp, &h3Enc, &h4Enc};
-    constexpr std::uint64_t tableOffset = 0x100;
-    constexpr std::uint64_t dataOffset = 0x1000;
-    std::vector<std::uint8_t> image(dataOffset);
-    std::array<std::uint64_t, 6> offsets{};
-    std::uint64_t cursor = dataOffset;
-    for (std::size_t i = 0; i < halves.size(); ++i) {
-        offsets[i] = cursor;
-        image.insert(image.end(), halves[i]->begin(), halves[i]->end());
-        cursor += halves[i]->size();
+std::vector<std::uint8_t> BuildSparseHuffman(const std::vector<std::uint8_t>& data,
+                                             const std::vector<std::uint8_t>& syms,
+                                             unsigned codeLen, bool sixStream) {
+    const unsigned codelenBits = codeLen == 1u ? 0u : 1u;
+    TestBitWriterMsb hdr;
+    hdr.Put(0u, 1u);
+    hdr.Put(0u, 1u);
+    hdr.Put(static_cast<std::uint32_t>(syms.size()), 8u);
+    hdr.Put(codelenBits, 3u);
+    std::array<std::uint8_t, 256> symCode{};
+    std::array<std::uint8_t, 256> symLen{};
+    for (std::size_t i = 0; i < syms.size(); ++i) {
+        hdr.Put(syms[i], 8u);
+        if (codelenBits > 0u) hdr.Put(codeLen - 1u, codelenBits);
+        symCode[syms[i]] = static_cast<std::uint8_t>(i);
+        symLen[syms[i]] = static_cast<std::uint8_t>(codeLen);
     }
-    offsets[5] = cursor;
+    hdr.Flush();
+    std::vector<std::uint8_t> body = hdr.bytes;
+    if (!sixStream) {
+        const auto streams = PackHuff3Streams(data.data(), data.size(), symCode.data(), symLen.data());
+        body.insert(body.end(), streams.begin(), streams.end());
+        return LongEntropyFrame(2u, data.size(), body);
+    }
+    const std::size_t half = (data.size() + 1u) >> 1;
+    const auto left = PackHuff3Streams(data.data(), half, symCode.data(), symLen.data());
+    const auto right = PackHuff3Streams(data.data() + half, data.size() - half, symCode.data(), symLen.data());
+    AppendLe24(body, static_cast<std::uint32_t>(left.size()));
+    body.insert(body.end(), left.begin(), left.end());
+    body.insert(body.end(), right.begin(), right.end());
+    return LongEntropyFrame(4u, data.size(), body);
+}
 
-    PfsHeader header = HeaderV2(5, expected.size(), tableOffset);
-    std::memcpy(image.data(), &header, sizeof(header));
-    std::memcpy(image.data() + tableOffset, offsets.data(), sizeof(offsets));
+std::vector<std::uint8_t> BuildNewLzBody(const std::vector<std::uint8_t>& seed8,
+                                         const std::vector<std::uint8_t>& lits,
+                                         const std::vector<std::uint8_t>& cmds,
+                                         const std::vector<std::uint32_t>& offs,
+                                         const std::vector<std::uint32_t>& lens,
+                                         bool scaledOffs) {
+    std::vector<std::uint8_t> body;
+    body.insert(body.end(), seed8.begin(), seed8.end());
+    const auto litEnt = RawEntropyShortOrLong(lits, true);
+    const auto cmdEnt = RawEntropyShortOrLong(cmds, false);
+    body.insert(body.end(), litEnt.begin(), litEnt.end());
+    body.insert(body.end(), cmdEnt.begin(), cmdEnt.end());
 
-    std::vector<std::uint8_t> work(scePfsGetWorkBufferSize());
-    std::vector<std::uint8_t> actual(expected.size() + 2, 0xb5);
-    Require(scePfsPread(actual.data() + 1, expected.size(), 0, image.data(), work.data()) == 0);
-    Require(std::memcmp(actual.data() + 1, expected.data(), expected.size()) == 0);
-    Require(actual.front() == 0xb5 && actual.back() == 0xb5);
+    std::vector<std::uint8_t> packedOffs;
+    std::vector<std::uint8_t> packedOffsExtra;
+    TestBitWriterMsb bsA;
+    TestBitWriterMsb bsB;
 
-    struct Slice { std::uint64_t offset, count; };
-    const Slice slices[] = {
-        {0, 128},
-        {half - 19, 64},
-        {2 * half - 37, 111},
-        {4 * half - 5, 25},
-        {4 * half + 100, half - 100},
+    const auto writeGamma = [](TestBitWriterMsb& bw, std::uint32_t v) {
+        const std::uint32_t val = v + 1u;
+        unsigned k = 0;
+        while ((val >> (k + 1u)) != 0u) ++k;
+        bw.Put(0u, k);
+        bw.Put(val, k + 1u);
     };
-    for (const auto& s : slices) {
-        std::vector<std::uint8_t> buf(s.count + 2, 0xb5);
-        Require(scePfsPread(buf.data() + 1, s.count, s.offset, image.data(), work.data()) == 0);
-        Require(std::memcmp(buf.data() + 1, expected.data() + s.offset, s.count) == 0);
-        Require(buf.front() == 0xb5 && buf.back() == 0xb5);
-    }
 
-    std::array<std::uint64_t, 6> cmd{};
-    Require(scePfsGetSingleBlockReadCommand(image.data(), image.data() + tableOffset, 2, cmd.data()) == 0);
-    std::array<std::uint8_t, 4> out{0xb5, 0xb5, 0xb5, 0xb5};
-    const auto* lastSrc = image.data() + cmd[1];
-    Require(scePfsPreadDecompressBlock(lastSrc, out.data(), cmd.data(), 2, 5 * half - 1, work.data()) == 0);
-    Require((out == std::array<std::uint8_t, 4>{0x42, 0xb5, 0xb5, 0xb5}));
-    Require(scePfsPreadDecompressBlock(lastSrc, out.data(), cmd.data(), 1, 5 * half, work.data()) == OutOfRange);
-    Require(scePfsPreadDecompressBlock(lastSrc, out.data(), cmd.data(), 0, 4 * half + 10, work.data()) == 0);
-}
-
-void CompressedReadsV3() {
-    constexpr std::uint64_t half = 0x20000;
-    const std::array<std::uint8_t, 4> alphabet{'A', 'B', 'C', 'D'};
-    std::vector<std::uint8_t> b0h0Exp(half);
-    for (std::size_t i = 0; i < half; ++i) b0h0Exp[i] = alphabet[(i * 7 + (i >> 3)) & 3u];
-    const auto b0h0Enc = EncodeEntropyFixed2BitHuff(b0h0Exp.data(), half, alphabet, true);
-
-    std::vector<std::uint8_t> b0h1Exp(half);
-    for (std::size_t i = 0; i < half; ++i) {
-        const std::uint8_t prev = i < 8 ? b0h0Exp[half - 8 + i] : b0h1Exp[i - 8];
-        b0h1Exp[i] = static_cast<std::uint8_t>(prev + 5u);
-    }
-    std::vector<std::uint8_t> b0h1Enc;
-    {
-        const auto litEnc = EncodeEntropyRle(half, 5u);
-        const auto cmdEnc = EncodeEntropyRaw(nullptr, 0);
-        const auto offsEnc = EncodeEntropyRaw(nullptr, 0);
-        b0h1Enc.insert(b0h1Enc.end(), litEnc.begin(), litEnc.end());
-        b0h1Enc.insert(b0h1Enc.end(), cmdEnc.begin(), cmdEnc.end());
-        b0h1Enc.insert(b0h1Enc.end(), offsEnc.begin(), offsEnc.end());
-    }
-
-    std::vector<std::uint8_t> b1h0Exp(half);
-    for (std::size_t i = 0; i < half; ++i) b1h0Exp[i] = static_cast<std::uint8_t>(i * 19 + 5);
-    std::vector<std::uint8_t> b1h1Exp(123, 0x6d);
-    const auto b1h1Enc = EncodeEntropyRle(123, 0x6d);
-
-    const std::vector<std::uint8_t> b2h0Enc{0x20, 0x07, 0xfc, 0x00, 0x03, 0x00, 0x50, 0x40};
-    const std::vector<std::uint8_t> b2h0Exp(512, 'A');
-
-    std::vector<std::uint8_t> b3h0Exp(half, 0x2a);
-    const auto b3h0Enc = EncodeEntropyRle(half, 0x2a);
-    std::vector<std::uint8_t> b3h1Exp(77);
-    for (std::size_t i = 0; i < 77; ++i) b3h1Exp[i] = static_cast<std::uint8_t>(0xa0 + i);
-
-    std::vector<std::uint8_t> expected;
-    expected.insert(expected.end(), b0h0Exp.begin(), b0h0Exp.end());
-    expected.insert(expected.end(), b0h1Exp.begin(), b0h1Exp.end());
-    expected.insert(expected.end(), b1h0Exp.begin(), b1h0Exp.end());
-    expected.insert(expected.end(), b1h1Exp.begin(), b1h1Exp.end());
-    expected.insert(expected.end(), b2h0Exp.begin(), b2h0Exp.end());
-    expected.insert(expected.end(), b3h0Exp.begin(), b3h0Exp.end());
-    expected.insert(expected.end(), b3h1Exp.begin(), b3h1Exp.end());
-
-    struct BlockSpec {
-        const std::vector<std::uint8_t>* firstEnc;
-        const std::vector<std::uint8_t>* secondEnc;
-        std::uint64_t logicalSize;
-        unsigned firstFlags;
-        unsigned secondFlags;
+    const auto writeReadLength = [](TestBitWriterMsb& bw, std::uint32_t u) {
+        const std::uint32_t val = u + 64u;
+        unsigned k = 0;
+        while ((val >> (k + 1u)) != 0u) ++k;
+        const unsigned n = k - 6u;
+        bw.Put(0u, n);
+        bw.Put(val, n + 7u);
     };
-    const std::array<BlockSpec, 4> specs{{
-        {&b0h0Enc, &b0h1Enc, 2 * half, 2u, 1u},
-        {&b1h0Exp, &b1h1Enc, half + 123, 8u, 2u},
-        {&b2h0Enc, nullptr, 512, 2u, 0u},
-        {&b3h0Enc, &b3h1Exp, half + 77, 2u, 8u},
-    }};
 
-    constexpr std::uint64_t tableOffset = 0x100;
-    constexpr std::uint64_t dataOffset = 0x1000;
-    std::vector<std::uint8_t> image(dataOffset);
-    std::array<IndexEntry, 5> table{};
-    std::uint64_t phys = 0;
-    std::uint64_t logPos = 0;
-    for (std::size_t i = 0; i < specs.size(); ++i) {
-        const auto& s = specs[i];
-        const std::uint64_t w0 = phys |
-            (static_cast<std::uint64_t>(s.firstFlags) << 48) |
-            (static_cast<std::uint64_t>(s.secondFlags) << 52);
-        const std::uint64_t firstSizeMinusOne = s.firstEnc->size() - 1;
-        table[i] = IndexEntry{{w0, logPos | (firstSizeMinusOne << 44)}};
-        image.insert(image.end(), s.firstEnc->begin(), s.firstEnc->end());
-        phys += s.firstEnc->size();
-        if (s.secondEnc) {
-            image.insert(image.end(), s.secondEnc->begin(), s.secondEnc->end());
-            phys += s.secondEnc->size();
+    std::vector<std::uint8_t> packedLens;
+    std::vector<std::uint32_t> u32Lens;
+    for (std::uint32_t l : lens) {
+        const std::uint32_t v = l - 3u;
+        if (v < 255u) {
+            packedLens.push_back(static_cast<std::uint8_t>(v));
+        } else {
+            packedLens.push_back(255u);
+            u32Lens.push_back(v - 255u);
         }
-        logPos += s.logicalSize;
     }
-    table[4] = IndexEntry{{phys, logPos}};
+    writeGamma(bsB, static_cast<std::uint32_t>(u32Lens.size()));
 
+    if (!scaledOffs) {
+        for (std::size_t i = 0; i < offs.size(); ++i) {
+            const std::uint32_t d = offs[i];
+            const std::uint32_t q = (d + 248u) >> 4;
+            const std::uint32_t low = (d + 248u) & 0xfu;
+            unsigned n = 0;
+            while ((q >> (n + 1u)) != 0u) ++n;
+            const std::uint8_t v = static_cast<std::uint8_t>(((n - 4u) << 4) | low);
+            const std::uint32_t x = q - (1u << n);
+            packedOffs.push_back(v);
+            TestBitWriterMsb& bw = (i % 2u == 0u) ? bsA : bsB;
+            bw.Put(x, n);
+        }
+        const auto offEnt = RawEntropyShortOrLong(packedOffs, true);
+        body.insert(body.end(), offEnt.begin(), offEnt.end());
+    } else {
+        body.push_back(static_cast<std::uint8_t>(127u + 3u));
+        for (std::size_t i = 0; i < offs.size(); ++i) {
+            const std::uint32_t d = offs[i];
+            const std::uint32_t low = d % 3u;
+            const std::uint32_t raw = (d / 3u) + 8u;
+            unsigned shift = 0;
+            while ((raw >> shift) >= 16u) ++shift;
+            const std::uint32_t top = (raw >> shift) - 8u;
+            const std::uint32_t extra = raw & ((1u << shift) - 1u);
+            packedOffs.push_back(static_cast<std::uint8_t>((shift << 3) | top));
+            packedOffsExtra.push_back(static_cast<std::uint8_t>(low));
+            TestBitWriterMsb& bw = (i % 2u == 0u) ? bsA : bsB;
+            bw.Put(extra, shift);
+        }
+        const auto offEnt = RawEntropyShortOrLong(packedOffs, false);
+        const auto extEnt = RawEntropyShortOrLong(packedOffsExtra, false);
+        body.insert(body.end(), offEnt.begin(), offEnt.end());
+        body.insert(body.end(), extEnt.begin(), extEnt.end());
+    }
+
+    const auto lenEnt = RawEntropyShortOrLong(packedLens, false);
+    body.insert(body.end(), lenEnt.begin(), lenEnt.end());
+
+    for (std::size_t i = 0; i < u32Lens.size(); ++i) {
+        TestBitWriterMsb& bw = (i % 2u == 0u) ? bsA : bsB;
+        writeReadLength(bw, u32Lens[i]);
+    }
+
+    bsA.Flush();
+    bsB.Flush();
+    std::reverse(bsB.bytes.begin(), bsB.bytes.end());
+    body.insert(body.end(), bsA.bytes.begin(), bsA.bytes.end());
+    body.insert(body.end(), bsB.bytes.begin(), bsB.bytes.end());
+    return body;
+}
+
+std::vector<std::uint8_t> BuildV3SingleHalfImage(std::uint8_t boundaryByte,
+                                                 const std::vector<std::uint8_t>& halfPayload,
+                                                 std::size_t uncompressedLen) {
+    constexpr std::uint64_t tableOffset = 0x100;
+    constexpr std::uint64_t dataOffset = 0x1000;
+    std::vector<std::uint8_t> image(dataOffset + halfPayload.size(), 0);
+    const auto put = [&](std::size_t offset, const auto& value) {
+        std::memcpy(image.data() + offset, &value, sizeof(value));
+    };
     PfsHeader header{};
     header.magic = PfsMagic;
     header.version = 3;
     header.indexCount = 2;
-    header.uncompressedSize = logPos;
-    std::memcpy(image.data(), &header, sizeof(header));
-    const IndexEntry idx0{{(tableOffset << 16) | 3, 5ULL << 20}};
-    const IndexEntry idx1{{(dataOffset << 16) | 7, phys << 16}};
-    std::memcpy(image.data() + sizeof(header), &idx0, sizeof(idx0));
-    std::memcpy(image.data() + sizeof(header) + sizeof(idx0), &idx1, sizeof(idx1));
-    std::memcpy(image.data() + tableOffset, table.data(), sizeof(table));
+    header.blockCount = 1;
+    header.uncompressedSize = uncompressedLen;
+    header.layoutTag = 2;
+    header.tableOffset = tableOffset;
+    put(0, header);
+    put(sizeof(header), IndexEntry{{(tableOffset << 16) | 3u, 2ULL << 20}});
+    put(sizeof(header) + sizeof(IndexEntry), IndexEntry{{(dataOffset << 16) | 7u, static_cast<std::uint64_t>(halfPayload.size()) << 16}});
+    const std::uint64_t entry0Word0 = (static_cast<std::uint64_t>(boundaryByte) << 48);
+    const std::uint64_t entry0Word1 = (static_cast<std::uint64_t>(halfPayload.size() - 1u) << 44);
+    put(tableOffset, IndexEntry{{entry0Word0, entry0Word1}});
+    put(tableOffset + sizeof(IndexEntry), IndexEntry{{static_cast<std::uint64_t>(halfPayload.size()), static_cast<std::uint64_t>(uncompressedLen)}});
+    std::memcpy(image.data() + dataOffset, halfPayload.data(), halfPayload.size());
+    return image;
+}
 
-    Require(scePfsValidate(image.data(), 2) == 0);
+void CompressedReadsV2() {
+    constexpr std::size_t half = 0x20000;
+    constexpr std::uint64_t tableOffset = 0x100;
+    constexpr std::uint64_t dataOffset = 0x1000;
+
+    std::vector<std::uint8_t> expected(3 * half);
+    for (std::size_t i = 0; i < half; ++i) expected[i] = static_cast<std::uint8_t>((i * 19u + (i >> 6)) & 0xffu);
+    for (std::size_t i = 0; i < half; ++i) expected[half + i] = ((i * 5u + (i >> 3)) & 1u) ? 'B' : 'A';
+    std::fill(expected.begin() + 2 * half, expected.end(), 0x5au);
+
+    std::vector<std::uint8_t> comp0;
+    comp0.push_back(0xccu);
+    comp0.push_back(0x06u);
+    comp0.insert(comp0.end(), expected.begin(), expected.begin() + half);
+    Require(comp0.size() > half);
+
+    std::vector<std::uint8_t> half1Plain(expected.begin() + half, expected.begin() + 2 * half);
+    const auto comp1 = FrameKrakenQuantum(BuildSparseHuffman(half1Plain, {'A', 'B'}, 1u, false));
+    Require(comp1.size() < half);
+
+    const std::vector<std::uint8_t> comp2{0x8cu, 0x06u, 0x07u, 0xffu, 0xffu, 0x5au};
+
+    std::vector<std::uint8_t> stored0(expected.begin(), expected.begin() + half);
+    const std::array<std::uint64_t, 4> offsets{
+        dataOffset,
+        dataOffset + stored0.size(),
+        dataOffset + stored0.size() + comp1.size(),
+        dataOffset + stored0.size() + comp1.size() + comp2.size()
+    };
+
+    std::vector<std::uint8_t> image(offsets.back(), 0);
+    const auto put = [&](std::size_t offset, const auto& value) {
+        std::memcpy(image.data() + offset, &value, sizeof(value));
+    };
+    PfsHeader header = HeaderV2(3, expected.size(), tableOffset);
+    put(0, header);
+    for (std::size_t i = 0; i < offsets.size(); ++i) put(tableOffset + i * 8u, offsets[i]);
+    std::memcpy(image.data() + offsets[0], stored0.data(), stored0.size());
+    std::memcpy(image.data() + offsets[1], comp1.data(), comp1.size());
+    std::memcpy(image.data() + offsets[2], comp2.data(), comp2.size());
 
     std::vector<std::uint8_t> work(scePfsGetWorkBufferSize());
-    std::vector<std::uint8_t> actual(expected.size() + 2, 0xb5);
+    std::vector<std::uint8_t> actual(expected.size() + 2u, 0xb5u);
     Require(scePfsPread(actual.data() + 1, expected.size(), 0, image.data(), work.data()) == 0);
     Require(std::memcmp(actual.data() + 1, expected.data(), expected.size()) == 0);
-    Require(actual.front() == 0xb5 && actual.back() == 0xb5);
+    Require(actual.front() == 0xb5u && actual.back() == 0xb5u);
 
-    const std::uint64_t crossOffset = 2 * half + half + 100;
-    const std::uint64_t crossLen = 600;
-    std::vector<std::uint8_t> cross(crossLen + 2, 0xb5);
-    Require(scePfsPread(cross.data() + 1, crossLen, crossOffset, image.data(), work.data()) == 0);
-    Require(std::memcmp(cross.data() + 1, expected.data() + crossOffset, crossLen) == 0);
-    Require(cross.front() == 0xb5 && cross.back() == 0xb5);
+    std::array<std::uint8_t, 512> slice{};
+    Require(scePfsPread(slice.data(), slice.size(), half - 256u, image.data(), work.data()) == 0);
+    Require(std::memcmp(slice.data(), expected.data() + half - 256u, slice.size()) == 0);
+
+    std::vector<std::uint8_t> emptySecondHalf = image;
+    const std::uint64_t badEnd = offsets[1];
+    std::memcpy(emptySecondHalf.data() + tableOffset + 16u, &badEnd, sizeof(badEnd));
+    std::array<std::uint64_t, 6> cmd{};
+    Require(scePfsGetSingleBlockReadCommand(emptySecondHalf.data(), emptySecondHalf.data() + tableOffset, 0, cmd.data()) == InvalidTable);
+    std::array<std::uint8_t, 64> untouched{};
+    untouched.fill(0xa5u);
+    Require(scePfsPread(untouched.data(), untouched.size(), 0, emptySecondHalf.data(), work.data()) == InvalidTable);
+    for (std::uint8_t byte : untouched) Require(byte == 0xa5u);
 }
 
-void V3BareEntropyAndFiveByteHeader() {
-    std::vector<std::uint8_t> work(scePfsGetWorkBufferSize());
-    const std::vector<std::uint8_t> singleSym512A{0x20, 0x07, 0xfc, 0x00, 0x03, 0x00, 0x50, 0x40};
-    std::array<std::uint64_t, 6> cmd{
-        singleSym512A.size(), 0, 512ULL | 0x8000000000000000ULL,
-        2ULL << 48, (singleSym512A.size() - 1) << 44, 0};
-    std::vector<std::uint8_t> dst(512, 0);
-    Require(scePfsPreadDecompressBlock(singleSym512A.data(), dst.data(), cmd.data(), 512, 0, work.data()) == 0);
-    for (std::uint8_t b : dst) Require(b == 'A');
-
-    const std::array<std::uint8_t, 4> alphabet{'W', 'X', 'Y', 'Z'};
-    std::vector<std::uint8_t> sample(257);
-    for (std::size_t i = 0; i < sample.size(); ++i) sample[i] = alphabet[(i * 3 + 1) & 3u];
-    for (bool threeStream : {false, true}) {
-        for (bool forceLong : {false, true}) {
-            const auto enc = EncodeEntropyFixed2BitHuff(sample.data(), sample.size(), alphabet, threeStream, forceLong);
-            Require(((enc[0] & 0x80u) != 0) == !forceLong);
-            std::array<std::uint64_t, 6> huffCmd{
-                enc.size(), 0, static_cast<std::uint64_t>(sample.size()) | 0x8000000000000000ULL,
-                2ULL << 48, (enc.size() - 1) << 44, 0};
-            std::vector<std::uint8_t> out(sample.size(), 0);
-            Require(scePfsPreadDecompressBlock(enc.data(), out.data(), huffCmd.data(), sample.size(), 0, work.data()) == 0);
-            Require(out == sample);
-        }
-    }
-}
-
-void CrossHalfMatchHistory() {
-    constexpr std::uint64_t half = 0x20000;
-    std::vector<std::uint8_t> work(scePfsGetWorkBufferSize());
-
-    std::vector<std::uint8_t> firstHalf(half, 0x10);
-    const std::array<std::uint8_t, 8> tail{'M', 'A', 'T', 'C', 'H', '0', '1', '2'};
-    std::memcpy(firstHalf.data() + half - 8, tail.data(), 8);
-
-    std::vector<std::uint8_t> secondLits(64);
-    for (std::size_t i = 0; i < secondLits.size(); ++i) secondLits[i] = static_cast<std::uint8_t>(0x30 + i);
-    std::vector<std::uint8_t> secondCmds{static_cast<std::uint8_t>((0u << 6) | (6u << 2) | 0u)};
-    const auto bareSecond = EncodeBareNewLz(secondLits, secondCmds, {}, {});
-
-    {
-        std::vector<std::uint8_t> payload;
-        payload.insert(payload.end(), firstHalf.begin(), firstHalf.end());
-        payload.insert(payload.end(), bareSecond.begin(), bareSecond.end());
-
-        std::array<std::uint64_t, 6> continueCmd{
-            payload.size(), 0, (half + 72) | 0x8000000000000000ULL,
-            (8ULL << 48) | (0ULL << 52), (half - 1) << 44, 0};
-        std::vector<std::uint8_t> out(72, 0);
-        Require(scePfsPreadDecompressBlock(payload.data(), out.data(), continueCmd.data(), 72, half, work.data()) == 0);
-        Require(std::memcmp(out.data(), tail.data(), 8) == 0);
-        Require(std::memcmp(out.data() + 8, secondLits.data(), 64) == 0);
-
-        std::array<std::uint64_t, 6> restartCmd = continueCmd;
-        restartCmd[3] = (8ULL << 48) | (4ULL << 52);
-        Require(scePfsPreadDecompressBlock(payload.data(), out.data(), restartCmd.data(), 72, half, work.data()) == InvalidTable);
-    }
-
-    {
-        std::vector<std::uint8_t> bareSecondFull;
-        {
-            const auto litEnc = EncodeEntropyRle(half - 8, 0x5a);
-            const auto cmdEnc = EncodeEntropyRaw(secondCmds.data(), secondCmds.size());
-            const auto offsEnc = EncodeEntropyRaw(nullptr, 0);
-            bareSecondFull.insert(bareSecondFull.end(), litEnc.begin(), litEnc.end());
-            bareSecondFull.insert(bareSecondFull.end(), cmdEnc.begin(), cmdEnc.end());
-            bareSecondFull.insert(bareSecondFull.end(), offsEnc.begin(), offsEnc.end());
-        }
-        const auto framedContinue = WrapFramedSubChunk(bareSecondFull, 0u, false, false);
-        const auto framedRestart = WrapFramedSubChunk(bareSecondFull, 0u, true, false);
-
-        std::vector<std::uint8_t> contBlock;
-        contBlock.insert(contBlock.end(), firstHalf.begin(), firstHalf.end());
-        contBlock.insert(contBlock.end(), framedContinue.begin(), framedContinue.end());
-        std::array<std::uint64_t, 6> contCmd{contBlock.size(), 0, half, 0, 0, 0};
-        std::vector<std::uint8_t> out(16, 0);
-        Require(scePfsPreadDecompressBlock(contBlock.data(), out.data(), contCmd.data(), 16, half, work.data()) == 0);
-        Require(std::memcmp(out.data(), tail.data(), 8) == 0);
-        for (std::size_t i = 8; i < 16; ++i) Require(out[i] == 0x5a);
-
-        std::vector<std::uint8_t> restBlock;
-        restBlock.insert(restBlock.end(), firstHalf.begin(), firstHalf.end());
-        restBlock.insert(restBlock.end(), framedRestart.begin(), framedRestart.end());
-        std::array<std::uint64_t, 6> restCmd{restBlock.size(), 0, half, 0, 0, 0};
-        Require(scePfsPreadDecompressBlock(restBlock.data(), out.data(), restCmd.data(), 16, half, work.data()) == InvalidTable);
-    }
-
-    {
-        std::vector<std::uint8_t> wholeMatchContinue{0x8c, 0x06};
-        AppendBe24(wholeMatchContinue, 0x03ffffu);
-        AppendVarint(wholeMatchContinue, static_cast<std::uint32_t>(half));
-
-        std::vector<std::uint8_t> wholeMatchRestart{0xcc, 0x06};
-        AppendBe24(wholeMatchRestart, 0x03ffffu);
-        AppendVarint(wholeMatchRestart, static_cast<std::uint32_t>(half));
-
-        std::vector<std::uint8_t> contBlock;
-        contBlock.insert(contBlock.end(), firstHalf.begin(), firstHalf.end());
-        contBlock.insert(contBlock.end(), wholeMatchContinue.begin(), wholeMatchContinue.end());
-        std::array<std::uint64_t, 6> contCmd{contBlock.size(), 0, half, 0, 0, 0};
-        std::vector<std::uint8_t> out(8, 0);
-        Require(scePfsPreadDecompressBlock(contBlock.data(), out.data(), contCmd.data(), 8, 2 * half - 8, work.data()) == 0);
-        Require(std::memcmp(out.data(), tail.data(), 8) == 0);
-
-        std::vector<std::uint8_t> restBlock;
-        restBlock.insert(restBlock.end(), firstHalf.begin(), firstHalf.end());
-        restBlock.insert(restBlock.end(), wholeMatchRestart.begin(), wholeMatchRestart.end());
-        std::array<std::uint64_t, 6> restCmd{restBlock.size(), 0, half, 0, 0, 0};
-        Require(scePfsPreadDecompressBlock(restBlock.data(), out.data(), restCmd.data(), 8, 2 * half - 8, work.data()) == InvalidTable);
-    }
-}
-
-void Framed256KiBQuanta() {
-    constexpr std::size_t full = 0x40000;
-    constexpr std::size_t half = 0x20000;
+void CompressedReadsV3() {
     std::vector<std::uint8_t> work(scePfsGetWorkBufferSize());
 
     {
-        const auto memsetHalf = MakeKrakenSingleMemsetStream(0x6b, true);
-        std::array<std::uint64_t, 6> cmd{memsetHalf.size(), 0, memsetHalf.size(), 0, 0, 0};
-        std::vector<std::uint8_t> out(half, 0);
-        Require(scePfsPreadDecompressBlock(memsetHalf.data(), out.data(), cmd.data(), half, 0, work.data()) == 0);
-        for (std::uint8_t b : out) Require(b == 0x6b);
+        const std::vector<std::uint8_t> longSingle{0x20u, 0x07u, 0xfcu, 0x00u, 0x03u, 0x00u, 0x50u, 0x40u};
+        const auto img = BuildV3SingleHalfImage(0x00u, longSingle, 512u);
+        std::vector<std::uint8_t> out(512u, 0xcd);
+        Require(scePfsPread(out.data(), out.size(), 0, img.data(), work.data()) == 0);
+        for (std::uint8_t b : out) Require(b == 'A');
     }
 
     {
-        const auto memset256 = MakeKrakenSingleMemsetStream(0x9d, true);
-        std::vector<std::uint8_t> out(full, 0);
-        Require(KrakenDecompress(memset256.data(), memset256.size(), out.data(), 0, full, 0) == KrakenStatus::Ok);
-        for (std::uint8_t b : out) Require(b == 0x9d);
+        const std::vector<std::uint8_t> shortSingle{0xa7u, 0xf0u, 0x03u, 0x00u, 0x50u, 0x40u};
+        const auto img = BuildV3SingleHalfImage(0x00u, shortSingle, 512u);
+        std::vector<std::uint8_t> out(512u, 0xcd);
+        Require(scePfsPread(out.data(), out.size(), 0, img.data(), work.data()) == 0);
+        for (std::uint8_t b : out) Require(b == 'A');
     }
 
     {
-        std::vector<std::uint8_t> uncompressed256;
-        uncompressed256.push_back(0xec);
-        uncompressed256.push_back(0x06);
-        std::vector<std::uint8_t> expected(full);
-        for (std::size_t i = 0; i < full; ++i) expected[i] = static_cast<std::uint8_t>((i * 23 + (i >> 8)) & 0xffu);
-        uncompressed256.insert(uncompressed256.end(), expected.begin(), expected.end());
-        std::vector<std::uint8_t> out(full, 0);
-        Require(KrakenDecompress(uncompressed256.data(), uncompressed256.size(), out.data(), 0, full, 0) == KrakenStatus::Ok);
-        Require(out == expected);
+        const std::vector<std::uint8_t> bare128k{0x27u, 0xffu, 0xfcu, 0x00u, 0x03u, 0x00u, 0x50u, 0x40u};
+        const auto img = BuildV3SingleHalfImage(0x00u, bare128k, 0x20000u);
+        std::vector<std::uint8_t> out(0x20000u, 0xcd);
+        Require(scePfsPread(out.data(), out.size(), 0, img.data(), work.data()) == 0);
+        for (std::uint8_t b : out) Require(b == 'A');
     }
 
     {
-        constexpr std::size_t storedLen = 0x30000;
-        std::vector<std::uint8_t> storedQuantum;
-        storedQuantum.push_back(0xcc);
-        storedQuantum.push_back(0x06);
-        std::vector<std::uint8_t> expected(storedLen);
-        for (std::size_t i = 0; i < storedLen; ++i) expected[i] = static_cast<std::uint8_t>((i * 31 + (i >> 7)) & 0xffu);
-        AppendNormalQuantum(storedQuantum, expected, false);
-        std::vector<std::uint8_t> out(storedLen, 0);
-        Require(KrakenDecompress(storedQuantum.data(), storedQuantum.size(), out.data(), 0, storedLen, 0) == KrakenStatus::Ok);
-        Require(out == expected);
+        std::vector<std::uint8_t> exp(240u);
+        const std::array<std::uint8_t, 4> syms{'A', 'C', 'G', 'T'};
+        for (std::size_t i = 0; i < exp.size(); ++i) exp[i] = syms[(i * 7u + (i >> 3)) & 3u];
+        const auto huff6 = BuildSparseHuffman(exp, {'A', 'C', 'G', 'T'}, 2u, true);
+        const auto img = BuildV3SingleHalfImage(0x00u, huff6, exp.size());
+        std::vector<std::uint8_t> out(exp.size(), 0xcd);
+        Require(scePfsPread(out.data(), out.size(), 0, img.data(), work.data()) == 0);
+        Require(out == exp);
     }
 
     {
-        std::vector<std::uint8_t> sub0Exp(half, 0x3c);
-        const auto sub0Payload = EncodeEntropyRle(half, 0x3c);
-
-        std::vector<std::uint8_t> sub1Cmds{static_cast<std::uint8_t>((0u << 6) | (6u << 2) | 0u)};
-        std::vector<std::uint8_t> sub1Payload;
-        {
-            const auto litEnc = EncodeEntropyRle(half - 8, 0x7e);
-            const auto cmdEnc = EncodeEntropyRaw(sub1Cmds.data(), sub1Cmds.size());
-            const auto offsEnc = EncodeEntropyRaw(nullptr, 0);
-            sub1Payload.insert(sub1Payload.end(), litEnc.begin(), litEnc.end());
-            sub1Payload.insert(sub1Payload.end(), cmdEnc.begin(), cmdEnc.end());
-            sub1Payload.insert(sub1Payload.end(), offsEnc.begin(), offsEnc.end());
-        }
-
-        std::vector<std::uint8_t> quantumPayload;
-        AppendSubChunk(quantumPayload, sub0Payload, 2u);
-        AppendSubChunk(quantumPayload, sub1Payload, 0u);
-
-        std::vector<std::uint8_t> stream;
-        stream.push_back(0xcc);
-        stream.push_back(0x86);
-        AppendNormalQuantum(stream, quantumPayload, true);
-
-        std::vector<std::uint8_t> out(full, 0);
-        Require(KrakenDecompress(stream.data(), stream.size(), out.data(), 0, full, 0) == KrakenStatus::Ok);
-        for (std::size_t i = 0; i < half + 8; ++i) Require(out[i] == 0x3c);
-        for (std::size_t i = half + 8; i < full; ++i) Require(out[i] == 0x7e);
-    }
-}
-
-void TrailingZeroLiteralCommandRejected() {
-    std::vector<std::uint8_t> work(scePfsGetWorkBufferSize());
-    std::vector<std::uint8_t> dst(16, 0);
-
-    {
-        std::vector<std::uint8_t> lits{'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
-        std::vector<std::uint8_t> cmds{
-            static_cast<std::uint8_t>((3u << 6) | (6u << 2) | 3u),
-            0x00,
+        TestBitWriterMsb hdr;
+        hdr.Put(0u, 1u);
+        hdr.Put(0u, 2u);
+        hdr.Put(0u, 1u);
+        hdr.Put(0u, 3u);
+        hdr.Put(8u, 4u);
+        hdr.Put('X', 8u);
+        hdr.Put(128u, 8u);
+        hdr.Put('Y', 8u);
+        hdr.Flush();
+        std::vector<std::uint8_t> body = hdr.bytes;
+        const std::array<std::uint8_t, 15> payload{
+            0x12u, 0x85u, 0x33u, 0xa7u, 0x5cu, 0x91u, 0x2au, 0x6fu,
+            0x44u, 0xd2u, 0x7bu, 0xe0u, 0x19u, 0x83u, 0x55u
         };
-        std::vector<std::uint8_t> offs{0};
-        std::vector<std::uint8_t> extras;
-        AppendVarint(extras, 5);
-        extras.push_back(7);
-        const auto badLz = EncodeBareNewLz(lits, cmds, offs, extras);
-        std::array<std::uint64_t, 6> cmd{
-            badLz.size(), 0, 16ULL | 0x8000000000000000ULL,
-            0ULL, (badLz.size() - 1) << 44, 0};
-        Require(scePfsPreadDecompressBlock(badLz.data(), dst.data(), cmd.data(), 16, 0, work.data()) == InvalidTable);
+        body.insert(body.end(), payload.begin(), payload.end());
+        const auto tans = LongEntropyFrame(1u, 85u, body);
+        const std::array<std::uint8_t, 85> expectedTans{
+            0x58, 0x58, 0x58, 0x58, 0x59, 0x59, 0x59, 0x58, 0x58, 0x59,
+            0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x59, 0x59, 0x58, 0x58,
+            0x59, 0x58, 0x58, 0x59, 0x59, 0x58, 0x59, 0x59, 0x59, 0x59,
+            0x59, 0x59, 0x59, 0x58, 0x58, 0x59, 0x58, 0x58, 0x59, 0x59,
+            0x59, 0x58, 0x59, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58,
+            0x59, 0x59, 0x59, 0x58, 0x59, 0x58, 0x58, 0x58, 0x59, 0x59,
+            0x58, 0x59, 0x58, 0x58, 0x58, 0x59, 0x59, 0x59, 0x58, 0x59,
+            0x59, 0x58, 0x58, 0x59, 0x58, 0x59, 0x59, 0x59, 0x58, 0x58,
+            0x36, 0x44, 0xaa, 0x9b, 0x2c
+        };
+        const auto img = BuildV3SingleHalfImage(0x00u, tans, expectedTans.size());
+        std::vector<std::uint8_t> out(expectedTans.size(), 0xcd);
+        Require(scePfsPread(out.data(), out.size(), 0, img.data(), work.data()) == 0);
+        Require(std::memcmp(out.data(), expectedTans.data(), expectedTans.size()) == 0);
     }
 
     {
-        std::vector<std::uint8_t> lits(16, 'Z');
-        std::vector<std::uint8_t> cmds{0x03, 0x00};
-        std::vector<std::uint8_t> extras;
-        AppendVarint(extras, 13);
-        const auto badLz = EncodeBareNewLz(lits, cmds, {}, extras);
-        std::array<std::uint64_t, 6> cmd{
-            badLz.size(), 0, 16ULL | 0x8000000000000000ULL,
-            0ULL, (badLz.size() - 1) << 44, 0};
-        Require(scePfsPreadDecompressBlock(badLz.data(), dst.data(), cmd.data(), 16, 0, work.data()) == InvalidTable);
+        std::vector<std::uint8_t> exp{'A', 'B', 'C'};
+        exp.insert(exp.end(), 8u, 0u);
+        exp.push_back('X');
+        exp.push_back('Y');
+        exp.insert(exp.end(), 12u, 0u);
+        const std::vector<std::uint8_t> rleBody{0x00u, 'A', 'B', 'C', 'X', 'Y', 0xcdu, 0x8cu};
+        const auto rle = LongEntropyFrame(3u, exp.size(), rleBody);
+        const auto img = BuildV3SingleHalfImage(0x00u, rle, exp.size());
+        std::vector<std::uint8_t> out(exp.size(), 0xcd);
+        Require(scePfsPread(out.data(), out.size(), 0, img.data(), work.data()) == 0);
+        Require(out == exp);
+    }
+
+    {
+        std::vector<std::uint8_t> exp(300u, 'A');
+        exp.resize(500u, 'B');
+        const auto c0 = LongEntropyFrame(3u, 300u, {'A'});
+        const auto c1 = LongEntropyFrame(3u, 200u, {'B'});
+        std::vector<std::uint8_t> body{2u};
+        body.insert(body.end(), c0.begin(), c0.end());
+        body.insert(body.end(), c1.begin(), c1.end());
+        const auto rec = LongEntropyFrame(5u, exp.size(), body);
+        const auto img = BuildV3SingleHalfImage(0x00u, rec, exp.size());
+        std::vector<std::uint8_t> out(exp.size(), 0xcd);
+        Require(scePfsPread(out.data(), out.size(), 0, img.data(), work.data()) == 0);
+        Require(out == exp);
+    }
+
+    {
+        const std::vector<std::uint8_t> seed{'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
+        std::vector<std::uint8_t> exp = seed;
+        const std::vector<std::uint8_t> lit1{'1', '2', '3', '4', '5'};
+        exp.insert(exp.end(), lit1.begin(), lit1.end());
+        for (int i = 0; i < 314; ++i) exp.push_back(exp[exp.size() - 13u]);
+        exp.push_back('x');
+        exp.push_back('y');
+        for (int i = 0; i < 12; ++i) exp.push_back(exp[exp.size() - 20u]);
+        for (int i = 0; i < 10; ++i) exp.push_back(exp[exp.size() - 20u]);
+        const std::vector<std::uint8_t> tail{'T', 'A', 'I', 'L', 'E', 'N', 'D', '!'};
+        exp.insert(exp.end(), tail.begin(), tail.end());
+
+        std::vector<std::uint8_t> lits = lit1;
+        lits.push_back('x');
+        lits.push_back('y');
+        lits.insert(lits.end(), tail.begin(), tail.end());
+        const std::vector<std::uint8_t> cmds{
+            static_cast<std::uint8_t>((3u << 6) | (15u << 2) | 3u),
+            static_cast<std::uint8_t>((3u << 6) | (10u << 2) | 2u),
+            static_cast<std::uint8_t>((0u << 6) | (8u << 2) | 0u),
+        };
+        const auto body = BuildNewLzBody(seed, lits, cmds, {13u, 20u}, {5u, 300u}, false);
+        const auto img = BuildV3SingleHalfImage(0x02u, body, exp.size());
+        std::vector<std::uint8_t> out(exp.size(), 0xcd);
+        Require(scePfsPread(out.data(), out.size(), 0, img.data(), work.data()) == 0);
+        Require(out == exp);
+    }
+
+    {
+        const std::vector<std::uint8_t> seed{'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
+        std::vector<std::uint8_t> exp = seed;
+        exp.push_back(static_cast<std::uint8_t>(exp[0] + 1u));
+        exp.push_back(static_cast<std::uint8_t>(exp[1] + 2u));
+        for (int i = 0; i < 64; ++i) exp.push_back(exp[exp.size() - 10u]);
+        std::vector<std::uint8_t> tailDeltas(16u);
+        for (std::size_t i = 0; i < 16u; ++i) {
+            tailDeltas[i] = static_cast<std::uint8_t>(i + 3u);
+            exp.push_back(static_cast<std::uint8_t>(exp[exp.size() - 10u] + tailDeltas[i]));
+        }
+        std::vector<std::uint8_t> lits{1u, 2u};
+        lits.insert(lits.end(), tailDeltas.begin(), tailDeltas.end());
+        const std::vector<std::uint8_t> cmds{
+            static_cast<std::uint8_t>((3u << 6) | (15u << 2) | 2u),
+        };
+        const auto body = BuildNewLzBody(seed, lits, cmds, {10u}, {50u}, true);
+        const auto img = BuildV3SingleHalfImage(0x03u, body, exp.size());
+        std::vector<std::uint8_t> out(exp.size(), 0xcd);
+        Require(scePfsPread(out.data(), out.size(), 0, img.data(), work.data()) == 0);
+        Require(out == exp);
     }
 }
 
-void DecompressErrorsAndFaults() {
-    constexpr std::uint64_t half = 0x20000;
+void CrossHalfMatchHistoryV3() {
+    constexpr std::size_t half = 0x20000;
+    constexpr std::uint64_t tableOffset = 0x100;
+    constexpr std::uint64_t dataOffset = 0x1000;
     std::vector<std::uint8_t> work(scePfsGetWorkBufferSize());
-    std::array<std::uint8_t, 64> dst{};
-    std::vector<std::uint8_t> validCompressed = MakeKrakenSingleMemsetStream(0x11, false);
-    std::array<std::uint64_t, 6> cmd{validCompressed.size(), 0, validCompressed.size(), 0, 0, 0};
 
-    Require(scePfsPreadDecompressBlock(nullptr, dst.data(), cmd.data(), 16, 0, work.data()) == InvalidArgument);
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), nullptr, cmd.data(), 16, 0, work.data()) == InvalidArgument);
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), dst.data(), nullptr, 16, 0, work.data()) == InvalidArgument);
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), dst.data(), cmd.data(), 16, 0, nullptr) == InvalidArgument);
+    std::vector<std::uint8_t> half0(half);
+    for (std::size_t i = 0; i < half; ++i) half0[i] = static_cast<std::uint8_t>((i * 13u + 5u) & 0xffu);
 
-    void* bad = reinterpret_cast<void*>(std::uintptr_t{0x10});
-    errno = 73;
-    Require(scePfsPreadDecompressBlock(bad, dst.data(), cmd.data(), 16, 0, work.data()) == InvalidArgument);
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), bad, cmd.data(), 16, 0, work.data()) == InvalidArgument);
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), dst.data(), bad, 16, 0, work.data()) == InvalidArgument);
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), dst.data(), cmd.data(), 16, 0, bad) == InvalidArgument);
-    Require(errno == 73);
+    std::vector<std::uint8_t> half1Expected;
+    for (int i = 0; i < 64; ++i) half1Expected.push_back(half0[half - 16u + (i % 16)]);
+    const std::vector<std::uint8_t> tail{'C', 'R', 'O', 'S', 'S', 'H', 'L', 'F'};
+    half1Expected.insert(half1Expected.end(), tail.begin(), tail.end());
 
-    std::array<std::uint64_t, 6> shuffledCmd{
-        validCompressed.size(), 0, half | 0x8000000000000000ULL,
-        1ULL << 44, (validCompressed.size() - 1) << 44, 0};
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), dst.data(), shuffledCmd.data(), 16, 0, work.data()) == UnsupportedLayout);
+    const std::vector<std::uint8_t> cmds{
+        static_cast<std::uint8_t>((3u << 6) | (15u << 2) | 0u),
+    };
+    const auto half1Body = BuildNewLzBody({}, tail, cmds, {16u}, {50u}, true);
 
-    std::vector<std::uint8_t> badCodec = validCompressed;
-    badCodec[1] = 0x0a;
-    Require(scePfsPreadDecompressBlock(badCodec.data(), dst.data(), cmd.data(), 16, 0, work.data()) == UnsupportedFormat);
+    auto makeTwoHalfImage = [&](std::uint8_t boundaryByte) {
+        std::vector<std::uint8_t> image(dataOffset + half0.size() + half1Body.size(), 0);
+        const auto put = [&](std::size_t offset, const auto& value) {
+            std::memcpy(image.data() + offset, &value, sizeof(value));
+        };
+        PfsHeader header{};
+        header.magic = PfsMagic;
+        header.version = 3;
+        header.indexCount = 2;
+        header.blockCount = 2;
+        header.uncompressedSize = half + half1Expected.size();
+        header.layoutTag = 2;
+        header.tableOffset = tableOffset;
+        put(0, header);
+        put(sizeof(header), IndexEntry{{(tableOffset << 16) | 3u, 2ULL << 20}});
+        put(sizeof(header) + sizeof(IndexEntry), IndexEntry{{(dataOffset << 16) | 7u, static_cast<std::uint64_t>(half0.size() + half1Body.size()) << 16}});
+        const std::uint64_t entry0Word0 = (1ULL << 51) | (static_cast<std::uint64_t>(boundaryByte) << 52);
+        const std::uint64_t entry0Word1 = (static_cast<std::uint64_t>(half - 1u) << 44);
+        put(tableOffset, IndexEntry{{entry0Word0, entry0Word1}});
+        put(tableOffset + sizeof(IndexEntry), IndexEntry{{static_cast<std::uint64_t>(half0.size() + half1Body.size()), static_cast<std::uint64_t>(half + half1Expected.size())}});
+        std::memcpy(image.data() + dataOffset, half0.data(), half0.size());
+        std::memcpy(image.data() + dataOffset + half0.size(), half1Body.data(), half1Body.size());
+        return image;
+    };
 
-    std::vector<std::uint8_t> badMagic = validCompressed;
-    badMagic[0] = 0x00;
-    Require(scePfsPreadDecompressBlock(badMagic.data(), dst.data(), cmd.data(), 16, 0, work.data()) == InvalidTable);
+    const auto continuing = makeTwoHalfImage(0x02u);
+    std::vector<std::uint8_t> out(half1Expected.size(), 0xcd);
+    Require(scePfsPread(out.data(), out.size(), half, continuing.data(), work.data()) == 0);
+    Require(out == half1Expected);
 
-    std::vector<std::uint8_t> truncated(validCompressed.begin(), validCompressed.end() - 1);
-    std::array<std::uint64_t, 6> truncCmd{truncated.size(), 0, truncated.size(), 0, 0, 0};
-    Require(scePfsPreadDecompressBlock(truncated.data(), dst.data(), truncCmd.data(), 16, 0, work.data()) == InvalidTable);
+    const auto restarted = makeTwoHalfImage(0x06u);
+    std::fill(out.begin(), out.end(), 0xa5u);
+    Require(scePfsPread(out.data(), out.size(), half, restarted.data(), work.data()) == InvalidTable);
+    for (std::uint8_t b : out) Require(b == 0xa5u);
+}
 
-    std::vector<std::uint8_t> withCrc;
-    withCrc.push_back(0xcc);
-    withCrc.push_back(0x86);
-    AppendNormalQuantum(withCrc, std::vector<std::uint8_t>{0x22}, true);
-    withCrc[5] ^= 0x01;
-    std::array<std::uint64_t, 6> crcCmd{withCrc.size(), 0, withCrc.size(), 0, 0, 0};
-    Require(scePfsPreadDecompressBlock(withCrc.data(), dst.data(), crcCmd.data(), 16, 0, work.data()) == InvalidTable);
+void FramedKrakenQuantaAndErrors() {
+    std::vector<std::uint8_t> work(scePfsGetWorkBufferSize());
 
-    std::array<std::uint64_t, 6> zeroExtentCmd{16, 0, 0, 0, 0, 0};
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), dst.data(), zeroExtentCmd.data(), 16, 0, work.data()) == InvalidTable);
+    {
+        std::vector<std::uint8_t> exp(0x40000u);
+        std::fill(exp.begin(), exp.begin() + 0x20000u, 'K');
+        for (std::size_t i = 0; i < 0x20000u; ++i) exp[0x20000u + i] = ((i * 3u + (i >> 5)) & 1u) ? 'Q' : 'P';
+        const auto sub0 = LongEntropyFrame(3u, 0x20000u, {'K'});
+        std::vector<std::uint8_t> sub1Exp(exp.begin() + 0x20000u, exp.end());
+        const auto sub1 = BuildSparseHuffman(sub1Exp, {'P', 'Q'}, 1u, false);
+        std::vector<std::uint8_t> qPayload;
+        qPayload.insert(qPayload.end(), sub0.begin(), sub0.end());
+        qPayload.insert(qPayload.end(), sub1.begin(), sub1.end());
+        const auto framed = FrameKrakenQuantum(qPayload);
+        std::vector<std::uint8_t> out(exp.size(), 0xcd);
+        Require(KrakenDecompress(framed.data(), framed.size(), out.data(), 0, out.size(), 0) == KrakenStatus::Ok);
+        Require(out == exp);
+    }
 
-    std::array<std::uint64_t, 6> smallEncodedCmd{8, 0, 16, 0, 0, 0};
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), dst.data(), smallEncodedCmd.data(), 16, 0, work.data()) == InvalidTable);
+    {
+        std::vector<std::uint8_t> buf(0x40100u, 0);
+        for (std::size_t i = 0; i < 0x40000u; ++i) buf[i] = static_cast<std::uint8_t>((i * 17u + 3u) & 0xffu);
+        const std::vector<std::uint8_t> wmCont{0x0cu, 0x06u, 0x03u, 0xffu, 0xffu, 0x00u, 0x07u};
+        Require(KrakenDecompress(wmCont.data(), wmCont.size(), buf.data(), 0x40000u, 256u, 0) == KrakenStatus::Ok);
+        for (std::size_t i = 0; i < 256u; ++i) Require(buf[0x40000u + i] == buf[0x40000u - 8u + i]);
+        const std::vector<std::uint8_t> wmRestart{0x8cu, 0x06u, 0x03u, 0xffu, 0xffu, 0x00u, 0x07u};
+        Require(KrakenDecompress(wmRestart.data(), wmRestart.size(), buf.data(), 0x40000u, 256u, 0) == KrakenStatus::InvalidStream);
+    }
 
-    std::array<std::uint64_t, 6> zeroLenV3{16, 0, 0x8000000000000000ULL, 0, 0, 0};
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), dst.data(), zeroLenV3.data(), 0, 0, work.data()) == InvalidTable);
+    {
+        const std::vector<std::uint8_t> oneByteNormalQuantum{0x8cu, 0x06u, 0x00u, 0x00u, 0x00u, 0x5au};
+        std::vector<std::uint8_t> out(256u, 0xcd);
+        Require(KrakenDecompress(oneByteNormalQuantum.data(), oneByteNormalQuantum.size(), out.data(), 0, out.size(), 0) == KrakenStatus::InvalidStream);
+    }
 
-    Require(scePfsPreadDecompressBlock(validCompressed.data(), dst.data(), cmd.data(), 16, UINT64_MAX - 4, work.data()) == OutOfRange);
+    {
+        const std::vector<std::uint8_t> checksumFlagged{0x8cu, 0x86u, 0x07u, 0xffu, 0xffu, 0x5au};
+        std::vector<std::uint8_t> out(256u, 0xcd);
+        Require(KrakenDecompress(checksumFlagged.data(), checksumFlagged.size(), out.data(), 0, out.size(), 0) == KrakenStatus::UnsupportedCodec);
+        std::array<std::uint64_t, 6> cmd{checksumFlagged.size(), 0, checksumFlagged.size(), 0, 0, 0};
+        Require(scePfsPreadDecompressBlock(checksumFlagged.data(), out.data(), cmd.data(), 16u, 0, work.data()) == UnsupportedFormat);
+    }
+
+    {
+        const std::vector<std::uint8_t> nonKrakenCodec{0x8cu, 0x0cu, 0x07u, 0xffu, 0xffu, 0x5au};
+        std::vector<std::uint8_t> out(256u, 0xcd);
+        Require(KrakenDecompress(nonKrakenCodec.data(), nonKrakenCodec.size(), out.data(), 0, out.size(), 0) == KrakenStatus::UnsupportedCodec);
+        std::array<std::uint64_t, 6> cmd{nonKrakenCodec.size(), 0, nonKrakenCodec.size(), 0, 0, 0};
+        Require(scePfsPreadDecompressBlock(nonKrakenCodec.data(), out.data(), cmd.data(), 16u, 0, work.data()) == UnsupportedFormat);
+    }
+
+    {
+        const std::vector<std::uint8_t> valid{0x8cu, 0x06u, 0x07u, 0xffu, 0xffu, 0x5au};
+        std::array<std::uint64_t, 6> cmd{valid.size(), 0, valid.size(), 0, 0, 0};
+        std::array<std::uint8_t, 16> dst{};
+        dst.fill(0xa5u);
+        std::vector<std::uint8_t> badMagic = valid;
+        badMagic[0] = 0x00u;
+        Require(scePfsPreadDecompressBlock(badMagic.data(), dst.data(), cmd.data(), 16u, 0, work.data()) == InvalidTable);
+        std::vector<std::uint8_t> truncated(valid.begin(), valid.end() - 1);
+        std::array<std::uint64_t, 6> truncCmd{truncated.size(), 0, truncated.size(), 0, 0, 0};
+        Require(scePfsPreadDecompressBlock(truncated.data(), dst.data(), truncCmd.data(), 16u, 0, work.data()) == InvalidTable);
+        std::array<std::uint64_t, 6> zeroExtentCmd{16u, 0, 0, 0, 0, 0};
+        Require(scePfsPreadDecompressBlock(valid.data(), dst.data(), zeroExtentCmd.data(), 16u, 0, work.data()) == InvalidTable);
+        std::array<std::uint64_t, 6> smallEncodedCmd{8u, 0, 16u, 0, 0, 0};
+        Require(scePfsPreadDecompressBlock(valid.data(), dst.data(), smallEncodedCmd.data(), 16u, 0, work.data()) == InvalidTable);
+        std::array<std::uint64_t, 6> zeroLenV3{16u, 0, 0x8000000000000000ULL, 0, 0, 0};
+        Require(scePfsPreadDecompressBlock(valid.data(), dst.data(), zeroLenV3.data(), 0, 0, work.data()) == InvalidTable);
+        Require(scePfsPreadDecompressBlock(valid.data(), dst.data(), cmd.data(), 16u, UINT64_MAX - 4u, work.data()) == OutOfRange);
+        for (std::uint8_t b : dst) Require(b == 0xa5u);
+    }
 }
 
 }
@@ -1185,11 +1115,8 @@ int main() {
     }
     CompressedReadsV2();
     CompressedReadsV3();
-    V3BareEntropyAndFiveByteHeader();
-    CrossHalfMatchHistory();
-    Framed256KiBQuanta();
-    TrailingZeroLiteralCommandRejected();
-    DecompressErrorsAndFaults();
+    CrossHalfMatchHistoryV3();
+    FramedKrakenQuantaAndErrors();
     HeaderReadCommand();
     BlockTableReadCommand();
     BlockTableReadCommandV3();
