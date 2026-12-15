@@ -1321,6 +1321,41 @@ void CheckMemoryExports() {
             }
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(contiguousBase), PageSize * 4) == 0,
                     "unmap 4-page flexible range for contiguous batch prepared discard test failed");
+
+            void* sevenBase = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&sevenBase, PageSize * 7, GuestProtReadWrite, 0) == 0 && sevenBase != nullptr,
+                    "map 7-page flexible range for concurrent-unwatch batch prepared discard test failed");
+            auto* sevenBytes = static_cast<unsigned char*>(sevenBase);
+            const auto sevenAddr = reinterpret_cast<std::uintptr_t>(sevenBase);
+            if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(sevenAddr, PageSize * 7),
+                        "7-page flexible range not covered by write watch");
+                const std::array<std::uintptr_t, 2> starts{sevenAddr + PageSize, sevenAddr + PageSize * 4};
+                const std::array<std::uintptr_t, 2> ends{sevenAddr + PageSize * 2, sevenAddr + PageSize * 5};
+                void* preparedBatch = GuestWriteWatch::GuestWriteWatchPrepareDiscardRanges_nid_no_patch(
+                    starts.data(), ends.data(), starts.size(), true);
+                Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(sevenBytes, PageSize),
+                        "unregister first page before 7-page batch commit failed");
+                void* replaceGuard = GuestWriteWatch::GuestWriteWatchBeginReplace_nid_no_patch();
+                Require(GuestWriteWatch::GuestWriteWatchCommitDiscardRange_nid_no_patch(
+                            preparedBatch, replaceGuard, sevenBytes + PageSize, PageSize, PROT_NONE),
+                        "7-page batch commit discard failed on first cut");
+                Require(GuestWriteWatch::GuestWriteWatchCommitDiscardRange_nid_no_patch(
+                            preparedBatch, replaceGuard, sevenBytes + PageSize * 4, PageSize, PROT_NONE),
+                        "7-page batch commit discard failed on second cut");
+                GuestWriteWatch::GuestWriteWatchEndReplace_nid_no_patch(replaceGuard);
+                GuestWriteWatch::GuestWriteWatchDestroyPreparedDiscardRanges_nid_no_patch(preparedBatch);
+                Require(!GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(sevenAddr, PageSize * 2),
+                        "7-page batch discard left watch active on unwatched or first-cut pages");
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(sevenAddr + PageSize * 2, PageSize * 2),
+                        "7-page batch discard dropped watch on pages 2-3");
+                Require(!GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(sevenAddr + PageSize * 4, PageSize),
+                        "7-page batch discard left watch active on page 4");
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(sevenAddr + PageSize * 5, PageSize * 2),
+                        "7-page batch discard dropped watch on pages 5-6");
+            }
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(sevenBase), PageSize * 7) == 0,
+                    "unmap 7-page flexible range for concurrent-unwatch batch prepared discard test failed");
         }
         {
             void* targetPage = nullptr;
@@ -1773,7 +1808,7 @@ void CheckFixedRemapInSystemReserved() {
     constexpr std::size_t RegionBytes = 2 * StepBytes;
     const auto failed = reinterpret_cast<void*>(~std::uintptr_t{0});
     void* base = nullptr;
-    for (std::uintptr_t candidate = 0x900000000ull; candidate < 0xE00000000ull; candidate += 0x10000000ull) {
+    for (std::uintptr_t candidate = 0x900000000ull + GuestArena::GuestAddressOffset; candidate < 0xE00000000ull + GuestArena::GuestAddressOffset; candidate += 0x10000000ull) {
         void* const target = reinterpret_cast<void*>(candidate);
         void* const mapped = ::mmap(target, RegionBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (mapped == target) {

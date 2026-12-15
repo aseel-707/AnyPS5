@@ -1349,11 +1349,17 @@ public:
         std::map<std::uintptr_t, Range>::node_type rangeSplitNode;
     };
 
+    struct PreparedCut {
+        std::uintptr_t begin = 0;
+        std::uintptr_t end = 0;
+        std::map<std::uintptr_t, Range>::node_type rangeSplitNode;
+    };
+
     struct PreparedDiscardBatch {
         std::vector<std::map<std::uintptr_t, std::uintptr_t>::node_type> discardNodes;
-        std::vector<std::map<std::uintptr_t, Range>::node_type> rangeSplitNodes;
+        std::vector<PreparedCut> cuts;
         std::size_t nextDiscardNode = 0;
-        std::size_t nextRangeSplitNode = 0;
+        std::size_t nextCut = 0;
     };
 
     std::unique_lock<std::shared_mutex> LockTransition() {
@@ -1397,7 +1403,8 @@ public:
             if (e > b) intervals.emplace_back(b, e);
         }
         if (intervals.empty()) return nullptr;
-        std::vector<std::size_t> splitLeftPages;
+        std::sort(intervals.begin(), intervals.end());
+        std::vector<std::size_t> splitPages(intervals.size(), 0);
         std::size_t discardNodeCount = 0;
         {
             const Lock lock(_lock);
@@ -1418,7 +1425,9 @@ public:
                     const auto cutEnd = std::min(intervals[k].second, rEnd);
                     if (cutBegin < cutEnd) {
                         if (curBegin < cutBegin && cutEnd < rEnd) {
-                            splitLeftPages.push_back(static_cast<std::size_t>((cutBegin - curBegin) / _page));
+                            const auto leftPages = static_cast<std::size_t>((cutBegin - rBegin) / _page);
+                            const auto rightPages = static_cast<std::size_t>((rEnd - cutEnd) / _page);
+                            splitPages[k] = std::max(splitPages[k], std::min(leftPages, rightPages));
                         }
                         curBegin = cutEnd;
                     }
@@ -1455,11 +1464,14 @@ public:
         auto batch = std::make_unique<PreparedDiscardBatch>();
         batch->discardNodes.reserve(discardNodeCount);
         for (std::size_t i = 0; i < discardNodeCount; ++i) batch->discardNodes.push_back(makeDiscardNode());
-        batch->rangeSplitNodes.reserve(splitLeftPages.size());
-        for (const auto pages : splitLeftPages) {
-            auto node = makeRangeNode();
-            if (pages > 0) node.mapped().pages.reserve(pages);
-            batch->rangeSplitNodes.push_back(std::move(node));
+        batch->cuts.reserve(intervals.size());
+        for (std::size_t i = 0; i < intervals.size(); ++i) {
+            PreparedCut cut{intervals[i].first, intervals[i].second, {}};
+            if (splitPages[i] > 0) {
+                cut.rangeSplitNode = makeRangeNode();
+                cut.rangeSplitNode.mapped().pages.reserve(splitPages[i]);
+            }
+            batch->cuts.push_back(std::move(cut));
         }
         return batch.release();
     }
@@ -1526,11 +1538,31 @@ public:
     }
 
     bool DiscardBatchLockedNoexcept(PreparedDiscardBatch* batch, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        if (!_available || end <= begin) return false;
+        begin = pageStart(begin);
+        end = pageEnd(end);
+        if (end <= begin) return false;
         auto* discardNode = batch != nullptr && batch->nextDiscardNode < batch->discardNodes.size() ? &batch->discardNodes[batch->nextDiscardNode] : nullptr;
-        auto* rangeSplitNode = batch != nullptr && batch->nextRangeSplitNode < batch->rangeSplitNodes.size() ? &batch->rangeSplitNodes[batch->nextRangeSplitNode] : nullptr;
+        std::map<std::uintptr_t, Range>::node_type* rangeSplitNode = nullptr;
+        if (batch != nullptr) {
+            for (std::size_t i = batch->nextCut; i < batch->cuts.size(); ++i) {
+                if (batch->cuts[i].begin == begin && batch->cuts[i].end == end) {
+                    if (batch->cuts[i].rangeSplitNode) rangeSplitNode = &batch->cuts[i].rangeSplitNode;
+                    batch->nextCut = i + 1;
+                    break;
+                }
+            }
+            if (rangeSplitNode == nullptr) {
+                for (std::size_t i = 0; i < batch->nextCut && i < batch->cuts.size(); ++i) {
+                    if (batch->cuts[i].begin == begin && batch->cuts[i].end == end && batch->cuts[i].rangeSplitNode) {
+                        rangeSplitNode = &batch->cuts[i].rangeSplitNode;
+                        break;
+                    }
+                }
+            }
+        }
         const bool erased = DiscardLockedWithNodesNoexcept(discardNode, rangeSplitNode, begin, end, newProtection);
         if (discardNode != nullptr && !*discardNode) ++batch->nextDiscardNode;
-        if (rangeSplitNode != nullptr && !*rangeSplitNode) ++batch->nextRangeSplitNode;
         return erased;
     }
 
