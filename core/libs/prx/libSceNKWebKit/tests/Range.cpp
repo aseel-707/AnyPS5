@@ -1072,6 +1072,85 @@ void TestConcurrentRangeToStringAndStorageMapRetain() {
     NKWebKit::WtfAbi::Release(str);
 }
 
+void TestConcurrentRangeToStringJsonAndIcuRetain() {
+    DomFixture dom;
+    Node* doc = dom.MakeDocument();
+    Node* text = dom.MakeText("concurrent-json-icu-string");
+    DomFixture::Append(doc, text);
+
+    ScopedRange range(doc);
+    ExceptionOrVoid ex{};
+    Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, text) == &ex && ex.hasValue);
+
+    StringImpl* str = nullptr;
+    Require(_ZNK7WebCore5Range8toStringEv(&str, range.ptr) == &str && str != nullptr);
+    const unsigned initialRef = str->refCount;
+
+    {
+        auto obj = _ZN3WTF8JSONImpl6Object6createEv();
+        std::atomic_ref<unsigned>(str->refCount).fetch_add(2U, std::memory_order_relaxed);
+        NKWebKit::WtfAbi::String shared{str};
+        auto val = _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(shared);
+
+        constexpr unsigned tableSize = 8U;
+        auto* storage = static_cast<unsigned char*>(
+            _ZN3WTF16fastZeroedMallocEm(16U + std::size_t(tableSize) * sizeof(NKWebKit::JsonAbi::StringValuePair)));
+        auto* table = reinterpret_cast<NKWebKit::JsonAbi::StringValuePair*>(storage + 16U);
+        auto* meta = reinterpret_cast<unsigned*>(table);
+        meta[-1] = tableSize;
+        meta[-2] = tableSize - 1U;
+        meta[-3] = 1U;
+        meta[-4] = 0U;
+        unsigned hash = str->hashAndFlags >> 8U;
+        if (!hash) hash = _ZNK3WTF10StringImpl12hashSlowCaseEv(str);
+        const unsigned slot = hash & (tableSize - 1U);
+        std::atomic_ref<unsigned>(str->refCount).fetch_add(2U, std::memory_order_relaxed);
+        table[slot].key.impl = str;
+        table[slot].value.ptr = val.Leak();
+        obj.Get()->map.table = table;
+
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t] {
+                for (int i = 0; i < 500; ++i) {
+                    const int mode = t & 3;
+                    if (mode == 0) {
+                        auto constructed = _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(shared);
+                        if (!constructed.Get() || constructed.Get()->data.string != str) {
+                            failed.store(true);
+                            return;
+                        }
+                    } else if (mode == 1) {
+                        NKWebKit::WtfAbi::String out{nullptr};
+                        if (!_ZNK3WTF8JSONImpl10ObjectBase9getStringERKNS_6StringERS2_(obj.Get(), shared, out)
+                            || out.impl != str) {
+                            failed.store(true);
+                            return;
+                        }
+                    } else if (mode == 2) {
+                        NKWebKit::WtfAbi::String normalized = _ZN3WTF13normalizedNFCERKNS_6StringE(&shared);
+                        if (normalized.impl != str) {
+                            failed.store(true);
+                            return;
+                        }
+                    } else {
+                        NKWebKit::WtfAbi::String replaced = _ZN3WTF10StringImpl7replaceEDsDs(str, u'Z', u'Q');
+                        if (replaced.impl != str) {
+                            failed.store(true);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        Require(!failed.load());
+    }
+    Require(str->refCount == initialRef);
+    NKWebKit::WtfAbi::Release(str);
+}
+
 }  // namespace
 
 int main() {
@@ -1085,6 +1164,7 @@ int main() {
     TestConcurrentRangeAndTreeWalkerRefCounts();
     TestTreeWalkerFailedLastRefDoesNotPublishReplacement();
     TestConcurrentRangeToStringAndStorageMapRetain();
+    TestConcurrentRangeToStringJsonAndIcuRetain();
     TestGuestFaultsAndUnimplementedStubs();
     return 0;
 }
