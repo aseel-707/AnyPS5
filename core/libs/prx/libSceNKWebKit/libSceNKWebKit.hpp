@@ -161,3 +161,4 @@
 #include "prx/libSceNKWebKit/include/DisplayListDrawGlyphsExports.hpp"
 #include "prx/libSceNKWebKit/include/SharedBufferExports.hpp"
 #include "prx/libSceNKWebKit/include/PathExports.hpp"
+#include "prx/libSceNKWebKit/include/MatrixTransformOperationExports.hpp"
