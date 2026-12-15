@@ -1,9 +1,11 @@
 #pragma once
 
+#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/utypes.h"
 #include "uresimp.h"
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace Icu {
@@ -39,6 +41,7 @@ private:
     UResourceBundle* guest_ = nullptr;
     UResourceBundle before_{};
     UResourceBundle staged_{};
+    std::optional<GuestArena::HostWrite> heapFillWrite_;
     bool isStack_ = false;
     bool wasRegistered_ = false;
 };

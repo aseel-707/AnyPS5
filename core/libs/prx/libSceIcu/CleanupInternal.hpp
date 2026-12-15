@@ -2,6 +2,6 @@
 
 namespace Icu {
 
-void RunRegisteredLibraryCleanups();
+void RunGlobalCleanup(void (*resetConfiguration)());
 
 }

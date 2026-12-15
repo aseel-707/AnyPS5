@@ -15,6 +15,9 @@
 #undef ures_getStringByKey
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -22,9 +25,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -953,6 +958,102 @@ std::int8_t APS5_VABI CleanupFuncThrows() {
     throw std::runtime_error("simulated cleanup failure");
 }
 
+std::atomic<int> TrackedAllocCalls{0};
+std::atomic<int> TrackedFreeCalls{0};
+
+void* APS5_VABI TrackedAlloc(const void*, std::size_t size) {
+    TrackedAllocCalls.fetch_add(1, std::memory_order_relaxed);
+    return std::malloc(size);
+}
+
+void* APS5_VABI TrackedRealloc(const void*, void* ptr, std::size_t size) {
+    return std::realloc(ptr, size);
+}
+
+void APS5_VABI TrackedFree(const void*, void* ptr) {
+    TrackedFreeCalls.fetch_add(1, std::memory_order_relaxed);
+    std::free(ptr);
+}
+
+bool CustomAllocatorActive() {
+    const int allocBefore = TrackedAllocCalls.load(std::memory_order_relaxed);
+    const int freeBefore = TrackedFreeCalls.load(std::memory_order_relaxed);
+    try {
+        void* ptr = uprv_malloc_nid_postfix(16);
+        if (!ptr) return false;
+        static_cast<void>(uprv_realloc_nid_postfix(ptr, 0));
+    } catch (const std::exception&) {
+        return false;
+    }
+    const int allocAfter = TrackedAllocCalls.load(std::memory_order_relaxed);
+    const int freeAfter = TrackedFreeCalls.load(std::memory_order_relaxed);
+    return allocAfter > allocBefore && freeAfter > freeBefore;
+}
+
+std::mutex BlockingCleanupMutex;
+std::condition_variable BlockingCleanupCv;
+bool BlockingCleanupEntered = false;
+bool BlockingCleanupRelease = false;
+std::atomic<bool> BlockingCleanupSawCustomAllocator{false};
+std::atomic<bool> BlockingCleanupFinished{false};
+std::atomic<int> ReplacementCleanupCalls{0};
+std::atomic<bool> ReplacementCleanupRanAfterBlocking{false};
+std::atomic<bool> ReplacementCleanupSawCustomAllocator{false};
+std::atomic<bool> ReentrantCleanupSawCustomAllocator{false};
+
+std::int8_t APS5_VABI CleanupFuncBlocking() {
+    {
+        const std::lock_guard lock(BlockingCleanupMutex);
+        BlockingCleanupEntered = true;
+    }
+    BlockingCleanupCv.notify_all();
+    {
+        std::unique_lock lock(BlockingCleanupMutex);
+        BlockingCleanupCv.wait(lock, [] { return BlockingCleanupRelease; });
+    }
+    BlockingCleanupSawCustomAllocator.store(CustomAllocatorActive(), std::memory_order_release);
+    BlockingCleanupFinished.store(true, std::memory_order_release);
+    return 1;
+}
+
+std::int8_t APS5_VABI CleanupFuncReplacement() {
+    ReplacementCleanupRanAfterBlocking.store(
+        BlockingCleanupFinished.load(std::memory_order_acquire), std::memory_order_release);
+    ReplacementCleanupSawCustomAllocator.store(CustomAllocatorActive(), std::memory_order_release);
+    ReplacementCleanupCalls.fetch_add(1, std::memory_order_relaxed);
+    return 1;
+}
+
+std::int8_t APS5_VABI CleanupFuncCallsGlobal() {
+    u_cleanup_nid_postfix();
+    ReentrantCleanupSawCustomAllocator.store(CustomAllocatorActive(), std::memory_order_release);
+    return 1;
+}
+
+void ResetBlockingCleanupState() {
+    const std::lock_guard lock(BlockingCleanupMutex);
+    BlockingCleanupEntered = false;
+    BlockingCleanupRelease = false;
+    BlockingCleanupSawCustomAllocator.store(false, std::memory_order_relaxed);
+    BlockingCleanupFinished.store(false, std::memory_order_relaxed);
+    ReplacementCleanupCalls.store(0, std::memory_order_relaxed);
+    ReplacementCleanupRanAfterBlocking.store(false, std::memory_order_relaxed);
+    ReplacementCleanupSawCustomAllocator.store(false, std::memory_order_relaxed);
+}
+
+void WaitForBlockingCleanupEntry() {
+    std::unique_lock lock(BlockingCleanupMutex);
+    BlockingCleanupCv.wait(lock, [] { return BlockingCleanupEntered; });
+}
+
+void ReleaseBlockingCleanup() {
+    {
+        const std::lock_guard lock(BlockingCleanupMutex);
+        BlockingCleanupRelease = true;
+    }
+    BlockingCleanupCv.notify_all();
+}
+
 void TestUclnExports() {
     CleanupCounterA = 0;
     CleanupCounterB = 0;
@@ -978,6 +1079,112 @@ void TestUclnExports() {
     Require(Throws([&] { u_cleanup_nid_postfix(); }), "u_cleanup propagates cleanup callback exception");
     Require(CleanupCounterA == 1, "u_cleanup invokes remaining ucln callbacks despite earlier throw");
     Require(std::string_view(u_getDataDirectory_nid_postfix()).empty(), "u_cleanup resets data directory despite callback throw");
+
+    {
+        std::int32_t memStatus = 0;
+        u_setMemoryFunctions_nid_postfix(nullptr, TrackedAlloc, TrackedRealloc, TrackedFree, &memStatus);
+        Require(memStatus == 0 && CustomAllocatorActive(), "custom allocator active before concurrent cleanup");
+
+        ResetBlockingCleanupState();
+        ucln_registerCleanup_nid_postfix(4, CleanupFuncBlocking);
+        std::atomic<bool> globalFinished{false};
+        std::thread singleSlotThread([] { ucln_cleanupOne_nid_postfix(4); });
+        WaitForBlockingCleanupEntry();
+
+        std::thread globalThread([&] {
+            u_cleanup_nid_postfix();
+            globalFinished.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Require(!globalFinished.load(std::memory_order_acquire),
+            "u_cleanup waits for in-flight ucln_cleanupOne before resetting hooks");
+
+        ReleaseBlockingCleanup();
+        singleSlotThread.join();
+        globalThread.join();
+        Require(globalFinished.load(std::memory_order_acquire), "u_cleanup completed after ucln_cleanupOne");
+        Require(BlockingCleanupSawCustomAllocator.load(std::memory_order_acquire),
+            "in-flight ucln_cleanupOne retained custom allocator hooks until completion");
+        Require(!CustomAllocatorActive(), "u_cleanup reset custom allocator hooks after ucln_cleanupOne finished");
+    }
+
+    {
+        std::int32_t memStatus = 0;
+        u_setMemoryFunctions_nid_postfix(nullptr, TrackedAlloc, TrackedRealloc, TrackedFree, &memStatus);
+        Require(memStatus == 0 && CustomAllocatorActive(), "custom allocator active before replacement test");
+
+        ResetBlockingCleanupState();
+        ucln_registerCleanup_nid_postfix(4, CleanupFuncBlocking);
+        std::atomic<bool> globalFinished{false};
+        std::thread singleSlotThread([] { ucln_cleanupOne_nid_postfix(4); });
+        WaitForBlockingCleanupEntry();
+
+        ucln_registerCleanup_nid_postfix(4, CleanupFuncReplacement);
+        std::thread globalThread([&] {
+            u_cleanup_nid_postfix();
+            globalFinished.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Require(!globalFinished.load(std::memory_order_acquire),
+            "u_cleanup waits for in-flight callback even after registration replacement");
+        Require(ReplacementCleanupCalls.load(std::memory_order_acquire) == 0,
+            "replacement callback does not overlap in-flight callback on same slot");
+
+        ReleaseBlockingCleanup();
+        singleSlotThread.join();
+        globalThread.join();
+        Require(BlockingCleanupSawCustomAllocator.load(std::memory_order_acquire),
+            "original in-flight callback retained custom allocator hooks after replacement");
+        Require(ReplacementCleanupCalls.load(std::memory_order_acquire) == 1,
+            "u_cleanup ran replacement callback after original finished");
+        Require(ReplacementCleanupRanAfterBlocking.load(std::memory_order_acquire),
+            "replacement callback ran strictly after original callback finished");
+        Require(ReplacementCleanupSawCustomAllocator.load(std::memory_order_acquire),
+            "replacement callback retained custom allocator hooks before reset");
+        Require(!CustomAllocatorActive(), "u_cleanup reset custom allocator hooks after replacement finished");
+    }
+
+    {
+        std::int32_t memStatus = 0;
+        u_setMemoryFunctions_nid_postfix(nullptr, TrackedAlloc, TrackedRealloc, TrackedFree, &memStatus);
+        Require(memStatus == 0 && CustomAllocatorActive(), "custom allocator active before clear-replacement test");
+
+        ResetBlockingCleanupState();
+        ucln_registerCleanup_nid_postfix(4, CleanupFuncBlocking);
+        std::atomic<bool> globalFinished{false};
+        std::thread singleSlotThread([] { ucln_cleanupOne_nid_postfix(4); });
+        WaitForBlockingCleanupEntry();
+
+        ucln_registerCleanup_nid_postfix(4, nullptr);
+        std::thread globalThread([&] {
+            u_cleanup_nid_postfix();
+            globalFinished.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Require(!globalFinished.load(std::memory_order_acquire),
+            "u_cleanup still waits for in-flight callback after registration is cleared to null");
+
+        ReleaseBlockingCleanup();
+        singleSlotThread.join();
+        globalThread.join();
+        Require(BlockingCleanupSawCustomAllocator.load(std::memory_order_acquire),
+            "in-flight callback retained custom allocator hooks after registration was cleared");
+        Require(!CustomAllocatorActive(), "u_cleanup reset custom allocator hooks after cleared slot finished");
+    }
+
+    {
+        std::int32_t memStatus = 0;
+        u_setMemoryFunctions_nid_postfix(nullptr, TrackedAlloc, TrackedRealloc, TrackedFree, &memStatus);
+        Require(memStatus == 0 && CustomAllocatorActive(), "custom allocator active before reentrant test");
+
+        ReentrantCleanupSawCustomAllocator.store(false, std::memory_order_relaxed);
+        ucln_registerCleanup_nid_postfix(4, CleanupFuncCallsGlobal);
+        ucln_cleanupOne_nid_postfix(4);
+        Require(ReentrantCleanupSawCustomAllocator.load(std::memory_order_acquire),
+            "reentrant u_cleanup inside ucln_cleanupOne defers allocator reset until callback returns");
+        Require(!CustomAllocatorActive(),
+            "deferred u_cleanup resets allocator hooks after ucln_cleanupOne callback returns");
+    }
 }
 
 void* APS5_VABI TestAlloc(const void*, std::size_t size) {

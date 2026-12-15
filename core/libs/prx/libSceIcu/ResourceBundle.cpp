@@ -194,6 +194,7 @@ StagedFillInBundle::StagedFillInBundle(UResourceBundle* guestFillIn, const char*
     if (!guest_) return;
     isStack_ = !IsExistingHeapBundle(guest_);
     if (!isStack_) {
+        heapFillWrite_.emplace(guest_, sizeof(UResourceBundle));
         before_ = *guest_;
         wasRegistered_ = true;
         return;
