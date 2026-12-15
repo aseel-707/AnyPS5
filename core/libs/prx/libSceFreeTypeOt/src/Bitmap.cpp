@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 using namespace FreeType;
 
@@ -42,17 +44,17 @@ std::int32_t CopyBitmap(GuestMemoryRec* memory, const GuestBitmap& source, Guest
         return 0;
     }
     std::int64_t pitch = source.pitch;
-    if (pitch == IntMin) NotImplemented_nid_no_patch(function);
+    if (pitch == IntMin) throw std::invalid_argument(std::string(function) + ": bitmap pitch overflow");
     if (pitch < 0) pitch = -pitch;
     const std::int64_t size = pitch * static_cast<std::int32_t>(source.rows);
-    if (size > IntMax || size < IntMin) NotImplemented_nid_no_patch(function);
-    if (size > 0 && !memory) NotImplemented_nid_no_patch(function);
+    if (size > IntMax || size < IntMin) throw std::invalid_argument(std::string(function) + ": bitmap size overflow");
+    if (size > 0 && !memory) GuestFault_nid_no_patch(function);
     std::int32_t error = 0;
     auto* buffer = static_cast<unsigned char*>(OtMemQAlloc(memory, size, &error));
     if (!error) {
         if (size > 0 && !GuestCopyBytesInPreservingErrno(buffer, source.buffer, static_cast<std::size_t>(size))) {
             OtMemFree(memory, buffer);
-            NotImplemented_nid_no_patch(function);
+            GuestFault_nid_no_patch(function);
         }
         target = source;
         target.buffer = buffer;
@@ -69,17 +71,17 @@ int APS5_VABI sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(GuestGlyphSlotRec* sl
     const char* function = __func__;
     if (!slot) return 0;
     GuestGlyphSlotRec guestSlot{};
-    if (!GuestCopyBytesInPreservingErrno(&guestSlot, slot, sizeof(guestSlot))) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyBytesInPreservingErrno(&guestSlot, slot, sizeof(guestSlot))) GuestFault_nid_no_patch(function);
     if (guestSlot.format != GlyphFormatBitmap) return 0;
     auto* internal = static_cast<GuestSlotInternalRec*>(guestSlot.internal);
-    if (!internal) NotImplemented_nid_no_patch(function);
+    if (!internal) GuestFault_nid_no_patch(function);
     GuestSlotInternalRec guestInternal{};
-    if (!GuestCopyBytesInPreservingErrno(&guestInternal, internal, sizeof(guestInternal))) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyBytesInPreservingErrno(&guestInternal, internal, sizeof(guestInternal))) GuestFault_nid_no_patch(function);
     if (guestInternal.flags & GlyphOwnBitmap) return 0;
     auto* library = static_cast<GuestBitmapLibrary*>(guestSlot.library);
-    if (!library) NotImplemented_nid_no_patch(function);
+    if (!library) GuestFault_nid_no_patch(function);
     GuestBitmapLibrary guestLibrary{};
-    if (!GuestCopyBytesInPreservingErrno(&guestLibrary, library, sizeof(guestLibrary))) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyBytesInPreservingErrno(&guestLibrary, library, sizeof(guestLibrary))) GuestFault_nid_no_patch(function);
     GuestBitmap bitmap{};
     unsigned char* allocatedBuffer = nullptr;
     const std::int32_t error = CopyBitmap(guestLibrary.memory, guestSlot.bitmap, bitmap, function, allocatedBuffer);
@@ -90,14 +92,14 @@ int APS5_VABI sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(GuestGlyphSlotRec* sl
     errno = savedErrno;
     if (!updatedSlot) {
         if (allocatedBuffer) OtMemFree(guestLibrary.memory, allocatedBuffer);
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     }
     if (!GuestCopyBytesOutPreservingErrno(&internal->flags, &updatedFlags, sizeof(updatedFlags))) {
         savedErrno = errno;
         GuestCopyOut_nid_no_patch(&slot->bitmap, &guestSlot.bitmap, sizeof(guestSlot.bitmap));
         errno = savedErrno;
         if (allocatedBuffer) OtMemFree(guestLibrary.memory, allocatedBuffer);
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     }
     return 0;
 }

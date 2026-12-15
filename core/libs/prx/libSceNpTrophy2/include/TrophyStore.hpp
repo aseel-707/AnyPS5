@@ -47,8 +47,14 @@ public:
     explicit TrophyStore(std::filesystem::path directory);
 
     bool Unlock(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t trophyId, std::uint64_t tick);
+    bool Lock(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t trophyId);
     std::optional<std::uint64_t> UnlockTick(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t trophyId);
     std::size_t UnlockCount(std::int32_t userId, std::uint32_t serviceLabel);
+    std::vector<std::int32_t> RecordedTrophyIds(std::uint32_t serviceLabel);
+    bool RemoveTitle(std::int32_t userId, std::uint32_t serviceLabel);
+    bool RemoveUser(std::int32_t userId);
+    bool RemoveAll();
+    std::vector<std::uint32_t> ListServiceLabels(std::optional<std::int32_t> userId);
     std::filesystem::path RecordPath(std::int32_t userId, std::uint32_t serviceLabel) const;
 
 private:
@@ -74,6 +80,10 @@ public:
     std::uint64_t Increment(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t initial, std::uint64_t maximum);
     std::optional<std::uint64_t> Value(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId);
     std::map<std::uint64_t, std::uint64_t> Values(std::int32_t userId, std::uint32_t serviceLabel);
+    bool RemoveTitle(std::int32_t userId, std::uint32_t serviceLabel);
+    bool RemoveUser(std::int32_t userId);
+    bool RemoveAll();
+    std::vector<std::uint32_t> ListServiceLabels(std::optional<std::int32_t> userId);
     std::filesystem::path RecordPath(std::int32_t userId, std::uint32_t serviceLabel) const;
 
 private:
@@ -88,6 +98,7 @@ private:
 };
 
 StatStore& TitleStats();
+std::mutex& StoreTransactionMutex();
 
 struct ContextOwner {
     std::int32_t userId = 0;
