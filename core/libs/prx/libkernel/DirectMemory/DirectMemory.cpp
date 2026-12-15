@@ -2891,7 +2891,6 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     void* placed = originalHint;
     const int placedFlags = PlaceHintInReservation(&placed, len, flags, alignment);
     const bool effectiveFixed = placed != nullptr && (placedFlags & GuestMapFixedFlag) != 0;
-    if (effectiveFixed && FixedInSystemReserved(placed, len, placedFlags)) return SCE_KERNEL_ERROR_ENOMEM;
     if (effectiveFixed && receipt != nullptr && receipt->guestSlot != nullptr) {
         if (placed != originalHint) {
             const int savedErrno = errno;
@@ -3082,7 +3081,6 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     void* placed = originalHint;
     const int placedFlags = PlaceHintInReservation(&placed, len, flags, alignment);
     const bool effectiveFixed = placed != nullptr && (placedFlags & GuestMapFixedFlag) != 0;
-    if (effectiveFixed && FixedInSystemReserved(placed, len, placedFlags)) return SCE_KERNEL_ERROR_ENOMEM;
     if (!exclusive && effectiveFixed && receipt != nullptr && receipt->guestSlot != nullptr) {
         if (placed != originalHint) {
             const int savedErrno = errno;

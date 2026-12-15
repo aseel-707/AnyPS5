@@ -1767,6 +1767,54 @@ void CheckProcessAndSystemExports() {
 
 }
 
+#if defined(__linux__)
+void CheckFixedRemapInSystemReserved() {
+    constexpr std::size_t StepBytes = 1u << 20;
+    constexpr std::size_t RegionBytes = 2 * StepBytes;
+    const auto failed = reinterpret_cast<void*>(~std::uintptr_t{0});
+    void* base = nullptr;
+    for (std::uintptr_t candidate = 0x900000000ull; candidate < 0xE00000000ull; candidate += 0x10000000ull) {
+        void* const target = reinterpret_cast<void*>(candidate);
+        void* const mapped = ::mmap(target, RegionBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (mapped == target) {
+            base = mapped;
+            break;
+        }
+        if (mapped != MAP_FAILED) {
+            ::munmap(mapped, RegionBytes);
+        }
+    }
+    Require(base != nullptr, "failed to map probe range inside system reserved region");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(base, RegionBytes, true, true, false, false);
+    }
+    auto* const bytes = static_cast<unsigned char*>(base);
+    bytes[RegionBytes - 1] = 0x5Au;
+
+    void* const replaced = mmap_nid_postfix(base, StepBytes, 3, 0x1012, -1, 0);
+    Require(replaced == base && bytes[RegionBytes - 1] == 0x5Au,
+            "MAP_FIXED anonymous remap over registered system-reserved range failed");
+    Require(mmap_nid_postfix(bytes + StepBytes, RegionBytes, 3, 0x1012, -1, 0) == failed,
+            "MAP_FIXED anonymous remap extending into unmapped system-reserved range should fail");
+
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, 4 * StepBytes, 0, 0, &physical) == 0,
+            "sceKernelAllocateDirectMemory failed for system-reserved remap test");
+    void* directReplaced = base;
+    Require(sceKernelMapDirectMemory(&directReplaced, StepBytes, 3, 0x10, physical, 0) == 0 && directReplaced == base,
+            "MAP_FIXED direct remap over registered system-reserved range failed");
+    void* directPast = bytes + StepBytes;
+    Require(sceKernelMapDirectMemory(&directPast, RegionBytes, 3, 0x10, physical, 0) == SCE_KERNEL_ERROR_ENOMEM,
+            "MAP_FIXED direct remap extending into unmapped system-reserved range should return ENOMEM");
+
+    Require(munmap_nid_postfix(base, RegionBytes) == 0,
+            "munmap failed after system-reserved fixed remap test");
+    Require(sceKernelReleaseDirectMemory(physical, 4 * StepBytes) == 0,
+            "sceKernelReleaseDirectMemory failed after system-reserved fixed remap test");
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc > 0 && argv[0] != nullptr) {
         g_selfExecutable = std::filesystem::absolute(argv[0]).string();
@@ -1801,6 +1849,9 @@ int main(int argc, char** argv) {
     CheckMemoryExports();
     CheckModuleExports();
     CheckProcessAndSystemExports();
+#if defined(__linux__)
+    CheckFixedRemapInSystemReserved();
+#endif
 
     std::filesystem::current_path(original);
     std::filesystem::remove_all(directory);
