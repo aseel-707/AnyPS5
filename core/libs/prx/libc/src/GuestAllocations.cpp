@@ -1219,7 +1219,17 @@ void* GuestAllocationsPrepareUnmapIfSerial_nid_no_patch(void* mutation, const vo
             GuestAllocationsRequireUnpinned_nid_postfix(mutation, reinterpret_cast<const void*>(match.cutStart), static_cast<std::size_t>(match.cutEnd - match.cutStart));
         }
         const auto verified = collectSerialMatches(address, end, mappingSerial);
-        if (verified.size() == matches.size() && std::equal(matches.begin(), matches.end(), verified.begin(), [](const auto& a, const auto& b) { return a.sameIdentity(b); })) {
+        const auto unpinned = [&] {
+            registry().readableLease.reset();
+            registry().allLease.reset();
+            for (const auto& match : verified) {
+                dropListedOverlapping(static_cast<std::uintptr_t>(match.cutStart), static_cast<std::size_t>(match.cutEnd - match.cutStart));
+                const auto found = registry().ranges.find(match.rangeAddress);
+                if (found == registry().ranges.end() || found->second.use_count() != 1) return false;
+            }
+            return true;
+        };
+        if (verified.size() == matches.size() && std::equal(matches.begin(), matches.end(), verified.begin(), [](const auto& a, const auto& b) { return a.sameIdentity(b); }) && unpinned()) {
             matches = std::move(verified);
             break;
         }

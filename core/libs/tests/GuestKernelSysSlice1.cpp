@@ -14,6 +14,9 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -626,6 +629,188 @@ void CheckMemoryExports() {
                 Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 &&
                             mappedAfterSys == mappedBefore,
                         "partial-range cleanup failure test did not restore resident fmem count");
+            }
+            {
+                void* leaseTarget = nullptr;
+                Require(sceKernelMapFlexibleMemoryInternal(&leaseTarget, PageSize * 2, GuestProtReadWrite, 0) == 0 &&
+                            leaseTarget != nullptr,
+                        "initial 2-page flexible map for re-leased serial-unmap test failed");
+                auto* leaseBytes = static_cast<unsigned char*>(leaseTarget);
+                std::memset(leaseBytes, 0x41, PageSize);
+                std::memset(leaseBytes + PageSize, 0x42, PageSize);
+                const auto lp0 = reinterpret_cast<std::uintptr_t>(leaseBytes);
+                const auto lp1 = lp0 + PageSize;
+                const auto lp2 = lp0 + PageSize * 2;
+                std::uint64_t leaseSerial = 0;
+                {
+                    const auto initialRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(lp0, false);
+                    Require(initialRange != nullptr && initialRange->mappingSerial != 0,
+                            "lookup for re-leased serial-unmap test failed");
+                    leaseSerial = initialRange->mappingSerial;
+                }
+                Require(sceKernelMprotect(leaseBytes, PageSize, GuestProtRead) == 0,
+                        "mprotect split for re-leased serial-unmap test failed");
+                static std::uintptr_t s_piece0Addr = 0;
+                static std::uintptr_t s_piece1Addr = 0;
+                static std::uint64_t s_pieceSerial = 0;
+                static std::weak_ptr<const GuestAllocations::Range> s_weakPiece0;
+                static GuestAllocations::Lease s_leasePiece0;
+                static GuestAllocations::Lease s_leasePiece1;
+                static std::atomic<bool> s_waitedPiece1{false};
+                static std::atomic<bool> s_waitedPiece0{false};
+                static std::atomic<bool> s_piece0StillMapped{false};
+                s_piece0Addr = lp0;
+                s_piece1Addr = lp1;
+                s_pieceSerial = leaseSerial;
+                s_waitedPiece1.store(false, std::memory_order_release);
+                s_waitedPiece0.store(false, std::memory_order_release);
+                s_piece0StillMapped.store(false, std::memory_order_release);
+                {
+                    const auto range0 = GuestAllocations::GuestAllocationsLookup_nid_postfix(lp0, false);
+                    const auto range1 = GuestAllocations::GuestAllocationsLookup_nid_postfix(lp1, false);
+                    Require(range0 != nullptr && range1 != nullptr,
+                            "lookup of split pieces for re-leased serial-unmap test failed");
+                    s_weakPiece0 = range0;
+                    GuestAllocations::Mapped map1;
+                    map1.push_back(range1);
+                    s_leasePiece1 = GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(map1);
+                }
+                GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix([](std::uintptr_t addr, std::size_t) -> bool {
+                    if (addr == s_piece1Addr && !s_waitedPiece1.exchange(true, std::memory_order_acq_rel)) {
+                        GuestAllocations::Mapped map0;
+                        map0.push_back(s_weakPiece0);
+                        s_leasePiece0 = GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(map0);
+                        s_leasePiece1.clear();
+                        return true;
+                    }
+                    if (addr == s_piece0Addr && !s_waitedPiece0.exchange(true, std::memory_order_acq_rel)) {
+                        const auto live0 = GuestAllocations::GuestAllocationsLookup_nid_postfix(s_piece0Addr, false);
+                        s_piece0StillMapped.store(live0 != nullptr && live0->mappingSerial == s_pieceSerial, std::memory_order_release);
+                        s_leasePiece0.clear();
+                        return true;
+                    }
+                    s_leasePiece0.clear();
+                    s_leasePiece1.clear();
+                    return true;
+                });
+                std::vector<std::pair<std::uintptr_t, std::size_t>> leaseReported;
+                bool leaseUnmapped = false;
+                {
+                    auto accountingGuard = FlexibleAccountingLock();
+                    leaseUnmapped = DoMunmapIfSerial(leaseTarget, PageSize * 2, leaseSerial, &leaseReported);
+                }
+                GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+                s_leasePiece0.clear();
+                s_leasePiece1.clear();
+                s_weakPiece0.reset();
+                Require(leaseUnmapped, "DoMunmapIfSerial failed in re-leased piece test");
+                Require(s_waitedPiece1.load(std::memory_order_acquire),
+                        "PrepareUnmapIfSerial did not wait for initially pinned piece 1");
+                Require(s_waitedPiece0.load(std::memory_order_acquire),
+                        "PrepareUnmapIfSerial did not re-check and wait for piece 0 re-leased during piece 1 wait");
+                Require(s_piece0StillMapped.load(std::memory_order_acquire),
+                        "piece 0 was unmapped before its re-acquired lease was released");
+                Require(leaseReported.size() == 2 &&
+                            leaseReported[0].first == lp0 && leaseReported[0].second == PageSize &&
+                            leaseReported[1].first == lp1 && leaseReported[1].second == PageSize,
+                        "DoMunmapIfSerial reported unexpected pieces after re-leased piece wait");
+                Require(!GuestRangeMapped(lp0, lp2),
+                        "re-leased serial-unmap test left pages registered");
+                Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                        "re-leased serial-unmap test did not restore flexible availability");
+                Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 &&
+                            mappedAfterSys == mappedBefore,
+                        "re-leased serial-unmap test did not restore resident fmem count");
+            }
+            {
+#ifdef _WIN32
+                void* outsideBase = VirtualAlloc(nullptr, PageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                Require(outsideBase != nullptr, "VirtualAlloc for outside-arena sibling release test failed");
+#else
+                void* outsideBase = ::mmap(nullptr, PageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                Require(outsideBase != MAP_FAILED && outsideBase != nullptr,
+                        "mmap for outside-arena sibling release test failed");
+                Require(!GuestArena::GuestArenaContains_nid_postfix(outsideBase, PageSize * 2),
+                        "mmap for outside-arena sibling release test unexpectedly landed inside GuestArena");
+#endif
+                auto* outsideBytes = static_cast<unsigned char*>(outsideBase);
+                std::memset(outsideBytes, 0x61, PageSize);
+                std::memset(outsideBytes + PageSize, 0x62, PageSize);
+                const auto op0 = reinterpret_cast<std::uintptr_t>(outsideBytes);
+                const auto op1 = op0 + PageSize;
+                const auto op2 = op0 + PageSize * 2;
+                {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Add(outsideBase, PageSize * 2, true, true, false);
+                }
+                std::uint64_t outsideSerial = 0;
+                {
+                    const auto initialRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(op0, false);
+                    Require(initialRange != nullptr && initialRange->mappingSerial != 0,
+                            "lookup for outside-arena sibling release test failed");
+                    outsideSerial = initialRange->mappingSerial;
+                }
+                Require(sceKernelMprotect(outsideBytes, PageSize, GuestProtRead) == 0,
+                        "mprotect split for outside-arena sibling release test failed");
+                static std::atomic<int> s_failFirstPieceCount{0};
+                static std::atomic<int> s_outsideReleaseCount{0};
+                static std::atomic<void*> s_lastReleasedOutsideAlloc{nullptr};
+                s_failFirstPieceCount.store(0, std::memory_order_release);
+                s_outsideReleaseCount.store(0, std::memory_order_release);
+                s_lastReleasedOutsideAlloc.store(nullptr, std::memory_order_release);
+                DirectMemoryFailBeforeSerialUnmapForTest([]() -> bool {
+                    return s_failFirstPieceCount.fetch_add(1, std::memory_order_acq_rel) == 0;
+                });
+                DirectMemoryObserveSerialReleaseForTest([](void* allocation) {
+                    s_lastReleasedOutsideAlloc.store(allocation, std::memory_order_release);
+                    s_outsideReleaseCount.fetch_add(1, std::memory_order_acq_rel);
+                });
+                std::vector<std::pair<std::uintptr_t, std::size_t>> outsideReported1;
+                bool outsideThrew = false;
+                try {
+                    (void)DoMunmapIfSerial(outsideBase, PageSize * 2, outsideSerial, &outsideReported1);
+                } catch (const std::system_error&) {
+                    outsideThrew = true;
+                }
+                DirectMemoryFailBeforeSerialUnmapForTest(nullptr);
+                Require(outsideThrew, "injected native serial-unmap failure on piece 0 did not throw");
+                Require(outsideReported1.size() == 1 &&
+                            outsideReported1[0].first == op1 && outsideReported1[0].second == PageSize,
+                        "partial outside-arena serial unmap did not report only committed piece 1");
+                Require(GuestRangeMapped(op0, op1) && !GuestRangeMapped(op1, op2),
+                        "partial outside-arena serial unmap did not keep piece 0 registered and piece 1 unmapped");
+                Require(outsideBytes[0] == 0x61,
+                        "partial outside-arena serial unmap clobbered or freed failed piece 0 pages");
+                Require(s_outsideReleaseCount.load(std::memory_order_acquire) == 0,
+                        "outside-arena allocation was released while sibling piece 0 failed to commit");
+#ifdef _WIN32
+                MEMORY_BASIC_INFORMATION mbi0{};
+                Require(VirtualQuery(outsideBytes, &mbi0, sizeof(mbi0)) == sizeof(mbi0) &&
+                            mbi0.State == MEM_COMMIT,
+                        "Windows failed piece 0 was not kept MEM_COMMIT");
+                MEMORY_BASIC_INFORMATION mbi1{};
+                Require(VirtualQuery(outsideBytes + PageSize, &mbi1, sizeof(mbi1)) == sizeof(mbi1) &&
+                            mbi1.State == MEM_RESERVE,
+                        "Windows committed sibling piece 1 was not kept MEM_RESERVE while piece 0 remained");
+#endif
+                std::vector<std::pair<std::uintptr_t, std::size_t>> outsideReported2;
+                Require(DoMunmapIfSerial(outsideBase, PageSize * 2, outsideSerial, &outsideReported2),
+                        "retry DoMunmapIfSerial for surviving piece 0 failed");
+                DirectMemoryObserveSerialReleaseForTest(nullptr);
+                Require(outsideReported2.size() == 1 &&
+                            outsideReported2[0].first == op0 && outsideReported2[0].second == PageSize,
+                        "retry DoMunmapIfSerial did not report piece 0");
+                Require(!GuestRangeMapped(op0, op2),
+                        "retry DoMunmapIfSerial left outside-arena pages registered");
+                Require(s_outsideReleaseCount.load(std::memory_order_acquire) == 1 &&
+                            s_lastReleasedOutsideAlloc.load(std::memory_order_acquire) == outsideBase,
+                        "outside-arena allocation was not released after final sibling piece committed");
+#ifdef _WIN32
+                MEMORY_BASIC_INFORMATION mbiAfter{};
+                Require(VirtualQuery(outsideBase, &mbiAfter, sizeof(mbiAfter)) == sizeof(mbiAfter) &&
+                            mbiAfter.State == MEM_FREE,
+                        "Windows outside-arena allocation was not MEM_FREE after all sibling pieces committed");
+#endif
             }
 #if defined(__linux__)
             {

@@ -1626,7 +1626,9 @@ static bool TryResetOrUnmapNative(void* addr, size_t len, bool inArena, const vo
 thread_local void (*t_overlapUnmapPrepare)(size_t) = nullptr;
 thread_local void (*t_overlapUnmapObserver)(std::uintptr_t, size_t) noexcept = nullptr;
 std::atomic<bool (*)()> g_failAfterOverlapUnmap{nullptr};
+std::atomic<bool (*)()> g_failBeforeSerialUnmap{nullptr};
 std::atomic<bool (*)()> g_failAfterSerialUnmap{nullptr};
+std::atomic<void (*)(void*)> g_serialReleaseObserver{nullptr};
 
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     constexpr int GuestMapFixed = 0x10;
@@ -1844,6 +1846,17 @@ static void ResetOrUnmapNative(void* addr, size_t len, bool inArena, const void*
         munmap_release(const_cast<void*>(allocation));
     else if (!VirtualFree(addr, len, MEM_DECOMMIT))
         throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "VirtualFree decommit failed");
+#endif
+}
+
+static void ReleaseOutsideArenaAllocation(void* allocation) {
+    if (const auto observer = g_serialReleaseObserver.load(std::memory_order_acquire); observer != nullptr) {
+        observer(allocation);
+    }
+#if defined(_WIN32)
+    munmap_release(allocation);
+#else
+    static_cast<void>(allocation);
 #endif
 }
 
@@ -3591,6 +3604,9 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
     std::vector<std::map<std::uintptr_t, ProtectedRange>::node_type> protectionSplits;
     std::vector<ScopedPreparedArenaRelease> arenaReleases;
     std::vector<bool> inArenaFlags;
+    std::vector<void*> pieceAllocations;
+    std::vector<bool> pieceLastFlags;
+    std::vector<bool> committed(count, false);
 #if defined(__linux__)
     std::vector<std::map<std::uintptr_t, FlexibleFile>::node_type> flexibleSplits;
 #elif defined(_WIN32)
@@ -3600,6 +3616,8 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
     protectionSplits.reserve(count);
     arenaReleases.reserve(count);
     inArenaFlags.reserve(count);
+    pieceAllocations.reserve(count);
+    pieceLastFlags.reserve(count);
 #if defined(__linux__)
     flexibleSplits.reserve(count);
 #elif defined(_WIN32)
@@ -3617,6 +3635,8 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
         const bool inArena = KernelArena::Get().Contains(pieceAddress, pieceBytes);
 #endif
         inArenaFlags.push_back(inArena);
+        pieceAllocations.push_back(pieceAllocation);
+        pieceLastFlags.push_back(pieceLast);
         arenaReleases.emplace_back(inArena ? pieceAddress : nullptr, inArena ? pieceBytes : 0);
         reservationSplits.push_back(MakeReservationSplitNode());
         protectionSplits.push_back(MakeProtectionSplitNode());
@@ -3644,7 +3664,10 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
         const auto pieceStart = reinterpret_cast<std::uintptr_t>(pieceAddress);
         const auto pieceEnd = pieceStart + pieceBytes;
         try {
-            ResetOrUnmapNative(pieceAddress, pieceBytes, inArenaFlags[i], pieceAllocation, pieceLast);
+            if (const auto fail = g_failBeforeSerialUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
+                throw std::system_error(ENOMEM, std::generic_category(), "injected native serial unmap failure");
+            }
+            ResetOrUnmapNative(pieceAddress, pieceBytes, inArenaFlags[i], pieceAllocation, false);
         } catch (...) {
             if (!firstFailure) firstFailure = std::current_exception();
             continue;
@@ -3660,6 +3683,7 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
             arenaReleases[i].Commit();
         }
         prepared.CommitPiece(i);
+        committed[i] = true;
         EraseReservationsNoexcept(pieceStart, pieceEnd, reservationSplits[i]);
         EraseProtectionsNoexcept(pieceStart, pieceEnd, protectionSplits[i]);
         if (unmappedPieces != nullptr) unmappedPieces->emplace_back(pieceStart, pieceBytes);
@@ -3672,6 +3696,22 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
             if (const auto fail = g_failAfterSerialUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
                 throw std::bad_alloc();
             }
+        } catch (...) {
+            if (!firstFailure) firstFailure = std::current_exception();
+        }
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!committed[i] || inArenaFlags[i] || !pieceLastFlags[i] || pieceAllocations[i] == nullptr) continue;
+        bool allSiblingsCommitted = true;
+        for (std::size_t j = 0; j < count; ++j) {
+            if (pieceAllocations[j] == pieceAllocations[i] && !committed[j]) {
+                allSiblingsCommitted = false;
+                break;
+            }
+        }
+        if (!allSiblingsCommitted) continue;
+        try {
+            ReleaseOutsideArenaAllocation(pieceAllocations[i]);
         } catch (...) {
             if (!firstFailure) firstFailure = std::current_exception();
         }
@@ -4041,8 +4081,16 @@ void DirectMemoryFailAfterOverlapUnmapForTest(bool (*fail)()) {
     g_failAfterOverlapUnmap.store(fail, std::memory_order_release);
 }
 
+void DirectMemoryFailBeforeSerialUnmapForTest(bool (*fail)()) {
+    g_failBeforeSerialUnmap.store(fail, std::memory_order_release);
+}
+
 void DirectMemoryFailAfterSerialUnmapForTest(bool (*fail)()) {
     g_failAfterSerialUnmap.store(fail, std::memory_order_release);
+}
+
+void DirectMemoryObserveSerialReleaseForTest(void (*observer)(void*)) {
+    g_serialReleaseObserver.store(observer, std::memory_order_release);
 }
 
 bool DirectMemoryReleaseClaimed(std::uint64_t first, std::uint64_t last, std::uint64_t* claimEnd) {
