@@ -66,6 +66,8 @@ constexpr unsigned kStringImplBufferOwned = 1u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
 constexpr unsigned kMaxSupportedSerializationVersion = 1u;
+constexpr std::size_t kMaxDecodedBytes = 64u * 1024u * 1024u;
+constexpr std::uint64_t kMaxDecodedCollectionSize = 65536u;
 constexpr std::uint32_t kNullStringLength = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint32_t kMaxStringLength = 0x7FFFFFFFu;
 
@@ -251,6 +253,7 @@ struct PlannedStringState {
 struct PlannedBufferState {
     unsigned refCount;
     unsigned retainDelta{0u};
+    unsigned releaseDelta{0u};
 };
 
 struct PlannedRefLedger {
@@ -284,7 +287,7 @@ PlannedBufferState& EnsurePlannedBuffer(SharedBuffer* buffer, PlannedRefLedger& 
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     ledger.bufferOrder.push_back(buffer);
-    auto [inserted, _] = ledger.buffers.emplace(buffer, PlannedBufferState{header.refCount, 0u});
+    auto [inserted, _] = ledger.buffers.emplace(buffer, PlannedBufferState{header.refCount, 0u, 0u});
     return inserted->second;
 }
 
@@ -356,13 +359,14 @@ void SimulateReleaseString(StringImpl* impl, PlannedRefLedger& ledger, const cha
 void SimulateReleaseBuffer(SharedBuffer* buffer, PlannedRefLedger& ledger, const char* function) {
     if (!buffer) return;
     auto& state = EnsurePlannedBuffer(buffer, ledger, function);
-    if (state.refCount == 0u) {
+    if (state.refCount == 0u || state.releaseDelta == std::numeric_limits<unsigned>::max()) {
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     if (state.refCount == 1u) {
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     --state.refCount;
+    ++state.releaseDelta;
 }
 
 void SimulateRetainEntry(const RawEntry& entry, PlannedRefLedger& ledger, const char* function) {
@@ -412,6 +416,37 @@ void RestoreAppliedRetains(
     }
 }
 
+void ApplyPlannedBufferUpdates(
+    const PlannedRefLedger& ledger,
+    std::vector<AppliedBufferRetain>& appliedBuffers,
+    const char* function) {
+    for (SharedBuffer* buffer : ledger.bufferOrder) {
+        const auto& state = ledger.buffers.at(buffer);
+        if (!state.retainDelta && !state.releaseDelta) continue;
+        auto* refPtr = reinterpret_cast<unsigned char*>(buffer) + offsetof(SharedBuffer, refCount);
+        const unsigned original = ReadGuestValue<unsigned>(refPtr, function);
+        if (original == 0u || original > std::numeric_limits<unsigned>::max() - state.retainDelta) {
+            GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+        }
+        const unsigned afterRetain = original + state.retainDelta;
+        if (state.releaseDelta > 0u) {
+            if (afterRetain < state.releaseDelta) {
+                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+            if (afterRetain == state.releaseDelta) {
+                NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+        }
+        const unsigned updated = afterRetain - state.releaseDelta;
+        if (updated != original) {
+            if (!TryWriteGuestValue(refPtr, updated)) {
+                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+            appliedBuffers.push_back({buffer, original});
+        }
+    }
+}
+
 template <typename T>
 void CommitRetainsAndPublish(
     const PlannedRefLedger& ledger,
@@ -420,6 +455,8 @@ void CommitRetainsAndPublish(
     const char* function) {
     std::vector<AppliedStringRetain> appliedStrings;
     std::vector<AppliedBufferRetain> appliedBuffers;
+    appliedStrings.reserve(ledger.stringOrder.size());
+    appliedBuffers.reserve(ledger.bufferOrder.size());
     try {
         for (StringImpl* impl : ledger.stringOrder) {
             const auto& state = ledger.strings.at(impl);
@@ -435,20 +472,7 @@ void CommitRetainsAndPublish(
             }
             appliedStrings.push_back({impl, original});
         }
-        for (SharedBuffer* buffer : ledger.bufferOrder) {
-            const auto& state = ledger.buffers.at(buffer);
-            if (!state.retainDelta) continue;
-            auto* refPtr = reinterpret_cast<unsigned char*>(buffer) + offsetof(SharedBuffer, refCount);
-            const unsigned original = ReadGuestValue<unsigned>(refPtr, function);
-            if (original == 0u || original > std::numeric_limits<unsigned>::max() - state.retainDelta) {
-                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-            }
-            const unsigned updated = original + state.retainDelta;
-            if (!TryWriteGuestValue(refPtr, updated)) {
-                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-            }
-            appliedBuffers.push_back({buffer, original});
-        }
+        ApplyPlannedBufferUpdates(ledger, appliedBuffers, function);
         if (!TryWriteGuestValue(destination, builtValue)) {
             GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
         }
@@ -456,16 +480,6 @@ void CommitRetainsAndPublish(
         RestoreAppliedRetains(appliedStrings, appliedBuffers);
         throw;
     }
-}
-
-void ReleaseGuestBuffer(SharedBuffer* buffer, const char* function) {
-    if (!buffer) return;
-    unsigned current = ReadGuestValue<unsigned>(
-        reinterpret_cast<const unsigned char*>(buffer) + offsetof(SharedBuffer, refCount), function);
-    if (current == 0u) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-    if (current == 1u) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    unsigned updated = current - 1u;
-    WriteGuestValue(reinterpret_cast<unsigned char*>(buffer) + offsetof(SharedBuffer, refCount), updated, function);
 }
 
 RawEntry BuildClonedRawEntry(const RawEntry& source) {
@@ -482,11 +496,9 @@ RawEntry BuildClonedRawEntry(const RawEntry& source) {
     return result;
 }
 
-void ReleaseRawEntry(const RawEntry& entry, const char* function) {
+void ReleaseRawEntryStrings(const RawEntry& entry) {
     if (entry.platformData.index == PasteboardCustomDataPlatformData::kIndexString) {
         NKWebKit::WtfAbi::Release(entry.platformData.string);
-    } else if (entry.platformData.index == PasteboardCustomDataPlatformData::kIndexSharedBuffer) {
-        ReleaseGuestBuffer(entry.platformData.buffer, function);
     }
     NKWebKit::WtfAbi::Release(entry.customData);
     NKWebKit::WtfAbi::Release(entry.type);
@@ -533,6 +545,16 @@ std::vector<RawEntry> ReadGuestEntries(const RawVectorHeader& header, const char
     }
     if (!ok) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     return entries;
+}
+
+void ValidateMovableVectorEntries(const RawVectorHeader& header, const char* function) {
+    const auto entries = ReadGuestEntries(header, function);
+    for (const auto& entry : entries) {
+        ValidatePlatformIndex(entry.platformData.index, function);
+        if (entry.platformData.index == PasteboardCustomDataPlatformData::kIndexSharedBuffer) {
+            ValidateLiveSharedBuffer(entry.platformData.buffer, function);
+        }
+    }
 }
 
 template <typename T>
@@ -614,7 +636,7 @@ PasteboardCustomDataEntry& AssignEntryCopy(
 
     const RawEntry cloned = BuildClonedRawEntry(source);
     CommitRetainsAndPublish(ledger, self, cloned, function);
-    ReleaseRawEntry(target, function);
+    ReleaseRawEntryStrings(target);
     return *self;
 }
 
@@ -646,8 +668,16 @@ PasteboardCustomDataEntry& AssignEntryMove(
     SimulateReleaseEntry(target, ledger, function);
 
     const RawEntry movedFrom = MakeMovedFromRawEntry();
-    TransferSingleSource(self, other, source, movedFrom, function);
-    ReleaseRawEntry(target, function);
+    std::vector<AppliedBufferRetain> appliedBuffers;
+    appliedBuffers.reserve(ledger.bufferOrder.size());
+    try {
+        ApplyPlannedBufferUpdates(ledger, appliedBuffers, function);
+        TransferSingleSource(self, other, source, movedFrom, function);
+    } catch (...) {
+        RestoreAppliedRetains({}, appliedBuffers);
+        throw;
+    }
+    ReleaseRawEntryStrings(target);
     return *self;
 }
 
@@ -672,7 +702,7 @@ void ConstructCustomDataFromParts(
     }
     StringImpl* originImpl = ReadGuestValue<StringImpl*>(origin, function);
     const RawVectorHeader dataHeader = ReadGuestValue<RawVectorHeader>(data, function);
-    ValidateReleasableVectorHeader(dataHeader, function);
+    ValidateMovableVectorEntries(dataHeader, function);
     const RawPasteboardCustomData built{originImpl, dataHeader};
     StringImpl* const nullOrigin = nullptr;
     const RawVectorHeader emptyVector{};
@@ -701,7 +731,7 @@ void ConstructCustomDataMove(PasteboardCustomData* self, PasteboardCustomData* o
     RequireWritableGuestBytes(self, sizeof(PasteboardCustomData), function);
     RequireWritableGuestBytes(other, sizeof(PasteboardCustomData), function);
     const RawPasteboardCustomData source = ReadGuestValue<RawPasteboardCustomData>(other, function);
-    ValidateReleasableVectorHeader(source.data, function);
+    ValidateMovableVectorEntries(source.data, function);
     if (self == other) return;
     if (RangesOverlap(self, sizeof(RawPasteboardCustomData), other, sizeof(RawPasteboardCustomData))) {
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
@@ -760,9 +790,9 @@ void DestroyCustomData(PasteboardCustomData* self, const char* function) {
     }
 
     const RawPasteboardCustomData empty{};
-    WriteGuestValue(self, empty, function);
+    CommitRetainsAndPublish(ledger, self, empty, function);
     for (const auto& entry : entries) {
-        ReleaseRawEntry(entry, function);
+        ReleaseRawEntryStrings(entry);
     }
     if (raw.data.buffer) _ZN3WTF8fastFreeEPv(raw.data.buffer);
     NKWebKit::WtfAbi::Release(raw.origin);
@@ -817,7 +847,7 @@ PasteboardCustomData& AssignCustomDataCopy(
     vectorBuf.ptr = nullptr;
 
     for (const auto& entry : oldEntries) {
-        ReleaseRawEntry(entry, function);
+        ReleaseRawEntryStrings(entry);
     }
     if (target.data.buffer) _ZN3WTF8fastFreeEPv(target.data.buffer);
     NKWebKit::WtfAbi::Release(target.origin);
@@ -914,7 +944,7 @@ std::optional<T> DecodeNumber(Decoder& dec, unsigned salt, const char* function)
     return value;
 }
 
-std::optional<String> DecodeString(Decoder& dec, const char* function) {
+std::optional<String> DecodeString(Decoder& dec, std::size_t& decodedBytes, const char* function) {
     const auto length = DecodeNumber<std::uint32_t>(dec, 11u, function);
     if (!length) return std::nullopt;
     if (*length == kNullStringLength) return String();
@@ -926,7 +956,7 @@ std::optional<String> DecodeString(Decoder& dec, const char* function) {
         return std::nullopt;
     }
     const std::size_t byteLength = static_cast<std::size_t>(*length) * unitSize;
-    if (byteLength > DecoderRemaining(dec)) {
+    if (byteLength > DecoderRemaining(dec) || byteLength > kMaxDecodedBytes - decodedBytes) {
         return std::nullopt;
     }
     if (byteLength) {
@@ -937,6 +967,7 @@ std::optional<String> DecodeString(Decoder& dec, const char* function) {
     if (!DecodeBytes(dec, 101u, characters, byteLength, function)) {
         return std::nullopt;
     }
+    decodedBytes += byteLength;
     return result;
 }
 
@@ -1025,24 +1056,25 @@ PasteboardCustomData* DecodeFromPersistence(
         return publishEmpty();
     }
 
-    auto origin = DecodeString(dec, function);
+    std::size_t decodedBytes = 0;
+    auto origin = DecodeString(dec, decodedBytes, function);
     if (!origin) {
         return publishEmpty();
     }
 
     const auto mapSize = DecodeNumber<std::uint64_t>(dec, 13u, function);
-    if (!mapSize || *mapSize > DecoderRemaining(dec) / 8u) {
+    if (!mapSize || *mapSize > kMaxDecodedCollectionSize || *mapSize > DecoderRemaining(dec) / 8u) {
         return publishEmpty();
     }
 
     std::vector<std::pair<String, String>> customMapStorage;
     std::unordered_map<const StringImpl*, std::size_t, StringImplContentHash, StringImplContentEqual> customMapIndex;
     for (std::uint64_t i = 0; i < *mapSize; ++i) {
-        auto key = DecodeString(dec, function);
+        auto key = DecodeString(dec, decodedBytes, function);
         if (!key || !key->impl) {
             return publishEmpty();
         }
-        auto value = DecodeString(dec, function);
+        auto value = DecodeString(dec, decodedBytes, function);
         if (!value) {
             return publishEmpty();
         }
@@ -1056,14 +1088,14 @@ PasteboardCustomData* DecodeFromPersistence(
     }
 
     const auto orderedSize = DecodeNumber<std::uint64_t>(dec, 13u, function);
-    if (!orderedSize || *orderedSize > DecoderRemaining(dec) / 4u) {
+    if (!orderedSize || *orderedSize > kMaxDecodedCollectionSize || *orderedSize > DecoderRemaining(dec) / 4u) {
         return publishEmpty();
     }
 
     std::vector<String> orderedTypes;
     std::unordered_map<const StringImpl*, std::size_t, StringImplContentHash, StringImplContentEqual> lastOccurrence;
     for (std::uint64_t i = 0; i < *orderedSize; ++i) {
-        auto type = DecodeString(dec, function);
+        auto type = DecodeString(dec, decodedBytes, function);
         if (!type) {
             return publishEmpty();
         }
