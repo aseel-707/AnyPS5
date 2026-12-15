@@ -322,7 +322,10 @@ void TestCertificate() {
     const std::string text = std::string(RsaKey) + Certificate;
     LibreSslX509* certificate = nullptr;
     auto* bio = BIO_new_mem_buf_nid_postfix(text.data(), static_cast<int>(text.size()));
-    RequireThrows([&] { PEM_read_bio_X509_nid_postfix(bio, &certificate, nullptr, nullptr); });
+    auto* parsed = PEM_read_bio_X509_nid_postfix(bio, &certificate, nullptr, nullptr);
+    Require(parsed != nullptr && parsed == certificate);
+    X509_free_nid_postfix(parsed);
+    certificate = nullptr;
     BIO_free_nid_postfix(bio);
     bio = BIO_new_mem_buf_nid_postfix(RsaKey, static_cast<int>(sizeof(RsaKey) - 1));
     ERR_clear_error_nid_postfix();
