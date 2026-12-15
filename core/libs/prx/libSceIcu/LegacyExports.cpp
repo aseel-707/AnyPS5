@@ -7323,7 +7323,13 @@ std::int32_t APS5_VABI ures_getFunctionalEquivalent_nid_postfix(char* result, st
     if (resultBytes && (!resultWrite.Open() || !GuestWritable_nid_no_patch(result, resultBytes))) APS5_INVALID_ARG_EX;
     const GuestArena::HostWrite availableWrite(isAvailable, isAvailable != nullptr ? sizeof(*isAvailable) : 0u);
     if (isAvailable != nullptr && (!availableWrite.Open() || !GuestWritable_nid_no_patch(isAvailable, sizeof(*isAvailable)))) APS5_INVALID_ARG_EX;
-    if (!locid) locid = Icu::DefaultLocaleName();
+    std::string locCopy;
+    if (locid != nullptr) {
+        locCopy = GuestString(locid);
+    } else if (const char* defaultLocale = Icu::DefaultLocaleName(); defaultLocale != nullptr) {
+        locCopy = defaultLocale;
+    }
+    const char* effectiveLocId = locCopy.empty() ? nullptr : locCopy.c_str();
     Icu::EnsureNoFileAccess();
     const std::string package = OptionalGuestString(path);
     UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
@@ -7334,8 +7340,7 @@ std::int32_t APS5_VABI ures_getFunctionalEquivalent_nid_postfix(char* result, st
     }
     std::string validatedBaseLocale;
     if (U_SUCCESS(localStatus)) {
-        const std::string locCopy = locid ? std::string(locid) : std::string();
-        Icu::ResolveResourceLocaleName(locid, locCopy, false, validatedBaseLocale, localStatus);
+        Icu::ResolveResourceLocaleName(effectiveLocId, locCopy, false, validatedBaseLocale, localStatus);
         if (U_SUCCESS(localStatus)) {
             Icu::ValidateResourceBundleOpenChain(
                 effectivePackage, validatedBaseLocale.c_str(), false, true, localStatus);
@@ -7348,7 +7353,7 @@ std::int32_t APS5_VABI ures_getFunctionalEquivalent_nid_postfix(char* result, st
     }
     char scratch = 0;
     char* target = (result == nullptr || resultCapacity == 0) ? &scratch : result;
-    return ures_getFunctionalEquivalent(target, resultCapacity, effectivePackage, resName, keyword, locid, isAvailable, omitDefault, reinterpret_cast<UErrorCode*>(status));
+    return ures_getFunctionalEquivalent(target, resultCapacity, effectivePackage, resName, keyword, effectiveLocId, isAvailable, omitDefault, reinterpret_cast<UErrorCode*>(status));
 }
 
 int APS5_VABI sceIcuLegacyUnknown_t1kRYepQFw0_nid_no_patch() {

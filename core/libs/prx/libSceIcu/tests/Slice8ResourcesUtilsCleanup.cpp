@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/Identified.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/udata.h"
 #include "unicode/ures.h"
@@ -32,6 +33,7 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -1405,28 +1407,28 @@ void TestUresPathConfinement() {
 
     auto verifyLocaleRejected = [fileAccessErr](const std::string& localeName, const std::string& label) {
         std::int32_t st = 0;
-        UResourceBundle* direct = ures_openDirect_nid_postfix("/slice8pkg", localeName.c_str(), &st);
+        UResourceBundle* direct = ures_openDirect_nid_postfix("slice8pkg", localeName.c_str(), &st);
         Require(direct == nullptr && st == fileAccessErr, "ures_openDirect must reject locale " + label);
 
         st = 0;
-        UResourceBundle* opened = ures_open("/slice8pkg", localeName.c_str(), &st);
+        UResourceBundle* opened = ures_open("slice8pkg", localeName.c_str(), &st);
         Require(opened == nullptr && st == fileAccessErr, "ures_open must reject locale " + label);
 
         st = 0;
-        UResourceBundle* noDef = ures_openNoDefault_nid_postfix("/slice8pkg", localeName.c_str(), &st);
+        UResourceBundle* noDef = ures_openNoDefault_nid_postfix("slice8pkg", localeName.c_str(), &st);
         Require(noDef == nullptr && st == fileAccessErr, "ures_openNoDefault must reject locale " + label);
 
         alignas(8) std::array<std::uint8_t, 200> fillBuf{};
         auto* fill = reinterpret_cast<UResourceBundle*>(fillBuf.data());
         ures_initStackObject_nid_postfix(fill);
         st = 0;
-        ures_openDirectFillIn_nid_postfix(fill, "/slice8pkg", localeName.c_str(), &st);
+        ures_openDirectFillIn_nid_postfix(fill, "slice8pkg", localeName.c_str(), &st);
         Require(st == fileAccessErr, "ures_openDirectFillIn must reject locale " + label);
         ures_close(fill);
 
         ures_initStackObject_nid_postfix(fill);
         st = 0;
-        ures_openFillIn_nid_postfix(fill, "/slice8pkg", localeName.c_str(), &st);
+        ures_openFillIn_nid_postfix(fill, "slice8pkg", localeName.c_str(), &st);
         Require(st == fileAccessErr, "ures_openFillIn must reject locale " + label);
         ures_close(fill);
     };
@@ -1443,9 +1445,9 @@ void TestUresPathConfinement() {
     verifyLocaleRejected(".", "dot");
 
     std::int32_t guestOpenStatus = 0;
-    UResourceBundle* guestOpened = ures_open("/slice8pkg", "en", &guestOpenStatus);
-    Require(guestOpened != nullptr && guestOpenStatus == 0, "ures_open opens valid mapped guest package");
-    ures_close(guestOpened);
+    UResourceBundle* missingExplicitPath = ures_open("/slice8pkg", "en", &guestOpenStatus);
+    Require(missingExplicitPath == nullptr && guestOpenStatus == static_cast<std::int32_t>(U_MISSING_RESOURCE_ERROR),
+        "explicit path without .dat must not fall back to udata_setAppData by basename");
 
     guestOpenStatus = 0;
     UResourceBundle* emptyDirect = ures_openDirect_nid_postfix("slice8pkg", "", &guestOpenStatus);
@@ -1688,12 +1690,162 @@ void TestUresPathConfinement() {
             "ures_findResource reads string from admitted guest-root .dat");
         ures_close(goodFound);
     }
+
+    {
+        auto buildGreetingResB = [](std::string_view greeting) {
+            std::vector<std::uint8_t> bytes(512, 0);
+            PutHeader(bytes, 0, "ResB");
+            const std::size_t root = HeaderSize;
+            std::size_t cursor = root + 4;
+            const auto kGreeting = PutKey(bytes, root, cursor, "greeting");
+            cursor = Align4(cursor);
+            const std::uint32_t rGreeting = PutStringResource(bytes, root, cursor, greeting, TypeString);
+            cursor = Align4(cursor);
+            const std::size_t tableStart = cursor;
+            Put16(bytes, cursor, 1);
+            Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kGreeting));
+            cursor += 4;
+            Put32(bytes, cursor, rGreeting);
+            cursor += 4;
+            Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
+            bytes.resize(Align4(cursor));
+            return bytes;
+        };
+
+        const auto appBytes = BuildCustomCommonPackage(
+            "slice8clash",
+            {{"en.res", buildGreetingResB("FromAppData")}, {"root.res", buildGreetingResB("RootApp")}});
+        const auto dirABytes = BuildCustomCommonPackage(
+            "slice8clash",
+            {{"en.res", buildGreetingResB("FromDirA")}, {"root.res", buildGreetingResB("RootA")}});
+        const auto dirBBytes = BuildCustomCommonPackage(
+            "slice8clash",
+            {{"en.res", buildGreetingResB("FromDirB")}, {"root.res", buildGreetingResB("RootB")}});
+        const auto dirAUpdatedBytes = BuildCustomCommonPackage(
+            "slice8clash",
+            {{"en.res", buildGreetingResB("FromDirAUpdated")}, {"root.res", buildGreetingResB("RootA2")}});
+
+        static std::vector<std::uint8_t> persistentAppBytes = appBytes;
+        std::int32_t regStatus = 0;
+        udata_setAppData_nid_postfix("slice8clash", persistentAppBytes.data(), &regStatus);
+        Require(regStatus == 0, "udata_setAppData slice8clash");
+
+        std::filesystem::path guestRoot;
+        Require(ResolvePathInDirectoryError_nid_no_patch(nullptr, ".", guestRoot) == 0, "resolve guest cwd");
+        const auto dirA = guestRoot / "slice8_clash_a";
+        const auto dirB = guestRoot / "slice8_clash_b";
+        const auto dirReserved = guestRoot / "slice8_reserved";
+        std::filesystem::create_directories(dirA);
+        std::filesystem::create_directories(dirB);
+        std::filesystem::create_directories(dirReserved);
+        struct DirGuard {
+            std::filesystem::path a;
+            std::filesystem::path b;
+            std::filesystem::path r;
+            ~DirGuard() {
+                std::error_code ec;
+                std::filesystem::remove_all(a, ec);
+                std::filesystem::remove_all(b, ec);
+                std::filesystem::remove_all(r, ec);
+            }
+        } dirGuard{dirA, dirB, dirReserved};
+
+        auto writeFile = [](const std::filesystem::path& p, const std::vector<std::uint8_t>& data) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            Require(out.good(), "write test .dat file");
+        };
+        writeFile(dirA / "slice8clash.dat", dirABytes);
+        writeFile(dirB / "slice8clash.dat", dirBBytes);
+
+        auto openGreeting = [](const char* pkg) -> std::string {
+            std::int32_t st = 0;
+            UResourceBundle* b = ures_open(pkg, "en", &st);
+            Require(b != nullptr && st == 0, std::string("ures_open ") + pkg + " status=" + std::to_string(st));
+            std::int32_t len = 0;
+            const char16_t* s = ures_getStringByKey(b, "greeting", &len, &st);
+            Require(s != nullptr && st == 0, std::string("ures_getStringByKey ") + pkg);
+            const std::string text = Utf16ToAscii(s, len);
+            ures_close(b);
+            return text;
+        };
+
+        Require(openGreeting("slice8clash") == "FromAppData", "bare name selects AppData package");
+        Require(openGreeting("slice8_clash_a/slice8clash") == "FromDirA", "dirA path selects dirA bytes despite AppData clash");
+        Require(openGreeting("slice8_clash_b/slice8clash") == "FromDirB", "dirB path selects dirB bytes despite same basename");
+
+        writeFile(dirA / "slice8clash.dat", dirAUpdatedBytes);
+        Require(openGreeting("slice8_clash_a/slice8clash") == "FromDirAUpdated",
+            "reopening modified .dat selects updated bytes");
+
+        const auto icuNativeDat = BuildCustomCommonPackage(
+            U_ICUDATA_NAME,
+            {{"en.res", buildGreetingResB("SpoofedIcu")}, {"root.res", buildGreetingResB("SpoofedRoot")}});
+        const auto icu68Dat = BuildCustomCommonPackage(
+            "icudt68l",
+            {{"en.res", buildGreetingResB("Spoofed68")}, {"root.res", buildGreetingResB("Spoofed68Root")}});
+        const auto icuAliasDat = BuildCustomCommonPackage(
+            "ICUDATA",
+            {{"en.res", buildGreetingResB("SpoofedAlias")}, {"root.res", buildGreetingResB("SpoofedAliasRoot")}});
+        writeFile(dirReserved / (std::string(U_ICUDATA_NAME) + ".dat"), icuNativeDat);
+        writeFile(dirReserved / "icudt68l.dat", icu68Dat);
+        writeFile(dirReserved / "ICUDATA.dat", icuAliasDat);
+
+        const std::vector<std::string> reservedPaths = {
+            std::string("slice8_reserved/") + U_ICUDATA_NAME,
+            std::string("slice8_reserved/") + U_ICUDATA_NAME + ".dat",
+            std::string("slice8_reserved/") + U_ICUDATA_NAME + "-coll",
+            "slice8_reserved/icudt68l",
+            "slice8_reserved/icudt68l.dat",
+            "slice8_reserved/ICUDATA",
+            "slice8_reserved/ICUDATA.dat",
+        };
+        for (const auto& reservedPkg : reservedPaths) {
+            std::int32_t st = 0;
+            UResourceBundle* b = ures_open(reservedPkg.c_str(), "en", &st);
+            Require(b == nullptr && st == fileAccessErr,
+                "ures_open refuses reserved ICU data basename on file route: " + reservedPkg);
+            st = 0;
+            UResourceBundle* d = ures_openDirect_nid_postfix(reservedPkg.c_str(), "en", &st);
+            Require(d == nullptr && st == fileAccessErr,
+                "ures_openDirect refuses reserved ICU data basename on file route: " + reservedPkg);
+        }
+
+        std::unordered_set<UResourceBundle*> seenHandles;
+        for (int i = 0; i < 64; ++i) {
+            std::int32_t st = 0;
+            UResourceBundle* h = ures_open("slice8pkg", "en", &st);
+            Require(h != nullptr && st == 0, "generational handle open");
+            Require(seenHandles.insert(h).second, "closed heap handle must never be reused");
+            ures_close(h);
+        }
+        std::int32_t hSt = 0;
+        UResourceBundle* firstHandle = ures_open("slice8pkg", "en", &hSt);
+        Require(firstHandle != nullptr && hSt == 0, "open firstHandle");
+        ures_close(firstHandle);
+        UResourceBundle* secondHandle = ures_open("slice8pkg", "en", &hSt);
+        Require(secondHandle != nullptr && hSt == 0 && secondHandle != firstHandle, "open distinct secondHandle");
+        Require(Throws([&] { ures_close(firstHandle); }), "stale second close of firstHandle must throw");
+        Require(Throws([&] {
+            std::int32_t locSt = 0;
+            static_cast<void>(ures_getLocale_nid_postfix(firstHandle, &locSt));
+        }), "stale heap handle rejected by ures_getLocale");
+        std::int32_t gLen = 0;
+        const char16_t* stillAlive = ures_getStringByKey(secondHandle, "greeting", &gLen, &hSt);
+        Require(stillAlive != nullptr && hSt == 0 && Utf16ToAscii(stillAlive, gLen) == "Hello",
+            "secondHandle remains valid after stale close of firstHandle");
+        ures_close(secondHandle);
+    }
 }
 
 struct KeyValue {
     std::int32_t key;
     std::int32_t order;
 };
+
+std::int32_t APS5_VABI AdversarialAlwaysLessComparator(const void*, const void*, const void*) {
+    return -1;
+}
 
 std::int32_t APS5_VABI CompareKeyValue(const void* context, const void* left, const void* right) {
     const int sign = context ? *static_cast<const int*>(context) : 1;
@@ -1966,14 +2118,61 @@ void TestUprvExports() {
         }), "uprv_getCharNameCharacters rejects host libSceIcu addRange callback");
     }
 
+    {
+        std::array<std::int32_t, 16> advValues{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+        std::int32_t advStatus = 0;
+        uprv_sortArray_nid_postfix(
+            advValues.data(),
+            static_cast<std::int32_t>(advValues.size()),
+            static_cast<std::int32_t>(sizeof(std::int32_t)),
+            AdversarialAlwaysLessComparator,
+            nullptr,
+            0,
+            &advStatus);
+        Require(advStatus == 0, "uprv_sortArray bounds-safe under adversarial unstable comparator");
+        uprv_sortArray_nid_postfix(
+            advValues.data(),
+            static_cast<std::int32_t>(advValues.size()),
+            static_cast<std::int32_t>(sizeof(std::int32_t)),
+            AdversarialAlwaysLessComparator,
+            nullptr,
+            1,
+            &advStatus);
+        Require(advStatus == 0, "uprv_sortArray bounds-safe under adversarial stable comparator");
+
+        std::array<std::uint16_t, 4> narrow{4, 3, 2, 1};
+        std::int32_t narrowStatus = 0;
+        uprv_sortArray_nid_postfix(
+            narrow.data(),
+            static_cast<std::int32_t>(narrow.size()),
+            static_cast<std::int32_t>(sizeof(std::uint16_t)),
+            uprv_int32Comparator_nid_postfix,
+            nullptr,
+            0,
+            &narrowStatus);
+        Require(narrowStatus == static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR),
+            "uprv_sortArray rejects itemSize narrower than builtin comparator width");
+        std::uint16_t needle = 2;
+        Require(Throws([&] {
+            static_cast<void>(uprv_stableBinarySearch_nid_postfix(
+                reinterpret_cast<char*>(narrow.data()),
+                static_cast<std::int32_t>(narrow.size()),
+                &needle,
+                static_cast<std::int32_t>(sizeof(std::uint16_t)),
+                uprv_int32Comparator_nid_postfix,
+                nullptr));
+        }), "uprv_stableBinarySearch rejects itemSize narrower than builtin comparator width");
+    }
+
     std::array<char16_t, 64> hugeCapBuf{};
     const std::int32_t hugeCapLen = uprv_itou_nid_postfix(hugeCapBuf.data(), 1000000000, 42u, 10u, 4);
     Require(hugeCapLen == 4 && Utf16ToAscii(hugeCapBuf.data(), hugeCapLen) == "0042",
         "uprv_itou bounds host buffer for huge capacity");
 
+    Require(setenv_nid_postfix("TZ", "UTC0", 1) == 0, "setenv TZ=UTC0");
     uprv_tzset_nid_postfix();
     const std::int32_t tz = uprv_timezone_nid_postfix();
-    Require(tz >= -86400 && tz <= 86400, "uprv_timezone range");
+    Require(tz == 0, "uprv_tzset applies guest TZ=UTC0");
     Require(uprv_tzname_nid_postfix(0) != nullptr, "uprv_tzname(0)");
     Require(uprv_tzname_nid_postfix(1) != nullptr, "uprv_tzname(1)");
     Require(Throws([&] { static_cast<void>(uprv_tzname_nid_postfix(-1)); }), "uprv_tzname(-1) throws");
@@ -2094,6 +2293,8 @@ std::int8_t APS5_VABI CrossSlot5Replacement() {
     return 1;
 }
 
+int CrossSlotRegistered = 0;
+
 std::int8_t APS5_VABI CrossSlotFunc4() {
     {
         std::unique_lock lock(CrossSlotMutex);
@@ -2103,6 +2304,10 @@ std::int8_t APS5_VABI CrossSlotFunc4() {
     }
     if (CrossSlotRegisterReplacements.load(std::memory_order_acquire)) {
         ucln_registerCleanup_nid_postfix(4, CrossSlot4Replacement);
+        std::unique_lock lock(CrossSlotMutex);
+        ++CrossSlotRegistered;
+        CrossSlotCv.notify_all();
+        CrossSlotCv.wait(lock, [] { return CrossSlotRegistered >= 2; });
     }
     ucln_cleanupOne_nid_postfix(5);
     CrossSlot4Finished.store(true, std::memory_order_release);
@@ -2118,9 +2323,49 @@ std::int8_t APS5_VABI CrossSlotFunc5() {
     }
     if (CrossSlotRegisterReplacements.load(std::memory_order_acquire)) {
         ucln_registerCleanup_nid_postfix(5, CrossSlot5Replacement);
+        std::unique_lock lock(CrossSlotMutex);
+        ++CrossSlotRegistered;
+        CrossSlotCv.notify_all();
+        CrossSlotCv.wait(lock, [] { return CrossSlotRegistered >= 2; });
     }
     ucln_cleanupOne_nid_postfix(4);
     CrossSlot5Finished.store(true, std::memory_order_release);
+    return 1;
+}
+
+std::mutex PendingLeakMutex;
+std::condition_variable PendingLeakCv;
+bool PendingLeakOwnerEntered = false;
+bool PendingLeakNestedDone = false;
+std::atomic<int> PendingLeakSuccessorCalls{0};
+
+std::int8_t APS5_VABI PendingLeakSuccessor() {
+    PendingLeakSuccessorCalls.fetch_add(1, std::memory_order_relaxed);
+    return 1;
+}
+
+std::int8_t APS5_VABI PendingLeakOwnerFunc() {
+    {
+        std::unique_lock lock(PendingLeakMutex);
+        PendingLeakOwnerEntered = true;
+        PendingLeakCv.notify_all();
+        PendingLeakCv.wait(lock, [] { return PendingLeakNestedDone; });
+    }
+    return 1;
+}
+
+std::int8_t APS5_VABI PendingLeakNestedRequester() {
+    {
+        std::unique_lock lock(PendingLeakMutex);
+        PendingLeakCv.wait(lock, [] { return PendingLeakOwnerEntered; });
+    }
+    ucln_cleanupOne_nid_postfix(4);
+    ucln_registerCleanup_nid_postfix(4, PendingLeakSuccessor);
+    {
+        const std::lock_guard lock(PendingLeakMutex);
+        PendingLeakNestedDone = true;
+    }
+    PendingLeakCv.notify_all();
     return 1;
 }
 
@@ -2349,6 +2594,7 @@ void TestUclnExports() {
         {
             const std::lock_guard lock(CrossSlotMutex);
             CrossSlotArrived = 0;
+            CrossSlotRegistered = 0;
         }
         CrossSlotRegisterReplacements.store(true, std::memory_order_relaxed);
         CrossSlot4Finished.store(false, std::memory_order_relaxed);
@@ -2386,6 +2632,26 @@ void TestUclnExports() {
             "earlier-slot callback registered during u_cleanup ran before allocator hooks were removed");
         Require(!CustomAllocatorActive(),
             "u_cleanup reset custom allocator hooks after earlier-slot repass finished");
+    }
+
+    {
+        {
+            const std::lock_guard lock(PendingLeakMutex);
+            PendingLeakOwnerEntered = false;
+            PendingLeakNestedDone = false;
+        }
+        PendingLeakSuccessorCalls.store(0, std::memory_order_relaxed);
+        ucln_registerCleanup_nid_postfix(4, PendingLeakOwnerFunc);
+        ucln_registerCleanup_nid_postfix(5, PendingLeakNestedRequester);
+        std::thread tOwner([] { ucln_cleanupOne_nid_postfix(4); });
+        std::thread tNested([] { ucln_cleanupOne_nid_postfix(5); });
+        tOwner.join();
+        tNested.join();
+        Require(PendingLeakSuccessorCalls.load(std::memory_order_acquire) == 0,
+            "nested cleanup on busy slot with no replacement must not clean up a subsequent registration");
+        ucln_cleanupOne_nid_postfix(4);
+        Require(PendingLeakSuccessorCalls.load(std::memory_order_acquire) == 1,
+            "subsequent registration remains intact until explicitly cleaned up");
     }
 }
 

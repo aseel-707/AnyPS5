@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/CleanupInternal.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "cmemory.h"
@@ -12,6 +13,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -144,27 +146,34 @@ std::string ReadGuestString(const char* source, const char* caller) {
     return copy;
 }
 
-bool IsBuiltinIcuComparator(std::uintptr_t address) {
+std::size_t BuiltinIcuComparatorMinItemSize(std::uintptr_t address) {
     static const std::uintptr_t int32Raw = reinterpret_cast<std::uintptr_t>(&uprv_int32Comparator_nid_postfix);
     static const std::uintptr_t uint32Raw = reinterpret_cast<std::uintptr_t>(&uprv_uint32Comparator_nid_postfix);
     static const std::uintptr_t uint16Raw = reinterpret_cast<std::uintptr_t>(&uprv_uint16Comparator_nid_postfix);
     static const std::uintptr_t int32Resolved = Icu::ResolveGuestCodeTarget(int32Raw);
     static const std::uintptr_t uint32Resolved = Icu::ResolveGuestCodeTarget(uint32Raw);
     static const std::uintptr_t uint16Resolved = Icu::ResolveGuestCodeTarget(uint16Raw);
-    if (address == int32Raw || address == uint32Raw || address == uint16Raw ||
-        address == int32Resolved || address == uint32Resolved || address == uint16Resolved) {
-        return true;
-    }
-    const std::uintptr_t resolved = Icu::ResolveGuestCodeTarget(address);
-    return resolved == int32Raw || resolved == uint32Raw || resolved == uint16Raw ||
-           resolved == int32Resolved || resolved == uint32Resolved || resolved == uint16Resolved;
+    const auto matchSize = [&](std::uintptr_t addr) -> std::size_t {
+        if (addr == int32Raw || addr == int32Resolved || addr == uint32Raw || addr == uint32Resolved) {
+            return sizeof(std::uint32_t);
+        }
+        if (addr == uint16Raw || addr == uint16Resolved) {
+            return sizeof(std::uint16_t);
+        }
+        return 0;
+    };
+    if (const std::size_t direct = matchSize(address); direct != 0) return direct;
+    return matchSize(Icu::ResolveGuestCodeTarget(address));
 }
 
-void RequireComparatorCallback(GuestComparator cmp, const char* caller) {
-    if (!cmp) return;
+std::size_t RequireComparatorCallback(GuestComparator cmp, const char* caller) {
+    if (!cmp) return 0;
     const auto address = reinterpret_cast<std::uintptr_t>(cmp);
-    if (IsBuiltinIcuComparator(address)) return;
+    if (const std::size_t builtinSize = BuiltinIcuComparatorMinItemSize(address); builtinSize != 0) {
+        return builtinSize;
+    }
     Icu::RequireGuestCodeCallback(address, caller);
+    return 0;
 }
 
 void RequireUSetAdderCallbacks(const GuestUSetAdder& adder, const char* caller) {
@@ -236,7 +245,12 @@ void APS5_VABI uprv_sortArray_nid_postfix(
         WriteGuest(pErrorCode, &illegalArg, sizeof(illegalArg), __func__);
         return;
     }
-    RequireComparatorCallback(cmp, __func__);
+    const std::size_t minBuiltinSize = RequireComparatorCallback(cmp, __func__);
+    if (minBuiltinSize != 0 && static_cast<std::size_t>(itemSize) < minBuiltinSize) {
+        const std::int32_t illegalArg = static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR);
+        WriteGuest(pErrorCode, &illegalArg, sizeof(illegalArg), __func__);
+        return;
+    }
     if (length <= 1) return;
     const auto uLength = static_cast<std::size_t>(length);
     const auto uItemSize = static_cast<std::size_t>(itemSize);
@@ -248,14 +262,41 @@ void APS5_VABI uprv_sortArray_nid_postfix(
     const std::size_t totalBytes = uLength * uItemSize;
     RequireReadable(array, totalBytes, __func__);
     RequireWritable(array, totalBytes, __func__);
-    const GuestArena::HostWrite arrayWrite(array, totalBytes);
-    const ComparatorScope scope(cmp);
-    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    uprv_sortArray(array, length, itemSize, HostComparatorTrampoline, context, sortStable, &localStatus);
-    const auto outgoing = static_cast<std::int32_t>(localStatus);
-    if (outgoing != incoming) {
-        WriteGuest(pErrorCode, &outgoing, sizeof(outgoing), __func__);
+    (void)sortStable;
+    std::vector<std::size_t> order(uLength);
+    for (std::size_t idx = 0; idx < uLength; ++idx) {
+        order[idx] = idx;
     }
+    std::vector<std::size_t> scratch(uLength);
+    const auto* base = static_cast<const std::uint8_t*>(array);
+    for (std::size_t width = 1; width < uLength; width *= 2) {
+        for (std::size_t left = 0; left < uLength; left += 2 * width) {
+            const std::size_t mid = std::min(left + width, uLength);
+            const std::size_t right = std::min(left + 2 * width, uLength);
+            std::size_t i = left;
+            std::size_t j = mid;
+            std::size_t k = left;
+            while (i < mid && j < right) {
+                const void* lhs = base + order[i] * uItemSize;
+                const void* rhs = base + order[j] * uItemSize;
+                if (cmp(context, lhs, rhs) <= 0) {
+                    scratch[k++] = order[i++];
+                } else {
+                    scratch[k++] = order[j++];
+                }
+            }
+            while (i < mid) scratch[k++] = order[i++];
+            while (j < right) scratch[k++] = order[j++];
+        }
+        order.swap(scratch);
+    }
+    std::vector<std::uint8_t> staged(totalBytes);
+    ReadGuest(staged.data(), array, totalBytes, __func__);
+    std::vector<std::uint8_t> sorted(totalBytes);
+    for (std::size_t dst = 0; dst < uLength; ++dst) {
+        std::memcpy(sorted.data() + dst * uItemSize, staged.data() + order[dst] * uItemSize, uItemSize);
+    }
+    WriteGuest(array, sorted.data(), totalBytes, __func__);
 }
 
 std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(
@@ -265,7 +306,10 @@ std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(
     if (length < 0 || itemSize <= 0 || !cmp) {
         throw std::invalid_argument(std::string(__func__) + ": invalid search arguments");
     }
-    RequireComparatorCallback(cmp, __func__);
+    const std::size_t minBuiltinSize = RequireComparatorCallback(cmp, __func__);
+    if (minBuiltinSize != 0 && static_cast<std::size_t>(itemSize) < minBuiltinSize) {
+        throw std::invalid_argument(std::string(__func__) + ": item size smaller than comparator operand");
+    }
     if (length > 0) {
         if (!array || !item) throw std::invalid_argument(std::string(__func__) + ": null search buffer");
         const auto uLength = static_cast<std::size_t>(length);
@@ -281,6 +325,7 @@ std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(
 }
 
 void APS5_VABI uprv_tzset_nid_postfix() {
+    tzset_nid_postfix();
     uprv_tzset();
 }
 

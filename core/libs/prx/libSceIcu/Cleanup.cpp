@@ -40,7 +40,8 @@ struct ErrnoGuard {
 struct CleanupSlot {
     GuestCleanupFunc func = nullptr;
     std::size_t activeCount = 0;
-    bool pendingCleanup = false;
+    std::uint64_t generation = 0;
+    std::uint64_t pendingGeneration = 0;
 };
 
 std::mutex CleanupMutex;
@@ -175,13 +176,15 @@ void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* c
         if (ThreadTotalActive > 0) {
             auto& slot = RegisteredCleanups[index];
             if (slot.activeCount != ThreadSlotActive[index]) {
-                slot.pendingCleanup = true;
+                if (slot.func != nullptr) {
+                    slot.pendingGeneration = slot.generation;
+                }
                 return;
             }
             if (!slot.func) return;
             callback = slot.func;
             slot.func = nullptr;
-            slot.pendingCleanup = false;
+            slot.pendingGeneration = 0;
             ++slot.activeCount;
             ++TotalActiveCleanups;
         } else {
@@ -193,7 +196,7 @@ void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* c
             if (!slot.func) return;
             callback = slot.func;
             slot.func = nullptr;
-            slot.pendingCleanup = false;
+            slot.pendingGeneration = 0;
             ++slot.activeCount;
             ++TotalActiveCleanups;
         }
@@ -204,13 +207,19 @@ void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* c
     {
         struct SlotGuard {
             std::size_t slotIndex;
+            bool released = false;
             ~SlotGuard() {
+                if (released) return;
                 --ThreadSlotActive[slotIndex];
                 --ThreadTotalActive;
                 {
                     const std::lock_guard lock(CleanupMutex);
-                    --RegisteredCleanups[slotIndex].activeCount;
+                    auto& slot = RegisteredCleanups[slotIndex];
+                    --slot.activeCount;
                     --TotalActiveCleanups;
+                    if (slot.activeCount == 0) {
+                        slot.pendingGeneration = 0;
+                    }
                 }
                 CleanupCv.notify_all();
             }
@@ -223,18 +232,32 @@ void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* c
                 if (!callbackException) callbackException = std::current_exception();
             }
             callback = nullptr;
+            bool finished = false;
             {
                 const std::lock_guard lock(CleanupMutex);
                 auto& slot = RegisteredCleanups[index];
-                if (!slot.pendingCleanup || slot.activeCount != ThreadSlotActive[index]) {
-                    break;
+                if (slot.pendingGeneration != 0 &&
+                    slot.pendingGeneration == slot.generation &&
+                    slot.func != nullptr &&
+                    slot.activeCount == ThreadSlotActive[index]) {
+                    callback = slot.func;
+                    slot.func = nullptr;
+                    slot.pendingGeneration = 0;
+                } else {
+                    --slot.activeCount;
+                    --TotalActiveCleanups;
+                    if (slot.activeCount == 0) {
+                        slot.pendingGeneration = 0;
+                    }
+                    finished = true;
                 }
-                slot.pendingCleanup = false;
-                if (!slot.func) {
-                    break;
-                }
-                callback = slot.func;
-                slot.func = nullptr;
+            }
+            if (finished) {
+                --ThreadSlotActive[index];
+                --ThreadTotalActive;
+                guard.released = true;
+                CleanupCv.notify_all();
+                break;
             }
         }
     }
@@ -344,7 +367,10 @@ void APS5_VABI ucln_registerCleanup_nid_postfix(std::int32_t type, std::int8_t (
     if (!ValidLibraryType(type)) return;
     RequireGuestCleanupCallback(func, __func__);
     const std::lock_guard lock(CleanupMutex);
-    RegisteredCleanups[static_cast<std::size_t>(type)].func = func;
+    auto& slot = RegisteredCleanups[static_cast<std::size_t>(type)];
+    slot.func = func;
+    ++slot.generation;
+    slot.pendingGeneration = 0;
 }
 
 void APS5_VABI ucln_cleanupOne_nid_postfix(std::int32_t type) {
