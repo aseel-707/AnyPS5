@@ -23,7 +23,39 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
+
+namespace {
+
+struct ScopedPreparedArenaRelease {
+    void* handle = nullptr;
+    ScopedPreparedArenaRelease() = default;
+    ScopedPreparedArenaRelease(const void* pointer, std::size_t bytes)
+        : handle(pointer != nullptr && bytes != 0 ? GuestArena::GuestArenaPrepareRelease_nid_no_patch(pointer, bytes) : nullptr) {}
+    ~ScopedPreparedArenaRelease() noexcept {
+        if (handle != nullptr) GuestArena::GuestArenaDestroyRelease_nid_no_patch(handle);
+    }
+    ScopedPreparedArenaRelease(const ScopedPreparedArenaRelease&) = delete;
+    ScopedPreparedArenaRelease& operator=(const ScopedPreparedArenaRelease&) = delete;
+    ScopedPreparedArenaRelease(ScopedPreparedArenaRelease&& other) noexcept
+        : handle(std::exchange(other.handle, nullptr)) {}
+    ScopedPreparedArenaRelease& operator=(ScopedPreparedArenaRelease&& other) noexcept {
+        if (this != &other) {
+            if (handle != nullptr) GuestArena::GuestArenaDestroyRelease_nid_no_patch(handle);
+            handle = std::exchange(other.handle, nullptr);
+        }
+        return *this;
+    }
+    void Commit() noexcept {
+        if (handle != nullptr) {
+            GuestArena::GuestArenaCommitRelease_nid_no_patch(handle);
+            handle = nullptr;
+        }
+    }
+};
+
+}
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -100,6 +132,40 @@ static void ErasePastEndLocked(std::uintptr_t start, std::uintptr_t end) {
     }
 }
 
+static std::map<std::uintptr_t, std::uintptr_t>::node_type MakePastEndSplitNode() {
+    std::map<std::uintptr_t, std::uintptr_t> tmp;
+    return tmp.extract(tmp.emplace(0, 0).first);
+}
+
+static void ErasePastEndNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& splitNode) noexcept {
+    if (!g_pastEndUsed.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(g_pastEndLock);
+    auto it = g_pastEnd.lower_bound(start);
+    if (it != g_pastEnd.begin() && std::prev(it)->second > start) --it;
+    while (it != g_pastEnd.end() && it->first < end) {
+        const auto rangeStart = it->first;
+        const auto rangeEnd = it->second;
+        if (rangeStart < start && rangeEnd > end) {
+            it->second = start;
+            splitNode.key() = end;
+            splitNode.mapped() = rangeEnd;
+            g_pastEnd.insert(std::move(splitNode));
+            break;
+        }
+        if (rangeStart < start) {
+            it->second = start;
+            ++it;
+        } else if (rangeEnd > end) {
+            auto node = g_pastEnd.extract(it++);
+            node.key() = end;
+            g_pastEnd.insert(std::move(node));
+            break;
+        } else {
+            it = g_pastEnd.erase(it);
+        }
+    }
+}
+
 static void ErasePastEnd(const void* addr, size_t len) {
     if (!g_pastEndUsed.load(std::memory_order_acquire)) return;
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
@@ -142,13 +208,13 @@ bool FileMappingPastEnd(std::uintptr_t address) {
 }
 
 static void* mmap_aligned(size_t len, int prot, size_t alignment, std::uintptr_t hint = 0) {
-    auto& arena = KernelArena::Get();
     void* result = GuestArena::GuestArenaAllocateFromHint_nid_postfix(hint, len, alignment);
     if (prot != PROT_NONE) {
+        ScopedPreparedArenaRelease arenaRelease(result, len);
         try {
             CommitArenaRange(result, len, WinProtFromPosix(prot));
         } catch (...) {
-            arena.Release(result, len);
+            arenaRelease.Commit();
             throw;
         }
     }
@@ -160,12 +226,13 @@ static void* mmap(void* addr, size_t len, int prot, int flags, int, int) {
     if (flags & MAP_FIXED) {
         auto& arena = KernelArena::Get();
         if (arena.Contains(addr, len)) {
+            ScopedPreparedArenaRelease arenaRelease(addr, len);
             arena.MarkUsed(addr, len);
             if (prot != PROT_NONE) {
                 try {
                     CommitArenaRange(addr, len, winProt);
                 } catch (...) {
-                    arena.Release(addr, len);
+                    arenaRelease.Commit();
                     throw;
                 }
             }
@@ -179,11 +246,15 @@ static void* mmap(void* addr, size_t len, int prot, int flags, int, int) {
 }
 
 static int munmap(void* addr, size_t len) {
-    ErasePastEnd(addr, len);
     auto& arena = KernelArena::Get();
-    if (arena.Contains(addr, len)) GuestArena::GuestArenaReset_nid_postfix(addr, len);
+    const bool inArena = arena.Contains(addr, len);
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    auto pastEndSplit = MakePastEndSplitNode();
+    ScopedPreparedArenaRelease arenaRelease(inArena ? addr : nullptr, inArena ? len : 0);
+    if (inArena) GuestArena::GuestArenaReset_nid_postfix(addr, len);
     else if (!VirtualFree(addr, len, MEM_DECOMMIT)) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "VirtualFree decommit failed");
-    if (arena.Contains(addr, len)) arena.Release(addr, len);
+    ErasePastEndNoexcept(start, start + len, pastEndSplit);
+    arenaRelease.Commit();
     return 0;
 }
 
@@ -1000,6 +1071,55 @@ void ForgetFlexibleFiles(std::uintptr_t start, std::uintptr_t end) {
     staged.Commit();
 }
 
+std::map<std::uintptr_t, FlexibleFile>::node_type MakeFlexibleFileSplitNode() {
+    std::map<std::uintptr_t, FlexibleFile> tmp;
+    return tmp.extract(tmp.emplace(0, FlexibleFile{0, 0, nullptr}).first);
+}
+
+void ForgetFlexibleFilesNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, FlexibleFile>::node_type& splitNode) noexcept {
+    std::lock_guard lock(g_flexibleFilesLock);
+    auto it = g_flexibleFiles.upper_bound(start);
+    if (it != g_flexibleFiles.begin() && std::prev(it)->second.end > start) --it;
+    while (it != g_flexibleFiles.end() && it->first < end) {
+        const auto rangeStart = it->first;
+        const auto entryEnd = it->second.end;
+        const auto entryOffset = it->second.offset;
+        auto descriptor = it->second.descriptor;
+        const auto cutStart = std::max(start, rangeStart);
+        const auto cutEnd = std::min(end, entryEnd);
+        const auto punchOffset = entryOffset + (cutStart - rangeStart);
+        const auto punchLength = cutEnd - cutStart;
+        if (rangeStart < cutStart && cutEnd < entryEnd) {
+            it->second.end = cutStart;
+            splitNode.key() = cutEnd;
+            splitNode.mapped() = FlexibleFile{entryEnd, entryOffset + (cutEnd - rangeStart), descriptor};
+            g_flexibleFiles.insert(std::move(splitNode));
+            if (fallocate(descriptor->file, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(punchOffset), static_cast<off_t>(punchLength)) != 0) {
+                static std::atomic<std::uint64_t> failures{0};
+                const auto count = failures.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[memory] flexible memory 0x%llx+0x%llx keeps its backing pages until its file closes: fallocate failed (%s); %llu such releases\n", static_cast<unsigned long long>(cutStart), static_cast<unsigned long long>(punchLength), std::strerror(errno), static_cast<unsigned long long>(count));
+            }
+            break;
+        }
+        if (rangeStart < cutStart) {
+            it->second.end = cutStart;
+            ++it;
+        } else if (cutEnd < entryEnd) {
+            auto node = g_flexibleFiles.extract(it++);
+            node.key() = cutEnd;
+            node.mapped().offset = entryOffset + (cutEnd - rangeStart);
+            g_flexibleFiles.insert(std::move(node));
+        } else {
+            it = g_flexibleFiles.erase(it);
+        }
+        if (fallocate(descriptor->file, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(punchOffset), static_cast<off_t>(punchLength)) != 0) {
+            static std::atomic<std::uint64_t> failures{0};
+            const auto count = failures.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[memory] flexible memory 0x%llx+0x%llx keeps its backing pages until its file closes: fallocate failed (%s); %llu such releases\n", static_cast<unsigned long long>(cutStart), static_cast<unsigned long long>(punchLength), std::strerror(errno), static_cast<unsigned long long>(count));
+        }
+    }
+}
+
 void RegisterSharedBacking();
 
 void BackFlexibleMapping(void* mapped, size_t len, int prot) {
@@ -1274,6 +1394,122 @@ private:
     std::map<std::uint64_t, PhysicalSpan> stagedSpans;
 };
 
+struct DirectIndexEraseScratch {
+    std::vector<std::map<std::uintptr_t, DirectMapping>::node_type> directSplitNodes;
+    std::vector<std::map<std::uint64_t, PhysicalSpan>::node_type> spanSplitNodes;
+
+    DirectIndexEraseScratch(std::uintptr_t start, std::uintptr_t end, std::size_t pieceCount) {
+        std::size_t overlapCount = 0;
+        std::size_t maxBases = 0;
+        auto it = g_directMappings.lower_bound(start);
+        if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
+        for (; it != g_directMappings.end() && it->first < end; ++it) {
+            ++overlapCount;
+            const auto pStart = it->second.phys;
+            const auto pEnd = pStart + (it->second.end - it->first);
+            auto span = g_physicalSpans.lower_bound(pStart);
+            if (span != g_physicalSpans.begin() && std::prev(span)->second.end > pStart) --span;
+            for (; span != g_physicalSpans.end() && span->first < pEnd; ++span) {
+                if (span->second.bases.capacity() < span->second.bases.size() + 2) {
+                    span->second.bases.reserve(span->second.bases.size() + 2);
+                }
+                maxBases = std::max(maxBases, span->second.bases.size());
+            }
+        }
+        if (overlapCount == 0 || pieceCount == 0) return;
+        directSplitNodes.reserve(pieceCount);
+        for (std::size_t i = 0; i < pieceCount; ++i) {
+            std::map<std::uintptr_t, DirectMapping> tmp;
+            directSplitNodes.push_back(tmp.extract(tmp.emplace(0, DirectMapping{0, 0, 0, nullptr}).first));
+        }
+        const std::size_t spanCount = 2 * pieceCount * (overlapCount + 1);
+        spanSplitNodes.reserve(spanCount);
+        for (std::size_t i = 0; i < spanCount; ++i) {
+            std::map<std::uint64_t, PhysicalSpan> tmp;
+            auto node = tmp.extract(tmp.emplace(0, PhysicalSpan{0, {}}).first);
+            node.mapped().bases.reserve(maxBases + 2);
+            spanSplitNodes.push_back(std::move(node));
+        }
+    }
+};
+
+void EraseDirectNoexcept(std::uintptr_t start, std::uintptr_t end, DirectIndexEraseScratch& scratch) noexcept {
+    const auto splitSpanAt = [&](std::uint64_t at) noexcept {
+        auto span = g_physicalSpans.upper_bound(at);
+        if (span == g_physicalSpans.begin()) return;
+        --span;
+        if (span->first == at || span->second.end <= at) return;
+        auto node = std::move(scratch.spanSplitNodes.back());
+        scratch.spanSplitNodes.pop_back();
+        node.key() = at;
+        node.mapped().end = span->second.end;
+        node.mapped().bases.assign(span->second.bases.begin(), span->second.bases.end());
+        span->second.end = at;
+        g_physicalSpans.insert(std::move(node));
+    };
+    const auto removePhysBase = [&](std::uintptr_t base, std::uint64_t first, std::uint64_t last) noexcept {
+        if (first >= last) return;
+        splitSpanAt(first);
+        splitSpanAt(last);
+        for (auto span = g_physicalSpans.lower_bound(first); span != g_physicalSpans.end() && span->first < last;) {
+            auto& bases = span->second.bases;
+            const auto pos = std::lower_bound(bases.begin(), bases.end(), base);
+            if (pos != bases.end() && *pos == base) bases.erase(pos);
+            span = bases.empty() ? g_physicalSpans.erase(span) : std::next(span);
+        }
+    };
+    const auto renamePhysBase = [&](std::uintptr_t oldBase, std::uintptr_t newBase, std::uint64_t first, std::uint64_t last) noexcept {
+        if (first >= last) return;
+        splitSpanAt(first);
+        splitSpanAt(last);
+        for (auto span = g_physicalSpans.lower_bound(first); span != g_physicalSpans.end() && span->first < last; ++span) {
+            auto& bases = span->second.bases;
+            const auto pos = std::lower_bound(bases.begin(), bases.end(), oldBase);
+            if (pos != bases.end() && *pos == oldBase) bases.erase(pos);
+            const auto insertPos = std::lower_bound(bases.begin(), bases.end(), newBase);
+            if (insertPos == bases.end() || *insertPos != newBase) bases.insert(insertPos, newBase);
+        }
+    };
+    auto it = g_directMappings.lower_bound(start);
+    if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
+    while (it != g_directMappings.end() && it->first < end) {
+        const auto base = it->first;
+        const auto mappingEnd = it->second.end;
+        const auto phys = it->second.phys;
+        const auto cutStart = std::max(start, base);
+        const auto cutEnd = std::min(end, mappingEnd);
+        const auto cutPhysStart = phys + (cutStart - base);
+        const auto cutPhysEnd = phys + (cutEnd - base);
+        if (base < cutStart && cutEnd < mappingEnd) {
+            auto splitNode = std::move(scratch.directSplitNodes.back());
+            scratch.directSplitNodes.pop_back();
+            splitNode.key() = cutEnd;
+            splitNode.mapped() = DirectMapping{mappingEnd, cutPhysEnd, it->second.nativeProtection, it->second.backing};
+            it->second.end = cutStart;
+            g_directMappings.insert(std::move(splitNode));
+            removePhysBase(base, cutPhysStart, cutPhysEnd);
+            renamePhysBase(base, cutEnd, cutPhysEnd, phys + (mappingEnd - base));
+            break;
+        }
+        if (base < cutStart) {
+            it->second.end = cutStart;
+            removePhysBase(base, cutPhysStart, cutPhysEnd);
+            ++it;
+        } else if (cutEnd < mappingEnd) {
+            auto node = g_directMappings.extract(it++);
+            node.key() = cutEnd;
+            node.mapped().phys = cutPhysEnd;
+            g_directMappings.insert(std::move(node));
+            removePhysBase(base, cutPhysStart, cutPhysEnd);
+            renamePhysBase(base, cutEnd, cutPhysEnd, phys + (mappingEnd - base));
+            break;
+        } else {
+            it = g_directMappings.erase(it);
+            removePhysBase(base, cutPhysStart, cutPhysEnd);
+        }
+    }
+}
+
 void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int nativeProt, bool records = true, bool* nativeMutated = nullptr) {
     if (nativeMutated != nullptr) *nativeMutated = false;
     ValidatePhysicalRange(phys, len);
@@ -1308,10 +1544,8 @@ void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int
         cursor = runEnd;
     }
     std::optional<StagedDirectIndex> staged;
-    std::optional<StagedDirectIndex> stagedEraseOnly;
     if (records) {
         staged.emplace(address, address + len, additions);
-        stagedEraseOnly.emplace(address, address + len, std::vector<std::pair<std::uintptr_t, DirectMapping>>{});
     }
 #if defined(__linux__) || defined(__APPLE__)
     ScopedWriteWatchReplace writeWatchReplace;
@@ -1324,7 +1558,6 @@ void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int
         } catch (...) {
             if (i > 0 || runMutated) {
                 if (nativeMutated != nullptr) *nativeMutated = true;
-                if (stagedEraseOnly) stagedEraseOnly->Commit();
             }
             throw;
         }
@@ -1335,7 +1568,6 @@ void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int
         WatchMappingRuns(address, len, nativeProt, watchedRuns, &writeWatchReplace);
     } catch (...) {
         if (nativeMutated != nullptr) *nativeMutated = true;
-        if (stagedEraseOnly) stagedEraseOnly->Commit();
         throw;
     }
 #endif
@@ -1386,8 +1618,10 @@ bool InMapperWindow(const void* addr, size_t len) {
 void Unmap(void* addr, size_t len);
 static std::map<std::uintptr_t, ProtectedRange>::node_type MakeProtectionSplitNode();
 static void EraseProtectionsNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, ProtectedRange>::node_type& splitNode) noexcept;
+static void RecordProtectionNoexcept(std::uintptr_t start, std::uintptr_t end, int prot, std::map<std::uintptr_t, ProtectedRange>::node_type& splitNode, std::map<std::uintptr_t, ProtectedRange>::node_type& newNode) noexcept;
 static std::map<std::uintptr_t, ReservationRange>::node_type MakeReservationSplitNode();
 static void EraseReservationsNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, ReservationRange>::node_type& splitNode) noexcept;
+static bool TryResetOrUnmapNative(void* addr, size_t len, bool inArena, const void* allocation = nullptr, bool last = false) noexcept;
 
 thread_local void (*t_overlapUnmapPrepare)(size_t) = nullptr;
 thread_local void (*t_overlapUnmapObserver)(std::uintptr_t, size_t) noexcept = nullptr;
@@ -1405,87 +1639,176 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
     const auto nativeProtection = LinuxProtFromSce(prot);
     const bool gpu = RegistersGpu(prot, zero);
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
-    std::optional<GuestAllocations::Mutation::PreparedReplace> unmapFallback;
-    std::map<std::uintptr_t, ReservationRange>::node_type reservationSplit;
-    std::map<std::uintptr_t, ProtectedRange>::node_type protectionSplit;
-    if (physStart >= 0) {
-        std::size_t pieceCount = 0;
-        mutation.ForRegistered(addr, len, [&](const void*, std::size_t) { ++pieceCount; });
-        if (t_overlapUnmapPrepare != nullptr) t_overlapUnmapPrepare(pieceCount);
-        unmapFallback.emplace(mutation.PrepareReplace(addr, len, false, false, false, false));
-        reservationSplit = MakeReservationSplitNode();
-        protectionSplit = MakeProtectionSplitNode();
-    }
-    bool reconcileDifferentBacking = false;
-    try {
-        mutation.Protect(addr, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0, [&] {
-#if defined(__linux__)
-            ForgetFlexibleFiles(address, address + len);
-#elif defined(_WIN32)
-            ErasePastEnd(addr, len);
-#endif
-            std::lock_guard lock(g_directLock);
-            if (physStart >= 0) {
-                const auto phys = static_cast<std::uint64_t>(physStart);
-                auto existing = g_directMappings.upper_bound(address);
-#if defined(__linux__) || defined(__APPLE__)
-                const bool sameBacking = existing != g_directMappings.begin() && (--existing)->first <= address && existing->second.end >= address + len && existing->second.phys + (address - existing->first) == phys && existing->second.nativeProtection == nativeProtection;
+    const auto end = address + len;
+    std::size_t pieceCount = 0;
+    mutation.ForRegistered(addr, len, [&](const void*, std::size_t) { ++pieceCount; });
+    if (t_overlapUnmapPrepare != nullptr) t_overlapUnmapPrepare(pieceCount);
+    auto prepared = mutation.PrepareReplace(addr, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
+    auto reservationSplit = MakeReservationSplitNode();
+    auto protectionSplit = MakeProtectionSplitNode();
+    auto protectionNew = MakeProtectionSplitNode();
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+    const bool inArena = GuestArena::GuestArenaContains_nid_postfix(addr, len);
 #else
-                static_cast<void>(existing);
-                const bool sameBacking = false;
+    const bool inArena = KernelArena::Get().Contains(addr, len);
 #endif
-                bool nativeMutated = false;
-                try {
-                    AddMapping(address, len, phys, nativeProtection, !sameBacking, &nativeMutated);
-                } catch (...) {
-                    if (nativeMutated && !sameBacking) {
-                        reconcileDifferentBacking = true;
-                    }
-                    throw;
-                }
-                if (sameBacking) return;
-            } else {
+    ScopedPreparedArenaRelease arenaRelease(inArena ? addr : nullptr, inArena ? len : 0);
 #ifdef _WIN32
-                EraseMappings(address, address + len);
-                if (zero) GuestArena::GuestArenaMapZero_nid_postfix(addr, len);
-                else {
-                    GuestArena::GuestArenaReset_nid_postfix(addr, len);
-                    if (nativeProtection != PROT_NONE) CommitArenaRange(addr, len, WinProtFromPosix(nativeProtection));
-                }
-#elif defined(__EMSCRIPTEN__)
-                EraseMappings(address, address + len);
-                GuestArena::GuestArenaReset_nid_postfix(addr, len);
-                GuestArena::GuestArenaCommit_nid_postfix(addr, len, 0x04, PS5_PAGE_SIZE);
-#else
-                StagedDirectIndex stagedErase(address, address + len, std::vector<std::pair<std::uintptr_t, DirectMapping>>{});
-                const bool unwatched = nativeProtection == PROT_NONE && InMapperWindow(addr, len);
-                {
-                    ScopedWriteWatchReplace writeWatchReplace;
-                    if (::mmap(addr, len, nativeProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
-                        throw std::system_error(errno, std::generic_category(), "remap anonymous memory");
-                    }
-                    stagedErase.Commit();
-                    writeWatchReplace.Discard(addr, len, nativeProtection);
-                }
-                if (!unwatched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
+    auto pastEndSplit = MakePastEndSplitNode();
+#endif
+    std::unique_lock directLock(g_directLock);
+    StagedDirectIndex stagedDirectErase(address, end, std::vector<std::pair<std::uintptr_t, DirectMapping>>{});
 #if defined(__linux__)
-                if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(addr, len, prot);
+    StagedFlexibleFilesErase stagedFlexible(address, end);
 #endif
+    if (physStart >= 0) {
+        const auto phys = static_cast<std::uint64_t>(physStart);
+        auto existing = g_directMappings.upper_bound(address);
+#if defined(__linux__) || defined(__APPLE__)
+        const bool sameBacking = existing != g_directMappings.begin() && (--existing)->first <= address && existing->second.end >= end && existing->second.phys + (address - existing->first) == phys && existing->second.nativeProtection == nativeProtection;
+#else
+        static_cast<void>(existing);
+        const bool sameBacking = false;
 #endif
+        bool nativeMutated = false;
+        try {
+            AddMapping(address, len, phys, nativeProtection, !sameBacking, &nativeMutated);
+        } catch (...) {
+            if (nativeMutated && !sameBacking) {
+                if (TryResetOrUnmapNative(addr, len, inArena)) {
+                    stagedDirectErase.Commit();
+#if defined(__linux__)
+                    stagedFlexible.Commit();
+#elif defined(_WIN32)
+                    ErasePastEndNoexcept(address, end, pastEndSplit);
+#endif
+                    arenaRelease.Commit();
+                    directLock.unlock();
+                    prepared.CommitUnmapOnly(t_overlapUnmapObserver);
+                    EraseReservationsNoexcept(address, end, reservationSplit);
+                    EraseProtectionsNoexcept(address, end, protectionSplit);
+                    try { prepared.NotifyUnmap(); } catch (...) {}
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+                    try { GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addr, len); } catch (...) {}
+#endif
+                }
             }
-        });
+            throw;
+        }
+#if defined(__linux__)
+        stagedFlexible.Commit();
+#elif defined(_WIN32)
+        ErasePastEndNoexcept(address, end, pastEndSplit);
+#endif
+        directLock.unlock();
+        prepared.Commit(t_overlapUnmapObserver);
+        EraseReservationsNoexcept(address, end, reservationSplit);
+        RecordProtectionNoexcept(address, end, prot, protectionSplit, protectionNew);
+        prepared.NotifyUnmap();
+        return true;
+    }
+#ifdef _WIN32
+    bool nativeMutated = false;
+    try {
+        if (zero) {
+            nativeMutated = true;
+            GuestArena::GuestArenaMapZero_nid_postfix(addr, len);
+        } else {
+            nativeMutated = true;
+            GuestArena::GuestArenaReset_nid_postfix(addr, len);
+            if (nativeProtection != PROT_NONE) CommitArenaRange(addr, len, WinProtFromPosix(nativeProtection));
+        }
     } catch (...) {
-        if (reconcileDifferentBacking) {
-            unmapFallback->CommitUnmapOnly(t_overlapUnmapObserver);
-            unmapFallback->NotifyUnmap();
-            EraseReservationsNoexcept(address, address + len, reservationSplit);
-            EraseProtectionsNoexcept(address, address + len, protectionSplit);
-            Unmap(addr, len);
+        if (nativeMutated && TryResetOrUnmapNative(addr, len, inArena)) {
+            stagedDirectErase.Commit();
+            ErasePastEndNoexcept(address, end, pastEndSplit);
+            arenaRelease.Commit();
+            directLock.unlock();
+            prepared.CommitUnmapOnly(t_overlapUnmapObserver);
+            EraseReservationsNoexcept(address, end, reservationSplit);
+            EraseProtectionsNoexcept(address, end, protectionSplit);
+            try { prepared.NotifyUnmap(); } catch (...) {}
         }
         throw;
     }
-    if (gpu) mutation.NoteGpuMapping(addr, len);
+    stagedDirectErase.Commit();
+    ErasePastEndNoexcept(address, end, pastEndSplit);
+    directLock.unlock();
+    prepared.Commit(t_overlapUnmapObserver);
+    EraseReservationsNoexcept(address, end, reservationSplit);
+    RecordProtectionNoexcept(address, end, prot, protectionSplit, protectionNew);
+    prepared.NotifyUnmap();
     return true;
+#elif defined(__EMSCRIPTEN__)
+    try {
+        GuestArena::GuestArenaReset_nid_postfix(addr, len);
+        GuestArena::GuestArenaCommit_nid_postfix(addr, len, 0x04, PS5_PAGE_SIZE);
+    } catch (...) {
+        if (TryResetOrUnmapNative(addr, len, inArena)) {
+            stagedDirectErase.Commit();
+            arenaRelease.Commit();
+            directLock.unlock();
+            prepared.CommitUnmapOnly(t_overlapUnmapObserver);
+            EraseReservationsNoexcept(address, end, reservationSplit);
+            EraseProtectionsNoexcept(address, end, protectionSplit);
+            try { prepared.NotifyUnmap(); } catch (...) {}
+            try { GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addr, len); } catch (...) {}
+        }
+        throw;
+    }
+    stagedDirectErase.Commit();
+    directLock.unlock();
+    prepared.Commit(t_overlapUnmapObserver);
+    EraseReservationsNoexcept(address, end, reservationSplit);
+    RecordProtectionNoexcept(address, end, prot, protectionSplit, protectionNew);
+    prepared.NotifyUnmap();
+    return true;
+#else
+    const bool unwatched = nativeProtection == PROT_NONE && InMapperWindow(addr, len);
+    {
+        ScopedWriteWatchReplace writeWatchReplace;
+        if (::mmap(addr, len, nativeProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            throw std::system_error(errno, std::generic_category(), "remap anonymous memory");
+        }
+        stagedDirectErase.Commit();
+#if defined(__linux__)
+        stagedFlexible.Commit();
+#endif
+        directLock.unlock();
+        try {
+            writeWatchReplace.Discard(addr, len, nativeProtection);
+            writeWatchReplace.Release();
+            if (!unwatched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
+#if defined(__linux__)
+            if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(addr, len, prot);
+#endif
+        } catch (...) {
+            writeWatchReplace.Release();
+            if (TryResetOrUnmapNative(addr, len, inArena)) {
+#if defined(__linux__)
+                try { ForgetFlexibleFiles(address, end); } catch (...) {}
+#endif
+                arenaRelease.Commit();
+                prepared.CommitUnmapOnly(t_overlapUnmapObserver);
+                EraseReservationsNoexcept(address, end, reservationSplit);
+                EraseProtectionsNoexcept(address, end, protectionSplit);
+                try { prepared.NotifyUnmap(); } catch (...) {}
+                try { GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addr, len); } catch (...) {}
+            } else {
+                prepared.Commit(t_overlapUnmapObserver);
+                EraseReservationsNoexcept(address, end, reservationSplit);
+                RecordProtectionNoexcept(address, end, prot, protectionSplit, protectionNew);
+                try { prepared.NotifyUnmap(); } catch (...) {}
+            }
+            throw;
+        }
+    }
+    prepared.Commit(t_overlapUnmapObserver);
+    EraseReservationsNoexcept(address, end, reservationSplit);
+    RecordProtectionNoexcept(address, end, prot, protectionSplit, protectionNew);
+    prepared.NotifyUnmap();
+    return true;
+#endif
 }
 
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
@@ -1506,15 +1829,47 @@ void ArenaForget(void* addr, size_t len) {
 }
 #endif
 
-void Unmap(void* addr, size_t len) {
-#if defined(__linux__)
-    ForgetFlexibleFiles(reinterpret_cast<std::uintptr_t>(addr), reinterpret_cast<std::uintptr_t>(addr) + len);
-#endif
+static void ResetOrUnmapNative(void* addr, size_t len, bool inArena, const void* allocation = nullptr, bool last = false) {
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
-    if (ArenaAvailable() && GuestArena::GuestArenaContains_nid_postfix(addr, len))
+    static_cast<void>(allocation);
+    static_cast<void>(last);
+    if (ArenaAvailable() && inArena)
         GuestArena::GuestArenaReset_nid_postfix(addr, len);
-    else if (munmap(addr, len) != 0) throw std::system_error(errno, std::generic_category(), "munmap failed");
-    ArenaForget(addr, len);
+    else if (munmap(addr, len) != 0)
+        throw std::system_error(errno, std::generic_category(), "munmap failed");
+#else
+    if (inArena)
+        GuestArena::GuestArenaReset_nid_postfix(addr, len);
+    else if (last && allocation != nullptr)
+        munmap_release(const_cast<void*>(allocation));
+    else if (!VirtualFree(addr, len, MEM_DECOMMIT))
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "VirtualFree decommit failed");
+#endif
+}
+
+static bool TryResetOrUnmapNative(void* addr, size_t len, bool inArena, const void* allocation, bool last) noexcept {
+    try {
+        ResetOrUnmapNative(addr, len, inArena, allocation, last);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void Unmap(void* addr, size_t len) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+    const bool inArena = GuestArena::GuestArenaContains_nid_postfix(addr, len);
+    ScopedPreparedArenaRelease arenaRelease(inArena ? addr : nullptr, inArena ? len : 0);
+#if defined(__linux__)
+    StagedFlexibleFilesErase stagedFlexible(start, end);
+#endif
+    ResetOrUnmapNative(addr, len, inArena);
+#if defined(__linux__)
+    stagedFlexible.Commit();
+#endif
+    arenaRelease.Commit();
     GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addr, len);
 #else
     if (KernelArena::Get().Contains(addr, len)) munmap(addr, len);
@@ -1567,10 +1922,12 @@ void* MapPlaced(void* addr, size_t len, int prot, int flags, size_t alignment) {
         if (ArenaAvailable() && !GuestArena::GuestArenaFixedTarget_nid_no_patch(addr, len))
             throw std::invalid_argument("fixed mapping is outside the guest address space arena");
         if (ArenaAvailable()) {
+            ScopedPreparedArenaRelease arenaRelease(addr, len);
             GuestArena::GuestArenaMarkUsed_nid_postfix(addr, len);
             if (void* placed = ArenaCommit(addr, len, prot); placed != MAP_FAILED) return placed;
-            GuestArena::GuestArenaRelease_nid_postfix(addr, len);
-            throw std::system_error(errno, std::generic_category(), "Arena mapping failed");
+            const int error = errno;
+            arenaRelease.Commit();
+            throw std::system_error(error, std::generic_category(), "Arena mapping failed");
         }
 #endif
 #if defined(__linux__) || defined(__EMSCRIPTEN__)
@@ -1793,6 +2150,39 @@ void RecordProtection(const void* addr, size_t len, int prot) {
     if (prot >= 0) g_protections.emplace(start, ProtectedRange{start + len, ReportedProtection(prot)});
 }
 
+static void RecordProtectionNoexcept(std::uintptr_t start, std::uintptr_t end, int prot, std::map<std::uintptr_t, ProtectedRange>::node_type& splitNode, std::map<std::uintptr_t, ProtectedRange>::node_type& newNode) noexcept {
+    std::lock_guard lock(g_protectionLock);
+    auto it = g_protections.lower_bound(start);
+    if (it != g_protections.begin() && std::prev(it)->second.end > start) --it;
+    while (it != g_protections.end() && it->first < end) {
+        const auto rangeStart = it->first;
+        const auto range = it->second;
+        if (rangeStart < start && range.end > end) {
+            it->second.end = start;
+            splitNode.key() = end;
+            splitNode.mapped() = ProtectedRange{range.end, range.prot};
+            g_protections.insert(std::move(splitNode));
+            break;
+        }
+        if (rangeStart < start) {
+            it->second.end = start;
+            ++it;
+        } else if (range.end > end) {
+            auto node = g_protections.extract(it++);
+            node.key() = end;
+            g_protections.insert(std::move(node));
+            break;
+        } else {
+            it = g_protections.erase(it);
+        }
+    }
+    if (prot >= 0) {
+        newNode.key() = start;
+        newNode.mapped() = ProtectedRange{end, ReportedProtection(prot)};
+        g_protections.insert(std::move(newNode));
+    }
+}
+
 void* MapAligned(void* addr, size_t len, int prot, int flags, size_t alignment, [[maybe_unused]] bool watch = true) {
     void* mapped = MapPlaced(addr, len, prot, flags, alignment);
 #if defined(__linux__) || defined(__APPLE__)
@@ -1801,16 +2191,27 @@ void* MapAligned(void* addr, size_t len, int prot, int flags, size_t alignment, 
     return mapped;
 }
 
-static void ReleaseFailedPlacement(void* mapped, size_t len) {
-    Unmap(mapped, len);
-    EraseReservations(mapped, len);
-    RecordProtection(mapped, len, -1);
+static bool ReleaseFailedPlacementStaged(void* mapped, size_t len, bool inArena, ScopedPreparedArenaRelease& arenaRelease, std::map<std::uintptr_t, ReservationRange>::node_type& reservationSplit, std::map<std::uintptr_t, ProtectedRange>::node_type& protectionSplit) noexcept {
+    if (!TryResetOrUnmapNative(mapped, len, inArena)) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(mapped);
+    const auto end = start + len;
+#if defined(__linux__)
+    try { ForgetFlexibleFiles(start, end); } catch (...) {}
+#endif
+    arenaRelease.Commit();
+    EraseReservationsNoexcept(start, end, reservationSplit);
+    EraseProtectionsNoexcept(start, end, protectionSplit);
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+    try { GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapped, len); } catch (...) {}
+#endif
+    return true;
 }
 
-static void FinishFailedOverlapReplacement(GuestAllocations::Mutation::PreparedReplace& prepared, void* placed, size_t len) {
+static bool FinishFailedOverlapReplacementStaged(GuestAllocations::Mutation::PreparedReplace& prepared, void* placed, size_t len, bool inArena, ScopedPreparedArenaRelease& arenaRelease, std::map<std::uintptr_t, ReservationRange>::node_type& reservationSplit, std::map<std::uintptr_t, ProtectedRange>::node_type& protectionSplit) noexcept {
+    if (!ReleaseFailedPlacementStaged(placed, len, inArena, arenaRelease, reservationSplit, protectionSplit)) return false;
     prepared.CommitUnmapOnly(t_overlapUnmapObserver);
-    prepared.NotifyUnmap();
-    ReleaseFailedPlacement(placed, len);
+    try { prepared.NotifyUnmap(); } catch (...) {}
+    return true;
 }
 
 void ValidateOutput(void** addr) {
@@ -1837,6 +2238,10 @@ public:
         if (cursor < end) gaps.emplace_back(cursor, end - cursor);
         if (t_overlapUnmapPrepare != nullptr) t_overlapUnmapPrepare(pieceCount);
         if (!ArenaAvailable()) return;
+        preparedReleases.reserve(gaps.size());
+        for (const auto& [gapStart, gapBytes] : gaps) {
+            preparedReleases.emplace_back(reinterpret_cast<void*>(gapStart), gapBytes);
+        }
         std::size_t marked = 0;
         try {
             for (const auto& [gapStart, gapBytes] : gaps) {
@@ -1845,17 +2250,17 @@ public:
             }
         } catch (...) {
             for (std::size_t i = 0; i < marked; ++i) {
-                GuestArena::GuestArenaRelease_nid_postfix(reinterpret_cast<void*>(gaps[i].first), gaps[i].second);
+                preparedReleases[i].Commit();
             }
             throw;
         }
         active = true;
     }
 
-    ~ScopedFixedReplacementGaps() {
+    ~ScopedFixedReplacementGaps() noexcept {
         if (!active) return;
-        for (const auto& [gapStart, gapBytes] : gaps) {
-            GuestArena::GuestArenaRelease_nid_postfix(reinterpret_cast<void*>(gapStart), gapBytes);
+        for (auto& release : preparedReleases) {
+            release.Commit();
         }
     }
 
@@ -1863,6 +2268,7 @@ public:
 
 private:
     std::vector<std::pair<std::uintptr_t, std::size_t>> gaps;
+    std::vector<ScopedPreparedArenaRelease> preparedReleases;
     bool active = false;
 };
 #elif defined(_WIN32)
@@ -1884,6 +2290,10 @@ public:
         auto& arena = KernelArena::Get();
         if (!arena.Contains(addr, len)) return;
         committedBytes.assign(gaps.size(), 0);
+        preparedReleases.reserve(gaps.size());
+        for (const auto& [gapStart, gapBytes] : gaps) {
+            preparedReleases.emplace_back(reinterpret_cast<void*>(gapStart), gapBytes);
+        }
         const DWORD winProt = commitProt != PROT_NONE ? WinProtFromPosix(commitProt) : 0;
         try {
             for (std::size_t i = 0; i < gaps.size(); ++i) {
@@ -1908,7 +2318,7 @@ public:
         active = true;
     }
 
-    ~ScopedWindowsReplacementGaps() {
+    ~ScopedWindowsReplacementGaps() noexcept {
         if (active) Rollback();
     }
 
@@ -1916,7 +2326,6 @@ public:
 
 private:
     void Rollback() noexcept {
-        auto& arena = KernelArena::Get();
         for (std::size_t i = markedCount; i > 0; --i) {
             const auto [gapStart, gapBytes] = gaps[i - 1];
             const std::size_t committed = committedBytes[i - 1];
@@ -1929,7 +2338,7 @@ private:
                     }
                 }
             }
-            try { arena.Release(reinterpret_cast<void*>(gapStart), gapBytes); } catch (...) {}
+            preparedReleases[i - 1].Commit();
         }
         markedCount = 0;
         active = false;
@@ -1937,6 +2346,7 @@ private:
 
     std::vector<std::pair<std::uintptr_t, std::size_t>> gaps;
     std::vector<std::size_t> committedBytes;
+    std::vector<ScopedPreparedArenaRelease> preparedReleases;
     std::size_t markedCount = 0;
     bool active = false;
 };
@@ -1982,25 +2392,49 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
         mutation.ForRegistered(addr, len, [&](const void*, std::size_t) { ++pieces; });
         t_overlapUnmapPrepare(pieces);
     }
+    std::exception_ptr postUnmapFailure;
     mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
+        const auto pieceStart = reinterpret_cast<std::uintptr_t>(piece);
+        const auto pieceEnd = pieceStart + pieceBytes;
+        auto reservationSplit = MakeReservationSplitNode();
+        auto protectionSplit = MakeProtectionSplitNode();
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+        const bool inArena = GuestArena::GuestArenaContains_nid_postfix(pieceAddress, pieceBytes);
+#else
+        const bool inArena = KernelArena::Get().Contains(pieceAddress, pieceBytes);
+        auto pastEndSplit = MakePastEndSplitNode();
+#endif
+        ScopedPreparedArenaRelease arenaRelease(inArena ? pieceAddress : nullptr, inArena ? pieceBytes : 0);
         {
             std::lock_guard lock(g_directLock);
-            EraseMappings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
-#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
-            Unmap(pieceAddress, pieceBytes);
-#else
-            if (KernelArena::Get().Contains(pieceAddress, pieceBytes)) munmap(pieceAddress, pieceBytes);
-            else if (last) munmap_release(const_cast<void*>(allocation));
-            else munmap(pieceAddress, pieceBytes);
+            StagedDirectIndex stagedErase(pieceStart, pieceEnd, {});
+#if defined(__linux__)
+            StagedFlexibleFilesErase stagedFlexible(pieceStart, pieceEnd);
 #endif
+            ResetOrUnmapNative(pieceAddress, pieceBytes, inArena, allocation, last);
+            stagedErase.Commit();
+#if defined(__linux__)
+            stagedFlexible.Commit();
+#elif defined(_WIN32)
+            ErasePastEndNoexcept(pieceStart, pieceEnd, pastEndSplit);
+#endif
+            arenaRelease.Commit();
         }
+        EraseReservationsNoexcept(pieceStart, pieceEnd, reservationSplit);
+        EraseProtectionsNoexcept(pieceStart, pieceEnd, protectionSplit);
         if (t_overlapUnmapObserver != nullptr) {
-            t_overlapUnmapObserver(reinterpret_cast<std::uintptr_t>(piece), pieceBytes);
+            t_overlapUnmapObserver(pieceStart, pieceBytes);
         }
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+        try {
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pieceAddress, pieceBytes);
+        } catch (...) {
+            if (!postUnmapFailure) postUnmapFailure = std::current_exception();
+        }
+#endif
     });
-    EraseReservations(addr, len);
-    RecordProtection(addr, len, -1);
+    if (postUnmapFailure) std::rethrow_exception(postUnmapFailure);
 }
 
 void ValidateFixedPlacement(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, size_t alignment) {
@@ -2119,8 +2553,6 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     flags = PlaceHintInReservation(&placed, len, flags, alignment);
     const bool effectiveFixed = placed != nullptr && (flags & GuestMapFixedFlag) != 0;
     if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, physStart)) {
-        EraseReservations(placed, len);
-        RecordProtection(placed, len, prot);
         RecordMapReceipt(mutation, placed, len, effectiveFixed, receipt);
         *addr = placed;
         return 0;
@@ -2131,75 +2563,110 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
 #if defined(__linux__) || defined(__APPLE__)
     const bool atomicOverlap = placed != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & 0x80) == 0 && mutation.Overlaps(placed, len);
     if (atomicOverlap) {
+        const auto placedStart = reinterpret_cast<std::uintptr_t>(placed);
+        const auto placedEnd = placedStart + len;
         auto prepared = mutation.PrepareReplace(placed, len, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0);
         ScopedFixedReplacementGaps gaps(mutation, placed, len);
+        const bool inArena = GuestArena::GuestArenaContains_nid_postfix(placed, len);
+        ScopedPreparedArenaRelease arenaRelease(inArena ? placed : nullptr, inArena ? len : 0);
+        auto reservationSplit = MakeReservationSplitNode();
+        auto protectionSplit = MakeProtectionSplitNode();
+        auto protectionNew = MakeProtectionSplitNode();
         bool nativeMutated = false;
+        {
+            std::unique_lock lock(g_directLock);
+            StagedDirectIndex stagedDirectErase(placedStart, placedEnd, {});
 #if defined(__linux__)
-        std::optional<StagedFlexibleFilesErase> stagedFlexible;
+            StagedFlexibleFilesErase stagedFlexible(placedStart, placedEnd);
 #endif
-        try {
-            std::lock_guard lock(g_directLock);
+            try {
+                ValidatePhysicalRange(static_cast<std::uint64_t>(physStart), len);
+                RequireNotReleasing(static_cast<std::uint64_t>(physStart), len);
+                if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
+                    throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
+                }
+                AddMapping(placedStart, len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot), true, &nativeMutated);
 #if defined(__linux__)
-            stagedFlexible.emplace(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len);
+                stagedFlexible.Commit();
 #endif
-            ValidatePhysicalRange(static_cast<std::uint64_t>(physStart), len);
-            RequireNotReleasing(static_cast<std::uint64_t>(physStart), len);
-            if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
-                throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
+            } catch (...) {
+                if (nativeMutated) {
+                    gaps.Commit();
+                    if (TryResetOrUnmapNative(placed, len, inArena)) {
+                        stagedDirectErase.Commit();
+#if defined(__linux__)
+                        stagedFlexible.Commit();
+#endif
+                        arenaRelease.Commit();
+                        lock.unlock();
+                        prepared.CommitUnmapOnly(t_overlapUnmapObserver);
+                        EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+                        EraseProtectionsNoexcept(placedStart, placedEnd, protectionSplit);
+                        try { prepared.NotifyUnmap(); } catch (...) {}
+                        try { GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(placed, len); } catch (...) {}
+                    }
+                }
+                throw;
             }
-            AddMapping(reinterpret_cast<std::uintptr_t>(placed), len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot), true, &nativeMutated);
-#if defined(__linux__)
-            stagedFlexible->Commit();
-#endif
-        } catch (...) {
-            if (nativeMutated) {
-                gaps.Commit();
-#if defined(__linux__)
-                if (stagedFlexible) stagedFlexible->Commit();
-#endif
-                FinishFailedOverlapReplacement(prepared, placed, len);
-            }
-            throw;
         }
         gaps.Commit();
         prepared.Commit(t_overlapUnmapObserver);
-        prepared.NotifyUnmap();
+        EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+        RecordProtectionNoexcept(placedStart, placedEnd, prot, protectionSplit, protectionNew);
         RecordMapReceipt(mutation, placed, len, effectiveFixed, receipt);
         *addr = placed;
-        EraseReservations(placed, len);
-        RecordProtection(placed, len, prot);
+        prepared.NotifyUnmap();
         Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", placed, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
         return 0;
     }
 #elif defined(_WIN32)
     const bool atomicOverlap = placed != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & 0x80) == 0 && mutation.Overlaps(placed, len) && KernelArena::Get().Contains(placed, len);
     if (atomicOverlap) {
+        const auto placedStart = reinterpret_cast<std::uintptr_t>(placed);
+        const auto placedEnd = placedStart + len;
         auto prepared = mutation.PrepareReplace(placed, len, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0);
         ScopedWindowsReplacementGaps gaps(mutation, placed, len, PROT_NONE);
+        ScopedPreparedArenaRelease arenaRelease(placed, len);
+        auto reservationSplit = MakeReservationSplitNode();
+        auto protectionSplit = MakeProtectionSplitNode();
+        auto protectionNew = MakeProtectionSplitNode();
+        auto pastEndSplit = MakePastEndSplitNode();
         bool nativeMutated = false;
-        try {
-            std::lock_guard lock(g_directLock);
-            ValidatePhysicalRange(static_cast<std::uint64_t>(physStart), len);
-            RequireNotReleasing(static_cast<std::uint64_t>(physStart), len);
-            if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
-                throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
+        {
+            std::unique_lock lock(g_directLock);
+            StagedDirectIndex stagedDirectErase(placedStart, placedEnd, {});
+            try {
+                ValidatePhysicalRange(static_cast<std::uint64_t>(physStart), len);
+                RequireNotReleasing(static_cast<std::uint64_t>(physStart), len);
+                if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
+                    throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
+                }
+                AddMapping(placedStart, len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot), true, &nativeMutated);
+            } catch (...) {
+                if (nativeMutated) {
+                    gaps.Commit();
+                    if (TryResetOrUnmapNative(placed, len, true)) {
+                        stagedDirectErase.Commit();
+                        ErasePastEndNoexcept(placedStart, placedEnd, pastEndSplit);
+                        arenaRelease.Commit();
+                        lock.unlock();
+                        prepared.CommitUnmapOnly(t_overlapUnmapObserver);
+                        EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+                        EraseProtectionsNoexcept(placedStart, placedEnd, protectionSplit);
+                        try { prepared.NotifyUnmap(); } catch (...) {}
+                    }
+                }
+                throw;
             }
-            AddMapping(reinterpret_cast<std::uintptr_t>(placed), len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot), true, &nativeMutated);
-        } catch (...) {
-            if (nativeMutated) {
-                gaps.Commit();
-                FinishFailedOverlapReplacement(prepared, placed, len);
-            }
-            throw;
         }
         gaps.Commit();
-        ErasePastEnd(placed, len);
+        ErasePastEndNoexcept(placedStart, placedEnd, pastEndSplit);
         prepared.Commit(t_overlapUnmapObserver);
-        prepared.NotifyUnmap();
+        EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+        RecordProtectionNoexcept(placedStart, placedEnd, prot, protectionSplit, protectionNew);
         RecordMapReceipt(mutation, placed, len, effectiveFixed, receipt);
         *addr = placed;
-        EraseReservations(placed, len);
-        RecordProtection(placed, len, prot);
+        prepared.NotifyUnmap();
         Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", placed, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
         return 0;
     }
@@ -2207,19 +2674,38 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     ReplaceFixedOverlap(mutation, placed, len, flags);
     std::lock_guard lock(g_directLock);
     void* mapped = MapAligned(placed, len, PROT_NONE, flags, alignment);
+    const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
+    const auto mappedEnd = mappedStart + len;
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+    const bool inArena = GuestArena::GuestArenaContains_nid_postfix(mapped, len);
+#else
+    const bool inArena = KernelArena::Get().Contains(mapped, len);
+#endif
+    std::optional<GuestAllocations::Mutation::PreparedReplace> prepared;
+    std::optional<ScopedPreparedArenaRelease> arenaRelease;
+    std::map<std::uintptr_t, ReservationRange>::node_type reservationSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionNew;
     try {
-        AddMapping(reinterpret_cast<std::uintptr_t>(mapped), len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot));
-        mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0);
-        if ((prot & GuestProtGpuReadWrite) != 0) mutation.NoteGpuMapping(mapped, len);
+        arenaRelease.emplace(inArena ? mapped : nullptr, inArena ? len : 0);
+        reservationSplit = MakeReservationSplitNode();
+        protectionSplit = MakeProtectionSplitNode();
+        protectionNew = MakeProtectionSplitNode();
+        prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0));
+        AddMapping(mappedStart, len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot));
     } catch (...) {
-        EraseMappings(reinterpret_cast<std::uintptr_t>(mapped), reinterpret_cast<std::uintptr_t>(mapped) + len);
-        ReleaseFailedPlacement(mapped, len);
+        if (arenaRelease && reservationSplit && protectionSplit) {
+            ReleaseFailedPlacementStaged(mapped, len, inArena, *arenaRelease, reservationSplit, protectionSplit);
+        } else {
+            try { Unmap(mapped, len); } catch (...) {}
+        }
         throw;
     }
+    prepared->Commit(t_overlapUnmapObserver);
+    EraseReservationsNoexcept(mappedStart, mappedEnd, reservationSplit);
+    RecordProtectionNoexcept(mappedStart, mappedEnd, prot, protectionSplit, protectionNew);
     RecordMapReceipt(mutation, mapped, len, effectiveFixed, receipt);
     *addr = mapped;
-    EraseReservations(mapped, len);
-    RecordProtection(mapped, len, prot);
     Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", mapped, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
     return 0;
 }
@@ -2232,8 +2718,6 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     flags = PlaceHintInReservation(&placed, len, flags, alignment);
     const bool effectiveFixed = placed != nullptr && (flags & GuestMapFixedFlag) != 0;
     if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, -1, zero)) {
-        EraseReservations(placed, len);
-        RecordProtection(placed, len, prot);
         RecordMapReceipt(mutation, placed, len, effectiveFixed, receipt);
         *addr = placed;
         return 0;
@@ -2244,11 +2728,16 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     const bool atomicOverlap = placed != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & 0x80) == 0 && mutation.Overlaps(placed, len);
     if (atomicOverlap) {
         const bool gpu = RegistersGpu(prot, zero);
-        auto prepared = mutation.PrepareReplace(placed, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
-        ScopedFixedReplacementGaps gaps(mutation, placed, len);
-        const int nativeProtection = LinuxProtFromSce(prot);
         const auto placedStart = reinterpret_cast<std::uintptr_t>(placed);
         const auto placedEnd = placedStart + len;
+        auto prepared = mutation.PrepareReplace(placed, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
+        ScopedFixedReplacementGaps gaps(mutation, placed, len);
+        const bool inArena = GuestArena::GuestArenaContains_nid_postfix(placed, len);
+        ScopedPreparedArenaRelease arenaRelease(inArena ? placed : nullptr, inArena ? len : 0);
+        auto reservationSplit = MakeReservationSplitNode();
+        auto protectionSplit = MakeProtectionSplitNode();
+        auto protectionNew = MakeProtectionSplitNode();
+        const int nativeProtection = LinuxProtFromSce(prot);
         {
             std::unique_lock directLock(g_directLock);
             StagedDirectIndex stagedErase(placedStart, placedEnd, std::vector<std::pair<std::uintptr_t, DirectMapping>>{});
@@ -2272,7 +2761,12 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
                 writeWatchReplace.Discard(placed, len, nativeProtection);
             } catch (...) {
                 writeWatchReplace.Release();
-                FinishFailedOverlapReplacement(prepared, placed, len);
+                if (!FinishFailedOverlapReplacementStaged(prepared, placed, len, inArena, arenaRelease, reservationSplit, protectionSplit)) {
+                    prepared.Commit(t_overlapUnmapObserver);
+                    EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+                    RecordProtectionNoexcept(placedStart, placedEnd, prot, protectionSplit, protectionNew);
+                    try { prepared.NotifyUnmap(); } catch (...) {}
+                }
                 throw;
             }
         }
@@ -2282,15 +2776,20 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
             if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(placed, len, prot);
 #endif
         } catch (...) {
-            FinishFailedOverlapReplacement(prepared, placed, len);
+            if (!FinishFailedOverlapReplacementStaged(prepared, placed, len, inArena, arenaRelease, reservationSplit, protectionSplit)) {
+                prepared.Commit(t_overlapUnmapObserver);
+                EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+                RecordProtectionNoexcept(placedStart, placedEnd, prot, protectionSplit, protectionNew);
+                try { prepared.NotifyUnmap(); } catch (...) {}
+            }
             throw;
         }
         prepared.Commit(t_overlapUnmapObserver);
-        prepared.NotifyUnmap();
+        EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+        RecordProtectionNoexcept(placedStart, placedEnd, prot, protectionSplit, protectionNew);
         RecordMapReceipt(mutation, placed, len, effectiveFixed, receipt);
         *addr = placed;
-        EraseReservations(placed, len);
-        RecordProtection(placed, len, prot);
+        prepared.NotifyUnmap();
         Trace("map anon %p+0x%zx prot=0x%x flags=0x%x", placed, len, prot, flags);
         return 0;
     }
@@ -2298,9 +2797,16 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     const bool atomicOverlap = placed != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & 0x80) == 0 && mutation.Overlaps(placed, len) && KernelArena::Get().Contains(placed, len);
     if (atomicOverlap) {
         const bool gpu = RegistersGpu(prot, zero);
+        const auto placedStart = reinterpret_cast<std::uintptr_t>(placed);
+        const auto placedEnd = placedStart + len;
         auto prepared = mutation.PrepareReplace(placed, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
         const int nativeProtection = LinuxProtFromSce(prot);
         ScopedWindowsReplacementGaps gaps(mutation, placed, len, zero ? PROT_NONE : nativeProtection);
+        ScopedPreparedArenaRelease arenaRelease(placed, len);
+        auto reservationSplit = MakeReservationSplitNode();
+        auto protectionSplit = MakeProtectionSplitNode();
+        auto protectionNew = MakeProtectionSplitNode();
+        auto pastEndSplit = MakePastEndSplitNode();
         if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
             throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
         }
@@ -2308,11 +2814,8 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
         mutation.ForRegistered(placed, len, [&](const void* piece, std::size_t bytes) {
             pieces.emplace_back(const_cast<void*>(piece), bytes);
         });
-        {
-            std::lock_guard lock(g_directLock);
-            EraseMappings(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len);
-        }
-        ErasePastEnd(placed, len);
+        std::unique_lock directLock(g_directLock);
+        StagedDirectIndex stagedDirectErase(placedStart, placedEnd, {});
         try {
             if (zero) {
                 GuestArena::GuestArenaMapZero_nid_postfix(placed, len);
@@ -2324,16 +2827,28 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
             }
         } catch (...) {
             gaps.Commit();
-            FinishFailedOverlapReplacement(prepared, placed, len);
+            if (TryResetOrUnmapNative(placed, len, true)) {
+                stagedDirectErase.Commit();
+                ErasePastEndNoexcept(placedStart, placedEnd, pastEndSplit);
+                arenaRelease.Commit();
+                directLock.unlock();
+                prepared.CommitUnmapOnly(t_overlapUnmapObserver);
+                EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+                EraseProtectionsNoexcept(placedStart, placedEnd, protectionSplit);
+                try { prepared.NotifyUnmap(); } catch (...) {}
+            }
             throw;
         }
+        stagedDirectErase.Commit();
+        ErasePastEndNoexcept(placedStart, placedEnd, pastEndSplit);
+        directLock.unlock();
         gaps.Commit();
         prepared.Commit(t_overlapUnmapObserver);
-        prepared.NotifyUnmap();
+        EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+        RecordProtectionNoexcept(placedStart, placedEnd, prot, protectionSplit, protectionNew);
         RecordMapReceipt(mutation, placed, len, effectiveFixed, receipt);
         *addr = placed;
-        EraseReservations(placed, len);
-        RecordProtection(placed, len, prot);
+        prepared.NotifyUnmap();
         Trace("map anon %p+0x%zx prot=0x%x flags=0x%x", placed, len, prot, flags);
         return 0;
     }
@@ -2344,24 +2859,44 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
 #else
     void* mapped = MapAligned(placed, len, LinuxProtFromSce(prot), flags, alignment);
 #endif
+    const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
+    const auto mappedEnd = mappedStart + len;
+    const bool gpu = RegistersGpu(prot, zero);
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+    const bool inArena = GuestArena::GuestArenaContains_nid_postfix(mapped, len);
+#else
+    const bool inArena = KernelArena::Get().Contains(mapped, len);
+#endif
+    std::optional<GuestAllocations::Mutation::PreparedReplace> prepared;
+    std::optional<ScopedPreparedArenaRelease> arenaRelease;
+    std::map<std::uintptr_t, ReservationRange>::node_type reservationSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionNew;
     try {
+        arenaRelease.emplace(inArena ? mapped : nullptr, inArena ? len : 0);
+        reservationSplit = MakeReservationSplitNode();
+        protectionSplit = MakeProtectionSplitNode();
+        protectionNew = MakeProtectionSplitNode();
+        prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0));
 #ifdef _WIN32
         if (zero) GuestArena::GuestArenaMapZero_nid_postfix(mapped, len);
 #endif
 #if defined(__linux__)
         if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(mapped, len, prot);
 #endif
-        const bool gpu = RegistersGpu(prot, zero);
-        mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
-        if (gpu) mutation.NoteGpuMapping(mapped, len);
     } catch (...) {
-        ReleaseFailedPlacement(mapped, len);
+        if (arenaRelease && reservationSplit && protectionSplit) {
+            ReleaseFailedPlacementStaged(mapped, len, inArena, *arenaRelease, reservationSplit, protectionSplit);
+        } else {
+            try { Unmap(mapped, len); } catch (...) {}
+        }
         throw;
     }
+    prepared->Commit(t_overlapUnmapObserver);
+    EraseReservationsNoexcept(mappedStart, mappedEnd, reservationSplit);
+    RecordProtectionNoexcept(mappedStart, mappedEnd, prot, protectionSplit, protectionNew);
     RecordMapReceipt(mutation, mapped, len, effectiveFixed, receipt);
     *addr = mapped;
-    EraseReservations(mapped, len);
-    RecordProtection(mapped, len, prot);
     Trace("map anon %p+0x%zx prot=0x%x flags=0x%x", mapped, len, prot, flags);
     return 0;
 }
@@ -2468,10 +3003,15 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
 #endif
     void* mapped = nullptr;
     if (atomicOverlap) {
-        auto prepared = mutation.PrepareReplace(placed, len, (prot & 3) != 0, (prot & 2) != 0, false, false);
-        ScopedFixedReplacementGaps gaps(mutation, placed, len);
         const auto placedStart = reinterpret_cast<std::uintptr_t>(placed);
         const auto placedEnd = placedStart + len;
+        const bool inArena = GuestArena::GuestArenaContains_nid_postfix(placed, len);
+        auto prepared = mutation.PrepareReplace(placed, len, (prot & 3) != 0, (prot & 2) != 0, false, false);
+        ScopedFixedReplacementGaps gaps(mutation, placed, len);
+        ScopedPreparedArenaRelease arenaRelease(inArena ? placed : nullptr, inArena ? len : 0);
+        auto reservationSplit = MakeReservationSplitNode();
+        auto protectionSplit = MakeProtectionSplitNode();
+        auto protectionNew = MakeProtectionSplitNode();
         {
             std::unique_lock directLock(g_directLock);
             StagedDirectIndex stagedErase(placedStart, placedEnd, std::vector<std::pair<std::uintptr_t, DirectMapping>>{});
@@ -2500,37 +3040,58 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
                 writeWatchReplace.Discard(placed, len, nativeProtection);
             } catch (...) {
                 writeWatchReplace.Release();
-                FinishFailedOverlapReplacement(prepared, placed, len);
+                if (!FinishFailedOverlapReplacementStaged(prepared, placed, len, inArena, arenaRelease, reservationSplit, protectionSplit)) {
+                    prepared.Commit(t_overlapUnmapObserver);
+                    EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+                    RecordProtectionNoexcept(placedStart, placedEnd, prot, protectionSplit, protectionNew);
+                    try { prepared.NotifyUnmap(); } catch (...) {}
+                }
                 throw;
             }
         }
         prepared.Commit(t_overlapUnmapObserver);
+        EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+        RecordProtectionNoexcept(placedStart, placedEnd, prot, protectionSplit, protectionNew);
+        *addr = placed;
         prepared.NotifyUnmap();
-        mapped = placed;
-    } else {
-        ReplaceFixedOverlap(mutation, placed, len, flags);
-        mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
+        Trace("map file %p+0x%zx offset=0x%llx prot=0x%x flags=0x%x", placed, len, static_cast<unsigned long long>(offset), prot, flags);
+        return 0;
+    }
+    ReplaceFixedOverlap(mutation, placed, len, flags);
+    mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
+    const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
+    const auto mappedEnd = mappedStart + len;
+    const bool inArena = GuestArena::GuestArenaContains_nid_postfix(mapped, len);
+    std::optional<GuestAllocations::Mutation::PreparedReplace> prepared;
+    std::optional<ScopedPreparedArenaRelease> arenaRelease;
+    std::map<std::uintptr_t, ReservationRange>::node_type reservationSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionNew;
+    try {
+        arenaRelease.emplace(inArena ? mapped : nullptr, inArena ? len : 0);
+        reservationSplit = MakeReservationSplitNode();
+        protectionSplit = MakeProtectionSplitNode();
+        protectionNew = MakeProtectionSplitNode();
+        prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapped, len);
         if (::mmap(mapped, len, mappedProtection, nativeFlags, descriptor, static_cast<off_t>(offset)) == MAP_FAILED) {
-            const int error = errno;
-            ReleaseFailedPlacement(mapped, len);
-            throw std::system_error(error, std::generic_category(), "map guest shared memory");
+            throw std::system_error(errno, std::generic_category(), "map guest shared memory");
         }
         if (mappedProtection != nativeProtection && ::mprotect(mapped, len, nativeProtection) != 0) {
-            const int error = errno;
-            ReleaseFailedPlacement(mapped, len);
-            throw std::system_error(error, std::generic_category(), "make a guest file mapping executable");
+            throw std::system_error(errno, std::generic_category(), "make a guest file mapping executable");
         }
-        try {
-            mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false);
-        } catch (...) {
-            ReleaseFailedPlacement(mapped, len);
-            throw;
+    } catch (...) {
+        if (arenaRelease && reservationSplit && protectionSplit) {
+            ReleaseFailedPlacementStaged(mapped, len, inArena, *arenaRelease, reservationSplit, protectionSplit);
+        } else {
+            try { Unmap(mapped, len); } catch (...) {}
         }
+        throw;
     }
+    prepared->Commit(t_overlapUnmapObserver);
+    EraseReservationsNoexcept(mappedStart, mappedEnd, reservationSplit);
+    RecordProtectionNoexcept(mappedStart, mappedEnd, prot, protectionSplit, protectionNew);
     *addr = mapped;
-    EraseReservations(mapped, len);
-    RecordProtection(mapped, len, prot);
     Trace("map file %p+0x%zx offset=0x%llx prot=0x%x flags=0x%x", mapped, len, static_cast<unsigned long long>(offset), prot, flags);
     return 0;
 #elif defined(__EMSCRIPTEN__)
@@ -2573,6 +3134,13 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     const int placementFlags = flags & (GuestMapFixedFlag | 0x80 | 0x400000);
     void* placed = *addr;
     void* mapped = nullptr;
+    bool inArena = false;
+    std::optional<GuestAllocations::Mutation::PreparedReplace> prepared;
+    std::optional<ScopedPreparedArenaRelease> arenaRelease;
+    std::map<std::uintptr_t, ReservationRange>::node_type reservationSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionNew;
+    std::map<std::uintptr_t, std::uintptr_t>::node_type pastEndSplit;
     try {
         flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
         if (FixedNoOverwriteConflict(mutation, placed, len, flags) || FixedInSystemReserved(placed, len, flags)) {
@@ -2582,18 +3150,36 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
         ValidateFixedPlacement(mutation, placed, len, prot, flags, alignment);
         ReplaceFixedOverlap(mutation, placed, len, flags);
         mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
+        inArena = KernelArena::Get().Contains(mapped, len);
+        arenaRelease.emplace(inArena ? mapped : nullptr, inArena ? len : 0);
+        reservationSplit = MakeReservationSplitNode();
+        protectionSplit = MakeProtectionSplitNode();
+        protectionNew = MakeProtectionSplitNode();
+        pastEndSplit = MakePastEndSplitNode();
+        prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
         if (filePages != 0) GuestArena::GuestArenaMapFile_nid_postfix(mapped, filePages, section, offset, WinProtFromPosix(LinuxProtFromSce(prot)), viewProtection, static_cast<std::size_t>(std::min<std::uint64_t>(filePages, fileEnd - offset)));
         if (filePages != len) MarkFileMappingPastEnd(static_cast<unsigned char*>(mapped) + filePages, len - filePages);
-        mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false);
     } catch (...) {
-        if (mapped != nullptr) ReleaseFailedPlacement(mapped, len);
+        if (mapped != nullptr) {
+            if (arenaRelease && reservationSplit && protectionSplit) {
+                if (ReleaseFailedPlacementStaged(mapped, len, inArena, *arenaRelease, reservationSplit, protectionSplit) && pastEndSplit) {
+                    const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
+                    ErasePastEndNoexcept(mappedStart, mappedStart + len, pastEndSplit);
+                }
+            } else {
+                try { Unmap(mapped, len); } catch (...) {}
+            }
+        }
         closeSection();
         throw;
     }
+    const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
+    const auto mappedEnd = mappedStart + len;
+    prepared->Commit(t_overlapUnmapObserver);
+    EraseReservationsNoexcept(mappedStart, mappedEnd, reservationSplit);
+    RecordProtectionNoexcept(mappedStart, mappedEnd, prot, protectionSplit, protectionNew);
     closeSection();
     *addr = mapped;
-    EraseReservations(mapped, len);
-    RecordProtection(mapped, len, prot);
     Trace("map file %p+0x%zx offset=0x%llx prot=0x%x flags=0x%x", mapped, len, static_cast<unsigned long long>(offset), prot, flags);
     return 0;
 #endif
@@ -2651,56 +3237,82 @@ int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t al
     const DWORD winProt = WinProtFromPosix(nativeProtection);
     const bool atomicOverlap = placed != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & 0x80) == 0 && mutation.Overlaps(placed, len) && KernelArena::Get().Contains(placed, len);
     if (atomicOverlap) {
+        const auto placedStart = reinterpret_cast<std::uintptr_t>(placed);
+        const auto placedEnd = placedStart + len;
         auto prepared = mutation.PrepareReplace(placed, len, (prot & 3) != 0, (prot & 2) != 0, false, false);
         ScopedWindowsReplacementGaps gaps(mutation, placed, len, PROT_NONE);
+        ScopedPreparedArenaRelease arenaRelease(placed, len);
+        auto reservationSplit = MakeReservationSplitNode();
+        auto protectionSplit = MakeProtectionSplitNode();
+        auto protectionNew = MakeProtectionSplitNode();
+        auto pastEndSplit = MakePastEndSplitNode();
         if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
             throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
         }
-        std::optional<StagedDirectIndex> stagedErase;
-        {
-            std::lock_guard lock(g_directLock);
-            stagedErase.emplace(reinterpret_cast<std::uintptr_t>(placed), reinterpret_cast<std::uintptr_t>(placed) + len, std::vector<std::pair<std::uintptr_t, DirectMapping>>{});
-        }
+        std::unique_lock directLock(g_directLock);
+        StagedDirectIndex stagedErase(placedStart, placedEnd, std::vector<std::pair<std::uintptr_t, DirectMapping>>{});
         try {
             PopulatePrivateFilePages(placed, len, nativeProtection, winProt, source, copied, filePages, true);
         } catch (...) {
             gaps.Commit();
-            {
-                std::lock_guard lock(g_directLock);
-                if (stagedErase) stagedErase->Commit();
+            if (TryResetOrUnmapNative(placed, len, true)) {
+                stagedErase.Commit();
+                ErasePastEndNoexcept(placedStart, placedEnd, pastEndSplit);
+                arenaRelease.Commit();
+                directLock.unlock();
+                prepared.CommitUnmapOnly(t_overlapUnmapObserver);
+                EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+                EraseProtectionsNoexcept(placedStart, placedEnd, protectionSplit);
+                try { prepared.NotifyUnmap(); } catch (...) {}
             }
-            ErasePastEnd(placed, len);
-            FinishFailedOverlapReplacement(prepared, placed, len);
             throw;
         }
-        {
-            std::lock_guard lock(g_directLock);
-            if (stagedErase) stagedErase->Commit();
-        }
-        if (filePages != 0) ErasePastEnd(placed, filePages);
+        stagedErase.Commit();
+        if (filePages != 0) ErasePastEndNoexcept(placedStart, placedStart + filePages, pastEndSplit);
+        directLock.unlock();
         gaps.Commit();
         prepared.Commit(t_overlapUnmapObserver);
-        prepared.NotifyUnmap();
+        EraseReservationsNoexcept(placedStart, placedEnd, reservationSplit);
+        RecordProtectionNoexcept(placedStart, placedEnd, prot, protectionSplit, protectionNew);
         *addr = placed;
-        EraseReservations(placed, len);
-        RecordProtection(placed, len, prot);
+        prepared.NotifyUnmap();
         Trace("map private file %p+0x%zx prot=0x%x flags=0x%x", placed, len, prot, flags);
         return 0;
     }
 
     ReplaceFixedOverlap(mutation, placed, len, flags);
     void* mapped = MapAligned(placed, len, PROT_NONE, flags, alignment);
+    const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
+    const auto mappedEnd = mappedStart + len;
+    const bool inArena = KernelArena::Get().Contains(mapped, len);
+    std::optional<GuestAllocations::Mutation::PreparedReplace> prepared;
+    std::optional<ScopedPreparedArenaRelease> arenaRelease;
+    std::map<std::uintptr_t, ReservationRange>::node_type reservationSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionNew;
+    std::map<std::uintptr_t, std::uintptr_t>::node_type pastEndSplit;
     try {
+        arenaRelease.emplace(inArena ? mapped : nullptr, inArena ? len : 0);
+        reservationSplit = MakeReservationSplitNode();
+        protectionSplit = MakeProtectionSplitNode();
+        protectionNew = MakeProtectionSplitNode();
+        pastEndSplit = MakePastEndSplitNode();
+        prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
         PopulatePrivateFilePages(mapped, len, nativeProtection, winProt, source, copied, filePages, false);
-        mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false);
     } catch (...) {
-        ErasePastEnd(mapped, len);
-        ReleaseFailedPlacement(mapped, len);
+        if (arenaRelease && reservationSplit && protectionSplit) {
+            if (ReleaseFailedPlacementStaged(mapped, len, inArena, *arenaRelease, reservationSplit, protectionSplit) && pastEndSplit) {
+                ErasePastEndNoexcept(mappedStart, mappedEnd, pastEndSplit);
+            }
+        } else {
+            try { Unmap(mapped, len); } catch (...) {}
+        }
         throw;
     }
+    prepared->Commit(t_overlapUnmapObserver);
+    EraseReservationsNoexcept(mappedStart, mappedEnd, reservationSplit);
+    RecordProtectionNoexcept(mappedStart, mappedEnd, prot, protectionSplit, protectionNew);
     *addr = mapped;
-    EraseReservations(mapped, len);
-    RecordProtection(mapped, len, prot);
     Trace("map private file %p+0x%zx prot=0x%x flags=0x%x", mapped, len, prot, flags);
     return 0;
 }
@@ -2712,7 +3324,24 @@ int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object) {
     const auto nativeProtection = LinuxProtFromSce(prot);
     GuestAllocations::Mutation mutation;
     void* mapped = MapPlaced(*addr, len, PROT_NONE, 0, PS5_PAGE_SIZE);
+    const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
+    const auto mappedEnd = mappedStart + len;
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+    const bool inArena = GuestArena::GuestArenaContains_nid_postfix(mapped, len);
+#else
+    const bool inArena = KernelArena::Get().Contains(mapped, len);
+#endif
+    std::optional<GuestAllocations::Mutation::PreparedReplace> prepared;
+    std::optional<ScopedPreparedArenaRelease> arenaRelease;
+    std::map<std::uintptr_t, ReservationRange>::node_type reservationSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionSplit;
+    std::map<std::uintptr_t, ProtectedRange>::node_type protectionNew;
     try {
+        arenaRelease.emplace(inArena ? mapped : nullptr, inArena ? len : 0);
+        reservationSplit = MakeReservationSplitNode();
+        protectionSplit = MakeProtectionSplitNode();
+        protectionNew = MakeProtectionSplitNode();
+        prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
 #if defined(_WIN32)
         GuestArena::GuestArenaMap_nid_postfix(mapped, len, object, 0, WinProtFromPosix(nativeProtection));
 #elif defined(__APPLE__)
@@ -2724,13 +3353,17 @@ int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object) {
 #else
         if (::mmap(mapped, len, nativeProtection, MAP_SHARED | MAP_FIXED, object, 0) == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map shared memory");
 #endif
-        mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false);
     } catch (...) {
-        Unmap(mapped, len);
+        if (arenaRelease && reservationSplit && protectionSplit) {
+            ReleaseFailedPlacementStaged(mapped, len, inArena, *arenaRelease, reservationSplit, protectionSplit);
+        } else {
+            try { Unmap(mapped, len); } catch (...) {}
+        }
         throw;
     }
+    prepared->Commit(t_overlapUnmapObserver);
+    RecordProtectionNoexcept(mappedStart, mappedEnd, prot, protectionSplit, protectionNew);
     *addr = mapped;
-    RecordProtection(mapped, len, prot);
     Trace("map shared %p+0x%zx prot=0x%x", mapped, len, prot);
     return 0;
 }
@@ -2945,69 +3578,93 @@ int DoMunmap(void* addr, size_t len) {
     return 0;
 }
 
-struct ScopedPreparedArenaRelease {
-    void* handle = nullptr;
-    ScopedPreparedArenaRelease(const void* pointer, std::size_t bytes)
-        : handle(pointer != nullptr && bytes != 0 ? GuestArena::GuestArenaPrepareRelease_nid_no_patch(pointer, bytes) : nullptr) {}
-    ~ScopedPreparedArenaRelease() noexcept {
-        if (handle != nullptr) GuestArena::GuestArenaDestroyRelease_nid_no_patch(handle);
-    }
-    ScopedPreparedArenaRelease(const ScopedPreparedArenaRelease&) = delete;
-    ScopedPreparedArenaRelease& operator=(const ScopedPreparedArenaRelease&) = delete;
-    void Commit() noexcept {
-        if (handle != nullptr) {
-            GuestArena::GuestArenaCommitRelease_nid_no_patch(handle);
-            handle = nullptr;
-        }
-    }
-};
-
 bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::vector<std::pair<std::uintptr_t, std::size_t>>* unmappedPieces) {
     if (mappingSerial == 0 || len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || !addr) return false;
     GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
     GuestAllocations::Mutation mutation;
-    std::exception_ptr postUnmapFailure;
-    const bool any = mutation.UnmapIfSerial(addr, len, mappingSerial, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
-        auto* pieceAddress = const_cast<void*>(piece);
-        const auto pieceStart = reinterpret_cast<std::uintptr_t>(piece);
-        const auto pieceEnd = pieceStart + pieceBytes;
-        if (unmappedPieces != nullptr) unmappedPieces->reserve(unmappedPieces->size() + 1);
-        if (t_overlapUnmapPrepare != nullptr) t_overlapUnmapPrepare(1);
-        auto reservationSplit = MakeReservationSplitNode();
-        auto protectionSplit = MakeProtectionSplitNode();
+    auto prepared = mutation.PrepareUnmapIfSerial(addr, len, mappingSerial);
+    const std::size_t count = prepared.Count();
+    if (count == 0) return false;
+    if (unmappedPieces != nullptr) unmappedPieces->reserve(unmappedPieces->size() + count);
+    if (t_overlapUnmapPrepare != nullptr) t_overlapUnmapPrepare(count);
+    std::vector<std::map<std::uintptr_t, ReservationRange>::node_type> reservationSplits;
+    std::vector<std::map<std::uintptr_t, ProtectedRange>::node_type> protectionSplits;
+    std::vector<ScopedPreparedArenaRelease> arenaReleases;
+    std::vector<bool> inArenaFlags;
+#if defined(__linux__)
+    std::vector<std::map<std::uintptr_t, FlexibleFile>::node_type> flexibleSplits;
+#elif defined(_WIN32)
+    std::vector<std::map<std::uintptr_t, std::uintptr_t>::node_type> pastEndSplits;
+#endif
+    reservationSplits.reserve(count);
+    protectionSplits.reserve(count);
+    arenaReleases.reserve(count);
+    inArenaFlags.reserve(count);
+#if defined(__linux__)
+    flexibleSplits.reserve(count);
+#elif defined(_WIN32)
+    pastEndSplits.reserve(count);
+#endif
+    for (std::size_t i = 0; i < count; ++i) {
+        void* pieceAddress = nullptr;
+        std::size_t pieceBytes = 0;
+        void* pieceAllocation = nullptr;
+        bool pieceLast = false;
+        prepared.Piece(i, &pieceAddress, &pieceBytes, &pieceAllocation, &pieceLast);
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
         const bool inArena = GuestArena::GuestArenaContains_nid_postfix(pieceAddress, pieceBytes);
 #else
         const bool inArena = KernelArena::Get().Contains(pieceAddress, pieceBytes);
 #endif
-        ScopedPreparedArenaRelease arenaRelease(inArena ? pieceAddress : nullptr, inArena ? pieceBytes : 0);
+        inArenaFlags.push_back(inArena);
+        arenaReleases.emplace_back(inArena ? pieceAddress : nullptr, inArena ? pieceBytes : 0);
+        reservationSplits.push_back(MakeReservationSplitNode());
+        protectionSplits.push_back(MakeProtectionSplitNode());
+#if defined(__linux__)
+        flexibleSplits.push_back(MakeFlexibleFileSplitNode());
+#elif defined(_WIN32)
+        pastEndSplits.push_back(MakePastEndSplitNode());
+#endif
+    }
+    const auto rangeStart = reinterpret_cast<std::uintptr_t>(addr);
+    const auto rangeEnd = rangeStart + len;
+    std::optional<DirectIndexEraseScratch> directScratch;
+    {
+        std::lock_guard lock(g_directLock);
+        directScratch.emplace(rangeStart, rangeEnd, count);
+    }
+    bool anyUnmapped = false;
+    std::exception_ptr firstFailure;
+    for (std::size_t i = 0; i < count; ++i) {
+        void* pieceAddress = nullptr;
+        std::size_t pieceBytes = 0;
+        void* pieceAllocation = nullptr;
+        bool pieceLast = false;
+        prepared.Piece(i, &pieceAddress, &pieceBytes, &pieceAllocation, &pieceLast);
+        const auto pieceStart = reinterpret_cast<std::uintptr_t>(pieceAddress);
+        const auto pieceEnd = pieceStart + pieceBytes;
+        try {
+            ResetOrUnmapNative(pieceAddress, pieceBytes, inArenaFlags[i], pieceAllocation, pieceLast);
+        } catch (...) {
+            if (!firstFailure) firstFailure = std::current_exception();
+            continue;
+        }
         {
             std::lock_guard lock(g_directLock);
-            StagedDirectIndex stagedErase(pieceStart, pieceEnd, {});
+            EraseDirectNoexcept(pieceStart, pieceEnd, *directScratch);
 #if defined(__linux__)
-            ForgetFlexibleFiles(pieceStart, pieceEnd);
+            ForgetFlexibleFilesNoexcept(pieceStart, pieceEnd, flexibleSplits[i]);
+#elif defined(_WIN32)
+            ErasePastEndNoexcept(pieceStart, pieceEnd, pastEndSplits[i]);
 #endif
-#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
-            if (ArenaAvailable() && inArena)
-                GuestArena::GuestArenaReset_nid_postfix(pieceAddress, pieceBytes);
-            else if (munmap(pieceAddress, pieceBytes) != 0)
-                throw std::system_error(errno, std::generic_category(), "munmap failed");
-#else
-            ErasePastEnd(pieceAddress, pieceBytes);
-            if (inArena)
-                GuestArena::GuestArenaReset_nid_postfix(pieceAddress, pieceBytes);
-            else if (last)
-                munmap_release(const_cast<void*>(allocation));
-            else if (!VirtualFree(pieceAddress, pieceBytes, MEM_DECOMMIT))
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "VirtualFree decommit failed");
-#endif
-            stagedErase.Commit();
-            arenaRelease.Commit();
+            arenaReleases[i].Commit();
         }
-        EraseReservationsNoexcept(pieceStart, pieceEnd, reservationSplit);
-        EraseProtectionsNoexcept(pieceStart, pieceEnd, protectionSplit);
+        prepared.CommitPiece(i);
+        EraseReservationsNoexcept(pieceStart, pieceEnd, reservationSplits[i]);
+        EraseProtectionsNoexcept(pieceStart, pieceEnd, protectionSplits[i]);
         if (unmappedPieces != nullptr) unmappedPieces->emplace_back(pieceStart, pieceBytes);
         if (t_overlapUnmapObserver != nullptr) t_overlapUnmapObserver(pieceStart, pieceBytes);
+        anyUnmapped = true;
         try {
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
             GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pieceAddress, pieceBytes);
@@ -3016,11 +3673,16 @@ bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::
                 throw std::bad_alloc();
             }
         } catch (...) {
-            if (!postUnmapFailure) postUnmapFailure = std::current_exception();
+            if (!firstFailure) firstFailure = std::current_exception();
         }
-    });
-    if (postUnmapFailure) std::rethrow_exception(postUnmapFailure);
-    return any;
+    }
+    try {
+        prepared.NotifyUnmap();
+    } catch (...) {
+        if (!firstFailure) firstFailure = std::current_exception();
+    }
+    if (firstFailure) std::rethrow_exception(firstFailure);
+    return anyUnmapped;
 }
 
 static bool ArenaUsedOutsideRegistered(const GuestAllocations::Mutation& mutation, const void* addr, size_t len) {
@@ -3041,6 +3703,15 @@ static bool ArenaUsedOutsideRegistered(const GuestAllocations::Mutation& mutatio
     return used;
 }
 
+static bool HasRecordedProtection(const void* addr, size_t len) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+    std::lock_guard lock(g_protectionLock);
+    auto it = g_protections.lower_bound(start);
+    if (it != g_protections.begin() && std::prev(it)->second.end > start) --it;
+    return it != g_protections.end() && it->first < end;
+}
+
 static bool IsUnbackedReservationRange([[maybe_unused]] const GuestAllocations::Mutation& mutation,
                                        const void* addr, size_t len, [[maybe_unused]] std::uint64_t reservedSerial) {
 #ifdef _WIN32
@@ -3057,6 +3728,7 @@ static bool IsUnbackedReservationRange([[maybe_unused]] const GuestAllocations::
     }
     return true;
 #else
+    if (HasRecordedProtection(addr, len)) return false;
     const auto serial = ReservationMappingSerial(mutation, addr, len);
     return serial != 0 && serial <= reservedSerial;
 #endif

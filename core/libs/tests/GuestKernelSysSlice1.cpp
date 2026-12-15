@@ -478,6 +478,73 @@ void CheckMemoryExports() {
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(partialReplaced), PageSize) == 0,
                     "unmap of surviving replaced page failed");
             {
+                void* mprotectSerialBase = nullptr;
+                Require(sceKernelMapFlexibleMemoryInternal(&mprotectSerialBase, PageSize * 3, GuestProtReadWrite, 0) == 0 &&
+                            mprotectSerialBase != nullptr,
+                        "initial 3-page flexible map for mprotect serial-preservation test failed");
+                auto* mprotectBytes = static_cast<unsigned char*>(mprotectSerialBase);
+                std::memset(mprotectBytes, 0x11, PageSize);
+                std::memset(mprotectBytes + PageSize, 0x22, PageSize);
+                std::memset(mprotectBytes + PageSize * 2, 0x33, PageSize);
+                const auto mp0 = reinterpret_cast<std::uintptr_t>(mprotectBytes);
+                const auto mp1 = mp0 + PageSize;
+                const auto mp2 = mp0 + PageSize * 2;
+                const auto mp3 = mp0 + PageSize * 3;
+                std::uint64_t originalSerial = 0;
+                {
+                    const auto initialRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(mp0, false);
+                    Require(initialRange != nullptr && initialRange->mappingSerial != 0,
+                            "lookup for 3-page flexible mapping serial failed");
+                    originalSerial = initialRange->mappingSerial;
+                }
+                Require(sceKernelMprotect(mprotectBytes, PageSize, GuestProtRead) == 0,
+                        "mprotect on first page for serial-preservation test failed");
+                Require(sceKernelMprotect(mprotectBytes + PageSize * 2, PageSize, GuestProtRead) == 0,
+                        "mprotect on third page for serial-preservation test failed");
+                {
+                    const auto r0 = GuestAllocations::GuestAllocationsLookup_nid_postfix(mp0, false);
+                    const auto r1 = GuestAllocations::GuestAllocationsLookup_nid_postfix(mp1, false);
+                    const auto r2 = GuestAllocations::GuestAllocationsLookup_nid_postfix(mp2, false);
+                    Require(r0 != nullptr && r0->mappingSerial == originalSerial &&
+                                r1 != nullptr && r1->mappingSerial == originalSerial &&
+                                r2 != nullptr && r2->mappingSerial == originalSerial,
+                            "mprotect unexpectedly changed mappingSerial on protected slices");
+                }
+                static std::atomic<bool> failMultiSerialCleanup{false};
+                const auto failMultiSerialOnce = []() -> bool {
+                    return failMultiSerialCleanup.exchange(false, std::memory_order_acq_rel);
+                };
+                DirectMemoryFailAfterSerialUnmapForTest(failMultiSerialOnce);
+                failMultiSerialCleanup.store(true, std::memory_order_release);
+                std::vector<std::pair<std::uintptr_t, std::size_t>> mprotectReported;
+                bool threwMultiCleanupFailure = false;
+                {
+                    auto accountingGuard = FlexibleAccountingLock();
+                    try {
+                        (void)DoMunmapIfSerial(mprotectSerialBase, PageSize * 3, originalSerial, &mprotectReported);
+                    } catch (const std::bad_alloc&) {
+                        threwMultiCleanupFailure = true;
+                    }
+                }
+                DirectMemoryFailAfterSerialUnmapForTest(nullptr);
+                Require(!failMultiSerialCleanup.load(std::memory_order_acquire),
+                        "injected multi-piece serial-unmap failure hook did not fire");
+                Require(threwMultiCleanupFailure,
+                        "injected multi-piece serial-unmap failure did not propagate");
+                Require(mprotectReported.size() == 3 &&
+                            mprotectReported[0].first == mp0 && mprotectReported[0].second == PageSize &&
+                            mprotectReported[1].first == mp1 && mprotectReported[1].second == PageSize &&
+                            mprotectReported[2].first == mp2 && mprotectReported[2].second == PageSize,
+                        "DoMunmapIfSerial did not continue unmapping all mprotect-split pieces after per-piece failure");
+                Require(!GuestRangeMapped(mp0, mp3),
+                        "multi-piece serial-unmap left mprotect-split pages registered");
+                Require(sceKernelAvailableFlexibleMemorySize(&availAfterSys) == 0 && availAfterSys == availBefore,
+                        "multi-piece serial-unmap did not restore flexible availability");
+                Require(sceKernelGetResidentFmemCount2(0, &residentAfterSys, &mappedAfterSys) == 0 &&
+                            mappedAfterSys == mappedBefore,
+                        "multi-piece serial-unmap did not restore resident fmem count");
+            }
+            {
                 void* splitSerialBase = nullptr;
                 Require(sceKernelMapFlexibleMemoryInternal(&splitSerialBase, PageSize * 3, GuestProtReadWrite, 0) == 0 &&
                             splitSerialBase != nullptr,
@@ -497,10 +564,16 @@ void CheckMemoryExports() {
                             "lookup for 3-page flexible mapping serial failed");
                     originalSerial = initialRange->mappingSerial;
                 }
-                Require(sceKernelMprotect(splitBytes, PageSize, GuestProtRead) == 0,
-                        "mprotect on first page for partial-range cleanup failure test failed");
-                Require(sceKernelMprotect(splitBytes + PageSize * 2, PageSize, GuestProtRead) == 0,
-                        "mprotect on third page for partial-range cleanup failure test failed");
+                void* replaceFirst = splitBytes;
+                Require(sceKernelMapFlexibleMemoryInternal(&replaceFirst, PageSize, GuestProtReadWrite, GuestMapFixed) == 0 &&
+                            replaceFirst == splitBytes,
+                        "fixed replacement on first page for partial-range cleanup failure test failed");
+                std::memset(splitBytes, 0x11, PageSize);
+                void* replaceThird = splitBytes + PageSize * 2;
+                Require(sceKernelMapFlexibleMemoryInternal(&replaceThird, PageSize, GuestProtReadWrite, GuestMapFixed) == 0 &&
+                            replaceThird == splitBytes + PageSize * 2,
+                        "fixed replacement on third page for partial-range cleanup failure test failed");
+                std::memset(splitBytes + PageSize * 2, 0x33, PageSize);
                 static std::atomic<bool> failSerialCleanup{false};
                 const auto failSerialOnce = []() -> bool {
                     return failSerialCleanup.exchange(false, std::memory_order_acq_rel);
@@ -554,6 +627,24 @@ void CheckMemoryExports() {
                             mappedAfterSys == mappedBefore,
                         "partial-range cleanup failure test did not restore resident fmem count");
             }
+#if defined(__linux__)
+            {
+                void* gpuFlexBase = nullptr;
+                Require(sceKernelMapFlexibleMemoryInternal(&gpuFlexBase, PageSize, GuestProtReadWrite | 0x30, 0) == 0 &&
+                            gpuFlexBase != nullptr,
+                        "GPU-visible flexible map for failed direct-remap preparation test failed");
+                auto* gpuFlexBytes = static_cast<unsigned char*>(gpuFlexBase);
+                std::memset(gpuFlexBytes, 0x7e, PageSize);
+                void* fixedDirect = gpuFlexBase;
+                const int failedDirect = sceKernelMapDirectMemory(&fixedDirect, PageSize, GuestProtReadWrite, GuestMapFixed, 0, 0);
+                Require(failedDirect != 0,
+                        "direct remap over flexible page with unallocated physical offset unexpectedly succeeded");
+                Require(gpuFlexBytes[0] == 0x7e && gpuFlexBytes[PageSize - 1] == 0x7e,
+                        "failed direct-remap preparation punched or clobbered existing Linux flexible backing");
+                Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(gpuFlexBase), PageSize) == 0,
+                        "unmap after failed direct-remap preparation test failed");
+            }
+#endif
         }
 #if defined(__linux__) || defined(__APPLE__)
         {

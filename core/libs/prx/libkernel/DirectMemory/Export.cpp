@@ -330,6 +330,8 @@ int _mapSystemFlexible(void** addr, size_t len, int prot, int flags, MapReceipt*
 }
 
 void ForgetLockedRange(uintptr_t start, uintptr_t end);
+std::map<uintptr_t, size_t>::node_type MakeLockedRangeSplitNode();
+void ForgetLockedRangeNoexcept(uintptr_t start, uintptr_t end, std::map<uintptr_t, size_t>::node_type& splitNode) noexcept;
 
 static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt& receipt) {
     const int error = WriteMapSlot(addr, mapped);
@@ -344,10 +346,24 @@ static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt
             }
         }
         if (!unmappedPieces.empty()) {
-            for (const auto& [pieceStart, pieceBytes] : unmappedPieces) {
-                try {
-                    ForgetLockedRange(pieceStart, pieceStart + pieceBytes);
-                } catch (...) {
+            std::vector<std::map<uintptr_t, size_t>::node_type> lockedSplits;
+            try {
+                lockedSplits.reserve(unmappedPieces.size());
+                for (std::size_t i = 0; i < unmappedPieces.size(); ++i) lockedSplits.push_back(MakeLockedRangeSplitNode());
+            } catch (...) {
+                lockedSplits.clear();
+            }
+            if (lockedSplits.size() == unmappedPieces.size()) {
+                for (std::size_t i = 0; i < unmappedPieces.size(); ++i) {
+                    const auto [pieceStart, pieceBytes] = unmappedPieces[i];
+                    ForgetLockedRangeNoexcept(pieceStart, pieceStart + pieceBytes, lockedSplits[i]);
+                }
+            } else {
+                for (const auto& [pieceStart, pieceBytes] : unmappedPieces) {
+                    try {
+                        ForgetLockedRange(pieceStart, pieceStart + pieceBytes);
+                    } catch (...) {
+                    }
                 }
             }
             std::lock_guard nameLock(g_rangeNameLock);
@@ -400,6 +416,41 @@ void ForgetLockedRangeLocked(uintptr_t start, uintptr_t end) {
         it = g_lockedRanges.erase(it);
         if (rangeStart < start) g_lockedRanges[rangeStart] = start - rangeStart;
         if (rangeEnd > end) g_lockedRanges[end] = rangeEnd - end;
+    }
+}
+
+std::map<uintptr_t, size_t>::node_type MakeLockedRangeSplitNode() {
+    std::map<uintptr_t, size_t> scratch;
+    return scratch.extract(scratch.emplace(0, 0).first);
+}
+
+void ForgetLockedRangeNoexcept(uintptr_t start, uintptr_t end, std::map<uintptr_t, size_t>::node_type& splitNode) noexcept {
+    std::lock_guard lock(g_lockedRangesLock);
+    auto it = g_lockedRanges.upper_bound(start);
+    if (it != g_lockedRanges.begin()) --it;
+    while (it != g_lockedRanges.end() && it->first < end) {
+        const uintptr_t rangeStart = it->first;
+        const uintptr_t rangeEnd = rangeStart + it->second;
+        if (rangeEnd <= start) { ++it; continue; }
+        if (rangeStart < start && rangeEnd > end) {
+            it->second = start - rangeStart;
+            splitNode.key() = end;
+            splitNode.mapped() = rangeEnd - end;
+            g_lockedRanges.insert(std::move(splitNode));
+            break;
+        }
+        if (rangeStart < start) {
+            it->second = start - rangeStart;
+            ++it;
+        } else if (rangeEnd > end) {
+            auto node = g_lockedRanges.extract(it++);
+            node.key() = end;
+            node.mapped() = rangeEnd - end;
+            g_lockedRanges.insert(std::move(node));
+            break;
+        } else {
+            it = g_lockedRanges.erase(it);
+        }
     }
 }
 

@@ -1000,7 +1000,6 @@ RangePatch replaceRange(const void* pointer, std::size_t bytes, bool remove, boo
             updated.gpu = gpu;
             updated.gpuWritable = gpuWritable;
             updated.backingSerial = freshBacking();
-            updated.mappingSerial = updated.backingSerial;
             insert(std::max<std::uint64_t>(base, address), std::min<std::uint64_t>(finish, end), updated);
         }
         insert(std::min<std::uint64_t>(finish, end), finish, range);
@@ -1149,6 +1148,180 @@ bool GuestAllocationsUnmapIfSerial_nid_no_patch(void* mutation, const void* poin
         cursor = repieceEnd;
     }
     return any;
+}
+
+namespace {
+
+struct PreparedSerialUnmapPiece {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+    std::uintptr_t allocationAddress = 0;
+    std::size_t allocationBytes = 0;
+    bool last = false;
+    std::uint64_t erasedKey = 0;
+    std::pair<std::uint64_t, std::uint64_t> extent{0, 0};
+    decltype(Registry::ranges) stagedSurviving;
+    bool committed = false;
+};
+
+struct PreparedSerialUnmapState {
+    std::vector<PreparedSerialUnmapPiece> pieces;
+    bool notified = false;
+};
+
+struct SerialMatchSnapshot {
+    std::uint64_t rangeAddress = 0;
+    std::size_t rangeBytes = 0;
+    std::uint64_t cutStart = 0;
+    std::uint64_t cutEnd = 0;
+    std::uint64_t allocationAddress = 0;
+    std::size_t allocationBytes = 0;
+    std::uint64_t backingSerial = 0;
+    Range range{};
+
+    bool sameIdentity(const SerialMatchSnapshot& other) const noexcept {
+        return rangeAddress == other.rangeAddress && rangeBytes == other.rangeBytes && cutStart == other.cutStart && cutEnd == other.cutEnd && allocationAddress == other.allocationAddress && allocationBytes == other.allocationBytes && backingSerial == other.backingSerial;
+    }
+};
+
+std::vector<SerialMatchSnapshot> collectSerialMatches(std::uintptr_t address, std::uintptr_t end, std::uint64_t mappingSerial) {
+    std::vector<SerialMatchSnapshot> matches;
+    const auto& ranges = registry().ranges;
+    auto it = ranges.upper_bound(address);
+    if (it != ranges.begin()) --it;
+    for (; it != ranges.end() && it->first < end; ++it) {
+        const auto& range = *it->second;
+        const auto base = range.address;
+        const auto finish = base + range.bytes;
+        if (finish <= address) continue;
+        if (!range.releasable || range.mappingSerial != mappingSerial) continue;
+        const auto cutStart = std::max<std::uint64_t>(base, address);
+        const auto cutEnd = std::min<std::uint64_t>(finish, end);
+        if (cutStart < cutEnd) {
+            matches.push_back(SerialMatchSnapshot{base, range.bytes, cutStart, cutEnd, range.allocationAddress, range.allocationBytes, range.backingSerial, range});
+        }
+    }
+    return matches;
+}
+
+}
+
+void* GuestAllocationsPrepareUnmapIfSerial_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, std::uint64_t mappingSerial) {
+    if (mappingSerial == 0 || pointer == nullptr || bytes == 0) return nullptr;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest unmap range");
+    const auto end = address + bytes;
+    std::vector<SerialMatchSnapshot> matches;
+    for (;;) {
+        matches = collectSerialMatches(address, end, mappingSerial);
+        if (matches.empty()) return nullptr;
+        for (const auto& match : matches) {
+            GuestAllocationsRequireUnpinned_nid_postfix(mutation, reinterpret_cast<const void*>(match.cutStart), static_cast<std::size_t>(match.cutEnd - match.cutStart));
+        }
+        const auto verified = collectSerialMatches(address, end, mappingSerial);
+        if (verified.size() == matches.size() && std::equal(matches.begin(), matches.end(), verified.begin(), [](const auto& a, const auto& b) { return a.sameIdentity(b); })) {
+            matches = std::move(verified);
+            break;
+        }
+    }
+    auto prepared = std::make_unique<PreparedSerialUnmapState>();
+    prepared->pieces.reserve(matches.size());
+    std::vector<std::uint64_t> erasedKeys;
+    erasedKeys.reserve(matches.size());
+    for (const auto& match : matches) {
+        PreparedSerialUnmapPiece piece;
+        piece.address = static_cast<std::uintptr_t>(match.cutStart);
+        piece.bytes = static_cast<std::size_t>(match.cutEnd - match.cutStart);
+        piece.allocationAddress = static_cast<std::uintptr_t>(match.allocationAddress);
+        piece.allocationBytes = match.allocationBytes;
+        piece.erasedKey = match.rangeAddress;
+        piece.extent = {match.rangeAddress, match.rangeAddress + match.rangeBytes};
+        const auto insertSlice = [&](std::uint64_t first, std::uint64_t last) {
+            if (first >= last) return;
+            auto slice = match.range;
+            slice.address = first;
+            slice.bytes = static_cast<std::size_t>(last - first);
+            piece.stagedSurviving.emplace(first, std::make_shared<const Range>(slice));
+        };
+        insertSlice(match.rangeAddress, match.cutStart);
+        insertSlice(match.cutEnd, match.rangeAddress + match.rangeBytes);
+        erasedKeys.push_back(match.rangeAddress);
+        prepared->pieces.push_back(std::move(piece));
+    }
+    const auto& ranges = registry().ranges;
+    for (std::size_t i = 0; i < prepared->pieces.size(); ++i) {
+        const auto alloc = prepared->pieces[i].allocationAddress;
+        const auto allocBytes = prepared->pieces[i].allocationBytes;
+        bool hasLater = false;
+        bool hasSurviving = false;
+        for (std::size_t j = 0; j < prepared->pieces.size(); ++j) {
+            if (prepared->pieces[j].allocationAddress != alloc) continue;
+            if (j > i) hasLater = true;
+            if (!prepared->pieces[j].stagedSurviving.empty()) hasSurviving = true;
+        }
+        if (hasLater || hasSurviving) continue;
+        bool outsideRemains = false;
+        const auto limit = static_cast<std::uint64_t>(alloc) + allocBytes;
+        for (auto it = ranges.lower_bound(alloc); it != ranges.end() && it->first < limit; ++it) {
+            if (it->second->allocationAddress != alloc) continue;
+            if (std::find(erasedKeys.begin(), erasedKeys.end(), it->first) == erasedKeys.end()) {
+                outsideRemains = true;
+                break;
+            }
+        }
+        prepared->pieces[i].last = !outsideRemains;
+    }
+    auto* state = static_cast<MutationState*>(mutation);
+    state->changed.reserve(state->changed.size() + prepared->pieces.size());
+    state->replaced.reserve(state->replaced.size() + prepared->pieces.size());
+    return prepared.release();
+}
+
+std::size_t GuestAllocationsSerialUnmapCount_nid_no_patch(const void* preparedHandle) noexcept {
+    const auto* prepared = static_cast<const PreparedSerialUnmapState*>(preparedHandle);
+    return prepared != nullptr ? prepared->pieces.size() : 0;
+}
+
+void GuestAllocationsSerialUnmapPiece_nid_no_patch(const void* preparedHandle, std::size_t index, void** address, std::size_t* bytes, void** allocation, bool* last) noexcept {
+    const auto* prepared = static_cast<const PreparedSerialUnmapState*>(preparedHandle);
+    if (prepared == nullptr || index >= prepared->pieces.size()) return;
+    const auto& piece = prepared->pieces[index];
+    if (address != nullptr) *address = reinterpret_cast<void*>(piece.address);
+    if (bytes != nullptr) *bytes = piece.bytes;
+    if (allocation != nullptr) *allocation = reinterpret_cast<void*>(piece.allocationAddress);
+    if (last != nullptr) *last = piece.last;
+}
+
+void GuestAllocationsCommitSerialUnmapPiece_nid_no_patch(void* mutation, void* preparedHandle, std::size_t index) noexcept {
+    auto* prepared = static_cast<PreparedSerialUnmapState*>(preparedHandle);
+    if (prepared == nullptr || index >= prepared->pieces.size()) return;
+    auto& piece = prepared->pieces[index];
+    if (piece.committed) return;
+    auto& ranges = registry().ranges;
+    dropListed(piece.erasedKey);
+    ranges.erase(piece.erasedKey);
+    for (const auto& [key, range] : piece.stagedSurviving) dropListed(key);
+    ranges.merge(piece.stagedSurviving);
+    auto* state = static_cast<MutationState*>(mutation);
+    state->changed.emplace_back(piece.address, piece.bytes);
+    state->replaced.push_back(piece.extent);
+    state->mapChanged = true;
+    piece.committed = true;
+}
+
+void GuestAllocationsNotifySerialUnmap_nid_no_patch(void* preparedHandle) {
+    auto* prepared = static_cast<PreparedSerialUnmapState*>(preparedHandle);
+    if (prepared == nullptr || prepared->notified) return;
+    prepared->notified = true;
+    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) {
+        for (const auto& piece : prepared->pieces) {
+            if (piece.committed) observer(piece.address, piece.bytes);
+        }
+    }
+}
+
+void GuestAllocationsDestroySerialUnmap_nid_no_patch(void* preparedHandle) noexcept {
+    delete static_cast<PreparedSerialUnmapState*>(preparedHandle);
 }
 
 namespace {
