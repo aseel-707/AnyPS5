@@ -113,9 +113,9 @@ public:
         return created;
     }
 
-    void Reset(void* address, std::size_t bytes) {
+    void Reset(void* address, std::size_t bytes, std::size_t* resetBytes = nullptr) {
         std::lock_guard lock(mutex);
-        reset(reinterpret_cast<std::uintptr_t>(address), bytes);
+        reset(reinterpret_cast<std::uintptr_t>(address), bytes, resetBytes);
     }
 
     void MapZero(void* address, std::size_t bytes) {
@@ -1809,7 +1809,8 @@ private:
         return address + memory.RegionSize;
     }
 
-    void reset(std::uintptr_t address, std::size_t bytes) {
+    void reset(std::uintptr_t address, std::size_t bytes, std::size_t* resetBytes = nullptr) {
+        if (resetBytes != nullptr) *resetBytes = 0;
         disown(address, address + bytes);
         forgetOwnedPending(address, address + bytes);
         forgetZero(address, address + bytes);
@@ -1835,6 +1836,7 @@ private:
             if (allocationEnd != end || query(end).AllocationBase == memory.AllocationBase) throw std::runtime_error("guest release truncates a host allocation");
             evict(run);
             if (!VirtualFree(reinterpret_cast<void*>(address), bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("release private guest memory");
+            if (resetBytes != nullptr) *resetBytes = bytes;
             return;
         }
         for (auto cursor = address; cursor < end;) {
@@ -1853,6 +1855,7 @@ private:
             if (allocationEnd > end || query(allocationEnd).AllocationBase == memory.AllocationBase) throw std::runtime_error("guest release truncates a host allocation");
             if (memory.Type == MEM_MAPPED) {
                 if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(cursor), MEM_PRESERVE_PLACEHOLDER)) fail("unmap shared guest page");
+                if (resetBytes != nullptr) *resetBytes = allocationEnd - address;
                 for (auto found = views.lower_bound(cursor); found != views.end() && found->first < allocationEnd;) {
                     if (found->second.page != nullptr) {
                         std::erase(found->second.page->aliases, found->first);
@@ -1864,11 +1867,13 @@ private:
             } else if (memory.Type == MEM_PRIVATE) {
                 if (const auto run = residentRuns.find(cursor); run != residentRuns.end()) evict(run);
                 if (!VirtualFree(reinterpret_cast<void*>(cursor), allocationEnd - cursor, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("release private guest memory");
+                if (resetBytes != nullptr) *resetBytes = allocationEnd - address;
             } else {
                 throw std::runtime_error("unsupported guest mapping type");
             }
             cursor = allocationEnd;
         }
+        if (resetBytes != nullptr) *resetBytes = bytes;
         const auto last = query(reinterpret_cast<std::uintptr_t>(query(end - 1).AllocationBase));
         const auto lastBase = reinterpret_cast<std::uintptr_t>(last.BaseAddress);
         if (lastBase + last.RegionSize > end) split(lastBase, end - lastBase);

@@ -147,9 +147,7 @@ static std::map<std::uintptr_t, std::uintptr_t>::node_type MakePastEndSplitNode(
     return tmp.extract(tmp.emplace(0, 0).first);
 }
 
-static void ErasePastEndNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& splitNode) noexcept {
-    if (!g_pastEndUsed.load(std::memory_order_acquire)) return;
-    std::lock_guard lock(g_pastEndLock);
+static void ErasePastEndLockedNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& splitNode) noexcept {
     auto it = g_pastEnd.lower_bound(start);
     if (it != g_pastEnd.begin() && std::prev(it)->second > start) --it;
     while (it != g_pastEnd.end() && it->first < end) {
@@ -174,6 +172,24 @@ static void ErasePastEndNoexcept(std::uintptr_t start, std::uintptr_t end, std::
             it = g_pastEnd.erase(it);
         }
     }
+}
+
+static void ErasePastEndNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& splitNode) noexcept {
+    if (!g_pastEndUsed.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(g_pastEndLock);
+    ErasePastEndLockedNoexcept(start, end, splitNode);
+}
+
+static void RecordPastEndNoexcept(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& splitNode, std::map<std::uintptr_t, std::uintptr_t>::node_type& newNode) noexcept {
+    if (start >= end) return;
+    std::lock_guard lock(g_pastEndLock);
+    if (g_pastEndUsed.load(std::memory_order_acquire)) {
+        ErasePastEndLockedNoexcept(start, end, splitNode);
+    }
+    newNode.key() = start;
+    newNode.mapped() = end;
+    g_pastEnd.insert(std::move(newNode));
+    g_pastEndUsed.store(true, std::memory_order_release);
 }
 
 static void ErasePastEnd(const void* addr, size_t len) {
@@ -1496,7 +1512,7 @@ struct DirectIndexEraseScratch {
     std::vector<std::map<std::uintptr_t, DirectMapping>::node_type> directSplitNodes;
     std::vector<std::map<std::uint64_t, PhysicalSpan>::node_type> spanSplitNodes;
 
-    explicit DirectIndexEraseScratch(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& pieces) {
+    explicit DirectIndexEraseScratch(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& pieces, bool allowPrefixCut = false) {
         if (pieces.empty()) return;
         std::size_t directSplitCount = 0;
         std::size_t spanSplitCount = 0;
@@ -1516,7 +1532,7 @@ struct DirectIndexEraseScratch {
                 const auto pStart = pieces[cur].first;
                 const auto pEnd = pieces[cur].second;
                 const bool cutsStart = pStart > base && pStart < mappingEnd;
-                const bool cutsEnd = pEnd > base && pEnd < mappingEnd;
+                const bool cutsEnd = (pEnd > base && pEnd < mappingEnd) || allowPrefixCut;
                 if (cutsStart && cutsEnd) ++directSplitCount;
                 if (cutsStart) ++spanSplitCount;
                 if (cutsEnd) ++spanSplitCount;
@@ -2741,6 +2757,27 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
 #endif
         {
             std::lock_guard lock(g_directLock);
+#if defined(_WIN32)
+            DirectIndexEraseScratch directEraseScratch(std::vector<std::pair<std::uintptr_t, std::uintptr_t>>{{pieceStart, pieceEnd}}, true);
+            std::size_t resetBytes = 0;
+            try {
+                if (inArena) {
+                    GuestArena::GuestArenaResetChecked_nid_no_patch(pieceAddress, pieceBytes, &resetBytes);
+                } else {
+                    ResetOrUnmapNative(pieceAddress, pieceBytes, inArena, allocation, last);
+                    resetBytes = pieceBytes;
+                }
+            } catch (...) {
+                if (resetBytes > 0) {
+                    EraseDirectNoexcept(pieceStart, pieceStart + resetBytes, directEraseScratch);
+                    ErasePastEndNoexcept(pieceStart, pieceStart + resetBytes, pastEndSplit);
+                }
+                throw;
+            }
+            EraseDirectNoexcept(pieceStart, pieceEnd, directEraseScratch);
+            ErasePastEndNoexcept(pieceStart, pieceEnd, pastEndSplit);
+            arenaRelease.Commit();
+#else
             StagedDirectIndex stagedErase(pieceStart, pieceEnd, {});
 #if defined(__linux__)
             StagedFlexibleFilesErase stagedFlexible(pieceStart, pieceEnd);
@@ -2756,10 +2793,9 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
             stagedErase.Commit();
 #if defined(__linux__)
             stagedFlexible.Commit();
-#elif defined(_WIN32)
-            ErasePastEndNoexcept(pieceStart, pieceEnd, pastEndSplit);
 #endif
             arenaRelease.Commit();
+#endif
         }
         EraseReservationsNoexcept(pieceStart, pieceEnd, reservationSplit);
         EraseProtectionsNoexcept(pieceStart, pieceEnd, protectionSplit);
@@ -3498,6 +3534,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     std::map<std::uintptr_t, ProtectedRange>::node_type protectionSplit;
     std::map<std::uintptr_t, ProtectedRange>::node_type protectionNew;
     std::map<std::uintptr_t, std::uintptr_t>::node_type pastEndSplit;
+    std::map<std::uintptr_t, std::uintptr_t>::node_type pastEndNew;
     try {
         flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
         if (FixedNoOverwriteConflict(mutation, placed, len, flags) || FixedInSystemReserved(placed, len, flags)) {
@@ -3510,16 +3547,15 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
         protectionSplit = MakeProtectionSplitNode();
         protectionNew = MakeProtectionSplitNode();
         pastEndSplit = MakePastEndSplitNode();
+        pastEndNew = MakePastEndSplitNode();
         mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
         inArena = KernelArena::Get().Contains(mapped, len);
         prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
         if (filePages != 0) GuestArena::GuestArenaMapFile_nid_postfix(mapped, filePages, section, offset, WinProtFromPosix(LinuxProtFromSce(prot)), viewProtection, static_cast<std::size_t>(std::min<std::uint64_t>(filePages, fileEnd - offset)));
-        if (filePages != len) MarkFileMappingPastEnd(static_cast<unsigned char*>(mapped) + filePages, len - filePages);
+        if (filePages != len && inArena) GuestArena::GuestArenaReset_nid_postfix(static_cast<unsigned char*>(mapped) + filePages, len - filePages);
     } catch (...) {
         if (mapped != nullptr) {
             ReleaseFailedPlacementFresh(mapped, len, inArena, reservationSplit, protectionSplit);
-            const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
-            ErasePastEndNoexcept(mappedStart, mappedStart + len, pastEndSplit);
         }
         closeSection();
         throw;
@@ -3527,6 +3563,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
     const auto mappedEnd = mappedStart + len;
     prepared->Commit(t_overlapUnmapObserver);
+    if (filePages != len) RecordPastEndNoexcept(mappedStart + filePages, mappedEnd, pastEndSplit, pastEndNew);
     EraseReservationsNoexcept(mappedStart, mappedEnd, reservationSplit);
     RecordProtectionNoexcept(mappedStart, mappedEnd, prot, protectionSplit, protectionNew);
     closeSection();
@@ -3569,7 +3606,6 @@ static bool PopulatePrivateFilePages(void* target, size_t len, int nativeProtect
     if (filePages < len) {
         auto* tail = static_cast<unsigned char*>(target) + filePages;
         if (resetTarget && KernelArena::Get().Contains(tail, len - filePages)) GuestArena::GuestArenaReset_nid_postfix(tail, len - filePages);
-        MarkFileMappingPastEnd(tail, len - filePages);
     }
     return true;
 }
@@ -3598,6 +3634,8 @@ int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t al
         auto protectionSplit = MakeProtectionSplitNode();
         auto protectionNew = MakeProtectionSplitNode();
         auto pastEndSplit = MakePastEndSplitNode();
+        auto pastEndTailSplit = MakePastEndSplitNode();
+        auto pastEndNew = MakePastEndSplitNode();
         if (const auto fail = g_failAfterOverlapUnmap.load(std::memory_order_acquire); fail != nullptr && fail()) {
             throw std::system_error(ENOMEM, std::generic_category(), "injected placement failure before overlap commit");
         }
@@ -3628,6 +3666,7 @@ int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t al
         }
         stagedErase.Commit();
         if (filePages != 0) ErasePastEndNoexcept(placedStart, placedStart + filePages, pastEndSplit);
+        if (filePages < len) RecordPastEndNoexcept(placedStart + filePages, placedEnd, pastEndTailSplit, pastEndNew);
         directLock.unlock();
         gaps.Commit();
         prepared.Commit(t_overlapUnmapObserver);
@@ -3644,18 +3683,30 @@ int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t al
     auto protectionSplit = MakeProtectionSplitNode();
     auto protectionNew = MakeProtectionSplitNode();
     auto pastEndSplit = MakePastEndSplitNode();
+    auto pastEndNew = MakePastEndSplitNode();
+    const bool stagedFixedArena = placed != nullptr && (flags & GuestMapFixedFlag) != 0 && KernelArena::Get().Contains(placed, len);
+    std::optional<ScopedPreparedArenaRelease> arenaRelease;
+    std::optional<GuestAllocations::Mutation::PreparedReplace> prepared;
+    if (stagedFixedArena) {
+        arenaRelease.emplace(placed, len);
+        prepared.emplace(mutation.PrepareReplace(placed, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
+    }
     void* mapped = MapAligned(placed, len, PROT_NONE, flags, alignment);
     const auto mappedStart = reinterpret_cast<std::uintptr_t>(mapped);
     const auto mappedEnd = mappedStart + len;
     const bool inArena = KernelArena::Get().Contains(mapped, len);
-    std::optional<GuestAllocations::Mutation::PreparedReplace> prepared;
     const auto rollbackFresh = [&]() noexcept {
-        ReleaseFailedPlacementFresh(mapped, len, inArena, reservationSplit, protectionSplit);
-        ErasePastEndNoexcept(mappedStart, mappedEnd, pastEndSplit);
+        if (stagedFixedArena) {
+            ReleaseFailedPlacementStaged(mapped, len, true, *arenaRelease, reservationSplit, protectionSplit);
+        } else {
+            ReleaseFailedPlacementFresh(mapped, len, inArena, reservationSplit, protectionSplit);
+        }
     };
     bool copiedOk = false;
     try {
-        prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
+        if (!stagedFixedArena) {
+            prepared.emplace(mutation.PrepareReplace(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false, false));
+        }
         copiedOk = PopulatePrivateFilePages(mapped, len, nativeProtection, winProt, source, copied, filePages, false);
     } catch (...) {
         rollbackFresh();
@@ -3666,6 +3717,7 @@ int DoMapPrivateFileCopy(void** addr, size_t len, int prot, int flags, size_t al
         return SCE_KERNEL_ERROR_EFAULT;
     }
     prepared->Commit(t_overlapUnmapObserver);
+    if (filePages < len) RecordPastEndNoexcept(mappedStart + filePages, mappedEnd, pastEndSplit, pastEndNew);
     EraseReservationsNoexcept(mappedStart, mappedEnd, reservationSplit);
     RecordProtectionNoexcept(mappedStart, mappedEnd, prot, protectionSplit, protectionNew);
     *addr = mapped;

@@ -88,6 +88,7 @@ void GuestArenaSetPrivateMappingObserver_nid_postfix(void (*callback)(std::uintp
 void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection);
 void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection);
 void GuestArenaMapDirectChecked_nid_no_patch(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, bool* mutated);
+void GuestArenaResetChecked_nid_no_patch(void* pointer, std::size_t bytes, std::size_t* resetBytes);
 void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaMapFile_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, std::uint32_t viewProtection, std::size_t sectionBytes);
 void* GuestArenaMapAlias_nid_postfix(std::uintptr_t address, std::size_t bytes);

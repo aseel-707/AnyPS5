@@ -1228,10 +1228,15 @@ void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_
     noteAccess(pointer, bytes);
 }
 
-void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
+void GuestArenaResetChecked_nid_no_patch(void* pointer, std::size_t bytes, std::size_t* resetBytes) {
+    if (resetBytes != nullptr) *resetBytes = 0;
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("reset", pointer, bytes);
     const TrapFence fence(pointer, bytes);
-    WindowsMappings::Get().Reset(pointer, bytes);
+    WindowsMappings::Get().Reset(pointer, bytes, resetBytes);
+}
+
+void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
+    GuestArenaResetChecked_nid_no_patch(pointer, bytes, nullptr);
 }
 
 void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
