@@ -111,12 +111,14 @@ void ValidateKey16(const ValidatedResourceData& entry, std::uint16_t keyOffset, 
 }
 
 void ValidateKey32(const ValidatedResourceData& entry, std::int32_t keyOffset, const char* caller) {
-    if (keyOffset < 0) {
+    if (keyOffset < 0 || entry.data.localKeyLimit <= 0) {
         throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
     }
     const auto* base = reinterpret_cast<const std::uint8_t*>(entry.data.pRoot);
+    const std::size_t keyLimit = std::min<std::size_t>(
+        entry.byteLength, static_cast<std::size_t>(entry.data.localKeyLimit));
     const auto keyPos = static_cast<std::size_t>(keyOffset);
-    if (keyPos >= entry.byteLength || !std::memchr(base + keyPos, '\0', entry.byteLength - keyPos)) {
+    if (keyPos >= keyLimit || !std::memchr(base + keyPos, '\0', keyLimit - keyPos)) {
         throw std::invalid_argument(std::string(caller) + ": out-of-bounds resource offset");
     }
 }

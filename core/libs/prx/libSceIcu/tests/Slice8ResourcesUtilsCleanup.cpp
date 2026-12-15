@@ -53,6 +53,7 @@ constexpr std::uint32_t TypeString = 0;
 constexpr std::uint32_t TypeBinary = 1;
 constexpr std::uint32_t TypeTable = 2;
 constexpr std::uint32_t TypeAlias = 3;
+constexpr std::uint32_t TypeTable32 = 4;
 constexpr std::uint32_t TypeArray = 8;
 constexpr std::uint32_t TypeIntVector = 14;
 constexpr std::uint32_t TypeShift = 28;
@@ -222,12 +223,15 @@ std::vector<std::uint8_t> BuildLocaleResB(bool isRoot) {
         const auto kVersion = PutKey(bytes, root, cursor, "Version");
         const auto kGreeting = PutKey(bytes, root, cursor, "greeting");
         const auto kItems = PutKey(bytes, root, cursor, "items");
+        const auto kNested = PutKey(bytes, root, cursor, "nested");
+        const auto kSubitems = PutKey(bytes, root, cursor, "subitems");
         cursor = Align4(cursor);
 
         const std::uint32_t rVersion = PutStringResource(bytes, root, cursor, "2.5.0.0", TypeString);
         const std::uint32_t rGreeting = PutStringResource(bytes, root, cursor, "Hello", TypeString);
         const std::uint32_t rFirst = PutStringResource(bytes, root, cursor, "one", TypeString);
         const std::uint32_t rSecond = PutStringResource(bytes, root, cursor, "two", TypeString);
+        const std::uint32_t rThird = PutStringResource(bytes, root, cursor, "three", TypeString);
 
         cursor = Align4(cursor);
         const std::size_t arrStart = cursor;
@@ -238,16 +242,37 @@ std::vector<std::uint8_t> BuildLocaleResB(bool isRoot) {
         const std::uint32_t rItems = (TypeArray << TypeShift) | static_cast<std::uint32_t>((arrStart - root) / 4);
 
         cursor = Align4(cursor);
+        const std::size_t subArrStart = cursor;
+        Put32(bytes, cursor, 3);
+        Put32(bytes, cursor + 4, rFirst);
+        Put32(bytes, cursor + 8, rSecond);
+        Put32(bytes, cursor + 12, rThird);
+        cursor += 16;
+        const std::uint32_t rSubitems = (TypeArray << TypeShift) | static_cast<std::uint32_t>((subArrStart - root) / 4);
+
+        cursor = Align4(cursor);
+        const std::size_t nestedStart = cursor;
+        Put16(bytes, cursor, 1);
+        Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kSubitems));
+        cursor += 4;
+        Put32(bytes, cursor, rSubitems);
+        cursor += 4;
+        const std::uint32_t rNested = (TypeTable << TypeShift) | static_cast<std::uint32_t>((nestedStart - root) / 4);
+
+        cursor = Align4(cursor);
         const std::size_t tableStart = cursor;
-        Put16(bytes, cursor, 3);
+        Put16(bytes, cursor, 4);
         Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kVersion));
         Put16(bytes, cursor + 4, static_cast<std::uint16_t>(kGreeting));
         Put16(bytes, cursor + 6, static_cast<std::uint16_t>(kItems));
-        cursor += 8;
+        Put16(bytes, cursor + 8, static_cast<std::uint16_t>(kNested));
+        Put16(bytes, cursor + 10, 0);
+        cursor += 12;
         Put32(bytes, cursor, rVersion);
         Put32(bytes, cursor + 4, rGreeting);
         Put32(bytes, cursor + 8, rItems);
-        cursor += 12;
+        Put32(bytes, cursor + 12, rNested);
+        cursor += 16;
         Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
     }
 
@@ -472,6 +497,70 @@ void TestResDataExports() {
         &truncatedRootStatus);
     Require(truncatedRootStatus == static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR) && truncatedRootRes.pRoot == nullptr,
         "res_read rejects truncated root table before publishing success");
+
+    std::vector<std::uint8_t> table32Bytes(512, 0);
+    PutHeader(table32Bytes, 0, "ResB");
+    table32Bytes[17] = 1;
+    const std::size_t t32Root = HeaderSize;
+    constexpr std::uint32_t t32IndexCount = 5;
+    std::size_t t32Cursor = t32Root + 4 + t32IndexCount * 4;
+    const auto kT32Ok = PutKey(table32Bytes, t32Root, t32Cursor, "ok");
+    table32Bytes[t32Cursor++] = static_cast<std::uint8_t>('X');
+    const std::size_t kT32Unterminated = t32Cursor - t32Root;
+    table32Bytes[t32Cursor++] = static_cast<std::uint8_t>('b');
+    table32Bytes[t32Cursor++] = static_cast<std::uint8_t>('a');
+    table32Bytes[t32Cursor++] = static_cast<std::uint8_t>('d');
+    table32Bytes[t32Cursor++] = static_cast<std::uint8_t>('!');
+    const std::uint32_t t32KeysTop = static_cast<std::uint32_t>((t32Cursor - t32Root) / 4);
+    const std::size_t kT32PastRegion = t32Cursor - t32Root;
+    table32Bytes[t32Cursor++] = 0;
+    table32Bytes[t32Cursor++] = static_cast<std::uint8_t>('z');
+    table32Bytes[t32Cursor++] = 0;
+    table32Bytes[t32Cursor++] = 0;
+    const std::uint32_t rT32V0 = PutStringResource(table32Bytes, t32Root, t32Cursor, "v0", TypeString);
+    const std::uint32_t rT32V1 = PutStringResource(table32Bytes, t32Root, t32Cursor, "v1", TypeString);
+    const std::uint32_t rT32V2 = PutStringResource(table32Bytes, t32Root, t32Cursor, "v2", TypeString);
+    t32Cursor = Align4(t32Cursor);
+    const std::size_t t32TableStart = t32Cursor;
+    Put32(table32Bytes, t32Cursor, 3);
+    Put32(table32Bytes, t32Cursor + 4, static_cast<std::uint32_t>(kT32Unterminated));
+    Put32(table32Bytes, t32Cursor + 8, static_cast<std::uint32_t>(kT32Ok));
+    Put32(table32Bytes, t32Cursor + 12, static_cast<std::uint32_t>(kT32PastRegion + 1u));
+    Put32(table32Bytes, t32Cursor + 16, rT32V0);
+    Put32(table32Bytes, t32Cursor + 20, rT32V1);
+    Put32(table32Bytes, t32Cursor + 24, rT32V2);
+    t32Cursor += 28;
+    const std::uint32_t t32BundleTop = static_cast<std::uint32_t>((t32Cursor - t32Root) / 4);
+    const std::uint32_t t32RootRes =
+        (TypeTable32 << TypeShift) | static_cast<std::uint32_t>((t32TableStart - t32Root) / 4);
+    Put32(table32Bytes, t32Root, t32RootRes);
+    Put32(table32Bytes, t32Root + 4, t32IndexCount);
+    Put32(table32Bytes, t32Root + 8, t32KeysTop);
+    Put32(table32Bytes, t32Root + 12, t32BundleTop);
+    Put32(table32Bytes, t32Root + 16, t32BundleTop);
+    Put32(table32Bytes, t32Root + 20, 3);
+    table32Bytes.resize(t32Cursor);
+    UDataInfo t32Info{};
+    std::memcpy(&t32Info, table32Bytes.data() + 4, sizeof(t32Info));
+    ResourceData t32Res{};
+    std::int32_t t32Status = 0;
+    res_read_nid_postfix(
+        &t32Res,
+        &t32Info,
+        table32Bytes.data() + HeaderSize,
+        static_cast<std::int32_t>(table32Bytes.size() - HeaderSize),
+        &t32Status);
+    Require(t32Status == 0, "res_read URES_TABLE32 failed");
+    const char* t32KeyOut = nullptr;
+    Require(res_getTableItemByIndex_nid_postfix(&t32Res, t32RootRes, 1, &t32KeyOut) == rT32V1 &&
+            t32KeyOut != nullptr && std::string_view(t32KeyOut) == "ok",
+        "URES_TABLE32 accepts key terminated inside local key region");
+    Require(Throws([&] { static_cast<void>(res_getTableItemByIndex_nid_postfix(&t32Res, t32RootRes, 0, &t32KeyOut)); }),
+        "URES_TABLE32 rejects key whose terminator lies outside local key region");
+    Require(Throws([&] { static_cast<void>(res_getTableItemByIndex_nid_postfix(&t32Res, t32RootRes, 2, &t32KeyOut)); }),
+        "URES_TABLE32 rejects key starting outside local key region");
+    Require(Throws([&] { static_cast<void>(res_getResource_nid_postfix(&t32Res, "bad")); }),
+        "res_getResource rejects URES_TABLE32 key terminated outside local key region");
 }
 
 void TestUresExports() {
@@ -543,6 +632,29 @@ void TestUresExports() {
 
     UResourceBundle* items = ures_getByKey(en, "items", nullptr, &status);
     Require(items != nullptr && status == 0, "ures_getByKey items");
+
+    std::int32_t countStatus = 0;
+    Require(ures_countArrayItems_nid_postfix(en, "items", &countStatus) == 2 && countStatus == 0,
+        "ures_countArrayItems on registered heap bundle");
+    alignas(8) std::array<std::uint8_t, 200> nestedFillInStorage{};
+    auto* nestedFillIn = reinterpret_cast<UResourceBundle*>(nestedFillInStorage.data());
+    ures_initStackObject_nid_postfix(nestedFillIn);
+    std::int32_t initCountStatus = 0;
+    Require(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &initCountStatus) == 0 &&
+            initCountStatus == static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR),
+        "ures_countArrayItems rejects init-only stack bundle");
+    status = 0;
+    UResourceBundle* nestedResult = ures_getByKey(en, "nested", nestedFillIn, &status);
+    Require(nestedResult == nestedFillIn && status == 0, "ures_getByKey nested fillIn");
+    countStatus = 0;
+    Require(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &countStatus) == 3 && countStatus == 0,
+        "ures_countArrayItems on stack fill-in from ures_getByKey");
+    countStatus = 0;
+    Require(ures_countArrayItems_nid_postfix(nestedFillIn, "missing", &countStatus) == 0 &&
+            countStatus == static_cast<std::int32_t>(U_MISSING_RESOURCE_ERROR),
+        "ures_countArrayItems missing key on stack fill-in");
+    ures_close(nestedFillIn);
+    status = 0;
 
     std::array<char, 32> utf8Buf{};
     std::int32_t utf8Len = static_cast<std::int32_t>(utf8Buf.size());

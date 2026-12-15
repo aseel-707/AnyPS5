@@ -10,17 +10,26 @@
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/uresdata.cpp
 
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 #include "prx/libc/include/General.hpp"
+#include "unicode/ures.h"
+#include "uresimp.h"
+#undef uloc_getDefault
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 
 namespace {
+
+constexpr auto& IcuUresInitStackObject = ures_initStackObject;
+constexpr auto& IcuUresGetByKey = ures_getByKey;
+constexpr auto& IcuUresClose = ures_close;
 
 constexpr std::int32_t IllegalArgumentError = 1;
 constexpr std::int32_t MissingResourceError = 2;
@@ -339,6 +348,32 @@ extern "C" std::int32_t APS5_VABI ures_countArrayItems_nid_postfix(
     if (!resourceBundle) {
         SetStatus(status, IllegalArgumentError, __func__);
         return 0;
+    }
+    if (Icu::IsRegisteredResourceBundleHandle(resourceBundle)) {
+        if (!Icu::IsInitializedResourceBundleHandle(resourceBundle)) {
+            SetStatus(status, IllegalArgumentError, __func__);
+            return 0;
+        }
+        const int savedErrno = errno;
+        const bool bundleReadable = GuestReadable_nid_no_patch(resourceBundle, sizeof(UResourceBundle));
+        errno = savedErrno;
+        if (!bundleReadable) throw std::invalid_argument(std::string(__func__) + ": unreadable guest resource bundle");
+        std::string keyStorage;
+        if (resourceKey) keyStorage = CopyText(resourceKey, __func__);
+        UResourceBundle resData;
+        IcuUresInitStackObject(&resData);
+        UErrorCode localStatus = static_cast<UErrorCode>(originalStatus);
+        IcuUresGetByKey(resourceBundle, resourceKey ? keyStorage.c_str() : nullptr, &resData, &localStatus);
+        std::int32_t result = 0;
+        if (U_SUCCESS(localStatus) && resData.fData != nullptr && resData.getResData().data != nullptr) {
+            result = res_countArrayItems(&resData.getResData(), resData.fRes);
+        } else {
+            localStatus = U_MISSING_RESOURCE_ERROR;
+        }
+        IcuUresClose(&resData);
+        const auto outgoing = static_cast<std::int32_t>(localStatus);
+        if (outgoing != originalStatus) SetStatus(status, outgoing, __func__);
+        return result;
     }
     const auto bundle = Read<GuestResourceBundle>(resourceBundle, __func__);
     if (!IsTable(Type(bundle.resource))) {
