@@ -30,7 +30,6 @@
 #ifdef __linux__
 #include <sys/uio.h>
 #elif defined(__APPLE__)
-#include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <netinet/tcp_fsm.h>
@@ -62,6 +61,7 @@
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketBorrow.hpp"
 #include "prx/libkernel/Socket/include/SocketConnect.hpp"
+#include "prx/libkernel/Socket/include/SocketIdentity.hpp"
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
 #include <algorithm>
 #include <array>
@@ -154,18 +154,8 @@ struct Passage {
 #endif
 #ifndef _WIN32
 struct Socket;
-using NativeSocketKey = std::pair<std::uint64_t, std::uint64_t>;
-std::optional<NativeSocketKey> NativeSocketIdentity(int native) {
-#ifdef __APPLE__
-    socket_fdinfo info{};
-    if (::proc_pidfdinfo(::getpid(), native, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) == static_cast<int>(sizeof(info)) && info.psi.soi_so != 0) {
-        return NativeSocketKey{0, info.psi.soi_so};
-    }
-#endif
-    struct stat status{};
-    if (::fstat(native, &status) != 0 || status.st_ino == 0) return std::nullopt;
-    return NativeSocketKey{static_cast<std::uint64_t>(status.st_dev), static_cast<std::uint64_t>(status.st_ino)};
-}
+using GuestSockets::NativeSocketIdentity;
+using GuestSockets::NativeSocketKey;
 std::shared_ptr<std::atomic<bool>> SharedUnixConnectWait(int native) {
     const auto key = NativeSocketIdentity(native);
     if (!key) return nullptr;
