@@ -148,6 +148,7 @@
 /* $OpenBSD: ssl_cert.c,v 1.64 2017/02/07 02:08:38 beck Exp $ */
 
 #include "prx/libSceLibreSsl/include/SslInternal.hpp"
+#include "prx/libSceLibreSsl/include/X509Internal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
@@ -271,8 +272,6 @@ Certificate* NewCertificate() {
 
 Certificate* DuplicateCertificate(const Certificate& source) {
     if (source.dhTemporary || source.ecdhTemporary) NotImplemented_nid_no_patch("SSL_new: duplicating temporary DH or ECDH parameters");
-    for (const CertificateKey& key : source.keys)
-        if (key.certificate || key.privateKey) NotImplemented_nid_no_patch("SSL_new: duplicating a certificate or private key");
     if (!source.key) throw std::invalid_argument("SSL_new: certificate without an active key");
     auto* copy = static_cast<Certificate*>(calloc_nid_postfix(1, sizeof(Certificate)));
     if (!copy) return nullptr;
@@ -284,6 +283,15 @@ Certificate* DuplicateCertificate(const Certificate& source) {
     copy->dhTemporaryAuto = source.dhTemporaryAuto;
     copy->ecdhTemporaryCallback = source.ecdhTemporaryCallback;
     copy->ecdhTemporaryAuto = source.ecdhTemporaryAuto;
+    for (std::size_t index = 0; index < std::size(source.keys); ++index) {
+        copy->keys[index].certificate = source.keys[index].certificate;
+        copy->keys[index].privateKey = source.keys[index].privateKey;
+        copy->keys[index].digest = source.keys[index].digest;
+        if (copy->keys[index].certificate)
+            LibreSslX509UpRef_nid_no_patch(static_cast<LibreSslX509*>(copy->keys[index].certificate));
+        if (copy->keys[index].privateKey)
+            LibreSslPkeyUpRef_nid_no_patch(copy->keys[index].privateKey);
+    }
     copy->references = 1;
     return copy;
 }
@@ -292,8 +300,10 @@ void FreeCertificate(Certificate* certificate) {
     if (!certificate) return;
     if (std::atomic_ref<int>(certificate->references).fetch_sub(1) - 1 > 0) return;
     if (certificate->dhTemporary || certificate->ecdhTemporary) NotImplemented_nid_no_patch("freeing temporary DH or ECDH parameters");
-    for (const CertificateKey& key : certificate->keys)
-        if (key.certificate || key.privateKey) NotImplemented_nid_no_patch("freeing a certificate or private key");
+    for (const CertificateKey& key : certificate->keys) {
+        if (key.certificate) X509_free_nid_postfix(static_cast<LibreSslX509*>(key.certificate));
+        if (key.privateKey) EVP_PKEY_free_nid_postfix(key.privateKey);
+    }
     free_nid_postfix(certificate);
 }
 
@@ -319,12 +329,22 @@ void FreeStackShell(LibreSslStack* stack) {
     free_nid_postfix(stack);
 }
 
-void FreeStackWithElements(LibreSslStack* stack, const char* what) {
+void FreeClientCaStack(LibreSslStack* stack, const char* what) {
     if (!stack) return;
     if (stack->num > 0) {
         if (!stack->data) throw std::invalid_argument(std::string(what) + ": null element array");
         for (int index = 0; index < stack->num; ++index)
-            if (stack->data[index]) NotImplemented_nid_no_patch((std::string(what) + ": releasing stored objects").c_str());
+            if (stack->data[index]) LibreSslX509NameFree_nid_no_patch(reinterpret_cast<LibreSslX509Name*>(stack->data[index]));
+    }
+    FreeStackShell(stack);
+}
+
+void FreeExtraCertsStack(LibreSslStack* stack, const char* what) {
+    if (!stack) return;
+    if (stack->num > 0) {
+        if (!stack->data) throw std::invalid_argument(std::string(what) + ": null element array");
+        for (int index = 0; index < stack->num; ++index)
+            if (stack->data[index]) X509_free_nid_postfix(reinterpret_cast<LibreSslX509*>(stack->data[index]));
     }
     FreeStackShell(stack);
 }
@@ -410,12 +430,12 @@ void DestroySsl(LibreSslSsl& ssl, bool methodReady, bool releaseExData) {
     if (ssl.rbio != ssl.wbio) LibreSslFreeBioChain_nid_no_patch(static_cast<LibreSsl::Bio*>(ssl.rbio));
     LibreSslFreeBioChain_nid_no_patch(static_cast<LibreSsl::Bio*>(ssl.wbio));
     FreeStackShell(static_cast<LibreSslStack*>(ssl.cipherList));
-    if (ssl.session) NotImplemented_nid_no_patch("SSL_free: SSL_SESSION");
+    if (ssl.session) SSL_SESSION_free_nid_postfix(ssl.session);
     LibreSslClearCipherState_nid_no_patch(ssl, internal, "SSL_free");
     FreeCertificate(static_cast<Certificate*>(ssl.cert));
     free_nid_postfix(ssl.tlsextHostname);
     SSL_CTX_free_nid_postfix(static_cast<LibreSslCtx*>(ssl.initialCtx));
-    FreeStackWithElements(Read<LibreSslStack*>(&internal, InternalClientCa), "SSL_free: client CA list");
+    FreeClientCaStack(Read<LibreSslStack*>(&internal, InternalClientCa), "SSL_free: client CA list");
     if (ssl.method && methodReady) MethodOf(ssl).internal->sslFree(&ssl);
     SSL_CTX_free_nid_postfix(static_cast<LibreSslCtx*>(ssl.ctx));
     FreeCopiedLists(internal);
@@ -626,8 +646,8 @@ void APS5_VABI SSL_CTX_free_nid_postfix(LibreSslCtx* ctx) {
     FreeStackShell(static_cast<LibreSslStack*>(context.cipherList));
     FreeStackShell(static_cast<LibreSslStack*>(internal.cipherListById));
     FreeCertificate(static_cast<Certificate*>(internal.cert));
-    FreeStackWithElements(static_cast<LibreSslStack*>(internal.clientCa), "SSL_CTX_free: client CA list");
-    FreeStackWithElements(static_cast<LibreSslStack*>(context.extraCerts), "SSL_CTX_free: extra certificates");
+    FreeClientCaStack(static_cast<LibreSslStack*>(internal.clientCa), "SSL_CTX_free: client CA list");
+    FreeExtraCertsStack(static_cast<LibreSslStack*>(context.extraCerts), "SSL_CTX_free: extra certificates");
     if (internal.srtpProfiles) NotImplemented_nid_no_patch("SSL_CTX_free: SRTP profiles");
     if (internal.clientCertEngine) NotImplemented_nid_no_patch("SSL_CTX_free: client certificate engine");
     free_nid_postfix(internal.tlsextEcpointformatlist);

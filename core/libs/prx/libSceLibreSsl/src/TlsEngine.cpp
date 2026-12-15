@@ -15,18 +15,21 @@
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
+#include <mbedtls/oid.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/platform_util.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <mbedtls/aes.h>
@@ -57,6 +60,164 @@ bool HostInterrupted(int error) {
 #else
     return error == EINTR;
 #endif
+}
+
+bool EqualsAsciiCaseInsensitive(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+bool StartsWithPunycodePrefix(std::string_view label) {
+    return label.size() >= 4 && EqualsAsciiCaseInsensitive(label.substr(0, 4), "xn--");
+}
+
+bool HasAtLeastTwoNonEmptyLabels(std::string_view suffix) {
+    if (suffix.empty()) return false;
+    if (suffix.back() == '.') suffix.remove_suffix(1);
+    if (suffix.empty()) return false;
+    std::size_t labelCount = 0;
+    std::size_t pos = 0;
+    while (pos <= suffix.size()) {
+        const std::size_t dot = suffix.find('.', pos);
+        const std::size_t end = (dot == std::string_view::npos) ? suffix.size() : dot;
+        if (end == pos) return false;
+        ++labelCount;
+        if (dot == std::string_view::npos) break;
+        pos = dot + 1;
+    }
+    return labelCount >= 2;
+}
+
+bool IsIpAddressLiteral(std::string_view host) {
+    if (host.find(':') != std::string_view::npos) return true;
+    std::size_t pos = 0;
+    int parts = 0;
+    while (pos < host.size()) {
+        const std::size_t dot = host.find('.', pos);
+        const std::size_t end = (dot == std::string_view::npos) ? host.size() : dot;
+        if (end == pos || end - pos > 3) return false;
+        unsigned int value = 0;
+        for (std::size_t i = pos; i < end; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(host[i]);
+            if (ch < '0' || ch > '9') return false;
+            value = value * 10u + static_cast<unsigned int>(ch - '0');
+        }
+        if (value > 255u) return false;
+        ++parts;
+        if (dot == std::string_view::npos) return parts == 4;
+        pos = dot + 1;
+    }
+    return false;
+}
+
+bool MatchDnsPattern(std::string_view pattern, std::string_view host) {
+    if (pattern.empty() || host.empty()) return false;
+    if (pattern.find('\0') != std::string_view::npos || host.find('\0') != std::string_view::npos) return false;
+    if (EqualsAsciiCaseInsensitive(pattern, host)) return true;
+    if (IsIpAddressLiteral(host)) return false;
+    const std::size_t star = pattern.find('*');
+    if (star == std::string_view::npos) return false;
+    if (pattern.find('*', star + 1) != std::string_view::npos) return false;
+    const std::size_t patternDot = pattern.find('.');
+    if (patternDot == std::string_view::npos || star > patternDot) return false;
+    if (star != 0 && star + 1 != patternDot) return false;
+    if (!HasAtLeastTwoNonEmptyLabels(pattern.substr(patternDot + 1))) return false;
+    const std::string_view patternLabel = pattern.substr(0, patternDot);
+    const bool isFullLabelWildcard = (patternLabel == "*");
+    if (StartsWithPunycodePrefix(patternLabel)) return false;
+    const std::size_t hostDot = host.find('.');
+    if (hostDot == std::string_view::npos || hostDot == 0) return false;
+    if (!EqualsAsciiCaseInsensitive(pattern.substr(patternDot), host.substr(hostDot))) return false;
+    const std::string_view hostLabel = host.substr(0, hostDot);
+    if (!isFullLabelWildcard && StartsWithPunycodePrefix(hostLabel)) return false;
+    const std::string_view prefix = patternLabel.substr(0, star);
+    const std::string_view suffix = patternLabel.substr(star + 1);
+    if (isFullLabelWildcard ? hostLabel.empty() : (hostLabel.size() < prefix.size() + suffix.size())) return false;
+    if (!EqualsAsciiCaseInsensitive(hostLabel.substr(0, prefix.size()), prefix)) return false;
+    if (!EqualsAsciiCaseInsensitive(hostLabel.substr(hostLabel.size() - suffix.size()), suffix)) return false;
+    return true;
+}
+
+void AppendUtf8CodePoint(std::string& out, std::uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(static_cast<char>(0xc0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(static_cast<char>(0xe0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+    } else if (cp <= 0x10ffffu) {
+        out.push_back(static_cast<char>(0xf0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+    }
+}
+
+bool DecodeCnStringToUtf8(unsigned char tag, const unsigned char* data, std::size_t len, std::string& out) {
+    out.clear();
+    if (!data || len == 0) return false;
+    const unsigned char asn1Type = tag & MBEDTLS_ASN1_TAG_VALUE_MASK;
+    if (asn1Type == MBEDTLS_ASN1_BMP_STRING) {
+        if ((len % 2) != 0) return false;
+        out.reserve(len);
+        for (std::size_t i = 0; i < len; i += 2) {
+            const std::uint32_t cp = (static_cast<std::uint32_t>(data[i]) << 8) | data[i + 1];
+            if (cp >= 0xd800u && cp <= 0xdfffu) return false;
+            AppendUtf8CodePoint(out, cp);
+        }
+        return !out.empty();
+    }
+    if (asn1Type == MBEDTLS_ASN1_UNIVERSAL_STRING) {
+        if ((len % 4) != 0) return false;
+        out.reserve(len);
+        for (std::size_t i = 0; i < len; i += 4) {
+            const std::uint32_t cp = (static_cast<std::uint32_t>(data[i]) << 24) |
+                                     (static_cast<std::uint32_t>(data[i + 1]) << 16) |
+                                     (static_cast<std::uint32_t>(data[i + 2]) << 8) |
+                                     static_cast<std::uint32_t>(data[i + 3]);
+            if (cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) return false;
+            AppendUtf8CodePoint(out, cp);
+        }
+        return !out.empty();
+    }
+    if (asn1Type == MBEDTLS_ASN1_T61_STRING || asn1Type == MBEDTLS_ASN1_IA5_STRING) {
+        out.reserve(len);
+        for (std::size_t i = 0; i < len; ++i) AppendUtf8CodePoint(out, data[i]);
+        return !out.empty();
+    }
+    out.assign(reinterpret_cast<const char*>(data), len);
+    return true;
+}
+
+bool MatchCertificateHostname(const mbedtls_x509_crt& certificate, std::string_view expected) {
+    if (expected.empty()) return false;
+    if (mbedtls_x509_crt_has_ext_type(&certificate, MBEDTLS_X509_EXT_SUBJECT_ALT_NAME)) {
+        bool sawDnsSan = false;
+        for (const mbedtls_x509_sequence* cur = &certificate.subject_alt_names; cur != nullptr; cur = cur->next) {
+            const unsigned char sanType = cur->buf.tag & MBEDTLS_ASN1_TAG_VALUE_MASK;
+            if (sanType != MBEDTLS_X509_SAN_DNS_NAME) continue;
+            sawDnsSan = true;
+            if (cur->buf.p && MatchDnsPattern(std::string_view(reinterpret_cast<const char*>(cur->buf.p), cur->buf.len), expected))
+                return true;
+        }
+        if (sawDnsSan) return false;
+    }
+    for (const mbedtls_x509_name* name = &certificate.subject; name != nullptr; name = name->next) {
+        if (MBEDTLS_OID_CMP(MBEDTLS_OID_AT_CN, &name->oid) != 0) continue;
+        std::string cn;
+        if (name->val.p && name->val.len > 0 &&
+            DecodeCnStringToUtf8(static_cast<unsigned char>(name->val.tag), name->val.p, name->val.len, cn) &&
+            MatchDnsPattern(cn, expected))
+            return true;
+    }
+    return false;
 }
 
 bool HostReset(int error) {
@@ -253,6 +414,8 @@ struct Connection::State {
     std::string hostname;
     bool hostnameSet = false;
     bool hostnameVerifies = true;
+    std::string verifyHostname;
+    bool verifyHostnameSet = false;
     bool haveIdentity = false;
     bool prepared = false;
     bool handshaken = false;
@@ -371,7 +534,11 @@ struct Connection::State {
         if (self.chain.size() <= index) self.chain.resize(index + 1, false);
         self.chain[index] = certificate->issuer_raw.len == certificate->subject_raw.len
             && std::memcmp(certificate->issuer_raw.p, certificate->subject_raw.p, certificate->subject_raw.len) == 0;
-        if (depth == 0 && !self.hostnameVerifies) *flags &= ~static_cast<std::uint32_t>(MBEDTLS_X509_BADCERT_CN_MISMATCH);
+        if (depth == 0) {
+            if (!self.hostnameVerifies) *flags &= ~static_cast<std::uint32_t>(MBEDTLS_X509_BADCERT_CN_MISMATCH);
+            if (self.verifyHostnameSet && !MatchCertificateHostname(*certificate, self.verifyHostname))
+                *flags |= static_cast<std::uint32_t>(MBEDTLS_X509_BADCERT_CN_MISMATCH);
+        }
         return 0;
     }
 
@@ -501,6 +668,12 @@ void Connection::SetServerName(const char* name) {
     state->hostnameVerifies = false;
 }
 
+void Connection::SetVerifyHostname(const char* name) {
+    state->RequireUnstarted("SetVerifyHostname");
+    state->verifyHostnameSet = name != nullptr && name[0] != '\0';
+    state->verifyHostname = state->verifyHostnameSet ? name : "";
+}
+
 void Connection::SetVerifyMode(int sslVerifyMode) {
     state->RequireUnstarted("SetVerifyMode");
     if (sslVerifyMode & ~(SslVerifyPeer | SslVerifyFailIfNoPeerCert | SslVerifyClientOnce))
@@ -513,6 +686,13 @@ void Connection::TrustCertificates(const unsigned char* pem, std::size_t size) {
     const auto text = Terminated(pem, size, "trusted certificate list");
     if (int result = mbedtls_x509_crt_parse(&state->trusted, reinterpret_cast<const unsigned char*>(text.c_str()), text.size() + 1))
         Fail("trusted certificates rejected", result);
+}
+
+void Connection::TrustCertificateDer(const unsigned char* der, std::size_t size) {
+    state->RequireUnstarted("TrustCertificateDer");
+    if (!der || size == 0) throw std::invalid_argument("LibreSSL TLS engine: empty trusted certificate DER");
+    if (int result = mbedtls_x509_crt_parse_der(&state->trusted, der, size))
+        Fail("trusted certificate DER rejected", result);
 }
 
 void Connection::UseCertificate(const unsigned char* certificatePem, std::size_t certificateSize, const unsigned char* keyPem, std::size_t keySize) {
@@ -530,6 +710,29 @@ void Connection::UseCertificate(const unsigned char* certificatePem, std::size_t
         mbedtls_ctr_drbg_random, &state->drbg);
     mbedtls_platform_zeroize(keyText.data(), keyText.size());
     if (parsed) Fail("private key rejected", parsed);
+    if (int result = mbedtls_pk_check_pair(&state->own.pk, &state->key, mbedtls_ctr_drbg_random, &state->drbg))
+        Fail("certificate and private key do not match", result);
+    state->haveIdentity = true;
+}
+
+void Connection::UseCertificateChainDer(const std::vector<std::vector<unsigned char>>& certificateChainDer,
+                                        const unsigned char* keyDer, std::size_t keySize) {
+    state->RequireUnstarted("UseCertificateChainDer");
+    if (certificateChainDer.empty() || !keyDer || keySize == 0)
+        throw std::invalid_argument("LibreSSL TLS engine: empty certificate chain or private key DER");
+    mbedtls_x509_crt_free(&state->own);
+    mbedtls_x509_crt_init(&state->own);
+    mbedtls_pk_free(&state->key);
+    mbedtls_pk_init(&state->key);
+    state->haveIdentity = false;
+    for (const auto& certDer : certificateChainDer) {
+        if (certDer.empty()) throw std::invalid_argument("LibreSSL TLS engine: empty certificate DER in chain");
+        if (int result = mbedtls_x509_crt_parse_der(&state->own, certDer.data(), certDer.size()))
+            Fail("certificate chain DER rejected", result);
+    }
+    if (int result = mbedtls_pk_parse_key(&state->key, keyDer, keySize, nullptr, 0,
+                                          mbedtls_ctr_drbg_random, &state->drbg))
+        Fail("private key DER rejected", result);
     if (int result = mbedtls_pk_check_pair(&state->own.pk, &state->key, mbedtls_ctr_drbg_random, &state->drbg))
         Fail("certificate and private key do not match", result);
     state->haveIdentity = true;
