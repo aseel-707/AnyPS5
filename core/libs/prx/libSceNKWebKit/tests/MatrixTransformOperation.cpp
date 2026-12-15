@@ -871,6 +871,181 @@ void TestGuestPointerFaults() {
             _ZN7WebCore26Matrix3DTransformOperationD0Ev(reinterpret_cast<Matrix3DTransformOperation*>(live2d.get()));
         }));
         Require(static_cast<bool>(Clone2D(live2d.get())));
+
+        MatrixTransformOperation forgedSameType2d{};
+        std::memcpy(&forgedSameType2d, live2d.get(), sizeof(MatrixTransformOperation));
+        Matrix3DTransformOperation forgedSameType3d{};
+        std::memcpy(&forgedSameType3d, live3d.get(), sizeof(Matrix3DTransformOperation));
+
+        outRet2d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet2d, &forgedSameType2d, nullptr, 0.5, false);
+        }));
+        Require(outRet2d == sentinel);
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet2d, &dead2d, nullptr, 0.5, false);
+        }));
+        Require(outRet2d == sentinel);
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet2d, live2d.get(), reinterpret_cast<const TransformOperation*>(&forgedSameType2d), 0.5, false);
+        }));
+        Require(outRet2d == sentinel);
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet2d, live2d.get(), reinterpret_cast<const TransformOperation*>(&dead2d), 0.5, false);
+        }));
+        Require(outRet2d == sentinel);
+
+        outRet3d = sentinel;
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet3d, &forgedSameType3d, nullptr, 0.5, false);
+        }));
+        Require(outRet3d == sentinel);
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet3d, &dead3d, nullptr, 0.5, false);
+        }));
+        Require(outRet3d == sentinel);
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet3d, live3d.get(), &forgedSameType3d, 0.5, false);
+        }));
+        Require(outRet3d == sentinel);
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(
+                &outRet3d, live3d.get(), &dead3d, 0.5, false);
+        }));
+        Require(outRet3d == sentinel);
+
+        Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD1Ev(&forgedSameType2d); }));
+        Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD2Ev(&forgedSameType2d); }));
+        Require(forgedSameType2d.m_vptr == live2d->m_vptr);
+        Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD1Ev(&dead2d); }));
+        Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD2Ev(&dead2d); }));
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperationD1Ev(reinterpret_cast<MatrixTransformOperation*>(live3d.get()));
+        }));
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperationD2Ev(reinterpret_cast<MatrixTransformOperation*>(live3d.get()));
+        }));
+        Require(static_cast<bool>(Blend3D(live3d.get(), nullptr, 0.5, false)));
+
+        Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD1Ev(&forgedSameType3d); }));
+        Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD2Ev(&forgedSameType3d); }));
+        Require(forgedSameType3d.m_vptr == live3d->m_vptr);
+        Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD1Ev(&dead3d); }));
+        Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD2Ev(&dead3d); }));
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperationD1Ev(reinterpret_cast<Matrix3DTransformOperation*>(live2d.get()));
+        }));
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperationD2Ev(reinterpret_cast<Matrix3DTransformOperation*>(live2d.get()));
+        }));
+        Require(static_cast<bool>(Blend2D(live2d.get(), nullptr, 0.5, false)));
+
+        MatrixTransformOperation placement2d{};
+        _ZN7WebCore24MatrixTransformOperationC1Edddddd(&placement2d, 1.0, 0.0, 0.0, 1.0, 3.0, 4.0);
+        void* const placement2dVptr = placement2d.m_vptr;
+        placement2d.m_refCount = 0;
+        Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD1Ev(&placement2d); }));
+        Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD2Ev(&placement2d); }));
+        Require(placement2d.m_vptr == placement2dVptr);
+        placement2d.m_refCount = 1;
+        Require(static_cast<bool>(Blend2D(&placement2d, nullptr, 0.5, false)));
+        _ZN7WebCore24MatrixTransformOperationD1Ev(&placement2d);
+
+        Matrix3DTransformOperation placement3d{};
+        _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(&placement3d, id);
+        const void* const placement3dVptr = placement3d.m_vptr;
+        placement3d.m_refCount = 0;
+        Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD1Ev(&placement3d); }));
+        Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD2Ev(&placement3d); }));
+        Require(placement3d.m_vptr == placement3dVptr);
+        placement3d.m_refCount = 1;
+        {
+            auto held3d = Blend3D(&placement3d, &mismatch, 0.5, false);
+            Require(held3d.get() == &placement3d);
+            Require(placement3d.m_refCount == 2);
+            _ZN7WebCore26Matrix3DTransformOperationD1Ev(&placement3d);
+            _ZN7WebCore26Matrix3DTransformOperationD2Ev(&placement3d);
+            Require(placement3d.m_vptr == placement3dVptr);
+            Require(static_cast<bool>(Blend3D(&placement3d, nullptr, 0.5, false)));
+        }
+        Require(placement3d.m_refCount == 1);
+        _ZN7WebCore26Matrix3DTransformOperationD1Ev(&placement3d);
+
+        void* rawWtf2d = _ZN3WTF10fastMallocEm(sizeof(MatrixTransformOperation));
+        Require(rawWtf2d != nullptr);
+        std::memcpy(rawWtf2d, live2d.get(), sizeof(MatrixTransformOperation));
+        Require(ThrowsFault([&] {
+            _ZN7WebCore24MatrixTransformOperationD0Ev(static_cast<MatrixTransformOperation*>(rawWtf2d));
+        }));
+        _ZN3WTF8fastFreeEPv(rawWtf2d);
+
+        void* rawWtf3d = _ZN3WTF10fastMallocEm(sizeof(Matrix3DTransformOperation));
+        Require(rawWtf3d != nullptr);
+        std::memcpy(rawWtf3d, live3d.get(), sizeof(Matrix3DTransformOperation));
+        Require(ThrowsFault([&] {
+            _ZN7WebCore26Matrix3DTransformOperationD0Ev(static_cast<Matrix3DTransformOperation*>(rawWtf3d));
+        }));
+        _ZN3WTF8fastFreeEPv(rawWtf3d);
+
+        {
+            auto retained2d = Blend2D(live2d.get(), &mismatch, 0.5, false);
+            Require(live2d->m_refCount == 2);
+            Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD0Ev(live2d.get()); }));
+            Require(live2d->m_vptr != nullptr);
+            auto retained3d = Blend3D(live3d.get(), &mismatch, 0.5, false);
+            Require(live3d->m_refCount == 2);
+            Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD0Ev(live3d.get()); }));
+            Require(live3d->m_vptr != nullptr);
+        }
+        Require(live2d->m_refCount == 1);
+        Require(live3d->m_refCount == 1);
+
+        TransformationMatrix applyTarget;
+        Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation10isIdentityEv(&forgedSameType2d); }));
+        Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation27isAffectedByTransformOriginEv(&forgedSameType2d); }));
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore24MatrixTransformOperationeqERKNS_18TransformOperationE(
+                &forgedSameType2d, *reinterpret_cast<const TransformOperation*>(live2d.get()));
+        }));
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore24MatrixTransformOperationeqERKNS_18TransformOperationE(
+                live2d.get(), *reinterpret_cast<const TransformOperation*>(&forgedSameType2d));
+        }));
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore24MatrixTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(
+                &forgedSameType2d, applyTarget, box);
+        }));
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore24MatrixTransformOperation4dumpERN3WTF10TextStreamE(&forgedSameType2d, stream);
+        }));
+        using IsRep2DSlot = bool (APS5_VABI*)(const MatrixTransformOperation*);
+        const auto* live2dVtable = static_cast<void* const*>(live2d->m_vptr);
+        Require(ThrowsFault([&] { reinterpret_cast<IsRep2DSlot>(live2dVtable[8])(&forgedSameType2d); }));
+
+        Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(&outMat, &forgedSameType3d); }));
+        Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation10isIdentityEv(&forgedSameType3d); }));
+        Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation19isRepresentableIn2DEv(&forgedSameType3d); }));
+        Require(ThrowsFault([&] { _ZNK7WebCore26Matrix3DTransformOperation27isAffectedByTransformOriginEv(&forgedSameType3d); }));
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore26Matrix3DTransformOperationeqERKNS_18TransformOperationE(&forgedSameType3d, *live3d);
+        }));
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore26Matrix3DTransformOperationeqERKNS_18TransformOperationE(live3d.get(), forgedSameType3d);
+        }));
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore26Matrix3DTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(
+                &forgedSameType3d, applyTarget, box);
+        }));
+        Require(ThrowsFault([&] {
+            _ZNK7WebCore26Matrix3DTransformOperation4dumpERN3WTF10TextStreamE(&forgedSameType3d, stream);
+        }));
     }
 
 #ifndef _WIN32
