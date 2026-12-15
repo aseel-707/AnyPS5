@@ -11,7 +11,6 @@
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ures.h"
 #include "unicode/ustring.h"
 #include "unicode/utf16.h"
@@ -236,7 +235,6 @@ const char* ToUtf8(const std::vector<char16_t>& units, char* dest, std::int32_t*
 
 template <typename InvokeFn>
 const char* ForwardRegisteredUtf8(
-    const UResourceBundle* resB,
     char* dest,
     std::int32_t* length,
     std::int8_t forceCopy,
@@ -245,10 +243,6 @@ const char* ForwardRegisteredUtf8(
     int savedErrno,
     const char* caller,
     InvokeFn&& invoke) {
-    if (!Icu::IsInitializedResourceBundleHandle(resB)) return Fail(status, IllegalArgument, savedErrno, caller);
-    const bool bundleReadable = GuestReadable_nid_no_patch(resB, sizeof(UResourceBundle));
-    errno = savedErrno;
-    if (!bundleReadable) throw std::invalid_argument(std::string(caller) + ": unreadable guest resource bundle");
     std::int32_t localLength = 0;
     if (length) CopyIn(&localLength, length, sizeof(localLength), savedErrno, caller);
     UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
@@ -307,11 +301,15 @@ const char* APS5_VABI ures_getUTF8String_nid_postfix(const UResourceBundle* resB
     CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
-    if (Icu::IsRegisteredResourceBundleHandle(resB)) {
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        if (!isInitialized) return Fail(status, IllegalArgument, savedErrno, __func__);
+        const UResourceBundle* hostBundle = lease.HostBundle();
         return ForwardRegisteredUtf8(
-            resB, dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
-            [resB](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
-                return IcuUresGetUTF8String(resB, outDest, outLen, outForceCopy, outStatus);
+            dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
+            [hostBundle](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
+                return IcuUresGetUTF8String(hostBundle, outDest, outLen, outForceCopy, outStatus);
             });
     }
 
@@ -337,11 +335,15 @@ const char* APS5_VABI ures_getUTF8StringByIndex_nid_postfix(const UResourceBundl
     CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
-    if (Icu::IsRegisteredResourceBundleHandle(resB)) {
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        if (!isInitialized) return Fail(status, IllegalArgument, savedErrno, __func__);
+        const UResourceBundle* hostBundle = lease.HostBundle();
         return ForwardRegisteredUtf8(
-            resB, dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
-            [resB, index](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
-                return IcuUresGetUTF8StringByIndex(resB, index, outDest, outLen, outForceCopy, outStatus);
+            dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
+            [hostBundle, index](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
+                return IcuUresGetUTF8StringByIndex(hostBundle, index, outDest, outLen, outForceCopy, outStatus);
             });
     }
 
@@ -382,14 +384,18 @@ const char* APS5_VABI ures_getUTF8StringByKey_nid_postfix(const UResourceBundle*
     CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
     if (currentStatus > 0) return nullptr;
     if (!resB) return Fail(status, IllegalArgument, savedErrno, __func__);
-    if (Icu::IsRegisteredResourceBundleHandle(resB)) {
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        if (!isInitialized) return Fail(status, IllegalArgument, savedErrno, __func__);
         std::string hostKey;
         if (key) ReadGuestString(key, hostKey, savedErrno, __func__);
+        const UResourceBundle* hostBundle = lease.HostBundle();
         return ForwardRegisteredUtf8(
-            resB, dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
-            [resB, key, &hostKey](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
+            dest, length, forceCopy, status, currentStatus, savedErrno, __func__,
+            [hostBundle, key, &hostKey](char* outDest, std::int32_t* outLen, UBool outForceCopy, UErrorCode* outStatus) {
                 return IcuUresGetUTF8StringByKey(
-                    resB, key ? hostKey.c_str() : nullptr, outDest, outLen, outForceCopy, outStatus);
+                    hostBundle, key ? hostKey.c_str() : nullptr, outDest, outLen, outForceCopy, outStatus);
             });
     }
 

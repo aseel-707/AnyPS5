@@ -324,6 +324,31 @@ std::vector<std::uint8_t> BuildAliasResB(std::string_view aliasTarget) {
     return bytes;
 }
 
+std::vector<std::uint8_t> BuildParentResB(std::string_view parentTarget) {
+    std::vector<std::uint8_t> bytes(512u + parentTarget.size() * 2u, 0);
+    PutHeader(bytes, 0, "ResB");
+    const std::size_t root = HeaderSize;
+    std::size_t cursor = root + 4;
+    const auto kParent = PutKey(bytes, root, cursor, "%%Parent");
+    const auto kChild = PutKey(bytes, root, cursor, "child");
+    cursor = Align4(cursor);
+    const std::uint32_t rParent = PutStringResource(bytes, root, cursor, parentTarget, TypeString);
+    const std::uint32_t rChild = PutStringResource(bytes, root, cursor, "childval", TypeString);
+    cursor = Align4(cursor);
+    const std::size_t tableStart = cursor;
+    Put16(bytes, cursor, 2);
+    Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kParent));
+    Put16(bytes, cursor + 4, static_cast<std::uint16_t>(kChild));
+    Put16(bytes, cursor + 6, 0);
+    cursor += 8;
+    Put32(bytes, cursor, rParent);
+    Put32(bytes, cursor + 4, rChild);
+    cursor += 8;
+    Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
+    bytes.resize(Align4(cursor));
+    return bytes;
+}
+
 std::vector<std::uint8_t> BuildCustomCommonPackage(
     const std::string& packageName,
     const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& rawItems) {
@@ -885,37 +910,60 @@ void TestUresExports() {
             countStatus == static_cast<std::int32_t>(U_MISSING_RESOURCE_ERROR),
         "ures_countArrayItems missing key on stack fill-in");
     {
-        UResourceDataEntry* savedData = nestedFillIn->fData;
-        nestedFillIn->fData = reinterpret_cast<UResourceDataEntry*>(static_cast<std::uintptr_t>(0x1234));
+        std::memset(nestedFillIn, 0xCC, sizeof(UResourceBundle));
         countStatus = 0;
-        Require(ThrowsGuestFault([&] {
-            static_cast<void>(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &countStatus));
-        }), "ures_countArrayItems rejects tampered fData on stack fill-in");
-        nestedFillIn->fData = savedData;
-
-        UResourceDataEntry* savedValid = nestedFillIn->fValidLocaleDataEntry;
-        nestedFillIn->fValidLocaleDataEntry = reinterpret_cast<UResourceDataEntry*>(static_cast<std::uintptr_t>(0x5678));
-        countStatus = 0;
-        Require(ThrowsGuestFault([&] {
-            static_cast<void>(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &countStatus));
-        }), "ures_countArrayItems rejects tampered fValidLocaleDataEntry on stack fill-in");
-        nestedFillIn->fValidLocaleDataEntry = savedValid;
-
-        Require(nestedFillIn->fResPath == nestedFillIn->fResBuf &&
-                nestedFillIn->fResPathLen > 0 &&
-                static_cast<std::size_t>(nestedFillIn->fResPathLen) < sizeof(nestedFillIn->fResBuf),
-            "nested stack fill-in uses inline fResBuf");
-        std::array<char, sizeof(nestedFillIn->fResBuf)> savedBuf{};
-        std::memcpy(savedBuf.data(), nestedFillIn->fResBuf, sizeof(nestedFillIn->fResBuf));
-        std::memset(nestedFillIn->fResBuf, 'X', sizeof(nestedFillIn->fResBuf));
-        countStatus = 0;
-        Require(ThrowsGuestFault([&] {
-            static_cast<void>(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &countStatus));
-        }), "ures_countArrayItems rejects unterminated inline fResBuf on stack fill-in");
-        std::memcpy(nestedFillIn->fResBuf, savedBuf.data(), sizeof(nestedFillIn->fResBuf));
+        Require(ures_countArrayItems_nid_postfix(nestedFillIn, "subitems", &countStatus) == 3 && countStatus == 0,
+            "mutating guest stack bytes does not affect host-owned stack bundle");
     }
     ures_close(nestedFillIn);
     status = 0;
+
+    {
+        alignas(8) std::array<std::uint8_t, sizeof(UResourceBundle)> forgedStorage{};
+        std::memset(forgedStorage.data(), 0x5A, forgedStorage.size());
+        auto* forged = reinterpret_cast<UResourceBundle*>(forgedStorage.data());
+        std::int32_t forgedLen = 0;
+        std::int32_t forgedStatus = 0;
+        const char* forgedKeyOut = nullptr;
+        std::uint8_t forgedVersion[4]{};
+        char forgedSubPath[] = "greeting";
+        Require(Throws([&] { static_cast<void>(ures_getStringByKey(forged, "greeting", &forgedLen, &forgedStatus)); }),
+            "ures_getStringByKey rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getByKey(forged, "items", nullptr, &forgedStatus)); }),
+            "ures_getByKey rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getByKeyWithFallback_nid_postfix(forged, "items", nullptr, &forgedStatus)); }),
+            "ures_getByKeyWithFallback rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getNextResource_nid_postfix(forged, nullptr, &forgedStatus)); }),
+            "ures_getNextResource rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getNextString_nid_postfix(forged, &forgedLen, &forgedKeyOut, &forgedStatus)); }),
+            "ures_getNextString rejects forged guest bundle");
+        Require(Throws([&] { ures_resetIterator_nid_postfix(forged); }),
+            "ures_resetIterator rejects forged guest bundle");
+        Require(Throws([&] { ures_getVersion_nid_postfix(forged, forgedVersion); }),
+            "ures_getVersion rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getVersionNumber_nid_postfix(forged)); }),
+            "ures_getVersionNumber rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getVersionNumberInternal_nid_postfix(forged)); }),
+            "ures_getVersionNumberInternal rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getString_nid_postfix(forged, &forgedLen, &forgedStatus)); }),
+            "ures_getString rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getStringByIndex_nid_postfix(forged, 0, &forgedLen, &forgedStatus)); }),
+            "ures_getStringByIndex rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getBinary_nid_postfix(forged, &forgedLen, &forgedStatus)); }),
+            "ures_getBinary rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getIntVector_nid_postfix(forged, &forgedLen, &forgedStatus)); }),
+            "ures_getIntVector rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getByIndex_nid_postfix(forged, 0, nullptr, &forgedStatus)); }),
+            "ures_getByIndex rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_getStringByKeyWithFallback_nid_postfix(forged, "greeting", &forgedLen, &forgedStatus)); }),
+            "ures_getStringByKeyWithFallback rejects forged guest bundle");
+        Require(Throws([&] { static_cast<void>(ures_findSubResource_nid_postfix(forged, forgedSubPath, nullptr, &forgedStatus)); }),
+            "ures_findSubResource rejects forged guest bundle");
+        Require(Throws([&] { ures_getVersionByKey_nid_postfix(forged, "greeting", forgedVersion, &forgedStatus); }),
+            "ures_getVersionByKey rejects forged guest bundle");
+        Require(Throws([&] { ures_close(forged); }),
+            "ures_close rejects forged guest bundle");
+    }
 
     std::array<char, 32> utf8Buf{};
     std::int32_t utf8Len = static_cast<std::int32_t>(utf8Buf.size());
@@ -959,21 +1007,19 @@ void TestUresExports() {
     Require(status == 0, "ures_openFillIn for stack version test");
     const char* stackVer = ures_getVersionNumber_nid_postfix(stackVersionBundle);
     Require(stackVer != nullptr && std::string_view(stackVer) == "2.5.0.0", "ures_getVersionNumber on stack bundle");
-    char* savedVersionPtr = stackVersionBundle->fVersion;
-    stackVersionBundle->fVersion = reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x1234));
-    Require(Throws([&] { static_cast<void>(ures_getVersionNumber_nid_postfix(stackVersionBundle)); }),
-        "ures_getVersionNumber rejects tampered fVersion on cache hit");
-    Require(Throws([&] { static_cast<void>(ures_getVersionNumberInternal_nid_postfix(stackVersionBundle)); }),
-        "ures_getVersionNumberInternal rejects tampered fVersion on cache hit");
+    std::memset(stackVersionBundle, 0xAA, sizeof(UResourceBundle));
+    const char* stackVerAfterMutation = ures_getVersionNumber_nid_postfix(stackVersionBundle);
+    Require(stackVerAfterMutation != nullptr && std::string_view(stackVerAfterMutation) == "2.5.0.0",
+        "ures_getVersionNumber ignores guest buffer mutation");
+    const char* stackVerInternal = ures_getVersionNumberInternal_nid_postfix(stackVersionBundle);
+    Require(stackVerInternal != nullptr && std::string_view(stackVerInternal) == "2.5.0.0",
+        "ures_getVersionNumberInternal ignores guest buffer mutation");
     std::uint8_t dummyVer[4]{};
-    Require(Throws([&] { ures_getVersion_nid_postfix(stackVersionBundle, dummyVer); }),
-        "ures_getVersion rejects tampered fVersion on cache hit");
-    Require(Throws([&] { ures_close(stackVersionBundle); }), "ures_close rejects tampered fVersion");
-    std::int32_t tamperedLookupStatus = 0;
-    Require(Throws([&] {
-        static_cast<void>(ures_getByIndex_nid_postfix(items, 999, stackVersionBundle, &tamperedLookupStatus));
-    }), "ures_getByIndex rejects tampered stack fillIn without learning pointers");
-    stackVersionBundle->fVersion = savedVersionPtr;
+    ures_getVersion_nid_postfix(stackVersionBundle, dummyVer);
+    Require(dummyVer[0] == 2 && dummyVer[1] == 5, "ures_getVersion ignores guest buffer mutation");
+    std::int32_t mutatedLookupStatus = 0;
+    static_cast<void>(ures_getByIndex_nid_postfix(items, 999, stackVersionBundle, &mutatedLookupStatus));
+    Require(mutatedLookupStatus > 0, "ures_getByIndex on host-owned stack fillIn ignores guest buffer mutation");
     ures_close(stackVersionBundle);
 
     std::int32_t defaultLocStatus = 0;
@@ -1063,15 +1109,14 @@ void TestUresExports() {
         auto& reservedStack = *reinterpret_cast<UResourceBundle*>(reservedStackStorage.data());
         ures_initStackObject_nid_postfix(&reservedStack);
         {
-            Icu::StagedFillInBundle staged(&reservedStack, "test_reserve_stack");
+            Icu::HostBundleCall call(nullptr, &reservedStack, false, "test_reserve_stack");
             Require(Throws([&] { ures_close(&reservedStack); }),
                 "ures_close rejects reserved stack fill-in handle");
             Require(Throws([&] { ures_initStackObject_nid_postfix(&reservedStack); }),
                 "ures_initStackObject rejects reserved stack fill-in handle");
-            Require(Throws([&] { Icu::StagedFillInBundle second(&reservedStack, "test_reserve_stack_dup"); }),
-                "second StagedFillInBundle rejects reserved stack fill-in handle");
-            const Icu::SourceBundleState emptyState{};
-            staged.CommitFailure(nullptr, emptyState, "test_reserve_stack");
+            Require(Throws([&] { Icu::HostBundleCall second(nullptr, &reservedStack, false, "test_reserve_stack_dup"); }),
+                "second HostBundleCall rejects reserved stack fill-in handle");
+            call.CommitFillInFailure();
         }
         ures_close(&reservedStack);
     }
@@ -1081,11 +1126,11 @@ void TestUresExports() {
         UResourceBundle* reservedHeap = ures_open("slice8pkg", "en", &heapStatus);
         Require(reservedHeap != nullptr && heapStatus == 0, "ures_open for heap reservation test");
         {
-            Icu::StagedFillInBundle staged(reservedHeap, "test_reserve_heap");
+            Icu::HostBundleCall call(nullptr, reservedHeap, false, "test_reserve_heap");
             Require(Throws([&] { ures_close(reservedHeap); }),
                 "ures_close rejects reserved heap fill-in handle");
-            Require(Throws([&] { Icu::StagedFillInBundle second(reservedHeap, "test_reserve_heap_dup"); }),
-                "second StagedFillInBundle rejects reserved heap fill-in handle");
+            Require(Throws([&] { Icu::HostBundleCall second(nullptr, reservedHeap, false, "test_reserve_heap_dup"); }),
+                "second HostBundleCall rejects reserved heap fill-in handle");
         }
         ures_close(reservedHeap);
     }
@@ -1094,15 +1139,15 @@ void TestUresExports() {
         alignas(8) std::array<std::uint8_t, 200> unregisteredStorage{};
         auto& unregisteredBundle = *reinterpret_cast<UResourceBundle*>(unregisteredStorage.data());
         {
-            Icu::StagedFillInBundle staged(&unregisteredBundle, "test_reserve_unregistered");
+            Icu::HostBundleCall call(nullptr, &unregisteredBundle, false, "test_reserve_unregistered");
             Require(!Icu::IsRegisteredResourceBundleHandle(&unregisteredBundle),
                 "placeholder reservation is not reported as registered");
             Require(Throws([&] { ures_close(&unregisteredBundle); }),
                 "ures_close rejects reserved unregistered fill-in handle");
             Require(Throws([&] { ures_initStackObject_nid_postfix(&unregisteredBundle); }),
                 "ures_initStackObject rejects reserved unregistered fill-in handle");
-            Require(Throws([&] { Icu::StagedFillInBundle second(&unregisteredBundle, "test_reserve_unreg_dup"); }),
-                "second StagedFillInBundle rejects reserved unregistered fill-in handle");
+            Require(Throws([&] { Icu::HostBundleCall second(nullptr, &unregisteredBundle, false, "test_reserve_unreg_dup"); }),
+                "second HostBundleCall rejects reserved unregistered fill-in handle");
         }
         Require(!Icu::IsRegisteredResourceBundleHandle(&unregisteredBundle),
             "released unregistered reservation leaves handle unregistered");
@@ -1115,14 +1160,13 @@ void TestUresExports() {
         auto& reusedBundle = *reinterpret_cast<UResourceBundle*>(reusedStorage.data());
         ures_initStackObject_nid_postfix(&reusedBundle);
         {
-            Icu::StagedFillInBundle staged(&reusedBundle, "test_commit_success_releases");
-            staged.Target()->fSize = 77;
-            const Icu::SourceBundleState emptyState{};
-            staged.CommitSuccess(nullptr, emptyState, "test_commit_success_releases");
+            Icu::HostBundleCall call(nullptr, &reusedBundle, false, "test_commit_success_releases");
+            call.Target()->fSize = 77;
+            call.CommitFillInSuccess();
         }
-        Require(reusedBundle.fSize == 77, "CommitSuccess updates guest stack bundle");
+        Require(ures_getSize_nid_postfix(&reusedBundle) == 77, "CommitFillInSuccess updates host bundle");
         Require(Icu::IsRegisteredResourceBundleHandle(&reusedBundle),
-            "bundle remains registered after CommitSuccess");
+            "bundle remains registered after CommitFillInSuccess");
         ures_close(&reusedBundle);
     }
 
@@ -1266,12 +1310,15 @@ void TestUresPathConfinement() {
     }
 
     const auto hostResBytes = BuildLocaleResB(false);
-    const std::filesystem::path hostResPath = hostTempRoot / "escape_item.res";
-    {
-        std::ofstream out(hostResPath, std::ios::binary);
+    for (const char* name : {"escape_item.res", "escape_alias.res", "escape_parent.res"}) {
+        std::ofstream out(hostTempRoot / name, std::ios::binary);
         out.write(reinterpret_cast<const char*>(hostResBytes.data()), static_cast<std::streamsize>(hostResBytes.size()));
-        Require(out.good(), "write host escape individual resource");
+        Require(out.good(), std::string("write host escape resource ") + name);
     }
+
+    std::int32_t fileAccessStatus = 0;
+    udata_setFileAccess_nid_postfix(0, &fileAccessStatus);
+    Require(fileAccessStatus == 0, "udata_setFileAccess clamped to UDATA_NO_FILES");
 
     const std::string absHostPkg = (hostTempRoot / "escape_pkg").string();
     const std::filesystem::path relToHost =
@@ -1414,7 +1461,8 @@ void TestUresPathConfinement() {
     }
 
     {
-        const std::string escapeAliasTarget = "../escape_item";
+        const std::string escapeAliasTarget = "../escape_alias";
+        const std::string escapeParentTarget = "../escape_parent";
         const std::string oversizedAliasTarget(120u, 'a');
         static const std::vector<std::uint8_t> aliasPkgBytes = BuildCustomCommonPackage(
             "slice8aliaspkg",
@@ -1427,6 +1475,8 @@ void TestUresPathConfinement() {
                 {"it.res", BuildAliasResB(oversizedAliasTarget)},
                 {"ja.res", BuildAliasResB("ko")},
                 {"ko.res", BuildAliasResB("ja")},
+                {"pt_BR.res", BuildParentResB("en")},
+                {"ru_RU.res", BuildParentResB(escapeParentTarget)},
             });
         std::int32_t regStatus = 0;
         udata_setAppData_nid_postfix("slice8aliaspkg", aliasPkgBytes.data(), &regStatus);
@@ -1441,6 +1491,17 @@ void TestUresPathConfinement() {
         Require(okGreeting != nullptr && okStatus == 0 && Utf16ToAscii(okGreeting, okLen) == "Hello",
             "valid in-package %%ALIAS reads target bundle");
         ures_close(okAlias);
+
+        okStatus = 0;
+        UResourceBundle* okParent = ures_open("slice8aliaspkg", "pt_BR", &okStatus);
+        Require(okParent != nullptr && okStatus == 0,
+            "valid in-package %%Parent opens status=" + std::to_string(okStatus));
+        okLen = 0;
+        const char16_t* parentGreeting = ures_getStringByKey(okParent, "greeting", &okLen, &okStatus);
+        Require(parentGreeting != nullptr && U_SUCCESS(static_cast<UErrorCode>(okStatus)) &&
+                Utf16ToAscii(parentGreeting, okLen) == "Hello",
+            "valid in-package %%Parent falls back to en");
+        ures_close(okParent);
 
         auto verifyAliasRejected = [](const char* item, std::int32_t expectedStatus, const std::string& label) {
             std::int32_t st = 0;
@@ -1474,6 +1535,7 @@ void TestUresPathConfinement() {
         const auto tooManyAliasesErr = static_cast<std::int32_t>(U_TOO_MANY_ALIASES_ERROR);
         verifyAliasRejected("de", fileAccessErr, "out-of-package %%ALIAS");
         verifyAliasRejected("es", fileAccessErr, "multi-hop out-of-package %%ALIAS");
+        verifyAliasRejected("ru_RU", fileAccessErr, "out-of-package %%Parent");
         verifyAliasRejected("it", invalidFmtErr, "oversized %%ALIAS");
         verifyAliasRejected("ja", tooManyAliasesErr, "cyclic %%ALIAS");
     }
@@ -1825,6 +1887,20 @@ std::int8_t APS5_VABI CrossSlotFunc5() {
     return 1;
 }
 
+std::atomic<int> EarlierSlotRepassCalls{0};
+std::atomic<bool> EarlierSlotRepassSawCustomAllocator{false};
+
+std::int8_t APS5_VABI CleanupFuncEarlierRepass() {
+    EarlierSlotRepassSawCustomAllocator.store(CustomAllocatorActive(), std::memory_order_release);
+    EarlierSlotRepassCalls.fetch_add(1, std::memory_order_relaxed);
+    return 1;
+}
+
+std::int8_t APS5_VABI CleanupFuncRegistersEarlierSlot() {
+    ucln_registerCleanup_nid_postfix(2, CleanupFuncEarlierRepass);
+    return 1;
+}
+
 void ResetBlockingCleanupState() {
     const std::lock_guard lock(BlockingCleanupMutex);
     BlockingCleanupEntered = false;
@@ -2056,6 +2132,23 @@ void TestUclnExports() {
         Require(CrossSlot4ReplacementAfterOriginal.load(std::memory_order_acquire) &&
                 CrossSlot5ReplacementAfterOriginal.load(std::memory_order_acquire),
             "deferred cross-slot replacements run strictly after original callbacks finish");
+    }
+
+    {
+        std::int32_t memStatus = 0;
+        u_setMemoryFunctions_nid_postfix(nullptr, TrackedAlloc, TrackedRealloc, TrackedFree, &memStatus);
+        Require(memStatus == 0 && CustomAllocatorActive(), "custom allocator active before earlier-slot repass test");
+
+        EarlierSlotRepassCalls.store(0, std::memory_order_relaxed);
+        EarlierSlotRepassSawCustomAllocator.store(false, std::memory_order_relaxed);
+        ucln_registerCleanup_nid_postfix(6, CleanupFuncRegistersEarlierSlot);
+        u_cleanup_nid_postfix();
+        Require(EarlierSlotRepassCalls.load(std::memory_order_acquire) == 1,
+            "u_cleanup revisits earlier slot registered by a later callback");
+        Require(EarlierSlotRepassSawCustomAllocator.load(std::memory_order_acquire),
+            "earlier-slot callback registered during u_cleanup ran before allocator hooks were removed");
+        Require(!CustomAllocatorActive(),
+            "u_cleanup reset custom allocator hooks after earlier-slot repass finished");
     }
 }
 

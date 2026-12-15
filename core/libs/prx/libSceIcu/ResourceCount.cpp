@@ -349,9 +349,9 @@ extern "C" std::int32_t APS5_VABI ures_countArrayItems_nid_postfix(
         SetStatus(status, IllegalArgumentError, __func__);
         return 0;
     }
-    UResourceBundle bundleSnapshot{};
+    Icu::HostBundleReadLease lease;
     bool isInitialized = false;
-    if (Icu::SnapshotValidatedResourceBundle(resourceBundle, bundleSnapshot, isInitialized, __func__)) {
+    if (lease.TryAcquire(resourceBundle, isInitialized, __func__)) {
         if (!isInitialized) {
             SetStatus(status, IllegalArgumentError, __func__);
             return 0;
@@ -361,7 +361,7 @@ extern "C" std::int32_t APS5_VABI ures_countArrayItems_nid_postfix(
         UResourceBundle resData;
         IcuUresInitStackObject(&resData);
         UErrorCode localStatus = static_cast<UErrorCode>(originalStatus);
-        IcuUresGetByKey(&bundleSnapshot, resourceKey ? keyStorage.c_str() : nullptr, &resData, &localStatus);
+        IcuUresGetByKey(lease.HostBundle(), resourceKey ? keyStorage.c_str() : nullptr, &resData, &localStatus);
         std::int32_t result = 0;
         if (U_SUCCESS(localStatus) && resData.fData != nullptr && resData.getResData().data != nullptr) {
             result = res_countArrayItems(&resData.getResData(), resData.fRes);

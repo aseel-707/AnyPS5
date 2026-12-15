@@ -1,57 +1,97 @@
 #pragma once
 
-#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/utypes.h"
 #include "uresimp.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 
 namespace Icu {
 
-struct SourceBundleState {
-    char* version = nullptr;
-    std::shared_ptr<std::string> ownedKey;
-};
-
-class StagedFillInBundle {
+class HostBundleReadLease {
 public:
-    StagedFillInBundle(UResourceBundle* guestFillIn, const char* caller);
-    ~StagedFillInBundle();
-    StagedFillInBundle(const StagedFillInBundle&) = delete;
-    StagedFillInBundle& operator=(const StagedFillInBundle&) = delete;
+    HostBundleReadLease() = default;
+    HostBundleReadLease(const UResourceBundle* guestHandle, const char* caller);
+    ~HostBundleReadLease() noexcept;
+    HostBundleReadLease(const HostBundleReadLease&) = delete;
+    HostBundleReadLease& operator=(const HostBundleReadLease&) = delete;
 
-    UResourceBundle* Target();
-    const UResourceBundle* SourceArg(const UResourceBundle* source);
-    UResourceBundle* MutableSourceArg(UResourceBundle* source);
-    bool MatchesTarget(const UResourceBundle* result) const;
-    UResourceBundle* GuestHandle() const { return guest_; }
-    void CommitSuccess(
-        const UResourceBundle* source,
-        const SourceBundleState& sourceState,
-        const char* caller,
-        std::shared_ptr<std::string> overrideKey = {},
-        std::size_t overrideKeyOffset = 0);
-    void CommitFailure(
-        const UResourceBundle* source,
-        const SourceBundleState& sourceState,
-        const char* caller);
+    bool TryAcquire(const UResourceBundle* guestHandle, bool& isInitialized, const char* caller);
+    const UResourceBundle* HostBundle() const { return host_; }
+    bool IsInitialized() const { return initialized_; }
 
 private:
-    void ReleaseReservation() noexcept;
+    void Release() noexcept;
 
-    UResourceBundle* guest_ = nullptr;
-    UResourceBundle before_{};
-    UResourceBundle staged_{};
-    std::optional<GuestArena::HostWrite> heapFillWrite_;
-    bool isStack_ = false;
-    bool wasRegistered_ = false;
-    bool reserved_ = false;
-    std::uint64_t expectedGeneration_ = 0;
+    const UResourceBundle* guest_ = nullptr;
+    const UResourceBundle* host_ = nullptr;
+    bool initialized_ = false;
+    bool active_ = false;
 };
+
+class HostBundleWriteLease {
+public:
+    HostBundleWriteLease(UResourceBundle* guestHandle, const char* caller);
+    ~HostBundleWriteLease() noexcept;
+    HostBundleWriteLease(const HostBundleWriteLease&) = delete;
+    HostBundleWriteLease& operator=(const HostBundleWriteLease&) = delete;
+
+    UResourceBundle* HostBundle() const { return host_; }
+
+private:
+    void Release() noexcept;
+
+    const UResourceBundle* guest_ = nullptr;
+    UResourceBundle* host_ = nullptr;
+    bool active_ = false;
+};
+
+class HostBundleCall {
+public:
+    HostBundleCall(
+        const UResourceBundle* sourceHandle,
+        UResourceBundle* fillInHandle,
+        bool sourceMutates,
+        const char* caller);
+    ~HostBundleCall() noexcept;
+    HostBundleCall(const HostBundleCall&) = delete;
+    HostBundleCall& operator=(const HostBundleCall&) = delete;
+
+    const UResourceBundle* SourceArg() const { return sourceHost_; }
+    UResourceBundle* MutableSourceArg() const { return sourceHost_; }
+    UResourceBundle* Target() const { return fillInHost_; }
+    bool MatchesTarget(const UResourceBundle* result) const { return fillInHost_ != nullptr && result == fillInHost_; }
+    UResourceBundle* GuestFillIn() const { return fillInGuest_; }
+
+    void CommitFillInSuccess(
+        std::shared_ptr<std::string> overrideKey = {},
+        std::size_t overrideKeyOffset = 0);
+    void CommitFillInFailure();
+    UResourceBundle* WrapNewResult(
+        UResourceBundle* nativeResult,
+        std::shared_ptr<std::string> overrideKey = {},
+        std::size_t overrideKeyOffset = 0);
+
+private:
+    void Release() noexcept;
+
+    const UResourceBundle* sourceGuest_ = nullptr;
+    UResourceBundle* sourceHost_ = nullptr;
+    UResourceBundle* fillInGuest_ = nullptr;
+    UResourceBundle* fillInHost_ = nullptr;
+    char* sourceVersion_ = nullptr;
+    std::shared_ptr<std::string> sourceOwnedKey_;
+    bool sameHandle_ = false;
+    bool sourceMutates_ = false;
+    bool sourceActive_ = false;
+    bool fillInActive_ = false;
+    bool fillInCommitted_ = false;
+    bool fillInPlaceholder_ = false;
+};
+
+void EnsureNoFileAccess();
 
 const char* ResolveResourcePackagePath(
     const char* packageName,
@@ -74,20 +114,9 @@ bool ValidateResourceBundleOpenChain(
 void RegisterAppDataPackage(const std::string& packageName);
 bool IsRegisteredAppDataPackage(std::string_view packageName);
 
-void RegisterResourceBundleHandle(UResourceBundle* bundle, bool isStackObject, bool isInitialized = true);
-void RegisterResourceBundleHandleWithKey(
-    UResourceBundle* bundle, bool isStackObject, std::string ownedKey, std::size_t keyOffset);
-SourceBundleState CaptureSourceBundleState(const UResourceBundle* source);
-void DetachSharedResourceBundleVersion(
-    UResourceBundle* result, bool isStackObject, const UResourceBundle* source, const char* sourceVersion);
-void FinalizeDerivedResourceBundle(
-    UResourceBundle* result, bool isStackObject, const UResourceBundle* source, const SourceBundleState& sourceState);
-bool ValidateResourceBundleVersionBeforeGet(const UResourceBundle* bundle, const char* caller);
-void RefreshResourceBundleVersion(const UResourceBundle* bundle);
+UResourceBundle* RegisterNewHeapBundle(UResourceBundle* nativeBundle, std::shared_ptr<std::string> ownedKey = {});
 bool IsRegisteredResourceBundleHandle(const UResourceBundle* bundle);
 bool IsInitializedResourceBundleHandle(const UResourceBundle* bundle);
-bool SnapshotValidatedResourceBundle(
-    const UResourceBundle* bundle, UResourceBundle& snapshot, bool& isInitialized, const char* caller);
 void CloseNativeResourceBundle(UResourceBundle* bundle);
 
 }

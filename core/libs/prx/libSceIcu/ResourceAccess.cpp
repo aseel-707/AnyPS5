@@ -12,7 +12,6 @@
 #include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ures.h"
 #include "uresimp.h"
 #include <array>
@@ -55,12 +54,6 @@ void RequireWritable(void* address, std::size_t bytes, const char* caller) {
     if (!writable) throw std::invalid_argument(std::string(caller) + ": unwritable guest output");
 }
 
-void RequireBundle(const UResourceBundle* bundle, const char* caller) {
-    if (!bundle) return;
-    std::array<std::uint8_t, sizeof(UResourceBundle)> scratch{};
-    ReadGuest(scratch.data(), bundle, scratch.size(), caller);
-}
-
 template <typename TValue>
 TValue ReadField(const void* base, std::size_t offset, const char* caller) {
     TValue value{};
@@ -91,17 +84,32 @@ extern "C" {
 
 std::int32_t APS5_VABI ures_getType_nid_postfix(const UResourceBundle* resB) {
     if (!resB) return -1;
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        return PublicTypes[lease.HostBundle()->fRes >> TypeShift];
+    }
     const std::uint32_t resource = ReadField<std::uint32_t>(resB, offsetof(UResourceBundle, fRes), __func__);
     return PublicTypes[resource >> TypeShift];
 }
 
 std::int32_t APS5_VABI ures_getSize_nid_postfix(const UResourceBundle* resB) {
     if (!resB) return 0;
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        return lease.HostBundle()->fSize;
+    }
     return ReadField<std::int32_t>(resB, offsetof(UResourceBundle, fSize), __func__);
 }
 
 const char* APS5_VABI ures_getKey_nid_postfix(const UResourceBundle* resB) {
     if (!resB) return nullptr;
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        return lease.HostBundle()->fKey;
+    }
     return ReadField<const char*>(resB, offsetof(UResourceBundle, fKey), __func__);
 }
 
@@ -114,7 +122,14 @@ std::int32_t APS5_VABI ures_getInt_nid_postfix(const UResourceBundle* resB, std:
         WriteStatus(status, IllegalArgument, __func__);
         return failure;
     }
-    const std::uint32_t resource = ReadField<std::uint32_t>(resB, offsetof(UResourceBundle, fRes), __func__);
+    std::uint32_t resource = 0;
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        resource = lease.HostBundle()->fRes;
+    } else {
+        resource = ReadField<std::uint32_t>(resB, offsetof(UResourceBundle, fRes), __func__);
+    }
     if (static_cast<std::int32_t>(resource >> TypeShift) != IntegerType) {
         WriteStatus(status, ResourceTypeMismatch, __func__);
         return failure;
@@ -132,6 +147,22 @@ const char* APS5_VABI ures_getLocaleByType_nid_postfix(
         WriteStatus(status, IllegalArgument, __func__);
         return nullptr;
     }
+    Icu::HostBundleReadLease lease;
+    bool isInitialized = false;
+    if (lease.TryAcquire(resB, isInitialized, __func__)) {
+        const UResourceBundle* host = lease.HostBundle();
+        const UResourceDataEntry* entry = nullptr;
+        if (type == 0) {
+            entry = host->fData;
+        } else if (type == 1) {
+            entry = host->fValidLocaleDataEntry;
+        } else {
+            WriteStatus(status, IllegalArgument, __func__);
+            return nullptr;
+        }
+        if (!entry) throw std::invalid_argument(std::string(__func__) + ": null resource data entry");
+        return entry->fName;
+    }
     if (type == 0) return EntryName(resB, offsetof(UResourceBundle, fData), __func__);
     if (type == 1) return EntryName(resB, offsetof(UResourceBundle, fValidLocaleDataEntry), __func__);
     WriteStatus(status, IllegalArgument, __func__);
@@ -140,43 +171,72 @@ const char* APS5_VABI ures_getLocaleByType_nid_postfix(
 
 const char16_t* APS5_VABI ures_getString_nid_postfix(
     const UResourceBundle* resB, std::int32_t* length, std::int32_t* status) {
-    RequireBundle(resB, __func__);
+    if (!status) return nullptr;
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
     RequireWritable(length, sizeof(std::int32_t), __func__);
     RequireWritable(status, sizeof(std::int32_t), __func__);
-    const GuestArena::HostWrite lengthWrite(length, length ? sizeof(std::int32_t) : 0u);
-    const GuestArena::HostWrite statusWrite(status, status ? sizeof(std::int32_t) : 0u);
-    return reinterpret_cast<const char16_t*>(ures_getString(resB, length, reinterpret_cast<UErrorCode*>(status)));
+    Icu::HostBundleReadLease lease(resB, __func__);
+    std::int32_t localLen = 0;
+    if (length) ReadGuest(&localLen, length, sizeof(localLen), __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    const char16_t* result = reinterpret_cast<const char16_t*>(
+        ures_getString(lease.HostBundle(), length ? &localLen : nullptr, &localStatus));
+    if (length) WriteGuest(length, &localLen, sizeof(localLen), __func__);
+    WriteStatus(status, static_cast<std::int32_t>(localStatus), __func__);
+    return result;
 }
 
 const char16_t* APS5_VABI ures_getStringByIndex_nid_postfix(const UResourceBundle* resB, std::int32_t index,
     std::int32_t* length, std::int32_t* status) {
-    RequireBundle(resB, __func__);
+    if (!status) return nullptr;
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
     RequireWritable(length, sizeof(std::int32_t), __func__);
     RequireWritable(status, sizeof(std::int32_t), __func__);
-    const GuestArena::HostWrite lengthWrite(length, length ? sizeof(std::int32_t) : 0u);
-    const GuestArena::HostWrite statusWrite(status, status ? sizeof(std::int32_t) : 0u);
-    return reinterpret_cast<const char16_t*>(
-        ures_getStringByIndex(resB, index, length, reinterpret_cast<UErrorCode*>(status)));
+    Icu::HostBundleReadLease lease(resB, __func__);
+    std::int32_t localLen = 0;
+    if (length) ReadGuest(&localLen, length, sizeof(localLen), __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    const char16_t* result = reinterpret_cast<const char16_t*>(
+        ures_getStringByIndex(lease.HostBundle(), index, length ? &localLen : nullptr, &localStatus));
+    if (length) WriteGuest(length, &localLen, sizeof(localLen), __func__);
+    WriteStatus(status, static_cast<std::int32_t>(localStatus), __func__);
+    return result;
 }
 
 const std::uint8_t* APS5_VABI ures_getBinary_nid_postfix(
     const UResourceBundle* resB, std::int32_t* length, std::int32_t* status) {
-    RequireBundle(resB, __func__);
+    if (!status) return nullptr;
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
     RequireWritable(length, sizeof(std::int32_t), __func__);
     RequireWritable(status, sizeof(std::int32_t), __func__);
-    const GuestArena::HostWrite lengthWrite(length, length ? sizeof(std::int32_t) : 0u);
-    const GuestArena::HostWrite statusWrite(status, status ? sizeof(std::int32_t) : 0u);
-    return ures_getBinary(resB, length, reinterpret_cast<UErrorCode*>(status));
+    Icu::HostBundleReadLease lease(resB, __func__);
+    std::int32_t localLen = 0;
+    if (length) ReadGuest(&localLen, length, sizeof(localLen), __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    const std::uint8_t* result = ures_getBinary(lease.HostBundle(), length ? &localLen : nullptr, &localStatus);
+    if (length) WriteGuest(length, &localLen, sizeof(localLen), __func__);
+    WriteStatus(status, static_cast<std::int32_t>(localStatus), __func__);
+    return result;
 }
 
 const std::int32_t* APS5_VABI ures_getIntVector_nid_postfix(
     const UResourceBundle* resB, std::int32_t* length, std::int32_t* status) {
-    RequireBundle(resB, __func__);
+    if (!status) return nullptr;
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
     RequireWritable(length, sizeof(std::int32_t), __func__);
     RequireWritable(status, sizeof(std::int32_t), __func__);
-    const GuestArena::HostWrite lengthWrite(length, length ? sizeof(std::int32_t) : 0u);
-    const GuestArena::HostWrite statusWrite(status, status ? sizeof(std::int32_t) : 0u);
-    return ures_getIntVector(resB, length, reinterpret_cast<UErrorCode*>(status));
+    Icu::HostBundleReadLease lease(resB, __func__);
+    std::int32_t localLen = 0;
+    if (length) ReadGuest(&localLen, length, sizeof(localLen), __func__);
+    UErrorCode localStatus = static_cast<UErrorCode>(incoming);
+    const std::int32_t* result = ures_getIntVector(lease.HostBundle(), length ? &localLen : nullptr, &localStatus);
+    if (length) WriteGuest(length, &localLen, sizeof(localLen), __func__);
+    WriteStatus(status, static_cast<std::int32_t>(localStatus), __func__);
+    return result;
 }
 
 UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* resB, std::int32_t index,
@@ -184,19 +244,11 @@ UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* re
     if (!status) return fillIn;
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return fillIn;
-    RequireBundle(resB, __func__);
-    RequireBundle(fillIn, __func__);
-    RequireWritable(fillIn, sizeof(UResourceBundle), __func__);
     RequireWritable(status, sizeof(std::int32_t), __func__);
-    const Icu::SourceBundleState sourceState = Icu::CaptureSourceBundleState(resB);
-    Icu::StagedFillInBundle stagedFillIn(fillIn, __func__);
+    Icu::HostBundleCall call(resB, fillIn, false, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    UResourceBundle* result = ures_getByIndex(
-        stagedFillIn.SourceArg(resB), index, stagedFillIn.Target(), &localStatus);
-    const bool returnedFillIn = stagedFillIn.MatchesTarget(result);
-    if (result && !returnedFillIn) {
-        Icu::DetachSharedResourceBundleVersion(result, false, resB, sourceState.version);
-    }
+    UResourceBundle* result = ures_getByIndex(call.SourceArg(), index, call.Target(), &localStatus);
+    const bool returnedFillIn = call.MatchesTarget(result);
     struct OwnedGuard {
         UResourceBundle* bundle;
         ~OwnedGuard() {
@@ -204,16 +256,16 @@ UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* re
         }
     } guard{result && !returnedFillIn ? result : nullptr};
     if (returnedFillIn && U_SUCCESS(localStatus)) {
-        stagedFillIn.CommitSuccess(resB, sourceState, __func__);
+        call.CommitFillInSuccess();
     } else if (fillIn && !U_SUCCESS(localStatus)) {
-        stagedFillIn.CommitFailure(resB, sourceState, __func__);
+        call.CommitFillInFailure();
     }
     WriteStatus(status, static_cast<std::int32_t>(localStatus), __func__);
     if (result && U_SUCCESS(localStatus)) {
         if (!returnedFillIn) {
-            Icu::FinalizeDerivedResourceBundle(result, false, resB, sourceState);
+            UResourceBundle* owned = guard.bundle;
             guard.bundle = nullptr;
-            return result;
+            return call.WrapNewResult(owned);
         }
         return fillIn;
     }
@@ -222,17 +274,8 @@ UResourceBundle* APS5_VABI ures_getByIndex_nid_postfix(const UResourceBundle* re
 
 const char* APS5_VABI ures_getVersionNumberInternal_nid_postfix(const UResourceBundle* resB) {
     if (!resB) return nullptr;
-    const bool shouldAdoptVersion = Icu::ValidateResourceBundleVersionBeforeGet(resB, __func__);
-    UResourceBundle snapshot{};
-    ReadGuest(&snapshot, resB, sizeof(snapshot), __func__);
-    if (!snapshot.fVersion) RequireWritable(const_cast<UResourceBundle*>(resB), sizeof(UResourceBundle), __func__);
-    const GuestArena::HostWrite bundleWrite(const_cast<UResourceBundle*>(resB), sizeof(UResourceBundle));
-    if (!snapshot.fVersion && !bundleWrite.Open()) {
-        throw std::invalid_argument(std::string(__func__) + ": unwritable resource bundle");
-    }
-    const char* result = ures_getVersionNumberInternal(resB);
-    if (shouldAdoptVersion) Icu::RefreshResourceBundleVersion(resB);
-    return result;
+    Icu::HostBundleWriteLease lease(const_cast<UResourceBundle*>(resB), __func__);
+    return ures_getVersionNumberInternal(lease.HostBundle());
 }
 
 }

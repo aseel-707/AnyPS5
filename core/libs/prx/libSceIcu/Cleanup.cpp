@@ -288,21 +288,31 @@ void RunGlobalCleanup(void (*resetConfiguration)()) {
         ~DepthGuard() { --ThreadGlobalCleanupDepth; }
     } depthGuard;
     std::exception_ptr firstException;
-    for (std::int32_t type = UCLN_START + 1; type < UCLN_COMMON; ++type) {
-        try {
-            CleanupOneInternal(type, false, "u_cleanup_nid_postfix");
-        } catch (...) {
-            if (!firstException) firstException = std::current_exception();
+    for (;;) {
+        for (std::int32_t type = UCLN_START + 1; type < UCLN_COMMON; ++type) {
+            try {
+                CleanupOneInternal(type, false, "u_cleanup_nid_postfix");
+            } catch (...) {
+                if (!firstException) firstException = std::current_exception();
+            }
         }
-    }
-    {
         std::unique_lock lock(CleanupMutex);
         CleanupCv.wait(lock, [] {
             return !GlobalResetInProgress && TotalActiveCleanups == 0;
         });
-        GlobalResetInProgress = true;
-        PendingConfigurationReset = false;
-        PendingResetCallback = nullptr;
+        bool hasPendingWork = false;
+        for (std::int32_t type = UCLN_START + 1; type < UCLN_COMMON; ++type) {
+            if (RegisteredCleanups[static_cast<std::size_t>(type)].func != nullptr) {
+                hasPendingWork = true;
+                break;
+            }
+        }
+        if (!hasPendingWork) {
+            GlobalResetInProgress = true;
+            PendingConfigurationReset = false;
+            PendingResetCallback = nullptr;
+            break;
+        }
     }
     struct ResetGuard {
         ~ResetGuard() {

@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/DataName.hpp"
 #include "prx/libSceIcu/HostEnumeration.hpp"
+#include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "unicode/uloc.h"
 #include "unicode/ures.h"
@@ -25,10 +26,15 @@ UEnumeration* APS5_VABI ures_openAvailableLocales_nid_postfix(const char* path, 
     return Icu::OpenHostEnumeration(
         status,
         [path, caller = __func__](UErrorCode* local) -> UEnumeration* {
+            Icu::EnsureNoFileAccess();
             std::string pathCopy;
             const char* hostPath = Icu::CopyDataName(path, pathCopy, *local, caller);
             if (U_FAILURE(*local)) return nullptr;
-            return ures_openAvailableLocales(hostPath, local);
+            std::string resolvedPackage;
+            const char* effectivePackage = Icu::ResolveResourcePackagePath(
+                hostPath, pathCopy, resolvedPackage, *local);
+            if (U_FAILURE(*local)) return nullptr;
+            return ures_openAvailableLocales(effectivePackage, local);
         },
         __func__);
 }
