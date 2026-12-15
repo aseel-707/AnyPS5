@@ -142,6 +142,60 @@ bool MatchDnsPattern(std::string_view pattern, std::string_view host) {
     return true;
 }
 
+void AppendUtf8CodePoint(std::string& out, std::uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(static_cast<char>(0xc0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(static_cast<char>(0xe0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+    } else if (cp <= 0x10ffffu) {
+        out.push_back(static_cast<char>(0xf0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+    }
+}
+
+bool DecodeCnStringToUtf8(unsigned char tag, const unsigned char* data, std::size_t len, std::string& out) {
+    out.clear();
+    if (!data || len == 0) return false;
+    const unsigned char asn1Type = tag & MBEDTLS_ASN1_TAG_VALUE_MASK;
+    if (asn1Type == MBEDTLS_ASN1_BMP_STRING) {
+        if ((len % 2) != 0) return false;
+        out.reserve(len);
+        for (std::size_t i = 0; i < len; i += 2) {
+            const std::uint32_t cp = (static_cast<std::uint32_t>(data[i]) << 8) | data[i + 1];
+            if (cp >= 0xd800u && cp <= 0xdfffu) return false;
+            AppendUtf8CodePoint(out, cp);
+        }
+        return !out.empty();
+    }
+    if (asn1Type == MBEDTLS_ASN1_UNIVERSAL_STRING) {
+        if ((len % 4) != 0) return false;
+        out.reserve(len);
+        for (std::size_t i = 0; i < len; i += 4) {
+            const std::uint32_t cp = (static_cast<std::uint32_t>(data[i]) << 24) |
+                                     (static_cast<std::uint32_t>(data[i + 1]) << 16) |
+                                     (static_cast<std::uint32_t>(data[i + 2]) << 8) |
+                                     static_cast<std::uint32_t>(data[i + 3]);
+            if (cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) return false;
+            AppendUtf8CodePoint(out, cp);
+        }
+        return !out.empty();
+    }
+    if (asn1Type == MBEDTLS_ASN1_T61_STRING || asn1Type == MBEDTLS_ASN1_IA5_STRING) {
+        out.reserve(len);
+        for (std::size_t i = 0; i < len; ++i) AppendUtf8CodePoint(out, data[i]);
+        return !out.empty();
+    }
+    out.assign(reinterpret_cast<const char*>(data), len);
+    return true;
+}
+
 bool MatchCertificateHostname(const mbedtls_x509_crt& certificate, std::string_view expected) {
     if (expected.empty()) return false;
     if (mbedtls_x509_crt_has_ext_type(&certificate, MBEDTLS_X509_EXT_SUBJECT_ALT_NAME)) {
@@ -157,7 +211,10 @@ bool MatchCertificateHostname(const mbedtls_x509_crt& certificate, std::string_v
     }
     for (const mbedtls_x509_name* name = &certificate.subject; name != nullptr; name = name->next) {
         if (MBEDTLS_OID_CMP(MBEDTLS_OID_AT_CN, &name->oid) != 0) continue;
-        if (name->val.p && MatchDnsPattern(std::string_view(reinterpret_cast<const char*>(name->val.p), name->val.len), expected))
+        std::string cn;
+        if (name->val.p && name->val.len > 0 &&
+            DecodeCnStringToUtf8(static_cast<unsigned char>(name->val.tag), name->val.p, name->val.len, cn) &&
+            MatchDnsPattern(cn, expected))
             return true;
     }
     return false;

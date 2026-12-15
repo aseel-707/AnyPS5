@@ -1422,8 +1422,58 @@ void TestReviewRegressions(TempDir& tmp) {
             SSL_CTX_free_nid_postfix(ctx);
             X509_free_nid_postfix(c);
         };
+        static constexpr char Ia5NameCertPem[] =
+            "-----BEGIN CERTIFICATE-----\n"
+            "MIIBTTCB86ADAgECAgIKATAKBggqhkjOPQQDAjAdMRswGQYKCZImiZPyLGQBGRYL\n"
+            "ICBFeGFtcGxlICAwHhcNMjAwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAdMRsw\n"
+            "GQYKCZImiZPyLGQBGRYLICBFeGFtcGxlICAwWTATBgcqhkjOPQIBBggqhkjOPQMB\n"
+            "BwNCAAQ3DBcCf49Y6rDFUjxyvZNZpUK12P3WF01pJkX2Eaw+TZrGnyLIFihitQMT\n"
+            "zQFnPjGj3bd6Idv0Ha+oJ3aGam8AoyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1Ud\n"
+            "DwEB/wQEAwIBBjAKBggqhkjOPQQDAgNJADBGAiEA3etdAR+KYGFP7dOVUb4vhLDL\n"
+            "zyVqOXElyeSrZRSgkYACIQD4oDcNT/UqVgJTC+XGGz0VvW/XZuzWmVErLVjXkOUN\n"
+            "bg==\n"
+            "-----END CERTIFICATE-----\n";
+        static constexpr char Ia5NameCrlPem[] =
+            "-----BEGIN X509 CRL-----\n"
+            "MIG8MGMCAQEwCgYIKoZIzj0EAwIwHTEbMBkGCgmSJomT8ixkARkWCyAgRXhhbXBs\n"
+            "ZSAgFw0yMDAxMDEwMDAwMDBaFw00MDAxMDEwMDAwMDBaMBUwEwICCgEXDTIwMDEw\n"
+            "MjAwMDAwMFowCgYIKoZIzj0EAwIDSQAwRgIhAMLusoqswa5YfFRURwipbZ2z03cv\n"
+            "foyURny096lnxfJkAiEA5IoHVGjtiK6Wy4QK9YnSzSSQ2CD5Q5jvWE0w1nKRmks=\n"
+            "-----END X509 CRL-----\n";
         verifyCanonicalHashes(BmpNameCertPem, BmpNameCrlPem, 0x20b69a40u, "capath_bmp_ref", "20b69a40");
         verifyCanonicalHashes(MultiRdnCertPem, MultiRdnCrlPem, 0x0580db6du, "capath_rdn_ref", "0580db6d");
+        verifyCanonicalHashes(Ia5NameCertPem, Ia5NameCrlPem, 0x5377a75cu, "capath_ia5_ref", "5377a75c");
+    }
+
+    {
+        static constexpr char BmpCnHostCertPem[] =
+            "-----BEGIN CERTIFICATE-----\n"
+            "MIIBWDCB/6ADAgECAgIKAjAKBggqhkjOPQQDAjArMSkwJwYDVQQDHiAAYgBtAHAA\n"
+            "LgBlAHgAYQBtAHAAbABlAC4AdABlAHMAdDAeFw0yMDAxMDEwMDAwMDBaFw00MDAx\n"
+            "MDEwMDAwMDBaMCsxKTAnBgNVBAMeIABiAG0AcAAuAGUAeABhAG0AcABsAGUALgB0\n"
+            "AGUAcwB0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEsuY9O6EqTUIRGCw8PTit\n"
+            "14gBIuOKCupH2Iez4P5++3C5cyC5X82jWkcfgSqM1VhMp2CGCCbV+ZXndZF9eAkF\n"
+            "p6MTMBEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEA6m3PGYxQ\n"
+            "KtNNtTwfNtj1NgIAG4EIx4aOnkk1u4Omxq0CICbuGb4d+Jx8vDJJhMEi6Kki9o3P\n"
+            "iirh1Wo1xuXo4t0b\n"
+            "-----END CERTIFICATE-----\n";
+        LibreSslX509* bmpHostCert = ParsePemCert(BmpCnHostCertPem);
+        Require(bmpHostCert != nullptr);
+        LibreSslX509Store* store = X509_STORE_new_nid_postfix();
+        Require(X509_STORE_add_cert_nid_postfix(store, bmpHostCert) == 1);
+        auto verifyBmpHost = [&](const char* host, int expectedRet) {
+            Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, host, 0) == 1);
+            LibreSslX509StoreContext sctx{};
+            sctx.store = store;
+            sctx.cert = bmpHostCert;
+            Require(X509_verify_cert_nid_postfix(&sctx) == expectedRet);
+            if (expectedRet == 0) Require(X509_STORE_CTX_get_error_nid_postfix(&sctx) == 62);
+            FreeStoreCtxChain(sctx);
+        };
+        verifyBmpHost("bmp.example.test", 1);
+        verifyBmpHost("other.example.test", 0);
+        X509_STORE_free_nid_postfix(store);
+        X509_free_nid_postfix(bmpHostCert);
     }
 
     {

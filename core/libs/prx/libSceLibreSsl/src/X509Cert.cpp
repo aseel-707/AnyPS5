@@ -427,8 +427,8 @@ void AppendUtf8CodePoint(std::vector<unsigned char>& out, std::uint32_t cp) {
     }
 }
 
-bool IsDirectoryStringType(int asn1Type) {
-    return asn1Type == 12 || asn1Type == 19 || asn1Type == 20 || asn1Type == 28 || asn1Type == 30;
+bool IsCanonicalizableStringType(int asn1Type) {
+    return asn1Type == 12 || asn1Type == 19 || asn1Type == 20 || asn1Type == 22 || asn1Type == 28 || asn1Type == 30;
 }
 
 std::vector<unsigned char> ConvertAsn1StringToUtf8(int asn1Type, const unsigned char* data, std::size_t len) {
@@ -453,13 +453,47 @@ std::vector<unsigned char> ConvertAsn1StringToUtf8(int asn1Type, const unsigned 
         }
         return utf8;
     }
-    if (asn1Type == 20) {
+    if (asn1Type == 20 || asn1Type == 22) {
         utf8.reserve(len);
         for (std::size_t i = 0; i < len; ++i) AppendUtf8CodePoint(utf8, data[i]);
         return utf8;
     }
     utf8.assign(data, data + len);
     return utf8;
+}
+
+bool DecodeCnStringToUtf8(int asn1Type, const unsigned char* data, std::size_t len, std::string& out) {
+    out.clear();
+    if (!data || len == 0) return false;
+    std::vector<unsigned char> utf8;
+    if (asn1Type == 30) {
+        if ((len % 2) != 0) return false;
+        utf8.reserve(len);
+        for (std::size_t i = 0; i < len; i += 2) {
+            const std::uint32_t cp = (static_cast<std::uint32_t>(data[i]) << 8) | data[i + 1];
+            if (cp >= 0xd800u && cp <= 0xdfffu) return false;
+            AppendUtf8CodePoint(utf8, cp);
+        }
+    } else if (asn1Type == 28) {
+        if ((len % 4) != 0) return false;
+        utf8.reserve(len);
+        for (std::size_t i = 0; i < len; i += 4) {
+            const std::uint32_t cp = (static_cast<std::uint32_t>(data[i]) << 24) |
+                                     (static_cast<std::uint32_t>(data[i + 1]) << 16) |
+                                     (static_cast<std::uint32_t>(data[i + 2]) << 8) |
+                                     static_cast<std::uint32_t>(data[i + 3]);
+            if (cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) return false;
+            AppendUtf8CodePoint(utf8, cp);
+        }
+    } else if (asn1Type == 20 || asn1Type == 22) {
+        utf8.reserve(len);
+        for (std::size_t i = 0; i < len; ++i) AppendUtf8CodePoint(utf8, data[i]);
+    } else {
+        out.assign(reinterpret_cast<const char*>(data), len);
+        return true;
+    }
+    out.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+    return !out.empty();
 }
 
 bool IsAsciiSpace(unsigned char ch) {
@@ -494,7 +528,7 @@ std::vector<unsigned char> EncodeCanonicalAtv(const unsigned char* oidData, std:
                                               const unsigned char* valData, std::size_t valLen) {
     std::vector<unsigned char> atvBody;
     AppendDerTlv(atvBody, 0x06, oidData, oidLen);
-    if (IsDirectoryStringType(asn1Type)) {
+    if (IsCanonicalizableStringType(asn1Type)) {
         const std::vector<unsigned char> normalized = NormalizeNameString(asn1Type, valData, valLen);
         AppendDerTlv(atvBody, 0x0c, normalized.data(), normalized.size());
     } else {
@@ -1435,10 +1469,11 @@ bool CheckLeafHostname(const LibreSslX509* leaf, std::string_view host, std::uin
         if (!entry || !entry->object || !entry->value) continue;
         if (OBJ_obj2nid_nid_postfix(static_cast<const LibreSslAsn1Object*>(entry->object)) != NidCommonName) continue;
         const auto* val = static_cast<const Asn1String*>(entry->value);
-        if (val->data && val->length > 0) {
-            const std::string_view cn(reinterpret_cast<const char*>(val->data), static_cast<std::size_t>(val->length));
-            if (MatchDnsPattern(cn, host, allowWildcards, allowPartialWildcards)) return true;
-        }
+        std::string cn;
+        if (val->data && val->length > 0 &&
+            DecodeCnStringToUtf8(val->type, val->data, static_cast<std::size_t>(val->length), cn) &&
+            MatchDnsPattern(cn, host, allowWildcards, allowPartialWildcards))
+            return true;
     }
     return false;
 }
