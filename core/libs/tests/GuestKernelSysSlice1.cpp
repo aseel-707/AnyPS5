@@ -1051,6 +1051,78 @@ void CheckMemoryExports() {
             Require(sceKernelClose(fd) == 0, "sceKernelClose for Windows private-file test failed");
         }
 #endif
+        if (GuestArena::GuestArenaAvailable_nid_postfix()) {
+            void* exact = GuestArena::GuestArenaAllocate_nid_postfix(PageSize, PageSize);
+            Require(exact != nullptr, "GuestArenaAllocate for exact release test failed");
+            const auto exactAddr = reinterpret_cast<std::uintptr_t>(exact);
+            std::uintptr_t usedStart = 0;
+            std::uintptr_t usedEnd = 0;
+            Require(GuestArena::GuestArenaNextUsed_nid_no_patch(exactAddr, &usedStart, &usedEnd) &&
+                        usedStart == exactAddr && usedEnd == exactAddr + PageSize,
+                    "GuestArenaNextUsed did not report freshly allocated exact range");
+            Require(GuestArena::GuestArenaReleaseExact_nid_no_patch(exact, PageSize),
+                    "GuestArenaReleaseExact failed on freshly allocated exact range");
+            Require(!GuestArena::GuestArenaReleaseExact_nid_no_patch(exact, PageSize),
+                    "second GuestArenaReleaseExact unexpectedly succeeded");
+        }
+        {
+            constexpr std::size_t RunPages = 64;
+            std::vector<std::int64_t> runPhys(RunPages, -1);
+            for (std::size_t i = 0; i < RunPages; ++i) {
+                Require(sceKernelAllocateDirectMemory2(0, totalDmem, PageSize, PageSize, 0, &runPhys[i]) == 0,
+                        "sceKernelAllocateDirectMemory2 for coinciding serial-unmap test failed");
+            }
+            void* directBase = nullptr;
+            MapReceipt directReceipt{};
+            Require(DoMapDirect(&directBase, PageSize * RunPages, GuestProtReadWrite, 0, runPhys[0], PageSize, &directReceipt) == 0 &&
+                        directBase != nullptr && directReceipt.mappingSerial != 0,
+                    "DoMapDirect for coinciding serial-unmap test failed");
+            auto* directBytes = static_cast<unsigned char*>(directBase);
+            for (std::size_t i = 0; i < RunPages; i += 2) {
+                Require(sceKernelMprotect(directBytes + i * PageSize, PageSize, GuestProtRead) == 0,
+                        "mprotect alternating page for coinciding serial-unmap test failed");
+            }
+            std::vector<std::pair<std::uintptr_t, std::size_t>> directUnmapped;
+            Require(DoMunmapIfSerial(directBase, PageSize * RunPages, directReceipt.mappingSerial, &directUnmapped),
+                    "DoMunmapIfSerial failed on alternating mprotect direct mapping");
+            Require(directUnmapped.size() == RunPages,
+                    "DoMunmapIfSerial did not reclaim all alternating mprotect direct pieces");
+            for (std::size_t i = 0; i < RunPages; ++i) {
+                Require(sceKernelReleaseDirectMemory(runPhys[i], PageSize) == 0,
+                        "release direct memory after coinciding serial-unmap test failed");
+            }
+        }
+        {
+            void* notifyBase = nullptr;
+            MapReceipt notifyReceipt{};
+            Require(DoMapAnon(&notifyBase, PageSize * 3, GuestProtReadWrite, 0, PageSize, false, false, &notifyReceipt) == 0 &&
+                        notifyBase != nullptr && notifyReceipt.mappingSerial != 0,
+                    "DoMapAnon for observer-exception resilience test failed");
+            auto* notifyBytes = static_cast<unsigned char*>(notifyBase);
+            Require(sceKernelMprotect(notifyBytes, PageSize, GuestProtRead) == 0,
+                    "mprotect piece 0 for observer-exception resilience test failed");
+            Require(sceKernelMprotect(notifyBytes + PageSize * 2, PageSize, GuestProtRead) == 0,
+                    "mprotect piece 2 for observer-exception resilience test failed");
+            static std::atomic<std::size_t> s_notifyCount{0};
+            static std::uintptr_t s_notifyStart = 0;
+            static std::uintptr_t s_notifyEnd = 0;
+            s_notifyCount.store(0, std::memory_order_release);
+            s_notifyStart = reinterpret_cast<std::uintptr_t>(notifyBytes);
+            s_notifyEnd = s_notifyStart + PageSize * 3;
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix([](std::uintptr_t addr, std::size_t) {
+                if (addr >= s_notifyStart && addr < s_notifyEnd) {
+                    const std::size_t seen = s_notifyCount.fetch_add(1, std::memory_order_acq_rel);
+                    if (seen == 0) throw std::bad_alloc();
+                }
+            });
+            std::vector<std::pair<std::uintptr_t, std::size_t>> notifyUnmapped;
+            const bool unmappedAll = DoMunmapIfSerial(notifyBase, PageSize * 3, notifyReceipt.mappingSerial, &notifyUnmapped);
+            GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(nullptr);
+            Require(unmappedAll && notifyUnmapped.size() == 3,
+                    "DoMunmapIfSerial failed during observer-exception resilience test");
+            Require(s_notifyCount.load(std::memory_order_acquire) == 3,
+                    "throwing unmap observer skipped notifications for later committed pieces");
+        }
     }
 
     int cpuTotal = 0;

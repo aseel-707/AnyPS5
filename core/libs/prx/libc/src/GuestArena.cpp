@@ -249,8 +249,7 @@ public:
         return prepared;
     }
 
-    void CommitRelease(PreparedRelease& prepared) noexcept {
-        std::lock_guard lock(_lock);
+    void CommitReleaseLocked(PreparedRelease& prepared) noexcept {
         const auto start = prepared.start;
         const auto end = prepared.end;
 #ifdef __EMSCRIPTEN__
@@ -294,7 +293,66 @@ public:
         }
     }
 
+    void CommitRelease(PreparedRelease& prepared) noexcept {
+        std::lock_guard lock(_lock);
+        CommitReleaseLocked(prepared);
+    }
+
+    bool ReleaseExactNoexcept(const void* pointer, std::size_t bytes) noexcept {
+        const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+        const auto end = start + bytes;
+        std::lock_guard lock(_lock);
+        const auto it = _used.find(start);
+        if (it == _used.end() || it->second != end) return false;
+        const bool overlapsHole = std::any_of(_holes.begin(), _holes.end(), [&](const auto& hole) {
+            return hole.first < end && start < hole.second;
+        });
+        if (overlapsHole) return false;
+#ifdef __EMSCRIPTEN__
+        auto dirtyIt = _dirty.upper_bound(start);
+        if (dirtyIt != _dirty.begin() && std::prev(dirtyIt)->second >= start) --dirtyIt;
+        if (dirtyIt == _dirty.end() || dirtyIt->first > end) return false;
+        std::map<std::uintptr_t, std::uintptr_t>::node_type emptyNode;
+        NoteDirtyNoexceptLocked(start, end, emptyNode);
+#endif
+        _occupiedPrefixEnd = std::min(_occupiedPrefixEnd, std::max(_base, start));
+        _occupiedDefaultPrefixEnd = std::min(_occupiedDefaultPrefixEnd, std::max(DefaultAllocationStart, start));
+        _used.erase(it);
+        return true;
+    }
+
     void Release(const void* pointer, std::size_t bytes) {
+        const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+        const auto end = start + bytes;
+        {
+            std::lock_guard lock(_lock);
+            const bool overlapsHole = std::any_of(_holes.begin(), _holes.end(), [&](const auto& hole) {
+                return hole.first < end && start < hole.second;
+            });
+            bool needsSplit = false;
+            auto it = _used.upper_bound(start);
+            if (it != _used.begin()) --it;
+            for (; it != _used.end() && it->first < end; ++it) {
+                if (it->first < start && it->second > end) {
+                    needsSplit = true;
+                    break;
+                }
+            }
+#ifdef __EMSCRIPTEN__
+            auto dirtyIt = _dirty.upper_bound(start);
+            if (dirtyIt != _dirty.begin() && std::prev(dirtyIt)->second >= start) --dirtyIt;
+            const bool needsDirtyNode = dirtyIt == _dirty.end() || dirtyIt->first > end;
+#else
+            constexpr bool needsDirtyNode = false;
+#endif
+            if (!overlapsHole && !needsSplit && !needsDirtyNode) {
+                PreparedRelease empty{};
+                empty.start = start;
+                empty.end = end;
+                CommitReleaseLocked(empty);
+                return;
+            }
+        }
         auto prepared = PrepareRelease(pointer, bytes);
         CommitRelease(*prepared);
     }
@@ -654,6 +712,10 @@ void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes) {
 
 void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes) {
     Arena::Get().Release(pointer, bytes);
+}
+
+bool GuestArenaReleaseExact_nid_no_patch(const void* pointer, std::size_t bytes) noexcept {
+    return Arena::Get().ReleaseExactNoexcept(pointer, bytes);
 }
 
 void* GuestArenaPrepareRelease_nid_no_patch(const void* pointer, std::size_t bytes) {

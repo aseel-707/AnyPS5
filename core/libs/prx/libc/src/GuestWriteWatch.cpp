@@ -1771,6 +1771,7 @@ private:
 
     bool record(std::uintptr_t address) {
         const auto page = pageStart(address);
+        const std::shared_lock transitionLock(_transitionLock);
         const FaultLock lock(_lock);
         auto it = _ranges.upper_bound(page);
         if (it == _ranges.begin()) return false;
@@ -1804,6 +1805,7 @@ private:
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const auto page = pageStart(address);
         {
+            const std::shared_lock transitionLock(_transitionLock);
             const FaultLock lock(_lock);
             auto* state = pageState(page);
             if (state == nullptr) return false;

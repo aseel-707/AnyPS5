@@ -74,13 +74,14 @@ int DoMapZero(void** addr, size_t len, int prot, int flags);
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment);
 class ScopedOverlapUnmapObserver {
 public:
-    ScopedOverlapUnmapObserver(void (*prepare)(size_t), void (*callback)(std::uintptr_t, size_t) noexcept) noexcept;
+    ScopedOverlapUnmapObserver(void (*prepare)(size_t), void (*callback)(std::uintptr_t, size_t) noexcept, void (*commit)(std::uintptr_t, size_t) noexcept = nullptr) noexcept;
     ~ScopedOverlapUnmapObserver() noexcept;
     ScopedOverlapUnmapObserver(const ScopedOverlapUnmapObserver&) = delete;
     ScopedOverlapUnmapObserver& operator=(const ScopedOverlapUnmapObserver&) = delete;
 private:
     void (*previousPrepare)(size_t);
     void (*previous)(std::uintptr_t, size_t) noexcept;
+    void (*previousCommit)(std::uintptr_t, size_t) noexcept;
 };
 class FlexibleAccountingGuard {
 public:

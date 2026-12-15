@@ -1325,7 +1325,11 @@ void GuestAllocationsNotifySerialUnmap_nid_no_patch(void* preparedHandle) {
     prepared->notified = true;
     if (const auto observer = unmapObserver.load(std::memory_order_acquire)) {
         for (const auto& piece : prepared->pieces) {
-            if (piece.committed) observer(piece.address, piece.bytes);
+            if (!piece.committed) continue;
+            try {
+                observer(piece.address, piece.bytes);
+            } catch (...) {
+            }
         }
     }
 }
@@ -1425,8 +1429,16 @@ void GuestAllocationsNotifyReplaceUnmap_nid_no_patch(void* preparedHandle) {
     prepared->notified = true;
     if (prepared->pieces.empty()) return;
     if (const auto observer = unmapObserver.load(std::memory_order_acquire)) {
-        for (const auto& [pieceStart, pieceBytes] : prepared->pieces) observer(pieceStart, pieceBytes);
-        observer(prepared->address, prepared->bytes);
+        for (const auto& [pieceStart, pieceBytes] : prepared->pieces) {
+            try {
+                observer(pieceStart, pieceBytes);
+            } catch (...) {
+            }
+        }
+        try {
+            observer(prepared->address, prepared->bytes);
+        } catch (...) {
+        }
     }
 }
 

@@ -277,11 +277,16 @@ void _insertFlexibleLocked(uintptr_t start, size_t len) noexcept {
     g_flexibleRanges.insert(std::move(node));
 }
 
+void _chargeFlexibleLocked(uintptr_t start, size_t len) noexcept {
+    _releaseFlexibleLocked(start, len);
+    _insertFlexibleLocked(start, len);
+}
+
 int _mapFlexible(void** addr, size_t len, int prot, int flags, MapReceipt* receipt = nullptr) {
     const size_t configured = _configuredFlexibleSize();
     const size_t images = GuestImageSegmentBytes_nid_no_patch();
     std::lock_guard lock(g_flexibleLock);
-    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
+    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked, &_chargeFlexibleLocked);
     size_t replaced = 0;
     constexpr int MapFixed = 0x10;
     constexpr int MapNoOverwrite = 0x80;

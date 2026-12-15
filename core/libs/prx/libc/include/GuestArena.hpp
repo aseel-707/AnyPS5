@@ -46,6 +46,7 @@ bool GuestArenaNextUsed_nid_no_patch(std::uintptr_t address, std::uintptr_t* sta
 bool GuestArenaOverlapsSystemReserved_nid_no_patch(std::uintptr_t start, std::size_t bytes);
 void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes);
+bool GuestArenaReleaseExact_nid_no_patch(const void* pointer, std::size_t bytes) noexcept;
 void* GuestArenaPrepareRelease_nid_no_patch(const void* pointer, std::size_t bytes);
 void GuestArenaCommitRelease_nid_no_patch(void* prepared) noexcept;
 void GuestArenaDestroyRelease_nid_no_patch(void* prepared) noexcept;
