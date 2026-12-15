@@ -212,7 +212,8 @@ void SetException(ExceptionOrNode& result, const FilterResult& filterResult) {
 void ReplaceCurrent(TreeWalker& walker, NodePtr& node) {
     Node* old = walker.current;
     if (old == node.Get()) {
-        DerefNode(node.Release());
+        DerefNode(node.Get());
+        node.Release();
         return;
     }
     DerefNode(old);
@@ -393,8 +394,7 @@ void APS5_VABI _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(TreeWalker* se
     if (!node) throw std::invalid_argument("TreeWalker::setCurrentNode: null node");
     Node* old = self->current;
     if (old == node) return;
-    NKWebKit::WebCoreAbi::SwapNodeRefCount(node, old, __func__);
-    self->current = node;
+    NKWebKit::WebCoreAbi::SwapNodeRefCount(node, old, [&] { self->current = node; }, __func__);
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker10parentNodeEv(ExceptionOrNode* result, TreeWalker* self) {

@@ -128,7 +128,9 @@ if(BUILD_TESTING)
     endif()
 
     add_test_executable(nkwebkit_range_fault_injection_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/allocation/RangeFaultInjection.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/Range.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Range.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/TreeWalker.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/NodeTraversal.cpp)
     target_include_directories(nkwebkit_range_fault_injection_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(nkwebkit_range_fault_injection_tests PRIVATE libc)
     configure_windows_unwind(nkwebkit_range_fault_injection_tests)

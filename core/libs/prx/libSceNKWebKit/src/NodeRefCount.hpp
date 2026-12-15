@@ -110,7 +110,8 @@ inline void SubNodeRefCount(Node* node, std::uint64_t count, bool allowZero, con
     WriteNodeRefCountUnlocked(node, updated, function);
 }
 
-inline void SwapNodeRefCount(Node* toAdd, Node* toSub, const char* function) {
+template<typename Publish>
+inline void SwapNodeRefCount(Node* toAdd, Node* toSub, Publish&& publish, const char* function) {
     if (toAdd == toSub) return;
     std::lock_guard<std::mutex> lock(NodeRefCountMutex());
     std::uint32_t addCurrent = 0;
@@ -130,21 +131,22 @@ inline void SwapNodeRefCount(Node* toAdd, Node* toSub, const char* function) {
         }
         RequireWritableNodeRefCountUnlocked(toSub, function);
     }
+    if (toAdd) {
+        WriteNodeRefCountUnlocked(toAdd, addCurrent + NodeRefCountIncrement, function);
+    }
+    try {
+        publish();
+    } catch (...) {
+        if (toAdd) {
+            try {
+                WriteNodeRefCountUnlocked(toAdd, addCurrent, function);
+            } catch (...) {
+            }
+        }
+        throw;
+    }
     if (toSub) {
         WriteNodeRefCountUnlocked(toSub, subCurrent - NodeRefCountIncrement, function);
-    }
-    if (toAdd) {
-        try {
-            WriteNodeRefCountUnlocked(toAdd, addCurrent + NodeRefCountIncrement, function);
-        } catch (...) {
-            if (toSub) {
-                try {
-                    WriteNodeRefCountUnlocked(toSub, subCurrent, function);
-                } catch (...) {
-                }
-            }
-            throw;
-        }
     }
 }
 

@@ -22,6 +22,7 @@ namespace {
 using NKWebKit::WebCoreAbi::CharacterData;
 using NKWebKit::WebCoreAbi::ContainerNode;
 using NKWebKit::WebCoreAbi::ExceptionOrInt16;
+using NKWebKit::WebCoreAbi::ExceptionOrNode;
 using NKWebKit::WebCoreAbi::ExceptionOrVoid;
 using NKWebKit::WebCoreAbi::Node;
 using NKWebKit::WebCoreAbi::NodeFlagIsContainerNode;
@@ -31,6 +32,8 @@ using NKWebKit::WebCoreAbi::NodeTypeDocument;
 using NKWebKit::WebCoreAbi::NodeTypeElement;
 using NKWebKit::WebCoreAbi::NodeVtable;
 using NKWebKit::WebCoreAbi::Range;
+using NKWebKit::WebCoreAbi::TreeWalker;
+using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 
 constexpr std::uint32_t OneRef = 2;
@@ -1462,6 +1465,167 @@ void TestDestructionSlotClearAndRefRestoreBothFailDoesNotDoubleDerefOnRetry() {
     }
 }
 
+void TestTreeWalkerSetCurrentNodeAndUnwindFaults() {
+    {
+        ResetFaultInjection();
+        DomFixture dom;
+        Node* root = dom.MakeElement();
+        Node* target = dom.MakeElement();
+        root->refCountAndParentBit = OneRef;
+        const std::uint32_t targetRef = target->refCountAndParentBit;
+
+        TreeWalker walker{};
+        walker.refCount = 1;
+        walker.root = root;
+        walker.current = root;
+        walker.whatToShow = 0xFFFFFFFFu;
+
+        RequireNotImplemented([&] {
+            _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, target);
+        });
+        Require(walker.current == root);
+        Require(root->refCountAndParentBit == OneRef);
+        Require(target->refCountAndParentBit == targetRef);
+    }
+
+    {
+        ResetFaultInjection();
+        DomFixture dom;
+        Node* root = dom.MakeElement();
+        Node* target = dom.MakeElement();
+        const std::uint32_t rootRef = root->refCountAndParentBit;
+        const std::uint32_t targetRef = target->refCountAndParentBit;
+
+        TreeWalker walker{};
+        walker.refCount = 1;
+        walker.root = root;
+        walker.current = root;
+        walker.whatToShow = 0xFFFFFFFFu;
+
+        shouldFailCopyOut = [&](void* dst, std::size_t bytes) {
+            return dst == &target->refCountAndParentBit && bytes == sizeof(std::uint32_t);
+        };
+        RequireGuestFault([&] {
+            _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, target);
+        }, "_ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE");
+        ResetFaultInjection();
+
+        Require(walker.current == root);
+        Require(root->refCountAndParentBit == rootRef);
+        Require(target->refCountAndParentBit == targetRef);
+    }
+
+    {
+        ResetFaultInjection();
+        DomFixture dom;
+        Node* root = dom.MakeElement();
+        Node* target = dom.MakeElement();
+        Node* third = dom.MakeElement();
+        const std::uint32_t rootRef = root->refCountAndParentBit;
+        const std::uint32_t targetRef = target->refCountAndParentBit;
+        const std::uint32_t thirdRef = third->refCountAndParentBit;
+
+        TreeWalker walker{};
+        walker.refCount = 1;
+        walker.root = root;
+        walker.current = root;
+        walker.whatToShow = 0xFFFFFFFFu;
+
+        shouldFailCopyOut = [&](void* dst, std::size_t bytes) {
+            return dst == &root->refCountAndParentBit && bytes == sizeof(std::uint32_t);
+        };
+        RequireGuestFault([&] {
+            _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, target);
+        }, "_ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE");
+        ResetFaultInjection();
+
+        Require(walker.current == target);
+        Require(target->refCountAndParentBit == targetRef + OneRef);
+        Require(root->refCountAndParentBit == rootRef);
+
+        _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, third);
+        Require(walker.current == third);
+        Require(root->refCountAndParentBit == rootRef);
+        Require(target->refCountAndParentBit == targetRef);
+        Require(third->refCountAndParentBit == thirdRef + OneRef);
+    }
+
+    {
+        ResetFaultInjection();
+        DomFixture dom;
+        Node* root = dom.MakeElement();
+        Node* child = dom.MakeElement();
+        DomFixture::Append(root, child);
+        root->refCountAndParentBit = OneRef;
+        const std::uint32_t childRef = child->refCountAndParentBit;
+
+        TreeWalker walker{};
+        walker.refCount = 1;
+        walker.root = root;
+        walker.current = root;
+        walker.whatToShow = 0xFFFFFFFFu;
+
+        int childWriteCalls = 0;
+        shouldFailCopyOut = [&](void* dst, std::size_t bytes) {
+            if (dst == &child->refCountAndParentBit && bytes == sizeof(std::uint32_t)) {
+                ++childWriteCalls;
+                return childWriteCalls >= 2;
+            }
+            return false;
+        };
+
+        ExceptionOrNode result{};
+        RequireNotImplemented([&] {
+            _ZN7WebCore10TreeWalker10firstChildEv(&result, &walker);
+        });
+        ResetFaultInjection();
+
+        Require(childWriteCalls == 2);
+        Require(walker.current == root);
+        Require(root->refCountAndParentBit == OneRef);
+        Require(child->refCountAndParentBit == childRef + OneRef);
+    }
+
+    {
+        ResetFaultInjection();
+        DomFixture dom;
+        Node* root = dom.MakeElement();
+        Node* child = dom.MakeElement();
+        DomFixture::Append(root, child);
+        const std::uint32_t rootRef = root->refCountAndParentBit;
+        const std::uint32_t childRef = child->refCountAndParentBit;
+
+        TreeWalker walker{};
+        walker.refCount = 1;
+        walker.root = root;
+        walker.current = root;
+        walker.whatToShow = 0xFFFFFFFFu;
+
+        int childWriteCalls = 0;
+        shouldFailCopyOut = [&](void* dst, std::size_t bytes) {
+            if (dst == &root->refCountAndParentBit && bytes == sizeof(std::uint32_t)) {
+                return true;
+            }
+            if (dst == &child->refCountAndParentBit && bytes == sizeof(std::uint32_t)) {
+                ++childWriteCalls;
+                return childWriteCalls >= 2;
+            }
+            return false;
+        };
+
+        ExceptionOrNode result{};
+        RequireGuestFault([&] {
+            _ZN7WebCore10TreeWalker10firstChildEv(&result, &walker);
+        }, "DerefNode");
+        ResetFaultInjection();
+
+        Require(childWriteCalls == 2);
+        Require(walker.current == root);
+        Require(root->refCountAndParentBit == rootRef);
+        Require(child->refCountAndParentBit == childRef + OneRef);
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -1515,6 +1679,10 @@ void APS5_VABI _ZN3WTF8fastFreeEPv(void* ptr) {
     std::free(ptr);
 }
 
+String APS5_VABI _ZN3WTF10StringImpl6createEPKhj(const unsigned char*, unsigned) {
+    return String{nullptr};
+}
+
 }  // extern "C"
 
 namespace GuestArena {
@@ -1556,5 +1724,6 @@ int main() {
     TestDestructionRecordsCompletedReleasesAcrossRetries();
     TestDestructionDuplicateNodePartialFailureAndRetry();
     TestDestructionSlotClearAndRefRestoreBothFailDoesNotDoubleDerefOnRetry();
+    TestTreeWalkerSetCurrentNodeAndUnwindFaults();
     return 0;
 }
