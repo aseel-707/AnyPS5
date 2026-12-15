@@ -153,6 +153,37 @@ jSq4kZczQOoriaxCm2QXZkdwGG4+I65NFH4fTMwdCFTJnsoB9YaZrgJZwOM=
 -----END CERTIFICATE-----
 )PEM";
 
+constexpr char DiffDerSelfSignedCertPem[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIBLDCB06ADAgECAgJVqjAKBggqhkjOPQQDAjAVMRMwEQYDVQQDEwpEaWZmRGVy
+IENBMB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAwMFowFTETMBEGA1UEAwwK
+ZGlmZmRlciBjYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFyFgTvCzfY4181N
+i+cAy0x2ycbBsn33Pwy6wT57+Qxm9Q/J+GqcjTUhrtfqdv6Pf5NAzLslCXBc2zTu
+VFLK/YmjEzARMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhANFy
+Q9hnV+NPXK4EsPxswill/G5Di1bbFntWupyFvJGqAiBlUSx9gCHllh61d48bYb8G
+vY0AY8CoxkVeRlVZkTS7Zw==
+-----END CERTIFICATE-----
+)PEM";
+
+constexpr char DiffDerSelfSignedCrlPem[] = R"PEM(-----BEGIN X509 CRL-----
+MIGyMFsCAQEwCgYIKoZIzj0EAwIwFTETMBEGA1UEAxMKRGlmZkRlciBDQRcNMjAw
+MTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAVMBMCAlWqFw0yMDAxMDEwMDAwMDBa
+MAoGCCqGSM49BAMCA0cAMEQCIGfU6h+ayWsrHIlQbv/fa38MBXkJ5yEPAEg3nwf2
+/63uAiBSW86uTu0mwPp+mllQFV3h0A94907W2r1O0RdBrANRmQ==
+-----END X509 CRL-----
+)PEM";
+
+constexpr char BadWildcardCertPem[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIBdTCCARugAwIBAgICd7swCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSdmFsaWQu
+ZXhhbXBsZS50ZXN0MB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAwMFowHTEb
+MBkGA1UEAwwSdmFsaWQuZXhhbXBsZS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEhOFqL68VFKPYziUOywefJGgg7qu6gA6w0r5S012yCf1brNV5zv8OoUyk
+S9jHZkUjuLZ6wLM+59mXNNEJN8cPWqNLMEkwDwYDVR0TAQH/BAUwAwEB/zA2BgNV
+HREELzAtggYqLmNvbS6CBiouLmNvbYIHKi4yLjMuNIISdmFsaWQuZXhhbXBsZS50
+ZXN0MAoGCCqGSM49BAMCA0gAMEUCIQCrxP44AhPuzHCHRulntNuIiPiWuDFPZN1N
+uYNUOep3EQIgIqq9ytlRbIWgR+vx9ZKcATuN6WAIbOr4TedcnrIBT34=
+-----END CERTIFICATE-----
+)PEM";
+
 constexpr char CaCertPem[] = R"PEM(-----BEGIN CERTIFICATE-----
 MIIDTjCCAjagAwIBAgIUD1KWcPQM8gIgOJ6c9mKRNc70w4QwDQYJKoZIhvcNAQEL
 BQAwLTEVMBMGA1UEAwwMVGVzdCBSb290IENBMRQwEgYDVQQKDAtBbnlQUzUgVGVz
@@ -1170,6 +1201,93 @@ void TestReviewRegressions(TempDir& tmp) {
         verifyHost(cnCert, "sub.cnonly.example.test", 0, 1);
         verifyHost(cnCert, "sub.cnonly.example.test", 0x20, 0);
         X509_STORE_free_nid_postfix(store);
+    }
+
+    {
+        std::uint32_t caHash = 0;
+        Require(LibreSslX509SubjectHash_nid_no_patch(ca, &caHash));
+        LibreSsl::Bio* crlBio = BIO_new_mem_buf_nid_postfix(
+            const_cast<char*>(CaCrlPem), static_cast<int>(std::strlen(CaCrlPem)));
+        Require(crlBio != nullptr);
+        LibreSslStack* infos = PEM_X509_INFO_read_bio_nid_postfix(crlBio, nullptr, nullptr, nullptr);
+        Require(infos != nullptr && infos->num == 1);
+        auto* info = reinterpret_cast<LibreSslX509Info*>(infos->data[0]);
+        Require(info != nullptr && info->crl != nullptr);
+        std::uint32_t crlHash = 0;
+        Require(LibreSslX509CrlIssuerHash_nid_no_patch(static_cast<const LibreSslX509Crl*>(info->crl), &crlHash));
+        Require(crlHash == caHash);
+        sk_pop_free_nid_postfix(infos, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
+        BIO_free_nid_postfix(crlBio);
+
+        char hashName[16]{};
+        std::snprintf(hashName, sizeof(hashName), "%08x", caHash);
+        const std::filesystem::path caDir = tmp.dir / "capath_crl_hash";
+        std::filesystem::create_directories(caDir);
+        const std::string certFile = (caDir / (std::string(hashName) + ".0")).string();
+        const std::string crlFile = (caDir / (std::string(hashName) + ".r0")).string();
+        {
+            std::ofstream out(certFile, std::ios::binary);
+            out << CaCertPem;
+        }
+        {
+            std::ofstream out(crlFile, std::ios::binary);
+            out << CaCrlPem;
+        }
+        LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(ctx != nullptr);
+        const std::string guestCaDir = tmp.aliasPrefix + "/capath_crl_hash";
+        Require(SSL_CTX_load_verify_locations_nid_postfix(ctx, nullptr, guestCaDir.c_str()) == 1);
+        auto* store = static_cast<LibreSslX509Store*>(SSL_CTX_get_cert_store_nid_postfix(ctx));
+        Require(store != nullptr);
+        Require(X509_STORE_set_flags_nid_postfix(store, 0x4) == 1);
+        LibreSslX509StoreContext sctx{};
+        sctx.store = store;
+        sctx.cert = leaf;
+        Require(X509_verify_cert_nid_postfix(&sctx) == 0);
+        Require(X509_STORE_CTX_get_error_nid_postfix(&sctx) == 23);
+        FreeStoreCtxChain(sctx);
+        SSL_CTX_free_nid_postfix(ctx);
+    }
+
+    {
+        LibreSslX509* diffCert = ParsePemCert(DiffDerSelfSignedCertPem);
+        Require(diffCert != nullptr);
+        const std::string diffCrlPath = tmp.WriteText("diffder_self.crl", DiffDerSelfSignedCrlPem);
+        LibreSslX509Store* store = X509_STORE_new_nid_postfix();
+        Require(X509_STORE_add_cert_nid_postfix(store, diffCert) == 1);
+        LibreSslX509Lookup* lookup = X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix());
+        Require(X509_load_crl_file_nid_postfix(lookup, diffCrlPath.c_str(), 1) == 1);
+        Require(X509_STORE_set_flags_nid_postfix(store, 0x4) == 1);
+        LibreSslX509StoreContext sctx{};
+        sctx.store = store;
+        sctx.cert = diffCert;
+        Require(X509_verify_cert_nid_postfix(&sctx) == 0);
+        Require(X509_STORE_CTX_get_error_nid_postfix(&sctx) == 23);
+        FreeStoreCtxChain(sctx);
+        X509_STORE_free_nid_postfix(store);
+        X509_free_nid_postfix(diffCert);
+    }
+
+    {
+        LibreSslX509* badWild = ParsePemCert(BadWildcardCertPem);
+        Require(badWild != nullptr);
+        LibreSslX509Store* store = X509_STORE_new_nid_postfix();
+        Require(X509_STORE_add_cert_nid_postfix(store, badWild) == 1);
+        auto verifyBadWild = [&](const char* host, int expectedRet) {
+            Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, host, 0) == 1);
+            LibreSslX509StoreContext sctx{};
+            sctx.store = store;
+            sctx.cert = badWild;
+            Require(X509_verify_cert_nid_postfix(&sctx) == expectedRet);
+            if (expectedRet == 0) Require(X509_STORE_CTX_get_error_nid_postfix(&sctx) == 62);
+            FreeStoreCtxChain(sctx);
+        };
+        verifyBadWild("valid.example.test", 1);
+        verifyBadWild("evil.com.", 0);
+        verifyBadWild("evil..com", 0);
+        verifyBadWild("1.2.3.4", 0);
+        X509_STORE_free_nid_postfix(store);
+        X509_free_nid_postfix(badWild);
     }
 
     X509_free_nid_postfix(cnCert);

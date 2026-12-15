@@ -408,6 +408,30 @@ X509Algor* ParseAlgor(const unsigned char* data, std::size_t len) {
     return algor;
 }
 
+std::vector<unsigned char> NormalizeNameString(const unsigned char* data, std::size_t len) {
+    std::vector<unsigned char> normalized;
+    if (!data || len == 0) return normalized;
+    std::string_view sv(reinterpret_cast<const char*>(data), len);
+    std::size_t start = 0;
+    while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start]))) ++start;
+    std::size_t finish = sv.size();
+    while (finish > start && std::isspace(static_cast<unsigned char>(sv[finish - 1]))) --finish;
+    bool inSpace = false;
+    for (std::size_t k = start; k < finish; ++k) {
+        const unsigned char ch = static_cast<unsigned char>(sv[k]);
+        if (std::isspace(ch)) {
+            if (!inSpace) {
+                normalized.push_back(' ');
+                inSpace = true;
+            }
+        } else {
+            normalized.push_back(static_cast<unsigned char>(std::tolower(ch)));
+            inSpace = false;
+        }
+    }
+    return normalized;
+}
+
 std::vector<unsigned char> CanonicalizeName(const LibreSslX509Name* name) {
     std::vector<unsigned char> out;
     if (!name || !name->entries) return out;
@@ -428,33 +452,57 @@ std::vector<unsigned char> CanonicalizeName(const LibreSslX509Name* name) {
         }
         const auto* obj = static_cast<const LibreSslAsn1Object*>(entry->object);
         const auto* val = static_cast<const Asn1String*>(entry->value);
-        std::vector<unsigned char> normalized;
-        if (val->data && val->length > 0) {
-            std::string_view sv(reinterpret_cast<const char*>(val->data), static_cast<std::size_t>(val->length));
-            std::size_t start = 0;
-            while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start]))) ++start;
-            std::size_t finish = sv.size();
-            while (finish > start && std::isspace(static_cast<unsigned char>(sv[finish - 1]))) --finish;
-            bool inSpace = false;
-            for (std::size_t k = start; k < finish; ++k) {
-                const unsigned char ch = static_cast<unsigned char>(sv[k]);
-                if (std::isspace(ch)) {
-                    if (!inSpace) {
-                        normalized.push_back(' ');
-                        inSpace = true;
-                    }
-                } else {
-                    normalized.push_back(static_cast<unsigned char>(std::tolower(ch)));
-                    inSpace = false;
-                }
-            }
-        }
+        const std::vector<unsigned char> normalized =
+            NormalizeNameString(val->data, val->length > 0 ? static_cast<std::size_t>(val->length) : 0);
         std::vector<unsigned char> atv;
         AppendDerTlv(atv, 0x06, obj->data, static_cast<std::size_t>(std::max(0, obj->length)));
         AppendDerTlv(atv, 0x0c, normalized.data(), normalized.size());
         AppendDerTlv(rdnBuf, 0x30, atv.data(), atv.size());
     }
     flushRdn();
+    return out;
+}
+
+std::vector<unsigned char> CanonicalizeNameDer(const unsigned char* rawDer, std::size_t rawLen) {
+    std::vector<unsigned char> out;
+    if (!rawDer || rawLen == 0) return out;
+    const unsigned char* cursor = rawDer;
+    const unsigned char* const end = rawDer + rawLen;
+    DerElement seqElem;
+    if (!ReadDer(cursor, end, seqElem) || seqElem.tag != 0x30) return out;
+    const unsigned char* rdnSeqCursor = seqElem.content;
+    const unsigned char* const rdnSeqEnd = seqElem.content + seqElem.contentLen;
+    while (rdnSeqCursor < rdnSeqEnd) {
+        DerElement rdn;
+        if (!ReadDer(rdnSeqCursor, rdnSeqEnd, rdn) || rdn.tag != 0x31) {
+            out.clear();
+            return out;
+        }
+        std::vector<unsigned char> rdnBuf;
+        const unsigned char* rdnCursor = rdn.content;
+        const unsigned char* const rdnEnd = rdn.content + rdn.contentLen;
+        while (rdnCursor < rdnEnd) {
+            DerElement atv;
+            if (!ReadDer(rdnCursor, rdnEnd, atv) || atv.tag != 0x30) {
+                out.clear();
+                return out;
+            }
+            const unsigned char* atvCursor = atv.content;
+            const unsigned char* const atvEnd = atv.content + atv.contentLen;
+            DerElement oidElem;
+            DerElement valElem;
+            if (!ReadDer(atvCursor, atvEnd, oidElem) || oidElem.tag != 0x06 || !ReadDer(atvCursor, atvEnd, valElem)) {
+                out.clear();
+                return out;
+            }
+            const std::vector<unsigned char> normalized = NormalizeNameString(valElem.content, valElem.contentLen);
+            std::vector<unsigned char> encodedAtv;
+            AppendDerTlv(encodedAtv, 0x06, oidElem.content, oidElem.contentLen);
+            AppendDerTlv(encodedAtv, 0x0c, normalized.data(), normalized.size());
+            AppendDerTlv(rdnBuf, 0x30, encodedAtv.data(), encodedAtv.size());
+        }
+        if (!rdnBuf.empty()) AppendDerTlv(out, 0x31, rdnBuf.data(), rdnBuf.size());
+    }
     return out;
 }
 
@@ -1181,17 +1229,57 @@ bool StartsWithPunycodePrefix(std::string_view label) {
     return label.size() >= 4 && EqualsAsciiCaseInsensitive(label.substr(0, 4), "xn--");
 }
 
+bool HasAtLeastTwoNonEmptyLabels(std::string_view suffix) {
+    if (suffix.empty()) return false;
+    if (suffix.back() == '.') suffix.remove_suffix(1);
+    if (suffix.empty()) return false;
+    std::size_t labelCount = 0;
+    std::size_t pos = 0;
+    while (pos <= suffix.size()) {
+        const std::size_t dot = suffix.find('.', pos);
+        const std::size_t end = (dot == std::string_view::npos) ? suffix.size() : dot;
+        if (end == pos) return false;
+        ++labelCount;
+        if (dot == std::string_view::npos) break;
+        pos = dot + 1;
+    }
+    return labelCount >= 2;
+}
+
+bool IsIpAddressLiteral(std::string_view host) {
+    if (host.find(':') != std::string_view::npos) return true;
+    std::size_t pos = 0;
+    int parts = 0;
+    while (pos < host.size()) {
+        const std::size_t dot = host.find('.', pos);
+        const std::size_t end = (dot == std::string_view::npos) ? host.size() : dot;
+        if (end == pos || end - pos > 3) return false;
+        unsigned int value = 0;
+        for (std::size_t i = pos; i < end; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(host[i]);
+            if (ch < '0' || ch > '9') return false;
+            value = value * 10u + static_cast<unsigned int>(ch - '0');
+        }
+        if (value > 255u) return false;
+        ++parts;
+        if (dot == std::string_view::npos) return parts == 4;
+        pos = dot + 1;
+    }
+    return false;
+}
+
 bool MatchDnsPattern(std::string_view pattern, std::string_view host, bool allowWildcards) {
     if (pattern.empty() || host.empty()) return false;
     if (pattern.find('\0') != std::string_view::npos || host.find('\0') != std::string_view::npos) return false;
     if (EqualsAsciiCaseInsensitive(pattern, host)) return true;
     if (!allowWildcards) return false;
+    if (IsIpAddressLiteral(host)) return false;
     const std::size_t star = pattern.find('*');
     if (star == std::string_view::npos) return false;
     if (pattern.find('*', star + 1) != std::string_view::npos) return false;
     const std::size_t patternDot = pattern.find('.');
     if (patternDot == std::string_view::npos || star > patternDot) return false;
-    if (pattern.find('.', patternDot + 1) == std::string_view::npos) return false;
+    if (!HasAtLeastTwoNonEmptyLabels(pattern.substr(patternDot + 1))) return false;
     const std::string_view patternLabel = pattern.substr(0, patternDot);
     if (StartsWithPunycodePrefix(patternLabel)) return false;
     const std::size_t hostDot = host.find('.');
@@ -1285,15 +1373,50 @@ bool VerifyCrlSignature(const mbedtls_x509_crl* crl, const mbedtls_x509_crt* iss
                                  crl->MBEDTLS_PRIVATE(sig).p, crl->MBEDTLS_PRIVATE(sig).len) == 0;
 }
 
+bool MbedtlsStringEquals(const mbedtls_x509_buf& a, const mbedtls_x509_buf& b) {
+    if (a.len != b.len) return false;
+    if (a.len > 0 && (!a.p || !b.p)) return false;
+    if (a.tag == b.tag && (a.len == 0 || std::memcmp(a.p, b.p, a.len) == 0)) return true;
+    const bool aStr = (a.tag == MBEDTLS_ASN1_UTF8_STRING || a.tag == MBEDTLS_ASN1_PRINTABLE_STRING);
+    const bool bStr = (b.tag == MBEDTLS_ASN1_UTF8_STRING || b.tag == MBEDTLS_ASN1_PRINTABLE_STRING);
+    if (!aStr || !bStr) return false;
+    return EqualsAsciiCaseInsensitive(
+        std::string_view(reinterpret_cast<const char*>(a.p), a.len),
+        std::string_view(reinterpret_cast<const char*>(b.p), b.len));
+}
+
+bool MbedtlsNameEquals(const mbedtls_x509_name* a, const mbedtls_x509_name* b) {
+    while (a != nullptr || b != nullptr) {
+        if (a == nullptr || b == nullptr) return false;
+        if (a->oid.tag != b->oid.tag || a->oid.len != b->oid.len) return false;
+        if (a->oid.len > 0 && (!a->oid.p || !b->oid.p || std::memcmp(a->oid.p, b->oid.p, a->oid.len) != 0))
+            return false;
+        if (!MbedtlsStringEquals(a->val, b->val)) return false;
+        if (a->MBEDTLS_PRIVATE(next_merged) != b->MBEDTLS_PRIVATE(next_merged)) return false;
+        a = a->next;
+        b = b->next;
+    }
+    return true;
+}
+
+bool IsLocallyTrustedLeaf(const mbedtls_x509_crt* crt, const mbedtls_x509_crt* trustCa) {
+    if (!crt || !trustCa || !crt->raw.p || crt->raw.len == 0) return false;
+    if (!MbedtlsNameEquals(&crt->issuer, &crt->subject)) return false;
+    for (const mbedtls_x509_crt* cur = trustCa; cur != nullptr; cur = cur->next) {
+        if (cur->raw.p && cur->raw.len == crt->raw.len &&
+            std::memcmp(cur->raw.p, crt->raw.p, crt->raw.len) == 0)
+            return true;
+    }
+    return false;
+}
+
 bool CheckDirectTrustedLeafCrl(const mbedtls_x509_crt* cert, const mbedtls_x509_crl* crls, std::uint32_t& flags) {
     if (!cert || !crls) return false;
     bool sawMatchingIssuer = false;
     bool checkedValidCrl = false;
     for (const mbedtls_x509_crl* crl = crls; crl != nullptr; crl = crl->next) {
         if (!crl->raw.p) continue;
-        if (crl->issuer_raw.len != cert->issuer_raw.len ||
-            std::memcmp(crl->issuer_raw.p, cert->issuer_raw.p, cert->issuer_raw.len) != 0)
-            continue;
+        if (!MbedtlsNameEquals(&crl->issuer, &cert->issuer)) continue;
         sawMatchingIssuer = true;
         if (!VerifyCrlSignature(crl, cert)) continue;
         checkedValidCrl = true;
@@ -1357,9 +1480,7 @@ bool HasApplicableCrl(const mbedtls_x509_crt* cert, const mbedtls_x509_crl* crls
     if (!cert || !crls) return false;
     for (const mbedtls_x509_crl* crl = crls; crl != nullptr; crl = crl->next) {
         if (crl->raw.p == nullptr) continue;
-        if (crl->issuer_raw.len == cert->issuer_raw.len &&
-            std::memcmp(crl->issuer_raw.p, cert->issuer_raw.p, cert->issuer_raw.len) == 0)
-            return true;
+        if (MbedtlsNameEquals(&crl->issuer, &cert->issuer)) return true;
     }
     return false;
 }
@@ -1501,9 +1622,9 @@ LibreSslX509Crl* LibreSslD2iX509Crl_nid_no_patch(const unsigned char* data, std:
     mbedtls_x509_crl parsed;
     mbedtls_x509_crl_init(&parsed);
     const int status = mbedtls_x509_crl_parse_der(&parsed, data, length);
-    std::vector<unsigned char> issuerRaw;
+    std::vector<unsigned char> issuerCanonical;
     if (status == 0 && parsed.issuer_raw.p && parsed.issuer_raw.len > 0)
-        issuerRaw.assign(parsed.issuer_raw.p, parsed.issuer_raw.p + parsed.issuer_raw.len);
+        issuerCanonical = CanonicalizeNameDer(parsed.issuer_raw.p, parsed.issuer_raw.len);
     mbedtls_x509_crl_free(&parsed);
     if (status != 0) return nullptr;
 
@@ -1513,7 +1634,7 @@ LibreSslX509Crl* LibreSslD2iX509Crl_nid_no_patch(const unsigned char* data, std:
     std::lock_guard<std::mutex> lock(x509RegistryMutex);
     CrlMetadata meta;
     meta.fullDer.assign(data, data + length);
-    meta.issuerCanonical = std::move(issuerRaw);
+    meta.issuerCanonical = std::move(issuerCanonical);
     crlRegistry.emplace(crl, std::move(meta));
     return crl;
 }
@@ -2078,11 +2199,12 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
     };
     struct VerifyCapture {
         const std::unordered_map<std::string, LibreSslX509*>* derMap;
+        const mbedtls_x509_crt* trustCa;
         const mbedtls_x509_crl* crls;
         bool hasCrl;
         bool checkCrl;
         std::vector<SelectedEntry> entries;
-    } capture{&derToCert, hasCrl ? &crlChain : nullptr, hasCrl, checkCrl, {}};
+    } capture{&derToCert, hasCa ? &caChain : nullptr, hasCrl ? &crlChain : nullptr, hasCrl, checkCrl, {}};
 
     const auto mbedVerifyCb = [](void* data, mbedtls_x509_crt* crt, int depth, std::uint32_t* flags) -> int {
         auto* state = static_cast<VerifyCapture*>(data);
@@ -2092,12 +2214,10 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
             auto it = state->derMap->find(key);
             if (it != state->derMap->end()) matched = it->second;
         }
-        const bool selfSigned = crt && crt->issuer_raw.len == crt->subject_raw.len &&
-            std::memcmp(crt->issuer_raw.p, crt->subject_raw.p, crt->subject_raw.len) == 0;
+        const bool selfSigned = crt && MbedtlsNameEquals(&crt->issuer, &crt->subject);
         std::uint32_t entryFlags = flags ? *flags : 0u;
         bool applicableCrl = false;
-        if (state->checkCrl && depth == 0 && selfSigned &&
-            (entryFlags & MBEDTLS_X509_BADCERT_NOT_TRUSTED) == 0) {
+        if (state->checkCrl && depth == 0 && IsLocallyTrustedLeaf(crt, state->trustCa)) {
             if (state->hasCrl) applicableCrl = CheckDirectTrustedLeafCrl(crt, state->crls, entryFlags);
         } else {
             applicableCrl = state->hasCrl && HasApplicableCrl(crt, state->crls);

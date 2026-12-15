@@ -75,16 +75,56 @@ bool StartsWithPunycodePrefix(std::string_view label) {
     return label.size() >= 4 && EqualsAsciiCaseInsensitive(label.substr(0, 4), "xn--");
 }
 
+bool HasAtLeastTwoNonEmptyLabels(std::string_view suffix) {
+    if (suffix.empty()) return false;
+    if (suffix.back() == '.') suffix.remove_suffix(1);
+    if (suffix.empty()) return false;
+    std::size_t labelCount = 0;
+    std::size_t pos = 0;
+    while (pos <= suffix.size()) {
+        const std::size_t dot = suffix.find('.', pos);
+        const std::size_t end = (dot == std::string_view::npos) ? suffix.size() : dot;
+        if (end == pos) return false;
+        ++labelCount;
+        if (dot == std::string_view::npos) break;
+        pos = dot + 1;
+    }
+    return labelCount >= 2;
+}
+
+bool IsIpAddressLiteral(std::string_view host) {
+    if (host.find(':') != std::string_view::npos) return true;
+    std::size_t pos = 0;
+    int parts = 0;
+    while (pos < host.size()) {
+        const std::size_t dot = host.find('.', pos);
+        const std::size_t end = (dot == std::string_view::npos) ? host.size() : dot;
+        if (end == pos || end - pos > 3) return false;
+        unsigned int value = 0;
+        for (std::size_t i = pos; i < end; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(host[i]);
+            if (ch < '0' || ch > '9') return false;
+            value = value * 10u + static_cast<unsigned int>(ch - '0');
+        }
+        if (value > 255u) return false;
+        ++parts;
+        if (dot == std::string_view::npos) return parts == 4;
+        pos = dot + 1;
+    }
+    return false;
+}
+
 bool MatchDnsPattern(std::string_view pattern, std::string_view host) {
     if (pattern.empty() || host.empty()) return false;
     if (pattern.find('\0') != std::string_view::npos || host.find('\0') != std::string_view::npos) return false;
     if (EqualsAsciiCaseInsensitive(pattern, host)) return true;
+    if (IsIpAddressLiteral(host)) return false;
     const std::size_t star = pattern.find('*');
     if (star == std::string_view::npos) return false;
     if (pattern.find('*', star + 1) != std::string_view::npos) return false;
     const std::size_t patternDot = pattern.find('.');
     if (patternDot == std::string_view::npos || star > patternDot) return false;
-    if (pattern.find('.', patternDot + 1) == std::string_view::npos) return false;
+    if (!HasAtLeastTwoNonEmptyLabels(pattern.substr(patternDot + 1))) return false;
     const std::string_view patternLabel = pattern.substr(0, patternDot);
     if (StartsWithPunycodePrefix(patternLabel)) return false;
     const std::size_t hostDot = host.find('.');
