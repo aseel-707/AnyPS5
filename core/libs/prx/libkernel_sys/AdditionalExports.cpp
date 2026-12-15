@@ -55,8 +55,8 @@ int APS5_VABI __sys_debug_init_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI __sys_dl_get_info_2_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI __sys_dl_get_info_2_nid_postfix(KernelModule handle, ModuleInfo* info) {
+    return KernelStatusToPosix(sceKernelGetModuleInfo2(handle, info));
 }
 
 int GuestDlGetInfo_nid_no_patch(KernelModule handle, ModuleInfo* info) {
@@ -87,8 +87,8 @@ int APS5_VABI __sys_dynlib_get_info2_nid_postfix(KernelModule handle, ModuleInfo
     return GuestDynlibGetInfo2_nid_no_patch(handle, info);
 }
 
-int APS5_VABI __sys_dynlib_get_info_for_libdbg_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI __sys_dynlib_get_info_for_libdbg_nid_postfix(KernelModule handle, ModuleInfoEx* info) {
+    return KernelStatusToPosix(sceKernelGetModuleInfoInternal(handle, info));
 }
 
 int GuestDynlibGetList2_nid_no_patch(KernelModule* handles, std::size_t count, std::size_t* actual) {
@@ -99,8 +99,8 @@ int APS5_VABI __sys_dynlib_get_list2_nid_postfix(KernelModule* handles, std::siz
     return GuestDynlibGetList2_nid_no_patch(handles, count, actual);
 }
 
-int APS5_VABI __sys_dynlib_get_list_for_libdbg_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI __sys_dynlib_get_list_for_libdbg_nid_postfix(KernelModule* handles, std::size_t count, std::size_t* actual) {
+    return KernelStatusToPosix(sceKernelGetModuleList(handles, count, actual));
 }
 
 int APS5_VABI __sys_dynlib_load_prx_nid_postfix() {
@@ -1703,12 +1703,12 @@ std::uint64_t APS5_VABI libkernel_sysUnknown_z_plus_e0vV_minus_tnH4_nid_no_patch
 
 APS5_EXPORT("z+e0vV-tnH4", libkernel_sysUnknown_z_plus_e0vV_minus_tnH4_nid_no_patch);
 
-int APS5_VABI mmap2_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+void* APS5_VABI mmap2_nid_postfix(void* address, std::size_t length, int protection, int flags, int descriptor, std::int64_t offset) {
+    return mmap_nid_postfix(address, length, protection, flags, descriptor, offset);
 }
 
-int APS5_VABI pthread_setschedother_np_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI pthread_setschedother_np_nid_postfix(Pthread thread, int prio) {
+    return pthread_setprio_nid_postfix(thread, prio);
 }
 
 int APS5_VABI sceKernelAddDynlibEvent() {
@@ -1748,12 +1748,17 @@ int APS5_VABI sceKernelGetAmprCounter() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceKernelGetAppCategoryTypeByAppId() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceKernelGetAppCategoryTypeByAppId(int appId, std::uint32_t* categoryType) {
+    if (categoryType == nullptr) return SCE_KERNEL_ERROR_EINVAL;
+    if (appId != 0 && appId != 1) {
+        *__error_nid_postfix() = 3;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
+    return sceKernelGetAppCategoryType(getpid_nid_postfix(), categoryType);
 }
 
-int APS5_VABI sceKernelGetAppInfo2() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceKernelGetAppInfo2(int pid, void* info) {
+    return sceKernelGetAppInfo(pid, info);
 }
 
 int APS5_VABI sceKernelGetAppInfoListForMinisyscore() {
@@ -1796,8 +1801,8 @@ int APS5_VABI sceKernelGetPs4CompiledSdkVersionByPid(int pid, std::int32_t* vers
     return sceKernelGetPs4CompiledSdkVersion(version);
 }
 
-int APS5_VABI sceKernelGetResidentFmemCount2() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceKernelGetResidentFmemCount2(int pid, uint64_t* resident, uint64_t* mapped) {
+    return sceKernelGetResidentFmemCount(pid, resident, mapped);
 }
 
 int APS5_VABI sceKernelGetUpdatemode() {
@@ -1924,20 +1929,20 @@ int APS5_VABI sceKernelKernelHeapUsage2() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceKernelMapFlexibleMemoryInternal() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceKernelMapFlexibleMemoryInternal(void** addrInOut, size_t len, int prot, int flags) {
+    return sceKernelMapFlexibleMemory(addrInOut, len, prot, flags);
 }
 
-int APS5_VABI sceKernelMapFlexibleMemoryInternal2() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceKernelMapFlexibleMemoryInternal2(void** addrInOut, size_t len, int prot, int flags) {
+    return sceKernelMapFlexibleMemory(addrInOut, len, prot, flags);
 }
 
-int APS5_VABI sceKernelMapNamedFlexibleMemoryInternal2() {
-    NotImplemented_nid_no_patch(__func__);
+int32_t APS5_VABI sceKernelMapNamedFlexibleMemoryInternal2(void** addrInOut, size_t len, int prot, int flags, const char* name) {
+    return sceKernelMapNamedFlexibleMemoryInternal(addrInOut, len, prot, flags, name);
 }
 
-int APS5_VABI sceKernelMapNamedSystemFlexibleMemory2() {
-    NotImplemented_nid_no_patch(__func__);
+int32_t APS5_VABI sceKernelMapNamedSystemFlexibleMemory2(void** addrInOut, size_t len, int prot, int flags, const char* name) {
+    return sceKernelMapNamedSystemFlexibleMemory(addrInOut, len, prot, flags, name);
 }
 
 int APS5_VABI sceKernelMapperGetIndirectBufferInfo() {

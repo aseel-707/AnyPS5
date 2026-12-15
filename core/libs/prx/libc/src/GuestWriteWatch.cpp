@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <type_traits>
@@ -657,6 +658,43 @@ public:
         cut(_unlearned, begin, end);
     }
 
+    std::unique_lock<std::shared_mutex> LockTransition() {
+        return std::unique_lock<std::shared_mutex>(_transitionLock);
+    }
+
+    void DiscardLocked(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+        if (end <= begin) return;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
+        const std::lock_guard lock(_lock);
+        std::vector<Trap> dropped;
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (it->first < last && first < it->last) {
+                if (it->owner == 0) {
+                    dropped.push_back(std::move(*it));
+                    it = _traps.erase(it);
+                    continue;
+                }
+                const auto overlapBegin = std::max(it->first, first);
+                const auto overlapEnd = std::min(it->last, last);
+                for (auto page = overlapBegin; page < overlapEnd; page += PageBytes) {
+                    it->open[(page - it->first) / PageBytes] = 1;
+                }
+            }
+            ++it;
+        }
+        for (const auto& trap : dropped) restoreExcluding(trap, first, last, newProtection);
+        if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
+        eraseProtections(begin, end);
+        cut(_unlearned, begin, end);
+    }
+
+    void Discard(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+        if (end <= begin) return;
+        const std::unique_lock transitionLock(_transitionLock);
+        DiscardLocked(begin, end, newProtection);
+    }
+
     bool SetResolver(void (*resolver)(std::uintptr_t, std::uintptr_t)) {
         if (resolver == nullptr || !Watch::Get().Available()) return false;
         std::call_once(_started, [this] { start(); });
@@ -1071,6 +1109,7 @@ private:
         if (taken.empty()) return;
         const auto resolver = _resolver.load(std::memory_order_acquire);
         for (const auto& [first, last] : taken) resolver(first, last);
+        const std::unique_lock transitionLock(_transitionLock);
         const std::lock_guard lock(_lock);
         std::vector<Trap> resolved;
         for (auto it = _traps.begin(); it != _traps.end();) {
@@ -1107,6 +1146,7 @@ private:
                 waitForResolving(first, last);
                 resolve(first, last);
             }
+            const std::shared_lock transitionLock(_transitionLock);
             const std::lock_guard lock(_lock);
             if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner != self && trap.first < last && first < trap.last; })) continue;
             return function();
@@ -1140,21 +1180,36 @@ private:
     }
 
     void restore(const Trap& removed) {
+        restoreExcluding(removed, 0, 0);
+    }
+
+    void restoreExcluding(const Trap& removed, std::uintptr_t skipBegin, std::uintptr_t skipEnd, int replacementProtection = -1) {
         std::uintptr_t runStart = 0;
         std::uintptr_t runEnd = 0;
+        int runProt = 0;
         const auto flush = [&] {
-            if (runEnd > runStart) ::mprotect(reinterpret_cast<void*>(runStart), runEnd - runStart, PROT_READ | PROT_WRITE);
+            if (runEnd > runStart) ::mprotect(reinterpret_cast<void*>(runStart), runEnd - runStart, runProt);
             runStart = runEnd = 0;
+            runProt = 0;
         };
         for (auto page = removed.first; page < removed.last; page += PageBytes) {
-            const bool reopen = removed.open[(page - removed.first) / PageBytes] == 0 && !closed(page);
-            if (!reopen) {
+            if (removed.open[(page - removed.first) / PageBytes] != 0 || closed(page)) {
                 flush();
                 continue;
             }
-            if (runEnd != page) {
+            const bool skipped = skipEnd > skipBegin && page >= skipBegin && page < skipEnd;
+            int targetProt = PROT_READ | PROT_WRITE;
+            if (skipped) {
+                if (replacementProtection < 0 || replacementProtection == PROT_NONE) {
+                    flush();
+                    continue;
+                }
+                targetProt = replacementProtection;
+            }
+            if (runEnd != page || runProt != targetProt) {
                 flush();
                 runStart = page;
+                runProt = targetProt;
             }
             runEnd = page + PageBytes;
         }
@@ -1241,6 +1296,7 @@ public:
         if (end <= begin) return;
         std::vector<std::uint8_t> pages((end - begin) / _page, Written | Fresh);
         std::vector<bool> queried(pages.size(), false);
+        auto discardNode = makeDiscardNode();
         const Lock lock(_lock);
         for (auto cursor = begin; cursor < end;) {
             mach_vm_address_t address = cursor;
@@ -1267,6 +1323,7 @@ public:
         });
         dropTraps(begin, end);
         erase(begin, end);
+        clearDiscarded(begin, end, discardNode);
         _ranges.emplace(begin, Range{end, std::move(pages)});
     }
 
@@ -1275,9 +1332,262 @@ public:
         begin = pageStart(begin);
         end = pageEnd(end);
         if (end <= begin) return false;
+        auto discardNode = makeDiscardNode();
         const Lock lock(_lock);
         dropTraps(begin, end);
+        clearDiscarded(begin, end, discardNode);
         return erase(begin, end);
+    }
+
+    struct Range {
+        std::uintptr_t end;
+        std::vector<std::uint8_t> pages;
+    };
+
+    struct PreparedDiscard {
+        std::map<std::uintptr_t, std::uintptr_t>::node_type discardNode;
+        std::map<std::uintptr_t, Range>::node_type rangeSplitNode;
+    };
+
+    struct PreparedCut {
+        std::uintptr_t begin = 0;
+        std::uintptr_t end = 0;
+        std::map<std::uintptr_t, Range>::node_type rangeSplitNode;
+    };
+
+    struct PreparedDiscardBatch {
+        std::vector<std::map<std::uintptr_t, std::uintptr_t>::node_type> discardNodes;
+        std::vector<PreparedCut> cuts;
+        std::size_t nextDiscardNode = 0;
+        std::size_t nextCut = 0;
+    };
+
+    std::unique_lock<std::shared_mutex> LockTransition() {
+        return std::unique_lock<std::shared_mutex>(_transitionLock);
+    }
+
+    PreparedDiscard* PrepareDiscard(std::uintptr_t begin, std::uintptr_t end) {
+        if (!_available || end <= begin) return nullptr;
+        begin = pageStart(begin);
+        end = pageEnd(end);
+        if (end <= begin) return nullptr;
+        auto prepared = std::make_unique<PreparedDiscard>();
+        prepared->discardNode = makeDiscardNode();
+        prepared->rangeSplitNode = makeRangeNode();
+        std::size_t maxSplitPages = 0;
+        {
+            const Lock lock(_lock);
+            auto it = _ranges.upper_bound(begin);
+            if (it != _ranges.begin()) --it;
+            for (; it != _ranges.end() && it->first < end; ++it) {
+                if (it->second.end <= begin) continue;
+                if (it->first < begin && end < it->second.end) {
+                    const auto leftPages = static_cast<std::size_t>((begin - it->first) / _page);
+                    const auto rightPages = static_cast<std::size_t>((it->second.end - end) / _page);
+                    maxSplitPages = std::max(maxSplitPages, std::min(leftPages, rightPages));
+                }
+            }
+        }
+        if (maxSplitPages > 0) prepared->rangeSplitNode.mapped().pages.reserve(maxSplitPages);
+        return prepared.release();
+    }
+
+    PreparedDiscardBatch* PrepareDiscardRanges(const std::uintptr_t* starts, const std::uintptr_t* ends, std::size_t count, bool forUnmap) {
+        if (!_available || count == 0 || starts == nullptr || ends == nullptr) return nullptr;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> intervals;
+        intervals.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ends[i] <= starts[i]) continue;
+            const auto b = pageStart(starts[i]);
+            const auto e = pageEnd(ends[i]);
+            if (e > b) intervals.emplace_back(b, e);
+        }
+        if (intervals.empty()) return nullptr;
+        std::sort(intervals.begin(), intervals.end());
+        std::vector<std::size_t> splitPages(intervals.size(), 0);
+        std::size_t discardNodeCount = 0;
+        {
+            const Lock lock(_lock);
+            const auto firstBegin = intervals.front().first;
+            const auto lastEnd = intervals.back().second;
+            auto it = _ranges.upper_bound(firstBegin);
+            if (it != _ranges.begin()) --it;
+            std::size_t intervalIdx = 0;
+            for (; it != _ranges.end() && it->first < lastEnd; ++it) {
+                const auto rBegin = it->first;
+                const auto rEnd = it->second.end;
+                if (rEnd <= firstBegin) continue;
+                while (intervalIdx < intervals.size() && intervals[intervalIdx].second <= rBegin) ++intervalIdx;
+                auto curBegin = rBegin;
+                std::size_t k = intervalIdx;
+                while (k < intervals.size() && intervals[k].first < rEnd) {
+                    const auto cutBegin = std::max(intervals[k].first, curBegin);
+                    const auto cutEnd = std::min(intervals[k].second, rEnd);
+                    if (cutBegin < cutEnd) {
+                        if (curBegin < cutBegin && cutEnd < rEnd) {
+                            const auto leftPages = static_cast<std::size_t>((cutBegin - rBegin) / _page);
+                            const auto rightPages = static_cast<std::size_t>((rEnd - cutEnd) / _page);
+                            splitPages[k] = std::max(splitPages[k], std::min(leftPages, rightPages));
+                        }
+                        curBegin = cutEnd;
+                    }
+                    if (intervals[k].second > rEnd) break;
+                    ++k;
+                }
+            }
+            if (forUnmap) {
+                auto dit = _discarded.upper_bound(firstBegin);
+                if (dit != _discarded.begin()) --dit;
+                std::size_t dIdx = 0;
+                for (; dit != _discarded.end() && dit->first < lastEnd; ++dit) {
+                    const auto dBegin = dit->first;
+                    const auto dEnd = dit->second;
+                    if (dEnd <= firstBegin) continue;
+                    while (dIdx < intervals.size() && intervals[dIdx].second <= dBegin) ++dIdx;
+                    auto curBegin = dBegin;
+                    std::size_t k = dIdx;
+                    while (k < intervals.size() && intervals[k].first < dEnd) {
+                        const auto cutBegin = std::max(intervals[k].first, curBegin);
+                        const auto cutEnd = std::min(intervals[k].second, dEnd);
+                        if (cutBegin < cutEnd) {
+                            if (curBegin < cutBegin && cutEnd < dEnd) ++discardNodeCount;
+                            curBegin = cutEnd;
+                        }
+                        if (intervals[k].second > dEnd) break;
+                        ++k;
+                    }
+                }
+            } else {
+                discardNodeCount = intervals.size();
+            }
+        }
+        auto batch = std::make_unique<PreparedDiscardBatch>();
+        batch->discardNodes.reserve(discardNodeCount);
+        for (std::size_t i = 0; i < discardNodeCount; ++i) batch->discardNodes.push_back(makeDiscardNode());
+        batch->cuts.reserve(intervals.size());
+        for (std::size_t i = 0; i < intervals.size(); ++i) {
+            PreparedCut cut{intervals[i].first, intervals[i].second, {}};
+            if (splitPages[i] > 0) {
+                cut.rangeSplitNode = makeRangeNode();
+                cut.rangeSplitNode.mapped().pages.reserve(splitPages[i]);
+            }
+            batch->cuts.push_back(std::move(cut));
+        }
+        return batch.release();
+    }
+
+    bool DiscardLockedWithNodesNoexcept(std::map<std::uintptr_t, std::uintptr_t>::node_type* discardNodePtr, std::map<std::uintptr_t, Range>::node_type* rangeSplitNodePtr, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        if (!_available || end <= begin) return false;
+        begin = pageStart(begin);
+        end = pageEnd(end);
+        if (end <= begin) return false;
+        const Lock lock(_lock);
+        std::uintptr_t untrapLeft = begin;
+        std::uintptr_t untrapRight = end;
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (it->first >= end || it->second <= begin) {
+                ++it;
+                continue;
+            }
+            if (it->first < untrapLeft) untrapLeft = it->first;
+            if (it->second > untrapRight) untrapRight = it->second;
+            it = _traps.erase(it);
+        }
+        if (untrapLeft < begin) untrapNoAlloc(untrapLeft, begin);
+        if (untrapRight > end) untrapNoAlloc(end, untrapRight);
+        if (newProtection >= 0) {
+            std::uintptr_t runBegin = 0;
+            std::uintptr_t runEnd = 0;
+            const auto flushReopen = [&]() noexcept {
+                if (runEnd > runBegin && newProtection != PROT_NONE) {
+                    ::mprotect(reinterpret_cast<void*>(runBegin), runEnd - runBegin, newProtection);
+                }
+                runBegin = 0;
+                runEnd = 0;
+            };
+            forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) noexcept {
+                if ((state & ReadTrapped) == 0) return;
+                state &= static_cast<std::uint8_t>(~ReadTrapped);
+                if (newProtection != PROT_NONE && !trapCovers(page, page + _page) && !resolvingCovers(page, page + _page, Owner::Any)) {
+                    if (runEnd == page) runEnd = page + _page;
+                    else {
+                        flushReopen();
+                        runBegin = page;
+                        runEnd = page + _page;
+                    }
+                }
+            });
+            flushReopen();
+        }
+        const bool erased = eraseNoexcept(begin, end, rangeSplitNodePtr);
+        std::map<std::uintptr_t, std::uintptr_t>::node_type emptyNode;
+        auto& discardNode = discardNodePtr != nullptr ? *discardNodePtr : emptyNode;
+        if (newProtection == PROT_NONE) {
+            clearDiscarded(begin, end, discardNode);
+        } else if (erased && (newProtection < 0 || (newProtection & (PROT_READ | PROT_WRITE)) != 0)) {
+            recordDiscarded(begin, end, discardNode);
+        }
+        return erased;
+    }
+
+    bool DiscardLockedNoexcept(PreparedDiscard* prepared, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        return DiscardLockedWithNodesNoexcept(
+            prepared != nullptr ? &prepared->discardNode : nullptr,
+            prepared != nullptr ? &prepared->rangeSplitNode : nullptr,
+            begin, end, newProtection);
+    }
+
+    bool DiscardBatchLockedNoexcept(PreparedDiscardBatch* batch, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        if (!_available || end <= begin) return false;
+        begin = pageStart(begin);
+        end = pageEnd(end);
+        if (end <= begin) return false;
+        auto* discardNode = batch != nullptr && batch->nextDiscardNode < batch->discardNodes.size() ? &batch->discardNodes[batch->nextDiscardNode] : nullptr;
+        std::map<std::uintptr_t, Range>::node_type* rangeSplitNode = nullptr;
+        if (batch != nullptr) {
+            for (std::size_t i = batch->nextCut; i < batch->cuts.size(); ++i) {
+                if (batch->cuts[i].begin == begin && batch->cuts[i].end == end) {
+                    if (batch->cuts[i].rangeSplitNode) rangeSplitNode = &batch->cuts[i].rangeSplitNode;
+                    batch->nextCut = i + 1;
+                    break;
+                }
+            }
+            if (rangeSplitNode == nullptr) {
+                for (std::size_t i = 0; i < batch->nextCut && i < batch->cuts.size(); ++i) {
+                    if (batch->cuts[i].begin == begin && batch->cuts[i].end == end && batch->cuts[i].rangeSplitNode) {
+                        rangeSplitNode = &batch->cuts[i].rangeSplitNode;
+                        break;
+                    }
+                }
+            }
+        }
+        const bool erased = DiscardLockedWithNodesNoexcept(discardNode, rangeSplitNode, begin, end, newProtection);
+        if (discardNode != nullptr && !*discardNode) ++batch->nextDiscardNode;
+        return erased;
+    }
+
+    bool DiscardBatchNoexcept(PreparedDiscardBatch* batch, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        if (!_available || end <= begin) return false;
+        const std::unique_lock transitionLock(_transitionLock);
+        return DiscardBatchLockedNoexcept(batch, begin, end, newProtection);
+    }
+
+    bool DiscardNoexcept(PreparedDiscard* prepared, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        if (!_available || end <= begin) return false;
+        const std::unique_lock transitionLock(_transitionLock);
+        return DiscardLockedNoexcept(prepared, begin, end, newProtection);
+    }
+
+    bool DiscardLocked(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+        if (!_available || end <= begin) return false;
+        std::unique_ptr<PreparedDiscard> prepared(PrepareDiscard(begin, end));
+        return DiscardLockedNoexcept(prepared.get(), begin, end, newProtection);
+    }
+
+    bool Discard(std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) {
+        if (!_available || end <= begin) return false;
+        std::unique_ptr<PreparedDiscard> prepared(PrepareDiscard(begin, end));
+        return DiscardNoexcept(prepared.get(), begin, end, newProtection);
     }
 
     bool Covers(std::uintptr_t begin, std::uintptr_t end) {
@@ -1306,6 +1616,7 @@ public:
         if (end <= begin) return true;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
         {
+            const std::shared_lock transitionLock(_transitionLock);
             const Lock lock(_lock);
             if (take != Take::Fresh && !covers(begin, end)) return false;
             forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
@@ -1368,6 +1679,7 @@ public:
         if (end <= begin) return true;
         std::vector<std::uintptr_t> trapped;
         {
+            const std::shared_lock transitionLock(_transitionLock);
             const Lock lock(_lock);
             if (!trapCovers(begin, end) && !resolvingCovers(begin, end, Owner::Others)) {
                 untrap(begin, end);
@@ -1511,6 +1823,11 @@ public:
         if (std::any_of(same, other, [&](const auto& trap) { return trap.second == end; })) return true;
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
+        bool readWrite = true;
+        forEachPage(first, last, [&](std::uintptr_t, std::uint8_t& state) {
+            if ((state & ProtectionMask) != (PROT_READ | PROT_WRITE)) readWrite = false;
+        });
+        if (!readWrite) return false;
         if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) return false;
         _traps.emplace(begin, end);
         forEachPage(first, last, [](std::uintptr_t, std::uint8_t& state) { state |= ReadTrapped; });
@@ -1580,11 +1897,6 @@ private:
         unsigned count = 0;
     };
 
-    struct Range {
-        std::uintptr_t end;
-        std::vector<std::uint8_t> pages;
-    };
-
     struct Mutex {
         Mutex() {
             pthread_mutexattr_t attributes;
@@ -1648,7 +1960,9 @@ private:
         constexpr unsigned DataAbort = 0x24;
         constexpr unsigned ExceptionClassShift = 26;
         constexpr unsigned WriteAccess = 1u << 6;
-        return (state->__es.__esr >> ExceptionClassShift) == DataAbort && (state->__es.__esr & WriteAccess) != 0;
+        constexpr unsigned FaultStatusMask = 0x3fu;
+        constexpr unsigned AlignmentFault = 0x21u;
+        return (state->__es.__esr >> ExceptionClassShift) == DataAbort && (state->__es.__esr & WriteAccess) != 0 && (state->__es.__esr & FaultStatusMask) != AlignmentFault;
 #else
         return false;
 #endif
@@ -1672,13 +1986,100 @@ private:
         if (previous.sa_handler == SIG_DFL) ::raise(signal);
     }
 
+    static std::map<std::uintptr_t, std::uintptr_t>::node_type makeDiscardNode() {
+        std::map<std::uintptr_t, std::uintptr_t> tmp;
+        return tmp.extract(tmp.emplace(0, 0).first);
+    }
+
+    static std::map<std::uintptr_t, Range>::node_type makeRangeNode() {
+        std::map<std::uintptr_t, Range> tmp;
+        return tmp.extract(tmp.emplace(0, Range{0, {}}).first);
+    }
+
+    void recordDiscarded(std::uintptr_t begin, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& node) noexcept {
+        if (end <= begin) return;
+        auto it = _discarded.lower_bound(begin);
+        if (it != _discarded.begin() && std::prev(it)->second >= begin) --it;
+        std::uintptr_t mergedBegin = begin;
+        std::uintptr_t mergedEnd = end;
+        auto first = it;
+        while (it != _discarded.end() && it->first <= mergedEnd) {
+            mergedBegin = std::min(mergedBegin, it->first);
+            mergedEnd = std::max(mergedEnd, it->second);
+            ++it;
+        }
+        if (first != it) {
+            auto reused = _discarded.extract(first++);
+            _discarded.erase(first, it);
+            reused.key() = mergedBegin;
+            reused.mapped() = mergedEnd;
+            _discarded.insert(std::move(reused));
+        } else if (node) {
+            node.key() = mergedBegin;
+            node.mapped() = mergedEnd;
+            _discarded.insert(std::move(node));
+        }
+    }
+
+    void clearDiscarded(std::uintptr_t begin, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& splitNode) noexcept {
+        if (end <= begin) return;
+        auto it = _discarded.lower_bound(begin);
+        if (it != _discarded.begin() && std::prev(it)->second > begin) --it;
+        while (it != _discarded.end() && it->first < end) {
+            const auto rangeBegin = it->first;
+            const auto rangeEnd = it->second;
+            if (rangeBegin < begin && rangeEnd > end) {
+                it->second = begin;
+                if (splitNode) {
+                    splitNode.key() = end;
+                    splitNode.mapped() = rangeEnd;
+                    _discarded.insert(std::move(splitNode));
+                }
+                break;
+            }
+            if (rangeBegin < begin) {
+                it->second = begin;
+                ++it;
+            } else if (rangeEnd > end) {
+                auto reused = _discarded.extract(it++);
+                reused.key() = end;
+                reused.mapped() = rangeEnd;
+                _discarded.insert(std::move(reused));
+                break;
+            } else {
+                it = _discarded.erase(it);
+            }
+        }
+    }
+
+    bool isDiscarded(std::uintptr_t page) const noexcept {
+        auto it = _discarded.upper_bound(page);
+        return it != _discarded.begin() && page < std::prev(it)->second;
+    }
+
+    bool retryDiscarded(std::uintptr_t address, std::uintptr_t page, bool write) const {
+        if (!isDiscarded(page)) return false;
+        mach_vm_address_t regionAddress = page;
+        mach_vm_size_t regionSize = 0;
+        vm_region_basic_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &regionAddress, &regionSize, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) return false;
+        const vm_prot_t needed = write ? VM_PROT_WRITE : VM_PROT_READ;
+        if (regionAddress > page || page >= regionAddress + regionSize || (info.protection & needed) == 0) return false;
+        std::uint8_t value = 0;
+        mach_vm_size_t copied = 0;
+        return mach_vm_read_overwrite(mach_task_self(), address, sizeof(value), reinterpret_cast<mach_vm_address_t>(&value), &copied) == KERN_SUCCESS && copied == sizeof(value);
+    }
+
     bool record(std::uintptr_t address) {
         const auto page = pageStart(address);
+        const std::shared_lock transitionLock(_transitionLock);
         const FaultLock lock(_lock);
         auto it = _ranges.upper_bound(page);
-        if (it == _ranges.begin()) return false;
+        if (it == _ranges.begin()) return retryDiscarded(address, page, true);
         --it;
-        if (page >= it->second.end) return false;
+        if (page >= it->second.end) return retryDiscarded(address, page, true);
         auto& pages = it->second.pages;
         const auto index = static_cast<std::size_t>((page - it->first) / _page);
         auto& state = pages[index];
@@ -1707,9 +2108,10 @@ private:
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const auto page = pageStart(address);
         {
+            const std::shared_lock transitionLock(_transitionLock);
             const FaultLock lock(_lock);
             auto* state = pageState(page);
-            if (state == nullptr) return false;
+            if (state == nullptr) return retryDiscarded(address, page, write);
             if ((*state & ReadTrapped) == 0) return retryUntrapped(page, *state, write);
             const bool own = resolvingCovers(page, page + _page, Owner::Self) || pthread_equal(pthread_self(), _resolverThread);
             const auto bypass = _bypass.load(std::memory_order_acquire);
@@ -1780,6 +2182,7 @@ private:
                 waitForResolving(page, page + _page);
                 resolve(page, page + _page);
                 {
+                    const std::shared_lock transitionLock(_transitionLock);
                     const Lock lock(_lock);
                     untrap(page, page + _page);
                 }
@@ -1825,6 +2228,7 @@ private:
             taken.push_back(deferred);
             resolver(deferred.first, deferred.second);
         }
+        const std::shared_lock transitionLock(_transitionLock);
         const Lock lock(_lock);
         for (const auto& [first, last] : taken) {
             const auto found = std::find_if(_resolving.begin(), _resolving.end(), [&](const Resolving& entry) { return entry.begin == first && entry.end == last && pthread_equal(entry.owner, self); });
@@ -1883,6 +2287,7 @@ private:
                 waitForResolving(begin, end);
                 resolve(begin, end);
             }
+            const std::shared_lock transitionLock(_transitionLock);
             const Lock lock(_lock);
             if (trapCovers(pageStart(begin), pageEnd(end)) || resolvingCovers(pageStart(begin), pageEnd(end), Owner::Others)) continue;
             if (restore) untrap(begin, end);
@@ -1915,20 +2320,21 @@ private:
         return std::any_of(_traps.begin(), _traps.end(), [&](const auto& trap) { return trap.first < end && begin < trap.second; });
     }
 
-    void untrap(std::uintptr_t begin, std::uintptr_t end) {
+    void untrapNoAlloc(std::uintptr_t begin, std::uintptr_t end) noexcept {
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> remaining;
-        for (const auto& trap : _traps)
-            if (trap.first < last && first < trap.second) remaining.push_back(trap);
-        forEachPage(first, last, [&](std::uintptr_t page, std::uint8_t& state) {
+        forEachPage(first, last, [&](std::uintptr_t page, std::uint8_t& state) noexcept {
             if ((state & ReadTrapped) == 0) return;
-            if (std::any_of(remaining.begin(), remaining.end(), [&](const auto& trap) { return trap.first < page + _page && page < trap.second; })) return;
+            if (trapCovers(page, page + _page)) return;
             if (resolvingCovers(page, page + _page, Owner::Others)) return;
             state = static_cast<std::uint8_t>(state & ~ReadTrapped);
             ::mprotect(reinterpret_cast<void*>(page), _page, untrappedProtection(state));
             ++_untrapGeneration;
         });
+    }
+
+    void untrap(std::uintptr_t begin, std::uintptr_t end) {
+        untrapNoAlloc(begin, end);
     }
 
     static int untrappedProtection(std::uint8_t state) {
@@ -1994,7 +2400,82 @@ private:
         return false;
     }
 
-    bool erase(std::uintptr_t begin, std::uintptr_t end) {
+    bool eraseNoexcept(std::uintptr_t begin, std::uintptr_t end, std::map<std::uintptr_t, Range>::node_type* splitNode) noexcept {
+        bool removed = false;
+        auto it = _ranges.upper_bound(begin);
+        if (it != _ranges.begin()) --it;
+        while (it != _ranges.end() && it->first < end) {
+            const auto rangeBegin = it->first;
+            const auto rangeEnd = it->second.end;
+            if (rangeEnd <= begin) {
+                ++it;
+                continue;
+            }
+            removed = true;
+            const auto cutBegin = std::max(begin, rangeBegin);
+            const auto cutEnd = std::min(end, rangeEnd);
+            if (rangeBegin < cutBegin && cutEnd < rangeEnd) {
+                const auto leftCount = static_cast<std::size_t>((cutBegin - rangeBegin) / _page);
+                const auto rightOffset = static_cast<std::size_t>((cutEnd - rangeBegin) / _page);
+                const auto rightCount = static_cast<std::size_t>((rangeEnd - cutEnd) / _page);
+                const auto placeLeftInSplit = [&]() noexcept {
+                    auto& leftPages = splitNode->mapped().pages;
+                    leftPages.assign(it->second.pages.begin(), it->second.pages.begin() + leftCount);
+                    splitNode->key() = rangeBegin;
+                    splitNode->mapped().end = cutBegin;
+                    auto rightNode = _ranges.extract(it);
+                    auto& rightPages = rightNode.mapped().pages;
+                    rightPages.erase(rightPages.begin(), rightPages.begin() + rightOffset);
+                    rightNode.key() = cutEnd;
+                    _ranges.insert(std::move(*splitNode));
+                    _ranges.insert(std::move(rightNode));
+                };
+                const auto placeRightInSplit = [&]() noexcept {
+                    auto& rightPages = splitNode->mapped().pages;
+                    rightPages.assign(it->second.pages.begin() + rightOffset, it->second.pages.end());
+                    splitNode->key() = cutEnd;
+                    splitNode->mapped().end = rangeEnd;
+                    it->second.end = cutBegin;
+                    it->second.pages.resize(leftCount);
+                    _ranges.insert(std::move(*splitNode));
+                };
+                if (splitNode != nullptr && *splitNode) {
+                    if (leftCount <= rightCount && splitNode->mapped().pages.capacity() >= leftCount) {
+                        placeLeftInSplit();
+                    } else if (splitNode->mapped().pages.capacity() >= rightCount) {
+                        placeRightInSplit();
+                    } else if (splitNode->mapped().pages.capacity() >= leftCount) {
+                        placeLeftInSplit();
+                    } else {
+                        it->second.end = cutBegin;
+                        it->second.pages.resize(leftCount);
+                    }
+                } else {
+                    it->second.end = cutBegin;
+                    it->second.pages.resize(leftCount);
+                }
+                break;
+            }
+            if (rangeBegin < cutBegin) {
+                it->second.end = cutBegin;
+                it->second.pages.resize(static_cast<std::size_t>((cutBegin - rangeBegin) / _page));
+                ++it;
+            } else if (cutEnd < rangeEnd) {
+                const auto dropCount = static_cast<std::size_t>((cutEnd - rangeBegin) / _page);
+                auto node = _ranges.extract(it++);
+                auto& pages = node.mapped().pages;
+                pages.erase(pages.begin(), pages.begin() + dropCount);
+                node.key() = cutEnd;
+                _ranges.insert(std::move(node));
+                break;
+            } else {
+                it = _ranges.erase(it);
+            }
+        }
+        return removed;
+    }
+
+    bool erase(std::uintptr_t begin, std::uintptr_t end, bool restorePermissions = true) {
         bool removed = false;
         auto it = _ranges.upper_bound(begin);
         if (it != _ranges.begin()) --it;
@@ -2010,9 +2491,11 @@ private:
             it = _ranges.erase(it);
             const auto cutBegin = std::max(begin, rangeBegin);
             const auto cutEnd = std::min(end, rangeEnd);
-            for (auto page = cutBegin; page < cutEnd; page += _page) {
-                const auto state = pages[(page - rangeBegin) / _page];
-                if ((state & (Protected | ReadTrapped)) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
+            if (restorePermissions) {
+                for (auto page = cutBegin; page < cutEnd; page += _page) {
+                    const auto state = pages[(page - rangeBegin) / _page];
+                    if ((state & (Protected | ReadTrapped)) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
+                }
             }
             if (rangeBegin < cutBegin) _ranges.emplace(rangeBegin, Range{cutBegin, std::vector<std::uint8_t>(pages.begin(), pages.begin() + (cutBegin - rangeBegin) / _page)});
             if (cutEnd < rangeEnd) it = _ranges.emplace(cutEnd, Range{rangeEnd, std::vector<std::uint8_t>(pages.begin() + (cutEnd - rangeBegin) / _page, pages.end())}).first;
@@ -2025,6 +2508,7 @@ private:
     bool _available = false;
     std::shared_mutex _transitionLock;
     Mutex _lock;
+    std::map<std::uintptr_t, std::uintptr_t> _discarded;
     std::map<std::uintptr_t, Range> _ranges;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _ownStores;
@@ -2619,6 +3103,150 @@ bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t byte
     static_cast<void>(pointer);
     static_cast<void>(bytes);
     return false;
+#endif
+}
+
+bool GuestWriteWatchDiscard_nid_no_patch(const void* pointer, std::size_t bytes, int newProtection) {
+#ifdef APS5_GUEST_WRITE_WATCH
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+#if defined(APS5_LINUX_READ_TRAPS)
+    const bool unregistered = Watch::Get().Unregister(begin, begin + bytes, false);
+    ReadTraps::Get().Discard(begin, begin + bytes, newProtection);
+    return unregistered;
+#elif defined(__APPLE__)
+    return Watch::Get().Discard(begin, begin + bytes, newProtection);
+#else
+    static_cast<void>(newProtection);
+    return Watch::Get().Unregister(begin, begin + bytes);
+#endif
+#elif defined(APS5_WINDOWS_READ_TRAPS)
+    static_cast<void>(newProtection);
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    ReadTraps::Get().Forget(begin, begin + bytes);
+    return false;
+#else
+    static_cast<void>(pointer);
+    static_cast<void>(bytes);
+    static_cast<void>(newProtection);
+    return false;
+#endif
+}
+
+void* GuestWriteWatchPrepareDiscard_nid_no_patch(const void* pointer, std::size_t bytes) {
+#if defined(__APPLE__)
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    return Watch::Get().PrepareDiscard(begin, begin + bytes);
+#else
+    static_cast<void>(pointer);
+    static_cast<void>(bytes);
+    return nullptr;
+#endif
+}
+
+bool GuestWriteWatchCommitDiscard_nid_no_patch(void* preparedDiscard, void* replaceGuard, const void* pointer, std::size_t bytes, int newProtection) noexcept {
+#if defined(__APPLE__)
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    auto* prepared = static_cast<Watch::PreparedDiscard*>(preparedDiscard);
+    if (replaceGuard != nullptr) return Watch::Get().DiscardLockedNoexcept(prepared, begin, begin + bytes, newProtection);
+    return Watch::Get().DiscardNoexcept(prepared, begin, begin + bytes, newProtection);
+#else
+    static_cast<void>(preparedDiscard);
+    try {
+        if (replaceGuard != nullptr) return GuestWriteWatchDiscardReplacing_nid_no_patch(replaceGuard, pointer, bytes, newProtection);
+        return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "GuestWriteWatch: discard failed for %p+0x%zx (%s)\n", pointer, bytes, error.what());
+        std::abort();
+    } catch (...) {
+        std::fprintf(stderr, "GuestWriteWatch: discard failed for %p+0x%zx\n", pointer, bytes);
+        std::abort();
+    }
+#endif
+}
+
+void GuestWriteWatchDestroyPreparedDiscard_nid_no_patch(void* preparedDiscard) noexcept {
+#if defined(__APPLE__)
+    delete static_cast<Watch::PreparedDiscard*>(preparedDiscard);
+#else
+    static_cast<void>(preparedDiscard);
+#endif
+}
+
+void* GuestWriteWatchPrepareDiscardRanges_nid_no_patch(const std::uintptr_t* starts, const std::uintptr_t* ends, std::size_t count, bool forUnmap) {
+#if defined(__APPLE__)
+    return Watch::Get().PrepareDiscardRanges(starts, ends, count, forUnmap);
+#else
+    static_cast<void>(starts);
+    static_cast<void>(ends);
+    static_cast<void>(count);
+    static_cast<void>(forUnmap);
+    return nullptr;
+#endif
+}
+
+bool GuestWriteWatchCommitDiscardRange_nid_no_patch(void* preparedBatch, void* replaceGuard, const void* pointer, std::size_t bytes, int newProtection) noexcept {
+#if defined(__APPLE__)
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    auto* batch = static_cast<Watch::PreparedDiscardBatch*>(preparedBatch);
+    if (replaceGuard != nullptr) return Watch::Get().DiscardBatchLockedNoexcept(batch, begin, begin + bytes, newProtection);
+    return Watch::Get().DiscardBatchNoexcept(batch, begin, begin + bytes, newProtection);
+#else
+    static_cast<void>(preparedBatch);
+    try {
+        if (replaceGuard != nullptr) return GuestWriteWatchDiscardReplacing_nid_no_patch(replaceGuard, pointer, bytes, newProtection);
+        return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "GuestWriteWatch: batch discard failed for %p+0x%zx (%s)\n", pointer, bytes, error.what());
+        std::abort();
+    } catch (...) {
+        std::fprintf(stderr, "GuestWriteWatch: batch discard failed for %p+0x%zx\n", pointer, bytes);
+        std::abort();
+    }
+#endif
+}
+
+void GuestWriteWatchDestroyPreparedDiscardRanges_nid_no_patch(void* preparedBatch) noexcept {
+#if defined(__APPLE__)
+    delete static_cast<Watch::PreparedDiscardBatch*>(preparedBatch);
+#else
+    static_cast<void>(preparedBatch);
+#endif
+}
+
+void* GuestWriteWatchBeginReplace_nid_no_patch() {
+#if defined(APS5_LINUX_READ_TRAPS)
+    return new std::unique_lock<std::shared_mutex>(ReadTraps::Get().LockTransition());
+#elif defined(__APPLE__)
+    return new std::unique_lock<std::shared_mutex>(Watch::Get().LockTransition());
+#else
+    return nullptr;
+#endif
+}
+
+bool GuestWriteWatchDiscardReplacing_nid_no_patch(void* replaceGuard, const void* pointer, std::size_t bytes, int newProtection) {
+    if (replaceGuard == nullptr) return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
+#ifdef APS5_GUEST_WRITE_WATCH
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+#if defined(APS5_LINUX_READ_TRAPS)
+    const bool unregistered = Watch::Get().Unregister(begin, begin + bytes, false);
+    ReadTraps::Get().DiscardLocked(begin, begin + bytes, newProtection);
+    return unregistered;
+#elif defined(__APPLE__)
+    return Watch::Get().DiscardLocked(begin, begin + bytes, newProtection);
+#else
+    static_cast<void>(newProtection);
+    return Watch::Get().Unregister(begin, begin + bytes);
+#endif
+#else
+    return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
+#endif
+}
+
+void GuestWriteWatchEndReplace_nid_no_patch(void* replaceGuard) noexcept {
+#if defined(APS5_LINUX_READ_TRAPS) || defined(__APPLE__)
+    delete static_cast<std::unique_lock<std::shared_mutex>*>(replaceGuard);
+#else
+    static_cast<void>(replaceGuard);
 #endif
 }
 

@@ -58,6 +58,7 @@
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -297,7 +298,7 @@ bool APS5_VABI _ZNK3WTF8JSONImpl10ObjectBase9getStringERKNS_6StringERS2_(const O
     if (!entry) return false;
     const Value& value = Checked(entry->value.Get());
     if (value.valueType != ValueType::String || !value.data.string) return false;
-    value.data.string->refCount += 2U;
+    std::atomic_ref<unsigned>(value.data.string->refCount).fetch_add(2U, std::memory_order_relaxed);
     output = String(value.data.string);
     return true;
 }

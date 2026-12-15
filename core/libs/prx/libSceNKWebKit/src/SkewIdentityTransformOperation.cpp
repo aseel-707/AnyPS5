@@ -68,10 +68,10 @@ using WebCore::IdentityTransformOperation;
 using WebCore::LegacyTransformOperation;
 using WebCore::SkewTransformOperation;
 
-constexpr std::uint32_t kOperationSkewX = 9;
-constexpr std::uint32_t kOperationSkewY = 10;
-constexpr std::uint32_t kOperationSkew = 11;
-constexpr std::uint32_t kOperationIdentity = 20;
+constexpr std::uint32_t kOperationSkewX = static_cast<std::uint32_t>(WebCore::TransformOperation::Type::SkewX);
+constexpr std::uint32_t kOperationSkewY = static_cast<std::uint32_t>(WebCore::TransformOperation::Type::SkewY);
+constexpr std::uint32_t kOperationSkew = static_cast<std::uint32_t>(WebCore::TransformOperation::Type::Skew);
+constexpr std::uint32_t kOperationIdentity = static_cast<std::uint32_t>(WebCore::TransformOperation::Type::Identity);
 
 struct ErrnoGuard {
     int saved{errno};
@@ -310,11 +310,12 @@ const char* OperationTypeName(std::uint32_t type) {
     case 14: return "scale3d";
     case 15: return "translateZ";
     case 16: return "translate3d";
-    case 17: return "rotate3d";
-    case 18: return "matrix3d";
-    case 19: return "perspective";
-    case 20: return "identity";
-    case 21: return "none";
+    case 17: return "rotateZ";
+    case 18: return "rotate3d";
+    case 19: return "matrix3d";
+    case 20: return "perspective";
+    case 21: return "identity";
+    case 22: return "none";
     default: return nullptr;
     }
 }

@@ -91,7 +91,7 @@ float PerspectiveValue(const WebCore::PerspectiveTransformOperation* self) {
     }
 }
 
-constexpr std::uint32_t PerspectiveOperationType = 19;
+constexpr std::uint32_t PerspectiveOperationType = static_cast<std::uint32_t>(WebCore::TransformOperation::Type::Perspective);
 
 struct ErrnoGuard {
     int saved{errno};

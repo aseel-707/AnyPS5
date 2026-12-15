@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
@@ -110,22 +111,47 @@ struct PrtAperture {
 
 struct NamedRange {
  uintptr_t end;
- std::string name;
+ std::array<char, 32> name{};
 };
 
 std::mutex g_rangeNameLock;
 std::map<uintptr_t, NamedRange> g_rangeNames;
 
-void EraseRangeNames(uintptr_t start, uintptr_t end) {
+std::map<uintptr_t, NamedRange>::node_type MakeRangeNameSplitNode() {
+ std::map<uintptr_t, NamedRange> scratch;
+ return scratch.extract(scratch.emplace(0, NamedRange{0, {}}).first);
+}
+
+void EraseRangeNamesNoexcept(uintptr_t start, uintptr_t end, std::map<uintptr_t, NamedRange>::node_type& splitNode) noexcept {
  auto it = g_rangeNames.lower_bound(start);
  if (it != g_rangeNames.begin() && std::prev(it)->second.end > start) --it;
  while (it != g_rangeNames.end() && it->first < end) {
   const auto rangeStart = it->first;
   const auto range = it->second;
-  it = g_rangeNames.erase(it);
-  if (rangeStart < start) g_rangeNames.emplace(rangeStart, NamedRange{start, range.name});
-  if (range.end > end) it = g_rangeNames.emplace(end, NamedRange{range.end, range.name}).first;
+  if (rangeStart < start && range.end > end) {
+   it->second.end = start;
+   splitNode.key() = end;
+   splitNode.mapped() = NamedRange{range.end, range.name};
+   g_rangeNames.insert(std::move(splitNode));
+   break;
+  }
+  if (rangeStart < start) {
+   it->second.end = start;
+   ++it;
+  } else if (range.end > end) {
+   auto node = g_rangeNames.extract(it++);
+   node.key() = end;
+   g_rangeNames.insert(std::move(node));
+   break;
+  } else {
+   it = g_rangeNames.erase(it);
+  }
  }
+}
+
+void EraseRangeNames(uintptr_t start, uintptr_t end) {
+ auto splitNode = MakeRangeNameSplitNode();
+ EraseRangeNamesNoexcept(start, end, splitNode);
 }
 
 int CopyRangeName(const char* name, std::size_t maximum, std::string& copy) {
@@ -151,9 +177,12 @@ int NameVirtualRange(const void* addr, uint64_t len, std::string name) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
  if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
  GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
+ NamedRange entry{start + len, {}};
+ const std::size_t copyLen = std::min<std::size_t>(name.size(), entry.name.size() - 1);
+ if (copyLen != 0) std::memcpy(entry.name.data(), name.data(), copyLen);
  std::lock_guard lock(g_rangeNameLock);
  EraseRangeNames(start, start + len);
- g_rangeNames.emplace(start, NamedRange{start + len, std::move(name)});
+ g_rangeNames.emplace(start, entry);
  return 0;
 }
 
@@ -164,7 +193,7 @@ void NameMappedRange(const void* addr, uint64_t len, const char* name) {
 static int ReadMapSlot(void** addr, void*& hint) {
  if (!addr) return 0;
  const int savedErrno = errno;
- const bool usable = GuestCopyIn_nid_no_patch(&hint, addr, sizeof(hint)) && GuestWritable_nid_no_patch(addr, sizeof(hint));
+ const bool usable = GuestCopyIn_nid_no_patch(&hint, addr, sizeof(hint)) && GuestCopyOut_nid_no_patch(addr, &hint, sizeof(hint));
  errno = savedErrno;
  return usable ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
@@ -176,6 +205,9 @@ static int WriteMapSlot(void** addr, void* mapped) {
  return copied ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
+struct MapSlotRollbackScratch;
+static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt& receipt, MapSlotRollbackScratch& rollbackScratch);
+
 void ApplyRangeName(uintptr_t address, VirtualQueryInfo* info) {
  std::lock_guard lock(g_rangeNameLock);
  auto next = g_rangeNames.upper_bound(address);
@@ -184,7 +216,7 @@ void ApplyRangeName(uintptr_t address, VirtualQueryInfo* info) {
   if (address < containing->second.end) {
    info->start = std::max<uintptr_t>(info->start, containing->first);
    info->end = std::min<uintptr_t>(info->end, containing->second.end);
-   std::strncpy(info->name, containing->second.name.c_str(), sizeof(info->name) - 1);
+   std::strncpy(info->name, containing->second.name.data(), sizeof(info->name) - 1);
    return;
   }
   info->start = std::max<uintptr_t>(info->start, containing->second.end);
@@ -207,6 +239,45 @@ PrtAperture g_prtApertures[PRT_APERTURE_COUNT] = {};
 
 std::mutex g_flexibleLock;
 std::map<uintptr_t, size_t> g_flexibleRanges;
+std::vector<std::map<uintptr_t, size_t>::node_type> g_flexibleSplitNodes;
+std::vector<std::map<uintptr_t, size_t>::node_type> g_lockedSplitNodes;
+std::vector<std::map<uintptr_t, NamedRange>::node_type> g_nameSplitNodes;
+
+void _reserveFlexibleSplitNodesLocked(size_t count) {
+    if (g_flexibleSplitNodes.size() >= count) return;
+    g_flexibleSplitNodes.reserve(count);
+    while (g_flexibleSplitNodes.size() < count) {
+        std::map<uintptr_t, size_t> scratch;
+        scratch.emplace(0, 0);
+        g_flexibleSplitNodes.push_back(scratch.extract(scratch.begin()));
+    }
+}
+
+void _reserveRollbackMetadataNodesLocked(size_t count) {
+    if (g_lockedSplitNodes.size() < count) {
+        g_lockedSplitNodes.reserve(count);
+        while (g_lockedSplitNodes.size() < count) {
+            std::map<uintptr_t, size_t> scratch;
+            scratch.emplace(0, 0);
+            g_lockedSplitNodes.push_back(scratch.extract(scratch.begin()));
+        }
+    }
+    if (g_nameSplitNodes.size() < count) {
+        g_nameSplitNodes.reserve(count);
+        while (g_nameSplitNodes.size() < count) {
+            g_nameSplitNodes.push_back(MakeRangeNameSplitNode());
+        }
+    }
+}
+
+void _prepareOverlapSplitNodesLocked(size_t pieces) {
+    _reserveFlexibleSplitNodesLocked(pieces + 2);
+}
+
+void _prepareSerialRollbackNodesLocked(size_t pieces) {
+    _reserveFlexibleSplitNodesLocked(pieces + 2);
+    _reserveRollbackMetadataNodesLocked(pieces);
+}
 
 size_t _flexibleUsedLocked() {
     size_t used = 0;
@@ -214,24 +285,57 @@ size_t _flexibleUsedLocked() {
     return used;
 }
 
-void _releaseFlexibleLocked(uintptr_t start, size_t len) {
-    const uintptr_t end = start + len;
+void _releaseFlexibleLocked(uintptr_t start, size_t len) noexcept {
+    if (len == 0) return;
+    const uintptr_t end = len > std::numeric_limits<uintptr_t>::max() - start ? std::numeric_limits<uintptr_t>::max() : start + len;
     auto it = g_flexibleRanges.upper_bound(start);
     if (it != g_flexibleRanges.begin()) --it;
     while (it != g_flexibleRanges.end() && it->first < end) {
         const uintptr_t rangeStart = it->first;
         const uintptr_t rangeEnd = rangeStart + it->second;
         if (rangeEnd <= start) { ++it; continue; }
+        const bool keepLeft = rangeStart < start;
+        const bool keepRight = rangeEnd > end;
+        if (keepLeft && keepRight) {
+            assert(!g_flexibleSplitNodes.empty());
+            it->second = start - rangeStart;
+            auto node = std::move(g_flexibleSplitNodes.back());
+            g_flexibleSplitNodes.pop_back();
+            node.key() = end;
+            node.mapped() = rangeEnd - end;
+            g_flexibleRanges.insert(std::move(node));
+            break;
+        }
+        if (keepLeft) {
+            it->second = start - rangeStart;
+            ++it;
+            continue;
+        }
+        if (keepRight) {
+            auto node = g_flexibleRanges.extract(it);
+            node.key() = end;
+            node.mapped() = rangeEnd - end;
+            g_flexibleRanges.insert(std::move(node));
+            break;
+        }
         it = g_flexibleRanges.erase(it);
-        if (rangeStart < start) g_flexibleRanges[rangeStart] = start - rangeStart;
-        if (rangeEnd > end) g_flexibleRanges[end] = rangeEnd - end;
     }
 }
 
-int _mapFlexible(void** addr, size_t len, int prot, int flags) {
+void _insertFlexibleLocked(uintptr_t start, size_t len) noexcept {
+    assert(!g_flexibleSplitNodes.empty());
+    auto node = std::move(g_flexibleSplitNodes.back());
+    g_flexibleSplitNodes.pop_back();
+    node.key() = start;
+    node.mapped() = len;
+    g_flexibleRanges.insert(std::move(node));
+}
+
+int _mapFlexible(void** addr, size_t len, int prot, int flags, MapReceipt* receipt = nullptr) {
     const size_t configured = _configuredFlexibleSize();
     const size_t images = GuestImageSegmentBytes_nid_no_patch();
     std::lock_guard lock(g_flexibleLock);
+    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
     size_t replaced = 0;
     constexpr int MapFixed = 0x10;
     constexpr int MapNoOverwrite = 0x80;
@@ -251,17 +355,95 @@ int _mapFlexible(void** addr, size_t len, int prot, int flags) {
         std::fprintf(stderr, "[memory] flexible memory exhausted: request 0x%zx with 0x%zx of 0x%zx in use\n", len, used, configured);
         return SCE_KERNEL_ERROR_ENOMEM;
     }
-    const int result = DoMapFlexibleAnon(addr, len, prot, flags);
+    _reserveFlexibleSplitNodesLocked(2);
+    const int result = DoMapFlexibleAnon(addr, len, prot, flags, receipt);
     if (result == 0) {
         const auto start = reinterpret_cast<uintptr_t>(*addr);
         _releaseFlexibleLocked(start, len);
-        g_flexibleRanges[start] = len;
+        _insertFlexibleLocked(start, len);
     }
     return result;
 }
 
+int _mapDirect(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment, MapReceipt* receipt = nullptr) {
+    std::lock_guard lock(g_flexibleLock);
+    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
+    _reserveFlexibleSplitNodesLocked(1);
+    const int result = DoMapDirect(addr, len, prot, flags, direct_memory_start, alignment, receipt);
+    if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
+    return result;
+}
+
+int _mapSystemFlexible(void** addr, size_t len, int prot, int flags, MapReceipt* receipt = nullptr) {
+    std::lock_guard lock(g_flexibleLock);
+    ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
+    _reserveFlexibleSplitNodesLocked(1);
+    const int result = DoMapAnon(addr, len, prot, flags, PS5_PAGE_SIZE, false, false, receipt);
+    if (result == 0 && addr != nullptr) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(*addr), len);
+    return result;
+}
+
+void ForgetLockedRange(uintptr_t start, uintptr_t end);
+std::map<uintptr_t, size_t>::node_type MakeLockedRangeSplitNode();
+void ForgetLockedRangeNoexcept(uintptr_t start, uintptr_t end, std::map<uintptr_t, size_t>::node_type& splitNode) noexcept;
+
+struct MapSlotRollbackScratch {
+    std::vector<std::pair<std::uintptr_t, std::size_t>> unmappedPieces;
+    std::map<uintptr_t, size_t>::node_type lockedSplit;
+    std::map<uintptr_t, NamedRange>::node_type nameSplit;
+
+    MapSlotRollbackScratch() {
+        unmappedPieces.reserve(1);
+        lockedSplit = MakeLockedRangeSplitNode();
+        nameSplit = MakeRangeNameSplitNode();
+    }
+};
+
+static int CommitMapSlot(void** addr, void* mapped, size_t len, const MapReceipt& receipt, MapSlotRollbackScratch& rollbackScratch) {
+    if (receipt.slotWritten) return 0;
+    const int error = WriteMapSlot(addr, mapped);
+    if (error != 0 && !receipt.wasFixed && receipt.mappingSerial != 0 && mapped != nullptr && len != 0) {
+        rollbackScratch.unmappedPieces.clear();
+        std::lock_guard lock(g_flexibleLock);
+        {
+            ScopedOverlapUnmapObserver overlapRelease(&_prepareSerialRollbackNodesLocked, &_releaseFlexibleLocked);
+            try {
+                (void)DoMunmapIfSerial(mapped, len, receipt.mappingSerial, &rollbackScratch.unmappedPieces);
+            } catch (const std::exception& cleanupError) {
+                std::fprintf(stderr, "DirectMemory: CommitMapSlot serial rollback failed for %p+0x%zx (%s)\n", mapped, len, cleanupError.what());
+                std::abort();
+            } catch (...) {
+                std::fprintf(stderr, "DirectMemory: CommitMapSlot serial rollback failed for %p+0x%zx\n", mapped, len);
+                std::abort();
+            }
+        }
+        if (!rollbackScratch.unmappedPieces.empty()) {
+            const auto takeLockedSplit = [&]() noexcept -> std::map<uintptr_t, size_t>::node_type& {
+                if (rollbackScratch.lockedSplit) return rollbackScratch.lockedSplit;
+                assert(!g_lockedSplitNodes.empty());
+                return g_lockedSplitNodes.back();
+            };
+            for (const auto& [pieceStart, pieceBytes] : rollbackScratch.unmappedPieces) {
+                auto& node = takeLockedSplit();
+                const bool fromPool = &node != &rollbackScratch.lockedSplit;
+                ForgetLockedRangeNoexcept(pieceStart, pieceStart + pieceBytes, node);
+                if (fromPool && !node) g_lockedSplitNodes.pop_back();
+            }
+            std::lock_guard nameLock(g_rangeNameLock);
+            for (const auto& [pieceStart, pieceBytes] : rollbackScratch.unmappedPieces) {
+                auto& node = rollbackScratch.nameSplit ? rollbackScratch.nameSplit : g_nameSplitNodes.back();
+                const bool fromPool = &node != &rollbackScratch.nameSplit;
+                EraseRangeNamesNoexcept(pieceStart, pieceStart + pieceBytes, node);
+                if (fromPool && !node) g_nameSplitNodes.pop_back();
+            }
+        }
+    }
+    return error;
+}
+
 void _releaseFlexible(uintptr_t start, size_t len) {
     std::lock_guard lock(g_flexibleLock);
+    _reserveFlexibleSplitNodesLocked(1);
     _releaseFlexibleLocked(start, len);
 }
 
@@ -300,11 +482,59 @@ void ForgetLockedRangeLocked(uintptr_t start, uintptr_t end) {
     }
 }
 
+std::map<uintptr_t, size_t>::node_type MakeLockedRangeSplitNode() {
+    std::map<uintptr_t, size_t> scratch;
+    return scratch.extract(scratch.emplace(0, 0).first);
+}
+
+void ForgetLockedRangeNoexcept(uintptr_t start, uintptr_t end, std::map<uintptr_t, size_t>::node_type& splitNode) noexcept {
+    std::lock_guard lock(g_lockedRangesLock);
+    auto it = g_lockedRanges.upper_bound(start);
+    if (it != g_lockedRanges.begin()) --it;
+    while (it != g_lockedRanges.end() && it->first < end) {
+        const uintptr_t rangeStart = it->first;
+        const uintptr_t rangeEnd = rangeStart + it->second;
+        if (rangeEnd <= start) { ++it; continue; }
+        if (rangeStart < start && rangeEnd > end) {
+            it->second = start - rangeStart;
+            splitNode.key() = end;
+            splitNode.mapped() = rangeEnd - end;
+            g_lockedRanges.insert(std::move(splitNode));
+            break;
+        }
+        if (rangeStart < start) {
+            it->second = start - rangeStart;
+            ++it;
+        } else if (rangeEnd > end) {
+            auto node = g_lockedRanges.extract(it++);
+            node.key() = end;
+            node.mapped() = rangeEnd - end;
+            g_lockedRanges.insert(std::move(node));
+            break;
+        } else {
+            it = g_lockedRanges.erase(it);
+        }
+    }
+}
+
 void ForgetLockedRange(uintptr_t start, uintptr_t end) {
     std::lock_guard lock(g_lockedRangesLock);
     ForgetLockedRangeLocked(start, end);
 }
 
+}
+
+FlexibleAccountingGuard FlexibleAccountingLock() {
+    std::unique_lock<std::mutex> lock(g_flexibleLock);
+    _reserveFlexibleSplitNodesLocked(2);
+    return FlexibleAccountingGuard(std::move(lock), &_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
+}
+
+void ReleaseFlexibleMappingRangeLocked(const FlexibleAccountingGuard& lock, std::uintptr_t address, size_t len) {
+    assert(lock.Lock().owns_lock() && lock.Lock().mutex() == &g_flexibleLock);
+    (void)lock;
+    _reserveFlexibleSplitNodesLocked(1);
+    _releaseFlexibleLocked(address, len);
 }
 
 void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
@@ -418,10 +648,12 @@ int APS5_VABI sceKernelMapDirectMemory(void** addr, size_t len, int prot, int fl
  (void)alignment;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ MapSlotRollbackScratch rollbackScratch;
+ MapReceipt receipt{};
+ receipt.guestSlot = addr;
+ const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment, &receipt);
  if (result != 0) return result;
- _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
- return WriteMapSlot(addr, hint);
+ return CommitMapSlot(addr, hint, len, receipt, rollbackScratch);
 }
 
 int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
@@ -430,10 +662,12 @@ int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int p
  (void)type;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ MapSlotRollbackScratch rollbackScratch;
+ MapReceipt receipt{};
+ receipt.guestSlot = addr;
+ const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment, &receipt);
  if (result != 0) return result;
- _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
- return WriteMapSlot(addr, hint);
+ return CommitMapSlot(addr, hint, len, receipt, rollbackScratch);
 }
 
 int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags) {
@@ -441,19 +675,27 @@ int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int pro
  constexpr int IgnoredHeapFlag = 0x8000;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr_in_out, hint)) return error;
- const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags & ~IgnoredHeapFlag);
- return result != 0 ? result : WriteMapSlot(addr_in_out, hint);
+ MapSlotRollbackScratch rollbackScratch;
+ MapReceipt receipt{};
+ receipt.guestSlot = addr_in_out;
+ const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags & ~IgnoredHeapFlag, &receipt);
+ return result != 0 ? result : CommitMapSlot(addr_in_out, hint, len, receipt, rollbackScratch);
 }
 
 int APS5_VABI sceKernelMapNamedDirectMemory(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment, const char* name) {
  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
- const int result = DoMapDirect(addr, len, prot, flags, direct_memory_start, alignment);
+ void* hint = nullptr;
+ if (const int error = ReadMapSlot(addr, hint)) return error;
+ MapSlotRollbackScratch rollbackScratch;
+ MapReceipt receipt{};
+ receipt.guestSlot = addr;
+ const int result = _mapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment, &receipt);
  if (result != 0) return result;
- _releaseFlexible(reinterpret_cast<uintptr_t>(*addr), len);
+ if (const int error = CommitMapSlot(addr, hint, len, receipt, rollbackScratch)) return error;
  if (!name) return SCE_KERNEL_ERROR_EFAULT;
  constexpr std::size_t NameLimit = 32;
  if (std::string copy; CopyRangeName(name, NameLimit, copy) == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
- NameMappedRange(*addr, len, name);
+ NameMappedRange(hint, len, name);
  return result;
 }
 
@@ -461,10 +703,14 @@ int32_t APS5_VABI sceKernelMapNamedFlexibleMemory(void** addr_in_out, size_t len
  if (UndefinedProtection(prot) || flags == 0x8000) return SCE_KERNEL_ERROR_EINVAL;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr_in_out, hint)) return error;
- const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags);
+ MapSlotRollbackScratch rollbackScratch;
+ MapReceipt receipt{};
+ receipt.guestSlot = addr_in_out;
+ const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags, &receipt);
  if (result != 0) return result;
+ if (const int error = CommitMapSlot(addr_in_out, hint, len, receipt, rollbackScratch)) return error;
  NameMappedRange(hint, len, name);
- return WriteMapSlot(addr_in_out, hint);
+ return 0;
 }
 
 int32_t APS5_VABI sceKernelMapNamedFlexibleMemoryInternal(void** addr_in_out, size_t len, int prot, int flags, const char* name) {
@@ -492,9 +738,14 @@ int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
  const auto end = vaddr + len;
  if (end < vaddr || vaddr < PS5_PAGE_SIZE || end > 0x800000000000) return SCE_KERNEL_ERROR_EINVAL;
  if (len == 0) return 0;
- const int result = DoMunmap(reinterpret_cast<void*>(vaddr), len);
+ int result = 0;
+ {
+  std::lock_guard lock(g_flexibleLock);
+  _reserveFlexibleSplitNodesLocked(1);
+  result = DoMunmap(reinterpret_cast<void*>(vaddr), len);
+  if (result == 0) _releaseFlexibleLocked(static_cast<uintptr_t>(vaddr), len);
+ }
  if (result == 0) {
-  _releaseFlexible(static_cast<uintptr_t>(vaddr), len);
   ForgetLockedRange(static_cast<uintptr_t>(vaddr), end);
   std::lock_guard lock(g_rangeNameLock);
   EraseRangeNames(static_cast<uintptr_t>(vaddr), end);
@@ -535,11 +786,20 @@ int APS5_VABI sceKernelReleaseDirectMemory(int64_t start, size_t len) {
 int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, size_t alignment) {
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
+ MapSlotRollbackScratch rollbackScratch;
  bool refinedReservation = false;
- const int result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
+ int result = 0;
+ MapReceipt receipt{};
+ receipt.guestSlot = addr;
+ {
+  std::lock_guard lock(g_flexibleLock);
+  ScopedOverlapUnmapObserver overlapRelease(&_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
+  _reserveFlexibleSplitNodesLocked(1);
+  result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation, &receipt);
+  if (result == 0 && !refinedReservation) _releaseFlexibleLocked(reinterpret_cast<uintptr_t>(hint), len);
+ }
  if (result != 0 || refinedReservation) return result;
- _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
- return WriteMapSlot(addr, hint);
+ return CommitMapSlot(addr, hint, len, receipt, rollbackScratch);
 }
 
 static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info) {
@@ -841,8 +1101,7 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
   }
   switch (entry.operation) {
   case OpMapDirect:
-   result = DoMapDirect(&entry.start, entry.length, static_cast<uint8_t>(entry.protection), flags, static_cast<int64_t>(entry.offset), 0);
-   if (result == 0) _releaseFlexible(reinterpret_cast<uintptr_t>(entry.start), entry.length);
+   result = _mapDirect(&entry.start, entry.length, static_cast<uint8_t>(entry.protection), flags, static_cast<int64_t>(entry.offset), 0);
    break;
   case OpUnmap:
    result = sceKernelMunmap(reinterpret_cast<uint64_t>(entry.start), entry.length);
@@ -885,12 +1144,17 @@ int32_t APS5_VABI sceKernelMapNamedSystemFlexibleMemory(void** addr_in_out, size
     std::string copy;
     const int error = name == nullptr ? 0 : CopyRangeName(name, MaximumNameLength, copy);
     if (name != nullptr && error != 0 && error != 63) throw std::runtime_error("sceKernelMapNamedSystemFlexibleMemory: unreadable name");
-    const int result = DoMapAnon(addr_in_out, len, prot, flags);
+    void* hint = nullptr;
+    if (const int slotError = ReadMapSlot(addr_in_out, hint)) return slotError;
+    MapSlotRollbackScratch rollbackScratch;
+    MapReceipt receipt{};
+    receipt.guestSlot = addr_in_out;
+    const int result = _mapSystemFlexible(addr_in_out ? &hint : nullptr, len, prot, flags, &receipt);
     if (result != 0) return result;
-    _releaseFlexible(reinterpret_cast<uintptr_t>(*addr_in_out), len);
+    if (const int writeError = CommitMapSlot(addr_in_out, hint, len, receipt, rollbackScratch)) return writeError;
     if (name == nullptr) return SCE_KERNEL_ERROR_EFAULT;
     if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
-    NameVirtualRange(*addr_in_out, len, std::move(copy));
+    NameVirtualRange(hint, len, std::move(copy));
     return 0;
 }
 
