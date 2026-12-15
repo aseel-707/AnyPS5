@@ -149,7 +149,7 @@ jobs:
                   'core/libs/prx/libkernel/Equeue/src/EdgeWatch.cpp', 'core/libs/prx/libkernel/Equeue/include/EdgeWatch.hpp', libc),
                 pipeWrite: edits('pipe-write') || touches('core/libs/tests/pipe_write/', 'core/libs/tests/PipeWrite.cpp',
                   'core/libs/prx/libkernel/Socket/src/Udp.cpp', 'core/libs/prx/libkernel/Socket/include/SocketRuntime.hpp'),
-                mingwHostTests: edits('eligibility') || edits('windows') || touches(
+                mingwHostTests: edits('eligibility') || edits('windows') || edits('linux-clang') || touches(
                   'core/libs/', 'cmake/', '3rdparty/', '.gitmodules', 'tools/build_mingw_host_only_tests.py',
                   'tools/build_changed_guest_tests.py', 'tools/configure_seed.py', 'tools/select_tests.py',
                   'tools/tests/test_build_changed_guest_tests.py', 'tools/tests/test_mingw_host_only_test_targets.py', 'CMakeLists.txt'
@@ -212,18 +212,17 @@ jobs:
                 }
               }
               const run = select(paths, all);
-              const hosts = relinkerHostList(true, true);
               core.setOutput('sha', context.sha);
               core.setOutput('pr', '');
               core.setOutput('head', '');
-              core.setOutput('relinker', run.relinker && hosts.length > 0);
+              core.setOutput('relinker', run.relinker);
               core.setOutput('register-context', run.registerContext);
               core.setOutput('write-watch', false);
               core.setOutput('edge-watch', false);
               core.setOutput('pipe-write', false);
               core.setOutput('mingw-host-tests', false);
               core.setOutput('full', true);
-              core.setOutput('relinker-hosts', JSON.stringify(hosts));
+              core.setOutput('relinker-hosts', JSON.stringify(relinkerHostList(true, true)));
               await core.summary.addRaw(
                 `Building main at ${context.sha}: full builds enabled, ` +
                 `macOS jobs run weekly, ` +
@@ -326,7 +325,7 @@ jobs:
 
   relinker:
     needs: eligibility
-    if: ${{ needs.eligibility.outputs.relinker == 'true' }}
+    if: ${{ needs.eligibility.outputs.relinker == 'true' && needs.eligibility.outputs.relinker-hosts != '[]' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 15 }}
     strategy:

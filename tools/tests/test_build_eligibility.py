@@ -35,6 +35,7 @@ async function run(scenario) {
           return { data: scenario.commits };
         },
         getBranch: async () => ({ data: { commit: { sha: 'main' } } }),
+        compareCommitsWithBasehead: async () => ({ data: { files: scenario.files.map((file) => ({ filename: file })) } }),
         getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }),
         getContent: async () => ({ data: { content: Buffer.from(scenario.workflow ?? '').toString('base64') } })
       },
@@ -53,8 +54,10 @@ async function run(scenario) {
   const context = {
     eventName: scenario.event ?? (scenario.manual ? 'workflow_dispatch' : 'pull_request'),
     actor: 'maintainer',
+    ref: 'refs/heads/main',
+    sha: 'pushed',
     repo: { owner: 'owner', repo: 'project' },
-    payload: { pull_request: { number: 7, head: { sha: 'head' }, user: { login: 'author' } } }
+    payload: { before: 'before', pull_request: { number: 7, head: { sha: 'head' }, user: { login: 'author' } } }
   };
   const core = {
     setOutput: (name, value) => { outputs[name] = value; },
@@ -154,6 +157,13 @@ class RelinkerEligibilityTests(unittest.TestCase):
         self.assertEqual(macos(pull["register-context-hosts"]), [])
         self.assertEqual(macos(manual["relinker-hosts"]), ["native", "x86_64"])
         self.assertEqual(macos(manual["register-context-hosts"]), ["", "", "x86_64", "x86_64"])
+
+    def test_main_push_keeps_relinker_sanitizer_without_a_host_matrix(self):
+        result = self.run_gate([], None, event="push")
+        self.assertNotIn("error", result)
+        outputs = result["outputs"]
+        self.assertTrue(outputs["relinker"])
+        self.assertEqual(json.loads(outputs["relinker-hosts"]), [])
 
     def test_weekly_schedule_runs_every_macos_job_on_main(self):
         result = self.run_gate([], None, event="schedule")
