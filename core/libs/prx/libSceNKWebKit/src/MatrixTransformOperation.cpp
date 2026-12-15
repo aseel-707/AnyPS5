@@ -367,14 +367,18 @@ ValidatedOperation<T> ValidateOperationLocked(
     if (local.m_vptr != OperationTraits<T>::ExpectedVptr()
         || ExtractOperationType(local) != OperationTraits<T>::kExpectedType)
         GuestFault_nid_no_patch(function);
-    if (local.m_refCount == 0 || local.m_refCount == UINT32_MAX)
+    if (mode == OperationValidationMode::Free) {
+        if (local.m_refCount > 1)
+            GuestFault_nid_no_patch(function);
+    } else if (local.m_refCount == 0 || local.m_refCount == UINT32_MAX) {
         GuestFault_nid_no_patch(function);
+    }
     const auto& operations = LiveOperations();
     const auto it = operations.find(reinterpret_cast<std::uintptr_t>(operation));
     if (it == operations.end() || it->second.kind != OperationTraits<T>::kKind)
         GuestFault_nid_no_patch(function);
     if (mode == OperationValidationMode::Free) {
-        if (!it->second.heapAllocated || local.m_refCount != 1)
+        if (!it->second.heapAllocated)
             GuestFault_nid_no_patch(function);
         std::size_t allocatedSize = 0;
         if (!NKWebKit::LookupAllocationSize(operation, allocatedSize) || allocatedSize < sizeof(T))

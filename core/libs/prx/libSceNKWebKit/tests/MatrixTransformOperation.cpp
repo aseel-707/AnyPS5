@@ -103,16 +103,7 @@ struct OwnedOp {
         ptr = nullptr;
         if (!p)
             return;
-        auto* refCountPtr = reinterpret_cast<std::uint32_t*>(
-            reinterpret_cast<unsigned char*>(p) + offsetof(TransformOperation, m_refCount));
-        if (--(*refCountPtr) == 0) {
-            *refCountPtr = 1;
-            using DeletingDestructor = void (APS5_VABI*)(void*);
-            void* vptr = nullptr;
-            std::memcpy(&vptr, p, sizeof(vptr));
-            const auto* vtable = static_cast<const DeletingDestructor*>(vptr);
-            vtable[1](p);
-        }
+        reinterpret_cast<const TransformOperation*>(p)->deref();
     }
 };
 
@@ -1124,6 +1115,105 @@ void TestGuestPointerFaults() {
     ReleaseTextStream(stream);
 }
 
+void TestDerefRelease() {
+    MatrixTransformOperation* op2d = nullptr;
+    Require(_ZN7WebCore24MatrixTransformOperation6createEdddddd(&op2d, 2.0, 0.0, 0.0, 3.0, 4.0, 5.0) == &op2d);
+    Require(op2d != nullptr && op2d->m_refCount == 1);
+    reinterpret_cast<const TransformOperation*>(op2d)->deref();
+
+    TransformationMatrix mat = Make2D(1.0, 0.5, -0.5, 2.0, 7.0, 8.0);
+    MatrixTransformOperation* op2dFromMat = nullptr;
+    Require(_ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE(&op2dFromMat, mat) == &op2dFromMat);
+    Require(op2dFromMat != nullptr && op2dFromMat->m_refCount == 1);
+    TransformOperation mismatch{};
+    mismatch.m_type = OpType::Translate;
+    TransformOperation* retained2d = nullptr;
+    Require(_ZN7WebCore24MatrixTransformOperation5blendEPKNS_18TransformOperationEdb(
+        &retained2d, op2dFromMat, &mismatch, 0.5, false) == &retained2d);
+    Require(retained2d == reinterpret_cast<TransformOperation*>(op2dFromMat));
+    Require(op2dFromMat->m_refCount == 2);
+    retained2d->deref();
+    Require(op2dFromMat->m_refCount == 1);
+    Require(!_ZNK7WebCore24MatrixTransformOperation10isIdentityEv(op2dFromMat));
+    reinterpret_cast<const TransformOperation*>(op2dFromMat)->deref();
+
+    TransformationMatrix mat3d;
+    _ZN7WebCore20TransformationMatrix11translate3dEddd(&mat3d, 3.0, 6.0, 9.0);
+    Matrix3DTransformOperation* op3d = nullptr;
+    Require(_ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE(&op3d, mat3d) == &op3d);
+    Require(op3d != nullptr && op3d->m_refCount == 1);
+    TransformOperation* retained3d = nullptr;
+    Require(_ZN7WebCore26Matrix3DTransformOperation5blendEPKNS_18TransformOperationEdb(
+        &retained3d, op3d, &mismatch, 0.5, false) == &retained3d);
+    Require(retained3d == op3d);
+    Require(op3d->m_refCount == 2);
+    retained3d->deref();
+    Require(op3d->m_refCount == 1);
+    Require(!_ZNK7WebCore26Matrix3DTransformOperation10isIdentityEv(op3d));
+    op3d->deref();
+
+    MatrixTransformOperation stack2d{};
+    _ZN7WebCore24MatrixTransformOperationC1Edddddd(&stack2d, 1.0, 0.0, 0.0, 1.0, 1.0, 2.0);
+    stack2d.m_refCount = 0;
+    Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD0Ev(&stack2d); }));
+    stack2d.m_refCount = 1;
+    _ZN7WebCore24MatrixTransformOperationD1Ev(&stack2d);
+
+    Matrix3DTransformOperation stack3d{};
+    _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(&stack3d, mat3d);
+    stack3d.m_refCount = 0;
+    Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD0Ev(&stack3d); }));
+    stack3d.m_refCount = 1;
+    _ZN7WebCore26Matrix3DTransformOperationD1Ev(&stack3d);
+
+    auto live2d = Create2D(1.0, 0.0, 0.0, 1.0, 11.0, 12.0);
+    auto live3d = Create3D(mat3d);
+
+    void* rawWtf2d = _ZN3WTF10fastMallocEm(sizeof(MatrixTransformOperation));
+    Require(rawWtf2d != nullptr);
+    std::memcpy(rawWtf2d, live2d.get(), sizeof(MatrixTransformOperation));
+    static_cast<MatrixTransformOperation*>(rawWtf2d)->m_refCount = 0;
+    Require(ThrowsFault([&] {
+        _ZN7WebCore24MatrixTransformOperationD0Ev(static_cast<MatrixTransformOperation*>(rawWtf2d));
+    }));
+    _ZN3WTF8fastFreeEPv(rawWtf2d);
+
+    void* rawWtf3d = _ZN3WTF10fastMallocEm(sizeof(Matrix3DTransformOperation));
+    Require(rawWtf3d != nullptr);
+    std::memcpy(rawWtf3d, live3d.get(), sizeof(Matrix3DTransformOperation));
+    static_cast<Matrix3DTransformOperation*>(rawWtf3d)->m_refCount = 0;
+    Require(ThrowsFault([&] {
+        _ZN7WebCore26Matrix3DTransformOperationD0Ev(static_cast<Matrix3DTransformOperation*>(rawWtf3d));
+    }));
+    _ZN3WTF8fastFreeEPv(rawWtf3d);
+
+    live2d->m_refCount = 0;
+    Require(ThrowsFault([&] {
+        _ZN7WebCore26Matrix3DTransformOperationD0Ev(reinterpret_cast<Matrix3DTransformOperation*>(live2d.get()));
+    }));
+    void* const savedVptr2d = live2d->m_vptr;
+    live2d->m_vptr = nullptr;
+    Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD0Ev(live2d.get()); }));
+    live2d->m_vptr = savedVptr2d;
+    live2d->m_type = static_cast<std::uint8_t>(OpType::Translate);
+    Require(ThrowsFault([&] { _ZN7WebCore24MatrixTransformOperationD0Ev(live2d.get()); }));
+    live2d->m_type = static_cast<std::uint8_t>(OpType::Matrix);
+    live2d->m_refCount = 1;
+
+    live3d->m_refCount = 0;
+    Require(ThrowsFault([&] {
+        _ZN7WebCore24MatrixTransformOperationD0Ev(reinterpret_cast<MatrixTransformOperation*>(live3d.get()));
+    }));
+    const void* const savedVptr3d = live3d->m_vptr;
+    live3d->m_vptr = nullptr;
+    Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD0Ev(live3d.get()); }));
+    live3d->m_vptr = savedVptr3d;
+    live3d->m_type = OpType::Translate;
+    Require(ThrowsFault([&] { _ZN7WebCore26Matrix3DTransformOperationD0Ev(live3d.get()); }));
+    live3d->m_type = OpType::Matrix3D;
+    live3d->m_refCount = 1;
+}
+
 }  // namespace
 
 int main() {
@@ -1134,5 +1224,6 @@ int main() {
     TestMatrix3DBlend();
     TestSretAbiAndVtables();
     TestGuestPointerFaults();
+    TestDerefRelease();
     return 0;
 }
