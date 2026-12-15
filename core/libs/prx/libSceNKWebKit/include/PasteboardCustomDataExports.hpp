@@ -8,7 +8,8 @@
 
 extern "C" {
 
-NKWebKit::WebCoreAbi::PasteboardCustomData APS5_VABI _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(
+NKWebKit::WebCoreAbi::PasteboardCustomData* APS5_VABI _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(
+    NKWebKit::WebCoreAbi::PasteboardCustomData* result,
     NKWebKit::WtfAbi::Decoder* decoder);
 
 void APS5_VABI _ZN7WebCore20PasteboardCustomData5EntryC1EOS1_(

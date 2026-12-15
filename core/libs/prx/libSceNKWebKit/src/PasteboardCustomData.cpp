@@ -31,6 +31,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -38,8 +39,14 @@
 #include <new>
 #include <optional>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace NKWebKit {
+bool LookupAllocationSize(const void* ptr, std::size_t& outSize);
+}
 
 namespace {
 
@@ -55,12 +62,34 @@ using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::Vector;
 
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
+constexpr unsigned kStringImplBufferOwned = 1u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
 constexpr unsigned kMaxSupportedSerializationVersion = 1u;
-constexpr std::size_t kMaxDecodedBytes = 64u * 1024u * 1024u;
 constexpr std::uint32_t kNullStringLength = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint32_t kMaxStringLength = 0x7FFFFFFFu;
+
+struct ErrnoGuard {
+    int saved{errno};
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct FastMallocGuard {
+    void* ptr{nullptr};
+
+    ~FastMallocGuard() {
+        if (ptr) {
+            try {
+                _ZN3WTF8fastFreeEPv(ptr);
+            } catch (...) {
+            }
+        }
+    }
+
+    FastMallocGuard() = default;
+    FastMallocGuard(const FastMallocGuard&) = delete;
+    FastMallocGuard& operator=(const FastMallocGuard&) = delete;
+};
 
 struct RawPlatformData {
     union {
@@ -121,22 +150,37 @@ RawEntry MakeMovedFromRawEntry() {
     return entry;
 }
 
+bool RangesOverlap(const void* a, std::size_t sizeA, const void* b, std::size_t sizeB) {
+    if (!sizeA || !sizeB) return false;
+    const auto startA = reinterpret_cast<std::uintptr_t>(a);
+    const auto startB = reinterpret_cast<std::uintptr_t>(b);
+    if (sizeA > std::numeric_limits<std::uintptr_t>::max() - startA) return true;
+    if (sizeB > std::numeric_limits<std::uintptr_t>::max() - startB) return true;
+    return startA < startB + sizeB && startB < startA + sizeA;
+}
+
 void RequireReadableGuestBytes(const void* pointer, std::size_t size, const char* function) {
     if (!size) return;
     if (!pointer) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, size);
-    if (!GuestReadable_nid_no_patch(pointer, size)) {
-        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    bool ok = false;
+    {
+        ErrnoGuard guard;
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, size);
+        ok = GuestReadable_nid_no_patch(pointer, size);
     }
+    if (!ok) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
 void RequireWritableGuestBytes(void* pointer, std::size_t size, const char* function) {
     if (!size) return;
     if (!pointer) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-    const GuestArena::HostWrite guard(pointer, size);
-    if (!guard.Open() || !GuestWritable_nid_no_patch(pointer, size)) {
-        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    bool ok = false;
+    {
+        ErrnoGuard guard;
+        const GuestArena::HostWrite hostWrite(pointer, size);
+        ok = hostWrite.Open() && GuestWritable_nid_no_patch(pointer, size);
     }
+    if (!ok) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
 template <typename T>
@@ -144,17 +188,37 @@ T ReadGuestValue(const void* pointer, const char* function) {
     static_assert(std::is_trivially_copyable_v<T>);
     if (!pointer) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     T value{};
-    if (!GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T))) {
-        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    bool ok = false;
+    {
+        ErrnoGuard guard;
+        ok = GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T));
     }
+    if (!ok) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     return value;
 }
 
 template <typename T>
-void WriteGuestValue(void* pointer, const T& value, const char* function) {
+bool TryWriteGuestValue(void* pointer, const T& value) {
     static_assert(std::is_trivially_copyable_v<T>);
-    if (!pointer) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-    if (!GuestCopyOut_nid_no_patch(pointer, &value, sizeof(T))) {
+    if (!pointer) return false;
+    ErrnoGuard guard;
+    return GuestCopyOut_nid_no_patch(pointer, &value, sizeof(T));
+}
+
+template <typename T>
+void BestEffortRestoreGuestValue(void* pointer, const T& value) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!pointer) return;
+    try {
+        ErrnoGuard guard;
+        static_cast<void>(GuestCopyOut_nid_no_patch(pointer, &value, sizeof(T)));
+    } catch (...) {
+    }
+}
+
+template <typename T>
+void WriteGuestValue(void* pointer, const T& value, const char* function) {
+    if (!TryWriteGuestValue(pointer, value)) {
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     }
 }
@@ -167,73 +231,122 @@ void ValidatePlatformIndex(signed char index, const char* function) {
     }
 }
 
-struct PlannedStringState {
-    StringImpl* impl;
-    unsigned refCount;
-    unsigned hashAndFlags;
-};
-
-struct PlannedBufferState {
-    SharedBuffer* buffer;
-    unsigned refCount;
-};
-
-struct PlannedRefLedger {
-    std::vector<PlannedStringState> strings;
-    std::vector<PlannedBufferState> buffers;
-};
-
-PlannedStringState& EnsurePlannedString(StringImpl* impl, PlannedRefLedger& ledger, const char* function) {
-    for (auto& state : ledger.strings) {
-        if (state.impl == impl) return state;
-    }
-    const StringImpl header = ReadGuestValue<StringImpl>(impl, function);
-    RequireWritableGuestBytes(impl, sizeof(StringImpl), function);
-    ledger.strings.push_back({impl, header.refCount, header.hashAndFlags});
-    return ledger.strings.back();
-}
-
-PlannedBufferState& EnsurePlannedBuffer(SharedBuffer* buffer, PlannedRefLedger& ledger, const char* function) {
-    for (auto& state : ledger.buffers) {
-        if (state.buffer == buffer) return state;
-    }
+void ValidateLiveSharedBuffer(SharedBuffer* buffer, const char* function) {
+    if (!buffer) return;
     const SharedBuffer header = ReadGuestValue<SharedBuffer>(buffer, function);
     RequireWritableGuestBytes(buffer, sizeof(SharedBuffer), function);
     if (header.refCount == 0u) {
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     }
-    ledger.buffers.push_back({buffer, header.refCount});
-    return ledger.buffers.back();
+}
+
+struct PlannedStringState {
+    unsigned refCount;
+    unsigned hashAndFlags;
+    const void* data;
+    unsigned retainDelta{0u};
+    bool destroyed{false};
+};
+
+struct PlannedBufferState {
+    unsigned refCount;
+    unsigned retainDelta{0u};
+};
+
+struct PlannedRefLedger {
+    std::unordered_map<StringImpl*, PlannedStringState> strings;
+    std::unordered_map<SharedBuffer*, PlannedBufferState> buffers;
+    std::vector<StringImpl*> stringOrder;
+    std::vector<SharedBuffer*> bufferOrder;
+    std::unordered_set<const void*> freedAllocations;
+};
+
+PlannedStringState& EnsurePlannedString(StringImpl* impl, PlannedRefLedger& ledger, const char* function) {
+    const auto it = ledger.strings.find(impl);
+    if (it != ledger.strings.end()) return it->second;
+    const StringImpl header = ReadGuestValue<StringImpl>(impl, function);
+    RequireWritableGuestBytes(impl, sizeof(StringImpl), function);
+    if (header.refCount < 2u) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    ledger.stringOrder.push_back(impl);
+    auto [inserted, _] = ledger.strings.emplace(
+        impl, PlannedStringState{header.refCount, header.hashAndFlags, header.data, 0u, false});
+    return inserted->second;
+}
+
+PlannedBufferState& EnsurePlannedBuffer(SharedBuffer* buffer, PlannedRefLedger& ledger, const char* function) {
+    const auto it = ledger.buffers.find(buffer);
+    if (it != ledger.buffers.end()) return it->second;
+    const SharedBuffer header = ReadGuestValue<SharedBuffer>(buffer, function);
+    RequireWritableGuestBytes(buffer, sizeof(SharedBuffer), function);
+    if (header.refCount == 0u) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    ledger.bufferOrder.push_back(buffer);
+    auto [inserted, _] = ledger.buffers.emplace(buffer, PlannedBufferState{header.refCount, 0u});
+    return inserted->second;
 }
 
 void SimulateRetainString(StringImpl* impl, PlannedRefLedger& ledger, const char* function) {
     if (!impl) return;
     auto& state = EnsurePlannedString(impl, ledger, function);
+    if (state.destroyed || state.refCount > std::numeric_limits<unsigned>::max() - 2u ||
+        state.retainDelta > std::numeric_limits<unsigned>::max() - 2u) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
     state.refCount += 2u;
+    state.retainDelta += 2u;
 }
 
 void SimulateRetainBuffer(SharedBuffer* buffer, PlannedRefLedger& ledger, const char* function) {
     if (!buffer) return;
     auto& state = EnsurePlannedBuffer(buffer, ledger, function);
-    if (state.refCount == std::numeric_limits<unsigned>::max()) {
+    if (state.refCount == std::numeric_limits<unsigned>::max() ||
+        state.retainDelta == std::numeric_limits<unsigned>::max()) {
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     ++state.refCount;
+    ++state.retainDelta;
 }
 
 void SimulateReleaseString(StringImpl* impl, PlannedRefLedger& ledger, const char* function, unsigned depth = 0u) {
     if (!impl) return;
     if (depth >= 64u) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     auto& state = EnsurePlannedString(impl, ledger, function);
+    if (state.destroyed || state.refCount < 2u) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
     if (state.refCount != 2u) {
         state.refCount -= 2u;
         return;
     }
     state.refCount = 0u;
-    if ((state.hashAndFlags & 48u) != 0u || (state.hashAndFlags & kStringImplBufferOwnershipMask) == 3u) {
+    state.destroyed = true;
+    const unsigned ownership = state.hashAndFlags & kStringImplBufferOwnershipMask;
+    if ((state.hashAndFlags & 48u) != 0u || ownership == 3u) {
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
-    if ((state.hashAndFlags & kStringImplBufferOwnershipMask) == kStringImplBufferSubstring) {
+    const std::size_t requiredImplBytes =
+        (ownership == kStringImplBufferSubstring) ? kSubstringHeaderBytes : sizeof(StringImpl);
+    std::size_t implAllocSize = 0;
+    if (!NKWebKit::LookupAllocationSize(impl, implAllocSize) || implAllocSize < requiredImplBytes) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    if (!ledger.freedAllocations.insert(impl).second) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    if (ownership == kStringImplBufferOwned) {
+        if (state.data) {
+            std::size_t dataAllocSize = 0;
+            if (!NKWebKit::LookupAllocationSize(state.data, dataAllocSize)) {
+                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+            if (!ledger.freedAllocations.insert(state.data).second) {
+                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+        }
+    } else if (ownership == kStringImplBufferSubstring) {
         RequireReadableGuestBytes(impl, kSubstringHeaderBytes, function);
         StringImpl* owner = ReadGuestValue<StringImpl*>(reinterpret_cast<const unsigned char*>(impl) + 24, function);
         if (owner) SimulateReleaseString(owner, ledger, function, depth + 1u);
@@ -243,7 +356,10 @@ void SimulateReleaseString(StringImpl* impl, PlannedRefLedger& ledger, const cha
 void SimulateReleaseBuffer(SharedBuffer* buffer, PlannedRefLedger& ledger, const char* function) {
     if (!buffer) return;
     auto& state = EnsurePlannedBuffer(buffer, ledger, function);
-    if (state.refCount <= 1u) {
+    if (state.refCount == 0u) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    if (state.refCount == 1u) {
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     --state.refCount;
@@ -271,63 +387,75 @@ void SimulateReleaseEntry(const RawEntry& entry, PlannedRefLedger& ledger, const
     SimulateReleaseString(entry.type, ledger, function);
 }
 
-struct RetainedString {
+struct AppliedStringRetain {
     StringImpl* impl;
     unsigned originalRefCount;
 };
 
-struct RetainedBuffer {
+struct AppliedBufferRetain {
     SharedBuffer* buffer;
     unsigned originalRefCount;
 };
 
-struct CopyGuard {
-    std::vector<RetainedString> retainedStrings;
-    std::vector<RetainedBuffer> retainedBuffers;
-    void* vectorBuffer{nullptr};
-    bool armed{true};
-
-    ~CopyGuard() {
-        if (!armed) return;
-        for (auto it = retainedBuffers.rbegin(); it != retainedBuffers.rend(); ++it) {
-            static_cast<void>(GuestCopyOut_nid_no_patch(
-                reinterpret_cast<unsigned char*>(it->buffer) + offsetof(SharedBuffer, refCount),
-                &it->originalRefCount,
-                sizeof(it->originalRefCount)));
-        }
-        for (auto it = retainedStrings.rbegin(); it != retainedStrings.rend(); ++it) {
-            static_cast<void>(GuestCopyOut_nid_no_patch(
-                reinterpret_cast<unsigned char*>(it->impl) + offsetof(StringImpl, refCount),
-                &it->originalRefCount,
-                sizeof(it->originalRefCount)));
-        }
-        if (vectorBuffer) _ZN3WTF8fastFreeEPv(vectorBuffer);
+void RestoreAppliedRetains(
+    const std::vector<AppliedStringRetain>& appliedStrings,
+    const std::vector<AppliedBufferRetain>& appliedBuffers) {
+    for (auto it = appliedBuffers.rbegin(); it != appliedBuffers.rend(); ++it) {
+        BestEffortRestoreGuestValue(
+            reinterpret_cast<unsigned char*>(it->buffer) + offsetof(SharedBuffer, refCount),
+            it->originalRefCount);
     }
-
-    CopyGuard() = default;
-    CopyGuard(const CopyGuard&) = delete;
-    CopyGuard& operator=(const CopyGuard&) = delete;
-};
-
-void RetainGuestString(StringImpl* impl, CopyGuard& guard, const char* function) {
-    if (!impl) return;
-    unsigned original = ReadGuestValue<unsigned>(
-        reinterpret_cast<const unsigned char*>(impl) + offsetof(StringImpl, refCount), function);
-    unsigned updated = original + 2u;
-    guard.retainedStrings.push_back({impl, original});
-    WriteGuestValue(reinterpret_cast<unsigned char*>(impl) + offsetof(StringImpl, refCount), updated, function);
+    for (auto it = appliedStrings.rbegin(); it != appliedStrings.rend(); ++it) {
+        BestEffortRestoreGuestValue(
+            reinterpret_cast<unsigned char*>(it->impl) + offsetof(StringImpl, refCount),
+            it->originalRefCount);
+    }
 }
 
-void RetainGuestBuffer(SharedBuffer* buffer, CopyGuard& guard, const char* function) {
-    if (!buffer) return;
-    unsigned original = ReadGuestValue<unsigned>(
-        reinterpret_cast<const unsigned char*>(buffer) + offsetof(SharedBuffer, refCount), function);
-    if (original == 0u || original == std::numeric_limits<unsigned>::max()) {
-        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+template <typename T>
+void CommitRetainsAndPublish(
+    const PlannedRefLedger& ledger,
+    void* destination,
+    const T& builtValue,
+    const char* function) {
+    std::vector<AppliedStringRetain> appliedStrings;
+    std::vector<AppliedBufferRetain> appliedBuffers;
+    try {
+        for (StringImpl* impl : ledger.stringOrder) {
+            const auto& state = ledger.strings.at(impl);
+            if (!state.retainDelta) continue;
+            auto* refPtr = reinterpret_cast<unsigned char*>(impl) + offsetof(StringImpl, refCount);
+            const unsigned original = ReadGuestValue<unsigned>(refPtr, function);
+            if (original < 2u || original > std::numeric_limits<unsigned>::max() - state.retainDelta) {
+                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+            const unsigned updated = original + state.retainDelta;
+            if (!TryWriteGuestValue(refPtr, updated)) {
+                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+            appliedStrings.push_back({impl, original});
+        }
+        for (SharedBuffer* buffer : ledger.bufferOrder) {
+            const auto& state = ledger.buffers.at(buffer);
+            if (!state.retainDelta) continue;
+            auto* refPtr = reinterpret_cast<unsigned char*>(buffer) + offsetof(SharedBuffer, refCount);
+            const unsigned original = ReadGuestValue<unsigned>(refPtr, function);
+            if (original == 0u || original > std::numeric_limits<unsigned>::max() - state.retainDelta) {
+                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+            const unsigned updated = original + state.retainDelta;
+            if (!TryWriteGuestValue(refPtr, updated)) {
+                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+            appliedBuffers.push_back({buffer, original});
+        }
+        if (!TryWriteGuestValue(destination, builtValue)) {
+            GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+        }
+    } catch (...) {
+        RestoreAppliedRetains(appliedStrings, appliedBuffers);
+        throw;
     }
-    unsigned updated = original + 1u;
-    guard.retainedBuffers.push_back({buffer, original});
-    WriteGuestValue(reinterpret_cast<unsigned char*>(buffer) + offsetof(SharedBuffer, refCount), updated, function);
 }
 
 void ReleaseGuestBuffer(SharedBuffer* buffer, const char* function) {
@@ -340,21 +468,16 @@ void ReleaseGuestBuffer(SharedBuffer* buffer, const char* function) {
     WriteGuestValue(reinterpret_cast<unsigned char*>(buffer) + offsetof(SharedBuffer, refCount), updated, function);
 }
 
-RawEntry BuildClonedEntry(const RawEntry& source, CopyGuard& guard, const char* function) {
-    ValidatePlatformIndex(source.platformData.index, function);
+RawEntry BuildClonedRawEntry(const RawEntry& source) {
     RawEntry result = MakeEmptyRawEntry();
     result.type = source.type;
     result.customData = source.customData;
-    RetainGuestString(source.type, guard, function);
-    RetainGuestString(source.customData, guard, function);
     if (source.platformData.index == PasteboardCustomDataPlatformData::kIndexString) {
         result.platformData.string = source.platformData.string;
         result.platformData.index = PasteboardCustomDataPlatformData::kIndexString;
-        RetainGuestString(source.platformData.string, guard, function);
     } else if (source.platformData.index == PasteboardCustomDataPlatformData::kIndexSharedBuffer) {
         result.platformData.buffer = source.platformData.buffer;
         result.platformData.index = PasteboardCustomDataPlatformData::kIndexSharedBuffer;
-        RetainGuestBuffer(source.platformData.buffer, guard, function);
     }
     return result;
 }
@@ -379,12 +502,18 @@ void ValidateReleasableVectorHeader(const RawVectorHeader& header, const char* f
     if (header.size > header.capacity) {
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     }
-    if (header.capacity > std::numeric_limits<std::size_t>::max() / sizeof(RawEntry)) {
+    const auto capacity = static_cast<std::size_t>(header.capacity);
+    if (capacity > std::numeric_limits<std::size_t>::max() / sizeof(RawEntry)) {
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     }
-    const std::size_t checkBytes = header.capacity ? static_cast<std::size_t>(header.capacity) * sizeof(RawEntry) : 1u;
+    const std::size_t requiredBytes = capacity * sizeof(RawEntry);
+    const std::size_t checkBytes = requiredBytes ? requiredBytes : 1u;
     const auto baseAddress = reinterpret_cast<std::uintptr_t>(header.buffer);
     if (checkBytes > std::numeric_limits<std::uintptr_t>::max() - baseAddress) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    std::size_t allocatedSize = 0;
+    if (!NKWebKit::LookupAllocationSize(header.buffer, allocatedSize) || allocatedSize < requiredBytes) {
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     RequireReadableGuestBytes(header.buffer, checkBytes, function);
@@ -393,23 +522,37 @@ void ValidateReleasableVectorHeader(const RawVectorHeader& header, const char* f
 
 std::vector<RawEntry> ReadGuestEntries(const RawVectorHeader& header, const char* function) {
     std::vector<RawEntry> entries;
+    ValidateReleasableVectorHeader(header, function);
     if (!header.size) return entries;
-    if (!header.buffer) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-    if (header.size > header.capacity) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-    if (header.size > std::numeric_limits<std::size_t>::max() / sizeof(RawEntry)) {
-        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-    }
     const std::size_t totalBytes = static_cast<std::size_t>(header.size) * sizeof(RawEntry);
-    const auto baseAddress = reinterpret_cast<std::uintptr_t>(header.buffer);
-    if (totalBytes > std::numeric_limits<std::uintptr_t>::max() - baseAddress) {
-        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
-    }
-    RequireReadableGuestBytes(header.buffer, totalBytes, function);
     entries.resize(header.size);
-    if (!GuestCopyIn_nid_no_patch(entries.data(), header.buffer, totalBytes)) {
+    bool ok = false;
+    {
+        ErrnoGuard guard;
+        ok = GuestCopyIn_nid_no_patch(entries.data(), header.buffer, totalBytes);
+    }
+    if (!ok) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    return entries;
+}
+
+template <typename T>
+void TransferSingleSource(
+    void* destination,
+    void* sourceAddress,
+    const T& transferredValue,
+    const T& clearedSourceValue,
+    const char* function) {
+    if (!TryWriteGuestValue(sourceAddress, clearedSourceValue)) {
         GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
     }
-    return entries;
+    try {
+        if (!TryWriteGuestValue(destination, transferredValue)) {
+            GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+        }
+    } catch (...) {
+        BestEffortRestoreGuestValue(sourceAddress, transferredValue);
+        throw;
+    }
 }
 
 void ConstructEntryDefault(PasteboardCustomDataEntry* self, const char* function) {
@@ -421,12 +564,13 @@ void ConstructEntryDefault(PasteboardCustomDataEntry* self, const char* function
 void ConstructEntryCopy(PasteboardCustomDataEntry* self, const PasteboardCustomDataEntry* other, const char* function) {
     RequireWritableGuestBytes(self, sizeof(PasteboardCustomDataEntry), function);
     const RawEntry source = ReadGuestValue<RawEntry>(other, function);
+    if (self != other && RangesOverlap(self, sizeof(RawEntry), other, sizeof(RawEntry))) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
     PlannedRefLedger ledger;
     SimulateRetainEntry(source, ledger, function);
-    CopyGuard guard;
-    const RawEntry cloned = BuildClonedEntry(source, guard, function);
-    WriteGuestValue(self, cloned, function);
-    guard.armed = false;
+    const RawEntry cloned = BuildClonedRawEntry(source);
+    CommitRetainsAndPublish(ledger, self, cloned, function);
 }
 
 void ConstructEntryMove(PasteboardCustomDataEntry* self, PasteboardCustomDataEntry* other, const char* function) {
@@ -434,10 +578,15 @@ void ConstructEntryMove(PasteboardCustomDataEntry* self, PasteboardCustomDataEnt
     RequireWritableGuestBytes(other, sizeof(PasteboardCustomDataEntry), function);
     const RawEntry source = ReadGuestValue<RawEntry>(other, function);
     ValidatePlatformIndex(source.platformData.index, function);
+    if (source.platformData.index == PasteboardCustomDataPlatformData::kIndexSharedBuffer) {
+        ValidateLiveSharedBuffer(source.platformData.buffer, function);
+    }
     if (self == other) return;
+    if (RangesOverlap(self, sizeof(RawEntry), other, sizeof(RawEntry))) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
     const RawEntry movedFrom = MakeMovedFromRawEntry();
-    WriteGuestValue(self, source, function);
-    WriteGuestValue(other, movedFrom, function);
+    TransferSingleSource(self, other, source, movedFrom, function);
 }
 
 PasteboardCustomDataEntry& AssignEntryCopy(
@@ -448,17 +597,23 @@ PasteboardCustomDataEntry& AssignEntryCopy(
     RequireWritableGuestBytes(self, sizeof(PasteboardCustomDataEntry), function);
     const RawEntry target = ReadGuestValue<RawEntry>(self, function);
     ValidatePlatformIndex(target.platformData.index, function);
-    if (self == other) return *self;
+    if (self == other) {
+        if (target.platformData.index == PasteboardCustomDataPlatformData::kIndexSharedBuffer) {
+            ValidateLiveSharedBuffer(target.platformData.buffer, function);
+        }
+        return *self;
+    }
+    if (RangesOverlap(self, sizeof(RawEntry), other, sizeof(RawEntry))) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
 
     const RawEntry source = ReadGuestValue<RawEntry>(other, function);
     PlannedRefLedger ledger;
     SimulateRetainEntry(source, ledger, function);
     SimulateReleaseEntry(target, ledger, function);
 
-    CopyGuard guard;
-    const RawEntry cloned = BuildClonedEntry(source, guard, function);
-    WriteGuestValue(self, cloned, function);
-    guard.armed = false;
+    const RawEntry cloned = BuildClonedRawEntry(source);
+    CommitRetainsAndPublish(ledger, self, cloned, function);
     ReleaseRawEntry(target, function);
     return *self;
 }
@@ -472,16 +627,26 @@ PasteboardCustomDataEntry& AssignEntryMove(
     RequireWritableGuestBytes(other, sizeof(PasteboardCustomDataEntry), function);
     const RawEntry target = ReadGuestValue<RawEntry>(self, function);
     ValidatePlatformIndex(target.platformData.index, function);
-    if (self == other) return *self;
+    if (self == other) {
+        if (target.platformData.index == PasteboardCustomDataPlatformData::kIndexSharedBuffer) {
+            ValidateLiveSharedBuffer(target.platformData.buffer, function);
+        }
+        return *self;
+    }
+    if (RangesOverlap(self, sizeof(RawEntry), other, sizeof(RawEntry))) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
 
     const RawEntry source = ReadGuestValue<RawEntry>(other, function);
     ValidatePlatformIndex(source.platformData.index, function);
+    if (source.platformData.index == PasteboardCustomDataPlatformData::kIndexSharedBuffer) {
+        ValidateLiveSharedBuffer(source.platformData.buffer, function);
+    }
     PlannedRefLedger ledger;
     SimulateReleaseEntry(target, ledger, function);
 
     const RawEntry movedFrom = MakeMovedFromRawEntry();
-    WriteGuestValue(self, source, function);
-    WriteGuestValue(other, movedFrom, function);
+    TransferSingleSource(self, other, source, movedFrom, function);
     ReleaseRawEntry(target, function);
     return *self;
 }
@@ -500,29 +665,58 @@ void ConstructCustomDataFromParts(
     RequireWritableGuestBytes(self, sizeof(PasteboardCustomData), function);
     RequireWritableGuestBytes(origin, sizeof(String), function);
     RequireWritableGuestBytes(data, sizeof(RawVectorHeader), function);
+    if (RangesOverlap(self, sizeof(RawPasteboardCustomData), origin, sizeof(StringImpl*)) ||
+        RangesOverlap(self, sizeof(RawPasteboardCustomData), data, sizeof(RawVectorHeader)) ||
+        RangesOverlap(origin, sizeof(StringImpl*), data, sizeof(RawVectorHeader))) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
     StringImpl* originImpl = ReadGuestValue<StringImpl*>(origin, function);
     const RawVectorHeader dataHeader = ReadGuestValue<RawVectorHeader>(data, function);
+    ValidateReleasableVectorHeader(dataHeader, function);
     const RawPasteboardCustomData built{originImpl, dataHeader};
-    const StringImpl* nullOrigin = nullptr;
+    StringImpl* const nullOrigin = nullptr;
     const RawVectorHeader emptyVector{};
-    WriteGuestValue(self, built, function);
-    WriteGuestValue(origin, nullOrigin, function);
-    WriteGuestValue(data, emptyVector, function);
+    if (!TryWriteGuestValue(origin, nullOrigin)) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    try {
+        if (!TryWriteGuestValue(data, emptyVector)) {
+            GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+        }
+        try {
+            if (!TryWriteGuestValue(self, built)) {
+                GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+            }
+        } catch (...) {
+            BestEffortRestoreGuestValue(data, dataHeader);
+            throw;
+        }
+    } catch (...) {
+        BestEffortRestoreGuestValue(origin, originImpl);
+        throw;
+    }
 }
 
 void ConstructCustomDataMove(PasteboardCustomData* self, PasteboardCustomData* other, const char* function) {
     RequireWritableGuestBytes(self, sizeof(PasteboardCustomData), function);
     RequireWritableGuestBytes(other, sizeof(PasteboardCustomData), function);
     const RawPasteboardCustomData source = ReadGuestValue<RawPasteboardCustomData>(other, function);
+    ValidateReleasableVectorHeader(source.data, function);
     if (self == other) return;
+    if (RangesOverlap(self, sizeof(RawPasteboardCustomData), other, sizeof(RawPasteboardCustomData))) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
     const RawPasteboardCustomData empty{};
-    WriteGuestValue(self, source, function);
-    WriteGuestValue(other, empty, function);
+    TransferSingleSource(self, other, source, empty, function);
 }
 
 void ConstructCustomDataCopy(PasteboardCustomData* self, const PasteboardCustomData* other, const char* function) {
     RequireWritableGuestBytes(self, sizeof(PasteboardCustomData), function);
     const RawPasteboardCustomData source = ReadGuestValue<RawPasteboardCustomData>(other, function);
+    if (self != other &&
+        RangesOverlap(self, sizeof(RawPasteboardCustomData), other, sizeof(RawPasteboardCustomData))) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
     const auto sourceEntries = ReadGuestEntries(source.data, function);
 
     PlannedRefLedger ledger;
@@ -531,31 +725,29 @@ void ConstructCustomDataCopy(PasteboardCustomData* self, const PasteboardCustomD
         SimulateRetainEntry(entry, ledger, function);
     }
 
-    CopyGuard guard;
+    FastMallocGuard vectorBuf;
     RawPasteboardCustomData built{};
     built.origin = source.origin;
-    RetainGuestString(source.origin, guard, function);
     if (!sourceEntries.empty()) {
         std::vector<RawEntry> clonedEntries;
         clonedEntries.reserve(sourceEntries.size());
         for (const auto& entry : sourceEntries) {
-            clonedEntries.push_back(BuildClonedEntry(entry, guard, function));
+            clonedEntries.push_back(BuildClonedRawEntry(entry));
         }
-        guard.vectorBuffer = _ZN3WTF10fastMallocEm(clonedEntries.size() * sizeof(RawEntry));
-        std::memcpy(guard.vectorBuffer, clonedEntries.data(), clonedEntries.size() * sizeof(RawEntry));
-        built.data.buffer = guard.vectorBuffer;
+        vectorBuf.ptr = _ZN3WTF10fastMallocEm(clonedEntries.size() * sizeof(RawEntry));
+        std::memcpy(vectorBuf.ptr, clonedEntries.data(), clonedEntries.size() * sizeof(RawEntry));
+        built.data.buffer = vectorBuf.ptr;
         built.data.capacity = static_cast<unsigned>(clonedEntries.size());
         built.data.size = static_cast<unsigned>(clonedEntries.size());
     }
-    WriteGuestValue(self, built, function);
-    guard.armed = false;
+    CommitRetainsAndPublish(ledger, self, built, function);
+    vectorBuf.ptr = nullptr;
 }
 
 void DestroyCustomData(PasteboardCustomData* self, const char* function) {
     RequireReadableGuestBytes(self, sizeof(PasteboardCustomData), function);
     RequireWritableGuestBytes(self, sizeof(PasteboardCustomData), function);
     const RawPasteboardCustomData raw = ReadGuestValue<RawPasteboardCustomData>(self, function);
-    ValidateReleasableVectorHeader(raw.data, function);
     const auto entries = ReadGuestEntries(raw.data, function);
 
     PlannedRefLedger ledger;
@@ -563,6 +755,9 @@ void DestroyCustomData(PasteboardCustomData* self, const char* function) {
         SimulateReleaseEntry(entry, ledger, function);
     }
     SimulateReleaseString(raw.origin, ledger, function);
+    if (raw.data.buffer && !ledger.freedAllocations.insert(raw.data.buffer).second) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
 
     const RawPasteboardCustomData empty{};
     WriteGuestValue(self, empty, function);
@@ -580,11 +775,14 @@ PasteboardCustomData& AssignCustomDataCopy(
     RequireReadableGuestBytes(self, sizeof(PasteboardCustomData), function);
     RequireWritableGuestBytes(self, sizeof(PasteboardCustomData), function);
     const RawPasteboardCustomData target = ReadGuestValue<RawPasteboardCustomData>(self, function);
+    ValidateReleasableVectorHeader(target.data, function);
     if (self == other) return *self;
+    if (RangesOverlap(self, sizeof(RawPasteboardCustomData), other, sizeof(RawPasteboardCustomData))) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
 
     const RawPasteboardCustomData source = ReadGuestValue<RawPasteboardCustomData>(other, function);
     const auto sourceEntries = ReadGuestEntries(source.data, function);
-    ValidateReleasableVectorHeader(target.data, function);
     const auto oldEntries = ReadGuestEntries(target.data, function);
 
     PlannedRefLedger ledger;
@@ -596,25 +794,27 @@ PasteboardCustomData& AssignCustomDataCopy(
         SimulateReleaseEntry(entry, ledger, function);
     }
     SimulateReleaseString(target.origin, ledger, function);
+    if (target.data.buffer && !ledger.freedAllocations.insert(target.data.buffer).second) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
 
-    CopyGuard guard;
+    FastMallocGuard vectorBuf;
     RawPasteboardCustomData built{};
     built.origin = source.origin;
-    RetainGuestString(source.origin, guard, function);
     if (!sourceEntries.empty()) {
         std::vector<RawEntry> clonedEntries;
         clonedEntries.reserve(sourceEntries.size());
         for (const auto& entry : sourceEntries) {
-            clonedEntries.push_back(BuildClonedEntry(entry, guard, function));
+            clonedEntries.push_back(BuildClonedRawEntry(entry));
         }
-        guard.vectorBuffer = _ZN3WTF10fastMallocEm(clonedEntries.size() * sizeof(RawEntry));
-        std::memcpy(guard.vectorBuffer, clonedEntries.data(), clonedEntries.size() * sizeof(RawEntry));
-        built.data.buffer = guard.vectorBuffer;
+        vectorBuf.ptr = _ZN3WTF10fastMallocEm(clonedEntries.size() * sizeof(RawEntry));
+        std::memcpy(vectorBuf.ptr, clonedEntries.data(), clonedEntries.size() * sizeof(RawEntry));
+        built.data.buffer = vectorBuf.ptr;
         built.data.capacity = static_cast<unsigned>(clonedEntries.size());
         built.data.size = static_cast<unsigned>(clonedEntries.size());
     }
-    WriteGuestValue(self, built, function);
-    guard.armed = false;
+    CommitRetainsAndPublish(ledger, self, built, function);
+    vectorBuf.ptr = nullptr;
 
     for (const auto& entry : oldEntries) {
         ReleaseRawEntry(entry, function);
@@ -694,9 +894,12 @@ std::size_t DecoderRemaining(const Decoder& dec) {
 bool DecodeBytes(Decoder& dec, unsigned salt, void* out, std::size_t size, const char* function) {
     if (size > DecoderRemaining(dec)) return false;
     if (size) {
-        if (!GuestCopyIn_nid_no_patch(out, dec.bufferPosition, size)) {
-            GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+        bool ok = false;
+        {
+            ErrnoGuard guard;
+            ok = GuestCopyIn_nid_no_patch(out, dec.bufferPosition, size);
         }
+        if (!ok) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
         dec.bufferPosition += size;
     }
     Sha1Add(dec.sha1, reinterpret_cast<const std::uint8_t*>(&salt), sizeof(salt));
@@ -711,7 +914,7 @@ std::optional<T> DecodeNumber(Decoder& dec, unsigned salt, const char* function)
     return value;
 }
 
-std::optional<String> DecodeString(Decoder& dec, std::size_t& decodedBytes, const char* function) {
+std::optional<String> DecodeString(Decoder& dec, const char* function) {
     const auto length = DecodeNumber<std::uint32_t>(dec, 11u, function);
     if (!length) return std::nullopt;
     if (*length == kNullStringLength) return String();
@@ -723,7 +926,7 @@ std::optional<String> DecodeString(Decoder& dec, std::size_t& decodedBytes, cons
         return std::nullopt;
     }
     const std::size_t byteLength = static_cast<std::size_t>(*length) * unitSize;
-    if (byteLength > DecoderRemaining(dec) || byteLength > kMaxDecodedBytes - decodedBytes) {
+    if (byteLength > DecoderRemaining(dec)) {
         return std::nullopt;
     }
     if (byteLength) {
@@ -734,151 +937,179 @@ std::optional<String> DecodeString(Decoder& dec, std::size_t& decodedBytes, cons
     if (!DecodeBytes(dec, 101u, characters, byteLength, function)) {
         return std::nullopt;
     }
-    decodedBytes += byteLength;
     return result;
 }
 
-bool StringsEqual(const String& a, const String& b) {
-    if (a.impl == b.impl) return true;
-    if (!a.impl || !b.impl) return false;
-    const StringView viewA = NKWebKit::WtfAbi::ViewOf(a.impl);
-    const StringView viewB = NKWebKit::WtfAbi::ViewOf(b.impl);
-    if (viewA.length != viewB.length) return false;
-    for (unsigned i = 0; i < viewA.length; ++i) {
-        if (NKWebKit::WtfAbi::CodeUnitAt(viewA, i) != NKWebKit::WtfAbi::CodeUnitAt(viewB, i)) {
-            return false;
+struct StringImplContentHash {
+    std::size_t operator()(const StringImpl* impl) const noexcept {
+        if (!impl) return 0u;
+        const StringView view = NKWebKit::WtfAbi::ViewOf(impl);
+        std::size_t hash = 14695981039346656037ull;
+        for (unsigned i = 0; i < view.length; ++i) {
+            hash ^= static_cast<std::size_t>(NKWebKit::WtfAbi::CodeUnitAt(view, i));
+            hash *= 1099511628211ull;
         }
+        return hash | 1u;
     }
-    return true;
+};
+
+struct StringImplContentEqual {
+    bool operator()(const StringImpl* a, const StringImpl* b) const noexcept {
+        if (a == b) return true;
+        if (!a || !b) return false;
+        const StringView viewA = NKWebKit::WtfAbi::ViewOf(a);
+        const StringView viewB = NKWebKit::WtfAbi::ViewOf(b);
+        if (viewA.length != viewB.length) return false;
+        for (unsigned i = 0; i < viewA.length; ++i) {
+            if (NKWebKit::WtfAbi::CodeUnitAt(viewA, i) != NKWebKit::WtfAbi::CodeUnitAt(viewB, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+PasteboardCustomData* PublishDecodedResult(
+    PasteboardCustomData* guestResult,
+    Decoder* guestDecoder,
+    const Decoder& originalDec,
+    const Decoder& updatedDec,
+    PasteboardCustomData& built,
+    const char* function) {
+    RawPasteboardCustomData rawResult{};
+    rawResult.origin = built.origin.impl;
+    rawResult.data.buffer = built.data.buffer;
+    rawResult.data.capacity = built.data.capacity;
+    rawResult.data.size = built.data.size;
+
+    if (!TryWriteGuestValue(guestDecoder, updatedDec)) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    try {
+        if (!TryWriteGuestValue(guestResult, rawResult)) {
+            GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+        }
+    } catch (...) {
+        BestEffortRestoreGuestValue(guestDecoder, originalDec);
+        throw;
+    }
+    built.origin.impl = nullptr;
+    built.data.buffer = nullptr;
+    built.data.capacity = 0u;
+    built.data.size = 0u;
+    return guestResult;
 }
 
-void AppendEntry(Vector<PasteboardCustomDataEntry>& vec, PasteboardCustomDataEntry&& entry) {
-    if (vec.size == vec.capacity) {
-        const unsigned newCap = vec.capacity ? vec.capacity * 2u : 4u;
-        auto* newBuf = static_cast<PasteboardCustomDataEntry*>(_ZN3WTF10fastMallocEm(newCap * sizeof(PasteboardCustomDataEntry)));
-        for (unsigned i = 0; i < vec.size; ++i) {
-            new (&newBuf[i]) PasteboardCustomDataEntry(std::move(vec.buffer[i]));
-            vec.buffer[i].~PasteboardCustomDataEntry();
-        }
-        if (vec.buffer) _ZN3WTF8fastFreeEPv(vec.buffer);
-        vec.buffer = newBuf;
-        vec.capacity = newCap;
-    }
-    new (&vec.buffer[vec.size++]) PasteboardCustomDataEntry(std::move(entry));
-}
-
-void WriteStringInCustomData(PasteboardCustomData& target, const String& type, const String& value) {
-    unsigned foundIndex = target.data.size;
-    for (unsigned i = 0; i < target.data.size; ++i) {
-        if (StringsEqual(target.data[i].type, type)) {
-            foundIndex = i;
-            break;
-        }
-    }
-    PasteboardCustomDataEntry entry;
-    if (foundIndex < target.data.size) {
-        entry = std::move(target.data[foundIndex]);
-        for (unsigned i = foundIndex + 1u; i < target.data.size; ++i) {
-            target.data[i - 1u] = std::move(target.data[i]);
-        }
-        target.data[target.data.size - 1u].~PasteboardCustomDataEntry();
-        --target.data.size;
-    } else {
-        entry.type = type;
-    }
-    entry.customData = value;
-    AppendEntry(target.data, std::move(entry));
-}
-
-PasteboardCustomData DecodeFromPersistence(Decoder* guestDecoder, const char* function) {
+PasteboardCustomData* DecodeFromPersistence(
+    PasteboardCustomData* guestResult,
+    Decoder* guestDecoder,
+    const char* function) {
+    RequireWritableGuestBytes(guestResult, sizeof(PasteboardCustomData), function);
     RequireWritableGuestBytes(guestDecoder, sizeof(Decoder), function);
-    Decoder dec = ReadGuestValue<Decoder>(guestDecoder, function);
-    auto commitDecoder = [&]() {
-        WriteGuestValue(guestDecoder, dec, function);
+    if (RangesOverlap(guestResult, sizeof(PasteboardCustomData), guestDecoder, sizeof(Decoder))) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    const Decoder originalDec = ReadGuestValue<Decoder>(guestDecoder, function);
+    if (originalDec.sha1.cursor >= sizeof(originalDec.sha1.buffer)) {
+        GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    Decoder dec = originalDec;
+
+    auto publishEmpty = [&]() -> PasteboardCustomData* {
+        PasteboardCustomData empty;
+        return PublishDecodedResult(guestResult, guestDecoder, originalDec, dec, empty, function);
     };
 
     const auto version = DecodeNumber<std::uint32_t>(dec, 11u, function);
     if (!version || *version > kMaxSupportedSerializationVersion) {
-        commitDecoder();
-        return {};
+        return publishEmpty();
     }
 
-    std::size_t decodedBytes = 0;
-    auto origin = DecodeString(dec, decodedBytes, function);
+    auto origin = DecodeString(dec, function);
     if (!origin) {
-        commitDecoder();
-        return {};
+        return publishEmpty();
     }
 
     const auto mapSize = DecodeNumber<std::uint64_t>(dec, 13u, function);
     if (!mapSize || *mapSize > DecoderRemaining(dec) / 8u) {
-        commitDecoder();
-        return {};
+        return publishEmpty();
     }
 
-    std::vector<std::pair<String, String>> customMap;
-    customMap.reserve(static_cast<std::size_t>(*mapSize));
+    std::vector<std::pair<String, String>> customMapStorage;
+    std::unordered_map<const StringImpl*, std::size_t, StringImplContentHash, StringImplContentEqual> customMapIndex;
     for (std::uint64_t i = 0; i < *mapSize; ++i) {
-        auto key = DecodeString(dec, decodedBytes, function);
+        auto key = DecodeString(dec, function);
         if (!key || !key->impl) {
-            commitDecoder();
-            return {};
+            return publishEmpty();
         }
-        auto value = DecodeString(dec, decodedBytes, function);
+        auto value = DecodeString(dec, function);
         if (!value) {
-            commitDecoder();
-            return {};
+            return publishEmpty();
         }
-        for (const auto& existing : customMap) {
-            if (StringsEqual(existing.first, *key)) {
-                commitDecoder();
-                return {};
-            }
+        const StringImpl* keyImpl = key->impl;
+        if (customMapIndex.find(keyImpl) != customMapIndex.end()) {
+            return publishEmpty();
         }
-        customMap.emplace_back(std::move(*key), std::move(*value));
+        const std::size_t entryIndex = customMapStorage.size();
+        customMapStorage.emplace_back(std::move(*key), std::move(*value));
+        customMapIndex.emplace(keyImpl, entryIndex);
     }
 
     const auto orderedSize = DecodeNumber<std::uint64_t>(dec, 13u, function);
     if (!orderedSize || *orderedSize > DecoderRemaining(dec) / 4u) {
-        commitDecoder();
-        return {};
+        return publishEmpty();
     }
 
     std::vector<String> orderedTypes;
-    orderedTypes.reserve(static_cast<std::size_t>(*orderedSize));
+    std::unordered_map<const StringImpl*, std::size_t, StringImplContentHash, StringImplContentEqual> lastOccurrence;
     for (std::uint64_t i = 0; i < *orderedSize; ++i) {
-        auto type = DecodeString(dec, decodedBytes, function);
+        auto type = DecodeString(dec, function);
         if (!type) {
-            commitDecoder();
-            return {};
+            return publishEmpty();
         }
+        const StringImpl* typeImpl = type->impl;
+        const std::size_t index = orderedTypes.size();
         orderedTypes.push_back(std::move(*type));
+        lastOccurrence[typeImpl] = index;
     }
-
-    commitDecoder();
 
     PasteboardCustomData result;
     result.origin = std::move(*origin);
-    for (const auto& type : orderedTypes) {
-        String customValue;
-        for (const auto& kv : customMap) {
-            if (StringsEqual(kv.first, type)) {
-                customValue = kv.second;
-                break;
-            }
+    const std::size_t uniqueCount = lastOccurrence.size();
+    if (uniqueCount > 0u) {
+        if (uniqueCount > std::numeric_limits<unsigned>::max() ||
+            uniqueCount > std::numeric_limits<std::size_t>::max() / sizeof(PasteboardCustomDataEntry)) {
+            return publishEmpty();
         }
-        WriteStringInCustomData(result, type, customValue);
+        auto* buffer = static_cast<PasteboardCustomDataEntry*>(
+            _ZN3WTF10fastMallocEm(uniqueCount * sizeof(PasteboardCustomDataEntry)));
+        result.data.buffer = buffer;
+        result.data.capacity = static_cast<unsigned>(uniqueCount);
+        result.data.size = 0u;
+        for (std::size_t i = 0; i < orderedTypes.size(); ++i) {
+            const auto lastIt = lastOccurrence.find(orderedTypes[i].impl);
+            if (lastIt == lastOccurrence.end() || lastIt->second != i) continue;
+            PasteboardCustomDataEntry entry;
+            entry.type = std::move(orderedTypes[i]);
+            const auto mapIt = customMapIndex.find(entry.type.impl);
+            if (mapIt != customMapIndex.end()) {
+                entry.customData = customMapStorage[mapIt->second].second;
+            }
+            new (&result.data.buffer[result.data.size++]) PasteboardCustomDataEntry(std::move(entry));
+        }
     }
-    return result;
+
+    return PublishDecodedResult(guestResult, guestDecoder, originalDec, dec, result, function);
 }
 
 }  // namespace
 
 extern "C" {
 
-PasteboardCustomData APS5_VABI _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(
+PasteboardCustomData* APS5_VABI _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(
+    PasteboardCustomData* result,
     Decoder* decoder) {
-    return DecodeFromPersistence(decoder, __func__);
+    return DecodeFromPersistence(result, decoder, __func__);
 }
 
 void APS5_VABI _ZN7WebCore20PasteboardCustomData5EntryC1EOS1_(

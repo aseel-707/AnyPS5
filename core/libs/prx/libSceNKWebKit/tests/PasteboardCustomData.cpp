@@ -1,4 +1,5 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/PasteboardCustomDataAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
@@ -11,7 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -44,14 +47,37 @@ void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 template <typename F>
-void RequireThrows(F&& fn) {
+void RequireGuestFault(F&& fn) {
     bool caught = false;
     try {
         fn();
-    } catch (const std::exception&) {
-        caught = true;
+    } catch (const std::runtime_error& error) {
+        caught = std::string(error.what()).find("called with an input the console module faults on") != std::string::npos;
     }
     Require(caught);
+}
+
+template <typename F>
+void RequireNotImplemented(F&& fn) {
+    bool caught = false;
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        caught = std::string(error.what()).find(" not implemented") != std::string::npos;
+    }
+    Require(caught);
+}
+
+PasteboardCustomData DecodeCustomData(Decoder* dec) {
+    alignas(PasteboardCustomData) unsigned char storage[sizeof(PasteboardCustomData)];
+    std::memset(storage, 0xA5, sizeof(storage));
+    auto* slot = reinterpret_cast<PasteboardCustomData*>(storage);
+    PasteboardCustomData* returned =
+        _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(slot, dec);
+    Require(returned == slot);
+    PasteboardCustomData result(std::move(*slot));
+    slot->~PasteboardCustomData();
+    return result;
 }
 
 String Make(const char* text) {
@@ -203,10 +229,45 @@ void TestEntrySharedBufferRefCounting() {
     Require(b->platformData.index == PasteboardCustomDataPlatformData::kIndexString);
 
     sharedBuf.refCount = 1u;
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(a, empty); });
+    RequireNotImplemented([&] { _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(a, empty); });
     Require(sharedBuf.refCount == 1u);
 
+    SharedBuffer zeroBuf{0u};
+    alignas(PasteboardCustomDataEntry) unsigned char storageZero[sizeof(PasteboardCustomDataEntry)];
+    alignas(PasteboardCustomDataEntry) unsigned char storageDest[sizeof(PasteboardCustomDataEntry)];
+    auto* zeroEntry = reinterpret_cast<PasteboardCustomDataEntry*>(storageZero);
+    auto* destEntry = reinterpret_cast<PasteboardCustomDataEntry*>(storageDest);
+    _ZN7WebCore20PasteboardCustomData5EntryC1Ev(zeroEntry);
+    _ZN7WebCore20PasteboardCustomData5EntryC1Ev(destEntry);
+    zeroEntry->platformData.buffer = &zeroBuf;
+    zeroEntry->platformData.index = PasteboardCustomDataPlatformData::kIndexSharedBuffer;
+
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1EOS1_(destEntry, zeroEntry); });
+    Require(zeroEntry->platformData.index == PasteboardCustomDataPlatformData::kIndexSharedBuffer);
+    Require(zeroEntry->platformData.buffer == &zeroBuf);
+    Require(destEntry->platformData.index == PasteboardCustomDataPlatformData::kIndexString);
+
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSEOS1_(destEntry, zeroEntry); });
+    Require(zeroEntry->platformData.index == PasteboardCustomDataPlatformData::kIndexSharedBuffer);
+    Require(zeroEntry->platformData.buffer == &zeroBuf);
+    Require(destEntry->platformData.index == PasteboardCustomDataPlatformData::kIndexString);
+
+    zeroEntry->platformData.buffer = nullptr;
+    zeroEntry->platformData.index = PasteboardCustomDataPlatformData::kIndexString;
+
     sharedBuf.refCount = 2u;
+    _ZN7WebCore20PasteboardCustomData5EntryC1EOS1_(destEntry, a);
+    Require(sharedBuf.refCount == 2u);
+    Require(destEntry->platformData.buffer == &sharedBuf);
+    Require(a->platformData.index == PasteboardCustomDataPlatformData::kIndexValueless);
+
+    _ZN7WebCore20PasteboardCustomData5EntryaSEOS1_(a, destEntry);
+    Require(sharedBuf.refCount == 2u);
+    Require(a->platformData.buffer == &sharedBuf);
+    Require(destEntry->platformData.index == PasteboardCustomDataPlatformData::kIndexValueless);
+
+    DestroyEntryManual(*zeroEntry);
+    DestroyEntryManual(*destEntry);
     DestroyEntryManual(*empty);
     DestroyEntryManual(*b);
     DestroyEntryManual(*a);
@@ -307,6 +368,24 @@ void TestPasteboardCustomDataLifecycle() {
     Require(Units(moved2->data[0].type) == u"application/custom");
     Require(Units(moved2->data[0].customData) == u"payload");
 
+    String emptyCapOrigin = Make("https://empty-cap.example");
+    Vector<PasteboardCustomDataEntry> emptyWithCap(3u);
+    emptyWithCap.size = 0u;
+    alignas(PasteboardCustomData) unsigned char storageEmptyCap[sizeof(PasteboardCustomData)];
+    alignas(PasteboardCustomData) unsigned char storageEmptyCapCopy[sizeof(PasteboardCustomData)];
+    auto* emptyCap = reinterpret_cast<PasteboardCustomData*>(storageEmptyCap);
+    auto* emptyCapCopy = reinterpret_cast<PasteboardCustomData*>(storageEmptyCapCopy);
+    _ZN7WebCore20PasteboardCustomDataC1EON3WTF6StringEONS1_6VectorINS0_5EntryELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(
+        emptyCap, &emptyCapOrigin, &emptyWithCap);
+    Require(emptyCap->data.buffer != nullptr);
+    Require(emptyCap->data.capacity == 3u);
+    Require(emptyCap->data.size == 0u);
+    _ZN7WebCore20PasteboardCustomDataC1ERKS0_(emptyCapCopy, emptyCap);
+    Require(emptyCapCopy->data.size == 0u);
+    Require(Units(emptyCapCopy->origin) == u"https://empty-cap.example");
+
+    _ZN7WebCore20PasteboardCustomDataD1Ev(emptyCapCopy);
+    _ZN7WebCore20PasteboardCustomDataD1Ev(emptyCap);
     _ZN7WebCore20PasteboardCustomDataD1Ev(parts2);
     _ZN7WebCore20PasteboardCustomDataD2Ev(moved2);
     _ZN7WebCore20PasteboardCustomDataD1Ev(moved);
@@ -314,6 +393,212 @@ void TestPasteboardCustomDataLifecycle() {
     _ZN7WebCore20PasteboardCustomDataD1Ev(copy);
     _ZN7WebCore20PasteboardCustomDataD1Ev(a);
 }
+
+void TestRefCountAndOwnershipHardening() {
+    {
+        String s = Make("dup-release");
+        StringImpl* rawImpl = s.impl;
+        Require(rawImpl->refCount == 2u);
+        s.impl = nullptr;
+
+        alignas(PasteboardCustomDataEntry) unsigned char storageTarget[sizeof(PasteboardCustomDataEntry)];
+        alignas(PasteboardCustomDataEntry) unsigned char storageEmpty[sizeof(PasteboardCustomDataEntry)];
+        auto* target = reinterpret_cast<PasteboardCustomDataEntry*>(storageTarget);
+        auto* empty = reinterpret_cast<PasteboardCustomDataEntry*>(storageEmpty);
+        _ZN7WebCore20PasteboardCustomData5EntryC1Ev(target);
+        _ZN7WebCore20PasteboardCustomData5EntryC1Ev(empty);
+        target->type.impl = rawImpl;
+        target->customData.impl = rawImpl;
+
+        RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(target, empty); });
+        Require(target->type.impl == rawImpl);
+        Require(target->customData.impl == rawImpl);
+        Require(rawImpl->refCount == 2u);
+
+        rawImpl->refCount = 4u;
+        _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(target, empty);
+        Require(target->type.impl == nullptr);
+        Require(target->customData.impl == nullptr);
+
+        DestroyEntryManual(*empty);
+        DestroyEntryManual(*target);
+    }
+
+    {
+        String s = Make("wrap-retain");
+        StringImpl* rawImpl = s.impl;
+        const unsigned savedRef = rawImpl->refCount;
+        rawImpl->refCount = std::numeric_limits<unsigned>::max() - 1u;
+
+        alignas(PasteboardCustomDataEntry) unsigned char storageSrc[sizeof(PasteboardCustomDataEntry)];
+        alignas(PasteboardCustomDataEntry) unsigned char storageDst[sizeof(PasteboardCustomDataEntry)];
+        auto* src = reinterpret_cast<PasteboardCustomDataEntry*>(storageSrc);
+        auto* dst = reinterpret_cast<PasteboardCustomDataEntry*>(storageDst);
+        _ZN7WebCore20PasteboardCustomData5EntryC1Ev(src);
+        src->type.impl = rawImpl;
+        RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1ERKS1_(dst, src); });
+        Require(rawImpl->refCount == std::numeric_limits<unsigned>::max() - 1u);
+
+        rawImpl->refCount = std::numeric_limits<unsigned>::max() - 3u;
+        src->customData.impl = rawImpl;
+        RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1ERKS1_(dst, src); });
+        Require(rawImpl->refCount == std::numeric_limits<unsigned>::max() - 3u);
+
+        src->type.impl = nullptr;
+        src->customData.impl = nullptr;
+        rawImpl->refCount = savedRef;
+        DestroyEntryManual(*src);
+    }
+
+    {
+        StringImpl stackImpl{2u, 0u, nullptr, 4u};
+        alignas(PasteboardCustomDataEntry) unsigned char storageTarget[sizeof(PasteboardCustomDataEntry)];
+        alignas(PasteboardCustomDataEntry) unsigned char storageEmpty[sizeof(PasteboardCustomDataEntry)];
+        auto* target = reinterpret_cast<PasteboardCustomDataEntry*>(storageTarget);
+        auto* empty = reinterpret_cast<PasteboardCustomDataEntry*>(storageEmpty);
+        _ZN7WebCore20PasteboardCustomData5EntryC1Ev(target);
+        _ZN7WebCore20PasteboardCustomData5EntryC1Ev(empty);
+        target->type.impl = &stackImpl;
+        RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(target, empty); });
+        Require(target->type.impl == &stackImpl);
+        target->type.impl = nullptr;
+        DestroyEntryManual(*empty);
+        DestroyEntryManual(*target);
+    }
+
+    {
+        unsigned char stackChars[8]{'a', 'b', 'c', 0};
+        auto* ownedImpl = static_cast<StringImpl*>(_ZN3WTF10fastMallocEm(sizeof(StringImpl)));
+        ownedImpl->refCount = 2u;
+        ownedImpl->length = 3u;
+        ownedImpl->data = stackChars;
+        ownedImpl->hashAndFlags = 5u;
+
+        alignas(PasteboardCustomDataEntry) unsigned char storageTarget[sizeof(PasteboardCustomDataEntry)];
+        alignas(PasteboardCustomDataEntry) unsigned char storageEmpty[sizeof(PasteboardCustomDataEntry)];
+        auto* target = reinterpret_cast<PasteboardCustomDataEntry*>(storageTarget);
+        auto* empty = reinterpret_cast<PasteboardCustomDataEntry*>(storageEmpty);
+        _ZN7WebCore20PasteboardCustomData5EntryC1Ev(target);
+        _ZN7WebCore20PasteboardCustomData5EntryC1Ev(empty);
+        target->type.impl = ownedImpl;
+        RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(target, empty); });
+        Require(target->type.impl == ownedImpl);
+        target->type.impl = nullptr;
+        _ZN3WTF8fastFreeEPv(ownedImpl);
+        DestroyEntryManual(*empty);
+        DestroyEntryManual(*target);
+    }
+
+    {
+        alignas(PasteboardCustomDataEntry) unsigned char stackEntries[sizeof(PasteboardCustomDataEntry) * 2u]{};
+        alignas(PasteboardCustomData) unsigned char storageBad[sizeof(PasteboardCustomData)];
+        alignas(PasteboardCustomData) unsigned char storageOut[sizeof(PasteboardCustomData)];
+        auto* bad = reinterpret_cast<PasteboardCustomData*>(storageBad);
+        auto* out = reinterpret_cast<PasteboardCustomData*>(storageOut);
+        _ZN7WebCore20PasteboardCustomDataC1Ev(bad);
+        _ZN7WebCore20PasteboardCustomDataC1Ev(out);
+        bad->data.buffer = reinterpret_cast<PasteboardCustomDataEntry*>(stackEntries);
+        bad->data.capacity = 2u;
+        bad->data.size = 0u;
+
+        RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataD1Ev(bad); });
+        Require(bad->data.buffer == reinterpret_cast<PasteboardCustomDataEntry*>(stackEntries));
+        RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataaSERKS0_(bad, out); });
+        RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1EOS0_(out, bad); });
+        RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1ERKS0_(out, bad); });
+
+        String badOrigin;
+        Vector<PasteboardCustomDataEntry> badVec;
+        badVec.buffer = nullptr;
+        badVec.capacity = 4u;
+        badVec.size = 0u;
+        RequireGuestFault([&] {
+            _ZN7WebCore20PasteboardCustomDataC1EON3WTF6StringEONS1_6VectorINS0_5EntryELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(
+                out, &badOrigin, &badVec);
+        });
+        badVec.buffer = reinterpret_cast<PasteboardCustomDataEntry*>(stackEntries);
+        badVec.capacity = 1u;
+        badVec.size = 2u;
+        RequireGuestFault([&] {
+            _ZN7WebCore20PasteboardCustomDataC1EON3WTF6StringEONS1_6VectorINS0_5EntryELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(
+                out, &badOrigin, &badVec);
+        });
+        badVec.buffer = nullptr;
+        badVec.capacity = 0u;
+        badVec.size = 0u;
+
+        bad->data.buffer = nullptr;
+        bad->data.capacity = 0u;
+        bad->data.size = 0u;
+        _ZN7WebCore20PasteboardCustomDataD1Ev(out);
+        _ZN7WebCore20PasteboardCustomDataD1Ev(bad);
+    }
+}
+
+#if defined(__linux__)
+std::uintptr_t gHookTargetPage = 0;
+std::size_t gHookPageSize = 0;
+unsigned gHookCalls = 0;
+unsigned gHookTriggerCall = 0;
+
+void FailHostWriteOnCall(std::uintptr_t address, std::size_t) {
+    if (gHookTargetPage == 0 || gHookPageSize == 0) return;
+    if (address < gHookTargetPage || address >= gHookTargetPage + gHookPageSize) return;
+    ++gHookCalls;
+    if (gHookCalls == gHookTriggerCall) {
+        Require(::mprotect(reinterpret_cast<void*>(gHookTargetPage), gHookPageSize, PROT_READ) == 0);
+    }
+}
+
+void TestFailedMovePreservesSingleOwner() {
+    const std::size_t pageSize = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    void* pageA = ::mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* pageB = ::mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(pageA != MAP_FAILED && pageB != MAP_FAILED);
+
+    auto* src = static_cast<PasteboardCustomDataEntry*>(pageA);
+    auto* dst = static_cast<PasteboardCustomDataEntry*>(pageB);
+    _ZN7WebCore20PasteboardCustomData5EntryC1Ev(src);
+    _ZN7WebCore20PasteboardCustomData5EntryC1Ev(dst);
+    src->type = Make("move/src");
+    dst->type = Make("move/dst");
+    StringImpl* const srcImpl = src->type.impl;
+    StringImpl* const dstImpl = dst->type.impl;
+
+    gHookTargetPage = reinterpret_cast<std::uintptr_t>(pageA);
+    gHookPageSize = pageSize;
+    gHookCalls = 0;
+    gHookTriggerCall = 2u;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(FailHostWriteOnCall);
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSEOS1_(dst, src); });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(::mprotect(pageA, pageSize, PROT_READ | PROT_WRITE) == 0);
+    Require(src->type.impl == srcImpl);
+    Require(dst->type.impl == dstImpl);
+    Require(srcImpl->refCount == 2u);
+    Require(dstImpl->refCount == 2u);
+
+    gHookTargetPage = reinterpret_cast<std::uintptr_t>(pageB);
+    gHookPageSize = pageSize;
+    gHookCalls = 0;
+    gHookTriggerCall = 2u;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(FailHostWriteOnCall);
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSEOS1_(dst, src); });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(::mprotect(pageB, pageSize, PROT_READ | PROT_WRITE) == 0);
+    Require(src->type.impl == srcImpl);
+    Require(dst->type.impl == dstImpl);
+    Require(srcImpl->refCount == 2u);
+    Require(dstImpl->refCount == 2u);
+
+    DestroyEntryManual(*dst);
+    DestroyEntryManual(*src);
+    Require(::munmap(pageB, pageSize) == 0);
+    Require(::munmap(pageA, pageSize) == 0);
+    gHookTargetPage = 0;
+    gHookPageSize = 0;
+}
+#endif
 
 void TestFromPersistenceDecoderRoundTrip() {
     Encoder enc;
@@ -343,7 +628,7 @@ void TestFromPersistenceDecoderRoundTrip() {
     _ZN3WTF11Persistence7Encoder14encodeChecksumEv(&enc);
 
     Decoder dec{enc.buffer, enc.size, enc.buffer, InitialSha1()};
-    PasteboardCustomData decoded = _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(&dec);
+    PasteboardCustomData decoded = DecodeCustomData(&dec);
 
     Require(_ZN3WTF11Persistence7Decoder14verifyChecksumEv(&dec));
     Require(Units(decoded.origin) == u"https://origin.example");
@@ -360,6 +645,36 @@ void TestFromPersistenceDecoderRoundTrip() {
     Require(Units(decoded.data[2].customData) == u"plain-custom");
 
     _ZN3WTF11Persistence7EncoderD1Ev(&enc);
+
+    {
+        Encoder largeEnc;
+        _ZN3WTF11Persistence7EncoderC1Ev(&largeEnc);
+        _ZN3WTF11Persistence7EncoderlsEj(&largeEnc, 1u);
+        String largeOrigin = Make("https://scale.example");
+        _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(largeEnc, largeOrigin);
+        constexpr std::uint64_t kCount = 2000ull;
+        _ZN3WTF11Persistence7EncoderlsEm(&largeEnc, kCount);
+        for (std::uint64_t i = 0; i < kCount; ++i) {
+            const std::string keyStr = "type/" + std::to_string(i);
+            const std::string valStr = "val/" + std::to_string(i);
+            String k = Make(keyStr.c_str());
+            String v = Make(valStr.c_str());
+            _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(largeEnc, k);
+            _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(largeEnc, v);
+        }
+        _ZN3WTF11Persistence7EncoderlsEm(&largeEnc, kCount);
+        for (std::uint64_t i = 0; i < kCount; ++i) {
+            const std::string keyStr = "type/" + std::to_string(i);
+            String k = Make(keyStr.c_str());
+            _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(largeEnc, k);
+        }
+        Decoder largeDec{largeEnc.buffer, largeEnc.size, largeEnc.buffer, InitialSha1()};
+        PasteboardCustomData largeRes = DecodeCustomData(&largeDec);
+        Require(largeRes.data.size == kCount);
+        Require(Units(largeRes.data[0].type) == u"type/0");
+        Require(Units(largeRes.data[kCount - 1u].customData) == u"val/1999");
+        _ZN3WTF11Persistence7EncoderD1Ev(&largeEnc);
+    }
 }
 
 void TestFromPersistenceDecoderErrorCases() {
@@ -368,7 +683,7 @@ void TestFromPersistenceDecoderErrorCases() {
         _ZN3WTF11Persistence7EncoderC1Ev(&enc);
         _ZN3WTF11Persistence7EncoderlsEj(&enc, 2u);
         Decoder dec{enc.buffer, enc.size, enc.buffer, InitialSha1()};
-        PasteboardCustomData res = _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(&dec);
+        PasteboardCustomData res = DecodeCustomData(&dec);
         Require(res.origin.impl == nullptr);
         Require(res.data.size == 0u);
         _ZN3WTF11Persistence7EncoderD1Ev(&enc);
@@ -389,7 +704,7 @@ void TestFromPersistenceDecoderErrorCases() {
         _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(enc, v);
         _ZN3WTF11Persistence7EncoderlsEm(&enc, 0ull);
         Decoder dec{enc.buffer, enc.size, enc.buffer, InitialSha1()};
-        PasteboardCustomData res = _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(&dec);
+        PasteboardCustomData res = DecodeCustomData(&dec);
         Require(res.origin.impl == nullptr);
         Require(res.data.size == 0u);
         _ZN3WTF11Persistence7EncoderD1Ev(&enc);
@@ -399,11 +714,12 @@ void TestFromPersistenceDecoderErrorCases() {
         Encoder enc;
         _ZN3WTF11Persistence7EncoderC1Ev(&enc);
         _ZN3WTF11Persistence7EncoderlsEj(&enc, 1u);
-        String nullOrigin;
-        _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(enc, nullOrigin);
+        String nonNullOrigin = Make("https://oversized-map.example");
+        _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(enc, nonNullOrigin);
         _ZN3WTF11Persistence7EncoderlsEm(&enc, 0x100000000ull);
+        _ZN3WTF11Persistence7EncoderlsEm(&enc, 0ull);
         Decoder dec{enc.buffer, enc.size, enc.buffer, InitialSha1()};
-        PasteboardCustomData res = _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(&dec);
+        PasteboardCustomData res = DecodeCustomData(&dec);
         Require(res.origin.impl == nullptr);
         Require(res.data.size == 0u);
         _ZN3WTF11Persistence7EncoderD1Ev(&enc);
@@ -413,12 +729,12 @@ void TestFromPersistenceDecoderErrorCases() {
         Encoder enc;
         _ZN3WTF11Persistence7EncoderC1Ev(&enc);
         _ZN3WTF11Persistence7EncoderlsEj(&enc, 1u);
-        String nullOrigin;
-        _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(enc, nullOrigin);
+        String nonNullOrigin = Make("https://oversized-ordered.example");
+        _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(enc, nonNullOrigin);
         _ZN3WTF11Persistence7EncoderlsEm(&enc, 0ull);
         _ZN3WTF11Persistence7EncoderlsEm(&enc, 0x100000000ull);
         Decoder dec{enc.buffer, enc.size, enc.buffer, InitialSha1()};
-        PasteboardCustomData res = _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(&dec);
+        PasteboardCustomData res = DecodeCustomData(&dec);
         Require(res.origin.impl == nullptr);
         Require(res.data.size == 0u);
         _ZN3WTF11Persistence7EncoderD1Ev(&enc);
@@ -427,9 +743,30 @@ void TestFromPersistenceDecoderErrorCases() {
     {
         const std::uint8_t tiny[2] = {1, 0};
         Decoder dec{tiny, sizeof(tiny), tiny, InitialSha1()};
-        PasteboardCustomData res = _ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(&dec);
+        PasteboardCustomData res = DecodeCustomData(&dec);
         Require(res.origin.impl == nullptr);
         Require(res.data.size == 0u);
+    }
+
+    {
+        Encoder enc;
+        _ZN3WTF11Persistence7EncoderC1Ev(&enc);
+        _ZN3WTF11Persistence7EncoderlsEj(&enc, 2u);
+        Decoder badCursorDec{enc.buffer, enc.size, enc.buffer, InitialSha1()};
+        badCursorDec.sha1.cursor = 64u;
+        PasteboardCustomData slot;
+        RequireGuestFault([&] {
+            (void)_ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(
+                &slot, &badCursorDec);
+        });
+        Require(badCursorDec.bufferPosition == enc.buffer);
+
+        Decoder boundaryCursorDec{enc.buffer, enc.size, enc.buffer, InitialSha1()};
+        boundaryCursorDec.sha1.cursor = 63u;
+        PasteboardCustomData boundaryRes = DecodeCustomData(&boundaryCursorDec);
+        Require(boundaryRes.origin.impl == nullptr);
+        Require(boundaryCursorDec.bufferPosition == enc.buffer + sizeof(std::uint32_t));
+        _ZN3WTF11Persistence7EncoderD1Ev(&enc);
     }
 }
 
@@ -438,53 +775,66 @@ void TestGuestPointerSafetyAndUnimplementedSharedBufferPaths() {
     PasteboardCustomData data;
     String origin;
     Vector<PasteboardCustomDataEntry> vec;
+    Decoder dec{nullptr, 0u, nullptr, InitialSha1()};
 
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC1Ev(nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC2Ev(nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC1ERKS1_(nullptr, &entry); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC1ERKS1_(&entry, nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC2ERKS1_(nullptr, &entry); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC1EOS1_(nullptr, &entry); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC1EOS1_(&entry, nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC2EOS1_(nullptr, &entry); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(nullptr, &entry); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(&entry, nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryaSEOS1_(nullptr, &entry); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryaSEOS1_(&entry, nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1Ev(nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC2Ev(nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1ERKS1_(nullptr, &entry); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1ERKS1_(&entry, nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC2ERKS1_(nullptr, &entry); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1EOS1_(nullptr, &entry); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1EOS1_(&entry, nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC2EOS1_(nullptr, &entry); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(nullptr, &entry); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSERKS1_(&entry, nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSEOS1_(nullptr, &entry); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryaSEOS1_(&entry, nullptr); });
 
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1Ev(nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC2Ev(nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1ERKS0_(nullptr, &data); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1ERKS0_(&data, nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC2ERKS0_(nullptr, &data); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1EOS0_(nullptr, &data); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1EOS0_(&data, nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC2EOS0_(nullptr, &data); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1EON3WTF6StringEONS1_6VectorINS0_5EntryELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(nullptr, &origin, &vec); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1EON3WTF6StringEONS1_6VectorINS0_5EntryELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&data, nullptr, &vec); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1EON3WTF6StringEONS1_6VectorINS0_5EntryELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&data, &origin, nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataD1Ev(nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataD2Ev(nullptr); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataaSERKS0_(nullptr, &data); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataaSERKS0_(&data, nullptr); });
-    RequireThrows([&] { (void)_ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1Ev(nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC2Ev(nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1ERKS0_(nullptr, &data); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1ERKS0_(&data, nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC2ERKS0_(nullptr, &data); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1EOS0_(nullptr, &data); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1EOS0_(&data, nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC2EOS0_(nullptr, &data); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1EON3WTF6StringEONS1_6VectorINS0_5EntryELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(nullptr, &origin, &vec); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1EON3WTF6StringEONS1_6VectorINS0_5EntryELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&data, nullptr, &vec); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1EON3WTF6StringEONS1_6VectorINS0_5EntryELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&data, &origin, nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataD1Ev(nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataD2Ev(nullptr); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataaSERKS0_(nullptr, &data); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataaSERKS0_(&data, nullptr); });
+    RequireGuestFault([&] { (void)_ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(&data, nullptr); });
+    RequireGuestFault([&] { (void)_ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(nullptr, &dec); });
 
-    RequireThrows([] { (void)_ZN7WebCore20PasteboardCustomData16fromSharedBufferERKNS_12SharedBufferE(); });
-    RequireThrows([] { (void)_ZNK7WebCore20PasteboardCustomData18createSharedBufferEv(); });
+    RequireNotImplemented([] { (void)_ZN7WebCore20PasteboardCustomData16fromSharedBufferERKNS_12SharedBufferE(); });
+    RequireNotImplemented([] { (void)_ZNK7WebCore20PasteboardCustomData18createSharedBufferEv(); });
 
 #if defined(__linux__)
     const std::size_t pageSize = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
     void* roPage = ::mmap(nullptr, pageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(roPage != MAP_FAILED);
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1Ev(static_cast<PasteboardCustomData*>(roPage)); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC1Ev(static_cast<PasteboardCustomDataEntry*>(roPage)); });
-    RequireThrows([&] { (void)_ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(static_cast<Decoder*>(roPage)); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1Ev(static_cast<PasteboardCustomData*>(roPage)); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1Ev(static_cast<PasteboardCustomDataEntry*>(roPage)); });
+    RequireGuestFault([&] { (void)_ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(&data, static_cast<Decoder*>(roPage)); });
+
+    Encoder enc;
+    _ZN3WTF11Persistence7EncoderC1Ev(&enc);
+    _ZN3WTF11Persistence7EncoderlsEj(&enc, 2u);
+    Decoder roResultDec{enc.buffer, enc.size, enc.buffer, InitialSha1()};
+    RequireGuestFault([&] {
+        (void)_ZN7WebCore20PasteboardCustomData22fromPersistenceDecoderEON3WTF11Persistence7DecoderE(
+            static_cast<PasteboardCustomData*>(roPage), &roResultDec);
+    });
+    Require(roResultDec.bufferPosition == enc.buffer);
+    _ZN3WTF11Persistence7EncoderD1Ev(&enc);
     ::munmap(roPage, pageSize);
 
     void* nonePage = ::mmap(nullptr, pageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(nonePage != MAP_FAILED);
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomDataC1ERKS0_(&data, static_cast<const PasteboardCustomData*>(nonePage)); });
-    RequireThrows([&] { _ZN7WebCore20PasteboardCustomData5EntryC1ERKS1_(&entry, static_cast<const PasteboardCustomDataEntry*>(nonePage)); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomDataC1ERKS0_(&data, static_cast<const PasteboardCustomData*>(nonePage)); });
+    RequireGuestFault([&] { _ZN7WebCore20PasteboardCustomData5EntryC1ERKS1_(&entry, static_cast<const PasteboardCustomDataEntry*>(nonePage)); });
     ::munmap(nonePage, pageSize);
 #endif
 }
@@ -517,6 +867,10 @@ int main() {
     TestEntryDefaultCopyMoveAndAssign();
     TestEntrySharedBufferRefCounting();
     TestPasteboardCustomDataLifecycle();
+    TestRefCountAndOwnershipHardening();
+#if defined(__linux__)
+    TestFailedMovePreservesSingleOwner();
+#endif
     TestFromPersistenceDecoderRoundTrip();
     TestFromPersistenceDecoderErrorCases();
     TestGuestPointerSafetyAndUnimplementedSharedBufferPaths();
