@@ -1349,6 +1349,13 @@ public:
         std::map<std::uintptr_t, Range>::node_type rangeSplitNode;
     };
 
+    struct PreparedDiscardBatch {
+        std::vector<std::map<std::uintptr_t, std::uintptr_t>::node_type> discardNodes;
+        std::vector<std::map<std::uintptr_t, Range>::node_type> rangeSplitNodes;
+        std::size_t nextDiscardNode = 0;
+        std::size_t nextRangeSplitNode = 0;
+    };
+
     std::unique_lock<std::shared_mutex> LockTransition() {
         return std::unique_lock<std::shared_mutex>(_transitionLock);
     }
@@ -1361,24 +1368,103 @@ public:
         auto prepared = std::make_unique<PreparedDiscard>();
         prepared->discardNode = makeDiscardNode();
         prepared->rangeSplitNode = makeRangeNode();
-        std::size_t maxSuffixPages = 0;
+        std::size_t maxSplitPages = 0;
         {
             const Lock lock(_lock);
             auto it = _ranges.upper_bound(begin);
             if (it != _ranges.begin()) --it;
             for (; it != _ranges.end() && it->first < end; ++it) {
                 if (it->second.end <= begin) continue;
-                const auto cutStart = std::max(begin, it->first);
-                if (it->second.end > cutStart) {
-                    maxSuffixPages = std::max(maxSuffixPages, static_cast<std::size_t>((it->second.end - cutStart) / _page));
+                if (it->first < begin && end < it->second.end) {
+                    const auto leftPages = static_cast<std::size_t>((begin - it->first) / _page);
+                    const auto rightPages = static_cast<std::size_t>((it->second.end - end) / _page);
+                    maxSplitPages = std::max(maxSplitPages, std::min(leftPages, rightPages));
                 }
             }
         }
-        if (maxSuffixPages > 0) prepared->rangeSplitNode.mapped().pages.reserve(maxSuffixPages);
+        if (maxSplitPages > 0) prepared->rangeSplitNode.mapped().pages.reserve(maxSplitPages);
         return prepared.release();
     }
 
-    bool DiscardLockedNoexcept(PreparedDiscard* prepared, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+    PreparedDiscardBatch* PrepareDiscardRanges(const std::uintptr_t* starts, const std::uintptr_t* ends, std::size_t count, bool forUnmap) {
+        if (!_available || count == 0 || starts == nullptr || ends == nullptr) return nullptr;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> intervals;
+        intervals.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ends[i] <= starts[i]) continue;
+            const auto b = pageStart(starts[i]);
+            const auto e = pageEnd(ends[i]);
+            if (e > b) intervals.emplace_back(b, e);
+        }
+        if (intervals.empty()) return nullptr;
+        std::vector<std::size_t> splitLeftPages;
+        std::size_t discardNodeCount = 0;
+        {
+            const Lock lock(_lock);
+            const auto firstBegin = intervals.front().first;
+            const auto lastEnd = intervals.back().second;
+            auto it = _ranges.upper_bound(firstBegin);
+            if (it != _ranges.begin()) --it;
+            std::size_t intervalIdx = 0;
+            for (; it != _ranges.end() && it->first < lastEnd; ++it) {
+                const auto rBegin = it->first;
+                const auto rEnd = it->second.end;
+                if (rEnd <= firstBegin) continue;
+                while (intervalIdx < intervals.size() && intervals[intervalIdx].second <= rBegin) ++intervalIdx;
+                auto curBegin = rBegin;
+                std::size_t k = intervalIdx;
+                while (k < intervals.size() && intervals[k].first < rEnd) {
+                    const auto cutBegin = std::max(intervals[k].first, curBegin);
+                    const auto cutEnd = std::min(intervals[k].second, rEnd);
+                    if (cutBegin < cutEnd) {
+                        if (curBegin < cutBegin && cutEnd < rEnd) {
+                            splitLeftPages.push_back(static_cast<std::size_t>((cutBegin - curBegin) / _page));
+                        }
+                        curBegin = cutEnd;
+                    }
+                    if (intervals[k].second > rEnd) break;
+                    ++k;
+                }
+            }
+            if (forUnmap) {
+                auto dit = _discarded.upper_bound(firstBegin);
+                if (dit != _discarded.begin()) --dit;
+                std::size_t dIdx = 0;
+                for (; dit != _discarded.end() && dit->first < lastEnd; ++dit) {
+                    const auto dBegin = dit->first;
+                    const auto dEnd = dit->second;
+                    if (dEnd <= firstBegin) continue;
+                    while (dIdx < intervals.size() && intervals[dIdx].second <= dBegin) ++dIdx;
+                    auto curBegin = dBegin;
+                    std::size_t k = dIdx;
+                    while (k < intervals.size() && intervals[k].first < dEnd) {
+                        const auto cutBegin = std::max(intervals[k].first, curBegin);
+                        const auto cutEnd = std::min(intervals[k].second, dEnd);
+                        if (cutBegin < cutEnd) {
+                            if (curBegin < cutBegin && cutEnd < dEnd) ++discardNodeCount;
+                            curBegin = cutEnd;
+                        }
+                        if (intervals[k].second > dEnd) break;
+                        ++k;
+                    }
+                }
+            } else {
+                discardNodeCount = intervals.size();
+            }
+        }
+        auto batch = std::make_unique<PreparedDiscardBatch>();
+        batch->discardNodes.reserve(discardNodeCount);
+        for (std::size_t i = 0; i < discardNodeCount; ++i) batch->discardNodes.push_back(makeDiscardNode());
+        batch->rangeSplitNodes.reserve(splitLeftPages.size());
+        for (const auto pages : splitLeftPages) {
+            auto node = makeRangeNode();
+            if (pages > 0) node.mapped().pages.reserve(pages);
+            batch->rangeSplitNodes.push_back(std::move(node));
+        }
+        return batch.release();
+    }
+
+    bool DiscardLockedWithNodesNoexcept(std::map<std::uintptr_t, std::uintptr_t>::node_type* discardNodePtr, std::map<std::uintptr_t, Range>::node_type* rangeSplitNodePtr, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
         if (!_available || end <= begin) return false;
         begin = pageStart(begin);
         end = pageEnd(end);
@@ -1421,15 +1507,37 @@ public:
             });
             flushReopen();
         }
-        const bool erased = eraseNoexcept(begin, end, prepared != nullptr ? &prepared->rangeSplitNode : nullptr);
+        const bool erased = eraseNoexcept(begin, end, rangeSplitNodePtr);
         std::map<std::uintptr_t, std::uintptr_t>::node_type emptyNode;
-        auto& discardNode = prepared != nullptr ? prepared->discardNode : emptyNode;
+        auto& discardNode = discardNodePtr != nullptr ? *discardNodePtr : emptyNode;
         if (newProtection == PROT_NONE) {
             clearDiscarded(begin, end, discardNode);
         } else if (erased && (newProtection < 0 || (newProtection & (PROT_READ | PROT_WRITE)) != 0)) {
             recordDiscarded(begin, end, discardNode);
         }
         return erased;
+    }
+
+    bool DiscardLockedNoexcept(PreparedDiscard* prepared, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        return DiscardLockedWithNodesNoexcept(
+            prepared != nullptr ? &prepared->discardNode : nullptr,
+            prepared != nullptr ? &prepared->rangeSplitNode : nullptr,
+            begin, end, newProtection);
+    }
+
+    bool DiscardBatchLockedNoexcept(PreparedDiscardBatch* batch, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        auto* discardNode = batch != nullptr && batch->nextDiscardNode < batch->discardNodes.size() ? &batch->discardNodes[batch->nextDiscardNode] : nullptr;
+        auto* rangeSplitNode = batch != nullptr && batch->nextRangeSplitNode < batch->rangeSplitNodes.size() ? &batch->rangeSplitNodes[batch->nextRangeSplitNode] : nullptr;
+        const bool erased = DiscardLockedWithNodesNoexcept(discardNode, rangeSplitNode, begin, end, newProtection);
+        if (discardNode != nullptr && !*discardNode) ++batch->nextDiscardNode;
+        if (rangeSplitNode != nullptr && !*rangeSplitNode) ++batch->nextRangeSplitNode;
+        return erased;
+    }
+
+    bool DiscardBatchNoexcept(PreparedDiscardBatch* batch, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
+        if (!_available || end <= begin) return false;
+        const std::unique_lock transitionLock(_transitionLock);
+        return DiscardBatchLockedNoexcept(batch, begin, end, newProtection);
     }
 
     bool DiscardNoexcept(PreparedDiscard* prepared, std::uintptr_t begin, std::uintptr_t end, int newProtection = -1) noexcept {
@@ -2278,7 +2386,19 @@ private:
                 const auto leftCount = static_cast<std::size_t>((cutBegin - rangeBegin) / _page);
                 const auto rightOffset = static_cast<std::size_t>((cutEnd - rangeBegin) / _page);
                 const auto rightCount = static_cast<std::size_t>((rangeEnd - cutEnd) / _page);
-                if (splitNode != nullptr && *splitNode && splitNode->mapped().pages.capacity() >= rightCount) {
+                const auto placeLeftInSplit = [&]() noexcept {
+                    auto& leftPages = splitNode->mapped().pages;
+                    leftPages.assign(it->second.pages.begin(), it->second.pages.begin() + leftCount);
+                    splitNode->key() = rangeBegin;
+                    splitNode->mapped().end = cutBegin;
+                    auto rightNode = _ranges.extract(it);
+                    auto& rightPages = rightNode.mapped().pages;
+                    rightPages.erase(rightPages.begin(), rightPages.begin() + rightOffset);
+                    rightNode.key() = cutEnd;
+                    _ranges.insert(std::move(*splitNode));
+                    _ranges.insert(std::move(rightNode));
+                };
+                const auto placeRightInSplit = [&]() noexcept {
                     auto& rightPages = splitNode->mapped().pages;
                     rightPages.assign(it->second.pages.begin() + rightOffset, it->second.pages.end());
                     splitNode->key() = cutEnd;
@@ -2286,6 +2406,18 @@ private:
                     it->second.end = cutBegin;
                     it->second.pages.resize(leftCount);
                     _ranges.insert(std::move(*splitNode));
+                };
+                if (splitNode != nullptr && *splitNode) {
+                    if (leftCount <= rightCount && splitNode->mapped().pages.capacity() >= leftCount) {
+                        placeLeftInSplit();
+                    } else if (splitNode->mapped().pages.capacity() >= rightCount) {
+                        placeRightInSplit();
+                    } else if (splitNode->mapped().pages.capacity() >= leftCount) {
+                        placeLeftInSplit();
+                    } else {
+                        it->second.end = cutBegin;
+                        it->second.pages.resize(leftCount);
+                    }
                 } else {
                     it->second.end = cutBegin;
                     it->second.pages.resize(leftCount);
@@ -3005,6 +3137,47 @@ void GuestWriteWatchDestroyPreparedDiscard_nid_no_patch(void* preparedDiscard) n
     delete static_cast<Watch::PreparedDiscard*>(preparedDiscard);
 #else
     static_cast<void>(preparedDiscard);
+#endif
+}
+
+void* GuestWriteWatchPrepareDiscardRanges_nid_no_patch(const std::uintptr_t* starts, const std::uintptr_t* ends, std::size_t count, bool forUnmap) {
+#if defined(__APPLE__)
+    return Watch::Get().PrepareDiscardRanges(starts, ends, count, forUnmap);
+#else
+    static_cast<void>(starts);
+    static_cast<void>(ends);
+    static_cast<void>(count);
+    static_cast<void>(forUnmap);
+    return nullptr;
+#endif
+}
+
+bool GuestWriteWatchCommitDiscardRange_nid_no_patch(void* preparedBatch, void* replaceGuard, const void* pointer, std::size_t bytes, int newProtection) noexcept {
+#if defined(__APPLE__)
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    auto* batch = static_cast<Watch::PreparedDiscardBatch*>(preparedBatch);
+    if (replaceGuard != nullptr) return Watch::Get().DiscardBatchLockedNoexcept(batch, begin, begin + bytes, newProtection);
+    return Watch::Get().DiscardBatchNoexcept(batch, begin, begin + bytes, newProtection);
+#else
+    static_cast<void>(preparedBatch);
+    try {
+        if (replaceGuard != nullptr) return GuestWriteWatchDiscardReplacing_nid_no_patch(replaceGuard, pointer, bytes, newProtection);
+        return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "GuestWriteWatch: batch discard failed for %p+0x%zx (%s)\n", pointer, bytes, error.what());
+        std::abort();
+    } catch (...) {
+        std::fprintf(stderr, "GuestWriteWatch: batch discard failed for %p+0x%zx\n", pointer, bytes);
+        std::abort();
+    }
+#endif
+}
+
+void GuestWriteWatchDestroyPreparedDiscardRanges_nid_no_patch(void* preparedBatch) noexcept {
+#if defined(__APPLE__)
+    delete static_cast<Watch::PreparedDiscardBatch*>(preparedBatch);
+#else
+    static_cast<void>(preparedBatch);
 #endif
 }
 

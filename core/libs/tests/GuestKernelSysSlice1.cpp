@@ -42,6 +42,7 @@ namespace {
 
 alignas(16) std::array<std::byte, 0x40> g_processParams{};
 constexpr std::size_t PageSize = 0x4000;
+std::string g_selfExecutable;
 
 struct DirectMemoryQueryInfo {
     std::int64_t start;
@@ -55,6 +56,64 @@ void Require(bool condition, const char* message) {
         std::abort();
     }
 }
+
+#if !defined(_WIN32)
+std::string ReadAllAndClose(int fd) {
+    std::string output;
+    char buffer[256];
+    for (;;) {
+        const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+        if (n > 0) {
+            output.append(buffer, static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(fd);
+    return output;
+}
+
+int RunFailedResetDirectRemapChild() {
+    try {
+        constexpr int GuestProtReadWrite = 0x3;
+        constexpr int GuestMapFixed = 0x10;
+        const std::int64_t totalDmem = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+        std::int64_t physA = -1;
+        std::int64_t physB0 = -1;
+        std::int64_t physB1 = -1;
+        Require(sceKernelAllocateDirectMemory2(0, totalDmem, PageSize * 2, PageSize, 0, &physA) == 0,
+                "child allocate physA failed");
+        Require(sceKernelAllocateDirectMemory2(0, totalDmem, PageSize, PageSize, 0, &physB0) == 0,
+                "child allocate physB0 failed");
+        Require(sceKernelAllocateDirectMemory2(physB0 + static_cast<std::int64_t>(PageSize), totalDmem, PageSize, PageSize, 0, &physB1) == 0 &&
+                    physB1 == physB0 + static_cast<std::int64_t>(PageSize),
+                "child allocate contiguous physB1 failed");
+        void* remapTarget = nullptr;
+        Require(sceKernelInternalMapDirectMemory(&remapTarget, PageSize * 2, GuestProtReadWrite, 0, physA, PageSize) == 0 &&
+                    remapTarget != nullptr,
+                "child initial direct map physA failed");
+        std::memset(remapTarget, 0x11, PageSize * 2);
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            const auto ignoreWritten = [](void*, std::uintptr_t, std::uintptr_t) {};
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(
+                        reinterpret_cast<std::uintptr_t>(remapTarget), PageSize * 2, ignoreWritten, nullptr),
+                    "child initial Collect failed");
+        }
+        DirectMemoryFailOnRunMapForTest([](std::size_t runIndex) -> bool {
+            return runIndex == 1;
+        });
+        DirectMemoryFailResetForTest([]() -> bool {
+            return true;
+        });
+        void* fixedTarget = remapTarget;
+        (void)sceKernelInternalMapDirectMemory(&fixedTarget, PageSize * 2, GuestProtReadWrite, GuestMapFixed, physB0, 0);
+        ::_exit(0);
+    } catch (...) {
+        ::_exit(2);
+    }
+}
+#endif
 
 void CheckMemoryExports() {
     constexpr int GuestProtReadWrite = 0x3;
@@ -739,21 +798,31 @@ void CheckMemoryExports() {
                 Require(sceKernelMprotect(outsideBytes, PageSize, GuestProtRead) == 0,
                         "mprotect split for outside-arena sibling release test failed");
 #if !defined(_WIN32)
+                int serialErrPipe[2]{-1, -1};
+                Require(::pipe(serialErrPipe) == 0, "pipe for serial-unmap cleanup-abort test failed");
                 std::fflush(stdout);
                 std::fflush(stderr);
                 const pid_t serialAbortPid = ::fork();
                 Require(serialAbortPid >= 0, "fork for serial-unmap cleanup-abort test failed");
                 if (serialAbortPid == 0) {
+                    ::close(serialErrPipe[0]);
+                    (void)::dup2(serialErrPipe[1], STDERR_FILENO);
+                    ::close(serialErrPipe[1]);
                     DirectMemoryFailBeforeSerialUnmapForTest([]() -> bool { return true; });
                     std::vector<std::pair<std::uintptr_t, std::size_t>> childReported;
                     (void)DoMunmapIfSerial(outsideBase, PageSize * 2, outsideSerial, &childReported);
                     ::_exit(0);
                 }
+                ::close(serialErrPipe[1]);
+                const std::string serialAbortErr = ReadAllAndClose(serialErrPipe[0]);
                 int serialAbortStatus = 0;
                 Require(::waitpid(serialAbortPid, &serialAbortStatus, 0) == serialAbortPid,
                         "waitpid for serial-unmap cleanup-abort test failed");
                 Require(WIFSIGNALED(serialAbortStatus) && WTERMSIG(serialAbortStatus) == SIGABRT,
                         "native serial-unmap failure did not abort the process");
+                Require(serialAbortErr.find("DoMunmapIfSerial native reset/unmap") != std::string::npos &&
+                            serialAbortErr.find("injected native serial unmap failure") != std::string::npos,
+                        "native serial-unmap abort did not emit expected cleanup-failure diagnostic");
 #endif
                 static std::atomic<int> s_outsideReleaseCount{0};
                 static std::atomic<void*> s_lastReleasedOutsideAlloc{nullptr};
@@ -930,24 +999,29 @@ void CheckMemoryExports() {
             Require(threwPartialRun, "partial run map failure did not throw system_error");
             Require(!GuestRangeMapped(partialStart, partialEnd),
                     "partial run map failure left replaced range registered");
+            Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(partialStart, false) == nullptr &&
+                        GuestAllocations::GuestAllocationsLookup_nid_postfix(partialStart + PageSize, false) == nullptr,
+                    "partial run map failure left one of the pages registered");
             if (watchAvail) {
-                Require(!GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(partialStart, PageSize * 2),
+                Require(!GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(partialStart, PageSize * 2),
                         "partial run map failure left stale write-watch coverage");
 #ifdef __APPLE__
                 Require(partialFaultFinished.load(std::memory_order_acquire),
                         "waiting HandleFault did not finish after partial run recovery on macOS");
                 Require(!partialFaultResult.load(std::memory_order_acquire),
                         "waiting HandleFault applied stale protection during partial run recovery on macOS");
-                mach_vm_address_t regionAddr = partialStart;
-                mach_vm_size_t regionSize = 0;
-                vm_region_basic_info_data_64_t regionInfo{};
-                mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
-                mach_port_t regionObject = MACH_PORT_NULL;
-                if (mach_vm_region(mach_task_self(), &regionAddr, &regionSize, VM_REGION_BASIC_INFO_64,
-                                   reinterpret_cast<vm_region_info_t>(&regionInfo), &regionCount, &regionObject) == KERN_SUCCESS &&
-                    regionAddr <= partialStart && regionAddr + regionSize >= partialStart + PageSize) {
-                    Require(regionInfo.protection == VM_PROT_NONE,
-                            "partial run recovery did not keep first replacement run PROT_NONE on macOS");
+                for (std::size_t pageIndex = 0; pageIndex < 2; ++pageIndex) {
+                    const std::uintptr_t pageAddr = partialStart + pageIndex * PageSize;
+                    mach_vm_address_t regionAddr = pageAddr;
+                    mach_vm_size_t regionSize = 0;
+                    vm_region_basic_info_data_64_t regionInfo{};
+                    mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
+                    mach_port_t regionObject = MACH_PORT_NULL;
+                    Require(mach_vm_region(mach_task_self(), &regionAddr, &regionSize, VM_REGION_BASIC_INFO_64,
+                                           reinterpret_cast<vm_region_info_t>(&regionInfo), &regionCount, &regionObject) == KERN_SUCCESS &&
+                                regionAddr <= pageAddr && regionAddr + regionSize >= pageAddr + PageSize &&
+                                regionInfo.protection == VM_PROT_NONE,
+                            "partial run recovery did not keep replaced page PROT_NONE on macOS");
                 }
 #endif
             }
@@ -1066,6 +1140,8 @@ void CheckMemoryExports() {
                 constexpr int GuestMapPrivateFixed = 0x12;
                 void* fileMapped = mmap2_nid_postfix(fileTarget, PageSize, GuestProtReadWrite, GuestMapPrivateFixed, evictFd, 0);
                 Require(fileMapped == fileTarget, "fixed file overlap replacement for macOS discard-eviction test failed");
+                Require(!GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(reinterpret_cast<std::uintptr_t>(fileTarget), PageSize),
+                        "fixed file overlap replacement stayed registered in write watch on macOS");
                 auto* otherBytes = static_cast<unsigned char*>(otherTarget);
                 for (std::size_t i = 0; i < EvictPages; ++i) {
                     void* page = otherBytes + (i * 2) * PageSize;
@@ -1125,26 +1201,29 @@ void CheckMemoryExports() {
             }
 
 #if !defined(_WIN32)
+            int resetErrPipe[2]{-1, -1};
+            Require(::pipe(resetErrPipe) == 0, "pipe for failed-reset direct-remap abort test failed");
             std::fflush(stdout);
             std::fflush(stderr);
             const pid_t resetAbortPid = ::fork();
             Require(resetAbortPid >= 0, "fork for failed-reset direct-remap abort test failed");
             if (resetAbortPid == 0) {
-                DirectMemoryFailOnRunMapForTest([](std::size_t runIndex) -> bool {
-                    return runIndex == 1;
-                });
-                DirectMemoryFailResetForTest([]() -> bool {
-                    return true;
-                });
-                void* fixedTarget = remapTarget;
-                (void)sceKernelInternalMapDirectMemory(&fixedTarget, PageSize * 2, GuestProtReadWrite, GuestMapFixed, physB0, 0);
-                ::_exit(0);
+                ::close(resetErrPipe[0]);
+                (void)::dup2(resetErrPipe[1], STDERR_FILENO);
+                ::close(resetErrPipe[1]);
+                ::execl(g_selfExecutable.c_str(), g_selfExecutable.c_str(), "--reset-abort-child", static_cast<char*>(nullptr));
+                ::_exit(127);
             }
+            ::close(resetErrPipe[1]);
+            const std::string resetAbortErr = ReadAllAndClose(resetErrPipe[0]);
             int resetAbortStatus = 0;
             Require(::waitpid(resetAbortPid, &resetAbortStatus, 0) == resetAbortPid,
                     "waitpid for failed-reset direct-remap abort test failed");
             Require(WIFSIGNALED(resetAbortStatus) && WTERMSIG(resetAbortStatus) == SIGABRT,
                     "partial direct remap with failed reset did not abort the process");
+            Require(resetAbortErr.find("RemapFixedIntoRegistered direct rollback reset") != std::string::npos &&
+                        resetAbortErr.find("injected reset failure") != std::string::npos,
+                    "partial direct remap abort did not emit expected cleanup-failure diagnostic");
 #endif
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(remapTarget), PageSize * 2) == 0,
                     "unmap remapTarget after failed-reset direct-remap test failed");
@@ -1178,6 +1257,115 @@ void CheckMemoryExports() {
             }
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(watchSplitBase), PageSize * 3) == 0,
                     "unmap 3-page flexible range for prepared write-watch discard test failed");
+        }
+        {
+            void* batchBase = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&batchBase, PageSize * 5, GuestProtReadWrite, 0) == 0 && batchBase != nullptr,
+                    "map 5-page flexible range for batch prepared write-watch discard test failed");
+            auto* batchBytes = static_cast<unsigned char*>(batchBase);
+            const auto batchAddr = reinterpret_cast<std::uintptr_t>(batchBase);
+            if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(batchAddr, PageSize * 5),
+                        "5-page flexible range not covered by write watch");
+                const std::array<std::uintptr_t, 2> starts{batchAddr + PageSize, batchAddr + PageSize * 3};
+                const std::array<std::uintptr_t, 2> ends{batchAddr + PageSize * 2, batchAddr + PageSize * 4};
+                void* preparedBatch = GuestWriteWatch::GuestWriteWatchPrepareDiscardRanges_nid_no_patch(
+                    starts.data(), ends.data(), starts.size(), true);
+                void* replaceGuard = GuestWriteWatch::GuestWriteWatchBeginReplace_nid_no_patch();
+                Require(GuestWriteWatch::GuestWriteWatchCommitDiscardRange_nid_no_patch(
+                            preparedBatch, replaceGuard, batchBytes + PageSize, PageSize, PROT_NONE),
+                        "batch commit discard failed on first interior page");
+                Require(GuestWriteWatch::GuestWriteWatchCommitDiscardRange_nid_no_patch(
+                            preparedBatch, replaceGuard, batchBytes + PageSize * 3, PageSize, PROT_NONE),
+                        "batch commit discard failed on second interior page");
+                GuestWriteWatch::GuestWriteWatchEndReplace_nid_no_patch(replaceGuard);
+                GuestWriteWatch::GuestWriteWatchDestroyPreparedDiscardRanges_nid_no_patch(preparedBatch);
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(batchAddr, PageSize),
+                        "batch interior discard dropped watch on page 0");
+                Require(!GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(batchAddr + PageSize, PageSize),
+                        "batch interior discard left watch active on page 1");
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(batchAddr + PageSize * 2, PageSize),
+                        "batch interior discard dropped watch on page 2");
+                Require(!GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(batchAddr + PageSize * 3, PageSize),
+                        "batch interior discard left watch active on page 3");
+                Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(batchAddr + PageSize * 4, PageSize),
+                        "batch interior discard dropped watch on page 4");
+            }
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(batchBase), PageSize * 5) == 0,
+                    "unmap 5-page flexible range for batch prepared write-watch discard test failed");
+
+            void* contiguousBase = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&contiguousBase, PageSize * 4, GuestProtReadWrite, 0) == 0 && contiguousBase != nullptr,
+                    "map 4-page flexible range for contiguous batch prepared discard test failed");
+            auto* contiguousBytes = static_cast<unsigned char*>(contiguousBase);
+            const auto contiguousAddr = reinterpret_cast<std::uintptr_t>(contiguousBase);
+            if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+                std::array<std::uintptr_t, 4> starts{};
+                std::array<std::uintptr_t, 4> ends{};
+                for (std::size_t i = 0; i < 4; ++i) {
+                    starts[i] = contiguousAddr + i * PageSize;
+                    ends[i] = starts[i] + PageSize;
+                }
+                void* preparedBatch = GuestWriteWatch::GuestWriteWatchPrepareDiscardRanges_nid_no_patch(
+                    starts.data(), ends.data(), starts.size(), true);
+                void* replaceGuard = GuestWriteWatch::GuestWriteWatchBeginReplace_nid_no_patch();
+                for (std::size_t i = 0; i < 4; ++i) {
+                    Require(GuestWriteWatch::GuestWriteWatchCommitDiscardRange_nid_no_patch(
+                                preparedBatch, replaceGuard, contiguousBytes + i * PageSize, PageSize, PROT_NONE),
+                            "contiguous batch commit discard failed on split page");
+                }
+                GuestWriteWatch::GuestWriteWatchEndReplace_nid_no_patch(replaceGuard);
+                GuestWriteWatch::GuestWriteWatchDestroyPreparedDiscardRanges_nid_no_patch(preparedBatch);
+                Require(!GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(contiguousAddr, PageSize * 4),
+                        "contiguous batch commit discard left watch active");
+            }
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(contiguousBase), PageSize * 4) == 0,
+                    "unmap 4-page flexible range for contiguous batch prepared discard test failed");
+        }
+        {
+            void* targetPage = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&targetPage, PageSize, GuestProtReadWrite, 0) == 0 && targetPage != nullptr,
+                    "map target page for read-only slot MAP_FIXED test failed");
+            std::memset(targetPage, 0x4a, PageSize);
+            void* slotPage = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&slotPage, PageSize, GuestProtReadWrite, 0) == 0 && slotPage != nullptr,
+                    "map slot page for read-only slot MAP_FIXED test failed");
+            *static_cast<void**>(slotPage) = targetPage;
+            Require(sceKernelMprotect(slotPage, PageSize, GuestProtRead) == 0,
+                    "mprotect read-only on slot page failed");
+            std::size_t availBeforeSlot = 0;
+            Require(sceKernelAvailableFlexibleMemorySize(&availBeforeSlot) == 0,
+                    "available flexible memory before read-only slot test failed");
+            Require(sceKernelMapNamedSystemFlexibleMemory2(static_cast<void**>(slotPage), PageSize, GuestProtReadWrite, GuestMapFixed, "ro_slot_fixed") ==
+                        SCE_KERNEL_ERROR_EFAULT,
+                    "MAP_FIXED flexible replacement with read-only addr slot did not return EFAULT");
+            Require(static_cast<unsigned char*>(targetPage)[0] == 0x4a &&
+                        static_cast<unsigned char*>(targetPage)[PageSize - 1] == 0x4a,
+                    "MAP_FIXED flexible replacement with read-only addr slot displaced existing mapping");
+            std::size_t availAfterSlot = 0;
+            Require(sceKernelAvailableFlexibleMemorySize(&availAfterSlot) == 0 && availAfterSlot == availBeforeSlot,
+                    "MAP_FIXED flexible replacement with read-only addr slot leaked flexible accounting");
+            Require(sceKernelInternalMapDirectMemory(static_cast<void**>(slotPage), PageSize, GuestProtReadWrite, GuestMapFixed, phys1, PageSize) ==
+                        SCE_KERNEL_ERROR_EFAULT,
+                    "MAP_FIXED direct replacement with read-only addr slot did not return EFAULT");
+            Require(static_cast<unsigned char*>(targetPage)[0] == 0x4a &&
+                        static_cast<unsigned char*>(targetPage)[PageSize - 1] == 0x4a,
+                    "MAP_FIXED direct replacement with read-only addr slot displaced existing mapping");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(slotPage), PageSize) == 0,
+                    "unmap slotPage failed");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(targetPage), PageSize) == 0,
+                    "unmap targetPage failed");
+
+            void* selfSlotPage = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&selfSlotPage, PageSize, GuestProtReadWrite, 0) == 0 && selfSlotPage != nullptr,
+                    "map selfSlotPage for self-overlapping PROT_READ MAP_FIXED test failed");
+            *static_cast<void**>(selfSlotPage) = selfSlotPage;
+            Require(sceKernelMapNamedSystemFlexibleMemory2(static_cast<void**>(selfSlotPage), PageSize, GuestProtRead, GuestMapFixed, "self_slot_ro") == 0,
+                    "MAP_FIXED PROT_READ replacement over its own addr slot failed");
+            Require(static_cast<unsigned char*>(selfSlotPage)[0] == 0,
+                    "MAP_FIXED PROT_READ replacement over its own addr slot did not zero page");
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(selfSlotPage), PageSize) == 0,
+                    "unmap selfSlotPage failed");
         }
 #endif
 #ifdef _WIN32
@@ -1579,18 +1767,10 @@ void CheckProcessAndSystemExports() {
 
 }
 
-int main() {
-    const auto original = std::filesystem::current_path();
-    const auto directory = original / ("kernel-sys-slice1-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Require(std::filesystem::create_directory(directory), "test directory could not be created");
-    std::filesystem::current_path(directory);
-    std::filesystem::create_directories("app0/sce_sys");
-    {
-        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
-        param << R"({"titleId":"PPSA00001","applicationCategoryType":7,"localizedParameters":{"en-US":{"titleName":"Slice1"}}})";
-        Require(static_cast<bool>(param), "param.json could not be written");
+int main(int argc, char** argv) {
+    if (argc > 0 && argv[0] != nullptr) {
+        g_selfExecutable = std::filesystem::absolute(argv[0]).string();
     }
-
     const std::uint64_t size = g_processParams.size();
     const std::uint32_t magic = 0x4942524f;
     const std::uint32_t ps4SdkVersion = 0x07008001;
@@ -1601,6 +1781,22 @@ int main() {
     std::memcpy(g_processParams.data() + 0x14, &ps5SdkVersion, sizeof(ps5SdkVersion));
     Require(ProcessParametersFixture::Install(g_processParams.data(), g_processParams.size()),
             "process parameters were not installed");
+#if !defined(_WIN32)
+    if (argc > 1 && std::strcmp(argv[1], "--reset-abort-child") == 0) {
+        return RunFailedResetDirectRemapChild();
+    }
+#endif
+
+    const auto original = std::filesystem::current_path();
+    const auto directory = original / ("kernel-sys-slice1-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directory(directory), "test directory could not be created");
+    std::filesystem::current_path(directory);
+    std::filesystem::create_directories("app0/sce_sys");
+    {
+        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
+        param << R"({"titleId":"PPSA00001","applicationCategoryType":7,"localizedParameters":{"en-US":{"titleName":"Slice1"}}})";
+        Require(static_cast<bool>(param), "param.json could not be written");
+    }
 
     CheckMemoryExports();
     CheckModuleExports();

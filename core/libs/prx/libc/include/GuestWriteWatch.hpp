@@ -16,6 +16,9 @@ bool GuestWriteWatchDiscard_nid_no_patch(const void* pointer, std::size_t bytes,
 void* GuestWriteWatchPrepareDiscard_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestWriteWatchCommitDiscard_nid_no_patch(void* preparedDiscard, void* replaceGuard, const void* pointer, std::size_t bytes, int newProtection = -1) noexcept;
 void GuestWriteWatchDestroyPreparedDiscard_nid_no_patch(void* preparedDiscard) noexcept;
+void* GuestWriteWatchPrepareDiscardRanges_nid_no_patch(const std::uintptr_t* starts, const std::uintptr_t* ends, std::size_t count, bool forUnmap = true);
+bool GuestWriteWatchCommitDiscardRange_nid_no_patch(void* preparedBatch, void* replaceGuard, const void* pointer, std::size_t bytes, int newProtection = -1) noexcept;
+void GuestWriteWatchDestroyPreparedDiscardRanges_nid_no_patch(void* preparedBatch) noexcept;
 void* GuestWriteWatchBeginReplace_nid_no_patch();
 bool GuestWriteWatchDiscardReplacing_nid_no_patch(void* replaceGuard, const void* pointer, std::size_t bytes, int newProtection = -1);
 void GuestWriteWatchEndReplace_nid_no_patch(void* replaceGuard) noexcept;

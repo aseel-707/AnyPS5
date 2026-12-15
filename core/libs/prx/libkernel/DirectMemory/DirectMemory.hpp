@@ -66,6 +66,8 @@ void RequireProtectTarget(const void* addr, size_t len, int prot);
 struct MapReceipt {
     std::uint64_t mappingSerial = 0;
     bool wasFixed = false;
+    bool slotWritten = false;
+    void** guestSlot = nullptr;
 };
 
 int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, MapReceipt* receipt = nullptr);
