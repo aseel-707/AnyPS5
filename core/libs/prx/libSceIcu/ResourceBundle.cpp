@@ -491,6 +491,179 @@ const char* ResolveResourceLocaleName(
     return effectiveLocale;
 }
 
+struct PendingBundleItem {
+    std::string package;
+    bool isBuiltin = false;
+    std::string item;
+    bool isDirect = false;
+};
+
+bool ConvertInvariantAliasString(const char16_t* text, std::int32_t length, std::string& out, UErrorCode& status) {
+    out.assign(static_cast<std::size_t>(length), '\0');
+    for (std::int32_t i = 0; i < length; ++i) {
+        const char16_t ch = text[i];
+        if (ch == 0 || ch > 0x7f) {
+            status = U_INVALID_FORMAT_ERROR;
+            return false;
+        }
+        out[static_cast<std::size_t>(i)] = static_cast<char>(ch);
+    }
+    if (!uprv_isInvariantUString(text, length)) {
+        status = U_INVALID_FORMAT_ERROR;
+        return false;
+    }
+    return true;
+}
+
+bool ResolveAliasSecondaryPackage(
+    const std::string& aliasPkg,
+    std::string& targetPackageOut,
+    bool& isBuiltinOut,
+    UErrorCode& status) {
+    targetPackageOut.clear();
+    isBuiltinOut = false;
+    const BuiltinPackageKind builtinKind = ClassifyBuiltinIcuPackage(aliasPkg);
+    if (builtinKind == BuiltinPackageKind::Valid) {
+        targetPackageOut = aliasPkg;
+        isBuiltinOut = true;
+        return true;
+    }
+    if (builtinKind == BuiltinPackageKind::Invalid) {
+        status = U_FILE_ACCESS_ERROR;
+        return false;
+    }
+    if (aliasPkg.empty() ||
+        aliasPkg == "." ||
+        aliasPkg == ".." ||
+        aliasPkg.find_first_of("/\\:") != std::string::npos) {
+        status = U_FILE_ACCESS_ERROR;
+        return false;
+    }
+    const std::size_t treeSep = aliasPkg.find(U_TREE_SEPARATOR);
+    const std::string pkgPart = treeSep == std::string::npos ? aliasPkg : aliasPkg.substr(0u, treeSep);
+    if (pkgPart.empty()) {
+        status = U_FILE_ACCESS_ERROR;
+        return false;
+    }
+    if (treeSep != std::string::npos) {
+        const std::string_view treePart = std::string_view(aliasPkg).substr(treeSep + 1u);
+        if (!IsSafeIcuTreeName(treePart)) {
+            status = U_FILE_ACCESS_ERROR;
+            return false;
+        }
+    }
+    if (!Icu::IsRegisteredAppDataPackage(pkgPart)) {
+        const std::string datName = pkgPart + ".dat";
+        bool queryFailed = false;
+        if (EscapesGuestRoot(datName, queryFailed) || queryFailed) {
+            status = U_FILE_ACCESS_ERROR;
+            return false;
+        }
+        std::string admittedBase;
+        UErrorCode admitStatus = U_ZERO_ERROR;
+        if (!AdmitGuestDatPackage(datName, admittedBase, admitStatus) ||
+            U_FAILURE(admitStatus) ||
+            admittedBase != pkgPart) {
+            status = U_FILE_ACCESS_ERROR;
+            return false;
+        }
+    }
+    targetPackageOut = aliasPkg;
+    return true;
+}
+
+bool ScanResourceAliases(
+    const ResourceData& resData,
+    const std::string& currentPackage,
+    std::vector<PendingBundleItem>& pending,
+    UErrorCode& status) {
+    std::vector<Resource> stack;
+    std::unordered_set<Resource> seen;
+    stack.push_back(resData.rootRes);
+    while (!stack.empty()) {
+        const Resource r = stack.back();
+        stack.pop_back();
+        if (r == RES_BOGUS || !seen.insert(r).second) continue;
+        const std::int32_t type = RES_GET_TYPE(r);
+        if (type == URES_ALIAS) {
+            std::int32_t aliasLen = 0;
+            const char16_t* alias = res_getAlias(&resData, r, &aliasLen);
+            if (!alias || aliasLen <= 0) continue;
+            std::string chAlias;
+            if (!ConvertInvariantAliasString(alias, aliasLen, chAlias, status)) {
+                return false;
+            }
+            if (chAlias[0] == '/') {
+                const std::size_t sep1 = chAlias.find('/', 1u);
+                const std::string aliasPkg =
+                    sep1 == std::string::npos ? chAlias.substr(1u) : chAlias.substr(1u, sep1 - 1u);
+                if (aliasPkg == "LOCALE") continue;
+                std::string aliasLocale;
+                if (sep1 != std::string::npos) {
+                    const std::size_t sep2 = chAlias.find('/', sep1 + 1u);
+                    aliasLocale = sep2 == std::string::npos
+                        ? chAlias.substr(sep1 + 1u)
+                        : chAlias.substr(sep1 + 1u, sep2 - (sep1 + 1u));
+                }
+                if (!IsSafeResourceItemName(aliasLocale)) {
+                    status = U_FILE_ACCESS_ERROR;
+                    return false;
+                }
+                if (aliasPkg == "ICUDATA") continue;
+                std::string targetPackage;
+                bool targetIsBuiltin = false;
+                if (!ResolveAliasSecondaryPackage(aliasPkg, targetPackage, targetIsBuiltin, status)) {
+                    return false;
+                }
+                if (!targetIsBuiltin) {
+                    pending.push_back(PendingBundleItem{
+                        std::move(targetPackage),
+                        false,
+                        aliasLocale.empty() ? std::string("root") : std::move(aliasLocale),
+                        true,
+                    });
+                }
+            } else {
+                const std::size_t sep1 = chAlias.find('/');
+                const std::string aliasLocale = sep1 == std::string::npos ? chAlias : chAlias.substr(0u, sep1);
+                if (!IsSafeResourceItemName(aliasLocale)) {
+                    status = U_FILE_ACCESS_ERROR;
+                    return false;
+                }
+                pending.push_back(PendingBundleItem{
+                    currentPackage,
+                    false,
+                    aliasLocale.empty() ? std::string("root") : std::move(aliasLocale),
+                    true,
+                });
+            }
+        } else if (URES_IS_TABLE(type)) {
+            const std::int32_t count = res_countArrayItems(&resData, r);
+            for (std::int32_t i = 0; i < count; ++i) {
+                const char* unusedKey = nullptr;
+                const Resource child = res_getTableItemByIndex(&resData, r, i, &unusedKey);
+                if (child != RES_BOGUS) stack.push_back(child);
+            }
+        } else if (URES_IS_ARRAY(type)) {
+            const std::int32_t count = res_countArrayItems(&resData, r);
+            for (std::int32_t i = 0; i < count; ++i) {
+                const Resource child = res_getArrayItem(&resData, r, i);
+                if (child != RES_BOGUS) stack.push_back(child);
+            }
+        }
+    }
+    return true;
+}
+
+std::string MakeVisitedBundleKey(const std::string& pkg, const std::string& item) {
+    std::string key;
+    key.reserve(pkg.size() + 1u + item.size());
+    key.append(pkg);
+    key.push_back('\0');
+    key.append(item);
+    return key;
+}
+
 bool ValidateResourceBundleOpenChain(
     const char* effectivePackage,
     const char* validatedBaseLocale,
@@ -499,43 +672,53 @@ bool ValidateResourceBundleOpenChain(
     UErrorCode& status) {
     EnsureNoFileAccess();
     if (U_FAILURE(status)) return false;
-    std::vector<std::string> pending;
+    std::vector<PendingBundleItem> pending;
     std::unordered_set<std::string> visited;
 
-    auto enqueueParents = [&pending](const std::string& item) {
+    const std::string rootPkg = effectivePackage ? std::string(effectivePackage) : std::string();
+    const bool rootIsBuiltin =
+        !effectivePackage || ClassifyBuiltinIcuPackage(rootPkg) == BuiltinPackageKind::Valid;
+
+    auto enqueueParents = [&pending](const std::string& pkg, bool pkgBuiltin, const std::string& item) {
         std::string cur = item;
         while (ChopLocaleSegment(cur)) {
             if (cur.empty()) {
-                pending.emplace_back("und");
+                pending.push_back(PendingBundleItem{pkg, pkgBuiltin, "und", false});
                 break;
             }
-            pending.push_back(cur);
+            pending.push_back(PendingBundleItem{pkg, pkgBuiltin, cur, false});
         }
         if (item != "root") {
-            pending.emplace_back("root");
+            pending.push_back(PendingBundleItem{pkg, pkgBuiltin, "root", false});
         }
     };
 
     const std::string startName =
         (validatedBaseLocale && *validatedBaseLocale != '\0') ? std::string(validatedBaseLocale) : std::string("root");
-    pending.push_back(startName);
+    pending.push_back(PendingBundleItem{rootPkg, rootIsBuiltin, startName, isDirect});
     if (!isDirect) {
-        enqueueParents(startName);
+        enqueueParents(rootPkg, rootIsBuiltin, startName);
         if (allowDefaultFallback) {
             std::string defaultBase;
             const char* defaultLoc = DefaultLocaleName();
             if (defaultLoc && ExtractBaseLocaleName(defaultLoc, defaultBase)) {
                 const std::string defaultName = defaultBase.empty() ? std::string("root") : defaultBase;
-                pending.push_back(defaultName);
-                enqueueParents(defaultName);
+                pending.push_back(PendingBundleItem{rootPkg, rootIsBuiltin, defaultName, false});
+                enqueueParents(rootPkg, rootIsBuiltin, defaultName);
             }
         }
     }
 
     while (!pending.empty()) {
-        std::string current = std::move(pending.back());
+        PendingBundleItem entry = std::move(pending.back());
         pending.pop_back();
-        if (visited.find(current) != visited.end()) continue;
+        const std::string currentPkg = std::move(entry.package);
+        const bool currentIsBuiltin = entry.isBuiltin;
+        const bool currentIsDirect = entry.isDirect;
+        const char* currentPkgPtr = currentPkg.empty() ? nullptr : currentPkg.c_str();
+        std::string current = std::move(entry.item);
+
+        if (visited.find(MakeVisitedBundleKey(currentPkg, current)) != visited.end()) continue;
 
         std::unordered_set<std::string> aliasChain;
         std::size_t aliasDepth = 0;
@@ -548,15 +731,16 @@ bool ValidateResourceBundleOpenChain(
                 status = U_TOO_MANY_ALIASES_ERROR;
                 return false;
             }
-            if (visited.find(current) != visited.end()) break;
-            visited.insert(current);
-            if (!isDirect) {
-                enqueueParents(current);
+            const std::string visitedKey = MakeVisitedBundleKey(currentPkg, current);
+            if (visited.find(visitedKey) != visited.end()) break;
+            visited.insert(visitedKey);
+            if (!currentIsDirect) {
+                enqueueParents(currentPkg, currentIsBuiltin, current);
             }
 
             ResourceData resData{};
             UErrorCode loadStatus = U_ZERO_ERROR;
-            res_load(&resData, effectivePackage, current.c_str(), &loadStatus);
+            res_load(&resData, currentPkgPtr, current.c_str(), &loadStatus);
             struct ResUnloadGuard {
                 ResourceData* data;
                 ~ResUnloadGuard() {
@@ -566,18 +750,18 @@ bool ValidateResourceBundleOpenChain(
             if (U_FAILURE(loadStatus)) {
                 break;
             }
-            if (isDirect && !resData.noFallback && current != "root") {
-                enqueueParents(current);
+            if (currentIsDirect && !resData.noFallback && current != "root") {
+                enqueueParents(currentPkg, currentIsBuiltin, current);
             }
 
             ResourceData poolData{};
             ResUnloadGuard poolUnloadGuard{nullptr};
             if (resData.usesPoolBundle) {
-                if (visited.find("pool") == visited.end()) {
-                    pending.emplace_back("pool");
+                if (visited.find(MakeVisitedBundleKey(currentPkg, "pool")) == visited.end()) {
+                    pending.push_back(PendingBundleItem{currentPkg, currentIsBuiltin, "pool", true});
                 }
                 UErrorCode poolStatus = U_ZERO_ERROR;
-                res_load(&poolData, effectivePackage, "pool", &poolStatus);
+                res_load(&poolData, currentPkgPtr, "pool", &poolStatus);
                 poolUnloadGuard.data = &poolData;
                 if (U_FAILURE(poolStatus) || !poolData.isPoolBundle || !poolData.pRoot || !resData.pRoot) {
                     break;
@@ -591,6 +775,10 @@ bool ValidateResourceBundleOpenChain(
                 resData.poolBundleStrings = poolData.p16BitUnits;
             }
 
+            if (!currentIsBuiltin && !ScanResourceAliases(resData, currentPkg, pending, status)) {
+                return false;
+            }
+
             if (!resData.noFallback && res_getResource(&resData, "%%ParentIsRoot") == RES_BOGUS) {
                 const Resource parentRes = res_getResource(&resData, "%%Parent");
                 if (parentRes != RES_BOGUS) {
@@ -602,8 +790,8 @@ bool ValidateResourceBundleOpenChain(
                                 parentStr, parentLen, ULOC_FULLNAME_CAPACITY - 1, parentName, status)) {
                             return false;
                         }
-                        if (visited.find(parentName) == visited.end()) {
-                            pending.push_back(std::move(parentName));
+                        if (visited.find(MakeVisitedBundleKey(currentPkg, parentName)) == visited.end()) {
+                            pending.push_back(PendingBundleItem{currentPkg, currentIsBuiltin, std::move(parentName), false});
                         }
                     }
                 }

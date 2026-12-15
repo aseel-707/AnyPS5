@@ -5566,7 +5566,78 @@ UResourceBundle* APS5_VABI ures_findResource_nid_postfix(const char* path, UReso
     const std::string copy = GuestString(path);
     Icu::HostBundleCall call(nullptr, fillIn, false, __func__);
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
-    UResourceBundle* result = ures_findResource(copy.c_str(), call.Target(), &localStatus);
+    bool hasPackage = false;
+    std::string pkgStr;
+    std::string localeStr;
+    bool hasSubPath = false;
+    std::string subPathStr;
+    if (!copy.empty() && copy[0] == '/') {
+        const std::size_t sep1 = copy.find('/', 1u);
+        if (sep1 == std::string::npos) {
+            localStatus = U_ILLEGAL_ARGUMENT_ERROR;
+        } else {
+            hasPackage = true;
+            pkgStr = copy.substr(1u, sep1 - 1u);
+            const std::string rest = copy.substr(sep1 + 1u);
+            const std::size_t sep2 = rest.find('/');
+            localeStr = sep2 == std::string::npos ? rest : rest.substr(0u, sep2);
+            if (sep2 != std::string::npos) {
+                hasSubPath = true;
+                subPathStr = rest.substr(sep2 + 1u);
+            }
+        }
+    } else {
+        const std::size_t sep2 = copy.find('/');
+        localeStr = sep2 == std::string::npos ? copy : copy.substr(0u, sep2);
+        if (sep2 != std::string::npos) {
+            hasSubPath = true;
+            subPathStr = copy.substr(sep2 + 1u);
+        }
+    }
+    std::string resolvedPackage;
+    std::string validatedBaseLocale;
+    const char* effectivePackage = nullptr;
+    const char* effectiveLocale = nullptr;
+    if (U_SUCCESS(localStatus)) {
+        effectivePackage = hasPackage
+            ? Icu::ResolveResourcePackagePath(pkgStr.c_str(), pkgStr, resolvedPackage, localStatus)
+            : nullptr;
+        if (U_SUCCESS(localStatus)) {
+            if (hasPackage) {
+                effectiveLocale = Icu::ResolveResourceLocaleName(
+                    localeStr.c_str(), localeStr, false, validatedBaseLocale, localStatus);
+            } else {
+                if (localeStr == "." || localeStr == ".." || localeStr.find_first_of("/\\") != std::string::npos) {
+                    localStatus = U_FILE_ACCESS_ERROR;
+                } else {
+                    effectiveLocale = localeStr.c_str();
+                    validatedBaseLocale = localeStr;
+                }
+            }
+        }
+        if (U_SUCCESS(localStatus)) {
+            Icu::ValidateResourceBundleOpenChain(
+                effectivePackage,
+                hasPackage ? validatedBaseLocale.c_str() : nullptr,
+                false,
+                true,
+                localStatus);
+        }
+    }
+    UResourceBundle* result = call.Target();
+    if (U_SUCCESS(localStatus)) {
+        UResourceBundle* first = ures_open(effectivePackage, effectiveLocale, &localStatus);
+        if (U_SUCCESS(localStatus)) {
+            if (hasSubPath) {
+                std::vector<char> mutableSubPath(subPathStr.begin(), subPathStr.end());
+                mutableSubPath.push_back('\0');
+                result = ures_findSubResource(first, mutableSubPath.data(), call.Target(), &localStatus);
+            } else {
+                result = ures_copyResb(call.Target(), first, &localStatus);
+            }
+            Icu::CloseNativeResourceBundle(first);
+        }
+    }
     const bool returnedFillIn = call.MatchesTarget(result);
     struct OwnedGuard {
         UResourceBundle* bundle;
@@ -6712,6 +6783,9 @@ UEnumeration* APS5_VABI ures_getKeywordValues_nid_postfix(const char* path, cons
     UErrorCode localStatus = static_cast<UErrorCode>(incoming);
     std::string resolvedPackage;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
+    if (U_SUCCESS(localStatus)) {
+        Icu::ValidateResourceBundleOpenChain(effectivePackage, "res_index", true, false, localStatus);
+    }
     UEnumeration* result = U_SUCCESS(localStatus)
         ? ures_getKeywordValues(effectivePackage, copy.c_str(), &localStatus)
         : nullptr;
@@ -7255,6 +7329,18 @@ std::int32_t APS5_VABI ures_getFunctionalEquivalent_nid_postfix(char* result, st
     UErrorCode localStatus = static_cast<UErrorCode>(currentStatus);
     std::string resolvedPackage;
     const char* effectivePackage = Icu::ResolveResourcePackagePath(path, package, resolvedPackage, localStatus);
+    if (U_SUCCESS(localStatus)) {
+        Icu::ValidateResourceBundleOpenChain(effectivePackage, "res_index", true, false, localStatus);
+    }
+    std::string validatedBaseLocale;
+    if (U_SUCCESS(localStatus)) {
+        const std::string locCopy = locid ? std::string(locid) : std::string();
+        Icu::ResolveResourceLocaleName(locid, locCopy, false, validatedBaseLocale, localStatus);
+        if (U_SUCCESS(localStatus)) {
+            Icu::ValidateResourceBundleOpenChain(
+                effectivePackage, validatedBaseLocale.c_str(), false, true, localStatus);
+        }
+    }
     if (U_FAILURE(localStatus)) {
         const auto outgoing = static_cast<std::int32_t>(localStatus);
         if (!GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing))) APS5_INVALID_ARG_EX;

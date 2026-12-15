@@ -34,6 +34,9 @@ UEnumeration* APS5_VABI ures_openAvailableLocales_nid_postfix(const char* path, 
             const char* effectivePackage = Icu::ResolveResourcePackagePath(
                 hostPath, pathCopy, resolvedPackage, *local);
             if (U_FAILURE(*local)) return nullptr;
+            if (!Icu::ValidateResourceBundleOpenChain(effectivePackage, "res_index", true, false, *local)) {
+                return nullptr;
+            }
             return ures_openAvailableLocales(effectivePackage, local);
         },
         __func__);

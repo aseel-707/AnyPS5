@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/CleanupInternal.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -143,6 +144,37 @@ std::string ReadGuestString(const char* source, const char* caller) {
     return copy;
 }
 
+bool IsBuiltinIcuComparator(std::uintptr_t address) {
+    static const std::uintptr_t int32Raw = reinterpret_cast<std::uintptr_t>(&uprv_int32Comparator_nid_postfix);
+    static const std::uintptr_t uint32Raw = reinterpret_cast<std::uintptr_t>(&uprv_uint32Comparator_nid_postfix);
+    static const std::uintptr_t uint16Raw = reinterpret_cast<std::uintptr_t>(&uprv_uint16Comparator_nid_postfix);
+    static const std::uintptr_t int32Resolved = Icu::ResolveGuestCodeTarget(int32Raw);
+    static const std::uintptr_t uint32Resolved = Icu::ResolveGuestCodeTarget(uint32Raw);
+    static const std::uintptr_t uint16Resolved = Icu::ResolveGuestCodeTarget(uint16Raw);
+    if (address == int32Raw || address == uint32Raw || address == uint16Raw ||
+        address == int32Resolved || address == uint32Resolved || address == uint16Resolved) {
+        return true;
+    }
+    const std::uintptr_t resolved = Icu::ResolveGuestCodeTarget(address);
+    return resolved == int32Raw || resolved == uint32Raw || resolved == uint16Raw ||
+           resolved == int32Resolved || resolved == uint32Resolved || resolved == uint16Resolved;
+}
+
+void RequireComparatorCallback(GuestComparator cmp, const char* caller) {
+    if (!cmp) return;
+    const auto address = reinterpret_cast<std::uintptr_t>(cmp);
+    if (IsBuiltinIcuComparator(address)) return;
+    Icu::RequireGuestCodeCallback(address, caller);
+}
+
+void RequireUSetAdderCallbacks(const GuestUSetAdder& adder, const char* caller) {
+    if (adder.add) Icu::RequireGuestCodeCallback(reinterpret_cast<std::uintptr_t>(adder.add), caller);
+    if (adder.addRange) Icu::RequireGuestCodeCallback(reinterpret_cast<std::uintptr_t>(adder.addRange), caller);
+    if (adder.addString) Icu::RequireGuestCodeCallback(reinterpret_cast<std::uintptr_t>(adder.addString), caller);
+    if (adder.remove) Icu::RequireGuestCodeCallback(reinterpret_cast<std::uintptr_t>(adder.remove), caller);
+    if (adder.removeRange) Icu::RequireGuestCodeCallback(reinterpret_cast<std::uintptr_t>(adder.removeRange), caller);
+}
+
 }
 
 extern "C" {
@@ -156,6 +188,7 @@ void APS5_VABI uprv_getCharNameCharacters_nid_postfix(const USetAdder* sa) {
     GuestUSetAdder guestAdder{};
     ReadGuest(&guestAdder, sa, sizeof(guestAdder), __func__);
     if (!guestAdder.add) throw std::invalid_argument(std::string(__func__) + ": null USetAdder::add");
+    RequireUSetAdderCallbacks(guestAdder, __func__);
     const AdderScope scope(guestAdder);
     uprv_getCharNameCharacters(&scope.host);
 }
@@ -203,6 +236,7 @@ void APS5_VABI uprv_sortArray_nid_postfix(
         WriteGuest(pErrorCode, &illegalArg, sizeof(illegalArg), __func__);
         return;
     }
+    RequireComparatorCallback(cmp, __func__);
     if (length <= 1) return;
     const auto uLength = static_cast<std::size_t>(length);
     const auto uItemSize = static_cast<std::size_t>(itemSize);
@@ -231,6 +265,7 @@ std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(
     if (length < 0 || itemSize <= 0 || !cmp) {
         throw std::invalid_argument(std::string(__func__) + ": invalid search arguments");
     }
+    RequireComparatorCallback(cmp, __func__);
     if (length > 0) {
         if (!array || !item) throw std::invalid_argument(std::string(__func__) + ": null search buffer");
         const auto uLength = static_cast<std::size_t>(length);

@@ -163,20 +163,7 @@ bool IsDisallowedHostCodeAddress(std::uintptr_t address) {
 
 void RequireGuestCleanupCallback(GuestCleanupFunc func, const char* caller) {
     if (!func) return;
-    const auto address = reinterpret_cast<std::uintptr_t>(func);
-    {
-        ErrnoGuard guard;
-        if (!GuestExecutableAddress_nid_no_patch(address)) GuestFault_nid_no_patch(caller);
-    }
-    if (IsDisallowedHostCodeAddress(address)) GuestFault_nid_no_patch(caller);
-    const std::uintptr_t resolved = ResolveCodeTarget(address);
-    if (resolved != address) {
-        {
-            ErrnoGuard guard;
-            if (!GuestExecutableAddress_nid_no_patch(resolved)) GuestFault_nid_no_patch(caller);
-        }
-        if (IsDisallowedHostCodeAddress(resolved)) GuestFault_nid_no_patch(caller);
-    }
+    Icu::RequireGuestCodeCallback(reinterpret_cast<std::uintptr_t>(func), caller);
 }
 
 void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* caller) {
@@ -275,6 +262,26 @@ void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* c
 }
 
 namespace Icu {
+
+std::uintptr_t ResolveGuestCodeTarget(std::uintptr_t address) {
+    return ResolveCodeTarget(address);
+}
+
+void RequireGuestCodeCallback(std::uintptr_t address, const char* caller) {
+    {
+        ErrnoGuard guard;
+        if (!GuestExecutableAddress_nid_no_patch(address)) GuestFault_nid_no_patch(caller);
+    }
+    if (IsDisallowedHostCodeAddress(address)) GuestFault_nid_no_patch(caller);
+    const std::uintptr_t resolved = ResolveCodeTarget(address);
+    if (resolved != address) {
+        {
+            ErrnoGuard guard;
+            if (!GuestExecutableAddress_nid_no_patch(resolved)) GuestFault_nid_no_patch(caller);
+        }
+        if (IsDisallowedHostCodeAddress(resolved)) GuestFault_nid_no_patch(caller);
+    }
+}
 
 void RunGlobalCleanup(void (*resetConfiguration)()) {
     if (ThreadTotalActive > 0) {

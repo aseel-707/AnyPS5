@@ -349,6 +349,35 @@ std::vector<std::uint8_t> BuildParentResB(std::string_view parentTarget) {
     return bytes;
 }
 
+std::vector<std::uint8_t> BuildResourceAliasResB(std::string_view keyName, std::string_view aliasTarget, bool nestedInArray = false) {
+    std::vector<std::uint8_t> bytes(512u + keyName.size() + aliasTarget.size() * 2u, 0);
+    PutHeader(bytes, 0, "ResB");
+    const std::size_t root = HeaderSize;
+    std::size_t cursor = root + 4;
+    const auto kEntry = PutKey(bytes, root, cursor, keyName);
+    cursor = Align4(cursor);
+    const std::uint32_t rAlias = PutStringResource(bytes, root, cursor, aliasTarget, TypeAlias);
+    std::uint32_t rEntry = rAlias;
+    if (nestedInArray) {
+        cursor = Align4(cursor);
+        const std::size_t arrStart = cursor;
+        Put32(bytes, cursor, 1);
+        Put32(bytes, cursor + 4, rAlias);
+        cursor += 8;
+        rEntry = (TypeArray << TypeShift) | static_cast<std::uint32_t>((arrStart - root) / 4);
+    }
+    cursor = Align4(cursor);
+    const std::size_t tableStart = cursor;
+    Put16(bytes, cursor, 1);
+    Put16(bytes, cursor + 2, static_cast<std::uint16_t>(kEntry));
+    cursor += 4;
+    Put32(bytes, cursor, rEntry);
+    cursor += 4;
+    Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
+    bytes.resize(Align4(cursor));
+    return bytes;
+}
+
 std::vector<std::uint8_t> BuildCustomCommonPackage(
     const std::string& packageName,
     const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& rawItems) {
@@ -1539,6 +1568,126 @@ void TestUresPathConfinement() {
         verifyAliasRejected("it", invalidFmtErr, "oversized %%ALIAS");
         verifyAliasRejected("ja", tooManyAliasesErr, "cyclic %%ALIAS");
     }
+
+    {
+        std::filesystem::path guestRootHost;
+        Require(ResolvePathInDirectoryError_nid_no_patch(nullptr, "/", guestRootHost) == 0,
+            "resolve guest root for resource-level alias secondary package tests");
+        const std::filesystem::path admittedDatPath = guestRootHost / "slice8sec_admitted.dat";
+        const std::filesystem::path chainDatPath = guestRootHost / "slice8sec_chain.dat";
+        const std::filesystem::path outsideDatPath = hostTempRoot / "slice8sec_outside.dat";
+        struct CleanupFiles {
+            std::filesystem::path a;
+            std::filesystem::path b;
+            ~CleanupFiles() {
+                std::error_code ec;
+                std::filesystem::remove(a, ec);
+                std::filesystem::remove(b, ec);
+            }
+        } cleanupDatFiles{admittedDatPath, chainDatPath};
+
+        const auto admittedPkgBytes = BuildCommonPackage("slice8sec_admitted");
+        {
+            std::ofstream out(admittedDatPath, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(admittedPkgBytes.data()),
+                static_cast<std::streamsize>(admittedPkgBytes.size()));
+            Require(out.good(), "write admitted secondary .dat inside guest root");
+        }
+
+        const auto chainPkgBytes = BuildCustomCommonPackage(
+            "slice8sec_chain",
+            {
+                {"root.res", BuildLocaleResB(true)},
+                {"en.res", BuildResourceAliasResB("ext", "/unadmitted_tertiary/en/greeting")},
+            });
+        {
+            std::ofstream out(chainDatPath, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(chainPkgBytes.data()),
+                static_cast<std::streamsize>(chainPkgBytes.size()));
+            Require(out.good(), "write chaining secondary .dat inside guest root");
+        }
+
+        const auto outsidePkgBytes = BuildCommonPackage("slice8sec_outside");
+        {
+            std::ofstream out(outsideDatPath, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(outsidePkgBytes.data()),
+                static_cast<std::streamsize>(outsidePkgBytes.size()));
+            Require(out.good(), "write unadmitted secondary .dat outside guest root");
+        }
+
+        static const std::vector<std::uint8_t> resAliasPkgBytes = BuildCustomCommonPackage(
+            "slice8resaliaspkg",
+            {
+                {"root.res", BuildLocaleResB(true)},
+                {"en.res", BuildResourceAliasResB("ext", "/slice8sec_outside/en/greeting")},
+                {"de.res", BuildResourceAliasResB("ext", "/unadmitted_secondary/en/greeting", true)},
+                {"fr.res", BuildResourceAliasResB("ext", "/slice8sec_admitted/en/greeting")},
+                {"es.res", BuildResourceAliasResB("ext", "/slice8sec_chain/en/ext")},
+                {"it.res", BuildResourceAliasResB("ext", "/slice8sec_admitted/../escape/greeting")},
+                {"pt.res", BuildResourceAliasResB("ext", "/bad:pkg/en/greeting")},
+            });
+        std::int32_t regStatus = 0;
+        udata_setAppData_nid_postfix("slice8resaliaspkg", resAliasPkgBytes.data(), &regStatus);
+        Require(regStatus == 0, "udata_setAppData slice8resaliaspkg status=" + std::to_string(regStatus));
+
+        auto verifyResAliasRejected = [](const char* item, const std::string& label) {
+            std::int32_t st = 0;
+            UResourceBundle* direct = ures_openDirect_nid_postfix("slice8resaliaspkg", item, &st);
+            Require(direct == nullptr && st == fileAccessErr, "ures_openDirect rejects " + label);
+
+            st = 0;
+            UResourceBundle* opened = ures_open("slice8resaliaspkg", item, &st);
+            Require(opened == nullptr && st == fileAccessErr, "ures_open rejects " + label);
+
+            st = 0;
+            UResourceBundle* noDef = ures_openNoDefault_nid_postfix("slice8resaliaspkg", item, &st);
+            Require(noDef == nullptr && st == fileAccessErr, "ures_openNoDefault rejects " + label);
+
+            alignas(8) std::array<std::uint8_t, 200> fillBuf{};
+            auto* fill = reinterpret_cast<UResourceBundle*>(fillBuf.data());
+            ures_initStackObject_nid_postfix(fill);
+            st = 0;
+            ures_openDirectFillIn_nid_postfix(fill, "slice8resaliaspkg", item, &st);
+            Require(st == fileAccessErr, "ures_openDirectFillIn rejects " + label);
+            ures_close(fill);
+
+            ures_initStackObject_nid_postfix(fill);
+            st = 0;
+            ures_openFillIn_nid_postfix(fill, "slice8resaliaspkg", item, &st);
+            Require(st == fileAccessErr, "ures_openFillIn rejects " + label);
+            ures_close(fill);
+        };
+
+        verifyResAliasRejected("en", "resource-level alias to unadmitted secondary package");
+        verifyResAliasRejected("de", "nested array resource-level alias to unadmitted secondary package");
+        verifyResAliasRejected("es", "transitive resource-level alias to unadmitted tertiary package");
+        verifyResAliasRejected("it", "resource-level alias with traversal locale");
+        verifyResAliasRejected("pt", "resource-level alias with unsafe package characters");
+
+        std::int32_t okStatus = 0;
+        UResourceBundle* admittedAlias = ures_openDirect_nid_postfix("slice8resaliaspkg", "fr", &okStatus);
+        Require(admittedAlias != nullptr && okStatus == 0,
+            "resource-level alias to admitted guest-root .dat opens status=" + std::to_string(okStatus));
+        std::int32_t extLen = 0;
+        const char16_t* extStr = ures_getStringByKey(admittedAlias, "ext", &extLen, &okStatus);
+        Require(extStr != nullptr && okStatus == 0 && Utf16ToAscii(extStr, extLen) == "Hello",
+            "resource-level alias resolves string from admitted guest-root .dat");
+        ures_close(admittedAlias);
+
+        std::int32_t findStatus = 0;
+        UResourceBundle* badFound = ures_findResource_nid_postfix("/slice8sec_outside/en/greeting", nullptr, &findStatus);
+        Require(badFound == nullptr && findStatus > 0, "ures_findResource rejects unadmitted secondary package");
+
+        findStatus = 0;
+        UResourceBundle* goodFound = ures_findResource_nid_postfix("/slice8sec_admitted/en/greeting", nullptr, &findStatus);
+        Require(goodFound != nullptr && findStatus == 0,
+            "ures_findResource opens admitted guest-root .dat status=" + std::to_string(findStatus));
+        std::int32_t foundLen = 0;
+        const char16_t* foundStr = ures_getString_nid_postfix(goodFound, &foundLen, &findStatus);
+        Require(foundStr != nullptr && findStatus == 0 && Utf16ToAscii(foundStr, foundLen) == "Hello",
+            "ures_findResource reads string from admitted guest-root .dat");
+        ures_close(goodFound);
+    }
 }
 
 struct KeyValue {
@@ -1728,6 +1877,94 @@ void TestUprvExports() {
         threwOverflow = std::string_view(ex.what()).find("overflowing search size") != std::string_view::npos;
     }
     Require(threwOverflow, "uprv_stableBinarySearch rejects int32 overflow specifically");
+
+    std::array<std::int32_t, 4> builtinInts{30, -5, 12, 0};
+    std::int32_t builtinSortStatus = 0;
+    uprv_sortArray_nid_postfix(
+        builtinInts.data(), 4, sizeof(std::int32_t), uprv_int32Comparator_nid_postfix, nullptr, 1, &builtinSortStatus);
+    Require(builtinSortStatus == 0 && builtinInts[0] == -5 && builtinInts[3] == 30,
+        "uprv_sortArray accepts builtin uprv_int32Comparator");
+    std::int32_t searchInt = 12;
+    Require(uprv_stableBinarySearch_nid_postfix(
+                reinterpret_cast<char*>(builtinInts.data()),
+                4,
+                &searchInt,
+                sizeof(std::int32_t),
+                uprv_int32Comparator_nid_postfix,
+                nullptr) == 2,
+        "uprv_stableBinarySearch accepts builtin uprv_int32Comparator");
+
+    std::array<std::uint32_t, 3> builtinU32{9u, 2u, 5u};
+    builtinSortStatus = 0;
+    uprv_sortArray_nid_postfix(
+        builtinU32.data(), 3, sizeof(std::uint32_t), uprv_uint32Comparator_nid_postfix, nullptr, 0, &builtinSortStatus);
+    Require(builtinSortStatus == 0 && builtinU32[0] == 2u && builtinU32[2] == 9u,
+        "uprv_sortArray accepts builtin uprv_uint32Comparator");
+
+    std::array<std::uint16_t, 3> builtinU16{7u, 1u, 4u};
+    builtinSortStatus = 0;
+    uprv_sortArray_nid_postfix(
+        builtinU16.data(), 3, sizeof(std::uint16_t), uprv_uint16Comparator_nid_postfix, nullptr, 0, &builtinSortStatus);
+    Require(builtinSortStatus == 0 && builtinU16[0] == 1u && builtinU16[2] == 7u,
+        "uprv_sortArray accepts builtin uprv_uint16Comparator");
+
+    using GuestCmp = std::int32_t (APS5_VABI*)(const void*, const void*, const void*);
+    auto verifyComparatorRejected = [&](GuestCmp badCmp, const std::string& label) {
+        std::int32_t st = 0;
+        Require(ThrowsGuestFault([&] {
+            uprv_sortArray_nid_postfix(items.data(), 6, sizeof(KeyValue), badCmp, &ascending, 1, &st);
+        }), "uprv_sortArray rejects " + label);
+        st = 0;
+        Require(ThrowsGuestFault([&] {
+            uprv_sortArray_nid_postfix(items.data(), 1, sizeof(KeyValue), badCmp, &ascending, 1, &st);
+        }), "uprv_sortArray(len=1) rejects " + label);
+        Require(ThrowsGuestFault([&] {
+            static_cast<void>(uprv_stableBinarySearch_nid_postfix(
+                reinterpret_cast<char*>(sorted.data()), 5, &target20, sizeof(KeyValue), badCmp, &ascending));
+        }), "uprv_stableBinarySearch rejects " + label);
+        Require(ThrowsGuestFault([&] {
+            static_cast<void>(uprv_stableBinarySearch_nid_postfix(
+                reinterpret_cast<char*>(sorted.data()), 0, &target20, sizeof(KeyValue), badCmp, &ascending));
+        }), "uprv_stableBinarySearch(len=0) rejects " + label);
+    };
+
+    verifyComparatorRejected(reinterpret_cast<GuestCmp>(static_cast<std::uintptr_t>(1)), "non-executable comparator");
+    verifyComparatorRejected(reinterpret_cast<GuestCmp>(&u_cleanup_nid_postfix), "host libSceIcu comparator");
+    verifyComparatorRejected(reinterpret_cast<GuestCmp>(&GuestExecutableAddress_nid_no_patch), "host libc comparator");
+    verifyComparatorRejected(reinterpret_cast<GuestCmp>(&std::free), "host C runtime comparator");
+    {
+        void* anonExec = nullptr;
+#ifdef _WIN32
+        anonExec = ::VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+#else
+        anonExec = ::mmap(nullptr, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (anonExec == MAP_FAILED) anonExec = nullptr;
+#endif
+        Require(anonExec != nullptr, "allocate anonymous executable mapping for comparator test");
+        struct AnonGuard {
+            void* ptr;
+            ~AnonGuard() {
+#ifdef _WIN32
+                if (ptr) ::VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+                if (ptr) ::munmap(ptr, 4096);
+#endif
+            }
+        } anonGuard{anonExec};
+        verifyComparatorRejected(reinterpret_cast<GuestCmp>(anonExec), "anonymous executable comparator");
+
+        GuestUSetAdder badAdder = adder;
+        badAdder.add = reinterpret_cast<void (APS5_VABI*)(USet*, std::int32_t)>(anonExec);
+        Require(ThrowsGuestFault([&] {
+            uprv_getCharNameCharacters_nid_postfix(reinterpret_cast<const USetAdder*>(&badAdder));
+        }), "uprv_getCharNameCharacters rejects anonymous executable add callback");
+
+        GuestUSetAdder hostRangeAdder = adder;
+        hostRangeAdder.addRange = reinterpret_cast<void (APS5_VABI*)(USet*, std::int32_t, std::int32_t)>(&u_cleanup_nid_postfix);
+        Require(ThrowsGuestFault([&] {
+            uprv_getCharNameCharacters_nid_postfix(reinterpret_cast<const USetAdder*>(&hostRangeAdder));
+        }), "uprv_getCharNameCharacters rejects host libSceIcu addRange callback");
+    }
 
     std::array<char16_t, 64> hugeCapBuf{};
     const std::int32_t hugeCapLen = uprv_itou_nid_postfix(hugeCapBuf.data(), 1000000000, 42u, 10u, 4);
