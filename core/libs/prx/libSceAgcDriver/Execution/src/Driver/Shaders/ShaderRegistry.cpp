@@ -74,14 +74,16 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
         auto& pipeline = DrawPipeline::Queue0();
         if (pipeline.Busy() && pipeline.Overlaps(first, bytes)) pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "shader_code");
     };
+    using CacheList = std::list<std::shared_ptr<const ShaderSnapshot>>;
     static std::mutex cacheMutex;
-    static auto& cache = *new std::list<std::shared_ptr<const ShaderSnapshot>>;
+    static auto& cache = *new CacheList;
+    static auto& cacheByAddress = *new std::unordered_map<std::uint64_t, CacheList::iterator>;
     static std::size_t cacheBytes = 0;
     std::shared_ptr<const ShaderSnapshot> cached = retained != nullptr && retained->codeAddress == address && retained->header.empty() && !retained->code.empty() ? retained : nullptr;
     if (cached == nullptr) {
         std::lock_guard lock(cacheMutex);
-        const auto found = std::find_if(cache.begin(), cache.end(), [address](const auto& entry) { return entry->codeAddress == address; });
-        if (found != cache.end()) cached = *found;
+        const auto found = cacheByAddress.find(address);
+        if (found != cacheByAddress.end()) cached = *found->second;
     }
     if (cached) {
         const auto code = std::as_bytes(std::span(cached->code));
@@ -89,8 +91,8 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
         GuestMemory::FlushGpuWrites(address, code.size());
         if (GuestMemory::CompareMapped(address, code) == GuestMemory::Compare::Equal) {
             std::lock_guard lock(cacheMutex);
-            const auto found = std::find(cache.begin(), cache.end(), cached);
-            if (found != cache.end()) cache.splice(cache.begin(), cache, found);
+            const auto found = cacheByAddress.find(address);
+            if (found != cacheByAddress.end() && *found->second == cached) cache.splice(cache.begin(), cache, found->second);
             return cached;
         }
     }
@@ -117,22 +119,31 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
             snapshot.code.resize(last.programCounter / sizeof(std::uint32_t) + last.wordCount);
             auto result = std::make_shared<const ShaderSnapshot>(std::move(snapshot));
             std::lock_guard lock(cacheMutex);
-            const auto found = std::find_if(cache.begin(), cache.end(), [address](const auto& entry) { return entry->codeAddress == address; });
-            if (found != cache.end()) {
-                if ((*found)->code == result->code) {
-                    result = *found;
-                    cache.splice(cache.begin(), cache, found);
+            const auto found = cacheByAddress.find(address);
+            if (found != cacheByAddress.end()) {
+                const auto existing = found->second;
+                if ((*existing)->code == result->code) {
+                    result = *existing;
+                    cache.splice(cache.begin(), cache, existing);
                     return result;
                 }
-                cacheBytes -= (*found)->code.size() * sizeof(std::uint32_t);
-                cache.erase(found);
+                cacheBytes -= (*existing)->code.size() * sizeof(std::uint32_t);
+                cache.erase(existing);
+                cacheByAddress.erase(found);
             }
             const auto bytes = result->code.size() * sizeof(std::uint32_t);
             while (!cache.empty() && (cache.size() >= 4096 || cacheBytes + bytes > 64 * 1024 * 1024)) {
                 cacheBytes -= cache.back()->code.size() * sizeof(std::uint32_t);
+                cacheByAddress.erase(cache.back()->codeAddress);
                 cache.pop_back();
             }
             cache.push_front(result);
+            try {
+                cacheByAddress.emplace(address, cache.begin());
+            } catch (...) {
+                cache.pop_front();
+                throw;
+            }
             cacheBytes += bytes;
             return result;
         } catch (const std::out_of_range&) {
