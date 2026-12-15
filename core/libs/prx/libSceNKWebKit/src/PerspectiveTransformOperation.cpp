@@ -53,13 +53,16 @@
 #include "prx/libSceNKWebKit/include/PerspectiveTransformOperationExports.hpp"
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstring>
-#include <stdexcept>
-
+#include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -88,7 +91,246 @@ float PerspectiveValue(const WebCore::PerspectiveTransformOperation* self) {
     }
 }
 
-constexpr std::uint32_t PerspectiveOperationType = 19;
+constexpr std::uint32_t PerspectiveOperationType = static_cast<std::uint32_t>(WebCore::TransformOperation::Type::Perspective);
+
+struct ErrnoGuard {
+    int saved{errno};
+    ~ErrnoGuard() { errno = saved; }
+};
+
+template<typename TValue>
+TValue ReadGuest(const TValue* source, const char* caller) {
+    if (!source)
+        GuestFault_nid_no_patch(caller);
+    TValue out{};
+    ErrnoGuard guard;
+    if (!GuestCopyIn_nid_no_patch(&out, source, sizeof(TValue)))
+        GuestFault_nid_no_patch(caller);
+    return out;
+}
+
+template<typename TValue>
+void WriteGuest(TValue* destination, const TValue& value, const char* caller) {
+    if (!destination)
+        GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(destination, sizeof(TValue));
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(TValue)))
+        GuestFault_nid_no_patch(caller);
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(TValue)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireReadableGuest(const void* source, std::size_t size, const char* caller) {
+    if (size == 0)
+        return;
+    if (!source)
+        GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritableGuest(void* destination, std::size_t size, const char* caller) {
+    if (size == 0)
+        return;
+    if (!destination)
+        GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(destination, size);
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+struct FastMallocGuard {
+    void* ptr{nullptr};
+
+    ~FastMallocGuard() {
+        if (ptr) {
+            try {
+                _ZN3WTF8fastFreeEPv(ptr);
+            } catch (...) {
+            }
+        }
+    }
+};
+
+WebCore::LegacyTransformOperation** PublishRetainedGuestResult(
+    WebCore::LegacyTransformOperation** result,
+    WebCore::LegacyTransformOperation* selfBase,
+    const char* caller) {
+    if (!result || !selfBase)
+        GuestFault_nid_no_patch(caller);
+    auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
+        reinterpret_cast<unsigned char*>(selfBase) + offsetof(WebCore::LegacyTransformOperation, m_refCount));
+    const std::uint32_t current = ReadGuest(refCountPtr, caller);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite resultWrite(result, sizeof(*result));
+    const GuestArena::HostWrite refWrite(refCountPtr, sizeof(current));
+    if (!resultWrite.Open() || !GuestWritable_nid_no_patch(result, sizeof(*result)) ||
+        !refWrite.Open() || !GuestWritable_nid_no_patch(refCountPtr, sizeof(current)))
+        GuestFault_nid_no_patch(caller);
+    const std::uint32_t next = current + 1;
+    if (!GuestCopyOut_nid_no_patch(result, &selfBase, sizeof(selfBase)))
+        GuestFault_nid_no_patch(caller);
+    if (!GuestCopyOut_nid_no_patch(refCountPtr, &next, sizeof(next)))
+        GuestFault_nid_no_patch(caller);
+    return result;
+}
+
+struct RawStringBuilder {
+    NKWebKit::WtfAbi::StringImpl* stringImpl;
+    NKWebKit::WtfAbi::StringImpl* buffer;
+    void* characters;
+    bool overflowed;
+    bool shouldCrashOnOverflow;
+    std::uint8_t pad0[2];
+    std::int32_t length;
+    bool is8Bit;
+    std::uint8_t pad1[7];
+};
+
+static_assert(sizeof(RawStringBuilder) == sizeof(NKWebKit::WtfAbi::StringBuilder));
+
+void AppendStagedStringToGuestStream(
+    NKWebKit::WtfAbi::TextStream* destination,
+    const NKWebKit::WtfAbi::String& formatted,
+    const char* caller) {
+    if (!destination)
+        GuestFault_nid_no_patch(caller);
+    ErrnoGuard guard;
+    const GuestArena::HostWrite streamWrite(destination, sizeof(NKWebKit::WtfAbi::TextStream));
+    if (!streamWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(NKWebKit::WtfAbi::TextStream)))
+        GuestFault_nid_no_patch(caller);
+    const auto raw = ReadGuest(reinterpret_cast<const RawStringBuilder*>(&destination->text), caller);
+    const unsigned addLen = formatted.impl ? formatted.impl->length : 0u;
+    if (addLen == 0 || raw.overflowed)
+        return;
+    if (raw.length < 0)
+        GuestFault_nid_no_patch(caller);
+    const std::uint64_t currentLen = static_cast<std::uint64_t>(static_cast<unsigned>(raw.length));
+    const std::uint64_t requiredLen = currentLen + addLen;
+    constexpr std::uint64_t kMaxCapacity = 0x7FFFFFFFu;
+    std::optional<GuestArena::HostWrite> stringImplWrite;
+    std::optional<GuestArena::HostWrite> parentImplWrite;
+    std::optional<GuestArena::HostWrite> bufferImplWrite;
+    std::optional<GuestArena::HostWrite> charsWrite;
+    if (requiredLen <= kMaxCapacity) {
+        const std::size_t elemSize = raw.is8Bit ? 1u : sizeof(char16_t);
+        if (raw.stringImpl) {
+            const auto strImpl = ReadGuest(raw.stringImpl, caller);
+            stringImplWrite.emplace(raw.stringImpl, sizeof(NKWebKit::WtfAbi::StringImpl));
+            if (!stringImplWrite->Open() || !GuestWritable_nid_no_patch(raw.stringImpl, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                GuestFault_nid_no_patch(caller);
+            if (strImpl.refCount == 2 && (strImpl.hashAndFlags & 3u) == 2u) {
+                auto* const parentSlot = reinterpret_cast<NKWebKit::WtfAbi::StringImpl* const*>(
+                    reinterpret_cast<const unsigned char*>(raw.stringImpl) + sizeof(NKWebKit::WtfAbi::StringImpl));
+                auto* const parent = ReadGuest(parentSlot, caller);
+                if (parent) {
+                    static_cast<void>(ReadGuest(parent, caller));
+                    parentImplWrite.emplace(parent, sizeof(NKWebKit::WtfAbi::StringImpl));
+                    if (!parentImplWrite->Open() || !GuestWritable_nid_no_patch(parent, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                        GuestFault_nid_no_patch(caller);
+                }
+            }
+            if (!raw.buffer && currentLen > 0) {
+                if (strImpl.length < currentLen)
+                    GuestFault_nid_no_patch(caller);
+                RequireReadableGuest(strImpl.data, static_cast<std::size_t>(currentLen) * elemSize, caller);
+            }
+        } else if (!raw.buffer && currentLen > 0) {
+            GuestFault_nid_no_patch(caller);
+        }
+        if (raw.buffer) {
+            const auto bufImpl = ReadGuest(raw.buffer, caller);
+            if (requiredLen <= bufImpl.length) {
+                if (!raw.characters)
+                    GuestFault_nid_no_patch(caller);
+                auto* const destChars = static_cast<unsigned char*>(raw.characters) + static_cast<std::size_t>(currentLen) * elemSize;
+                const std::size_t writeBytes = static_cast<std::size_t>(addLen) * elemSize;
+                charsWrite.emplace(destChars, writeBytes);
+                if (!charsWrite->Open() || !GuestWritable_nid_no_patch(destChars, writeBytes))
+                    GuestFault_nid_no_patch(caller);
+            } else {
+                const std::uint64_t copyLen = std::max<std::uint64_t>(currentLen, bufImpl.length);
+                if (copyLen > 0)
+                    RequireReadableGuest(bufImpl.data, static_cast<std::size_t>(copyLen) * elemSize, caller);
+                bufferImplWrite.emplace(raw.buffer, sizeof(NKWebKit::WtfAbi::StringImpl));
+                if (!bufferImplWrite->Open() || !GuestWritable_nid_no_patch(raw.buffer, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                    GuestFault_nid_no_patch(caller);
+            }
+        }
+    }
+    _ZN3WTF10TextStreamlsERKNS_6StringE(destination, formatted);
+}
+
+int ClampToPositiveInteger(double value) {
+    if (!(value > 0.0))
+        return 0;
+    if (value >= static_cast<double>(std::numeric_limits<int>::max()))
+        return std::numeric_limits<int>::max();
+    return static_cast<int>(value);
+}
+
+void DumpLegacyLengthNumber(NKWebKit::WtfAbi::TextStream& stream, const LegacyLength& length) {
+    if (length.m_isFloat)
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, length.m_floatValue);
+    else
+        _ZN3WTF10TextStreamlsEi(&stream, length.m_intValue);
+}
+
+void DumpLegacyLength(NKWebKit::WtfAbi::TextStream& stream, const LegacyLength& length) {
+    switch (length.m_type) {
+    case LegacyLengthType::Auto:
+        _ZN3WTF10TextStreamlsEPKc(&stream, "auto");
+        break;
+    case LegacyLengthType::Undefined:
+        _ZN3WTF10TextStreamlsEPKc(&stream, "undefined");
+        break;
+    case LegacyLengthType::Fixed:
+        DumpLegacyLengthNumber(stream, length);
+        _ZN3WTF10TextStreamlsEPKc(&stream, "px");
+        break;
+    case LegacyLengthType::Relative:
+        _ZN3WTF10TextStreamlsEPKc(&stream, "relative ");
+        DumpLegacyLengthNumber(stream, length);
+        break;
+    case LegacyLengthType::Intrinsic:
+        _ZN3WTF10TextStreamlsEPKc(&stream, "intrinsic ");
+        DumpLegacyLengthNumber(stream, length);
+        break;
+    case LegacyLengthType::MinIntrinsic:
+        _ZN3WTF10TextStreamlsEPKc(&stream, "min-intrinsic ");
+        DumpLegacyLengthNumber(stream, length);
+        break;
+    case LegacyLengthType::MinContent:
+        _ZN3WTF10TextStreamlsEPKc(&stream, "min-content ");
+        DumpLegacyLengthNumber(stream, length);
+        break;
+    case LegacyLengthType::MaxContent:
+        _ZN3WTF10TextStreamlsEPKc(&stream, "max-content ");
+        DumpLegacyLengthNumber(stream, length);
+        break;
+    case LegacyLengthType::FillAvailable:
+        _ZN3WTF10TextStreamlsEPKc(&stream, "fill-available ");
+        DumpLegacyLengthNumber(stream, length);
+        break;
+    case LegacyLengthType::FitContent:
+        _ZN3WTF10TextStreamlsEPKc(&stream, "fit-content ");
+        DumpLegacyLengthNumber(stream, length);
+        break;
+    case LegacyLengthType::Percent:
+        DumpLegacyLengthNumber(stream, length);
+        _ZN3WTF10TextStreamlsEPKc(&stream, "%");
+        break;
+    case LegacyLengthType::Calculated:
+        NotImplemented_nid_no_patch(__func__);
+    default:
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (length.m_hasQuirk)
+        _ZN3WTF10TextStreamlsEPKc(&stream, " has-quirk");
+}
 
 struct OperationVtable {
     void (APS5_VABI* completeDestructor)(WebCore::PerspectiveTransformOperation*);
@@ -97,10 +339,10 @@ struct OperationVtable {
     bool (APS5_VABI* equals)(const WebCore::PerspectiveTransformOperation*, const WebCore::LegacyTransformOperation&);
     bool (APS5_VABI* isIdentity)(const WebCore::PerspectiveTransformOperation*);
     bool (APS5_VABI* apply)(const WebCore::PerspectiveTransformOperation*, WebCore::TransformationMatrix&, const WebCore::FloatSize&);
-    int (APS5_VABI* blend)();
+    WebCore::LegacyTransformOperation** (APS5_VABI* blend)(WebCore::LegacyTransformOperation**, WebCore::PerspectiveTransformOperation*, const WebCore::LegacyTransformOperation*, double, bool);
     bool (APS5_VABI* isAffectedByTransformOrigin)(const WebCore::PerspectiveTransformOperation*);
     bool (APS5_VABI* isRepresentableIn2D)(const WebCore::PerspectiveTransformOperation*);
-    int (APS5_VABI* dump)();
+    void (APS5_VABI* dump)(const WebCore::PerspectiveTransformOperation*, NKWebKit::WtfAbi::TextStream&);
 };
 
 struct OperationVtableStorage {
@@ -220,6 +462,73 @@ bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperationeqERKNS_18TransformOpe
     if (left.m_type == LegacyLengthType::Undefined) return true;
     if (left.m_type == LegacyLengthType::Calculated) NotImplemented_nid_no_patch(__func__);
     return LengthValue(left) == LengthValue(right);
+}
+
+WebCore::LegacyTransformOperation** APS5_VABI _ZN7WebCore29PerspectiveTransformOperation5blendEPKNS_18TransformOperationEdb(
+    WebCore::LegacyTransformOperation** result,
+    WebCore::PerspectiveTransformOperation* self,
+    const WebCore::LegacyTransformOperation* from,
+    double progress,
+    bool blendToIdentity) {
+    RequireWritableGuest(result, sizeof(*result), __func__);
+    const auto local = ReadGuest(self, __func__);
+    std::optional<WebCore::PerspectiveTransformOperation> fromOp;
+    if (from) {
+        const auto fromHeader = ReadGuest(from, __func__);
+        if (fromHeader.m_type != local.m_base.m_type) {
+            auto* selfBase = reinterpret_cast<WebCore::LegacyTransformOperation*>(self);
+            return PublishRetainedGuestResult(result, selfBase, __func__);
+        }
+        fromOp = ReadGuest(reinterpret_cast<const WebCore::PerspectiveTransformOperation*>(from), __func__);
+    }
+
+    const double selfP = PerspectiveValue(&local);
+    const double fromP = blendToIdentity ? selfP : (fromOp ? PerspectiveValue(&*fromOp) : 0.0);
+    const double toP = blendToIdentity ? 0.0 : selfP;
+
+    const double fromPz = fromP != 0.0 ? -1.0 / fromP : 0.0;
+    const double toPz = toP != 0.0 ? -1.0 / toP : 0.0;
+    const double blendedPz = fromPz + (toPz - fromPz) * progress;
+
+    LegacyLength blendedLength{};
+    blendedLength.m_type = LegacyLengthType::Fixed;
+    blendedLength.m_isFloat = false;
+    blendedLength.m_hasQuirk = false;
+    if (progress == 0.0) {
+        blendedLength.m_intValue = ClampToPositiveInteger(fromP);
+    } else if (progress == 1.0) {
+        blendedLength.m_intValue = ClampToPositiveInteger(toP);
+    } else if (blendedPz != 0.0) {
+        blendedLength.m_intValue = ClampToPositiveInteger(-1.0 / blendedPz);
+    } else {
+        blendedLength.m_intValue = 0;
+    }
+
+    auto* created = Allocate(&blendedLength);
+    FastMallocGuard alloc{created};
+    WebCore::LegacyTransformOperation* out = &created->m_base;
+    WriteGuest(result, out, __func__);
+    alloc.ptr = nullptr;
+    return result;
+}
+
+void APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(
+    const WebCore::PerspectiveTransformOperation* self,
+    NKWebKit::WtfAbi::TextStream& ts) {
+    const auto local = ReadGuest(self, __func__);
+    if (local.m_p.m_type == LegacyLengthType::Calculated)
+        NotImplemented_nid_no_patch(__func__);
+    if (static_cast<std::uint8_t>(local.m_p.m_type) > static_cast<std::uint8_t>(LegacyLengthType::Undefined))
+        GuestFault_nid_no_patch(__func__);
+    NKWebKit::WtfAbi::TextStream staged{};
+    staged.text.shouldCrashOnOverflow = true;
+    staged.text.is8Bit = true;
+    staged.multiLineMode = false;
+    _ZN3WTF10TextStreamlsEPKc(&staged, "perspective(");
+    DumpLegacyLength(staged, local.m_p);
+    _ZN3WTF10TextStreamlsEPKc(&staged, ")");
+    const NKWebKit::WtfAbi::String formatted = _ZN3WTF10TextStream7releaseEv(&staged);
+    AppendStagedStringToGuestStream(&ts, formatted, __func__);
 }
 
 }

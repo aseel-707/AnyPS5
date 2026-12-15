@@ -596,15 +596,27 @@ std::string _addressText(std::uint64_t address) {
     return text;
 }
 
-void _storeGuestAddress(std::uint64_t address, std::uint64_t value) {
+bool _isGuestAddressWritable(std::uint64_t address) {
+    auto* target = reinterpret_cast<std::uint64_t*>(address);
+    if (target == nullptr || address % std::atomic_ref<std::uint64_t>::required_alignment != 0) return false;
+    const GuestArena::HostWrite writeAccess(target, sizeof(std::uint64_t));
+    return writeAccess.Open() && GuestWritable_nid_no_patch(target, sizeof(std::uint64_t));
+}
+
+bool _tryStoreGuestAddress(std::uint64_t address, std::uint64_t value) {
     auto* target = reinterpret_cast<std::uint64_t*>(address);
     if (target != nullptr && address % std::atomic_ref<std::uint64_t>::required_alignment == 0) {
         const GuestArena::HostWrite writeAccess(target, sizeof(value));
         if (writeAccess.Open() && GuestWritable_nid_no_patch(target, sizeof(value))) {
             std::atomic_ref<std::uint64_t>(*target).store(value, std::memory_order_release);
-            return;
+            return true;
         }
     }
+    return false;
+}
+
+void _storeGuestAddress(std::uint64_t address, std::uint64_t value) {
+    if (_tryStoreGuestAddress(address, value)) return;
     throw std::runtime_error("APR: the write address " + _addressText(address) + " is not writable guest memory");
 }
 
@@ -735,11 +747,48 @@ static_assert(AmmReservedBytes == GuestArena::MapperWindowBytes);
 
 using AmmPage = AmmPool::Page;
 
+constexpr std::uint16_t AmmPageTablePoolEntries = 512;
+constexpr std::uint32_t AmmRingIdleFlags = 0x7;
+constexpr unsigned AmmPageTableRegionShift = 21;
+
 struct AmmState : AmmPool::Records {
     std::mutex gift;
     std::mutex lock;
     std::uintptr_t base = 0;
     std::set<std::uintptr_t> prt;
+    std::uint16_t allocatedPageTablePoolEntries = 0;
+    std::uint16_t highWatermarkAllocatedEntries = 0;
+};
+
+void _updateAmmPageTablePoolOccupancy(AmmState& state) {
+    constexpr std::uintptr_t maxRegion = std::numeric_limits<std::uintptr_t>::max() >> AmmPageTableRegionShift;
+    std::uint32_t regions = 0;
+    auto pageIt = state.pages.begin();
+    auto prtIt = state.prt.begin();
+    const auto pageEnd = state.pages.end();
+    const auto prtEnd = state.prt.end();
+    while (pageIt != pageEnd || prtIt != prtEnd) {
+        const std::uintptr_t address =
+            (prtIt == prtEnd || (pageIt != pageEnd && pageIt->first <= *prtIt)) ? pageIt->first : *prtIt;
+        const std::uintptr_t region = address >> AmmPageTableRegionShift;
+        ++regions;
+        if (regions >= AmmPageTablePoolEntries || region == maxRegion) break;
+        const std::uintptr_t nextRegionAddress = (region + 1u) << AmmPageTableRegionShift;
+        if (pageIt != pageEnd && pageIt->first < nextRegionAddress) {
+            pageIt = state.pages.lower_bound(nextRegionAddress);
+        }
+        if (prtIt != prtEnd && *prtIt < nextRegionAddress) {
+            prtIt = state.prt.lower_bound(nextRegionAddress);
+        }
+    }
+    const auto allocated = static_cast<std::uint16_t>(std::min<std::uint32_t>(regions, AmmPageTablePoolEntries));
+    state.allocatedPageTablePoolEntries = allocated;
+    if (allocated > state.highWatermarkAllocatedEntries) state.highWatermarkAllocatedEntries = allocated;
+}
+
+struct AmmOccupancyGuard {
+    AmmState& state;
+    ~AmmOccupancyGuard() { _updateAmmPageTablePoolOccupancy(state); }
 };
 
 AmmState& _amm() {
@@ -879,6 +928,7 @@ void _zeroPrt(std::uint64_t address, std::uint64_t size) {
 void _ammUnmap(const Apr::AmmUnmapCommand& command) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _forgetPages(state, command.address, command.size);
     _clearPrt(state, command.address, command.size);
@@ -888,6 +938,7 @@ void _ammUnmap(const Apr::AmmUnmapCommand& command) {
 void _ammMapAsPrt(const Apr::AmmUnmapCommand& command) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _forgetPages(state, command.address, command.size);
     _zeroPrt(command.address, command.size);
@@ -897,6 +948,7 @@ void _ammMapAsPrt(const Apr::AmmUnmapCommand& command) {
 void _ammUnmapToPrt(const Apr::AmmUnmapCommand& command) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _requirePrt(state, command.address, command.size);
     _forgetPages(state, command.address, command.size);
@@ -906,6 +958,7 @@ void _ammUnmapToPrt(const Apr::AmmUnmapCommand& command) {
 void _ammAllocatePrt(const Apr::AmmProtectCommand& command) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _requirePrt(state, command.address, command.size);
     for (std::uint64_t offset = 0; offset < command.size;) {
@@ -937,6 +990,7 @@ void _ammAllocatePrt(const Apr::AmmProtectCommand& command) {
 void _ammMap(const Apr::AmmMapCommand& command, bool direct) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _reserve(command.address, command.size);
     _forgetPages(state, command.address, command.size);
@@ -964,6 +1018,7 @@ void _ammMap(const Apr::AmmMapCommand& command, bool direct) {
 void _ammRemap(const Apr::AmmRemapCommand& command, bool alias, bool intoPrt) {
     auto& state = _amm();
     const std::lock_guard lock(state.lock);
+    const AmmOccupancyGuard occupancy{state};
     _ammCheckRange(state, command.address, command.size);
     _ammCheckRange(state, command.source, command.size);
     if ((alias || intoPrt) && command.address < command.source + command.size && command.source < command.address + command.size) throw std::runtime_error("AMM: remap onto its own source range");
@@ -1054,6 +1109,10 @@ bool _validateCommands(const Apr::CommandBufferObject& buffer, std::uintptr_t or
         if ((first & 0xfffu) == 0x205u) {
             constexpr std::uint32_t writeBytes = 12u;
             if (writeBytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated compact write-address command");
+            std::array<std::uint32_t, 3> words{};
+            std::memcpy(words.data(), buffer.base + cursor, writeBytes);
+            const auto address = (static_cast<std::uint64_t>((words[0] >> 16) & 0xffu) << 32u) | words[1];
+            if (!_isGuestAddressWritable(address)) _reject(buffer, origin, cursor, "APR: the write address " + _addressText(address) + " is not writable guest memory");
             cursor += writeBytes;
             continue;
         }
@@ -1176,7 +1235,7 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
             std::memcpy(words.data(), buffer.base + cursor, writeBytes);
             const auto address = (static_cast<std::uint64_t>((words[0] >> 16) & 0xffu) << 32u) | words[1];
             const auto value = static_cast<std::uint64_t>((words[0] >> 12u) & 0xfu);
-            _writeAddress(Apr::WriteAddressCommand{{}, address, value, 0, 0});
+            if (!_tryStoreGuestAddress(address, value) && status == 0) status = SCE_KERNEL_ERROR_EFAULT;
             cursor += writeBytes;
             continue;
         }
@@ -1518,6 +1577,15 @@ bool AmmSubmitted_nid_no_patch(std::uint32_t id) {
     }
     _waitSubmitted(id, true);
     return true;
+}
+
+void AmmGetUsageStats_nid_no_patch(std::uint16_t* totalEntries, std::uint16_t* allocatedEntries, std::uint16_t* highWatermark, std::uint32_t* ringIdleFlags) {
+    auto& state = _amm();
+    const std::lock_guard lock(state.lock);
+    if (totalEntries) *totalEntries = AmmPageTablePoolEntries;
+    if (allocatedEntries) *allocatedEntries = state.allocatedPageTablePoolEntries;
+    if (highWatermark) *highWatermark = state.highWatermarkAllocatedEntries;
+    if (ringIdleFlags) *ringIdleFlags = AmmRingIdleFlags;
 }
 
 int APS5_VABI sceKernelAprResolveFilepathsToIds(const char** paths, uint32_t count, uint32_t* ids, uint32_t* error_index) {

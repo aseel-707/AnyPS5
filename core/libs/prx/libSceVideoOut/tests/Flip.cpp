@@ -1549,13 +1549,25 @@ void testFreshHandleCalls() {
     expectFailure([&] { sceVideoOutSubmitFlip(-1, 0, 1, 0); });
 
     const std::uint32_t image[64 * 64] = {};
+    const auto* const unmappedAddress = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(1));
+    const auto* const unmappedOptions = reinterpret_cast<const VideoOutOutputOptions*>(static_cast<std::uintptr_t>(1));
     check(sceVideoOutCursorEnable(handle, 0, nullptr) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "a cursor was enabled without an image address");
+    check(sceVideoOutCursorEnable(handle, 0, unmappedAddress) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "a cursor was enabled with an unmapped image address");
+    check(expectFailure([&] { sceVideoOutCursorEnable(handle, 0, image); }).find("not implemented") != std::string::npos, "an unrendered cursor enable did not report not implemented");
+    check(sceVideoOutSysCursorEnable(handle, 0, nullptr) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "a sys cursor was enabled without an image address");
+    check(sceVideoOutSysCursorEnable(handle, 0, unmappedAddress) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "a sys cursor was enabled with an unmapped image address");
+    check(expectFailure([&] { sceVideoOutSysCursorEnable(handle, 0, image); }).find("not implemented") != std::string::npos, "an unrendered sys cursor enable did not report not implemented");
     check(sceVideoOutCursorSetPosition(handle, 0, 100, 100) == 0, "the cursor position was refused");
     check(sceVideoOutCursorSetHotSpot(handle, 0, 10, 10) == 0, "the cursor hot spot was refused");
     check(sceVideoOutCursorSet2xMagnify(handle, 0, true) == 0, "2x cursor magnification was refused");
     check(sceVideoOutCursorSet2xMagnify(handle, 0, false) == 0, "2x cursor magnification reset was refused");
     check(sceVideoOutCursorSetImageAddress(handle, 0, nullptr) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "a null cursor image address was accepted");
+    check(sceVideoOutCursorSetImageAddress(handle, 0, unmappedAddress) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "an unmapped cursor image address was accepted");
+    check(expectFailure([&] { sceVideoOutCursorSetImageAddress(handle, 0, image); }).find("not implemented") != std::string::npos, "an unrendered cursor image address did not report not implemented");
     check(sceVideoOutCursorDisable(handle, 0) == 0, "the cursor was not disabled");
+    check(sceVideoOutSysIsOutputSupported(handle, VIDEO_OUT_OUTPUT_MODE_DEFAULT, unmappedOptions, nullptr, 0) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "SysIsOutputSupported accepted unmapped options");
+    check(sceVideoOutSysConfigureOutput(handle, VIDEO_OUT_OUTPUT_MODE_DEFAULT, unmappedOptions, nullptr, 0) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "SysConfigureOutput accepted unmapped options");
+    check(sceVideoOutSysClose(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE, "SysClose accepted invalid handle after driver init");
     check(sceVideoOutSetFlipMaster(handle, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "a fresh handle was made flip master of handle 0");
     check(sceVideoOutSetFlipMaster(handle, 1) == VIDEO_OUT_ERROR_INVALID_HANDLE, "a fresh handle was made flip master of handle 1");
     check(sceVideoOutClearFlipMaster(handle) == static_cast<int>(0x8029001Cu), "a fresh handle's flip master was cleared");
@@ -1588,6 +1600,7 @@ void testFreshHandleCalls() {
     check(sceVideoOutSetFlipMaster(-1, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "an invalid handle was made flip master");
     check(sceVideoOutClearFlipMaster(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE, "an invalid handle's flip master was cleared");
     check(sceVideoOutClose(handle) == 0, "the fresh handle was not closed");
+    check(sceVideoOutSysClose(handle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "SysClose accepted already closed handle");
     check(sceVideoOutCursorSet2xMagnify(handle, 0, true) == VIDEO_OUT_ERROR_INVALID_HANDLE, "a closed handle's cursor was magnified");
     check(sceVideoOutCursorSet2xMagnify(handle, 0, false) == VIDEO_OUT_ERROR_INVALID_HANDLE, "a closed handle's cursor magnification was cleared");
     check(sceVideoOutCursorDisable(handle, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "a closed handle's cursor was disabled");

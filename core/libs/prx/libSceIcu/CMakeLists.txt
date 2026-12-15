@@ -1027,6 +1027,9 @@ endif()
 set(ICU_RECOVERED_SOURCES
     Calendar.cpp
     Collator.cpp
+    CollatorBackend.cpp
+    Currency.cpp
+    CurrencyBackend.cpp
     DataMemoryClose.cpp
     DateFormat.cpp
     DateIntervalFormat.cpp
@@ -1050,8 +1053,12 @@ set(ICU_RECOVERED_SOURCES
     ResourceAccess.cpp
     ResourceBundle.cpp
     ResourceUtf8.cpp
+    BreakIterator.cpp
+    BreakIteratorBackend.cpp
     StringSearch.cpp
-    UText.cpp)
+    StringSearchBackend.cpp
+    UText.cpp
+    UTextBackend.cpp)
 target_sources(libSceIcu PRIVATE ${ICU_RECOVERED_SOURCES})
 
 if(BUILD_TESTING)
@@ -1536,6 +1543,34 @@ if(BUILD_TESTING)
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
         endif()
     endforeach()
+
+    add_test_executable(guest_icu_break_iterator_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/BreakIterator.cpp)
+    target_include_directories(guest_icu_break_iterator_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_compile_definitions(guest_icu_break_iterator_tests PRIVATE
+        ANYPS5_ICU_BRKITR_DATA_DIR="${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata/brkitr")
+    target_link_libraries(guest_icu_break_iterator_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_break_iterator_tests)
+    add_test(NAME guest_icu_break_iterator COMMAND guest_icu_break_iterator_tests)
+    set_tests_properties(guest_icu_break_iterator PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_icu_break_iterator PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
+    add_test_executable(guest_icu_string_search_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/StringSearchBehavior.cpp)
+    target_include_directories(guest_icu_string_search_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_compile_definitions(guest_icu_string_search_behavior_tests PRIVATE
+        ANYPS5_ICU_UCA_DATA_FILE="${ICU_SOURCE_DIR}/data/in/coll/ucadata-implicithan.icu"
+        ANYPS5_ICU_COLL_DATA_DIR="${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/collate/src/main/resources/com/ibm/icu/impl/data/icudata/coll"
+        ANYPS5_ICU_BRKITR_DATA_DIR="${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata/brkitr")
+    target_link_libraries(guest_icu_string_search_behavior_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_string_search_behavior_tests)
+    add_test(NAME guest_icu_string_search_behavior COMMAND guest_icu_string_search_behavior_tests)
+    set_tests_properties(guest_icu_string_search_behavior PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_icu_string_search_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -1547,6 +1582,46 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_converter_ccsid PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_converter_ccsid PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_utext_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UTextBehavior.cpp)
+    target_include_directories(guest_icu_utext_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_utext_behavior_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_utext_behavior_tests)
+    add_test(NAME guest_icu_utext_behavior COMMAND guest_icu_utext_behavior_tests)
+    set_tests_properties(guest_icu_utext_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_utext_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
+    add_test_executable(guest_icu_collator_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CollatorBehavior.cpp)
+    target_include_directories(guest_icu_collator_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ICU_SOURCE_DIR}/common)
+    target_link_libraries(guest_icu_collator_behavior_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_collator_behavior_tests)
+    add_test(NAME guest_icu_collator_behavior
+        COMMAND guest_icu_collator_behavior_tests
+            ${CMAKE_SOURCE_DIR}/3rdparty/icu/icu4j/main/collate/src/main/resources/com/ibm/icu/impl/data/icudata/coll)
+    set_tests_properties(guest_icu_collator_behavior PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_icu_collator_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
+    add_test_executable(guest_icu_currency_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CurrencyBehavior.cpp)
+    target_include_directories(guest_icu_currency_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ICU_SOURCE_DIR}/common)
+    target_link_libraries(guest_icu_currency_behavior_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_currency_behavior_tests)
+    add_test(NAME guest_icu_currency_behavior
+        COMMAND guest_icu_currency_behavior_tests
+            ${CMAKE_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata
+            ${CMAKE_SOURCE_DIR}/3rdparty/icu/icu4j/main/currdata/src/main/resources/com/ibm/icu/impl/data/icudata/curr)
+    set_tests_properties(guest_icu_currency_behavior PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_icu_currency_behavior PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
