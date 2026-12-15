@@ -92,11 +92,20 @@ constexpr std::size_t MaxTreeSteps = 65536;
 constexpr std::size_t MaxWtfStringCodeUnits = 0x7FFFFFFFu;
 constexpr std::size_t TextCopyChunkUnits = 16384;
 constexpr std::size_t RangeReleaseSlotCount = 5;
+constexpr std::size_t MaxLedgerNodes = RangeReleaseSlotCount * 2 + 2;
+
+struct OwnedNodeEntry {
+    Node* node{nullptr};
+    std::uint64_t count{0};
+};
 
 struct PendingRangeRelease {
     std::array<Node*, RangeReleaseSlotCount> releasedNodes{};
     std::uint8_t mask{0};
     bool recoveryPending{false};
+    bool useOwnedLedger{false};
+    std::array<OwnedNodeEntry, MaxLedgerNodes> owned{};
+    std::size_t ownedCount{0};
 };
 
 std::mutex& RangeMutex() {
@@ -113,22 +122,72 @@ void ClearPendingDestructorReleases(const Range* self) {
     PendingDestructorReleases().erase(self);
 }
 
-void MarkPendingSlotReleases(
-    PendingRangeRelease& pending,
-    const std::array<Node*, RangeReleaseSlotCount>& slots,
+std::array<Node*, RangeReleaseSlotCount> RangeSlotsOf(const Range& range) {
+    return {
+        range.start.containerNode,
+        range.start.childBeforeBoundary,
+        range.end.containerNode,
+        range.end.childBeforeBoundary,
+        range.ownerDocument,
+    };
+}
+
+void AdjustOwned(
+    std::array<OwnedNodeEntry, MaxLedgerNodes>& owned,
+    std::size_t& ownedCount,
     Node* node,
-    std::uint64_t count) {
-    if (!node || count == 0) return;
-    std::uint64_t remaining = count;
-    for (std::size_t i = 0; i < RangeReleaseSlotCount && remaining > 0; ++i) {
-        const std::uint8_t bit = static_cast<std::uint8_t>(1u << i);
-        if ((pending.mask & bit) != 0) continue;
-        if (slots[i] == node) {
-            pending.releasedNodes[i] = node;
-            pending.mask |= bit;
-            --remaining;
+    std::int64_t delta) {
+    if (!node || delta == 0) return;
+    for (std::size_t i = 0; i < ownedCount; ++i) {
+        if (owned[i].node == node) {
+            if (delta > 0) {
+                owned[i].count += static_cast<std::uint64_t>(delta);
+            } else {
+                const std::uint64_t sub = static_cast<std::uint64_t>(-delta);
+                owned[i].count = owned[i].count > sub ? owned[i].count - sub : 0;
+            }
+            return;
         }
     }
+    if (delta > 0 && ownedCount < owned.size()) {
+        owned[ownedCount++] = OwnedNodeEntry{node, static_cast<std::uint64_t>(delta)};
+    }
+}
+
+void BuildOwnedFromSlots(
+    const std::array<Node*, RangeReleaseSlotCount>& slots,
+    std::array<OwnedNodeEntry, MaxLedgerNodes>& owned,
+    std::size_t& ownedCount) {
+    ownedCount = 0;
+    for (Node* node : slots) {
+        AdjustOwned(owned, ownedCount, node, 1);
+    }
+}
+
+std::uint64_t OwnedCountFor(
+    const std::array<OwnedNodeEntry, MaxLedgerNodes>& owned,
+    std::size_t ownedCount,
+    Node* node) {
+    for (std::size_t i = 0; i < ownedCount; ++i) {
+        if (owned[i].node == node) return owned[i].count;
+    }
+    return 0;
+}
+
+bool OwnedMatchesSlots(
+    const std::array<OwnedNodeEntry, MaxLedgerNodes>& owned,
+    std::size_t ownedCount,
+    const std::array<Node*, RangeReleaseSlotCount>& slots) {
+    std::array<OwnedNodeEntry, MaxLedgerNodes> expected{};
+    std::size_t expectedCount = 0;
+    BuildOwnedFromSlots(slots, expected, expectedCount);
+    for (std::size_t i = 0; i < ownedCount; ++i) {
+        if (owned[i].count != OwnedCountFor(expected, expectedCount, owned[i].node)) return false;
+    }
+    for (std::size_t i = 0; i < expectedCount; ++i) {
+        if (expected[i].count != OwnedCountFor(owned, ownedCount, expected[i].node)) return false;
+    }
+    return true;
 }
 
 template<typename T>
@@ -144,7 +203,9 @@ T ReadGuest(const T* pointer, const char* function) {
 
 Range ReadCoherentRangeLocked(const Range* self, const char* function) {
     const auto& pending = PendingDestructorReleases();
-    if (const auto it = pending.find(self); it != pending.end() && it->second.recoveryPending) {
+    if (const auto it = pending.find(self);
+        it != pending.end()
+        && (it->second.recoveryPending || it->second.mask != 0 || it->second.useOwnedLedger)) {
         GuestFault_nid_no_patch(function);
     }
     return ReadGuest(self, function);
@@ -205,36 +266,12 @@ void PreflightRefNodeCount(Node* node, std::size_t count, const char* function) 
     NKWebKit::WebCoreAbi::PreflightAddNodeRefCount(node, count, function);
 }
 
-void PreflightRefNodes(const std::vector<Node*>& toRef, const char* function) {
-    for (std::size_t i = 0; i < toRef.size(); ++i) {
-        Node* node = toRef[i];
-        if (!node) continue;
-        bool seen = false;
-        for (std::size_t j = 0; j < i; ++j) {
-            if (toRef[j] == node) {
-                seen = true;
-                break;
-            }
-        }
-        if (seen) continue;
-        std::size_t added = 0;
-        for (std::size_t j = i; j < toRef.size(); ++j) {
-            if (toRef[j] == node) ++added;
-        }
-        PreflightRefNodeCount(node, added, function);
-    }
-}
-
 void AddRefCount(Node* node, std::uint64_t count, const char* function) {
     NKWebKit::WebCoreAbi::AddNodeRefCount(node, count, function);
 }
 
 void SubRefCount(Node* node, std::uint64_t count, bool allowZero, const char* function) {
     NKWebKit::WebCoreAbi::SubNodeRefCount(node, count, allowZero, function);
-}
-
-void RefNode(Node* node, const char* function) {
-    AddRefCount(node, 1, function);
 }
 
 void DerefNode(Node* node, const char* function) {
@@ -509,14 +546,16 @@ struct BoundaryUpdateRollbackGuard {
     std::unordered_map<const Range*, PendingRangeRelease>* pendingMap{nullptr};
     std::unordered_map<const Range*, PendingRangeRelease>::iterator pendingIt{};
     bool hasPendingIt{false};
-    std::vector<NodeDelta> appliedAdds;
-    std::vector<NodeDelta> appliedRemoves;
+    std::array<OwnedNodeEntry, MaxLedgerNodes> owned{};
+    std::size_t ownedCount{0};
     bool resultWriteAttempted{false};
     bool slotWriteAttempted{false};
+    bool slotCleared{false};
     bool selfWriteAttempted{false};
     bool active{true};
 
-    bool RestoreAdoptedSlot() const {
+    bool RestoreAdoptedSlot(bool& observedNull) const {
+        observedNull = false;
         if (!slotWriteAttempted || !adoptedSlot) return false;
         try {
             WriteGuest(adoptedSlot, adoptedContainer, function);
@@ -526,7 +565,9 @@ struct BoundaryUpdateRollbackGuard {
             const int savedErrno = errno;
             const bool copied = GuestCopyIn_nid_no_patch(&observedSlot, adoptedSlot, sizeof(Node*));
             errno = savedErrno;
-            return copied && observedSlot == adoptedContainer;
+            if (copied && observedSlot == adoptedContainer) return true;
+            if (copied && observedSlot == nullptr) observedNull = true;
+            return false;
         }
     }
 
@@ -540,17 +581,14 @@ struct BoundaryUpdateRollbackGuard {
 
     ~BoundaryUpdateRollbackGuard() {
         if (!active) return;
-        const std::array<Node*, RangeReleaseSlotCount> prevSlots{
-            previous.start.containerNode,
-            previous.start.childBeforeBoundary,
-            previous.end.containerNode,
-            previous.end.childBeforeBoundary,
-            previous.ownerDocument,
-        };
+        const std::array<Node*, RangeReleaseSlotCount> prevSlots = RangeSlotsOf(previous);
+        const std::array<Node*, RangeReleaseSlotCount> updSlots = RangeSlotsOf(updated);
+
+        bool selfRestored = true;
+        bool haveObserved = false;
+        Range observed{};
         if (selfWriteAttempted && self) {
-            bool selfRestored = false;
-            bool haveObserved = false;
-            Range observed{};
+            selfRestored = false;
             try {
                 WriteGuest(self, previous, function);
                 selfRestored = true;
@@ -562,109 +600,82 @@ struct BoundaryUpdateRollbackGuard {
                     selfRestored = true;
                 }
             }
-            if (!selfRestored) {
-                if (hasPendingIt) pendingIt->second.recoveryPending = true;
-                const bool slotRestored = RestoreAdoptedSlot();
-                RestoreResult();
-                if (!haveObserved) return;
-
-                const std::array<Node*, RangeReleaseSlotCount> updSlots{
-                    updated.start.containerNode,
-                    updated.start.childBeforeBoundary,
-                    updated.end.containerNode,
-                    updated.end.childBeforeBoundary,
-                    updated.ownerDocument,
-                };
-                const std::array<Node*, RangeReleaseSlotCount> obsSlots{
-                    observed.start.containerNode,
-                    observed.start.childBeforeBoundary,
-                    observed.end.containerNode,
-                    observed.end.childBeforeBoundary,
-                    observed.ownerDocument,
-                };
-
-                std::array<NodeDelta, RangeReleaseSlotCount * 2 + 1> reconcile{};
-                std::size_t reconcileCount = 0;
-                auto addReconcile = [&](Node* node, std::int64_t change) {
-                    if (!node || change == 0) return;
-                    for (std::size_t i = 0; i < reconcileCount; ++i) {
-                        if (reconcile[i].node == node) {
-                            reconcile[i].delta += change;
-                            return;
-                        }
-                    }
-                    if (reconcileCount < reconcile.size()) {
-                        reconcile[reconcileCount++] = NodeDelta{node, change};
-                    }
-                };
-
-                for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
-                    if (obsSlots[i] && (obsSlots[i] == prevSlots[i] || obsSlots[i] == updSlots[i])) {
-                        addReconcile(obsSlots[i], 1);
-                    }
-                    addReconcile(updSlots[i], -1);
-                }
-                if (slotRestored && adoptedContainer) {
-                    addReconcile(adoptedContainer, 1);
-                }
-
-                for (std::size_t i = 0; i < reconcileCount; ++i) {
-                    if (reconcile[i].delta > 0) {
-                        try {
-                            AddRefCount(reconcile[i].node, static_cast<std::uint64_t>(reconcile[i].delta), function);
-                        } catch (...) {
-                            if (hasPendingIt) {
-                                MarkPendingSlotReleases(
-                                    pendingIt->second,
-                                    obsSlots,
-                                    reconcile[i].node,
-                                    static_cast<std::uint64_t>(reconcile[i].delta));
-                            }
-                        }
-                    }
-                }
-                for (std::size_t i = 0; i < reconcileCount; ++i) {
-                    if (reconcile[i].delta < 0) {
-                        try {
-                            SubRefCount(reconcile[i].node, static_cast<std::uint64_t>(-reconcile[i].delta), true, function);
-                        } catch (...) {
-                        }
-                    }
-                }
-                return;
-            }
         }
-        const bool slotRestored = RestoreAdoptedSlot();
-        const bool adoptedSlotConsumed = slotWriteAttempted && adoptedSlot && !slotRestored;
+
+        bool observedSlotNull = false;
+        const bool slotRestored = RestoreAdoptedSlot(observedSlotNull);
+        if (slotCleared && slotRestored) {
+            AdjustOwned(owned, ownedCount, adoptedContainer, -1);
+        } else if (!slotCleared && slotWriteAttempted && !slotRestored && observedSlotNull) {
+            AdjustOwned(owned, ownedCount, adoptedContainer, 1);
+        }
         RestoreResult();
-        for (auto it = appliedRemoves.rbegin(); it != appliedRemoves.rend(); ++it) {
-            try {
-                AddRefCount(it->node, static_cast<std::uint64_t>(it->delta), function);
-            } catch (...) {
-                if (hasPendingIt) {
-                    MarkPendingSlotReleases(
-                        pendingIt->second,
-                        prevSlots,
-                        it->node,
-                        static_cast<std::uint64_t>(it->delta));
-                    pendingIt->second.recoveryPending = true;
+
+        std::array<OwnedNodeEntry, MaxLedgerNodes> targetOwned{};
+        std::size_t targetCount = 0;
+        if (selfRestored || !haveObserved) {
+            BuildOwnedFromSlots(prevSlots, targetOwned, targetCount);
+        } else {
+            const std::array<Node*, RangeReleaseSlotCount> obsSlots = RangeSlotsOf(observed);
+            for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
+                if (obsSlots[i] && (obsSlots[i] == prevSlots[i] || obsSlots[i] == updSlots[i])) {
+                    AdjustOwned(targetOwned, targetCount, obsSlots[i], 1);
                 }
             }
         }
-        for (auto it = appliedAdds.rbegin(); it != appliedAdds.rend(); ++it) {
-            try {
-                SubRefCount(it->node, static_cast<std::uint64_t>(it->delta), true, function);
-            } catch (...) {
+
+        std::array<NodeDelta, MaxLedgerNodes> reconcile{};
+        std::size_t reconcileCount = 0;
+        auto addReconcile = [&](Node* node, std::int64_t change) {
+            if (!node || change == 0) return;
+            for (std::size_t i = 0; i < reconcileCount; ++i) {
+                if (reconcile[i].node == node) {
+                    reconcile[i].delta += change;
+                    return;
+                }
+            }
+            if (reconcileCount < reconcile.size()) {
+                reconcile[reconcileCount++] = NodeDelta{node, change};
+            }
+        };
+
+        for (std::size_t i = 0; i < targetCount; ++i) {
+            addReconcile(targetOwned[i].node, static_cast<std::int64_t>(targetOwned[i].count));
+        }
+        for (std::size_t i = 0; i < ownedCount; ++i) {
+            addReconcile(owned[i].node, -static_cast<std::int64_t>(owned[i].count));
+        }
+
+        for (std::size_t i = 0; i < reconcileCount; ++i) {
+            if (reconcile[i].delta > 0) {
+                try {
+                    AddRefCount(reconcile[i].node, static_cast<std::uint64_t>(reconcile[i].delta), function);
+                    AdjustOwned(owned, ownedCount, reconcile[i].node, reconcile[i].delta);
+                } catch (...) {
+                }
             }
         }
-        if (adoptedSlotConsumed && adoptedContainer) {
-            try {
-                SubRefCount(adoptedContainer, 1, true, function);
-            } catch (...) {
+        for (std::size_t i = 0; i < reconcileCount; ++i) {
+            if (reconcile[i].delta < 0) {
+                try {
+                    SubRefCount(reconcile[i].node, static_cast<std::uint64_t>(-reconcile[i].delta), true, function);
+                    AdjustOwned(owned, ownedCount, reconcile[i].node, reconcile[i].delta);
+                } catch (...) {
+                }
             }
         }
-        if (hasPendingIt && pendingMap && !pendingIt->second.recoveryPending && pendingIt->second.mask == 0) {
-            pendingMap->erase(pendingIt);
+
+        if (hasPendingIt && pendingMap) {
+            if (!selfRestored || !OwnedMatchesSlots(owned, ownedCount, prevSlots)) {
+                pendingIt->second.releasedNodes = {};
+                pendingIt->second.mask = 0;
+                pendingIt->second.recoveryPending = true;
+                pendingIt->second.useOwnedLedger = true;
+                pendingIt->second.owned = owned;
+                pendingIt->second.ownedCount = ownedCount;
+            } else {
+                pendingMap->erase(pendingIt);
+            }
         }
     }
 };
@@ -685,16 +696,19 @@ void ApplyBoundaryUpdate(
     RequireWritableGuest(self, function);
     if (adoptedSlot) RequireWritableGuest(adoptedSlot, function);
 
-    std::vector<NodeDelta> deltas;
-    auto addDelta = [&deltas](Node* node, std::int64_t change) {
+    std::array<NodeDelta, MaxLedgerNodes> deltas{};
+    std::size_t deltaCount = 0;
+    auto addDelta = [&](Node* node, std::int64_t change) {
         if (!node || change == 0) return;
-        for (NodeDelta& entry : deltas) {
-            if (entry.node == node) {
-                entry.delta += change;
+        for (std::size_t i = 0; i < deltaCount; ++i) {
+            if (deltas[i].node == node) {
+                deltas[i].delta += change;
                 return;
             }
         }
-        deltas.push_back(NodeDelta{node, change});
+        if (deltaCount < deltas.size()) {
+            deltas[deltaCount++] = NodeDelta{node, change};
+        }
     };
 
     auto collectBoundary = [&addDelta](const RangeBoundaryPoint& point, std::int64_t change) {
@@ -722,11 +736,14 @@ void ApplyBoundaryUpdate(
         }
     }
 
-    for (const NodeDelta& entry : deltas) {
-        if (entry.delta > 0) {
-            PreflightRefNodeCount(entry.node, static_cast<std::size_t>(entry.delta), function);
-        } else if (entry.delta < 0) {
-            NKWebKit::WebCoreAbi::PreflightSubNodeRefCount(entry.node, static_cast<std::size_t>(-entry.delta), function);
+    for (std::size_t i = 0; i < deltaCount; ++i) {
+        if (deltas[i].delta > 0) {
+            PreflightRefNodeCount(deltas[i].node, static_cast<std::size_t>(deltas[i].delta), function);
+        } else if (deltas[i].delta < 0) {
+            NKWebKit::WebCoreAbi::PreflightSubNodeRefCount(
+                deltas[i].node,
+                static_cast<std::size_t>(-deltas[i].delta),
+                function);
         }
     }
 
@@ -747,25 +764,25 @@ void ApplyBoundaryUpdate(
         pendingIt,
         true,
         {},
-        {},
+        0,
+        false,
         false,
         false,
         false,
         true};
-    guard.appliedAdds.reserve(deltas.size());
-    guard.appliedRemoves.reserve(deltas.size());
+    BuildOwnedFromSlots(RangeSlotsOf(previous), guard.owned, guard.ownedCount);
 
-    for (const NodeDelta& entry : deltas) {
-        if (entry.delta > 0) {
-            AddRefCount(entry.node, static_cast<std::uint64_t>(entry.delta), function);
-            guard.appliedAdds.push_back(entry);
+    for (std::size_t i = 0; i < deltaCount; ++i) {
+        if (deltas[i].delta > 0) {
+            AddRefCount(deltas[i].node, static_cast<std::uint64_t>(deltas[i].delta), function);
+            AdjustOwned(guard.owned, guard.ownedCount, deltas[i].node, deltas[i].delta);
         }
     }
-    for (const NodeDelta& entry : deltas) {
-        if (entry.delta < 0) {
-            const std::uint64_t count = static_cast<std::uint64_t>(-entry.delta);
-            SubRefCount(entry.node, count, false, function);
-            guard.appliedRemoves.push_back(NodeDelta{entry.node, -entry.delta});
+    for (std::size_t i = 0; i < deltaCount; ++i) {
+        if (deltas[i].delta < 0) {
+            const std::uint64_t count = static_cast<std::uint64_t>(-deltas[i].delta);
+            SubRefCount(deltas[i].node, count, false, function);
+            AdjustOwned(guard.owned, guard.ownedCount, deltas[i].node, deltas[i].delta);
         }
     }
 
@@ -778,6 +795,8 @@ void ApplyBoundaryUpdate(
         Node* nullNode = nullptr;
         guard.slotWriteAttempted = true;
         WriteGuest(adoptedSlot, nullNode, function);
+        guard.slotCleared = true;
+        AdjustOwned(guard.owned, guard.ownedCount, adoptedContainer, 1);
     }
 
     guard.selfWriteAttempted = true;
@@ -892,13 +911,18 @@ struct FastMallocGuard {
 
 struct NodeRefRollbackGuard {
     const char* function{nullptr};
-    std::vector<Node*> acquired;
+    std::array<OwnedNodeEntry, RangeReleaseSlotCount> acquired{};
+    std::size_t count{0};
     bool active{true};
+    void Record(Node* node, std::uint64_t refs) {
+        if (!node || refs == 0 || count >= acquired.size()) return;
+        acquired[count++] = OwnedNodeEntry{node, refs};
+    }
     ~NodeRefRollbackGuard() {
         if (!active) return;
-        for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
+        for (std::size_t i = count; i > 0; --i) {
             try {
-                DerefNode(*it, function);
+                SubRefCount(acquired[i - 1].node, acquired[i - 1].count, true, function);
             } catch (...) {
             }
         }
@@ -1044,13 +1068,10 @@ Range** APS5_VABI _ZN7WebCore5Range6createERNS_8DocumentE(Range** result, Node* 
     constructed.end = MakeBoundaryPoint(document, 0, nullptr);
 
     RequireWritableGuest(range, __func__);
-    NodeRefRollbackGuard refGuard{__func__, {}, true};
-    refGuard.acquired.reserve(3);
-    for (int i = 0; i < 3; ++i) {
-        RefNode(document, __func__);
-        refGuard.acquired.push_back(document);
-    }
     WriteGuest(range, constructed, __func__);
+    NodeRefRollbackGuard refGuard{__func__, {}, 0, true};
+    AddRefCount(document, 3, __func__);
+    refGuard.Record(document, 3);
     ClearPendingDestructorReleases(range);
     WriteGuest(result, range, __func__);
     refGuard.active = false;
@@ -1077,6 +1098,32 @@ void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
     };
 
     auto& pendingMap = PendingDestructorReleases();
+    if (auto pendingIt = pendingMap.find(self);
+        pendingIt != pendingMap.end() && pendingIt->second.useOwnedLedger) {
+        auto& pending = pendingIt->second;
+        for (std::size_t i = 0; i < pending.ownedCount; ++i) {
+            if (pending.owned[i].node && pending.owned[i].count > 0) {
+                NKWebKit::WebCoreAbi::PreflightSubNodeRefCount(
+                    pending.owned[i].node,
+                    static_cast<std::size_t>(pending.owned[i].count),
+                    __func__);
+            }
+        }
+        for (std::size_t i = 0; i < pending.ownedCount; ++i) {
+            if (pending.owned[i].node && pending.owned[i].count > 0) {
+                SubRefCount(pending.owned[i].node, pending.owned[i].count, false, __func__);
+                pending.owned[i].count = 0;
+            }
+        }
+        Node* nullNode = nullptr;
+        for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
+            if (!slots[i].node) continue;
+            WriteGuest(RangeNodeSlot(self, slots[i].offset), nullNode, __func__);
+        }
+        pendingMap.erase(pendingIt);
+        return;
+    }
+
     std::uint8_t alreadyReleasedMask = 0;
     if (auto pendingIt = pendingMap.find(self); pendingIt != pendingMap.end()) {
         for (std::size_t i = 0; i < RangeReleaseSlotCount; ++i) {
@@ -1156,6 +1203,7 @@ void APS5_VABI _ZN7WebCore5RangeD2Ev(Range* self) {
                 if (!restored) {
                     pendingIt->second.releasedNodes[i] = slots[i].node;
                     pendingIt->second.mask |= bit;
+                    pendingIt->second.recoveryPending = true;
                 }
             }
             throw;
@@ -1192,7 +1240,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13Du
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
-    static_cast<void>(ReadGuest(self, __func__));
+    static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
@@ -1206,7 +1254,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range13setStartAfterERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
-    static_cast<void>(ReadGuest(self, __func__));
+    static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
@@ -1220,7 +1268,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range13setStartAfterERNS_4NodeE(
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range12setEndBeforeERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
-    static_cast<void>(ReadGuest(self, __func__));
+    static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
@@ -1234,7 +1282,7 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range12setEndBeforeERNS_4NodeE(
 ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range11setEndAfterERNS_4NodeE(
     ExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
-    static_cast<void>(ReadGuest(self, __func__));
+    static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);
     Node* parent = CheckNodeBeforeAfter(refNode, __func__);
     if (!parent) {
@@ -1310,13 +1358,12 @@ Range** APS5_VABI _ZNK7WebCore5Range10cloneRangeEv(Range** result, const Range* 
     RequireWritableGuest(result, __func__);
     const Range source = ReadCoherentRangeLocked(self, __func__);
 
-    std::vector<Node*> toRef;
-    if (source.ownerDocument) toRef.push_back(source.ownerDocument);
-    if (source.start.containerNode) toRef.push_back(source.start.containerNode);
-    if (source.start.childBeforeBoundary) toRef.push_back(source.start.childBeforeBoundary);
-    if (source.end.containerNode) toRef.push_back(source.end.containerNode);
-    if (source.end.childBeforeBoundary) toRef.push_back(source.end.childBeforeBoundary);
-    PreflightRefNodes(toRef, __func__);
+    std::array<OwnedNodeEntry, MaxLedgerNodes> toRef{};
+    std::size_t toRefCount = 0;
+    BuildOwnedFromSlots(RangeSlotsOf(source), toRef, toRefCount);
+    for (std::size_t i = 0; i < toRefCount; ++i) {
+        PreflightRefNodeCount(toRef[i].node, static_cast<std::size_t>(toRef[i].count), __func__);
+    }
 
     void* memory = _ZN3WTF10fastMallocEm(sizeof(Range));
     if (!memory) GuestFault_nid_no_patch(__func__);
@@ -1326,14 +1373,13 @@ Range** APS5_VABI _ZNK7WebCore5Range10cloneRangeEv(Range** result, const Range* 
     Range copy = source;
     copy.refCount = 1;
     RequireWritableGuest(cloned, __func__);
-
-    NodeRefRollbackGuard refGuard{__func__, {}, true};
-    refGuard.acquired.reserve(toRef.size());
-    for (Node* node : toRef) {
-        RefNode(node, __func__);
-        refGuard.acquired.push_back(node);
-    }
     WriteGuest(cloned, copy, __func__);
+
+    NodeRefRollbackGuard refGuard{__func__, {}, 0, true};
+    for (std::size_t i = 0; i < toRefCount; ++i) {
+        AddRefCount(toRef[i].node, toRef[i].count, __func__);
+        refGuard.Record(toRef[i].node, toRef[i].count);
+    }
     ClearPendingDestructorReleases(cloned);
     WriteGuest(result, cloned, __func__);
     refGuard.active = false;

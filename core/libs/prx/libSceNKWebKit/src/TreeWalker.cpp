@@ -393,11 +393,8 @@ void APS5_VABI _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(TreeWalker* se
     if (!node) throw std::invalid_argument("TreeWalker::setCurrentNode: null node");
     Node* old = self->current;
     if (old == node) return;
-    NKWebKit::WebCoreAbi::PreflightAddNodeRefCount(node, 1, __func__);
-    NKWebKit::WebCoreAbi::PreflightSubNodeRefCount(old, 1, __func__);
-    NodePtr replacement(node);
-    DerefNode(old);
-    self->current = replacement.Release();
+    NKWebKit::WebCoreAbi::SwapNodeRefCount(node, old, __func__);
+    self->current = node;
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker10parentNodeEv(ExceptionOrNode* result, TreeWalker* self) {

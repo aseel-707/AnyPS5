@@ -110,4 +110,42 @@ inline void SubNodeRefCount(Node* node, std::uint64_t count, bool allowZero, con
     WriteNodeRefCountUnlocked(node, updated, function);
 }
 
+inline void SwapNodeRefCount(Node* toAdd, Node* toSub, const char* function) {
+    if (toAdd == toSub) return;
+    std::lock_guard<std::mutex> lock(NodeRefCountMutex());
+    std::uint32_t addCurrent = 0;
+    std::uint32_t subCurrent = 0;
+    if (toAdd) {
+        addCurrent = ReadNodeRefCountUnlocked(toAdd, function);
+        const std::uint64_t total = static_cast<std::uint64_t>(addCurrent) + NodeRefCountIncrement;
+        if (total > UINT32_MAX) GuestFault_nid_no_patch(function);
+        RequireWritableNodeRefCountUnlocked(toAdd, function);
+    }
+    if (toSub) {
+        subCurrent = ReadNodeRefCountUnlocked(toSub, function);
+        if (subCurrent < NodeRefCountIncrement) GuestFault_nid_no_patch(function);
+        if (subCurrent - NodeRefCountIncrement == 0) {
+            _ZN7WebCore4Node14removedLastRefEv();
+            return;
+        }
+        RequireWritableNodeRefCountUnlocked(toSub, function);
+    }
+    if (toSub) {
+        WriteNodeRefCountUnlocked(toSub, subCurrent - NodeRefCountIncrement, function);
+    }
+    if (toAdd) {
+        try {
+            WriteNodeRefCountUnlocked(toAdd, addCurrent + NodeRefCountIncrement, function);
+        } catch (...) {
+            if (toSub) {
+                try {
+                    WriteNodeRefCountUnlocked(toSub, subCurrent, function);
+                } catch (...) {
+                }
+            }
+            throw;
+        }
+    }
+}
+
 }  // namespace NKWebKit::WebCoreAbi
