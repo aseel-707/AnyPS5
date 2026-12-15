@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1316,6 +1317,50 @@ void TestUresExports() {
         "uprv_ebcdicFromAscii failed status returns 0 before touching swapper");
 }
 
+unsigned long long FixtureProcessToken() {
+#ifdef _WIN32
+    return static_cast<unsigned long long>(GetCurrentProcessId());
+#else
+    return static_cast<unsigned long long>(getpid());
+#endif
+}
+
+// Owns a fixture package file that this test run created exclusively.
+struct UniqueFixturePackage {
+    std::filesystem::path path;
+    std::string name;
+    UniqueFixturePackage() = default;
+    UniqueFixturePackage(const UniqueFixturePackage&) = delete;
+    UniqueFixturePackage& operator=(const UniqueFixturePackage&) = delete;
+    ~UniqueFixturePackage() {
+        if (path.empty()) return;
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+// Creates <dir>/<stem>_<pid>_<n>.dat with "x" so an existing file is never
+// truncated, takes ownership only after creation succeeds, and builds the
+// package bytes with the chosen basename so its TOC entries match it.
+template <typename BuildPackage>
+void CreateUniqueFixturePackage(
+    UniqueFixturePackage& out, const std::filesystem::path& dir, std::string_view stem, BuildPackage&& build) {
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        std::string name = std::string(stem) + "_" + std::to_string(FixtureProcessToken()) + "_" + std::to_string(attempt);
+        const std::filesystem::path path = dir / (name + ".dat");
+        std::FILE* file = std::fopen(path.string().c_str(), "wbx");
+        if (!file) continue;
+        out.path = path;
+        out.name = std::move(name);
+        const std::vector<std::uint8_t> bytes = build(out.name);
+        const bool wrote = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+        const bool closed = std::fclose(file) == 0;
+        Require(wrote && closed, "write fixture package " + path.string());
+        return;
+    }
+    Require(false, "exclusively create a fixture package in " + dir.string());
+}
+
 void TestUresPathConfinement() {
     const std::filesystem::path hostTempRoot =
         std::filesystem::temp_directory_path() / "anyps5_icu_slice8_host_escape";
@@ -1575,24 +1620,12 @@ void TestUresPathConfinement() {
         std::filesystem::path guestRootHost;
         Require(ResolvePathInDirectoryError_nid_no_patch(nullptr, "/", guestRootHost) == 0,
             "resolve guest root for resource-level alias secondary package tests");
-        const std::filesystem::path guestDatPath = guestRootHost / "slice8sec_guestfile.dat";
-        struct CleanupFile {
-            std::filesystem::path path;
-            ~CleanupFile() {
-                std::error_code ec;
-                std::filesystem::remove(path, ec);
-            }
-        } cleanupDatFile{guestDatPath};
-
         // A valid package file inside the guest root must still be refused:
         // game-supplied ICU data files are never loaded.
-        const auto guestFileBytes = BuildCommonPackage("slice8sec_guestfile");
-        {
-            std::ofstream out(guestDatPath, std::ios::binary);
-            out.write(reinterpret_cast<const char*>(guestFileBytes.data()),
-                static_cast<std::streamsize>(guestFileBytes.size()));
-            Require(out.good(), "write secondary .dat inside guest root");
-        }
+        UniqueFixturePackage guestFile;
+        CreateUniqueFixturePackage(guestFile, guestRootHost, "slice8sec_guestfile",
+            [](const std::string& name) { return BuildCommonPackage(name.c_str()); });
+        const std::string guestFileTarget = "/" + guestFile.name + "/en/greeting";
 
         static const std::vector<std::uint8_t> registeredSecBytes = BuildCommonPackage("slice8sec_registered");
         std::int32_t regStatus = 0;
@@ -1603,7 +1636,7 @@ void TestUresPathConfinement() {
             "slice8resaliaspkg",
             {
                 {"root.res", BuildLocaleResB(true)},
-                {"en.res", BuildResourceAliasResB("ext", "/slice8sec_guestfile/en/greeting")},
+                {"en.res", BuildResourceAliasResB("ext", guestFileTarget)},
                 {"de.res", BuildResourceAliasResB("ext", "/unregistered_secondary/en/greeting", true)},
                 {"fr.res", BuildResourceAliasResB("ext", "/slice8sec_registered/en/greeting")},
                 {"it.res", BuildResourceAliasResB("ext", "/slice8sec_registered/../escape/greeting")},
@@ -1647,7 +1680,7 @@ void TestUresPathConfinement() {
         verifyResAliasRejected("pt", "resource-level alias with unsafe package characters");
 
         UErrorCode nativeErr = U_ZERO_ERROR;
-        UDataMemory* nativeMem = udata_open("slice8sec_guestfile", "res", "en", &nativeErr);
+        UDataMemory* nativeMem = udata_open(guestFile.name.c_str(), "res", "en", &nativeErr);
         if (nativeMem) udata_close(nativeMem);
         Require(nativeMem == nullptr && U_FAILURE(nativeErr),
             "rejected alias must not register the guest .dat file with ICU");
@@ -1663,7 +1696,7 @@ void TestUresPathConfinement() {
         ures_close(registeredAlias);
 
         std::int32_t findStatus = 0;
-        UResourceBundle* badFound = ures_findResource_nid_postfix("/slice8sec_guestfile/en/greeting", nullptr, &findStatus);
+        UResourceBundle* badFound = ures_findResource_nid_postfix(guestFileTarget.c_str(), nullptr, &findStatus);
         Require(badFound == nullptr && findStatus > 0, "ures_findResource rejects guest .dat secondary package");
     }
 
@@ -1745,7 +1778,8 @@ void TestUresPathConfinement() {
         auto writeFile = [](const std::filesystem::path& p, const std::vector<std::uint8_t>& data) {
             std::ofstream out(p, std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-            Require(out.good(), "write test .dat file");
+            out.close();
+            Require(!out.fail(), "write test .dat file");
         };
         writeFile(dirA / "slice8clash.dat", dirABytes);
         writeFile(dirB / "slice8clash.dat", dirBBytes);
@@ -1778,21 +1812,17 @@ void TestUresPathConfinement() {
         Require(openGreeting("slice8clash") == "FromAppData", "AppData package unchanged after refused file routes");
 
         {
-            const auto plainDatPath = guestRoot / "slice8_plain_guest.dat";
-            struct PlainFileGuard {
-                std::filesystem::path path;
-                ~PlainFileGuard() {
-                    std::error_code ec;
-                    std::filesystem::remove(path, ec);
-                }
-            } plainGuard{plainDatPath};
-            writeFile(plainDatPath, dirABytes);
+            UniqueFixturePackage plainFile;
+            CreateUniqueFixturePackage(plainFile, guestRoot, "slice8_plain_guest", [&](const std::string& name) {
+                return BuildCustomCommonPackage(
+                    name, {{"en.res", buildGreetingResB("FromGuestFile")}, {"root.res", buildGreetingResB("GuestRoot")}});
+            });
             std::int32_t st = 0;
-            UResourceBundle* b = ures_open("slice8_plain_guest", "en", &st);
+            UResourceBundle* b = ures_open(plainFile.name.c_str(), "en", &st);
             Require(b == nullptr && st == static_cast<std::int32_t>(U_MISSING_RESOURCE_ERROR),
                 "bare unregistered package name is not loaded from a guest .dat file");
             st = 0;
-            UResourceBundle* d = ures_openDirect_nid_postfix("slice8_plain_guest", "en", &st);
+            UResourceBundle* d = ures_openDirect_nid_postfix(plainFile.name.c_str(), "en", &st);
             Require(d == nullptr && st == static_cast<std::int32_t>(U_MISSING_RESOURCE_ERROR),
                 "ures_openDirect does not load a bare unregistered package from a guest .dat file");
         }
@@ -1871,21 +1901,15 @@ void TestUresPathConfinement() {
             "secondHandle remains valid after stale close of firstHandle");
         ures_close(secondHandle);
 
-        const auto stagedSecPath = guestRoot / "slice8_staged_sec.dat";
-        struct ExtraFileGuard {
-            std::filesystem::path path;
-            ~ExtraFileGuard() {
-                std::error_code ec;
-                std::filesystem::remove(path, ec);
-            }
-        } extraGuard{stagedSecPath};
-        writeFile(stagedSecPath, BuildCustomCommonPackage(
-            "slice8_staged_sec",
-            {{"en.res", buildGreetingResB("StagedV1")}, {"root.res", buildGreetingResB("StagedRootV1")}}));
+        UniqueFixturePackage stagedSecFile;
+        CreateUniqueFixturePackage(stagedSecFile, guestRoot, "slice8_staged_sec", [&](const std::string& name) {
+            return BuildCustomCommonPackage(
+                name, {{"en.res", buildGreetingResB("StagedV1")}, {"root.res", buildGreetingResB("StagedRootV1")}});
+        });
 
         static std::vector<std::uint8_t> persistentMemPrimary = BuildCustomCommonPackage(
             "slice8_mem_primary",
-            {{"en.res", BuildResourceAliasResB("link", "/slice8_staged_sec/en/greeting")},
+            {{"en.res", BuildResourceAliasResB("link", "/" + stagedSecFile.name + "/en/greeting")},
              {"root.res", buildGreetingResB("MemPrimaryRoot")}});
         std::int32_t regMemPrimary = 0;
         udata_setAppData_nid_postfix("slice8_mem_primary", persistentMemPrimary.data(), &regMemPrimary);
@@ -1896,7 +1920,7 @@ void TestUresPathConfinement() {
             Require(rejected == nullptr && st == fileAccessErr,
                 "in-memory bundle aliasing a guest .dat secondary package fails with U_FILE_ACCESS_ERROR");
             UErrorCode nativeErr = U_ZERO_ERROR;
-            UDataMemory* nativeMem = udata_open("slice8_staged_sec", "res", "en", &nativeErr);
+            UDataMemory* nativeMem = udata_open(stagedSecFile.name.c_str(), "res", "en", &nativeErr);
             if (nativeMem) udata_close(nativeMem);
             Require(nativeMem == nullptr && U_FAILURE(nativeErr),
                 "rejected alias must not leave the guest .dat secondary package registered in ICU");
