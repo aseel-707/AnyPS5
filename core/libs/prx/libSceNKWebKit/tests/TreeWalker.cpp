@@ -452,6 +452,13 @@ void TestDetachedCurrent() {
     Require(sample.a->refCountAndParentBit == (OneRef | ParentBit));
     Require(detached->refCountAndParentBit == OneRef);
 
+    Node* zeroRefReplacement = extra.Make("zeroRefReplacement");
+    zeroRefReplacement->refCountAndParentBit = 0;
+    RequireThrows<std::runtime_error>([&] { SetCurrent(w, zeroRefReplacement); });
+    Require(w.current == detached);
+    Require(detached->refCountAndParentBit == OneRef);
+    Require(zeroRefReplacement->refCountAndParentBit == 0);
+
     Node* child = extra.Make("child");
     Tree::Append(detached, child);
     for (Step step : {NextNode, FirstChild, LastChild}) {
@@ -464,6 +471,19 @@ void TestDetachedCurrent() {
         Require(child->refCountAndParentBit == (OneRef | ParentBit));
         Require(!w.isActive);
     }
+
+    child->refCountAndParentBit = 0;
+    for (Step step : {NextNode, FirstChild, LastChild}) {
+        RequireThrows<std::runtime_error>([&] {
+            ExceptionOrNode result{};
+            step(&result, &w);
+        });
+        Require(w.current == detached);
+        Require(detached->refCountAndParentBit == OneRef);
+        Require(child->refCountAndParentBit == 0);
+        Require(!w.isActive);
+    }
+    child->refCountAndParentBit = OneRef | ParentBit;
 
     SetCurrent(w, detached);
     Require(w.current == detached);

@@ -239,6 +239,30 @@ void Destroy(void* guestPtr) {
 }
 ```
 
+### 9. Stop the process when host cleanup itself fails; do not recover from a failed rollback
+
+When an operation fails and the host-side cleanup that undoes it (a native unmap, reset, decommit, protection restore or registry rollback) also fails, the host state is no longer known. Do not try to reconcile records, keep partial ownership or continue. Print what failed and where to `stderr` and call `std::abort()`. Recovery code is still required for the first failure: stage and prepare before mutating (rule 1) so a single failure rolls back cleanly. Reviews need not flag paths that are reachable only after such a second, host-side cleanup failure, as long as they stop the process this way.
+
+Bad:
+```cpp
+if (!ResetNative(range)) {
+    if (!ReleaseNative(range)) {
+        registry.MarkPartial(range);
+        throw std::runtime_error("unmap failed");
+    }
+}
+```
+
+Good:
+```cpp
+if (!ResetNative(range)) {
+    if (!ReleaseNative(range)) {
+        std::fprintf(stderr, "DirectMemory: cannot release %p after a failed reset\n", range.base);
+        std::abort();
+    }
+}
+```
+
 ## Pre-push Checklist
 
 - Run `python3 tools/check_conventions.py` (use `--base origin/main` on a fork when `upstream/main` is absent or stale) and all applicable scoped local CI checks listed above.

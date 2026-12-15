@@ -31,6 +31,7 @@
 #include "prx/libSceIcu/Normalization.hpp"
 #include "prx/libSceIcu/Properties.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <limits>
@@ -73,7 +74,7 @@ const char16_t* Data16(const StringImpl& impl) {
 
 String Retained(const StringImpl& impl) {
     auto* value = const_cast<StringImpl*>(&impl);
-    value->refCount += 2;
+    std::atomic_ref<unsigned>(value->refCount).fetch_add(2U, std::memory_order_relaxed);
     return String(value);
 }
 
@@ -407,7 +408,7 @@ String APS5_VABI _ZN3WTF13normalizedNFCERKNS_6StringE(const String* string) {
     auto result = NormalizedNFC(view);
     if (!result.underlyingString.impl) {
         String held(impl);
-        if (impl) impl->refCount += 2;
+        if (impl) std::atomic_ref<unsigned>(impl->refCount).fetch_add(2U, std::memory_order_relaxed);
         return held;
     }
     return std::move(result.underlyingString);
