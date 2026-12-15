@@ -1328,6 +1328,7 @@ bool KrakenUnpackOffsetsAndLengths(const std::uint8_t* bsStart, const std::uint8
                                    int offsScaling,
                                    const std::vector<std::uint8_t>& packedOffsExtra,
                                    const std::vector<std::uint8_t>& packedLen,
+                                   std::size_t maxOffset,
                                    std::vector<std::int32_t>& offsStream,
                                    std::vector<std::uint32_t>& lenStream) {
     KrakenBitReader bitsA{};
@@ -1355,14 +1356,20 @@ bool KrakenUnpackOffsetsAndLengths(const std::uint8_t* bsStart, const std::uint8
         }
     }
 
+    const std::size_t clampedMaxOffset = std::min<std::size_t>(maxOffset, 0x7fffffffULL);
+    const std::int64_t minValidOffset = -static_cast<std::int64_t>(clampedMaxOffset);
     offsStream.resize(packedOffs.size());
     if (offsScaling == 0) {
         std::size_t i = 0;
         while (i < packedOffs.size()) {
-            offsStream[i] = -static_cast<std::int32_t>(bitsA.ReadDistance(packedOffs[i]));
+            const std::uint32_t distA = bitsA.ReadDistance(packedOffs[i]);
+            if (distA == 0u || distA > clampedMaxOffset) return false;
+            offsStream[i] = -static_cast<std::int32_t>(distA);
             ++i;
             if (i >= packedOffs.size()) break;
-            offsStream[i] = -static_cast<std::int32_t>(bitsB.ReadDistanceBackward(packedOffs[i]));
+            const std::uint32_t distB = bitsB.ReadDistanceBackward(packedOffs[i]);
+            if (distB == 0u || distB > clampedMaxOffset) return false;
+            offsStream[i] = -static_cast<std::int32_t>(distB);
             ++i;
         }
     } else {
@@ -1385,7 +1392,11 @@ bool KrakenUnpackOffsetsAndLengths(const std::uint8_t* bsStart, const std::uint8
         if (offsScaling != 1) {
             if (packedOffsExtra.size() != offsStream.size()) return false;
             for (std::size_t j = 0; j < offsStream.size(); ++j) {
-                offsStream[j] = offsScaling * offsStream[j] - static_cast<std::int32_t>(packedOffsExtra[j]);
+                const std::int64_t scaled =
+                    static_cast<std::int64_t>(offsScaling) * static_cast<std::int64_t>(offsStream[j]) -
+                    static_cast<std::int64_t>(packedOffsExtra[j]);
+                if (scaled >= 0 || scaled < minValidOffset) return false;
+                offsStream[j] = static_cast<std::int32_t>(scaled);
             }
         }
     }
@@ -1592,7 +1603,8 @@ bool DecodeKrakenNewLz(unsigned litMode, const std::uint8_t* src, std::size_t sr
     std::vector<std::uint32_t> lenStream;
     if (!KrakenUnpackOffsetsAndLengths(p, end, excessFlag, excessStart, excessEnd,
                                        packedOffs, offsScaling, packedOffsExtra,
-                                       packedLen, offsStream, lenStream)) {
+                                       packedLen, dstPos + outLen - historyFloor,
+                                       offsStream, lenStream)) {
         return false;
     }
 
