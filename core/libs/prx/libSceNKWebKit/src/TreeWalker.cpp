@@ -211,7 +211,10 @@ void SetException(ExceptionOrNode& result, const FilterResult& filterResult) {
 
 void ReplaceCurrent(TreeWalker& walker, NodePtr& node) {
     Node* old = walker.current;
-    if (old == node.Get()) return;
+    if (old == node.Get()) {
+        DerefNode(node.Release());
+        return;
+    }
     DerefNode(old);
     walker.current = node.Release();
 }

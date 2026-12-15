@@ -1040,12 +1040,20 @@ void TestConcurrentRangeToStringAndStorageMapRetain() {
         std::atomic<bool> failed{false};
         std::vector<std::thread> threads;
         for (int t = 0; t < 4; ++t) {
-            threads.emplace_back([&] {
+            threads.emplace_back([&, t] {
                 for (int i = 0; i < 500; ++i) {
-                    NKWebKit::WtfAbi::String got = _ZNK7WebCore10StorageMap7getItemERKN3WTF6StringE(&storage, &key);
-                    if (got.impl != str) {
-                        failed.store(true);
-                        return;
+                    if ((t & 1) == 0) {
+                        NKWebKit::WtfAbi::String got = _ZNK7WebCore10StorageMap7getItemERKN3WTF6StringE(&storage, &key);
+                        if (got.impl != str) {
+                            failed.store(true);
+                            return;
+                        }
+                    } else {
+                        NKWebKit::WtfAbi::String replaced = _ZN3WTF10StringImpl7replaceEDsDs(str, u'Z', u'Q');
+                        if (replaced.impl != str) {
+                            failed.store(true);
+                            return;
+                        }
                     }
                 }
             });
