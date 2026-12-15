@@ -772,6 +772,10 @@ void ApplyBoundaryUpdate(
         true};
     BuildOwnedFromSlots(RangeSlotsOf(previous), guard.owned, guard.ownedCount);
 
+    if (result) {
+        WriteGuest(result, previousResult, function);
+    }
+
     for (std::size_t i = 0; i < deltaCount; ++i) {
         if (deltas[i].delta > 0) {
             AddRefCount(deltas[i].node, static_cast<std::uint64_t>(deltas[i].delta), function);
@@ -780,15 +784,11 @@ void ApplyBoundaryUpdate(
     }
     for (std::size_t i = 0; i < deltaCount; ++i) {
         if (deltas[i].delta < 0) {
-            const std::uint64_t count = static_cast<std::uint64_t>(-deltas[i].delta);
-            SubRefCount(deltas[i].node, count, false, function);
-            AdjustOwned(guard.owned, guard.ownedCount, deltas[i].node, deltas[i].delta);
+            NKWebKit::WebCoreAbi::PreflightSubNodeRefCount(
+                deltas[i].node,
+                static_cast<std::size_t>(-deltas[i].delta),
+                function);
         }
-    }
-
-    if (result) {
-        guard.resultWriteAttempted = true;
-        WriteVoidSuccess(result, function);
     }
 
     if (adoptedSlot && adopted) {
@@ -801,6 +801,19 @@ void ApplyBoundaryUpdate(
 
     guard.selfWriteAttempted = true;
     WriteGuest(self, updated, function);
+
+    for (std::size_t i = 0; i < deltaCount; ++i) {
+        if (deltas[i].delta < 0) {
+            const std::uint64_t count = static_cast<std::uint64_t>(-deltas[i].delta);
+            SubRefCount(deltas[i].node, count, false, function);
+            AdjustOwned(guard.owned, guard.ownedCount, deltas[i].node, deltas[i].delta);
+        }
+    }
+
+    if (result) {
+        guard.resultWriteAttempted = true;
+        WriteVoidSuccess(result, function);
+    }
     pendingMap.erase(pendingIt);
     guard.hasPendingIt = false;
     guard.active = false;

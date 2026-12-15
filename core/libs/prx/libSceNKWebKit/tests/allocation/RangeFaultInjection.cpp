@@ -943,7 +943,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         shouldFailCopyOut = [&](void* dst, std::size_t bytes) {
             if (dst == &el1->refCountAndParentBit && bytes == sizeof(std::uint32_t)) {
                 ++el1RefWriteCalls;
-                return el1RefWriteCalls >= 2;
+                return true;
             }
             if (dst == range && bytes == sizeof(Range)) {
                 ++rangeWriteCalls;
@@ -960,13 +960,13 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         }, "_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj");
         ResetFaultInjection();
 
-        Require(rangeWriteCalls == 2 && el1RefWriteCalls == 2);
+        Require(rangeWriteCalls == 2 && el1RefWriteCalls == 0);
         Require(range->ownerDocument == doc2);
         Require(adoptedSlot == el2);
         Require(!ex.hasValue && ex.exception.code == 92);
         Require(doc1->refCountAndParentBit == doc1Ref - OneRef);
         Require(doc2->refCountAndParentBit == doc2Ref + OneRef);
-        Require(el1->refCountAndParentBit == el1Ref - 2 * OneRef);
+        Require(el1->refCountAndParentBit == el1Ref);
         Require(el2->refCountAndParentBit == el2Ref);
         Require(childA->refCountAndParentBit == childARef);
         Require(childB->refCountAndParentBit == childBRef);
@@ -994,6 +994,75 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         Require(childA->refCountAndParentBit == childARef - OneRef);
         Require(doc2->refCountAndParentBit == doc2Ref);
 
+        _ZN3WTF8fastFreeEPv(range);
+    }
+
+    {
+        ResetFaultInjection();
+        DomFixture dom;
+        Node* doc1 = dom.MakeDocument();
+        Node* doc2 = dom.MakeDocument();
+        Node* el1 = dom.MakeElement();
+        Node* el2 = dom.MakeElement();
+        Node* childA = dom.MakeElement();
+        Node* childB = dom.MakeElement();
+        DomFixture::Append(doc1, el1);
+        DomFixture::Append(el1, childA);
+        DomFixture::Append(doc2, el2);
+        DomFixture::Append(el2, childB);
+
+        Range* range = nullptr;
+        Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
+        ExceptionOrVoid setupEx{};
+        Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
+
+        el2->refCountAndParentBit += OneRef;
+        Node* adoptedSlot = el2;
+        const Range snapshot = *range;
+        const std::uint32_t doc1Ref = doc1->refCountAndParentBit;
+        const std::uint32_t doc2Ref = doc2->refCountAndParentBit;
+        const std::uint32_t el1Ref = el1->refCountAndParentBit;
+        const std::uint32_t el2Ref = el2->refCountAndParentBit;
+        const std::uint32_t childARef = childA->refCountAndParentBit;
+        const std::uint32_t childBRef = childB->refCountAndParentBit;
+
+        ExceptionOrVoid ex{};
+        ex.hasValue = false;
+        ex.exception.code = 96;
+
+        int resultWriteCalls = 0;
+        int rangeWriteCalls = 0;
+        ResetFaultInjection();
+        shouldFailCopyOut = [&](void* dst, std::size_t bytes) {
+            if (dst == &ex && bytes == sizeof(ExceptionOrVoid)) {
+                ++resultWriteCalls;
+                return resultWriteCalls >= 2;
+            }
+            if (dst == range && bytes == sizeof(Range)) {
+                ++rangeWriteCalls;
+                return true;
+            }
+            return false;
+        };
+
+        RequireGuestFault([&] {
+            _ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range, &adoptedSlot, 1);
+        }, "_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj");
+        ResetFaultInjection();
+
+        Require(rangeWriteCalls == 2);
+        Require(resultWriteCalls == 1);
+        Require(!ex.hasValue && ex.exception.code == 96);
+        Require(RangesBitEqual(*range, snapshot));
+        Require(adoptedSlot == el2);
+        Require(doc1->refCountAndParentBit == doc1Ref);
+        Require(doc2->refCountAndParentBit == doc2Ref);
+        Require(el1->refCountAndParentBit == el1Ref);
+        Require(el2->refCountAndParentBit == el2Ref);
+        Require(childA->refCountAndParentBit == childARef);
+        Require(childB->refCountAndParentBit == childBRef);
+
+        _ZN7WebCore5RangeD1Ev(range);
         _ZN3WTF8fastFreeEPv(range);
     }
 
@@ -1545,7 +1614,7 @@ void TestTreeWalkerSetCurrentNodeAndUnwindFaults() {
 
         _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, third);
         Require(walker.current == third);
-        Require(root->refCountAndParentBit == rootRef);
+        Require(root->refCountAndParentBit == rootRef - OneRef);
         Require(target->refCountAndParentBit == targetRef);
         Require(third->refCountAndParentBit == thirdRef + OneRef);
     }
@@ -1584,6 +1653,11 @@ void TestTreeWalkerSetCurrentNodeAndUnwindFaults() {
         Require(walker.current == root);
         Require(root->refCountAndParentBit == OneRef);
         Require(child->refCountAndParentBit == childRef + OneRef);
+
+        _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, root);
+        Require(walker.current == root);
+        Require(root->refCountAndParentBit == OneRef);
+        Require(child->refCountAndParentBit == childRef);
     }
 
     {
@@ -1622,6 +1696,11 @@ void TestTreeWalkerSetCurrentNodeAndUnwindFaults() {
         Require(childWriteCalls == 2);
         Require(walker.current == root);
         Require(root->refCountAndParentBit == rootRef);
+        Require(child->refCountAndParentBit == childRef + OneRef);
+
+        Require(_ZN7WebCore10TreeWalker10firstChildEv(&result, &walker) == &result && result.hasValue && result.value == child);
+        Require(walker.current == child);
+        Require(root->refCountAndParentBit == rootRef - OneRef);
         Require(child->refCountAndParentBit == childRef + OneRef);
     }
 }

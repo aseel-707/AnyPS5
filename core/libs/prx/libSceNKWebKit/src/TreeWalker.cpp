@@ -98,7 +98,10 @@ class NodePtr {
 
 public:
     explicit NodePtr(Node* value) : node(value) {
-        if (node) RefNode(node);
+        if (node) {
+            NKWebKit::WebCoreAbi::EnsurePendingNodeReleaseCapacity(1);
+            RefNode(node);
+        }
     }
 
     NodePtr(const NodePtr&) = delete;
@@ -107,17 +110,17 @@ public:
     ~NodePtr() noexcept(false) {
         if (!node) return;
         if (std::uncaught_exceptions() > uncaughtOnEntry) {
-            try {
-                NKWebKit::WebCoreAbi::SubNodeRefCount(node, 1, true, __func__);
-            } catch (...) {
-            }
+            NKWebKit::WebCoreAbi::ReleaseNodeRefDuringUnwind(node, __func__);
             return;
         }
         DerefNode(node);
     }
 
     void Assign(Node* value) {
-        if (value) RefNode(value);
+        if (value) {
+            NKWebKit::WebCoreAbi::EnsurePendingNodeReleaseCapacity(1);
+            RefNode(value);
+        }
         Node* old = std::exchange(node, value);
         if (old) DerefNode(old);
     }
@@ -223,6 +226,7 @@ void ReplaceCurrent(TreeWalker& walker, NodePtr& node) {
 TreeWalker& Walker(TreeWalker* self, ExceptionOrNode* result, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + ": null TreeWalker");
     if (!result) throw std::invalid_argument(std::string(function) + ": null result");
+    NKWebKit::WebCoreAbi::FlushPendingNodeReleases(function);
     return *self;
 }
 
@@ -392,6 +396,7 @@ extern "C" {
 void APS5_VABI _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(TreeWalker* self, Node* node) {
     if (!self) throw std::invalid_argument("TreeWalker::setCurrentNode: null TreeWalker");
     if (!node) throw std::invalid_argument("TreeWalker::setCurrentNode: null node");
+    NKWebKit::WebCoreAbi::FlushPendingNodeReleases(__func__);
     Node* old = self->current;
     if (old == node) return;
     NKWebKit::WebCoreAbi::SwapNodeRefCount(node, old, [&] { self->current = node; }, __func__);

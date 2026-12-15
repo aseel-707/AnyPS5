@@ -9,14 +9,58 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace NKWebKit::WebCoreAbi {
 
 constexpr std::uint32_t NodeRefCountIncrement = 2;
 
+struct PendingNodeReleaseEntry {
+    Node* node{nullptr};
+    std::uint64_t count{0};
+    bool allowZero{false};
+};
+
 inline std::mutex& NodeRefCountMutex() {
     static std::mutex mutex;
     return mutex;
+}
+
+inline std::vector<PendingNodeReleaseEntry>& PendingNodeReleases() {
+    static std::vector<PendingNodeReleaseEntry> pending;
+    return pending;
+}
+
+inline void EnsurePendingNodeReleaseCapacityUnlocked(std::size_t extra) {
+    auto& pending = PendingNodeReleases();
+    if (pending.capacity() - pending.size() < extra) {
+        pending.reserve(pending.size() + extra);
+    }
+}
+
+inline void EnsurePendingNodeReleaseCapacity(std::size_t extra) {
+    std::lock_guard<std::mutex> lock(NodeRefCountMutex());
+    EnsurePendingNodeReleaseCapacityUnlocked(extra);
+}
+
+inline void RecordPendingNodeReleaseUnlocked(Node* node, std::uint64_t count, bool allowZero) noexcept {
+    if (!node || count == 0) return;
+    auto& pending = PendingNodeReleases();
+    for (auto& entry : pending) {
+        if (entry.node == node) {
+            entry.count += count;
+            entry.allowZero = entry.allowZero || allowZero;
+            return;
+        }
+    }
+    if (pending.size() < pending.capacity()) {
+        pending.push_back(PendingNodeReleaseEntry{node, count, allowZero});
+        return;
+    }
+    try {
+        pending.push_back(PendingNodeReleaseEntry{node, count, allowZero});
+    } catch (...) {
+    }
 }
 
 inline std::uint32_t* NodeRefCountField(Node* node) {
@@ -110,10 +154,61 @@ inline void SubNodeRefCount(Node* node, std::uint64_t count, bool allowZero, con
     WriteNodeRefCountUnlocked(node, updated, function);
 }
 
+inline void FlushPendingNodeReleasesUnlocked(const char* function) {
+    auto& pending = PendingNodeReleases();
+    std::size_t writeIndex = 0;
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        const auto entry = pending[i];
+        if (!entry.node || entry.count == 0) continue;
+        bool flushed = false;
+        try {
+            const std::uint32_t current = ReadNodeRefCountUnlocked(entry.node, function);
+            const std::uint64_t delta = entry.count * NodeRefCountIncrement;
+            if (delta <= current) {
+                const std::uint32_t updated = current - static_cast<std::uint32_t>(delta);
+                if (entry.allowZero || updated != 0) {
+                    WriteNodeRefCountUnlocked(entry.node, updated, function);
+                    flushed = true;
+                }
+            }
+        } catch (...) {
+        }
+        if (!flushed) {
+            pending[writeIndex++] = entry;
+        }
+    }
+    pending.resize(writeIndex);
+}
+
+inline void FlushPendingNodeReleases(const char* function) {
+    std::lock_guard<std::mutex> lock(NodeRefCountMutex());
+    FlushPendingNodeReleasesUnlocked(function);
+}
+
+inline void ReleaseNodeRefDuringUnwind(Node* node, const char* function) noexcept {
+    if (!node) return;
+    try {
+        std::lock_guard<std::mutex> lock(NodeRefCountMutex());
+        try {
+            const std::uint32_t current = ReadNodeRefCountUnlocked(node, function);
+            if (current < NodeRefCountIncrement) {
+                RecordPendingNodeReleaseUnlocked(node, 1, true);
+                return;
+            }
+            WriteNodeRefCountUnlocked(node, current - NodeRefCountIncrement, function);
+        } catch (...) {
+            RecordPendingNodeReleaseUnlocked(node, 1, true);
+        }
+    } catch (...) {
+    }
+}
+
 template<typename Publish>
 inline void SwapNodeRefCount(Node* toAdd, Node* toSub, Publish&& publish, const char* function) {
-    if (toAdd == toSub) return;
     std::lock_guard<std::mutex> lock(NodeRefCountMutex());
+    FlushPendingNodeReleasesUnlocked(function);
+    if (toAdd == toSub) return;
+    EnsurePendingNodeReleaseCapacityUnlocked(2);
     std::uint32_t addCurrent = 0;
     std::uint32_t subCurrent = 0;
     if (toAdd) {
@@ -141,12 +236,18 @@ inline void SwapNodeRefCount(Node* toAdd, Node* toSub, Publish&& publish, const 
             try {
                 WriteNodeRefCountUnlocked(toAdd, addCurrent, function);
             } catch (...) {
+                RecordPendingNodeReleaseUnlocked(toAdd, 1, true);
             }
         }
         throw;
     }
     if (toSub) {
-        WriteNodeRefCountUnlocked(toSub, subCurrent - NodeRefCountIncrement, function);
+        try {
+            WriteNodeRefCountUnlocked(toSub, subCurrent - NodeRefCountIncrement, function);
+        } catch (...) {
+            RecordPendingNodeReleaseUnlocked(toSub, 1, false);
+            throw;
+        }
     }
 }
 
