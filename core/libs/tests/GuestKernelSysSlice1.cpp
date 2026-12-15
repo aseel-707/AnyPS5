@@ -1164,6 +1164,55 @@ void CheckMemoryExports() {
                     "unmap otherTarget in macOS discard-eviction test failed");
             Require(sceKernelClose(evictFd) == 0, "sceKernelClose in macOS discard-eviction test failed");
         }
+        {
+            std::int64_t aliasPhys = -1;
+            Require(sceKernelAllocateDirectMemory2(0, totalDmem, PageSize, PageSize, 0, &aliasPhys) == 0,
+                    "allocate aliasPhys for macOS aliased-replacement delayed-fault test failed");
+            void* aliasExisting = nullptr;
+            Require(sceKernelInternalMapDirectMemory(&aliasExisting, PageSize, GuestProtReadWrite, 0, aliasPhys, PageSize) == 0 &&
+                        aliasExisting != nullptr,
+                    "initial direct map for macOS aliased-replacement delayed-fault test failed");
+            void* aliasTarget = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&aliasTarget, PageSize, GuestProtReadWrite, 0) == 0 &&
+                        aliasTarget != nullptr,
+                    "initial flexible map for macOS aliased-replacement delayed-fault test failed");
+            if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+                static_cast<unsigned char*>(aliasTarget)[0] = 0x37;
+                const auto ignoreWritten = [](void*, std::uintptr_t, std::uintptr_t) {};
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(
+                            reinterpret_cast<std::uintptr_t>(aliasTarget), PageSize, ignoreWritten, nullptr),
+                        "initial Collect for macOS aliased-replacement delayed-fault test failed");
+                void* fixedAlias = aliasTarget;
+                Require(sceKernelInternalMapDirectMemory(&fixedAlias, PageSize, GuestProtReadWrite, GuestMapFixed, aliasPhys, PageSize) == 0 &&
+                            fixedAlias == aliasTarget,
+                        "fixed aliased direct replacement for macOS delayed-fault test failed");
+                Require(!GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(reinterpret_cast<std::uintptr_t>(aliasTarget), PageSize),
+                        "aliased fixed direct replacement stayed registered in write watch on macOS");
+                Require(!GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(reinterpret_cast<std::uintptr_t>(aliasExisting), PageSize),
+                        "existing aliased direct mapping stayed registered in write watch on macOS");
+                Require(GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(aliasTarget)),
+                        "HandleFault rejected delayed write fault on aliased writable fixed direct replacement on macOS");
+                void* fixedAliasRo = aliasTarget;
+                Require(sceKernelInternalMapDirectMemory(&fixedAliasRo, PageSize, GuestProtRead, GuestMapFixed, aliasPhys, PageSize) == 0 &&
+                            fixedAliasRo == aliasTarget,
+                        "fixed aliased read-only direct replacement for macOS delayed-fault test failed");
+                Require(!GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(aliasTarget)),
+                        "HandleFault accepted delayed write fault on aliased read-only fixed direct replacement on macOS");
+                Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasTarget), PageSize) == 0,
+                        "unmap aliasTarget in macOS aliased-replacement delayed-fault test failed");
+                aliasTarget = nullptr;
+                Require(!GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(fixedAlias)),
+                        "HandleFault accepted write fault after unmapping aliased fixed direct replacement on macOS");
+            }
+            if (aliasTarget != nullptr) {
+                Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasTarget), PageSize) == 0,
+                        "unmap aliasTarget cleanup in macOS aliased-replacement delayed-fault test failed");
+            }
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasExisting), PageSize) == 0,
+                    "unmap aliasExisting in macOS aliased-replacement delayed-fault test failed");
+            Require(sceKernelReleaseDirectMemory(aliasPhys, PageSize) == 0,
+                    "release aliasPhys in macOS aliased-replacement delayed-fault test failed");
+        }
 #endif
         {
             std::int64_t physA = -1;

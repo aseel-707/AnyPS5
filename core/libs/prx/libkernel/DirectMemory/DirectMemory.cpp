@@ -1091,7 +1091,8 @@ void WatchMappingRuns(std::uintptr_t address, std::size_t len, int nativeProtect
         const auto* addedAt = reinterpret_cast<const void*>(run.vaddr + (first - addedPhys));
         const auto* otherAt = reinterpret_cast<const void*>(pieceBase + (first - piecePhys));
         if (GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(addedAt, otherAt, last - first)) return;
-        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addedAt, last - first);
+        if (replaceGuard != nullptr) replaceGuard->Discard(addedAt, last - first, nativeProtection);
+        else GuestWriteWatch::GuestWriteWatchDiscard_nid_no_patch(addedAt, last - first, nativeProtection);
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(otherAt, last - first);
     };
     for (const auto& run : runs) {
