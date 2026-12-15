@@ -1835,6 +1835,166 @@ void TestUresPathConfinement() {
         Require(stillAlive != nullptr && hSt == 0 && Utf16ToAscii(stillAlive, gLen) == "Hello",
             "secondHandle remains valid after stale close of firstHandle");
         ures_close(secondHandle);
+
+        auto buildTwoAliasResB = [](std::string_view key1, std::string_view target1,
+                                    std::string_view key2, std::string_view target2) {
+            std::vector<std::uint8_t> bytes(512u + key1.size() + key2.size() + (target1.size() + target2.size()) * 2u, 0);
+            PutHeader(bytes, 0, "ResB");
+            const std::size_t root = HeaderSize;
+            std::size_t cursor = root + 4;
+            const auto k1 = PutKey(bytes, root, cursor, key1);
+            const auto k2 = PutKey(bytes, root, cursor, key2);
+            cursor = Align4(cursor);
+            const std::uint32_t r1 = PutStringResource(bytes, root, cursor, target1, TypeAlias);
+            const std::uint32_t r2 = PutStringResource(bytes, root, cursor, target2, TypeAlias);
+            cursor = Align4(cursor);
+            const std::size_t tableStart = cursor;
+            Put16(bytes, cursor, 2);
+            Put16(bytes, cursor + 2, static_cast<std::uint16_t>(k1));
+            Put16(bytes, cursor + 4, static_cast<std::uint16_t>(k2));
+            Put16(bytes, cursor + 6, 0);
+            cursor += 8;
+            Put32(bytes, cursor, r1);
+            Put32(bytes, cursor + 4, r2);
+            cursor += 8;
+            Put32(bytes, root, (TypeTable << TypeShift) | static_cast<std::uint32_t>((tableStart - root) / 4));
+            bytes.resize(Align4(cursor));
+            return bytes;
+        };
+
+        const auto stagedSecPath = guestRoot / "slice8_staged_sec.dat";
+        const auto transSecPath = guestRoot / "slice8_trans_sec.dat";
+        const auto truncAliasPath = guestRoot / "slice8_trunc_alias.dat";
+        struct ExtraFileGuard {
+            std::filesystem::path f1;
+            std::filesystem::path f2;
+            std::filesystem::path f3;
+            ~ExtraFileGuard() {
+                std::error_code ec;
+                std::filesystem::remove(f1, ec);
+                std::filesystem::remove(f2, ec);
+                std::filesystem::remove(f3, ec);
+            }
+        } extraGuard{stagedSecPath, transSecPath, truncAliasPath};
+
+        const auto stagedSecV1 = BuildCustomCommonPackage(
+            "slice8_staged_sec",
+            {{"en.res", buildGreetingResB("StagedV1")}, {"root.res", buildGreetingResB("StagedRootV1")}});
+        const auto stagedSecV2 = BuildCustomCommonPackage(
+            "slice8_staged_sec",
+            {{"en.res", buildGreetingResB("StagedV2")}, {"root.res", buildGreetingResB("StagedRootV2")}});
+        writeFile(stagedSecPath, stagedSecV1);
+
+        const auto rejectedPrimaryDat = BuildCustomCommonPackage(
+            "slice8_rejected_primary",
+            {{"en.res", buildTwoAliasResB("a1", "/slice8_staged_sec/en/greeting", "a2", "/slice8_missing_sec/en/greeting")},
+             {"root.res", buildGreetingResB("PrimaryRoot")}});
+        writeFile(dirA / "slice8_rejected_primary.dat", rejectedPrimaryDat);
+
+        {
+            std::int32_t st = 0;
+            UResourceBundle* rejected = ures_open("slice8_clash_a/slice8_rejected_primary", "en", &st);
+            Require(rejected == nullptr && st == fileAccessErr,
+                "rejected multi-alias bundle open fails with U_FILE_ACCESS_ERROR");
+            UErrorCode nativeErr = U_ZERO_ERROR;
+            UDataMemory* nativeMem = udata_open("slice8_staged_sec", "res", "en", &nativeErr);
+            if (nativeMem) udata_close(nativeMem);
+            Require(nativeMem == nullptr && U_FAILURE(nativeErr),
+                "rejected multi-alias open must not leave first secondary package registered in ICU");
+        }
+
+        const auto transSecDat = BuildCustomCommonPackage(
+            "slice8_trans_sec",
+            {{"en.res", BuildResourceAliasResB("badlink", "/slice8_missing_sec/en/greeting")},
+             {"root.res", buildGreetingResB("TransRoot")}});
+        writeFile(transSecPath, transSecDat);
+        const auto transPrimaryDat = BuildCustomCommonPackage(
+            "slice8_trans_primary",
+            {{"en.res", BuildResourceAliasResB("link", "/slice8_trans_sec/en/badlink")},
+             {"root.res", buildGreetingResB("TransPrimaryRoot")}});
+        writeFile(dirA / "slice8_trans_primary.dat", transPrimaryDat);
+
+        {
+            std::int32_t st = 0;
+            UResourceBundle* rejected = ures_open("slice8_clash_a/slice8_trans_primary", "en", &st);
+            Require(rejected == nullptr && st == fileAccessErr,
+                "rejected transitive-alias bundle open fails with U_FILE_ACCESS_ERROR");
+            UErrorCode nativeErr = U_ZERO_ERROR;
+            UDataMemory* nativeMem = udata_open("slice8_trans_sec", "res", "en", &nativeErr);
+            if (nativeMem) udata_close(nativeMem);
+            Require(nativeMem == nullptr && U_FAILURE(nativeErr),
+                "rejected transitive-alias open must not leave intermediate secondary package registered in ICU");
+        }
+
+        writeFile(stagedSecPath, stagedSecV2);
+        const auto validPrimaryDat = BuildCustomCommonPackage(
+            "slice8_valid_primary",
+            {{"en.res", BuildResourceAliasResB("link", "/slice8_staged_sec/en/greeting")},
+             {"root.res", buildGreetingResB("ValidPrimaryRoot")}});
+        writeFile(dirA / "slice8_valid_primary.dat", validPrimaryDat);
+
+        {
+            std::int32_t st = 0;
+            UResourceBundle* valid = ures_open("slice8_clash_a/slice8_valid_primary", "en", &st);
+            Require(valid != nullptr && st == 0,
+                "subsequent valid open with updated secondary package bytes succeeds after earlier rejected open");
+            std::int32_t linkLen = 0;
+            const char16_t* linkStr = ures_getStringByKey(valid, "link", &linkLen, &st);
+            Require(linkStr != nullptr && st == 0 && Utf16ToAscii(linkStr, linkLen) == "StagedV2",
+                "subsequent valid open binds to V2 secondary package bytes");
+            ures_close(valid);
+        }
+
+        const std::vector<std::uint8_t> trunc4 = {0x20, 0x00, 0xda, 0x27};
+        const std::vector<std::uint8_t> trunc12 = {0x20, 0x00, 0xda, 0x27, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00};
+        std::vector<std::uint8_t> truncHdr(24, 0);
+        Put16(truncHdr, 0, 64);
+        truncHdr[2] = 0xda;
+        truncHdr[3] = 0x27;
+        Put16(truncHdr, 4, 20);
+        truncHdr[8] = U_IS_BIG_ENDIAN;
+        truncHdr[9] = U_CHARSET_FAMILY;
+        truncHdr[10] = U_SIZEOF_UCHAR;
+        std::memcpy(truncHdr.data() + 12, "CmnD", 4);
+        truncHdr[16] = 1;
+        std::vector<std::uint8_t> truncToc(34, 0);
+        PutHeader(truncToc, 0, "CmnD");
+
+        writeFile(dirA / "slice8_trunc_4.dat", trunc4);
+        writeFile(dirA / "slice8_trunc_12.dat", trunc12);
+        writeFile(dirA / "slice8_trunc_hdr.dat", truncHdr);
+        writeFile(dirA / "slice8_trunc_toc.dat", truncToc);
+        writeFile(truncAliasPath, trunc12);
+
+        const std::vector<std::string> truncatedPackages = {
+            "slice8_clash_a/slice8_trunc_4",
+            "slice8_clash_a/slice8_trunc_12",
+            "slice8_clash_a/slice8_trunc_hdr",
+            "slice8_clash_a/slice8_trunc_toc",
+        };
+        const auto invalidFmtErr = static_cast<std::int32_t>(U_INVALID_FORMAT_ERROR);
+        for (const auto& truncPkg : truncatedPackages) {
+            std::int32_t st = 0;
+            UResourceBundle* b = ures_open(truncPkg.c_str(), "en", &st);
+            Require(b == nullptr && st == invalidFmtErr,
+                "ures_open cleanly rejects truncated .dat file: " + truncPkg);
+            st = 0;
+            UResourceBundle* d = ures_openDirect_nid_postfix(truncPkg.c_str(), "en", &st);
+            Require(d == nullptr && st == invalidFmtErr,
+                "ures_openDirect cleanly rejects truncated .dat file: " + truncPkg);
+        }
+
+        const auto refTruncAliasDat = BuildCustomCommonPackage(
+            "slice8_ref_trunc_alias",
+            {{"en.res", BuildResourceAliasResB("link", "/slice8_trunc_alias/en/greeting")},
+             {"root.res", buildGreetingResB("RefTruncRoot")}});
+        writeFile(dirA / "slice8_ref_trunc_alias.dat", refTruncAliasDat);
+        {
+            std::int32_t st = 0;
+            UResourceBundle* b = ures_open("slice8_clash_a/slice8_ref_trunc_alias", "en", &st);
+            Require(b == nullptr && st == fileAccessErr,
+                "ures_open cleanly rejects truncated secondary alias .dat file");
+        }
     }
 }
 
