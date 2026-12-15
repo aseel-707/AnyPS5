@@ -1,24 +1,30 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include <cstdint>
+
+struct UBreakIterator;
+struct UText;
+
+struct UText;
 
 extern "C" {
 
-int APS5_VABI ubrk_close();
-int APS5_VABI ubrk_countAvailable();
-int APS5_VABI ubrk_current();
-int APS5_VABI ubrk_first();
-int APS5_VABI ubrk_following();
-int APS5_VABI ubrk_getAvailable();
-int APS5_VABI ubrk_getRuleStatus();
-int APS5_VABI ubrk_isBoundary();
-int APS5_VABI ubrk_last();
-int APS5_VABI ubrk_next();
-int APS5_VABI ubrk_open();
-int APS5_VABI ubrk_preceding();
-int APS5_VABI ubrk_previous();
-int APS5_VABI ubrk_setText();
-int APS5_VABI ubrk_setUText();
+void APS5_VABI ubrk_close(UBreakIterator* bi);
+std::int32_t APS5_VABI ubrk_countAvailable();
+std::int32_t APS5_VABI ubrk_current(const UBreakIterator* bi);
+std::int32_t APS5_VABI ubrk_first(UBreakIterator* bi);
+std::int32_t APS5_VABI ubrk_following(UBreakIterator* bi, std::int32_t offset);
+const char* APS5_VABI ubrk_getAvailable(std::int32_t index);
+std::int32_t APS5_VABI ubrk_getRuleStatus(UBreakIterator* bi);
+std::int8_t APS5_VABI ubrk_isBoundary(UBreakIterator* bi, std::int32_t offset);
+std::int32_t APS5_VABI ubrk_last(UBreakIterator* bi);
+std::int32_t APS5_VABI ubrk_next(UBreakIterator* bi);
+UBreakIterator* APS5_VABI ubrk_open(std::int32_t type, const char* locale, const char16_t* text, std::int32_t textLength, std::int32_t* status);
+std::int32_t APS5_VABI ubrk_preceding(UBreakIterator* bi, std::int32_t offset);
+std::int32_t APS5_VABI ubrk_previous(UBreakIterator* bi);
+void APS5_VABI ubrk_setText(UBreakIterator* bi, const char16_t* text, std::int32_t textLength, std::int32_t* status);
+void APS5_VABI ubrk_setUText(UBreakIterator* bi, UText* text, std::int32_t* status);
 int APS5_VABI ucnv_close();
 int APS5_VABI ucnv_convertEx();
 int APS5_VABI ucnv_fromUnicode();
@@ -60,8 +66,8 @@ double APS5_VABI uprv_getUTCtime_nid_postfix();
 int APS5_VABI ures_getByKey();
 int APS5_VABI ures_getStringByKey();
 int APS5_VABI ures_open();
-int APS5_VABI utext_openConstUnicodeString();
-int APS5_VABI utext_openUChars();
-int APS5_VABI utext_setup();
+UText* APS5_VABI utext_openConstUnicodeString(UText* ut, const void* s, std::int32_t* status);
+UText* APS5_VABI utext_openUChars(UText* ut, const char16_t* s, std::int64_t length, std::int32_t* status);
+UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* status);
 
 }

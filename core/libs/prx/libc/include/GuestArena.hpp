@@ -46,6 +46,10 @@ bool GuestArenaNextUsed_nid_no_patch(std::uintptr_t address, std::uintptr_t* sta
 bool GuestArenaOverlapsSystemReserved_nid_no_patch(std::uintptr_t start, std::size_t bytes);
 void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes);
+bool GuestArenaReleaseExact_nid_no_patch(const void* pointer, std::size_t bytes) noexcept;
+void* GuestArenaPrepareRelease_nid_no_patch(const void* pointer, std::size_t bytes);
+void GuestArenaCommitRelease_nid_no_patch(void* prepared) noexcept;
+void GuestArenaDestroyRelease_nid_no_patch(void* prepared) noexcept;
 // The reserved range, and whether it was reserved with page write watching (Windows MEM_WRITE_WATCH).
 void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes);
 bool GuestArenaWriteWatched_nid_postfix();
@@ -83,6 +87,8 @@ std::uint64_t GuestArenaCommitGeneration_nid_postfix();
 void GuestArenaSetPrivateMappingObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes, std::uint64_t generation));
 void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection);
 void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection);
+void GuestArenaMapDirectChecked_nid_no_patch(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, bool* mutated);
+void GuestArenaResetChecked_nid_no_patch(void* pointer, std::size_t bytes, std::size_t* resetBytes);
 void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaMapFile_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, std::uint32_t viewProtection, std::size_t sectionBytes);
 void* GuestArenaMapAlias_nid_postfix(std::uintptr_t address, std::size_t bytes);

@@ -252,10 +252,7 @@ namespace NKWebKit::WtfAbi {
 
 void Release(StringImpl* impl) {
     if (!impl) return;
-    if (impl->refCount != 2) {
-        impl->refCount -= 2;
-        return;
-    }
+    if (std::atomic_ref<unsigned>(impl->refCount).fetch_sub(2, std::memory_order_acq_rel) != 2) return;
     if (impl->hashAndFlags & 48 || (impl->hashAndFlags & 3) == 3) std::terminate();
     switch (impl->hashAndFlags & 3) {
     case 1:
@@ -339,12 +336,12 @@ unsigned AvoidDeletedHashValue(unsigned hash) {
 StringImpl* EmptyImpl() {
     static const unsigned char empty[] = "";
     static StringImpl impl{1, 0, empty, (Hash({empty, 0, true}) << 8) | 28};
-    impl.refCount += 2;
+    std::atomic_ref<unsigned>(impl.refCount).fetch_add(2, std::memory_order_relaxed);
     return &impl;
 }
 
 StringImpl* Retain(StringImpl* impl) {
-    if (impl) impl->refCount += 2;
+    if (impl) std::atomic_ref<unsigned>(impl->refCount).fetch_add(2, std::memory_order_relaxed);
     return impl;
 }
 
@@ -976,7 +973,9 @@ String APS5_VABI _ZNK3WTF6String20substringSharingImplEjj(const String* self, un
 
 bool APS5_VABI _ZNK3WTF6String27isSafeToSendToAnotherThreadEv(const String* self) {
     const auto* impl = Checked(self).impl;
-    return !impl || !impl->length || (impl->refCount == 2 && !(impl->hashAndFlags & 16));
+    return !impl || !impl->length
+        || (std::atomic_ref<unsigned>(const_cast<unsigned&>(impl->refCount)).load(std::memory_order_acquire) == 2
+            && !(impl->hashAndFlags & 16));
 }
 
 CString APS5_VABI _ZNK3WTF6String5asciiEv(const String* self) {

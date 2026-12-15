@@ -5,6 +5,7 @@
 #include "prx/libc/include/ChildProcesses.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostEnvironment.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/HostErrno.hpp"
 #ifdef _WIN32
@@ -15,8 +16,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -45,10 +48,12 @@ extern char** environ;
 namespace {
 
 constexpr int NoSuchFile = 2;
+constexpr int TooBig = 7;
 constexpr int BadDescriptor = 9;
 constexpr int OutOfMemory = 12;
 constexpr int Fault = 14;
 constexpr int InvalidArgument = 22;
+constexpr std::size_t MaxGuestEnvironmentBytes = 2u * 1024u * 1024u;
 constexpr std::string_view DefaultSearchPath = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
 constexpr std::string_view ApplicationRoot = "/app0/";
 constexpr std::string_view MainExecutable = "/app0/eboot.bin";
@@ -83,6 +88,56 @@ T LoadSpawnValue(const T* source, const char* function, const char* what) {
 template <typename T>
 void StoreSpawnValue(T* destination, const T& value, const char* function, const char* what) {
     if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(T))) throw std::invalid_argument(std::string(function) + ": unwritable " + what);
+}
+
+int CopyGuestEnvironment(char* const* environment, std::vector<std::string>& entries) {
+    entries.clear();
+    if (environment == nullptr) return 0;
+    constexpr std::size_t Chunk = 512;
+    constexpr std::size_t Page = 4096;
+    const auto tableBase = reinterpret_cast<std::uintptr_t>(environment);
+    std::size_t totalBytes = 0;
+    try {
+        for (std::size_t index = 0;; ++index) {
+            if (index > (std::numeric_limits<std::uintptr_t>::max() - tableBase) / sizeof(char*)) return Fault;
+            const auto slotAddress = tableBase + index * sizeof(char*);
+            char* entryPointer = nullptr;
+            if (!GuestCopyIn_nid_no_patch(&entryPointer, reinterpret_cast<const void*>(slotAddress), sizeof(entryPointer))) {
+                return Fault;
+            }
+            if (entryPointer == nullptr) break;
+            const auto textBase = reinterpret_cast<std::uintptr_t>(entryPointer);
+            std::string entry;
+            std::size_t offset = 0;
+            bool terminated = false;
+            while (!terminated) {
+                if (offset > std::numeric_limits<std::uintptr_t>::max() - textBase) return Fault;
+                const auto current = textBase + offset;
+                const std::size_t remainingBudget = MaxGuestEnvironmentBytes - totalBytes;
+                if (remainingBudget == 0) return TooBig;
+                const std::size_t pageRemaining = Page - (current % Page);
+                const std::size_t count = std::min({Chunk, pageRemaining, remainingBudget});
+                char chunk[Chunk];
+                if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), count)) {
+                    return Fault;
+                }
+                if (const auto* nul = static_cast<const char*>(std::memchr(chunk, 0, count))) {
+                    const std::size_t length = static_cast<std::size_t>(nul - chunk);
+                    entry.append(chunk, length);
+                    totalBytes += length + 1;
+                    terminated = true;
+                } else {
+                    entry.append(chunk, count);
+                    offset += count;
+                    totalBytes += count;
+                }
+            }
+            entries.push_back(std::move(entry));
+        }
+    } catch (const std::bad_alloc&) {
+        return OutOfMemory;
+    }
+    return 0;
 }
 
 PosixSpawnAttributes& Attributes(PosixSpawnAttributes* const* attributes, const char* function) {
@@ -252,45 +307,15 @@ int ApplyChildRedirection(ChildStreams& streams, const PosixSpawnFileAction& act
     return 0;
 }
 
-std::vector<wchar_t> ChildEnvironment(char* const* environment) {
-    std::vector<std::wstring> entries;
-    const auto missesMarkers = [](const std::wstring& entry) {
-        return entry.compare(0, std::size(LoadExecParentVariable) - 1, LoadExecParentVariable) != 0 &&
-            entry.compare(0, std::size(LoadExecSkipVariable) - 1, LoadExecSkipVariable) != 0;
-    };
-    if (environment != nullptr)
-        for (std::size_t index = 0; environment[index] != nullptr; ++index) {
-            const std::wstring entry = HostExecutable::Wide(environment[index], "posix_spawn");
-            if (missesMarkers(entry))
-                entries.push_back(entry);
-        }
-    else {
-        const LPWCH block = GetEnvironmentStringsW();
-        for (const wchar_t* text = block; *text != L'\0'; ) {
-            std::size_t length = 0;
-            while (text[length] != L'\0') ++length;
-            if (length > 0) {
-                const std::wstring entry(text, length);
-                if (missesMarkers(entry))
-                    entries.push_back(entry);
-            }
-            text += length + 1;
-        }
-        FreeEnvironmentStringsW(block);
-    }
+std::vector<wchar_t> ChildEnvironment(bool hasGuestEnvironment, const std::vector<std::string>& guestEnvironment) {
+    auto entries = HostEnvironment::BuildWindowsEnvironmentEntries(guestEnvironment, hasGuestEnvironment, "posix_spawn", HostEnvironment::LaunchKind::Spawn);
     entries.push_back(std::wstring(LoadExecSkipVariable) + L"1");
-    std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) { return _wcsicmp(left.c_str(), right.c_str()) < 0; });
-    std::vector<wchar_t> block;
-    for (const auto& entry : entries) {
-        block.insert(block.end(), entry.begin(), entry.end());
-        block.push_back(0);
-    }
-    block.push_back(0);
-    return block;
+    return HostEnvironment::EncodeWindowsEnvironmentBlock(std::move(entries));
 }
 
 int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileActions* const* actions,
-    PosixSpawnAttributes* const* attributes, std::int32_t* processId, char* const* arguments, char* const* environment) {
+    PosixSpawnAttributes* const* attributes, std::int32_t* processId, char* const* arguments,
+    bool hasGuestEnvironment, const std::vector<std::string>& guestEnvironment) {
     const auto target = ConvertedExecutableTarget(function, guest);
     if (const std::uint32_t attributes_flags = SpawnAttributeFlags(attributes); attributes_flags != 0) {
         if ((attributes_flags & ~(SpawnFlagSetSigDef | SpawnFlagSetSigMask)) != 0)
@@ -318,7 +343,7 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
     for (std::size_t index = 0; arguments[index] != nullptr; ++index)
         command += L" " + HostExecutable::QuotedArgument(HostExecutable::Wide(arguments[index], "posix_spawn"));
     if (command.size() >= 32767) throw std::runtime_error("posix_spawn: command line is too long");
-    auto environmentBlock = ChildEnvironment(environment);
+    auto environmentBlock = ChildEnvironment(hasGuestEnvironment, guestEnvironment);
     const auto directory = HostExecutable::LaunchDirectory("posix_spawn");
     PROCESS_INFORMATION process{};
     const BOOL created = [&] {
@@ -429,7 +454,8 @@ sigset_t GuestSetToHost(const GuestSignalSet& guestSet) {
 }
 
 int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileActions* const* actions,
-    PosixSpawnAttributes* const* attributes, std::int32_t* processId, char* const* arguments, char* const* environment) {
+    PosixSpawnAttributes* const* attributes, std::int32_t* processId, char* const* arguments,
+    bool hasGuestEnvironment, const std::vector<std::string>& guestEnvironment) {
     const auto target = ConvertedExecutableTarget(function, guest);
     posix_spawnattr_t hostAttributes;
     posix_spawnattr_t* usedAttributes = nullptr;
@@ -493,14 +519,13 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
             if (result != 0) break;
         }
     if (result == 0) {
-        char* const* hostEnvironment = environment;
-#if defined(__linux__)
-        if (hostEnvironment == nullptr) hostEnvironment = environ;
-#elif defined(__APPLE__)
-        if (hostEnvironment == nullptr) hostEnvironment = *_NSGetEnviron();
-#endif
+        auto merged = HostEnvironment::BuildPosixEnvironment(guestEnvironment, hasGuestEnvironment, HostEnvironment::LaunchKind::Spawn);
+        std::vector<char*> hostEnvironment;
+        hostEnvironment.reserve(merged.size() + 1);
+        for (auto& entry : merged) hostEnvironment.push_back(entry.data());
+        hostEnvironment.push_back(nullptr);
         pid_t childPid = -1;
-        result = HostSpawnError(posix_spawn(&childPid, target.c_str(), usedActions, usedAttributes, arguments, hostEnvironment));
+        result = HostSpawnError(posix_spawn(&childPid, target.c_str(), usedActions, usedAttributes, arguments, hostEnvironment.data()));
         if (result == 0 && processId != nullptr) *processId = static_cast<std::int32_t>(childPid);
     }
     if (usedActions != nullptr) posix_spawn_file_actions_destroy(usedActions);
@@ -654,8 +679,12 @@ int SpawnProgram(const char* function, const char* file, bool searchesPath, Posi
     std::string found;
     if (!ProgramFound(file, searchesPath, found)) return NoSuchFile;
     if (arguments == nullptr) return Fault;
+    std::vector<std::string> copiedEnvironment;
+    if (environment != nullptr) {
+        if (const int error = CopyGuestEnvironment(environment, copiedEnvironment); error != 0) return error;
+    }
     std::int32_t ignoredProcessId = 0;
-    return SpawnChild(function, found, actions, attributes, processId != nullptr ? processId : &ignoredProcessId, arguments, environment);
+    return SpawnChild(function, found, actions, attributes, processId != nullptr ? processId : &ignoredProcessId, arguments, environment != nullptr, copiedEnvironment);
 }
 
 int APS5_VABI posix_spawn_nid_postfix(std::int32_t* processId, const char* path, PosixSpawnFileActions* const* actions, PosixSpawnAttributes* const* attributes, char* const* arguments, char* const* environment) {

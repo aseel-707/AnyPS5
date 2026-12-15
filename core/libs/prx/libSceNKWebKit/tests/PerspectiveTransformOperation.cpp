@@ -24,7 +24,7 @@ static void Check(bool value, int line) {
 }
 #define Require(value) Check((value), __LINE__)
 
-constexpr std::uint32_t PerspectiveType = 19;
+constexpr std::uint32_t PerspectiveType = static_cast<std::uint32_t>(WebCore::TransformOperation::Type::Perspective);
 
 static WebCore::LegacyLength Legacy(int value, WebCore::LegacyLengthType type, bool quirk = false) {
     WebCore::LegacyLength length{};

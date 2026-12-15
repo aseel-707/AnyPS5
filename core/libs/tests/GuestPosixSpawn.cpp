@@ -275,17 +275,17 @@ static ChildEnvironment BuildRoleEnvironment(const char* role) {
         std::string narrow(static_cast<std::size_t>(size), '\0');
         Check(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry, -1, narrow.data(), size, nullptr, nullptr) == size);
         narrow.pop_back();
-        if (narrow.rfind("ANYPS5_POSIX_SPAWN_ROLE=", 0) != 0)
+        if (narrow.rfind("GUEST_POSIX_SPAWN_ROLE=", 0) != 0)
             result.storage.push_back(std::move(narrow));
     }
     FreeEnvironmentStringsW(block);
 #else
     for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
-        if (std::strncmp(*entry, "ANYPS5_POSIX_SPAWN_ROLE=", 24) != 0)
+        if (std::strncmp(*entry, "GUEST_POSIX_SPAWN_ROLE=", 23) != 0)
             result.storage.push_back(*entry);
     }
 #endif
-    result.storage.push_back(std::string("ANYPS5_POSIX_SPAWN_ROLE=") + role);
+    result.storage.push_back(std::string("GUEST_POSIX_SPAWN_ROLE=") + role);
     result.pointers.reserve(result.storage.size() + 1);
     for (auto& entry : result.storage)
         result.pointers.push_back(entry.data());
@@ -679,7 +679,7 @@ static void CheckSpawnFromLongDirectory() {
 #endif
 
 int main() {
-    if (const char* role = std::getenv("ANYPS5_POSIX_SPAWN_ROLE")) {
+    if (const char* role = std::getenv("GUEST_POSIX_SPAWN_ROLE")) {
         if (std::strcmp(role, "child-streams") == 0) {
             constexpr char output[] = "spawn-stdout";
             constexpr char error[] = "spawn-stderr";
