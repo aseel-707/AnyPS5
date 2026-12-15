@@ -8,6 +8,9 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "mbedtls/md.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/sha1.h"
 #include "mbedtls/x509_crl.h"
 #include "mbedtls/x509_crt.h"
 #include <algorithm>
@@ -55,8 +58,11 @@ constexpr int NidExtKeyUsage = 126;
 constexpr int X509VOk = 0;
 constexpr int X509VErrUnableToGetCrl = 3;
 constexpr int X509VErrCertSignatureFailure = 7;
+constexpr int X509VErrCrlSignatureFailure = 8;
 constexpr int X509VErrCertNotYetValid = 9;
 constexpr int X509VErrCertHasExpired = 10;
+constexpr int X509VErrCrlNotYetValid = 11;
+constexpr int X509VErrCrlHasExpired = 12;
 constexpr int X509VErrDepthZeroSelfSigned = 18;
 constexpr int X509VErrSelfSignedInChain = 19;
 constexpr int X509VErrUnableToGetIssuerCertLocally = 20;
@@ -1148,6 +1154,11 @@ int MapMbedtlsVerifyFlags(std::uint32_t flags, bool selfSigned, int depth) {
     if (flags & MBEDTLS_X509_BADCERT_REVOKED) return X509VErrCertRevoked;
     if (flags & MBEDTLS_X509_BADCERT_EXPIRED) return X509VErrCertHasExpired;
     if (flags & MBEDTLS_X509_BADCERT_FUTURE) return X509VErrCertNotYetValid;
+    if (flags & MBEDTLS_X509_BADCRL_EXPIRED) return X509VErrCrlHasExpired;
+    if (flags & MBEDTLS_X509_BADCRL_FUTURE) return X509VErrCrlNotYetValid;
+    if (flags & (MBEDTLS_X509_BADCRL_NOT_TRUSTED | MBEDTLS_X509_BADCRL_BAD_MD |
+                 MBEDTLS_X509_BADCRL_BAD_PK | MBEDTLS_X509_BADCRL_BAD_KEY))
+        return X509VErrCrlSignatureFailure;
     if (flags & MBEDTLS_X509_BADCERT_CN_MISMATCH) return X509VErrHostnameMismatch;
     if (flags & MBEDTLS_X509_BADCERT_NOT_TRUSTED) {
         if (selfSigned) return depth == 0 ? X509VErrDepthZeroSelfSigned : X509VErrSelfSignedInChain;
@@ -1163,6 +1174,36 @@ bool EqualsAsciiCaseInsensitive(std::string_view a, std::string_view b) {
         if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
             return false;
     }
+    return true;
+}
+
+bool StartsWithPunycodePrefix(std::string_view label) {
+    return label.size() >= 4 && EqualsAsciiCaseInsensitive(label.substr(0, 4), "xn--");
+}
+
+bool MatchDnsPattern(std::string_view pattern, std::string_view host, bool allowWildcards) {
+    if (pattern.empty() || host.empty()) return false;
+    if (pattern.find('\0') != std::string_view::npos || host.find('\0') != std::string_view::npos) return false;
+    if (EqualsAsciiCaseInsensitive(pattern, host)) return true;
+    if (!allowWildcards) return false;
+    const std::size_t star = pattern.find('*');
+    if (star == std::string_view::npos) return false;
+    if (pattern.find('*', star + 1) != std::string_view::npos) return false;
+    const std::size_t patternDot = pattern.find('.');
+    if (patternDot == std::string_view::npos || star > patternDot) return false;
+    if (pattern.find('.', patternDot + 1) == std::string_view::npos) return false;
+    const std::string_view patternLabel = pattern.substr(0, patternDot);
+    if (StartsWithPunycodePrefix(patternLabel)) return false;
+    const std::size_t hostDot = host.find('.');
+    if (hostDot == std::string_view::npos || hostDot == 0) return false;
+    if (!EqualsAsciiCaseInsensitive(pattern.substr(patternDot), host.substr(hostDot))) return false;
+    const std::string_view hostLabel = host.substr(0, hostDot);
+    if (StartsWithPunycodePrefix(hostLabel)) return false;
+    const std::string_view prefix = patternLabel.substr(0, star);
+    const std::string_view suffix = patternLabel.substr(star + 1);
+    if (hostLabel.size() <= prefix.size() + suffix.size()) return false;
+    if (!EqualsAsciiCaseInsensitive(hostLabel.substr(0, prefix.size()), prefix)) return false;
+    if (!EqualsAsciiCaseInsensitive(hostLabel.substr(hostLabel.size() - suffix.size()), suffix)) return false;
     return true;
 }
 
@@ -1187,8 +1228,9 @@ bool CheckLeafIpSan(const LibreSslX509* leaf, const unsigned char* ip, std::size
     return matched;
 }
 
-bool CheckLeafHostnameNoWildcards(const LibreSslX509* leaf, std::string_view host, std::uint32_t hostFlags) {
+bool CheckLeafHostname(const LibreSslX509* leaf, std::string_view host, std::uint32_t hostFlags) {
     if (!leaf || host.empty()) return false;
+    const bool allowWildcards = (hostFlags & X509CheckFlagNoWildcards) == 0;
     bool sawDnsSan = false;
     const X509Extension* ext = FindExtension(leaf, NidSubjectAltName, 0, nullptr);
     if (ext && ext->value && ext->value->data && ext->value->length > 0) {
@@ -1202,7 +1244,7 @@ bool CheckLeafHostnameNoWildcards(const LibreSslX509* leaf, std::string_view hos
                 const auto* str = static_cast<const Asn1String*>(gn->value);
                 if (str->data && str->length > 0) {
                     const std::string_view candidate(reinterpret_cast<const char*>(str->data), static_cast<std::size_t>(str->length));
-                    if (EqualsAsciiCaseInsensitive(candidate, host)) {
+                    if (MatchDnsPattern(candidate, host, allowWildcards)) {
                         matched = true;
                         break;
                     }
@@ -1225,10 +1267,90 @@ bool CheckLeafHostnameNoWildcards(const LibreSslX509* leaf, std::string_view hos
         const auto* val = static_cast<const Asn1String*>(entry->value);
         if (val->data && val->length > 0) {
             const std::string_view cn(reinterpret_cast<const char*>(val->data), static_cast<std::size_t>(val->length));
-            if (EqualsAsciiCaseInsensitive(cn, host)) return true;
+            if (MatchDnsPattern(cn, host, allowWildcards)) return true;
         }
     }
     return false;
+}
+
+bool VerifyCrlSignature(const mbedtls_x509_crl* crl, const mbedtls_x509_crt* issuer) {
+    if (!crl || !issuer || !crl->tbs.p || crl->tbs.len == 0) return false;
+    const mbedtls_md_info_t* mdInfo = mbedtls_md_info_from_type(crl->MBEDTLS_PRIVATE(sig_md));
+    if (!mdInfo) return false;
+    unsigned char hash[MBEDTLS_MD_MAX_SIZE];
+    if (mbedtls_md(mdInfo, crl->tbs.p, crl->tbs.len, hash) != 0) return false;
+    return mbedtls_pk_verify_ext(crl->MBEDTLS_PRIVATE(sig_pk), crl->MBEDTLS_PRIVATE(sig_opts),
+                                 const_cast<mbedtls_pk_context*>(&issuer->pk),
+                                 crl->MBEDTLS_PRIVATE(sig_md), hash, mbedtls_md_get_size(mdInfo),
+                                 crl->MBEDTLS_PRIVATE(sig).p, crl->MBEDTLS_PRIVATE(sig).len) == 0;
+}
+
+bool CheckDirectTrustedLeafCrl(const mbedtls_x509_crt* cert, const mbedtls_x509_crl* crls, std::uint32_t& flags) {
+    if (!cert || !crls) return false;
+    bool sawMatchingIssuer = false;
+    bool checkedValidCrl = false;
+    for (const mbedtls_x509_crl* crl = crls; crl != nullptr; crl = crl->next) {
+        if (!crl->raw.p) continue;
+        if (crl->issuer_raw.len != cert->issuer_raw.len ||
+            std::memcmp(crl->issuer_raw.p, cert->issuer_raw.p, cert->issuer_raw.len) != 0)
+            continue;
+        sawMatchingIssuer = true;
+        if (!VerifyCrlSignature(crl, cert)) continue;
+        checkedValidCrl = true;
+        if (mbedtls_x509_time_is_past(&crl->next_update)) flags |= MBEDTLS_X509_BADCRL_EXPIRED;
+        if (mbedtls_x509_time_is_future(&crl->this_update)) flags |= MBEDTLS_X509_BADCRL_FUTURE;
+        if (mbedtls_x509_crt_is_revoked(cert, crl) == 1) flags |= MBEDTLS_X509_BADCERT_REVOKED;
+    }
+    if (sawMatchingIssuer && !checkedValidCrl) flags |= MBEDTLS_X509_BADCRL_NOT_TRUSTED;
+    return checkedValidCrl;
+}
+
+bool ReadAllBioContent(LibreSsl::Bio* bio, std::string& out, const char* caller) {
+    constexpr int BioFlagsShouldRetry = 0x08;
+    out.clear();
+    char chunk[4096];
+    for (;;) {
+        const LibreSsl::Bio bioCopy = LoadGuest(bio, caller);
+        if (!bioCopy.method) return false;
+        const LibreSsl::BioMethod methodCopy = LoadGuest(bioCopy.method, caller);
+        if (!methodCopy.read) return false;
+        const int got = methodCopy.read(bio, chunk, sizeof(chunk));
+        if (got > 0) {
+            out.append(chunk, static_cast<std::size_t>(got));
+            continue;
+        }
+        if (got == 0) return true;
+        const LibreSsl::Bio afterRead = LoadGuest(bio, caller);
+        if ((afterRead.flags & BioFlagsShouldRetry) != 0) return true;
+        return false;
+    }
+}
+
+void AppendDerBignum(std::vector<unsigned char>& out, const Bignum* bn) {
+    std::vector<unsigned char> payload;
+    if (bn) {
+        const int bits = BN_num_bits_nid_postfix(bn);
+        const int byteCount = (bits + 7) / 8;
+        if (byteCount > 0) {
+            payload.resize(static_cast<std::size_t>(byteCount));
+            BN_bn2bin_nid_postfix(bn, payload.data());
+        }
+    }
+    if (payload.empty()) {
+        payload.push_back(0x00);
+    } else if ((payload[0] & 0x80u) != 0) {
+        payload.insert(payload.begin(), 0x00);
+    }
+    AppendDerTlv(out, 0x02, payload.data(), payload.size());
+}
+
+std::uint32_t HashCanonicalNameBytes(const std::vector<unsigned char>& canonical) {
+    unsigned char digest[20]{};
+    mbedtls_sha1(canonical.data(), canonical.size(), digest);
+    return static_cast<std::uint32_t>(digest[0]) |
+           (static_cast<std::uint32_t>(digest[1]) << 8) |
+           (static_cast<std::uint32_t>(digest[2]) << 16) |
+           (static_cast<std::uint32_t>(digest[3]) << 24);
 }
 
 bool HasApplicableCrl(const mbedtls_x509_crt* cert, const mbedtls_x509_crl* crls) {
@@ -1502,12 +1624,21 @@ LibreSslX509* APS5_VABI d2i_X509_nid_postfix(LibreSslX509** output, const unsign
         LibreSslPutError_nid_no_patch(Asn1Library, AnyFunction, Asn1NestedError, __FILE__, __LINE__);
         return nullptr;
     }
+    struct CertGuard {
+        LibreSslX509* ptr;
+        ~CertGuard() {
+            if (ptr) X509_free_nid_postfix(ptr);
+        }
+    } certGuard{cert};
     const unsigned char* advanced = guestPtr + outer.rawLen;
     StoreGuest(input, advanced, __func__);
     if (output) {
         LibreSslX509* existing = LoadGuest(output, __func__);
-        if (existing) X509_free_nid_postfix(existing);
         StoreGuest(output, cert, __func__);
+        certGuard.ptr = nullptr;
+        if (existing) X509_free_nid_postfix(existing);
+    } else {
+        certGuard.ptr = nullptr;
     }
     return cert;
 }
@@ -1680,6 +1811,68 @@ std::size_t LibreSslX509CopyDer_nid_no_patch(const LibreSslX509* certificate, un
     return der.size();
 }
 
+bool LibreSslX509IsSelfIssued_nid_no_patch(const LibreSslX509* certificate) {
+    if (!certificate) return false;
+    const LibreSslX509 certCopy = LoadGuest(certificate, __func__);
+    if (!certCopy.certificateInfo) return false;
+    const auto info = LoadGuest(static_cast<const LibreSslX509CertInfo*>(certCopy.certificateInfo), __func__);
+    return SameName(static_cast<const LibreSslX509Name*>(info.subject), static_cast<const LibreSslX509Name*>(info.issuer));
+}
+
+bool LibreSslX509SubjectHash_nid_no_patch(const LibreSslX509* certificate, std::uint32_t* outHash) {
+    if (!certificate || !outHash) return false;
+    const LibreSslX509 certCopy = LoadGuest(certificate, __func__);
+    if (!certCopy.certificateInfo) return false;
+    const auto info = LoadGuest(static_cast<const LibreSslX509CertInfo*>(certCopy.certificateInfo), __func__);
+    const auto* subject = static_cast<const LibreSslX509Name*>(info.subject);
+    if (!subject) return false;
+    const std::vector<unsigned char> canonical = CanonicalizeName(subject);
+    *outHash = HashCanonicalNameBytes(canonical);
+    return true;
+}
+
+bool LibreSslX509CrlIssuerHash_nid_no_patch(const LibreSslX509Crl* crl, std::uint32_t* outHash) {
+    if (!crl || !outHash) return false;
+    std::lock_guard<std::mutex> lock(x509RegistryMutex);
+    const auto it = crlRegistry.find(crl);
+    if (it == crlRegistry.end()) return false;
+    *outHash = HashCanonicalNameBytes(it->second.issuerCanonical);
+    return true;
+}
+
+std::size_t LibreSslPkeyCopyDer_nid_no_patch(const void* pkey, unsigned char* out, std::size_t capacity) {
+    if (!pkey) return 0;
+    const int keyType = EVP_PKEY_id_nid_postfix(pkey);
+    if (keyType == NidRsaEncryption) {
+        LibreSslRsa* rsa = EVP_PKEY_get1_RSA_nid_postfix(const_cast<void*>(pkey));
+        if (!rsa) return 0;
+        std::vector<unsigned char> seq;
+        const unsigned char zeroByte = 0x00;
+        AppendDerTlv(seq, 0x02, &zeroByte, 1);
+        AppendDerBignum(seq, static_cast<const Bignum*>(rsa->n));
+        AppendDerBignum(seq, static_cast<const Bignum*>(rsa->e));
+        AppendDerBignum(seq, static_cast<const Bignum*>(rsa->d));
+        AppendDerBignum(seq, static_cast<const Bignum*>(rsa->p));
+        AppendDerBignum(seq, static_cast<const Bignum*>(rsa->q));
+        AppendDerBignum(seq, static_cast<const Bignum*>(rsa->dmp1));
+        AppendDerBignum(seq, static_cast<const Bignum*>(rsa->dmq1));
+        AppendDerBignum(seq, static_cast<const Bignum*>(rsa->iqmp));
+        RSA_free_nid_postfix(rsa);
+        std::vector<unsigned char> der;
+        AppendDerTlv(der, 0x30, seq.data(), seq.size());
+        if (out && capacity >= der.size()) std::memcpy(out, der.data(), der.size());
+        return der.size();
+    }
+    if (keyType == NidEcPublicKey) {
+        EcKey* ec = EVP_PKEY_get1_EC_KEY_nid_postfix(const_cast<void*>(pkey));
+        if (!ec) return 0;
+        const std::size_t len = LibreSslEcPrivateKeyCopyDer_nid_no_patch(ec, out, capacity);
+        EC_KEY_free_nid_postfix(ec);
+        return len;
+    }
+    return 0;
+}
+
 bool LibreSslValidateX509AuxDer_nid_no_patch(const unsigned char* data, std::size_t length) {
     if (!data || length == 0) return false;
     const unsigned char* cursor = data;
@@ -1839,12 +2032,17 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
     std::uint32_t hostFlags = 0;
     std::string expectedHost;
     std::vector<unsigned char> expectedIp;
+    bool hasPolicies = false;
     const auto* effectiveParamPtr = ctxCopy.param
         ? static_cast<const LibreSslX509VerifyParam*>(ctxCopy.param)
         : static_cast<const LibreSslX509VerifyParam*>(storeParamPtr);
     if (effectiveParamPtr) {
         const auto param = LoadGuest(effectiveParamPtr, __func__);
         verifyParamFlags = param.flags;
+        if (param.policies) {
+            const auto policies = LoadGuest(static_cast<const LibreSslStack*>(param.policies), __func__);
+            hasPolicies = policies.num > 0;
+        }
         if (param.id) {
             const auto id = LoadGuest(param.id, __func__);
             hostFlags = id.hostFlags;
@@ -1862,9 +2060,14 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
         }
     }
 
+    constexpr std::uint64_t X509VFlagPolicyMask = 0x80 | 0x100 | 0x200 | 0x400 | 0x800;
+    if ((verifyParamFlags & X509VFlagPolicyMask) != 0 || hasPolicies) {
+        cleanup();
+        NotImplemented_nid_no_patch(__func__);
+    }
+
     const bool checkCrl = (verifyParamFlags & X509VFlagCrlCheck) != 0;
     const bool checkCrlAll = (verifyParamFlags & X509VFlagCrlCheckAll) != 0;
-    const bool noWildcards = (hostFlags & X509CheckFlagNoWildcards) != 0;
 
     struct SelectedEntry {
         int depth;
@@ -1877,8 +2080,9 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
         const std::unordered_map<std::string, LibreSslX509*>* derMap;
         const mbedtls_x509_crl* crls;
         bool hasCrl;
+        bool checkCrl;
         std::vector<SelectedEntry> entries;
-    } capture{&derToCert, hasCrl ? &crlChain : nullptr, hasCrl, {}};
+    } capture{&derToCert, hasCrl ? &crlChain : nullptr, hasCrl, checkCrl, {}};
 
     const auto mbedVerifyCb = [](void* data, mbedtls_x509_crt* crt, int depth, std::uint32_t* flags) -> int {
         auto* state = static_cast<VerifyCapture*>(data);
@@ -1890,16 +2094,22 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
         }
         const bool selfSigned = crt && crt->issuer_raw.len == crt->subject_raw.len &&
             std::memcmp(crt->issuer_raw.p, crt->subject_raw.p, crt->subject_raw.len) == 0;
-        const bool applicableCrl = state->hasCrl && HasApplicableCrl(crt, state->crls);
-        state->entries.push_back({depth, matched, flags ? *flags : 0u, selfSigned, applicableCrl});
+        std::uint32_t entryFlags = flags ? *flags : 0u;
+        bool applicableCrl = false;
+        if (state->checkCrl && depth == 0 && selfSigned &&
+            (entryFlags & MBEDTLS_X509_BADCERT_NOT_TRUSTED) == 0) {
+            if (state->hasCrl) applicableCrl = CheckDirectTrustedLeafCrl(crt, state->crls, entryFlags);
+        } else {
+            applicableCrl = state->hasCrl && HasApplicableCrl(crt, state->crls);
+        }
+        state->entries.push_back({depth, matched, entryFlags, selfSigned, applicableCrl});
         return 0;
     };
 
     std::uint32_t verifyFlags = 0;
     const int verifyResult = mbedtls_x509_crt_verify_with_profile(
         &chain, hasCa ? &caChain : nullptr, (checkCrl && hasCrl) ? &crlChain : nullptr,
-        &mbedtls_x509_crt_profile_default,
-        (!expectedHost.empty() && !noWildcards) ? expectedHost.c_str() : nullptr,
+        &mbedtls_x509_crt_profile_default, nullptr,
         &verifyFlags, mbedVerifyCb, &capture);
     cleanup();
 
@@ -1944,13 +2154,22 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
         std::uint32_t effectiveFlags = entry.flags;
         if (fatalVerifyError && effectiveFlags == 0xffffffffu)
             effectiveFlags = MBEDTLS_X509_BADCERT_NOT_TRUSTED;
-        if (!checkCrlAll && entry.depth > 0)
-            effectiveFlags &= ~static_cast<std::uint32_t>(MBEDTLS_X509_BADCERT_REVOKED);
+        if (!checkCrlAll && entry.depth > 0) {
+            effectiveFlags &= ~static_cast<std::uint32_t>(
+                MBEDTLS_X509_BADCERT_REVOKED |
+                MBEDTLS_X509_BADCRL_EXPIRED |
+                MBEDTLS_X509_BADCRL_FUTURE |
+                MBEDTLS_X509_BADCRL_NOT_TRUSTED |
+                MBEDTLS_X509_BADCRL_BAD_MD |
+                MBEDTLS_X509_BADCRL_BAD_PK |
+                MBEDTLS_X509_BADCRL_BAD_KEY);
+        }
         int certError = MapMbedtlsVerifyFlags(effectiveFlags, entry.selfSigned, entry.depth);
-        if (certError == X509VOk && checkCrl && (entry.depth == 0 || (checkCrlAll && !entry.selfSigned)) && !entry.hasCrl)
+        const bool isTerminalRoot = (it == pathOrder.rbegin() && entry.selfSigned && entry.depth > 0);
+        if (certError == X509VOk && checkCrl && (entry.depth == 0 || (checkCrlAll && !isTerminalRoot)) && !entry.hasCrl)
             certError = X509VErrUnableToGetCrl;
-        if (entry.depth == 0 && certError == X509VOk && !expectedHost.empty() && noWildcards) {
-            if (!CheckLeafHostnameNoWildcards(leaf, expectedHost, hostFlags))
+        if (entry.depth == 0 && certError == X509VOk && !expectedHost.empty()) {
+            if (!CheckLeafHostname(leaf, expectedHost, hostFlags))
                 certError = X509VErrHostnameMismatch;
         }
         if (entry.depth == 0 && certError == X509VOk && !expectedIp.empty()) {
@@ -2014,23 +2233,47 @@ int APS5_VABI X509_load_crl_file_nid_postfix(LibreSslX509Lookup* context, const 
 
     int count = 0;
     if (type == X509FiletypePem) {
-        LibreSslStack* infos = PEM_X509_INFO_read_bio_nid_postfix(bio, nullptr, nullptr, nullptr);
-        if (!infos) return 0;
-        for (int i = 0; i < infos->num; ++i) {
-            auto* info = reinterpret_cast<LibreSslX509Info*>(infos->data[i]);
-            if (info && info->crl && X509_STORE_add_crl_nid_postfix(lookup.storeContext, info->crl)) ++count;
+        std::string content;
+        if (!ReadAllBioContent(bio, content, __func__)) return 0;
+        constexpr const char* BeginCrl = "-----BEGIN X509 CRL-----";
+        constexpr const char* EndCrl = "-----END X509 CRL-----";
+        const std::size_t beginLen = std::strlen(BeginCrl);
+        const std::size_t endLen = std::strlen(EndCrl);
+        std::size_t pos = 0;
+        while (pos < content.size()) {
+            const std::size_t beginPos = content.find(BeginCrl, pos);
+            if (beginPos == std::string::npos) break;
+            const std::size_t endPos = content.find(EndCrl, beginPos + beginLen);
+            if (endPos == std::string::npos) {
+                LibreSslPutError_nid_no_patch(PemLibrary, AnyFunction, PemBadEndLine, __FILE__, __LINE__);
+                return 0;
+            }
+            const std::string block = content.substr(beginPos, (endPos + endLen) - beginPos) + "\n";
+            pos = endPos + endLen;
+            struct MemBioGuard {
+                LibreSsl::Bio* ptr = nullptr;
+                ~MemBioGuard() {
+                    if (ptr) BIO_free_nid_postfix(ptr);
+                }
+            } memGuard{BIO_new_mem_buf_nid_postfix(block.data(), static_cast<int>(block.size()))};
+            if (!memGuard.ptr) return 0;
+            LibreSsl::PemBuffers record;
+            long decodedLen = 0;
+            if (!LibreSsl::ReadPemBytes(memGuard.ptr, "X509 CRL", record, decodedLen, __func__) || decodedLen <= 0)
+                return 0;
+            const auto* rawData = reinterpret_cast<const unsigned char*>(record.data->data);
+            LibreSslX509Crl* crl = LibreSslD2iX509Crl_nid_no_patch(rawData, static_cast<std::size_t>(decodedLen));
+            if (!crl) return 0;
+            const int added = X509_STORE_add_crl_nid_postfix(lookup.storeContext, crl);
+            LibreSslX509CrlFree_nid_no_patch(crl);
+            if (!added) return 0;
+            ++count;
         }
-        sk_pop_free_nid_postfix(infos, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
     } else {
-        std::vector<unsigned char> der;
-        char chunk[4096];
-        for (;;) {
-            if (!bio->method || !bio->method->read) break;
-            const int got = bio->method->read(bio, chunk, sizeof(chunk));
-            if (got <= 0) break;
-            der.insert(der.end(), reinterpret_cast<unsigned char*>(chunk), reinterpret_cast<unsigned char*>(chunk) + got);
-        }
-        LibreSslX509Crl* crl = LibreSslD2iX509Crl_nid_no_patch(der.data(), der.size());
+        std::string content;
+        if (!ReadAllBioContent(bio, content, __func__)) return 0;
+        LibreSslX509Crl* crl = LibreSslD2iX509Crl_nid_no_patch(
+            reinterpret_cast<const unsigned char*>(content.data()), content.size());
         if (crl) {
             if (X509_STORE_add_crl_nid_postfix(lookup.storeContext, crl)) count = 1;
             LibreSslX509CrlFree_nid_no_patch(crl);
@@ -2058,18 +2301,6 @@ LibreSslStack* APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(LibreSsl::Bio* bio, 
     LibreSslStack* target = stack ? stack : AllocStack();
     if (!target) return nullptr;
 
-    std::string content;
-    char chunk[4096];
-    for (;;) {
-        const LibreSsl::Bio bioCopy = LoadGuest(bio, __func__);
-        if (!bioCopy.method) break;
-        const LibreSsl::BioMethod methodCopy = LoadGuest(bioCopy.method, __func__);
-        if (!methodCopy.read) break;
-        const int got = methodCopy.read(bio, chunk, sizeof(chunk));
-        if (got <= 0) break;
-        content.append(chunk, static_cast<std::size_t>(got));
-    }
-
     struct StackGuard {
         LibreSslStack* ptr;
         bool owned;
@@ -2077,6 +2308,9 @@ LibreSslStack* APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(LibreSsl::Bio* bio, 
             if (owned && ptr) sk_pop_free_nid_postfix(ptr, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
         }
     } stackGuard{target, stack == nullptr};
+
+    std::string content;
+    if (!ReadAllBioContent(bio, content, __func__)) return nullptr;
 
     struct InfoGuard {
         LibreSslX509Info* ptr = nullptr;

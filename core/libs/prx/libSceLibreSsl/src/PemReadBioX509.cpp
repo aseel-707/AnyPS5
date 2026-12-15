@@ -533,8 +533,22 @@ LibreSslX509* ReadPemRecord(Bio* bio, LibreSslX509** certificate, LibreSslPemPas
             NotImplemented_nid_no_patch(function);
         }
         if (certificate) {
-            if (*certificate) X509_free_nid_postfix(*certificate);
-            *certificate = decoded;
+            LibreSslX509* existing = nullptr;
+            const int savedErrno = errno;
+            const bool readOk = GuestCopyIn_nid_no_patch(&existing, certificate, sizeof(existing));
+            errno = savedErrno;
+            if (!readOk) {
+                X509_free_nid_postfix(decoded);
+                throw std::invalid_argument(std::string(function) + ": unreadable output certificate pointer");
+            }
+            const int savedErrno2 = errno;
+            const bool writeOk = GuestCopyOut_nid_no_patch(certificate, &decoded, sizeof(decoded));
+            errno = savedErrno2;
+            if (!writeOk) {
+                X509_free_nid_postfix(decoded);
+                throw std::invalid_argument(std::string(function) + ": unwritable output certificate pointer");
+            }
+            if (existing) X509_free_nid_postfix(existing);
         }
         return decoded;
     }

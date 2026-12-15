@@ -605,6 +605,26 @@ void RequireModelled(const LibreSslSsl& ssl, const LibreSslSslInternal& internal
     if (internal.msgCallback) Unmodelled(function, "a message callback is set");
     if (ctx.internal->infoCallback) Unmodelled(function, "an info callback is set");
     if (ssl.session) Unmodelled(function, "an SSL_SESSION is set");
+    const auto* localCert = static_cast<const LibreSslCert*>(ssl.cert);
+    if (localCert && localCert->key) {
+        const LibreSslCertKey& activeKey = *localCert->key;
+        if (activeKey.x509 != nullptr || activeKey.privatekey != nullptr) {
+            if (!activeKey.x509 || !activeKey.privatekey)
+                Unmodelled(function, "an incomplete local certificate and private key pair is configured");
+            if (LibreSslX509CopyDer_nid_no_patch(static_cast<const LibreSslX509*>(activeKey.x509), nullptr, 0) == 0)
+                Unmodelled(function, "the local certificate has no DER bytes");
+            if (LibreSslPkeyCopyDer_nid_no_patch(activeKey.privatekey, nullptr, 0) == 0)
+                Unmodelled(function, "the local private key cannot be exported");
+            if (Populated(ctx.extraCerts)) {
+                const auto* extra = static_cast<const LibreSslStack*>(ctx.extraCerts);
+                for (int i = 0; i < extra->num; ++i) {
+                    const auto* chainCert = reinterpret_cast<const LibreSslX509*>(extra->data[i]);
+                    if (!chainCert || LibreSslX509CopyDer_nid_no_patch(chainCert, nullptr, 0) == 0)
+                        Unmodelled(function, "an extra chain certificate has no DER bytes");
+                }
+            }
+        }
+    }
     if (server) {
         if (ssl.verifyMode & LibreSslTls::SslVerifyPeer) Unmodelled(function, "client certificate verification is requested");
         return;
@@ -620,9 +640,14 @@ void RequireModelled(const LibreSslSsl& ssl, const LibreSslSslInternal& internal
     if (param->depth != -1 || (store->param && store->param->depth != -1))
         Unmodelled(function, "a verification depth limit is set");
     constexpr std::uint64_t X509VFlagCrlCheck = 0x4;
+    constexpr std::uint64_t X509VFlagPolicyMask = 0x80 | 0x100 | 0x200 | 0x400 | 0x800;
     const std::uint64_t verifyFlags = param->flags | (store->param ? store->param->flags : 0);
     if (verifyFlags & X509VFlagCrlCheck)
         Unmodelled(function, "CRL verification is enabled on TLS connections");
+    if (verifyFlags & X509VFlagPolicyMask)
+        Unmodelled(function, "certificate policy verification is enabled on TLS connections");
+    if (Populated(param->policies) || (store->param && Populated(store->param->policies)))
+        Unmodelled(function, "certificate policy OIDs are configured on TLS connections");
     static_cast<void>(ExtractVerifyHostname(param, store->param, function));
     if (Populated(store->lookupMethods)) Unmodelled(function, "the certificate store holds lookups");
     if (Populated(store->objects)) {
@@ -631,8 +656,11 @@ void RequireModelled(const LibreSslSsl& ssl, const LibreSslSslInternal& internal
             const auto* obj = reinterpret_cast<const LibreSslX509Object*>(objects->data[i]);
             if (!obj) continue;
             if (obj->type == LibreSslX509LookupX509) {
-                if (!obj->data || LibreSslX509CopyDer_nid_no_patch(static_cast<const LibreSslX509*>(obj->data), nullptr, 0) == 0)
+                const auto* cert = static_cast<const LibreSslX509*>(obj->data);
+                if (!cert || LibreSslX509CopyDer_nid_no_patch(cert, nullptr, 0) == 0)
                     Unmodelled(function, "the certificate store holds a certificate without DER bytes");
+                if (!LibreSslX509IsSelfIssued_nid_no_patch(cert))
+                    Unmodelled(function, "the certificate store holds a non-root intermediate certificate");
             } else if (obj->type != LibreSslX509LookupCrl) {
                 Unmodelled(function, "the certificate store holds an unsupported object type");
             }
@@ -652,9 +680,31 @@ std::unique_ptr<Tls> MakeConnection(LibreSslSsl& ssl, bool server, const char* f
     } catch (const std::invalid_argument&) {
         Unmodelled(function, "descriptor " + std::to_string(descriptor) + " is not a guest socket");
     }
+    const auto& ctx = *static_cast<const LibreSslCtx*>(ssl.ctx);
+    const auto* localCert = static_cast<const LibreSslCert*>(ssl.cert);
+    if (localCert && localCert->key && localCert->key->x509 && localCert->key->privatekey) {
+        std::vector<std::vector<unsigned char>> chainDer;
+        const auto appendCertDer = [&](const LibreSslX509* cert) {
+            const std::size_t len = LibreSslX509CopyDer_nid_no_patch(cert, nullptr, 0);
+            if (len == 0) return;
+            std::vector<unsigned char> der(len);
+            LibreSslX509CopyDer_nid_no_patch(cert, der.data(), der.size());
+            chainDer.push_back(std::move(der));
+        };
+        appendCertDer(static_cast<const LibreSslX509*>(localCert->key->x509));
+        if (Populated(ctx.extraCerts)) {
+            const auto* extra = static_cast<const LibreSslStack*>(ctx.extraCerts);
+            for (int i = 0; i < extra->num; ++i)
+                appendCertDer(reinterpret_cast<const LibreSslX509*>(extra->data[i]));
+        }
+        const std::size_t keyLen = LibreSslPkeyCopyDer_nid_no_patch(localCert->key->privatekey, nullptr, 0);
+        std::vector<unsigned char> keyDer(keyLen);
+        if (keyLen > 0) LibreSslPkeyCopyDer_nid_no_patch(localCert->key->privatekey, keyDer.data(), keyDer.size());
+        tls->UseCertificateChainDer(chainDer, keyDer.data(), keyDer.size());
+        std::fill(keyDer.begin(), keyDer.end(), static_cast<unsigned char>(0));
+    }
     const char* verifyHostname = nullptr;
     if (!server) {
-        const auto& ctx = *static_cast<const LibreSslCtx*>(ssl.ctx);
         const auto* store = static_cast<const LibreSslX509Store*>(ctx.certStore);
         verifyHostname = ExtractVerifyHostname(static_cast<const LibreSslX509VerifyParam*>(ssl.param),
                                                store ? store->param : nullptr, function);

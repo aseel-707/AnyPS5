@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace LibreSslTls {
 
@@ -55,6 +56,7 @@ public:
     void TrustCertificates(const unsigned char* pem, std::size_t size);
     void TrustCertificateDer(const unsigned char* der, std::size_t size);
     void UseCertificate(const unsigned char* certificatePem, std::size_t certificateSize, const unsigned char* keyPem, std::size_t keySize);
+    void UseCertificateChainDer(const std::vector<std::vector<unsigned char>>& certificateChainDer, const unsigned char* keyDer, std::size_t keySize);
 
     Result Handshake();
     Result Read(void* buffer, std::size_t size, std::size_t& transferred, bool peek);

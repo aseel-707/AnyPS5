@@ -71,18 +71,33 @@ bool EqualsAsciiCaseInsensitive(std::string_view a, std::string_view b) {
     return true;
 }
 
+bool StartsWithPunycodePrefix(std::string_view label) {
+    return label.size() >= 4 && EqualsAsciiCaseInsensitive(label.substr(0, 4), "xn--");
+}
+
 bool MatchDnsPattern(std::string_view pattern, std::string_view host) {
     if (pattern.empty() || host.empty()) return false;
     if (pattern.find('\0') != std::string_view::npos || host.find('\0') != std::string_view::npos) return false;
     if (EqualsAsciiCaseInsensitive(pattern, host)) return true;
-    if (pattern.size() >= 3 && pattern[0] == '*' && pattern[1] == '.' &&
-        pattern.find('*', 1) == std::string_view::npos &&
-        pattern.find('.', 2) != std::string_view::npos) {
-        const std::size_t dot = host.find('.');
-        if (dot == std::string_view::npos || dot == 0) return false;
-        return EqualsAsciiCaseInsensitive(pattern.substr(1), host.substr(dot));
-    }
-    return false;
+    const std::size_t star = pattern.find('*');
+    if (star == std::string_view::npos) return false;
+    if (pattern.find('*', star + 1) != std::string_view::npos) return false;
+    const std::size_t patternDot = pattern.find('.');
+    if (patternDot == std::string_view::npos || star > patternDot) return false;
+    if (pattern.find('.', patternDot + 1) == std::string_view::npos) return false;
+    const std::string_view patternLabel = pattern.substr(0, patternDot);
+    if (StartsWithPunycodePrefix(patternLabel)) return false;
+    const std::size_t hostDot = host.find('.');
+    if (hostDot == std::string_view::npos || hostDot == 0) return false;
+    if (!EqualsAsciiCaseInsensitive(pattern.substr(patternDot), host.substr(hostDot))) return false;
+    const std::string_view hostLabel = host.substr(0, hostDot);
+    if (StartsWithPunycodePrefix(hostLabel)) return false;
+    const std::string_view prefix = patternLabel.substr(0, star);
+    const std::string_view suffix = patternLabel.substr(star + 1);
+    if (hostLabel.size() <= prefix.size() + suffix.size()) return false;
+    if (!EqualsAsciiCaseInsensitive(hostLabel.substr(0, prefix.size()), prefix)) return false;
+    if (!EqualsAsciiCaseInsensitive(hostLabel.substr(hostLabel.size() - suffix.size()), suffix)) return false;
+    return true;
 }
 
 bool MatchCertificateHostname(const mbedtls_x509_crt& certificate, std::string_view expected) {
@@ -596,6 +611,29 @@ void Connection::UseCertificate(const unsigned char* certificatePem, std::size_t
         mbedtls_ctr_drbg_random, &state->drbg);
     mbedtls_platform_zeroize(keyText.data(), keyText.size());
     if (parsed) Fail("private key rejected", parsed);
+    if (int result = mbedtls_pk_check_pair(&state->own.pk, &state->key, mbedtls_ctr_drbg_random, &state->drbg))
+        Fail("certificate and private key do not match", result);
+    state->haveIdentity = true;
+}
+
+void Connection::UseCertificateChainDer(const std::vector<std::vector<unsigned char>>& certificateChainDer,
+                                        const unsigned char* keyDer, std::size_t keySize) {
+    state->RequireUnstarted("UseCertificateChainDer");
+    if (certificateChainDer.empty() || !keyDer || keySize == 0)
+        throw std::invalid_argument("LibreSSL TLS engine: empty certificate chain or private key DER");
+    mbedtls_x509_crt_free(&state->own);
+    mbedtls_x509_crt_init(&state->own);
+    mbedtls_pk_free(&state->key);
+    mbedtls_pk_init(&state->key);
+    state->haveIdentity = false;
+    for (const auto& certDer : certificateChainDer) {
+        if (certDer.empty()) throw std::invalid_argument("LibreSSL TLS engine: empty certificate DER in chain");
+        if (int result = mbedtls_x509_crt_parse_der(&state->own, certDer.data(), certDer.size()))
+            Fail("certificate chain DER rejected", result);
+    }
+    if (int result = mbedtls_pk_parse_key(&state->key, keyDer, keySize, nullptr, 0,
+                                          mbedtls_ctr_drbg_random, &state->drbg))
+        Fail("private key DER rejected", result);
     if (int result = mbedtls_pk_check_pair(&state->own.pk, &state->key, mbedtls_ctr_drbg_random, &state->drbg))
         Fail("certificate and private key do not match", result);
     state->haveIdentity = true;

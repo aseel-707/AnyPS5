@@ -1047,11 +1047,13 @@ int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* priva
     if (!ok) throw std::invalid_argument("EC_KEY_set_private_key: inaccessible EC_KEY");
     if (!group) return 0;
     if (!privateKey) {
-        delete existing;
         EcPrivateKey* const nullPriv = nullptr;
         const int savedErrno2 = errno;
-        GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(key) + offsetof(EcKey, privateKey), &nullPriv, sizeof(nullPriv));
+        const bool wrote = GuestCopyOut_nid_no_patch(
+            reinterpret_cast<unsigned char*>(key) + offsetof(EcKey, privateKey), &nullPriv, sizeof(nullPriv));
         errno = savedErrno2;
+        if (!wrote) throw std::invalid_argument("EC_KEY_set_private_key: unwritable EC_KEY");
+        delete existing;
         return 1;
     }
     Bignum bnLocal{};
@@ -1060,21 +1062,44 @@ int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* priva
     errno = savedErrno2;
     if (!bnOk) throw std::invalid_argument("EC_KEY_set_private_key: unreadable BIGNUM");
     if (bnLocal.neg != 0 || bnLocal.top < 0) return 0;
-    const int bits = BN_num_bits_nid_postfix(privateKey);
-    const int byteCount = (bits + 7) / 8;
-    std::vector<unsigned char> bytes(static_cast<std::size_t>(byteCount));
-    if (byteCount > 0) BN_bn2bin_nid_postfix(privateKey, bytes.data());
+    std::vector<std::uint64_t> limbs;
+    if (bnLocal.top > 0) {
+        if (!bnLocal.d) return 0;
+        limbs.resize(static_cast<std::size_t>(bnLocal.top));
+        const int savedErrnoLimbs = errno;
+        const bool limbsOk = GuestCopyIn_nid_no_patch(limbs.data(), bnLocal.d, limbs.size() * sizeof(std::uint64_t));
+        errno = savedErrnoLimbs;
+        if (!limbsOk) throw std::invalid_argument("EC_KEY_set_private_key: unreadable BIGNUM limbs");
+        while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
+    }
+    std::vector<unsigned char> bytes;
+    if (!limbs.empty()) {
+        const std::uint64_t topLimb = limbs.back();
+        int topBytes = 8;
+        while (topBytes > 1 && ((topLimb >> ((topBytes - 1) * 8)) & 0xffu) == 0) --topBytes;
+        bytes.reserve((limbs.size() - 1) * 8 + static_cast<std::size_t>(topBytes));
+        for (int b = topBytes - 1; b >= 0; --b)
+            bytes.push_back(static_cast<unsigned char>((topLimb >> (b * 8)) & 0xffu));
+        for (std::size_t i = limbs.size() - 1; i > 0; --i) {
+            const std::uint64_t limb = limbs[i - 1];
+            for (int b = 7; b >= 0; --b)
+                bytes.push_back(static_cast<unsigned char>((limb >> (b * 8)) & 0xffu));
+        }
+    }
     auto replacement = std::make_unique<EcPrivateKey>(group->curve);
-    if (byteCount > 0) {
+    if (!bytes.empty()) {
         if (mbedtls_mpi_read_binary(&replacement->value, bytes.data(), bytes.size()) != 0) return 0;
     } else {
         if (mbedtls_mpi_lset(&replacement->value, 0) != 0) return 0;
     }
-    delete existing;
-    EcPrivateKey* const nextPriv = replacement.release();
+    EcPrivateKey* const nextPriv = replacement.get();
     const int savedErrno3 = errno;
-    GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(key) + offsetof(EcKey, privateKey), &nextPriv, sizeof(nextPriv));
+    const bool wrote = GuestCopyOut_nid_no_patch(
+        reinterpret_cast<unsigned char*>(key) + offsetof(EcKey, privateKey), &nextPriv, sizeof(nextPriv));
     errno = savedErrno3;
+    if (!wrote) throw std::invalid_argument("EC_KEY_set_private_key: unwritable EC_KEY");
+    replacement.release();
+    delete existing;
     return 1;
 }
 
@@ -1155,6 +1180,42 @@ int LibreSslEcKeysMatch_nid_no_patch(const EcKey* first, const EcKey* second) {
     }
     if (!firstPoint || !secondPoint) return 0;
     return mbedtls_ecp_point_cmp(firstPoint, secondPoint) == 0 ? 1 : 0;
+}
+
+std::size_t LibreSslEcPrivateKeyCopyDer_nid_no_patch(const EcKey* key, unsigned char* out, std::size_t capacity) {
+    if (!key || !key->group || !key->privateKey) return 0;
+    mbedtls_pk_context pk;
+    mbedtls_pk_init(&pk);
+    const mbedtls_pk_info_t* info = mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY);
+    if (!info || mbedtls_pk_setup(&pk, info) != 0) {
+        mbedtls_pk_free(&pk);
+        return 0;
+    }
+    mbedtls_ecp_keypair* pair = mbedtls_pk_ec(pk);
+    Point computedPublic;
+    const mbedtls_ecp_point* pubPoint = key->publicKey ? &key->publicKey->point : nullptr;
+    if (!pubPoint) {
+        if (mbedtls_ecp_mul(&key->group->group, &computedPublic.value, &key->privateKey->value,
+                            &key->group->group.G, HostRandom, nullptr) != 0) {
+            mbedtls_pk_free(&pk);
+            return 0;
+        }
+        pubPoint = &computedPublic.value;
+    }
+    if (mbedtls_ecp_group_load(&pair->MBEDTLS_PRIVATE(grp), key->group->curve.id) != 0 ||
+        mbedtls_mpi_copy(&pair->MBEDTLS_PRIVATE(d), &key->privateKey->value) != 0 ||
+        mbedtls_ecp_copy(&pair->MBEDTLS_PRIVATE(Q), pubPoint) != 0) {
+        mbedtls_pk_free(&pk);
+        return 0;
+    }
+    unsigned char buf[1024];
+    const int written = mbedtls_pk_write_key_der(&pk, buf, sizeof(buf));
+    mbedtls_pk_free(&pk);
+    if (written <= 0) return 0;
+    const std::size_t len = static_cast<std::size_t>(written);
+    if (out && capacity >= len) std::memcpy(out, buf + sizeof(buf) - len, len);
+    mbedtls_platform_zeroize(buf, sizeof(buf));
+    return len;
 }
 
 }

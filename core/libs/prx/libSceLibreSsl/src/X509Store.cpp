@@ -12,9 +12,11 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 static_assert(sizeof(LibreSslX509VerifyParamId) == 56);
 static_assert(offsetof(LibreSslX509VerifyParamId, hostFlags) == 8);
@@ -42,6 +44,8 @@ static_assert(offsetof(LibreSslX509Lookup, methodData) == 16);
 static_assert(offsetof(LibreSslX509Lookup, storeContext) == 24);
 
 namespace {
+
+std::mutex storeObjectsMutex;
 
 constexpr int MinimumNodes = 4;
 constexpr int X509Library = 11;
@@ -491,6 +495,7 @@ static int AddCertStatusImpl(LibreSslX509Store* store, LibreSslX509* certificate
     }
     int status = 0;
     try {
+        std::lock_guard<std::mutex> lock(storeObjectsMutex);
         if (FindObject(objects, object)) {
             status = 2;
         } else if (Push(objects, object, caller)) {
@@ -546,6 +551,7 @@ static int AddCrlStatusImpl(LibreSslX509Store* store, void* crlPointer, const ch
     }
     int status = 0;
     try {
+        std::lock_guard<std::mutex> lock(storeObjectsMutex);
         if (FindObject(objects, object)) {
             status = 2;
         } else if (Push(objects, object, caller)) {
@@ -563,6 +569,89 @@ static int AddCrlStatusImpl(LibreSslX509Store* store, void* crlPointer, const ch
         free_nid_postfix(object);
     }
     return status;
+}
+
+int LibreSslX509StoreAddBatch_nid_no_patch(LibreSslX509Store* store, LibreSslX509* const* certs, std::size_t certCount,
+                                          void* const* crls, std::size_t crlCount) {
+    if (!store) GuestFault_nid_no_patch(__func__);
+    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, __func__).objects);
+    if (!objects) throw std::invalid_argument("LibreSslX509StoreAddBatch: null store objects");
+    std::lock_guard<std::mutex> lock(storeObjectsMutex);
+    const int initialNum = CopyGuestRecord(objects, __func__).num;
+    std::vector<LibreSslX509Object*> inserted;
+    auto rollback = [&]() {
+        auto stackCopy = CopyGuestRecord(objects, __func__);
+        stackCopy.num = initialNum;
+        WriteGuestRecord(objects, stackCopy, __func__);
+        for (LibreSslX509Object* obj : inserted) {
+            if (obj->type == LibreSslX509LookupX509 && obj->data)
+                AdjustCertReferences(static_cast<LibreSslX509*>(obj->data), -1, __func__);
+            else if (obj->type == LibreSslX509LookupCrl && obj->data)
+                AdjustCrlReferences(static_cast<LibreSslX509Crl*>(obj->data), -1, __func__);
+            free_nid_postfix(obj);
+        }
+        inserted.clear();
+    };
+    try {
+        for (std::size_t i = 0; i < certCount; ++i) {
+            LibreSslX509* cert = certs[i];
+            if (!cert) continue;
+            CopyGuestRecord(cert, __func__);
+            auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
+            if (!object) {
+                LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
+                rollback();
+                return 0;
+            }
+            object->type = LibreSslX509LookupX509;
+            object->padding = 0;
+            object->data = cert;
+            if (FindObject(objects, object)) {
+                free_nid_postfix(object);
+                continue;
+            }
+            AdjustCertReferences(cert, 1, __func__);
+            if (!Push(objects, object, __func__)) {
+                AdjustCertReferences(cert, -1, __func__);
+                free_nid_postfix(object);
+                LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
+                rollback();
+                return 0;
+            }
+            inserted.push_back(object);
+        }
+        for (std::size_t i = 0; i < crlCount; ++i) {
+            auto* crl = static_cast<LibreSslX509Crl*>(crls[i]);
+            if (!crl) continue;
+            CopyGuestRecord(crl, __func__);
+            auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
+            if (!object) {
+                LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
+                rollback();
+                return 0;
+            }
+            object->type = LibreSslX509LookupCrl;
+            object->padding = 0;
+            object->data = crl;
+            if (FindObject(objects, object)) {
+                free_nid_postfix(object);
+                continue;
+            }
+            AdjustCrlReferences(crl, 1, __func__);
+            if (!Push(objects, object, __func__)) {
+                AdjustCrlReferences(crl, -1, __func__);
+                free_nid_postfix(object);
+                LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
+                rollback();
+                return 0;
+            }
+            inserted.push_back(object);
+        }
+    } catch (...) {
+        rollback();
+        throw;
+    }
+    return 1;
 }
 
 int LibreSslX509StoreAddCrlStatus_nid_no_patch(LibreSslX509Store* store, void* crlPointer) {

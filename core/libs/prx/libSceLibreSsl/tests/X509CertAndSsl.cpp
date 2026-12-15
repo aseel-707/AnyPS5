@@ -26,6 +26,133 @@ void Check(bool value, int line) {
 
 #define Require(value) Check((value), __LINE__)
 
+constexpr char CaSelfRevokedCrlPem[] = R"PEM(-----BEGIN X509 CRL-----
+MIIBrzCBmAIBATANBgkqhkiG9w0BAQsFADAtMRUwEwYDVQQDDAxUZXN0IFJvb3Qg
+Q0ExFDASBgNVBAoMC0FueVBTNSBUZXN0Fw0yNjEyMTUwNTQ4MzZaFw0zNjEyMTIw
+NTQ4MzZaMCcwJQIUD1KWcPQM8gIgOJ6c9mKRNc70w4QXDTI2MTIxMjAxMzUxNlqg
+DjAMMAoGA1UdFAQDAgEBMA0GCSqGSIb3DQEBCwUAA4IBAQCM1JEUOZ5py/mrgupF
+ZeqL2MMXd4e6scQA6mhOlkbKq5KOXB6GYPjqnCF3EFmQoOw6nfWGoJLvmslzL1lU
+SnskM6UqsyzJaFlIYuIBytWU+VkJFPra51yrsJ+NjNEH95h2EcFf1WhJruN3AAMC
+bxBWzH7GWO2rdCLKrStWkyS+3/TMzo2Xp9Atxh54cCJWXqhAR+NjTE1hkz6hGnoI
++kNZBOEwqikWvsx8lt5puMBXzfSHn6ePxtyDWsg2vDuARhe7aWLJ1ox8uRxt8qms
+olyDxKdFjr6Zjk6XAOIeOAlDgjkw+E4naTU+tudXBPABicRiuUc5GfjPdO45+ybP
+sfE3
+-----END X509 CRL-----
+)PEM";
+
+constexpr char ExpiredCaCrlPem[] = R"PEM(-----BEGIN X509 CRL-----
+MIIBdTBfAgEBMA0GCSqGSIb3DQEBCwUAMC0xFTATBgNVBAMMDFRlc3QgUm9vdCBD
+QTEUMBIGA1UECgwLQW55UFM1IFRlc3QXDTIwMDEwMTAwMDAwMFoXDTIwMDEwMjAw
+MDAwMFowDQYJKoZIhvcNAQELBQADggEBAGC8WfVJ9a/fYAWm9orEyMNZqZi295Tv
+m+JfLdsaWCoMz4wu61KQ2x0IWHS7ty5hnwKL4V9CqH3hsHKOGsQdG2Fk+Ytzc/R9
+VKi9Hy7Dg0xmTz8YfXHKdxpIFDqIGHtGSWW3/9ZFzC8nN3IkqBleELUZrAyBQEVv
+KYCcd4cUYC8/1qteZ6iomw2Ewk/Ouydatql7ZOHqVhHi9vGROOO1R8mYR3KOmr9s
+yRgWaXWVCr9E1q78pCjLQW6RvhswiijfxZGAWjLvPTPE2k1fKsft9wsG6f/XvyVc
+5ZS0AJjuC0I+zZReJK2Tzr+OWrkH88N9epu8DHovSYThkOUa9hD49Kw=
+-----END X509 CRL-----
+)PEM";
+
+constexpr char InterCertPem[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIDUzCCAjugAwIBAgIUGTqB+Qwx+/G08eXJo8+vT+o8+W4wDQYJKoZIhvcNAQEL
+BQAwLTEVMBMGA1UEAwwMVGVzdCBSb290IENBMRQwEgYDVQQKDAtBbnlQUzUgVGVz
+dDAeFw0yNjEyMTUwNTQ4MzdaFw0zNjEyMTIwNTQ4MzdaMDUxHTAbBgNVBAMMFFRl
+c3QgSW50ZXJtZWRpYXRlIENBMRQwEgYDVQQKDAtBbnlQUzUgVGVzdDCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBAL/RSxkEYq4WoZZyO7BIenWwdWt78DW6
+Z34x5Xhn+1R2xSqU6siv6sAjme4k5QyQ+YzWUEHgzlqB51EpPCAVmGi7y1E84AJM
+jQUwA4Xa1V2iHDfelfvJ3upzcwGxHB2wDR+qZ4zQG5+D05pWZpz7tpjeUqEGef/u
+KHtl+7drD4nZD8XA+uc8OUgxSfHFqBgk0sHwk2VRbsAqGc2TkhSRQxAlUjTQmHgR
+mUPXtL67iPFXXkrwaHp8Kndg2u8xDOHbGIKmv0C4CvWZ8zC7l3kWnrj3ea4hf4+1
+DwSOe4/xBYN13rF+PingQtSg/qwkZmieJEx3xSk1njAgYPCrOZoXwq8CAwEAAaNj
+MGEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFH7+
+uZBFtpiIuDal2qiqVQ5ApDx9MB8GA1UdIwQYMBaAFCiCg8zw4qfV+GMrV/tSgfJi
+ONpjMA0GCSqGSIb3DQEBCwUAA4IBAQBj7ebBs68uRWzUE3srPYl3yjNoRKk2nsTC
+9MdyVpiRNa8mGECFolhHr78tx1BrrK9tixz5CUnzzmiWSdxTuY67L9mKaoY1Orba
+ubgRRfWAPrgjqf++48VfqrUTXGBNQ1CFKIIkXv/Ohj8zvUhtqCFKedttGZop9yUx
+3pOOvXotPWz4t61AxMDc0a2+Wh52DqkYTub38QjHlQL/F/S6FvDZtAGz5uDJqhKv
+5UJbuxNLUHQRs/NIzklSefKiEXJlixZdL8ZhD7lxt0Q41BRcisLXEjHu6YTloiCB
+Rz5iyggLxdljPShqL5A1y22TOKcGndjdqb/f1xDpz+tvtRdUos2L
+-----END CERTIFICATE-----
+)PEM";
+
+constexpr char InterLeafCertPem[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIDdzCCAl+gAwIBAgIUVMxf1yNKqzKw82jO1oKOYP8/ZfMwDQYJKoZIhvcNAQEL
+BQAwNTEdMBsGA1UEAwwUVGVzdCBJbnRlcm1lZGlhdGUgQ0ExFDASBgNVBAoMC0Fu
+eVBTNSBUZXN0MB4XDTI2MTIxNTA1NDgzN1oXDTM2MTIxMjA1NDgzN1owNzEfMB0G
+A1UEAwwWaW50ZXJsZWFmLmV4YW1wbGUudGVzdDEUMBIGA1UECgwLQW55UFM1IFRl
+c3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCTrV3Szlh2ggBIenZw
+ngLAZiqp7siAVsyx+2jPr+EGgS1esN/0yAj5goQxi2aAQn4de/t1ZttQ8KdE6qi+
+o9fr5Na/eejo4C7rRkTDIpZ4HI6S9o0OfSaPy2bXUEyMjAFwLr6VpAU83TzKWHl3
+QRsoeKqK1aw9F/8aMRwDcLzHPw/kpSrS3G/H733hLJ3KVPPh84h88YPmF1hlWW9X
+ATfiQ/9egrmezm8oIy5F7HAiFsi/FE22CUkxuAWlUpbj7bQ8r9282kO76bL6WFQd
+EmS376Kow0E5l7eRsIDCzS5sUcxEGUaU0Ybn1LU4ZENzSw1p4qROw0XEZZC5MEU6
+AqZDAgMBAAGjfTB7MAkGA1UdEwQCMAAwCwYDVR0PBAQDAgeAMCEGA1UdEQQaMBiC
+FmludGVybGVhZi5leGFtcGxlLnRlc3QwHQYDVR0OBBYEFKK5UYzNBWRHdZFgi+i4
+Qcd4Fqh4MB8GA1UdIwQYMBaAFH7+uZBFtpiIuDal2qiqVQ5ApDx9MA0GCSqGSIb3
+DQEBCwUAA4IBAQAbyvseSdjq2ekuX03RK5MbgTCViiQy/TIia06eVDxgzCvJy5QT
+Yr0u5SHSdIzk3jvHjMv4llVwZ9vlYVv9JIWcnGK5cr7Dkruu7fE+wwKS4RO6NX0F
+FeegpDSm2esc++CjXs6muh4aRLElj8RZZriyIe1pDqlSjJltB/orSma6esjnIDzf
+dIUsGv9J0dC8pQFyKIl059m6uOsRQK3T74eFuR1WupM1uhyXy/KZxAgwIbZXIsU2
+ETKX81nbQhqq4ay+XdKcSmYyL7bmQ5ROkr8dspm0Se//dxs2xo/OJyMKzci7hjyk
+2Kj7Ok/gR9egq2yYwoHqHg3lARKfabh+UNuw
+-----END CERTIFICATE-----
+)PEM";
+
+constexpr char InterCrlPem[] = R"PEM(-----BEGIN X509 CRL-----
+MIIBjTB3AgEBMA0GCSqGSIb3DQEBCwUAMDUxHTAbBgNVBAMMFFRlc3QgSW50ZXJt
+ZWRpYXRlIENBMRQwEgYDVQQKDAtBbnlQUzUgVGVzdBcNMjYxMjE1MDU0ODM3WhcN
+MzYxMjEyMDU0ODM3WqAOMAwwCgYDVR0UBAMCAQIwDQYJKoZIhvcNAQELBQADggEB
+AJsc2MU0DlK1GAXeEvbHmHcP0V+DKZUDUSwWo4TFbsDeMRJtyGpedL+sQ2QlQm6j
+QGqxdlloI2cjBV8MrelnASGq9CdumOz4rVfZfRIMGWLeiddzlYQhx9mv9Xh1gd1T
+59/49ttovxhEL7dXsWzBhzOCOoWNilcQRdOl/cScs8wBzoidv8n8e8ZzLVZNMzKl
+mx6J2140d4vgmxxhKhZi+6JYZfUcdz94xc1HpKLzBBDCanc5F6aLHJqgisTwggYG
+E0WuS4N98268h4VBbqdCnyh5V+IK9lRmXwGolc86QUtnN06aYFUMFncH5JG41XOa
+BRvalFB04GApqXKX63abJo8=
+-----END X509 CRL-----
+)PEM";
+
+constexpr char PartialWildcardCertPem[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIDRDCCAiygAwIBAgIUGTqB+Qwx+/G08eXJo8+vT+o8+W8wDQYJKoZIhvcNAQEL
+BQAwLTEVMBMGA1UEAwwMVGVzdCBSb290IENBMRQwEgYDVQQKDAtBbnlQUzUgVGVz
+dDAeFw0yNjEyMTUwNTQ4MzdaFw0zNjEyMTIwNTQ4MzdaMB4xHDAaBgNVBAMME2Nu
+b25seS5leGFtcGxlLnRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIB
+AQCTrV3Szlh2ggBIenZwngLAZiqp7siAVsyx+2jPr+EGgS1esN/0yAj5goQxi2aA
+Qn4de/t1ZttQ8KdE6qi+o9fr5Na/eejo4C7rRkTDIpZ4HI6S9o0OfSaPy2bXUEyM
+jAFwLr6VpAU83TzKWHl3QRsoeKqK1aw9F/8aMRwDcLzHPw/kpSrS3G/H733hLJ3K
+VPPh84h88YPmF1hlWW9XATfiQ/9egrmezm8oIy5F7HAiFsi/FE22CUkxuAWlUpbj
+7bQ8r9282kO76bL6WFQdEmS376Kow0E5l7eRsIDCzS5sUcxEGUaU0Ybn1LU4ZENz
+Sw1p4qROw0XEZZC5MEU6AqZDAgMBAAGjazBpMAkGA1UdEwQCMAAwHAYDVR0RBBUw
+E4IRd3d3Ki5leGFtcGxlLnRlc3QwHQYDVR0OBBYEFKK5UYzNBWRHdZFgi+i4Qcd4
+Fqh4MB8GA1UdIwQYMBaAFCiCg8zw4qfV+GMrV/tSgfJiONpjMA0GCSqGSIb3DQEB
+CwUAA4IBAQCGBwgj4Y/gHsYcsXzb9HkhBX0nn7/7E3YZzFrXJZzIGrQi2E7naQRE
+ffJJCh6jLhg3f4NmEVhuPdrlKIjmv8i4apqPssnmwQ5ZQ7ZPZIaD5b2gvhk11mx1
+4IutnZiQax6Xj+wDJyuwrQ/YSYkXN99Pj2+l2O8qwAaGOE9egFg+nk6336VrXTyd
+LQE8l9V8O32Jc9HZhRFIcm+rEiF7VXiJEcTWTXOxfQ6KPdM6WEiz/2n7GX06NHDK
+qKJyub1vD1c0fYLFf/UALmkMghUBzaZSyLUqJSpRctxnV3v0YczQSQU+YeuYlyY0
+Gz4tix7jIC0bnW8XzceE3Mwrovdg3WgX
+-----END CERTIFICATE-----
+)PEM";
+
+constexpr char CnOnlyWildcardCertPem[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIDKDCCAhCgAwIBAgIUGTqB+Qwx+/G08eXJo8+vT+o8+XAwDQYJKoZIhvcNAQEL
+BQAwLTEVMBMGA1UEAwwMVGVzdCBSb290IENBMRQwEgYDVQQKDAtBbnlQUzUgVGVz
+dDAeFw0yNjEyMTUwNTQ4MzdaFw0zNjEyMTIwNTQ4MzdaMCAxHjAcBgNVBAMMFSou
+Y25vbmx5LmV4YW1wbGUudGVzdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoC
+ggEBAJOtXdLOWHaCAEh6dnCeAsBmKqnuyIBWzLH7aM+v4QaBLV6w3/TICPmChDGL
+ZoBCfh17+3Vm21Dwp0TqqL6j1+vk1r956OjgLutGRMMilngcjpL2jQ59Jo/LZtdQ
+TIyMAXAuvpWkBTzdPMpYeXdBGyh4qorVrD0X/xoxHANwvMc/D+SlKtLcb8fvfeEs
+ncpU8+HziHzxg+YXWGVZb1cBN+JD/16CuZ7ObygjLkXscCIWyL8UTbYJSTG4BaVS
+luPttDyv3bzaQ7vpsvpYVB0SZLfvoqjDQTmXt5GwgMLNLmxRzEQZRpTRhufUtThk
+Q3NLDWnipE7DRcRlkLkwRToCpkMCAwEAAaNNMEswCQYDVR0TBAIwADAdBgNVHQ4E
+FgQUorlRjM0FZEd1kWCL6LhBx3gWqHgwHwYDVR0jBBgwFoAUKIKDzPDip9X4YytX
++1KB8mI42mMwDQYJKoZIhvcNAQELBQADggEBAIs4RIE2uohttpuGs6nElXjfnPFy
+UfB/3rgcMiCgfBZ/1Z3pLzxc1rxowMABThshVOQOFngkMJqNh5JhI7xU+Tw0QJSW
+cYteXTWmD8VqvCeChNFu/kg2OubpFYe1gfNKdVk1JxLrb9HMuLiYKXziMNvkExJ1
+ENNyUjVKiLFfz4marKIvNZf3zEnTXJ9/8XwjwOJuJmB/qxpvJelCsU8SNquuX9IG
+nMSNLRgKFFydsd+M0mSBcsXr5iWTt0JQyjtx4YnL1AtO/IhPHovDrpeYQxmR8w+N
+jSq4kZczQOoriaxCm2QXZkdwGG4+I65NFH4fTMwdCFTJnsoB9YaZrgJZwOM=
+-----END CERTIFICATE-----
+)PEM";
+
 constexpr char CaCertPem[] = R"PEM(-----BEGIN CERTIFICATE-----
 MIIDTjCCAjagAwIBAgIUD1KWcPQM8gIgOJ6c9mKRNc70w4QwDQYJKoZIhvcNAQEL
 BQAwLTEVMBMGA1UEAwwMVGVzdCBSb290IENBMRQwEgYDVQQKDAtBbnlQUzUgVGVz
@@ -751,13 +878,36 @@ void TestSslCtxAndSslCertAndKey(const TempDir& tmp) {
         Require(caPathCtx != nullptr);
         const std::string caPathDir = tmp.aliasPrefix + "/capath_sel";
         std::filesystem::create_directories(tmp.dir / "capath_sel");
-        tmp.WriteText("capath_sel/unindexed.pem", CaCertPem);
+        tmp.WriteText("capath_sel/unindexed.pem", LeafRsaCertPem);
         tmp.WriteText("capath_sel/00000000.0", LeafRsaCertPem);
+        tmp.WriteText("capath_sel/a11a89c0.0", CaCertPem);
         Require(SSL_CTX_load_verify_locations_nid_postfix(caPathCtx, nullptr, caPathDir.c_str()) == 1);
         auto* selStore = static_cast<LibreSslX509Store*>(SSL_CTX_get_cert_store_nid_postfix(caPathCtx));
         Require(selStore != nullptr && selStore->objects != nullptr);
-        Require(sk_num_nid_postfix(static_cast<LibreSslStack*>(selStore->objects)) == 1);
+        auto* objects = static_cast<LibreSslStack*>(selStore->objects);
+        Require(sk_num_nid_postfix(objects) == 1);
+        auto* loadedObj = reinterpret_cast<LibreSslX509Object*>(objects->data[0]);
+        Require(loadedObj != nullptr && loadedObj->type == LibreSslX509LookupX509 && loadedObj->data != nullptr);
+        LibreSsl::Bio* outBio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+        Require(outBio != nullptr);
+        Require(PEM_write_bio_X509_nid_postfix(outBio, static_cast<LibreSslX509*>(loadedObj->data)) == 1);
+        char* pemData = nullptr;
+        const std::int64_t pemLen = BIO_ctrl_nid_postfix(outBio, 3, 0, &pemData);
+        Require(pemLen > 0 && pemData != nullptr);
+        Require(std::string(pemData, static_cast<std::size_t>(pemLen)) == CaCertPem);
+        BIO_free_nid_postfix(outBio);
         SSL_CTX_free_nid_postfix(caPathCtx);
+
+        LibreSslCtx* wrongHashCtx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(wrongHashCtx != nullptr);
+        const std::string wrongHashDir = tmp.aliasPrefix + "/capath_wrong_hash";
+        std::filesystem::create_directories(tmp.dir / "capath_wrong_hash");
+        tmp.WriteText("capath_wrong_hash/00000000.0", CaCertPem);
+        Require(SSL_CTX_load_verify_locations_nid_postfix(wrongHashCtx, nullptr, wrongHashDir.c_str()) == 1);
+        auto* wrongStore = static_cast<LibreSslX509Store*>(SSL_CTX_get_cert_store_nid_postfix(wrongHashCtx));
+        Require(wrongStore != nullptr && wrongStore->objects != nullptr);
+        Require(sk_num_nid_postfix(static_cast<LibreSslStack*>(wrongStore->objects)) == 0);
+        SSL_CTX_free_nid_postfix(wrongHashCtx);
 
         LibreSslCtx* errCtx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
         Require(errCtx != nullptr);
@@ -765,8 +915,11 @@ void TestSslCtxAndSslCertAndKey(const TempDir& tmp) {
         std::filesystem::create_directories(tmp.dir / "capath_err");
         tmp.WriteText("capath_err/00000001.0", "not a pem\n");
         ERR_clear_error_nid_postfix();
-        Require(SSL_CTX_load_verify_locations_nid_postfix(errCtx, nullptr, errDir.c_str()) == 0);
+        Require(SSL_CTX_load_verify_locations_nid_postfix(errCtx, caPath.c_str(), errDir.c_str()) == 0);
         Require(ERR_peek_error_nid_postfix() != 0);
+        auto* errStore = static_cast<LibreSslX509Store*>(SSL_CTX_get_cert_store_nid_postfix(errCtx));
+        Require(errStore != nullptr && errStore->objects != nullptr);
+        Require(sk_num_nid_postfix(static_cast<LibreSslStack*>(errStore->objects)) == 0);
         SSL_CTX_free_nid_postfix(errCtx);
     }
 
@@ -877,6 +1030,156 @@ void TestSslSessionAndPeerCerts() {
     SSL_CTX_free_nid_postfix(ctx);
 }
 
+struct FailingBioState {
+    const char* data;
+    std::size_t size;
+    bool sent;
+};
+
+int APS5_VABI FailingBioRead(LibreSsl::Bio* bio, char* out, int outLen) {
+    auto* st = static_cast<FailingBioState*>(bio->data);
+    if (!st->sent) {
+        st->sent = true;
+        const std::size_t n = std::min<std::size_t>(static_cast<std::size_t>(outLen), st->size);
+        std::memcpy(out, st->data, n);
+        return static_cast<int>(n);
+    }
+    bio->flags = 0;
+    return -1;
+}
+
+void TestReviewRegressions(TempDir& tmp) {
+    LibreSslX509* ca = ParsePemCert(CaCertPem);
+    LibreSslX509* leaf = ParsePemCert(LeafRsaCertPem);
+    LibreSslX509* inter = ParsePemCert(InterCertPem);
+    LibreSslX509* interLeaf = ParsePemCert(InterLeafCertPem);
+    LibreSslX509* pwCert = ParsePemCert(PartialWildcardCertPem);
+    LibreSslX509* cnCert = ParsePemCert(CnOnlyWildcardCertPem);
+    Require(ca && leaf && inter && interLeaf && pwCert && cnCert);
+
+    {
+        LibreSslX509Store* store = X509_STORE_new_nid_postfix();
+        Require(X509_STORE_add_cert_nid_postfix(store, ca) == 1);
+        Require(X509_STORE_set_flags_nid_postfix(store, 0x80) == 1);
+        LibreSslX509StoreContext ctx{};
+        ctx.store = store;
+        ctx.cert = leaf;
+        bool threw = false;
+        try {
+            X509_verify_cert_nid_postfix(&ctx);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        Require(threw);
+        FreeStoreCtxChain(ctx);
+        X509_STORE_free_nid_postfix(store);
+    }
+
+    {
+        LibreSslX509Store* store = X509_STORE_new_nid_postfix();
+        Require(X509_STORE_add_cert_nid_postfix(store, ca) == 1);
+        LibreSslX509Lookup* lookup = X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix());
+        const std::string selfCrlPath = tmp.WriteText("ca_self_revoked.crl", CaSelfRevokedCrlPem);
+        Require(X509_load_crl_file_nid_postfix(lookup, selfCrlPath.c_str(), 1) == 1);
+        Require(X509_STORE_set_flags_nid_postfix(store, 0x4) == 1);
+        LibreSslX509StoreContext ctx{};
+        ctx.store = store;
+        ctx.cert = ca;
+        Require(X509_verify_cert_nid_postfix(&ctx) == 0);
+        Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 23);
+        FreeStoreCtxChain(ctx);
+        X509_STORE_free_nid_postfix(store);
+    }
+
+    {
+        LibreSslX509Store* store = X509_STORE_new_nid_postfix();
+        Require(X509_STORE_add_cert_nid_postfix(store, ca) == 1);
+        LibreSslX509Lookup* lookup = X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix());
+        const std::string interCrlPath = tmp.WriteText("inter.crl", InterCrlPem);
+        const std::string expCrlPath = tmp.WriteText("expired_ca.crl", ExpiredCaCrlPem);
+        Require(X509_load_crl_file_nid_postfix(lookup, interCrlPath.c_str(), 1) == 1);
+        Require(X509_load_crl_file_nid_postfix(lookup, expCrlPath.c_str(), 1) == 1);
+
+        auto* untrusted = static_cast<LibreSslStack*>(calloc_nid_postfix(1, sizeof(LibreSslStack)));
+        untrusted->data = static_cast<char**>(calloc_nid_postfix(2, sizeof(char*)));
+        untrusted->numAlloc = 2;
+        untrusted->num = 1;
+        untrusted->data[0] = reinterpret_cast<char*>(inter);
+
+        Require(X509_STORE_set_flags_nid_postfix(store, 0x4) == 1);
+        LibreSslX509StoreContext leafOnlyCtx{};
+        leafOnlyCtx.store = store;
+        leafOnlyCtx.cert = interLeaf;
+        leafOnlyCtx.untrusted = untrusted;
+        Require(X509_verify_cert_nid_postfix(&leafOnlyCtx) == 1);
+        FreeStoreCtxChain(leafOnlyCtx);
+
+        Require(X509_STORE_set_flags_nid_postfix(store, 0x4 | 0x8) == 1);
+        LibreSslX509StoreContext allCtx{};
+        allCtx.store = store;
+        allCtx.cert = interLeaf;
+        allCtx.untrusted = untrusted;
+        Require(X509_verify_cert_nid_postfix(&allCtx) == 0);
+        Require(X509_STORE_CTX_get_error_nid_postfix(&allCtx) == 12);
+        FreeStoreCtxChain(allCtx);
+
+        free_nid_postfix(untrusted->data);
+        free_nid_postfix(untrusted);
+        X509_STORE_free_nid_postfix(store);
+    }
+
+    {
+        LibreSslX509Store* store = X509_STORE_new_nid_postfix();
+        LibreSslX509Lookup* lookup = X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix());
+        const std::string mixedPath = tmp.WriteText(
+            "mixed_encrypted_key_and_crl.pem",
+            std::string("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n") + InterCrlPem);
+        Require(X509_load_crl_file_nid_postfix(lookup, mixedPath.c_str(), 1) == 1);
+        X509_STORE_free_nid_postfix(store);
+    }
+
+    {
+        FailingBioState st{CaCertPem, std::strlen(CaCertPem), false};
+        LibreSsl::BioMethod method{};
+        method.read = FailingBioRead;
+        LibreSsl::Bio bio{};
+        bio.method = &method;
+        bio.data = &st;
+        bio.initialized = 1;
+        Require(PEM_X509_INFO_read_bio_nid_postfix(&bio, nullptr, nullptr, nullptr) == nullptr);
+    }
+
+    {
+        LibreSslX509Store* store = X509_STORE_new_nid_postfix();
+        Require(X509_STORE_add_cert_nid_postfix(store, ca) == 1);
+        auto verifyHost = [&](LibreSslX509* cert, const char* host, std::uint32_t flags, int expectedRet) {
+            Require(X509_VERIFY_PARAM_set1_host_nid_postfix(store->param, host, 0) == 1);
+            X509_VERIFY_PARAM_set_hostflags_nid_postfix(store->param, flags);
+            LibreSslX509StoreContext ctx{};
+            ctx.store = store;
+            ctx.cert = cert;
+            Require(X509_verify_cert_nid_postfix(&ctx) == expectedRet);
+            if (expectedRet == 0) Require(X509_STORE_CTX_get_error_nid_postfix(&ctx) == 62);
+            FreeStoreCtxChain(ctx);
+        };
+        verifyHost(pwCert, "www1.example.test", 0, 1);
+        verifyHost(pwCert, "www.example.test", 0, 0);
+        verifyHost(pwCert, "www1.example.test", 0x2, 0);
+        verifyHost(pwCert, "cnonly.example.test", 0, 0);
+        verifyHost(pwCert, "cnonly.example.test", 0x1, 1);
+        verifyHost(cnCert, "sub.cnonly.example.test", 0, 1);
+        verifyHost(cnCert, "sub.cnonly.example.test", 0x20, 0);
+        X509_STORE_free_nid_postfix(store);
+    }
+
+    X509_free_nid_postfix(cnCert);
+    X509_free_nid_postfix(pwCert);
+    X509_free_nid_postfix(interLeaf);
+    X509_free_nid_postfix(inter);
+    X509_free_nid_postfix(leaf);
+    X509_free_nid_postfix(ca);
+}
+
 }
 
 int main() {
@@ -889,5 +1192,6 @@ int main() {
     TestX509StoreCrlAndVerifyCert(tmp);
     TestSslCtxAndSslCertAndKey(tmp);
     TestSslSessionAndPeerCerts();
+    TestReviewRegressions(tmp);
     return 0;
 }

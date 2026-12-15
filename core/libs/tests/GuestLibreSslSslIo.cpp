@@ -53,6 +53,52 @@ SAAf1h0V3ZLc0KDO5WssIVOUSQBIu/Uy/OoDlRpO/isEDkpDDnV8MZHT
 -----END PRIVATE KEY-----
 )";
 
+constexpr char ChainRootCert[] = R"(-----BEGIN CERTIFICATE-----
+MIIBRjCB7aADAgECAgID6TAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9DaGFpbiBU
+ZXN0IFJvb3QwHhcNMjYwMTAxMDAwMDAwWhcNMzYwMTAxMDAwMDAwWjAaMRgwFgYD
+VQQDDA9DaGFpbiBUZXN0IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARd
+WeWy75Ck5b/TrxYSiyH/bzm8HwBA+xW4OF48lnFZbX+QvMKPCcXnVeXTeLc3Xr2V
+y8JXYZftKnEj44IRQqeyoyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQE
+AwIBhjAKBggqhkjOPQQDAgNIADBFAiBm6BKU2AjKPfrJthb1pBygI+Hcj7aqnvrT
+6YJJuSwv1wIhAI5FO+oVQotIoVgBZ6QNsK7ci8jkauKz4+UI52vvO4Uz
+-----END CERTIFICATE-----
+)";
+
+constexpr char ChainIntermediateCert[] = R"(-----BEGIN CERTIFICATE-----
+MIIBUDCB+KADAgECAgID6jAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9DaGFpbiBU
+ZXN0IFJvb3QwHhcNMjYwMTAxMDAwMDAwWhcNMzYwMTAxMDAwMDAwWjAiMSAwHgYD
+VQQDDBdDaGFpbiBUZXN0IEludGVybWVkaWF0ZTBZMBMGByqGSM49AgEGCCqGSM49
+AwEHA0IABOP5tRQXZIFs8AeM3mjsJj+2I5zkc++9YerAfJjdWQGSaPJ4PUpDDpOn
+2jv4qIX9k1/SAs4wh5I4Lq6Q+/zWlf+jJjAkMBIGA1UdEwEB/wQIMAYBAf8CAQAw
+DgYDVR0PAQH/BAQDAgGGMAoGCCqGSM49BAMCA0cAMEQCIAmw0aLUkO5JaJZYcr3u
+CvcoRgu5prIfyYTs9dQN6H00AiAtcJ3kvNNsJ8HOXiUa0LunP6PwZ9Xz+VAVl+xV
+xgB1qg==
+-----END CERTIFICATE-----
+)";
+
+constexpr char ChainLeafCert[] = R"(-----BEGIN CERTIFICATE-----
+MIIBXjCCAQSgAwIBAgICA+swCgYIKoZIzj0EAwIwIjEgMB4GA1UEAwwXQ2hhaW4g
+VGVzdCBJbnRlcm1lZGlhdGUwHhcNMjYwMTAxMDAwMDAwWhcNMzYwMTAxMDAwMDAw
+WjAdMRswGQYDVQQDDBJ3d3cqLmNoYWluLmV4YW1wbGUwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAARe55ny6kqytDsOdsdMyOlfKjHzETFXEiBOYUzbjw35abOC/9cD
+ncrBpRQx4k8mcyYoEuo7Pl4DgEYLAuIUndf5oy8wLTAMBgNVHRMBAf8EAjAAMB0G
+A1UdEQQWMBSCEnd3dyouY2hhaW4uZXhhbXBsZTAKBggqhkjOPQQDAgNIADBFAiEA
+kMwGBeY7JD0qzuBb5X9u1LXsD2PIcLrjaEl82WU5NNQCIDfDvVjw1SubuklnVZwY
+Em4Ul7iv/p02hE1H2VZwTJva
+-----END CERTIFICATE-----
+)";
+
+constexpr unsigned char ChainLeafKeyDer[] = {
+    0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20, 0x8a, 0x61, 0x05, 0x83, 0x6b, 0x87, 0xdd, 0x1d, 0x9d,
+    0x5b, 0x07, 0xd4, 0xbf, 0xec, 0x7d, 0x0b, 0x1c, 0x6a, 0x36, 0xdf, 0x73, 0xa7, 0x41, 0x51, 0xde,
+    0x59, 0x71, 0x5b, 0xa6, 0xcd, 0x8c, 0x14, 0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+    0x03, 0x01, 0x07, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x5e, 0xe7, 0x99, 0xf2, 0xea, 0x4a, 0xb2,
+    0xb4, 0x3b, 0x0e, 0x76, 0xc7, 0x4c, 0xc8, 0xe9, 0x5f, 0x2a, 0x31, 0xf3, 0x11, 0x31, 0x57, 0x12,
+    0x20, 0x4e, 0x61, 0x4c, 0xdb, 0x8f, 0x0d, 0xf9, 0x69, 0xb3, 0x82, 0xff, 0xd7, 0x03, 0x9d, 0xca,
+    0xc1, 0xa5, 0x14, 0x31, 0xe2, 0x4f, 0x26, 0x73, 0x26, 0x28, 0x12, 0xea, 0x3b, 0x3e, 0x5e, 0x03,
+    0x80, 0x46, 0x0b, 0x02, 0xe2, 0x14, 0x9d, 0xd7, 0xf9,
+};
+
 constexpr char AuthorityCertificate[] = R"(-----BEGIN CERTIFICATE-----
 MIIBSzCB8qADAgECAgkA+yeZEntfclswCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwN
 YW55cHM1LXRscy1jYTAgFw0yNjEwMjkwNTA4MjJaGA8yMTI2MTAwNTA1MDgyMlow
@@ -1150,6 +1196,88 @@ void TestVerifyParamAndCrlGuards() {
             Require(param != nullptr);
             param->flags |= 0x4;
         });
+
+        requireConnectUnmodelled(mode, [](Client& client) {
+            auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+            Require(param != nullptr);
+            param->flags |= 0x80;
+        });
+
+        requireConnectUnmodelled(mode, [](Client& client) {
+            Require(SSL_CTX_load_verify_mem_nid_postfix(client.ctx, const_cast<char*>(ChainIntermediateCert),
+                                                        static_cast<int>(std::strlen(ChainIntermediateCert))) == 1);
+        });
+    }
+
+    {
+        const std::string leafAndInter = std::string(ChainLeafCert) + ChainIntermediateCert;
+        auto runServerChainHandshake = [&](const char* verifyHost, bool expectSuccess) {
+            int fds[2]{-1, -1};
+            Require(socketpair_nid_postfix(1, 1, 0, fds) == 0);
+            std::thread serverThread([&]() {
+                LibreSslCtx* sctx = SSL_CTX_new_nid_postfix(SSLv23_server_method_nid_postfix());
+                Require(sctx != nullptr);
+                LibreSsl::Bio* certBio = BIO_new_mem_buf_nid_postfix(
+                    const_cast<char*>(ChainLeafCert), static_cast<int>(std::strlen(ChainLeafCert)));
+                LibreSslX509* leafX509 = PEM_read_bio_X509_nid_postfix(certBio, nullptr, nullptr, nullptr);
+                BIO_free_nid_postfix(certBio);
+                Require(leafX509 != nullptr);
+                Require(SSL_CTX_use_certificate_nid_postfix(sctx, leafX509) == 1);
+                X509_free_nid_postfix(leafX509);
+
+                LibreSsl::Bio* interBio = BIO_new_mem_buf_nid_postfix(
+                    const_cast<char*>(ChainIntermediateCert), static_cast<int>(std::strlen(ChainIntermediateCert)));
+                LibreSslX509* interX509 = PEM_read_bio_X509_nid_postfix(interBio, nullptr, nullptr, nullptr);
+                BIO_free_nid_postfix(interBio);
+                Require(interX509 != nullptr);
+                auto* extra = static_cast<LibreSslStack*>(calloc_nid_postfix(1, sizeof(LibreSslStack)));
+                extra->data = static_cast<char**>(calloc_nid_postfix(2, sizeof(char*)));
+                extra->numAlloc = 2;
+                extra->num = 1;
+                extra->data[0] = reinterpret_cast<char*>(interX509);
+                sctx->extraCerts = extra;
+
+                Require(SSL_CTX_use_PrivateKey_ASN1_nid_postfix(
+                            408, sctx, ChainLeafKeyDer, static_cast<std::int64_t>(sizeof(ChainLeafKeyDer))) == 1);
+
+                LibreSslSsl* sssl = SSL_new_nid_postfix(sctx);
+                Require(sssl != nullptr && SSL_set_fd_nid_postfix(sssl, fds[1]) == 1);
+                if (expectSuccess) {
+                    Require(SSL_accept_nid_postfix(sssl) == 1);
+                } else {
+                    bool failed = false;
+                    try {
+                        failed = SSL_accept_nid_postfix(sssl) != 1;
+                    } catch (const std::runtime_error&) {
+                        failed = true;
+                    }
+                    Require(failed);
+                }
+                SSL_free_nid_postfix(sssl);
+                SSL_CTX_free_nid_postfix(sctx);
+                close_nid_postfix(fds[1]);
+            });
+            Client client(fds[0]);
+            Require(SSL_CTX_load_verify_mem_nid_postfix(client.ctx, const_cast<char*>(ChainRootCert),
+                                                        static_cast<int>(std::strlen(ChainRootCert))) == 1);
+            SSL_set_verify_nid_postfix(client.ssl, LibreSslTls::SslVerifyPeer, nullptr);
+            auto* param = static_cast<LibreSslX509VerifyParam*>(SSL_get0_param_nid_postfix(client.ssl));
+            Require(param != nullptr);
+            Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, verifyHost, 0) == 1);
+            const int connected = SSL_connect_nid_postfix(client.ssl);
+            if (expectSuccess) {
+                Require(connected == 1);
+                Require(SSL_get_verify_result_nid_postfix(client.ssl) == 0);
+            } else {
+                Require(connected == -1 && SSL_get_error_nid_postfix(client.ssl, connected) == SslErrorSsl);
+                Require(SSL_get_verify_result_nid_postfix(client.ssl) == VerifyErrorHostnameMismatch);
+            }
+            close_nid_postfix(fds[0]);
+            serverThread.join();
+        };
+        static_cast<void>(leafAndInter);
+        runServerChainHandshake("www1.chain.example", true);
+        runServerChainHandshake("www.chain.example", false);
     }
 }
 

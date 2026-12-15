@@ -24,7 +24,14 @@ int LibreSslCertSlotForPkey_nid_no_patch(const void* pkey);
 int LibreSslCertSlotForX509_nid_no_patch(LibreSslX509* certificate);
 int LibreSslX509StoreAddCertStatus_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
 int LibreSslX509StoreAddCrlStatus_nid_no_patch(LibreSslX509Store* store, void* crlPointer);
+int LibreSslX509StoreAddBatch_nid_no_patch(LibreSslX509Store* store, LibreSslX509* const* certs, std::size_t certCount,
+                                          void* const* crls, std::size_t crlCount);
 std::size_t LibreSslX509CopyDer_nid_no_patch(const LibreSslX509* certificate, unsigned char* out, std::size_t capacity);
+bool LibreSslX509IsSelfIssued_nid_no_patch(const LibreSslX509* certificate);
+bool LibreSslX509SubjectHash_nid_no_patch(const LibreSslX509* certificate, std::uint32_t* outHash);
+bool LibreSslX509CrlIssuerHash_nid_no_patch(const LibreSslX509Crl* crl, std::uint32_t* outHash);
+std::size_t LibreSslPkeyCopyDer_nid_no_patch(const void* pkey, unsigned char* out, std::size_t capacity);
+std::size_t LibreSslEcPrivateKeyCopyDer_nid_no_patch(const EcKey* key, unsigned char* out, std::size_t capacity);
 bool LibreSslValidateX509AuxDer_nid_no_patch(const unsigned char* data, std::size_t length);
 
 }

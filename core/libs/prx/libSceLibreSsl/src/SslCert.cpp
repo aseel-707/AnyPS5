@@ -374,16 +374,114 @@ void* DecodePrivateKeyDer(int type, const unsigned char* data, std::int64_t leng
     return nullptr;
 }
 
-std::vector<unsigned char> ReadAllBio(LibreSsl::Bio* bio) {
-    std::vector<unsigned char> out;
-    if (!bio || !bio->method || !bio->method->read) return out;
+bool ReadAllBio(LibreSsl::Bio* bio, std::vector<unsigned char>& out, const char* caller) {
+    constexpr int BioFlagsShouldRetry = 0x08;
+    out.clear();
+    if (!bio) return false;
     char chunk[4096];
     for (;;) {
-        const int got = bio->method->read(bio, chunk, sizeof(chunk));
-        if (got <= 0) break;
-        out.insert(out.end(), reinterpret_cast<unsigned char*>(chunk), reinterpret_cast<unsigned char*>(chunk) + got);
+        const LibreSsl::Bio bioCopy = LoadGuest(bio, caller);
+        if (!bioCopy.method) return false;
+        const LibreSsl::BioMethod methodCopy = LoadGuest(bioCopy.method, caller);
+        if (!methodCopy.read) return false;
+        const int got = methodCopy.read(bio, chunk, sizeof(chunk));
+        if (got > 0) {
+            out.insert(out.end(), reinterpret_cast<unsigned char*>(chunk), reinterpret_cast<unsigned char*>(chunk) + got);
+            continue;
+        }
+        if (got == 0) return true;
+        const LibreSsl::Bio afterRead = LoadGuest(bio, caller);
+        if ((afterRead.flags & BioFlagsShouldRetry) != 0) return true;
+        return false;
     }
-    return out;
+}
+
+struct StagedVerifyItems {
+    std::vector<LibreSslX509*> certs;
+    std::vector<LibreSslX509Crl*> crls;
+    ~StagedVerifyItems() {
+        for (LibreSslX509* cert : certs) X509_free_nid_postfix(cert);
+        for (LibreSslX509Crl* crl : crls) LibreSslX509CrlFree_nid_no_patch(crl);
+    }
+};
+
+int StageInfos(LibreSslStack* infos, StagedVerifyItems& staged, bool filterHash, bool isCrlEntry, std::uint32_t expectedHash) {
+    if (!infos) return 0;
+    int parsed = 0;
+    for (int i = 0; i < infos->num; ++i) {
+        auto* info = reinterpret_cast<LibreSslX509Info*>(infos->data[i]);
+        if (!info) continue;
+        if (info->x509) {
+            ++parsed;
+            bool accept = !filterHash;
+            if (filterHash && !isCrlEntry) {
+                std::uint32_t hash = 0;
+                accept = LibreSslX509SubjectHash_nid_no_patch(info->x509, &hash) && hash == expectedHash;
+            }
+            if (accept) {
+                staged.certs.push_back(info->x509);
+                info->x509 = nullptr;
+            }
+        }
+        if (info->crl) {
+            ++parsed;
+            bool accept = !filterHash;
+            if (filterHash && isCrlEntry) {
+                std::uint32_t hash = 0;
+                accept = LibreSslX509CrlIssuerHash_nid_no_patch(static_cast<const LibreSslX509Crl*>(info->crl), &hash) &&
+                         hash == expectedHash;
+            }
+            if (accept) {
+                staged.crls.push_back(static_cast<LibreSslX509Crl*>(info->crl));
+                info->crl = nullptr;
+            }
+        }
+    }
+    return parsed;
+}
+
+bool StageVerifyFile(const char* file, StagedVerifyItems& staged, bool filterHash, bool isCrlEntry, std::uint32_t expectedHash) {
+    LibreSsl::Bio* bio = BIO_new_nid_postfix(BIO_s_file_nid_postfix());
+    if (!bio) return false;
+    struct BioGuard {
+        LibreSsl::Bio* ptr;
+        ~BioGuard() { BIO_free_nid_postfix(ptr); }
+    } guard{bio};
+    if (BIO_ctrl_nid_postfix(bio, BioControlSetFilename, BioClose | BioFileRead, const_cast<char*>(file)) <= 0)
+        return false;
+    LibreSslStack* infos = PEM_X509_INFO_read_bio_nid_postfix(bio, nullptr, nullptr, nullptr);
+    if (!infos) return false;
+    const int parsed = StageInfos(infos, staged, filterHash, isCrlEntry, expectedHash);
+    sk_pop_free_nid_postfix(infos, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
+    return parsed > 0;
+}
+
+bool ParseHashedCaPathEntry(std::string_view entryName, std::uint32_t& outHash, bool& outIsCrl) {
+    if (entryName.size() < 10 || entryName[8] != '.') return false;
+    std::uint32_t hash = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(entryName[i]);
+        std::uint32_t nibble = 0;
+        if (ch >= '0' && ch <= '9') nibble = static_cast<std::uint32_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') nibble = static_cast<std::uint32_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') nibble = static_cast<std::uint32_t>(ch - 'A' + 10);
+        else return false;
+        hash = (hash << 4) | nibble;
+    }
+    std::size_t idx = 9;
+    bool isCrl = false;
+    if (entryName[idx] == 'r') {
+        isCrl = true;
+        ++idx;
+        if (idx >= entryName.size()) return false;
+    }
+    for (; idx < entryName.size(); ++idx) {
+        const unsigned char ch = static_cast<unsigned char>(entryName[idx]);
+        if (ch < '0' || ch > '9') return false;
+    }
+    outHash = hash;
+    outIsCrl = isCrl;
+    return true;
 }
 
 bool PushToGuestStack(LibreSslStack*& stack, void* item) {
@@ -408,42 +506,6 @@ bool PushToGuestStack(LibreSslStack*& stack, void* item) {
     stack->data[stack->num++] = static_cast<char*>(item);
     stack->sorted = 0;
     return true;
-}
-
-int AddInfosToStore(LibreSslX509Store* store, LibreSslStack* infos) {
-    if (!store || !infos) return 0;
-    int added = 0;
-    for (int i = 0; i < infos->num; ++i) {
-        auto* info = reinterpret_cast<LibreSslX509Info*>(infos->data[i]);
-        if (!info) continue;
-        if (info->x509) {
-            const int status = LibreSslX509StoreAddCertStatus_nid_no_patch(store, info->x509);
-            if (status == 0) return 0;
-            ++added;
-        }
-        if (info->crl) {
-            const int status = LibreSslX509StoreAddCrlStatus_nid_no_patch(store, info->crl);
-            if (status == 0) return 0;
-            ++added;
-        }
-    }
-    return added;
-}
-
-bool LoadVerifyFile(LibreSslX509Store* store, const char* file) {
-    LibreSsl::Bio* bio = BIO_new_nid_postfix(BIO_s_file_nid_postfix());
-    if (!bio) return false;
-    struct BioGuard {
-        LibreSsl::Bio* ptr;
-        ~BioGuard() { BIO_free_nid_postfix(ptr); }
-    } guard{bio};
-    if (BIO_ctrl_nid_postfix(bio, BioControlSetFilename, BioClose | BioFileRead, const_cast<char*>(file)) <= 0)
-        return false;
-    LibreSslStack* infos = PEM_X509_INFO_read_bio_nid_postfix(bio, nullptr, nullptr, nullptr);
-    if (!infos) return false;
-    const int added = AddInfosToStore(store, infos);
-    sk_pop_free_nid_postfix(infos, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
-    return added > 0;
 }
 
 }
@@ -511,7 +573,11 @@ int APS5_VABI SSL_CTX_use_certificate_file_nid_postfix(LibreSslCtx* ctx, const c
     }
     LibreSslX509* x509 = nullptr;
     if (type == SslFileTypeAsn1) {
-        const std::vector<unsigned char> der = ReadAllBio(input);
+        std::vector<unsigned char> der;
+        if (!ReadAllBio(input, der, __func__)) {
+            PutSslError(ErrReasonSystem);
+            return 0;
+        }
         const unsigned char* p = der.data();
         x509 = d2i_X509_nid_postfix(nullptr, &p, static_cast<std::int64_t>(der.size()));
     } else {
@@ -649,7 +715,11 @@ int APS5_VABI SSL_CTX_use_PrivateKey_file_nid_postfix(LibreSslCtx* ctx, const ch
         }
         pkey = PEM_read_bio_PrivateKey_nid_postfix(input, nullptr, cb, userData);
     } else {
-        const std::vector<unsigned char> der = ReadAllBio(input);
+        std::vector<unsigned char> der;
+        if (!ReadAllBio(input, der, __func__)) {
+            PutSslError(ErrReasonSystem);
+            return 0;
+        }
         pkey = DecodePrivateKeyDer(PkeyRsa, der.data(), static_cast<std::int64_t>(der.size()), __func__);
         if (!pkey) {
             ERR_clear_error_nid_postfix();
@@ -702,9 +772,10 @@ int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const 
     if (!file && !path) return 0;
     auto* store = static_cast<LibreSslX509Store*>(ctxCopy.certStore);
     if (!store) return 0;
+    StagedVerifyItems staged;
     if (file) {
         const std::string fileStr = ReadGuestCString(file, __func__);
-        if (!LoadVerifyFile(store, fileStr.c_str())) {
+        if (!StageVerifyFile(fileStr.c_str(), staged, false, false, 0)) {
             PutSslError(ErrReasonX509);
             return 0;
         }
@@ -722,35 +793,19 @@ int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const 
         } dirGuard{dir};
         GuestDirectoryEntry entry {};
         GuestDirectoryEntry* result = nullptr;
-        auto isHashedCaPathEntry = [](std::string_view entryName) {
-            if (entryName.size() < 10 || entryName[8] != '.') return false;
-            for (std::size_t i = 0; i < 8; ++i) {
-                const unsigned char ch = static_cast<unsigned char>(entryName[i]);
-                const bool isHex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
-                if (!isHex) return false;
-            }
-            std::size_t idx = 9;
-            if (entryName[idx] == 'r') {
-                ++idx;
-                if (idx >= entryName.size()) return false;
-            }
-            for (; idx < entryName.size(); ++idx) {
-                const unsigned char ch = static_cast<unsigned char>(entryName[idx]);
-                if (ch < '0' || ch > '9') return false;
-            }
-            return true;
-        };
         int readStatus = 0;
         while ((readStatus = readdir_r_nid_postfix(dir, &entry, &result)) == 0 && result != nullptr) {
             const std::size_t nameLen = std::min<std::size_t>(entry.nameLength, sizeof(entry.name) - 1);
             const std::string name(entry.name, nameLen);
             if (name == "." || name == "..") continue;
             if (entry.type != 0 && entry.type != 8 && entry.type != 10) continue;
-            if (!isHashedCaPathEntry(name)) continue;
+            std::uint32_t expectedHash = 0;
+            bool isCrlEntry = false;
+            if (!ParseHashedCaPathEntry(name, expectedHash, isCrlEntry)) continue;
             std::string entryPath = pathStr;
             if (!entryPath.empty() && entryPath.back() != '/') entryPath.push_back('/');
             entryPath += name;
-            if (!LoadVerifyFile(store, entryPath.c_str())) {
+            if (!StageVerifyFile(entryPath.c_str(), staged, true, isCrlEntry, expectedHash)) {
                 PutSslError(ErrReasonX509);
                 return 0;
             }
@@ -759,6 +814,12 @@ int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const 
             PutSslError(ErrReasonX509);
             return 0;
         }
+    }
+    std::vector<void*> crlPtrs(staged.crls.begin(), staged.crls.end());
+    if (!LibreSslX509StoreAddBatch_nid_no_patch(store, staged.certs.data(), staged.certs.size(),
+                                                crlPtrs.data(), crlPtrs.size())) {
+        PutSslError(ErrReasonX509);
+        return 0;
     }
     return 1;
 }
@@ -775,9 +836,15 @@ int APS5_VABI SSL_CTX_load_verify_mem_nid_postfix(LibreSslCtx* ctx, void* buffer
     LibreSslStack* infos = PEM_X509_INFO_read_bio_nid_postfix(bio, nullptr, nullptr, nullptr);
     BIO_free_nid_postfix(bio);
     if (!infos) return 0;
-    const int added = AddInfosToStore(store, infos);
+    StagedVerifyItems staged;
+    const int parsed = StageInfos(infos, staged, false, false, 0);
     sk_pop_free_nid_postfix(infos, reinterpret_cast<StackElementFree>(X509_INFO_free_nid_postfix));
-    return added > 0 ? 1 : 0;
+    if (parsed <= 0) return 0;
+    std::vector<void*> crlPtrs(staged.crls.begin(), staged.crls.end());
+    return LibreSslX509StoreAddBatch_nid_no_patch(store, staged.certs.data(), staged.certs.size(),
+                                                  crlPtrs.data(), crlPtrs.size())
+        ? 1
+        : 0;
 }
 
 int APS5_VABI SSL_use_certificate_ASN1_nid_postfix(LibreSslSsl* ssl, const unsigned char* data, int length) {
