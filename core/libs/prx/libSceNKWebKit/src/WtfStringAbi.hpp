@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -83,7 +84,9 @@ struct String {
     StringImpl* impl;
     String() : impl(nullptr) {}
     explicit String(StringImpl* value) : impl(value) {}
-    String(const String& other) : impl(other.impl) { if (impl) impl->refCount += 2; }
+    String(const String& other) : impl(other.impl) {
+        if (impl) std::atomic_ref<unsigned>(impl->refCount).fetch_add(2, std::memory_order_relaxed);
+    }
     String(String&& other) noexcept : impl(std::exchange(other.impl, nullptr)) {}
     ~String() { Release(impl); }
     String& operator=(String other) noexcept { std::swap(impl, other.impl); return *this; }

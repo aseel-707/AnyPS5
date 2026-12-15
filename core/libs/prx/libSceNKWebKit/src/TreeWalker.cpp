@@ -56,9 +56,11 @@
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/NodeRefCount.hpp"
 
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -75,7 +77,6 @@ using NKWebKit::WebCoreAbi::NodeVtable;
 using NKWebKit::WebCoreAbi::TreeWalker;
 using NKWebKit::WtfAbi::StringImpl;
 
-constexpr std::uint32_t RefCountIncrement = 2;
 constexpr std::uint16_t FilterAccept = 1;
 constexpr std::uint16_t FilterReject = 2;
 constexpr std::uint16_t FilterSkip = 3;
@@ -84,32 +85,42 @@ constexpr std::int32_t ExistingExceptionError = 36;
 constexpr std::int32_t CallbackExceptionThrown = 1;
 
 void RefNode(Node* node) {
-    node->refCountAndParentBit += RefCountIncrement;
+    NKWebKit::WebCoreAbi::AddNodeRefCount(node, 1, __func__);
 }
 
 void DerefNode(Node* node) {
-    const std::uint32_t updatedRefCount = node->refCountAndParentBit - RefCountIncrement;
-    if (!updatedRefCount) NotImplemented_nid_no_patch("_ZN7WebCore4Node14removedLastRefEv");
-    node->refCountAndParentBit = updatedRefCount;
+    NKWebKit::WebCoreAbi::SubNodeRefCount(node, 1, false, __func__);
 }
 
 class NodePtr {
     Node* node;
+    int uncaughtOnEntry{std::uncaught_exceptions()};
 
 public:
     explicit NodePtr(Node* value) : node(value) {
-        if (node) RefNode(node);
+        if (node) {
+            NKWebKit::WebCoreAbi::EnsurePendingNodeReleaseCapacity(1);
+            RefNode(node);
+        }
     }
 
     NodePtr(const NodePtr&) = delete;
     NodePtr& operator=(const NodePtr&) = delete;
 
     ~NodePtr() noexcept(false) {
-        if (node) DerefNode(node);
+        if (!node) return;
+        if (std::uncaught_exceptions() > uncaughtOnEntry) {
+            NKWebKit::WebCoreAbi::ReleaseNodeRefDuringUnwind(node, __func__);
+            return;
+        }
+        DerefNode(node);
     }
 
     void Assign(Node* value) {
-        if (value) RefNode(value);
+        if (value) {
+            NKWebKit::WebCoreAbi::EnsurePendingNodeReleaseCapacity(1);
+            RefNode(value);
+        }
         Node* old = std::exchange(node, value);
         if (old) DerefNode(old);
     }
@@ -201,20 +212,21 @@ void SetException(ExceptionOrNode& result, const FilterResult& filterResult) {
     result.hasValue = false;
 }
 
-void RequireReleasable(const Node* old, const Node* replacement) {
-    if (old != replacement && old->refCountAndParentBit - RefCountIncrement == 0) NotImplemented_nid_no_patch("_ZN7WebCore4Node14removedLastRefEv");
-}
-
 void ReplaceCurrent(TreeWalker& walker, NodePtr& node) {
     Node* old = walker.current;
-    RequireReleasable(old, node.Get());
-    walker.current = node.Release();
+    if (old == node.Get()) {
+        DerefNode(node.Get());
+        node.Release();
+        return;
+    }
     DerefNode(old);
+    walker.current = node.Release();
 }
 
 TreeWalker& Walker(TreeWalker* self, ExceptionOrNode* result, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + ": null TreeWalker");
     if (!result) throw std::invalid_argument(std::string(function) + ": null result");
+    NKWebKit::WebCoreAbi::FlushPendingNodeReleases(function);
     return *self;
 }
 
@@ -384,11 +396,10 @@ extern "C" {
 void APS5_VABI _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(TreeWalker* self, Node* node) {
     if (!self) throw std::invalid_argument("TreeWalker::setCurrentNode: null TreeWalker");
     if (!node) throw std::invalid_argument("TreeWalker::setCurrentNode: null node");
+    NKWebKit::WebCoreAbi::FlushPendingNodeReleases(__func__);
     Node* old = self->current;
-    RequireReleasable(old, node);
-    RefNode(node);
-    self->current = node;
-    DerefNode(old);
+    if (old == node) return;
+    NKWebKit::WebCoreAbi::SwapNodeRefCount(node, old, [&] { self->current = node; }, __func__);
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker10parentNodeEv(ExceptionOrNode* result, TreeWalker* self) {

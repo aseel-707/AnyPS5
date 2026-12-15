@@ -37,6 +37,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -305,7 +306,7 @@ void APS5_VABI _ZN3WTF8JSONImpl5ValueC2Ed(Value* self, double value) {
 void APS5_VABI _ZN3WTF8JSONImpl5ValueC1ERKNS_6StringE(Value* self, const String& value) {
     InitValue(self, ValueType::String);
     Checked(self).data.string = value.impl;
-    if (value.impl) value.impl->refCount += 2U;
+    if (value.impl) std::atomic_ref<unsigned>(value.impl->refCount).fetch_add(2U, std::memory_order_relaxed);
 }
 
 void APS5_VABI _ZN3WTF8JSONImpl5ValueC2ERKNS_6StringE(Value* self, const String& value) {
