@@ -727,9 +727,22 @@ void CheckMemoryExports() {
                 void* outsideBase = VirtualAlloc(nullptr, PageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
                 Require(outsideBase != nullptr, "VirtualAlloc for outside-arena sibling release test failed");
 #else
-                void* outsideBase = ::mmap(nullptr, PageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                Require(outsideBase != MAP_FAILED && outsideBase != nullptr,
+                void* outsideRaw = ::mmap(nullptr, PageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                Require(outsideRaw != MAP_FAILED && outsideRaw != nullptr,
                         "mmap for outside-arena sibling release test failed");
+                const auto rawAddr = reinterpret_cast<std::uintptr_t>(outsideRaw);
+                const auto alignedAddr = (rawAddr + PageSize - 1) & ~(PageSize - 1);
+                if (alignedAddr > rawAddr) {
+                    Require(::munmap(outsideRaw, alignedAddr - rawAddr) == 0,
+                            "unmap prefix for outside-arena sibling release test failed");
+                }
+                const auto rawEnd = rawAddr + PageSize * 3;
+                const auto alignedEnd = alignedAddr + PageSize * 2;
+                if (rawEnd > alignedEnd) {
+                    Require(::munmap(reinterpret_cast<void*>(alignedEnd), rawEnd - alignedEnd) == 0,
+                            "unmap suffix for outside-arena sibling release test failed");
+                }
+                void* outsideBase = reinterpret_cast<void*>(alignedAddr);
                 Require(!GuestArena::GuestArenaContains_nid_postfix(outsideBase, PageSize * 2),
                         "mmap for outside-arena sibling release test unexpectedly landed inside GuestArena");
 #endif
@@ -891,6 +904,61 @@ void CheckMemoryExports() {
             Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(trappedTarget), PageSize) == 0,
                     "unmap after read-trap replacement test failed");
         }
+#ifdef __APPLE__
+        {
+            void* collectTarget = nullptr;
+            Require(sceKernelMapFlexibleMemoryInternal(&collectTarget, PageSize, GuestProtReadWrite, 0) == 0 && collectTarget != nullptr,
+                    "initial flexible map for macOS concurrent collect replacement test failed");
+            if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+                auto* bytes = static_cast<unsigned char*>(collectTarget);
+                bytes[0] = 0x3a;
+                void* replaceGuard = GuestWriteWatch::GuestWriteWatchBeginReplace_nid_no_patch();
+                Require(replaceGuard != nullptr, "GuestWriteWatchBeginReplace returned null on macOS");
+                std::atomic<bool> collectorStarted{false};
+                std::atomic<bool> collectorFinished{false};
+                std::atomic<bool> collectorResult{true};
+                std::thread collector([&] {
+                    collectorStarted.store(true, std::memory_order_release);
+                    const auto ignoreWritten = [](void*, std::uintptr_t, std::uintptr_t) {};
+                    const bool ok = GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(
+                        reinterpret_cast<std::uintptr_t>(collectTarget), PageSize, ignoreWritten, nullptr);
+                    collectorResult.store(ok, std::memory_order_release);
+                    collectorFinished.store(true, std::memory_order_release);
+                });
+                while (!collectorStarted.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                Require(!collectorFinished.load(std::memory_order_acquire),
+                        "Watch::Collect ran while replace transition guard was held on macOS");
+                Require(::mmap(collectTarget, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == collectTarget,
+                        "fixed anonymous mmap during macOS concurrent collect test failed");
+                GuestWriteWatch::GuestWriteWatchDiscardReplacing_nid_no_patch(replaceGuard, collectTarget, PageSize, PROT_READ | PROT_WRITE);
+                GuestWriteWatch::GuestWriteWatchEndReplace_nid_no_patch(replaceGuard);
+                collector.join();
+                Require(collectorFinished.load(std::memory_order_acquire),
+                        "collector did not finish after replace transition guard release on macOS");
+                Require(!collectorResult.load(std::memory_order_acquire),
+                        "collector unexpectedly reported coverage after DiscardReplacing on macOS");
+                GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(collectTarget, PageSize);
+                mach_vm_address_t regionAddr = reinterpret_cast<std::uintptr_t>(collectTarget);
+                mach_vm_size_t regionSize = 0;
+                vm_region_basic_info_data_64_t regionInfo{};
+                mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t regionObject = MACH_PORT_NULL;
+                Require(mach_vm_region(mach_task_self(), &regionAddr, &regionSize, VM_REGION_BASIC_INFO_64,
+                                       reinterpret_cast<vm_region_info_t>(&regionInfo), &regionCount, &regionObject) == KERN_SUCCESS &&
+                            regionAddr <= reinterpret_cast<std::uintptr_t>(collectTarget) &&
+                            regionAddr + regionSize >= reinterpret_cast<std::uintptr_t>(collectTarget) + PageSize &&
+                            (regionInfo.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE),
+                        "concurrent Collect left fixed replacement read-only on macOS");
+                bytes[0] = 0x6b;
+                Require(bytes[0] == 0x6b, "write to replaced page failed after concurrent Collect on macOS");
+            }
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(collectTarget), PageSize) == 0,
+                    "unmap after macOS concurrent collect replacement test failed");
+        }
+#endif
 #endif
 #ifdef _WIN32
         {

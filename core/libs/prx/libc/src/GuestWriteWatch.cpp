@@ -1397,6 +1397,7 @@ public:
         if (end <= begin) return true;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
         {
+            const std::shared_lock transitionLock(_transitionLock);
             const Lock lock(_lock);
             if (take != Take::Fresh && !covers(begin, end)) return false;
             forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
@@ -1602,6 +1603,11 @@ public:
         if (std::any_of(same, other, [&](const auto& trap) { return trap.second == end; })) return true;
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
+        bool readWrite = true;
+        forEachPage(first, last, [&](std::uintptr_t, std::uint8_t& state) {
+            if ((state & ProtectionMask) != (PROT_READ | PROT_WRITE)) readWrite = false;
+        });
+        if (!readWrite) return false;
         if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) return false;
         _traps.emplace(begin, end);
         forEachPage(first, last, [](std::uintptr_t, std::uint8_t& state) { state |= ReadTrapped; });
