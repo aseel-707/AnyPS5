@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <limits>
+#include <list>
 #include <iterator>
 #include <map>
 #include <stdexcept>
@@ -64,6 +65,9 @@ struct Registry {
     std::vector<ListedBlock> listed;
     std::uint64_t backingSerials = 0;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retiring;
+    std::list<std::pair<std::uintptr_t, std::size_t>> pendingUnmaps;
+    std::list<std::pair<std::uintptr_t, std::size_t>> freeUnmapNodes;
+    std::uint64_t pendingUnmapsEpoch = 0;
 };
 
 Registry& registry() {
@@ -257,9 +261,107 @@ std::uint64_t logChanges(std::span<const std::pair<std::uint64_t, std::uint64_t>
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> invalidator{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> pinWaiter{nullptr};
+std::atomic<void (*)(std::uintptr_t, std::size_t)> leaseCacheDropper{nullptr};
 std::atomic<void (*)(const Mapped&, std::uint64_t)> gpuMapObserver{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> unmapObserver{nullptr};
+std::atomic<std::uint64_t> unmapObserverEpoch{0};
 std::atomic<std::uint32_t> gpuMapObserverCalls{0};
+
+void syncPendingUnmapsEpoch(Registry& state) noexcept {
+    const auto epoch = unmapObserverEpoch.load(std::memory_order_acquire);
+    if (state.pendingUnmapsEpoch != epoch) {
+        state.pendingUnmaps.clear();
+        state.pendingUnmapsEpoch = epoch;
+    }
+}
+
+void reserveUnmapNodes(std::size_t count = 1) {
+    auto& state = registry();
+    while (state.freeUnmapNodes.size() < count) {
+        std::list<std::pair<std::uintptr_t, std::size_t>> node(1);
+        state.freeUnmapNodes.splice(state.freeUnmapNodes.end(), node);
+    }
+}
+
+void drainPendingUnmaps(bool throwOnFailure) {
+    auto& state = registry();
+    syncPendingUnmapsEpoch(state);
+    while (!state.pendingUnmaps.empty()) {
+        const auto observer = unmapObserver.load(std::memory_order_acquire);
+        if (observer == nullptr) {
+            state.pendingUnmaps.clear();
+            return;
+        }
+        const auto [pendingAddress, pendingBytes] = state.pendingUnmaps.front();
+        try {
+            observer(pendingAddress, pendingBytes);
+        } catch (...) {
+            if (throwOnFailure) throw;
+            return;
+        }
+        auto done = state.pendingUnmaps.begin();
+        if (state.freeUnmapNodes.size() < 4) {
+            state.freeUnmapNodes.splice(state.freeUnmapNodes.end(), state.pendingUnmaps, done);
+        } else {
+            state.pendingUnmaps.erase(done);
+        }
+    }
+}
+
+void drainPendingUnmapsOverlapping(std::uintptr_t address, std::size_t bytes) {
+    auto& state = registry();
+    syncPendingUnmapsEpoch(state);
+    if (state.pendingUnmaps.empty()) return;
+    drainPendingUnmaps(false);
+    if (state.pendingUnmaps.empty() || bytes == 0) return;
+    const auto end = address + bytes;
+    for (auto it = state.pendingUnmaps.begin(); it != state.pendingUnmaps.end();) {
+        const auto [pendingAddress, pendingBytes] = *it;
+        const auto pendingEnd = pendingAddress + pendingBytes;
+        if (pendingAddress < end && address < pendingEnd) {
+            const auto observer = unmapObserver.load(std::memory_order_acquire);
+            if (observer == nullptr) {
+                state.pendingUnmaps.clear();
+                return;
+            }
+            observer(pendingAddress, pendingBytes);
+            auto next = std::next(it);
+            if (state.freeUnmapNodes.size() < 4) {
+                state.freeUnmapNodes.splice(state.freeUnmapNodes.end(), state.pendingUnmaps, it);
+            } else {
+                state.pendingUnmaps.erase(it);
+            }
+            it = next;
+        } else {
+            ++it;
+        }
+    }
+}
+
+void notifyUnmapObserver(std::uintptr_t address, std::size_t bytes) noexcept {
+    if (bytes == 0) return;
+    drainPendingUnmaps(false);
+    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) {
+        try {
+            observer(address, bytes);
+            return;
+        } catch (...) {
+        }
+        auto& state = registry();
+        syncPendingUnmapsEpoch(state);
+        if (unmapObserver.load(std::memory_order_acquire) == nullptr) return;
+        if (!state.freeUnmapNodes.empty()) {
+            auto node = state.freeUnmapNodes.begin();
+            *node = {address, bytes};
+            state.pendingUnmaps.splice(state.pendingUnmaps.end(), state.freeUnmapNodes, node);
+            return;
+        }
+        try {
+            state.pendingUnmaps.emplace_back(address, bytes);
+        } catch (...) {
+        }
+    }
+}
 
 std::chrono::milliseconds pinWait() {
     static const std::chrono::milliseconds value{[] {
@@ -389,10 +491,12 @@ bool backWritableImageAnonymously() {
 }
 
 void* GuestAllocationsBegin_nid_postfix() {
-    auto* state = new MutationState{std::unique_lock<std::shared_mutex>(registry().mutex), {}};
+    auto state = std::make_unique<MutationState>(MutationState{std::unique_lock<std::shared_mutex>(registry().mutex), {}});
+    state->changed.reserve(2);
+    state->unpinned.reserve(2);
     registry().readableLease.reset();
     registry().allLease.reset();
-    return state;
+    return state.release();
 }
 
 void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
@@ -477,6 +581,10 @@ void GuestAllocationsNoteGpuMapping_nid_postfix(void* mutation, const void* poin
 
 void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t, std::size_t)) {
     pinWaiter.store(callback, std::memory_order_release);
+}
+
+void GuestAllocationsSetLeaseCacheDropper_nid_no_patch(void (*callback)(std::uintptr_t, std::size_t)) noexcept {
+    leaseCacheDropper.store(callback, std::memory_order_release);
 }
 
 #ifdef _WIN32
@@ -690,6 +798,7 @@ void GuestAllocationsAddGpu_nid_no_patch(void* mutation, void* pointer, std::siz
         const auto& previous = *std::prev(next)->second;
         require(previous.address + previous.bytes <= address, "overlapping guest allocation");
     }
+    drainPendingUnmapsOverlapping(address, bytes);
     ranges.emplace(address, std::make_shared<const Range>(Range{address, bytes, readable, writable, address, bytes, true, gpu, freshBacking(), gpuWritable}));
     dropListed(address);
     noteMapChange(mutation);
@@ -944,6 +1053,7 @@ std::size_t GuestAllocationsUsableSize_nid_no_patch(const void* pointer) {
 void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     const auto range = GuestAllocationsFind_nid_postfix(mutation, pointer);
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, range.bytes);
+    reserveUnmapNodes();
     recordChange(mutation, pointer, range.bytes);
     auto& ranges = registry().ranges;
     const auto exact = ranges.find(range.address);
@@ -955,7 +1065,216 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
         registry().listed.clear();
     }
     noteMapChange(mutation);
-    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(range.address, range.bytes);
+    notifyUnmapObserver(range.address, range.bytes);
+}
+
+void GuestAllocationsRollbackRemove_nid_no_patch(void* mutation, const void* pointer) noexcept {
+    if (pointer == nullptr) return;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    auto& ranges = registry().ranges;
+    const auto exact = ranges.find(address);
+    if (exact != ranges.end() && exact->second->allocationAddress == address && exact->second->allocationBytes == exact->second->bytes) {
+        dropListed(exact->first);
+        ranges.erase(exact);
+        noteMapChange(mutation);
+        return;
+    }
+    const auto removed = std::erase_if(ranges, [&](const auto& entry) { return entry.second->allocationAddress == address; });
+    if (removed != 0) {
+        registry().listed.clear();
+        noteMapChange(mutation);
+    }
+}
+
+bool GuestAllocationsTryRemove_nid_no_patch(void* mutation, const void* pointer) {
+    auto* state = static_cast<MutationState*>(mutation);
+    bool droppedCache = false;
+    Range range{};
+    for (;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+        auto& ranges = registry().ranges;
+        const auto exactCheck = ranges.find(address);
+        if (exactCheck != ranges.end() && exactCheck->second->allocationAddress == address && exactCheck->second->allocationBytes == exactCheck->second->bytes) {
+            if (!exactCheck->second->releasable) throw std::runtime_error("guest image memory is not a releasable allocation");
+            const auto& entry = *exactCheck->second;
+            range = {address, entry.allocationBytes, entry.readable, entry.writable, address, entry.allocationBytes, entry.releasable, entry.gpu, entry.backingSerial, entry.gpuWritable, entry.mappingSerial};
+        } else {
+            bool found = false;
+            for (const auto& [base, entry] : ranges) {
+                if (entry->allocationAddress == address) {
+                    if (!entry->releasable) throw std::runtime_error("guest image memory is not a releasable allocation");
+                    range = {address, entry->allocationBytes, entry->readable, entry->writable, address, entry->allocationBytes, entry->releasable, entry->gpu, entry->backingSerial, entry->gpuWritable, entry->mappingSerial};
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (droppedCache) return false;
+                throw std::runtime_error("guest allocation is not registered");
+            }
+        }
+        registry().readableLease.reset();
+        registry().allLease.reset();
+        dropListedOverlapping(range.address, range.bytes);
+        const auto end = range.address + range.bytes;
+        bool pinned = false;
+        auto it = ranges.upper_bound(range.address);
+        if (it != ranges.begin()) --it;
+        for (; it != ranges.end(); ++it) {
+            const auto& [base, entry] = *it;
+            if (base >= end && base != range.address) break;
+            if (((range.address < base + entry->bytes && base < end) || base == range.address) && entry.use_count() != 1) {
+                pinned = true;
+                break;
+            }
+        }
+        if (!pinned) break;
+        if (droppedCache) return false;
+        const auto dropper = leaseCacheDropper.load(std::memory_order_acquire);
+        if (dropper == nullptr) return false;
+        droppedCache = true;
+        if (state != nullptr && state->lock.owns_lock()) {
+            state->lock.unlock();
+            try {
+                dropper(range.address, range.bytes);
+            } catch (...) {
+                state->lock.lock();
+                throw;
+            }
+            state->lock.lock();
+        } else {
+            dropper(range.address, range.bytes);
+        }
+    }
+    reserveUnmapNodes();
+    if (state != nullptr && range.bytes != 0) state->unpinned.emplace_back(range.address, range.bytes);
+    recordChange(mutation, pointer, range.bytes);
+    auto& ranges = registry().ranges;
+    const auto exact = ranges.find(range.address);
+    if (exact != ranges.end() && exact->second->allocationBytes == exact->second->bytes) {
+        dropListed(exact->first);
+        ranges.erase(exact);
+    } else {
+        std::erase_if(ranges, [&](const auto& entry) { return entry.second->allocationAddress == range.address; });
+        registry().listed.clear();
+    }
+    noteMapChange(mutation);
+    notifyUnmapObserver(range.address, range.bytes);
+    return true;
+}
+
+void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) {
+    const auto oldRange = GuestAllocationsFind_nid_postfix(mutation, pointer);
+    GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, oldRange.bytes);
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    require(address != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest allocation range");
+    require(!writable || readable, "writable guest allocation must be readable");
+    const auto oldEnd = oldRange.address + oldRange.bytes;
+    const auto newEnd = address + bytes;
+    auto& ranges = registry().ranges;
+    if (bytes > oldRange.bytes) {
+        const auto tailFirst = ranges.lower_bound(oldEnd);
+        if (tailFirst != ranges.begin()) {
+            const auto& previous = *std::prev(tailFirst)->second;
+            if (previous.allocationAddress != oldRange.address) {
+                require(previous.address + previous.bytes <= oldEnd, "overlapping guest allocation");
+            }
+        }
+        for (auto next = tailFirst; next != ranges.end(); ++next) {
+            if (next->second->allocationAddress == oldRange.address) continue;
+            require(next->first != oldEnd && newEnd <= next->first, "overlapping guest allocation");
+            break;
+        }
+    }
+    const bool growGpuWritable = gpu && writable;
+    const auto exact = ranges.find(oldRange.address);
+    const bool singleWholePiece = exact != ranges.end() && exact->first == address && exact->second->allocationAddress == oldRange.address && exact->second->allocationBytes == exact->second->bytes;
+    const bool canMergeGrow = bytes <= oldRange.bytes || (singleWholePiece && (oldRange.bytes == 0 || (exact->second->readable == readable && exact->second->writable == writable && exact->second->gpu == gpu && exact->second->gpuWritable == growGpuWritable)));
+    const bool canUpdateInPlace = singleWholePiece && canMergeGrow;
+    std::shared_ptr<const Range> inPlaceReplacement;
+    std::vector<std::uint64_t> erasedKeys;
+    decltype(Registry::ranges) staged;
+    if (canUpdateInPlace) {
+        auto updated = *exact->second;
+        if (oldRange.bytes == 0 && bytes > 0) {
+            updated.readable = readable;
+            updated.writable = writable;
+            updated.gpu = gpu;
+            updated.gpuWritable = growGpuWritable;
+            updated.backingSerial = freshBacking();
+        }
+        updated.bytes = bytes;
+        updated.allocationBytes = bytes;
+        inPlaceReplacement = std::make_shared<const Range>(updated);
+    } else {
+        auto it = ranges.lower_bound(oldRange.address);
+        for (; it != ranges.end() && it->first <= oldEnd; ++it) {
+            const auto& piece = *it->second;
+            if (piece.allocationAddress != oldRange.address) continue;
+            erasedKeys.push_back(it->first);
+            if (oldRange.bytes == 0) continue;
+            if (bytes == 0) {
+                if (piece.address == address) {
+                    auto updated = piece;
+                    updated.bytes = 0;
+                    updated.allocationBytes = 0;
+                    staged.emplace(updated.address, std::make_shared<const Range>(updated));
+                }
+                continue;
+            }
+            if (piece.address >= newEnd) continue;
+            auto updated = piece;
+            const auto pieceEnd = piece.address + piece.bytes;
+            const auto retainedEnd = std::min<std::uint64_t>(pieceEnd, newEnd);
+            updated.bytes = static_cast<std::size_t>(retainedEnd - piece.address);
+            updated.allocationBytes = bytes;
+            staged.emplace(updated.address, std::make_shared<const Range>(updated));
+        }
+        if (bytes > oldRange.bytes) {
+            const auto growBytes = bytes - oldRange.bytes;
+            bool mergedIntoLast = false;
+            if (!staged.empty()) {
+                auto lastIt = std::prev(staged.end());
+                const auto& lastPiece = *lastIt->second;
+                if (lastPiece.address + lastPiece.bytes == oldEnd &&
+                    lastPiece.readable == readable &&
+                    lastPiece.writable == writable &&
+                    lastPiece.gpu == gpu &&
+                    lastPiece.gpuWritable == growGpuWritable) {
+                    auto extended = lastPiece;
+                    extended.bytes += growBytes;
+                    extended.allocationBytes = bytes;
+                    lastIt->second = std::make_shared<const Range>(extended);
+                    mergedIntoLast = true;
+                }
+            }
+            if (!mergedIntoLast) {
+                const auto serial = freshBacking();
+                staged.emplace(oldEnd, std::make_shared<const Range>(Range{oldEnd, growBytes, readable, writable, address, bytes, true, gpu, serial, growGpuWritable, serial}));
+            }
+        }
+    }
+    if (bytes < oldRange.bytes) {
+        reserveUnmapNodes();
+    } else if (bytes > oldRange.bytes) {
+        drainPendingUnmapsOverlapping(oldEnd, bytes - oldRange.bytes);
+    }
+    recordChange(mutation, pointer, std::max(oldRange.bytes, bytes));
+    if (canUpdateInPlace) {
+        exact->second = std::move(inPlaceReplacement);
+        dropListed(exact->first);
+    } else {
+        for (const auto key : erasedKeys) {
+            dropListed(key);
+            ranges.erase(key);
+        }
+        for (const auto& [key, range] : staged) dropListed(key);
+        ranges.merge(staged);
+    }
+    noteMapChange(mutation);
+    if (bytes < oldRange.bytes) {
+        notifyUnmapObserver(oldRange.address + bytes, oldRange.bytes - bytes);
+    }
 }
 
 namespace {
@@ -1082,15 +1401,16 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         const bool last = !allocationRemains(range, patch);
         for (const auto& [begin, finish] : patch.extents) recordReplaced(mutation, begin, finish);
         StagedPatch staged(patch);
+        reserveUnmapNodes(2);
         apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
         staged.apply();
         noteMapChange(mutation);
-        if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(cursor, pieceEnd - cursor);
+        notifyUnmapObserver(cursor, pieceEnd - cursor);
         any = true;
         cursor = pieceEnd;
     }
     require(any, "unmap address is not registered");
-    if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    notifyUnmapObserver(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 }
 
 bool GuestAllocationsUnmapIfSerial_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, std::uint64_t mappingSerial, const std::function<void(const void*, std::size_t, const void*, bool)>& apply) {
@@ -1361,6 +1681,7 @@ void* GuestAllocationsPrepareReplace_nid_no_patch(void* mutation, void* pointer,
     require(address != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest allocation range");
     require(!writable || readable, "writable guest allocation must be readable");
     require(!gpuWritable || gpu, "gpu-writable guest allocation must be gpu-accessible");
+    drainPendingUnmapsOverlapping(address, bytes);
     const auto end = address + bytes;
     auto prepared = std::make_unique<PreparedReplaceState>();
     prepared->address = address;
@@ -1448,6 +1769,9 @@ void GuestAllocationsDestroyReplace_nid_no_patch(void* preparedHandle) noexcept 
 
 void GuestAllocationsSetUnmapObserver_nid_postfix(void (*callback)(std::uintptr_t, std::size_t)) {
     unmapObserver.store(callback, std::memory_order_release);
+    if (callback == nullptr) {
+        unmapObserverEpoch.fetch_add(1, std::memory_order_acq_rel);
+    }
 }
 
 bool GuestAllocationsUnmapObservedForTest_nid_postfix() {

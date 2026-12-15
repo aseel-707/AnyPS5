@@ -434,6 +434,8 @@ struct HostImports {
     PFN_vkFreeMemory freeMemory = nullptr;
     std::map<std::uint64_t, HostImport> imports;
     std::map<VkDevice, std::vector<std::shared_ptr<RetiredImport>>> parked;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingRetire;
+    std::atomic<bool> hasPendingRetire{false};
 #ifdef _WIN32
     std::vector<RetiredDirectImport> retiredDirect;
 #endif
@@ -845,6 +847,29 @@ bool releaseSettleRetired(HostImports& state, std::uint64_t begin, std::uint64_t
                 if (settleBatchRunning(settle, device, batch)) {
                     ++state.settleUnmapWaits;
                     waitSettleBatch(settle, device, batch);
+                }
+                for (const auto alias : batch.aliases) settle.settleDestroyBuffer(device, alias, nullptr);
+                batch.aliases.clear();
+                for (auto& holder : batch.retired) released.push_back(std::move(holder));
+                batch.retired.clear();
+            }
+        }
+    }
+    return !released.empty();
+}
+
+bool releaseCompletedSettleRetired(HostImports& state, std::uint64_t begin, std::uint64_t end, bool& stillRunning) {
+    stillRunning = false;
+    std::vector<std::shared_ptr<RetiredImport>> released;
+    {
+        std::lock_guard lock(state.mutex);
+        for (auto& [device, settle] : state.settles) {
+            for (auto& batch : settle.batches) {
+                const bool overlaps = std::any_of(batch.retired.begin(), batch.retired.end(), [&](const std::shared_ptr<RetiredImport>& holder) { return holdsRangeOver(holder->node.mapped(), begin, end); });
+                if (!overlaps) continue;
+                if (settleBatchRunning(settle, device, batch)) {
+                    stillRunning = true;
+                    continue;
                 }
                 for (const auto alias : batch.aliases) settle.settleDestroyBuffer(device, alias, nullptr);
                 batch.aliases.clear();
@@ -4857,9 +4882,116 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     return synced || retiredImport;
 }
 
+void drainPendingImportRetirements(HostImports& imports) {
+    if (!imports.hasPendingRetire.load(std::memory_order_acquire)) return;
+    if (Recorder::InCompletion()) return;
+    auto* recorder = Recorder::Active();
+    if (recorder != nullptr && !recorder->Idle()) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    {
+        std::lock_guard importsLock(imports.mutex);
+        ranges.swap(imports.pendingRetire);
+        imports.hasPendingRetire.store(false, std::memory_order_release);
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> retry;
+    for (const auto& [begin, end] : ranges) {
+        releaseParkedImports(imports, begin, end);
+        retireImportsOver(imports, begin, end);
+#ifdef _WIN32
+        bool stillRunning = false;
+        releaseCompletedSettleRetired(imports, begin, end, stillRunning);
+        if (stillRunning) retry.emplace_back(begin, end);
+#endif
+    }
+    if (!retry.empty()) {
+        std::lock_guard importsLock(imports.mutex);
+        for (const auto& span : retry) {
+            if (imports.pendingRetire.size() < 1024u &&
+                std::find(imports.pendingRetire.begin(), imports.pendingRetire.end(), span) == imports.pendingRetire.end()) {
+                imports.pendingRetire.push_back(span);
+            }
+        }
+        if (!imports.pendingRetire.empty()) {
+            imports.hasPendingRetire.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void DropCachedAddressSpace(std::uintptr_t address, std::size_t bytes) {
+    if (auto dropped = Spaces().current.exchange(nullptr); dropped != nullptr) {
+        Spaces().droppedByWaiter.store(true, std::memory_order_relaxed);
+        Spaces().waiterDrops.fetch_add(1, std::memory_order_relaxed);
+        dropped.reset();
+        auto& state = Leases();
+        std::lock_guard lock(state.mutex);
+        ++state.stats.cacheDrops;
+    }
+    if (bytes == 0 || Recorder::InCompletion()) return;
+    if (bytes > std::numeric_limits<std::uint64_t>::max() - address) return;
+    const auto end = static_cast<std::uint64_t>(address) + bytes;
+    auto& imports = Imports();
+    bool overlapsImport = false;
+    {
+        std::lock_guard importsLock(imports.mutex);
+        if (!imports.parked.empty()) {
+            overlapsImport = true;
+        } else {
+            for (const auto& [base, entry] : imports.imports) {
+                if (holdsRangeOver(entry, address, end)) {
+                    overlapsImport = true;
+                    break;
+                }
+            }
+#ifdef _WIN32
+            if (!overlapsImport) {
+                for (const auto& [device, settle] : imports.settles) {
+                    for (const auto& batch : settle.batches) {
+                        if (std::any_of(batch.retired.begin(), batch.retired.end(), [&](const std::shared_ptr<RetiredImport>& holder) { return holdsRangeOver(holder->node.mapped(), address, end); })) {
+                            overlapsImport = true;
+                            break;
+                        }
+                    }
+                    if (overlapsImport) break;
+                }
+            }
+#endif
+        }
+    }
+    if (!overlapsImport) return;
+    {
+        std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::try_to_lock);
+        if (gpuLock.owns_lock()) {
+            auto* recorder = Recorder::Active();
+            if (recorder != nullptr) {
+                recorder->FlushDeferredReleases();
+                GuestBufferMemory::ReleaseRetainedSpaces(recorder->Id(), recorder->CompletedThrough());
+            }
+            releaseParkedImports(imports, address, end);
+            if (recorder == nullptr || recorder->Idle()) {
+                retireImportsOver(imports, address, end);
+                bool stillRunning = false;
+#ifdef _WIN32
+                releaseCompletedSettleRetired(imports, address, end, stillRunning);
+#endif
+                drainPendingImportRetirements(imports);
+                if (!stillRunning) return;
+            }
+        }
+    }
+    std::lock_guard importsLock(imports.mutex);
+    if (imports.pendingRetire.size() < 1024u) {
+        const std::pair<std::uint64_t, std::uint64_t> span{address, end};
+        if (std::find(imports.pendingRetire.begin(), imports.pendingRetire.end(), span) == imports.pendingRetire.end()) {
+            imports.pendingRetire.push_back(span);
+            imports.hasPendingRetire.store(true, std::memory_order_release);
+        }
+    }
+}
+
 void ensurePinWaiter() {
     static const bool registered = [] {
         GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&WaitForLeasesAndImports);
+        GuestAllocations::GuestAllocationsSetLeaseCacheDropper_nid_no_patch(&DropCachedAddressSpace);
         return true;
     }();
     static_cast<void>(registered);
@@ -6905,8 +7037,10 @@ void GuestBufferMemory::ensureRetention() {
 
 void GuestBufferMemory::ReleaseRetainedSpaces(std::uint64_t recorder, std::uint64_t completedThrough) {
     GuestMemory::AssertGpuLockHeld("GuestBufferMemory::ReleaseRetainedSpaces");
-    if (retainedSpaces.load(std::memory_order_acquire) == nullptr) return;
-    pruneRetained([&](const RetainedAddressSpace& node) { return node.recorder == recorder ? node.serial <= completedThrough : !Recorder::Alive(node.recorder); });
+    if (retainedSpaces.load(std::memory_order_acquire) != nullptr) {
+        pruneRetained([&](const RetainedAddressSpace& node) { return node.recorder == recorder ? node.serial <= completedThrough : !Recorder::Alive(node.recorder); });
+    }
+    drainPendingImportRetirements(Imports());
 }
 
 void ClearRetainedSpaces(VkDevice device) {

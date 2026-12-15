@@ -1450,10 +1450,12 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
     } else {
         RetireUnmappedDepth_nid_no_patch(address, bytes);
     }
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> retired;
     {
         std::unique_lock lock(guardedMutex());
         bool metadataChanged = false;
+        const auto recordRetired = [&](std::uint64_t start, std::uint64_t finish) {
+            if (finish > start) forgetSingleClears(static_cast<std::uintptr_t>(start), static_cast<std::size_t>(finish - start));
+        };
         const auto invalidated = std::erase_if(guarded(), [&](const auto& range) {
             const bool overlaps = address < range.address + range.bytes && range.address < address + bytes;
             if (range.metadataValid && overlaps) {
@@ -1462,7 +1464,7 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
             }
             if (replaced && overlaps) {
                 range.active->store(false, std::memory_order_release);
-                if (!range.metadataValid) retired.emplace_back(range.address, range.address + range.bytes);
+                if (!range.metadataValid) recordRetired(range.address, range.address + range.bytes);
                 return true;
             }
             if (range.address < address || range.address - address > bytes || range.bytes > bytes - (range.address - address)) return false;
@@ -1471,7 +1473,7 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
         });
         const auto stale = std::erase_if(guarded(), [&](const auto& range) {
             if (range.active->load(std::memory_order_acquire)) return false;
-            if (!range.metadataValid) retired.emplace_back(range.address, range.address + range.bytes);
+            if (!range.metadataValid) recordRetired(range.address, range.address + range.bytes);
             return true;
         });
         if (metadataChanged || invalidated != 0 || stale != 0) {
@@ -1480,10 +1482,6 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
         }
         anyGuarded().store(!guarded().empty(), std::memory_order_release);
     }
-    if (retired.empty()) return owners;
-    std::lock_guard lock(singleClearsMutex());
-    std::erase_if(singleClears(), [&](const RecordedSingleClear& clear) { return std::ranges::any_of(retired, [&](const auto& span) { return clear.surface >= span.first && clear.surface < span.second; }); });
-    anySingleClears().store(!singleClears().empty(), std::memory_order_release);
     return owners;
 }
 
@@ -1523,17 +1521,19 @@ void guard(const Context& context, const ColorTarget& target, const std::shared_
     const auto bytes = guardedColorBytes(target);
     collectFmaskWrites(target);
     stampUse(*use, target.address, bytes);
-    std::unique_lock lock(guardedMutex());
-    guarded().push_back({context.device, target.address, bytes, target.samples, active, nullptr, use, false, "multisampled color target", target.dccAddress != 0 ? owner : std::weak_ptr<MultisampleTarget>{}});
-    if (target.eqaaFragments != 0) guarded().push_back({context.device, target.fmaskAddress, fmaskBytes(target), target.samples, active, nullptr, use, false, fmaskPlane});
-    if (target.dccAddress != 0) {
-        guarded().push_back({context.device, target.dccAddress, MultisampledDccBytes(target), target.samples, active, metadataValid, use, false, "multisampled color target", owner});
-        if (target.cmaskAddress != 0) guarded().push_back({context.device, target.cmaskAddress, target.cmaskBytes, target.samples, active, metadataValid, use, false, "multisampled color target", owner});
-        if (nativeFmaskSamples(target.samples) && target.fmaskAddress != 0u && target.cmaskAddress != 0u) guarded().push_back({context.device, target.fmaskAddress, SurfaceGuestBytes(fmaskResource(target)), target.samples, active, metadataValid, use, false, "multisampled color target", owner});
+    {
+        std::unique_lock lock(guardedMutex());
+        guarded().push_back({context.device, target.address, bytes, target.samples, active, nullptr, use, false, "multisampled color target", target.dccAddress != 0 ? owner : std::weak_ptr<MultisampleTarget>{}});
+        if (target.eqaaFragments != 0) guarded().push_back({context.device, target.fmaskAddress, fmaskBytes(target), target.samples, active, nullptr, use, false, fmaskPlane});
+        if (target.dccAddress != 0) {
+            guarded().push_back({context.device, target.dccAddress, MultisampledDccBytes(target), target.samples, active, metadataValid, use, false, "multisampled color target", owner});
+            if (target.cmaskAddress != 0) guarded().push_back({context.device, target.cmaskAddress, target.cmaskBytes, target.samples, active, metadataValid, use, false, "multisampled color target", owner});
+            if (nativeFmaskSamples(target.samples) && target.fmaskAddress != 0u && target.cmaskAddress != 0u) guarded().push_back({context.device, target.fmaskAddress, SurfaceGuestBytes(fmaskResource(target)), target.samples, active, metadataValid, use, false, "multisampled color target", owner});
+        }
+        guardedGeneration().fetch_add(1, std::memory_order_release);
+        moveGuardSpans();
+        anyGuarded().store(true, std::memory_order_release);
     }
-    guardedGeneration().fetch_add(1, std::memory_order_release);
-    moveGuardSpans();
-    anyGuarded().store(true, std::memory_order_release);
     InstallResidentImageReadGuard_nid_no_patch();
 }
 
@@ -2606,15 +2606,17 @@ std::shared_ptr<Texture> MultisampleTargetFmaskTexture_nid_no_patch(const Contex
 }
 
 void ClearMultisampleTargets(VkDevice device) {
-    TargetsLock lock;
-    std::erase_if(targets(), [&](const auto& target) { return target->context.device == device; });
-    std::unique_lock guardLock(guardedMutex());
-    const auto removed = std::erase_if(guarded(), [&](const auto& range) { return range.device == device; });
-    if (removed != 0) {
-        guardedGeneration().fetch_add(1, std::memory_order_release);
-        moveGuardSpans();
+    {
+        TargetsLock lock;
+        std::erase_if(targets(), [&](const auto& target) { return target->context.device == device; });
+        std::unique_lock guardLock(guardedMutex());
+        const auto removed = std::erase_if(guarded(), [&](const auto& range) { return range.device == device; });
+        if (removed != 0) {
+            guardedGeneration().fetch_add(1, std::memory_order_release);
+            moveGuardSpans();
+        }
+        anyGuarded().store(!guarded().empty(), std::memory_order_release);
     }
-    anyGuarded().store(!guarded().empty(), std::memory_order_release);
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 

@@ -52,6 +52,39 @@ Usage& usage() {
     return value;
 }
 
+std::atomic<void (*)(const void*)>& freeObserver() {
+    static std::atomic<void (*)(const void*)> value{nullptr};
+    return value;
+}
+
+void notifyFreeObserver(const void* pointer) noexcept {
+    if (const auto observer = freeObserver().load(std::memory_order_acquire)) {
+        observer(pointer);
+    }
+}
+
+std::atomic<void (*)(const void*, std::size_t, std::size_t)>& resizeObserver() {
+    static std::atomic<void (*)(const void*, std::size_t, std::size_t)> value{nullptr};
+    return value;
+}
+
+void notifyResizeObserver(const void* pointer, std::size_t requestedBytes, std::size_t usableBytes) noexcept {
+    if (const auto observer = resizeObserver().load(std::memory_order_acquire)) {
+        observer(pointer, requestedBytes, usableBytes);
+    }
+}
+
+std::atomic<void (*)(const void*)>& resizePrepareObserver() {
+    static std::atomic<void (*)(const void*)> value{nullptr};
+    return value;
+}
+
+void prepareResizeObserver(const void* pointer) {
+    if (const auto observer = resizePrepareObserver().load(std::memory_order_acquire)) {
+        observer(pointer);
+    }
+}
+
 void grow(std::atomic<std::size_t>& current, std::atomic<std::size_t>& peak, std::size_t bytes) {
     const auto now = current.fetch_add(bytes, std::memory_order_relaxed) + bytes;
     auto seen = peak.load(std::memory_order_relaxed);
@@ -69,14 +102,29 @@ public:
         return heap;
     }
 
-    void* Allocate(std::size_t total, std::size_t& blockBytes) {
+    void DrainPendingDirect() noexcept {
+        drainPendingDirect();
+    }
+
+    void* Allocate(std::size_t total, std::size_t& blockBytes, bool drain = true) {
+        if (drain) drainPendingDirect();
         if (total > MaximumSmallBytes &&
             total > std::numeric_limits<std::size_t>::max() - (LargeGranuleBytes - 1))
             throw std::length_error("guest heap allocation overflow");
         if (total > MaximumSmallBytes) {
             blockBytes = alignUp(total, LargeGranuleBytes);
             if (void* cached = _large.Take(blockBytes)) return cached;
-            return allocateSpan(blockBytes);
+            if (BypassesLargeCache(blockBytes)) {
+                std::list<PendingDirect> directNode(1);
+                void* raw = allocateSpan(blockBytes);
+                std::lock_guard lock(_pendingDirectLock);
+                _freeDirectNodes.splice(_freeDirectNodes.end(), directNode);
+                return raw;
+            }
+            std::list<LargeCache::PendingRelease> releaseNode(1);
+            void* raw = allocateSpan(blockBytes);
+            _large.AddSpareReleaseNode(std::move(releaseNode));
+            return raw;
         }
         auto& sizeClass = _classes[classIndex(total)];
         blockBytes = sizeClass.bytes;
@@ -107,20 +155,40 @@ public:
         return block;
     }
 
-    void* AllocateDirect(std::size_t total, std::size_t& blockBytes) {
+    void* AllocateDirect(std::size_t total, std::size_t& blockBytes, bool drain = true) {
+        if (drain) drainPendingDirect();
         if (total > std::numeric_limits<std::size_t>::max() - (PageBytes - 1))
             throw std::length_error("guest heap allocation overflow");
         blockBytes = alignUp(total, PageBytes);
+        std::list<PendingDirect> directNode(1);
         void* raw = arenaAllocate(blockBytes, PageBytes);
         commit(raw, blockBytes);
+        {
+            std::lock_guard lock(_pendingDirectLock);
+            _freeDirectNodes.splice(_freeDirectNodes.end(), directNode);
+        }
         grow(usage().system, usage().maxSystem, blockBytes);
         return raw;
     }
 
-    void FreeDirect(void* raw, std::size_t blockBytes) {
-        GuestArena::GuestArenaReset_nid_postfix(raw, blockBytes);
-        GuestArena::GuestArenaRelease_nid_postfix(raw, blockBytes);
-        shrink(usage().system, blockBytes);
+    void FreeDirect(void* raw, std::size_t blockBytes) noexcept {
+        drainPendingDirect();
+        PendingDirect item{raw, raw, blockBytes, true, false, true};
+        if (tryReleaseDirect(item)) {
+            discardSpareDirectNode();
+        } else {
+            enqueuePendingDirect(item);
+        }
+    }
+
+    void DeferDirectRelease(void* raw, void* registered, std::size_t blockBytes, bool arenaBacked) noexcept {
+        drainPendingDirect();
+        PendingDirect item{raw, registered, blockBytes, false, false, arenaBacked};
+        if (tryReleaseDirect(item)) {
+            discardSpareDirectNode();
+        } else {
+            enqueuePendingDirect(item);
+        }
     }
 
     std::size_t BlockBytesFor(std::size_t total, bool direct) const {
@@ -133,7 +201,17 @@ public:
         return blockBytes > MaximumSmallBytes && blockBytes > LargeCache::Budget();
     }
 
-    void Free(void* raw, std::size_t blockBytes) {
+    void Free(void* raw, std::size_t blockBytes) noexcept {
+        drainPendingDirect();
+        if (BypassesLargeCache(blockBytes)) {
+            PendingDirect item{raw, raw, blockBytes, false, false, true};
+            if (tryReleaseDirect(item)) {
+                discardSpareDirectNode();
+            } else {
+                enqueuePendingDirect(item);
+            }
+            return;
+        }
         if (blockBytes > MaximumSmallBytes) {
             _large.Put(raw, blockBytes);
             return;
@@ -155,6 +233,15 @@ private:
 
     static constexpr std::size_t ClassCount = 64;
 
+    struct PendingDirect {
+        void* raw = nullptr;
+        void* registered = nullptr;
+        std::size_t bytes = 0;
+        bool unregistered = true;
+        bool resetDone = false;
+        bool arenaBacked = true;
+    };
+
     ArenaHeap() {
         std::size_t bytes = 32;
         for (std::size_t index = 0; index < ClassCount; ++index) {
@@ -162,6 +249,76 @@ private:
             bytes = bytes < 256 ? bytes + 32 : alignUp(bytes + bytes / 4, 64);
         }
         _classes[ClassCount - 1].bytes = MaximumSmallBytes;
+    }
+
+    static bool tryReleaseDirect(PendingDirect& item) noexcept {
+        try {
+            if (!item.unregistered) {
+                GuestAllocations::Mutation mutation;
+                if (!mutation.TryRemove(item.registered != nullptr ? item.registered : item.raw)) return false;
+                item.unregistered = true;
+            }
+            if (!item.arenaBacked) {
+                std::free(item.raw);
+                shrink(usage().system, item.bytes);
+                return true;
+            }
+            if (!item.resetDone) {
+                GuestArena::GuestArenaReset_nid_postfix(item.raw, item.bytes);
+                item.resetDone = true;
+            }
+            GuestArena::GuestArenaRelease_nid_postfix(item.raw, item.bytes);
+            shrink(usage().system, item.bytes);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void discardSpareDirectNode() noexcept {
+        std::list<PendingDirect> trash;
+        std::lock_guard lock(_pendingDirectLock);
+        if (!_freeDirectNodes.empty()) {
+            trash.splice(trash.end(), _freeDirectNodes, _freeDirectNodes.begin());
+        }
+    }
+
+    void enqueuePendingDirect(const PendingDirect& item) noexcept {
+        std::lock_guard lock(_pendingDirectLock);
+        if (!_freeDirectNodes.empty()) {
+            auto it = _freeDirectNodes.begin();
+            *it = item;
+            _pendingDirect.splice(_pendingDirect.end(), _freeDirectNodes, it);
+            _pendingDirectCount.store(_pendingDirect.size(), std::memory_order_release);
+            return;
+        }
+        try {
+            _pendingDirect.push_back(item);
+            _pendingDirectCount.store(_pendingDirect.size(), std::memory_order_release);
+        } catch (...) {
+        }
+    }
+
+    void drainPendingDirect() noexcept {
+        if (_pendingDirectCount.load(std::memory_order_acquire) == 0) return;
+        std::list<PendingDirect> snapshot;
+        {
+            std::lock_guard lock(_pendingDirectLock);
+            if (_pendingDirect.empty()) return;
+            snapshot.splice(snapshot.end(), _pendingDirect);
+            _pendingDirectCount.store(0, std::memory_order_release);
+        }
+        for (auto it = snapshot.begin(); it != snapshot.end();) {
+            if (tryReleaseDirect(*it)) {
+                it = snapshot.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (snapshot.empty()) return;
+        std::lock_guard lock(_pendingDirectLock);
+        _pendingDirect.splice(_pendingDirect.end(), snapshot);
+        _pendingDirectCount.store(_pendingDirect.size(), std::memory_order_release);
     }
 
     std::size_t classIndex(std::size_t bytes) const {
@@ -223,7 +380,22 @@ private:
 
     class LargeCache {
     public:
+        struct PendingRelease {
+            void* raw = nullptr;
+            std::size_t bytes = 0;
+            bool unregistered = false;
+            bool resetDone = false;
+        };
+
+        LargeCache() = default;
+
+        void AddSpareReleaseNode(std::list<PendingRelease>&& node) noexcept {
+            std::lock_guard lock(_lock);
+            _freeReleaseNodes.splice(_freeReleaseNodes.end(), node);
+        }
+
         void* Take(std::size_t bytes) {
+            drainPendingReleases();
             std::lock_guard lock(_lock);
             const auto found = _bySize.find(bytes);
             if (found == _bySize.end() || found->second.empty()) return nullptr;
@@ -236,28 +408,70 @@ private:
             return raw;
         }
 
-        void Put(void* raw, std::size_t bytes) {
-            std::vector<std::pair<void*, std::size_t>> evicted;
+        void Put(void* raw, std::size_t bytes) noexcept {
+            drainPendingReleases();
+            bool cached = false;
             {
                 std::lock_guard lock(_lock);
-                auto& same = _bySize[bytes];
-                _order.push_back({raw, bytes, same.size()});
-                same.push_back(std::prev(_order.end()));
-                _cachedBytes += bytes;
-                while (_cachedBytes > budget() && !_order.empty()) {
-                    const auto oldest = _order.front();
-                    auto& bucket = _bySize[oldest.bytes];
-                    const auto last = bucket.back();
-                    bucket[oldest.slot] = last;
-                    last->slot = oldest.slot;
-                    bucket.pop_back();
-                    if (bucket.empty()) _bySize.erase(oldest.bytes);
-                    _order.pop_front();
-                    _cachedBytes -= oldest.bytes;
-                    evicted.emplace_back(oldest.raw, oldest.bytes);
+                try {
+                    auto [it, inserted] = _bySize.try_emplace(bytes);
+                    try {
+                        auto& same = it->second;
+                        if (same.size() == same.capacity()) {
+                            same.reserve(same.capacity() ? same.capacity() * 2 : 8);
+                        }
+                        std::list<Entry> node;
+                        node.push_back({raw, bytes, same.size()});
+                        _order.splice(_order.end(), node);
+                        same.push_back(std::prev(_order.end()));
+                        _cachedBytes += bytes;
+                        cached = true;
+                    } catch (...) {
+                        if (inserted && it->second.empty()) _bySize.erase(it);
+                    }
+                } catch (...) {
                 }
             }
-            for (const auto& [evictedRaw, evictedBytes] : evicted) release(evictedRaw, evictedBytes);
+            if (!cached) {
+                PendingRelease item{raw, bytes, false, false};
+                if (tryRelease(item)) {
+                    discardSpareReleaseNode();
+                } else {
+                    enqueuePendingRelease(item);
+                }
+                return;
+            }
+            while (true) {
+                std::array<std::pair<void*, std::size_t>, 16> evicted{};
+                std::size_t count = 0;
+                {
+                    std::lock_guard lock(_lock);
+                    while (_cachedBytes > budget() && !_order.empty() && count < evicted.size()) {
+                        const auto oldest = _order.front();
+                        auto bucketIt = _bySize.find(oldest.bytes);
+                        if (bucketIt != _bySize.end()) {
+                            auto& bucket = bucketIt->second;
+                            const auto last = bucket.back();
+                            bucket[oldest.slot] = last;
+                            last->slot = oldest.slot;
+                            bucket.pop_back();
+                            if (bucket.empty()) _bySize.erase(bucketIt);
+                        }
+                        _order.pop_front();
+                        _cachedBytes -= oldest.bytes;
+                        evicted[count++] = {oldest.raw, oldest.bytes};
+                    }
+                }
+                if (count == 0) break;
+                for (std::size_t i = 0; i < count; ++i) {
+                    PendingRelease item{evicted[i].first, evicted[i].second, false, false};
+                    if (tryRelease(item)) {
+                        discardSpareReleaseNode();
+                    } else {
+                        enqueuePendingRelease(item);
+                    }
+                }
+            }
         }
 
         static std::size_t Budget() {
@@ -279,31 +493,93 @@ private:
             return value;
         }
 
-        static void release(void* raw, std::size_t bytes) {
-            {
-                GuestAllocations::Mutation mutation;
-                mutation.RequireUnpinned(raw, bytes);
-                mutation.Remove(raw);
+        static bool tryRelease(PendingRelease& item) noexcept {
+            try {
+                if (!item.unregistered) {
+                    GuestAllocations::Mutation mutation;
+                    if (!mutation.TryRemove(item.raw)) return false;
+                    item.unregistered = true;
+                }
+                if (!item.resetDone) {
+                    GuestArena::GuestArenaReset_nid_postfix(item.raw, item.bytes);
+                    item.resetDone = true;
+                }
+                GuestArena::GuestArenaRelease_nid_postfix(item.raw, item.bytes);
+                shrink(usage().system, item.bytes);
+                return true;
+            } catch (...) {
+                return false;
             }
-            GuestArena::GuestArenaReset_nid_postfix(raw, bytes);
-            GuestArena::GuestArenaRelease_nid_postfix(raw, bytes);
-            shrink(usage().system, bytes);
+        }
+
+        void discardSpareReleaseNode() noexcept {
+            std::list<PendingRelease> trash;
+            std::lock_guard lock(_lock);
+            if (!_freeReleaseNodes.empty()) {
+                trash.splice(trash.end(), _freeReleaseNodes, _freeReleaseNodes.begin());
+            }
+        }
+
+        void enqueuePendingRelease(const PendingRelease& item) noexcept {
+            std::lock_guard lock(_lock);
+            if (!_freeReleaseNodes.empty()) {
+                auto it = _freeReleaseNodes.begin();
+                *it = item;
+                _pendingRelease.splice(_pendingRelease.end(), _freeReleaseNodes, it);
+                _pendingReleaseCount.store(_pendingRelease.size(), std::memory_order_release);
+                return;
+            }
+            try {
+                _pendingRelease.push_back(item);
+                _pendingReleaseCount.store(_pendingRelease.size(), std::memory_order_release);
+            } catch (...) {
+            }
+        }
+
+        void drainPendingReleases() noexcept {
+            if (_pendingReleaseCount.load(std::memory_order_acquire) == 0) return;
+            std::list<PendingRelease> snapshot;
+            {
+                std::lock_guard lock(_lock);
+                if (_pendingRelease.empty()) return;
+                snapshot.splice(snapshot.end(), _pendingRelease);
+                _pendingReleaseCount.store(0, std::memory_order_release);
+            }
+            for (auto it = snapshot.begin(); it != snapshot.end();) {
+                if (tryRelease(*it)) {
+                    it = snapshot.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (snapshot.empty()) return;
+            std::lock_guard lock(_lock);
+            _pendingRelease.splice(_pendingRelease.end(), snapshot);
+            _pendingReleaseCount.store(_pendingRelease.size(), std::memory_order_release);
         }
 
         std::mutex _lock;
         std::list<Entry> _order;
         std::unordered_map<std::size_t, std::vector<std::list<Entry>::iterator>> _bySize;
         std::size_t _cachedBytes = 0;
+        std::list<PendingRelease> _pendingRelease;
+        std::list<PendingRelease> _freeReleaseNodes;
+        std::atomic<std::size_t> _pendingReleaseCount{0};
     };
 
     std::array<SizeClass, ClassCount> _classes;
     LargeCache _large;
+    std::mutex _pendingDirectLock;
+    std::list<PendingDirect> _pendingDirect;
+    std::list<PendingDirect> _freeDirectNodes;
+    std::atomic<std::size_t> _pendingDirectCount{0};
 };
 
-void* rawAllocate(std::size_t total, std::size_t& blockBytes, bool direct, bool arenaBacked) {
+void* rawAllocate(std::size_t total, std::size_t& blockBytes, bool direct, bool arenaBacked, bool drain = true) {
     if (arenaBacked) {
-        return direct ? ArenaHeap::Get().AllocateDirect(total, blockBytes) : ArenaHeap::Get().Allocate(total, blockBytes);
+        return direct ? ArenaHeap::Get().AllocateDirect(total, blockBytes, drain) : ArenaHeap::Get().Allocate(total, blockBytes, drain);
     }
+    if (drain) ArenaHeap::Get().DrainPendingDirect();
     blockBytes = total;
     void* raw = std::malloc(total);
     if (raw == nullptr) throw std::bad_alloc();
@@ -311,11 +587,12 @@ void* rawAllocate(std::size_t total, std::size_t& blockBytes, bool direct, bool 
     return raw;
 }
 
-void rawFree(void* raw, std::size_t blockBytes, bool direct, bool arenaBacked) {
+void rawFree(void* raw, std::size_t blockBytes, bool direct, bool arenaBacked) noexcept {
     if (arenaBacked) {
         if (direct) ArenaHeap::Get().FreeDirect(raw, blockBytes);
         else ArenaHeap::Get().Free(raw, blockBytes);
     } else {
+        ArenaHeap::Get().DrainPendingDirect();
         std::free(raw);
         shrink(usage().system, blockBytes);
     }
@@ -381,7 +658,7 @@ void* allocate(GuestAllocations::Mutation* activeMutation, std::size_t alignment
     const bool arenaBacked = GuestArena::GuestArenaAvailable_nid_postfix();
     const bool directRegistered = gpu || !arenaBacked;
     std::size_t blockBytes = 0;
-    void* raw = rawAllocate(bytes + HeaderBytes + padding, blockBytes, directRegistered, arenaBacked);
+    void* raw = rawAllocate(bytes + HeaderBytes + padding, blockBytes, directRegistered, arenaBacked, activeMutation == nullptr);
     const auto address = alignUp(reinterpret_cast<std::uintptr_t>(raw) + HeaderBytes, alignment);
     auto* pointer = reinterpret_cast<void*>(address);
     reinterpret_cast<void**>(pointer)[-2] = raw;
@@ -429,11 +706,14 @@ bool keepsBlockSize(const Block& block, const void* pointer, std::size_t alignme
 }
 
 void* resizeDirectInPlace(GuestAllocations::Mutation& mutation, void* pointer, std::size_t bytes, bool gpu) {
-    mutation.Remove(pointer);
-    mutation.Add(pointer, bytes, true, true, gpu);
-    auto& shard = BlockTable::Get().ShardFor(pointer);
-    std::lock_guard lock(shard.lock);
-    shard.entries.at(pointer).requestedBytes = bytes;
+    prepareResizeObserver(pointer);
+    mutation.Resize(pointer, bytes, true, true, gpu);
+    {
+        auto& shard = BlockTable::Get().ShardFor(pointer);
+        std::lock_guard lock(shard.lock);
+        shard.entries.at(pointer).requestedBytes = bytes;
+    }
+    notifyResizeObserver(pointer, bytes, bytes);
     return pointer;
 }
 
@@ -485,11 +765,13 @@ void GuestHeapFree_nid_postfix(void* pointer) {
             }
         }
         shrink(usage().inUse, block.blockBytes);
+        notifyFreeObserver(pointer);
         ArenaHeap::Get().FreeDirect(block.raw, block.blockBytes);
         return;
     }
     if (!block.directRegistered) {
         shrink(usage().inUse, block.blockBytes);
+        notifyFreeObserver(pointer);
         rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
         return;
     }
@@ -499,7 +781,37 @@ void GuestHeapFree_nid_postfix(void* pointer) {
         mutation.RequireUnpinned(pointer, range.bytes);
         block = eraseDirectBlock(mutation, pointer);
     }
+    notifyFreeObserver(pointer);
     rawFree(block.raw, block.blockBytes, true, block.arenaBacked);
+}
+
+bool GuestHeapDeferFree_nid_no_patch(void* pointer) noexcept {
+    if (pointer == nullptr) return true;
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    Block block{};
+    bool bypassLargeCache = false;
+    {
+        std::lock_guard lock(shard.lock);
+        try {
+            block = validatedBlockLocked(shard, pointer);
+        } catch (...) {
+            return false;
+        }
+        bypassLargeCache = !block.directRegistered && block.arenaBacked && ArenaHeap::Get().BypassesLargeCache(block.blockBytes);
+        shard.entries.erase(pointer);
+    }
+    shrink(usage().inUse, block.blockBytes);
+    notifyFreeObserver(pointer);
+    if (block.directRegistered || bypassLargeCache) {
+        ArenaHeap::Get().DeferDirectRelease(
+            block.raw,
+            block.directRegistered ? pointer : block.raw,
+            block.blockBytes,
+            block.arenaBacked);
+    } else {
+        rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
+    }
+    return true;
 }
 
 void GuestHeapFillAndFree_nid_no_patch(void* pointer, int fill) {
@@ -529,12 +841,14 @@ void GuestHeapFillAndFree_nid_no_patch(void* pointer, int fill) {
             }
         }
         shrink(usage().inUse, block.blockBytes);
+        notifyFreeObserver(pointer);
         ArenaHeap::Get().FreeDirect(block.raw, block.blockBytes);
         return;
     }
     if (!block.directRegistered) {
         std::memset(pointer, fill, block.requestedBytes);
         shrink(usage().inUse, block.blockBytes);
+        notifyFreeObserver(pointer);
         rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
         return;
     }
@@ -545,6 +859,7 @@ void GuestHeapFillAndFree_nid_no_patch(void* pointer, int fill) {
         std::memset(pointer, fill, range.bytes);
         block = eraseDirectBlock(mutation, pointer);
     }
+    notifyFreeObserver(pointer);
     rawFree(block.raw, block.blockBytes, true, block.arenaBacked);
 }
 
@@ -552,15 +867,29 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
     if (pointer == nullptr) return GuestHeapAllocate_nid_postfix(bytes);
     auto& shard = BlockTable::Get().ShardFor(pointer);
     Block block{};
+    bool resizedInPlace = false;
+    bool tryInPlace = false;
     {
         std::lock_guard lock(shard.lock);
         block = validatedBlockLocked(shard, pointer);
         if (!block.directRegistered) {
             if (bytes == 0 || keepsBlockSize(block, pointer, MinimumAlignment, bytes)) {
-                shard.entries.at(pointer).requestedBytes = bytes;
-                return pointer;
+                tryInPlace = true;
             }
         }
+    }
+    if (tryInPlace) {
+        prepareResizeObserver(pointer);
+        std::lock_guard lock(shard.lock);
+        block = validatedBlockLocked(shard, pointer);
+        if (!block.directRegistered && (bytes == 0 || keepsBlockSize(block, pointer, MinimumAlignment, bytes))) {
+            shard.entries.at(pointer).requestedBytes = bytes;
+            resizedInPlace = true;
+        }
+    }
+    if (resizedInPlace) {
+        notifyResizeObserver(pointer, bytes, bytes);
+        return pointer;
     }
     if (!block.directRegistered) {
         void* result = allocate(nullptr, MinimumAlignment, bytes, false);
@@ -570,12 +899,16 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
             shard.entries.erase(pointer);
         }
         shrink(usage().inUse, block.blockBytes);
+        notifyFreeObserver(pointer);
         rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
         return result;
     }
+    if (block.arenaBacked) ArenaHeap::Get().DrainPendingDirect();
     void* result = nullptr;
     Block oldBlock{};
-    {
+    Block rollbackBlock{};
+    bool rollbackNeeded = false;
+    try {
         GuestAllocations::Mutation mutation;
         const auto range = mutation.Find(pointer);
         mutation.RequireUnpinned(pointer, range.bytes);
@@ -587,8 +920,34 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
             return resizeDirectInPlace(mutation, pointer, bytes, range.gpu);
         result = allocate(&mutation, MinimumAlignment, bytes, range.gpu);
         std::memcpy(result, pointer, std::min(bytes, range.bytes));
-        oldBlock = eraseDirectBlock(mutation, pointer);
+        try {
+            oldBlock = eraseDirectBlock(mutation, pointer);
+        } catch (...) {
+            auto& resultShard = BlockTable::Get().ShardFor(result);
+            {
+                std::lock_guard lock(resultShard.lock);
+                const auto found = resultShard.entries.find(result);
+                if (found != resultShard.entries.end()) {
+                    rollbackBlock = found->second;
+                    resultShard.entries.erase(found);
+                    rollbackNeeded = true;
+                }
+            }
+            if (rollbackNeeded) {
+                if (rollbackBlock.directRegistered) {
+                    mutation.RollbackRemove(result);
+                }
+                shrink(usage().inUse, rollbackBlock.blockBytes);
+            }
+            throw;
+        }
+    } catch (...) {
+        if (rollbackNeeded) {
+            rawFree(rollbackBlock.raw, rollbackBlock.blockBytes, rollbackBlock.directRegistered, rollbackBlock.arenaBacked);
+        }
+        throw;
     }
+    notifyFreeObserver(pointer);
     rawFree(oldBlock.raw, oldBlock.blockBytes, true, oldBlock.arenaBacked);
     return result;
 }
@@ -597,6 +956,9 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
     if (pointer == nullptr) return GuestHeapAlign_nid_postfix(alignment, bytes);
     auto& shard = BlockTable::Get().ShardFor(pointer);
     Block block{};
+    bool resizedInPlace = false;
+    bool tryInPlace = false;
+    std::size_t resizedBytes = 0;
     {
         std::lock_guard lock(shard.lock);
         block = validatedBlockLocked(shard, pointer);
@@ -604,14 +966,29 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
             if (bytes == 0) {
                 if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest heap alignment");
                 if (reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0) {
-                    shard.entries.at(pointer).requestedBytes = 0;
-                    return pointer;
+                    tryInPlace = true;
+                    resizedBytes = 0;
                 }
             } else if (alignment != 0 && (alignment & (alignment - 1)) == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && keepsBlockSize(block, pointer, alignment, bytes)) {
-                shard.entries.at(pointer).requestedBytes = bytes;
-                return pointer;
+                tryInPlace = true;
+                resizedBytes = bytes;
             }
         }
+    }
+    if (tryInPlace) {
+        prepareResizeObserver(pointer);
+        std::lock_guard lock(shard.lock);
+        block = validatedBlockLocked(shard, pointer);
+        if (!block.directRegistered &&
+            ((bytes == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0) ||
+             (bytes != 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && keepsBlockSize(block, pointer, alignment, bytes)))) {
+            shard.entries.at(pointer).requestedBytes = resizedBytes;
+            resizedInPlace = true;
+        }
+    }
+    if (resizedInPlace) {
+        notifyResizeObserver(pointer, resizedBytes, resizedBytes);
+        return pointer;
     }
     if (!block.directRegistered) {
         if (bytes == 0) return allocate(nullptr, alignment, 0, false);
@@ -622,12 +999,16 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
             shard.entries.erase(pointer);
         }
         shrink(usage().inUse, block.blockBytes);
+        notifyFreeObserver(pointer);
         rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
         return result;
     }
+    if (block.arenaBacked) ArenaHeap::Get().DrainPendingDirect();
     void* result = nullptr;
     Block oldBlock{};
-    {
+    Block rollbackBlock{};
+    bool rollbackNeeded = false;
+    try {
         GuestAllocations::Mutation mutation;
         const auto range = mutation.Find(pointer);
         mutation.RequireUnpinned(pointer, range.bytes);
@@ -644,8 +1025,34 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
             return resizeDirectInPlace(mutation, pointer, bytes, range.gpu);
         result = allocate(&mutation, alignment, bytes, range.gpu);
         std::memcpy(result, pointer, std::min(bytes, range.bytes));
-        oldBlock = eraseDirectBlock(mutation, pointer);
+        try {
+            oldBlock = eraseDirectBlock(mutation, pointer);
+        } catch (...) {
+            auto& resultShard = BlockTable::Get().ShardFor(result);
+            {
+                std::lock_guard lock(resultShard.lock);
+                const auto found = resultShard.entries.find(result);
+                if (found != resultShard.entries.end()) {
+                    rollbackBlock = found->second;
+                    resultShard.entries.erase(found);
+                    rollbackNeeded = true;
+                }
+            }
+            if (rollbackNeeded) {
+                if (rollbackBlock.directRegistered) {
+                    mutation.RollbackRemove(result);
+                }
+                shrink(usage().inUse, rollbackBlock.blockBytes);
+            }
+            throw;
+        }
+    } catch (...) {
+        if (rollbackNeeded) {
+            rawFree(rollbackBlock.raw, rollbackBlock.blockBytes, rollbackBlock.directRegistered, rollbackBlock.arenaBacked);
+        }
+        throw;
     }
+    notifyFreeObserver(pointer);
     rawFree(oldBlock.raw, oldBlock.blockBytes, true, oldBlock.arenaBacked);
     return result;
 }
@@ -677,6 +1084,18 @@ int GuestHeapStatsFast_nid_postfix(void* stats) {
     managed->maxInuseSize = value.maxInUse.load(std::memory_order_relaxed);
     managed->currentInuseSize = value.inUse.load(std::memory_order_relaxed);
     return 0;
+}
+
+void GuestHeapSetFreeObserver_nid_no_patch(void (*observer)(const void*)) noexcept {
+    freeObserver().store(observer, std::memory_order_release);
+}
+
+void GuestHeapSetResizeObserver_nid_no_patch(void (*observer)(const void*, std::size_t, std::size_t)) noexcept {
+    resizeObserver().store(observer, std::memory_order_release);
+}
+
+void GuestHeapSetResizePrepareObserver_nid_no_patch(void (*observer)(const void*)) noexcept {
+    resizePrepareObserver().store(observer, std::memory_order_release);
 }
 
 }

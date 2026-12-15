@@ -1014,7 +1014,7 @@ void TestReportSnapshotStability() {
 }
 
 void TestUntouchedExportsStillNotImplemented() {
-    RequireNotImplemented([] { __asan_malloc(); }, "__asan_malloc remains NotImplemented");
+    RequireNotImplemented([] { __asan_describe_address(); }, "__asan_describe_address remains NotImplemented");
     RequireNotImplemented([] { __sanitizer_purge_allocator(); }, "__sanitizer_purge_allocator remains NotImplemented");
     RequireNotImplemented([] { __ubsan_vptr_type_cache(); }, "__ubsan_vptr_type_cache remains NotImplemented");
 }
