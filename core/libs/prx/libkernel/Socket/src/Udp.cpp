@@ -30,6 +30,7 @@
 #ifdef __linux__
 #include <sys/uio.h>
 #elif defined(__APPLE__)
+#include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <netinet/tcp_fsm.h>
@@ -151,6 +152,93 @@ struct Passage {
     PassedGroups groups;
 };
 #endif
+#ifndef _WIN32
+struct Socket;
+using NativeSocketKey = std::pair<std::uint64_t, std::uint64_t>;
+std::optional<NativeSocketKey> NativeSocketIdentity(int native) {
+#ifdef __APPLE__
+    socket_fdinfo info{};
+    if (::proc_pidfdinfo(::getpid(), native, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) == static_cast<int>(sizeof(info)) && info.psi.soi_so != 0) {
+        return NativeSocketKey{0, info.psi.soi_so};
+    }
+#endif
+    struct stat status{};
+    if (::fstat(native, &status) != 0 || status.st_ino == 0) return std::nullopt;
+    return NativeSocketKey{static_cast<std::uint64_t>(status.st_dev), static_cast<std::uint64_t>(status.st_ino)};
+}
+std::shared_ptr<std::atomic<bool>> SharedUnixConnectWait(int native) {
+    const auto key = NativeSocketIdentity(native);
+    if (!key) return nullptr;
+    static std::mutex connectWaitMapMutex;
+    static std::map<NativeSocketKey, std::weak_ptr<std::atomic<bool>>> connectWaitByIdentity;
+    std::lock_guard lock(connectWaitMapMutex);
+    for (auto it = connectWaitByIdentity.begin(); it != connectWaitByIdentity.end();) {
+        if (it->second.expired()) it = connectWaitByIdentity.erase(it);
+        else ++it;
+    }
+    if (auto existing = connectWaitByIdentity[*key].lock()) return existing;
+    auto created = std::make_shared<std::atomic<bool>>(false);
+    connectWaitByIdentity[*key] = created;
+    return created;
+}
+struct PassedSocketState {
+    std::shared_ptr<std::atomic<bool>> connectWait;
+    std::optional<GuestSockets::LocalCredentials> peerCredentials;
+};
+struct PassedSocketEntry {
+    PassedSocketState state;
+    std::map<const Socket*, std::size_t> senders;
+};
+std::mutex passedStatesMutex;
+std::map<NativeSocketKey, PassedSocketEntry> passedStatesByIdentity;
+void RegisterPassedStates(const Socket& sender, const std::vector<std::pair<NativeSocketKey, PassedSocketState>>& entries) {
+    if (entries.empty()) return;
+    std::lock_guard lock(passedStatesMutex);
+    for (const auto& [key, state] : entries) {
+        auto& entry = passedStatesByIdentity[key];
+        entry.state = state;
+        ++entry.senders[&sender];
+    }
+}
+void RollbackPassedStates(const Socket& sender, const std::vector<std::pair<NativeSocketKey, PassedSocketState>>& entries) {
+    if (entries.empty()) return;
+    std::lock_guard lock(passedStatesMutex);
+    for (const auto& [key, state] : entries) {
+        static_cast<void>(state);
+        const auto found = passedStatesByIdentity.find(key);
+        if (found == passedStatesByIdentity.end()) continue;
+        const auto senderFound = found->second.senders.find(&sender);
+        if (senderFound == found->second.senders.end()) continue;
+        if (senderFound->second > 1) --senderFound->second;
+        else found->second.senders.erase(senderFound);
+        if (found->second.senders.empty()) passedStatesByIdentity.erase(found);
+    }
+}
+void DropPassedStatesForSender(const Socket& sender) {
+    std::lock_guard lock(passedStatesMutex);
+    for (auto it = passedStatesByIdentity.begin(); it != passedStatesByIdentity.end();) {
+        it->second.senders.erase(&sender);
+        if (it->second.senders.empty()) it = passedStatesByIdentity.erase(it);
+        else ++it;
+    }
+}
+PassedSocketState TakePassedState(int native, const Socket* preferredSender, bool peek) {
+    const auto key = NativeSocketIdentity(native);
+    if (!key) return {};
+    std::lock_guard lock(passedStatesMutex);
+    const auto found = passedStatesByIdentity.find(*key);
+    if (found == passedStatesByIdentity.end()) return {};
+    PassedSocketState state = found->second.state;
+    if (!peek && !found->second.senders.empty()) {
+        auto senderIt = preferredSender ? found->second.senders.find(preferredSender) : found->second.senders.end();
+        if (senderIt == found->second.senders.end()) senderIt = found->second.senders.begin();
+        if (senderIt->second > 1) --senderIt->second;
+        else found->second.senders.erase(senderIt);
+        if (found->second.senders.empty()) passedStatesByIdentity.erase(found);
+    }
+    return state;
+}
+#endif
 struct Socket : KernelSocketPoll::NativeOwner {
     NativeSocket value;
     int family;
@@ -183,15 +271,13 @@ struct Socket : KernelSocketPoll::NativeOwner {
     std::optional<GuestSockets::LocalCredentials> peerCredentials;
     std::shared_ptr<std::atomic<bool>> connectWait = std::make_shared<std::atomic<bool>>(false);
 #ifndef _WIN32
-    struct PassedState {
-        std::shared_ptr<std::atomic<bool>> connectWait;
-        std::optional<GuestSockets::LocalCredentials> peerCredentials;
-    };
-    std::mutex passedStateMutex;
-    std::deque<PassedState> passedStates;
+    std::atomic<bool> sentPassedState{false};
 #endif
     Socket(NativeSocket value, int family, int type) : value(value), family(family), type(type) {}
     ~Socket() {
+#ifndef _WIN32
+        if (sentPassedState.load(std::memory_order_acquire)) DropPassedStatesForSender(*this);
+#endif
         if (value == Invalid) return;
 #ifdef _WIN32
         closesocket(value);
@@ -2391,6 +2477,11 @@ int APS5_VABI socket_nid_postfix(int family, int type, int protocol) {
         auto socket = std::make_shared<Socket>(native, family, plainType);
         guard.value = Invalid;
         if (family == 28) socket->options.tcpMaximumSegment = 1220;
+#ifndef _WIN32
+        if (family == GuestUnix) {
+            if (auto shared = SharedUnixConnectWait(socket->value)) socket->connectWait = std::move(shared);
+        }
+#endif
         if (nonblocking && SetNonBlocking(*socket)) return -1;
         const int number = Install(std::move(socket));
         if (number >= 0 && (type & GuestCloseOnExec) != 0) {
@@ -2406,29 +2497,6 @@ int APS5_VABI __sys_socketex_nid_postfix(const char* name, int family, int type,
     static_cast<void>(name);
     return socket_nid_postfix(family, type, protocol);
 }
-#ifndef _WIN32
-#ifdef __linux__
-std::shared_ptr<std::atomic<bool>> SharedLinuxConnectWait(int native) {
-    struct stat status{};
-    if (::fstat(native, &status) != 0 || status.st_ino == 0) return nullptr;
-    static std::mutex connectWaitMapMutex;
-    static std::map<std::pair<std::uint64_t, std::uint64_t>, std::weak_ptr<std::atomic<bool>>> connectWaitByInode;
-    const std::pair<std::uint64_t, std::uint64_t> key{
-        static_cast<std::uint64_t>(status.st_dev),
-        static_cast<std::uint64_t>(status.st_ino)
-    };
-    std::lock_guard lock(connectWaitMapMutex);
-    for (auto it = connectWaitByInode.begin(); it != connectWaitByInode.end();) {
-        if (it->second.expired()) it = connectWaitByInode.erase(it);
-        else ++it;
-    }
-    if (auto existing = connectWaitByInode[key].lock()) return existing;
-    auto created = std::make_shared<std::atomic<bool>>(false);
-    connectWaitByInode[key] = created;
-    return created;
-}
-#endif
-#endif
 int APS5_VABI socketpair_nid_postfix(int family, int type, int protocol, int* descriptors) {
     const bool nonblocking = (type & GuestNonBlocking) != 0;
     const int plainType = type & ~(GuestCloseOnExec | GuestNonBlocking);
@@ -2455,9 +2523,9 @@ int APS5_VABI socketpair_nid_postfix(int family, int type, int protocol, int* de
         second->connectStarted = true;
         first->pairCreated = true;
         second->pairCreated = true;
-#ifdef __linux__
-        if (auto sharedFirst = SharedLinuxConnectWait(first->value)) first->connectWait = std::move(sharedFirst);
-        if (auto sharedSecond = SharedLinuxConnectWait(second->value)) second->connectWait = std::move(sharedSecond);
+#ifndef _WIN32
+        if (auto sharedFirst = SharedUnixConnectWait(first->value)) first->connectWait = std::move(sharedFirst);
+        if (auto sharedSecond = SharedUnixConnectWait(second->value)) second->connectWait = std::move(sharedSecond);
 #endif
         if (plainType != 2) {
             const auto credentials = CurrentCredentials();
@@ -3246,8 +3314,7 @@ std::int64_t SendPassing(Socket& socket, const GuestMsghdr& message, std::vector
     host.msg_iov = &vector;
     host.msg_iovlen = 1;
     std::vector<char> control(CMSG_SPACE(descriptors.size() * sizeof(int)));
-    std::shared_ptr<Socket> peerForPassedState;
-    std::size_t pushedPassedStates = 0;
+    std::vector<std::pair<NativeSocketKey, PassedSocketState>> registeredStates;
     if (!descriptors.empty()) {
         host.msg_control = control.data();
         host.msg_controllen = control.size();
@@ -3256,35 +3323,32 @@ std::int64_t SendPassing(Socket& socket, const GuestMsghdr& message, std::vector
         header->cmsg_type = SCM_RIGHTS;
         header->cmsg_len = CMSG_LEN(descriptors.size() * sizeof(int));
         std::memcpy(CMSG_DATA(header), descriptors.data(), descriptors.size() * sizeof(int));
-        peerForPassedState = socket.peer.lock();
-        if (peerForPassedState) {
-            std::vector<Socket::PassedState> queuedStates;
-            queuedStates.reserve(descriptors.size());
-            {
-                std::lock_guard registry(socketsMutex);
-                for (const int passed : descriptors) {
-                    const auto found = sockets.find(passed);
-                    if (found != sockets.end() && found->second->family == GuestUnix) {
-                        queuedStates.push_back(Socket::PassedState{found->second->connectWait, found->second->peerCredentials});
-                    } else {
-                        queuedStates.push_back(Socket::PassedState{});
-                    }
+        std::vector<std::shared_ptr<Socket>> passedUnixSockets;
+        passedUnixSockets.reserve(descriptors.size());
+        {
+            std::lock_guard registry(socketsMutex);
+            for (const int passed : descriptors) {
+                const auto found = sockets.find(passed);
+                if (found != sockets.end() && found->second->family == GuestUnix) {
+                    passedUnixSockets.push_back(found->second);
                 }
             }
-            std::lock_guard queueLock(peerForPassedState->passedStateMutex);
-            for (auto& state : queuedStates) peerForPassedState->passedStates.push_back(std::move(state));
-            pushedPassedStates = queuedStates.size();
+        }
+        registeredStates.reserve(passedUnixSockets.size());
+        for (const auto& passedSocket : passedUnixSockets) {
+            if (const auto key = NativeSocketIdentity(passedSocket->value)) {
+                registeredStates.emplace_back(*key, PassedSocketState{passedSocket->connectWait, passedSocket->peerCredentials});
+            }
+        }
+        if (!registeredStates.empty()) {
+            socket.sentPassedState.store(true, std::memory_order_release);
+            RegisterPassedStates(socket, registeredStates);
         }
     }
     const auto result = ::sendmsg(socket.value, &host, SocketSendFlags(socket, flags));
     if (result < 0) {
         const int error = SendError(socket);
-        if (pushedPassedStates != 0 && peerForPassedState) {
-            std::lock_guard queueLock(peerForPassedState->passedStateMutex);
-            while (pushedPassedStates-- > 0 && !peerForPassedState->passedStates.empty()) {
-                peerForPassedState->passedStates.pop_back();
-            }
-        }
+        RollbackPassedStates(socket, registeredStates);
         return Fail(error);
     }
     return result;
@@ -3297,7 +3361,7 @@ int GuestFromHostSocket(int domain) {
 int GuestFromHostSocketType(int type) {
     return type == SOCK_STREAM ? 1 : type == SOCK_DGRAM ? 2 : type == SOCK_SEQPACKET ? 5 : -1;
 }
-std::shared_ptr<Socket> PassedSocket(int native, Socket::PassedState passedState) {
+std::shared_ptr<Socket> PassedSocket(int native, const Socket& receiver, bool peek) {
     struct stat status{};
     if (::fstat(native, &status) != 0) throw std::runtime_error("recvmsg: a received descriptor cannot be queried, errno " + std::to_string(errno));
     if (!S_ISSOCK(status.st_mode)) return nullptr;
@@ -3311,6 +3375,11 @@ std::shared_ptr<Socket> PassedSocket(int native, Socket::PassedState passedState
     const int family = GuestFromHostSocket(domain);
     const int guestType = GuestFromHostSocketType(type);
     if (family < 0 || guestType < 0) throw std::runtime_error("recvmsg: a received socket of host domain " + std::to_string(domain) + " and type " + std::to_string(type) + " is not supported");
+    PassedSocketState passedState;
+    if (family == GuestUnix) {
+        const auto peer = receiver.peer.lock();
+        passedState = TakePassedState(native, peer.get(), peek);
+    }
     sockaddr_storage peer{};
     socklen_t peerLength = sizeof(peer);
     const bool connected = ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
@@ -3353,9 +3422,7 @@ std::shared_ptr<Socket> PassedSocket(int native, Socket::PassedState passedState
 #endif
     }
     auto sharedConnectWait = std::move(passedState.connectWait);
-#ifdef __linux__
-    if (family == GuestUnix && !sharedConnectWait) sharedConnectWait = SharedLinuxConnectWait(native);
-#endif
+    if (family == GuestUnix && !sharedConnectWait) sharedConnectWait = SharedUnixConnectWait(native);
     auto socket = std::make_shared<Socket>(native, family, guestType);
     socket->connectStarted = guestType != 1 || connected;
     socket->peerCredentials = std::move(peerCredentials);
@@ -3369,18 +3436,10 @@ public:
     ReceivedRights& operator=(const ReceivedRights&) = delete;
     ~ReceivedRights() { Close(); }
     void Hold(int native) { natives.push_back(native); }
-    int Install(bool closeOnExec, Socket& receiver) {
+    int Install(bool closeOnExec, Socket& receiver, bool peek) {
         while (!natives.empty()) {
-            Socket::PassedState passedState;
-            {
-                std::lock_guard queueLock(receiver.passedStateMutex);
-                if (!receiver.passedStates.empty()) {
-                    passedState = std::move(receiver.passedStates.front());
-                    receiver.passedStates.pop_front();
-                }
-            }
             const int native = natives.front();
-            auto socket = PassedSocket(native, std::move(passedState));
+            auto socket = PassedSocket(native, receiver, peek);
             natives.erase(natives.begin());
             if (!socket) {
                 numbers.push_back(native);
@@ -3671,7 +3730,7 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
                     rights.Hold(handed);
                 }
             }
-            if (const int error = rights.Install((flags & GuestControlCloseOnExec) != 0, *socket)) return Fail(error);
+            if (const int error = rights.Install((flags & GuestControlCloseOnExec) != 0, *socket, (flags & GuestPeek) != 0)) return Fail(error);
         } else
 #endif
 #ifdef _WIN32
