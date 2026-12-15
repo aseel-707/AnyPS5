@@ -357,7 +357,6 @@ std::int32_t APS5_VABI uprv_timezone_nid_postfix() {
 
 const char* APS5_VABI uprv_tzname_nid_postfix(std::int32_t n) {
     if (n < 0 || n > 1) throw std::invalid_argument(std::string(__func__) + ": invalid timezone index");
-    // HostThreadLocal, not thread_local: on Windows a module's thread_local destructor runs after emulated TLS freed the object.
     struct TzNames {
         std::string names[2];
     };
