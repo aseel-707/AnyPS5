@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened]
+  schedule:
+    - cron: '0 23 * * 4'
   workflow_dispatch:
     inputs:
       pr:
@@ -43,7 +45,7 @@ env:
 
 jobs:
   eligibility:
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -61,6 +63,7 @@ jobs:
       mingw-host-tests: ${{ steps.gate.outputs.mingw-host-tests }}
       full: ${{ steps.gate.outputs.full }}
       relinker-hosts: ${{ steps.gate.outputs.relinker-hosts }}
+      register-context-hosts: ${{ steps.gate.outputs.register-context-hosts }}
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: gate
@@ -146,19 +149,49 @@ jobs:
                   'core/libs/prx/libkernel/Equeue/src/EdgeWatch.cpp', 'core/libs/prx/libkernel/Equeue/include/EdgeWatch.hpp', libc),
                 pipeWrite: edits('pipe-write') || touches('core/libs/tests/pipe_write/', 'core/libs/tests/PipeWrite.cpp',
                   'core/libs/prx/libkernel/Socket/src/Udp.cpp', 'core/libs/prx/libkernel/Socket/include/SocketRuntime.hpp'),
-                mingwHostTests: edits('eligibility') || edits('windows') || touches(
+                mingwHostTests: edits('eligibility') || edits('windows') || edits('linux-clang') || touches(
                   'core/libs/', 'cmake/', '3rdparty/', '.gitmodules', 'tools/build_mingw_host_only_tests.py',
                   'tools/build_changed_guest_tests.py', 'tools/configure_seed.py', 'tools/select_tests.py',
                   'tools/tests/test_build_changed_guest_tests.py', 'tools/tests/test_mingw_host_only_test_targets.py', 'CMakeLists.txt'
                 ),
               };
             };
-            const relinkerHosts = (full, linux, intelMac = true) => JSON.stringify([
+            const mac = context.eventName === 'workflow_dispatch' || context.eventName === 'schedule';
+            const relinkerHostList = (full, linux) => [
               ...(full && linux ? [] : [{ os: 'ubuntu-latest', compiler: 'g++' }]),
               ...(full ? [] : [{ os: 'windows-latest', compiler: 'g++' }]),
-              { os: 'macos-latest', compiler: 'clang++' },
-              ...(intelMac ? [{ os: 'macos-latest', compiler: 'clang++', architectures: 'x86_64' }] : []),
+              ...(mac ? [
+                { os: 'macos-latest', compiler: 'clang++' },
+                { os: 'macos-latest', compiler: 'clang++', architectures: 'x86_64' },
+              ] : []),
+            ];
+            const registerContextHosts = JSON.stringify([
+              { os: 'ubuntu-latest', configuration: 'Debug', architectures: '' },
+              { os: 'ubuntu-latest', configuration: 'Release', architectures: '' },
+              ...(mac ? [
+                { os: 'macos-15-intel', configuration: 'Debug', architectures: '' },
+                { os: 'macos-15-intel', configuration: 'Release', architectures: '' },
+                { os: 'macos-15', configuration: 'Debug', architectures: 'x86_64' },
+                { os: 'macos-15', configuration: 'Release', architectures: 'x86_64' },
+              ] : []),
             ]);
+            core.setOutput('register-context-hosts', registerContextHosts);
+            if (context.eventName === 'schedule') {
+              const { data: main } = await github.rest.repos.getBranch({ owner, repo, branch: 'main' });
+              core.setOutput('sha', main.commit.sha);
+              core.setOutput('pr', '');
+              core.setOutput('head', '');
+              core.setOutput('relinker', true);
+              core.setOutput('register-context', true);
+              core.setOutput('write-watch', true);
+              core.setOutput('edge-watch', true);
+              core.setOutput('pipe-write', true);
+              core.setOutput('mingw-host-tests', false);
+              core.setOutput('full', false);
+              core.setOutput('relinker-hosts', JSON.stringify(relinkerHostList(true, true)));
+              await core.summary.addRaw(`Weekly macOS run on main at ${main.commit.sha}`).write();
+              return;
+            }
             if (context.eventName === 'push') {
               if (context.ref !== 'refs/heads/main') {
                 throw new Error('Automatic full builds only run on main');
@@ -184,15 +217,15 @@ jobs:
               core.setOutput('head', '');
               core.setOutput('relinker', run.relinker);
               core.setOutput('register-context', run.registerContext);
-              core.setOutput('write-watch', run.writeWatch);
-              core.setOutput('edge-watch', run.edgeWatch);
-              core.setOutput('pipe-write', run.pipeWrite);
+              core.setOutput('write-watch', false);
+              core.setOutput('edge-watch', false);
+              core.setOutput('pipe-write', false);
               core.setOutput('mingw-host-tests', false);
               core.setOutput('full', true);
-              core.setOutput('relinker-hosts', relinkerHosts(true, true));
+              core.setOutput('relinker-hosts', JSON.stringify(relinkerHostList(true, true)));
               await core.summary.addRaw(
                 `Building main at ${context.sha}: full builds enabled, ` +
-                `macOS relinker ${run.relinker ? 'enabled' : 'skipped'}, ` +
+                `macOS jobs run weekly, ` +
                 `register context tests ${run.registerContext ? 'enabled' : 'skipped'}, write watch tests ${run.writeWatch ? 'enabled' : 'skipped'}`
               ).write();
               return;
@@ -276,12 +309,12 @@ jobs:
             core.setOutput('head', pulls.map((pull) => pull.head).join(' '));
             core.setOutput('relinker', relinker);
             core.setOutput('register-context', registerContext);
-            core.setOutput('write-watch', writeWatch);
-            core.setOutput('edge-watch', run.edgeWatch);
-            core.setOutput('pipe-write', run.pipeWrite);
+            core.setOutput('write-watch', mac && writeWatch);
+            core.setOutput('edge-watch', mac && run.edgeWatch);
+            core.setOutput('pipe-write', mac && run.pipeWrite);
             core.setOutput('mingw-host-tests', !manual && run.mingwHostTests);
             core.setOutput('full', full);
-            core.setOutput('relinker-hosts', relinkerHosts(full, linux, manual));
+            core.setOutput('relinker-hosts', JSON.stringify(relinkerHostList(full, linux)));
             const merged = pulls.map((pull) => `PR #${pull.number} at ${pull.head} merged into main at ${main.commit.sha}`);
             merged.forEach((line) => core.info(line));
             await core.summary.addRaw(
@@ -292,7 +325,7 @@ jobs:
 
   relinker:
     needs: eligibility
-    if: ${{ needs.eligibility.outputs.relinker == 'true' }}
+    if: ${{ needs.eligibility.outputs.relinker == 'true' && needs.eligibility.outputs.relinker-hosts != '[]' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 15 }}
     strategy:
@@ -424,19 +457,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
-        configuration: [Debug, Release]
-        architectures: ['']
-        include:
-          - os: macos-15
-            configuration: Debug
-            architectures: x86_64
-          - os: macos-15
-            configuration: Release
-            architectures: x86_64
-        exclude:
-          - os: macos-15-intel
-            configuration: ${{ github.event_name == 'pull_request' && 'Debug' || 'none' }}
+        include: ${{ fromJSON(needs.eligibility.outputs.register-context-hosts) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.architectures == 'x86_64' && 15 || 5 }}
     steps:
@@ -1186,3 +1207,94 @@ jobs:
       - run: cmake -S core/libs/tests/edge_watch -B build/edge-watch -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build/edge-watch --parallel
       - run: ctest --test-dir build/edge-watch --output-on-failure --repeat until-fail:3 --no-tests=error
+
+  linux-clang:
+    needs: eligibility
+    if: ${{ (github.event_name == 'push' && needs.eligibility.outputs.full == 'true') || (github.event_name == 'pull_request' && needs.eligibility.outputs.mingw-host-tests == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CONFIGURE: >-
+        -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.eligibility.outputs.sha }}
+          persist-credentials: false
+      - name: Merge the pull request into main
+        if: ${{ needs.eligibility.outputs.head != '' }}
+        env:
+          PR_NUMBER: ${{ needs.eligibility.outputs.pr }}
+          PR_HEAD: ${{ needs.eligibility.outputs.head }}
+        run: |
+          read -ra numbers <<< "$PR_NUMBER"
+          read -ra heads <<< "$PR_HEAD"
+          refspecs=()
+          for number in "${numbers[@]}"; do refspecs+=("+refs/pull/$number/head:refs/remotes/pull/$number"); done
+          for attempt in $(seq 1 5); do
+            if git fetch --no-tags --unshallow origin "${refspecs[@]}"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::git fetch failed after 5 attempts"
+              exit 1
+            fi
+            echo "::warning::git fetch failed (attempt $attempt/5), retrying in $((attempt * 3))s..."
+            sleep $((attempt * 3))
+          done
+          for i in "${!numbers[@]}"; do
+            if [ "$(git rev-parse "refs/remotes/pull/${numbers[i]}")" != "${heads[i]}" ]; then echo "::error::Pull request #${numbers[i]} has newer commits; start a new build"; exit 1; fi
+            if ! git -c user.name=ci -c user.email=ci@localhost merge --no-ff --no-edit "refs/remotes/pull/${numbers[i]}"; then echo "::error::Pull request #${numbers[i]} does not merge cleanly into main and the pull requests before it; rebase it first"; exit 1; fi
+          done
+      - id: submodules
+        name: Key the submodules on their commits
+        run: |
+          echo "key=$(git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg=$(git rev-parse HEAD:3rdparty/ffmpeg-core)" >> "$GITHUB_OUTPUT"
+      - id: submodule-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/submodule-gitdirs.tar
+          key: submodule-gitdirs-${{ runner.os }}-${{ steps.submodules.outputs.key }}
+      - name: Check out the submodules
+        run: |
+          if [ -f "$RUNNER_TEMP/submodule-gitdirs.tar" ]; then tar -xf "$RUNNER_TEMP/submodule-gitdirs.tar"; fi
+          git submodule update --init --recursive --depth 1 --jobs 8
+      - name: Install the build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang ninja-build libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
+          clang++ --version
+      - name: Free disk space for the build
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
+        with:
+          key: linux-clang
+          max-size: 2G
+          save: ${{ github.event_name == 'push' }}
+          evict-old-files: job
+      - id: ffmpeg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/externals
+          key: linux-clang-ffmpeg-${{ steps.submodules.outputs.ffmpeg }}
+      - name: Configure with Clang
+        run: |
+          mkdir -p build/.cmake/api/v1/query && touch build/.cmake/api/v1/query/codemodel-v2
+          read -r -a configure <<< "$CONFIGURE"
+          cmake -S . -B build "${configure[@]}"
+      - if: steps.ffmpeg-cache.outputs.cache-hit != 'true' && github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: build/externals
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+      - name: Build every library with Clang
+        run: cmake --build build --target libs
+      - name: Show the compiler cache statistics
+        if: ${{ !cancelled() }}
+        run: ccache --show-stats
