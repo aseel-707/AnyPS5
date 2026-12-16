@@ -70,12 +70,16 @@ void TestMediaAndIceStrings() {
         _ZN7cricket17MediaTypeToStringB8__sce_v2ENS_9MediaTypeE_nid_postfix(&out, 99);
     });
 
-    Require(ConsumeGuest(*_ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(&out, 0)) == "host");
-    Require(ConsumeGuest(*_ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(&out, 1)) == "srflx");
-    Require(ConsumeGuest(*_ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(&out, 2)) == "prflx");
-    Require(ConsumeGuest(*_ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(&out, 3)) == "relay");
+    const auto iceType = [](std::int32_t type) {
+        const WebRtcStringView view = _ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(type);
+        return std::string(view.data, view.size);
+    };
+    Require(iceType(0) == "host");
+    Require(iceType(1) == "srflx");
+    Require(iceType(2) == "prflx");
+    Require(iceType(3) == "relay");
     RequireThrows<std::invalid_argument>([&] {
-        _ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(&out, -1);
+        _ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(-1);
     });
 }
 
