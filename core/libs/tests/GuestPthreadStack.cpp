@@ -53,10 +53,10 @@ thread_local unsigned char threadLocalBlock[512 * 1024];
 
 static void Require(bool value) { if (!value) std::abort(); }
 
-static std::uintptr_t Descend(std::uintptr_t floor);
+[[gnu::noinline]] static std::uintptr_t Descend(std::uintptr_t floor);
 static std::uintptr_t (*volatile descend)(std::uintptr_t) = Descend;
 
-static std::uintptr_t Descend(std::uintptr_t floor) {
+[[gnu::noinline]] static std::uintptr_t Descend(std::uintptr_t floor) {
     volatile unsigned char frame[FRAME_SIZE];
     frame[0] = 0x5a;
     frame[FRAME_SIZE - 1] = 0xa5;
