@@ -55,6 +55,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.key.outputs.present == 'true'
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Run Gemini pull request review
@@ -69,6 +70,7 @@ jobs:
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           gemini_model: ${{ vars.GEMINI_MODEL || 'gemini-2.5-pro' }}
+          gemini_cli_version: 0.74.0
           workflow_name: gemini-review
           github_pr_number: ${{ github.event.pull_request.number || github.event.issue.number }}
           settings: |-
