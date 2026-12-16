@@ -1962,6 +1962,20 @@ void finalizeEvictedStorage(const EvictedStorage& entry) {
     else entry.texture->Detach();
 }
 
+void finalizeEvictedStorageBatch(std::vector<EvictedStorage>& pendingEvictions, std::vector<std::shared_ptr<StorageTexture>>& evicted) {
+    std::exception_ptr failure;
+    for (const auto& evictedEntry : pendingEvictions) {
+        try {
+            finalizeEvictedStorage(evictedEntry);
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
+        if (evictedEntry.texture != nullptr) evicted.push_back(evictedEntry.texture);
+    }
+    pendingEvictions.clear();
+    if (failure) std::rethrow_exception(failure);
+}
+
 // Storage images are shared by every descriptor of one surface (address, extent, layers, format, tile
 // mode): the image holds the whole mip chain, and render targets in the same memory attach to it.
 std::array<std::uint32_t, 8> SurfaceKey(const Context& context, const GuestTextureResource& resource) {
@@ -2159,11 +2173,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 refresh = it->refresh;
             }
         }
-        for (const auto& evictedEntry : pendingEvictions) {
-            finalizeEvictedStorage(evictedEntry);
-            evicted.push_back(evictedEntry.texture);
-        }
-        pendingEvictions.clear();
+        finalizeEvictedStorageBatch(pendingEvictions, evicted);
         if (texture != nullptr) {
             if (const auto hook = storageHitHookForTest.load(std::memory_order_acquire); hook != nullptr) hook();
             bool retry = false;
@@ -2266,11 +2276,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
-        for (const auto& evictedEntry : pendingEvictions) {
-            finalizeEvictedStorage(evictedEntry);
-            evicted.push_back(evictedEntry.texture);
-        }
-        pendingEvictions.clear();
+        finalizeEvictedStorageBatch(pendingEvictions, evicted);
         break;
     }
     if (!evicted.empty()) {
@@ -2573,6 +2579,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                 try {
                     while (freed < bytes) {
                         EvictedStorage evicted;
+                        std::unique_lock<AgcDriver::Mutex> refreshLock;
                         {
                             std::unique_lock lock(cache.mutex, std::defer_lock);
                             if (!inherited && !lock.try_lock()) {
@@ -2587,6 +2594,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                             storagePending = 0;
                             storageRecent = 0;
                             bool spared = false;
+                            bool sawBusy = false;
                             const auto present = Recorder::Presents();
                             const auto& stalled = stalledRelease();
                             const auto submission = Recorder::SubmittedBatches();
@@ -2610,6 +2618,13 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                                     spared = true;
                                     continue;
                                 }
+                                if (it->refresh != nullptr) {
+                                    refreshLock = std::unique_lock(it->refresh->mutex, std::try_to_lock);
+                                    if (!refreshLock.owns_lock()) {
+                                        sawBusy = true;
+                                        continue;
+                                    }
+                                }
                                 if (byRecency) {
                                     ++cache.stalled.released;
                                     if (cache.stalled.releasedAt.size() < 4096u) cache.stalled.releasedAt.insert_or_assign(it->key, submission);
@@ -2619,10 +2634,13 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                             }
                             if (evicted.texture == nullptr) {
                                 if (spared) continue;
+                                if (sawBusy) storageSkipped = true;
                                 break;
                             }
                         }
-                        finalizeEvictedStorage(evicted);
+                        if (evicted.store) evicted.texture->Flush(evicted.reason);
+                        else evicted.texture->Detach();
+                        refreshLock = {};
                         std::vector<std::shared_ptr<ShaderResources>> resources;
                         const bool removed = SharedResourceCache().TryRemoveImage(evicted.texture.get(), &resources);
                         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {

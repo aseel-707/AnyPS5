@@ -35,6 +35,7 @@ using AgcDriver::Graphics::CachedStorageSurface;
 using AgcDriver::Graphics::ClearCachedTextures;
 using AgcDriver::Graphics::GuestTextureResource;
 using AgcDriver::Graphics::OverrideCacheBudgetForTest;
+using AgcDriver::Graphics::ReleaseTextureCaches;
 using AgcDriver::Graphics::RepeatStorageSurface;
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::SampledFromStorageForTest;
@@ -103,6 +104,8 @@ struct RendezvousState {
     bool pauseLookup = false;
     bool lookupEntered = false;
     bool lookupRelease = false;
+    bool reclaimOnFlush = false;
+    bool reclaimRan = false;
     std::thread::id countedThread{};
     std::size_t countedHits = 0;
 };
@@ -115,12 +118,17 @@ RendezvousState& Rendezvous() {
 void TestFlushHook(std::uint64_t address, std::size_t bytes) {
     auto& state = Rendezvous();
     void (*previous)(std::uint64_t, std::size_t) = nullptr;
+    bool runReclaim = false;
     {
         std::unique_lock lock(state.mutex);
         previous = state.previousHook;
         const bool matches = (state.targetA != 0 && address == state.targetA) || (state.targetB != 0 && address == state.targetB);
         if (matches && state.countedThread != std::thread::id{} && std::this_thread::get_id() == state.countedThread) {
             ++state.countedHits;
+        }
+        if (state.reclaimOnFlush && state.targetA != 0 && address == state.targetA) {
+            state.reclaimOnFlush = false;
+            runReclaim = true;
         }
         if (state.active && matches) {
             ++state.arrived;
@@ -141,6 +149,11 @@ void TestFlushHook(std::uint64_t address, std::size_t bytes) {
             const bool ok = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.singleRelease; });
             if (!ok) state.timedOut = true;
         }
+    }
+    if (runReclaim) {
+        static_cast<void>(ReleaseTextureCaches(1ull << 30u, true));
+        std::lock_guard lock(state.mutex);
+        state.reclaimRan = true;
     }
     if (previous != nullptr) previous(address, bytes);
 }
@@ -946,6 +959,109 @@ int main() {
                 Require(evictorResult != nullptr, "budget eviction replacement storage surface returned null");
                 Require(StorageImageCached(contextA, evictorResult.get()), "budget eviction replacement storage surface was not cached");
             }
+        }
+
+        {
+            ClearCachedTextures(contextA.device);
+            FillSurface(surfaceA, 0xbbbb0001u);
+            FillSurface(surfaceB, 0xcccc0002u);
+            auto storageA = CachedStorageSurface(contextA, storageNoDcc);
+            auto storageB = CachedStorageSurface(contextA, storageOther);
+            Require(storageA != nullptr && storageB != nullptr, "reentrant reclaim initial storage surfaces returned null");
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.targetA = addressA;
+                state.targetB = 0;
+                state.active = false;
+                state.pauseSingle = false;
+                state.pausePublish = false;
+                state.pauseLookup = false;
+                state.reclaimOnFlush = true;
+                state.reclaimRan = false;
+                state.timedOut = false;
+                state.countedThread = std::thread::id{};
+                state.countedHits = 0;
+            }
+            auto refreshedA = CachedStorageSurface(contextA, storageNoDcc);
+            bool reclaimRan = false;
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                reclaimRan = state.reclaimRan;
+                state.reclaimOnFlush = false;
+            }
+            Require(reclaimRan, "reentrant ReleaseTextureCaches hook did not fire during storage refresh");
+            Require(refreshedA == storageA, "reentrant ReleaseTextureCaches did not return the refreshed storage surface");
+            Require(StorageImageCached(contextA, storageA.get()), "reentrant ReleaseTextureCaches evicted the storage entry currently being refreshed");
+            Require(!StorageImageCached(contextA, storageB.get()), "reentrant ReleaseTextureCaches did not reclaim an eligible non-busy storage entry");
+        }
+
+        {
+            ClearCachedTextures(contextA.device);
+            FillSurface(surfaceA, 0xdddd0001u);
+            FillSurface(surfaceB, 0xeeee0002u);
+            auto storageA = CachedStorageSurface(contextA, storageNoDcc);
+            auto storageB = CachedStorageSurface(contextA, storageOther);
+            Require(storageA != nullptr && storageB != nullptr, "cross-thread reclaim initial storage surfaces returned null");
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.targetA = addressA;
+                state.targetB = 0;
+                state.active = false;
+                state.pauseSingle = true;
+                state.singleEntered = false;
+                state.singleRelease = false;
+                state.pausePublish = false;
+                state.pauseLookup = false;
+                state.reclaimOnFlush = false;
+                state.timedOut = false;
+                state.countedThread = std::thread::id{};
+                state.countedHits = 0;
+            }
+            std::shared_ptr<StorageTexture> holderResult;
+            std::exception_ptr holderError;
+            bool holderEntered = false;
+            bool busyStayedCached = false;
+            bool otherReclaimed = false;
+            {
+                ScopedWorker holderThread([&] {
+                    try {
+                        holderResult = CachedStorageSurface(contextA, storageNoDcc);
+                    } catch (...) {
+                        holderError = std::current_exception();
+                    }
+                });
+                {
+                    auto& state = Rendezvous();
+                    std::unique_lock lock(state.mutex);
+                    holderEntered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.singleEntered; });
+                    state.pauseSingle = false;
+                }
+                if (holderEntered) {
+                    static_cast<void>(ReleaseTextureCaches(1ull << 30u, true));
+                    busyStayedCached = StorageImageCached(contextA, storageA.get());
+                    otherReclaimed = !StorageImageCached(contextA, storageB.get());
+                }
+                {
+                    auto& state = Rendezvous();
+                    std::lock_guard lock(state.mutex);
+                    state.singleRelease = true;
+                    state.cv.notify_all();
+                }
+                holderThread.Join();
+            }
+            if (holderError) std::rethrow_exception(holderError);
+            Require(holderEntered, "holder thread did not reach storage refresh for cross-thread reclaim test");
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                Require(!state.timedOut, "cross-thread ReleaseTextureCaches blocked waiting on an active refresh");
+            }
+            Require(busyStayedCached, "cross-thread ReleaseTextureCaches evicted a storage entry whose refresh mutex was busy");
+            Require(otherReclaimed, "cross-thread ReleaseTextureCaches did not reclaim an eligible non-busy storage entry");
+            Require(holderResult == storageA, "holder thread did not finish refreshing the busy storage entry");
         }
         }
 
