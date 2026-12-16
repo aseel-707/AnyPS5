@@ -191,29 +191,28 @@ struct CommittedSlabs {
     bool operator==(const CommittedSlabs& other) const { return slabs == other.slabs && slabBytes == other.slabBytes; }
 };
 
+struct CachedSnapshot {
+    std::vector<std::byte> bytes;
+    std::optional<CommittedSlabs> slabs;
+    std::vector<std::uint64_t> digests;
+};
+
 struct CachedTexture {
     TextureKey key;
     std::uint64_t address;
-    std::vector<std::byte> bytes;
+    std::shared_ptr<CachedSnapshot> snapshot;
     std::shared_ptr<Texture> texture;
-    // A fast-cleared surface is cached as its clear texels; it stays valid while the keys are unchanged.
     DccKeys keys = DccKeys::Uncompressed;
-    // Write generation the snapshot is known current at (see GuestMemory::CollectWrites).
     std::uint64_t generation = 0;
-    // A texture viewing a storage image on the GPU has no snapshot; it stays valid while that image
-    // is still its surface's cached image and nothing wrote the guest memory since it matched.
     std::shared_ptr<StorageTexture> source;
     std::uint64_t sourceVersion = 0;
+    std::shared_ptr<AgcDriver::Mutex> refreshMutex;
     std::uint64_t accounted = 0;
     std::uint64_t present = 0;
     std::chrono::steady_clock::time_point used{};
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> committed;
-    // The untrackedKey the snapshot was last read or compared equal at, for a surface outside the
-    // write watch; zero when none was taken.
     std::array<std::uint64_t, 4> untracked{};
     std::uint64_t surfaceBytes = 0;
-    std::optional<CommittedSlabs> slabs;
-    std::vector<std::uint64_t> digests;
 };
 
 // Entries in use order (front = most recent) with a hash index by key: a lookup is O(1) and the
@@ -473,13 +472,20 @@ struct SnapshotsHeld {
     std::uint64_t digestBytes = 0;
 };
 
+void recycleOrParkSnapshot(TextureCache& cache, std::shared_ptr<CachedSnapshot>& snapshot, std::size_t snapshotSize, std::vector<std::byte>& recycled) {
+    if (snapshot == nullptr || snapshot.use_count() != 1) return;
+    if (recycled.empty() && snapshot->bytes.size() == snapshotSize) recycled = std::move(snapshot->bytes);
+    else parkSnapshot(cache, snapshot->bytes);
+}
+
 SnapshotsHeld snapshotsHeld(const TextureCache& cache) {
     SnapshotsHeld held;
     for (const auto& entry : cache.entries) {
-        held.copyEntries += entry.bytes.capacity() != 0 ? 1u : 0u;
-        held.copyBytes += entry.bytes.capacity();
-        held.digestEntries += entry.digests.capacity() != 0 ? 1u : 0u;
-        held.digestBytes += entry.digests.capacity() * sizeof(std::uint64_t);
+        if (entry.snapshot == nullptr) continue;
+        held.copyEntries += entry.snapshot->bytes.capacity() != 0 ? 1u : 0u;
+        held.copyBytes += entry.snapshot->bytes.capacity();
+        held.digestEntries += entry.snapshot->digests.capacity() != 0 ? 1u : 0u;
+        held.digestBytes += entry.snapshot->digests.capacity() * sizeof(std::uint64_t);
     }
     return held;
 }
@@ -723,6 +729,7 @@ bool MetadataMoved(const StorageTexture& image, const GuestTextureResource& reso
 // the recorded work that wrote them). APS5_NO_SAMPLED_FROM_STORAGE=1 keeps every sampled texture a
 // snapshot as before.
 std::atomic<bool> sampledFromStorageForTest{true};
+std::atomic<void (*)()> storageHitHookForTest{nullptr};
 
 bool SampledFromStorageEligible(const Context& context, std::uint32_t format, std::uint64_t address, std::uint64_t guestBytes) {
     static const bool disabled = std::getenv("APS5_NO_SAMPLED_FROM_STORAGE") != nullptr;
@@ -1355,88 +1362,170 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     const auto snapshotSize = snapshotBytes(slabs, bytes);
     auto& cache = Textures();
     const auto key = MakeTextureKey(context.device, words, components, depthCompare);
-    std::lock_guard lock(cache.mutex);
-    const CacheHold held(sampledCacheHeld);
-    dropUncachedViews(cache);
     std::vector<std::byte> recycled;
-    if (auto it = findTexture(cache, key); it != cache.entries.end()) {
-        if (it->source != nullptr) {
-            // The view follows the storage image, whatever the GPU wrote to it since; guest memory
-            // written meanwhile is taken in by refreshing the image. A fast clear the image cannot
-            // see (keys, and no pending results to prefer) ends the view: a snapshot holds the clear.
-            const bool aliasServed = !stagedFlushed && source != nullptr && source != it->source && *keys == DccKeys::Uncompressed && !RuntimeSwitches::Set(RuntimeSwitch::NoAliasViews) && it->source->IsPendingAlias(*source);
-            if (!stagedFlushed && (source == nullptr || source == it->source || aliasServed) && (source != nullptr || *keys == DccKeys::Uncompressed) && StorageImageServesKeys(*it->source, resource.dccAddress)) {
-                if (aliasServed || !GuestMemory::UnchangedSince(address, bytes, it->source->GenerationFor(address, bytes))) refreshForView(*it->source, resource);
-                if (aliasServed) counters.aliasViews.fetch_add(1, std::memory_order_relaxed);
-                if (it->texture->IsDepthCopy()) it->texture->RefreshDepthCopy();
-                it->keys = *keys;
-                touchTexture(cache, it);
-                logLookup({it->texture.get(), resource, guestBytes, *keys, 0, it->source.get()});
-                reportTextureCounters();
-                if (profile) LookupOutcomes::Add(*keys != DccKeys::Uncompressed ? LookupOutcomes::SampledHitClearedView : LookupOutcomes::SampledHitView, start);
-                return it->texture;
-            }
-        } else if (source == nullptr && it->surfaceBytes == guestBytes && it->keys == *keys && it->slabs == slabs && stillCommitted(slabs, it->slabs)) {
-            // Unwritten pages need no comparison; partially resident textures compare only committed
-            // pages. The compare goes through the flush hook: it waits for recorded work over the
-            // surface (counted, and named for the [hooksync] line).
-            const auto equalsCommitted = [&] {
-                const bool digested = !it->slabs.has_value() && it->digests.size() == GuestMemory::DigestPages(address, bytes) && !it->digests.empty();
-                if (!digested && (it->slabs.has_value() ? it->bytes.size() != snapshotBytes(it->slabs, bytes) : it->bytes.empty())) return false;
-                if (Recorder::SnapshotWriteOverlaps(address, bytes)) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
-                const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
-                if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
-                if (!digested) return GuestMemory::EqualsCommitted(address, it->bytes);
-                counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
-                return GuestMemory::EqualsCommittedDigests(address, bytes, it->digests);
-            };
-            const auto unchanged = [&] {
-                if (it->committed != committed) return false;
-                return committed.has_value() ? !Recorder::SnapshotWriteOverlaps(address, static_cast<std::size_t>(it->surfaceBytes)) && GuestMemory::UnchangedCommittedSince(*committed, it->generation) : GuestMemory::UnchangedSince(address, static_cast<std::size_t>(it->surfaceBytes), it->generation);
-            };
-            const auto kept = [&] {
-                if (untracked[0] == 0) return false;
-                const bool same = it->untracked == untracked && !Recorder::SnapshotWriteOverlaps(address, bytes);
-                (same ? counters.untrackedKept : counters.untrackedCompared).fetch_add(1, std::memory_order_relaxed);
-                return same;
-            };
-            if ((*keys != DccKeys::Uncompressed && *keys != DccKeys::ClearSingle) || unchanged() || kept() || equalsCommitted()) {
-                it->generation = snapshotGeneration;
-                it->committed = std::move(committed);
-                it->untracked = untracked;
-                touchTexture(cache, it);
-                LookupRecord record{it->texture.get(), resource, guestBytes, *keys, generation, nullptr};
-                if (generation == 0 && it->committed.has_value()) {
-                    record.committedGeneration = snapshotGeneration;
-                    record.committed = *it->committed;
+    std::shared_ptr<Texture> hitTexture;
+    std::shared_ptr<StorageTexture> hitSource;
+    std::shared_ptr<AgcDriver::Mutex> hitRefreshMutex;
+    std::shared_ptr<CachedSnapshot> candidateSnapshot;
+    std::optional<LookupRecord> hitRecord;
+    bool hitView = false;
+    bool hitViewRefresh = false;
+    bool hitViewDepthCopy = false;
+    bool hitAliasServed = false;
+    bool needsCompare = false;
+    {
+        std::lock_guard lock(cache.mutex);
+        const CacheHold held(sampledCacheHeld);
+        dropUncachedViews(cache);
+        if (auto it = findTexture(cache, key); it != cache.entries.end()) {
+            if (it->source != nullptr) {
+                const bool aliasServed = !stagedFlushed && source != nullptr && source != it->source && *keys == DccKeys::Uncompressed && !RuntimeSwitches::Set(RuntimeSwitch::NoAliasViews) && it->source->IsPendingAlias(*source);
+                if (!stagedFlushed && (source == nullptr || source == it->source || aliasServed) && (source != nullptr || *keys == DccKeys::Uncompressed) && StorageImageServesKeys(*it->source, resource.dccAddress)) {
+                    hitView = true;
+                    hitAliasServed = aliasServed;
+                    hitTexture = it->texture;
+                    hitSource = it->source;
+                    hitRefreshMutex = it->refreshMutex;
+                    hitViewRefresh = aliasServed || !GuestMemory::UnchangedSince(address, bytes, it->source->GenerationFor(address, bytes));
+                    hitViewDepthCopy = it->texture->IsDepthCopy();
+                    if (!hitViewRefresh && !hitViewDepthCopy) {
+                        it->keys = *keys;
+                        touchTexture(cache, it);
+                    }
                 }
-                logLookup(record);
-                reportTextureCounters();
-                if (profile) LookupOutcomes::Add(LookupOutcomes::SampledHitSnapshot, start);
-                return it->texture;
+            } else {
+                static const std::optional<CommittedSlabs> noSlabs;
+                const auto& entrySlabs = it->snapshot != nullptr ? it->snapshot->slabs : noSlabs;
+                if (source == nullptr && it->surfaceBytes == guestBytes && it->keys == *keys && entrySlabs == slabs && stillCommitted(slabs, entrySlabs)) {
+                    const auto unchanged = [&] {
+                        if (it->committed != committed) return false;
+                        return committed.has_value() ? !Recorder::SnapshotWriteOverlaps(address, static_cast<std::size_t>(it->surfaceBytes)) && GuestMemory::UnchangedCommittedSince(*committed, it->generation) : GuestMemory::UnchangedSince(address, static_cast<std::size_t>(it->surfaceBytes), it->generation);
+                    };
+                    const auto kept = [&] {
+                        if (untracked[0] == 0) return false;
+                        const bool same = it->untracked == untracked && !Recorder::SnapshotWriteOverlaps(address, bytes);
+                        (same ? counters.untrackedKept : counters.untrackedCompared).fetch_add(1, std::memory_order_relaxed);
+                        return same;
+                    };
+                    if ((*keys != DccKeys::Uncompressed && *keys != DccKeys::ClearSingle) || unchanged() || kept()) {
+                        it->generation = snapshotGeneration;
+                        it->committed = std::move(committed);
+                        it->untracked = untracked;
+                        touchTexture(cache, it);
+                        hitTexture = it->texture;
+                        LookupRecord record{hitTexture.get(), resource, guestBytes, *keys, generation, nullptr};
+                        if (generation == 0 && it->committed.has_value()) {
+                            record.committedGeneration = snapshotGeneration;
+                            record.committed = *it->committed;
+                        }
+                        hitRecord = std::move(record);
+                    } else {
+                        hitTexture = it->texture;
+                        candidateSnapshot = it->snapshot;
+                        needsCompare = true;
+                    }
+                }
+            }
+            if (!hitView && !hitRecord.has_value() && !needsCompare) {
+                recycleOrParkSnapshot(cache, it->snapshot, snapshotSize, recycled);
+                eraseTexture(cache, it);
+                ++cache.counts.stale;
             }
         }
-        if (it->bytes.size() == snapshotSize) recycled = std::move(it->bytes);
-        else parkSnapshot(cache, it->bytes);
-        eraseTexture(cache, it);
-        ++cache.counts.stale;
+    }
+    if (hitView) {
+        if (hitViewRefresh || hitViewDepthCopy) {
+            if (hitRefreshMutex != nullptr) {
+                std::lock_guard refreshLock(*hitRefreshMutex);
+                if (hitViewRefresh) refreshForView(*hitSource, resource);
+                if (hitViewDepthCopy) hitTexture->RefreshDepthCopy();
+            } else {
+                if (hitViewRefresh) refreshForView(*hitSource, resource);
+                if (hitViewDepthCopy) hitTexture->RefreshDepthCopy();
+            }
+            std::lock_guard lock(cache.mutex);
+            const CacheHold held(sampledCacheHeld);
+            if (const auto current = findTexture(cache, key); current != cache.entries.end() && current->texture == hitTexture) {
+                current->keys = *keys;
+                touchTexture(cache, current);
+            }
+        }
+        if (hitAliasServed) counters.aliasViews.fetch_add(1, std::memory_order_relaxed);
+        logLookup({hitTexture.get(), resource, guestBytes, *keys, 0, hitSource.get()});
+        reportTextureCounters();
+        if (profile) LookupOutcomes::Add(*keys != DccKeys::Uncompressed ? LookupOutcomes::SampledHitClearedView : LookupOutcomes::SampledHitView, start);
+        return hitTexture;
+    }
+    if (hitRecord.has_value()) {
+        logLookup(*hitRecord);
+        reportTextureCounters();
+        if (profile) LookupOutcomes::Add(LookupOutcomes::SampledHitSnapshot, start);
+        return hitTexture;
+    }
+    if (needsCompare) {
+        const auto equalsCommitted = [&] {
+            if (candidateSnapshot == nullptr) return false;
+            const bool digested = !candidateSnapshot->slabs.has_value() && candidateSnapshot->digests.size() == GuestMemory::DigestPages(address, bytes) && !candidateSnapshot->digests.empty();
+            if (!digested && (candidateSnapshot->slabs.has_value() ? candidateSnapshot->bytes.size() != snapshotBytes(candidateSnapshot->slabs, bytes) : candidateSnapshot->bytes.empty())) return false;
+            if (Recorder::SnapshotWriteOverlaps(address, bytes)) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
+            const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
+            if (candidateSnapshot->slabs.has_value()) return equalsCommittedSlabs(address, *candidateSnapshot->slabs, candidateSnapshot->bytes);
+            if (!digested) return GuestMemory::EqualsCommitted(address, candidateSnapshot->bytes);
+            counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
+            return GuestMemory::EqualsCommittedDigests(address, bytes, candidateSnapshot->digests);
+        };
+        if (equalsCommitted()) {
+            LookupRecord record{hitTexture.get(), resource, guestBytes, *keys, generation, nullptr};
+            if (generation == 0 && committed.has_value()) {
+                record.committedGeneration = snapshotGeneration;
+                record.committed = *committed;
+            }
+            {
+                std::lock_guard lock(cache.mutex);
+                const CacheHold held(sampledCacheHeld);
+                if (const auto current = findTexture(cache, key); current != cache.entries.end() && current->texture == hitTexture) {
+                    current->generation = snapshotGeneration;
+                    current->committed = std::move(committed);
+                    current->untracked = untracked;
+                    touchTexture(cache, current);
+                }
+            }
+            logLookup(record);
+            reportTextureCounters();
+            if (profile) LookupOutcomes::Add(LookupOutcomes::SampledHitSnapshot, start);
+            return hitTexture;
+        }
+        candidateSnapshot.reset();
+        {
+            std::lock_guard lock(cache.mutex);
+            const CacheHold held(sampledCacheHeld);
+            if (const auto current = findTexture(cache, key); current != cache.entries.end() && current->texture == hitTexture) {
+                recycleOrParkSnapshot(cache, current->snapshot, snapshotSize, recycled);
+                hitTexture.reset();
+                eraseTexture(cache, current);
+                ++cache.counts.stale;
+            }
+        }
+        hitTexture.reset();
     }
     const auto clear = source == nullptr ? SampledClearColor(context, resource, *keys, depthCompare) : std::nullopt;
     static const bool sampledImport = std::getenv("APS5_NO_SAMPLED_IMPORT") == nullptr;
     const bool gpuWritten = sampledImport && source == nullptr && !clear && !depthCompare && !layerRows && !residentLevels && !slabs.has_value() && *keys == DccKeys::Uncompressed && Recorder::SnapshotWriteOverlaps(address, bytes);
     const auto gpuSources = gpuWritten ? ExistingHostImportCopies(context, address, bytes) : std::vector<HostImportCopy>{};
-    if (source != nullptr || clear.has_value() || !gpuSources.empty()) parkSnapshot(cache, recycled);
-    CachedTexture entry{key, address, std::vector<std::byte>{}, nullptr, *keys, snapshotGeneration};
+    std::vector<std::byte> toPark;
+    if (source != nullptr || clear.has_value() || !gpuSources.empty()) toPark = std::move(recycled);
+    CachedTexture entry{key, address, nullptr, nullptr, *keys, snapshotGeneration};
     entry.committed = std::move(committed);
     entry.surfaceBytes = bytes;
-    entry.slabs = std::move(slabs);
     const auto createTexture = [&](auto&&... args) {
         const CacheHold reclaimable(sampledCacheReclaimable);
         return std::make_shared<Texture>(context, std::forward<decltype(args)>(args)...);
     };
+    bool digestedSnapshot = false;
     if (source != nullptr) {
         entry.source = source;
         entry.sourceVersion = source->Version();
+        entry.refreshMutex = std::make_shared<AgcDriver::Mutex>();
         if (depthCompare) {
             entry.texture = createTexture(source, resource, components, Texture::DepthCopyTag{});
             entry.texture->RefreshDepthCopy();
@@ -1464,22 +1553,30 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         entry.accounted = entry.texture->AllocationBytes();
         counters.imported.fetch_add(1, std::memory_order_relaxed);
     } else {
-        // Snapshot before the upload so a write racing with it is caught by the next comparison.
+        auto snapshot = std::make_shared<CachedSnapshot>();
+        snapshot->slabs = std::move(slabs);
         const bool pending = *keys == DccKeys::Uncompressed && Recorder::SnapshotWriteOverlaps(address, bytes);
         if (pending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
-        if (entry.slabs.has_value()) reportCommittedSlabs(resource, *entry.slabs, guestBytes);
+        if (snapshot->slabs.has_value()) reportCommittedSlabs(resource, *snapshot->slabs, guestBytes);
         const bool dropped = *keys == DccKeys::Uncompressed && snapshotSize > SnapshotCompareBytes && (entry.generation != 0 || (!pending && untracked[0] != 0));
         std::shared_ptr<Buffer> staging;
         if (dropped) {
-            parkSnapshot(cache, recycled);
-            expireSpareSnapshots(cache, Recorder::Presents());
+            {
+                std::lock_guard lock(cache.mutex);
+                parkSnapshot(cache, recycled);
+                expireSpareSnapshots(cache, Recorder::Presents());
+            }
+            const CacheHold reclaimable(sampledCacheReclaimable);
             staging = std::make_shared<Buffer>(context, snapshotSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         } else {
-            if (recycled.empty()) recycled = spareSnapshot(cache, snapshotSize);
-            entry.bytes = recycled.empty() ? std::vector<std::byte>(snapshotSize) : std::move(recycled);
+            if (recycled.empty()) {
+                std::lock_guard lock(cache.mutex);
+                recycled = spareSnapshot(cache, snapshotSize);
+            }
+            snapshot->bytes = recycled.empty() ? std::vector<std::byte>(snapshotSize) : std::move(recycled);
         }
-        const auto read = staging != nullptr ? staging->Bytes() : std::span<std::byte>(entry.bytes);
-        readSnapshot(resource, *keys, entry.slabs, read);
+        const auto read = staging != nullptr ? staging->Bytes() : std::span<std::byte>(snapshot->bytes);
+        readSnapshot(resource, *keys, snapshot->slabs, read);
         if (!pending) entry.untracked = untracked;
         static const bool traceTextures = std::getenv("APS5_TRACE_TEXTURES") != nullptr;
         if (traceTextures) {
@@ -1487,45 +1584,52 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             for (std::size_t i = 0; i < read.size(); i += 64) nonzero += read[i] != std::byte{0};
             std::fprintf(stderr, "[texture] 0x%llx %ux%u format %u tile %d: %zu of %zu sampled bytes nonzero\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), nonzero, read.size() / 64);
         }
-        if (staging != nullptr) entry.texture = createTexture(*context.detiler, resource, components, std::move(staging), depthCompare, layerRows, packedSlabs(entry.slabs));
-        else entry.texture = createTexture(*context.detiler, resource, components, entry.bytes, depthCompare, layerRows, nullptr, packedSlabs(entry.slabs));
+        if (staging != nullptr) entry.texture = createTexture(*context.detiler, resource, components, std::move(staging), depthCompare, layerRows, packedSlabs(snapshot->slabs));
+        else entry.texture = createTexture(*context.detiler, resource, components, snapshot->bytes, depthCompare, layerRows, nullptr, packedSlabs(snapshot->slabs));
         entry.accounted = entry.texture->AllocationBytes();
-        if (entry.bytes.size() > SnapshotCompareBytes && (entry.generation != 0 || entry.untracked[0] != 0)) parkSnapshot(cache, entry.bytes);
+        if (snapshot->bytes.size() > SnapshotCompareBytes && (entry.generation != 0 || entry.untracked[0] != 0)) toPark = std::move(snapshot->bytes);
+        if (!snapshot->bytes.empty() && snapshotDigested(*keys, entry.generation, snapshot->slabs.has_value(), address, snapshot->bytes.size())) {
+            GuestMemory::PageDigests(address, snapshot->bytes, snapshot->digests);
+            if (snapshot->bytes.size() > SnapshotCompareBytes) toPark = std::move(snapshot->bytes);
+            else snapshot->bytes = std::vector<std::byte>{};
+            digestedSnapshot = true;
+        }
+        entry.snapshot = std::move(snapshot);
         counters.snapshots.fetch_add(1, std::memory_order_relaxed);
     }
-    const auto budget = sampledBudget(context, cache);
     auto texture = entry.texture;
-    const auto madeRecord = [&] {
-        LookupRecord record{texture.get(), resource, guestBytes, *keys, generation, source.get()};
-        if (source == nullptr && generation == 0 && entry.committed.has_value()) {
-            record.committedGeneration = entry.generation;
-            record.committed = *entry.committed;
+    LookupRecord record{texture.get(), resource, guestBytes, *keys, generation, source.get()};
+    if (source == nullptr && generation == 0 && entry.committed.has_value()) {
+        record.committedGeneration = entry.generation;
+        record.committed = *entry.committed;
+    }
+    {
+        std::lock_guard lock(cache.mutex);
+        const CacheHold held(sampledCacheHeld);
+        dropUncachedViews(cache);
+        parkSnapshot(cache, toPark);
+        const auto budget = sampledBudget(context, cache);
+        if (!admitTexture(cache, key, entry.accounted, budget)) {
+            markReleased(texture);
+            reportCacheCounts(cache, budget);
+        } else {
+            if (digestedSnapshot) counters.digested.fetch_add(1, std::memory_order_relaxed);
+            if (const auto existing = findTexture(cache, key); existing != cache.entries.end()) {
+                std::vector<std::byte> unused;
+                recycleOrParkSnapshot(cache, existing->snapshot, 0, unused);
+                eraseTexture(cache, existing);
+            }
+            cache.bytes += entry.accounted;
+            entry.present = Recorder::Presents();
+            entry.used = std::chrono::steady_clock::now();
+            ++cache.counts.inserted;
+            cache.entries.push_front(std::move(entry));
+            cache.index[key] = cache.entries.begin();
+            if (source != nullptr) cache.views.emplace(source.get(), cache.entries.begin());
+            reportCacheCounts(cache, budget);
         }
-        return record;
-    };
-    if (!admitTexture(cache, key, entry.accounted, budget)) {
-        markReleased(texture);
-        logLookup(madeRecord());
-        reportCacheCounts(cache, budget);
-        reportTextureCounters();
-        if (profile) LookupOutcomes::Add(source != nullptr ? LookupOutcomes::SampledMadeView : LookupOutcomes::SampledMadeSnapshot, start);
-        return texture;
     }
-    if (!entry.bytes.empty() && snapshotDigested(*keys, entry.generation, entry.slabs.has_value(), address, entry.bytes.size())) {
-        GuestMemory::PageDigests(address, entry.bytes, entry.digests);
-        if (entry.bytes.size() > SnapshotCompareBytes) parkSnapshot(cache, entry.bytes);
-        else entry.bytes = std::vector<std::byte>{};
-        counters.digested.fetch_add(1, std::memory_order_relaxed);
-    }
-    cache.bytes += entry.accounted;
-    entry.present = Recorder::Presents();
-    entry.used = std::chrono::steady_clock::now();
-    ++cache.counts.inserted;
-    logLookup(madeRecord());
-    cache.entries.push_front(std::move(entry));
-    cache.index[key] = cache.entries.begin();
-    if (source != nullptr) cache.views.emplace(source.get(), cache.entries.begin());
-    reportCacheCounts(cache, budget);
+    logLookup(record);
     reportTextureCounters();
     if (profile) LookupOutcomes::Add(source != nullptr ? LookupOutcomes::SampledMadeView : LookupOutcomes::SampledMadeSnapshot, start);
     return texture;
@@ -1686,10 +1790,16 @@ struct StorageKeyHash {
     }
 };
 
+struct StorageRefreshState {
+    AgcDriver::Mutex mutex;
+    std::atomic<bool> retired{false};
+};
+
 struct CachedStorageTexture {
     StorageKey key;
     std::uint32_t mip;
     std::shared_ptr<StorageTexture> texture;
+    std::shared_ptr<StorageRefreshState> refresh;
     std::uint64_t accounted = 0;
     std::uint64_t lastPresent = 0;
     std::uint64_t lastSubmission = 0;
@@ -1825,19 +1935,56 @@ std::list<CachedStorageTexture>::iterator findStorageByImage(StorageTextureCache
     return cache.entries.end();
 }
 
-// Evicts an entry: its pending results go to guest memory first (the image may die with the entry).
-std::shared_ptr<StorageTexture> evictStorage(StorageTextureCache& cache, std::list<CachedStorageTexture>::iterator it, bool store = true, const char* reason = "cache eviction") {
-    auto texture = it->texture;
-    it->texture->SetCached(false);
-    noteUncached(it->texture);
-    if (store) it->texture->Flush(reason);
-    else it->texture->Detach();
+struct EvictedStorage {
+    std::shared_ptr<StorageTexture> texture;
+    std::shared_ptr<StorageRefreshState> refresh;
+    bool store = true;
+    const char* reason = "cache eviction";
+};
+
+EvictedStorage evictStorage(StorageTextureCache& cache, std::list<CachedStorageTexture>::iterator it, bool store = true, const char* reason = "cache eviction") {
+    EvictedStorage evicted{it->texture, it->refresh, store, reason};
     cache.bytes -= it->accounted;
     cache.index.erase(it->key);
-    cache.byImage.erase(it->texture.get());
+    cache.byImage.erase(evicted.texture.get());
     cache.entries.erase(it);
+    if (evicted.refresh != nullptr) evicted.refresh->retired.store(true, std::memory_order_release);
+    evicted.texture->SetCached(false);
+    noteUncached(evicted.texture);
     OverBudgetReclaimScope::Invalidate();
-    return texture;
+    return evicted;
+}
+
+void finalizeEvictedStorage(const EvictedStorage& entry) {
+    if (entry.texture == nullptr) return;
+    std::unique_lock<AgcDriver::Mutex> refreshLock;
+    if (entry.refresh != nullptr) refreshLock = std::unique_lock(entry.refresh->mutex);
+    if (entry.store) entry.texture->Flush(entry.reason);
+    else entry.texture->Detach();
+}
+
+void reserveEvictionSlot(std::vector<EvictedStorage>& pendingEvictions) {
+    const auto capacity = pendingEvictions.capacity();
+    if (pendingEvictions.size() < capacity) return;
+    const auto next = capacity == 0u ? std::size_t{4} : (capacity > pendingEvictions.max_size() / 2u ? pendingEvictions.size() + 1u : capacity * 2u);
+    pendingEvictions.reserve(next);
+}
+
+std::exception_ptr finalizeEvictedStorageBatch(std::vector<EvictedStorage>& pendingEvictions, std::vector<std::shared_ptr<StorageTexture>>& evicted) {
+    if (pendingEvictions.empty()) return nullptr;
+    const auto needed = evicted.size() + pendingEvictions.size();
+    if (needed > evicted.capacity()) evicted.reserve(needed);
+    std::exception_ptr failure;
+    for (auto& evictedEntry : pendingEvictions) {
+        try {
+            finalizeEvictedStorage(evictedEntry);
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
+        if (evictedEntry.texture != nullptr) evicted.push_back(std::move(evictedEntry.texture));
+    }
+    pendingEvictions.clear();
+    return failure;
 }
 
 // Storage images are shared by every descriptor of one surface (address, extent, layers, format, tile
@@ -2006,38 +2153,110 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     const StorageKey key{context.device, SurfaceKey(context, resource)};
     auto& cache = StorageTextures();
     std::vector<std::shared_ptr<StorageTexture>> evicted;
+    std::vector<EvictedStorage> pendingEvictions;
     std::shared_ptr<StorageTexture> texture;
-    {
-        std::lock_guard lock(cache.mutex);
-        const CacheHold held(storageCacheHeld);
-        if (resource.mipCount > AllocatedLevels(resource)) {
-            auto allocated = resource;
-            allocated.mipCount = AllocatedLevels(resource);
-            if (const auto found = findStorage(cache, {context.device, SurfaceKey(context, allocated)}); found != cache.entries.end()) evicted.push_back(evictStorage(cache, found));
+    EvictedStorage detachedEntry;
+    std::shared_ptr<StorageRefreshState> refresh;
+    std::exception_ptr writebackFailure;
+    struct PendingEvictionGuard {
+        std::vector<EvictedStorage>& pending;
+        EvictedStorage& detached;
+        ~PendingEvictionGuard() noexcept {
+            for (const auto& entry : pending) {
+                try {
+                    finalizeEvictedStorage(entry);
+                } catch (...) {
+                }
+            }
+            pending.clear();
+            if (detached.texture != nullptr) {
+                try {
+                    finalizeEvictedStorage(detached);
+                } catch (...) {
+                }
+                detached = {};
+            }
         }
-        auto it = findStorage(cache, key);
-        std::shared_ptr<StorageTexture> detached;
-        if (it != cache.entries.end() && MetadataMoved(*it->texture, resource)) {
-            detached = evictStorage(cache, it, false);
-            evicted.push_back(detached);
-            it = cache.entries.end();
+    } pendingGuard{pendingEvictions, detachedEntry};
+    for (;;) {
+        texture.reset();
+        detachedEntry = {};
+        refresh.reset();
+        pendingEvictions.clear();
+        {
+            std::lock_guard lock(cache.mutex);
+            const CacheHold held(storageCacheHeld);
+            if (resource.mipCount > AllocatedLevels(resource)) {
+                auto allocated = resource;
+                allocated.mipCount = AllocatedLevels(resource);
+                if (const auto found = findStorage(cache, {context.device, SurfaceKey(context, allocated)}); found != cache.entries.end()) {
+                    reserveEvictionSlot(pendingEvictions);
+                    pendingEvictions.push_back(evictStorage(cache, found));
+                }
+            }
+            auto it = findStorage(cache, key);
+            if (it != cache.entries.end() && MetadataMoved(*it->texture, resource)) {
+                detachedEntry = evictStorage(cache, it, false);
+                it = cache.entries.end();
+            }
+            if (it != cache.entries.end()) {
+                cache.entries.splice(cache.entries.begin(), cache.entries, it);
+                it->lastPresent = Recorder::Presents();
+                it->lastSubmission = Recorder::SubmittedBatches();
+                touchStorageHold(cache, *it);
+                texture = it->texture;
+                refresh = it->refresh;
+            }
         }
-        if (it != cache.entries.end()) {
-            if (layers) it->texture->RefreshLayers(layers->first, layers->second);
-            else it->texture->Refresh();
-            cache.entries.splice(cache.entries.begin(), cache.entries, it);
-            it->lastPresent = Recorder::Presents();
-            it->lastSubmission = Recorder::SubmittedBatches();
-            touchStorageHold(cache, *it);
-            texture = it->texture;
+        if (auto failure = finalizeEvictedStorageBatch(pendingEvictions, evicted)) {
+            if (detachedEntry.texture != nullptr) {
+                evicted.reserve(evicted.size() + 1u);
+                auto detached = std::exchange(detachedEntry, {});
+                try {
+                    finalizeEvictedStorage(detached);
+                } catch (...) {
+                }
+                evicted.push_back(std::move(detached.texture));
+            }
+            writebackFailure = failure;
+            break;
+        }
+        if (texture != nullptr) {
+            if (const auto hook = storageHitHookForTest.load(std::memory_order_acquire); hook != nullptr) hook();
+            bool retry = false;
+            if (refresh != nullptr) {
+                std::lock_guard refreshLock(refresh->mutex);
+                if (refresh->retired.load(std::memory_order_acquire)) {
+                    retry = true;
+                } else {
+                    if (layers) texture->RefreshLayers(layers->first, layers->second);
+                    else texture->Refresh();
+                }
+            } else {
+                if (layers) texture->RefreshLayers(layers->first, layers->second);
+                else texture->Refresh();
+            }
+            if (retry) continue;
             if (TextureCountersReported()) counters.storageHits.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageHit, start);
-        } else {
-            if (guestBytes == 0) guestBytes = SurfaceGuestBytes(resource);
-            bool flushed = false;
-            auto handOver = StorageTexture::PrepareCreation(context, resource, guestBytes, std::move(detached), flushed);
+            break;
+        }
+        if (guestBytes == 0) guestBytes = SurfaceGuestBytes(resource);
+        bool flushed = false;
+        std::shared_ptr<StorageTexture> created;
+        if (detachedEntry.texture != nullptr) evicted.reserve(evicted.size() + 1u);
+        {
+            std::unique_lock<AgcDriver::Mutex> detachedLock;
+            auto detached = std::exchange(detachedEntry, {});
+            if (detached.refresh != nullptr) {
+                detachedLock = std::unique_lock(detached.refresh->mutex);
+            }
+            if (detached.texture != nullptr) {
+                detached.texture->Detach();
+                evicted.push_back(detached.texture);
+            }
+            auto handOver = StorageTexture::PrepareCreation(context, resource, guestBytes, std::move(detached.texture), flushed);
             if (flushed && profile) start = LookupOutcomes::Add(LookupOutcomes::PendingFlush, start);
-            std::shared_ptr<StorageTexture> created;
             {
                 const CacheHold reclaimable(storageCacheReclaimable);
                 auto made = resource;
@@ -2045,9 +2264,20 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 created = StorageTexture::Create(context, *context.detiler, made, mip);
             }
             created->AdoptHandOver(std::move(handOver));
-            CachedStorageTexture entry{key, mip, std::move(created)};
-            entry.lastPresent = Recorder::Presents();
-            entry.lastSubmission = Recorder::SubmittedBatches();
+        }
+        CachedStorageTexture entry{key, mip, std::move(created), std::make_shared<StorageRefreshState>()};
+        entry.lastPresent = Recorder::Presents();
+        entry.lastSubmission = Recorder::SubmittedBatches();
+        static const bool keepNew = std::getenv("APS5_NO_KEEP_NEW_STORAGE") == nullptr;
+        if (auto* recorder = Recorder::Active(); keepNew && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && recorder->Recording()) recorder->Keep(entry.texture);
+        entry.accounted = heldBytes(*entry.texture);
+        {
+            std::lock_guard lock(cache.mutex);
+            const CacheHold held(storageCacheHeld);
+            if (const auto existing = findStorage(cache, key); existing != cache.entries.end()) {
+                reserveEvictionSlot(pendingEvictions);
+                pendingEvictions.push_back(evictStorage(cache, existing));
+            }
             if (stalledRelease().submissions != 0u) {
                 noteStalledStretch(cache, entry.lastPresent);
                 if (const auto released = cache.stalled.releasedAt.find(key); released != cache.stalled.releasedAt.end()) {
@@ -2055,9 +2285,6 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                     cache.stalled.releasedAt.erase(released);
                 }
             }
-            static const bool keepNew = std::getenv("APS5_NO_KEEP_NEW_STORAGE") == nullptr;
-            if (auto* recorder = Recorder::Active(); keepNew && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && recorder->Recording()) recorder->Keep(entry.texture);
-            entry.accounted = heldBytes(*entry.texture);
             const auto present = Recorder::Presents();
             auto budget = storageBudget(context, cache.bytes + entry.accounted);
             bool reclaimed = false;
@@ -2088,7 +2315,8 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                     reclaimed = true;
                     budget = storageBudget(context, cache.bytes + entry.accounted, nullptr, true);
                 } else {
-                    evicted.push_back(evictStorage(cache, back, true, overBudget ? "cache eviction" : "entry cap"));
+                    reserveEvictionSlot(pendingEvictions);
+                    pendingEvictions.push_back(evictStorage(cache, back, true, overBudget ? "cache eviction" : "entry cap"));
                     if (!overBudget) ++capped;
                 }
             }
@@ -2101,6 +2329,8 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
+        writebackFailure = finalizeEvictedStorageBatch(pendingEvictions, evicted);
+        break;
     }
     if (!evicted.empty()) {
         std::vector<const StorageTexture*> images;
@@ -2123,6 +2353,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         std::lock_guard lock(sampled.mutex);
         dropUncachedViews(sampled);
     }
+    if (writebackFailure) std::rethrow_exception(writebackFailure);
     return texture;
 }
 
@@ -2200,6 +2431,10 @@ std::uint64_t StorageTextureCacheBudget(const Context& context, std::uint64_t re
 
 void SampledFromStorageForTest(bool enabled) {
     sampledFromStorageForTest.store(enabled, std::memory_order_relaxed);
+}
+
+void SetStorageHitHookForTest(void (*hook)()) {
+    storageHitHookForTest.store(hook, std::memory_order_release);
 }
 
 void OverrideCacheBudgetForTest(std::uint64_t bytes) {
@@ -2285,28 +2520,26 @@ void ClearCachedTextures(VkDevice device) {
     }
     auto& storage = StorageTextures();
     storage.allRecentAtPresent.store(0, std::memory_order_relaxed);
-    std::vector<std::shared_ptr<StorageTexture>> cleared;
+    std::vector<EvictedStorage> cleared;
     {
         std::lock_guard lock(storage.mutex);
         const CacheHold held(storageCacheHeld);
+        cleared.reserve(storage.entries.size());
         for (auto it = storage.entries.begin(); it != storage.entries.end();) {
             if (it->key.device != device) {
                 ++it;
                 continue;
             }
-            cleared.push_back(it->texture);
-            it->texture->SetCached(false);
-            noteUncached(it->texture);
-            storage.bytes -= it->accounted;
-            storage.index.erase(it->key);
-            storage.byImage.erase(it->texture.get());
-            it = storage.entries.erase(it);
+            cleared.push_back(evictStorage(storage, it++, false));
         }
+    }
+    for (const auto& entry : cleared) {
+        if (entry.refresh != nullptr) std::lock_guard refreshLock(entry.refresh->mutex);
     }
     if (!cleared.empty()) {
         std::vector<const StorageTexture*> images;
         images.reserve(cleared.size());
-        for (const auto& image : cleared) images.push_back(image.get());
+        for (const auto& entry : cleared) images.push_back(entry.texture.get());
         std::vector<std::shared_ptr<ShaderResources>> resources;
         SharedResourceCache().RemoveImages(images, &resources);
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
@@ -2355,7 +2588,8 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         auto& cache = Textures();
         std::unique_lock lock(cache.mutex, std::defer_lock);
         const bool inherited = sampledCacheHeld != 0;
-        if ((inherited && (!newImage || sampledCacheReclaimable == 0)) || (!inherited && !lock.try_lock())) {
+        const bool creating = sampledCacheReclaimable != 0;
+        if ((!newImage && (inherited || creating)) || (inherited && !creating) || (!inherited && !lock.try_lock())) {
             sampledSkipped = true;
         } else {
             const auto evictUnusedSampled = [&] {
@@ -2394,12 +2628,14 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         if (!storageKnownRecent) {
             std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
             const bool inherited = storageCacheHeld != 0;
-            if ((inherited && (!newImage || storageCacheReclaimable == 0)) || !gpu.try_lock()) {
+            const bool creating = storageCacheReclaimable != 0;
+            if ((!newImage && (inherited || creating)) || (inherited && !creating) || !gpu.try_lock()) {
                 storageSkipped = true;
             } else {
                 try {
                     while (freed < bytes) {
-                        std::shared_ptr<StorageTexture> image;
+                        EvictedStorage evicted;
+                        std::unique_lock<AgcDriver::Mutex> refreshLock;
                         {
                             std::unique_lock lock(cache.mutex, std::defer_lock);
                             if (!inherited && !lock.try_lock()) {
@@ -2414,6 +2650,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                             storagePending = 0;
                             storageRecent = 0;
                             bool spared = false;
+                            bool sawBusy = false;
                             const auto present = Recorder::Presents();
                             const auto& stalled = stalledRelease();
                             const auto submission = Recorder::SubmittedBatches();
@@ -2437,26 +2674,38 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                                     spared = true;
                                     continue;
                                 }
+                                if (it->refresh != nullptr) {
+                                    refreshLock = std::unique_lock(it->refresh->mutex, std::try_to_lock);
+                                    if (!refreshLock.owns_lock()) {
+                                        sawBusy = true;
+                                        continue;
+                                    }
+                                }
                                 if (byRecency) {
                                     ++cache.stalled.released;
                                     if (cache.stalled.releasedAt.size() < 4096u) cache.stalled.releasedAt.insert_or_assign(it->key, submission);
                                 }
-                                image = evictStorage(cache, it);
+                                evicted = evictStorage(cache, it);
                                 break;
                             }
-                            if (image == nullptr) {
+                            if (evicted.texture == nullptr) {
                                 if (spared) continue;
+                                if (sawBusy) storageSkipped = true;
                                 break;
                             }
                         }
+                        if (evicted.store) evicted.texture->Flush(evicted.reason);
+                        else evicted.texture->Detach();
+                        refreshLock = {};
                         std::vector<std::shared_ptr<ShaderResources>> resources;
-                        const bool removed = SharedResourceCache().TryRemoveImage(image.get(), &resources);
+                        const bool removed = SharedResourceCache().TryRemoveImage(evicted.texture.get(), &resources);
                         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
                             for (auto& resource : resources) recorder->Keep(std::move(resource));
                         }
                         resources.clear();
                         ++storageEntries;
-                        image.reset();
+                        evicted.texture.reset();
+                        evicted.refresh.reset();
                         freed = ImageMemoryReleasedBytes() - releasedBefore;
                         if (!removed) {
                             storageSkipped = true;
@@ -2558,17 +2807,30 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto resource = StorageSurface(context, viewed);
     auto& cache = StorageTextures();
-    std::lock_guard lock(cache.mutex);
-    const CacheHold held(storageCacheHeld);
-    if (resource.mipCount > AllocatedLevels(resource)) return nullptr;
-    const auto it = findStorageByImage(cache, context.device, stored.get());
-    if (it == cache.entries.end() || MetadataMoved(*it->texture, resource)) return nullptr;
-    it->texture->Refresh();
-    cache.entries.splice(cache.entries.begin(), cache.entries, it);
-    touchStorageHold(cache, *it);
+    std::shared_ptr<StorageTexture> texture;
+    std::shared_ptr<StorageRefreshState> refresh;
+    {
+        std::lock_guard lock(cache.mutex);
+        const CacheHold held(storageCacheHeld);
+        if (resource.mipCount > AllocatedLevels(resource)) return nullptr;
+        const auto it = findStorageByImage(cache, context.device, stored.get());
+        if (it == cache.entries.end() || MetadataMoved(*it->texture, resource)) return nullptr;
+        cache.entries.splice(cache.entries.begin(), cache.entries, it);
+        touchStorageHold(cache, *it);
+        texture = it->texture;
+        refresh = it->refresh;
+    }
+    if (const auto hook = storageHitHookForTest.load(std::memory_order_acquire); hook != nullptr) hook();
+    if (refresh != nullptr) {
+        std::lock_guard refreshLock(refresh->mutex);
+        if (refresh->retired.load(std::memory_order_acquire)) return nullptr;
+        texture->Refresh();
+    } else {
+        texture->Refresh();
+    }
     TextureCounts().storageHits.fetch_add(1, std::memory_order_relaxed);
     if (profile) LookupOutcomes::Add(LookupOutcomes::StorageHit, start);
-    return it->texture;
+    return texture;
 }
 
 namespace {
