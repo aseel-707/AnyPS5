@@ -25,6 +25,7 @@ void GuestWriteWatchEndReplace_nid_no_patch(void* replaceGuard) noexcept;
 bool GuestWriteWatchAlias_nid_postfix(const void* first, const void* second, std::size_t bytes);
 bool GuestWriteWatchAliasRanges_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp);
 std::uint64_t GuestWriteWatchAliasSerial_nid_postfix();
+std::uint64_t GuestWriteWatchLinkSerial_nid_postfix();
 bool GuestWriteWatchCovers_nid_postfix(std::uintptr_t address, std::size_t bytes);
 bool GuestWriteWatchOverlaps_nid_postfix(std::uintptr_t address, std::size_t bytes);
 bool GuestWriteWatchHandleFault_nid_postfix(std::uintptr_t address);

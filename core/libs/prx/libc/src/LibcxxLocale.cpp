@@ -690,6 +690,7 @@ LibcxxLocaleImp* MakeClassic() {
         {&_ZNSt3__18numpunctIcE2idE_nid_postfix, ClassicNumpunctChar},
         {&_ZNSt3__18numpunctIwE2idE_nid_postfix, ClassicNumpunctWide},
         {&_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix, ClassicTimePutChar},
+        {&_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix, LibcxxNumPutFacet_nid_no_patch},
     };
     auto imp = std::make_unique<LibcxxLocaleImp>(0, std::vector<LibcxxFacet*>{}, "C");
     for (const ClassicEntry& entry : entries) {
@@ -828,6 +829,12 @@ bool APS5_VABI _ZNKSt3__16locale9has_facetERNS0_2idE_nid_postfix(const LibcxxLoc
 
 LibcxxFacet* APS5_VABI _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(const LibcxxLocale* self, LibcxxLocaleId* id) {
     LibcxxFacet* facet = FacetAt(self, id);
+    if (facet == nullptr) __cxa_bad_cast_nid_postfix();
+    return facet;
+}
+
+LibcxxFacet* LibcxxProvidedFacet_nid_no_patch(const LibcxxLocale* locale, LibcxxLocaleId* id) {
+    LibcxxFacet* facet = FacetAt(locale, id);
     if (facet == nullptr) __cxa_bad_cast_nid_postfix();
     return facet;
 }

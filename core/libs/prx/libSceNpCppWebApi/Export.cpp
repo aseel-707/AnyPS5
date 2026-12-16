@@ -431,13 +431,6 @@ static int GetResponseHeaders(const void* rawSelf, void* headers) {
     return TransactionNotStarted;
 }
 
-static void SetExpirationTime(void* rawSelf, const std::int32_t* value) {
-    GuestSetScalarAndFlag(rawSelf, 0x11c, 0x120, value, __func__);
-}
-
-static void SetNonPsnSupported(void* rawSelf, const bool* value) {
-    GuestSetBoolAndFlag(rawSelf, 0x121, 0x122, value, __func__);
-}
 static constexpr int LibContextInvalidArgument = static_cast<int>(0x80553503);
 static constexpr int LibContextOutOfMemory = static_cast<int>(0x80553504);
 static constexpr int LibContextNotInitialized = static_cast<int>(0x80553502);
@@ -2947,12 +2940,6 @@ static bool VectorGrow(VectorBody* body, const std::size_t elementSize) {
     return true;
 }
 
-static const VectorBody* ResolveVectorBody(const void* self) {
-    if (self == nullptr) return nullptr;
-    if (TaggedVectorObject(self)) return static_cast<const VectorBody*>(self);
-    return static_cast<const VectorBody*>(ReadGuestObject<IntrusivePtr>(self, __func__).object);
-}
-
 
 static std::uint64_t HostVectorSize(const void* self, const std::size_t elementSize, const char* function) {
     if (const auto* body = HostVectorBody(self, 0, function)) return body->size;
@@ -3022,14 +3009,6 @@ static void* VectorIteratorElement(const void* self, std::int32_t elementKind, s
 
 static IntrusivePtr* IntrusiveVectorElements(const IntrusivePtr* self, const bool end, const char* function) {
     return static_cast<IntrusivePtr*>(VectorIteratorElement(self, 1, sizeof(IntrusivePtr), end, function));
-}
-
-static CommonString* StringVectorElements(const IntrusivePtr* self, const bool end, const char* function) {
-    const auto* body = static_cast<const VectorBody*>(ReadGuestObject<IntrusivePtr>(self, function).object);
-    if (body == nullptr) return nullptr;
-    if (!TaggedVectorObject(body) || body->elementKind != 2) NotImplemented_nid_no_patch(function);
-    auto* elements = static_cast<CommonString*>(body->elements);
-    return end && body->size != 0 ? elements + body->size : elements;
 }
 
 static const VectorBody* HostVectorBody(const void* self, const std::int32_t elementKind, const char* function) {
