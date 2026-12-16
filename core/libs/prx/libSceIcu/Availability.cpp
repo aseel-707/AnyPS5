@@ -98,7 +98,9 @@ void APS5_VABI udata_setCommonData_nid_postfix(const void* data, std::int32_t* s
 void APS5_VABI udata_setFileAccess_nid_postfix(std::int32_t access, std::int32_t* status) {
     const WriteGuard writeGuard(status, nullptr, 0);
     if (!writeGuard.Writable()) return;
-    udata_setFileAccess(access, status);
+    (void)access;
+    constexpr std::int32_t NoFilesAccess = 3;
+    udata_setFileAccess(NoFilesAccess, status);
 }
 
 }

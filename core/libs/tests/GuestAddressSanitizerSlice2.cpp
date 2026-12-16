@@ -560,7 +560,7 @@ void TestCheckReadableBoundaryInputs() {
 }
 
 void TestUnimplementedExportsStillThrow() {
-    RequireNotImplemented("__asan_malloc", []() { (void)__asan_malloc(); });
+    RequireNotImplemented("__asan_describe_address", []() { (void)__asan_describe_address(); });
     RequireNotImplemented("__asan_handle_no_return", []() { (void)__asan_handle_no_return(); });
     RequireNotImplemented("__ubsan_vptr_type_cache", []() { (void)__ubsan_vptr_type_cache(); });
 }

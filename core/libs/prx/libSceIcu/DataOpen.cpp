@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/DataInfo.hpp"
 #include "prx/libSceIcu/DataName.hpp"
+#include "prx/libSceIcu/ResourceBundleRegistry.hpp"
 #include <udatamem.h>
 #include "prx/libc/include/General.hpp"
 #include "ucmndata.h"
@@ -120,6 +121,9 @@ extern "C" void APS5_VABI udata_setAppData_nid_postfix(const char* packageName, 
             if (!packageName) throw std::invalid_argument("udata_setAppData: null package name");
             const std::string name = AppDataName(packageName, __func__);
             udata_setAppData(name.c_str(), data, &hostStatus);
+            if (U_SUCCESS(hostStatus)) {
+                Icu::RegisterAppDataPackage(name);
+            }
         }
     }
     if (hostStatus == U_ZERO_ERROR) return;

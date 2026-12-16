@@ -4383,7 +4383,8 @@ void noteUnmappedPlane(std::uint64_t begin, std::uint64_t end) {
     if (!overlapsStalePlane(begin, end)) return;
     auto& unmapped = unmappedPlanes();
     std::lock_guard lock(unmapped.mutex);
-    unmapped.ranges.push_back({begin, end, nextPlaneSerial()});
+    const auto serial = nextPlaneSerial();
+    unmapped.ranges.push_back({begin, end, serial});
 }
 
 bool unmappedSince(std::uint64_t begin, std::uint64_t end, std::uint64_t mark) {
@@ -4692,19 +4693,40 @@ static std::size_t retireDepthOver(std::uintptr_t address, std::size_t bytes, bo
         }
     }
     for (auto& range : depthGuards()) {
-        std::vector<GuestMemory::UnchangedQuery> remaining;
-        remaining.reserve(range.live.size() + 1u);
+        std::size_t extraSplits = 0u;
         for (const auto& part : range.live) {
             const auto finish = part.address + part.bytes;
             const auto first = std::max<std::uint64_t>(address, part.address);
             const auto last = std::min<std::uint64_t>(end, finish);
-            if (first >= last) remaining.push_back(part);
-            else {
-                if (part.address < first) remaining.push_back({part.address, static_cast<std::size_t>(first - part.address), 0u});
-                if (last < finish) remaining.push_back({last, static_cast<std::size_t>(finish - last), 0u});
+            if (first < last && part.address < first && last < finish) ++extraSplits;
+        }
+        if (extraSplits > 0u) {
+            range.live.reserve(range.live.size() + extraSplits);
+        }
+    }
+    for (auto& range : depthGuards()) {
+        std::size_t writeIndex = 0u;
+        for (std::size_t readIndex = 0u; readIndex < range.live.size(); ++readIndex) {
+            const auto part = range.live[readIndex];
+            const auto finish = part.address + part.bytes;
+            const auto first = std::max<std::uint64_t>(address, part.address);
+            const auto last = std::min<std::uint64_t>(end, finish);
+            if (first >= last) {
+                range.live[writeIndex++] = part;
+                continue;
+            }
+            if (part.address < first && last < finish) {
+                range.live[writeIndex++] = {part.address, static_cast<std::size_t>(first - part.address), 0u};
+                range.live.insert(range.live.begin() + static_cast<std::ptrdiff_t>(writeIndex), {last, static_cast<std::size_t>(finish - last), 0u});
+                ++writeIndex;
+                ++readIndex;
+            } else if (part.address < first) {
+                range.live[writeIndex++] = {part.address, static_cast<std::size_t>(first - part.address), 0u};
+            } else if (last < finish) {
+                range.live[writeIndex++] = {last, static_cast<std::size_t>(finish - last), 0u};
             }
         }
-        range.live = std::move(remaining);
+        range.live.resize(writeIndex);
     }
     for (const auto& range : depthGuards()) {
         const bool retired = replaced ? std::ranges::find(replacedOwners, range.active) != replacedOwners.end()
@@ -5694,28 +5716,30 @@ void DiscardHtileDepthClear(const HtileClearDispatch& dispatch, std::uint64_t ht
 }
 
 void ClearDepthSurfaces(VkDevice device) {
-    std::lock_guard gpu(GuestMemory::GpuMutex());
     {
-        std::lock_guard lock(htileMasksMutex());
-        std::erase_if(htileMasks(), [&](const HtileMaskWrite& write) { return write.device == device; });
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        {
+            std::lock_guard lock(htileMasksMutex());
+            std::erase_if(htileMasks(), [&](const HtileMaskWrite& write) { return write.device == device; });
+        }
+        std::lock_guard lock(surfacesMutex());
+        drawnDepth = nullptr;
+        surfacesSerial.fetch_add(1, std::memory_order_release);
+        std::erase_if(depthOwners(), [&](const auto& entry) { return entry.first.first == device; });
+        std::erase_if(stencilOwners(), [&](const auto& entry) { return entry.first.first == device; });
+        std::erase_if(surfaces(), [&](const auto& surface) { return surface->context.device == device; });
+        std::erase_if(expandWrites(), [&](const auto& entry) { return entry.first.first == device; });
+        std::erase_if(unstoredExpands(), [&](const auto& entry) { return entry.first.first == device; });
+        std::erase_if(planeCopies(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
+        std::erase_if(layeredStorages(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
+        {
+            std::lock_guard passesLock(depthToStoragePassesMutex());
+            std::erase_if(depthToStoragePasses(), [&](const auto& pass) { return pass->Device() == device; });
+        }
+        std::unique_lock guardLock(depthGuardMutex());
+        const auto removed = std::erase_if(depthGuards(), [&](const auto& range) { return range.device == device; });
+        publishDepthGuards(removed != 0);
     }
-    std::lock_guard lock(surfacesMutex());
-    drawnDepth = nullptr;
-    surfacesSerial.fetch_add(1, std::memory_order_release);
-    std::erase_if(depthOwners(), [&](const auto& entry) { return entry.first.first == device; });
-    std::erase_if(stencilOwners(), [&](const auto& entry) { return entry.first.first == device; });
-    std::erase_if(surfaces(), [&](const auto& surface) { return surface->context.device == device; });
-    std::erase_if(expandWrites(), [&](const auto& entry) { return entry.first.first == device; });
-    std::erase_if(unstoredExpands(), [&](const auto& entry) { return entry.first.first == device; });
-    std::erase_if(planeCopies(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
-    std::erase_if(layeredStorages(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
-    {
-        std::lock_guard passesLock(depthToStoragePassesMutex());
-        std::erase_if(depthToStoragePasses(), [&](const auto& pass) { return pass->Device() == device; });
-    }
-    std::unique_lock guardLock(depthGuardMutex());
-    const auto removed = std::erase_if(depthGuards(), [&](const auto& range) { return range.device == device; });
-    publishDepthGuards(removed != 0);
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 
