@@ -2534,7 +2534,8 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         auto& cache = Textures();
         std::unique_lock lock(cache.mutex, std::defer_lock);
         const bool inherited = sampledCacheHeld != 0;
-        if ((inherited && (!newImage || sampledCacheReclaimable == 0)) || (!inherited && !lock.try_lock())) {
+        const bool creating = sampledCacheReclaimable != 0;
+        if ((!newImage && (inherited || creating)) || (inherited && !creating) || (!inherited && !lock.try_lock())) {
             sampledSkipped = true;
         } else {
             const auto evictUnusedSampled = [&] {
@@ -2573,7 +2574,8 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         if (!storageKnownRecent) {
             std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
             const bool inherited = storageCacheHeld != 0;
-            if ((inherited && (!newImage || storageCacheReclaimable == 0)) || !gpu.try_lock()) {
+            const bool creating = storageCacheReclaimable != 0;
+            if ((!newImage && (inherited || creating)) || (inherited && !creating) || !gpu.try_lock()) {
                 storageSkipped = true;
             } else {
                 try {
