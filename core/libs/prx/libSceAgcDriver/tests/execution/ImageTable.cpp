@@ -111,7 +111,7 @@ alignas(256) std::array<std::int32_t, Width * Height> SintTexels{};
 constexpr std::uint32_t StoreHalfPitch = 256u / sizeof(std::uint16_t);
 alignas(256) std::array<std::uint16_t, StoreHalfPitch * Height> StoreHalfTexels{};
 alignas(4096) std::array<std::uint32_t, 49152> DepthStorage{};
-alignas(256) std::array<std::uint8_t, 6 * 0x400> DepthTablePlanes{};
+alignas(4096) std::array<std::uint8_t, 6 * 0x20000> DepthTablePlanes{};
 alignas(256) std::array<std::byte, Width * Height * 4> DepthTablePixels{};
 alignas(256) std::array<std::uint32_t, Records * Stride / 4> Table{};
 alignas(256) std::array<std::uint32_t, 64> Keys{};
@@ -1717,8 +1717,8 @@ void RunDepthStorageTableTests(AgcDriver::VulkanDevice& device) {
         ~Registration() { GuestAllocations::Mutation().Remove(data); }
     } registeredPlanes(DepthTablePlanes.data(), sizeof(DepthTablePlanes));
     const auto context = device.graphicsContext();
-    const auto plane = [&](std::uint32_t index) { return reinterpret_cast<std::uintptr_t>(DepthTablePlanes.data() + index * 0x400u); };
-    const auto stencil = [&](std::uint32_t index) { return plane(index) + 0x200u; };
+    const auto plane = [&](std::uint32_t index) { return reinterpret_cast<std::uintptr_t>(DepthTablePlanes.data() + index * 0x20000u); };
+    const auto stencil = [&](std::uint32_t index) { return plane(index) + 0x10000u; };
     const auto shaders = DepthFastClearHarness::Compile(device);
     const auto draw = [&](std::uint32_t index) {
         return DepthFastClearHarness::Draw(device, shaders, {plane(index), stencil(index), 0u, false, VK_FORMAT_D16_UNORM_S8_UINT}, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}, {Width, Height}, DepthTablePixels);
