@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -881,6 +882,8 @@ int main() {
             bool evictedWhileHeld = false;
             bool evictorCompleted = false;
             bool evictorSkippedWait = false;
+            const auto* activeRecorder = AgcDriver::Graphics::Recorder::Active();
+            const bool recorderOwned = !useClear && activeRecorder != nullptr && activeRecorder->Recording();
             {
                 ScopedWorker holderThread([&] {
                     try {
@@ -912,18 +915,27 @@ int main() {
                         evictorCompleted = true;
                         state.cv.notify_all();
                     });
-                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-                    while (std::chrono::steady_clock::now() < deadline) {
-                        if (!StorageImageCached(contextA, initialStorage.get())) {
-                            evictedWhileHeld = true;
-                            break;
+                    if (recorderOwned) {
+                        {
+                            auto& state = Rendezvous();
+                            std::unique_lock lock(state.mutex);
+                            evictorSkippedWait = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return evictorCompleted; });
                         }
-                        std::this_thread::yield();
-                    }
-                    if (evictedWhileHeld) {
-                        auto& state = Rendezvous();
-                        std::unique_lock lock(state.mutex);
-                        evictorSkippedWait = state.cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return evictorCompleted; });
+                        evictedWhileHeld = !StorageImageCached(contextA, initialStorage.get());
+                    } else {
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                        while (std::chrono::steady_clock::now() < deadline) {
+                            if (!StorageImageCached(contextA, initialStorage.get())) {
+                                evictedWhileHeld = true;
+                                break;
+                            }
+                            std::this_thread::yield();
+                        }
+                        if (evictedWhileHeld) {
+                            auto& state = Rendezvous();
+                            std::unique_lock lock(state.mutex);
+                            evictorSkippedWait = state.cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return evictorCompleted; });
+                        }
                     }
                     {
                         auto& state = Rendezvous();
@@ -946,15 +958,21 @@ int main() {
             if (holderError) std::rethrow_exception(holderError);
             if (evictorError) std::rethrow_exception(evictorError);
             Require(holderEntered, "holder thread did not reach storage refresh for eviction test");
-            Require(evictedWhileHeld, useClear ? "ClearCachedTextures did not unlink active storage entry while refresh was in flight" : "budget eviction did not unlink active storage entry while refresh was in flight");
-            Require(!evictorSkippedWait, useClear ? "ClearCachedTextures completed while storage refresh was still active" : "budget eviction flushed and completed while storage refresh was still active");
+            if (recorderOwned) {
+                Require(!evictedWhileHeld, "budget admission unlinked a storage entry the recorder still holds while refresh was in flight");
+                Require(evictorSkippedWait, "budget admission waited on a storage refresh the recorder still holds");
+            } else {
+                Require(evictedWhileHeld, useClear ? "ClearCachedTextures did not unlink active storage entry while refresh was in flight" : "budget eviction did not unlink active storage entry while refresh was in flight");
+                Require(!evictorSkippedWait, useClear ? "ClearCachedTextures completed while storage refresh was still active" : "budget eviction flushed and completed while storage refresh was still active");
+            }
             {
                 auto& state = Rendezvous();
                 std::lock_guard lock(state.mutex);
                 Require(!state.timedOut, "active-refresh eviction test timed out");
             }
             Require(holderResult == initialStorage, "holder thread did not finish refreshing the initial storage image during eviction");
-            Require(!StorageImageCached(contextA, initialStorage.get()), "evicted storage image remained cached after active refresh");
+            if (recorderOwned) Require(StorageImageCached(contextA, initialStorage.get()), "recorder-held storage image left the cache after active refresh");
+            else Require(!StorageImageCached(contextA, initialStorage.get()), "evicted storage image remained cached after active refresh");
             if (!useClear) {
                 Require(evictorResult != nullptr, "budget eviction replacement storage surface returned null");
                 Require(StorageImageCached(contextA, evictorResult.get()), "budget eviction replacement storage surface was not cached");
