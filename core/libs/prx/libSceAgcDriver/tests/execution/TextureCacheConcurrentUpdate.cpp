@@ -37,6 +37,7 @@ using AgcDriver::Graphics::GuestTextureResource;
 using AgcDriver::Graphics::RepeatStorageSurface;
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::SampledFromStorageForTest;
+using AgcDriver::Graphics::SetStorageHitHookForTest;
 using AgcDriver::Graphics::StorageImageCached;
 using AgcDriver::Graphics::StorageTexture;
 using AgcDriver::Graphics::Texture;
@@ -97,6 +98,9 @@ struct RendezvousState {
     bool pausePublish = false;
     bool publishEntered = false;
     bool publishRelease = false;
+    bool pauseLookup = false;
+    bool lookupEntered = false;
+    bool lookupRelease = false;
     std::thread::id countedThread{};
     std::size_t countedHits = 0;
 };
@@ -196,6 +200,74 @@ public:
 
     PublishHookScope(const PublishHookScope&) = delete;
     PublishHookScope& operator=(const PublishHookScope&) = delete;
+};
+
+void TestStorageHitHook() {
+    auto& state = Rendezvous();
+    std::unique_lock lock(state.mutex);
+    if (!state.pauseLookup) return;
+    state.pauseLookup = false;
+    state.lookupEntered = true;
+    state.cv.notify_all();
+    const bool ok = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.lookupRelease; });
+    if (!ok) state.timedOut = true;
+}
+
+class StorageHitHookScope {
+public:
+    StorageHitHookScope() { SetStorageHitHookForTest(&TestStorageHitHook); }
+
+    ~StorageHitHookScope() {
+        {
+            auto& state = Rendezvous();
+            std::lock_guard lock(state.mutex);
+            state.pauseLookup = false;
+            state.lookupRelease = true;
+            state.cv.notify_all();
+        }
+        SetStorageHitHookForTest(nullptr);
+    }
+
+    StorageHitHookScope(const StorageHitHookScope&) = delete;
+    StorageHitHookScope& operator=(const StorageHitHookScope&) = delete;
+};
+
+void ReleaseAllHooks() {
+    auto& state = Rendezvous();
+    std::lock_guard lock(state.mutex);
+    state.active = false;
+    state.released = true;
+    state.pauseSingle = false;
+    state.singleRelease = true;
+    state.pausePublish = false;
+    state.publishRelease = true;
+    state.pauseLookup = false;
+    state.lookupRelease = true;
+    state.cv.notify_all();
+}
+
+class ScopedWorker {
+public:
+    ScopedWorker() = default;
+    template <typename Fn>
+    explicit ScopedWorker(Fn&& fn) : thread(std::forward<Fn>(fn)) {}
+
+    ~ScopedWorker() {
+        if (thread.joinable()) {
+            ReleaseAllHooks();
+            thread.join();
+        }
+    }
+
+    void Join() {
+        if (thread.joinable()) thread.join();
+    }
+
+    ScopedWorker(const ScopedWorker&) = delete;
+    ScopedWorker& operator=(const ScopedWorker&) = delete;
+
+private:
+    std::thread thread;
 };
 
 class SampledFromStorageScope {
@@ -304,22 +376,22 @@ int main() {
         std::exception_ptr errorA;
         std::exception_ptr errorB;
         {
-            std::thread threadA([&] {
+            ScopedWorker threadA([&] {
                 try {
                     firstA = CachedSampledTexture(contextA, wordsA);
                 } catch (...) {
                     errorA = std::current_exception();
                 }
             });
-            std::thread threadB([&] {
+            ScopedWorker threadB([&] {
                 try {
                     firstB = CachedSampledTexture(contextB, wordsB);
                 } catch (...) {
                     errorB = std::current_exception();
                 }
             });
-            threadA.join();
-            threadB.join();
+            threadA.Join();
+            threadB.Join();
         }
         if (errorA) std::rethrow_exception(errorA);
         if (errorB) std::rethrow_exception(errorB);
@@ -337,22 +409,22 @@ int main() {
         errorA = nullptr;
         errorB = nullptr;
         {
-            std::thread threadA([&] {
+            ScopedWorker threadA([&] {
                 try {
                     secondA = CachedSampledTexture(contextA, wordsA);
                 } catch (...) {
                     errorA = std::current_exception();
                 }
             });
-            std::thread threadB([&] {
+            ScopedWorker threadB([&] {
                 try {
                     secondB = CachedSampledTexture(contextB, wordsB);
                 } catch (...) {
                     errorB = std::current_exception();
                 }
             });
-            threadA.join();
-            threadB.join();
+            threadA.Join();
+            threadB.Join();
         }
         if (errorA) std::rethrow_exception(errorA);
         if (errorB) std::rethrow_exception(errorB);
@@ -367,22 +439,22 @@ int main() {
         errorA = nullptr;
         errorB = nullptr;
         {
-            std::thread thread1([&] {
+            ScopedWorker thread1([&] {
                 try {
                     compare1 = CachedSampledTexture(contextA, wordsA);
                 } catch (...) {
                     errorA = std::current_exception();
                 }
             });
-            std::thread thread2([&] {
+            ScopedWorker thread2([&] {
                 try {
                     compare2 = CachedSampledTexture(contextA, wordsA);
                 } catch (...) {
                     errorB = std::current_exception();
                 }
             });
-            thread1.join();
-            thread2.join();
+            thread1.Join();
+            thread2.Join();
         }
         if (errorA) std::rethrow_exception(errorA);
         if (errorB) std::rethrow_exception(errorB);
@@ -403,30 +475,35 @@ int main() {
         }
         std::shared_ptr<Texture> clearedUpdate;
         errorA = nullptr;
-        std::thread updater([&] {
-            try {
-                clearedUpdate = CachedSampledTexture(contextA, wordsA);
-            } catch (...) {
-                errorA = std::current_exception();
+        bool updaterEntered = false;
+        {
+            ScopedWorker updater([&] {
+                try {
+                    clearedUpdate = CachedSampledTexture(contextA, wordsA);
+                } catch (...) {
+                    errorA = std::current_exception();
+                }
+            });
+            {
+                auto& state = Rendezvous();
+                std::unique_lock lock(state.mutex);
+                updaterEntered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.singleEntered; });
             }
-        });
-        {
-            auto& state = Rendezvous();
-            std::unique_lock lock(state.mutex);
-            const bool entered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.singleEntered; });
-            Require(entered, "updater thread did not reach readSnapshot");
+            if (updaterEntered) {
+                const auto usageWhileUpdating = TextureCacheUsage();
+                static_cast<void>(usageWhileUpdating);
+                ClearCachedTextures(contextB.device);
+            }
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.singleRelease = true;
+                state.cv.notify_all();
+            }
+            updater.Join();
         }
-        const auto usageWhileUpdating = TextureCacheUsage();
-        static_cast<void>(usageWhileUpdating);
-        ClearCachedTextures(contextB.device);
-        {
-            auto& state = Rendezvous();
-            std::lock_guard lock(state.mutex);
-            state.singleRelease = true;
-            state.cv.notify_all();
-        }
-        updater.join();
         if (errorA) std::rethrow_exception(errorA);
+        Require(updaterEntered, "updater thread did not reach readSnapshot");
         {
             auto& state = Rendezvous();
             std::lock_guard lock(state.mutex);
@@ -444,22 +521,22 @@ int main() {
         errorA = nullptr;
         errorB = nullptr;
         {
-            std::thread thread1([&] {
+            ScopedWorker thread1([&] {
                 try {
                     sameKey1 = CachedSampledTexture(contextA, wordsA);
                 } catch (...) {
                     errorA = std::current_exception();
                 }
             });
-            std::thread thread2([&] {
+            ScopedWorker thread2([&] {
                 try {
                     sameKey2 = CachedSampledTexture(contextA, wordsA);
                 } catch (...) {
                     errorB = std::current_exception();
                 }
             });
-            thread1.join();
-            thread2.join();
+            thread1.Join();
+            thread2.Join();
         }
         if (errorA) std::rethrow_exception(errorA);
         if (errorB) std::rethrow_exception(errorB);
@@ -513,39 +590,41 @@ int main() {
             std::shared_ptr<StorageTexture> concurrentHitResult;
             errorA = nullptr;
             errorB = nullptr;
-            std::thread handOverThread([&] {
-                try {
-                    handOverResult = CachedStorageSurface(contextA, storageDccB);
-                } catch (...) {
-                    errorA = std::current_exception();
-                }
-            });
             bool entered = false;
             {
-                auto& state = Rendezvous();
-                std::unique_lock lock(state.mutex);
-                entered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.publishEntered; });
-            }
-            if (entered) {
-                std::thread hitThread([&] {
+                ScopedWorker handOverThread([&] {
                     try {
-                        concurrentHitResult = CachedStorageSurface(contextA, storageNoDcc);
+                        handOverResult = CachedStorageSurface(contextA, storageDccB);
                     } catch (...) {
-                        errorB = std::current_exception();
+                        errorA = std::current_exception();
                     }
                 });
-                hitThread.join();
+                {
+                    auto& state = Rendezvous();
+                    std::unique_lock lock(state.mutex);
+                    entered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.publishEntered; });
+                }
+                if (entered) {
+                    ScopedWorker hitThread([&] {
+                        try {
+                            concurrentHitResult = CachedStorageSurface(contextA, storageNoDcc);
+                        } catch (...) {
+                            errorB = std::current_exception();
+                        }
+                    });
+                    hitThread.Join();
+                }
+                {
+                    auto& state = Rendezvous();
+                    std::lock_guard lock(state.mutex);
+                    state.publishRelease = true;
+                    state.cv.notify_all();
+                }
+                handOverThread.Join();
             }
-            {
-                auto& state = Rendezvous();
-                std::lock_guard lock(state.mutex);
-                state.publishRelease = true;
-                state.cv.notify_all();
-            }
-            handOverThread.join();
-            Require(entered, "MetadataMoved hand-over thread did not reach storage creation");
             if (errorA) std::rethrow_exception(errorA);
             if (errorB) std::rethrow_exception(errorB);
+            Require(entered, "MetadataMoved hand-over thread did not reach storage creation");
             {
                 auto& state = Rendezvous();
                 std::lock_guard lock(state.mutex);
@@ -558,13 +637,98 @@ int main() {
             Require(StorageImageCached(contextA, handOverResult.get()) || StorageImageCached(contextA, concurrentHitResult.get()), "neither replacement storage image remained cached after hand-over");
         }
 
-        for (int round = 0; round < 8; ++round) {
-            const bool useRepeat = (round % 2) == 1;
+        for (int scenario = 0; scenario < 4; ++scenario) {
+            const bool useRepeat = (scenario % 2) == 1;
+            const bool useClear = scenario >= 2;
             ClearCachedTextures(contextA.device);
-            FillSurface(surfaceA, 0x77770000u + static_cast<std::uint32_t>(round));
+            FillSurface(surfaceA, 0x77770000u + static_cast<std::uint32_t>(scenario));
             auto initialStorage = CachedStorageSurface(contextA, storageDccA);
-            Require(initialStorage != nullptr, "round initial storage surface returned null");
+            Require(initialStorage != nullptr, "retired-hit initial storage surface returned null");
 
+            StorageHitHookScope lookupScope;
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.targetA = addressA;
+                state.targetB = 0;
+                state.active = false;
+                state.pauseSingle = false;
+                state.pausePublish = false;
+                state.pauseLookup = true;
+                state.lookupEntered = false;
+                state.lookupRelease = false;
+                state.timedOut = false;
+                state.countedThread = std::thread::id{};
+                state.countedHits = 0;
+            }
+            std::shared_ptr<StorageTexture> racerResult;
+            std::shared_ptr<StorageTexture> movedResult;
+            std::exception_ptr racerError;
+            bool lookupEntered = false;
+            {
+                ScopedWorker racerThread([&] {
+                    {
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        state.countedThread = std::this_thread::get_id();
+                    }
+                    try {
+                        if (useRepeat) racerResult = RepeatStorageSurface(contextA, storageNoDcc, initialStorage);
+                        else racerResult = CachedStorageSurface(contextA, storageNoDcc);
+                    } catch (...) {
+                        racerError = std::current_exception();
+                    }
+                });
+                {
+                    auto& state = Rendezvous();
+                    std::unique_lock lock(state.mutex);
+                    lookupEntered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.lookupEntered; });
+                }
+                if (lookupEntered) {
+                    if (useClear) {
+                        ClearCachedTextures(contextA.device);
+                    } else {
+                        movedResult = CachedStorageSurface(contextA, storageDccB);
+                    }
+                }
+                {
+                    auto& state = Rendezvous();
+                    std::lock_guard lock(state.mutex);
+                    state.lookupRelease = true;
+                    state.cv.notify_all();
+                }
+                racerThread.Join();
+            }
+            if (racerError) std::rethrow_exception(racerError);
+            Require(lookupEntered, "racer thread did not capture cached storage entry before retirement");
+            std::size_t racerFlushes = 0;
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                racerFlushes = state.countedHits;
+                state.countedThread = std::thread::id{};
+                Require(!state.timedOut, "retired-hit storage test timed out");
+            }
+            if (!useClear) {
+                Require(movedResult != nullptr && movedResult != initialStorage, "MetadataMoved did not build a replacement storage image");
+                Require(StorageImageCached(contextA, movedResult.get()), "MetadataMoved replacement storage image was not cached");
+            }
+            if (useRepeat) {
+                Require(racerResult == nullptr, useClear ? "RepeatStorageSurface did not return null after cache clear retired the entry" : "RepeatStorageSurface did not return null after MetadataMoved retired the entry");
+                Require(racerFlushes == 0u, "RepeatStorageSurface refreshed a retired storage entry");
+            } else if (useClear) {
+                Require(racerResult != nullptr && racerResult != initialStorage, "CachedStorageSurface returned a cleared storage entry instead of retrying");
+                Require(StorageImageCached(contextA, racerResult.get()), "CachedStorageSurface retry after cache clear did not cache the replacement entry");
+            } else {
+                Require(racerResult == movedResult, "CachedStorageSurface did not retry and return the MetadataMoved replacement storage image");
+            }
+        }
+
+        {
+            ClearCachedTextures(contextA.device);
+            FillSurface(surfaceA, 0x88880008u);
+            auto initialStorage = CachedStorageSurface(contextA, storageDccA);
+            Require(initialStorage != nullptr, "active-refresh initial storage surface returned null");
             {
                 auto& state = Rendezvous();
                 std::lock_guard lock(state.mutex);
@@ -579,85 +743,71 @@ int main() {
                 state.countedHits = 0;
             }
             std::shared_ptr<StorageTexture> holderResult;
-            std::shared_ptr<StorageTexture> racerResult;
             std::shared_ptr<StorageTexture> movedResult;
             std::exception_ptr holderError;
-            std::exception_ptr racerError;
             std::exception_ptr movedError;
-            std::thread holderThread([&] {
-                try {
-                    holderResult = CachedStorageSurface(contextA, storageNoDcc);
-                } catch (...) {
-                    holderError = std::current_exception();
-                }
-            });
-            bool entered = false;
+            bool holderEntered = false;
+            bool evictedWhileHeld = false;
             {
-                auto& state = Rendezvous();
-                std::unique_lock lock(state.mutex);
-                entered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.singleEntered; });
-                state.pauseSingle = false;
-            }
-            if (!entered) {
+                ScopedWorker holderThread([&] {
+                    try {
+                        holderResult = CachedStorageSurface(contextA, storageNoDcc);
+                    } catch (...) {
+                        holderError = std::current_exception();
+                    }
+                });
                 {
                     auto& state = Rendezvous();
-                    std::lock_guard lock(state.mutex);
-                    state.singleRelease = true;
-                    state.cv.notify_all();
+                    std::unique_lock lock(state.mutex);
+                    holderEntered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.singleEntered; });
+                    state.pauseSingle = false;
                 }
-                holderThread.join();
-                Require(false, "holder thread did not reach storage refresh");
+                if (holderEntered) {
+                    ScopedWorker moveThread([&] {
+                        try {
+                            movedResult = CachedStorageSurface(contextA, storageDccB);
+                        } catch (...) {
+                            movedError = std::current_exception();
+                        }
+                    });
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (std::chrono::steady_clock::now() < deadline) {
+                        if (!StorageImageCached(contextA, initialStorage.get())) {
+                            evictedWhileHeld = true;
+                            break;
+                        }
+                        std::this_thread::yield();
+                    }
+                    {
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        state.singleRelease = true;
+                        state.cv.notify_all();
+                    }
+                    holderThread.Join();
+                    moveThread.Join();
+                } else {
+                    {
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        state.singleRelease = true;
+                        state.cv.notify_all();
+                    }
+                    holderThread.Join();
+                }
             }
-            std::thread racerThread([&] {
-                {
-                    auto& state = Rendezvous();
-                    std::lock_guard lock(state.mutex);
-                    state.countedThread = std::this_thread::get_id();
-                }
-                try {
-                    if (useRepeat) racerResult = RepeatStorageSurface(contextA, storageNoDcc, initialStorage);
-                    else racerResult = CachedStorageSurface(contextA, storageNoDcc);
-                } catch (...) {
-                    racerError = std::current_exception();
-                }
-            });
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            std::thread moveThread([&] {
-                try {
-                    movedResult = CachedStorageSurface(contextA, storageDccB);
-                } catch (...) {
-                    movedError = std::current_exception();
-                }
-            });
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            {
-                auto& state = Rendezvous();
-                std::lock_guard lock(state.mutex);
-                state.singleRelease = true;
-                state.cv.notify_all();
-            }
-            holderThread.join();
-            racerThread.join();
-            moveThread.join();
             if (holderError) std::rethrow_exception(holderError);
-            if (racerError) std::rethrow_exception(racerError);
             if (movedError) std::rethrow_exception(movedError);
-            std::size_t racerFlushes = 0;
+            Require(holderEntered, "holder thread did not reach storage refresh");
+            Require(evictedWhileHeld, "MetadataMoved did not evict the active storage entry while refresh was in flight");
             {
                 auto& state = Rendezvous();
                 std::lock_guard lock(state.mutex);
-                racerFlushes = state.countedHits;
-                state.countedThread = std::thread::id{};
-                Require(!state.timedOut, "storage refresh contention round timed out");
+                Require(!state.timedOut, "active-refresh MetadataMoved test timed out");
             }
-            Require(holderResult == initialStorage, "holder thread did not refresh the initial storage image");
+            Require(holderResult == initialStorage, "holder thread did not finish refreshing the initial storage image");
             Require(movedResult != nullptr && movedResult != initialStorage, "MetadataMoved thread did not build a replacement storage image");
-            if (useRepeat) {
-                Require(racerResult == nullptr || (racerResult == initialStorage && racerFlushes > 0u), "RepeatStorageSurface returned a detached storage image without refreshing it");
-            } else {
-                Require(racerResult != nullptr, "concurrent CachedStorageSurface returned null");
-                Require(racerResult != initialStorage || racerFlushes > 0u, "CachedStorageSurface returned a detached storage image without refreshing it");
-            }
+            Require(StorageImageCached(contextA, movedResult.get()), "MetadataMoved replacement was not cached after active refresh");
         }
         }
 

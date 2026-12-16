@@ -729,6 +729,7 @@ bool MetadataMoved(const StorageTexture& image, const GuestTextureResource& reso
 // the recorded work that wrote them). APS5_NO_SAMPLED_FROM_STORAGE=1 keeps every sampled texture a
 // snapshot as before.
 std::atomic<bool> sampledFromStorageForTest{true};
+std::atomic<void (*)()> storageHitHookForTest{nullptr};
 
 bool SampledFromStorageEligible(const Context& context, std::uint32_t format, std::uint64_t address, std::uint64_t guestBytes) {
     static const bool disabled = std::getenv("APS5_NO_SAMPLED_FROM_STORAGE") != nullptr;
@@ -1789,7 +1790,7 @@ struct StorageKeyHash {
 
 struct StorageRefreshState {
     AgcDriver::Mutex mutex;
-    bool detached = false;
+    std::atomic<bool> retired{false};
 };
 
 struct CachedStorageTexture {
@@ -1935,6 +1936,7 @@ std::list<CachedStorageTexture>::iterator findStorageByImage(StorageTextureCache
 // Evicts an entry: its pending results go to guest memory first (the image may die with the entry).
 std::shared_ptr<StorageTexture> evictStorage(StorageTextureCache& cache, std::list<CachedStorageTexture>::iterator it, bool store = true, const char* reason = "cache eviction") {
     auto texture = it->texture;
+    if (it->refresh != nullptr) it->refresh->retired.store(true, std::memory_order_release);
     it->texture->SetCached(false);
     noteUncached(it->texture);
     if (store) it->texture->Flush(reason);
@@ -2147,10 +2149,11 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             }
         }
         if (texture != nullptr) {
+            if (const auto hook = storageHitHookForTest.load(std::memory_order_acquire); hook != nullptr) hook();
             bool retry = false;
             if (refresh != nullptr) {
                 std::lock_guard refreshLock(refresh->mutex);
-                if (refresh->detached) {
+                if (refresh->retired.load(std::memory_order_acquire)) {
                     retry = true;
                 } else {
                     if (layers) texture->RefreshLayers(layers->first, layers->second);
@@ -2172,7 +2175,6 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             std::unique_lock<AgcDriver::Mutex> detachedLock;
             if (detachedRefresh != nullptr) {
                 detachedLock = std::unique_lock(detachedRefresh->mutex);
-                detachedRefresh->detached = true;
             }
             auto handOver = StorageTexture::PrepareCreation(context, resource, guestBytes, std::move(detached), flushed);
             if (flushed && profile) start = LookupOutcomes::Add(LookupOutcomes::PendingFlush, start);
@@ -2346,6 +2348,10 @@ void SampledFromStorageForTest(bool enabled) {
     sampledFromStorageForTest.store(enabled, std::memory_order_relaxed);
 }
 
+void SetStorageHitHookForTest(void (*hook)()) {
+    storageHitHookForTest.store(hook, std::memory_order_release);
+}
+
 void OverrideCacheBudgetForTest(std::uint64_t bytes) {
     budgetOverride.store(bytes, std::memory_order_relaxed);
 }
@@ -2438,6 +2444,7 @@ void ClearCachedTextures(VkDevice device) {
                 ++it;
                 continue;
             }
+            if (it->refresh != nullptr) it->refresh->retired.store(true, std::memory_order_release);
             cleared.push_back(it->texture);
             it->texture->SetCached(false);
             noteUncached(it->texture);
@@ -2715,9 +2722,10 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
         texture = it->texture;
         refresh = it->refresh;
     }
+    if (const auto hook = storageHitHookForTest.load(std::memory_order_acquire); hook != nullptr) hook();
     if (refresh != nullptr) {
         std::lock_guard refreshLock(refresh->mutex);
-        if (refresh->detached) return nullptr;
+        if (refresh->retired.load(std::memory_order_acquire)) return nullptr;
         texture->Refresh();
     } else {
         texture->Refresh();
