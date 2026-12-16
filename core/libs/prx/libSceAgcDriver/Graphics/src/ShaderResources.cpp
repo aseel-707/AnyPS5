@@ -1566,6 +1566,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 parkSnapshot(cache, recycled);
                 expireSpareSnapshots(cache, Recorder::Presents());
             }
+            const CacheHold reclaimable(sampledCacheReclaimable);
             staging = std::make_shared<Buffer>(context, snapshotSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         } else {
             if (recycled.empty()) {
@@ -1962,18 +1963,28 @@ void finalizeEvictedStorage(const EvictedStorage& entry) {
     else entry.texture->Detach();
 }
 
-void finalizeEvictedStorageBatch(std::vector<EvictedStorage>& pendingEvictions, std::vector<std::shared_ptr<StorageTexture>>& evicted) {
+void reserveEvictionSlot(std::vector<EvictedStorage>& pendingEvictions) {
+    const auto capacity = pendingEvictions.capacity();
+    if (pendingEvictions.size() < capacity) return;
+    const auto next = capacity == 0u ? std::size_t{4} : (capacity > pendingEvictions.max_size() / 2u ? pendingEvictions.size() + 1u : capacity * 2u);
+    pendingEvictions.reserve(next);
+}
+
+std::exception_ptr finalizeEvictedStorageBatch(std::vector<EvictedStorage>& pendingEvictions, std::vector<std::shared_ptr<StorageTexture>>& evicted) {
+    if (pendingEvictions.empty()) return nullptr;
+    const auto needed = evicted.size() + pendingEvictions.size();
+    if (needed > evicted.capacity()) evicted.reserve(needed);
     std::exception_ptr failure;
-    for (const auto& evictedEntry : pendingEvictions) {
+    for (auto& evictedEntry : pendingEvictions) {
         try {
             finalizeEvictedStorage(evictedEntry);
         } catch (...) {
             if (!failure) failure = std::current_exception();
         }
-        if (evictedEntry.texture != nullptr) evicted.push_back(evictedEntry.texture);
+        if (evictedEntry.texture != nullptr) evicted.push_back(std::move(evictedEntry.texture));
     }
     pendingEvictions.clear();
-    if (failure) std::rethrow_exception(failure);
+    return failure;
 }
 
 // Storage images are shared by every descriptor of one surface (address, extent, layers, format, tile
@@ -2146,6 +2157,27 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     std::shared_ptr<StorageTexture> texture;
     EvictedStorage detachedEntry;
     std::shared_ptr<StorageRefreshState> refresh;
+    std::exception_ptr writebackFailure;
+    struct PendingEvictionGuard {
+        std::vector<EvictedStorage>& pending;
+        EvictedStorage& detached;
+        ~PendingEvictionGuard() noexcept {
+            for (const auto& entry : pending) {
+                try {
+                    finalizeEvictedStorage(entry);
+                } catch (...) {
+                }
+            }
+            pending.clear();
+            if (detached.texture != nullptr) {
+                try {
+                    finalizeEvictedStorage(detached);
+                } catch (...) {
+                }
+                detached = {};
+            }
+        }
+    } pendingGuard{pendingEvictions, detachedEntry};
     for (;;) {
         texture.reset();
         detachedEntry = {};
@@ -2157,7 +2189,10 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             if (resource.mipCount > AllocatedLevels(resource)) {
                 auto allocated = resource;
                 allocated.mipCount = AllocatedLevels(resource);
-                if (const auto found = findStorage(cache, {context.device, SurfaceKey(context, allocated)}); found != cache.entries.end()) pendingEvictions.push_back(evictStorage(cache, found));
+                if (const auto found = findStorage(cache, {context.device, SurfaceKey(context, allocated)}); found != cache.entries.end()) {
+                    reserveEvictionSlot(pendingEvictions);
+                    pendingEvictions.push_back(evictStorage(cache, found));
+                }
             }
             auto it = findStorage(cache, key);
             if (it != cache.entries.end() && MetadataMoved(*it->texture, resource)) {
@@ -2173,7 +2208,19 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 refresh = it->refresh;
             }
         }
-        finalizeEvictedStorageBatch(pendingEvictions, evicted);
+        if (auto failure = finalizeEvictedStorageBatch(pendingEvictions, evicted)) {
+            if (detachedEntry.texture != nullptr) {
+                evicted.reserve(evicted.size() + 1u);
+                auto detached = std::exchange(detachedEntry, {});
+                try {
+                    finalizeEvictedStorage(detached);
+                } catch (...) {
+                }
+                evicted.push_back(std::move(detached.texture));
+            }
+            writebackFailure = failure;
+            break;
+        }
         if (texture != nullptr) {
             if (const auto hook = storageHitHookForTest.load(std::memory_order_acquire); hook != nullptr) hook();
             bool retry = false;
@@ -2197,16 +2244,18 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         if (guestBytes == 0) guestBytes = SurfaceGuestBytes(resource);
         bool flushed = false;
         std::shared_ptr<StorageTexture> created;
+        if (detachedEntry.texture != nullptr) evicted.reserve(evicted.size() + 1u);
         {
             std::unique_lock<AgcDriver::Mutex> detachedLock;
-            if (detachedEntry.refresh != nullptr) {
-                detachedLock = std::unique_lock(detachedEntry.refresh->mutex);
+            auto detached = std::exchange(detachedEntry, {});
+            if (detached.refresh != nullptr) {
+                detachedLock = std::unique_lock(detached.refresh->mutex);
             }
-            if (detachedEntry.texture != nullptr) {
-                detachedEntry.texture->Detach();
-                evicted.push_back(detachedEntry.texture);
+            if (detached.texture != nullptr) {
+                detached.texture->Detach();
+                evicted.push_back(detached.texture);
             }
-            auto handOver = StorageTexture::PrepareCreation(context, resource, guestBytes, std::move(detachedEntry.texture), flushed);
+            auto handOver = StorageTexture::PrepareCreation(context, resource, guestBytes, std::move(detached.texture), flushed);
             if (flushed && profile) start = LookupOutcomes::Add(LookupOutcomes::PendingFlush, start);
             {
                 const CacheHold reclaimable(storageCacheReclaimable);
@@ -2225,7 +2274,10 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         {
             std::lock_guard lock(cache.mutex);
             const CacheHold held(storageCacheHeld);
-            if (const auto existing = findStorage(cache, key); existing != cache.entries.end()) pendingEvictions.push_back(evictStorage(cache, existing));
+            if (const auto existing = findStorage(cache, key); existing != cache.entries.end()) {
+                reserveEvictionSlot(pendingEvictions);
+                pendingEvictions.push_back(evictStorage(cache, existing));
+            }
             if (stalledRelease().submissions != 0u) {
                 noteStalledStretch(cache, entry.lastPresent);
                 if (const auto released = cache.stalled.releasedAt.find(key); released != cache.stalled.releasedAt.end()) {
@@ -2263,6 +2315,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                     reclaimed = true;
                     budget = storageBudget(context, cache.bytes + entry.accounted, nullptr, true);
                 } else {
+                    reserveEvictionSlot(pendingEvictions);
                     pendingEvictions.push_back(evictStorage(cache, back, true, overBudget ? "cache eviction" : "entry cap"));
                     if (!overBudget) ++capped;
                 }
@@ -2276,7 +2329,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
-        finalizeEvictedStorageBatch(pendingEvictions, evicted);
+        writebackFailure = finalizeEvictedStorageBatch(pendingEvictions, evicted);
         break;
     }
     if (!evicted.empty()) {
@@ -2300,6 +2353,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         std::lock_guard lock(sampled.mutex);
         dropUncachedViews(sampled);
     }
+    if (writebackFailure) std::rethrow_exception(writebackFailure);
     return texture;
 }
 
