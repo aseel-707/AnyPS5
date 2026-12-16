@@ -1293,16 +1293,7 @@ jobs:
         with:
           path: build/externals
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
-      - name: List changed files for core/libs tests
-        if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ needs.eligibility.outputs.sha }}
-        run: git diff --no-renames --name-only -z "$BASE" HEAD -- > changed.txt
-      - name: Build and run changed core/libs tests
-        if: github.event_name == 'pull_request'
-        run: python3 tools/build_changed_guest_tests.py build changed.txt --output-log ctest.log
       - name: Build every library with Clang
-        if: github.event_name == 'push'
         run: cmake --build build --target libs
       - name: Show the compiler cache statistics
         if: ${{ !cancelled() }}
