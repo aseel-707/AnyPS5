@@ -34,6 +34,7 @@ using AgcDriver::Graphics::CachedSampledTexture;
 using AgcDriver::Graphics::CachedStorageSurface;
 using AgcDriver::Graphics::ClearCachedTextures;
 using AgcDriver::Graphics::GuestTextureResource;
+using AgcDriver::Graphics::OverrideCacheBudgetForTest;
 using AgcDriver::Graphics::RepeatStorageSurface;
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::SampledFromStorageForTest;
@@ -96,6 +97,7 @@ struct RendezvousState {
     bool singleEntered = false;
     bool singleRelease = false;
     bool pausePublish = false;
+    bool publishObserved = false;
     bool publishEntered = false;
     bool publishRelease = false;
     bool pauseLookup = false;
@@ -175,6 +177,8 @@ public:
 void TestPublishHook() {
     auto& state = Rendezvous();
     std::unique_lock lock(state.mutex);
+    state.publishObserved = true;
+    state.cv.notify_all();
     if (!state.pausePublish) return;
     state.pausePublish = false;
     state.publishEntered = true;
@@ -276,6 +280,14 @@ public:
     ~SampledFromStorageScope() { SampledFromStorageForTest(true); }
     SampledFromStorageScope(const SampledFromStorageScope&) = delete;
     SampledFromStorageScope& operator=(const SampledFromStorageScope&) = delete;
+};
+
+class BudgetOverrideScope {
+public:
+    explicit BudgetOverrideScope(std::uint64_t bytes) { OverrideCacheBudgetForTest(bytes); }
+    ~BudgetOverrideScope() { OverrideCacheBudgetForTest(0); }
+    BudgetOverrideScope(const BudgetOverrideScope&) = delete;
+    BudgetOverrideScope& operator=(const BudgetOverrideScope&) = delete;
 };
 
 void ArmRendezvous(std::uint64_t targetA, std::uint64_t targetB, std::size_t expected) {
@@ -729,6 +741,7 @@ int main() {
             FillSurface(surfaceA, 0x88880008u);
             auto initialStorage = CachedStorageSurface(contextA, storageDccA);
             Require(initialStorage != nullptr, "active-refresh initial storage surface returned null");
+            PublishHookScope publishScope;
             {
                 auto& state = Rendezvous();
                 std::lock_guard lock(state.mutex);
@@ -738,6 +751,8 @@ int main() {
                 state.pauseSingle = true;
                 state.singleEntered = false;
                 state.singleRelease = false;
+                state.pausePublish = false;
+                state.publishObserved = false;
                 state.timedOut = false;
                 state.countedThread = std::thread::id{};
                 state.countedHits = 0;
@@ -748,6 +763,8 @@ int main() {
             std::exception_ptr movedError;
             bool holderEntered = false;
             bool evictedWhileHeld = false;
+            bool moveCompleted = false;
+            bool handOverSkippedWait = false;
             {
                 ScopedWorker holderThread([&] {
                     try {
@@ -769,6 +786,10 @@ int main() {
                         } catch (...) {
                             movedError = std::current_exception();
                         }
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        moveCompleted = true;
+                        state.cv.notify_all();
                     });
                     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                     while (std::chrono::steady_clock::now() < deadline) {
@@ -777,6 +798,11 @@ int main() {
                             break;
                         }
                         std::this_thread::yield();
+                    }
+                    if (evictedWhileHeld) {
+                        auto& state = Rendezvous();
+                        std::unique_lock lock(state.mutex);
+                        handOverSkippedWait = state.cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return state.publishObserved || moveCompleted; });
                     }
                     {
                         auto& state = Rendezvous();
@@ -800,14 +826,126 @@ int main() {
             if (movedError) std::rethrow_exception(movedError);
             Require(holderEntered, "holder thread did not reach storage refresh");
             Require(evictedWhileHeld, "MetadataMoved did not evict the active storage entry while refresh was in flight");
+            Require(!handOverSkippedWait, "MetadataMoved hand-over entered storage creation or completed while refresh was still active");
             {
                 auto& state = Rendezvous();
                 std::lock_guard lock(state.mutex);
                 Require(!state.timedOut, "active-refresh MetadataMoved test timed out");
+                Require(state.publishObserved, "MetadataMoved hand-over did not reach storage creation after refresh finished");
             }
             Require(holderResult == initialStorage, "holder thread did not finish refreshing the initial storage image");
             Require(movedResult != nullptr && movedResult != initialStorage, "MetadataMoved thread did not build a replacement storage image");
             Require(StorageImageCached(contextA, movedResult.get()), "MetadataMoved replacement was not cached after active refresh");
+        }
+
+        const auto storageOther = StorageResource(addressB, 0, false);
+        for (int scenario = 0; scenario < 2; ++scenario) {
+            const bool useClear = scenario == 1;
+            ClearCachedTextures(contextA.device);
+            FillSurface(surfaceA, 0x99990000u + static_cast<std::uint32_t>(scenario));
+            FillSurface(surfaceB, 0xaaaa0000u + static_cast<std::uint32_t>(scenario));
+            auto initialStorage = CachedStorageSurface(contextA, storageNoDcc);
+            Require(initialStorage != nullptr, "active-refresh eviction initial storage surface returned null");
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.targetA = addressA;
+                state.targetB = 0;
+                state.active = false;
+                state.pauseSingle = true;
+                state.singleEntered = false;
+                state.singleRelease = false;
+                state.pausePublish = false;
+                state.timedOut = false;
+                state.countedThread = std::thread::id{};
+                state.countedHits = 0;
+            }
+            std::shared_ptr<StorageTexture> holderResult;
+            std::shared_ptr<StorageTexture> evictorResult;
+            std::exception_ptr holderError;
+            std::exception_ptr evictorError;
+            bool holderEntered = false;
+            bool evictedWhileHeld = false;
+            bool evictorCompleted = false;
+            bool evictorSkippedWait = false;
+            {
+                ScopedWorker holderThread([&] {
+                    try {
+                        holderResult = CachedStorageSurface(contextA, storageNoDcc);
+                    } catch (...) {
+                        holderError = std::current_exception();
+                    }
+                });
+                {
+                    auto& state = Rendezvous();
+                    std::unique_lock lock(state.mutex);
+                    holderEntered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.singleEntered; });
+                    state.pauseSingle = false;
+                }
+                if (holderEntered) {
+                    ScopedWorker evictorThread([&] {
+                        try {
+                            if (useClear) {
+                                ClearCachedTextures(contextA.device);
+                            } else {
+                                BudgetOverrideScope budgetScope(1u);
+                                evictorResult = CachedStorageSurface(contextA, storageOther);
+                            }
+                        } catch (...) {
+                            evictorError = std::current_exception();
+                        }
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        evictorCompleted = true;
+                        state.cv.notify_all();
+                    });
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (std::chrono::steady_clock::now() < deadline) {
+                        if (!StorageImageCached(contextA, initialStorage.get())) {
+                            evictedWhileHeld = true;
+                            break;
+                        }
+                        std::this_thread::yield();
+                    }
+                    if (evictedWhileHeld) {
+                        auto& state = Rendezvous();
+                        std::unique_lock lock(state.mutex);
+                        evictorSkippedWait = state.cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return evictorCompleted; });
+                    }
+                    {
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        state.singleRelease = true;
+                        state.cv.notify_all();
+                    }
+                    holderThread.Join();
+                    evictorThread.Join();
+                } else {
+                    {
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        state.singleRelease = true;
+                        state.cv.notify_all();
+                    }
+                    holderThread.Join();
+                }
+            }
+            if (holderError) std::rethrow_exception(holderError);
+            if (evictorError) std::rethrow_exception(evictorError);
+            Require(holderEntered, "holder thread did not reach storage refresh for eviction test");
+            Require(evictedWhileHeld, useClear ? "ClearCachedTextures did not unlink active storage entry while refresh was in flight" : "budget eviction did not unlink active storage entry while refresh was in flight");
+            Require(!evictorSkippedWait, useClear ? "ClearCachedTextures completed while storage refresh was still active" : "budget eviction flushed and completed while storage refresh was still active");
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                Require(!state.timedOut, "active-refresh eviction test timed out");
+            }
+            Require(holderResult == initialStorage, "holder thread did not finish refreshing the initial storage image during eviction");
+            Require(!StorageImageCached(contextA, initialStorage.get()), "evicted storage image remained cached after active refresh");
+            if (!useClear) {
+                Require(evictorResult != nullptr, "budget eviction replacement storage surface returned null");
+                Require(StorageImageCached(contextA, evictorResult.get()), "budget eviction replacement storage surface was not cached");
+            }
         }
         }
 
