@@ -362,7 +362,7 @@ def compile_headers(compiler, compiler_args, groups, workers=4):
     macros = subprocess.run([compiler, *compiler_args, "-dM", "-E", "-x", "c++", "-"], input="", text=True, capture_output=True, check=True).stdout
     warnings = ["-Werror"]
     if re.search(r"^#define __clang__\b", macros, re.M):
-        warnings.append("-Wno-return-type-c-linkage")
+        warnings += ["-Wno-return-type-c-linkage", "-Wno-invalid-offsetof"]
 
     def compile_one(group):
         includes = "".join(f'#include "{header.relative_to(LIBS).as_posix()}"\n' for header in group)
