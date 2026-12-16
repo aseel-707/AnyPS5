@@ -31,11 +31,18 @@ struct VulkanDeviceTestAccess {
 namespace {
 
 using AgcDriver::Graphics::CachedSampledTexture;
+using AgcDriver::Graphics::CachedStorageSurface;
 using AgcDriver::Graphics::ClearCachedTextures;
+using AgcDriver::Graphics::GuestTextureResource;
+using AgcDriver::Graphics::RepeatStorageSurface;
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::SampledFromStorageForTest;
+using AgcDriver::Graphics::StorageImageCached;
+using AgcDriver::Graphics::StorageTexture;
 using AgcDriver::Graphics::Texture;
 using AgcDriver::Graphics::TextureCacheUsage;
+using AgcDriver::Graphics::TextureDimension;
+using AgcDriver::Graphics::TextureTileMode;
 
 constexpr std::uint32_t Side = 64u;
 constexpr std::uint32_t Format32UInt = 20u;
@@ -58,6 +65,21 @@ std::array<std::uint32_t, 8> TextureDescriptor(std::uint64_t address) {
     };
 }
 
+GuestTextureResource StorageResource(std::uint64_t address, std::uint64_t dccAddress, bool dccPipeAligned = false) {
+    GuestTextureResource resource{};
+    resource.baseAddress = address;
+    resource.width = Side;
+    resource.height = Side;
+    resource.depthOrLastArray = 0;
+    resource.mipCount = 1;
+    resource.tileMode = TextureTileMode::kR64KBX;
+    resource.dimension = TextureDimension::k2D;
+    resource.format = Format32UInt;
+    resource.dccAddress = dccAddress;
+    resource.dccPipeAligned = dccPipeAligned;
+    return resource;
+}
+
 struct RendezvousState {
     std::mutex mutex;
     std::condition_variable cv;
@@ -72,6 +94,11 @@ struct RendezvousState {
     bool pauseSingle = false;
     bool singleEntered = false;
     bool singleRelease = false;
+    bool pausePublish = false;
+    bool publishEntered = false;
+    bool publishRelease = false;
+    std::thread::id countedThread{};
+    std::size_t countedHits = 0;
 };
 
 RendezvousState& Rendezvous() {
@@ -86,6 +113,9 @@ void TestFlushHook(std::uint64_t address, std::size_t bytes) {
         std::unique_lock lock(state.mutex);
         previous = state.previousHook;
         const bool matches = (state.targetA != 0 && address == state.targetA) || (state.targetB != 0 && address == state.targetB);
+        if (matches && state.countedThread != std::thread::id{} && std::this_thread::get_id() == state.countedThread) {
+            ++state.countedHits;
+        }
         if (state.active && matches) {
             ++state.arrived;
             if (state.arrived >= state.expected) {
@@ -138,6 +168,36 @@ public:
     FlushHookScope& operator=(const FlushHookScope&) = delete;
 };
 
+void TestPublishHook() {
+    auto& state = Rendezvous();
+    std::unique_lock lock(state.mutex);
+    if (!state.pausePublish) return;
+    state.pausePublish = false;
+    state.publishEntered = true;
+    state.cv.notify_all();
+    const bool ok = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.publishRelease; });
+    if (!ok) state.timedOut = true;
+}
+
+class PublishHookScope {
+public:
+    PublishHookScope() { StorageTexture::SetPublishHookForTest(&TestPublishHook); }
+
+    ~PublishHookScope() {
+        {
+            auto& state = Rendezvous();
+            std::lock_guard lock(state.mutex);
+            state.pausePublish = false;
+            state.publishRelease = true;
+            state.cv.notify_all();
+        }
+        StorageTexture::SetPublishHookForTest(nullptr);
+    }
+
+    PublishHookScope(const PublishHookScope&) = delete;
+    PublishHookScope& operator=(const PublishHookScope&) = delete;
+};
+
 class SampledFromStorageScope {
 public:
     SampledFromStorageScope() { SampledFromStorageForTest(false); }
@@ -185,42 +245,51 @@ int main() {
 #else
         setenv("APS5_SYNC_TEXTURE_UPLOAD", "1", 1);
 #endif
-        const auto deviceA = OpenVulkanTestDevice();
-        if (!deviceA) return VulkanTestSkipped;
-        const auto deviceB = OpenVulkanTestDevice();
-        if (!deviceB) return VulkanTestSkipped;
-
-        const auto contextA = AgcDriver::VulkanDeviceTestAccess::ContextOf(*deviceA);
-        const auto contextB = AgcDriver::VulkanDeviceTestAccess::ContextOf(*deviceB);
-
-        std::vector<std::uint8_t> backing(SurfaceStride * 2u + Alignment, 0u);
+        std::vector<std::uint8_t> backing(SurfaceStride * 3u + Alignment, 0u);
         const auto alignedBase = (reinterpret_cast<std::uintptr_t>(backing.data()) + Alignment - 1u) & ~std::uintptr_t{Alignment - 1u};
         auto* surfaceA = reinterpret_cast<void*>(alignedBase);
         auto* surfaceB = reinterpret_cast<void*>(alignedBase + SurfaceStride);
+        auto* dccRegion = reinterpret_cast<std::uint8_t*>(alignedBase + SurfaceStride * 2u);
+        std::memset(dccRegion, 0xff, SurfaceStride);
         const auto addressA = static_cast<std::uint64_t>(alignedBase);
         const auto addressB = static_cast<std::uint64_t>(alignedBase + SurfaceStride);
+        const auto dccAddressA = static_cast<std::uint64_t>(alignedBase + SurfaceStride * 2u);
 
         {
             GuestAllocations::Mutation mutation;
-            mutation.Add(surfaceA, SurfaceStride * 2u, true, true, true);
+            mutation.Add(surfaceA, SurfaceStride * 3u, true, true, true);
         }
 
-        struct Cleanup {
-            VkDevice devA;
-            VkDevice devB;
+        struct AllocationCleanup {
             void* base;
-            ~Cleanup() {
-                ClearCachedTextures(devA);
-                ClearCachedTextures(devB);
+            ~AllocationCleanup() {
                 GuestAllocations::Mutation mutation;
                 mutation.Remove(base);
             }
-        } cleanup{contextA.device, contextB.device, surfaceA};
+        } allocationCleanup{surfaceA};
 
         SampledFromStorageScope noStorage;
-        FlushHookScope hookScope;
 
-        const auto wordsA = TextureDescriptor(addressA);
+        {
+            const auto deviceA = OpenVulkanTestDevice();
+            if (!deviceA) return VulkanTestSkipped;
+            const auto deviceB = OpenVulkanTestDevice();
+            if (!deviceB) return VulkanTestSkipped;
+
+            const auto contextA = AgcDriver::VulkanDeviceTestAccess::ContextOf(*deviceA);
+            const auto contextB = AgcDriver::VulkanDeviceTestAccess::ContextOf(*deviceB);
+
+            struct Cleanup {
+                VkDevice devA;
+                VkDevice devB;
+                ~Cleanup() {
+                    ClearCachedTextures(devA);
+                    ClearCachedTextures(devB);
+                }
+            } cleanup{contextA.device, contextB.device};
+
+            FlushHookScope hookScope;
+            const auto wordsA = TextureDescriptor(addressA);
         const auto wordsB = TextureDescriptor(addressB);
 
         FillSurface(surfaceA, 0x11110001u);
@@ -400,6 +469,197 @@ int main() {
         Require(sameKey1->View() != VK_NULL_HANDLE && sameKey2->View() != VK_NULL_HANDLE, "evicted texture from concurrent same-key build lost its Vulkan view");
         Require(sameKey1->Released() != sameKey2->Released(), "concurrent same-key build did not mark exactly the evicted texture as released");
         Require(TextureCacheUsage().sampledEntries == 1u, "concurrent same-key build left duplicate cache entries");
+        }
+
+        {
+            const auto storageDevice = OpenVulkanTestDevice();
+            if (!storageDevice) return VulkanTestSkipped;
+            const auto contextA = AgcDriver::VulkanDeviceTestAccess::ContextOf(*storageDevice);
+            struct StorageCleanup {
+                VkDevice dev;
+                ~StorageCleanup() { ClearCachedTextures(dev); }
+            } storageCleanup{contextA.device};
+
+            FlushHookScope hookScope;
+            std::exception_ptr errorA;
+            std::exception_ptr errorB;
+            ClearCachedTextures(contextA.device);
+            FillSurface(surfaceA, 0x66660006u);
+        const auto storageDccA = StorageResource(addressA, dccAddressA, false);
+        const auto storageDccB = StorageResource(addressA, dccAddressA, true);
+        const auto storageNoDcc = StorageResource(addressA, 0, false);
+
+        {
+            auto initialStorage = CachedStorageSurface(contextA, storageDccA);
+            Require(initialStorage != nullptr, "initial storage surface returned null");
+            Require(StorageImageCached(contextA, initialStorage.get()), "initial storage surface was not cached");
+
+            PublishHookScope publishScope;
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.targetA = 0;
+                state.targetB = 0;
+                state.active = false;
+                state.pauseSingle = false;
+                state.pausePublish = true;
+                state.publishEntered = false;
+                state.publishRelease = false;
+                state.timedOut = false;
+                state.countedThread = std::thread::id{};
+                state.countedHits = 0;
+            }
+            std::shared_ptr<StorageTexture> handOverResult;
+            std::shared_ptr<StorageTexture> concurrentHitResult;
+            errorA = nullptr;
+            errorB = nullptr;
+            std::thread handOverThread([&] {
+                try {
+                    handOverResult = CachedStorageSurface(contextA, storageDccB);
+                } catch (...) {
+                    errorA = std::current_exception();
+                }
+            });
+            bool entered = false;
+            {
+                auto& state = Rendezvous();
+                std::unique_lock lock(state.mutex);
+                entered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.publishEntered; });
+            }
+            if (entered) {
+                std::thread hitThread([&] {
+                    try {
+                        concurrentHitResult = CachedStorageSurface(contextA, storageNoDcc);
+                    } catch (...) {
+                        errorB = std::current_exception();
+                    }
+                });
+                hitThread.join();
+            }
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.publishRelease = true;
+                state.cv.notify_all();
+            }
+            handOverThread.join();
+            Require(entered, "MetadataMoved hand-over thread did not reach storage creation");
+            if (errorA) std::rethrow_exception(errorA);
+            if (errorB) std::rethrow_exception(errorB);
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                Require(!state.timedOut, "MetadataMoved hand-over timed out while another thread hit the same key");
+            }
+            Require(handOverResult != nullptr && concurrentHitResult != nullptr, "concurrent storage hand-over and hit returned null");
+            Require(handOverResult != initialStorage, "MetadataMoved hand-over returned the detached storage image");
+            Require(concurrentHitResult != initialStorage, "hit during MetadataMoved hand-over returned the detached storage image");
+            Require(!StorageImageCached(contextA, initialStorage.get()), "detached storage image remained cached after MetadataMoved");
+            Require(StorageImageCached(contextA, handOverResult.get()) || StorageImageCached(contextA, concurrentHitResult.get()), "neither replacement storage image remained cached after hand-over");
+        }
+
+        for (int round = 0; round < 8; ++round) {
+            const bool useRepeat = (round % 2) == 1;
+            ClearCachedTextures(contextA.device);
+            FillSurface(surfaceA, 0x77770000u + static_cast<std::uint32_t>(round));
+            auto initialStorage = CachedStorageSurface(contextA, storageDccA);
+            Require(initialStorage != nullptr, "round initial storage surface returned null");
+
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.targetA = addressA;
+                state.targetB = 0;
+                state.active = false;
+                state.pauseSingle = true;
+                state.singleEntered = false;
+                state.singleRelease = false;
+                state.timedOut = false;
+                state.countedThread = std::thread::id{};
+                state.countedHits = 0;
+            }
+            std::shared_ptr<StorageTexture> holderResult;
+            std::shared_ptr<StorageTexture> racerResult;
+            std::shared_ptr<StorageTexture> movedResult;
+            std::exception_ptr holderError;
+            std::exception_ptr racerError;
+            std::exception_ptr movedError;
+            std::thread holderThread([&] {
+                try {
+                    holderResult = CachedStorageSurface(contextA, storageNoDcc);
+                } catch (...) {
+                    holderError = std::current_exception();
+                }
+            });
+            bool entered = false;
+            {
+                auto& state = Rendezvous();
+                std::unique_lock lock(state.mutex);
+                entered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.singleEntered; });
+                state.pauseSingle = false;
+            }
+            if (!entered) {
+                {
+                    auto& state = Rendezvous();
+                    std::lock_guard lock(state.mutex);
+                    state.singleRelease = true;
+                    state.cv.notify_all();
+                }
+                holderThread.join();
+                Require(false, "holder thread did not reach storage refresh");
+            }
+            std::thread racerThread([&] {
+                {
+                    auto& state = Rendezvous();
+                    std::lock_guard lock(state.mutex);
+                    state.countedThread = std::this_thread::get_id();
+                }
+                try {
+                    if (useRepeat) racerResult = RepeatStorageSurface(contextA, storageNoDcc, initialStorage);
+                    else racerResult = CachedStorageSurface(contextA, storageNoDcc);
+                } catch (...) {
+                    racerError = std::current_exception();
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::thread moveThread([&] {
+                try {
+                    movedResult = CachedStorageSurface(contextA, storageDccB);
+                } catch (...) {
+                    movedError = std::current_exception();
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.singleRelease = true;
+                state.cv.notify_all();
+            }
+            holderThread.join();
+            racerThread.join();
+            moveThread.join();
+            if (holderError) std::rethrow_exception(holderError);
+            if (racerError) std::rethrow_exception(racerError);
+            if (movedError) std::rethrow_exception(movedError);
+            std::size_t racerFlushes = 0;
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                racerFlushes = state.countedHits;
+                state.countedThread = std::thread::id{};
+                Require(!state.timedOut, "storage refresh contention round timed out");
+            }
+            Require(holderResult == initialStorage, "holder thread did not refresh the initial storage image");
+            Require(movedResult != nullptr && movedResult != initialStorage, "MetadataMoved thread did not build a replacement storage image");
+            if (useRepeat) {
+                Require(racerResult == nullptr || (racerResult == initialStorage && racerFlushes > 0u), "RepeatStorageSurface returned a detached storage image without refreshing it");
+            } else {
+                Require(racerResult != nullptr, "concurrent CachedStorageSurface returned null");
+                Require(racerResult != initialStorage || racerFlushes > 0u, "CachedStorageSurface returned a detached storage image without refreshing it");
+            }
+        }
+        }
 
         return 0;
     } catch (const std::exception& error) {
