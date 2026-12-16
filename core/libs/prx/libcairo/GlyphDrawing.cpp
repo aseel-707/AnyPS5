@@ -45,10 +45,6 @@ void WithGlyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs, 
             GuestFault_nid_no_patch(function);
         for (std::size_t i = 0; i < chunk; ++i) {
             const auto& glyph = chunkBuffer[i];
-            if constexpr (sizeof(unsigned long) < sizeof(std::uint64_t)) {
-                if (glyph.index > std::numeric_limits<unsigned long>::max())
-                    throw std::runtime_error("cairo glyph drawing: glyph index exceeds host unsigned long");
-            }
             host.push_back({static_cast<unsigned long>(glyph.index), glyph.x, glyph.y});
         }
         done += chunk;
