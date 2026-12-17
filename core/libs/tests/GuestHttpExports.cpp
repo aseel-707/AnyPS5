@@ -98,6 +98,7 @@ void CheckRawHeadersAndGetAll() {
     Require(ctx > 0, "init");
     const int tmpl = sceHttpCreateTemplate(ctx, "exports-test", 2, 0);
     Require(tmpl > 0, "template");
+    Require(sceHttpRemoveRequestHeader(tmpl, "User-Agent") == 0, "remove the template User-Agent header");
     Require(sceHttpAddRequestHeaderRaw(tmpl, "X-Template: inherited", 0) == 0, "add raw header on template");
 
     const int conn = sceHttpCreateConnectionWithURL(tmpl, "http://example.com/", 1);

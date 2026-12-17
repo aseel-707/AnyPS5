@@ -257,9 +257,10 @@ void TestParseResultAndReclaim() {
     DeleteFakeOwned(keptFrame);
     Require(g_destroyedPackets == 2);
 
-    WebRtcPointerVector reclaimed{reinterpret_cast<void**>(1), reinterpret_cast<void**>(2), reinterpret_cast<void**>(3)};
-    _ZN6webrtc12AudioEncoder24ReclaimContainedEncodersB8__sce_v2Ev_nid_postfix(&reclaimed, nullptr);
-    Require(reclaimed.begin == nullptr && reclaimed.end == nullptr && reclaimed.capacityEnd == nullptr);
+    WebRtcAudioEncoder encoder{reinterpret_cast<const void*>(0x5a5a)};
+    const WebRtcAudioEncoderPointerView reclaimed = _ZN6webrtc12AudioEncoder24ReclaimContainedEncodersB8__sce_v2Ev_nid_postfix(&encoder);
+    Require(reclaimed.data == nullptr && reclaimed.size == 0);
+    Require(encoder.vtable == reinterpret_cast<const void*>(0x5a5a));
 }
 
 }

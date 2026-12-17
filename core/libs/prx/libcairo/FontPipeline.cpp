@@ -148,10 +148,6 @@ void APS5_VABI cairo_scaled_font_glyph_extents(CairoScaledFont* scaledFont,
                 GuestFault_nid_no_patch(__func__);
             for (std::size_t i = 0; i < chunk; ++i) {
                 const auto& glyph = chunkBuffer[i];
-                if constexpr (sizeof(unsigned long) < sizeof(std::uint64_t)) {
-                    if (glyph.index > std::numeric_limits<unsigned long>::max())
-                        throw std::runtime_error("cairo_scaled_font_glyph_extents: glyph index exceeds host unsigned long");
-                }
                 native.push_back({static_cast<unsigned long>(glyph.index), glyph.x, glyph.y});
             }
             done += chunk;

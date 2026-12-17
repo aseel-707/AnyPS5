@@ -431,9 +431,8 @@ int APS5_VABI sceSystemServiceGetDisplaySafeAreaInfo(SystemServiceDisplaySafeAre
  if (info == nullptr) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
- SystemServiceDisplaySafeAreaInfo localInfo{};
- localInfo.ratio = 1.0f;
- const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
+ const float ratio = 1.0f;
+ const bool copied = GuestCopyOut_nid_no_patch(info, &ratio, sizeof(ratio));
  if (!copied) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }

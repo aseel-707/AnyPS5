@@ -184,10 +184,6 @@ extern "C" int APS5_VABI nftw_nid_postfix(const char* path, int (APS5_VABI *fn)(
         *__error_nid_postfix() = GuestEinval;
         return -1;
     }
-    if ((flags & ~(FtwPhys | FtwMount | FtwDepth | FtwChdir)) != 0) {
-        *__error_nid_postfix() = GuestEinval;
-        return -1;
-    }
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) {
         *__error_nid_postfix() = error;

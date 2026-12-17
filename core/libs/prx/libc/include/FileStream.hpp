@@ -178,6 +178,7 @@ class FileStream {
 #ifdef _WIN32
     bool directoryDescriptor = false;
 #endif
+    bool archivedDirectory = false;
     std::atomic<int> _orientation{0};
     char16_t lowSurrogate = 0;
     unsigned pushedBack = 0;
@@ -424,6 +425,11 @@ public:
     }
 #endif
 
+    void MarkArchivedDirectory() {
+        directory = true;
+        archivedDirectory = true;
+    }
+
     bool IsDirectory() const {
         return directory;
     }
@@ -442,6 +448,7 @@ public:
 #ifdef _WIN32
         directoryDescriptor = false;
 #endif
+        archivedDirectory = false;
         seekableCache = -1;
         if (!handle) {
             StoreHandleAtomic_nid_no_patch(nullptr);
@@ -706,10 +713,10 @@ public:
     }
 
     bool SwitchToReadingUnlocked() {
-        if (directory && pushedBack == 0) {
-            errno = EISDIR;
+        if ((directory && pushedBack == 0) || archivedDirectory) {
             guestError = true;
             SyncUnlockedStatus();
+            errno = EISDIR;
             return false;
         }
 #ifdef _WIN32
@@ -813,6 +820,8 @@ public:
         guestError = false;
         SyncStatus();
     }
+
+    bool HasLowSurrogate() const { return lowSurrogate != 0; }
 
     char16_t TakeLowSurrogate() {
         if (pushedBack != 0) return 0;
@@ -931,6 +940,9 @@ public:
         if (!Valid()) throw std::runtime_error(std::string(function) + ": null or closed stream");
     }
 };
+
+extern "C" std::int64_t LibcFilePosition_nid_no_patch(FileStream* stream, std::int64_t* position);
+extern "C" int LibcSetFilePosition_nid_no_patch(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way);
 
 extern "C" {
 extern FileStream* __stdinp_nid_postfix;

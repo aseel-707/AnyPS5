@@ -164,17 +164,16 @@ WebRtcGuestString* APS5_VABI _ZN7cricket17MediaTypeToStringB8__sce_v2ENS_9MediaT
     }
 }
 
-WebRtcGuestString* APS5_VABI _ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(WebRtcGuestString* result, std::int32_t type) {
-    constexpr const char* message = "webrtc::IceCandidateTypeToString requires a writable result";
+WebRtcStringView APS5_VABI _ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(std::int32_t type) {
     switch (type) {
     case 0:
-        return WriteGuestStringResult(result, "host", message);
+        return {"host", 4};
     case 1:
-        return WriteGuestStringResult(result, "srflx", message);
+        return {"srflx", 5};
     case 2:
-        return WriteGuestStringResult(result, "prflx", message);
+        return {"prflx", 5};
     case 3:
-        return WriteGuestStringResult(result, "relay", message);
+        return {"relay", 5};
     default:
         throw std::invalid_argument("webrtc::IceCandidateTypeToString invalid IceCandidateType");
     }
