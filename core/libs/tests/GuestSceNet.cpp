@@ -2753,7 +2753,7 @@ static void CheckStreamMulticast() {
 }
 
 static void CheckLinkLocalAllNodesIpv6() {
-    Require(reinterpret_cast<std::uintptr_t>(sce_net_in6addr_linklocal_allnodes) % alignof(std::uint32_t) == 0);
+    Require(reinterpret_cast<std::uintptr_t>(sce_net_in6addr_linklocal_allnodes) % 16 == 0);
     std::array<std::uint8_t, 16> address{};
     Require(sceNetInetPton(28, "ff02::1", address.data()) == 1);
     Require(std::memcmp(sce_net_in6addr_linklocal_allnodes, address.data(), address.size()) == 0);
@@ -4037,6 +4037,17 @@ int main(int argc, char** argv) {
     const auto almostMax = std::chrono::steady_clock::time_point::max() - std::chrono::microseconds(1);
     Require(KernelSocketSelect::DeadlineAfter(almostMax, 0, 1) == std::chrono::steady_clock::time_point::max());
     Require(KernelSocketSelect::DeadlineAfter(almostMax, 0, 2) == std::chrono::steady_clock::time_point::max());
+    const auto checkAligned16 = [](const void* address) {
+        const void* volatile pointer = address;
+        Require(reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0);
+    };
+    checkAligned16(sce_net_in6addr_any);
+    checkAligned16(sce_net_in6addr_loopback_nid_postfix);
+    checkAligned16(sce_net_in6addr_nodelocal_allnodes_nid_postfix);
+    checkAligned16(sce_net_in6addr_linklocal_allrouters_nid_postfix);
+    checkAligned16(sce_net_in6addr_linklocal_allnodes);
+    checkAligned16(in6addr_any_nid_postfix);
+    checkAligned16(in6addr_loopback_nid_postfix);
     for (int i = 0; i < 16; ++i) {
         Require(in6addr_any_nid_postfix[i] == 0);
         Require(in6addr_loopback_nid_postfix[i] == (i == 15 ? 1 : 0));

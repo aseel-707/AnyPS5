@@ -13,11 +13,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -118,15 +120,42 @@ void CheckMappings(AgcDriver::VulkanDevice& device) {
     Require(munmap_nid_postfix(middle + BlockBytes, BlockBytes) == 0, "guest suffix unmap failed");
 }
 
+std::size_t HeapCacheBytes() {
+    const char* text = std::getenv("APS5_HEAP_CACHE_MIB");
+    return (text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{4096}) << 20;
+}
+
+void EvictHeapCache(AgcDriver::VulkanDevice& device, std::size_t cacheBytes) {
+    if (cacheBytes == 0) return;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        device.WaitIdle();
+    }
+    constexpr std::size_t EvictRequestBytes = 4 * BlockBytes;
+    constexpr std::size_t EvictBlockBytes = 5 * BlockBytes;
+    const std::size_t count = cacheBytes / EvictBlockBytes + 2;
+    std::vector<void*> evictors;
+    evictors.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        void* block = malloc_nid_postfix(EvictRequestBytes);
+        Require(block != nullptr, "guest heap cache eviction allocation failed");
+        evictors.push_back(block);
+    }
+    for (void* block : evictors) free_nid_postfix(block);
+}
+
 void CheckHeap(AgcDriver::VulkanDevice& device) {
     const std::array<void*, 10> api{};
     ApplicationHeapRegister_nid_no_patch(api.data());
-    auto* allocation = memalign_nid_postfix(BlockBytes, BlockBytes);
+    const std::size_t cacheBytes = HeapCacheBytes();
+    const std::size_t reallocInitialBytes = cacheBytes > 0 ? cacheBytes + BlockBytes : BlockBytes;
+    auto* allocation = memalign_nid_postfix(BlockBytes, reallocInitialBytes);
     Require(allocation != nullptr, "guest aligned allocation failed");
     std::memset(allocation, 0, BlockBytes);
     Fill(device, allocation);
-    auto* replacement = realloc_nid_postfix(allocation, 2 * BlockBytes);
+    auto* replacement = realloc_nid_postfix(allocation, reallocInitialBytes + 4 * BlockBytes);
     Require(replacement != nullptr, "guest realloc failed");
+    Require(replacement != allocation, "guest realloc did not move to a larger block");
     Require(!Imported(device, allocation), "host import survived guest realloc");
     CheckPattern(replacement);
     free_nid_postfix(replacement);
@@ -137,6 +166,7 @@ void CheckHeap(AgcDriver::VulkanDevice& device) {
         std::memset(allocation, 0, BlockBytes);
         Fill(device, allocation);
         free_nid_postfix(allocation);
+        EvictHeapCache(device, cacheBytes);
 
         Require(!Imported(device, allocation), "host import survived guest free or heap cache eviction");
     }
