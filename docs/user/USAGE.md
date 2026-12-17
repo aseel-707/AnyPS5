@@ -46,7 +46,7 @@ The relinker does not extract or decrypt package files. It needs an extracted, d
 
 ### Raw exFAT game images (experimental)
 
-Use `tools/exfat.py` with Python 3.9+ and a native relinker. It reads an exFAT volume beginning at byte zero, even when the boot record reports a nonzero partition offset. It does not search partition tables or decrypt files. Use only trusted game images with a decrypted ELF at `/eboot.bin` and standard module directories. `inspect` shows the root names, the first four executable bytes (`7f454c46` for ELF) and the optional `sce_sys/param.json`. Add `--icon saved.png` to copy the root icon to a new file. Neither inspection nor conversion requires a filesystem driver.
+Use `tools/exfat.py` with Python 3.9+ and a native relinker. It reads an exFAT volume beginning at byte zero, even when the boot record reports a nonzero partition offset. It does not search partition tables or decrypt files. Use only trusted game images with a decrypted ELF at `/eboot.bin` and standard module directories. `inspect` shows the root names, the first four executable bytes (`7f454c46` for ELF) and the optional `sce_sys/param.json`. If the image includes a `decrypted` directory, inspection also lists its immediate contents. To select an existing decrypted ELF there, pass the same `--entry decrypted/alternate.elf` to inspection and conversion, replacing the example name. Module discovery and the runtime view stay rooted at the volume root. Add `--icon saved.png` to copy the root icon to a new file. Neither inspection nor conversion requires a filesystem driver.
 
 From the repository root on Windows, with the relinker in the current directory and a new output directory named `game`:
 

@@ -48,7 +48,8 @@ def image():
     boot = main_fixture()
     prx = module_with_symbol(True, symbolic=True)
     put(4, record("eboot.bin", 5, len(boot)) + record("sce_module", 6, CLUSTER, True) +
-        record("Media", 7, CLUSTER, True) + record("sce_sys", 12, CLUSTER, True) + record("icon0.png", 14, 12))
+        record("Media", 7, CLUSTER, True) + record("sce_sys", 12, CLUSTER, True) + record("icon0.png", 14, 12) +
+        record("decrypted", 15, CLUSTER, True))
     put(5, boot)
     put(6, record("provider.prx", 9, len(prx)))
     put(7, record("long name ألعاب 🌍.dat", 8, CLUSTER+8, contiguous=False, valid=CLUSTER+4))
@@ -58,6 +59,8 @@ def image():
     put(12, record("param.json", 13, 13))
     put(13, b'{"title":"X"}')
     put(14, b"\x89PNG\r\n\x1a\nicon")
+    put(15, record("alternate.elf", 16, len(boot)))
+    put(16, boot)
     return data
 
 
@@ -112,7 +115,8 @@ def main():
         icon = Path(folder) / "saved.png"
         inspect = [sys.executable, exfat.__file__, "inspect", source, "--icon", icon]
         report = json.loads(subprocess.check_output(inspect))
-        assert report["eboot_magic"] == "7f454c46" and icon.read_bytes().endswith(b"icon")
+        assert report["entry_magic"] == "7f454c46" and icon.read_bytes().endswith(b"icon")
+        assert report["decrypted"] == ["alternate.elf"]
         assert subprocess.run(inspect, capture_output=True).returncode != 0
         volume = exfat.Volume(io.BytesIO(data))
         assert exfat.inspect_image(volume)["param"] == {"title": "X"}
@@ -123,7 +127,7 @@ def main():
             output = Path(folder) / str(windows)
             command = [sys.executable, exfat.__file__, "convert", source, output, "--relinker", sys.argv[1]]
             if windows:
-                command.append("--windows")
+                command.extend(["--windows", "--entry", "decrypted/alternate.elf"])
             subprocess.run(command, check=True, timeout=60)
             assert (output / ("app.exe" if windows else "app.elf")).is_file()
             assert not list(output.rglob("*.dat"))

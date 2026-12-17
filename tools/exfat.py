@@ -174,11 +174,14 @@ class Volume:
         return entry
 
 
-def inspect_image(volume):
+def inspect_image(volume, entry="eboot.bin"):
     files = volume.children(volume.root)
     report = {"entries": [entry.name for entry in files.values()], "cluster_bytes": volume.cluster}
-    if "eboot.bin" in files:
-        report["eboot_magic"] = volume.read(files["eboot.bin"], 0, 4).hex()
+    if entry != "eboot.bin" or entry in files:
+        report["entry"] = entry
+        report["entry_magic"] = volume.read(volume.lookup(entry), 0, 4).hex()
+    if "decrypted" in files and files["decrypted"].directory:
+        report["decrypted"] = [item.name for item in volume.children(files["decrypted"]).values()]
     try:
         param = volume.lookup("sce_sys/param.json")
     except FileNotFoundError:
@@ -195,9 +198,9 @@ def stage(volume, entry, path):
             output.write(volume.read(entry, offset, 1 << 20))
 
 
-def convert(volume, output, relinker, windows):
-    boot = volume.lookup("eboot.bin")
-    require(volume.read(boot, 0, 4) == b"\x7fELF", "eboot.bin must be a decrypted ELF")
+def convert(volume, output, relinker, windows, executable="eboot.bin"):
+    boot = volume.lookup(executable)
+    require(volume.read(boot, 0, 4) == b"\x7fELF", f"{executable!r} must be a decrypted ELF")
     modules = [name for name in ("sce_module", "sce_modules", "prx") if name in volume.children(volume.root)]
     require(modules, "missing module directory")
     output.mkdir()
@@ -322,6 +325,8 @@ def main():
     for name in ("inspect", "convert", "mount"):
         command = commands.add_parser(name)
         command.add_argument("image", type=Path)
+        if name != "mount":
+            command.add_argument("--entry", default="eboot.bin", help="ELF path inside the image, relative to its root")
         if name == "inspect":
             command.add_argument("--icon", type=Path, help="save icon0.png to a new file")
         else:
@@ -334,14 +339,14 @@ def main():
         with args.image.open("rb") as stream:
             volume = Volume(stream)
             if args.command == "inspect":
-                report = inspect_image(volume)
+                report = inspect_image(volume, args.entry)
                 if args.icon:
                     icon = volume.lookup("icon0.png")
                     require(volume.read(icon, 0, 8) == b"\x89PNG\r\n\x1a\n", "invalid icon0.png")
                     stage(volume, icon, args.icon)
                 print(json.dumps(report, indent=2))
             elif args.command == "convert":
-                convert(volume, args.output, str(args.relinker.resolve(strict=True)), args.windows)
+                convert(volume, args.output, str(args.relinker.resolve(strict=True)), args.windows, args.entry)
             else:
                 mount_exfat(volume, args.output)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
