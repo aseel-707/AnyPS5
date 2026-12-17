@@ -582,7 +582,10 @@ void TestPinnedLeaseRefusal() {
     bool threwPinned = false;
     try {
         __asan_free(p);
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.find("is still pinned") != std::string::npos);
+        Require(message.find("not implemented") == std::string::npos);
         threwPinned = true;
     }
     Require(threwPinned);
@@ -595,7 +598,10 @@ void TestPinnedLeaseRefusal() {
     bool reallocThrewPinned = false;
     try {
         (void)__asan_realloc(p, largeSize * 2);
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.find("is still pinned") != std::string::npos);
+        Require(message.find("not implemented") == std::string::npos);
         reallocThrewPinned = true;
     }
     Require(reallocThrewPinned);

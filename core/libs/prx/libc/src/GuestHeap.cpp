@@ -751,13 +751,7 @@ void rollbackCpuAllocation(void* result) noexcept {
     const bool resultBypasses = !rollbackBlock.directRegistered && rollbackBlock.arenaBacked &&
         ArenaHeap::Get().BypassesLargeCache(rollbackBlock.blockBytes);
     if (resultBypasses) {
-        try {
-            GuestAllocations::Mutation mutation;
-            mutation.RollbackRemove(rollbackBlock.raw);
-            ArenaHeap::Get().FreeDirect(rollbackBlock.raw, rollbackBlock.blockBytes);
-        } catch (...) {
-            ArenaHeap::Get().DeferDirectRelease(rollbackBlock.raw, rollbackBlock.raw, rollbackBlock.blockBytes, rollbackBlock.arenaBacked);
-        }
+        ArenaHeap::Get().DeferDirectRelease(rollbackBlock.raw, rollbackBlock.raw, rollbackBlock.blockBytes, rollbackBlock.arenaBacked);
         return;
     }
     rawFree(rollbackBlock.raw, rollbackBlock.blockBytes, rollbackBlock.directRegistered, rollbackBlock.arenaBacked);
