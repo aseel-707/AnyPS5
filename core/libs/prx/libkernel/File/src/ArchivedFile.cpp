@@ -6,6 +6,7 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
+#include <limits>
 #include <string>
 #include <system_error>
 
@@ -88,14 +89,21 @@ std::optional<std::int64_t> ReadArchivedIovecs(int fd, const void* iov, int iovc
 }
 
 std::optional<std::int64_t> SeekArchivedFile(int fd, std::int64_t offset, int whence) {
+    AppArchiveNode node{};
+    std::uint64_t current = 0;
+    if (!AppArchiveDescriptor_nid_no_patch(fd, &node, &current)) return std::nullopt;
     if (whence == 3 || whence == 4) {
-        AppArchiveNode node{};
-        if (!AppArchiveDescriptor_nid_no_patch(fd, &node, nullptr)) return std::nullopt;
         if (offset < 0 || static_cast<std::uint64_t>(offset) >= node.Size) return -ENXIO;
         const auto target = whence == 3 ? offset : static_cast<std::int64_t>(node.Size);
         std::int64_t position = 0;
         if (!AppArchiveDescriptorSeek_nid_no_patch(fd, target, 0, &position)) return std::nullopt;
         return position < 0 ? -EINVAL : position;
+    }
+    if (offset > 0 && (whence == 1 || whence == 2)) {
+        const std::uint64_t base = whence == 1 ? current : node.Size;
+        if (base > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - static_cast<std::uint64_t>(offset)) {
+            return -EOVERFLOW;
+        }
     }
     std::int64_t position = 0;
     if (!AppArchiveDescriptorSeek_nid_no_patch(fd, offset, whence, &position)) return std::nullopt;

@@ -63,7 +63,7 @@ std::size_t FieldSize(const EcGroup& group) {
 }
 
 bool SameCurve(const EcGroup& group, const EcPoint& point) {
-    return group.curve.nid == point.curve.nid;
+    return group.curve == point.curve;
 }
 
 bool MpiOk(int status) {

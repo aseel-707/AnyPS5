@@ -2,6 +2,7 @@
 
 #include "prx/libwebrtc/include/AudioEncoder.hpp"
 #include "prx/libwebrtc/include/GuestString.hpp"
+#include "prx/libwebrtc/include/H264ProfileLevelId.hpp"
 #include "prx/libwebrtc/include/RtpTransceiverInit.hpp"
 
 #include <cstddef>
@@ -9,11 +10,6 @@
 
 constexpr std::size_t WebRtcVideoBitrateMaxSpatialLayers = 5;
 constexpr std::size_t WebRtcVideoBitrateMaxTemporalStreams = 4;
-
-struct WebRtcH264ProfileLevelId {
-    std::int32_t profile;
-    std::int32_t level;
-};
 
 struct WebRtcVideoBitrateAllocation {
     std::uint32_t sum;

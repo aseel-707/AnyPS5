@@ -1256,6 +1256,7 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
         } else if (!copy->httpPostActive) {
             copy->form.reset();
         }
+        ForgetEasyMime(easy);
         {
             std::lock_guard lock(contextMutex);
             easies.insert_or_assign(easy, copy);
@@ -1620,6 +1621,7 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
     if (!source) throw std::invalid_argument("curl_easy_duphandle: unknown easy handle");
     auto* easy = ::curl_easy_duphandle(handle);
     if (!easy) return nullptr;
+    ForgetEasyMime(easy);
     std::shared_ptr<EasyContext> context;
     std::uint64_t epoch = 0;
     try {
@@ -1689,6 +1691,7 @@ CURL* APS5_VABI curl_easy_init_nid_postfix() {
     }
     auto* easy = ::curl_easy_init();
     if (!easy) return nullptr;
+    ForgetEasyMime(easy);
     std::shared_ptr<EasyContext> context;
     std::uint64_t epoch = 0;
     try {

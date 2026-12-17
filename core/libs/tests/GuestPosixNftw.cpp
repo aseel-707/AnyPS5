@@ -34,7 +34,7 @@ constexpr int FtwPhys = 0x01;
 constexpr int FtwDepth = 0x04;
 constexpr int FtwMount = 0x02;
 constexpr int FtwChdir = 0x08;
-constexpr int FtwUnknown = 0x10;
+constexpr int FtwIgnored = 0x10;
 constexpr int GuestEnoent = 2;
 constexpr int GuestEinval = 22;
 constexpr int GuestEloop = 62;
@@ -160,16 +160,6 @@ void TestRejectsBadArguments() {
     Require(g_records.empty());
 
     *__error_nid_postfix() = 0;
-    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwUnknown) == -1);
-    Require(*__error_nid_postfix() == GuestEinval);
-    Require(g_records.empty());
-
-    *__error_nid_postfix() = 0;
-    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwPhys | FtwUnknown) == -1);
-    Require(*__error_nid_postfix() == GuestEinval);
-    Require(g_records.empty());
-
-    *__error_nid_postfix() = 0;
     Require(nftw_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{0x10}), Recorder, 4, 0) == -1);
     Require(*__error_nid_postfix() == 14);
     Require(g_records.empty());
@@ -181,6 +171,22 @@ void TestRejectsBadArguments() {
         nullFnThrown = true;
     }
     Require(nullFnThrown);
+}
+
+void TestIgnoresUnknownFlagBits() {
+    g_records.clear();
+    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwIgnored) == 0);
+    const std::map<std::string, std::pair<int, int>> expected = {
+        {"/anyps5-nftw-test", {FtwD, 0}},
+        {"/anyps5-nftw-test/a.txt", {FtwF, 1}},
+        {"/anyps5-nftw-test/d", {FtwD, 1}},
+        {"/anyps5-nftw-test/d/b.txt", {FtwF, 2}},
+        {"/anyps5-nftw-test/d/e", {FtwD, 2}},
+        {"/anyps5-nftw-test/d/e/c.txt", {FtwF, 3}},
+        {"/anyps5-nftw-test/f", {FtwD, 1}},
+    };
+    Require(g_records.size() == expected.size());
+    Require(ByPath(g_records) == expected);
 }
 
 #ifndef _WIN32
@@ -418,6 +424,7 @@ int main() {
     TestCallbackStopsWalk();
     TestMissingRootReportsNs();
     TestRejectsBadArguments();
+    TestIgnoresUnknownFlagBits();
     TestStopBelowRoot();
     TestTrailingSlashBase();
 #ifndef _WIN32

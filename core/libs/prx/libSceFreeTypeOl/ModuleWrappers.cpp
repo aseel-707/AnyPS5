@@ -651,6 +651,7 @@ int APS5_VABI sceFreeTypeOlAlloc_nid_postfix(GuestMemoryRec* memory, std::int64_
     if (!copiedMemory || !guestMemory.alloc || size < 0) return 6;
     if (size == 0) return 0;
     void* allocated = guestMemory.alloc(memory, size);
+    if (allocated) std::memset(allocated, 0, static_cast<std::size_t>(size));
     const bool copied = GuestCopyOut_nid_no_patch(output, &allocated, sizeof(allocated));
     if (!copied) {
         if (allocated && guestMemory.free) guestMemory.free(memory, allocated);

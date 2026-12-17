@@ -10,6 +10,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include <cerrno>
 #include <atomic>
 #include <array>
@@ -189,7 +190,7 @@ struct RegisteredEventCallback {
 };
 
 std::vector<std::shared_ptr<RegisteredEventCallback>> eventCallbacks;
-std::shared_mutex eventCallbacksMutex;
+PrimedSharedMutex eventCallbacksMutex;
 struct CallbackInvocation {
  const RegisteredEventCallback* entry;
  CallbackInvocation* previous;

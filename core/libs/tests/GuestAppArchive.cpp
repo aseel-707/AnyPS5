@@ -142,14 +142,12 @@ void Present(const std::filesystem::path& root) {
     Require(access_nid_postfix("/app0/Data", 5) == 0, "access did not search an archived directory");
     errno = 0;
     Require(access_nid_postfix("/app0/Data/Big.bin", 1) == -1 && errno == 13, "access granted execution of an archived file");
-    errno = 0;
-    Require(access_nid_postfix("/app0/Data/Big.bin", 2) == -1 && errno == 30, "access for writing to an archived file did not report EROFS");
-    errno = 0;
-    Require(access_nid_postfix("/app0/Data/Big.bin", 6) == -1 && errno == 30, "access for read/write to an archived file did not report EROFS");
-    errno = 0;
-    Require(access_nid_postfix("/app0/Data", 2) == -1 && errno == 30, "access for writing to an archived directory did not report EROFS");
-    errno = 0;
-    Require(access_nid_postfix("/app0/Data", 7) == -1 && errno == 30, "access for rwx to an archived directory did not report EROFS");
+    for (const int mode : {2, 3, 6, 7}) {
+        errno = 0;
+        Require(access_nid_postfix("/app0/Data/Big.bin", mode) == -1 && errno == 30, "access for writing to an archived file did not report EROFS");
+        errno = 0;
+        Require(access_nid_postfix("/app0/Data", mode) == -1 && errno == 30, "access for writing to an archived directory did not report EROFS");
+    }
     errno = 0;
     Require(access_nid_postfix("/app0/Data/Missing.bin", 0) == -1 && errno == 2, "access found a path missing everywhere");
 

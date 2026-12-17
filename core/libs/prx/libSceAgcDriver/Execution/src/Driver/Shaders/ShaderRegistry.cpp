@@ -68,29 +68,36 @@
 namespace AgcDriver::DriverDetail {
 
 
+namespace {
+
+void DrainShaderWrites(std::uint64_t address, std::size_t bytes) {
+    if (!DrawPipeline::Active()) return;
+    auto& pipeline = DrawPipeline::Queue0();
+    if (pipeline.Busy() && pipeline.Overlaps(address, bytes)) pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "shader_code");
+}
+
+}
+
 std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const std::shared_ptr<const ShaderSnapshot>& retained) {
-    const auto drain = [](std::uint64_t first, std::size_t bytes) {
-        if (!DrawPipeline::Active()) return;
-        auto& pipeline = DrawPipeline::Queue0();
-        if (pipeline.Busy() && pipeline.Overlaps(first, bytes)) pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "shader_code");
-    };
+    using CacheList = std::list<std::shared_ptr<const ShaderSnapshot>>;
     static std::mutex cacheMutex;
-    static auto& cache = *new std::list<std::shared_ptr<const ShaderSnapshot>>;
+    static auto& cache = *new CacheList;
+    static auto& cacheByAddress = *new std::unordered_map<std::uint64_t, CacheList::iterator>;
     static std::size_t cacheBytes = 0;
     std::shared_ptr<const ShaderSnapshot> cached = retained != nullptr && retained->codeAddress == address && retained->header.empty() && !retained->code.empty() ? retained : nullptr;
     if (cached == nullptr) {
         std::lock_guard lock(cacheMutex);
-        const auto found = std::find_if(cache.begin(), cache.end(), [address](const auto& entry) { return entry->codeAddress == address; });
-        if (found != cache.end()) cached = *found;
+        const auto found = cacheByAddress.find(address);
+        if (found != cacheByAddress.end()) cached = *found->second;
     }
     if (cached) {
         const auto code = std::as_bytes(std::span(cached->code));
-        drain(address, code.size());
+        DrainShaderWrites(address, code.size());
         GuestMemory::FlushGpuWrites(address, code.size());
         if (GuestMemory::CompareMapped(address, code) == GuestMemory::Compare::Equal) {
             std::lock_guard lock(cacheMutex);
-            const auto found = std::find(cache.begin(), cache.end(), cached);
-            if (found != cache.end()) cache.splice(cache.begin(), cache, found);
+            const auto found = cacheByAddress.find(address);
+            if (found != cacheByAddress.end() && *found->second == cached) cache.splice(cache.begin(), cache, found->second);
             return cached;
         }
     }
@@ -107,7 +114,7 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
     while (snapshot.code.size() < available) {
         const auto previous = snapshot.code.size();
         snapshot.code.resize(std::min(available, std::max<std::size_t>(64, previous * 2)));
-        drain(address + previous * sizeof(std::uint32_t), (snapshot.code.size() - previous) * sizeof(std::uint32_t));
+        DrainShaderWrites(address + previous * sizeof(std::uint32_t), (snapshot.code.size() - previous) * sizeof(std::uint32_t));
         GuestMemory::Read(address + previous * sizeof(std::uint32_t),
             std::as_writable_bytes(std::span(snapshot.code.Mutable()).subspan(previous)), alignof(std::uint32_t));
         try {
@@ -117,22 +124,31 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
             snapshot.code.resize(last.programCounter / sizeof(std::uint32_t) + last.wordCount);
             auto result = std::make_shared<const ShaderSnapshot>(std::move(snapshot));
             std::lock_guard lock(cacheMutex);
-            const auto found = std::find_if(cache.begin(), cache.end(), [address](const auto& entry) { return entry->codeAddress == address; });
-            if (found != cache.end()) {
-                if ((*found)->code == result->code) {
-                    result = *found;
-                    cache.splice(cache.begin(), cache, found);
+            const auto found = cacheByAddress.find(address);
+            if (found != cacheByAddress.end()) {
+                const auto existing = found->second;
+                if ((*existing)->code == result->code) {
+                    result = *existing;
+                    cache.splice(cache.begin(), cache, existing);
                     return result;
                 }
-                cacheBytes -= (*found)->code.size() * sizeof(std::uint32_t);
-                cache.erase(found);
+                cacheBytes -= (*existing)->code.size() * sizeof(std::uint32_t);
+                cache.erase(existing);
+                cacheByAddress.erase(found);
             }
             const auto bytes = result->code.size() * sizeof(std::uint32_t);
             while (!cache.empty() && (cache.size() >= 4096 || cacheBytes + bytes > 64 * 1024 * 1024)) {
                 cacheBytes -= cache.back()->code.size() * sizeof(std::uint32_t);
+                cacheByAddress.erase(cache.back()->codeAddress);
                 cache.pop_back();
             }
             cache.push_front(result);
+            try {
+                cacheByAddress.emplace(address, cache.begin());
+            } catch (...) {
+                cache.pop_front();
+                throw;
+            }
             cacheBytes += bytes;
             return result;
         } catch (const std::out_of_range&) {
@@ -1038,6 +1054,7 @@ std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32
         std::lock_guard lock(knownMutex);
         if (const auto found = known.find(key); found != known.end()) cached = found->second;
     }
+    if (cached != nullptr) DrainShaderWrites(address, cached->size() * 4u);
     if (cached != nullptr && GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), cached->size() * 4u)) {
         std::vector<std::uint32_t> current(cached->size());
         GuestMemory::Read(address, std::as_writable_bytes(std::span(current)));
@@ -1062,6 +1079,7 @@ std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32
     while (words.size() < limitWords) {
         const auto next = address + words.size() * 4u;
         const auto bytes = static_cast<std::size_t>(page - next % page);
+        DrainShaderWrites(next, bytes);
         if (!GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(next)), bytes)) {
             if (finish()) return words;
             throw std::runtime_error("its callee at " + hexText(address) + " is not readable at " + hexText(next));
@@ -1080,6 +1098,7 @@ std::vector<std::uint8_t> ReadGuestBytes(std::uint64_t address, std::uint64_t by
     if (address > UINTPTR_MAX - bytes || !GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(bytes))) {
         throw std::runtime_error(std::string("its ") + what + " at " + hexText(address) + " + " + hexText(bytes) + " is not readable");
     }
+    DrainShaderWrites(address, static_cast<std::size_t>(bytes));
     std::vector<std::uint8_t> data(static_cast<std::size_t>(bytes));
     GuestMemory::Read(address, std::as_writable_bytes(std::span(data)));
     if (record) RecordLinkDependency(address, std::as_bytes(std::span(data)), dependencies);
@@ -1201,6 +1220,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
             const auto address = addressOf(link.sites->calls[index]);
             if (address != link.callees[index]) return false;
             const auto bytes = std::as_bytes(std::span(link.code[index]));
+            DrainShaderWrites(address, bytes.size());
             GuestMemory::GuardRead(address, bytes.size());
             GuestMemory::FlushGpuWrites(address, bytes.size());
             if (GuestMemory::CompareMapped(address, bytes) != GuestMemory::Compare::Equal) return false;
