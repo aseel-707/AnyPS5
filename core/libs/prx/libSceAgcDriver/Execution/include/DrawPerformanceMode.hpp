@@ -12,6 +12,7 @@ struct DrawPerformanceMode {
     bool pipeline;
     std::size_t depth;
     bool dispatch;
+    bool usesDefaultDepth;
 
     static DrawPerformanceMode Read() {
         const auto* value = std::getenv("ANYPS5_PERFORMANCE_MODE");
@@ -20,11 +21,12 @@ struct DrawPerformanceMode {
         const bool pipeline = performance || mode == "balanced" || std::getenv("APS5_DRAW_PIPELINE") != nullptr;
         const auto* dispatch = std::getenv("APS5_PIPELINE_DISPATCH");
         std::size_t depth = performance ? 32 : 128;
-        if (const auto* text = std::getenv("APS5_PIPELINED_DRAWS")) {
+        const auto* text = std::getenv("APS5_PIPELINED_DRAWS");
+        if (text != nullptr) {
             const auto count = std::strtoull(text, nullptr, 10);
             depth = count == 1 ? 8 : static_cast<std::size_t>(std::min<unsigned long long>(count, 256));
         }
-        return {pipeline, depth, dispatch ? dispatch[0] != '\0' && dispatch[0] != '0' : performance};
+        return {pipeline, depth, dispatch ? dispatch[0] != '\0' && dispatch[0] != '0' : performance, text == nullptr && !performance && mode != "balanced" && mode != "quality"};
     }
 
     static const DrawPerformanceMode& Configured() {

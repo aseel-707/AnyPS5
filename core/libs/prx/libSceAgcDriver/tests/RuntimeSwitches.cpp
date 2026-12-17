@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,6 +26,19 @@ void SetEnvironment(const char* name, const char* value) {
     else unsetenv(name);
 #endif
 }
+
+struct RestoreEnvironment {
+    const char* name;
+    std::optional<std::string> previous;
+
+    RestoreEnvironment(const char* name) : name(name) {
+        if (const auto* value = std::getenv(name)) previous = value;
+    }
+
+    ~RestoreEnvironment() {
+        SetEnvironment(name, previous ? previous->c_str() : nullptr);
+    }
+};
 
 std::string Refusal(const char* ab, const char* start = "", const char* settle = "") {
     try {
@@ -222,6 +236,10 @@ int refused() {
 }
 
 int main(int argc, char** argv) {
+    const RestoreEnvironment restore[]{
+        "ANYPS5_PERFORMANCE_MODE", "APS5_DRAW_PIPELINE", "APS5_PIPELINED_DRAWS", "APS5_PIPELINE_DISPATCH",
+        "APS5_NO_BARRIER_BATCH", "APS5_AB", "APS5_AB_START", "APS5_AB_SETTLE", "APS5_AB_ROTATE",
+    };
     if (argc > 1 && std::string_view(argv[1]) == "refused") return refused();
     if (argc > 1 && std::string_view(argv[1]) == "rotated") {
         SetEnvironment("APS5_NO_BARRIER_BATCH", "1");
@@ -244,8 +262,11 @@ int main(int argc, char** argv) {
         };
         checkMode(nullptr, false, 128, false);
         checkMode("unknown", false, 128, false);
+        checkMode("Performance", false, 128, false);
+        Require(AgcDriver::DrawPerformanceMode::Read().usesDefaultDepth, "unknown preset changed the test fallback");
         checkMode("quality", false, 128, false);
         checkMode("balanced", true, 128, false);
+        Require(!AgcDriver::DrawPerformanceMode::Read().usesDefaultDepth, "balanced depth would be overridden");
         checkMode("performance", true, 32, true);
         SetEnvironment("APS5_PIPELINE_DISPATCH", "0");
         SetEnvironment("APS5_PIPELINED_DRAWS", "0");
@@ -256,6 +277,7 @@ int main(int argc, char** argv) {
         checkMode("quality", true, 8, true);
         SetEnvironment("APS5_PIPELINED_DRAWS", "300");
         checkMode(nullptr, true, 256, true);
+        Require(!AgcDriver::DrawPerformanceMode::Read().usesDefaultDepth, "explicit depth would be overridden");
         registry();
         parse();
         arms();
