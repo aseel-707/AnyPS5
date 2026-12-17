@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/DrawPerformanceMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
@@ -605,7 +606,7 @@ std::vector<std::unique_ptr<TPage>>& pagePool() {
 constexpr std::size_t PagePoolLimit = 64;
 
 bool sharedPagePools() {
-    static const bool enabled = std::getenv("APS5_DRAW_PIPELINE") != nullptr;
+    static const bool enabled = AgcDriver::DrawPerformanceMode::Configured().pipeline;
     return enabled;
 }
 

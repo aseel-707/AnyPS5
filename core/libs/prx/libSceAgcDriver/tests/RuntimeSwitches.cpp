@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/DrawPerformanceMode.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -235,6 +236,26 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_AB", "5:APS5_NO_BARRIER_BATCH");
         SetEnvironment("APS5_AB_START", "3");
         SetEnvironment("APS5_AB_SETTLE", nullptr);
+        for (const auto* name : {"APS5_DRAW_PIPELINE", "APS5_PIPELINED_DRAWS", "APS5_PIPELINE_DISPATCH"}) SetEnvironment(name, nullptr);
+        const auto checkMode = [](const char* name, bool pipeline, std::size_t depth, bool dispatch) {
+            SetEnvironment("ANYPS5_PERFORMANCE_MODE", name);
+            const auto mode = AgcDriver::DrawPerformanceMode::Read();
+            Require(mode.pipeline == pipeline && mode.depth == depth && mode.dispatch == dispatch, "unexpected draw performance mode");
+        };
+        checkMode(nullptr, false, 128, false);
+        checkMode("unknown", false, 128, false);
+        checkMode("quality", false, 128, false);
+        checkMode("balanced", true, 128, false);
+        checkMode("performance", true, 32, true);
+        SetEnvironment("APS5_PIPELINE_DISPATCH", "0");
+        SetEnvironment("APS5_PIPELINED_DRAWS", "0");
+        checkMode("performance", true, 0, false);
+        SetEnvironment("APS5_DRAW_PIPELINE", "0");
+        SetEnvironment("APS5_PIPELINED_DRAWS", "1");
+        SetEnvironment("APS5_PIPELINE_DISPATCH", "1");
+        checkMode("quality", true, 8, true);
+        SetEnvironment("APS5_PIPELINED_DRAWS", "300");
+        checkMode(nullptr, true, 256, true);
         registry();
         parse();
         arms();
