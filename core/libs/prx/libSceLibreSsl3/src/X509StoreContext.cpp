@@ -327,6 +327,8 @@ struct SavedErrno {
 };
 
 int APS5_VABI CheckIssued(LibreSslX509StoreContext*, LibreSsl3X509* subject, LibreSsl3X509* issuer) {
+    // This fork's X509_check_issued reports a mismatch for null certificates, so reject them here.
+    if (!subject || !issuer) throw std::invalid_argument("X509_STORE_CTX check_issued: null certificate");
     if (X509_check_issued_nid_postfix(reinterpret_cast<LibreSslX509*>(issuer), reinterpret_cast<LibreSslX509*>(subject)) != VerifyOk)
         return 0;
     const auto issuerFields = CopyIn(reinterpret_cast<const LibreSslX509*>(issuer), __func__);
