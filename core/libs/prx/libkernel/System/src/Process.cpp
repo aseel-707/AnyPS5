@@ -618,7 +618,10 @@ int APS5_VABI getppid_nid_postfix(void) {
 
 int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
     const bool own = pid == getpid_nid_postfix();
-    if (!own && pid != 0) NotImplemented_nid_no_patch("sceKernelGetAppInfo: a pid other than the caller's and 0");
+    if (!own && pid != 0) {
+        *__error_nid_postfix() = errnoNoSuchProcess;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
     if (info == nullptr) return 0;
     constexpr std::size_t StructureBytes = 0x58;
     constexpr std::size_t TitleIdOffset = 0x10;
@@ -636,7 +639,7 @@ int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
     const std::uint32_t marker = 0xffffffffu;
     std::memcpy(record + MarkerOffset, &marker, sizeof(marker));
     const int savedErrno = errno;
-    const bool written = WriteGuest(info, record, sizeof(record));
+    const bool written = GuestCopyOut_nid_no_patch(info, record, sizeof(record));
     errno = savedErrno;
     if (!written) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
