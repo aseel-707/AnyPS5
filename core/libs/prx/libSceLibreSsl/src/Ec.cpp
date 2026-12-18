@@ -1724,6 +1724,9 @@ int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* priva
     errno = savedErrno;
     if (!ok) throw std::invalid_argument("EC_KEY_set_private_key: unreadable BIGNUM");
     static_assert(std::endian::native == std::endian::little);
+    // Reject an impossible limb count before allocating the staging buffer.
+    if (source.top > static_cast<int>(MBEDTLS_MPI_MAX_LIMBS))
+        throw std::invalid_argument("EC_KEY_set_private_key: BIGNUM too large");
     const std::size_t size = source.top > 0 ? static_cast<std::size_t>(source.top) * sizeof(*source.d) : 0;
     std::vector<unsigned char> limbs(size);
     if (size != 0) {
