@@ -26,7 +26,7 @@ struct DrawPerformanceMode {
             const auto count = std::strtoull(text, nullptr, 10);
             depth = count == 1 ? 8 : static_cast<std::size_t>(std::min<unsigned long long>(count, 256));
         }
-        return {pipeline, depth, dispatch ? dispatch[0] != '\0' && dispatch[0] != '0' : performance, text == nullptr && !performance && mode != "balanced" && mode != "quality"};
+        return {pipeline, depth, dispatch != nullptr && dispatch[0] != '\0' && dispatch[0] != '0', text == nullptr && !performance && mode != "balanced" && mode != "quality"};
     }
 
     static const DrawPerformanceMode& Configured() {

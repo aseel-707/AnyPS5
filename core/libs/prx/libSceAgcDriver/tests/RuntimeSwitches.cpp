@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
         checkMode("quality", false, 128, false);
         checkMode("balanced", true, 128, false);
         Require(!AgcDriver::DrawPerformanceMode::Read().usesDefaultDepth, "balanced depth would be overridden");
-        checkMode("performance", true, 32, true);
+        checkMode("performance", true, 32, false);
         SetEnvironment("APS5_PIPELINE_DISPATCH", "0");
         SetEnvironment("APS5_PIPELINED_DRAWS", "0");
         checkMode("performance", true, 0, false);
