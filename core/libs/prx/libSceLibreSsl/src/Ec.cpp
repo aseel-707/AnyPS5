@@ -414,6 +414,7 @@
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl/include/X509Internal.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 #include "mbedtls/bignum.h"
@@ -421,24 +422,7 @@
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
 #include "mbedtls/pk.h"
-
-namespace {
-std::mutex privateKeyBignumMutex;
-std::unordered_map<const EcPrivateKey*, Bignum*> privateKeyBignums;
-
-void ErasePrivateKeyBignum(const EcPrivateKey* key) {
-    Bignum* cached = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(privateKeyBignumMutex);
-        auto it = privateKeyBignums.find(key);
-        if (it != privateKeyBignums.end()) {
-            cached = it->second;
-            privateKeyBignums.erase(it);
-        }
-    }
-    if (cached) BN_free_nid_postfix(cached);
-}
-}
+#include "mbedtls/platform_util.h"
 
 EcGroup::EcGroup(const NamedCurve& named) : curve(named) {
     mbedtls_ecp_group_init(&group);
@@ -511,13 +495,55 @@ EcPoint::~EcPoint() {
     mbedtls_ecp_point_free(&point);
 }
 
+EcPrivateKey::EcPrivateKey() : curve{0, MBEDTLS_ECP_DP_NONE, 0} {
+    mbedtls_mpi_init(&value);
+}
+
 EcPrivateKey::EcPrivateKey(const NamedCurve& named) : curve(named) {
     mbedtls_mpi_init(&value);
 }
 
+namespace {
+void ClearCachedPrivateKey(Bignum* value) {
+    if (value->d && value->dmax > 0) mbedtls_platform_zeroize(value->d, static_cast<std::size_t>(value->dmax) * sizeof(*value->d));
+    BN_free_nid_postfix(value);
+}
+
+void RefreshCachedPrivateKey(EcPrivateKey& privateKey, const char* function) {
+    static_assert(std::endian::native == std::endian::little);
+    static_assert(sizeof(mbedtls_mpi_uint) == sizeof(std::uint64_t));
+    privateKey.guestValueValid = false;
+    const mbedtls_mpi& source = privateKey.value;
+    const mbedtls_mpi_uint* limbs = source.MBEDTLS_PRIVATE(p);
+    std::size_t top = source.MBEDTLS_PRIVATE(n);
+    while (top > 0 && (limbs == nullptr || limbs[top - 1] == 0)) top--;
+    Bignum* target = privateKey.guestValue;
+    if (top > 0 && (!target->d || static_cast<std::size_t>(target->dmax) < top)) {
+        auto* grown = static_cast<std::uint64_t*>(calloc_nid_postfix(top, sizeof(std::uint64_t)));
+        if (grown == nullptr) throw std::runtime_error(std::string(function) + ": cannot store the private key");
+        if (target->d) {
+            if (target->dmax > 0) mbedtls_platform_zeroize(target->d, static_cast<std::size_t>(target->dmax) * sizeof(*target->d));
+            free_nid_postfix(target->d);
+        }
+        target->d = grown;
+        target->dmax = static_cast<int>(top);
+    } else if (target->d && target->dmax > 0) {
+        mbedtls_platform_zeroize(target->d, static_cast<std::size_t>(target->dmax) * sizeof(*target->d));
+    }
+    target->top = 0;
+    target->neg = 0;
+    if (top > 0) {
+        for (std::size_t i = 0; i < top; i++) target->d[i] = static_cast<std::uint64_t>(limbs[i]);
+        target->top = static_cast<int>(top);
+        target->neg = source.MBEDTLS_PRIVATE(s) < 0 ? 1 : 0;
+    }
+    privateKey.guestValueValid = true;
+}
+}
+
 EcPrivateKey::~EcPrivateKey() {
-    ErasePrivateKeyBignum(this);
     mbedtls_mpi_free(&value);
+    if (guestValue) ClearCachedPrivateKey(guestValue);
 }
 
 EcKey::~EcKey() {
@@ -1641,16 +1667,63 @@ const EcGroup* APS5_VABI EC_KEY_get0_group_nid_postfix(const EcKey* key) {
     return key->group;
 }
 
+const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
+    if (key == nullptr) APS5_INVALID_ARG_EX;
+    if (key->privateKey == nullptr) return nullptr;
+    EcPrivateKey& privateKey = *key->privateKey;
+    const std::lock_guard lock(privateKey.mutex);
+    if (privateKey.guestValue == nullptr) {
+        Bignum* guestValue = BN_new_nid_postfix();
+        if (guestValue == nullptr) return nullptr;
+        privateKey.guestValue = guestValue;
+        try {
+            RefreshCachedPrivateKey(privateKey, __func__);
+        } catch (...) {
+            privateKey.guestValue = nullptr;
+            ClearCachedPrivateKey(guestValue);
+            throw;
+        }
+    } else if (!privateKey.guestValueValid) {
+        RefreshCachedPrivateKey(privateKey, __func__);
+    }
+    return privateKey.guestValue;
+}
+
+int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* privateKey) {
+    if (key == nullptr) APS5_INVALID_ARG_EX;
+    if (privateKey == nullptr) {
+        delete key->privateKey;
+        key->privateKey = nullptr;
+        return 0;
+    }
+    static_assert(std::endian::native == std::endian::little);
+    std::unique_ptr<EcPrivateKey> replacement = key->group
+        ? std::make_unique<EcPrivateKey>(key->group->curve)
+        : std::make_unique<EcPrivateKey>();
+    const std::size_t size = privateKey->top > 0 ? static_cast<std::size_t>(privateKey->top) * sizeof(*privateKey->d) : 0;
+    if (size == 0) Check(mbedtls_mpi_lset(&replacement->value, 0), __func__);
+    else Check(mbedtls_mpi_read_binary_le(&replacement->value, reinterpret_cast<const unsigned char*>(privateKey->d), size), __func__);
+    if (privateKey->neg && mbedtls_mpi_cmp_int(&replacement->value, 0) != 0)
+        replacement->value.MBEDTLS_PRIVATE(s) = -1;
+    delete key->privateKey;
+    key->privateKey = replacement.release();
+    return 1;
+}
+
 int APS5_VABI EC_KEY_set_group_nid_postfix(EcKey* key, const EcGroup* group) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
     if (group) {
         if (key->publicKey) RequireSameCurve(*group, key->publicKey->curve, "EC_KEY_set_group: a curve other than the one of the key's public key");
-        if (key->privateKey) RequireSameCurve(*group, key->privateKey->curve, "EC_KEY_set_group: a curve other than the one of the key's private key");
+        if (key->privateKey && key->privateKey->curve.nid != 0) RequireSameCurve(*group, key->privateKey->curve, "EC_KEY_set_group: a curve other than the one of the key's private key");
     }
     EcGroup* copy = group ? new EcGroup(group->curve, group->group, group->cofactor) : nullptr;
     if (copy) copy->asn1Flag = group->asn1Flag;
     delete key->group;
     key->group = copy;
+    if (copy && key->privateKey && key->privateKey->curve.nid == 0) {
+        const std::lock_guard lock(key->privateKey->mutex);
+        key->privateKey->curve = copy->curve;
+    }
     return copy ? 1 : 0;
 }
 
@@ -1691,8 +1764,10 @@ int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key) {
     }
     if (!key->privateKey) key->privateKey = new EcPrivateKey(group.curve);
     if (!key->publicKey) key->publicKey = new EcPoint(group.curve);
+    const std::lock_guard lock(key->privateKey->mutex);
+    key->privateKey->guestValueValid = false;
     Check(GroupGenerateKey(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);
-    ErasePrivateKeyBignum(key->privateKey);
+    if (key->privateKey->guestValue != nullptr) RefreshCachedPrivateKey(*key->privateKey, __func__);
     return 1;
 }
 
@@ -1712,6 +1787,11 @@ int APS5_VABI EC_KEY_check_key_nid_postfix(const EcKey* key) {
         return 0;
     }
     if (key->privateKey) {
+        const std::lock_guard lock(key->privateKey->mutex);
+        if (mbedtls_mpi_cmp_int(&key->privateKey->value, 0) <= 0 || mbedtls_mpi_cmp_mpi(&key->privateKey->value, &group.group.N) >= 0) {
+            LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcInvalidPrivateKey, __FILE__, __LINE__);
+            return 0;
+        }
         Point product;
         Check(GroupMul(&group.group, &product.value, &key->privateKey->value, &group.group.G, HostRandom, nullptr), __func__);
         if (mbedtls_ecp_point_cmp(&product.value, &publicKey) != 0) {
@@ -1858,104 +1938,6 @@ int APS5_VABI ECDH_compute_key_nid_postfix(void* out, std::size_t outLength, con
     std::memset(static_cast<unsigned char*>(out) + size, 0, outLength - size);
     std::memcpy(out, secret.data(), size);
     return static_cast<int>(size);
-}
-
-const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
-    if (!key) return nullptr;
-    EcPrivateKey* priv = nullptr;
-    const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(&priv,
-        reinterpret_cast<const unsigned char*>(key) + offsetof(EcKey, privateKey), sizeof(priv));
-    errno = savedErrno;
-    if (!ok) throw std::invalid_argument("EC_KEY_get0_private_key: unreadable EC_KEY");
-    if (!priv) return nullptr;
-    {
-        std::lock_guard<std::mutex> lock(privateKeyBignumMutex);
-        auto it = privateKeyBignums.find(priv);
-        if (it != privateKeyBignums.end()) return it->second;
-    }
-    const std::size_t size = mbedtls_mpi_size(&priv->value);
-    std::vector<unsigned char> bytes(size == 0 ? 1 : size, 0);
-    if (size > 0 && mbedtls_mpi_write_binary(&priv->value, bytes.data(), size) != 0) return nullptr;
-    Bignum* bn = BN_bin2bn_nid_postfix(bytes.data(), static_cast<int>(size), nullptr);
-    if (!bn) return nullptr;
-    std::lock_guard<std::mutex> lock(privateKeyBignumMutex);
-    auto [it, inserted] = privateKeyBignums.emplace(priv, bn);
-    if (!inserted) {
-        BN_free_nid_postfix(bn);
-        return it->second;
-    }
-    return bn;
-}
-
-int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* privateKey) {
-    if (!key) return 0;
-    EcGroup* group = nullptr;
-    EcPrivateKey* existing = nullptr;
-    const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(&group,
-            reinterpret_cast<const unsigned char*>(key) + offsetof(EcKey, group), sizeof(group)) &&
-        GuestCopyIn_nid_no_patch(&existing,
-            reinterpret_cast<const unsigned char*>(key) + offsetof(EcKey, privateKey), sizeof(existing)) &&
-        GuestWritable_nid_no_patch(reinterpret_cast<unsigned char*>(key) + offsetof(EcKey, privateKey), sizeof(existing));
-    errno = savedErrno;
-    if (!ok) throw std::invalid_argument("EC_KEY_set_private_key: inaccessible EC_KEY");
-    if (!group) return 0;
-    if (!privateKey) {
-        EcPrivateKey* const nullPriv = nullptr;
-        const int savedErrno2 = errno;
-        const bool wrote = GuestCopyOut_nid_no_patch(
-            reinterpret_cast<unsigned char*>(key) + offsetof(EcKey, privateKey), &nullPriv, sizeof(nullPriv));
-        errno = savedErrno2;
-        if (!wrote) throw std::invalid_argument("EC_KEY_set_private_key: unwritable EC_KEY");
-        delete existing;
-        return 1;
-    }
-    Bignum bnLocal{};
-    const int savedErrno2 = errno;
-    const bool bnOk = GuestCopyIn_nid_no_patch(&bnLocal, privateKey, sizeof(bnLocal));
-    errno = savedErrno2;
-    if (!bnOk) throw std::invalid_argument("EC_KEY_set_private_key: unreadable BIGNUM");
-    if (bnLocal.neg != 0 || bnLocal.top < 0) return 0;
-    std::vector<std::uint64_t> limbs;
-    if (bnLocal.top > 0) {
-        if (!bnLocal.d) return 0;
-        limbs.resize(static_cast<std::size_t>(bnLocal.top));
-        const int savedErrnoLimbs = errno;
-        const bool limbsOk = GuestCopyIn_nid_no_patch(limbs.data(), bnLocal.d, limbs.size() * sizeof(std::uint64_t));
-        errno = savedErrnoLimbs;
-        if (!limbsOk) throw std::invalid_argument("EC_KEY_set_private_key: unreadable BIGNUM limbs");
-        while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
-    }
-    std::vector<unsigned char> bytes;
-    if (!limbs.empty()) {
-        const std::uint64_t topLimb = limbs.back();
-        int topBytes = 8;
-        while (topBytes > 1 && ((topLimb >> ((topBytes - 1) * 8)) & 0xffu) == 0) --topBytes;
-        bytes.reserve((limbs.size() - 1) * 8 + static_cast<std::size_t>(topBytes));
-        for (int b = topBytes - 1; b >= 0; --b)
-            bytes.push_back(static_cast<unsigned char>((topLimb >> (b * 8)) & 0xffu));
-        for (std::size_t i = limbs.size() - 1; i > 0; --i) {
-            const std::uint64_t limb = limbs[i - 1];
-            for (int b = 7; b >= 0; --b)
-                bytes.push_back(static_cast<unsigned char>((limb >> (b * 8)) & 0xffu));
-        }
-    }
-    auto replacement = std::make_unique<EcPrivateKey>(group->curve);
-    if (!bytes.empty()) {
-        if (mbedtls_mpi_read_binary(&replacement->value, bytes.data(), bytes.size()) != 0) return 0;
-    } else {
-        if (mbedtls_mpi_lset(&replacement->value, 0) != 0) return 0;
-    }
-    EcPrivateKey* const nextPriv = replacement.get();
-    const int savedErrno3 = errno;
-    const bool wrote = GuestCopyOut_nid_no_patch(
-        reinterpret_cast<unsigned char*>(key) + offsetof(EcKey, privateKey), &nextPriv, sizeof(nextPriv));
-    errno = savedErrno3;
-    if (!wrote) throw std::invalid_argument("EC_KEY_set_private_key: unwritable EC_KEY");
-    replacement.release();
-    delete existing;
-    return 1;
 }
 
 EcKey* LibreSslDecodeEcPrivateKeyDer_nid_no_patch(const unsigned char* data, std::size_t length) {
