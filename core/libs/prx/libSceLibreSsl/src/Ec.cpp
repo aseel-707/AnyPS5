@@ -1667,10 +1667,27 @@ const EcGroup* APS5_VABI EC_KEY_get0_group_nid_postfix(const EcKey* key) {
     return key->group;
 }
 
+extern "C++" {
+namespace {
+
+template <typename T>
+T ReadKeyField(const EcKey* key, std::size_t offset, const char* caller) {
+    T value {};
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const unsigned char*>(key) + offset, sizeof(value));
+    errno = savedErrno;
+    if (!ok) throw std::invalid_argument(std::string(caller) + ": unreadable EC_KEY");
+    return value;
+}
+
+} // namespace
+} // extern "C++"
+
 const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
-    if (key->privateKey == nullptr) return nullptr;
-    EcPrivateKey& privateKey = *key->privateKey;
+    EcPrivateKey* const current = ReadKeyField<EcPrivateKey*>(key, offsetof(EcKey, privateKey), __func__);
+    if (current == nullptr) return nullptr;
+    EcPrivateKey& privateKey = *current;
     const std::lock_guard lock(privateKey.mutex);
     if (privateKey.guestValue == nullptr) {
         Bignum* guestValue = BN_new_nid_postfix();
@@ -1691,22 +1708,39 @@ const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
 
 int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* privateKey) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
+    EcPrivateKey* const existing = ReadKeyField<EcPrivateKey*>(key, offsetof(EcKey, privateKey), __func__);
+    const EcGroup* const group = ReadKeyField<const EcGroup*>(key, offsetof(EcKey, group), __func__);
+    // Check the destination before any key is destroyed.
+    if (!GuestWritable_nid_no_patch(reinterpret_cast<unsigned char*>(key) + offsetof(EcKey, privateKey), sizeof(existing)))
+        throw std::invalid_argument("EC_KEY_set_private_key: unwritable EC_KEY");
     if (privateKey == nullptr) {
-        delete key->privateKey;
         key->privateKey = nullptr;
+        delete existing;
         return 0;
     }
+    Bignum source {};
+    int savedErrno = errno;
+    bool ok = GuestCopyIn_nid_no_patch(&source, privateKey, sizeof(source));
+    errno = savedErrno;
+    if (!ok) throw std::invalid_argument("EC_KEY_set_private_key: unreadable BIGNUM");
     static_assert(std::endian::native == std::endian::little);
-    std::unique_ptr<EcPrivateKey> replacement = key->group
-        ? std::make_unique<EcPrivateKey>(key->group->curve)
+    const std::size_t size = source.top > 0 ? static_cast<std::size_t>(source.top) * sizeof(*source.d) : 0;
+    std::vector<unsigned char> limbs(size);
+    if (size != 0) {
+        savedErrno = errno;
+        ok = GuestCopyIn_nid_no_patch(limbs.data(), source.d, size);
+        errno = savedErrno;
+        if (!ok) throw std::invalid_argument("EC_KEY_set_private_key: unreadable BIGNUM limbs");
+    }
+    std::unique_ptr<EcPrivateKey> replacement = group
+        ? std::make_unique<EcPrivateKey>(group->curve)
         : std::make_unique<EcPrivateKey>();
-    const std::size_t size = privateKey->top > 0 ? static_cast<std::size_t>(privateKey->top) * sizeof(*privateKey->d) : 0;
     if (size == 0) Check(mbedtls_mpi_lset(&replacement->value, 0), __func__);
-    else Check(mbedtls_mpi_read_binary_le(&replacement->value, reinterpret_cast<const unsigned char*>(privateKey->d), size), __func__);
-    if (privateKey->neg && mbedtls_mpi_cmp_int(&replacement->value, 0) != 0)
+    else Check(mbedtls_mpi_read_binary_le(&replacement->value, limbs.data(), size), __func__);
+    if (source.neg && mbedtls_mpi_cmp_int(&replacement->value, 0) != 0)
         replacement->value.MBEDTLS_PRIVATE(s) = -1;
-    delete key->privateKey;
     key->privateKey = replacement.release();
+    delete existing;
     return 1;
 }
 

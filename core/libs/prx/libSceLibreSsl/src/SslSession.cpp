@@ -87,9 +87,10 @@ LibreSslSession* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
 void LibreSslClearSession_nid_no_patch(LibreSslSsl* ssl) {
     const LibreSslSsl copy = LoadGuest(ssl, __func__);
     if (!copy.session) return;
-    SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(copy.session));
+    // Clear the field first, so a fault leaves the SSL still owning its session.
     void* const nullSession = nullptr;
     StoreGuest(reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, session)), nullSession, __func__);
+    SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(copy.session));
 }
 
 int APS5_VABI SSL_set_session_nid_postfix(LibreSslSsl* ssl, LibreSslSession* session) {
@@ -100,11 +101,16 @@ int APS5_VABI SSL_set_session_nid_postfix(LibreSslSsl* ssl, LibreSslSession* ses
     }
     const LibreSslSsl copy = LoadGuest(ssl, __func__);
     const LibreSslSession sessionCopy = LoadGuest(session, __func__);
+    auto* const sessionField = reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, session));
+    auto* const verifyField = reinterpret_cast<std::int64_t*>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, verifyResult));
+    // Write the current values back first: a fault here happens before any ownership change.
+    StoreGuest(sessionField, copy.session, __func__);
+    StoreGuest(verifyField, copy.verifyResult, __func__);
     AdjustSessionReferences(session, 1, __func__);
-    if (copy.session) SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(copy.session));
     void* const adopted = session;
-    StoreGuest(reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, session)), adopted, __func__);
-    StoreGuest(reinterpret_cast<std::int64_t*>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, verifyResult)), sessionCopy.verifyResult, __func__);
+    StoreGuest(sessionField, adopted, __func__);
+    StoreGuest(verifyField, sessionCopy.verifyResult, __func__);
+    if (copy.session) SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(copy.session));
     return 1;
 }
 
