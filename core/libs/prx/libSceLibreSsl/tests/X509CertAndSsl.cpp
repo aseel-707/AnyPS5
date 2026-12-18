@@ -1025,16 +1025,8 @@ void TestSslSessionAndPeerCerts() {
     LibreSslX509UpRef_nid_no_patch(ca);
     sessCert->certChain = chain;
 
-    bool setSessionNotImpl = false;
-    try {
-        SSL_set_session_nid_postfix(ssl, session);
-    } catch (const std::exception&) {
-        setSessionNotImpl = true;
-    }
-    Require(setSessionNotImpl);
-
-    ssl->session = session;
-    session->references = 2;
+    Require(SSL_set_session_nid_postfix(ssl, session) == 1);
+    Require(ssl->session == session && session->references == 2);
 
     auto* gotSession = static_cast<LibreSslSession*>(SSL_get1_session_nid_postfix(ssl));
     Require(gotSession == session && session->references == 3);
