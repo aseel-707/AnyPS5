@@ -13,12 +13,6 @@
 #else
 #include <sched.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/uio.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
-#endif
 #endif
 #if defined(__linux__) && defined(__x86_64__)
 #include <asm/prctl.h>
@@ -38,7 +32,6 @@
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -116,79 +109,8 @@ bool StoreGuestId(std::uint32_t* output) {
             return false;
         cursor = std::min(end, info.end);
     }
-    const GuestArena::HostWrite guard(output, sizeof(*output));
-    if (!guard.Open()) return false;
     constexpr std::uint32_t zero = 0;
-#ifdef _WIN32
-    SIZE_T written = 0;
-    return WriteProcessMemory(GetCurrentProcess(), output, &zero, sizeof(zero), &written) != 0 && written == sizeof(zero);
-#elif defined(__linux__)
-    iovec local{const_cast<std::uint32_t*>(&zero), sizeof(zero)};
-    iovec remote{output, sizeof(zero)};
-    const int saved = errno;
-    const auto copied = ::process_vm_writev(::getpid(), &local, 1, &remote, 1, 0);
-    if (copied < 0 && errno == EFAULT) errno = saved;
-    return copied == static_cast<ssize_t>(sizeof(zero));
-#elif defined(__APPLE__)
-    return ::mach_vm_write(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(output),
-        reinterpret_cast<vm_offset_t>(const_cast<std::uint32_t*>(&zero)), sizeof(zero)) == KERN_SUCCESS;
-#else
-    *output = zero;
-    return true;
-#endif
-}
-
-bool GuestRange(const void* pointer, std::size_t bytes) {
-    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
-    return start != 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - start;
-}
-
-bool ReadGuest(void* destination, const void* source, std::size_t bytes) {
-    if (bytes == 0) return true;
-    if (!GuestRange(source, bytes)) return false;
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
-#ifdef _WIN32
-    SIZE_T copied = 0;
-    return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
-#elif defined(__linux__)
-    iovec local{destination, bytes};
-    iovec remote{const_cast<void*>(source), bytes};
-    const int saved = errno;
-    const auto copied = ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0);
-    if (copied < 0 && errno != EFAULT) throw std::runtime_error("credentials: process_vm_readv failed with errno " + std::to_string(errno));
-    errno = saved;
-    return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
-#elif defined(__APPLE__)
-    mach_vm_size_t copied = 0;
-    return ::mach_vm_read_overwrite(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(source), bytes,
-        reinterpret_cast<mach_vm_address_t>(destination), &copied) == KERN_SUCCESS && copied == bytes;
-#else
-    throw std::runtime_error("credentials: checked guest reads are not implemented on this host");
-#endif
-}
-
-bool WriteGuest(void* destination, const void* source, std::size_t bytes) {
-    if (bytes == 0) return true;
-    if (!GuestRange(destination, bytes)) return false;
-    const GuestArena::HostWrite guard(destination, bytes);
-    if (!guard.Open()) return false;
-#ifdef _WIN32
-    SIZE_T copied = 0;
-    return WriteProcessMemory(GetCurrentProcess(), destination, source, bytes, &copied) != 0 && copied == bytes;
-#elif defined(__linux__)
-    iovec local{const_cast<void*>(source), bytes};
-    iovec remote{destination, bytes};
-    const int saved = errno;
-    const auto copied = ::process_vm_writev(::getpid(), &local, 1, &remote, 1, 0);
-    if (copied < 0 && errno != EFAULT) throw std::runtime_error("credentials: process_vm_writev failed with errno " + std::to_string(errno));
-    errno = saved;
-    return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
-#elif defined(__APPLE__)
-    return ::mach_vm_write(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(destination),
-        reinterpret_cast<vm_offset_t>(source), static_cast<mach_msg_type_number_t>(bytes)) == KERN_SUCCESS;
-#else
-    throw std::runtime_error("credentials: checked guest writes are not implemented on this host");
-#endif
+    return GuestCopyOut_nid_no_patch(output, &zero, sizeof(zero));
 }
 
 std::atomic<std::uint32_t> gpoBits{0};
@@ -749,7 +671,7 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
     }
     if (reaped == -1) return -1;
     if (reaped == 0) return 0;
-    if (status != nullptr && !WriteGuest(status, &encoded, sizeof(encoded))) {
+    if (status != nullptr && !GuestCopyOut_nid_no_patch(status, &encoded, sizeof(encoded))) {
         *__error_nid_postfix() = guestFault;
         return -1;
     }
@@ -757,7 +679,7 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
         GuestResourceUsage resources{};
         resources.ru_utime = TimevalFromHundredNanoseconds(times.user);
         resources.ru_stime = TimevalFromHundredNanoseconds(times.kernel);
-        if (!WriteGuest(usage, &resources, sizeof(resources))) {
+        if (!GuestCopyOut_nid_no_patch(usage, &resources, sizeof(resources))) {
             *__error_nid_postfix() = guestFault;
             return -1;
         }
@@ -798,13 +720,13 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
 #endif
         encoded = WIFSTOPPED(encoded) ? ((encoded & ~0xff00) | (guestSignal << 8)) : ((encoded & ~0x7f) | guestSignal);
     }
-    if (status != nullptr && !WriteGuest(status, &encoded, sizeof(encoded))) {
+    if (status != nullptr && !GuestCopyOut_nid_no_patch(status, &encoded, sizeof(encoded))) {
         *__error_nid_postfix() = guestFault;
         return -1;
     }
     if (usage != nullptr) {
         const auto resources = ResourceUsage(native);
-        if (!WriteGuest(usage, &resources, sizeof(resources))) {
+        if (!GuestCopyOut_nid_no_patch(usage, &resources, sizeof(resources))) {
             *__error_nid_postfix() = guestFault;
             return -1;
         }
@@ -1294,7 +1216,7 @@ int APS5_VABI getrusage_nid_postfix(int who, GuestResourceUsage* usage) {
             throw std::system_error(errno, std::generic_category(), "getrusage: getrusage failed");
         result = ResourceUsage(native);
 #endif
-        if (!WriteGuest(usage, &result, sizeof(result))) {
+        if (!GuestCopyOut_nid_no_patch(usage, &result, sizeof(result))) {
             *__error_nid_postfix() = guestFault;
             return -1;
         }
@@ -1350,7 +1272,7 @@ int APS5_VABI getrusage_nid_postfix(int who, GuestResourceUsage* usage) {
 #endif
     result = ResourceUsage(native);
 #endif
-    if (!WriteGuest(usage, &result, sizeof(result))) {
+    if (!GuestCopyOut_nid_no_patch(usage, &result, sizeof(result))) {
         *__error_nid_postfix() = guestFault;
         return -1;
     }
@@ -1428,7 +1350,7 @@ int APS5_VABI getrlimit_nid_postfix(int resource, GuestResourceLimit* limit) {
     default:
         throw std::runtime_error("getrlimit: unsupported resource " + std::to_string(resource));
     }
-    if (!WriteGuest(limit, &result, sizeof(result))) {
+    if (!GuestCopyOut_nid_no_patch(limit, &result, sizeof(result))) {
         *__error_nid_postfix() = guestFault;
         return -1;
     }
@@ -1578,7 +1500,7 @@ int APS5_VABI setgroups_nid_postfix(int count, const std::uint32_t* groups) {
     std::vector<std::uint32_t> requested;
     if (count > 0) {
         requested.resize(static_cast<std::size_t>(count));
-        if (!ReadGuest(requested.data(), groups, requested.size() * sizeof(requested[0]))) {
+        if (!GuestCopyIn_nid_no_patch(requested.data(), groups, requested.size() * sizeof(requested[0]))) {
             *__error_nid_postfix() = errnoBadAddress;
             return -1;
         }
@@ -1607,7 +1529,7 @@ int APS5_VABI getgroups_nid_postfix(int capacity, std::uint32_t* groups) {
         *__error_nid_postfix() = errnoBadAddress;
         return -1;
     }
-    if (!WriteGuest(groups, supplementaryGroups.data(), supplementaryGroups.size() * sizeof(supplementaryGroups[0]))) {
+    if (!GuestCopyOut_nid_no_patch(groups, supplementaryGroups.data(), supplementaryGroups.size() * sizeof(supplementaryGroups[0]))) {
         *__error_nid_postfix() = errnoBadAddress;
         return -1;
     }
