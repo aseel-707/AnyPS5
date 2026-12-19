@@ -1,12 +1,6 @@
 name: Gemini review
 
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, reopened, ready_for_review]
-    paths-ignore:
-      - '**/*.md'
-      - docs/**
   issue_comment:
     types: [created]
 
