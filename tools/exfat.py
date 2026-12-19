@@ -145,9 +145,10 @@ class Volume:
             require(checksum == int.from_bytes(primary[2:4], "little"), "invalid exFAT entry checksum")
             stream = parts[0]
             length = stream[3]
-            require(length and count == 1 + (length + 14) // 15 and all(p[0] == 0xc1 for p in parts[1:]),
-                    "invalid exFAT name entries")
-            name = safe_name(b"".join(p[2:] for p in parts[1:])[:2*length].decode("utf-16-le"))
+            names = 1 + (length + 14) // 15
+            require(length and count >= names and all(p[0] == 0xc1 for p in parts[1:names]) and
+                    all(p[0] & 0xe0 == 0xe0 for p in parts[names:]), "invalid exFAT name entries")
+            name = safe_name(b"".join(p[2:] for p in parts[1:names])[:2*length].decode("utf-16-le"))
             valid, first, size = struct.unpack_from("<Q4xIQ", stream, 8)
             directory = bool(primary[4] & 16)
             contiguous = bool(stream[1] & 2)

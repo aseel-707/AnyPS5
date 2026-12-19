@@ -17,9 +17,9 @@ CLUSTER = 65536
 HEAP = 4096 * 512
 
 
-def record(name, first, size, directory=False, contiguous=True, valid=None):
+def record(name, first, size, directory=False, contiguous=True, valid=None, extra=b""):
     raw = name.encode("utf-16-le")
-    names = b"".join(b"\xc1\0" + raw[i:i+30].ljust(30, b"\0") for i in range(0, len(raw), 30))
+    names = b"".join(b"\xc1\0" + raw[i:i+30].ljust(30, b"\0") for i in range(0, len(raw), 30)) + extra
     stream = struct.pack("<BBxB4xQ4xIQ", 0xc0, 3 if contiguous else 1, len(raw)//2,
                          size if valid is None else valid, first, size)
     primary = struct.pack("<BB2xB27x", 0x85, 1 + len(names)//32, 16 if directory else 32)
@@ -48,8 +48,8 @@ def image():
     boot = main_fixture()
     prx = module_with_symbol(True, symbolic=True)
     put(4, record("eboot.bin", 5, len(boot)) + record("sce_module", 6, CLUSTER, True) +
-        record("Media", 7, CLUSTER, True) + record("sce_sys", 12, CLUSTER, True) + record("icon0.png", 14, 12) +
-        record("decrypted", 15, CLUSTER, True))
+        record("Media", 7, CLUSTER, True) + record("sce_sys", 12, CLUSTER, True) +
+        record("icon0.png", 14, 12, extra=b"\xe0" + bytes(31)) + record("decrypted", 15, CLUSTER, True))
     put(5, boot)
     put(6, record("provider.prx", 9, len(prx)))
     put(7, record("long name ألعاب 🌍.dat", 8, CLUSTER+8, contiguous=False, valid=CLUSTER+4))
@@ -103,6 +103,10 @@ def main():
         reject(lambda: exfat.safe_name(name))
     broken = data.copy()
     broken[root+2] ^= 1
+    reject(lambda: exfat.inspect_image(exfat.Volume(io.BytesIO(broken))))
+    broken = data.copy()
+    critical = record("eboot.bin", 5, 4, extra=b"\xc2" + bytes(31))
+    broken[root:root+len(critical)] = critical
     reject(lambda: exfat.inspect_image(exfat.Volume(io.BytesIO(broken))))
     broken = data.copy()
     struct.pack_into("<I", broken, 2048*512+11*4, 8)
