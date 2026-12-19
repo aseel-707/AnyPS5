@@ -135,7 +135,7 @@ class Volume:
             if primary[0] != 0x85:
                 continue
             count = primary[1]
-            require(2 <= count <= 18, "unsupported exFAT entry set")
+            require(2 <= count <= 255, "unsupported exFAT entry set")
             parts = [next(records, b"") for _ in range(count)]
             require(all(parts) and parts[0][0] == 0xc0, "missing stream extension")
             checksum = 0
@@ -253,6 +253,8 @@ class AppRoot:
         key = path.rstrip("/").casefold()
         if key in self.overlay:
             return self.overlay[key]
+        if key.endswith(".guest.prx"):
+            raise OSError(errno.ENOENT, path)
         try:
             return self.volume.lookup(path)
         except FileNotFoundError:
@@ -281,7 +283,8 @@ class AppRoot:
             pass
         else:
             if node.directory:
-                names.update((key, entry.name) for key, entry in self.volume.children(node).items())
+                names.update((key, entry.name) for key, entry in self.volume.children(node).items()
+                             if not key.endswith(".guest.prx"))
         names.update(self.names.get(path.rstrip("/").casefold(), {}))
         return [".", "..", *names.values()]
 

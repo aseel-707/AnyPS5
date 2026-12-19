@@ -73,9 +73,9 @@ python3 -m pip install mfusepy==3.2.0
 python3 tools/exfat.py mount title.exfat game
 ```
 
-Keep the mount running in the foreground. Check that `game/app0/eboot.bin` is visible, then start `game/app.exe` or `game/app.elf` from another terminal. Exit the game before pressing Ctrl+C in the mount terminal. Repeat the mount with the same image before each session. The read-only view serves generated files first and reads other files from the image on demand. Do not change either source while mounted. Use a separate private output directory for each image.
+Keep the mount running in the foreground. Check that `game/app0/eboot.bin` is visible. In another terminal, change into `game` and start the program there (`.\app.exe` in PowerShell, `./app.elf` on Linux), because the runtime finds `app0` in its working directory. Exit the game before pressing Ctrl+C in the mount terminal. Repeat the mount with the same image before each session. The read-only view serves generated files first and reads other files from the image on demand. Do not change either source while mounted. Use a separate private output directory for each image.
 
-The helper uses Unicode case folding for lookups and rejects ambiguous names and unsafe host filenames. It supports standard file entry sets with a stream extension and filename entries, and skips benign secondary entries such as vendor extensions without reading them. It does not implement filesystem repair or writes to `app0`. A successful conversion does not establish game compatibility.
+The helper uses Unicode case folding for lookups and rejects ambiguous names and unsafe host filenames. It supports standard file entry sets with a stream extension and filename entries, and skips benign secondary entries such as vendor extensions without reading them. The mounted view hides `.guest.prx` files stored in the image, so only modules that conversion generated are served under that name. It does not implement filesystem repair or writes to `app0`. A successful conversion does not establish game compatibility.
 
 ### SELF size limit
 

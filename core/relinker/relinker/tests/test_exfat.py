@@ -51,12 +51,12 @@ def image():
         record("Media", 7, CLUSTER, True) + record("sce_sys", 12, CLUSTER, True) +
         record("icon0.png", 14, 12, extra=b"\xe0" + bytes(31)) + record("decrypted", 15, CLUSTER, True))
     put(5, boot)
-    put(6, record("provider.prx", 9, len(prx)))
+    put(6, record("provider.prx", 9, len(prx)) + record("planted.guest.prx", 9, len(prx)))
     put(7, record("long name ألعاب 🌍.dat", 8, CLUSTER+8, contiguous=False, valid=CLUSTER+4))
     put(8, b"A" * CLUSTER)
     put(9, prx)
     put(11, b"BBBBhide")
-    put(12, record("param.json", 13, 13))
+    put(12, record("param.json", 13, 13) + record("v" * 255, 13, 0, extra=b"\xe0" + bytes(31)))
     put(13, b'{"title":"X"}')
     put(14, b"\x89PNG\r\n\x1a\nicon")
     put(15, record("alternate.elf", 16, len(boot)))
@@ -124,6 +124,7 @@ def main():
         assert subprocess.run(inspect, capture_output=True).returncode != 0
         volume = exfat.Volume(io.BytesIO(data))
         assert exfat.inspect_image(volume)["param"] == {"title": "X"}
+        assert volume.lookup("sce_sys/" + "v" * 255).size == 0
         invalid = data.copy()
         invalid[HEAP + 3 * CLUSTER:HEAP + 3 * CLUSTER + 4] = bytes(4)
         reject(lambda: exfat.convert(exfat.Volume(io.BytesIO(invalid)), Path(folder) / "bad", sys.argv[1], False))
@@ -143,7 +144,13 @@ def main():
             assert app.read(asset, 20, CLUSTER-2, 0) == b"AABBBB" + bytes(4)
             assert app.read(asset, 2, CLUSTER+8, 0) == b""
             names = app.readdir("/sce_module", 0)
-            assert "provider.prx" in names
+            assert "provider.prx" in names and "planted.guest.prx" not in names
+            try:
+                app.read("/sce_module/planted.guest.prx", 4, 0, 0)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("image module served")
             module = next(name for name in names if name.endswith(".guest.prx"))
             assert app.read("/sce_module/" + module, 4, 0, 0) == (output / "converted/sce_module" / module).read_bytes()[:4]
             try:
