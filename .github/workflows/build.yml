@@ -1002,7 +1002,7 @@ jobs:
         shell: cmd
         run: |
           echo CCACHE_DIR=C:\actions-runner\_work\_ccache>>"%GITHUB_ENV%"
-          echo CCACHE_MAXSIZE=20G>>"%GITHUB_ENV%"
+          echo CCACHE_MAXSIZE=10G>>"%GITHUB_ENV%"
           echo CCACHE_COMPRESS=true>>"%GITHUB_ENV%"
           echo CCACHE_COMPILERCHECK=content>>"%GITHUB_ENV%"
       - if: needs.windows-runner.outputs.desktop != 'true'
