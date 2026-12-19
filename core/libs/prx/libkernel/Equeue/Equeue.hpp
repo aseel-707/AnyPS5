@@ -71,6 +71,7 @@ struct KernelEqueueEvent {
     uint64_t intervalNs = 0;
     std::int64_t lowWater = 0;
     bool lowWaterAlwaysMet = false;
+    bool lowWaterPending = false;
     KernelEvent event;
     KernelFilter filter;
     std::deque<KernelEvent> pendingEvents;
