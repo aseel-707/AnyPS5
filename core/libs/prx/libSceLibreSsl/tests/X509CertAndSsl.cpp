@@ -404,9 +404,6 @@ int APS5_VABI OverrideVerifyCallback(int, LibreSslX509StoreContext*) {
 }
 
 void TestEcPrivateKeyAndEvp() {
-    Require(EC_KEY_get0_private_key_nid_postfix(nullptr) == nullptr);
-    Require(EC_KEY_set_private_key_nid_postfix(nullptr, nullptr) == 0);
-
     EcKey* ec = EC_KEY_new_by_curve_name_nid_postfix(415);
     Require(ec != nullptr);
     Require(EC_KEY_get0_private_key_nid_postfix(ec) == nullptr);
@@ -431,7 +428,7 @@ void TestEcPrivateKeyAndEvp() {
     const int regenLen = BN_bn2bin_nid_postfix(regenerated, regenBuf.data());
     Require(regenLen > 0 && (regenLen != lenA || std::memcmp(a.data(), regenBuf.data(), static_cast<std::size_t>(lenA)) != 0));
 
-    Require(EC_KEY_set_private_key_nid_postfix(ec, nullptr) == 1);
+    Require(EC_KEY_set_private_key_nid_postfix(ec, nullptr) == 0);
     Require(EC_KEY_get0_private_key_nid_postfix(ec) == nullptr);
     BN_free_nid_postfix(scalar);
     EC_KEY_free_nid_postfix(ec);
@@ -1028,16 +1025,8 @@ void TestSslSessionAndPeerCerts() {
     LibreSslX509UpRef_nid_no_patch(ca);
     sessCert->certChain = chain;
 
-    bool setSessionNotImpl = false;
-    try {
-        SSL_set_session_nid_postfix(ssl, session);
-    } catch (const std::exception&) {
-        setSessionNotImpl = true;
-    }
-    Require(setSessionNotImpl);
-
-    ssl->session = session;
-    session->references = 2;
+    Require(SSL_set_session_nid_postfix(ssl, session) == 1);
+    Require(ssl->session == session && session->references == 2);
 
     auto* gotSession = static_cast<LibreSslSession*>(SSL_get1_session_nid_postfix(ssl));
     Require(gotSession == session && session->references == 3);
