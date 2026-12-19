@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -184,8 +185,9 @@ ULocaleDisplayNames* APS5_VABI uldn_openForContext_nid_postfix(const char* local
                 GuestFault_nid_no_patch(__func__);
             }
         }
-        hostContexts.reserve(rawContexts.size());
-        for (const auto ctx : rawContexts) hostContexts.push_back(static_cast<UDisplayContext>(ctx));
+        static_assert(sizeof(UDisplayContext) == sizeof(std::int32_t));
+        hostContexts.resize(rawContexts.size());
+        std::memcpy(hostContexts.data(), rawContexts.data(), contextBytes);
     }
     auto local = static_cast<UErrorCode>(incoming);
     ULocaleDisplayNames* opened = uldn_openForContext(
