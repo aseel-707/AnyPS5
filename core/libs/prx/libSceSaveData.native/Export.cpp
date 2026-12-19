@@ -1251,11 +1251,17 @@ static bool parse_dir_name(const SceSaveDataDirName* name, std::string* dirName)
     return valid_dir_name(*dirName);
 }
 
-static bool running_title(const SceSaveDataTitleId* titleId) {
-    if (titleId == nullptr) return true;
+static int check_title_id(const void* titleId) {
+    if (titleId == nullptr) return SAVE_DATA_OK;
+    const ErrnoGuard errnoGuard;
     SceSaveDataTitleId localTitle{};
-    if (!readGuest(titleId, localTitle)) return false;
-    return std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) == 0;
+    if (!readGuest(static_cast<const SceSaveDataTitleId*>(titleId), localTitle)) return SAVE_DATA_ERROR_PARAMETER;
+    return std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) == 0
+        ? SAVE_DATA_OK : SAVE_DATA_ERROR_NOT_FOUND;
+}
+
+static bool running_title(const SceSaveDataTitleId* titleId) {
+    return check_title_id(titleId) == SAVE_DATA_OK;
 }
 
 static int read_backup_entry(const std::string& entry, SaveDataParam* param) {
@@ -3208,16 +3214,9 @@ static int mountPs4Variant(const SaveDataMountPs4* mount, SaveDataMountResult* m
         errno = savedErrno;
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    if (localMount.title_id != nullptr) {
-        SceSaveDataTitleId localTitle{};
-        if (!readGuest(static_cast<const SceSaveDataTitleId*>(localMount.title_id), localTitle)) {
-            errno = savedErrno;
-            return SAVE_DATA_ERROR_PARAMETER;
-        }
-        if (std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) != 0) {
-            errno = savedErrno;
-            return SAVE_DATA_ERROR_NOT_FOUND;
-        }
+    if (const int rc = check_title_id(localMount.title_id); rc != SAVE_DATA_OK) {
+        errno = savedErrno;
+        return rc;
     }
     SaveDataMount3 converted{};
     converted.user_id = localMount.user_id;
@@ -3447,7 +3446,7 @@ int APS5_VABI sceSaveDataInitialize(const void* init) {
 int APS5_VABI sceSaveDataMount(const SaveDataMountPs4* mount, SaveDataMountResult* mount_result) {
     SaveDataMountPs4 localMount{};
     if (!readGuest(mount, localMount) || mount_result == nullptr || localMount.dir_name == nullptr) return SAVE_DATA_ERROR_PARAMETER;
-    if (localMount.title_id != nullptr) NotImplemented_nid_no_patch("sceSaveDataMount of another title's save data");
+    if (const int rc = check_title_id(localMount.title_id); rc != SAVE_DATA_OK) return rc;
     SaveDataMount3 converted{};
     converted.user_id = localMount.user_id;
     converted.dir_name = localMount.dir_name;

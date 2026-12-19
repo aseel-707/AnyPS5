@@ -73,6 +73,22 @@ class SharedTargetTests(unittest.TestCase):
                     self.assertIn(reason, entries)
 
 
+class EnvironmentPathTests(unittest.TestCase):
+    def test_reads_absolute_paths_from_environment_values(self):
+        root = Path(tempfile.gettempdir()).resolve()
+        data, tools, bin_dir = str(root / "data.bin"), str(root / "tools" / "tsan.txt"), str(root / "bin")
+        values = [f"TSAN_OPTIONS=suppressions={tools}", f"PATH=path_list_prepend:{bin_dir}",
+                  "PYTHONUTF8=set:1", "ANYPS5_FIRMWARE_VERSION="]
+        self.assertEqual(list(select_tests.environment_paths(values)), [tools, bin_dir])
+        self.assertEqual(list(select_tests.environment_paths(f"NAME={data}")), [data])
+        self.assertEqual(list(select_tests.environment_paths(None)), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive paths")
+    def test_reads_windows_drive_paths(self):
+        self.assertEqual(list(select_tests.environment_paths("PATH=path_list_prepend:C:/winlibs/bin")), ["C:/winlibs/bin"])
+        self.assertEqual(list(select_tests.environment_paths("DATA=c:\\data\\x.bin")), ["c:\\data\\x.bin"])
+
+
 @unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
 class SelectFixture(unittest.TestCase):
     @classmethod
@@ -138,7 +154,8 @@ class SelectTests(SelectFixture):
 
     def test_global_files_run_everything(self):
         for changed in ("CMakeLists.txt", "cmake/Toolchain.cmake", ".github/workflows/build.yml", "3rdparty/x/y.c",
-                        "tools/select_tests.py"):
+                        "tools/select_tests.py", "tools/check_test_registration.py",
+                        "tools/build_changed_guest_tests.py", "tools/build_mingw_host_only_tests.py"):
             with self.subTest(changed=changed):
                 output, selected = self.select("alpha/alpha.h", changed)
                 self.assertIsNone(selected)

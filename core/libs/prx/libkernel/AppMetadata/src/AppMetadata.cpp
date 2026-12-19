@@ -56,9 +56,9 @@ bool mountDirectory(const std::filesystem::path& path) {
 }
 
 ParsedParamJson parseParams(const std::filesystem::path& paramJson, const std::filesystem::path& paramSfo) {
-    if (fileExists(paramJson)) return parseParamJson(paramJson);
-    if (fileExists(paramSfo)) return parseParamSfo(paramSfo);
-    throw std::runtime_error("param.json or param.sfo not found");
+    if (std::filesystem::exists(paramJson)) return parseParamJson(paramJson);
+    if (std::filesystem::exists(paramSfo)) return parseParamSfo(paramSfo);
+    throw AppMetadataNotFound();
 }
 
 void ensureTitleLoaded() {
