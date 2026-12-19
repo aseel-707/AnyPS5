@@ -1,0 +1,76 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import shadow_selection
+
+
+def entry(target, registered="core/libs/CMakeLists.txt"):
+    return {"registered": [registered], "arguments": [], "sets": [], "requires": [], "depends": [], "target": target}
+
+
+GRAPH = {
+    "tests": {"alpha": entry("alpha_tests"), "beta": entry("beta_tests")},
+    "closures": {"alpha_tests": ["core/libs/alpha/a.cpp", "core/libs/alpha/a.hpp"],
+                 "beta_tests": ["core/libs/beta/b.cpp"]},
+}
+
+LOG = """
+1/3 Test #1: alpha ............................   Passed    0.10 sec
+2/3 Test #2: beta .............................***Failed    0.20 sec
+3/3 Test #3: gamma ............................***Failed    0.20 sec
+
+The following tests FAILED:
+\t  2 - beta (Failed)
+\t  3 - gamma (Failed)
+Errors while running CTest
+"""
+
+
+class ShadowSelectionTests(unittest.TestCase):
+    def test_ctest_results_reads_ran_and_failed(self):
+        ran, failed = shadow_selection.ctest_results(LOG)
+        self.assertEqual(ran, {"alpha", "beta", "gamma"})
+        self.assertEqual(failed, {"beta", "gamma"})
+
+    def test_failed_test_outside_the_selection_is_missed(self):
+        report = shadow_selection.compare(GRAPH, ["core/libs/alpha/a.hpp"], {"alpha", "beta"}, {"beta"})
+        self.assertEqual(report["mode"], "selected")
+        self.assertEqual(report["selected"], 1)
+        self.assertEqual(report["missed"], ["beta"])
+
+    def test_failed_test_inside_the_selection_is_not_missed(self):
+        report = shadow_selection.compare(GRAPH, ["core/libs/beta/b.cpp"], {"beta"}, {"beta"})
+        self.assertEqual(report["missed"], [])
+
+    def test_tests_missing_from_the_graph_are_reported_apart(self):
+        report = shadow_selection.compare(GRAPH, ["core/libs/alpha/a.cpp"], set(), {"gamma"})
+        self.assertEqual(report["missed"], [])
+        self.assertEqual(report["unknown"], ["gamma"])
+
+    def test_build_wide_change_is_a_full_run(self):
+        report = shadow_selection.compare(GRAPH, ["CMakeLists.txt"], {"alpha"}, {"beta"})
+        self.assertEqual(report["mode"], "full")
+        self.assertEqual(report["missed"], [])
+
+    def test_compare_and_replay_commands_finish(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "graph.json").write_text(json.dumps(GRAPH), encoding="utf-8")
+            (root / "changed.txt").write_text("core/libs/alpha/a.hpp\n", encoding="utf-8")
+            (root / "ctest.log").write_text(LOG, encoding="utf-8")
+            records = [{"pr": 1, "changed": ["core/libs/alpha/a.hpp"], "failed": ["beta"]},
+                       {"pr": 2, "changed": ["core/libs/beta/b.cpp"], "failed": ["beta"]}]
+            (root / "records.json").write_text(json.dumps(records), encoding="utf-8")
+            self.assertEqual(shadow_selection.main(["compare", str(root / "graph.json"), str(root / "changed.txt"),
+                                                    str(root / "ctest.log"), "--json", str(root / "out.json")]), 0)
+            self.assertEqual(json.loads((root / "out.json").read_text(encoding="utf-8"))["missed"], ["beta"])
+            self.assertEqual(shadow_selection.main(["replay", str(root / "graph.json"), str(root / "records.json")]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
