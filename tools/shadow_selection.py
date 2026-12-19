@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from select_tests import changed_paths, load_graph, select
 
 RESULT = re.compile(r"Test +#\d+: (\S+) \.+")
+ATTEMPT_FAILED = re.compile(r"Test +#\d+: (\S+) \.+\*\*\*(?:Failed|Timeout|Exception)")
 FAILED_START = "The following tests FAILED:"
 FAILED_LINE = re.compile(r"^\s+\d+ - (\S+) \(")
 
@@ -29,6 +30,9 @@ def ctest_results(text):
         match = RESULT.search(line)
         if match:
             ran.add(match.group(1))
+        attempt = ATTEMPT_FAILED.search(line)
+        if attempt:
+            failed.add(attempt.group(1))  # a failed attempt counts even if a retry passed
         if line.startswith(FAILED_START):
             listing = True
             continue
@@ -99,7 +103,7 @@ def run_replay(args):
         total_missed += len(own_missed)
         selected = "full" if report["mode"] == "full" else f"{report['selected']} selected"
         lines.append(f"PR {record['pr']}: {len(record['changed'])} paths, {selected}, {len(failed)} failed "
-                     f"({len(failed & widespread)} also failed on {args.widespread}+ other PRs), "
+                     f"({len(failed & widespread)} failed across {args.widespread}+ PRs), "
                      f"missed: {', '.join(own_missed) if own_missed else 'none'}")
         for name in own_missed:
             print(f"::warning title=Missed by selection::PR {record['pr']}: {name}")

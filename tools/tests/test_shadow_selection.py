@@ -33,7 +33,18 @@ Errors while running CTest
 """
 
 
+RETRY_LOG = """
+1/2 Test #1: alpha ............................***Failed    0.10 sec
+2/2 Test #1: alpha ............................   Passed    0.10 sec
+"""
+
+
 class ShadowSelectionTests(unittest.TestCase):
+    def test_failed_attempt_that_passes_on_retry_still_counts(self):
+        ran, failed = shadow_selection.ctest_results(RETRY_LOG)
+        self.assertEqual(ran, {"alpha"})
+        self.assertEqual(failed, {"alpha"})
+
     def test_ctest_results_reads_ran_and_failed(self):
         ran, failed = shadow_selection.ctest_results(LOG)
         self.assertEqual(ran, {"alpha", "beta", "gamma"})
