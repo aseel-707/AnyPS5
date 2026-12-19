@@ -1,0 +1,10 @@
+if(BUILD_TESTING)
+    add_test_executable(scalar_stores_atomics_tests ${LIBS_INCLUDE_DIR}/tests/ScalarStoresAtomics.cpp)
+    target_link_libraries(scalar_stores_atomics_tests PRIVATE shader_recompiler_agc_driver libc)
+    configure_windows_unwind(scalar_stores_atomics_tests)
+    add_test(NAME scalar_stores_atomics COMMAND scalar_stores_atomics_tests)
+    if(WIN32)
+        set_tests_properties(scalar_stores_atomics PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
