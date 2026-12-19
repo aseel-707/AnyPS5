@@ -269,20 +269,17 @@ void TestTryRemoveDropsCachedLease() {
         }
     } guards;
 
-    void* moved = realloc_nid_postfix(block, kSize * 2);
-    Require(moved != nullptr && moved != block);
+    Require(GuestHeap::GuestHeapDeferFree_nid_no_patch(block));
     Require(dropperCalls.load(std::memory_order_relaxed) == 1);
     Require(waiterCalls.load(std::memory_order_relaxed) == 0);
     Require(droppedAddr.load(std::memory_order_relaxed) != 0);
     Require(droppedBytes.load(std::memory_order_relaxed) >= kSize);
     Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false) == nullptr);
-    free_nid_postfix(moved);
 }
 
 void TestOverBudgetSpanUsesDirectReleaseNodeUnderOom() {
 #ifndef _WIN32
     constexpr std::size_t kInitialSize = 128 * 1024;
-    constexpr std::size_t kGrownSize = 256 * 1024;
 
     for (int failAt = 1; failAt <= 16; ++failAt) {
         void* block = malloc_nid_postfix(kInitialSize);
@@ -293,30 +290,19 @@ void TestOverBudgetSpanUsesDirectReleaseNodeUnderOom() {
         const std::uint64_t initialBacking = pin->backingSerial;
 
         gFailNewCountdown.store(failAt, std::memory_order_release);
-        void* moved = nullptr;
-        try {
-            moved = realloc_nid_postfix(block, kGrownSize);
-        } catch (const std::bad_alloc&) {
-        }
+        Require(GuestHeap::GuestHeapDeferFree_nid_no_patch(block));
         gFailNewCountdown.store(0, std::memory_order_release);
 
-        if (moved != nullptr) {
-            Require(moved != block);
-            {
-                const auto stillPinned = GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false);
-                Require(stillPinned != nullptr && stillPinned->backingSerial == initialBacking);
-            }
-            pin.reset();
-            void* trigger = malloc_nid_postfix(64);
-            Require(trigger != nullptr);
-            free_nid_postfix(trigger);
-            const auto afterDrain = GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false);
-            Require(afterDrain == nullptr || afterDrain->backingSerial != initialBacking);
-            free_nid_postfix(moved);
-        } else {
-            pin.reset();
-            free_nid_postfix(block);
+        {
+            const auto stillPinned = GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false);
+            Require(stillPinned != nullptr && stillPinned->backingSerial == initialBacking);
         }
+        pin.reset();
+        void* trigger = malloc_nid_postfix(64);
+        Require(trigger != nullptr);
+        free_nid_postfix(trigger);
+        const auto afterDrain = GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false);
+        Require(afterDrain == nullptr || afterDrain->backingSerial != initialBacking);
     }
 #endif
 }
@@ -342,8 +328,7 @@ void TestDirectReallocRollbackUnregistersReplacement() {
     auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(pendingAddr, false);
     Require(pin != nullptr);
     const std::uint64_t pendingBacking = pin->backingSerial;
-    void* pendingMoved = realloc_nid_postfix(pending, kPendingSize * 2);
-    Require(pendingMoved != nullptr && pendingMoved != pending);
+    Require(GuestHeap::GuestHeapDeferFree_nid_no_patch(pending));
     pin.reset();
 
     void* resizedDirect = GuestHeap::GuestHeapReallocate_nid_postfix(direct, 32768);
@@ -353,13 +338,11 @@ void TestDirectReallocRollbackUnregistersReplacement() {
         Require(afterDirectRealloc == nullptr || afterDirectRealloc->backingSerial != pendingBacking);
     }
 
-    free_nid_postfix(pendingMoved);
     GuestHeap::GuestHeapFree_nid_postfix(resizedDirect);
 }
 
 void TestLargeCacheEvictionLeaseNonBlockingRetry() {
     constexpr std::size_t kInitialSize = 128 * 1024;
-    constexpr std::size_t kGrownSize = 256 * 1024;
 
     void* block = malloc_nid_postfix(kInitialSize);
     Require(block != nullptr);
@@ -371,7 +354,6 @@ void TestLargeCacheEvictionLeaseNonBlockingRetry() {
         initialBacking = initialRange->backingSerial;
     }
 
-    void* moved = nullptr;
     {
         static std::atomic<int> pinWaitCalls{0};
         pinWaitCalls.store(0, std::memory_order_relaxed);
@@ -388,8 +370,7 @@ void TestLargeCacheEvictionLeaseNonBlockingRetry() {
         } pinWaiterGuard;
 
         auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-        moved = realloc_nid_postfix(block, kGrownSize);
-        Require(moved != nullptr && moved != block);
+        Require(GuestHeap::GuestHeapDeferFree_nid_no_patch(block));
 
         const auto pinnedRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false);
         Require(pinnedRange != nullptr && pinnedRange->backingSerial == initialBacking);
@@ -408,12 +389,10 @@ void TestLargeCacheEvictionLeaseNonBlockingRetry() {
     }
     free_nid_postfix(trigger);
     Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false) == nullptr);
-    free_nid_postfix(moved);
 }
 
 void TestPendingDrainReachesAllEntries() {
     constexpr std::size_t kInitialSize = 128 * 1024;
-    constexpr std::size_t kGrownSize = 256 * 1024;
     constexpr std::size_t kExtraPinned = 16;
 
     void* first = malloc_nid_postfix(kInitialSize);
@@ -423,8 +402,7 @@ void TestPendingDrainReachesAllEntries() {
     Require(firstPin != nullptr);
     const std::uint64_t firstBacking = firstPin->backingSerial;
 
-    void* firstMoved = realloc_nid_postfix(first, kGrownSize);
-    Require(firstMoved != nullptr && firstMoved != first);
+    Require(GuestHeap::GuestHeapDeferFree_nid_no_patch(first));
 
     std::vector<void*> extraBlocks;
     std::vector<std::shared_ptr<const GuestAllocations::Range>> extraPins;
@@ -438,11 +416,8 @@ void TestPendingDrainReachesAllEntries() {
         extraBlocks.push_back(blk);
     }
 
-    std::vector<void*> extraMoved;
     for (void* blk : extraBlocks) {
-        void* m = realloc_nid_postfix(blk, kGrownSize);
-        Require(m != nullptr && m != blk);
-        extraMoved.push_back(m);
+        Require(GuestHeap::GuestHeapDeferFree_nid_no_patch(blk));
     }
 
     firstPin.reset();
@@ -460,9 +435,6 @@ void TestPendingDrainReachesAllEntries() {
     void* cleanupTrigger = malloc_nid_postfix(kInitialSize);
     Require(cleanupTrigger != nullptr);
     free_nid_postfix(cleanupTrigger);
-
-    for (void* m : extraMoved) free_nid_postfix(m);
-    free_nid_postfix(firstMoved);
 }
 
 void TestDirectArenaResetFailureRetry() {
@@ -521,7 +493,6 @@ void TestDirectArenaResetFailureRetry() {
 void TestPendingQueueRetainsEntriesUnderOom() {
 #ifndef _WIN32
     constexpr std::size_t kInitialSize = 128 * 1024;
-    constexpr std::size_t kGrownSize = 256 * 1024;
     constexpr std::size_t kCount = 70;
 
     std::vector<void*> blocks;
@@ -545,28 +516,16 @@ void TestPendingQueueRetainsEntriesUnderOom() {
         pins.push_back(std::move(range));
     }
 
-    std::vector<void*> moved;
-    moved.reserve(kCount);
     bool failureReached = false;
     for (std::size_t i = 0; i < kCount; ++i) {
         if (i < 16) {
             gFailNewCountdown.store(static_cast<int>(i + 1), std::memory_order_release);
         }
-        void* m = nullptr;
-        try {
-            m = realloc_nid_postfix(blocks[i], kGrownSize);
-        } catch (const std::bad_alloc&) {
-            failureReached = true;
-        }
+        Require(GuestHeap::GuestHeapDeferFree_nid_no_patch(blocks[i]));
         const int remaining = gFailNewCountdown.exchange(0, std::memory_order_acq_rel);
         if (i < 16 && remaining == 0) {
             failureReached = true;
         }
-        if (m == nullptr) {
-            m = realloc_nid_postfix(blocks[i], kGrownSize);
-        }
-        Require(m != nullptr && m != blocks[i]);
-        moved.push_back(m);
     }
     Require(failureReached);
 
@@ -580,7 +539,6 @@ void TestPendingQueueRetainsEntriesUnderOom() {
         const auto afterDrain = GuestAllocations::GuestAllocationsLookup_nid_postfix(addrs[i], false);
         Require(afterDrain == nullptr || afterDrain->backingSerial != backings[i]);
     }
-    for (void* m : moved) free_nid_postfix(m);
 #endif
 }
 
