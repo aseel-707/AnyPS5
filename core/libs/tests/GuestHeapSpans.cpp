@@ -147,6 +147,51 @@ void TestLargeCacheEvictionWaitsForLease() {
     Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(address, false) == nullptr, "evicted large span remained registered after eviction");
 }
 
+void TestLargeCacheBypassReallocWaitsForLease() {
+    Require(GuestArena::GuestArenaAvailable_nid_postfix(), "guest arena is required");
+    waiterCalls.store(0, std::memory_order_release);
+    waiterLastAddress.store(0, std::memory_order_release);
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(CountPinWaiter);
+
+    constexpr std::size_t InitialBytes = 128 * 1024;
+    constexpr std::size_t GrownBytes = 256 * 1024;
+    void* large = GuestHeap::GuestHeapAllocate_nid_postfix(InitialBytes);
+    std::memset(large, 0x5a, InitialBytes);
+    const auto oldAddress = reinterpret_cast<std::uintptr_t>(large);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(oldAddress, false) != nullptr, "large block span is not registered before realloc");
+
+    auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    std::atomic<bool> reallocated{false};
+    void* moved = nullptr;
+    std::thread mover([&] {
+        moved = GuestHeap::GuestHeapReallocate_nid_postfix(large, GrownBytes);
+        reallocated.store(true, std::memory_order_release);
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (waiterCalls.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    Require(waiterCalls.load(std::memory_order_acquire) > 0, "cache-bypassing realloc did not wait on active GPU lease");
+    Require(!reallocated.load(std::memory_order_acquire), "cache-bypassing realloc released a pinned span before lease drop");
+
+    lease.clear();
+    mover.join();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+
+    Require(reallocated.load(std::memory_order_acquire), "cache-bypassing realloc did not finish after lease drop");
+    Require(moved != nullptr && moved != large, "cache-bypassing realloc did not move to a new span");
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(oldAddress, false) == nullptr, "old large span remained registered after cache-bypassing realloc");
+    const auto newAddress = reinterpret_cast<std::uintptr_t>(moved);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(newAddress, false) != nullptr, "new large span is not registered after cache-bypassing realloc");
+    const auto* bytes = static_cast<const unsigned char*>(moved);
+    for (std::size_t i = 0; i < InitialBytes; ++i) {
+        Require(bytes[i] == 0x5a, "cache-bypassing realloc corrupted copied bytes");
+    }
+    GuestHeap::GuestHeapFree_nid_postfix(moved);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(newAddress, false) == nullptr, "new large span remained registered after free");
+}
+
 void RunBenchmark() {
     constexpr std::size_t OpsPerThread = 100000;
     constexpr std::array<std::size_t, 8> Sizes{32, 64, 96, 128, 192, 256, 384, 512};
@@ -187,6 +232,7 @@ void RunBenchmark() {
 int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--eviction") {
         TestLargeCacheEvictionWaitsForLease();
+        TestLargeCacheBypassReallocWaitsForLease();
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--bench") {
