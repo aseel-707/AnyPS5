@@ -2254,8 +2254,8 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         std::shared_ptr<StorageTexture> created;
         if (detachedEntry.texture != nullptr) evicted.reserve(evicted.size() + 1u);
         {
-            std::unique_lock<AgcDriver::Mutex> detachedLock;
             auto detached = std::exchange(detachedEntry, {});
+            std::unique_lock<AgcDriver::Mutex> detachedLock;
             if (detached.refresh != nullptr) {
                 detachedLock = std::unique_lock(detached.refresh->mutex);
             }

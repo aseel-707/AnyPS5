@@ -522,11 +522,12 @@ KernelModule APS5_VABI sceSysmoduleLoadModuleByNameInternal(const char* fname, s
     } else if (copyError != 0) {
         return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
     }
+    constexpr std::uint32_t implicitSysmoduleFlag = 0x10000;
     const char* sandbox = sceKernelGetFsSandboxRandomWord();
     KernelModule result = static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
     const auto attempt = [&](const char* root, const char* tier, const char* ext) {
         std::snprintf(path, sizeof(path), "/%s/%s/lib/%s.%s", root, tier, name.c_str(), ext);
-        result = sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
+        result = sceKernelLoadStartModule(path, args, argp, flags & ~implicitSysmoduleFlag, nullptr, res);
         return result > 0;
     };
     if (sandbox != nullptr &&

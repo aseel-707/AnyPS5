@@ -1,3 +1,4 @@
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceSysmodule/include/Api.hpp"
 #include "SceTypes.hpp"
@@ -668,6 +669,22 @@ int main(int argc, char** argv) {
     Require(moduleResult == -1);
     Require(sceSysmoduleLoadModuleByNameInternal(reinterpret_cast<const char*>(0x10), 0, nullptr, 0, &moduleResult) == static_cast<int>(0x8002000e));
     Require(moduleResult == -1);
+    constexpr std::uint32_t sysmoduleLoadFlag = 0x10000;
+    Require(sceKernelLoadStartModule("/system/common/lib/libSceFiber.prx", 0, nullptr, sysmoduleLoadFlag, nullptr, &moduleResult) == kKernelEinval);
+    Require(moduleResult == -1);
+    Require(sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, sysmoduleLoadFlag | 1u, &moduleResult) == kKernelEinval);
+    Require(moduleResult == -1);
+    Require(sceSysmoduleLoadModuleByNameInternal("libSceNoSuchModule", 0, nullptr, sysmoduleLoadFlag, &moduleResult) == SCE_KERNEL_ERROR_ENOENT);
+    Require(moduleResult == 0);
+    moduleResult = -1;
+    const KernelModule flagged = sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, sysmoduleLoadFlag, &moduleResult);
+    Require(flagged > 0);
+    Require(moduleResult == 0);
+    void* flaggedSymbol = nullptr;
+    Require(sceKernelDlsym(flagged, "sceFiberOptParamInitialize", &flaggedSymbol) == 0);
+    Require(flaggedSymbol != nullptr);
+    Require(sceSysmoduleUnloadModuleByNameInternal(flagged, 0, nullptr, 0, nullptr) == 0);
+    moduleResult = -1;
     KernelModule byName = sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 0, &moduleResult);
     Require(byName > 0);
     Require(moduleResult == 0);

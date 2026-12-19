@@ -968,6 +968,7 @@ jobs:
         with:
           key: ${{ github.event_name == 'workflow_dispatch' && 'dispatch-windows' || 'windows' }}
           restore-keys: ${{ github.event_name == 'workflow_dispatch' && 'windows' || '' }}
+          max-size: 2G
           save: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
           evict-old-files: job
       - id: ffmpeg-cache
@@ -980,11 +981,16 @@ jobs:
         with:
           path: configure-seed.cmake
           key: configure-seed-${{ env.WINLIBS_ZIP }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt', 'tools/configure_seed.py', '.github/workflows/build.yml') }}
+      - id: curl-seed-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: curl-configure-seed.cmake
+          key: curl-configure-seed-${{ env.WINLIBS_ZIP }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('core/libs/prx/libcurl/CMakeLists.txt', 'tools/configure_seed.py') }}
       - if: github.event_name == 'pull_request'
         shell: bash
         run: mkdir -p build/.cmake/api/v1/query && touch build/.cmake/api/v1/query/codemodel-v2
       - shell: cmd
-        run: if exist configure-seed.cmake (cmake -C configure-seed.cmake -S . -B build %CONFIGURE% "-DANYPS5_VIDEO_OUT_TEST_DRIVER=windows" "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown") else (cmake -S . -B build %CONFIGURE% "-DANYPS5_VIDEO_OUT_TEST_DRIVER=windows" "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown")
+        run: if exist configure-seed.cmake (cmake -C configure-seed.cmake -S . -B build %CONFIGURE% "-DANYPS5_VIDEO_OUT_TEST_DRIVER=windows" "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown" "-DANYPS5_CURL_CONFIGURE_SEED=%CD%\curl-configure-seed.cmake") else (cmake -S . -B build %CONFIGURE% "-DANYPS5_VIDEO_OUT_TEST_DRIVER=windows" "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown" "-DANYPS5_CURL_CONFIGURE_SEED=%CD%\curl-configure-seed.cmake")
       - if: steps.seed-cache.outputs.cache-hit != 'true'
         shell: cmd
         run: python tools/configure_seed.py build/CMakeCache.txt configure-seed.cmake
@@ -1038,10 +1044,43 @@ jobs:
         if: github.event_name == 'pull_request'
         shell: cmd
         run: python tools/build_changed_guest_tests.py build changed.txt --output-log ctest.log
+      - name: Restore main's test graph for the shadow test selection
+        id: shadow-graph
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test-graph.json
+          key: test-graph-${{ runner.os }}-${{ needs.eligibility.outputs.sha }}
+          restore-keys: test-graph-${{ runner.os }}-
+      - name: Compare the shadow test selection with this run
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.shadow-graph.outputs.cache-matched-key != '' }}
+        continue-on-error: true
+        env:
+          GRAPH_KEY: ${{ steps.shadow-graph.outputs.cache-matched-key }}
+        run: |
+          graph_base=${GRAPH_KEY#"test-graph-${RUNNER_OS}-"}
+          if [[ ! "$graph_base" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$graph_base" HEAD 2>/dev/null; then
+            echo "Shadow selection skipped: no test graph at a commit in this run's history"
+            exit 0
+          fi
+          git diff --name-only --no-renames -z "$graph_base" HEAD -- > shadow-changed.txt
+          python tools/shadow_selection.py compare test-graph.json shadow-changed.txt ctest.log
       - id: libs
         if: github.event_name != 'pull_request'
         shell: cmd
         run: cmake --build build --target libs
+      - name: Write curl's configure seed
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.libs.outcome == 'success' && steps.curl-seed-cache.outputs.cache-hit != 'true' && hashFiles('build/core/libs/prx/libcurl/backend/CMakeCache.txt') != '' }}
+        continue-on-error: true
+        shell: cmd
+        run: python tools/configure_seed.py build/core/libs/prx/libcurl/backend/CMakeCache.txt curl-configure-seed.cmake
+      - if: ${{ !cancelled() && github.event_name == 'push' && steps.curl-seed-cache.outputs.cache-hit != 'true' && hashFiles('curl-configure-seed.cmake') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: curl-configure-seed.cmake
+          key: ${{ steps.curl-seed-cache.outputs.cache-primary-key }}
       - name: Build the video_out test executables excluded from the default build
         if: github.event_name != 'pull_request'
         shell: cmd

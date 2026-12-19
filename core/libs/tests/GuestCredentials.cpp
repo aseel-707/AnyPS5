@@ -146,6 +146,7 @@ int main() {
 
     const std::array<std::uint32_t, 3> wanted{0, 5, 7};
     Require(setgroups_nid_postfix(static_cast<int>(wanted.size()), wanted.data()) == 0);
+    RequireFailure(setgroups_nid_postfix(2, reinterpret_cast<const std::uint32_t*>(0x10)), GuestEfault);
     Require(getgroups_nid_postfix(0, nullptr) == 3);
     RequireFailure(getgroups_nid_postfix(2, groups.data()), GuestEinval);
     RequireFailure(getgroups_nid_postfix(3, nullptr), GuestEfault);
