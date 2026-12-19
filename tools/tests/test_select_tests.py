@@ -74,6 +74,15 @@ class SharedTargetTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
+class EnvironmentPathTests(unittest.TestCase):
+    def test_reads_absolute_paths_from_environment_values(self):
+        values = ["TSAN_OPTIONS=suppressions=/src/tools/tsan.txt", "PATH=path_list_prepend:/opt/bin",
+                  "PYTHONUTF8=set:1", "ANYPS5_FIRMWARE_VERSION="]
+        self.assertEqual(list(select_tests.environment_paths(values)), ["/src/tools/tsan.txt", "/opt/bin"])
+        self.assertEqual(list(select_tests.environment_paths("NAME=/src/data.bin")), ["/src/data.bin"])
+        self.assertEqual(list(select_tests.environment_paths(None)), [])
+
+
 class SelectFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -138,7 +147,8 @@ class SelectTests(SelectFixture):
 
     def test_global_files_run_everything(self):
         for changed in ("CMakeLists.txt", "cmake/Toolchain.cmake", ".github/workflows/build.yml", "3rdparty/x/y.c",
-                        "tools/select_tests.py"):
+                        "tools/select_tests.py", "tools/check_test_registration.py",
+                        "tools/build_changed_guest_tests.py", "tools/build_mingw_host_only_tests.py"):
             with self.subTest(changed=changed):
                 output, selected = self.select("alpha/alpha.h", changed)
                 self.assertIsNone(selected)

@@ -29,6 +29,7 @@ LOG = """
 The following tests FAILED:
 \t  2 - beta (Failed)
 \t  3 - gamma (Failed)
+Total Test time (real) =   0.55 sec
 Errors while running CTest
 """
 
@@ -40,6 +41,12 @@ RETRY_LOG = """
 
 
 class ShadowSelectionTests(unittest.TestCase):
+    def test_reads_test_times(self):
+        seconds, wall = shadow_selection.ctest_seconds(LOG + RETRY_LOG)
+        self.assertEqual(wall, 0.55)
+        self.assertAlmostEqual(seconds["alpha"], 0.30)
+        self.assertAlmostEqual(seconds["beta"], 0.20)
+
     def test_failed_attempt_that_passes_on_retry_still_counts(self):
         ran, failed = shadow_selection.ctest_results(RETRY_LOG)
         self.assertEqual(ran, {"alpha"})

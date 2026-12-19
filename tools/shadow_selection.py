@@ -19,6 +19,8 @@ from select_tests import changed_paths, load_graph, select
 
 RESULT = re.compile(r"Test +#\d+: (\S+) \.+")
 ATTEMPT_FAILED = re.compile(r"Test +#\d+: (\S+) \.+\*\*\*(?:Failed|Timeout|Exception)")
+DURATION = re.compile(r"Test +#\d+: (\S+) \.+.*?([0-9.]+) sec")
+TOTAL = re.compile(r"Total Test time \(real\) = +([0-9.]+) sec")
 FAILED_START = "The following tests FAILED:"
 FAILED_LINE = re.compile(r"^\s+\d+ - (\S+) \(")
 
@@ -45,15 +47,29 @@ def ctest_results(text):
     return ran, failed
 
 
-def compare(graph, changed, ran, failed):
+def ctest_seconds(text):
+    seconds = collections.Counter()
+    for line in text.splitlines():
+        match = DURATION.search(line)
+        if match:
+            seconds[match.group(1)] += float(match.group(2))
+    total = TOTAL.search(text)
+    return seconds, float(total.group(1)) if total else None
+
+
+def compare(graph, changed, ran, failed, seconds=None):
     picked, full = select(graph, changed)
     known = set(graph["tests"])
+    seconds = seconds or {}
     if picked is None:
         return {"mode": "full", "full_run_paths": full, "ran": len(ran), "failed": sorted(failed),
-                "selected": None, "missed": [], "unknown": sorted(failed - known)}
+                "selected": None, "missed": [], "unknown": sorted(failed - known),
+                "test_seconds": round(sum(seconds.values()), 1), "selected_test_seconds": None}
     return {"mode": "selected", "full_run_paths": [], "ran": len(ran), "failed": sorted(failed),
             "selected": len(picked), "selected_that_ran": len(picked & ran),
-            "missed": sorted((failed & known) - picked), "unknown": sorted(failed - known)}
+            "missed": sorted((failed & known) - picked), "unknown": sorted(failed - known),
+            "test_seconds": round(sum(seconds.values()), 1),
+            "selected_test_seconds": round(sum(seconds[name] for name in picked & set(seconds)), 1)}
 
 
 def summary(lines):
@@ -73,18 +89,24 @@ def run_compare(args):
         return 0
     text = Path(args.log).read_text(encoding="utf-8", errors="replace")
     ran, failed = ctest_results(text)
-    report = compare(graph, changed, ran, failed)
+    seconds, wall = ctest_seconds(text)
+    report = compare(graph, changed, ran, failed, seconds)
+    report["wall_seconds"] = wall
     if report["mode"] == "full":
         line = f"Shadow selection: full run ({', '.join(report['full_run_paths'][:5])}); {report['ran']} tests ran"
     else:
         line = (f"Shadow selection: {report['selected']} of {len(graph['tests'])} graph tests selected; "
                 f"{report['ran']} tests ran; {len(report['failed'])} failed; {len(report['missed'])} missed by selection")
+    timing = f"Test time: {wall if wall is not None else '?'} s wall; {report['test_seconds']} s summed over tests"
+    if report["selected_test_seconds"] is not None:
+        timing += f", {report['selected_test_seconds']} s of it in the selected tests"
     print(line)
+    print(timing)
     for name in report["missed"]:
         print(f"::warning title=Missed by selection::{name} failed but the graph selection would not have run it")
     for name in report["unknown"]:
         print(f"::notice title=Not in the test graph::{name} failed and is not in main's test graph")
-    summary(["### Shadow test selection", "", line, *[f"- missed: `{name}`" for name in report["missed"]]])
+    summary(["### Shadow test selection", "", line, "", timing, *[f"- missed: `{name}`" for name in report["missed"]]])
     if args.json:
         Path(args.json).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return 0
