@@ -228,8 +228,8 @@ bool TranslationContext::dsSrc264(const RdnaInstruction& inst, IrOpcode opcode) 
     source.offset = memory.secondaryOffset & ~7u;
     source.secondaryOffset = 0u;
     IrValue* loaded = loadSharedU32(2u, address, source, inst.programCounter);
-    IrValue& low = ir.CompositeExtract(IrType::U32, *loaded, 0u);
-    IrValue& high = ir.CompositeExtract(IrType::U32, *loaded, 1u);
+    IrValue& low = ir.CompositeExtract(*loaded, 0u);
+    IrValue& high = ir.CompositeExtract(*loaded, 1u);
     MemoryInfo target = memory;
     target.secondaryOffset = 0u;
     if (opcode == IrOpcode::WriteSharedU32) {
@@ -237,7 +237,7 @@ bool TranslationContext::dsSrc264(const RdnaInstruction& inst, IrOpcode opcode) 
         return true;
     }
     target.flushDenormals = floatAtomicFlush(opcode);
-    IrValue& value = ir.PackUint2x32(IrU32{low}, IrU32{high});
+    IrValue& value = ir.ConstructU64(low, high);
     IrValue& active = ir.GetExec();
     (void)ir.Emit(opcode, IrOpcodeType(opcode), {&address.Value(), &value, &active}, addMemoryInfo(target, inst.programCounter));
     return true;
