@@ -997,7 +997,16 @@ jobs:
           fi
           cygpath -w "$(dirname "$dll")" >> "$GITHUB_PATH"
           echo "loader: $dll"
-      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
+      - name: Keep the compiler cache on the desktop runner's own disk
+        if: needs.windows-runner.outputs.desktop == 'true'
+        shell: cmd
+        run: |
+          echo CCACHE_DIR=C:\actions-runner\_work\_ccache>>"%GITHUB_ENV%"
+          echo CCACHE_MAXSIZE=20G>>"%GITHUB_ENV%"
+          echo CCACHE_COMPRESS=true>>"%GITHUB_ENV%"
+          echo CCACHE_COMPILERCHECK=content>>"%GITHUB_ENV%"
+      - if: needs.windows-runner.outputs.desktop != 'true'
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
         with:
           key: ${{ github.event_name == 'workflow_dispatch' && 'dispatch-windows' || 'windows' }}
           restore-keys: ${{ github.event_name == 'workflow_dispatch' && 'windows' || '' }}
