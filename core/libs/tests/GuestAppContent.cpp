@@ -86,12 +86,6 @@ int main() {
     Require(std::filesystem::create_directory(directory));
     std::filesystem::current_path(directory);
     std::filesystem::create_directories("app0/sce_sys");
-    {
-        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
-        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
-              R"("userDefinedParam1":23566,"userDefinedParam2":-7,"userDefinedParam3":0,"userDefinedParam4":2147483647})";
-        Require(static_cast<bool>(param));
-    }
     AppContentInitParam init{};
     AppContentBootParam boot{};
     Require(sceAppContentInitialize(nullptr, &boot) == ErrorParameter);
@@ -115,6 +109,30 @@ int main() {
     Require(sceAppContentInitialize(&init, &boot) == 0);
     Require(boot.attr == 0);
     Require(sceAppContentInitialize(nullptr, nullptr) == ErrorBusy);
+    std::int32_t missingValue = 0x5a5a5a5a;
+    Require(sceAppContentAppParamGetInt(1, nullptr) == ErrorParameter);
+    Require(sceAppContentAppParamGetInt(5, &missingValue) == ErrorParameter);
+    for (std::uint32_t id = 1; id <= 4; ++id) {
+        errno = EBUSY;
+        Require(sceAppContentAppParamGetInt(id, &missingValue) == ErrorNotFound);
+        Require(errno == EBUSY);
+        Require(missingValue == 0x5a5a5a5a);
+    }
+    Require(sceAppContentAppParamGetInt(0, &missingValue) == 0 && missingValue == 3);
+    std::ofstream("app0/sce_sys/param.json", std::ios::binary) << "{";
+    bool malformed = false;
+    try {
+        sceAppContentAppParamGetInt(1, &missingValue);
+    } catch (const std::runtime_error& error) {
+        malformed = std::strcmp(error.what(), "unexpected end of param.json") == 0;
+    }
+    Require(malformed && missingValue == 3);
+    {
+        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
+        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
+              R"("userDefinedParam1":23566,"userDefinedParam2":-7,"userDefinedParam3":0,"userDefinedParam4":2147483647})";
+        Require(static_cast<bool>(param));
+    }
     sdkVersion = 0x01400000;
     std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
     Require(sceAppContentInitialize(nullptr, &boot) == 0);

@@ -9,7 +9,6 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/HostErrno.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
@@ -49,10 +48,8 @@
 #include <link.h>
 #include <pthread.h>
 #include <sched.h>
-#include <sys/uio.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <sys/sysctl.h>
 #include <system_error>
@@ -65,31 +62,6 @@ static constexpr int GUEST_EFAULT = 14;
 static constexpr int GUEST_EINVAL = 22;
 static constexpr int GUEST_CLOCK_THREAD_CPUTIME_ID = 14;
 static constexpr int GUEST_CLOCK_PROCESS_CPUTIME_ID = 15;
-
-static bool ReadGuestTime(void* destination, const void* source, std::size_t bytes) {
-    if (bytes == 0) return true;
-    const auto start = reinterpret_cast<std::uintptr_t>(source);
-    if (start == 0 || bytes > UINTPTR_MAX - start) return false;
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
-#ifdef _WIN32
-    SIZE_T copied = 0;
-    return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
-#elif defined(__linux__)
-    iovec local{destination, bytes};
-    iovec remote{const_cast<void*>(source), bytes};
-    const int saved = errno;
-    const auto copied = ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0);
-    if (copied < 0 && errno != EFAULT) throw std::runtime_error("time: process_vm_readv failed with errno " + std::to_string(errno));
-    errno = saved;
-    return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
-#elif defined(__APPLE__)
-    mach_vm_size_t copied = 0;
-    return ::mach_vm_read_overwrite(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(source), bytes,
-        reinterpret_cast<mach_vm_address_t>(destination), &copied) == KERN_SUCCESS && copied == bytes;
-#else
-    throw std::runtime_error("time: checked guest reads are not implemented on this host");
-#endif
-}
 
 static bool IsCpuClock(int clockId) {
     return (static_cast<std::uint32_t>(clockId) & CPU_CLOCK_BIT) != 0;
@@ -542,7 +514,7 @@ static int SleepForRequest(const KernelTimespec* rqtp, bool cancellable) {
     constexpr int guestInvalid = 22;
     KernelTimespec request{};
     const int savedErrno = errno;
-    const bool readable = ReadGuestTime(&request, rqtp, sizeof(request));
+    const bool readable = GuestCopyIn_nid_no_patch(&request, rqtp, sizeof(request));
     errno = savedErrno;
     if (!readable) return guestFault;
     rqtp = &request;
@@ -1002,7 +974,7 @@ int APS5_VABI clock_settime_nid_postfix(int clockId, const KernelTimespec* tp) {
         return -1;
     }
     KernelTimespec time{};
-    if (!ReadGuestTime(&time, tp, sizeof(time))) {
+    if (!GuestCopyIn_nid_no_patch(&time, tp, sizeof(time))) {
         *__error_nid_postfix() = GUEST_EFAULT;
         return -1;
     }
@@ -1022,13 +994,13 @@ int APS5_VABI clock_settime_nid_postfix(int clockId, const KernelTimespec* tp) {
 int SetTimeOfDay_nid_no_patch(const KernelTimeval* tv, const KernelTimezone* tz) {
     if (tv == nullptr && tz == nullptr) return 0;
     KernelTimeval time{};
-    if (tv != nullptr && !ReadGuestTime(&time, tv, sizeof(time))) {
+    if (tv != nullptr && !GuestCopyIn_nid_no_patch(&time, tv, sizeof(time))) {
         *__error_nid_postfix() = GUEST_EFAULT;
         return -1;
     }
     if (tz != nullptr) {
         KernelTimezone zone{};
-        if (!ReadGuestTime(&zone, tz, sizeof(zone))) {
+        if (!GuestCopyIn_nid_no_patch(&zone, tz, sizeof(zone))) {
             *__error_nid_postfix() = GUEST_EFAULT;
             return -1;
         }
