@@ -733,6 +733,68 @@ Block eraseDirectBlock(GuestAllocations::Mutation& mutation, void* pointer) {
     return block;
 }
 
+void rollbackCpuAllocation(void* result) noexcept {
+    auto& resultShard = BlockTable::Get().ShardFor(result);
+    Block rollbackBlock{};
+    bool foundBlock = false;
+    {
+        std::lock_guard lock(resultShard.lock);
+        const auto found = resultShard.entries.find(result);
+        if (found != resultShard.entries.end()) {
+            rollbackBlock = found->second;
+            resultShard.entries.erase(found);
+            foundBlock = true;
+        }
+    }
+    if (!foundBlock) return;
+    shrink(usage().inUse, rollbackBlock.blockBytes);
+    const bool resultBypasses = !rollbackBlock.directRegistered && rollbackBlock.arenaBacked &&
+        ArenaHeap::Get().BypassesLargeCache(rollbackBlock.blockBytes);
+    if (resultBypasses) {
+        ArenaHeap::Get().DeferDirectRelease(rollbackBlock.raw, rollbackBlock.raw, rollbackBlock.blockBytes, rollbackBlock.arenaBacked);
+        return;
+    }
+    rawFree(rollbackBlock.raw, rollbackBlock.blockBytes, rollbackBlock.directRegistered, rollbackBlock.arenaBacked);
+}
+
+void* reallocateMovedCpuBlock(void* pointer, Block block, std::size_t alignment, std::size_t bytes) {
+    auto& shard = BlockTable::Get().ShardFor(pointer);
+    const bool bypassLargeCache = block.arenaBacked && ArenaHeap::Get().BypassesLargeCache(block.blockBytes);
+    void* result = allocate(nullptr, alignment, bytes, false);
+    if (bypassLargeCache) {
+        try {
+            GuestAllocations::Mutation mutation;
+            mutation.RequireUnpinned(block.raw, block.blockBytes);
+            {
+                std::lock_guard lock(shard.lock);
+                block = validatedBlockLocked(shard, pointer);
+            }
+            std::memcpy(result, pointer, std::min(bytes, block.requestedBytes));
+            mutation.Remove(block.raw);
+            {
+                std::lock_guard lock(shard.lock);
+                shard.entries.erase(pointer);
+            }
+        } catch (...) {
+            rollbackCpuAllocation(result);
+            throw;
+        }
+        shrink(usage().inUse, block.blockBytes);
+        notifyFreeObserver(pointer);
+        ArenaHeap::Get().FreeDirect(block.raw, block.blockBytes);
+        return result;
+    }
+    std::memcpy(result, pointer, std::min(bytes, block.requestedBytes));
+    {
+        std::lock_guard lock(shard.lock);
+        shard.entries.erase(pointer);
+    }
+    shrink(usage().inUse, block.blockBytes);
+    notifyFreeObserver(pointer);
+    rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
+    return result;
+}
+
 }
 
 void* GuestHeapAllocate_nid_postfix(std::size_t bytes) {
@@ -892,16 +954,7 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
         return pointer;
     }
     if (!block.directRegistered) {
-        void* result = allocate(nullptr, MinimumAlignment, bytes, false);
-        std::memcpy(result, pointer, std::min(bytes, block.requestedBytes));
-        {
-            std::lock_guard lock(shard.lock);
-            shard.entries.erase(pointer);
-        }
-        shrink(usage().inUse, block.blockBytes);
-        notifyFreeObserver(pointer);
-        rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
-        return result;
+        return reallocateMovedCpuBlock(pointer, block, MinimumAlignment, bytes);
     }
     if (block.arenaBacked) ArenaHeap::Get().DrainPendingDirect();
     void* result = nullptr;
@@ -992,16 +1045,7 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
     }
     if (!block.directRegistered) {
         if (bytes == 0) return allocate(nullptr, alignment, 0, false);
-        void* result = allocate(nullptr, alignment, bytes, false);
-        std::memcpy(result, pointer, std::min(bytes, block.requestedBytes));
-        {
-            std::lock_guard lock(shard.lock);
-            shard.entries.erase(pointer);
-        }
-        shrink(usage().inUse, block.blockBytes);
-        notifyFreeObserver(pointer);
-        rawFree(block.raw, block.blockBytes, false, block.arenaBacked);
-        return result;
+        return reallocateMovedCpuBlock(pointer, block, alignment, bytes);
     }
     if (block.arenaBacked) ArenaHeap::Get().DrainPendingDirect();
     void* result = nullptr;
