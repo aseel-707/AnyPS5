@@ -102,8 +102,35 @@ int main(int argc, char** argv) {
                 std::filesystem::resize_file(file, bytes);
             }
             Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 1019, "per-file KiB rounding is incorrect");
+            const auto outside = directory / "outside";
+            std::filesystem::create_directory(outside);
+            std::ofstream(outside / "payload", std::ios::binary) << "data";
+            std::error_code linkError;
+            std::filesystem::create_symlink(outside / "payload", backing / "nested" / "linked", linkError);
+#ifndef _WIN32
+            Require(!linkError, "could not create download symlink");
+#endif
+            if (!linkError) {
+                std::filesystem::create_directory_symlink(outside, backing / "linked-directory");
+                std::filesystem::create_symlink(outside / "missing", backing / "dangling");
+                Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 1019, "links changed the download quota");
+            }
             std::filesystem::resize_file(backing / "nested" / "1025", 1024 * 1024);
             Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 0, "over-quota usage did not clamp to zero");
+            if (!linkError) {
+                Require(sceAppContentDownloadDataFormat(&mount) == 0, "format with nested links failed");
+                Require(std::filesystem::is_empty(backing), "format left nested entries behind");
+                Require(std::filesystem::exists(outside / "payload"), "format followed a nested link");
+                std::filesystem::remove(backing);
+                std::filesystem::create_directory_symlink(outside, backing);
+                constexpr int notMounted = static_cast<int>(0x80D90004u);
+                available = 12345;
+                Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == notMounted, "query followed a linked root");
+                Require(available == 12345, "linked root changed the space output");
+                Require(sceAppContentDownloadDataFormat(&mount) == notMounted, "format accepted a linked root");
+                Require(std::filesystem::exists(outside / "payload"), "format removed the linked target");
+                std::filesystem::remove(backing);
+            }
         } else {
             Require(available > 0, "largest representable quota returned no space");
         }
