@@ -1,8 +1,10 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -57,8 +59,14 @@ class ShadowSelectionTests(unittest.TestCase):
         self.assertEqual(report["mode"], "full")
         self.assertEqual(report["missed"], [])
 
+    def test_full_run_still_reports_failures_outside_the_graph(self):
+        report = shadow_selection.compare(GRAPH, ["CMakeLists.txt"], {"alpha"}, {"beta", "new_test"})
+        self.assertEqual(report["mode"], "full")
+        self.assertEqual(report["unknown"], ["new_test"])
+
     def test_compare_and_replay_commands_finish(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(Path(temp) / "summary.md")}):
             root = Path(temp)
             (root / "graph.json").write_text(json.dumps(GRAPH), encoding="utf-8")
             (root / "changed.txt").write_text("core/libs/alpha/a.hpp\n", encoding="utf-8")
@@ -70,6 +78,9 @@ class ShadowSelectionTests(unittest.TestCase):
                                                     str(root / "ctest.log"), "--json", str(root / "out.json")]), 0)
             self.assertEqual(json.loads((root / "out.json").read_text(encoding="utf-8"))["missed"], ["beta"])
             self.assertEqual(shadow_selection.main(["replay", str(root / "graph.json"), str(root / "records.json")]), 0)
+            self.assertEqual(shadow_selection.main(["compare", str(root / "graph.json"), str(root / "changed.txt"),
+                                                    str(root / "missing.log")]), 0)
+            self.assertIn("CTest did not run", (root / "summary.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

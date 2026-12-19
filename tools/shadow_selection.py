@@ -43,10 +43,10 @@ def ctest_results(text):
 
 def compare(graph, changed, ran, failed):
     picked, full = select(graph, changed)
+    known = set(graph["tests"])
     if picked is None:
         return {"mode": "full", "full_run_paths": full, "ran": len(ran), "failed": sorted(failed),
-                "selected": None, "missed": [], "unknown": []}
-    known = set(graph["tests"])
+                "selected": None, "missed": [], "unknown": sorted(failed - known)}
     return {"mode": "selected", "full_run_paths": [], "ran": len(ran), "failed": sorted(failed),
             "selected": len(picked), "selected_that_ran": len(picked & ran),
             "missed": sorted((failed & known) - picked), "unknown": sorted(failed - known)}
@@ -62,7 +62,12 @@ def summary(lines):
 def run_compare(args):
     graph = load_graph(args.graph)
     changed = changed_paths(args.changed)
-    text = Path(args.log).read_text(encoding="utf-8", errors="replace") if Path(args.log).is_file() else ""
+    if not Path(args.log).is_file():
+        line = f"Shadow selection skipped: {args.log} was not written, so CTest did not run"
+        print(line)
+        summary(["### Shadow test selection", "", line])
+        return 0
+    text = Path(args.log).read_text(encoding="utf-8", errors="replace")
     ran, failed = ctest_results(text)
     report = compare(graph, changed, ran, failed)
     if report["mode"] == "full":
