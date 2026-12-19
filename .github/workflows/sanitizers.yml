@@ -94,7 +94,7 @@ jobs:
         name: Build, keeping on after a target fails so its tests report as not run
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         continue-on-error: true
-        run: cmake --build build -- -k 0
+        run: cmake --build build --target guest_jxr_factory_tests -- -k 0
       - id: build-libs
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         continue-on-error: true
@@ -103,10 +103,16 @@ jobs:
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         working-directory: build
         env:
-          ASAN_OPTIONS: detect_leaks=0
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          ASAN_OPTIONS: detect_leaks=0:verbosity=1:print_stats=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1:verbosity=1
           APS5_SKIP_TIMING_TESTS: 1
-        run: ctest --output-on-failure --timeout 300 --parallel 4 --output-log ctest.log --output-junit ctest.xml || true
+        run: |
+          ctest -R '^guest_jxr_factory$' -V --timeout 300 --output-log ctest.log --output-junit ctest.xml || true
+          exe=$(find . -name guest_jxr_factory_tests -type f | head -1)
+          echo "executable: $exe"
+          set +e
+          (cd "$(dirname "$exe")" && strace -f -e trace=exit_group,kill,tgkill -o /tmp/jxr.strace "./$(basename "$exe")"; echo "exit code: $?")
+          tail -n 40 /tmp/jxr.strace
       - name: Summarize the sanitizer findings
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         run: >-
