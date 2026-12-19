@@ -73,9 +73,11 @@ if(APPLE)
 endif()
 
 set(ANYPS5_CURL_CONFIGURE_SEED "" CACHE FILEPATH "Initial cache with curl's configure check results")
-if(ANYPS5_CURL_CONFIGURE_SEED AND EXISTS "${ANYPS5_CURL_CONFIGURE_SEED}")
-    file(TO_CMAKE_PATH "${ANYPS5_CURL_CONFIGURE_SEED}" curlConfigureSeed)
-    list(PREPEND curlBackendOptions -C ${curlConfigureSeed})
+if(ANYPS5_CURL_CONFIGURE_SEED)
+    get_filename_component(curlConfigureSeed "${ANYPS5_CURL_CONFIGURE_SEED}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
+    if(EXISTS "${curlConfigureSeed}")
+        list(PREPEND curlBackendOptions -C ${curlConfigureSeed})
+    endif()
 endif()
 
 ExternalProject_Add(anyps5_curl_build

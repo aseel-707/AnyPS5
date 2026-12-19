@@ -1048,11 +1048,11 @@ jobs:
         shell: cmd
         run: cmake --build build --target libs
       - name: Write curl's configure seed
-        if: ${{ !cancelled() && steps.curl-seed-cache.outputs.cache-hit != 'true' && hashFiles('build/core/libs/prx/libcurl/backend/CMakeCache.txt') != '' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.curl-seed-cache.outputs.cache-hit != 'true' && hashFiles('build/core/libs/prx/libcurl/backend/CMakeCache.txt') != '' }}
         continue-on-error: true
         shell: cmd
         run: python tools/configure_seed.py build/core/libs/prx/libcurl/backend/CMakeCache.txt curl-configure-seed.cmake
-      - if: ${{ !cancelled() && steps.curl-seed-cache.outputs.cache-hit != 'true' && hashFiles('curl-configure-seed.cmake') != '' }}
+      - if: ${{ !cancelled() && github.event_name == 'push' && steps.curl-seed-cache.outputs.cache-hit != 'true' && hashFiles('curl-configure-seed.cmake') != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
