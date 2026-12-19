@@ -92,12 +92,12 @@ static void TestPkcs12FileErrors() {
 }
 
 int main() {
+    LibreSslSession session {};
+    session.references = 2;
     ERR_clear_error_nid_postfix();
     LibreSslPutError_nid_no_patch(3, 1, 41);
     SSL_SESSION_free_nid_postfix(nullptr);
     Require(ERR_peek_error_nid_postfix() == ((3ull << 24) | (1ull << 12) | 41));
-    LibreSslSession session {};
-    session.references = 2;
     SSL_SESSION_free_nid_postfix(&session);
     Require(session.references == 1);
     Require(ERR_peek_error_nid_postfix() == ((3ull << 24) | (1ull << 12) | 41));
