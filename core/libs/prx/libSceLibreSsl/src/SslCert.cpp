@@ -306,7 +306,7 @@ void* DecodePrivateKeyDer(int type, const unsigned char* data, std::int64_t leng
     if (type == 0) {
         void* const pkey = EVP_PKEY_new_nid_postfix();
         if (!pkey) {
-            LibreSslPutError_nid_no_patch(ErrLibEvp, ErrFunctionNone, ErrMallocFailure);
+            // EVP_PKEY_new already queued the EVP malloc failure.
             LibreSslPutError_nid_no_patch(ErrLibAsn1, ErrFunctionNone, ErrLibEvp);
             PutSslError(ErrReasonAsn1);
             return nullptr;
