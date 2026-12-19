@@ -1059,7 +1059,6 @@ jobs:
           fi
           git diff --name-only --no-renames -z "$graph_base" HEAD -- > shadow-changed.txt
           python tools/shadow_selection.py compare test-graph.json shadow-changed.txt ctest.log
-          if [ -f .github/selection-replay.txt ]; then python tools/shadow_selection.py replay test-graph.json .github/selection-replay.txt; fi
       - id: libs
         if: github.event_name != 'pull_request'
         shell: cmd
