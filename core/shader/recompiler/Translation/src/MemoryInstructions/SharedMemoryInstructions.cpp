@@ -218,6 +218,31 @@ bool TranslationContext::dsSrc2(const RdnaInstruction& inst, IrOpcode opcode) {
     return true;
 }
 
+bool TranslationContext::dsSrc264(const RdnaInstruction& inst, IrOpcode opcode) {
+    if (inst.gds) {
+        throw std::runtime_error("GDS src2 operations are not supported");
+    }
+    const MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
+    const IrU32 address = readU32(inst.source0);
+    MemoryInfo source = memory;
+    source.offset = memory.secondaryOffset;
+    source.secondaryOffset = 0u;
+    IrValue* loaded = loadSharedU32(2u, address, source, inst.programCounter);
+    IrValue& low = ir.CompositeExtract(IrType::U32, *loaded, 0u);
+    IrValue& high = ir.CompositeExtract(IrType::U32, *loaded, 1u);
+    MemoryInfo target = memory;
+    target.secondaryOffset = 0u;
+    if (opcode == IrOpcode::WriteSharedU32) {
+        writeSharedU32(2u, address, {&low, &high}, target, inst.programCounter);
+        return true;
+    }
+    target.flushDenormals = floatAtomicFlush(opcode);
+    IrValue& value = ir.PackUint2x32(IrU32{low}, IrU32{high});
+    IrValue& active = ir.GetExec();
+    (void)ir.Emit(opcode, IrOpcodeType(opcode), {&address.Value(), &value, &active}, addMemoryInfo(target, inst.programCounter));
+    return true;
+}
+
 bool TranslationContext::dsAtomic2(const RdnaInstruction& inst, IrOpcode opcode, bool returnsValue) {
     MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
     memory.flushDenormals = floatAtomicFlush(opcode);
