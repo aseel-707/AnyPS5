@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/DrawPerformanceMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "SplitStateAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -79,11 +80,7 @@ constexpr std::uint32_t computeStartY = 0x205;
 constexpr std::uint32_t computeStartZ = 0x206;
 
 bool DispatchItemsEnabled() {
-    static const bool enabled = [] {
-        const char* text = std::getenv("APS5_PIPELINE_DISPATCH");
-        return text != nullptr && text[0] != '\0' && text[0] != '0';
-    }();
-    return enabled;
+    return AgcDriver::DrawPerformanceMode::Configured().dispatch;
 }
 
 std::size_t ColdIndirectCheckWords() {
