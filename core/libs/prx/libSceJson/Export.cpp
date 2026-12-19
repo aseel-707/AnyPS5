@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -1504,11 +1505,79 @@ void SetReal(Value* value, double source, const char* caller, bool valueVerified
     RequireGuestWrite(value, local, caller);
 }
 
+const void* OwnedPayload(const Value& local) {
+    if (local.type == TypeString) return local.payload.string;
+    if (local.type == TypeArray) return local.payload.array;
+    if (local.type == TypeObject) return local.payload.object;
+    return nullptr;
+}
+
+bool OwnsPayload(const Value* owner, const void* payload, const char* caller) {
+    const Value local = RequireGuestRead(owner, caller);
+    if (OwnedPayload(local) == payload) return true;
+    if (local.type == TypeArray && local.payload.array != nullptr) {
+        ListNode* const head = RequireGuestRead(local.payload.array, caller).head;
+        for (ListNode* node = RequireGuestRead(head, caller).next; node != head; node = RequireGuestRead(node, caller).next) {
+            if (OwnsPayload(MemberAddress<const Value>(node, offsetof(ListNode, value)), payload, caller)) return true;
+        }
+    } else if (local.type == TypeObject && local.payload.object != nullptr) {
+        TreeNode* const head = RequireGuestRead(local.payload.object, caller).head;
+        for (TreeNode* node = RequireGuestRead(head, caller).left; node != head; node = Next(node, caller)) {
+            if (MemberAddress<const String>(node, offsetof(TreeNode, key)) == payload) return true;
+            if (OwnsPayload(MemberAddress<const Value>(node, offsetof(TreeNode, value)), payload, caller)) return true;
+        }
+    }
+    return false;
+}
+
+// The source lives inside the value being replaced, so replacing the value would free it mid-copy.
+bool NestedPayload(const Value* value, const void* payload, const char* caller) {
+    return OwnedPayload(RequireGuestRead(value, caller)) != payload && OwnsPayload(value, payload, caller);
+}
+
+struct DetachedValue {
+    Value* value;
+    const char* caller;
+    int unwinding;
+
+    explicit DetachedValue(const char* callerName)
+        : value(nullptr), caller(callerName), unwinding(std::uncaught_exceptions()) {
+        Value* fresh = static_cast<Value*>(AllocateRequired(sizeof(Value), caller));
+        try {
+            InitValue(fresh, caller);
+        } catch (...) {
+            Release(fresh, caller);
+            throw;
+        }
+        value = fresh;
+    }
+    DetachedValue(const DetachedValue&) = delete;
+    DetachedValue& operator=(const DetachedValue&) = delete;
+
+    ~DetachedValue() noexcept(false) {
+        Value* const owned = value;
+        value = nullptr;
+        try {
+            DestroyValue(owned, caller);
+            Release(owned, caller);
+        } catch (...) {
+            // Keep the first error when a copy step already threw.
+            if (std::uncaught_exceptions() == unwinding) throw;
+        }
+    }
+};
+
 void SetString(Value* value, const String* source, const char* caller, bool valueVerified = false) {
     const String srcCheck = RequireGuestRead(source, caller);
     ValidateStringSnapshot(srcCheck, caller);
     if (srcCheck.size != 0 && !ProbeGuestReadable(StringDataAddress(source, srcCheck), srcCheck.size)) {
         RaiseGuestFault(caller, __FILE__, __LINE__);
+    }
+    if (NestedPayload(value, source, caller)) {
+        DetachedValue copy(caller);
+        SetString(copy.value, source, caller, true);
+        SetString(value, Required(RequireGuestRead(copy.value, caller).payload.string), caller, valueVerified);
+        return;
     }
     SetType(value, TypeString, caller, valueVerified);
     const Value local = RequireGuestRead(value, caller);
@@ -1518,6 +1587,12 @@ void SetString(Value* value, const String* source, const char* caller, bool valu
 void SetArray(Value* value, const Array* source, const char* caller, bool valueVerified = false) {
     const Array srcCheck = RequireGuestRead(source, caller);
     (void)RequireGuestRead(srcCheck.head, caller);
+    if (NestedPayload(value, source, caller)) {
+        DetachedValue copy(caller);
+        SetArray(copy.value, source, caller, true);
+        SetArray(value, Required(RequireGuestRead(copy.value, caller).payload.array), caller, valueVerified);
+        return;
+    }
     SetType(value, TypeArray, caller, valueVerified);
     const Value local = RequireGuestRead(value, caller);
     AssignArray(Required(local.payload.array), source, caller);
@@ -1526,6 +1601,12 @@ void SetArray(Value* value, const Array* source, const char* caller, bool valueV
 void SetObject(Value* value, const Object* source, const char* caller, bool valueVerified = false) {
     const Object srcCheck = RequireGuestRead(source, caller);
     (void)RequireGuestRead(srcCheck.head, caller);
+    if (NestedPayload(value, source, caller)) {
+        DetachedValue copy(caller);
+        SetObject(copy.value, source, caller, true);
+        SetObject(value, Required(RequireGuestRead(copy.value, caller).payload.object), caller, valueVerified);
+        return;
+    }
     SetType(value, TypeObject, caller, valueVerified);
     const Value local = RequireGuestRead(value, caller);
     AssignObject(Required(local.payload.object), source, caller);

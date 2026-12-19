@@ -582,10 +582,29 @@ void TestPinnedLeaseRefusal() {
     bool threwPinned = false;
     try {
         __asan_free(p);
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.find("is still pinned") != std::string::npos);
+        Require(message.find("not implemented") == std::string::npos);
         threwPinned = true;
     }
     Require(threwPinned);
+    Require(__sanitizer_get_ownership(p) == 1);
+    Require(__sanitizer_get_allocated_size(p) == largeSize);
+    Require(__sanitizer_get_current_allocated_bytes() == baseline + largeSize);
+    Require(__asan_address_is_poisoned(bytes + 64) == 1);
+    Require(__asan_address_is_poisoned(bytes + 95) == 1);
+
+    bool reallocThrewPinned = false;
+    try {
+        (void)__asan_realloc(p, largeSize * 2);
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.find("is still pinned") != std::string::npos);
+        Require(message.find("not implemented") == std::string::npos);
+        reallocThrewPinned = true;
+    }
+    Require(reallocThrewPinned);
     Require(__sanitizer_get_ownership(p) == 1);
     Require(__sanitizer_get_allocated_size(p) == largeSize);
     Require(__sanitizer_get_current_allocated_bytes() == baseline + largeSize);
@@ -868,7 +887,6 @@ void TestThrowingUnmapObserverConsistency() {
 void TestLargeCacheEvictionLeaseRetry() {
     const std::size_t baseline = __sanitizer_get_current_allocated_bytes();
     constexpr std::size_t kInitialSize = 128 * 1024;
-    constexpr std::size_t kGrownSize = 256 * 1024;
 
     void* block = __asan_malloc(kInitialSize);
     Require(block != nullptr);
@@ -880,13 +898,11 @@ void TestLargeCacheEvictionLeaseRetry() {
         initialBacking = initialRange->backingSerial;
     }
 
-    void* moved = nullptr;
     {
         auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-        moved = __asan_realloc(block, kGrownSize);
-        Require(moved != nullptr && moved != block);
-        Require(__sanitizer_get_ownership(moved) == 1);
-        Require(__sanitizer_get_allocated_size(moved) == kGrownSize);
+        Require(GuestHeap::GuestHeapDeferFree_nid_no_patch(block));
+        Require(__sanitizer_get_ownership(block) == 0);
+        Require(__sanitizer_get_current_allocated_bytes() == baseline);
 
         const auto pinnedRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false);
         Require(pinnedRange != nullptr && pinnedRange->backingSerial == initialBacking);
@@ -904,7 +920,6 @@ void TestLargeCacheEvictionLeaseRetry() {
     }
     __asan_free(trigger);
     Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(blockAddr, false) == nullptr);
-    __asan_free(moved);
     Require(__sanitizer_get_current_allocated_bytes() == baseline);
 }
 
