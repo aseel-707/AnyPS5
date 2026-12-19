@@ -76,7 +76,7 @@ LibreSslSession* APS5_VABI SSL_get_session_nid_postfix(const LibreSslSsl* ssl) {
     return Session(ssl, __func__);
 }
 
-void* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
+LibreSslSession* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
     if (!ssl) GuestFault_nid_no_patch(__func__);
     auto* session = static_cast<LibreSslSession*>(LoadGuest(ssl, __func__).session);
     if (!session) return nullptr;
@@ -84,20 +84,38 @@ void* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
     return session;
 }
 
-int APS5_VABI SSL_set_session_nid_postfix(LibreSslSsl* ssl, LibreSslSession* session) {
-    if (!ssl) return 0;
+void LibreSslClearSession_nid_no_patch(LibreSslSsl* ssl) {
     const LibreSslSsl copy = LoadGuest(ssl, __func__);
-    if (session) NotImplemented_nid_no_patch(__func__);
-    if (!copy.session) return 1;
-    SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(copy.session));
+    if (!copy.session) return;
+    // Clear the field first, so a fault leaves the SSL still owning its session.
     void* const nullSession = nullptr;
     StoreGuest(reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, session)), nullSession, __func__);
+    SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(copy.session));
+}
+
+int APS5_VABI SSL_set_session_nid_postfix(LibreSslSsl* ssl, LibreSslSession* session) {
+    if (!ssl) APS5_INVALID_ARG_EX;
+    if (!session) {
+        LibreSslClearSession_nid_no_patch(ssl);
+        return 1;
+    }
+    const LibreSslSsl copy = LoadGuest(ssl, __func__);
+    const LibreSslSession sessionCopy = LoadGuest(session, __func__);
+    auto* const sessionField = reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, session));
+    auto* const verifyField = reinterpret_cast<std::int64_t*>(reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, verifyResult));
+    // Write the current values back first: a fault here happens before any ownership change.
+    StoreGuest(sessionField, copy.session, __func__);
+    StoreGuest(verifyField, copy.verifyResult, __func__);
+    AdjustSessionReferences(session, 1, __func__);
+    void* const adopted = session;
+    StoreGuest(sessionField, adopted, __func__);
+    StoreGuest(verifyField, sessionCopy.verifyResult, __func__);
+    if (copy.session) SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(copy.session));
     return 1;
 }
 
-void APS5_VABI SSL_SESSION_free_nid_postfix(void* pointer) {
-    if (!pointer) return;
-    auto* session = static_cast<LibreSslSession*>(pointer);
+void APS5_VABI SSL_SESSION_free_nid_postfix(LibreSslSession* session) {
+    if (!session) return;
     const LibreSslSession copy = LoadGuest(session, __func__);
     if (AdjustSessionReferences(session, -1, __func__) - 1 > 0) return;
     if (copy.peer) X509_free_nid_postfix(copy.peer);
