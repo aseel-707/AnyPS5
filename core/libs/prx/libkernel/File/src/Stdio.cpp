@@ -42,10 +42,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#ifdef __APPLE__
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
-#endif
 
 static_assert(sizeof(KernelIovec) == sizeof(GuestSockets::Iovec));
 static_assert(sizeof(KernelIovec) == sizeof(AppArchiveBuffer) && offsetof(KernelIovec, length) == offsetof(AppArchiveBuffer, Length));
@@ -2128,26 +2124,8 @@ static int CopyIovecs(const KernelIovec* iov, int iovcnt, std::vector<KernelIove
     const auto bytes = static_cast<std::size_t>(iovcnt) * sizeof(KernelIovec);
     const auto address = reinterpret_cast<std::uintptr_t>(iov);
     if (address == 0 || bytes > UINTPTR_MAX - address) return SceErrorFromErrno(GUEST_EFAULT);
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(iov, bytes);
     vectors.resize(static_cast<std::size_t>(iovcnt));
-#ifdef _WIN32
-    SIZE_T copied = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), iov, vectors.data(), bytes, &copied) || copied != bytes) return SceErrorFromErrno(GUEST_EFAULT);
-#elif defined(__linux__)
-    iovec local{vectors.data(), bytes};
-    iovec remote{const_cast<KernelIovec*>(iov), bytes};
-    const int saved = errno;
-    const auto copied = ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0);
-    if (copied < 0 && errno != EFAULT) throw std::runtime_error("iovec: process_vm_readv failed with errno " + std::to_string(errno));
-    errno = saved;
-    if (copied < 0 || static_cast<std::size_t>(copied) != bytes) return SceErrorFromErrno(GUEST_EFAULT);
-#elif defined(__APPLE__)
-    mach_vm_size_t copied = 0;
-    if (::mach_vm_read_overwrite(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(iov), bytes,
-            reinterpret_cast<mach_vm_address_t>(vectors.data()), &copied) != KERN_SUCCESS || copied != bytes) return SceErrorFromErrno(GUEST_EFAULT);
-#else
-    throw std::runtime_error("iovec: checked guest copies are not implemented on this host");
-#endif
+    if (!GuestCopyIn_nid_no_patch(vectors.data(), iov, bytes)) return SceErrorFromErrno(GUEST_EFAULT);
     std::size_t total = 0;
     for (const auto& vector : vectors) {
         if (vector.length > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) - total) return SceErrorFromErrno(GUEST_EINVAL);
