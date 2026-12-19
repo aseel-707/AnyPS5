@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/DrawPerformanceMode.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -6383,7 +6384,7 @@ VertexPlanScratchState ThreadVertexPlanScratch() {
 }
 
 bool DrawPipelineEnabled() {
-    static const bool enabled = std::getenv("APS5_DRAW_PIPELINE") != nullptr;
+    static const bool enabled = AgcDriver::DrawPerformanceMode::Configured().pipeline;
     return enabled;
 }
 
