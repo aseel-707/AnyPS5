@@ -12,6 +12,8 @@
 namespace AgcDriver::Graphics {
 namespace {
 
+constexpr auto thickLayoutError = "AGC graphics: a PS4 thick color target interleaves four slices per micro tile and is addressed through its 3D surface, not a 2D layout";
+
 void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(reason);
 }
@@ -199,7 +201,7 @@ ColorTargetLayout::ColorTargetLayout(std::uint32_t width, std::uint32_t height, 
 }
 
 std::size_t ColorTargetLayout::offset(std::uint32_t x, std::uint32_t y) const {
-    require(!thick, "AGC graphics: a PS4 thick color target interleaves four slices per micro tile and is addressed through its 3D surface, not a 2D layout");
+    require(!thick, thickLayoutError);
     if (ColorTileModeIsLinear(mode)) return (static_cast<std::size_t>(y) * pitch + x) * elementBytes;
     const auto block = static_cast<std::size_t>(y / blockHeight) * (pitch / blockWidth) + x / blockWidth;
     if (gcn) {
@@ -225,6 +227,7 @@ std::size_t ColorTargetLayout::Offset(std::uint32_t x, std::uint32_t y) const {
 }
 
 ColorAxisOffsets ColorTargetLayout::AxisOffsets() const {
+    require(!thick, thickLayoutError);
     ColorAxisOffsets axes;
     axes.xBlock.resize(width);
     axes.yBlock.resize(height);
@@ -267,20 +270,55 @@ ColorAxisOffsets ColorTargetLayout::AxisOffsets() const {
     return axes;
 }
 
+template<bool toTiled>
+void ColorTargetLayout::transferColorTarget(std::span<const std::byte> source, std::span<std::byte> destination) const {
+    const auto copy = [&](std::size_t linear, std::size_t tiled, std::size_t count) {
+        if constexpr (toTiled) std::memcpy(destination.data() + tiled, source.data() + linear, count);
+        else std::memcpy(destination.data() + linear, source.data() + tiled, count);
+    };
+    const auto rowBytes = static_cast<std::size_t>(width) * elementBytes;
+    if (ColorTileModeIsLinear(mode)) {
+        const auto stride = static_cast<std::size_t>(pitch) * elementBytes;
+        for (std::uint32_t y = 0; y < height; ++y) copy(y * rowBytes, y * stride, rowBytes);
+        return;
+    }
+    if (width == 1 || height == 1 || width * height <= 16u) {
+        for (std::uint32_t y = 0; y < height; ++y) {
+            for (std::uint32_t x = 0; x < width; ++x) copy(y * rowBytes + x * elementBytes, offset(x, y), elementBytes);
+        }
+        return;
+    }
+    const auto axes = AxisOffsets();
+    const auto columns = width;
+    const auto rows = height;
+    const auto* blocks = axes.xBlock.data();
+    const auto* swizzles = axes.xSwizzle.data();
+    const auto transfer = [&]<std::size_t size>() {
+        for (std::uint32_t y = 0; y < rows; ++y) {
+            const auto row = y * rowBytes;
+            const auto block = axes.yBlock[y];
+            const auto swizzle = axes.ySwizzle[y] ^ axes.pipeBankXor;
+            for (std::uint32_t x = 0; x < columns; ++x) copy(row + x * size, block + blocks[x] + (swizzle ^ swizzles[x]), size);
+        }
+    };
+    switch (elementBytes) {
+        case 1: return transfer.template operator()<1>();
+        case 2: return transfer.template operator()<2>();
+        case 4: return transfer.template operator()<4>();
+        case 8: return transfer.template operator()<8>();
+        case 16: return transfer.template operator()<16>();
+        default: throw std::runtime_error("AGC graphics: unsupported color element size");
+    }
+}
+
 void ColorTargetLayout::Detile(std::span<const std::byte> source, std::span<std::byte> destination) const {
     require(source.size() == Bytes() && destination.size() == LinearBytes(), "AGC graphics: color detile buffer size mismatch");
-    for (std::uint32_t y = 0; y < height; ++y) {
-        auto* row = destination.data() + static_cast<std::size_t>(y) * width * elementBytes;
-        for (std::uint32_t x = 0; x < width; ++x) std::memcpy(row + static_cast<std::size_t>(x) * elementBytes, source.data() + offset(x, y), elementBytes);
-    }
+    transferColorTarget<false>(source, destination);
 }
 
 void ColorTargetLayout::Tile(std::span<const std::byte> source, std::span<std::byte> destination) const {
     require(source.size() == LinearBytes() && destination.size() == Bytes(), "AGC graphics: color tile buffer size mismatch");
-    for (std::uint32_t y = 0; y < height; ++y) {
-        const auto* row = source.data() + static_cast<std::size_t>(y) * width * elementBytes;
-        for (std::uint32_t x = 0; x < width; ++x) std::memcpy(destination.data() + offset(x, y), row + static_cast<std::size_t>(x) * elementBytes, elementBytes);
-    }
+    transferColorTarget<true>(source, destination);
 }
 
 CmaskLayout::CmaskLayout(std::uint32_t width, std::uint32_t height) : width(width), height(height), blocksPerRow((width + 1023u) / 1024u), bytes(0) {
