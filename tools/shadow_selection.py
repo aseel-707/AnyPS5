@@ -22,6 +22,8 @@ ATTEMPT_FAILED = re.compile(r"Test +#\d+: (\S+) \.+\*\*\*(?:Failed|Timeout|Excep
 DURATION = re.compile(r"Test +#\d+: (\S+) \.+.*?([0-9.]+) sec")
 TOTAL = re.compile(r"Total Test time \(real\) = +([0-9.]+) sec")
 FAILED_START = "The following tests FAILED:"
+NOT_EXECUTED = "***Not Run"
+SKIPPED = "***Skipped"
 FAILED_LINE = re.compile(r"^\s+\d+ - (\S+) \(")
 
 
@@ -30,7 +32,7 @@ def ctest_results(text):
     for line in text.splitlines():
         line = line.rstrip("\r")
         match = RESULT.search(line)
-        if match:
+        if match and NOT_EXECUTED not in line and SKIPPED not in line:
             ran.add(match.group(1))
         attempt = ATTEMPT_FAILED.search(line)
         if attempt:

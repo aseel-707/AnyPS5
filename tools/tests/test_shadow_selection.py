@@ -41,6 +41,13 @@ RETRY_LOG = """
 
 
 class ShadowSelectionTests(unittest.TestCase):
+    def test_tests_that_did_not_execute_do_not_count_as_ran(self):
+        log = ("1/3 Test #1: alpha ............................***Not Run (Disabled)   0.00 sec\n"
+               "2/3 Test #2: beta .............................***Skipped   0.01 sec\n"
+               "3/3 Test #3: gamma ............................***Not Run   0.00 sec\n")
+        ran, failed = shadow_selection.ctest_results(log)
+        self.assertEqual((ran, failed), (set(), set()))
+
     def test_reads_test_times(self):
         seconds, wall = shadow_selection.ctest_seconds(LOG + RETRY_LOG)
         self.assertEqual(wall, 0.55)
