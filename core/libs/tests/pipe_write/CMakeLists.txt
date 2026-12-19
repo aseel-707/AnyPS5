@@ -7,7 +7,7 @@ if(NOT APPLE)
     message(FATAL_ERROR "The pipe-write fixture requires macOS")
 endif()
 
-add_executable(pipe_write_tests ../PipeWrite.cpp ../../prx/libkernel/Socket/src/Udp.cpp)
+add_executable(pipe_write_tests ../PipeWrite.cpp ../../prx/libkernel/Socket/src/Udp.cpp ../../prx/libkernel/Socket/src/SocketIdentity.cpp)
 target_include_directories(pipe_write_tests PRIVATE ../..)
 target_compile_features(pipe_write_tests PRIVATE cxx_std_20)
 target_link_options(pipe_write_tests PRIVATE LINKER:-dead_strip)

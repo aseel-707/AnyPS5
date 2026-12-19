@@ -177,7 +177,7 @@ static void HoldAioSource(std::uintptr_t address, std::size_t) {
 static void CheckAioProcessingOwnership(bool fail) {
     g_aioGateFails = fail;
     const auto maximum = std::numeric_limits<std::int32_t>::max();
-    AioAdvanceIdentityForTest_nid_no_patch(maximum - 2);
+    AioAdvanceIdentityForTest_nid_no_patch(maximum - 3);
     const auto completed = SubmitEmptyAio();
     const auto pending = completed + 1;
     KernelAioResult result{-7, 7};
@@ -197,18 +197,28 @@ static void CheckAioProcessingOwnership(bool fail) {
     }
     std::int32_t state = -7;
     Check(sceKernelAioPollRequest(pending, &state) == 0 && state == 2);
-    for (const auto operation : {sceKernelAioCancelRequest, sceKernelAioDeleteRequest}) {
-        state = -7;
-        bool refused = false;
-        try { operation(pending, &state); } catch (const std::runtime_error&) { refused = true; }
-        Check(refused && state == -7);
-    }
-    for (const auto operation : {sceKernelAioCancelRequests, sceKernelAioDeleteRequests}) {
+    state = -7;
+    Check(sceKernelAioCancelRequest(pending, &state) == 0 && state == 2);
+    state = -7;
+    Check(sceKernelAioDeleteRequest(pending, &state) == 0 && state == SCE_KERNEL_ERROR_EBUSY);
+    {
         std::int32_t ids[2]{completed, pending};
         std::int32_t states[2]{-7, -7};
-        bool refused = false;
-        try { operation(ids, 2, states); } catch (const std::runtime_error&) { refused = true; }
-        Check(refused && states[0] == -7 && states[1] == -7);
+        Check(sceKernelAioCancelRequests(ids, 2, states) == 0 && states[0] == 3 && states[1] == 2);
+    }
+    {
+        std::int32_t busyId = pending;
+        std::int32_t busyState = -7;
+        Check(sceKernelAioDeleteRequests(&busyId, 1, &busyState) == 0 && busyState == SCE_KERNEL_ERROR_EBUSY);
+        const auto removable = SubmitEmptyAio();
+        std::int32_t ids[2]{removable, pending};
+        std::int32_t states[2]{-7, -7};
+        bool mixedRefused = false;
+        try { sceKernelAioDeleteRequests(ids, 2, states); } catch (const std::runtime_error&) { mixedRefused = true; }
+        Check(mixedRefused && states[0] == -7 && states[1] == -7);
+        state = -7;
+        Check(sceKernelAioPollRequest(removable, &state) == 0 && state == 3);
+        DeleteAio(removable);
     }
     Check(sceKernelAioPollRequest(completed, &state) == 0 && state == 3);
     Check(sceKernelAioPollRequest(pending, &state) == 0 && state == 2);
