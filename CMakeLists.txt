@@ -842,6 +842,9 @@ if(BUILD_TESTING)
         add_test(NAME select_tests COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_select_tests.py)
         set_tests_properties(select_tests PROPERTIES TIMEOUT 20)
+        add_test(NAME shadow_selection COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shadow_selection.py)
+        set_tests_properties(shadow_selection PROPERTIES TIMEOUT 20)
         add_test(NAME relinker_test_step COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_test_step.py)
         set_tests_properties(relinker_test_step PROPERTIES TIMEOUT 20)

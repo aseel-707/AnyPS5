@@ -1044,6 +1044,28 @@ jobs:
         if: github.event_name == 'pull_request'
         shell: cmd
         run: python tools/build_changed_guest_tests.py build changed.txt --output-log ctest.log
+      - name: Restore main's test graph for the shadow test selection
+        id: shadow-graph
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test-graph.json
+          key: test-graph-${{ runner.os }}-${{ needs.eligibility.outputs.sha }}
+          restore-keys: test-graph-${{ runner.os }}-
+      - name: Compare the shadow test selection with this run
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.shadow-graph.outputs.cache-matched-key != '' }}
+        continue-on-error: true
+        env:
+          GRAPH_KEY: ${{ steps.shadow-graph.outputs.cache-matched-key }}
+        run: |
+          graph_base=${GRAPH_KEY#"test-graph-${RUNNER_OS}-"}
+          if [[ ! "$graph_base" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$graph_base" HEAD 2>/dev/null; then
+            echo "Shadow selection skipped: no test graph at a commit in this run's history"
+            exit 0
+          fi
+          git diff --name-only --no-renames -z "$graph_base" HEAD -- > shadow-changed.txt
+          python tools/shadow_selection.py compare test-graph.json shadow-changed.txt ctest.log
       - id: libs
         if: github.event_name != 'pull_request'
         shell: cmd
