@@ -1,6 +1,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libSceSaveData/include/Api.hpp"
 #include "prx/libSceSaveData.native/include/Api.hpp"
 #include <array>
@@ -36,7 +37,7 @@ void Check(bool condition, const std::string& message) {
     ++g_failures;
 }
 
-bool ThrowsOnNonEmptyTitleId() {
+bool TitleIdNeedsTitleMetadata() {
     SaveDataMountResult result{};
     SaveDataMountPs4 mount{};
     mount.user_id = 0x10000000;
@@ -48,7 +49,7 @@ bool ThrowsOnNonEmptyTitleId() {
     mount.title_id = titleId;
     try {
         static_cast<void>(sceSaveDataMount(&mount, &result));
-    } catch (const std::runtime_error&) {
+    } catch (const AppMetadataNotFound&) {
         return true;
     }
     return false;
@@ -116,7 +117,7 @@ void CheckMountParameterBoundaries() {
     Check(sceSaveDataMount3(&nullMount3, nullptr) == SaveDataErrorParameter, "mount3 null result returns PARAMETER");
     Check(sceSaveDataMount3(&nullMount3, &result) == SaveDataErrorParameter, "mount3 null dir_name returns PARAMETER");
 
-    Check(ThrowsOnNonEmptyTitleId(), "mount with non-null title_id throws not implemented");
+    Check(TitleIdNeedsTitleMetadata(), "mount with a title_id and no title metadata reports the missing metadata");
 
     Check(ThrowsOnUnknownMountMode(0), "mount with mode 0 throws unknown mount mode");
     Check(ThrowsOnUnknownMountMode(0x80000000u), "mount with unsupported flag throws unknown mount mode");

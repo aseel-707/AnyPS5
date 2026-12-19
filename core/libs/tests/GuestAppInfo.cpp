@@ -2,8 +2,10 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "SceTypes.hpp"
 #include "tests/CommandLineArgument.hpp"
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -23,6 +25,21 @@ struct AppInfo {
     char titleId[14];
     char unknown2[0x3c];
 };
+
+static void CheckUnusedPids(int self) {
+    std::array<std::uint8_t, 0x100> expected;
+    expected.fill(0x5a);
+    auto output = expected;
+    for (int pid : {-1, self == 1 ? 2 : 1}) {
+        *__error_nid_postfix() = 71;
+        Require(sceKernelGetAppInfo(pid, output.data()) == SCE_KERNEL_ERROR_ESRCH);
+        Require(*__error_nid_postfix() == 3);
+        Require(output == expected);
+        *__error_nid_postfix() = 71;
+        Require(sceKernelGetAppInfo(pid, nullptr) == SCE_KERNEL_ERROR_ESRCH);
+        Require(*__error_nid_postfix() == 3);
+    }
+}
 
 static void WriteParamSfo(const std::filesystem::path& path) {
     const char title[] = "Example";
@@ -80,6 +97,7 @@ int main(int argc, char** argv) {
     AppInfo info;
     std::memset(&info, 0x5a, sizeof(info));
     const int self = getpid_nid_postfix();
+    CheckUnusedPids(self);
     Require(sceKernelGetAppInfo(self, &info) == 0);
     Require(info.appId == 1);
     Require(std::strcmp(info.titleId, "PPSA97358") == 0);
