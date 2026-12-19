@@ -68,6 +68,7 @@ def compare(graph, changed, ran, failed, seconds=None):
     return {"mode": "selected", "full_run_paths": [], "ran": len(ran), "failed": sorted(failed),
             "selected": len(picked), "selected_that_ran": len(picked & ran),
             "missed": sorted((failed & known) - picked), "unknown": sorted(failed - known),
+            "omitted": len(known - picked), "omitted_that_ran": len((known - picked) & ran),
             "test_seconds": round(sum(seconds.values()), 1),
             "selected_test_seconds": round(sum(seconds[name] for name in picked & set(seconds)), 1)}
 
@@ -96,7 +97,8 @@ def run_compare(args):
         line = f"Shadow selection: full run ({', '.join(report['full_run_paths'][:5])}); {report['ran']} tests ran"
     else:
         line = (f"Shadow selection: {report['selected']} of {len(graph['tests'])} graph tests selected; "
-                f"{report['ran']} tests ran; {len(report['failed'])} failed; {len(report['missed'])} missed by selection")
+                f"{report['ran']} tests ran; {len(report['failed'])} failed; {len(report['missed'])} missed by selection; "
+                f"{report['omitted_that_ran']} of the {report['omitted']} tests it would leave out ran in this job")
     timing = f"Test time: {wall if wall is not None else '?'} s wall; {report['test_seconds']} s summed over tests"
     if report["selected_test_seconds"] is not None:
         timing += f", {report['selected_test_seconds']} s of it in the selected tests"

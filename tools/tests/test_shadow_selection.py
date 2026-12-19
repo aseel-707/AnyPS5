@@ -62,6 +62,11 @@ class ShadowSelectionTests(unittest.TestCase):
         self.assertEqual(report["mode"], "selected")
         self.assertEqual(report["selected"], 1)
         self.assertEqual(report["missed"], ["beta"])
+        self.assertEqual((report["omitted"], report["omitted_that_ran"]), (1, 1))
+
+    def test_counts_left_out_tests_that_did_not_run(self):
+        report = shadow_selection.compare(GRAPH, ["core/libs/alpha/a.hpp"], {"alpha"}, set())
+        self.assertEqual((report["omitted"], report["omitted_that_ran"]), (1, 0))
 
     def test_failed_test_inside_the_selection_is_not_missed(self):
         report = shadow_selection.compare(GRAPH, ["core/libs/beta/b.cpp"], {"beta"}, {"beta"})

@@ -223,7 +223,7 @@ def paths(arguments):
 def environment_paths(values):
     for value in [values] if isinstance(values, str) else values or ():
         for part in re.split(r"[;=]", value):
-            part = re.sub(r"^[a-z_]+:(?=(?:[A-Za-z]:)?[/\\])", "", part)
+            part = re.sub(r"^[a-z_]{2,}:(?=(?:[A-Za-z]:)?[/\\])", "", part)
             if os.path.isabs(part):
                 yield part
 
