@@ -32,7 +32,7 @@ def ctest_results(text):
             ran.add(match.group(1))
         attempt = ATTEMPT_FAILED.search(line)
         if attempt:
-            failed.add(attempt.group(1))  # a failed attempt counts even if a retry passed
+            failed.add(attempt.group(1))
         if line.startswith(FAILED_START):
             listing = True
             continue
