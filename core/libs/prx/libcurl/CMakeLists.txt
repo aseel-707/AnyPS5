@@ -72,6 +72,14 @@ if(APPLE)
     list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures})
 endif()
 
+set(ANYPS5_CURL_CONFIGURE_SEED "" CACHE FILEPATH "Initial cache with curl's configure check results")
+if(ANYPS5_CURL_CONFIGURE_SEED)
+    get_filename_component(curlConfigureSeed "${ANYPS5_CURL_CONFIGURE_SEED}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
+    if(EXISTS "${curlConfigureSeed}")
+        list(PREPEND curlBackendOptions -C ${curlConfigureSeed})
+    endif()
+endif()
+
 ExternalProject_Add(anyps5_curl_build
     SOURCE_DIR ${curlSourceDir}
     BINARY_DIR ${curlBackendDir}
