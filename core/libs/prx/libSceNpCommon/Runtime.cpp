@@ -344,11 +344,9 @@ bool SameCommId(const NpCommunicationId& lhs, const NpCommunicationId& rhs) {
 NpCommunicationId LoadCommId(const NpCommunicationId* value, const char* function) {
     return LoadGuestOrFault<NpCommunicationId>(value, function);
 }
-constexpr std::size_t NP_SDK_VERSION_SIZE = 8;
 constexpr std::size_t NP_RFC3339_BUFFER_MIN = 0x80;
 constexpr std::size_t NP_USER_ID_LIST_SIZE = 20;
 constexpr int USER_ID_INVALID = -1;
-constexpr KernelClockid NP_SYSTEM_CLOCK = 4;
 
 static_assert(sizeof(SceKernelSystemSwVersion) == 0x28);
 
