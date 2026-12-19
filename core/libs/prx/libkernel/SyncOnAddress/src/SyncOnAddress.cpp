@@ -1327,10 +1327,7 @@ int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t va
             if (object != nullptr) {
                 const auto guestAddress = reinterpret_cast<std::uintptr_t>(object);
                 if (guestAddress <= std::numeric_limits<std::uintptr_t>::max() - offsetof(UserMutex, flags)) {
-                    std::uint32_t loaded = 0;
-                    if (GuestCopyIn_nid_no_patch(&loaded, reinterpret_cast<const std::uint8_t*>(guestAddress + offsetof(UserMutex, flags)), sizeof(loaded))) {
-                        flags = loaded;
-                    }
+                    flags = TryLoadAddressValue(reinterpret_cast<std::uint32_t*>(guestAddress + offsetof(UserMutex, flags)));
                 }
             }
             if (!flags) {
