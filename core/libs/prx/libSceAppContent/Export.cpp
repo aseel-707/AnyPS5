@@ -361,13 +361,13 @@ int APS5_VABI sceAppContentDownloadDataGetAvailableSpaceKb(const AppContentMount
         errno = savedErrno;
         return copied;
     };
-    if (quotaKb == 0) {
-        return writeOut(0) ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
-    }
     const auto directory = ResolvePathNoFollow_nid_no_patch(mount->data);
     if (IsDownloadLink(directory)) {
         errno = savedErrno;
         return SCE_APP_CONTENT_ERROR_NOT_MOUNTED;
+    }
+    if (quotaKb == 0) {
+        return writeOut(0) ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
     }
     if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
     for (std::filesystem::recursive_directory_iterator it(directory), end; it != end; ++it) {
