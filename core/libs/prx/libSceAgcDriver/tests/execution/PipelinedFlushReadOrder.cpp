@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/DrawPerformanceMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -284,7 +285,12 @@ void TestMultisampledSingleClearDrainsDrawPipeline() {
 }
 
 int main() {
-    if (std::getenv("APS5_PIPELINED_DRAWS") == nullptr) {
+#ifdef _WIN32
+    _putenv_s("ANYPS5_PERFORMANCE_MODE", "");
+#else
+    unsetenv("ANYPS5_PERFORMANCE_MODE");
+#endif
+    if (AgcDriver::DrawPerformanceMode::Read().usesDefaultDepth) {
 #ifdef _WIN32
         _putenv_s("APS5_PIPELINED_DRAWS", "32");
 #else

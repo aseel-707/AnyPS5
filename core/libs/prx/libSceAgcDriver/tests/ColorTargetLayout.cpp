@@ -282,15 +282,35 @@ void RunColorTargetLayoutTests() {
     ReadColorTarget(target, readback);
     Require(readback == pixels && guest[0] == std::byte{0x6b}, "display XOR guest color transfer lost pixels or wrote the untagged block origin");
 
-    for (const auto mode : {ColorTileMode::Linear, ColorTileMode::GcnLinear, ColorTileMode::Standard4KB, ColorTileMode::Standard64KB, ColorTileMode::S4KBX, ColorTileMode::D4KBX, ColorTileMode::Z64KBX, ColorTileMode::D64KBX, ColorTileMode::RenderTarget, ColorTileMode::GcnThin1D, ColorTileMode::GcnDisplay1D, ColorTileMode::GcnDisplay2D, ColorTileMode::GcnThin2D}) {
+    const ColorTargetLayout thickLayout(8, 8, ColorTileMode::GcnThick1D);
+    std::vector<std::byte> thickLinear(thickLayout.LinearBytes());
+    std::vector<std::byte> thickTiled(thickLayout.Bytes());
+    reject([&] { thickLayout.AxisOffsets(); });
+    reject([&] { thickLayout.Tile(thickLinear, thickTiled); });
+    reject([&] { thickLayout.Detile(thickTiled, thickLinear); });
+
+    for (const auto mode : {ColorTileMode::Linear, ColorTileMode::GcnLinear, ColorTileMode::Standard4KB, ColorTileMode::Standard64KB, ColorTileMode::S4KBX, ColorTileMode::D4KBX, ColorTileMode::Z64KBX, ColorTileMode::D64KBX, ColorTileMode::RenderTarget, ColorTileMode::GcnThin1D, ColorTileMode::GcnDisplay1D, ColorTileMode::GcnDisplay2D, ColorTileMode::GcnThin2D, ColorTileMode::GcnDisplayPrt, ColorTileMode::GcnDisplay2DPrt, ColorTileMode::GcnThinPrt, ColorTileMode::GcnThin2DPrt}) {
         for (const std::uint32_t bpe : {1u, 2u, 4u, 8u, 16u}) {
             const auto bankXor = mode == ColorTileMode::S4KBX || mode == ColorTileMode::D4KBX ? 0x0a00u : mode == ColorTileMode::RenderTarget || mode == ColorTileMode::D64KBX || mode == ColorTileMode::Z64KBX ? 0x4600u : mode == ColorTileMode::GcnDisplay2D || mode == ColorTileMode::GcnThin2D ? GcnLayerBankXor(GcnTiling(ColorTextureTileMode(mode), bpe), 1u) : 0u;
-            for (const auto [w, h] : {std::pair{1u, 1u}, std::pair{517u, 1u}, std::pair{1u, 263u}, std::pair{517u, 263u}}) {
+            for (const auto [w, h] : {std::pair{1u, 1u}, std::pair{4u, 4u}, std::pair{517u, 1u}, std::pair{1u, 263u}, std::pair{517u, 263u}}) {
                 const ColorTargetLayout layout(w, h, mode, bpe, bankXor);
                 const auto axes = layout.AxisOffsets();
+                std::vector<std::byte> source(layout.LinearBytes());
+                for (std::size_t i = 0; i < source.size(); ++i) source[i] = static_cast<std::byte>((i * 31u + i / 127u) & 255u);
+                std::vector<std::byte> expected(layout.Bytes(), std::byte{0x5a});
+                auto actual = expected;
                 for (std::uint32_t y = 0; y < h; ++y) {
-                    for (std::uint32_t x = 0; x < w; ++x) Require(axes.Offset(x, y) == layout.Offset(x, y), "a color layout's per-axis offsets differ from its texel offset");
+                    for (std::uint32_t x = 0; x < w; ++x) {
+                        const auto offset = layout.Offset(x, y);
+                        Require(axes.Offset(x, y) == offset, "a color layout's per-axis offsets differ from its texel offset");
+                        std::memcpy(expected.data() + offset, source.data() + (y * w + x) * bpe, bpe);
+                    }
                 }
+                layout.Tile(source, actual);
+                Require(actual == expected, "color tiling changed a texel or padding byte");
+                std::vector<std::byte> decoded(source.size());
+                layout.Detile(expected, decoded);
+                Require(decoded == source, "color detiling differs from scalar addressing");
             }
         }
     }
