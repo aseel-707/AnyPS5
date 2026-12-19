@@ -18,7 +18,8 @@ REGISTRATION = importlib.util.module_from_spec(REGISTRATION_SPEC)
 REGISTRATION_SPEC.loader.exec_module(REGISTRATION)
 
 FULL = re.compile(r"^CMakeLists\.txt$|^core/libs/CMakeLists\.txt$|^\.github/workflows/build\.yml$"
-                  r"|^3rdparty/|^cmake/|^\.gitmodules$|^tools/select_tests\.py$")
+                  r"|^3rdparty/|^cmake/|^\.gitmodules$|^tools/select_tests\.py$|^tools/check_test_registration\.py$"
+                  r"|^tools/build_changed_guest_tests\.py$|^tools/build_mingw_host_only_tests\.py$")
 LOCAL = re.compile(r"(^|/)CMakeLists\.txt$|\.cmake$")
 BATCH = 20000
 CTEST_INDEX_PREFIX = "0,0,0,"
@@ -219,6 +220,14 @@ def paths(arguments):
             yield value
 
 
+def environment_paths(values):
+    for value in [values] if isinstance(values, str) else values or ():
+        for part in re.split(r"[;=]", value):
+            part = re.sub(r"^[a-z_]{2,}:(?=(?:[A-Za-z]:)?[/\\])", "", part)
+            if os.path.isabs(part):
+                yield part
+
+
 def changed_paths(path):
     data = Path(path).read_bytes()
     if b"\0" in data:
@@ -333,6 +342,8 @@ def dump(build, out):
             node = graph["nodes"][node].get("parent")
         props = {p["name"]: p["value"] for p in test.get("properties", [])}
         inputs = {repo(a) for a in paths((test.get("command") or [])[1:])} - {None}
+        inputs.update({repo(path) for name in ("ENVIRONMENT", "ENVIRONMENT_MODIFICATION")
+                       for path in environment_paths(props.get(name))} - {None})
         inputs.update(path for target in arguments[test["name"]] & outputs for path in closures[target])
         tests[test["name"]] = {"registered": sorted(registered - {None}), "arguments": sorted(inputs),
                                "requires": props.get("FIXTURES_REQUIRED", []), "sets": props.get("FIXTURES_SETUP", []),
