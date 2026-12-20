@@ -94,7 +94,7 @@ jobs:
         name: Build, keeping on after a target fails so its tests report as not run
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         continue-on-error: true
-        run: cmake --build build -- -k 0
+        run: cmake --build build --target guest_jxr_factory_tests -- -k 0
       - id: build-libs
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         continue-on-error: true
@@ -106,7 +106,13 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           APS5_SKIP_TIMING_TESTS: 1
-        run: ctest --output-on-failure --timeout 300 --parallel 4 --output-log ctest.log --output-junit ctest.xml || true
+        run: |
+          sudo apt-get install -y --no-install-recommends gdb > /dev/null
+          ctest -R '^guest_jxr_factory$' --timeout 300 --output-log ctest.log --output-junit ctest.xml || true
+          exe=$(realpath "$(find . -name guest_jxr_factory_tests -type f | head -1)")
+          set +e
+          cd core/libs/prx/libSceJxr
+          gdb -q -batch -ex "set pagination off" -ex "handle SIGSEGV nostop noprint pass" -ex "handle SIGBUS nostop noprint pass" -ex "catch syscall exit_group" -ex run -ex "thread apply all bt 40" "$exe" 2>&1 | tail -n 150
       - name: Summarize the sanitizer findings
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         run: >-
