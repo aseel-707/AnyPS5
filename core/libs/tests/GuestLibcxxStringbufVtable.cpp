@@ -35,7 +35,9 @@ struct GuestString {
     explicit GuestString(std::string_view text = {}) {
         Require(text.size() <= 22);
         bytes[0] = static_cast<unsigned char>(text.size() << 1);
-        std::memcpy(bytes.data() + 1, text.data(), text.size());
+        if (!text.empty()) {
+            std::memcpy(bytes.data() + 1, text.data(), text.size());
+        }
     }
 
     bool IsLong() const { return (bytes[0] & 1) != 0; }
