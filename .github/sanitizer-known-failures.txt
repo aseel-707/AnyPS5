@@ -1,0 +1,1 @@
+guest_ampr_markers address On x86-64 Linux the AddressSanitizer shadow gap covers about 2 GiB to 2 TiB, so sceKernelMapFlexibleMemory cannot return the address below 1 TiB that the 40-bit 0x205 packet encodes
