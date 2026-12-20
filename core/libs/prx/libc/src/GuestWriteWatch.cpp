@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -66,7 +67,7 @@
 namespace GuestWriteWatch {
 namespace {
 
-#if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
+#if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS) || defined(__APPLE__)
 template <typename TTrap>
 bool TrapBefore(const TTrap& left, const TTrap& right) noexcept {
     if (left.first != right.first) return left.first < right.first;
@@ -93,14 +94,112 @@ void InsertSortedTrap(std::vector<TTrap>& traps, TTrap&& trap) {
     UpdateMaxLastFrom(traps, index);
 }
 
+template <typename TVector>
+auto FirstOverlapIterator(TVector& traps, std::uintptr_t first) noexcept {
+    return std::upper_bound(traps.begin(), traps.end(), first, [](std::uintptr_t address, const auto& trap) noexcept {
+        return address < trap.maxLast;
+    });
+}
+
+template <typename TTrap, typename TPredicate>
+bool HasOverlappingTrap(const std::vector<TTrap>& traps, std::uintptr_t first, std::uintptr_t last, TPredicate&& predicate) noexcept {
+    if (last <= first || traps.empty()) return false;
+    auto it = FirstOverlapIterator(traps, first);
+    for (; it != traps.end() && it->first < last; ++it) {
+        if (it->last <= first) continue;
+        if (predicate(*it)) return true;
+    }
+    return false;
+}
+
+template <typename TTrap>
+bool HasOverlappingTrap(const std::vector<TTrap>& traps, std::uintptr_t first, std::uintptr_t last) noexcept {
+    return HasOverlappingTrap(traps, first, last, [](const TTrap&) noexcept { return true; });
+}
+
+template <typename TVector, typename TPredicate>
+auto FindExactTrap(TVector& traps, std::uintptr_t first, std::uintptr_t last, std::uintptr_t begin, std::uintptr_t end, TPredicate&& predicate) noexcept {
+    struct Key {
+        std::uintptr_t begin;
+        std::uintptr_t end;
+        std::uintptr_t first;
+        std::uintptr_t last;
+    };
+    const Key key{begin, end, first, last};
+    auto it = std::lower_bound(traps.begin(), traps.end(), key, [](const auto& trap, const Key& target) noexcept {
+        if (trap.first != target.first) return trap.first < target.first;
+        if (trap.last != target.last) return trap.last < target.last;
+        if (trap.begin != target.begin) return trap.begin < target.begin;
+        return trap.end < target.end;
+    });
+    for (; it != traps.end() && it->first == first && it->last == last && it->begin == begin && it->end == end; ++it) {
+        if (predicate(*it)) return it;
+    }
+    return traps.end();
+}
+
+template <typename TVector>
+auto FindExactTrap(TVector& traps, std::uintptr_t first, std::uintptr_t last, std::uintptr_t begin, std::uintptr_t end) noexcept {
+    return FindExactTrap(traps, first, last, begin, end, [](const auto&) noexcept { return true; });
+}
+#endif
+
+#if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
+template <typename TTrap>
+bool TrapPageClosed(const std::vector<TTrap>& traps, std::uintptr_t pageBytes, std::uintptr_t page) noexcept {
+    auto it = FirstOverlapIterator(traps, page);
+    for (; it != traps.end() && it->first <= page; ++it) {
+        if (it->last <= page) continue;
+        if (it->open[(page - it->first) / pageBytes] == 0) return true;
+    }
+    return false;
+}
+
+template <typename TTrap, typename TOwner>
+bool TrapPageOwnedBy(const std::vector<TTrap>& traps, std::uintptr_t page, TOwner owner) noexcept {
+    auto it = FirstOverlapIterator(traps, page);
+    for (; it != traps.end() && it->first <= page; ++it) {
+        if (it->last <= page) continue;
+        if (it->owner == owner) return true;
+    }
+    return false;
+}
+
+template <typename TTrap>
+void OpenTrapPage(std::vector<TTrap>& traps, std::uintptr_t pageBytes, std::uintptr_t page) noexcept {
+    auto it = FirstOverlapIterator(traps, page);
+    for (; it != traps.end() && it->first <= page; ++it) {
+        if (it->last <= page) continue;
+        it->open[(page - it->first) / pageBytes] = 1;
+    }
+}
+
+template <typename TTrap>
+std::uintptr_t NextClosedTrapPage(const std::vector<TTrap>& traps, std::uintptr_t pageBytes, std::uintptr_t page, std::uintptr_t limit) noexcept {
+    if (limit <= page || traps.empty()) return limit;
+    std::uintptr_t result = limit;
+    auto it = FirstOverlapIterator(traps, page);
+    for (; it != traps.end() && it->first < result; ++it) {
+        if (it->last <= page) continue;
+        const auto start = std::max(it->first, page);
+        const auto stop = std::min(it->last, result);
+        for (auto at = start; at < stop; at += pageBytes) {
+            if (it->open[(at - it->first) / pageBytes] == 0) {
+                result = at;
+                break;
+            }
+            if (pageBytes > std::numeric_limits<std::uintptr_t>::max() - at) break;
+        }
+    }
+    return result;
+}
+
 template <typename TTrap>
 void CollectTrappedIntervals(const std::vector<TTrap>& traps, std::uintptr_t pageBytes, std::uintptr_t begin, std::uintptr_t end, std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& intervals) {
     if (end <= begin || traps.empty()) return;
     const auto first = begin & ~(pageBytes - 1);
     const auto pageEnd = [pageBytes](std::uintptr_t address) { return (address + pageBytes - 1) & ~(pageBytes - 1); };
-    auto it = std::upper_bound(traps.begin(), traps.end(), first, [](std::uintptr_t address, const TTrap& trap) {
-        return address < trap.maxLast;
-    });
+    auto it = FirstOverlapIterator(traps, first);
     for (; it != traps.end() && it->first < end; ++it) {
         if (it->last <= first) continue;
         const auto trapFirst = std::max(it->first, first);
@@ -688,9 +787,22 @@ public:
 
     void Registered(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
         const std::lock_guard lock(_lock);
-        if (std::erase_if(_traps, [&](const Trap& trap) { return trap.owner == 0 && trap.first < pageEnd(end) && pageStart(begin) < trap.last; }) != 0) {
-            UpdateMaxLastFrom(_traps, 0);
+        bool erased = false;
+        std::size_t firstErased = _traps.size();
+        for (auto it = FirstOverlapIterator(_traps, first); it != _traps.end() && it->first < last;) {
+            if (it->owner == 0 && it->last > first) {
+                erased = true;
+                firstErased = std::min(firstErased, static_cast<std::size_t>(it - _traps.begin()));
+                it = _traps.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (erased) {
+            UpdateMaxLastFrom(_traps, firstErased);
             _dropped.fetch_add(1, std::memory_order_release);
         }
         eraseProtections(begin, end);
@@ -700,17 +812,21 @@ public:
 
     void Forget(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
         const std::lock_guard lock(_lock);
         std::vector<Trap> dropped;
-        for (auto it = _traps.begin(); it != _traps.end();) {
-            if (it->owner == 0 && it->first < pageEnd(end) && pageStart(begin) < it->last) {
+        std::size_t firstErased = _traps.size();
+        for (auto it = FirstOverlapIterator(_traps, first); it != _traps.end() && it->first < last;) {
+            if (it->owner == 0 && it->last > first) {
                 dropped.push_back(std::move(*it));
+                firstErased = std::min(firstErased, static_cast<std::size_t>(it - _traps.begin()));
                 it = _traps.erase(it);
             } else {
                 ++it;
             }
         }
-        if (!dropped.empty()) UpdateMaxLastFrom(_traps, 0);
+        if (!dropped.empty()) UpdateMaxLastFrom(_traps, firstErased);
         for (const auto& trap : dropped) restore(trap);
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
         eraseProtections(begin, end);
@@ -727,10 +843,12 @@ public:
         const auto last = pageEnd(end);
         const std::lock_guard lock(_lock);
         std::vector<Trap> dropped;
-        for (auto it = _traps.begin(); it != _traps.end();) {
-            if (it->first < last && first < it->last) {
+        std::size_t firstErased = _traps.size();
+        for (auto it = FirstOverlapIterator(_traps, first); it != _traps.end() && it->first < last;) {
+            if (it->last > first) {
                 if (it->owner == 0) {
                     dropped.push_back(std::move(*it));
+                    firstErased = std::min(firstErased, static_cast<std::size_t>(it - _traps.begin()));
                     it = _traps.erase(it);
                     continue;
                 }
@@ -742,7 +860,7 @@ public:
             }
             ++it;
         }
-        if (!dropped.empty()) UpdateMaxLastFrom(_traps, 0);
+        if (!dropped.empty()) UpdateMaxLastFrom(_traps, firstErased);
         for (const auto& trap : dropped) restoreExcluding(trap, first, last, newProtection);
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
         eraseProtections(begin, end);
@@ -791,7 +909,9 @@ public:
         if (end <= begin || _resolver.load(std::memory_order_acquire) == nullptr) return false;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
-        const auto held = [&] { return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; }); };
+        const auto held = [&] {
+            return FindExactTrap(_traps, first, last, begin, end, [](const Trap& trap) noexcept { return trap.owner == 0; }) != _traps.end();
+        };
         {
             const std::lock_guard lock(_lock);
             if (held()) return true;
@@ -805,7 +925,7 @@ public:
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
         if (!protectionIs(first, last, PROT_READ | PROT_WRITE)) return false;
-        if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& held) { return held.owner != 0 && held.first < last && first < held.last; })) return false;
+        if (HasOverlappingTrap(_traps, first, last, [](const Trap& held) noexcept { return held.owner != 0; })) return false;
         if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) return false;
         InsertSortedTrap(_traps, std::move(trap));
         _trapping.store(true, std::memory_order_release);
@@ -818,16 +938,24 @@ public:
 
     void ReleaseReads(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
+        const auto self = CurrentThread();
         const std::unique_lock transitionLock(_transitionLock);
-        const std::lock_guard lock(_lock);
-        const auto found = std::find_if(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; });
-        if (found == _traps.end()) return;
-        const auto index = static_cast<std::size_t>(found - _traps.begin());
-        const auto released = std::move(*found);
-        _traps.erase(found);
-        UpdateMaxLastFrom(_traps, index);
-        _dropped.fetch_add(1, std::memory_order_release);
-        restore(released);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        std::uint64_t batch = 0;
+        bool skippedDueToOverlap = false;
+        {
+            const std::lock_guard lock(_lock);
+            const auto found = FindExactTrap(_traps, first, last, begin, end, [](const Trap& trap) noexcept { return trap.owner == 0; });
+            if (found == _traps.end()) return;
+            batch = ++_batches;
+            found->owner = self;
+            found->batch = batch;
+            _dropped.fetch_add(1, std::memory_order_release);
+            skippedDueToOverlap = collectRestoreRuns(first, last, batch, runs);
+        }
+        finishBatch(first, last, batch, runs, skippedDueToOverlap);
     }
 
     bool HandleFault(std::uintptr_t address) {
@@ -840,8 +968,7 @@ public:
             if (!closed(page)) return retryOpen(page);
             const auto bypass = _bypass.load(std::memory_order_acquire);
             if (self == _resolverThread.load(std::memory_order_acquire) || ownedBy(page, self) || (bypass != nullptr && bypass())) {
-                for (auto& trap : _traps)
-                    if (trap.first <= page && page < trap.last) trap.open[(page - trap.first) / PageBytes] = 1;
+                OpenTrapPage(_traps, PageBytes, page);
                 ++_generation;
                 return ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0;
             }
@@ -901,7 +1028,7 @@ public:
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
         const std::lock_guard lock(_lock);
-        if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < last && first < trap.last; })) return false;
+        if (HasOverlappingTrap(_traps, first, last)) return false;
         _hostWrites.emplace_back(first, last);
         return true;
     }
@@ -912,14 +1039,7 @@ public:
         const auto page = pageStart(address);
         const std::lock_guard lock(_lock);
         if (!closed(page)) {
-            for (const auto& trap : _traps) {
-                for (auto at = std::max(trap.first, page); at < trap.last && at < *runEnd; at += PageBytes) {
-                    if (trap.open[(at - trap.first) / PageBytes] == 0) {
-                        *runEnd = at;
-                        break;
-                    }
-                }
-            }
+            *runEnd = NextClosedTrapPage(_traps, PageBytes, page, limit);
             return -1;
         }
         const bool known = protectionIs(page, page + PageBytes, PROT_READ | PROT_WRITE);
@@ -1137,21 +1257,21 @@ private:
         const auto self = CurrentThread();
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> taken;
         std::uint64_t batch = 0;
+        auto batchFirst = pageStart(begin);
+        auto batchLast = pageEnd(end);
         {
             const std::lock_guard lock(_lock);
             batch = ++_batches;
-            auto first = pageStart(begin);
-            auto last = pageEnd(end);
             for (bool grew = true; grew;) {
                 grew = false;
-                for (auto& trap : _traps) {
-                    if (trap.owner != 0 || trap.last <= first || last <= trap.first) continue;
-                    trap.owner = self;
-                    trap.batch = batch;
+                for (auto it = FirstOverlapIterator(_traps, batchFirst); it != _traps.end() && it->first < batchLast; ++it) {
+                    if (it->owner != 0 || it->last <= batchFirst) continue;
+                    it->owner = self;
+                    it->batch = batch;
                     _dropped.fetch_add(1, std::memory_order_release);
-                    taken.emplace_back(trap.begin, trap.end);
-                    first = std::min(first, trap.first);
-                    last = std::max(last, trap.last);
+                    taken.emplace_back(it->begin, it->end);
+                    batchFirst = std::min(batchFirst, it->first);
+                    batchLast = std::max(batchLast, it->last);
                     grew = true;
                 }
             }
@@ -1160,18 +1280,13 @@ private:
         const auto resolver = _resolver.load(std::memory_order_acquire);
         for (const auto& [first, last] : taken) resolver(first, last);
         const std::unique_lock transitionLock(_transitionLock);
-        const std::lock_guard lock(_lock);
-        std::vector<Trap> resolved;
-        for (auto it = _traps.begin(); it != _traps.end();) {
-            if (it->batch == batch) {
-                resolved.push_back(std::move(*it));
-                it = _traps.erase(it);
-            } else {
-                ++it;
-            }
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        bool skippedDueToOverlap = false;
+        {
+            const std::lock_guard lock(_lock);
+            skippedDueToOverlap = collectRestoreRuns(batchFirst, batchLast, batch, runs);
         }
-        if (!resolved.empty()) UpdateMaxLastFrom(_traps, 0);
-        for (const auto& trap : resolved) restore(trap);
+        finishBatch(batchFirst, batchLast, batch, runs, skippedDueToOverlap);
     }
 
     void waitForResolving(std::uintptr_t begin, std::uintptr_t end) {
@@ -1181,7 +1296,7 @@ private:
         for (;;) {
             {
                 const std::lock_guard lock(_lock);
-                if (std::none_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner != 0 && trap.owner != self && trap.first < last && first < trap.last; })) return;
+                if (!HasOverlappingTrap(_traps, first, last, [self](const Trap& trap) noexcept { return trap.owner != 0 && trap.owner != self; })) return;
             }
             sched_yield();
         }
@@ -1199,17 +1314,93 @@ private:
             }
             const std::shared_lock transitionLock(_transitionLock);
             const std::lock_guard lock(_lock);
-            if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner != self && trap.first < last && first < trap.last; })) continue;
+            if (HasOverlappingTrap(_traps, first, last, [self](const Trap& trap) noexcept { return trap.owner != self; })) continue;
             return function();
         }
     }
 
-    bool closed(std::uintptr_t page) const {
-        return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first <= page && page < trap.last && trap.open[(page - trap.first) / PageBytes] == 0; });
+    bool closed(std::uintptr_t page) const noexcept {
+        return TrapPageClosed(_traps, PageBytes, page);
     }
 
-    bool ownedBy(std::uintptr_t page, pid_t thread) const {
-        return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == thread && trap.first <= page && page < trap.last; });
+    bool closedByOther(std::uintptr_t page, std::uint64_t batch) const noexcept {
+        auto it = FirstOverlapIterator(_traps, page);
+        for (; it != _traps.end() && it->first <= page; ++it) {
+            if (it->last <= page || it->batch == batch) continue;
+            if (it->open[(page - it->first) / PageBytes] == 0) return true;
+        }
+        return false;
+    }
+
+    bool ownedBy(std::uintptr_t page, pid_t thread) const noexcept {
+        return TrapPageOwnedBy(_traps, page, thread);
+    }
+
+    bool collectRestoreRuns(std::uintptr_t batchFirst, std::uintptr_t batchLast, std::uint64_t batch, std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& runs) const {
+        bool skippedDueToOverlap = false;
+        for (auto it = FirstOverlapIterator(_traps, batchFirst); it != _traps.end() && it->first < batchLast; ++it) {
+            if (it->batch != batch) continue;
+            const bool hasOtherOverlap = HasOverlappingTrap(_traps, it->first, it->last, [batch](const Trap& other) noexcept {
+                return other.batch != batch;
+            });
+            std::uintptr_t runStart = 0;
+            std::uintptr_t runEnd = 0;
+            const auto flush = [&] {
+                if (runEnd > runStart) runs.emplace_back(runStart, runEnd);
+                runStart = runEnd = 0;
+            };
+            for (auto page = it->first; page < it->last; page += PageBytes) {
+                if (it->open[(page - it->first) / PageBytes] != 0) {
+                    flush();
+                    continue;
+                }
+                if (hasOtherOverlap && closedByOther(page, batch)) {
+                    skippedDueToOverlap = true;
+                    flush();
+                    continue;
+                }
+                if (runEnd != page) {
+                    flush();
+                    runStart = page;
+                }
+                runEnd = page + PageBytes;
+            }
+            flush();
+        }
+        if (runs.size() > 1) {
+            std::sort(runs.begin(), runs.end());
+            std::size_t out = 0;
+            for (std::size_t i = 0; i < runs.size(); ++i) {
+                if (out > 0 && runs[i].first <= runs[out - 1].second) {
+                    runs[out - 1].second = std::max(runs[out - 1].second, runs[i].second);
+                } else {
+                    runs[out++] = runs[i];
+                }
+            }
+            runs.resize(out);
+        }
+        return skippedDueToOverlap;
+    }
+
+    void finishBatch(std::uintptr_t batchFirst, std::uintptr_t batchLast, std::uint64_t batch, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& runs, bool skippedDueToOverlap) {
+        for (const auto& [runStart, runEnd] : runs) {
+            ::mprotect(reinterpret_cast<void*>(runStart), runEnd - runStart, PROT_READ | PROT_WRITE);
+        }
+        const std::lock_guard lock(_lock);
+        std::vector<Trap> skipped;
+        std::size_t firstErased = _traps.size();
+        for (auto it = FirstOverlapIterator(_traps, batchFirst); it != _traps.end() && it->first < batchLast;) {
+            if (it->batch == batch) {
+                if (skippedDueToOverlap) skipped.push_back(std::move(*it));
+                firstErased = std::min(firstErased, static_cast<std::size_t>(it - _traps.begin()));
+                it = _traps.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (firstErased < _traps.size()) UpdateMaxLastFrom(_traps, firstErased);
+        for (const auto& trap : skipped) restore(trap);
+        if (skipped.empty()) ++_generation;
     }
 
     bool retryOpen(std::uintptr_t page) {
@@ -1235,6 +1426,7 @@ private:
     }
 
     void restoreExcluding(const Trap& removed, std::uintptr_t skipBegin, std::uintptr_t skipEnd, int replacementProtection = -1) {
+        const bool hasOverlap = HasOverlappingTrap(_traps, removed.first, removed.last);
         std::uintptr_t runStart = 0;
         std::uintptr_t runEnd = 0;
         int runProt = 0;
@@ -1244,7 +1436,7 @@ private:
             runProt = 0;
         };
         for (auto page = removed.first; page < removed.last; page += PageBytes) {
-            if (removed.open[(page - removed.first) / PageBytes] != 0 || closed(page)) {
+            if (removed.open[(page - removed.first) / PageBytes] != 0 || (hasOverlap && closed(page))) {
                 flush();
                 continue;
             }
@@ -1535,15 +1727,18 @@ public:
         const Lock lock(_lock);
         std::uintptr_t untrapLeft = begin;
         std::uintptr_t untrapRight = end;
-        for (auto it = _traps.begin(); it != _traps.end();) {
-            if (it->first >= end || it->second <= begin) {
+        std::size_t firstErased = _traps.size();
+        for (auto it = FirstOverlapIterator(_traps, begin); it != _traps.end() && it->first < end;) {
+            if (it->last <= begin) {
                 ++it;
                 continue;
             }
             if (it->first < untrapLeft) untrapLeft = it->first;
-            if (it->second > untrapRight) untrapRight = it->second;
+            if (it->last > untrapRight) untrapRight = it->last;
+            firstErased = std::min(firstErased, static_cast<std::size_t>(it - _traps.begin()));
             it = _traps.erase(it);
         }
+        if (firstErased < _traps.size()) UpdateMaxLastFrom(_traps, firstErased);
         if (untrapLeft < begin) untrapNoAlloc(untrapLeft, begin);
         if (untrapRight > end) untrapNoAlloc(end, untrapRight);
         if (newProtection >= 0) {
@@ -1559,7 +1754,7 @@ public:
             forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) noexcept {
                 if ((state & ReadTrapped) == 0) return;
                 state &= static_cast<std::uint8_t>(~ReadTrapped);
-                if (newProtection != PROT_NONE && !trapCovers(page, page + _page) && !resolvingCovers(page, page + _page, Owner::Any)) {
+                if (newProtection != PROT_NONE && !trapCoversPage(page) && !resolvingCovers(page, page + _page, Owner::Any)) {
                     if (runEnd == page) runEnd = page + _page;
                     else {
                         flushReopen();
@@ -1739,8 +1934,8 @@ public:
                 openHostWrite(begin, end);
                 return true;
             }
-            for (const auto& [first, last] : _traps)
-                if (first < end && begin < last) trapped.push_back(pageStart(std::max(first, begin)));
+            for (auto it = FirstOverlapIterator(_traps, begin); it != _traps.end() && it->first < end; ++it)
+                if (it->last > begin) trapped.push_back(std::max(it->first, begin));
         }
         for (const auto page : trapped) resolveDetached(page);
         return false;
@@ -1872,8 +2067,7 @@ public:
         const std::unique_lock transitionLock(_transitionLock);
         const Lock lock(_lock);
         if (!covers(first, last)) return false;
-        const auto [same, other] = _traps.equal_range(begin);
-        if (std::any_of(same, other, [&](const auto& trap) { return trap.second == end; })) return true;
+        if (FindExactTrap(_traps, first, last, begin, end) != _traps.end()) return true;
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
         bool readWrite = true;
@@ -1882,7 +2076,7 @@ public:
         });
         if (!readWrite) return false;
         if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) return false;
-        _traps.emplace(begin, end);
+        InsertSortedTrap(_traps, Trap{begin, end, first, last, last});
         forEachPage(first, last, [](std::uintptr_t, std::uint8_t& state) { state |= ReadTrapped; });
         _trapping.store(true, std::memory_order_release);
         return true;
@@ -1904,12 +2098,15 @@ public:
 
     void ReleaseReads(std::uintptr_t begin, std::uintptr_t end) {
         if (!_available || end <= begin) return;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
         const std::unique_lock transitionLock(_transitionLock);
         const Lock lock(_lock);
-        const auto [first, last] = _traps.equal_range(begin);
-        const auto found = std::find_if(first, last, [&](const auto& trap) { return trap.second == end; });
-        if (found == last) return;
+        const auto found = FindExactTrap(_traps, first, last, begin, end);
+        if (found == _traps.end()) return;
+        const auto index = static_cast<std::size_t>(found - _traps.begin());
         _traps.erase(found);
+        UpdateMaxLastFrom(_traps, index);
         untrap(begin, end);
     }
 
@@ -1934,6 +2131,14 @@ private:
         std::uintptr_t page = 0;
         bool detached = false;
         semaphore_t done = MACH_PORT_NULL;
+    };
+
+    struct Trap {
+        std::uintptr_t begin;
+        std::uintptr_t end;
+        std::uintptr_t first;
+        std::uintptr_t last;
+        std::uintptr_t maxLast;
     };
 
     struct Resolving {
@@ -2175,7 +2380,7 @@ private:
             if ((*state & ReadTrapped) == 0) return retryUntrapped(page, *state, write);
             const bool own = resolvingCovers(page, page + _page, Owner::Self) || pthread_equal(pthread_self(), _resolverThread);
             const auto bypass = _bypass.load(std::memory_order_acquire);
-            if (own || (bypass != nullptr && bypass()) || (!trapCovers(page, page + _page) && !resolvingCovers(page, page + _page, Owner::Any))) {
+            if (own || (bypass != nullptr && bypass()) || (!trapCoversPage(page) && !resolvingCovers(page, page + _page, Owner::Any))) {
                 if (own) deferCovering(page);
                 *state = static_cast<std::uint8_t>(*state & ~ReadTrapped);
                 ++_untrapGeneration;
@@ -2276,14 +2481,15 @@ private:
                 if (found == _deferred.end()) break;
                 deferred = {found->begin, found->end};
                 _deferred.erase(found);
-                auto [first, last] = _traps.equal_range(deferred.first);
-                while (first != last && first->second != deferred.second) ++first;
-                if (first == last) {
+                const auto trap = FindExactTrap(_traps, pageStart(deferred.first), pageEnd(deferred.second), deferred.first, deferred.second);
+                if (trap == _traps.end()) {
                     const auto entry = std::find_if(_resolving.begin(), _resolving.end(), [&](const Resolving& resolving) { return resolving.begin == deferred.first && resolving.end == deferred.second && pthread_equal(resolving.owner, self); });
                     if (entry != _resolving.end()) _resolving.erase(entry);
                     continue;
                 }
-                _traps.erase(first);
+                const auto index = static_cast<std::size_t>(trap - _traps.begin());
+                _traps.erase(trap);
+                UpdateMaxLastFrom(_traps, index);
             }
             taken.push_back(deferred);
             resolver(deferred.first, deferred.second);
@@ -2299,11 +2505,11 @@ private:
 
     void deferCovering(std::uintptr_t page) {
         const auto self = pthread_self();
-        for (auto it = _traps.begin(); it != _traps.end() && it->first < page + _page; ++it) {
-            if (it->second <= page || _deferred.size() == _deferred.capacity() || _resolving.size() == _resolving.capacity()) continue;
-            if (std::any_of(_deferred.begin(), _deferred.end(), [&](const Resolving& entry) { return entry.begin == it->first && entry.end == it->second; })) continue;
-            _resolving.push_back({it->first, it->second, self});
-            _deferred.push_back({it->first, it->second, self});
+        for (auto it = FirstOverlapIterator(_traps, page); it != _traps.end() && it->first <= page; ++it) {
+            if (it->last <= page || _deferred.size() == _deferred.capacity() || _resolving.size() == _resolving.capacity()) continue;
+            if (std::any_of(_deferred.begin(), _deferred.end(), [&](const Resolving& entry) { return entry.begin == it->begin && entry.end == it->end; })) continue;
+            _resolving.push_back({it->begin, it->end, self});
+            _deferred.push_back({it->begin, it->end, self});
         }
     }
 
@@ -2360,14 +2566,17 @@ private:
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> taken;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
-        for (auto it = _traps.begin(); it != _traps.end();) {
-            if (it->first >= last || it->second <= first) {
+        std::size_t firstErased = _traps.size();
+        for (auto it = FirstOverlapIterator(_traps, first); it != _traps.end() && it->first < last;) {
+            if (it->last <= first) {
                 ++it;
                 continue;
             }
-            taken.emplace_back(*it);
+            taken.emplace_back(it->begin, it->end);
+            firstErased = std::min(firstErased, static_cast<std::size_t>(it - _traps.begin()));
             it = _traps.erase(it);
         }
+        if (firstErased < _traps.size()) UpdateMaxLastFrom(_traps, firstErased);
         return taken;
     }
 
@@ -2376,21 +2585,54 @@ private:
         untrap(begin, end);
     }
 
-    bool trapCovers(std::uintptr_t begin, std::uintptr_t end) const {
-        return std::any_of(_traps.begin(), _traps.end(), [&](const auto& trap) { return trap.first < end && begin < trap.second; });
+    bool trapCovers(std::uintptr_t begin, std::uintptr_t end) const noexcept {
+        return HasOverlappingTrap(_traps, pageStart(begin), pageEnd(end));
+    }
+
+    bool trapCoversPage(std::uintptr_t page) const noexcept {
+        auto it = FirstOverlapIterator(_traps, page);
+        for (; it != _traps.end() && it->first <= page; ++it) {
+            if (it->last > page) return true;
+        }
+        return false;
     }
 
     void untrapNoAlloc(std::uintptr_t begin, std::uintptr_t end) noexcept {
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
+        if (last <= first) return;
+        const bool hasTrapOverlap = HasOverlappingTrap(_traps, first, last);
+        const bool hasResolvingOverlap = resolvingCovers(first, last, Owner::Others);
+        std::uintptr_t runStart = 0;
+        std::uintptr_t runEnd = 0;
+        int runProt = -1;
+        bool changed = false;
+        const auto flush = [&]() noexcept {
+            if (runEnd > runStart) ::mprotect(reinterpret_cast<void*>(runStart), runEnd - runStart, runProt);
+            runStart = runEnd = 0;
+            runProt = -1;
+        };
         forEachPage(first, last, [&](std::uintptr_t page, std::uint8_t& state) noexcept {
-            if ((state & ReadTrapped) == 0) return;
-            if (trapCovers(page, page + _page)) return;
-            if (resolvingCovers(page, page + _page, Owner::Others)) return;
+            if ((state & ReadTrapped) == 0) {
+                flush();
+                return;
+            }
+            if ((hasTrapOverlap && trapCoversPage(page)) || (hasResolvingOverlap && resolvingCovers(page, page + _page, Owner::Others))) {
+                flush();
+                return;
+            }
             state = static_cast<std::uint8_t>(state & ~ReadTrapped);
-            ::mprotect(reinterpret_cast<void*>(page), _page, untrappedProtection(state));
-            ++_untrapGeneration;
+            const int targetProt = untrappedProtection(state);
+            changed = true;
+            if (runEnd != page || runProt != targetProt) {
+                flush();
+                runStart = page;
+                runProt = targetProt;
+            }
+            runEnd = page + _page;
         });
+        flush();
+        if (changed) ++_untrapGeneration;
     }
 
     void untrap(std::uintptr_t begin, std::uintptr_t end) {
@@ -2572,7 +2814,7 @@ private:
     std::map<std::uintptr_t, Range> _ranges;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _ownStores;
-    std::multimap<std::uintptr_t, std::uintptr_t> _traps;
+    std::vector<Trap> _traps;
     std::vector<Resolving> _resolving;
     std::vector<Resolving> _deferred;
     std::array<Retry, RetrySlots> _retries{};
@@ -2619,17 +2861,21 @@ public:
 
     void Forget(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
         const std::lock_guard lock(_lock);
         std::vector<Trap> dropped;
-        for (auto it = _traps.begin(); it != _traps.end();) {
-            if (it->owner == 0 && it->first < pageEnd(end) && pageStart(begin) < it->last) {
+        std::size_t firstErased = _traps.size();
+        for (auto it = FirstOverlapIterator(_traps, first); it != _traps.end() && it->first < last;) {
+            if (it->owner == 0 && it->last > first) {
                 dropped.push_back(std::move(*it));
+                firstErased = std::min(firstErased, static_cast<std::size_t>(it - _traps.begin()));
                 it = _traps.erase(it);
             } else {
                 ++it;
             }
         }
-        if (!dropped.empty()) UpdateMaxLastFrom(_traps, 0);
+        if (!dropped.empty()) UpdateMaxLastFrom(_traps, firstErased);
         for (const auto& trap : dropped) restore(trap);
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
     }
@@ -2670,7 +2916,9 @@ public:
         if (end <= begin || _resolver.load(std::memory_order_acquire) == nullptr) return false;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
-        const auto held = [&] { return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; }); };
+        const auto held = [&] {
+            return FindExactTrap(_traps, first, last, begin, end, [](const Trap& trap) noexcept { return trap.owner == 0; }) != _traps.end();
+        };
         {
             const std::lock_guard lock(_lock);
             if (held()) return true;
@@ -2682,7 +2930,7 @@ public:
         if (held()) return true;
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
-        if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
+        if (HasOverlappingTrap(_traps, first, last)) return false;
         if (!readWrite(first, last)) return false;
         if (!protect(first, last, PAGE_NOACCESS)) {
             protect(first, last, PAGE_READWRITE);
@@ -2699,16 +2947,24 @@ public:
 
     void ReleaseReads(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
+        const auto self = GetCurrentThreadId();
         const std::unique_lock transitionLock(_transitionLock);
-        const std::lock_guard lock(_lock);
-        const auto found = std::find_if(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; });
-        if (found == _traps.end()) return;
-        const auto index = static_cast<std::size_t>(found - _traps.begin());
-        const auto released = std::move(*found);
-        _traps.erase(found);
-        UpdateMaxLastFrom(_traps, index);
-        _dropped.fetch_add(1, std::memory_order_release);
-        restore(released);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        std::uint64_t batch = 0;
+        bool skippedDueToOverlap = false;
+        {
+            const std::lock_guard lock(_lock);
+            const auto found = FindExactTrap(_traps, first, last, begin, end, [](const Trap& trap) noexcept { return trap.owner == 0; });
+            if (found == _traps.end()) return;
+            batch = ++_batches;
+            found->owner = self;
+            found->batch = batch;
+            _dropped.fetch_add(1, std::memory_order_release);
+            skippedDueToOverlap = collectRestoreRuns(first, last, batch, runs);
+        }
+        finishBatch(first, last, batch, runs, skippedDueToOverlap);
     }
 
     int TrapProtection(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
@@ -2717,14 +2973,7 @@ public:
         const auto page = pageStart(address);
         const std::lock_guard lock(_lock);
         if (!closed(page)) {
-            for (const auto& trap : _traps) {
-                for (auto at = std::max(trap.first, page); at < trap.last && at < *runEnd; at += PageBytes) {
-                    if (trap.open[(at - trap.first) / PageBytes] == 0) {
-                        *runEnd = at;
-                        break;
-                    }
-                }
-            }
+            *runEnd = NextClosedTrapPage(_traps, PageBytes, page, limit);
             return -1;
         }
         auto end = (PageBytes > UINTPTR_MAX - page) ? limit : page + PageBytes;
@@ -2765,8 +3014,7 @@ public:
             if (!closed(page)) return retryOpen(page);
             const auto bypass = _bypass.load(std::memory_order_acquire);
             if (self == _resolverThread.load(std::memory_order_acquire) || ownedBy(page, self) || (bypass != nullptr && bypass())) {
-                for (auto& trap : _traps)
-                    if (trap.first <= page && page < trap.last) trap.open[(page - trap.first) / PageBytes] = 1;
+                OpenTrapPage(_traps, PageBytes, page);
                 ++_generation;
                 return protect(page, page + PageBytes, PAGE_READWRITE);
             }
@@ -2814,7 +3062,7 @@ public:
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
         const std::lock_guard lock(_lock);
-        if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < last && first < trap.last; })) return false;
+        if (HasOverlappingTrap(_traps, first, last)) return false;
         _hostWrites.emplace_back(first, last);
         return true;
     }
@@ -2929,21 +3177,21 @@ private:
         const auto self = GetCurrentThreadId();
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> taken;
         std::uint64_t batch = 0;
+        auto batchFirst = pageStart(begin);
+        auto batchLast = pageEnd(end);
         {
             const std::lock_guard lock(_lock);
             batch = ++_batches;
-            auto first = pageStart(begin);
-            auto last = pageEnd(end);
             for (bool grew = true; grew;) {
                 grew = false;
-                for (auto& trap : _traps) {
-                    if (trap.owner != 0 || trap.last <= first || last <= trap.first) continue;
-                    trap.owner = self;
-                    trap.batch = batch;
+                for (auto it = FirstOverlapIterator(_traps, batchFirst); it != _traps.end() && it->first < batchLast; ++it) {
+                    if (it->owner != 0 || it->last <= batchFirst) continue;
+                    it->owner = self;
+                    it->batch = batch;
                     _dropped.fetch_add(1, std::memory_order_release);
-                    taken.emplace_back(trap.begin, trap.end);
-                    first = std::min(first, trap.first);
-                    last = std::max(last, trap.last);
+                    taken.emplace_back(it->begin, it->end);
+                    batchFirst = std::min(batchFirst, it->first);
+                    batchLast = std::max(batchLast, it->last);
                     grew = true;
                 }
             }
@@ -2954,38 +3202,34 @@ private:
         try {
             for (; stored < taken.size(); ++stored) resolver(taken[stored].first, taken[stored].second);
         } catch (...) {
-            abandon(batch, taken, stored);
+            abandon(batchFirst, batchLast, batch, taken, stored);
             throw;
         }
-        const std::lock_guard lock(_lock);
-        std::vector<Trap> resolved;
-        for (auto it = _traps.begin(); it != _traps.end();) {
-            if (it->batch == batch) {
-                resolved.push_back(std::move(*it));
-                it = _traps.erase(it);
-            } else {
-                ++it;
-            }
+        const std::unique_lock transitionLock(_transitionLock);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        bool skippedDueToOverlap = false;
+        {
+            const std::lock_guard lock(_lock);
+            skippedDueToOverlap = collectRestoreRuns(batchFirst, batchLast, batch, runs);
         }
-        if (!resolved.empty()) UpdateMaxLastFrom(_traps, 0);
-        for (const auto& trap : resolved) restore(trap);
+        finishBatch(batchFirst, batchLast, batch, runs, skippedDueToOverlap);
     }
 
-    void abandon(std::uint64_t batch, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& taken, std::size_t stored) noexcept {
+    void abandon(std::uintptr_t batchFirst, std::uintptr_t batchLast, std::uint64_t batch, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& taken, std::size_t stored) noexcept {
         const std::unique_lock transitionLock(_transitionLock);
         const std::lock_guard lock(_lock);
         const auto storedEnd = taken.begin() + static_cast<std::ptrdiff_t>(stored);
-        for (auto it = _traps.begin(); it != _traps.end();) {
+        std::vector<Trap> removed;
+        std::size_t firstErased = _traps.size();
+        for (auto it = FirstOverlapIterator(_traps, batchFirst); it != _traps.end() && it->first < batchLast;) {
             if (it->batch != batch) {
                 ++it;
                 continue;
             }
             if (std::find(taken.begin(), storedEnd, std::pair{it->begin, it->end}) != storedEnd) {
-                const auto index = static_cast<std::size_t>(it - _traps.begin());
-                const auto removed = std::move(*it);
+                removed.push_back(std::move(*it));
+                firstErased = std::min(firstErased, static_cast<std::size_t>(it - _traps.begin()));
                 it = _traps.erase(it);
-                UpdateMaxLastFrom(_traps, index);
-                restore(removed);
                 continue;
             }
             for (std::size_t page = 0; page < it->open.size(); ++page) {
@@ -2997,6 +3241,8 @@ private:
             it->batch = 0;
             ++it;
         }
+        if (firstErased < _traps.size()) UpdateMaxLastFrom(_traps, firstErased);
+        for (const auto& trap : removed) restore(trap);
         ++_generation;
     }
 
@@ -3015,7 +3261,7 @@ private:
         for (;;) {
             {
                 const std::lock_guard lock(_lock);
-                if (std::none_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner != 0 && trap.owner != self && trap.first < last && first < trap.last; })) return;
+                if (!HasOverlappingTrap(_traps, first, last, [self](const Trap& trap) noexcept { return trap.owner != 0 && trap.owner != self; })) return;
             }
             SwitchToThread();
         }
@@ -3032,18 +3278,94 @@ private:
                 resolve(first, last);
             }
             const std::lock_guard lock(_lock);
-            if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner != self && trap.first < last && first < trap.last; })) continue;
+            if (HasOverlappingTrap(_traps, first, last, [self](const Trap& trap) noexcept { return trap.owner != self; })) continue;
             function();
             return;
         }
     }
 
-    bool closed(std::uintptr_t page) const {
-        return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first <= page && page < trap.last && trap.open[(page - trap.first) / PageBytes] == 0; });
+    bool closed(std::uintptr_t page) const noexcept {
+        return TrapPageClosed(_traps, PageBytes, page);
     }
 
-    bool ownedBy(std::uintptr_t page, DWORD thread) const {
-        return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == thread && trap.first <= page && page < trap.last; });
+    bool closedByOther(std::uintptr_t page, std::uint64_t batch) const noexcept {
+        auto it = FirstOverlapIterator(_traps, page);
+        for (; it != _traps.end() && it->first <= page; ++it) {
+            if (it->last <= page || it->batch == batch) continue;
+            if (it->open[(page - it->first) / PageBytes] == 0) return true;
+        }
+        return false;
+    }
+
+    bool ownedBy(std::uintptr_t page, DWORD thread) const noexcept {
+        return TrapPageOwnedBy(_traps, page, thread);
+    }
+
+    bool collectRestoreRuns(std::uintptr_t batchFirst, std::uintptr_t batchLast, std::uint64_t batch, std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& runs) const {
+        bool skippedDueToOverlap = false;
+        for (auto it = FirstOverlapIterator(_traps, batchFirst); it != _traps.end() && it->first < batchLast; ++it) {
+            if (it->batch != batch) continue;
+            const bool hasOtherOverlap = HasOverlappingTrap(_traps, it->first, it->last, [batch](const Trap& other) noexcept {
+                return other.batch != batch;
+            });
+            std::uintptr_t runStart = 0;
+            std::uintptr_t runEnd = 0;
+            const auto flush = [&] {
+                if (runEnd > runStart) runs.emplace_back(runStart, runEnd);
+                runStart = runEnd = 0;
+            };
+            for (auto page = it->first; page < it->last; page += PageBytes) {
+                if (it->open[(page - it->first) / PageBytes] != 0) {
+                    flush();
+                    continue;
+                }
+                if (hasOtherOverlap && closedByOther(page, batch)) {
+                    skippedDueToOverlap = true;
+                    flush();
+                    continue;
+                }
+                if (runEnd != page) {
+                    flush();
+                    runStart = page;
+                }
+                runEnd = page + PageBytes;
+            }
+            flush();
+        }
+        if (runs.size() > 1) {
+            std::sort(runs.begin(), runs.end());
+            std::size_t out = 0;
+            for (std::size_t i = 0; i < runs.size(); ++i) {
+                if (out > 0 && runs[i].first <= runs[out - 1].second) {
+                    runs[out - 1].second = std::max(runs[out - 1].second, runs[i].second);
+                } else {
+                    runs[out++] = runs[i];
+                }
+            }
+            runs.resize(out);
+        }
+        return skippedDueToOverlap;
+    }
+
+    void finishBatch(std::uintptr_t batchFirst, std::uintptr_t batchLast, std::uint64_t batch, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& runs, bool skippedDueToOverlap) {
+        for (const auto& [runStart, runEnd] : runs) {
+            protect(runStart, runEnd, PAGE_READWRITE);
+        }
+        const std::lock_guard lock(_lock);
+        std::vector<Trap> skipped;
+        std::size_t firstErased = _traps.size();
+        for (auto it = FirstOverlapIterator(_traps, batchFirst); it != _traps.end() && it->first < batchLast;) {
+            if (it->batch == batch) {
+                if (skippedDueToOverlap) skipped.push_back(std::move(*it));
+                firstErased = std::min(firstErased, static_cast<std::size_t>(it - _traps.begin()));
+                it = _traps.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (firstErased < _traps.size()) UpdateMaxLastFrom(_traps, firstErased);
+        for (const auto& trap : skipped) restore(trap);
+        if (skipped.empty()) ++_generation;
     }
 
     bool retryOpen(std::uintptr_t page) {
@@ -3065,6 +3387,7 @@ private:
     }
 
     void restore(const Trap& removed) {
+        const bool hasOverlap = HasOverlappingTrap(_traps, removed.first, removed.last);
         std::uintptr_t runStart = 0;
         std::uintptr_t runEnd = 0;
         const auto flush = [&] {
@@ -3072,7 +3395,7 @@ private:
             runStart = runEnd = 0;
         };
         for (auto page = removed.first; page < removed.last; page += PageBytes) {
-            const bool reopen = removed.open[(page - removed.first) / PageBytes] == 0 && !closed(page);
+            const bool reopen = removed.open[(page - removed.first) / PageBytes] == 0 && (!hasOverlap || !closed(page));
             if (!reopen) {
                 flush();
                 continue;

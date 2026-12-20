@@ -46,6 +46,7 @@ struct TestTrap {
     std::uintptr_t first;
     std::uintptr_t last;
     std::uintptr_t maxLast;
+    int owner;
     std::vector<std::uint8_t> open;
 };
 
@@ -85,7 +86,7 @@ void CheckSortedLookupDirect() {
         const std::uintptr_t first = Base + slot * Stride;
         const std::size_t pages = (slot % 3 == 0) ? 2 : 1;
         const std::uintptr_t last = first + pages * PageBytes;
-        InsertSortedTrap(traps, TestTrap{first, last, first, last, last, std::vector<std::uint8_t>(pages, 0)});
+        InsertSortedTrap(traps, TestTrap{first, last, first, last, last, 0, std::vector<std::uint8_t>(pages, 0)});
     }
     Require(traps.size() == TrapCount, "expected all traps to be inserted");
     VerifyInvariants(traps);
@@ -137,7 +138,7 @@ void CheckSortedLookupDirect() {
     const std::uintptr_t wideFirst = Base + 20 * Stride;
     const std::uintptr_t wideLast = Base + 120 * Stride;
     const std::size_t widePages = (wideLast - wideFirst) / PageBytes;
-    InsertSortedTrap(traps, TestTrap{wideFirst, wideLast, wideFirst, wideLast, wideLast, std::vector<std::uint8_t>(widePages, 0)});
+    InsertSortedTrap(traps, TestTrap{wideFirst, wideLast, wideFirst, wideLast, wideLast, 0, std::vector<std::uint8_t>(widePages, 0)});
     VerifyInvariants(traps);
 
     const std::uintptr_t tailQueryBegin = Base + 115 * Stride + 2 * PageBytes;
@@ -145,8 +146,8 @@ void CheckSortedLookupDirect() {
     const auto wideHit = CollectSorted(traps, tailQueryBegin, tailQueryEnd);
     Require(wideHit.size() == 1 && wideHit[0].first == tailQueryBegin && wideHit[0].second == tailQueryEnd, "nested wide trap was missed near its tail");
 
-    const auto wideIt = std::find_if(traps.begin(), traps.end(), [&](const TestTrap& trap) { return trap.first == wideFirst && trap.last == wideLast; });
-    Require(wideIt != traps.end(), "wide trap not found for removal");
+    const auto wideIt = FindExactTrap(traps, wideFirst, wideLast, wideFirst, wideLast);
+    Require(wideIt != traps.end(), "wide trap not found by FindExactTrap");
     const auto wideIndex = static_cast<std::size_t>(wideIt - traps.begin());
     traps.erase(wideIt);
     UpdateMaxLastFrom(traps, wideIndex);
@@ -159,10 +160,12 @@ void CheckSortedLookupDirect() {
 
     const std::uintptr_t topLast = std::numeric_limits<std::uintptr_t>::max() & ~(PageBytes - 1);
     const std::uintptr_t topFirst = topLast - PageBytes;
-    InsertSortedTrap(traps, TestTrap{topFirst, topLast, topFirst, topLast, topLast, std::vector<std::uint8_t>(1, 0)});
+    InsertSortedTrap(traps, TestTrap{topFirst, topLast, topFirst, topLast, topLast, 0, std::vector<std::uint8_t>(1, 0)});
     VerifyInvariants(traps);
     const auto topHit = CollectSorted(traps, topLast - 1, std::numeric_limits<std::uintptr_t>::max());
     Require(topHit.size() == 1 && topHit[0].first == topFirst && topHit[0].second == topLast, "highest-address trap missed near UINTPTR_MAX");
+    Require(TrapPageClosed(traps, PageBytes, topFirst), "TrapPageClosed missed highest-address trap");
+    Require(!TrapPageClosed(traps, PageBytes, topLast), "TrapPageClosed falsely hit past highest-address trap");
     traps.pop_back();
     VerifyInvariants(traps);
 
@@ -182,6 +185,82 @@ void CheckSortedLookupDirect() {
             Require(CollectSorted(traps, addr, addr + PageBytes).empty(), "repeated gap query falsely hit");
         }
     }
+}
+
+void CheckRangeBoundedHelpers() {
+    constexpr std::uintptr_t Base = 0x20000000ULL;
+    std::vector<TestTrap> traps;
+
+    Require(!TrapPageClosed(traps, PageBytes, Base), "empty traps reported closed page");
+    Require(!TrapPageOwnedBy(traps, Base, 1), "empty traps reported owned page");
+    Require(!HasOverlappingTrap(traps, Base, Base + PageBytes), "empty traps reported overlap");
+    Require(FindExactTrap(traps, Base, Base + PageBytes, Base, Base + PageBytes) == traps.end(), "empty traps matched exact lookup");
+    Require(NextClosedTrapPage(traps, PageBytes, Base, Base + 10 * PageBytes) == Base + 10 * PageBytes, "empty traps did not return limit");
+
+    const auto addTrap = [&](std::uintptr_t first, std::uintptr_t last, std::uintptr_t begin, std::uintptr_t end, int owner) {
+        InsertSortedTrap(traps, TestTrap{begin, end, first, last, last, owner, std::vector<std::uint8_t>((last - first) / PageBytes, 0)});
+        VerifyInvariants(traps);
+    };
+
+    addTrap(Base + 2 * PageBytes, Base + 6 * PageBytes, Base + 2 * PageBytes + 16, Base + 6 * PageBytes - 16, 0);
+    addTrap(Base + 4 * PageBytes, Base + 5 * PageBytes, Base + 4 * PageBytes, Base + 5 * PageBytes, 42);
+    addTrap(Base + 4 * PageBytes, Base + 5 * PageBytes, Base + 4 * PageBytes, Base + 5 * PageBytes, 0);
+    addTrap(Base + 10 * PageBytes, Base + 12 * PageBytes, Base + 10 * PageBytes, Base + 12 * PageBytes, 7);
+    addTrap(Base + 1 * PageBytes, Base + 20 * PageBytes, Base + 1 * PageBytes, Base + 20 * PageBytes, 99);
+
+    Require(HasOverlappingTrap(traps, Base, Base + 2 * PageBytes), "wide trap overlap missed");
+    Require(!HasOverlappingTrap(traps, Base, Base + PageBytes), "adjacent-before range falsely overlapped");
+    Require(!HasOverlappingTrap(traps, Base + 20 * PageBytes, Base + 24 * PageBytes), "adjacent-after range falsely overlapped");
+    Require(!HasOverlappingTrap(traps, Base + 5 * PageBytes, Base + 5 * PageBytes), "empty range falsely overlapped");
+    Require(!HasOverlappingTrap(traps, Base + 6 * PageBytes, Base + 5 * PageBytes), "inverted range falsely overlapped");
+    Require(HasOverlappingTrap(traps, Base + 10 * PageBytes, Base + 11 * PageBytes, [](const TestTrap& trap) noexcept { return trap.owner == 7; }), "predicate overlap missed owner 7");
+    Require(!HasOverlappingTrap(traps, Base + 10 * PageBytes, Base + 11 * PageBytes, [](const TestTrap& trap) noexcept { return trap.owner == 42; }), "predicate overlap falsely matched owner 42");
+
+    const auto exactOwned = FindExactTrap(traps, Base + 4 * PageBytes, Base + 5 * PageBytes, Base + 4 * PageBytes, Base + 5 * PageBytes, [](const TestTrap& trap) noexcept { return trap.owner == 42; });
+    Require(exactOwned != traps.end() && exactOwned->owner == 42, "FindExactTrap missed owned duplicate");
+    const auto exactUnowned = FindExactTrap(traps, Base + 4 * PageBytes, Base + 5 * PageBytes, Base + 4 * PageBytes, Base + 5 * PageBytes, [](const TestTrap& trap) noexcept { return trap.owner == 0; });
+    Require(exactUnowned != traps.end() && exactUnowned->owner == 0, "FindExactTrap missed unowned duplicate");
+    Require(FindExactTrap(traps, Base + 4 * PageBytes, Base + 5 * PageBytes, Base + 4 * PageBytes, Base + 5 * PageBytes, [](const TestTrap& trap) noexcept { return trap.owner == 7; }) == traps.end(), "FindExactTrap falsely matched wrong owner");
+    Require(FindExactTrap(traps, Base + 2 * PageBytes, Base + 6 * PageBytes, Base + 2 * PageBytes, Base + 6 * PageBytes) == traps.end(), "FindExactTrap matched wrong unaligned begin/end");
+    Require(FindExactTrap(traps, Base + 2 * PageBytes, Base + 6 * PageBytes, Base + 2 * PageBytes + 16, Base + 6 * PageBytes - 16) != traps.end(), "FindExactTrap missed unaligned begin/end");
+
+    Require(TrapPageOwnedBy(traps, Base + 4 * PageBytes, 42), "TrapPageOwnedBy missed owner 42");
+    Require(TrapPageOwnedBy(traps, Base + 4 * PageBytes, 99), "TrapPageOwnedBy missed wide trap owner 99");
+    Require(!TrapPageOwnedBy(traps, Base + 4 * PageBytes, 7), "TrapPageOwnedBy falsely matched owner 7");
+    Require(TrapPageOwnedBy(traps, Base + 19 * PageBytes, 99), "TrapPageOwnedBy missed tail of wide trap");
+    Require(!TrapPageOwnedBy(traps, Base + 20 * PageBytes, 99), "TrapPageOwnedBy falsely matched past end of wide trap");
+
+    Require(TrapPageClosed(traps, PageBytes, Base + 4 * PageBytes), "page 4 should start closed");
+    OpenTrapPage(traps, PageBytes, Base + 4 * PageBytes);
+    Require(!TrapPageClosed(traps, PageBytes, Base + 4 * PageBytes), "OpenTrapPage did not open all covering traps on page 4");
+    Require(TrapPageClosed(traps, PageBytes, Base + 3 * PageBytes), "OpenTrapPage affected previous page");
+    Require(TrapPageClosed(traps, PageBytes, Base + 5 * PageBytes), "OpenTrapPage affected next page");
+
+    Require(NextClosedTrapPage(traps, PageBytes, Base, Base + 30 * PageBytes) == Base + PageBytes, "NextClosedTrapPage missed wide trap start");
+    Require(NextClosedTrapPage(traps, PageBytes, Base + 4 * PageBytes, Base + 30 * PageBytes) == Base + 5 * PageBytes, "NextClosedTrapPage did not advance past open page 4");
+    Require(NextClosedTrapPage(traps, PageBytes, Base, Base + PageBytes) == Base + PageBytes, "NextClosedTrapPage did not respect limit");
+
+    const auto wideIt = FindExactTrap(traps, Base + 1 * PageBytes, Base + 20 * PageBytes, Base + 1 * PageBytes, Base + 20 * PageBytes);
+    Require(wideIt != traps.end(), "wide trap not found");
+    const auto wideIdx = static_cast<std::size_t>(wideIt - traps.begin());
+    traps.erase(wideIt);
+    UpdateMaxLastFrom(traps, wideIdx);
+    VerifyInvariants(traps);
+
+    OpenTrapPage(traps, PageBytes, Base + 2 * PageBytes);
+    OpenTrapPage(traps, PageBytes, Base + 3 * PageBytes);
+    Require(NextClosedTrapPage(traps, PageBytes, Base + 2 * PageBytes, Base + 20 * PageBytes) == Base + 5 * PageBytes, "NextClosedTrapPage did not skip open prefix of overlapping traps");
+    Require(NextClosedTrapPage(traps, PageBytes, Base + 6 * PageBytes, Base + 20 * PageBytes) == Base + 10 * PageBytes, "NextClosedTrapPage missed trap after gap");
+    Require(NextClosedTrapPage(traps, PageBytes, Base + 12 * PageBytes, Base + 20 * PageBytes) == Base + 20 * PageBytes, "NextClosedTrapPage did not return limit past all traps");
+
+    const std::uintptr_t topLast = std::numeric_limits<std::uintptr_t>::max() & ~(PageBytes - 1);
+    const std::uintptr_t topFirst = topLast - PageBytes;
+    addTrap(topFirst, topLast, topFirst, topLast, 13);
+    Require(TrapPageOwnedBy(traps, topFirst, 13), "TrapPageOwnedBy missed top page");
+    Require(NextClosedTrapPage(traps, PageBytes, topFirst - PageBytes, std::numeric_limits<std::uintptr_t>::max()) == topFirst, "NextClosedTrapPage missed top page near UINTPTR_MAX");
+    OpenTrapPage(traps, PageBytes, topFirst);
+    Require(!TrapPageClosed(traps, PageBytes, topFirst), "OpenTrapPage failed near UINTPTR_MAX");
+    Require(NextClosedTrapPage(traps, PageBytes, topFirst, std::numeric_limits<std::uintptr_t>::max()) == std::numeric_limits<std::uintptr_t>::max(), "NextClosedTrapPage did not return UINTPTR_MAX after opening top page");
 }
 #endif
 
@@ -308,6 +387,7 @@ int main() {
 #if defined(__linux__)
 #if defined(APS5_LINUX_READ_TRAPS)
         CheckSortedLookupDirect();
+        CheckRangeBoundedHelpers();
 #endif
         CheckEndToEndLinux();
 #elif defined(_WIN32)
