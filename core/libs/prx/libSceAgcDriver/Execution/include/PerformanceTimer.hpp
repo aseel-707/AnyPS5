@@ -279,15 +279,15 @@ public:
         Finish();
     }
 
-    void Finish() {
+    void Finish(std::uint64_t bytes = 0) {
         zone.End();
         if (frame == nullptr && trace == nullptr) return;
         const auto end = Clock::now();
-        if (trace != nullptr) trace->Add(scope, nullptr, start, end);
+        if (trace != nullptr) trace->Add(scope, nullptr, start, end, bytes);
         trace = nullptr;
         if (frame == nullptr) return;
         if (tail != nullptr) frame->Add(tail, end - previous);
-        frame->Add(total, end - start);
+        frame->Add(total, end - start, bytes);
         frame = nullptr;
     }
 
@@ -299,7 +299,7 @@ public:
     void Mark(const char* stage, std::uint64_t bytes = 0) {
         if (frame == nullptr && trace == nullptr) return;
         const auto now = Clock::now();
-        if (trace != nullptr) trace->Add(scope, stage, previous, now);
+        if (trace != nullptr) trace->Add(scope, stage, previous, now, bytes);
         if (frame != nullptr) {
             if (tail == nullptr) tail = frame->Get(scope, "tail");
             frame->Add(frame->Get(scope, stage), now - previous, bytes);

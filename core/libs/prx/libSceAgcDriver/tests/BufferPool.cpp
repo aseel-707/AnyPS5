@@ -798,6 +798,15 @@ void SmallDeviceRetention() {
         DeviceBuffer again(context, 256, usage);
         Expect((MemoryOf(again.Handle()) == small) == isolated, "small device buffer retention did not follow the separate or shared pool budget");
         Expect(mock.allocations == made + (isolated ? 0 : 1), "large device buffer churn changed small buffer allocation reuse");
+        if (!BufferPool::DeviceTierEnabled()) {
+            const auto beforeFallback = mock.allocations;
+            {
+                const auto firstShadow = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+                const auto secondShadow = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+                Expect(firstShadow != nullptr && secondShadow != nullptr && context.bufferPool->SlabBlocks() == 0 && mock.allocations == beforeFallback + 2, "APS5_STAGING_POOL_MIB=0 did not disable device-local staging shadow slab reuse");
+            }
+            Expect(context.bufferPool->SlabBlocks() == 0, "APS5_STAGING_POOL_MIB=0 created a device-local slab block");
+        }
     }
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "device pool tier retention leaked Vulkan objects");
 }

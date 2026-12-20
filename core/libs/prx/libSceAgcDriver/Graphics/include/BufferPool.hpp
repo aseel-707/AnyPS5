@@ -141,6 +141,7 @@ private:
         std::vector<std::uint32_t> free;
         std::uint32_t used = 0;
         std::uint64_t slab = 0;
+        bool deviceLocal = false;
     };
     struct Slab {
         std::vector<SlabBlock*> available;
@@ -186,6 +187,7 @@ private:
     VkDeviceSize destroy(const BufferAllocation& allocation, bool retained = false) noexcept;
     VkDeviceSize reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall);
     bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap, bool includeSlab = false) const;
+    VkDeviceSize deviceSlabRetentionBudget() const noexcept;
     VkDeviceSize trimEmptySlabBlocks(std::optional<std::uint32_t> heap = std::nullopt, bool* kept = nullptr);
     VkDeviceSize trim(std::optional<std::uint32_t> heap, bool* kept = nullptr);
     // Moves the tier's least recently used slot (the oldest front of its lists) to `evicted`; the
@@ -237,6 +239,7 @@ private:
     AgcDriver::Mutex slabMutex;
     std::unordered_map<std::uint64_t, Slab> slabs;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<SlabBlock>> slabBlocks;
+    VkDeviceSize emptyDeviceSlabBytes = 0;
     AgcDriver::Mutex imageMutex;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<ImageBlock>> imageBlocks;
     std::array<ImageBlock*, VK_MAX_MEMORY_TYPES> imageAvailable{};
