@@ -168,6 +168,40 @@ void Disable() {
     Require(report[21] == 0x21, "the last effect is restored when trigger effects are enabled");
 }
 
+void WeaponFallback() {
+    Reset();
+    PadTriggerEffectStateInformation state{};
+    PadInputState input{};
+    PadData sample{};
+    input.buttons = 0x300;
+    input.analogButtonsR2 = 255;
+    PadPublishInput_nid_postfix(input);
+    Require(scePadRead_nid_postfix(handle, &sample, 1) == 1, "read both triggers");
+    Require(scePadGetTriggerEffectState(handle, &state) == 0 && state.state[1] == 0, "no weapon requested");
+    Set(0x01, 0, 1, {2, 5});
+    Set(0x02, 1, 2, {2, 5, 8});
+    Require(scePadGetTriggerEffectState(handle, &state) == 0 && state.state[0] == 0 && state.state[1] == 5, "only the fully pressed weapon fires without HID");
+    PadPublishTriggerStatus_nid_postfix(0, 1, 0, 2, 1);
+    Require(scePadGetTriggerEffectState(handle, &state) == 0 && state.state[1] == 4, "live status takes priority");
+    PadClearTriggerStatus_nid_postfix(0);
+    Pad::SetConnected(0, false);
+    Pad::SetConnected(0, true);
+    Require(scePadGetTriggerEffectState(handle, &state) == 0 && state.state[1] == 0, "a reconnect forgets the old full press");
+    Require(scePadRead_nid_postfix(handle, &sample, 1) == 1, "read the full press again");
+    Set(0x01, 0, 2, {3, 6, 4});
+    input.analogButtonsR2 = 254;
+    PadPublishInput_nid_postfix(input);
+    Require(scePadReadState(handle, &sample) == 0, "read digital left and partial right");
+    Require(scePadGetTriggerEffectState(handle, &state) == 0 && state.state[0] == 5 && state.state[1] == 0, "a partial pull does not fire");
+    Require(scePadDisableTriggerEffect(handle, true) == 0, "disable weapon effects");
+    Require(scePadGetTriggerEffectState(handle, &state) == 0 && state.state[0] == 0, "disabled effects stay off");
+    Require(scePadDisableTriggerEffect(handle, false) == 0, "restore weapon effects");
+    PadPublishInput_nid_postfix({});
+    Require(scePadReadState(handle, &sample) == 0, "read released triggers");
+    Require(scePadGetTriggerEffectState(handle, &state) == 0 && state.state[0] == 0 && state.state[1] == 0, "release clears the weapon state");
+    Reset();
+}
+
 void State() {
     PadTriggerEffectStateInformation state{};
     PadPublishTriggerStatus_nid_postfix(0, 1, 0, 2, 1);
@@ -215,6 +249,7 @@ int main() {
     MultiplePositionVibration();
     Off();
     Disable();
+    WeaponFallback();
     State();
     TriggerStateClears();
     std::puts("guest pad trigger effects tests passed");
