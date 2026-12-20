@@ -553,6 +553,70 @@ void StagingHeadroom() {
     reportedSecondUsage = 0;
 }
 
+void StagingShadowSlabReuseAndReclaim() {
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.limits.maxMemoryAllocationCount = 64;
+        context.bufferPool = std::make_shared<BufferPool>(context);
+        constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1000 * MiB;
+        {
+            const auto first = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+            const auto second = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+            Expect(first != nullptr && second != nullptr, "small staging shadows were not allocated");
+            Expect(mock.allocations == 1 && context.bufferPool->SlabBlocks() == 1, "two small staging shadows did not share one device-local slab block");
+            const auto firstBound = mock.bound.at(first->Handle());
+            const auto secondBound = mock.bound.at(second->Handle());
+            Expect(firstBound.first == secondBound.first && firstBound.second != secondBound.second, "live small staging shadows aliased the same slab offset");
+            Expect(mock.memoryTypes.at(firstBound.first) == 0, "small staging shadow slab was not allocated in device-local memory");
+        }
+        const auto allocsAfterFirst = mock.allocations;
+        const auto freesAfterFirst = mock.frees;
+        for (int batch = 0; batch < 3; ++batch) {
+            std::vector<std::shared_ptr<Buffer>> live;
+            live.reserve(16);
+            std::set<VkDeviceSize> offsets;
+            for (int i = 0; i < 16; ++i) {
+                auto shadow = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+                Expect(shadow != nullptr, "burst small staging shadow was refused");
+                const auto bound = mock.bound.at(shadow->Handle());
+                Expect(offsets.insert(bound.second).second, "concurrent live small staging shadows reused an in-use slab offset");
+                live.push_back(std::move(shadow));
+            }
+        }
+        Expect(mock.allocations == allocsAfterFirst && mock.frees == freesAfterFirst && context.bufferPool->SlabBlocks() == 1, "cycling small staging shadows past maxSlots allocated or freed Vulkan memory instead of reusing slab slots");
+        reportedUsage = 1900 * MiB;
+        const auto buffersBeforeRefusal = mock.liveBuffers.size();
+        {
+            const auto reusedSlot = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+            Expect(reusedSlot != nullptr && mock.allocations == allocsAfterFirst, "tight headroom refused a small staging shadow that fits in an existing slab slot");
+        }
+        const auto refusedNewBlock = Buffer::WithinDeviceLocalHeadroom(context, 65536, usage);
+        Expect(refusedNewBlock == nullptr && mock.allocations == allocsAfterFirst, "tight headroom allocated a new device-local slab block");
+        Expect(mock.liveBuffers.size() == buffersBeforeRefusal, "a refused slab-backed staging shadow leaked its VkBuffer");
+        const auto baseTime = std::chrono::steady_clock::now();
+        Expect(context.bufferPool->ReclaimIdleDeviceOnHeap(0, 64 * MiB, baseTime) == 0, "initial idle reclaim check unexpectedly freed memory");
+        const auto reclaimedIdle = context.bufferPool->ReclaimIdleDeviceOnHeap(0, 64 * MiB, baseTime + std::chrono::seconds(2));
+        Expect(reclaimedIdle >= BufferPool::SlabBlockBytes(4096) && context.bufferPool->SlabBlocks() == 0 && mock.liveBytes == 0, "idle device reclaim did not release idle slab-backed staging shadows and their empty slab block");
+        reportedUsage = 1000 * MiB;
+        {
+            const auto shadow = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+            Expect(shadow != nullptr && context.bufferPool->SlabBlocks() == 1, "staging shadow did not recreate slab block after idle reclaim");
+        }
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        {
+            DeviceBuffer pressure(context, 16 * MiB, usage);
+            Expect(mock.memoryTypes.at(MemoryOf(pressure.Handle())) == 0, "device allocation did not recover after trimming staging shadow slab");
+        }
+        Expect(context.bufferPool->SlabBlocks() == 0, "out-of-device-memory trim did not free the empty device-local staging shadow slab block");
+        reportedBudget = 0;
+        reportedUsage = 0;
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "staging shadow slab reuse test leaked Vulkan objects");
+}
+
 void BothHeapsOverBudget() {
     mock = MockDevice{};
     constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -2311,6 +2375,7 @@ int main(int argc, char** argv) {
         HostRefusalAfterPooledCacheRelease();
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
+        StagingShadowSlabReuseAndReclaim();
         BothHeapsOverBudget();
         AttachmentReclaim();
     } catch (const std::exception& error) {

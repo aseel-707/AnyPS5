@@ -545,6 +545,71 @@ void ExactSizes(const Context& context) {
     }
 }
 
+void StagingShadowSlabDataIntegrity(const Context& context) {
+    constexpr std::size_t bytes = 4096;
+    constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const auto initialBytes = LiveBytes;
+    {
+        auto probe = context;
+        probe.limits.maxMemoryAllocationCount = 64;
+        probe.bufferPool = std::make_shared<BufferPool>(probe);
+        AgcDriver::Graphics::Buffer upload(probe, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        AgcDriver::Graphics::Buffer readback(probe, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        for (unsigned batchIndex = 0; batchIndex < 3; ++batchIndex) {
+            std::vector<std::shared_ptr<AgcDriver::Graphics::Buffer>> live;
+            live.reserve(12);
+            for (unsigned slotIndex = 0; slotIndex < 12; ++slotIndex) {
+                auto shadow = AgcDriver::Graphics::Buffer::WithinDeviceLocalHeadroom(probe, bytes, usage);
+                Require(shadow != nullptr, "real-device small staging shadow was refused");
+                const auto pattern = static_cast<std::uint8_t>((batchIndex * 37u + slotIndex * 13u + 1u) & 0xffu);
+                std::memset(upload.Bytes().data(), pattern, bytes);
+                std::memset(readback.Bytes().data(), 0, bytes);
+                AgcDriver::Graphics::CommandBatch batch(probe);
+                AgcDriver::Graphics::RecordMemoryBarrier(probe, batch.Handle(), VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                AgcDriver::Graphics::CopyBuffer(probe, batch.Handle(), upload.Handle(), 0, shadow->Handle(), 0, bytes);
+                AgcDriver::Graphics::RecordMemoryBarrier(probe, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                AgcDriver::Graphics::CopyBuffer(probe, batch.Handle(), shadow->Handle(), 0, readback.Handle(), 0, bytes);
+                AgcDriver::Graphics::RecordMemoryBarrier(probe, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+                batch.SubmitAndWait();
+                readback.Invalidate();
+                Require(std::memcmp(upload.Bytes().data(), readback.Bytes().data(), bytes) == 0, "reused slab-backed staging shadow returned corrupted GPU copy data");
+                live.push_back(std::move(shadow));
+            }
+        }
+        {
+            auto dirty = AgcDriver::Graphics::Buffer::WithinDeviceLocalHeadroom(probe, bytes, usage);
+            Require(dirty != nullptr, "dirty staging shadow was refused");
+            std::memset(upload.Bytes().data(), 0xAA, bytes);
+            AgcDriver::Graphics::CommandBatch batch(probe);
+            AgcDriver::Graphics::RecordMemoryBarrier(probe, batch.Handle(), VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            AgcDriver::Graphics::CopyBuffer(probe, batch.Handle(), upload.Handle(), 0, dirty->Handle(), 0, bytes);
+            batch.SubmitAndWait();
+        }
+        {
+            constexpr std::size_t partialBytes = 1024;
+            auto reused = AgcDriver::Graphics::Buffer::WithinDeviceLocalHeadroom(probe, bytes, usage);
+            auto inFlight = AgcDriver::Graphics::Buffer::WithinDeviceLocalHeadroom(probe, bytes, usage);
+            Require(reused != nullptr && inFlight != nullptr && reused->Handle() != inFlight->Handle(), "second staging shadow before completion aliased an active shadow");
+            std::memset(upload.Bytes().data(), 0x55, partialBytes);
+            std::memset(upload.Bytes().data() + partialBytes, 0x33, bytes - partialBytes);
+            std::memset(readback.Bytes().data(), 0, bytes);
+            AgcDriver::Graphics::CommandBatch batch(probe);
+            AgcDriver::Graphics::RecordMemoryBarrier(probe, batch.Handle(), VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            AgcDriver::Graphics::CopyBuffer(probe, batch.Handle(), upload.Handle(), 0, reused->Handle(), 0, partialBytes);
+            AgcDriver::Graphics::CopyBuffer(probe, batch.Handle(), upload.Handle(), 0, inFlight->Handle(), 0, bytes);
+            AgcDriver::Graphics::RecordMemoryBarrier(probe, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            AgcDriver::Graphics::CopyBuffer(probe, batch.Handle(), reused->Handle(), 0, readback.Handle(), 0, partialBytes);
+            AgcDriver::Graphics::RecordMemoryBarrier(probe, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+            batch.SubmitAndWait();
+            readback.Invalidate();
+            for (std::size_t index = 0; index < partialBytes; ++index) Require(readback.Bytes()[index] == std::byte{0x55}, "partial write into reused staging shadow was corrupted");
+            for (std::size_t index = partialBytes; index < bytes; ++index) Require(readback.Bytes()[index] == std::byte{0}, "partial copy-back overwrote bytes past the written sub-range");
+        }
+        Require(probe.bufferPool->SlabBlocks() >= 1, "small staging shadows did not use slab backing storage");
+    }
+    Require(LiveBytes == initialBytes && AllocationErrors == 0, "staging shadow slab data integrity test leaked native Vulkan memory");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -581,6 +646,7 @@ int main(int argc, char** argv) {
         RobustReadPastEnd(device->GetContext());
         DeviceBindingFailures(device->GetContext());
         ExactSizes(device->GetContext());
+        StagingShadowSlabDataIntegrity(device->GetContext());
         AgcDriver::Tests::RunCommandBatchFailureTests(device->GetContext(), true);
         device.reset();
         Require(AllocationErrors == 0 && LiveBytes == 0, "native buffer cleanup left an invalid memory state");
