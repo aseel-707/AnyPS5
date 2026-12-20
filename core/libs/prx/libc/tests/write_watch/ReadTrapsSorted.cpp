@@ -166,7 +166,8 @@ void CheckSortedLookupDirect() {
     traps.pop_back();
     VerifyInvariants(traps);
 
-    for (std::size_t removeIdx : {std::size_t{0}, traps.size() / 2, traps.size() - 2}) {
+    for (std::size_t step = 0; step < 3; ++step) {
+        const std::size_t removeIdx = step == 0 ? 0 : step == 1 ? traps.size() / 2 : traps.size() - 2;
         const std::uintptr_t removedFirst = traps[removeIdx].first;
         const std::uintptr_t removedLast = traps[removeIdx].last;
         traps.erase(traps.begin() + static_cast<std::ptrdiff_t>(removeIdx));
