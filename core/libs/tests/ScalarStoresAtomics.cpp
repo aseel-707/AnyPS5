@@ -24,8 +24,8 @@ static void Check(std::uint32_t opcode, RdnaOpcode expected, std::uint32_t dword
     bool threw = false;
     try {
         context.TranslateInstruction(instruction);
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("gfx1013 SMEM store/atomic semantics are not documented") != std::string::npos;
     }
     Require(threw, name + " translated although its semantics are not documented");
 }
