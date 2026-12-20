@@ -85,6 +85,15 @@ void Run() {
     Require(status <= 0 && region[0] == u'X' && region[1] == u'X' && region[2] == u'Z');
     uldn_close_nid_postfix(names);
 
+    std::array<std::int32_t, 2> noSubstitute{0x301, -1};
+    status = 0;
+    names = uldn_openForContext_nid_postfix("en", noSubstitute.data(), 2, &status);
+    Require(names != nullptr && status <= 0);
+    status = 0;
+    uldn_regionDisplayName_nid_postfix(names, "XXZ", region, 8, &status);
+    Require(status == 1);
+    uldn_close_nid_postfix(names);
+
     Require(Unchanged(storage));
     RequireThrows([&] { uldn_openForContext_nid_postfix("en", contexts, 2, nullptr); });
 }
