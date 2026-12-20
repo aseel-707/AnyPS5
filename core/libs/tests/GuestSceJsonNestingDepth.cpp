@@ -18,7 +18,11 @@ static void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 constexpr int ErrorParse = static_cast<int>(0x80848101);
+#if defined(__SANITIZE_ADDRESS__)
+constexpr std::size_t ThreadStackSize = 16u << 20;
+#else
 constexpr std::size_t ThreadStackSize = 1u << 20;
+#endif
 constexpr std::size_t NestingLevels = 20000;
 
 static long liveAllocations = 0;

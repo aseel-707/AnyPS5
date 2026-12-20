@@ -49,6 +49,15 @@ alignas(256) constexpr std::array<std::uint32_t, 171> Code{
     0xe0781030, 0x80011601, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 47> Code64{
+    0x34020084, 0xe0381000, 0x80000201, 0x340c0083, 0xbf8c3f70, 0x4a0e0cff, 0x00001000, 0x4a100c80,
+    0xd9340000, 0x00000207, 0xd9340000, 0x00000408, 0xdb007c00, 0x00000007, 0xd9d80000, 0x0a000007,
+    0x4a0e0cff, 0x00001100, 0x4a100cff, 0x00002100, 0xd9340000, 0x00000207, 0xd9340000, 0x00000408,
+    0xdb340400, 0x00000007, 0xd9d80000, 0x0c000007, 0x4a0e0cff, 0x00001200, 0x4a100cff, 0x00000200,
+    0xd9340000, 0x00000207, 0xd9340000, 0x00000408, 0xdb207c00, 0x00000007, 0xd9d80000, 0x0e000007,
+    0x34020086, 0xbf8cc07f, 0xe0781000, 0x80010a01, 0xe0781010, 0x80010e01, 0xbf810000,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 3> AddressOffsetCode{0xda008000, 0x00000000, 0xbf810000};
 
 alignas(256) constexpr std::array<std::uint32_t, 85> FloatCode{
@@ -152,6 +161,25 @@ void CheckFloats(AgcDriver::VulkanDevice& device) {
     }
 }
 
+void CheckWide(AgcDriver::VulkanDevice& device) {
+    Output.fill(0xdeadbeefu);
+    const auto result = Compile(device, Code64);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code64.data()));
+    device.WaitIdle();
+    constexpr std::array<const char*, 3> names{"ds_add_src2_u64", "ds_write_src2_b64", "ds_max_src2_u64"};
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const std::uint32_t* in = &Input[tid * Inputs];
+        const std::uint64_t a = in[0] | (static_cast<std::uint64_t>(in[1]) << 32u);
+        const std::uint64_t b = in[2] | (static_cast<std::uint64_t>(in[3]) << 32u);
+        const std::array<std::uint64_t, 3> expected{a + b, b, std::max(a, b)};
+        for (std::uint32_t op = 0; op < expected.size(); ++op) {
+            const std::uint32_t* out = &Output[tid * Results + op * 2u];
+            const std::uint64_t actual = out[0] | (static_cast<std::uint64_t>(out[1]) << 32u);
+            Require(actual == expected[op], "lds src2: lane " + std::to_string(tid) + " " + names[op] + " is " + Hex(static_cast<std::uint32_t>(actual >> 32u)) + Hex(static_cast<std::uint32_t>(actual)) + ", expected " + Hex(static_cast<std::uint32_t>(expected[op] >> 32u)) + Hex(static_cast<std::uint32_t>(expected[op])));
+        }
+    }
+}
+
 void CheckAddressOffsetRejected(AgcDriver::VulkanDevice& device) {
     try {
         (void)Compile(device, AddressOffsetCode);
@@ -169,6 +197,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         Run(*device);
         CheckLanes();
+        CheckWide(*device);
         CheckAddressOffsetRejected(*device);
         CheckFloats(*device);
         std::puts("lds src2 tests passed");

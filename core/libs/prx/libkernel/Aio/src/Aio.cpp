@@ -144,18 +144,16 @@ std::int32_t ReportLocked(std::int32_t id) {
 std::int32_t CancelLocked(std::int32_t id) {
     const std::int32_t state = StateLocked(id);
     if (state == SCE_KERNEL_ERROR_ESRCH) return state;
+    if (state == AioProcessing) return AioProcessing;
     return state & ~AioReported;
 }
 
 std::int32_t DeleteLocked(std::int32_t id) {
     auto* request = FindLocked(id);
     if (request == nullptr) return SCE_KERNEL_ERROR_ESRCH;
+    if (request->state == AioProcessing) return SCE_KERNEL_ERROR_EBUSY;
     *request = {};
     return 0;
-}
-
-void RequireFinishedLocked(std::int32_t id, const char* function) {
-    if (StateLocked(id) == AioProcessing) NotImplemented_nid_no_patch(function);
 }
 
 std::int64_t NativePread(std::int32_t fd, void* buf, std::size_t nbyte, std::int64_t offset) {
@@ -286,8 +284,8 @@ int WaitTimeout(const std::uint32_t* usec, std::optional<std::uint32_t>& limit, 
     return elapsed > static_cast<std::int64_t>(*limit) ? SCE_KERNEL_ERROR_ETIMEDOUT : 0;
 }
 
-int ApplyToIds(const std::int32_t* guestIds, std::int32_t num, std::int32_t* out, const char* function, bool requireFinished,
-    std::int32_t (*operation)(std::int32_t)) {
+int ApplyToIds(const std::int32_t* guestIds, std::int32_t num, std::int32_t* out,
+    std::int32_t (*operation)(std::int32_t), const char* rejectMixedFunction = nullptr) {
     const int error = ValidateIds(guestIds, num, out);
     if (error != 0) return error;
     IdArray ids{};
@@ -295,8 +293,15 @@ int ApplyToIds(const std::int32_t* guestIds, std::int32_t num, std::int32_t* out
     IdArray states{};
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (requireFinished) {
-            for (std::int32_t i = 0; i < num; ++i) RequireFinishedLocked(ids[i], function);
+        if (rejectMixedFunction != nullptr) {
+            bool hasProcessing = false;
+            bool hasFinished = false;
+            for (std::int32_t i = 0; i < num; ++i) {
+                const std::int32_t state = StateLocked(ids[i]);
+                if (state == AioProcessing) hasProcessing = true;
+                else if (state != SCE_KERNEL_ERROR_ESRCH) hasFinished = true;
+                if (hasProcessing && hasFinished) NotImplemented_nid_no_patch(rejectMixedFunction);
+            }
         }
         for (std::int32_t i = 0; i < num; ++i) states[i] = operation(ids[i]);
     }
@@ -325,14 +330,13 @@ int APS5_VABI sceKernelAioDeleteRequest(int32_t id, int32_t* ret) {
     std::int32_t result;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        RequireFinishedLocked(id, __func__);
         result = DeleteLocked(id);
     }
     return CopyStateOut(ret, result);
 }
 
 int APS5_VABI sceKernelAioDeleteRequests(int32_t* id, int32_t num, int32_t* ret) {
-    return ApplyToIds(id, num, ret, __func__, true, DeleteLocked);
+    return ApplyToIds(id, num, ret, DeleteLocked, __func__);
 }
 
 int APS5_VABI sceKernelAioCancelRequest(int32_t id, int32_t* state) {
@@ -340,14 +344,13 @@ int APS5_VABI sceKernelAioCancelRequest(int32_t id, int32_t* state) {
     std::int32_t result;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        RequireFinishedLocked(id, __func__);
         result = CancelLocked(id);
     }
     return CopyStateOut(state, result);
 }
 
 int APS5_VABI sceKernelAioCancelRequests(int32_t* id, int32_t num, int32_t* state) {
-    return ApplyToIds(id, num, state, __func__, true, CancelLocked);
+    return ApplyToIds(id, num, state, CancelLocked);
 }
 
 int APS5_VABI sceKernelAioInitializeImpl(void* param, int32_t size) {
@@ -470,7 +473,7 @@ int APS5_VABI sceKernelAioWaitRequest(int32_t id, int32_t* state, uint32_t* usec
 }
 
 int APS5_VABI sceKernelAioPollRequests(int32_t* id, int32_t num, int32_t* state) {
-    return ApplyToIds(id, num, state, __func__, false, ReportLocked);
+    return ApplyToIds(id, num, state, ReportLocked);
 }
 
 }
