@@ -538,6 +538,8 @@ void Pad::ReadState(int port, PadData& data) {
         }
         ApplyRecording(data, now);
     }
+    if (withdrawn) slot.reportedTriggers.fill(0);
+    else slot.reportedTriggers = {data.analog_buttons_l2, data.analog_buttons_r2};
 }
 
 PadData Pad::ReadState(int port) {
@@ -561,6 +563,7 @@ int Pad::Read(PadData* data, int num, int port) {
         if (hasCommands) InjectedCommands().TakeTransitions(now);
         slot.queue.clear();
         FillWithdrawnData(data[0], slot.timestamp);
+        slot.reportedTriggers.fill(0);
         return 1;
     }
     if (slot.queue.empty()) {
@@ -840,6 +843,7 @@ void Pad::SetConnected(int port, bool connected) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
     slots[port].connected = connected;
+    if (!connected) slots[port].reportedTriggers.fill(0);
 }
 
 bool Pad::IsConnected(int port) {

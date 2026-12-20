@@ -184,6 +184,10 @@ void WeaponFallback() {
     PadPublishTriggerStatus_nid_postfix(0, 1, 0, 2, 1);
     Require(scePadGetTriggerEffectState(handle, &state) == 0 && state.state[1] == 4, "live status takes priority");
     PadClearTriggerStatus_nid_postfix(0);
+    Pad::SetConnected(0, false);
+    Pad::SetConnected(0, true);
+    Require(scePadGetTriggerEffectState(handle, &state) == 0 && state.state[1] == 0, "a reconnect forgets the old full press");
+    Require(scePadRead_nid_postfix(handle, &sample, 1) == 1, "read the full press again");
     Set(0x01, 0, 2, {3, 6, 4});
     input.analogButtonsR2 = 254;
     PadPublishInput_nid_postfix(input);
