@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Widened epoch collects on Windows]
+
+- [Widened epoch collects on Windows](../../../core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp) (libSceAgcDriver) - a collect within a collect epoch walks the whole 64 KiB blocks it needs, as on Linux, so the block's observation record serves the block's other ranges and other threads of the same or an earlier epoch. Windows coverage does not know which pages of a block are committed or inaccessible, so the first widened walk of a partially committed, `PAGE_NOACCESS` or `comparedWhenShared` edge block is refused and retried on the requested pages without recording a refusal for the widened attempt; that edge block is then cached as unwidenable (and blocks with cached `PageInaccessible` margin pages skip widening immediately) until a mapping, commit, access or unwatch generation changes. Subsequent same-epoch collects hit `exactObservations`, new-epoch collects walk only the requested pages in one call, and interior whole blocks still publish block observations.

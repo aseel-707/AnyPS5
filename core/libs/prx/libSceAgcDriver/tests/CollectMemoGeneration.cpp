@@ -381,6 +381,91 @@ private:
     std::uint64_t result = 0;
 };
 
+#ifdef _WIN32
+void CheckSubBlockCollectThatCannotWidenIsObservedOnce() {
+    auto* partial = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    Require(partial != nullptr, "cannot allocate partially committed test block");
+    struct PartialCleanup {
+        void* memory;
+        ~PartialCleanup() {
+            GuestArena::GuestArenaReset_nid_postfix(memory, Block);
+            GuestArena::GuestArenaRelease_nid_postfix(memory, Block);
+        }
+    } partialCleanup{partial};
+    GuestArena::GuestArenaCommit_nid_postfix(partial, 4 * Page, PAGE_READWRITE, 4 * Page);
+    std::memset(partial, 0x11, 4 * Page);
+    const auto partialBase = reinterpret_cast<std::uint64_t>(partial);
+    const auto address = partialBase + Page + 100;
+    const auto probe = partialBase + 2 * Page;
+    BumpCollectEpoch();
+    const auto coldWalks = OsWalks();
+    Require(Walked(address, Page, probe), "the first collect of a partially committed block did not reach the write watch");
+    Require(OsWalks() == coldWalks + 2, "the cold collect of a partially committed block did not widen and retry once");
+    const auto cachedWalks = OsWalks();
+    Require(!Walked(address, Page, probe), "a sub-block collect that could not widen reached the write watch again in one epoch");
+    Require(!Walked(address + 100, 100, probe), "a request inside the exact observation reached the write watch");
+    Require(OsWalks() == cachedWalks, "the write watch was walked for an observed exact range");
+    Require(Walked(address, 2 * Page, partialBase + 3 * Page), "a request reaching past the exact observation was answered from it");
+    Require(OsWalks() == cachedWalks + 1, "a cached unwidenable block widened again on a sibling sub-range");
+    BumpCollectEpoch();
+    const auto nextEpochWalks = OsWalks();
+    Require(Walked(address, Page, probe), "a new epoch inherited the exact observation");
+    Require(OsWalks() == nextEpochWalks + 1, "a new epoch on a cached unwidenable block retried widening");
+    Require(!Walked(address, Page, probe) && OsWalks() == nextEpochWalks + 1, "the new epoch exact observation was not reused");
+    Unwatch(Base + 90 * Block, Page);
+    Require(Walked(address, Page, probe), "an unwatch did not invalidate the exact observation");
+    GuestArena::GuestArenaCommit_nid_postfix(partial + 4 * Page, Block - 4 * Page, PAGE_READWRITE, 4 * Page);
+    std::memset(partial + 4 * Page, 0x22, Block - 4 * Page);
+    BumpCollectEpoch();
+    const auto afterCommitWalks = OsWalks();
+    Require(Walked(address, Page, probe), "a collect after committing the hole did not reach the write watch");
+    Require(OsWalks() == afterCommitWalks + 1, "committing the hole did not restore single-call widening");
+    Require(!Walked(partialBase + 8 * Page, Page, partialBase + 8 * Page) && OsWalks() == afterCommitWalks + 1, "committing the hole did not re-enable block-wide sharing");
+
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, Block, nullptr);
+    Require(section != nullptr, "cannot create section for no-access widening test");
+    auto* mapped = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    Require(mapped != nullptr, "cannot allocate mapped block for no-access widening test");
+    struct MappedCleanup {
+        void* memory;
+        HANDLE section;
+        ~MappedCleanup() {
+            GuestArena::GuestArenaReset_nid_postfix(memory, Block);
+            GuestArena::GuestArenaRelease_nid_postfix(memory, Block);
+            CloseHandle(section);
+        }
+    } mappedCleanup{mapped, section};
+    GuestArena::GuestArenaMap_nid_postfix(mapped, Block, section, 0, PAGE_READWRITE);
+    std::memset(mapped, 0x33, Block);
+    const auto mappedBase = reinterpret_cast<std::uint64_t>(mapped);
+    DWORD previousProtection = 0;
+    Require(VirtualProtect(mapped + 4 * Page, Block - 4 * Page, PAGE_NOACCESS, &previousProtection) != 0, "cannot set PAGE_NOACCESS on mapped test block");
+    GuestArena::GuestArenaSetProtection_nid_postfix(mappedBase + 4 * Page, Block - 4 * Page, PAGE_NOACCESS);
+    const auto mappedAddress = mappedBase + Page + 100;
+    const auto mappedProbe = mappedBase + 2 * Page;
+    BumpCollectEpoch();
+    const auto noAccessCold = OsWalks();
+    Require(Walked(mappedAddress, Page, mappedProbe), "the first collect of a PAGE_NOACCESS block did not reach the write watch");
+    Require(OsWalks() == noAccessCold + 2, "the cold collect of a PAGE_NOACCESS block did not widen and retry once");
+    const auto noAccessCached = OsWalks();
+    Require(!Walked(mappedAddress, Page, mappedProbe) && OsWalks() == noAccessCached, "a same-epoch repeat on a PAGE_NOACCESS block did not hit exactObservations");
+    BumpCollectEpoch();
+    const auto noAccessNext = OsWalks();
+    Require(Walked(mappedAddress, Page, mappedProbe) && OsWalks() == noAccessNext + 1, "a new epoch on a cached PAGE_NOACCESS block retried widening");
+    Unwatch(Base + 90 * Block, Page);
+    Require(!Accessible(reinterpret_cast<const void*>(mappedBase + 4 * Page), Page), "the PAGE_NOACCESS margin reported accessible");
+    BumpCollectEpoch();
+    const auto preCachedWalks = OsWalks();
+    Require(Walked(mappedAddress, Page, mappedProbe) && OsWalks() == preCachedWalks + 1, "cached PageInaccessible margin pages did not skip widening");
+    Require(VirtualProtect(mapped + 4 * Page, Block - 4 * Page, PAGE_READWRITE, &previousProtection) != 0, "cannot restore PAGE_READWRITE on mapped test block");
+    GuestArena::GuestArenaSetProtection_nid_postfix(mappedBase + 4 * Page, Block - 4 * Page, PAGE_READWRITE);
+    BumpCollectEpoch();
+    const auto restoredWalks = OsWalks();
+    Require(Walked(mappedAddress, Page, mappedProbe) && OsWalks() == restoredWalks + 1, "restoring PAGE_READWRITE did not widen in one walk");
+    Require(!Walked(mappedBase + 8 * Page, Page, mappedBase + 8 * Page) && OsWalks() == restoredWalks + 1, "restoring PAGE_READWRITE did not re-enable block-wide sharing");
+}
+#endif
+
 void CheckOwnersShareOneWalk() {
     BumpCollectEpoch();
     const auto before = OsWalks();
@@ -733,6 +818,7 @@ int main(int argc, char** argv) {
             return 77;
         }
         const Arena arena;
+        CheckSubBlockCollectThatCannotWidenIsObservedOnce();
 #else
         CheckMemoHitDuringWalk();
         CheckFailedWalkIsRetried();

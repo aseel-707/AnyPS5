@@ -1573,6 +1573,24 @@ struct WriteTracker {
     };
     std::array<ExactObservation, 16> exactObservations{};
     std::size_t nextExactObservation = 0;
+#ifdef _WIN32
+    std::unordered_set<std::uint64_t> unwidenableBlocks;
+    std::uint64_t unwidenableUnwatched = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t unwidenableMapping = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t unwidenableCommit = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t unwidenableAccess = std::numeric_limits<std::uint64_t>::max();
+
+    void syncUnwidenableBlocks(std::uint64_t unwatched, std::uint64_t mapping) {
+        const auto commit = GuestArena::GuestArenaCommitGeneration_nid_postfix();
+        const auto access = Pages().accessSerial.load(std::memory_order_acquire);
+        if (unwidenableUnwatched == unwatched && unwidenableMapping == mapping && unwidenableCommit == commit && unwidenableAccess == access) return;
+        unwidenableBlocks.clear();
+        unwidenableUnwatched = unwatched;
+        unwidenableMapping = mapping;
+        unwidenableCommit = commit;
+        unwidenableAccess = access;
+    }
+#endif
 
     bool exactlyObserved(std::uint64_t first, std::uint64_t stop, std::uint64_t need, std::uint64_t timeNeed, bool& hitByTime) const {
         for (const auto& entry : exactObservations) {
@@ -1596,6 +1614,7 @@ struct WriteTracker {
         leaves.resize((size / WriteBlockBytes + LeafBlocks) / LeafBlocks);
         coverage.Initialize(base, size, std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr);
         pages.resize(1u << 16);
+        Pages().initialize();
         GuestArena::GuestArenaSetPrivateMappingObserver_nid_postfix(&watchPrivateMapping);
 #else
         watched = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
@@ -2341,7 +2360,7 @@ void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t s
 }
 #endif
 
-bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, StampKind kind, bool armedOnly = false, const WindowCopy* window = nullptr) {
+bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, StampKind kind, bool armedOnly = false, const WindowCopy* window = nullptr, bool recordRefusal = true) {
     ++tracker.generation;
     observationPoint(1);
     StampRuns runs{tracker, kind, 0, window, {}};
@@ -2355,7 +2374,9 @@ bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, 
 #endif
     if (window != nullptr) stampWindowRuns(runs);
 #ifdef _WIN32
-    if (!complete) noteRefusedWalk(tracker, first, stop);
+    if (!complete && recordRefusal) noteRefusedWalk(tracker, first, stop);
+#else
+    static_cast<void>(recordRefusal);
 #endif
     return complete;
 }
@@ -2450,7 +2471,12 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || !tracker.covers(address, bytes)) return {Status::Uncovered, 0};
-    syncObservationContext(tracker, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix());
+    const auto unwatched = unwatchSerial.load(std::memory_order_acquire);
+    const auto mapping = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    syncObservationContext(tracker, unwatched, mapping);
+#ifdef _WIN32
+    tracker.syncUnwidenableBlocks(unwatched, mapping);
+#endif
     const auto tick = nextCollectEpoch.load(std::memory_order_acquire);
     struct Run {
         std::uint64_t first;
@@ -2466,10 +2492,29 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         const auto need = std::max(epoch, tracker.observationFloor.load(std::memory_order_relaxed));
         const auto timeNeed = since != 0 ? std::max(since, tracker.observationTimeFloor.load(std::memory_order_relaxed)) : 0;
         const auto lastBlock = tracker.blockOf(stop - 1);
+        const auto canWiden = [&](std::uint64_t from, std::uint64_t to, std::uint64_t begin, std::uint64_t end) {
+            if (!tracker.covers(begin, static_cast<std::size_t>(end - begin))) return false;
+#ifdef _WIN32
+            const auto hasInaccessibleMargin = [](std::uint64_t marginBegin, std::uint64_t marginEnd) {
+                const auto& arena = Pages().arena;
+                if (arena.size == 0 || marginBegin >= marginEnd) return false;
+                for (auto at = marginBegin; at < marginEnd; at += PageBytes) {
+                    if (arena.covers(at) && arena.load(at) == PageInaccessible) return true;
+                }
+                return false;
+            };
+            if (begin < first && (tracker.unwidenableBlocks.contains(from) || hasInaccessibleMargin(begin, first))) return false;
+            if (end > stop && (tracker.unwidenableBlocks.contains(to) || hasInaccessibleMargin(stop, end))) return false;
+#else
+            static_cast<void>(from);
+            static_cast<void>(to);
+#endif
+            return true;
+        };
         const auto addRun = [&](std::uint64_t from, std::uint64_t to) {
             const auto begin = tracker.blockBegin(from);
             const auto end = tracker.blockBegin(to + 1);
-            if (tracker.covers(begin, static_cast<std::size_t>(end - begin))) runs.push_back({begin, end, false});
+            if (canWiden(from, to, begin, end)) runs.push_back({begin, end, false});
             else if (!tracker.exactlyObserved(std::max(first, begin), std::min(stop, end), need, timeNeed, hitByTime)) runs.push_back({std::max(first, begin), std::min(stop, end), true});
         };
         bool open = false;
@@ -2496,10 +2541,29 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     std::size_t done = 0;
     auto status = Status::Complete;
     for (auto& run : runs) {
-        bool complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
-        if (!complete && (run.first < first || run.stop > stop)) {
+        const bool widened = run.first < first || run.stop > stop;
+        bool complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu, false, nullptr, !widened);
+        if (!complete && widened) {
+#ifdef _WIN32
+            const auto widenedFirst = run.first;
+            const auto widenedStop = run.stop;
+#endif
             run = {std::max(first, run.first), std::min(stop, run.stop), true};
             complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
+#ifdef _WIN32
+            if (complete) {
+                const auto currentUnwatched = unwatchSerial.load(std::memory_order_acquire);
+                const auto currentMapping = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                const auto currentCommit = GuestArena::GuestArenaCommitGeneration_nid_postfix();
+                const auto currentAccess = Pages().accessSerial.load(std::memory_order_acquire);
+                if (tracker.unwidenableUnwatched == currentUnwatched && tracker.unwidenableMapping == currentMapping && tracker.unwidenableCommit == currentCommit && tracker.unwidenableAccess == currentAccess) {
+                    if (widenedFirst < first) tracker.unwidenableBlocks.insert(tracker.blockOf(widenedFirst));
+                    if (widenedStop > stop) tracker.unwidenableBlocks.insert(tracker.blockOf(widenedStop - 1));
+                } else {
+                    tracker.syncUnwidenableBlocks(currentUnwatched, currentMapping);
+                }
+            }
+#endif
         }
         if (!complete) {
 #ifdef _WIN32
