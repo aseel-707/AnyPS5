@@ -326,6 +326,19 @@ class ScanTests(unittest.TestCase):
             with self.assertRaisesRegex(shader_scan.ScanError, "no SOP1 opcode table"):
                 shader_scan.measure(directory, ISA)
 
+    def test_a_case_that_only_throws_is_not_translated(self):
+        files = {"core/shader/recompiler/Translation/Dispatch.cpp":
+                 "bool TranslationContext::emitScalar(const RdnaInstruction& inst) { switch (inst.op) {\n"
+                 "case RdnaOpcode::SNop: return true;\n"
+                 "case RdnaOpcode::SCodeEnd:\n case RdnaOpcode::SRfeB64: throw std::runtime_error(\"unsupported\");\n"
+                 "case RdnaOpcode::SSleep: { throw std::runtime_error(\"unsupported\"); }\n"
+                 "case RdnaOpcode::SWait: if (inst.gds) throw std::runtime_error(\"unsupported\"); return true;\n"
+                 "} }\n"
+                 "bool TranslationContext::emitVector(const RdnaInstruction& inst) { switch (inst.op) { case RdnaOpcode::VNop: return true; } }\n"
+                 "bool TranslationContext::emitMemory(const RdnaInstruction& inst) { switch (inst.op) { case RdnaOpcode::DsNop: return true; } }\n"
+                 "bool TranslationContext::emitInterpolation(const RdnaInstruction& inst) { switch (inst.op) { case RdnaOpcode::VInterp: return true; } }\n"}
+        self.assertEqual(shader_scan.translator_cases(files), {"SNop", "SWait", "VNop", "DsNop", "VInterp"})
+
     def test_a_missing_translator_stops_the_scan(self):
         with tempfile.TemporaryDirectory() as directory:
             write_tree(directory)
