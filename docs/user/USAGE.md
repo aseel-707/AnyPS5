@@ -44,6 +44,39 @@ If a browser or antivirus blocks the download, leave it blocked. Report the rele
 
 The relinker does not extract or decrypt package files. It needs an extracted, decrypted ELF executable and its bundled modules.
 
+### Raw exFAT game images (experimental)
+
+Use `tools/exfat.py` with Python 3.9+ and a native relinker. It reads an exFAT volume beginning at byte zero, even when the boot record reports a nonzero partition offset. It does not search partition tables or decrypt files. Use only trusted game images with a decrypted ELF at `/eboot.bin` and standard module directories. `inspect` shows the root names, the first four executable bytes (`7f454c46` for ELF) and the optional `sce_sys/param.json`. If the image includes a `decrypted` directory, inspection also lists its immediate contents. To select an existing decrypted ELF there, pass the same `--entry decrypted/alternate.elf` to inspection and conversion, replacing the example name. Module discovery and the runtime view stay rooted at the volume root. Add `--icon saved.png` to copy the root icon to a new file. Neither inspection nor conversion requires a filesystem driver.
+
+From the repository root on Windows, with the relinker in the current directory and a new output directory named `game`:
+
+```powershell
+py -3 tools/exfat.py inspect "D:\Games\title.exfat"
+py -3 tools/exfat.py convert "D:\Games\title.exfat" game --relinker .\relinker.exe --windows
+```
+
+The helper temporarily stages the executable and direct ELF modules from `sce_module`, `sce_modules` or `prx`. It leaves the game resources in the original image. Use the matching system libraries under `game/libs` as described below. Keep the generated `game/converted` tree intact. Conversion never launches the result. Use a different new directory to retry a failed conversion.
+
+For runtime access install WinFsp on Windows or FUSE 3 with mount permission on Linux. Install the optional Python binding in your Python environment. On Windows use a local NTFS output directory and leave `game/app0` absent so WinFsp can create its mount point.
+
+```powershell
+py -3 -m pip install mfusepy==3.2.0
+py -3 tools/exfat.py mount "D:\Games\title.exfat" game
+```
+
+On Linux, use the following sequence instead:
+
+```sh
+python3 tools/exfat.py inspect title.exfat
+python3 tools/exfat.py convert title.exfat game --relinker build/core/relinker/relinker
+python3 -m pip install mfusepy==3.2.0
+python3 tools/exfat.py mount title.exfat game
+```
+
+Keep the mount running in the foreground. Check that `game/app0/eboot.bin` is visible. In another terminal, change into `game` and start the program there (`.\app.exe` in PowerShell, `./app.elf` on Linux), because the runtime finds `app0` in its working directory. Exit the game before pressing Ctrl+C in the mount terminal. Repeat the mount with the same image before each session. The read-only view serves generated files first and reads other files from the image on demand. Do not change either source while mounted. Use a separate private output directory for each image.
+
+The helper uses Unicode case folding for lookups and rejects ambiguous names and unsafe host filenames. It supports standard file entry sets with a stream extension and filename entries, and skips benign secondary entries such as vendor extensions without reading them. The mounted view hides `.guest.prx` files stored in the image, so only modules that conversion generated are served under that name. It does not implement filesystem repair or writes to `app0`. A successful conversion does not establish game compatibility.
+
 ### SELF size limit
 
 The SELF unwrapper refuses a container that needs more than 64 MiB of total alignment padding. It checks this before it allocates the output buffer. The limit counts padding across file-backed and empty segments, not segment data. If it refuses, your input and any existing output file stay untouched.
@@ -653,6 +686,8 @@ A first run can stop at one very large compute shader while the GPU driver compi
 Besides the recompiled shaders, the shader cache directory holds `pipelines.journal`: every Vulkan graphics pipeline the pipeline store kept and every compute pipeline a run built, with the specialized shader modules they were built from. The next run of the title builds those pipelines on background threads while it loads, so a draw or dispatch the earlier run already made does not compile its pipeline when it is first reached. The journal belongs to the GPU and driver that wrote it, like the driver's pipeline cache file next to it: a run on another GPU or driver version starts it over, and the driver's own pipeline cache decides how fast each pipeline is rebuilt. Two runs sharing the directory take turns on `pipelines.journal.lock`; a run that cannot lock it records nothing. `APS5_NO_PIPELINE_JOURNAL=1` disables recording and replay; `APS5_PIPELINE_JOURNAL_THREADS` sets the replay threads (half the CPU threads by default; `0` records without replaying), `APS5_PIPELINE_JOURNAL_ENTRIES` how many pipelines are replayed (4096, the last recorded) and `APS5_PIPELINE_STORE_ENTRIES` how many graphics pipelines stay resident (by default the store grows from 1024 up to 4096 to hold the replay and the pipelines that keep coming back), and `APS5_PIPELINE_JOURNAL_MAX_MIB` (1024) the file size at which recording stops. Deleting the file loses nothing but the head start. With `APS5_PROFILE_DRAW=1` a `[pipeline-journal]` line reports what was loaded, replayed and recorded.
 
 ### Draw pipeline
+
+Set `ANYPS5_PERFORMANCE_MODE` before launching a title to select an experimental CPU draw preset. Only lowercase values are accepted. `quality` keeps the existing defaults, as do unset, empty and unknown values. `balanced` enables `APS5_DRAW_PIPELINE` with the usual queue depth of 128. `performance` enables the same path with `APS5_PIPELINED_DRAWS=32`. It leaves `APS5_PIPELINE_DISPATCH` off, since pipelined dispatch does not yet keep GDS DMA fills ordered after earlier dispatches. Explicit settings take precedence, including the presence-only rule for `APS5_DRAW_PIPELINE` below. Existing switches that force the queue depth to zero still apply. Restart after changing settings. These presets leave resolution, presentation and frame limits unchanged. Compare frame times and rendering in the same scene before choosing a preset.
 
 `APS5_DRAW_PIPELINE` (off when unset; setting it to any value, including `0`, turns it on, and `=1` is the usual form) moves more of each draw off the thread that reads the title's command buffers: a second thread finishes each draw while the next one is read, the thread that records draws skips work whose inputs did not change, and checks that a draw's resources are still current are reused until the title or the GPU writes memory. It is meant with `APS5_PIPELINED_DRAWS=32 APS5_PIPELINE_DISPATCH=1`. The picture does not change; if it does, that is a bug, and a run without the switch shows whether it is the cause. `APS5_VERIFY_DRAW_PIPELINE=1` runs the full checks next to the reused ones, at a cost in speed, and prints `[epoch-proofs]` lines with how many differed (any nonzero count is a bug). With `APS5_PROFILE_DRAW=1` the draws are still handed to the second thread, and the `[draw] driver phases` line adds the handed draws' phases on that thread after `draw finisher`, with the time each waited before that thread started it (`queue wait`). To see the hand-off without the profile's cost, set `APS5_PIPELINE_STATS` (any value; `1` also turns on Vulkan pipeline statistics, which cost time): every 10 s a `[finisher]` line counts the draws handed to the second thread and those finished on the reading thread, and `[finisher-held]` lines count the draws held back by why their writes are not known.
 
