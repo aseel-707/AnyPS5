@@ -1,0 +1,6 @@
+add_test_executable(guest_kernel_slice1_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelSlice1.cpp)
+target_include_directories(guest_kernel_slice1_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(guest_kernel_slice1_tests PRIVATE libkernel libc)
+configure_windows_unwind(guest_kernel_slice1_tests)
+add_test(NAME guest_kernel_slice1 COMMAND guest_kernel_slice1_tests)
+set_tests_properties(guest_kernel_slice1 PROPERTIES TIMEOUT 30)
