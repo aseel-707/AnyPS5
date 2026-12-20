@@ -2525,10 +2525,24 @@ void FlushCachedTextures(VkDevice device) {
     Require(device != VK_NULL_HANDLE, "cannot flush textures without a Vulkan device");
     GuestMemory::AssertGpuLockHeld("FlushCachedTextures");
     auto& cache = StorageTextures();
-    std::lock_guard lock(cache.mutex);
-    const CacheHold held(storageCacheHeld);
-    for (const auto& entry : cache.entries) {
-        if (entry.key.device == device) entry.texture->Flush();
+    struct FlushedStorage {
+        std::shared_ptr<StorageTexture> texture;
+        std::shared_ptr<StorageRefreshState> refresh;
+    };
+    std::vector<FlushedStorage> snapshot;
+    {
+        std::lock_guard lock(cache.mutex);
+        const CacheHold held(storageCacheHeld);
+        snapshot.reserve(cache.entries.size());
+        for (const auto& entry : cache.entries) {
+            if (entry.key.device == device) snapshot.push_back({entry.texture, entry.refresh});
+        }
+    }
+    for (const auto& entry : snapshot) {
+        if (entry.texture == nullptr) continue;
+        std::unique_lock<AgcDriver::Mutex> refreshLock;
+        if (entry.refresh != nullptr) refreshLock = std::unique_lock(entry.refresh->mutex);
+        entry.texture->Flush();
     }
 }
 
