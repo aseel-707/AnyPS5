@@ -103,16 +103,16 @@ jobs:
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         working-directory: build
         env:
-          ASAN_OPTIONS: detect_leaks=0:verbosity=1:print_stats=1
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1:verbosity=1
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           APS5_SKIP_TIMING_TESTS: 1
         run: |
-          ctest -R '^guest_jxr_factory$' -V --timeout 300 --output-log ctest.log --output-junit ctest.xml || true
-          exe=$(find . -name guest_jxr_factory_tests -type f | head -1)
-          echo "executable: $exe"
+          sudo apt-get install -y --no-install-recommends gdb > /dev/null
+          ctest -R '^guest_jxr_factory$' --timeout 300 --output-log ctest.log --output-junit ctest.xml || true
+          exe=$(realpath "$(find . -name guest_jxr_factory_tests -type f | head -1)")
           set +e
-          (cd "$(dirname "$exe")" && strace -f -e trace=exit_group,kill,tgkill -o /tmp/jxr.strace "./$(basename "$exe")"; echo "exit code: $?")
-          tail -n 40 /tmp/jxr.strace
+          cd core/libs/prx/libSceJxr
+          gdb -q -batch -ex "set pagination off" -ex "handle SIGSEGV nostop noprint pass" -ex "handle SIGBUS nostop noprint pass" -ex "catch syscall exit_group" -ex run -ex "thread apply all bt 40" "$exe" 2>&1 | tail -n 150
       - name: Summarize the sanitizer findings
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         run: >-
