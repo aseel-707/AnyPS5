@@ -528,8 +528,11 @@ static int ApplyOpenLock(int fd, int flags, const std::filesystem::path& written
                 error = GuestEisdir;
             else if (flock_nid_postfix(fd, operation) != 0)
                 error = *__error_nid_postfix();
-            else if ((hostError = File::TruncateOpenedFile(fd)) == 0)
-                RecordWrittenPath_nid_no_patch(writtenPath);
+            else {
+                const bool nonEmpty = sceKernelFstat(fd, &opened) != 0 || opened.st_size != 0;
+                if (!nonEmpty || (hostError = File::TruncateOpenedFile(fd)) == 0)
+                    RecordWrittenPath_nid_no_patch(writtenPath);
+            }
         } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) {
             error = *__error_nid_postfix();
         }
@@ -999,8 +1002,29 @@ std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
         if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
         if (whence < 0 || whence > 2) {
             if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return error;
-            if ((whence == 3 || whence == 4) && (File::IsRandomDevice(d) || File::IsNullDevice(d))) return SCE_KERNEL_ERROR_ENOTTY;
-            if (whence == 3 || whence == 4) NotImplemented_nid_no_patch("sceKernelLseek: SEEK_DATA or SEEK_HOLE");
+            if (whence == 3 || whence == 4) {
+                if (File::IsRandomDevice(d) || File::IsNullDevice(d) || File::IsDirectoryDescriptor(d)) return SCE_KERNEL_ERROR_ENOTTY;
+                if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;
+#ifdef _WIN32
+                const std::int64_t size = ::_filelengthi64(d);
+                if (size < 0) return SceIoErrorFromErrno(errno);
+                if (offset < 0 || offset >= size) return SCE_KERNEL_ERROR_ENXIO;
+                const std::int64_t target = whence == 3 ? offset : size;
+                const std::int64_t positioned = NativeLseek(d, target, 0);
+                return positioned < 0 ? SceIoErrorFromErrno(errno) : positioned;
+#else
+                struct stat status{};
+                if (::fstat(d, &status) != 0) return SceIoErrorFromErrno(errno);
+                if (!S_ISREG(status.st_mode)) return SCE_KERNEL_ERROR_ENOTTY;
+                if (offset < 0) return SCE_KERNEL_ERROR_ENXIO;
+                const int nativeWhence = whence == 3 ? SEEK_DATA : SEEK_HOLE;
+#ifdef __APPLE__
+                const auto appending = File::LockAppendingTransfer(d);
+#endif
+                const off_t positioned = ::lseek(d, static_cast<off_t>(offset), nativeWhence);
+                return positioned < 0 ? SceIoErrorFromErrno(errno) : static_cast<std::int64_t>(positioned);
+#endif
+            }
             return SCE_KERNEL_ERROR_EINVAL;
         }
         if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;
