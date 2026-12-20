@@ -297,6 +297,11 @@ double APS5_VABI cairo_get_miter_limit(CairoContext* context) {
 void APS5_VABI cairo_set_dash(CairoContext* context, const double* dashes, int numDashes, double offset) {
     if (InError(context))
         return;
+    if (numDashes < 0) {
+        constexpr double invalidDash = -1.0;
+        aps5_cairo_set_dash(Backend(context), &invalidDash, 1, 0.0);
+        return;
+    }
     if (numDashes > 0) {
         if (DashReadFaults(dashes, static_cast<std::size_t>(numDashes)))
             GuestFault_nid_no_patch(__func__);
