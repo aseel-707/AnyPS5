@@ -2,6 +2,7 @@ add_library(jxr_metadata_native STATIC
     src/MetadataGlue.c
     src/NativeMetadata.c)
 configure_jxr_native(jxr_metadata_native)
+target_include_directories(jxr_metadata_native BEFORE PRIVATE ${JXR_PATCHED_DIR})
 target_link_libraries(jxr_metadata_native PRIVATE jxr)
 target_sources(libSceJxr PRIVATE src/Metadata.cpp)
 target_link_libraries(libSceJxr PRIVATE jxr_metadata_native)
