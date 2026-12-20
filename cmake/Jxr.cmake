@@ -16,6 +16,17 @@ function(configure_jxr_native target)
         POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 endfunction()
 
+file(READ ${JXR_SOURCE_DIR}/jxrgluelib/JXRGlueJxr.c jxrGlueJxr)
+string(REPLACE "FailIf(szSig != strstr(szSig, \"II\"), WMP_errUnsupportedFormat);"
+    "FailIf(szSig[0] != 'I' || szSig[1] != 'I', WMP_errUnsupportedFormat);" jxrGlueJxrPatched "${jxrGlueJxr}")
+if(jxrGlueJxrPatched STREQUAL jxrGlueJxr)
+    message(FATAL_ERROR "jxrlib's JXRGlueJxr.c signature check changed; update cmake/Jxr.cmake")
+endif()
+set(JXR_PATCHED_DIR ${CMAKE_CURRENT_BINARY_DIR}/jxrlib)
+file(WRITE ${JXR_PATCHED_DIR}/JXRGlueJxr.c.in "${jxrGlueJxrPatched}")
+configure_file(${JXR_PATCHED_DIR}/JXRGlueJxr.c.in ${JXR_PATCHED_DIR}/JXRGlueJxr.c COPYONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${JXR_SOURCE_DIR}/jxrgluelib/JXRGlueJxr.c)
+
 add_library(jxr STATIC EXCLUDE_FROM_ALL
     ${JXR_SOURCE_DIR}/image/sys/adapthuff.c
     ${JXR_SOURCE_DIR}/image/sys/image.c
@@ -35,7 +46,7 @@ add_library(jxr STATIC EXCLUDE_FROM_ALL
     ${JXR_SOURCE_DIR}/image/encode/strFwdTransform.c
     ${JXR_SOURCE_DIR}/image/encode/strPredQuantEnc.c
     ${JXR_SOURCE_DIR}/jxrgluelib/JXRGlue.c
-    ${JXR_SOURCE_DIR}/jxrgluelib/JXRGlueJxr.c
+    ${JXR_PATCHED_DIR}/JXRGlueJxr.c
     ${JXR_SOURCE_DIR}/jxrgluelib/JXRGluePFC.c
     ${JXR_SOURCE_DIR}/jxrgluelib/JXRMeta.c)
 configure_jxr_native(jxr)
