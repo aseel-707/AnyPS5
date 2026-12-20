@@ -1379,8 +1379,8 @@ def shader_source_section(source):
         html_table(section_heading, ("Measure", "Count", "Of"), summary_rows),
         html_table(forms_caption, ("Encoding", "Form", "Decoded", "Translated", "Total"), form_rows),
         "<p>These numbers are counted from the recompiler's code, not from playing games, so they say nothing about whether a game runs. A form counts as decoded when the decoder's opcode tables map it "
-        "to an opcode (VOP3 and DPP rules included); it counts as translated when the translator has a case for that opcode, "
-        "which does not show the translation is correct. Forms are the base, VOP3 and DPP encodings of the AMD RDNA 2 "
+        "to an opcode (VOP3 and DPP rules included); it counts as translated when the translator has a case for that opcode "
+        "that does not start by throwing, which does not show the translation is correct. Forms are the base, VOP3 and DPP encodings of the AMD RDNA 2 "
         f'instruction set (<a href="{SOURCE}/tools/rdna2_isa_forms.txt">tools/rdna2_isa_forms.txt</a>); SDWA forms are not counted. '
         f'Unsupported throws are <code>throw</code> statements in <a href="{SOURCE}/core/shader/recompiler">core/shader/recompiler</a> '
         "whose message or exception type says unsupported or not implemented. "
