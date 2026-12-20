@@ -19,6 +19,7 @@ _HEX_WORD = re.compile(r"\b0x([0-9a-fA-F]+)u?\b")
 _OPCODE_REF = re.compile(r"RdnaOpcode::(\w+)")
 _FAMILY_CASE = re.compile(r"case\s+RdnaInstructionFamily::(\w+)\s*:")
 _EXP_CASE = re.compile(r"case\s+RdnaInstructionFamily::EXP\s*:")
+_THROWING_CASES = re.compile(r"((?:case\s+RdnaOpcode::\w+\s*:\s*)+)\{?\s*throw\b")
 _STRING_LITERAL = re.compile(r'"((?:\\.|[^"\\])*)"')
 _WHITESPACE = re.compile(r"\s+")
 _ENUM_ENTRY = re.compile(r"(\w+)\s*=\s*(\d+)")
@@ -325,7 +326,8 @@ def translator_cases(files):
     names = set()
     for emit in ("emitScalar", "emitVector", "emitMemory", "emitInterpolation"):
         body = need(body_after(text, _emit_pattern(emit)), f"TranslationContext::{emit}()")
-        names |= case_names(body, "RdnaOpcode")
+        throwing = {name for group in _THROWING_CASES.findall(body) for name in case_names(group, "RdnaOpcode")}
+        names |= case_names(body, "RdnaOpcode") - throwing
     if not names:
         raise ScanError("no RdnaOpcode cases in the translator")
     if _EXP_CASE.search(text):
