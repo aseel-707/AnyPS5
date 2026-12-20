@@ -49,6 +49,7 @@ namespace {
         std::array<std::uint8_t, 2> liveTriggerEffects{};
         std::array<std::uint8_t, 2> liveTriggerStatuses{};
         bool liveTriggerStatusValid = false;
+        std::array<std::uint8_t, 2> reportedTriggers{};
         std::deque<QueuedInput> queue;
         PadInputState queueBase;
         Quat orientation;
@@ -194,6 +195,7 @@ void Pad::Initialize() {
         }
     }
     for (auto& slot : slots) {
+        slot.reportedTriggers.fill(0);
         slot.liveTriggerEffects.fill(0);
         slot.liveTriggerStatuses.fill(0);
         slot.liveTriggerStatusValid = false;
@@ -231,6 +233,7 @@ void FillData(PadData& data, PadSlot& slot, const PadInputState& state, std::uin
     };
     data.analog_buttons_l2 = trigger(state.analogButtonsL2, 0x100);
     data.analog_buttons_r2 = trigger(state.analogButtonsR2, 0x200);
+    slot.reportedTriggers = {data.analog_buttons_l2, data.analog_buttons_r2};
 
     const bool live = state.hasMotion && slot.output.motionEnabled;
     const std::array<float, 3> rest{0.0f, 9.80665f, 0.0f};
@@ -473,6 +476,7 @@ void ApplyRecording(PadData& data, std::uint64_t now) {
         data.right_stick_y = replayed->sticks[3];
         data.analog_buttons_l2 = replayed->triggers[0];
         data.analog_buttons_r2 = replayed->triggers[1];
+        slots[0].reportedTriggers = replayed->triggers;
     }
     if (recordedAt && now < *recordedAt) return;
     recordedAt = now;
@@ -948,8 +952,12 @@ extern "C" void PadGetTriggerEffectState_nid_postfix(int port, std::int32_t* sta
     std::lock_guard lock(stateMutex);
     auto& slot = slots[port];
     if (!slot.liveTriggerStatusValid) {
-        states[0] = 0;
-        states[1] = 0;
+        const bool enabled = slot.connected && !slot.state.intercepted && !forceIntercepted && !slot.output.triggerDisabled;
+        for (std::size_t i = 0; i < slot.reportedTriggers.size(); ++i) {
+            const auto& request = slot.output.trigger[i];
+            const bool fired = enabled && request.valid && request.mode == 2 && slot.reportedTriggers[i] == 255;
+            states[i] = fired ? triggerState(2, 2) : 0;
+        }
         return;
     }
     states[0] = triggerState(slot.liveTriggerEffects[0], slot.liveTriggerStatuses[0]);
