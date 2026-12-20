@@ -8,7 +8,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -178,20 +177,34 @@ ULocaleDisplayNames* APS5_VABI uldn_openForContext_nid_postfix(const char* local
             const ErrnoGuard guard;
             if (!GuestReadable_nid_no_patch(contexts, contextBytes)) GuestFault_nid_no_patch(__func__);
         }
-        std::vector<std::int32_t> rawContexts(count);
+        std::vector<std::uint32_t> rawContexts(count);
         {
             const ErrnoGuard guard;
             if (!GuestCopyIn_nid_no_patch(rawContexts.data(), contexts, contextBytes)) {
                 GuestFault_nid_no_patch(__func__);
             }
         }
-        static_assert(sizeof(UDisplayContext) == sizeof(std::int32_t));
-        hostContexts.resize(rawContexts.size());
-        std::memcpy(hostContexts.data(), rawContexts.data(), contextBytes);
+        for (const auto value : rawContexts) {
+            switch (value) {
+                case UDISPCTX_STANDARD_NAMES:
+                case UDISPCTX_DIALECT_NAMES:
+                case UDISPCTX_CAPITALIZATION_NONE:
+                case UDISPCTX_CAPITALIZATION_FOR_MIDDLE_OF_SENTENCE:
+                case UDISPCTX_CAPITALIZATION_FOR_BEGINNING_OF_SENTENCE:
+                case UDISPCTX_CAPITALIZATION_FOR_UI_LIST_OR_MENU:
+                case UDISPCTX_CAPITALIZATION_FOR_STANDALONE:
+                case UDISPCTX_LENGTH_FULL:
+                case UDISPCTX_LENGTH_SHORT:
+                case UDISPCTX_SUBSTITUTE:
+                case UDISPCTX_NO_SUBSTITUTE:
+                    hostContexts.push_back(static_cast<UDisplayContext>(value));
+                    break;
+            }
+        }
     }
     auto local = static_cast<UErrorCode>(incoming);
     ULocaleDisplayNames* opened = uldn_openForContext(
-        localePtr, hostContexts.empty() ? nullptr : hostContexts.data(), length, &local);
+        localePtr, hostContexts.empty() ? nullptr : hostContexts.data(), static_cast<std::int32_t>(hostContexts.size()), &local);
     try {
         WriteStatus(status, incoming, static_cast<std::int32_t>(local), __func__);
     } catch (...) {
