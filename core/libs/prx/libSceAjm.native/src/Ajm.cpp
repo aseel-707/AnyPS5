@@ -250,14 +250,15 @@ std::condition_variable& g_batchCv = *new std::condition_variable();
 std::map<std::uint32_t, BatchEntry>& g_batches = *new std::map<std::uint32_t, BatchEntry>();
 std::atomic<void (*)(uint32_t)> g_batchWaitEnterHook{nullptr};
 std::set<std::uint32_t>& g_contexts = *new std::set<std::uint32_t>();
+std::mutex& g_contextsLock = *new std::mutex();
 
-bool IsLiveContextLocked(std::uint32_t context) {
+bool IsLiveContext(std::uint32_t context) {
+    std::lock_guard<std::mutex> lock(g_contextsLock);
     return context != 0 && g_contexts.contains(context);
 }
 
-bool IsLiveContext(std::uint32_t context) {
-    std::lock_guard<std::mutex> lock(g_lock);
-    return IsLiveContextLocked(context);
+bool IsLiveContextLocked(std::uint32_t context) {
+    return IsLiveContext(context);
 }
 
 enum class JobKind : std::uint32_t {
@@ -2546,7 +2547,10 @@ int APS5_VABI sceAjmInitialize(int64_t reserved, uint32_t* context) {
         g_nextContext.fetch_sub(1, std::memory_order_relaxed);
         return SCE_AJM_ERROR_INVALID_PARAMETER;
     }
-    g_contexts.insert(id);
+    {
+        std::lock_guard<std::mutex> contextsLock(g_contextsLock);
+        g_contexts.insert(id);
+    }
     return 0;
 }
 
@@ -2554,7 +2558,10 @@ int APS5_VABI sceAjmFinalize(uint32_t context) {
     if (context == 0) return 0;
     {
         std::lock_guard<std::mutex> lock(g_lock);
-        if (g_contexts.erase(context) == 0) return SCE_AJM_ERROR_INVALID_CONTEXT;
+        {
+            std::lock_guard<std::mutex> contextsLock(g_contextsLock);
+            if (g_contexts.erase(context) == 0) return SCE_AJM_ERROR_INVALID_CONTEXT;
+        }
         g_registeredCodecs.erase(context);
         for (auto it = g_instances.begin(); it != g_instances.end();) {
             if (it->second->context == context) it = g_instances.erase(it);

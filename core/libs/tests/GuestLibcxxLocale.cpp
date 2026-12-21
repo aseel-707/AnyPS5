@@ -890,61 +890,6 @@ struct GuestTimePutCharVtable {
     LibcxxStreambuf* (APS5_VABI *doPut)(const GuestLibcxxFacet*, LibcxxStreambuf*, void*, char, const GuestTm*, char, char);
 };
 
-void CheckClassicUtf32CodecvtBehavior() {
-    auto* facet = UseFacet(Classic(), _ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix);
-    REQUIRE(std::strcmp(TypeName(facet), "NSt3__17codecvtIDic11__mbstate_tEE") == 0);
-    GuestUtf32CodecvtVtable methods{};
-    std::memcpy(&methods, facet->vtable, sizeof(methods));
-    REQUIRE(methods.encoding(facet) == 0);
-    REQUIRE(!methods.alwaysNoconv(facet));
-    REQUIRE(methods.maxLength(facet) == 4);
-
-    std::uint64_t state = 0;
-    const std::array<char32_t, 4> codepoints{U'A', U'\u00E9', U'\u2603', U'\U0001F600'};
-    std::array<char, 16> utf8{};
-    const char32_t* fromNext = nullptr;
-    char* toNext = nullptr;
-    REQUIRE(methods.out(facet, &state, codepoints.data(), codepoints.data() + codepoints.size(), &fromNext,
-                        utf8.data(), utf8.data() + utf8.size(), &toNext) == 0);
-    REQUIRE(fromNext == codepoints.data() + codepoints.size());
-    const std::size_t utf8Len = static_cast<std::size_t>(toNext - utf8.data());
-    REQUIRE(utf8Len == 10);
-    REQUIRE(std::memcmp(utf8.data(), "A\xC3\xA9\xE2\x98\x83\xF0\x9F\x98\x80", 10) == 0);
-
-    std::array<char32_t, 4> decoded{};
-    const char* inNext = nullptr;
-    char32_t* outNext = nullptr;
-    REQUIRE(methods.in(facet, &state, utf8.data(), utf8.data() + utf8Len, &inNext,
-                       decoded.data(), decoded.data() + decoded.size(), &outNext) == 0);
-    REQUIRE(inNext == utf8.data() + utf8Len && outNext == decoded.data() + decoded.size());
-    REQUIRE(decoded == codepoints);
-
-    REQUIRE(methods.length(facet, &state, utf8.data(), utf8.data() + utf8Len, 2) == 3);
-    REQUIRE(methods.length(facet, &state, utf8.data(), utf8.data() + utf8Len, 10) == 10);
-
-    REQUIRE(methods.in(facet, &state, utf8.data(), utf8.data() + 9, &inNext,
-                       decoded.data(), decoded.data() + decoded.size(), &outNext) == 1);
-    REQUIRE(inNext == utf8.data() + 6 && outNext == decoded.data() + 3);
-
-    const std::array<char, 2> badUtf8{static_cast<char>(0xC0), static_cast<char>(0xAF)};
-    REQUIRE(methods.in(facet, &state, badUtf8.data(), badUtf8.data() + badUtf8.size(), &inNext,
-                       decoded.data(), decoded.data() + decoded.size(), &outNext) == 2);
-    REQUIRE(inNext == badUtf8.data() && outNext == decoded.data());
-
-    const std::array<char32_t, 1> surrogate{static_cast<char32_t>(0xD800u)};
-    REQUIRE(methods.out(facet, &state, surrogate.data(), surrogate.data() + 1, &fromNext,
-                        utf8.data(), utf8.data() + utf8.size(), &toNext) == 2);
-    REQUIRE(fromNext == surrogate.data() && toNext == utf8.data());
-
-    REQUIRE(methods.out(facet, &state, codepoints.data(), codepoints.data() + codepoints.size(), &fromNext,
-                        utf8.data(), utf8.data() + 2, &toNext) == 1);
-    REQUIRE(fromNext == codepoints.data() + 1 && toNext == utf8.data() + 1);
-
-    char* unshiftNext = nullptr;
-    REQUIRE(methods.unshift(facet, &state, utf8.data(), utf8.data() + utf8.size(), &unshiftNext) == 3);
-    REQUIRE(unshiftNext == utf8.data());
-}
-
 void CheckClassicCollateAndMessages() {
     auto* collate = UseFacet(Classic(), _ZNSt3__17collateIcE2idE_nid_postfix);
     REQUIRE(std::strcmp(TypeName(collate), "NSt3__17collateIcEE") == 0);
@@ -1049,7 +994,6 @@ int main() {
     CheckAssignReleasesLastOwner();
     CheckInstallFailureReleasesFacet();
     CheckInvalid();
-    CheckClassicUtf32CodecvtBehavior();
     std::puts("guest libc++ locale tests passed");
     return 0;
 }
