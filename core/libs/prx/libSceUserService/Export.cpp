@@ -124,6 +124,9 @@ bool IsUserLoggedIn(int userId) {
 }
 
 int ReportAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (!IsUserLoggedIn(user_id)) {
   return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
@@ -373,11 +376,14 @@ int APS5_VABI sceUserServiceGetAccessibilityChatTranscription(int user_id, int32
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityKeyremapEnable(std::int32_t userId, std::int32_t* enabled) {
- if (!IsUserLoggedIn(userId)) {
-  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
  }
  if (enabled == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ if (!IsUserLoggedIn(userId)) {
+  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
  NotImplemented_nid_no_patch(__func__);
  return 0;
@@ -396,11 +402,14 @@ int APS5_VABI sceUserServiceGetAccessibilityVibration(int user_id, int32_t* vibr
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityZoom(std::int32_t userId, std::int32_t* zoom) {
- if (!IsUserLoggedIn(userId)) {
-  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
  }
  if (zoom == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ if (!IsUserLoggedIn(userId)) {
+  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
  NotImplemented_nid_no_patch(__func__);
  return 0;
@@ -415,6 +424,9 @@ int APS5_VABI sceUserServiceGetAccessibilityZoomFollowFocus(int user_id, int32_t
 }
 
 int APS5_VABI sceUserServiceGetAgeLevel(int user_id, uint32_t* age_level) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (!IsUserLoggedIn(user_id)) {
   return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
@@ -478,6 +490,9 @@ int APS5_VABI sceUserServiceGetGamePresets(int user_id, UserServiceGamePresets* 
 }
 
 int APS5_VABI sceUserServiceGetInitialUser(int* user_id) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (user_id == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
@@ -517,6 +532,9 @@ int APS5_VABI sceUserServiceGetLoginUserIdList(UserServiceLoginUserIdList* user_
 }
 
 int APS5_VABI sceUserServiceGetUserName(int user_id, char* name, size_t size) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (name == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
@@ -562,6 +580,9 @@ int APS5_VABI sceUserServiceGetUserName(int user_id, char* name, size_t size) {
 }
 
 int APS5_VABI sceUserServiceGetUserNumber(int user_id, int32_t* number) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  const int index = UserIndex(user_id);
  if (number == nullptr || index < 0) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
@@ -595,7 +616,8 @@ int APS5_VABI sceUserServiceInitialize(const UserServiceInitParam* params) {
   const int savedErrno = errno;
   const bool copied = GuestCopyIn_nid_no_patch(&localParams, params, sizeof(localParams));
   errno = savedErrno;
-  if (!copied || !ValidThreadPriority(localParams.priority)) {
+  if (!copied) GuestFault_nid_no_patch(__func__);
+  if (!ValidThreadPriority(localParams.priority)) {
    return USER_SERVICE_ERROR_INVALID_ARGUMENT;
   }
  }
@@ -652,6 +674,9 @@ int APS5_VABI sceUserServiceGetPlatformPrivacyWs1(int32_t user_id, int32_t* valu
 }
 
 int APS5_VABI sceUserServiceGetForegroundUser(int* user_id) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (user_id == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
@@ -670,6 +695,9 @@ int APS5_VABI sceUserServiceGetForegroundUser(int* user_id) {
 }
 
 int APS5_VABI sceUserServiceGetRegisteredUserIdList(UserServiceRegisteredUserIdList* user_id_list) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (user_id_list == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
@@ -707,6 +735,9 @@ int APS5_VABI sceUserServiceGetUserColor(int user_id, int* color) {
 }
 
 int APS5_VABI sceUserServiceGetKeyboardType(int user_id, int32_t* type) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (type == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
@@ -734,10 +765,16 @@ int APS5_VABI sceUserServiceGetKeyboardType(int user_id, int32_t* type) {
 }
 
 int APS5_VABI sceUserServiceGetJapaneseInputType(int user_id, int32_t* type) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  return GetUserInt32Setting(user_id, type, &PerUserSettings::japaneseInputType);
 }
 
 int APS5_VABI sceUserServiceGetTraditionalChineseInputType(int user_id, int32_t* type) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  return GetUserInt32Setting(user_id, type, &PerUserSettings::traditionalChineseInputType);
 }
 
@@ -2637,8 +2674,20 @@ int APS5_VABI sceUserServiceGetPbtcTuesdayDuration(void) {
 }
 
 int APS5_VABI sceUserServiceGetUserWithHearingAssist(std::int32_t* userId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
+ if (userId == nullptr) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ const std::int32_t no_user = -1;
+ const int savedErrno = errno;
+ const bool copied = GuestCopyOut_nid_no_patch(userId, &no_user, sizeof(no_user));
+ errno = savedErrno;
+ if (!copied) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ return USER_SERVICE_OK;
 }
 
 int APS5_VABI sceUserServiceGetNpOnlineId(void) {

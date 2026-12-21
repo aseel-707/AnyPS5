@@ -1666,6 +1666,138 @@ void stateConsistencyTests(const Device& device) {
     std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, and idle table reclamation passed\n";
 }
 
+struct SubmitPauseState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    PFN_vkGetDeviceProcAddr realDeviceProc = nullptr;
+    PFN_vkQueueSubmit realQueueSubmit = nullptr;
+    bool armed = false;
+    bool entered = false;
+    bool release = false;
+    bool timedOut = false;
+};
+
+SubmitPauseState& SubmitPause() {
+    static SubmitPauseState state;
+    return state;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL PausingQueueSubmit(VkQueue queue, std::uint32_t submitCount, const VkSubmitInfo* submits, VkFence fence) {
+    auto& state = SubmitPause();
+    PFN_vkQueueSubmit realSubmit = nullptr;
+    {
+        std::unique_lock lock(state.mutex);
+        realSubmit = state.realQueueSubmit;
+        if (state.armed) {
+            state.armed = false;
+            state.entered = true;
+            state.cv.notify_all();
+            const bool ok = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.release; });
+            if (!ok) state.timedOut = true;
+        }
+    }
+    return realSubmit(queue, submitCount, submits, fence);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL WrappingDeviceProcAddr(VkDevice device, const char* name) {
+    auto& state = SubmitPause();
+    PFN_vkGetDeviceProcAddr realProc = nullptr;
+    {
+        std::lock_guard lock(state.mutex);
+        realProc = state.realDeviceProc;
+    }
+    if (name != nullptr && std::strcmp(name, "vkQueueSubmit") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(&PausingQueueSubmit);
+    }
+    return realProc(device, name);
+}
+
+void presentSerialConcurrencyTests(const Device& device) {
+    Fixture fixture(device);
+    auto wrappedContext = fixture.context;
+    auto& state = SubmitPause();
+    {
+        std::lock_guard lock(state.mutex);
+        state.realDeviceProc = fixture.context.deviceProc;
+        state.realQueueSubmit = fixture.context.Function<PFN_vkQueueSubmit>("vkQueueSubmit");
+        state.armed = false;
+        state.entered = false;
+        state.release = false;
+        state.timedOut = false;
+    }
+    struct PauseGuard {
+        ~PauseGuard() {
+            auto& pause = SubmitPause();
+            std::lock_guard lock(pause.mutex);
+            pause.armed = false;
+            pause.release = true;
+            pause.cv.notify_all();
+        }
+    } pauseGuard;
+    wrappedContext.deviceProc = &WrappingDeviceProcAddr;
+    Recorder recorder(wrappedContext, device.Timeline());
+    recorder.Activate();
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+    const auto id = service.Register(fixture.Registration(0u, 8u));
+    Require(service.WaitPrimed(id, 60000u), "PresentSerial concurrency test: worker did not prime the table");
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{id};
+        service.Serve(served, recorder);
+        fixture.Dispatch(recorder, 0x300u);
+    }
+    {
+        std::lock_guard lock(state.mutex);
+        state.armed = true;
+        state.entered = false;
+        state.release = false;
+        state.timedOut = false;
+    }
+    std::uint64_t serial = 0;
+    std::exception_ptr presentError;
+    std::thread presentThread([&] {
+        try {
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            serial = service.PresentSerial(recorder);
+        } catch (...) {
+            presentError = std::current_exception();
+        }
+    });
+    bool entered = false;
+    {
+        std::unique_lock lock(state.mutex);
+        entered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.entered; });
+    }
+    std::uint64_t observedEntries = 0;
+    bool foundDuringSubmit = false;
+    if (entered) {
+        observedEntries = service.Totals().entries;
+        foundDuringSubmit = service.Find(fixture.Key(0u)).has_value();
+    }
+    {
+        std::lock_guard lock(state.mutex);
+        state.release = true;
+        state.cv.notify_all();
+    }
+    presentThread.join();
+    if (presentError) std::rethrow_exception(presentError);
+    Require(entered, "PresentSerial did not invoke recorder.Submit() when rings advanced");
+    {
+        std::lock_guard lock(state.mutex);
+        Require(!state.timedOut, "TextureService::mutex stayed locked while PresentSerial ran recorder.Submit()");
+    }
+    Require(serial != 0u && serial == recorder.Submissions(), "PresentSerial did not return the submitted serial");
+    Require(observedEntries != 0u && foundDuringSubmit, "concurrent TextureService queries did not succeed during PresentSerial submit");
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(service.PresentSerial(recorder) == 0u, "PresentSerial submitted again when rings had not advanced");
+        recorder.Sync();
+        service.AfterPresentWait(recorder, 0u);
+        recorder.FlushDeferredReleases();
+    }
+    std::cout << "present serial concurrency: TextureService::mutex released before recorder.Submit() passed\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1704,6 +1836,7 @@ int main(int argc, char** argv) {
         keepRecentTests(*device);
         rejectionCapTests(*device);
         stateConsistencyTests(*device);
+        presentSerialConcurrencyTests(*device);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "texture service test failed: " << error.what() << '\n';

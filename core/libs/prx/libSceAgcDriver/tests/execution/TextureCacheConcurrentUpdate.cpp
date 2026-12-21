@@ -34,6 +34,7 @@ namespace {
 using AgcDriver::Graphics::CachedSampledTexture;
 using AgcDriver::Graphics::CachedStorageSurface;
 using AgcDriver::Graphics::ClearCachedTextures;
+using AgcDriver::Graphics::FlushCachedTextures;
 using AgcDriver::Graphics::GuestTextureResource;
 using AgcDriver::Graphics::OverrideCacheBudgetForTest;
 using AgcDriver::Graphics::ReleaseTextureCaches;
@@ -1080,6 +1081,103 @@ int main() {
             Require(busyStayedCached, "cross-thread ReleaseTextureCaches evicted a storage entry whose refresh mutex was busy");
             Require(otherReclaimed, "cross-thread ReleaseTextureCaches did not reclaim an eligible non-busy storage entry");
             Require(holderResult == storageA, "holder thread did not finish refreshing the busy storage entry");
+        }
+
+        {
+            ClearCachedTextures(contextA.device);
+            FillSurface(surfaceA, 0x12340001u);
+            FillSurface(surfaceB, 0x56780002u);
+            auto storageA = CachedStorageSurface(contextA, storageNoDcc);
+            Require(storageA != nullptr, "concurrent FlushCachedTextures initial storage surface returned null");
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                state.targetA = addressA;
+                state.targetB = 0;
+                state.active = false;
+                state.pauseSingle = true;
+                state.singleEntered = false;
+                state.singleRelease = false;
+                state.pausePublish = false;
+                state.pauseLookup = false;
+                state.reclaimOnFlush = false;
+                state.timedOut = false;
+                state.countedThread = std::thread::id{};
+                state.countedHits = 0;
+            }
+            std::shared_ptr<StorageTexture> holderResult;
+            std::shared_ptr<StorageTexture> otherResult;
+            std::exception_ptr holderError;
+            std::exception_ptr flusherError;
+            bool holderEntered = false;
+            bool flusherCompleted = false;
+            bool flusherSkippedWait = false;
+            bool cacheAccessibleDuringFlush = false;
+            {
+                ScopedWorker holderThread([&] {
+                    try {
+                        holderResult = CachedStorageSurface(contextA, storageNoDcc);
+                    } catch (...) {
+                        holderError = std::current_exception();
+                    }
+                });
+                {
+                    auto& state = Rendezvous();
+                    std::unique_lock lock(state.mutex);
+                    holderEntered = state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.singleEntered; });
+                    state.pauseSingle = false;
+                }
+                if (holderEntered) {
+                    ScopedWorker flusherThread([&] {
+                        try {
+                            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                            FlushCachedTextures(contextA.device);
+                        } catch (...) {
+                            flusherError = std::current_exception();
+                        }
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        flusherCompleted = true;
+                        state.cv.notify_all();
+                    });
+                    {
+                        auto& state = Rendezvous();
+                        std::unique_lock lock(state.mutex);
+                        flusherSkippedWait = state.cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return flusherCompleted; });
+                    }
+                    cacheAccessibleDuringFlush = StorageImageCached(contextA, storageA.get());
+                    otherResult = CachedStorageSurface(contextA, storageOther);
+                    {
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        state.singleRelease = true;
+                        state.cv.notify_all();
+                    }
+                    holderThread.Join();
+                    flusherThread.Join();
+                } else {
+                    {
+                        auto& state = Rendezvous();
+                        std::lock_guard lock(state.mutex);
+                        state.singleRelease = true;
+                        state.cv.notify_all();
+                    }
+                    holderThread.Join();
+                }
+            }
+            if (holderError) std::rethrow_exception(holderError);
+            if (flusherError) std::rethrow_exception(flusherError);
+            Require(holderEntered, "holder thread did not reach storage refresh for FlushCachedTextures test");
+            Require(!flusherSkippedWait, "FlushCachedTextures completed without waiting on an active per-entry refresh lock");
+            Require(cacheAccessibleDuringFlush, "storage cache query failed while FlushCachedTextures was waiting");
+            Require(otherResult != nullptr && StorageImageCached(contextA, otherResult.get()), "storage cache lookup did not proceed while FlushCachedTextures was in flight");
+            {
+                auto& state = Rendezvous();
+                std::lock_guard lock(state.mutex);
+                Require(!state.timedOut, "concurrent FlushCachedTextures test timed out");
+            }
+            Require(holderResult == storageA, "holder thread did not finish refreshing storage surface during FlushCachedTextures");
+            Require(flusherCompleted, "FlushCachedTextures did not complete after active refresh finished");
         }
         }
 

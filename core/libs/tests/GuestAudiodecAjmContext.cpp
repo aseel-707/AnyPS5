@@ -25,6 +25,7 @@ using InitializeFn = int (APS5_VABI*)(void*);
 using RegisterCodecFn = int (APS5_VABI*)(void*, std::uint32_t);
 using TerminateFn = int (APS5_VABI*)(void*);
 using UnregisterCodecFn = int (APS5_VABI*)(const void*, std::uint32_t);
+using LifetimeFn = int (APS5_VABI*)(void*);
 
 template <typename Function>
 Function Resolve(const char* name) {
@@ -84,8 +85,13 @@ int main() {
     }
     Require(std::memcmp(before, context, sizeof(context)) == 0, "the rejected-type calls wrote the context");
 
+    alignas(8) unsigned char live[sizeof(context)];
+    std::memset(live, 0, sizeof(live));
+    Require(initialize(live) == 0, "a live context was not opened");
+
     alignas(8) unsigned char idle[sizeof(context)];
     std::memset(idle, 0, sizeof(idle));
+    std::memcpy(idle, live, 8);
     unsigned char idleBefore[sizeof(idle)];
     std::memcpy(idleBefore, idle, sizeof(idle));
     Require(unregisterCodec(idle, 11) == NotRegistered, "codec type 11 with a clear flag was not rejected");
@@ -105,34 +111,33 @@ int main() {
         Require(registerCodec(context, codec) == InvalidContext, "register backend codec rejects uninitialized context");
         Require(unregisterCodec(context, codec) == InvalidContext, "unregister backend codec rejects uninitialized context");
     }
-
-    alignas(8) unsigned char live[sizeof(context)]{};
-    Require(initialize(live) == 0, "initialize live audiodec context");
-
-    for (const auto codec : {1u, 2u, 3u, 4u, 6u, 10u}) {
+    for (const auto codec : {1u, 2u, 3u}) {
         Require(registerCodec(live, codec) == 0, "register backend codec succeeds");
         Require(unregisterCodec(live, codec) == 0, "unregister backend codec succeeds");
     }
+    for (const auto codec : {4u, 6u, 10u}) {
+        Require(registerCodec(live, codec) < 0, "register of a codec Ajmi refuses was not rejected");
+        Require(unregisterCodec(live, codec) < 0, "unregister of a codec Ajmi refuses was not rejected");
+    }
 
-    Require(registerCodec(live, 11) == 0, "register first opus codec 11");
-    Require(registerCodec(live, 11) == static_cast<int>(0x80930009u), "repeat register opus codec 11 rejected");
-    Require(registerCodec(live, 12) == 0, "register second opus codec 12 when 11 is set");
-    Require(registerCodec(live, 12) == static_cast<int>(0x80930009u), "repeat register opus codec 12 rejected");
-    Require(unregisterCodec(live, 11) == 0, "unregister opus codec 11 when 12 is still set");
-    Require(unregisterCodec(live, 11) == NotRegistered, "unregister already cleared opus codec 11");
-    Require(unregisterCodec(live, 12) == 0, "unregister remaining opus codec 12");
-    Require(unregisterCodec(live, 12) == NotRegistered, "unregister already cleared opus codec 12");
+    Require(registerCodec(idle, 11) == 0, "register first opus codec 11");
+    Require(registerCodec(idle, 11) == static_cast<int>(0x80930009u), "repeat register opus codec 11 rejected");
+    Require(registerCodec(idle, 12) == 0, "register second opus codec 12 when 11 is set");
+    Require(registerCodec(idle, 12) == static_cast<int>(0x80930009u), "repeat register opus codec 12 rejected");
+    Require(unregisterCodec(idle, 11) == 0, "unregister opus codec 11 when 12 is still set");
+    Require(unregisterCodec(idle, 11) == NotRegistered, "unregister already cleared opus codec 11");
+    Require(unregisterCodec(idle, 12) == 0, "unregister remaining opus codec 12");
+    Require(unregisterCodec(idle, 12) == NotRegistered, "unregister already cleared opus codec 12");
 
-    Require(registerCodec(live, 12) == 0, "register first opus codec 12");
-    Require(registerCodec(live, 12) == static_cast<int>(0x80930009u), "repeat register opus codec 12 rejected");
-    Require(registerCodec(live, 11) == 0, "register second opus codec 11 when 12 is set");
-    Require(registerCodec(live, 11) == static_cast<int>(0x80930009u), "repeat register opus codec 11 rejected");
-    Require(unregisterCodec(live, 12) == 0, "unregister opus codec 12 when 11 is still set");
-    Require(unregisterCodec(live, 12) == NotRegistered, "unregister already cleared opus codec 12");
-    Require(unregisterCodec(live, 11) == 0, "unregister remaining opus codec 11");
-    Require(unregisterCodec(live, 11) == NotRegistered, "unregister already cleared opus codec 11");
-
-    Require(terminate(live) == 0, "terminate live audiodec context");
+    Require(registerCodec(idle, 12) == 0, "register first opus codec 12");
+    Require(registerCodec(idle, 12) == static_cast<int>(0x80930009u), "repeat register opus codec 12 rejected");
+    Require(registerCodec(idle, 11) == 0, "register second opus codec 11 when 12 is set");
+    Require(registerCodec(idle, 11) == static_cast<int>(0x80930009u), "repeat register opus codec 11 rejected");
+    Require(unregisterCodec(idle, 12) == 0, "unregister opus codec 12 when 11 is still set");
+    Require(unregisterCodec(idle, 12) == NotRegistered, "unregister already cleared opus codec 12");
+    Require(unregisterCodec(idle, 11) == 0, "unregister remaining opus codec 11");
+    Require(unregisterCodec(idle, 11) == NotRegistered, "unregister already cleared opus codec 11");
+    Require(terminate(live) == 0, "the live context was not released");
     for (const auto codec : {1u, 2u, 3u, 4u, 6u, 10u}) {
         Require(registerCodec(live, codec) == InvalidContext, "register backend codec rejects terminated context");
         Require(unregisterCodec(live, codec) == InvalidContext, "unregister backend codec rejects terminated context");

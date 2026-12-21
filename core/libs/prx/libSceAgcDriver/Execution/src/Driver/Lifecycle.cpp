@@ -247,6 +247,7 @@ void Driver::stop() {
     {
         std::lock_guard lock(mutex);
         stopping = true;
+        MarkPreparationClosed();
         eopFlips.clear();
         for (auto& [queue, worker] : workers) {
             worker.pending.clear();

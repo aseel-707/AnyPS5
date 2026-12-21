@@ -46,6 +46,9 @@
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#if defined(__x86_64__)
+#include "prx/libc/include/specifics/macos/GuestFaultCopy.hpp"
+#endif
 #endif
 #include <unistd.h>
 #ifdef __linux__
@@ -118,6 +121,9 @@ bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bo
     errno = saved;
     return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
 #elif defined(__APPLE__)
+#if defined(__x86_64__)
+    if (GuestFaultCopy::Ready()) return GuestFaultCopy::Copy(destination, source, bytes);
+#endif
     mach_vm_size_t copied = 0;
     return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(source), bytes,
                reinterpret_cast<mach_vm_address_t>(destination), &copied) == KERN_SUCCESS && copied == bytes;
@@ -826,7 +832,7 @@ std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::s
     if (!FitsHostPath(Child(state.root, JoinNames(names)))) return ResolveHostPath({}, names, allowedRoots, module, followFinal);
     return ResolveHostPath(state.root, names, allowedRoots, module, followFinal).make_preferred();
 }
-void RequireDirectoryAt(const std::filesystem::path& host) {
+void RequireDirectoryAt(const std::filesystem::path& host, bool archived) {
     std::error_code error;
 #ifdef _WIN32
     const auto hostStatus = [](const std::filesystem::path& path, std::error_code& failure) {
@@ -840,6 +846,10 @@ void RequireDirectoryAt(const std::filesystem::path& host) {
 #endif
     if (std::filesystem::is_directory(status)) return;
     if (!error) error = std::make_error_code(std::filesystem::exists(status) ? std::errc::not_a_directory : std::errc::no_such_file_or_directory);
+    if (archived && error == std::errc::no_such_file_or_directory) {
+        if (AppArchiveHasDirectory_nid_no_patch(host) && AppArchiveOnly_nid_no_patch(host)) return;
+        if (AppArchiveHasFilePrefix_nid_no_patch(host)) error = std::make_error_code(std::errc::not_a_directory);
+    }
 #ifdef _WIN32
     if (error == std::errc::no_such_file_or_directory) {
         for (auto prefix = host.parent_path(); prefix.has_relative_path(); prefix = prefix.parent_path()) {
@@ -853,15 +863,17 @@ void RequireDirectoryAt(const std::filesystem::path& host) {
 #endif
     throw std::filesystem::filesystem_error("Guest path component is not a directory", host, error);
 }
-void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names) {
-    RequireDirectoryAt(HostPath(state, names));
+void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names, bool archived) {
+    RequireDirectoryAt(HostPath(state, names), archived);
 }
-void RejectNonDirectory(const std::filesystem::path& host) {
+void RejectNonDirectory(const std::filesystem::path& host, bool archived) {
     auto target = host;
     while (!target.has_filename() && target.has_relative_path()) target = target.parent_path();
     std::error_code error;
     const auto status = std::filesystem::status(target, error);
-    if (std::filesystem::exists(status) && !std::filesystem::is_directory(status))
+    if (std::filesystem::is_directory(status)) return;
+    if (std::filesystem::exists(status) ||
+        (archived && AppArchiveOnly_nid_no_patch(target) && !AppArchiveHasDirectory_nid_no_patch(target)))
         throw std::filesystem::filesystem_error("Guest path with a trailing slash is not a directory", host, std::make_error_code(std::errc::not_a_directory));
 }
 std::vector<std::string> WithTrailingSeparator(std::vector<std::string> names, bool trailing) {
@@ -924,14 +936,10 @@ std::filesystem::path ResolveFromBase(WorkingDirectory& state, const std::option
             if (part == "..") {
                 if (stayedWithinBase) {
                     if (!relNames.empty()) {
-                        if (!(archived && AppArchiveHasDirectory_nid_no_patch(ResolveHostPath(base->host, relNames, baseAllowedRoots)))) {
-                            RequireDirectoryAt(ResolveHostPath(base->host, WithTrailingSeparator(relNames, trailing), baseAllowedRoots));
-                        }
+                        RequireDirectoryAt(ResolveHostPath(base->host, WithTrailingSeparator(relNames, trailing), baseAllowedRoots), archived);
                         relNames.pop_back();
                     } else {
-                        if (!(archived && AppArchiveHasDirectory_nid_no_patch(base->host))) {
-                            RequireDirectoryAt(base->host);
-                        }
+                        RequireDirectoryAt(base->host, archived);
                         stayedWithinBase = false;
                         const auto trimmed = TrimSlashes(base->guest.c_str());
                         if (!trimmed.empty()) guestNames = SplitNames(trimmed);
@@ -944,9 +952,7 @@ std::filesystem::path ResolveFromBase(WorkingDirectory& state, const std::option
                     if (guestNames.size() <= base->minGuestDepth) {
                         throw std::filesystem::filesystem_error("Guest path escapes root", std::make_error_code(std::errc::permission_denied));
                     }
-                    if (!(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, guestNames)))) {
-                        RequireHostDirectory(state, WithTrailingSeparator(guestNames, trailing));
-                    }
+                    RequireHostDirectory(state, WithTrailingSeparator(guestNames, trailing), archived);
                     guestNames.pop_back();
                 }
             }
@@ -959,22 +965,20 @@ std::filesystem::path ResolveFromBase(WorkingDirectory& state, const std::option
         if (stayedWithinBase) {
             if (endsWithDot) {
                 const auto dotHost = relNames.empty() ? base->host : ResolveHostPath(base->host, relNames, baseAllowedRoots);
-                if (!(archived && AppArchiveHasDirectory_nid_no_patch(dotHost))) RequireDirectoryAt(dotHost);
+                RequireDirectoryAt(dotHost, archived);
             }
             const bool directory = trailing && !relNames.empty();
             auto resolved = relNames.empty()
                 ? std::filesystem::path(base->host).make_preferred()
                 : ResolveHostPath(base->host, WithTrailingSeparator(std::move(relNames), trailing), baseAllowedRoots, module, followFinal).make_preferred();
-            if (directory) RejectNonDirectory(resolved);
+            if (directory) RejectNonDirectory(resolved, archived);
             if (allowedRootsOut != nullptr) *allowedRootsOut = baseAllowedRoots;
             return resolved;
         }
-        if (endsWithDot && !guestNames.empty() && !(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, guestNames)))) {
-            RequireHostDirectory(state, guestNames);
-        }
+        if (endsWithDot && !guestNames.empty()) RequireHostDirectory(state, guestNames, archived);
         const bool directory = trailing && !guestNames.empty();
         auto resolved = HostPath(state, WithTrailingSeparator(std::move(guestNames), trailing), module, followFinal, allowedRootsOut);
-        if (directory) RejectNonDirectory(resolved);
+        if (directory) RejectNonDirectory(resolved, archived);
         return resolved;
     }
     if (text.empty() || text.front() != '/') {
@@ -990,16 +994,16 @@ std::filesystem::path ResolveFromBase(WorkingDirectory& state, const std::option
         if (part.empty() && i + 1 != parts.size()) continue;
         if (!part.empty()) endsWithDot = part == ".";
         if (part == ".." && !names.empty()) {
-            if (!(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, WithTrailingSeparator(names, trailing));
+            RequireHostDirectory(state, WithTrailingSeparator(names, trailing), archived);
             names.pop_back();
         }
         trailing = part.empty() || part == "." || part == "..";
         if (!trailing) names.push_back(part);
     }
-    if (endsWithDot && !names.empty() && !(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, names);
+    if (endsWithDot && !names.empty()) RequireHostDirectory(state, names, archived);
     const bool directory = trailing && !names.empty();
     auto resolved = HostPath(state, WithTrailingSeparator(std::move(names), trailing), module, followFinal, allowedRootsOut);
-    if (directory) RejectNonDirectory(resolved);
+    if (directory) RejectNonDirectory(resolved, archived);
     return resolved;
 }
 std::filesystem::path Resolve(WorkingDirectory& state, const char* path, ModuleLookup module = ModuleLookup::None, bool archived = false, bool followFinal = true) {
@@ -1825,6 +1829,9 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     }
     return static_cast<std::size_t>(copied) == bytes;
 #elif defined(__APPLE__)
+#if defined(__x86_64__)
+    if (GuestFaultCopy::Ready()) return GuestFaultCopy::Copy(destination, source, bytes);
+#endif
     return ::mach_vm_write(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(destination),
         reinterpret_cast<vm_offset_t>(source), static_cast<mach_msg_type_number_t>(bytes)) == KERN_SUCCESS;
 #else
@@ -1896,7 +1903,7 @@ extern "C" bool GuestCopyOutRows_nid_no_patch(void* destination, std::size_t des
 }
 
 extern "C" void GuestFaultCopyReinstall_nid_no_patch() {
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
     GuestFaultCopy::Reinstall();
 #endif
 }
