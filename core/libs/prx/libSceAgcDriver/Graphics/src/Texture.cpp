@@ -1861,8 +1861,10 @@ bool Float16TransfersKeepBits(const Context& context, VkFormat format, bool colo
     using ProbeKey = std::pair<std::pair<VkDevice, VkFormat>, bool>;
     static std::map<ProbeKey, bool> known;
     const auto key = std::pair{std::pair{context.device, format}, colorAttachment};
-    std::lock_guard lock(mutex);
-    if (const auto found = known.find(key); found != known.end()) return found->second;
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = known.find(key); found != known.end()) return found->second;
+    }
 
     try {
         constexpr std::uint32_t width = 128u;
@@ -1939,11 +1941,17 @@ bool Float16TransfersKeepBits(const Context& context, VkFormat format, bool colo
         batch.SubmitAndWait();
 
         const bool keeps = std::memcmp(upload.Bytes().data(), readback.Bytes().data(), bytes) == 0;
-        known.emplace(key, keeps);
+        {
+            std::lock_guard lock(mutex);
+            known.emplace(key, keeps);
+        }
         return keeps;
     } catch (const std::exception& error) {
         APS5_LOG_OUT("FP16 storage transfer probe failed for format=%d attachment=%d: %s; using UINT backing", static_cast<int>(format), colorAttachment ? 1 : 0, error.what());
-        known.emplace(key, false);
+        {
+            std::lock_guard lock(mutex);
+            known.emplace(key, false);
+        }
         return false;
     }
 }
@@ -2688,8 +2696,11 @@ bool AdjacentGenerationEnabled() {
 bool ClearKeepsDenormals(const Context& context, VkFormat format) {
     static AgcDriver::Mutex mutex;
     static std::map<std::pair<VkDevice, VkFormat>, bool> known;
-    std::lock_guard lock(mutex);
-    if (const auto found = known.find({context.device, format}); found != known.end()) return found->second;
+    const auto key = std::pair{context.device, format};
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = known.find(key); found != known.end()) return found->second;
+    }
     ClearLayout layout{};
     bool smallFloats = ClearLayoutFor(format, layout) && (layout.kind == ClearKind::Float || layout.kind == ClearKind::UFloat);
     std::array<std::uint32_t, 4> pattern{};
@@ -2768,7 +2779,10 @@ bool ClearKeepsDenormals(const Context& context, VkFormat format) {
         batch.SubmitAndWait();
         keeps = std::memcmp(readback.Bytes().data(), pattern.data(), elementBytes) == 0;
     }
-    known.emplace(std::pair{context.device, format}, keeps);
+    {
+        std::lock_guard lock(mutex);
+        known.emplace(key, keeps);
+    }
     return keeps;
 }
 
