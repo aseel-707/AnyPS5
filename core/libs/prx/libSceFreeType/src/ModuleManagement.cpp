@@ -105,15 +105,19 @@ int APS5_VABI FT_Remove_Module_nid_postfix(GuestLibrary* library, void* module) 
     return FT_Remove_Module(host, static_cast<FT_Module>(module));
 }
 
-void APS5_VABI FT_Add_Default_Modules_nid_postfix(GuestLibrary* library) {
+void APS5_VABI FreeTypeAddDefaultModules_nid_no_patch(GuestLibrary* library) {
     const PinnedLibraryGuard pinned(library);
-    const FT_Library host = pinned.Library() ? pinned.Host() : ReadGuestLibrary(library, __func__);
+    const FT_Library host = pinned.Library() ? pinned.Host() : ReadGuestLibrary(library, "FT_Add_Default_Modules_nid_postfix");
     if (pinned.Library()) {
         const std::unique_lock lock(pinned.Library()->moduleMutex);
         FT_Add_Default_Modules(host);
         return;
     }
     FT_Add_Default_Modules(host);
+}
+
+void APS5_VABI FT_Add_Default_Modules_nid_postfix(GuestLibrary* library) {
+    FreeTypeAddDefaultModules_nid_no_patch(library);
 }
 
 }

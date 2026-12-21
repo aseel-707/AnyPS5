@@ -8,9 +8,11 @@
 #include "prx/libSceIcu/CollatorInternal.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/Iterator.hpp"
+#include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Set.hpp"
 #include "prx/libSceIcu/Status.hpp"
+#include "prx/libSceIcu/include/CollatorAvailability.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
@@ -477,6 +479,10 @@ void APS5_VABI ucol_getContractionsAndExpansions_nid_postfix(const UCollator* co
     }
     WriteStatus(status, incoming, outgoing, __func__);
 }
+
+}
+
+extern "C" {
 
 UEnumeration* APS5_VABI ucol_getKeywordValues_nid_postfix(const char* keyword, std::int32_t* status) {
     const std::int32_t incoming = ReadStatus(status, __func__);

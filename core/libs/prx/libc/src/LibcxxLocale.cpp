@@ -1,3 +1,4 @@
+#include "prx/libc/include/CodecvtUtf.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
@@ -28,6 +29,7 @@ extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv121__vmi_class_type_infoE_n
 
 namespace GuestLocale {
 LibcxxFacet* LibcxxClassicCtype_nid_no_patch();
+LibcxxFacet* LibcxxClassicFacet_nid_no_patch(LibcxxLocaleId* id);
 }
 
 struct GuestLocale::LibcxxLocaleImp {
