@@ -123,24 +123,23 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
         if (useSlab) {
             std::optional<SlabSlot> reused;
             if (headroom) reused = cache->TryTakeSlot(allocation.memoryTypeIndex, capacity, addressable);
-            if (!reused && headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, BufferPool::SlabBlockBytes(capacity))) {
-                context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
-                buffer = VK_NULL_HANDLE;
+            if (reused || !headroom || context.DeviceLocalHeadroom(allocation.memoryTypeIndex, BufferPool::SlabBlockBytes(capacity))) {
+                const auto slot = reused ? *reused : cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable, requirements.memoryTypeBits);
+                memory = slot.memory;
+                offset = slot.offset;
+                slab = true;
+                allocationBytes = capacity;
+                Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, offset), "vkBindBufferMemory slab");
+                initializeAddress(usage);
+                mapping = slot.mapping;
+#ifdef __APPLE__
+                ClearPooledTail(mapping, size, capacity, properties);
+#endif
+                ready = true;
                 return;
             }
-            const auto slot = reused ? *reused : cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable, requirements.memoryTypeBits);
-            memory = slot.memory;
-            offset = slot.offset;
-            slab = true;
-            allocationBytes = capacity;
-            Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, offset), "vkBindBufferMemory slab");
-            initializeAddress(usage);
-            mapping = slot.mapping;
-#ifdef __APPLE__
-            ClearPooledTail(mapping, size, capacity, properties);
-#endif
-            ready = true;
-            return;
+            allocation.memoryTypeIndex = context.BufferMemoryType(requirements.memoryTypeBits, properties, allocation.allocationSize);
+            memoryType = allocation.memoryTypeIndex;
         }
         if (headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, allocation.allocationSize)) {
             context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);

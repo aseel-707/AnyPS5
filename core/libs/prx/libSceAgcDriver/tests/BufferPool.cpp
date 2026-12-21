@@ -617,6 +617,40 @@ void StagingShadowSlabReuseAndReclaim() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "staging shadow slab reuse test leaked Vulkan objects");
 }
 
+void StagingShadowStandaloneFallbackHeadroom() {
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.bufferPool = std::make_shared<BufferPool>(context);
+        constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        constexpr std::size_t requestBytes = 65536;
+        const auto slabBytes = BufferPool::SlabBlockBytes(requestBytes);
+        Expect(slabBytes > requestBytes, "slab block size was not larger than the standalone staging request");
+        reportedBudget = 2048 * MiB;
+        const auto headroomLimit = reportedBudget - reportedBudget / 8u;
+        reportedUsage = headroomLimit - requestBytes * 2u;
+        {
+            const auto standalone = Buffer::WithinDeviceLocalHeadroom(context, requestBytes, usage);
+            Expect(standalone != nullptr, "standalone device-local staging shadow was refused when standalone bytes fit in headroom");
+            if (standalone) {
+                const auto bound = mock.bound.at(standalone->Handle());
+                Expect(mock.memoryTypes.at(bound.first) == 0, "standalone fallback staging shadow was not placed in device-local memory");
+                Expect(bound.second == 0 && mock.memoryBytes.at(bound.first) == requestBytes, "standalone fallback staging shadow did not use a standalone device-local allocation");
+            }
+            Expect(context.bufferPool->SlabBlocks() == 0, "standalone fallback staging shadow unexpectedly allocated a slab block");
+        }
+        const auto allocsBeforeRefusal = mock.allocations;
+        const auto buffersBeforeRefusal = mock.liveBuffers.size();
+        reportedUsage = headroomLimit - requestBytes / 2u;
+        const auto refused = Buffer::WithinDeviceLocalHeadroom(context, requestBytes * 2u, usage);
+        Expect(refused == nullptr && mock.allocations == allocsBeforeRefusal, "staging shadow was not refused when neither standalone bytes nor a new slab fit in headroom");
+        Expect(mock.liveBuffers.size() == buffersBeforeRefusal, "a refused staging shadow leaked its VkBuffer");
+        reportedBudget = 0;
+        reportedUsage = 0;
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "staging shadow standalone fallback test leaked Vulkan objects");
+}
+
 void BothHeapsOverBudget() {
     mock = MockDevice{};
     constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -2385,6 +2419,7 @@ int main(int argc, char** argv) {
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
         StagingShadowSlabReuseAndReclaim();
+        StagingShadowStandaloneFallbackHeadroom();
         BothHeapsOverBudget();
         AttachmentReclaim();
     } catch (const std::exception& error) {
