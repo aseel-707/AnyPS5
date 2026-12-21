@@ -4504,6 +4504,28 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
     return true;
 }
 
+bool QueryNextDirectMapping(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset) {
+    if (address >= limit) return false;
+    std::lock_guard lock(g_directLock);
+    const auto next = g_directMappings.upper_bound(address);
+    if (next != g_directMappings.begin()) {
+        const auto prev = std::prev(next);
+        if (address < prev->second.end) {
+            *start = prev->first;
+            *end = prev->second.end;
+            *offset = prev->second.phys;
+            return true;
+        }
+    }
+    if (next != g_directMappings.end() && next->first < limit) {
+        *start = next->first;
+        *end = next->second.end;
+        *offset = next->second.phys;
+        return true;
+    }
+    return false;
+}
+
 bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end) {
     if (start >= end || g_sharedMappingCount.load(std::memory_order_acquire) == 0) return false;
     std::lock_guard lock(g_protectionLock);
