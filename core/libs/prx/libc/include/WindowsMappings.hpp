@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -705,7 +706,7 @@ public:
                 for (std::size_t sub = 0; sub < subpages; ++sub) {
                     const auto bit = static_cast<std::uint8_t>(1u << sub);
                     if ((mask & bit) == 0) continue;
-                    if (listed == capacity) return false;
+                    assert(listed < capacity);
                     pages[listed++] = reinterpret_cast<void*>(it->first + sub * subpageBytes);
                     if (unreported) view.unreported &= static_cast<std::uint8_t>(~bit);
                 }
