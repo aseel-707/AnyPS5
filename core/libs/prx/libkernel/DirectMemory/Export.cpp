@@ -237,7 +237,7 @@ void ReleaseClaimedDirectMemory(int64_t start, size_t len) {
 std::mutex g_prtLock;
 PrtAperture g_prtApertures[PRT_APERTURE_COUNT] = {};
 
-std::mutex g_flexibleLock;
+std::recursive_mutex g_flexibleLock;
 std::map<uintptr_t, size_t> g_flexibleRanges;
 std::vector<std::map<uintptr_t, size_t>::node_type> g_flexibleSplitNodes;
 std::vector<std::map<uintptr_t, size_t>::node_type> g_lockedSplitNodes;
@@ -525,7 +525,7 @@ void ForgetLockedRange(uintptr_t start, uintptr_t end) {
 }
 
 FlexibleAccountingGuard FlexibleAccountingLock() {
-    std::unique_lock<std::mutex> lock(g_flexibleLock);
+    std::unique_lock<std::recursive_mutex> lock(g_flexibleLock);
     _reserveFlexibleSplitNodesLocked(2);
     return FlexibleAccountingGuard(std::move(lock), &_prepareOverlapSplitNodesLocked, &_releaseFlexibleLocked);
 }
