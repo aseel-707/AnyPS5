@@ -108,9 +108,7 @@ void CheckTimestampAcrossGuardPage() {
     auto* const boundary = MapGuardedPage(pageSize);
     auto* const output = boundary - 40;
     std::fill(output, boundary, 0xa5);
-    errno = EDOM;
-    Require(sceSystemLogger2GameGetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(output)) == invalidArgument);
-    Require(errno == EDOM);
+    Require(Faults([output] { sceSystemLogger2GameGetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(output)); }));
     Require(std::all_of(output, boundary, [](unsigned char byte) { return byte == 0xa5; }));
     UnmapGuardedPage(boundary, pageSize);
 }

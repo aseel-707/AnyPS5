@@ -413,7 +413,6 @@ int APS5_VABI sceSrcUtilityTerminateEx(std::uint32_t* context) {
     if (!CopyInPreserveErrno(&ajmContext, context, sizeof(ajmContext))) return SRC_UTILITY_ERROR_INVALID_POINTER;
     if (!WritablePreserveErrno(context, sizeof(ajmContext))) return SRC_UTILITY_ERROR_INVALID_POINTER;
     if (ajmContext == 0) return SRC_UTILITY_ERROR_AJM;
-    if (sceAjmModuleUnregister(ajmContext, AJM_CODEC_SRC) != 0) return SRC_UTILITY_ERROR_AJM;
     if (sceAjmFinalize(ajmContext) != 0) return SRC_UTILITY_ERROR_AJM;
     const std::uint32_t clearedContext = 0;
     if (!CopyOutPreserveErrno(context, &clearedContext, sizeof(clearedContext))) return SRC_UTILITY_ERROR_INVALID_POINTER;

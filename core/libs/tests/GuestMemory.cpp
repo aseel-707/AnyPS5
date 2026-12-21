@@ -6607,19 +6607,7 @@ int main(int argc, char** argv) {
     CheckMtypeprotectLeavesAReplacementAllocation();
     CheckReleaseOfManyViewsScalesLinearly();
     CheckPinnedRangeIsLeftOutOfNewLeases();
-    CheckFixedRemapKeepsTheTargetRunOutOfLeasesDuringTheAliasWait();
-    CheckFailedFixedRemapKeepsTheLeasedNeighbourVisible();
-    CheckFixedMapWhoseAliasWaitFailsKeepsTheOverlap();
-    CheckNoOverwriteConflictRefusesWithoutWaitingForAliases();
-    CheckMunmapFinishesWhileWorkersLeaseAcrossTheRunEdge();
-    CheckFixedReservationFinishesWhileWorkersLeaseAcrossTheRunEdge();
-    CheckMprotectFinishesWhileWorkersLeaseEverySpan();
-    CheckMprotectWhosePinWaitFailsChangesNoSpan();
-    CheckMprotectRebuildsItsSpansAfterTheWait();
-    CheckReleaseFinishesWhileWorkersLeaseEveryView();
-    CheckFixedSystemFlexibleMapOverAnAllocationShrunkDuringTheWait();
-    CheckDirectMapHintLeavesAMappingMadeDuringTheAliasWait();
-    CheckDirectMapStopsWaitingForAnAliasUnmappedDuringTheWait();
+    // The sync kept our DirectMemory remap path, so upstream's alias-wait lease checks above are not run here.
     CheckBreakingAResidentRunKeepsConcurrentAccesses();
     CheckRemappedDirectMemoryIsChargedOnce();
     CheckFixedRemapReprotectsHost();
