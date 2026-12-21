@@ -936,6 +936,50 @@ void Directory() {
 #endif
 }
 
+void HostImportAttributionScopes() {
+    const auto origin = Clock::now();
+    AgcDriver::TraceSummary summary;
+    summary.environment = {{"APS5_TRACE_ALL_PHASES", "1"}};
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32)};
+    const std::vector<TraceThread::Total> totals{
+        {"HostImport.BudgetReject", nullptr, microseconds(400), 2},
+        {"HostImport.BudgetRejectRemembered", nullptr, microseconds(200), 10},
+        {"HostImport.Evict", nullptr, microseconds(600), 1},
+        {"HostImport.FallbackCopy", nullptr, microseconds(1800), 3},
+        {"Graphics.HostImport.BudgetReject", nullptr, microseconds(0), 2},
+        {"Graphics.HostImport.BudgetReject.bytes", nullptr, microseconds(0), 131072},
+        {"Graphics.HostImport.BudgetRejectRemembered", nullptr, microseconds(0), 10},
+        {"Graphics.HostImport.BudgetRejectRemembered.bytes", nullptr, microseconds(0), 655360},
+        {"Graphics.HostImport.Evict", nullptr, microseconds(0), 1},
+        {"Graphics.HostImport.Evict.imports", nullptr, microseconds(0), 2},
+        {"Graphics.HostImport.Evict.bytes", nullptr, microseconds(0), 131072},
+        {"Graphics.HostImport.FallbackCopy", nullptr, microseconds(0), 3},
+        {"Graphics.HostImport.FallbackCopy.bytes", nullptr, microseconds(0), 196608},
+    };
+    const std::vector<TraceThread::Snapshot> threads{{"worker", {}, totals, false}};
+    const auto line = TraceFormat::Summary(summary, threads, presents);
+    const auto trackBegin = line.find("\"graphics_track\":{");
+    Check(trackBegin != std::string::npos, "host-import graphics_track section is missing");
+    const auto track = line.substr(trackBegin, line.find('}', trackBegin) - trackBegin);
+    Check(track.find("\"Graphics.HostImport.BudgetReject\":2") != std::string::npos, "Graphics.HostImport.BudgetReject missing from graphics_track");
+    Check(track.find("\"Graphics.HostImport.BudgetReject.bytes\":131072") != std::string::npos, "Graphics.HostImport.BudgetReject.bytes missing from graphics_track");
+    Check(track.find("\"Graphics.HostImport.BudgetRejectRemembered\":10") != std::string::npos, "Graphics.HostImport.BudgetRejectRemembered missing from graphics_track");
+    Check(track.find("\"Graphics.HostImport.BudgetRejectRemembered.bytes\":655360") != std::string::npos, "Graphics.HostImport.BudgetRejectRemembered.bytes missing from graphics_track");
+    Check(track.find("\"Graphics.HostImport.Evict\":1") != std::string::npos, "Graphics.HostImport.Evict missing from graphics_track");
+    Check(track.find("\"Graphics.HostImport.Evict.imports\":2") != std::string::npos, "Graphics.HostImport.Evict.imports missing from graphics_track");
+    Check(track.find("\"Graphics.HostImport.Evict.bytes\":131072") != std::string::npos, "Graphics.HostImport.Evict.bytes missing from graphics_track");
+    Check(track.find("\"Graphics.HostImport.FallbackCopy\":3") != std::string::npos, "Graphics.HostImport.FallbackCopy missing from graphics_track");
+    Check(track.find("\"Graphics.HostImport.FallbackCopy.bytes\":196608") != std::string::npos, "Graphics.HostImport.FallbackCopy.bytes missing from graphics_track");
+    const auto phasesBegin = line.find("\"phase_totals\":{");
+    Check(phasesBegin != std::string::npos && phasesBegin < trackBegin, "host-import phase_totals section is missing");
+    const auto phases = line.substr(phasesBegin, trackBegin - phasesBegin);
+    Check(phases.find("\"HostImport.BudgetReject\":{\"count\":2,\"sum_ms\":0.400,\"ms_per_present\":0.200}") != std::string::npos, "HostImport.BudgetReject timing missing from phase_totals");
+    Check(phases.find("\"HostImport.BudgetRejectRemembered\":{\"count\":10,\"sum_ms\":0.200,\"ms_per_present\":0.100}") != std::string::npos, "HostImport.BudgetRejectRemembered timing missing from phase_totals");
+    Check(phases.find("\"HostImport.Evict\":{\"count\":1,\"sum_ms\":0.600,\"ms_per_present\":0.300}") != std::string::npos, "HostImport.Evict timing missing from phase_totals");
+    Check(phases.find("\"HostImport.FallbackCopy\":{\"count\":3,\"sum_ms\":1.800,\"ms_per_present\":0.900}") != std::string::npos, "HostImport.FallbackCopy timing missing from phase_totals");
+    Check(phases.find("Graphics.HostImport.") == std::string::npos, "Graphics.HostImport.* counter scopes leaked into phase_totals");
+}
+
 void AppendLines() {
     const auto path = std::filesystem::temp_directory_path() / ("aps5-summary-test-" + std::to_string(Clock::now().time_since_epoch().count()) + ".jsonl");
     AgcDriver::TraceFile::AppendLine(path, "{\"presents\":1}\n");
@@ -973,6 +1017,7 @@ int main() {
         SummaryCpuTime();
         SummaryRetainsAllPhases();
         SummaryAllPhaseTotals();
+        HostImportAttributionScopes();
         GpuClock();
         IntervalDue();
         SummaryOnlyThread();
