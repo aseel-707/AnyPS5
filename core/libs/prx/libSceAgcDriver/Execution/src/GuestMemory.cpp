@@ -2432,7 +2432,11 @@ void notePrefetchRange(std::uint64_t first, std::uint64_t stop) {
     last = bump;
 }
 
+#ifdef _WIN32
+Observation observe(std::uint64_t address, std::size_t bytes, bool memoized, std::size_t batchCapacity = SIZE_MAX) {
+#else
 Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
+#endif
     using Status = Observation::Status;
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return {Status::Uncovered, 0};
     auto& tracker = Tracker();
@@ -2506,9 +2510,8 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
             const Run retry{std::max(first, run.first), std::min(stop, run.stop), true};
             struct Attempt {
                 WriteTracker& tracker;
-                Run& run;
-                Run retry;
-            } attempt{tracker, run, retry};
+                bool retried = false;
+            } attempt{tracker};
             const auto refused = [](void* context, void** pages, std::size_t count, bool unreported) {
                 auto& state = *static_cast<Attempt*>(context);
                 auto& owner = state.tracker;
@@ -2519,15 +2522,16 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
                     if (unreported) stampWrittenRun(&stamps, page, page + WritePageBytes);
                     else owner.refused[owner.blockOf(page)] = generation;
                 }
-                if (!unreported) {
-                    state.run = state.retry;
-                    ++owner.generation;
-                }
+                state.retried = true;
             };
             ++tracker.generation;
             observationPoint(1);
-            std::size_t count = tracker.pages.size();
+            std::size_t count = std::min(batchCapacity, tracker.pages.size());
             complete = GuestArena::GuestArenaCollectWidenedWrites_nid_no_patch(run.first, run.stop - run.first, retry.first, retry.stop - retry.first, tracker.pages.data(), &count, refused, &attempt);
+            if (attempt.retried) {
+                ++tracker.generation;
+                run = retry;
+            }
             if (complete) {
                 StampRuns stamps{tracker, StampKind::Cpu};
                 for (std::size_t i = 0; i < count; ++i) {
@@ -2636,6 +2640,12 @@ std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes) {
     const auto observation = observe(address, bytes, false);
     return observation.status == Observation::Status::Complete ? observation.generation : 0;
 }
+
+#ifdef _WIN32
+std::uint64_t CollectWidenedForTest(std::uint64_t address, std::size_t bytes, std::size_t capacity) {
+    return observe(address, bytes, true, capacity).generation;
+}
+#endif
 
 void SetObservationHookForTest(void (*hook)(int point)) {
     observationHook.store(hook, std::memory_order_release);

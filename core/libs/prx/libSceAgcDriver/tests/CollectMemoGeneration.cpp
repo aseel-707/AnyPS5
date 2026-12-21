@@ -26,6 +26,10 @@
 #endif
 #include <windows.h>
 #include <cstdlib>
+
+namespace AgcDriver::GuestMemory {
+std::uint64_t CollectWidenedForTest(std::uint64_t address, std::size_t bytes, std::size_t capacity);
+}
 #endif
 
 namespace {
@@ -410,6 +414,17 @@ void CheckWindowsEpochMargins() {
             count = 2;
             GuestArena::GuestArenaTakeUnreportedPages_nid_no_patch(base, Block, pages, &count);
             Require(count == 0, "delivered pages still marked unreported");
+
+            BumpCollectEpoch();
+            const auto referenceStart = TrackerGeneration();
+            Require(!CollectWritesUncached(base, Block), "batched reference unexpectedly succeeded");
+            const auto referenceEnd = CollectWritesUncached(base, Page);
+            Require(referenceEnd == referenceStart + 2, "unexpected reference retry generation");
+            BumpCollectEpoch();
+            const auto start = TrackerGeneration();
+            const auto end = CollectWidenedForTest(base, Page, 2);
+            Require(end == start + (referenceEnd - referenceStart) && TrackerGeneration() == end, "compared batches advanced the retry generation more than once");
+            Require(!UnchangedSince(base + 3 * Page, Page, start) && UnchangedSince(base + 3 * Page, Page, start + 1), "compared batches used different refusal generations");
         }
     }
     auto* owned = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
