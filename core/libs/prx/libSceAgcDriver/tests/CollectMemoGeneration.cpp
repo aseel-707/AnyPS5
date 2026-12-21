@@ -383,6 +383,19 @@ private:
 
 #ifdef _WIN32
 void CheckSubBlockCollectThatCannotWidenIsObservedOnce() {
+    auto* unwatch = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    Require(unwatch != nullptr, "cannot allocate unwatch scratch block");
+    struct UnwatchCleanup {
+        void* memory;
+        ~UnwatchCleanup() {
+            GuestArena::GuestArenaReset_nid_postfix(memory, Block);
+            GuestArena::GuestArenaRelease_nid_postfix(memory, Block);
+        }
+    } unwatchCleanup{unwatch};
+    GuestArena::GuestArenaCommit_nid_postfix(unwatch, Block, PAGE_READWRITE, Block);
+    std::memset(unwatch, 0x44, Block);
+    const auto unwatchBase = reinterpret_cast<std::uint64_t>(unwatch);
+
     auto* partial = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
     Require(partial != nullptr, "cannot allocate partially committed test block");
     struct PartialCleanup {
@@ -412,7 +425,7 @@ void CheckSubBlockCollectThatCannotWidenIsObservedOnce() {
     Require(Walked(address, Page, probe), "a new epoch inherited the exact observation");
     Require(OsWalks() == nextEpochWalks + 1, "a new epoch on a cached unwidenable block retried widening");
     Require(!Walked(address, Page, probe) && OsWalks() == nextEpochWalks + 1, "the new epoch exact observation was not reused");
-    Unwatch(Base + 90 * Block, Page);
+    Unwatch(unwatchBase, Page);
     Require(Walked(address, Page, probe), "an unwatch did not invalidate the exact observation");
     GuestArena::GuestArenaCommit_nid_postfix(partial + 4 * Page, Block - 4 * Page, PAGE_READWRITE, 4 * Page);
     std::memset(partial + 4 * Page, 0x22, Block - 4 * Page);
@@ -452,7 +465,7 @@ void CheckSubBlockCollectThatCannotWidenIsObservedOnce() {
     BumpCollectEpoch();
     const auto noAccessNext = OsWalks();
     Require(Walked(mappedAddress, Page, mappedProbe) && OsWalks() == noAccessNext + 1, "a new epoch on a cached PAGE_NOACCESS block retried widening");
-    Unwatch(Base + 90 * Block, Page);
+    Unwatch(unwatchBase + Page, Page);
     Require(!Accessible(reinterpret_cast<const void*>(mappedBase + 4 * Page), Page), "the PAGE_NOACCESS margin reported accessible");
     BumpCollectEpoch();
     const auto preCachedWalks = OsWalks();
@@ -818,7 +831,6 @@ int main(int argc, char** argv) {
             return 77;
         }
         const Arena arena;
-        CheckSubBlockCollectThatCannotWidenIsObservedOnce();
 #else
         CheckMemoHitDuringWalk();
         CheckFailedWalkIsRetried();
@@ -857,6 +869,9 @@ int main(int argc, char** argv) {
         CheckSharedWalks();
         CheckStoreAfterSubmit();
         CheckPrefetchAnswersNextPeriod();
+#ifdef _WIN32
+        CheckSubBlockCollectThatCannotWidenIsObservedOnce();
+#endif
     } catch (const std::exception& error) {
         std::cerr << "collect memo generation test failed: " << error.what() << "\n";
         return 1;
