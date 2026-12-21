@@ -1758,17 +1758,10 @@ int main(int argc, char** argv) {
 #endif
     Require(forwarded.validateClassicKern(nullptr, 0, nullptr) == FT_ClassicKern_Validate(nullptr, 0, nullptr), "a classic kern validation of a missing face was not rejected like the host");
     forwarded.freeClassicKern(nullptr, nullptr);
-#ifdef _WIN32
-    Resolve(forwarded.validateTrueTypeGx, library, patched, "4+SScYDT5Pg", "FT_TrueTypeGX_ValidateForward_nid_no_patch");
-    Resolve(forwarded.freeTrueTypeGx, library, patched, "4xG87W9dTSg", "FT_TrueTypeGX_FreeForward_nid_no_patch");
-    Resolve(forwarded.validateOpenType, library, patched, "g8eLxL9VAhU", "FT_OpenType_ValidateForward_nid_no_patch");
-    Resolve(forwarded.freeOpenType, library, patched, "C-PpdS5zris", "FT_OpenType_FreeForward_nid_no_patch");
-#else
     Resolve(forwarded.validateTrueTypeGx, library, patched, "4+SScYDT5Pg", "FT_TrueTypeGX_Validate_nid_postfix");
     Resolve(forwarded.freeTrueTypeGx, library, patched, "4xG87W9dTSg", "FT_TrueTypeGX_Free_nid_postfix");
     Resolve(forwarded.validateOpenType, library, patched, "g8eLxL9VAhU", "FT_OpenType_Validate_nid_postfix");
     Resolve(forwarded.freeOpenType, library, patched, "C-PpdS5zris", "FT_OpenType_Free_nid_postfix");
-#endif
     Require(forwarded.validateTrueTypeGx(nullptr, 0, nullptr, 0) == FT_TrueTypeGX_Validate(nullptr, 0, nullptr, 0), "a TrueTypeGX validation of a missing face was not rejected like the host");
     forwarded.freeTrueTypeGx(nullptr, nullptr);
     Require(forwarded.validateOpenType(nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr) == FT_OpenType_Validate(nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr),
