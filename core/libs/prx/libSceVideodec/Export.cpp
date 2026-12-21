@@ -407,17 +407,17 @@ int APS5_VABI sceVideodecMapMemory(Ctrl* ctrl, const void* memory) {
     const RestoreErrno restore;
     if (ctrl == nullptr || memory == nullptr) return VideodecErrorArgumentPointer;
     std::uint64_t ctrlSize = 0;
-    if (!GuestCopyIn_nid_no_patch(&ctrlSize, ctrl, sizeof(ctrlSize))) return VideodecErrorArgumentPointer;
+    if (!GuestCopyIn_nid_no_patch(&ctrlSize, ctrl, sizeof(ctrlSize))) GuestFault_nid_no_patch(__func__);
     if (ctrlSize != sizeof(Ctrl)) return VideodecErrorStructSize;
     std::uint64_t memorySize = 0;
-    if (!GuestCopyIn_nid_no_patch(&memorySize, memory, sizeof(memorySize))) return VideodecErrorArgumentPointer;
+    if (!GuestCopyIn_nid_no_patch(&memorySize, memory, sizeof(memorySize))) GuestFault_nid_no_patch(__func__);
     if (memorySize != 0x20 && memorySize != 0x28 && memorySize != 0x48) return VideodecErrorStructSize;
     Ctrl localCtrl{};
-    if (!GuestCopyIn_nid_no_patch(&localCtrl, ctrl, sizeof(localCtrl))) return VideodecErrorArgumentPointer;
+    if (!GuestCopyIn_nid_no_patch(&localCtrl, ctrl, sizeof(localCtrl))) GuestFault_nid_no_patch(__func__);
     if (localCtrl.handle == nullptr) return VideodecErrorHandle;
     if (memorySize != 0x20) {
         unsigned char fields[0x1c]{};
-        if (!GuestCopyIn_nid_no_patch(fields, static_cast<const unsigned char*>(memory) + 0x8, sizeof(fields))) return VideodecErrorArgumentPointer;
+        if (!GuestCopyIn_nid_no_patch(fields, static_cast<const unsigned char*>(memory) + 0x8, sizeof(fields))) GuestFault_nid_no_patch(__func__);
         std::uint32_t flags = 0;
         std::memcpy(&flags, fields + 0x18, sizeof(flags));
         if (flags != 0) return VideodecErrorApiFail;
