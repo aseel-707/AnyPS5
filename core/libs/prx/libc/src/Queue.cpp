@@ -1,8 +1,15 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
-#include <stdexcept>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#if defined(__linux__) && defined(__x86_64__)
+#include "prx/libc/include/specifics/linux/GuestFaultCopy.hpp"
+#endif
 
 namespace {
 
@@ -11,70 +18,83 @@ struct GuestQueueElement {
     GuestQueueElement* q_back;
 };
 
+struct RestoreQueueErrno {
+    const int saved = errno;
+    ~RestoreQueueErrno() { errno = saved; }
+};
+
+void* QueueField(void* element, std::size_t offset, const char* function) {
+    const auto address = reinterpret_cast<std::uintptr_t>(element);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - address) NotImplemented_nid_no_patch(function);
+    return reinterpret_cast<void*>(address + offset);
+}
+
+class QueueWrite {
+    void* destination;
+    std::size_t bytes;
+    const char* function;
+    GuestArena::HostWrite guard;
+#if defined(__linux__) && defined(__x86_64__)
+    const bool faultCopy = GuestFaultCopy::Ready();
+#endif
+
+    static void* CheckedRange(void* destination, std::size_t bytes, const char* function) {
+        const auto address = reinterpret_cast<std::uintptr_t>(destination);
+        if (address == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) NotImplemented_nid_no_patch(function);
+        return destination;
+    }
+public:
+    QueueWrite(void* destination, std::size_t bytes, const char* function)
+        : destination(destination), bytes(bytes), function(function), guard(CheckedRange(destination, bytes, function), bytes) {
+        if (!guard.Open()) NotImplemented_nid_no_patch(function);
+#if defined(__linux__) && defined(__x86_64__)
+        if (faultCopy) {
+            if (!GuestFaultCopy::Copy(destination, destination, bytes)) NotImplemented_nid_no_patch(function);
+            return;
+        }
+#endif
+        if (!GuestWritable_nid_no_patch(destination, bytes)) NotImplemented_nid_no_patch(function);
+    }
+    void Store(const void* source) const {
+#if defined(__linux__) && defined(__x86_64__)
+        if (faultCopy) {
+            if (!GuestFaultCopy::Copy(destination, source, bytes)) NotImplemented_nid_no_patch(function);
+            return;
+        }
+#endif
+        if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) NotImplemented_nid_no_patch(function);
+    }
+};
+
 }
 
 extern "C" void APS5_VABI insque_nid_postfix(void* element, void* pred) {
-    if (element == nullptr) {
-        throw std::runtime_error("insque: null element");
+    const RestoreQueueErrno restore;
+    if (element == nullptr) NotImplemented_nid_no_patch(__func__);
+    GuestQueueElement links{};
+    if (pred != nullptr) {
+        if (!GuestCopyIn_nid_no_patch(&links.q_forw, pred, sizeof(links.q_forw))) NotImplemented_nid_no_patch(__func__);
+        links.q_back = static_cast<GuestQueueElement*>(pred);
     }
-    const int savedErrno = errno;
+    const QueueWrite elementWrite(element, sizeof(links), __func__);
+    std::optional<QueueWrite> nextWrite;
+    std::optional<QueueWrite> previousWrite;
+    if (links.q_forw != nullptr) nextWrite.emplace(QueueField(links.q_forw, offsetof(GuestQueueElement, q_back), __func__), sizeof(void*), __func__);
+    if (pred != nullptr) previousWrite.emplace(pred, sizeof(void*), __func__);
+    elementWrite.Store(&links);
     auto* const elem = static_cast<GuestQueueElement*>(element);
-    if (pred == nullptr) {
-        const GuestQueueElement empty{nullptr, nullptr};
-        if (!GuestCopyOut_nid_no_patch(elem, &empty, sizeof(empty))) {
-            errno = savedErrno;
-            throw std::runtime_error("insque: unwritable element");
-        }
-        errno = savedErrno;
-        return;
-    }
-    auto* const p = static_cast<GuestQueueElement*>(pred);
-    GuestQueueElement predNode{};
-    if (!GuestCopyIn_nid_no_patch(&predNode, p, sizeof(predNode))) {
-        errno = savedErrno;
-        throw std::runtime_error("insque: unreadable predecessor");
-    }
-    auto* const next = predNode.q_forw;
-    const GuestQueueElement elemNode{next, p};
-    if (!GuestCopyOut_nid_no_patch(elem, &elemNode, sizeof(elemNode))) {
-        errno = savedErrno;
-        throw std::runtime_error("insque: unwritable element");
-    }
-    if (next != nullptr) {
-        if (!GuestCopyOut_nid_no_patch(&next->q_back, &elem, sizeof(elem))) {
-            errno = savedErrno;
-            throw std::runtime_error("insque: unwritable successor");
-        }
-    }
-    if (!GuestCopyOut_nid_no_patch(&p->q_forw, &elem, sizeof(elem))) {
-        errno = savedErrno;
-        throw std::runtime_error("insque: unwritable predecessor");
-    }
-    errno = savedErrno;
+    if (nextWrite) nextWrite->Store(&elem);
+    if (previousWrite) previousWrite->Store(&elem);
 }
 
 extern "C" void APS5_VABI remque_nid_postfix(void* element) {
-    if (element == nullptr) {
-        throw std::runtime_error("remque: null element");
-    }
-    const int savedErrno = errno;
-    auto* const elem = static_cast<GuestQueueElement*>(element);
-    GuestQueueElement elemNode{};
-    if (!GuestCopyIn_nid_no_patch(&elemNode, elem, sizeof(elemNode))) {
-        errno = savedErrno;
-        throw std::runtime_error("remque: unreadable element");
-    }
-    if (elemNode.q_forw != nullptr) {
-        if (!GuestCopyOut_nid_no_patch(&elemNode.q_forw->q_back, &elemNode.q_back, sizeof(elemNode.q_back))) {
-            errno = savedErrno;
-            throw std::runtime_error("remque: unwritable successor");
-        }
-    }
-    if (elemNode.q_back != nullptr) {
-        if (!GuestCopyOut_nid_no_patch(&elemNode.q_back->q_forw, &elemNode.q_forw, sizeof(elemNode.q_forw))) {
-            errno = savedErrno;
-            throw std::runtime_error("remque: unwritable predecessor");
-        }
-    }
-    errno = savedErrno;
+    const RestoreQueueErrno restore;
+    GuestQueueElement links{};
+    if (!GuestCopyIn_nid_no_patch(&links, element, sizeof(links))) NotImplemented_nid_no_patch(__func__);
+    std::optional<QueueWrite> nextWrite;
+    std::optional<QueueWrite> previousWrite;
+    if (links.q_forw != nullptr) nextWrite.emplace(QueueField(links.q_forw, offsetof(GuestQueueElement, q_back), __func__), sizeof(void*), __func__);
+    if (links.q_back != nullptr) previousWrite.emplace(links.q_back, sizeof(void*), __func__);
+    if (nextWrite) nextWrite->Store(&links.q_back);
+    if (previousWrite) previousWrite->Store(&links.q_forw);
 }

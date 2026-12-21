@@ -9,6 +9,8 @@
 #include <cstring>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -77,6 +79,16 @@ void SetClockSource(std::uint8_t* record, const char* source) {
 void FillName(char* name, std::size_t length) {
     std::memset(name, 'a', length);
     name[length] = '\0';
+}
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 void CheckTimestamp() {
@@ -186,9 +198,7 @@ int main() {
     static_assert(sizeof(SceSystemLogger2Timestamp) == 0x30);
     Require(sceSystemLogger2GameGetTimestamp(nullptr) == invalidArgument);
     CheckTimestamp();
-    errno = 71;
-    Require(sceSystemLogger2GameGetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(0x10)) == invalidArgument);
-    Require(errno == 71);
+    Require(Faults([] { sceSystemLogger2GameGetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(0x10)); }));
     CheckTimestamp();
     CheckTimestampAcrossGuardPage();
     CheckEventValidation();
