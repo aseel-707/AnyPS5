@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cassert>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -689,6 +688,7 @@ public:
     bool CollectWidened(std::uintptr_t address, std::size_t bytes, std::uintptr_t requested, std::size_t length, void** pages, std::size_t* count, void (*refused)(void*, void**, std::size_t, bool), void* context) {
         std::lock_guard lock(mutex);
         const auto capacity = *count;
+        if (capacity == 0) return false;
         const auto attempt = [&](std::uintptr_t first, std::size_t size) {
             *count = capacity;
             if (!collect(first, size, pages, count, true, Collection::All)) return false;
@@ -706,7 +706,10 @@ public:
                 for (std::size_t sub = 0; sub < subpages; ++sub) {
                     const auto bit = static_cast<std::uint8_t>(1u << sub);
                     if ((mask & bit) == 0) continue;
-                    assert(listed < capacity);
+                    if (listed == capacity) {
+                        refused(context, pages, listed, unreported);
+                        listed = 0;
+                    }
                     pages[listed++] = reinterpret_cast<void*>(it->first + sub * subpageBytes);
                     if (unreported) view.unreported &= static_cast<std::uint8_t>(~bit);
                 }

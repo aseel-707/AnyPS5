@@ -380,6 +380,36 @@ void CheckWindowsEpochMargins() {
                 Require(!UnchangedSince(base + 3 * Page, Page, before), "missing refusal on untouched page");
                 Require(UnchangedSince(base + 3 * Page, Page, before + 1), "late refusal on untouched page");
             }
+            GuestArena::GuestArenaCompareWhenShared_nid_no_patch(base + 8 * Page, 4 * Page);
+            struct Batches {
+                std::vector<void*> unreported;
+                std::vector<void*> compared;
+                bool valid = true;
+            } batches;
+            const auto receive = [](void* context, void** pages, std::size_t count, bool unreported) {
+                auto& result = *static_cast<Batches*>(context);
+                if (count > 2 || (unreported && !result.compared.empty())) {
+                    result.valid = false;
+                    return;
+                }
+                auto& output = unreported ? result.unreported : result.compared;
+                output.insert(output.end(), pages, pages + count);
+            };
+            void* pages[Block / Page]{};
+            std::size_t count = 0;
+            Require(!GuestArena::GuestArenaCollectWidenedWrites_nid_no_patch(base, Block, base, Page, pages, &count, receive, &batches), "empty buffer accepted");
+            Require(count == 0 && pages[0] == nullptr && batches.unreported.empty() && batches.compared.empty(), "empty buffer consumed pages");
+            count = 2;
+            Require(GuestArena::GuestArenaCollectWidenedWrites_nid_no_patch(base, Block, base, Page, pages, &count, receive, &batches), "small-buffer retry failed");
+            Require(batches.valid && pages[2] == nullptr && count <= 2, "invalid refusal batch or buffer overrun");
+            std::vector<void*> expectedPages;
+            for (std::size_t i = 4; i < 12; ++i) expectedPages.push_back(memory + i * Page);
+            Require(batches.compared == expectedPages, "compared batches lost or duplicated pages");
+            expectedPages.erase(expectedPages.begin(), expectedPages.begin() + 4);
+            Require(batches.unreported == expectedPages, "unreported batches lost or duplicated pages");
+            count = 2;
+            GuestArena::GuestArenaTakeUnreportedPages_nid_no_patch(base, Block, pages, &count);
+            Require(count == 0, "delivered pages still marked unreported");
         }
     }
     auto* owned = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
