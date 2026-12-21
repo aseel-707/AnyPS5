@@ -628,13 +628,18 @@ void SaveState(const Context& context, const TrophyFlagArray& flags) {
 }
 
 void LoadState(Context& context) {
-    context.unlockedFlags = {};
-    context.persistedFlags = {};
-    context.unlockedCount = 0;
+    TrophyFlagArray unlocked{};
+    TrophyFlagArray persisted{};
+    std::uint32_t count = 0;
     std::error_code error;
     const bool exists = std::filesystem::exists(context.state, error);
     if (error) throw std::filesystem::filesystem_error("sceNpTrophy: cannot check the unlock state", context.state, error);
-    if (!exists) return;
+    if (!exists) {
+        context.unlockedFlags = {};
+        context.persistedFlags = {};
+        context.unlockedCount = 0;
+        return;
+    }
     if (!std::filesystem::is_regular_file(context.state, error)) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
     {
         std::ifstream file(context.state);
@@ -646,26 +651,29 @@ void LoadState(Context& context) {
             int id = 0;
             if (!(file >> id)) throw std::runtime_error("sceNpTrophy: malformed unlock state " + context.state.string());
             if (id >= 0 && id < static_cast<int>(sizeof(TrophyFlagArray::bits) * 8)) {
-                context.persistedFlags.bits[id >> 5] |= 1u << (id & 31);
+                persisted.bits[id >> 5] |= 1u << (id & 31);
             }
-            if (IsValidTrophyId(context, id) && !IsUnlocked(context.unlockedFlags, id)) {
-                context.unlockedFlags.bits[id >> 5] |= 1u << (id & 31);
-                ++context.unlockedCount;
+            if (IsValidTrophyId(context, id) && !IsUnlocked(unlocked, id)) {
+                unlocked.bits[id >> 5] |= 1u << (id & 31);
+                ++count;
             }
         }
     }
     if (context.hasConf) {
         bool repaired = false;
         for (int id = 0; id < context.trophies; ++id) {
-            if (IsPlatinumEarned(context, context.unlockedFlags, id)) {
-                context.unlockedFlags.bits[id >> 5] |= 1u << (id & 31);
-                context.persistedFlags.bits[id >> 5] |= 1u << (id & 31);
-                ++context.unlockedCount;
+            if (IsPlatinumEarned(context, unlocked, id)) {
+                unlocked.bits[id >> 5] |= 1u << (id & 31);
+                persisted.bits[id >> 5] |= 1u << (id & 31);
+                ++count;
                 repaired = true;
             }
         }
-        if (repaired) SaveState(context, context.persistedFlags);
+        if (repaired) SaveState(context, persisted);
     }
+    context.unlockedFlags = unlocked;
+    context.persistedFlags = persisted;
+    context.unlockedCount = count;
 }
 
 int Lookup(int contextId, int handle, Context*& context) {
