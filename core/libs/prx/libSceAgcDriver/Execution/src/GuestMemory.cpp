@@ -2496,7 +2496,47 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     std::size_t done = 0;
     auto status = Status::Complete;
     for (auto& run : runs) {
+#ifdef _WIN32
+        static const bool singlePass = std::getenv("APS5_NO_SINGLE_PASS_COLLECT") == nullptr;
+        bool complete;
+        if (singlePass && (run.first < first || run.stop > stop) && (run.stop - run.first) / WritePageBytes < tracker.pages.size()) {
+            const Run retry{std::max(first, run.first), std::min(stop, run.stop), true};
+            struct Attempt {
+                WriteTracker& tracker;
+                Run& run;
+                Run retry;
+            } attempt{tracker, run, retry};
+            const auto refused = [](void* context, void** pages, std::size_t count, bool unreported) {
+                auto& state = *static_cast<Attempt*>(context);
+                auto& owner = state.tracker;
+                StampRuns stamps{owner, StampKind::Cpu};
+                const auto generation = owner.generation.load(std::memory_order_relaxed);
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto page = reinterpret_cast<std::uintptr_t>(pages[i]);
+                    if (unreported) stampWrittenRun(&stamps, page, page + WritePageBytes);
+                    else owner.refused[owner.blockOf(page)] = generation;
+                }
+                if (!unreported) {
+                    state.run = state.retry;
+                    ++owner.generation;
+                }
+            };
+            ++tracker.generation;
+            observationPoint(1);
+            std::size_t count = tracker.pages.size();
+            complete = GuestArena::GuestArenaCollectWidenedWrites_nid_no_patch(run.first, run.stop - run.first, retry.first, retry.stop - retry.first, tracker.pages.data(), &count, refused, &attempt);
+            if (complete) {
+                StampRuns stamps{tracker, StampKind::Cpu};
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto page = reinterpret_cast<std::uintptr_t>(tracker.pages[i]);
+                    stampWrittenRun(&stamps, page, page + WritePageBytes);
+                }
+                if (stamps.stamped != 0) collectDirty.fetch_add(1, std::memory_order_relaxed);
+            } else noteRefusedWalk(tracker, run.first, run.stop);
+        } else complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
+#else
         bool complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
+#endif
         if (!complete && (run.first < first || run.stop > stop)) {
             run = {std::max(first, run.first), std::min(stop, run.stop), true};
             complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);

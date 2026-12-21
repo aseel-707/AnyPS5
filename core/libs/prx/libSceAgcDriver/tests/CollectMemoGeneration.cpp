@@ -25,6 +25,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <cstdlib>
 #endif
 
 namespace {
@@ -333,6 +334,7 @@ void CheckWindowsEpochMargins() {
         } else {
             GuestArena::GuestArenaCommit_nid_postfix(memory, layout == Layout::Full ? Block : 4 * Page, PAGE_READWRITE, 4 * Page);
         }
+        std::vector<bool> baseline;
         const auto gather = [&](bool reference) {
             const auto extent = layout == Layout::Full ? Block : 4 * Page;
             std::memset(memory, 0x12, extent);
@@ -340,12 +342,23 @@ void CheckWindowsEpochMargins() {
             BumpCollectEpoch();
             const auto before = TrackerGeneration();
             for (std::size_t i = 0; i < extent; ++i) memory[i] = static_cast<std::uint8_t>(i / Page + i);
+            const auto calls = OsWalks();
             const auto address = base + Page + 123;
             if (reference) {
                 if (!CollectWritesUncached(base, Block)) Require(CollectWritesUncached(address, Page) != 0, "reference retry failed");
             } else {
                 Require(CollectWrites(address, Page) != 0, "epoch margin collect failed");
             }
+            const auto steps = layout == Layout::Full ? 1u : 2u;
+            Require(TrackerGeneration() == before + steps, "margin generation mismatch");
+            if (std::getenv("APS5_NO_SINGLE_PASS_COLLECT") == nullptr)
+                Require(OsWalks() == calls + (reference ? steps : 1), "unexpected margin call count");
+            std::vector<bool> state;
+            for (auto generation = before; generation <= before + steps; ++generation) {
+                for (std::size_t i = 0; i < Block; i += Page) state.push_back(UnchangedSince(base + i, Page, generation));
+            }
+            if (reference) baseline = state;
+            else Require(state == baseline, "margin page stamps or refusals differ");
             std::vector<std::uint8_t> result;
             for (std::size_t i = 0; i < extent; i += Page) {
                 if (!UnchangedSince(base + i, Page, before)) result.insert(result.end(), memory + i, memory + i + Page);
@@ -355,7 +368,39 @@ void CheckWindowsEpochMargins() {
         const auto expected = gather(true);
         Require(expected.size() == (layout == Layout::Full ? Block : 2 * Page), "unexpected reference margin bytes");
         Require(gather(false) == expected, "epoch margin bytes differ from the reference");
+        if (layout == Layout::Protected) {
+            GuestArena::GuestArenaCompareWhenShared_nid_no_patch(base + 4 * Page, 4 * Page);
+            for (bool reference : {true, false}) {
+                BumpCollectEpoch();
+                const auto before = TrackerGeneration();
+                if (reference) {
+                    Require(!CollectWritesUncached(base, Block), "protected margin unexpectedly collected");
+                    Require(CollectWritesUncached(base, Page) != 0, "protected retry failed");
+                } else Require(CollectWrites(base, Page) != 0, "protected epoch retry failed");
+                Require(!UnchangedSince(base + 3 * Page, Page, before), "missing refusal on untouched page");
+                Require(UnchangedSince(base + 3 * Page, Page, before + 1), "late refusal on untouched page");
+            }
+        }
     }
+    auto* owned = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
+    Require(owned != nullptr, "cannot reserve owned margin");
+    const auto address = reinterpret_cast<std::uintptr_t>(owned);
+    GuestArena::GuestArenaCommit_nid_postfix(owned, Block, PAGE_READWRITE, Block);
+    GuestArena::GuestArenaCommit_nid_postfix(owned + Block, 4 * Page, PAGE_READWRITE, 4 * Page);
+    for (bool reference : {true, false}) {
+        std::uint64_t word = 0;
+        Require(GuestArena::GuestArenaArmOwned_nid_no_patch(address, Block, &word, 1, 1), "cannot arm margin");
+        Require(GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(address, Block, &word, 1), "ownership missing before walk");
+        BumpCollectEpoch();
+        if (reference) {
+            Require(!CollectWritesUncached(address, 2 * Block), "partial owned range succeeded");
+            Require(CollectWritesUncached(address + Page, Block) != 0, "owned retry failed");
+        } else Require(CollectWrites(address + Page, Block) != 0, "owned epoch retry failed");
+        const bool kept = GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(address, Block, &word, 1);
+        Require(kept == (std::getenv("APS5_NO_SINGLE_PASS_COLLECT") != nullptr), "unexpected ownership after clean walk");
+    }
+    GuestArena::GuestArenaReset_nid_postfix(owned, 2 * Block);
+    GuestArena::GuestArenaRelease_nid_postfix(owned, 2 * Block);
 }
 #endif
 
