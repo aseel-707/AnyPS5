@@ -81,8 +81,10 @@ public:
     bool CanReclaimIdleDeviceOnHeap(std::uint32_t heap) const;
     VkDeviceSize IdleDeviceRetentionHeadroom(std::uint32_t heap);
     VkDeviceSize ReclaimIdleDeviceOnHeap(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
+    static bool DeviceTierEnabled();
     static bool SlabEligible(std::size_t capacity, VkDeviceSize alignment, VkDeviceSize size, VkDeviceSize atom);
     static VkDeviceSize SlabBlockBytes(std::size_t capacity);
+    std::optional<SlabSlot> TryTakeSlot(std::uint32_t memoryType, std::size_t capacity, bool addressable);
     SlabSlot TakeSlot(const Context& context, std::uint32_t memoryType, std::size_t capacity, bool addressable, std::uint32_t spillTypes = 0);
     VkDeviceSize PutSlot(VkDeviceMemory memory, VkDeviceSize offset) noexcept;
     std::size_t SlabBlocks();
@@ -139,6 +141,7 @@ private:
         std::vector<std::uint32_t> free;
         std::uint32_t used = 0;
         std::uint64_t slab = 0;
+        bool deviceLocal = false;
     };
     struct Slab {
         std::vector<SlabBlock*> available;
@@ -178,13 +181,14 @@ private:
         std::uint64_t evictions = 0;
     };
     Tier& tierFor(std::size_t capacity, VkMemoryPropertyFlags properties);
-    static bool DeviceTierEnabled();
     static VkDeviceSize deviceBudget(const Context& context);
     static bool DeviceTiered(VkMemoryPropertyFlags properties);
     static std::size_t NextCapacity(std::size_t capacity);
     VkDeviceSize destroy(const BufferAllocation& allocation, bool retained = false) noexcept;
     VkDeviceSize reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall);
-    bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const;
+    bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap, bool includeSlab = false) const;
+    VkDeviceSize deviceSlabRetentionBudget() const noexcept;
+    VkDeviceSize trimEmptySlabBlocks(std::optional<std::uint32_t> heap = std::nullopt, bool* kept = nullptr);
     VkDeviceSize trim(std::optional<std::uint32_t> heap, bool* kept = nullptr);
     // Moves the tier's least recently used slot (the oldest front of its lists) to `evicted`; the
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
@@ -235,6 +239,7 @@ private:
     AgcDriver::Mutex slabMutex;
     std::unordered_map<std::uint64_t, Slab> slabs;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<SlabBlock>> slabBlocks;
+    VkDeviceSize emptyDeviceSlabBytes = 0;
     AgcDriver::Mutex imageMutex;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<ImageBlock>> imageBlocks;
     std::array<ImageBlock*, VK_MAX_MEMORY_TYPES> imageAvailable{};

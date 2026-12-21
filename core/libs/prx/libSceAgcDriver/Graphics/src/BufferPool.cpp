@@ -444,12 +444,38 @@ std::uint64_t BufferPool::SlabKey(std::uint32_t memoryType, std::size_t capacity
     return (static_cast<std::uint64_t>(memoryType) << 40u) | (static_cast<std::uint64_t>(addressable ? 1u : 0u) << 39u) | static_cast<std::uint64_t>(capacity);
 }
 
+VkDeviceSize BufferPool::deviceSlabRetentionBudget() const noexcept {
+    return std::min(smallDeviceTier.budget, deviceTier.budget);
+}
+
+std::optional<SlabSlot> BufferPool::TryTakeSlot(std::uint32_t memoryType, std::size_t capacity, bool addressable) {
+    const auto key = SlabKey(memoryType, capacity, addressable);
+    std::lock_guard lock(slabMutex);
+    const auto found = slabs.find(key);
+    if (found == slabs.end() || found->second.available.empty()) return std::nullopt;
+    auto& slab = found->second;
+    auto& block = *slab.available.back();
+    const auto index = block.free.back();
+    block.free.pop_back();
+    if (block.used++ == 0) {
+        --slab.emptyBlocks;
+        if (block.deviceLocal) emptyDeviceSlabBytes -= std::min(emptyDeviceSlabBytes, SlabBlockBytes(block.slotBytes));
+    }
+    if (block.free.empty()) slab.available.erase(std::find(slab.available.begin(), slab.available.end(), &block));
+    const auto offset = static_cast<VkDeviceSize>(index) * block.slotBytes;
+    MemoryAccounting::RetainPart(device, block.memory, block.slotBytes, false);
+    return SlabSlot{block.memory, offset, block.mapping != nullptr ? block.mapping + offset : nullptr};
+}
+
 SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, std::size_t capacity, bool addressable, std::uint32_t spillTypes) {
     const auto key = SlabKey(memoryType, capacity, addressable);
     const auto takeFrom = [&](SlabBlock& block, Slab& slab) {
         const auto index = block.free.back();
         block.free.pop_back();
-        if (block.used++ == 0) --slab.emptyBlocks;
+        if (block.used++ == 0) {
+            --slab.emptyBlocks;
+            if (block.deviceLocal) emptyDeviceSlabBytes -= std::min(emptyDeviceSlabBytes, SlabBlockBytes(block.slotBytes));
+        }
         if (block.free.empty()) slab.available.erase(std::find(slab.available.begin(), slab.available.end(), &block));
         const auto offset = static_cast<VkDeviceSize>(index) * block.slotBytes;
         MemoryAccounting::RetainPart(device, block.memory, block.slotBytes, false);
@@ -468,6 +494,8 @@ SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, 
     std::unique_ptr<SlabBlock, decltype(release)> block(new SlabBlock, release);
     block->slotBytes = capacity;
     block->slab = key;
+    const auto propertyFlags = context.memory.memoryTypes[memoryType].propertyFlags;
+    block->deviceLocal = (propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 && (propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0;
     VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
     if (addressable) allocation.pNext = &flags;
@@ -475,7 +503,7 @@ SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, 
     allocation.memoryTypeIndex = memoryType;
     block->memory = AllocateMemory(allocation, "vkAllocateMemory buffer slab", std::nullopt, nullptr, false, spillTypes);
     PerformanceTrace::Allocated(AllocationPool::BufferPool, blockBytes);
-    if ((context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
+    if ((propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
         void* mapping = nullptr;
         const auto mapped = mapMemory(device, block->memory, 0, VK_WHOLE_SIZE, 0, &mapping);
         Check(mapped, "vkMapMemory buffer slab");
@@ -494,6 +522,7 @@ SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, 
     slab.available.push_back(&inserted);
     ++slab.blocks;
     ++slab.emptyBlocks;
+    if (inserted.deviceLocal) emptyDeviceSlabBytes += blockBytes;
     return takeFrom(*slab.available.back(), slab);
 }
 
@@ -515,8 +544,11 @@ VkDeviceSize BufferPool::PutSlot(VkDeviceMemory memory, VkDeviceSize offset) noe
         block.free.push_back(static_cast<std::uint32_t>(offset / block.slotBytes));
         MemoryAccounting::RetainPart(device, memory, block.slotBytes, true);
         if (--block.used != 0) return 0;
-        if (slab.emptyBlocks == 0) {
+        const auto blockBytes = SlabBlockBytes(block.slotBytes);
+        const bool withinBudget = !block.deviceLocal || (emptyDeviceSlabBytes <= deviceSlabRetentionBudget() && blockBytes <= deviceSlabRetentionBudget() - emptyDeviceSlabBytes);
+        if (slab.emptyBlocks == 0 && withinBudget) {
             ++slab.emptyBlocks;
+            if (block.deviceLocal) emptyDeviceSlabBytes += blockBytes;
             return 0;
         }
         slab.available.erase(std::find(slab.available.begin(), slab.available.end(), &block));
@@ -694,8 +726,8 @@ bool BufferPool::CanReclaimIdleDeviceOnHeap(std::uint32_t heap) const {
         !systemMemoryHeap(memoryProperties, heap) && !IsDeferredMemoryFree(freeMemory);
 }
 
-bool BufferPool::idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const {
-    return allocation.buffer != VK_NULL_HANDLE && !allocation.slab && !allocation.hostPlaced &&
+bool BufferPool::idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap, bool includeSlab) const {
+    return allocation.buffer != VK_NULL_HANDLE && (includeSlab || !allocation.slab) && !allocation.hostPlaced &&
         allocation.memoryType < std::min<std::uint32_t>(memoryProperties.memoryTypeCount, VK_MAX_MEMORY_TYPES) &&
         memoryProperties.memoryTypes[allocation.memoryType].heapIndex == heap;
 }
@@ -707,7 +739,7 @@ VkDeviceSize BufferPool::IdleDeviceRetentionHeadroom(std::uint32_t heap) {
         auto remaining = tier->budget;
         for (const auto& entry : tier->free) {
             for (const auto& slot : entry.second) {
-                if (idleDeviceAllocationOnHeap(slot.allocation, heap)) remaining -= std::min(remaining, slot.allocation.allocationBytes);
+                if (idleDeviceAllocationOnHeap(slot.allocation, heap, tier == &smallDeviceTier)) remaining -= std::min(remaining, slot.allocation.allocationBytes);
             }
         }
         headroom += std::min(remaining, std::numeric_limits<VkDeviceSize>::max() - headroom);
@@ -750,8 +782,8 @@ VkDeviceSize BufferPool::reclaimIdleDevice(std::uint32_t heap, VkDeviceSize byte
                 for (auto slot = list->second.begin(); slot != list->second.end() && slot->lastUse <= cutoff; ++slot) {
                     if (selectedTier != nullptr && slot->lastUse >= selectedSlot->lastUse) break;
                     const auto& allocation = slot->allocation;
-                    if (allocation.buffer == VK_NULL_HANDLE || allocation.slab || allocation.hostPlaced) break;
-                    if (!idleDeviceAllocationOnHeap(allocation, heap)) continue;
+                    if (allocation.buffer == VK_NULL_HANDLE || (!includeSmall && allocation.slab) || allocation.hostPlaced) break;
+                    if (!idleDeviceAllocationOnHeap(allocation, heap, includeSmall)) continue;
                     if (allocation.allocationBytes > byteLimit - released) {
                         skippedOversized = true;
                         continue;
@@ -779,6 +811,10 @@ VkDeviceSize BufferPool::reclaimIdleDevice(std::uint32_t heap, VkDeviceSize byte
         lock.lock();
     }
     lock.unlock();
+    if (includeSmall) {
+        const auto freedBlocks = trimEmptySlabBlocks(heap);
+        released += std::min(freedBlocks, std::numeric_limits<VkDeviceSize>::max() - released);
+    }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (profile && released != 0) AgcDriver::ProfilePrint_nid_no_patch("[bufferpool] idle device reclaim: %llu bytes released from heap %u for %llu bytes of cache pressure\n", static_cast<unsigned long long>(released), heap, static_cast<unsigned long long>(bytes));
     return released;
@@ -793,6 +829,34 @@ std::size_t BufferPool::MaxSlots() {
         return parsed != 0 ? static_cast<std::size_t>(parsed) : defaultSlots;
     }();
     return slots;
+}
+
+VkDeviceSize BufferPool::trimEmptySlabBlocks(std::optional<std::uint32_t> heap, bool* kept) {
+    VkDeviceSize bytes = 0;
+    const auto typeOnHeap = [&](std::uint32_t type) { return !heap.has_value() || type >= memoryProperties.memoryTypeCount || memoryProperties.memoryTypes[type].heapIndex == *heap; };
+    for (;;) {
+        std::unique_ptr<SlabBlock> released;
+        {
+            std::lock_guard lock(slabMutex);
+            const auto empty = [](const auto& entry) { return entry.second->used == 0; };
+            const auto onHeap = [&](const auto& entry) { return typeOnHeap(static_cast<std::uint32_t>(entry.second->slab >> 40u)); };
+            const auto found = std::find_if(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && onHeap(entry); });
+            if (found == slabBlocks.end()) {
+                if (kept != nullptr && std::any_of(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && !onHeap(entry); })) *kept = true;
+                break;
+            }
+            auto& slab = slabs.at(found->second->slab);
+            slab.available.erase(std::find(slab.available.begin(), slab.available.end(), found->second.get()));
+            --slab.blocks;
+            --slab.emptyBlocks;
+            if (found->second->deviceLocal) emptyDeviceSlabBytes -= std::min(emptyDeviceSlabBytes, SlabBlockBytes(found->second->slotBytes));
+            released = std::move(found->second);
+            slabBlocks.erase(found);
+        }
+        freeBlock(*released);
+        bytes += SlabBlockBytes(released->slotBytes);
+    }
+    return bytes;
 }
 
 VkDeviceSize BufferPool::trim(std::optional<std::uint32_t> heap, bool* kept) {
@@ -864,28 +928,7 @@ VkDeviceSize BufferPool::trim(std::optional<std::uint32_t> heap, bool* kept) {
             for (const auto& slot : slots) bytes += destroy(slot.allocation, true);
         }
     }
-    const auto typeOnHeap = [&](std::uint32_t type) { return !heap.has_value() || type >= memoryProperties.memoryTypeCount || memoryProperties.memoryTypes[type].heapIndex == *heap; };
-    for (;;) {
-        std::unique_ptr<SlabBlock> released;
-        {
-            std::lock_guard lock(slabMutex);
-            const auto empty = [](const auto& entry) { return entry.second->used == 0; };
-            const auto onHeap = [&](const auto& entry) { return typeOnHeap(static_cast<std::uint32_t>(entry.second->slab >> 40u)); };
-            const auto found = std::find_if(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && onHeap(entry); });
-            if (found == slabBlocks.end()) {
-                if (kept != nullptr && std::any_of(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && !onHeap(entry); })) *kept = true;
-                break;
-            }
-            auto& slab = slabs.at(found->second->slab);
-            slab.available.erase(std::find(slab.available.begin(), slab.available.end(), found->second.get()));
-            --slab.blocks;
-            --slab.emptyBlocks;
-            released = std::move(found->second);
-            slabBlocks.erase(found);
-        }
-        freeBlock(*released);
-        bytes += SlabBlockBytes(released->slotBytes);
-    }
+    bytes += trimEmptySlabBlocks(heap, kept);
     return bytes + trimImageBlocks(heap, kept);
 }
 
