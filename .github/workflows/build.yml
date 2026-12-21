@@ -897,6 +897,12 @@ jobs:
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
           persist-credentials: false
+          clean: ${{ needs.windows-runner.outputs.desktop != 'true' }}
+      - name: Clean the checkout but keep the build folder on the desktop runner
+        if: needs.windows-runner.outputs.desktop == 'true'
+        run: |
+          git reset --hard
+          git clean -ffdx -e /build/
       - name: Merge the pull request into main
         if: ${{ needs.eligibility.outputs.head != '' }}
         shell: bash
@@ -929,6 +935,7 @@ jobs:
           echo "key=$(git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "ffmpeg=$(git rev-parse HEAD:3rdparty/ffmpeg-core)" >> "$GITHUB_OUTPUT"
       - id: submodule-cache
+        if: needs.windows-runner.outputs.desktop != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/submodule-gitdirs.tar
@@ -937,9 +944,9 @@ jobs:
         run: |
           if [ -f "$RUNNER_TEMP/submodule-gitdirs.tar" ]; then tar --force-local -xf "$RUNNER_TEMP/submodule-gitdirs.tar"; fi
           git submodule update --init --recursive --depth 1 --jobs 8
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
+      - if: needs.windows-runner.outputs.desktop != 'true' && steps.submodule-cache.outputs.cache-hit != 'true'
         run: tar --force-local -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
+      - if: needs.windows-runner.outputs.desktop != 'true' && steps.submodule-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
