@@ -2499,7 +2499,10 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
 #ifdef _WIN32
         static const bool singlePass = std::getenv("APS5_NO_SINGLE_PASS_COLLECT") == nullptr;
         bool complete;
-        if (singlePass && (run.first < first || run.stop > stop) && (run.stop - run.first) / WritePageBytes < tracker.pages.size()) {
+        const auto size = run.stop - run.first;
+        const bool fits = !tracker.pages.empty() && size / WritePageBytes < tracker.pages.size();
+        const bool aligned = run.first % WritePageBytes == 0 && size % WritePageBytes == 0;
+        if (singlePass && fits && aligned && (run.first < first || run.stop > stop)) {
             const Run retry{std::max(first, run.first), std::min(stop, run.stop), true};
             struct Attempt {
                 WriteTracker& tracker;

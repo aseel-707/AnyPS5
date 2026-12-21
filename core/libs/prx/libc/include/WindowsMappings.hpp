@@ -694,7 +694,6 @@ public:
             addHostWrites(first, first + size, pages, count, capacity);
             return true;
         };
-        if (capacity == 0 || bytes / subpageBytes >= capacity || address % subpageBytes != 0 || bytes % subpageBytes != 0) return false;
         if (attempt(address, bytes)) return true;
         const auto end = address + bytes;
         for (bool unreported : {true, false}) {
@@ -706,6 +705,7 @@ public:
                 for (std::size_t sub = 0; sub < subpages; ++sub) {
                     const auto bit = static_cast<std::uint8_t>(1u << sub);
                     if ((mask & bit) == 0) continue;
+                    if (listed == capacity) return false;
                     pages[listed++] = reinterpret_cast<void*>(it->first + sub * subpageBytes);
                     if (unreported) view.unreported &= static_cast<std::uint8_t>(~bit);
                 }

@@ -401,6 +401,22 @@ void CheckWindowsEpochMargins() {
     }
     GuestArena::GuestArenaReset_nid_postfix(owned, 2 * Block);
     GuestArena::GuestArenaRelease_nid_postfix(owned, 2 * Block);
+
+    constexpr auto capacityBytes = (1u << 16) * Page;
+    constexpr auto committed = capacityBytes - 4 * Page;
+    auto* large = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(capacityBytes, Block));
+    Require(large != nullptr, "cannot reserve capacity boundary range");
+    GuestArena::GuestArenaCommit_nid_postfix(large, committed, PAGE_READWRITE, 4 * Page);
+    const auto start = reinterpret_cast<std::uintptr_t>(large);
+    BumpCollectEpoch();
+    const auto before = TrackerGeneration();
+    const auto calls = OsWalks();
+    large[committed - 1] = 1;
+    Require(CollectWrites(start, committed) != 0, "capacity boundary retry failed");
+    Require(OsWalks() == calls + 2 && TrackerGeneration() == before + 2, "capacity boundary skipped the normal widened walk");
+    Require(!UnchangedSince(start + committed - Page, Page, before + 1), "capacity retry missed final written page");
+    GuestArena::GuestArenaReset_nid_postfix(large, capacityBytes);
+    GuestArena::GuestArenaRelease_nid_postfix(large, capacityBytes);
 }
 #endif
 
