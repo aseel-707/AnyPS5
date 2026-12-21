@@ -309,6 +309,56 @@ std::size_t OsWalks() {
     return PauseState().walks.load();
 }
 
+#ifdef _WIN32
+void CheckWindowsEpochMargins() {
+    enum class Layout { Partial, Protected, Full };
+    for (const auto layout : {Layout::Partial, Layout::Protected, Layout::Full}) {
+        auto* memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+        Require(memory != nullptr, "cannot reserve a margin test block");
+        struct Cleanup {
+            void* memory;
+            HANDLE section = nullptr;
+            ~Cleanup() {
+                GuestArena::GuestArenaReset_nid_postfix(memory, Block);
+                GuestArena::GuestArenaRelease_nid_postfix(memory, Block);
+                if (section != nullptr) CloseHandle(section);
+            }
+        } cleanup{memory};
+        const auto base = reinterpret_cast<std::uint64_t>(memory);
+        if (layout == Layout::Protected) {
+            cleanup.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, Block, nullptr);
+            Require(cleanup.section != nullptr, "cannot create a section for the margin test");
+            GuestArena::GuestArenaMap_nid_postfix(memory, Block, cleanup.section, 0, PAGE_READWRITE);
+            GuestArena::GuestArenaSetProtection_nid_postfix(base + 4 * Page, 4 * Page, PAGE_NOACCESS);
+        } else {
+            GuestArena::GuestArenaCommit_nid_postfix(memory, layout == Layout::Full ? Block : 4 * Page, PAGE_READWRITE, 4 * Page);
+        }
+        const auto gather = [&](bool reference) {
+            const auto extent = layout == Layout::Full ? Block : 4 * Page;
+            std::memset(memory, 0x12, extent);
+            Require(CollectWritesUncached(base, extent) != 0, "cannot clear initial margin writes");
+            BumpCollectEpoch();
+            const auto before = TrackerGeneration();
+            for (std::size_t i = 0; i < extent; ++i) memory[i] = static_cast<std::uint8_t>(i / Page + i);
+            const auto address = base + Page + 123;
+            if (reference) {
+                if (!CollectWritesUncached(base, Block)) Require(CollectWritesUncached(address, Page) != 0, "reference retry failed");
+            } else {
+                Require(CollectWrites(address, Page) != 0, "epoch margin collect failed");
+            }
+            std::vector<std::uint8_t> result;
+            for (std::size_t i = 0; i < extent; i += Page) {
+                if (!UnchangedSince(base + i, Page, before)) result.insert(result.end(), memory + i, memory + i + Page);
+            }
+            return result;
+        };
+        const auto expected = gather(true);
+        Require(expected.size() == (layout == Layout::Full ? Block : 2 * Page), "unexpected reference margin bytes");
+        Require(gather(false) == expected, "epoch margin bytes differ from the reference");
+    }
+}
+#endif
+
 class PausedWalk {
 public:
     PausedWalk(int point, std::function<void()> work) {
@@ -771,6 +821,9 @@ int main(int argc, char** argv) {
         CheckSharedWalks();
         CheckStoreAfterSubmit();
         CheckPrefetchAnswersNextPeriod();
+#ifdef _WIN32
+        CheckWindowsEpochMargins();
+#endif
     } catch (const std::exception& error) {
         std::cerr << "collect memo generation test failed: " << error.what() << "\n";
         return 1;
