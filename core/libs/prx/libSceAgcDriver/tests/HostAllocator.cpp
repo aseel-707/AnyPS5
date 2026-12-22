@@ -601,19 +601,19 @@ void InlineAttachmentLists() {
 }
 
 #ifdef _WIN32
-__attribute__((noinline)) void* AllocateAtOneSite(std::size_t bytes) {
+[[gnu::noinline]] void* AllocateAtOneSite(std::size_t bytes) {
     void* block = ::operator new(bytes);
     static_cast<char*>(block)[0] = 1;
     return block;
 }
 
-__attribute__((noinline)) void* AllocateForFirstCaller(std::size_t bytes) {
+[[gnu::noinline]] void* AllocateForFirstCaller(std::size_t bytes) {
     void* block = AllocateAtOneSite(bytes);
     static_cast<char*>(block)[1] = 1;
     return block;
 }
 
-__attribute__((noinline)) void* AllocateForSecondCaller(std::size_t bytes) {
+[[gnu::noinline]] void* AllocateForSecondCaller(std::size_t bytes) {
     void* block = AllocateAtOneSite(bytes);
     static_cast<char*>(block)[1] = 2;
     return block;
