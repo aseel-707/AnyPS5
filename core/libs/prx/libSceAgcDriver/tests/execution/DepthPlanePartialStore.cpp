@@ -222,6 +222,82 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        if (argc == 2 && std::string_view(argv[1]) == "--scissored-draws") {
+            const auto flush = [&] {
+                AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes);
+                device->WaitIdle();
+            };
+            const auto drawnIn = [&](VkRect2D scissor, float value) {
+                return draw(depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = value, .maxDepth = value, .scissor = scissor});
+            };
+            const auto requireUnits = [&](const std::array<std::size_t, Units>& held, float depthValue, const std::string& what) {
+                for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, depthValue, held[unit], what);
+            };
+            const auto requireStored = [&](std::uint64_t units, const DepthPlaneStoreStatistics& before, const std::string& what) {
+                const auto stored = Since(before);
+                Require(stored.units == units && stored.bytes == units * Block, what + " stored " + std::to_string(stored.units) + " units instead of " + std::to_string(units));
+            };
+
+            Fill(plane, 1.0f);
+            auto before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(drawnIn({{0, 0}, {16, 16}}, 0.5f) == 256u, "the first scissored draw did not cover its scissor");
+            flush();
+            requireStored(Units, before, "the first draw into a surface whose units were never compared");
+
+            Require(draw(depth, writeHalf) == PlaneTexels, "the full draw did not cover the plane");
+            flush();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, 0.5f, Texels(unit), "after the full draw");
+
+            before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(drawnIn({{0, 0}, {128, 128}}, 0.25f) == UnitTexels, "the draw over exactly unit 0 did not cover it");
+            flush();
+            requireStored(1, before, "a scissor ending on the 128-texel unit boundaries");
+            requireUnits({UnitTexels, 0, 0, 0, 0, 0}, 0.25f, "a scissor ending on the unit boundaries");
+
+            before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(drawnIn({{127, 127}, {2, 2}}, 0.125f) == 4u, "the draw over the corner of four units did not cover it");
+            flush();
+            requireStored(4, before, "a 2x2 scissor over the corner of four units");
+            requireUnits({1, 1, 0, 1, 1, 0}, 0.125f, "a 2x2 scissor over the corner of four units");
+
+            before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(drawnIn({{0, 0}, {64, 64}}, 0.75f) == 4096u, "the first of two scissored draws did not cover its scissor");
+            Require(drawnIn({{32, 32}, {64, 64}}, 0.75f) == 4096u, "the overlapping scissored draw did not cover its scissor");
+            Require(drawnIn({{300, 150}, {1000, 1000}}, 0.75f) == 84u * 50u, "the scissored draw past the plane's edge did not cover the part inside");
+            Require(ReadStart(*device, base).size() == 1, "a read of the first unit after three scissored draws stored nothing");
+            requireStored(1, before, "a read of the first unit after three scissored draws");
+            flush();
+            requireStored(2, before, "two overlapping scissored draws in unit 0 and one in unit 5");
+            requireUnits({2u * 4096u - 1024u, 0, 0, 0, 0, 84u * 50u}, 0.75f, "three scissored draws");
+
+            before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(drawnIn({{0, 0}, {0, 0}}, 0.9f) == 0u, "a draw through an empty scissor covered pixels");
+            flush();
+            requireStored(0, before, "a draw through an empty scissor");
+
+            AgcDriver::Graphics::NoteDepthMetadataFill(base, PlaneBytes, 0x3e800000u);
+            before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(drawnIn({{0, 0}, {16, 16}}, 0.5f) == 256u, "the scissored draw after a depth fill did not cover its scissor");
+            flush();
+            requireStored(Units, before, "a scissored draw over a pending fill of the whole plane");
+            requireUnits({UnitTexels - 256u, UnitTexels, UnitTexels, EdgeTexels, EdgeTexels, EdgeTexels}, 0.25f, "a scissored draw over a pending fill of the whole plane");
+
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) {
+                std::puts("guest memory is not write-watched here: guest writes between scissored draws are not exercised");
+            } else {
+                Require(drawnIn({{0, 0}, {16, 16}}, 0.5f) == 256u, "the scissored draw before a guest write did not cover its scissor");
+                FillUnit(plane, 4, 0.875f);
+                Require(drawnIn({{256, 0}, {16, 16}}, 0.5f) == 256u, "the scissored draw after a guest write did not cover its scissor");
+                flush();
+                RequireUnit(plane, 0, 0.5f, 256u, "a guest write between scissored draws, the unit drawn before it");
+                RequireUnit(plane, 2, 0.5f, 256u, "a guest write between scissored draws, the unit drawn after it");
+                RequireUnit(plane, 4, 0.875f, EdgeTexels, "a guest write between scissored draws, the unit the guest wrote");
+                Require(draw(depth, {.minDepth = 0.6f, .maxDepth = 0.6f}) == EdgeTexels, "a draw at depth 0.6 did not pass LESS exactly over the unit the guest wrote 0.875 into");
+            }
+            std::puts("depth plane partial store tests passed (scissored draws)");
+            return 0;
+        }
+
         if (argc == 2 && std::string_view(argv[1]) == "--cpu-store-after-idle-flush") {
             Fill(plane, 1.0f);
             Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 before the idle flush did not cover the plane");
