@@ -923,6 +923,40 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     }
 }
 
+// A mesh program clips primitives with an all-zero clip position through one more clip distance
+// (DefineMeshOutputs), as vertex programs do. It is added only where the guest leaves a clip or cull
+// distance free, the device clips, and one more per-vertex location still fits the device's mesh
+// output limits, counted as MeshBarycentricOutputBudget counts them; otherwise the outputs stay as
+// they were.
+bool MeshZeroPositionClipFits(const RecompileRequest& request, const IrProgram& program) {
+    if (!request.target.meshZeroPositionClip || !request.graphics || !request.graphics->mesh || !request.target.mesh) return false;
+    const auto& capabilities = request.target.supportedCapabilities;
+    if (std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityClipDistance)) == capabilities.end()) return false;
+    std::uint32_t clipDistances = 0u;
+    std::uint32_t cullDistances = 0u;
+    std::set<std::uint32_t> parameters;
+    bool position = false;
+    bool pointSize = false;
+    std::uint32_t primitiveOutputs = 0u;
+    for (const auto& output : program.Info().outputs) {
+        if (output.kind == StageOutputKind::Position) position = true;
+        if (output.kind == StageOutputKind::PointSize) pointSize = true;
+        if (output.kind == StageOutputKind::Parameter) parameters.insert(output.location);
+        if (output.kind == StageOutputKind::ClipDistance) clipDistances = std::max(clipDistances, output.index + 1u);
+        if (output.kind == StageOutputKind::CullDistance) cullDistances = std::max(cullDistances, output.index + 1u);
+        if (output.kind == StageOutputKind::Layer || output.kind == StageOutputKind::ViewportIndex) ++primitiveOutputs;
+    }
+    if (!position || clipDistances + cullDistances >= 8u) return false;
+    const auto& mesh = *request.graphics->mesh;
+    const auto& limits = *request.target.mesh;
+    const auto alignUp = [](std::uint64_t value, std::uint64_t granularity) { return granularity <= 1u ? value : (value + granularity - 1u) / granularity * granularity; };
+    const std::uint64_t vertexLocations = 1u + (pointSize ? 1u : 0u) + parameters.size() + (clipDistances + 1u + 3u) / 4u + (cullDistances + 3u) / 4u;
+    const std::uint64_t primitiveLocations = 2u + primitiveOutputs;
+    const auto components = 4ull * (vertexLocations + primitiveLocations);
+    const auto bytes = 16ull * (vertexLocations * alignUp(mesh.maxVertices, limits.outputPerVertexGranularity) + primitiveLocations * alignUp(mesh.maxPrimitives, limits.outputPerPrimitiveGranularity));
+    return components <= limits.maxOutputComponents && bytes <= limits.maxOutputMemoryBytes;
+}
+
 CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
     const auto inputInfo = RequestInputInfo(request);
     constexpr BindingAllocator bindingAllocator;
@@ -995,6 +1029,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.ldsLockFences = request.target.ldsLockFences;
     targetOptions.deviceAtomicWorkgroupMemoryBarriers = request.target.deviceAtomicWorkgroupMemoryBarriers;
     targetOptions.meshWindowBuffer = request.target.meshWindowBuffer;
+    targetOptions.meshZeroPositionClip = request.shader.stage == ShaderStage::Mesh && !targetOptions.meshBarycentricVertex && MeshZeroPositionClipFits(request, program);
     targetOptions.float16WidenNans = request.target.float16WidenNans;
     targetOptions.float16NarrowNans = request.target.float16NarrowNans;
     targetOptions.meshInlineFunctions = request.target.meshInlineFunctions;

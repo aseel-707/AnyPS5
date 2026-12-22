@@ -401,6 +401,8 @@ struct SpirvTarget {
     bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool fragmentBarycentricBuiltins = false;
     bool meshWindowBuffer = false;
+    // Clips mesh primitives with an all-zero clip position (APS5_NO_MESH_ZERO_POSITION_CLIP turns it off).
+    bool meshZeroPositionClip = true;
     bool hostInterpolationFirst = false;
     bool shaderImageMinLod = false;
     bool float16WidenNans = false;

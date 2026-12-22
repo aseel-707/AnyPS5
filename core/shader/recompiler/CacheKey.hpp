@@ -399,6 +399,7 @@ private:
         append(key, value.ldsLockFences);
         append(key, value.deviceAtomicWorkgroupMemoryBarriers);
         append(key, value.meshWindowBuffer);
+        append(key, value.meshZeroPositionClip);
         append(key, value.hostInterpolationFirst);
         append(key, value.shaderImageMinLod);
         append(key, value.float16WidenNans);
