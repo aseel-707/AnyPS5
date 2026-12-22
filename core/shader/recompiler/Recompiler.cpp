@@ -2188,7 +2188,13 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     }
     source.program.reset();
     if (persistCompiled && persistMapped) {
-        if (auto mapped = ShaderDiskCache::Persist(diskKey, *variant)) {
+        std::shared_ptr<const CompiledVariant> mapped;
+        try {
+            mapped = ShaderDiskCache::Persist(diskKey, *variant);
+        } catch (const std::exception&) {
+            mapped = nullptr;
+        }
+        if (mapped != nullptr) {
             variant = std::move(mapped);
             persistCompiled = false;
         }
