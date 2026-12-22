@@ -29,6 +29,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ColdIndirectAttribution.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostReportSources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostReportVulkan.hpp"
@@ -132,6 +133,7 @@ void ResetCheckpointSnapshots() noexcept;
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -4257,6 +4259,77 @@ ColdIndirectStats& ColdIndirect() {
     static ColdIndirectStats stats;
     return stats;
 }
+
+std::uint32_t ColdProfileFrames() {
+    static const auto frames = ColdTiming::Interval(std::getenv("APS5_PROFILE_COLD_INDIRECT"));
+    return frames;
+}
+
+struct ColdReports {
+    AgcDriver::Mutex mutex;
+    ColdTiming::Windows windows{ColdProfileFrames()};
+};
+
+ColdReports& ColdProfileReports() {
+    static ColdReports reports;
+    return reports;
+}
+
+void ReportColdPresent() {
+    auto& reports = ColdProfileReports();
+    std::optional<ColdTiming::Report> ready;
+    {
+        std::lock_guard lock(reports.mutex);
+        ready = reports.windows.Presented();
+    }
+    if (ready) ProfilePrint_nid_no_patch("%s\n", ready->Line().c_str());
+}
+
+struct ColdIndirectProbe {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last{};
+    ColdTiming::Sample sample;
+    double beforeFenceMs = 0;
+    std::uint64_t beforeWaits = 0;
+
+    void Mark(ColdTiming::Phase phase, Clock::time_point now = Clock::now()) {
+        sample.ns[phase] += std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count();
+        last = now;
+    }
+
+    static ColdTiming::Target Writer(const Graphics::Recorder& recorder, std::uint64_t arguments, std::size_t bytes) {
+        const auto target = recorder.DescribePendingWrite(arguments, bytes);
+        if (!target) return {ColdTiming::NoWriter};
+        return {target->open ? ColdTiming::Open : (target->signaled ? ColdTiming::Signaled : ColdTiming::Inflight), target->serial, target->batchesToFinish};
+    }
+
+    void BeginHook() {
+        beforeWaits = Graphics::Recorder::ThreadHookWaits();
+        beforeFenceMs = Graphics::Recorder::ThreadWaitedMs();
+        Mark(ColdTiming::Probe);
+    }
+
+    void EndHook() {
+        Mark(ColdTiming::Hook);
+        sample.hookWaits = Graphics::Recorder::ThreadHookWaits() - beforeWaits;
+        static const bool fenceTiming = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+        if (fenceTiming) sample.hookFenceNs = static_cast<std::int64_t>(std::max(0.0, Graphics::Recorder::ThreadWaitedMs() - beforeFenceMs) * 1e6);
+        Mark(ColdTiming::Probe);
+    }
+
+    void Record(VulkanDevice::ColdIndirectResult result, const ShaderRecompiler::RecompileResult& shader, std::uint64_t arguments) {
+        if (sample.Work() <= 5000000) return;
+        sample.result = result == VulkanDevice::ColdIndirectResult::Empty ? ColdTiming::Empty : (result == VulkanDevice::ColdIndirectResult::NonEmpty ? ColdTiming::Nonempty : ColdTiming::Unreadable);
+        sample.queue = GuestMemory::CurrentPacket().queue;
+        sample.words = shader.spirv.size();
+        const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+        const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
+        auto& reports = ColdProfileReports();
+        std::lock_guard lock(reports.mutex);
+        reports.windows.Completed(sample, {key.identity.low, key.identity.high, key.pushConstants}, arguments);
+    }
+};
+
 std::atomic<std::uint64_t> windowSelectDispatches{0};
 std::atomic<std::uint64_t> splitWaveDispatches{0};
 }
@@ -4298,12 +4371,17 @@ VulkanDevice::ColdIndirectCheck VulkanDevice::ColdIndirectCounts() {
     };
 }
 
-VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts) {
+template<class Probe>
+VulkanDevice::ColdIndirectResult VulkanDevice::checkColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts, [[maybe_unused]] Probe* probe) {
+    constexpr bool Profile = !std::is_void_v<Probe>;
     auto& stats = ColdIndirect();
     stats.checked.fetch_add(1, std::memory_order_relaxed);
     const auto started = std::chrono::steady_clock::now();
+    if constexpr (Profile) probe->last = started;
     const auto finish = [&](ColdIndirectResult result) {
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+        const auto now = std::chrono::steady_clock::now();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - started).count();
+        if constexpr (Profile) probe->Mark(ColdTiming::Tail, now);
         if (ns > 0) stats.checkNanoseconds.fetch_add(static_cast<std::uint64_t>(ns), std::memory_order_relaxed);
         if (result == ColdIndirectResult::Empty) stats.emptySkipped.fetch_add(1, std::memory_order_relaxed);
         else if (result == ColdIndirectResult::NonEmpty) stats.nonEmpty.fetch_add(1, std::memory_order_relaxed);
@@ -4314,19 +4392,29 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
     if (arguments == 0 || arguments % 4u != 0 || arguments > std::numeric_limits<std::uint64_t>::max() - bytes) return finish(ColdIndirectResult::Unreadable);
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(arguments), bytes)) return finish(ColdIndirectResult::Unreadable);
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::IndirectArguments);
+    if constexpr (Profile) probe->Mark(ColdTiming::Validate);
     static_cast<void>(Graphics::FlushDepthPlanes(arguments, bytes));
+    if constexpr (Profile) probe->Mark(ColdTiming::Depth);
     {
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if constexpr (Profile) probe->Mark(ColdTiming::Lock1);
         if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
         Graphics::FinishLeaseWork();
         state->recorder->FlushKeyStoresOverlapping(arguments, bytes);
         state->recorder->FlushStoresOverlapping(arguments, bytes);
+        if constexpr (Profile) {
+            probe->Mark(ColdTiming::Work1);
+            probe->sample.beforeHook = ColdIndirectProbe::Writer(*state->recorder, arguments, bytes);
+        }
     }
+    if constexpr (Profile) probe->BeginHook();
     GuestMemory::FlushGpuWrites(arguments, bytes);
+    if constexpr (Profile) probe->EndHook();
     {
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if constexpr (Profile) probe->Mark(ColdTiming::Lock2);
         if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
         if (Graphics::LeaseWorkPending()) Graphics::FinishLeaseWork();
         const bool shadowed = Graphics::AnyShadowedOverlaps(arguments, bytes) && Graphics::PublishShadow(arguments, bytes, Graphics::PublishScope::Whole, Graphics::PublishReason::Hook) != 0;
@@ -4335,10 +4423,17 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
         state->recorder->FlushKeyStoresOverlapping(arguments, bytes);
         state->recorder->FlushStoresOverlapping(arguments, bytes);
         if (shadowed || stored || published || state->recorder->GuestWritesPendingIn(arguments, bytes) || state->CopiedWriterOverlaps(arguments, bytes)) {
+            if constexpr (Profile) {
+                probe->Mark(ColdTiming::Work2);
+                probe->sample.beforeDirect = ColdIndirectProbe::Writer(*state->recorder, arguments, bytes);
+                probe->Mark(ColdTiming::Probe);
+            }
             Graphics::Recorder::CountSync(2);
             state->recorder->SyncThrough(arguments, bytes, true);
+            if constexpr (Profile) probe->Mark(ColdTiming::Direct);
             if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
         }
+        if constexpr (Profile) probe->Mark(ColdTiming::Work2);
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{arguments, arguments + bytes}}};
         if (Graphics::LeaseWorkPending() || Graphics::AnyShadowedOverlaps(arguments, bytes) || Graphics::DepthSurfacePendingResultsOverlap(arguments, bytes) || Graphics::StorageTexture::AnyPendingOverlaps(range) || state->CopiedWriterOverlaps(arguments, bytes) || state->recorder->GuestWritesPendingIn(arguments, bytes)) {
             return finish(ColdIndirectResult::Unreadable);
@@ -4348,6 +4443,14 @@ VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::u
         }
     }
     return finish((counts[0] == 0 || counts[1] == 0 || counts[2] == 0) ? ColdIndirectResult::Empty : ColdIndirectResult::NonEmpty);
+}
+
+VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts, const ShaderRecompiler::RecompileResult& shader) {
+    if (!ColdProfileFrames()) return checkColdIndirectArguments<void>(arguments, counts, nullptr);
+    ColdIndirectProbe probe;
+    const auto result = checkColdIndirectArguments(arguments, counts, &probe);
+    probe.Record(result, shader, arguments);
+    return result;
 }
 
 VulkanDevice::CopyAliasing VulkanDevice::CopyAliasCounts() {
@@ -5487,10 +5590,15 @@ void VulkanDevice::QueuePresent() {
     const auto presented = state->DeviceFunction<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(state->presentQueue != VK_NULL_HANDLE ? state->presentQueue : state->queue, &present);
     if (presented == VK_ERROR_OUT_OF_DATE_KHR) state->extent = {0, 0};
     else if (presented != VK_SUBOPTIMAL_KHR) check(presented, "vkQueuePresentKHR");
-    if (state->queueGuestFrame && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) LibcRunReportFramePresented_nid_no_patch();
+    const bool guestPresent = state->queueGuestFrame && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR);
+    if (guestPresent) LibcRunReportFramePresented_nid_no_patch();
     state->queueGuestFrame = false;
     timing.Mark("queue_present");
     APS5_LOG_OUT_DEBUG("vkQueuePresentKHR queued imageIndex=%u", index);
+    if (guestPresent && ColdProfileFrames()) {
+        if (presentQueueLock.owns_lock()) presentQueueLock.unlock();
+        ReportColdPresent();
+    }
 }
 
 bool VulkanDevice::PresentsOnOwnQueue() const {
