@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
+#include <array>
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
@@ -54,6 +55,14 @@ void threads() {
     Require(HeapOwnerBytes(HeapOwner::StencilPlaneCopies).load() == 0, "concurrent buffers left a count behind");
 }
 
+void sites() {
+    std::array<HostAllocationSite, 2> held{};
+    held[0] = {{0x1234, 0xabcdef}, 3, 96 * MiB};
+    held[1] = {{0x10}, 1, 3 * MiB / 2};
+    Require(FormatHostAllocationSites(held) == "[heap-sites] 96.0 MiB in 3: +0x1234 +0xabcdef; 1.5 MiB in 1: +0x10", "the allocation site line differs: " + FormatHostAllocationSites(held));
+    Require(FormatHostAllocationSites({}) == "[heap-sites]", "the empty allocation site line differs");
+}
+
 void format() {
     const HeapOwnerReport report{1024 * MiB, 250 * MiB, 592 * MiB, 596 * MiB, 3 * MiB / 2, 208 * MiB, MiB, 41 * MiB, std::nullopt};
     const std::string owners = "[heap-owners] dispatch cache 1024.0 MiB, draw cache 250.0, storage image copies 592.0, depth plane copies 596.0, stencil plane copies 1.5, shader results 208.0, shader result tables 1.0, resource plans 41.0; ";
@@ -68,6 +77,7 @@ void format() {
 
 int main() {
     try {
+        sites();
         counting();
         threads();
         format();

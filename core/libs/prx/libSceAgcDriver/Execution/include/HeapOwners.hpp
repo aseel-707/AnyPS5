@@ -1,11 +1,13 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_HEAPOWNERS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_HEAPOWNERS_HPP
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -53,9 +55,18 @@ struct HostAllocatorHeldBytes {
     std::uint64_t large = 0;
 };
 
+struct HostAllocationSite {
+    static constexpr std::size_t MaxFrames = 12;
+    std::array<std::uint32_t, MaxFrames> frames{};
+    std::uint64_t blocks = 0;
+    std::uint64_t bytes = 0;
+};
+
 #ifdef _WIN32
 std::optional<HostAllocatorHeldBytes> HostAllocatorHeld() noexcept;
+std::size_t HostAllocatorLargeSites(std::span<HostAllocationSite> largest) noexcept;
 #endif
+std::string FormatHostAllocationSites(std::span<const HostAllocationSite> sites);
 
 struct HeapOwnerReport {
     std::uint64_t dispatchCache = 0;

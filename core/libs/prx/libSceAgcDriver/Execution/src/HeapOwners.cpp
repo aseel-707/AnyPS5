@@ -38,4 +38,19 @@ std::string FormatHeapOwners(const HeapOwnerReport& report, std::optional<std::u
     return text;
 }
 
+std::string FormatHostAllocationSites(std::span<const HostAllocationSite> sites) {
+    std::string text = "[heap-sites]";
+    char buffer[64];
+    for (const auto& site : sites) {
+        std::snprintf(buffer, sizeof(buffer), "%s %.1f MiB in %llu:", &site == sites.data() ? "" : ";", static_cast<double>(site.bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(site.blocks));
+        text += buffer;
+        for (const auto frame : site.frames) {
+            if (frame == 0) break;
+            std::snprintf(buffer, sizeof(buffer), " +0x%x", frame);
+            text += buffer;
+        }
+    }
+    return text;
+}
+
 }

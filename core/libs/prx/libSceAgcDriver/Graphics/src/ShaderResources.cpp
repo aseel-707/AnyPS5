@@ -1747,6 +1747,8 @@ void reportHostResidency() {
     owners.resourcePlans = ShaderRecompiler::ResourcePlanTotals().heldBytes;
     owners.operatorNew = HostAllocatorHeld();
     std::fprintf(stderr, "%s\n", FormatHeapOwners(owners, split.heapSummary).c_str());
+    std::array<HostAllocationSite, 16> sites;
+    std::fprintf(stderr, "%s\n", FormatHostAllocationSites(std::span(sites).first(HostAllocatorLargeSites(sites))).c_str());
     std::fprintf(stderr, "[hostmem] sampled snapshot copies %llu bytes, page digests %llu bytes, spare buffers %llu bytes\n", static_cast<unsigned long long>(held.copyBytes), static_cast<unsigned long long>(held.digestBytes), static_cast<unsigned long long>(spareBytes));
 }
 #endif
