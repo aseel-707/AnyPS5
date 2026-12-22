@@ -806,7 +806,7 @@ VkDeviceSize BufferPool::reclaimIdleDevice(std::uint32_t heap, VkDeviceSize byte
         --selectedTier->slots;
         ++selectedTier->evictions;
         lock.unlock();
-        const auto freed = destroy(allocation);
+        const auto freed = destroy(allocation, true);
         released += std::min(freed, std::numeric_limits<VkDeviceSize>::max() - released);
         lock.lock();
     }

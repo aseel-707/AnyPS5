@@ -729,6 +729,33 @@ void StagingShadowSlabReuseAndReclaim() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "staging shadow slab reuse test leaked Vulkan objects");
 }
 
+void DeviceBufferSkipsStagingShadowSlabSlots() {
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.bufferPool = std::make_shared<BufferPool>(context);
+        constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1000 * MiB;
+        const auto first = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+        Expect(first != nullptr, "the first small staging shadow was not allocated");
+        const auto slab = mock.bound.at(first->Handle()).first;
+        {
+            const auto second = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+            Expect(second != nullptr && mock.bound.at(second->Handle()).first == slab, "two small staging shadows did not share one slab block");
+        }
+        {
+            DeviceBuffer device(context, 3000, usage);
+            Expect(MemoryOf(device.Handle()) != slab, "a DeviceBuffer took a retained slab slot and bound over a live staging shadow's slab");
+        }
+        const auto again = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
+        Expect(again != nullptr && mock.bound.at(again->Handle()).first == slab, "the slab slot a DeviceBuffer skipped was not kept for staging shadows");
+        reportedBudget = 0;
+        reportedUsage = 0;
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the DeviceBuffer slab-slot test leaked Vulkan objects");
+}
+
 void StagingShadowStandaloneFallbackHeadroom() {
     mock = MockDevice{};
     {
@@ -2533,6 +2560,7 @@ int main(int argc, char** argv) {
         StagingHeadroom();
         StagingShadowSlabReuseAndReclaim();
         StagingShadowStandaloneFallbackHeadroom();
+        DeviceBufferSkipsStagingShadowSlabSlots();
         BothHeapsOverBudget();
         AttachmentReclaim();
     } catch (const std::exception& error) {

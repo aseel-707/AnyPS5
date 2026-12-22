@@ -710,6 +710,7 @@ public:
                 if (old.scope != total.scope || old.stage != total.stage) continue;
                 delta.length -= old.length;
                 delta.count -= old.count;
+                delta.bytes -= old.bytes;
                 break;
             }
             if (delta.count != 0) result.push_back(delta);

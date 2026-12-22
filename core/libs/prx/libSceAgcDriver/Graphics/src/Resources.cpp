@@ -233,7 +233,13 @@ void Buffer::Invalidate() {
 DeviceBuffer::DeviceBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage) : context(context), size(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
     Require(size != 0, "zero-sized device buffer");
     cache = GetBufferPool(context);
-    if (const auto pooled = TakeDeviceBuffer(*cache, context, size, capacity, this->usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "vkAllocateMemory device buffer", true)) {
+    auto pooled = TakeDeviceBuffer(*cache, context, size, capacity, this->usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "vkAllocateMemory device buffer", true);
+    // A DeviceBuffer owns its memory from offset 0 and releases it as standalone memory, so it cannot use a slot of a shared slab.
+    if (pooled && pooled->slab) {
+        cache->Put(*pooled);
+        pooled.reset();
+    }
+    if (pooled) {
         hostPlaced = pooled->hostPlaced;
         memoryType = pooled->memoryType;
         buffer = pooled->buffer;

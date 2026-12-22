@@ -593,6 +593,11 @@ void TotalsSince() {
     Check(delta[0].length == milliseconds(6) && delta[0].count == 3, "a total was not reduced by the previous interval");
     Check(std::string_view(delta[1].scope) == "Driver.Completion" && delta[1].length == milliseconds(3) && delta[1].count == 2, "a total without a previous value changed");
     Check(TraceFormat::Since(now, {}).size() == 3, "the first interval dropped a total");
+    const std::vector<TraceThread::Total> bytesBefore{{"Graphics.Staging", nullptr, milliseconds(2), 1, 4096}};
+    const std::vector<TraceThread::Total> bytesNow{{"Graphics.Staging", nullptr, milliseconds(5), 2, 6144}, {"Graphics.Upload", nullptr, milliseconds(1), 1, 512}};
+    const auto bytesDelta = TraceFormat::Since(bytesNow, bytesBefore);
+    Check(bytesDelta.size() == 2 && bytesDelta[0].bytes == 2048, "an interval kept the bytes of the intervals before it");
+    Check(bytesDelta[1].bytes == 512, "a total without a previous value lost its bytes");
 }
 
 void IntervalSummaryFields() {
