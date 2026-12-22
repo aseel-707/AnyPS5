@@ -86,6 +86,7 @@ bool StorageFormatAvailable(const Context& context, std::uint32_t guestFormat);
 std::array<std::uint64_t, 2> StorageReadFormats(PFN_vkGetPhysicalDeviceFormatProperties2 formatProperties, VkPhysicalDevice physical);
 bool StorageSegmentsServe(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes);
 bool StorageSegmentsServe(const Context& context, const StorageTexture& image);
+bool StorageBlockUnits(const GuestTextureResource& descriptor, const SurfaceGeometry& geometry);
 VkFormat HostStorageFormat(const Context& context, VkFormat format);
 bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, DccKeys keys);
 std::uint64_t SampledTextureMemory();
