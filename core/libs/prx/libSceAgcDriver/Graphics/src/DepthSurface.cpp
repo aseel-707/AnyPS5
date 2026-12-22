@@ -1028,6 +1028,14 @@ float quantizeDepth(VkFormat format, VkFormat hostFormat, float depth) {
     return std::rint(std::clamp(depth, 0.0f, 1.0f) * 65535.0f) * (1.0f / 65535.0f);
 }
 
+struct UnitArea {
+    std::uint32_t columns;
+    std::uint32_t columnBegin;
+    std::uint32_t columnEnd;
+    std::uint32_t rowBegin;
+    std::uint32_t rowEnd;
+};
+
 class DepthSurface {
 public:
     DepthSurface(const Context& context, const DepthTarget& target, DepthSamplingState sampling = {}) : context(context), target(target), hostFormat(HostDepthFormat(context, target.format)), sampling(std::move(sampling)) {
@@ -1331,6 +1339,7 @@ public:
 
     void RecordClearValue(VkImageAspectFlags aspects, float depth, std::uint8_t stencil) {
         written = ++depthWrites;
+        unitsTracked = false;
         auto* recorder = RecorderFor(context);
         std::unique_ptr<CommandBatch> batch;
         if (recorder == nullptr) batch = std::make_unique<CommandBatch>(context);
@@ -1566,6 +1575,7 @@ public:
 
     void NoteHostWrite() {
         rendered.reset();
+        unitsTracked = false;
         if (samplingActive && !hostWritten->load(std::memory_order_acquire)) capturePublication();
         hostEverWritten->store(true, std::memory_order_release);
         hostWritten->store(true, std::memory_order_release);
@@ -1880,6 +1890,7 @@ public:
 
     void TakeStorage() {
         if (target.samples != 1) return;
+        unitsTracked = false;
         if ((pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) return;
         const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
         const auto bytes = DepthSliceBytes(target.extent, d16 ? 2u : 4u);
@@ -2016,6 +2027,7 @@ public:
         unitBytes = bytes;
         staleUnits.assign(count, false);
         staleCount = 0;
+        unitsTracked = false;
         unitGeneration.assign(count, 0);
         unitDrawn.assign(count, 0);
         guestSnapshot = std::make_shared<GuestSnapshot>();
@@ -2043,20 +2055,63 @@ public:
         SizeUnits(planeBytes);
         staleUnits.assign(staleUnits.size(), true);
         staleCount = staleUnits.size();
+        unitsTracked = true;
     }
 
-    void NoteDrawn(std::uint64_t order) {
-        unitDrawn.assign(staleUnits.size(), order);
+    std::optional<UnitArea> DrawnUnits(std::uint64_t bytesOfPlane, const std::optional<VkRect2D>& area) const {
+        const auto [blockWidth, blockHeight] = DepthBlockExtent(4u);
+        if (!area || !unitsTracked || bytesOfPlane != planeBytes || unitBytes != std::uint64_t{blockWidth} * blockHeight * 4u) return std::nullopt;
+        const auto columns = (target.extent.width + blockWidth - 1u) / blockWidth;
+        const auto rows = (target.extent.height + blockHeight - 1u) / blockHeight;
+        if (static_cast<std::uint64_t>(columns) * rows != staleUnits.size()) return std::nullopt;
+        const auto clip = [](std::int64_t value, std::uint32_t limit) { return static_cast<std::uint32_t>(std::clamp<std::int64_t>(value, 0, limit)); };
+        const auto left = clip(area->offset.x, target.extent.width);
+        const auto top = clip(area->offset.y, target.extent.height);
+        const auto right = clip(std::int64_t{area->offset.x} + area->extent.width, target.extent.width);
+        const auto bottom = clip(std::int64_t{area->offset.y} + area->extent.height, target.extent.height);
+        if (left >= right || top >= bottom) return UnitArea{columns, 0, 0, 0, 0};
+        return UnitArea{columns, left / blockWidth, (right + blockWidth - 1u) / blockWidth, top / blockHeight, (bottom + blockHeight - 1u) / blockHeight};
+    }
+
+    bool StaleOver(const std::optional<UnitArea>& units) const {
+        if (!units) return AllStale();
+        for (auto row = units->rowBegin; row < units->rowEnd; ++row) {
+            for (auto column = units->columnBegin; column < units->columnEnd; ++column) {
+                if (!staleUnits[static_cast<std::size_t>(row) * units->columns + column]) return false;
+            }
+        }
+        return true;
+    }
+
+    bool MarkDrawn(std::uint64_t bytesOfPlane, const std::optional<VkRect2D>& area, std::uint64_t order) {
+        const auto units = DrawnUnits(bytesOfPlane, area);
+        if (!units) {
+            MarkAllStale(bytesOfPlane);
+            unitDrawn.assign(staleUnits.size(), order);
+            return true;
+        }
+        for (auto row = units->rowBegin; row < units->rowEnd; ++row) {
+            for (auto column = units->columnBegin; column < units->columnEnd; ++column) {
+                const auto unit = static_cast<std::size_t>(row) * units->columns + column;
+                if (!staleUnits[unit]) ++staleCount;
+                staleUnits[unit] = true;
+                unitDrawn[unit] = order;
+            }
+        }
+        return AnyStale();
     }
 
     void ClearStale() {
         staleUnits.assign(staleUnits.size(), false);
         staleCount = 0;
+        unitsTracked = false;
     }
 
-    void ClearStale(const std::vector<bool>& units) {
+    void ClearStale(const std::vector<bool>& units, bool stored = false) {
         for (std::size_t unit = 0; unit < units.size() && unit < staleUnits.size(); ++unit) {
-            if (!units[unit] || !staleUnits[unit]) continue;
+            if (!units[unit]) continue;
+            if (!stored) unitsTracked = false;
+            if (!staleUnits[unit]) continue;
             staleUnits[unit] = false;
             --staleCount;
         }
@@ -2285,6 +2340,7 @@ public:
 
     std::vector<bool> staleUnits;
     std::size_t staleCount = 0;
+    bool unitsTracked = false;
     std::uint64_t depthMark = 0;
     std::uint64_t stencilMark = 0;
     std::vector<std::uint64_t> unitBacking;
@@ -2994,6 +3050,7 @@ private:
 
     void copyPlane(PlaneStorage& plane, const std::shared_ptr<StorageTexture>& storage, bool stencil, bool toStorage, bool ownBatch = false, const std::vector<VkRect2D>* rects = nullptr) {
         if (rects != nullptr && rects->empty()) return;
+        if (!stencil && !toStorage) unitsTracked = false;
         if (!stencil && fallbackDepthFormat(target.format, hostFormat)) {
             copyPlaneConverted(plane, storage, !toStorage, ownBatch, rects);
             return;
@@ -4958,7 +5015,7 @@ float HostDepthBiasConstant(const Context& context, VkFormat format, float const
     return constant * 256.0f;
 }
 
-VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilWritten) {
+VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilWritten, const std::optional<VkRect2D>& depthArea) {
     if (target.depthPartiallyResident || target.stencilPartiallyResident) return VK_NULL_HANDLE;
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
@@ -4967,11 +5024,8 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
     surface->written = ++depthWrites;
     if (depthWritten && mirrorable(target)) {
         surface->NoteDepthWork();
-        if (!surface->AllStale()) {
-            const auto planeBytes = surface->MirrorBytes();
-            surface->MarkAllStale(planeBytes);
-            noteStalePlane(target.address, target.address + planeBytes);
-        }
+        const auto planeBytes = surface->MirrorBytes();
+        if (!surface->StaleOver(surface->DrawnUnits(planeBytes, depthArea)) && surface->MarkDrawn(planeBytes, depthArea, NextRecordOrder())) noteStalePlane(target.address, target.address + planeBytes);
     }
     if (stencilWritten) surface->MarkStencilStale(true);
     return surface->view;
@@ -4988,7 +5042,7 @@ const char* DepthPlanesObligation(VkDevice device, std::uint64_t address, std::u
     return nullptr;
 }
 
-const char* DepthTargetObligation(const Context& context, const DepthTarget& target, bool depthWritten) {
+const char* DepthTargetObligation(const Context& context, const DepthTarget& target, bool depthWritten, const std::optional<VkRect2D>& depthArea) {
     const bool nativeOwner = RoutesToNativeDepthOwner(target);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
@@ -5001,7 +5055,7 @@ const char* DepthTargetObligation(const Context& context, const DepthTarget& tar
     }
     if (surface == nullptr || surface != drawnDepth) return "another depth surface";
     if (surface->pendingClear != 0u) return "a pending depth clear";
-    if (depthWritten && mirrorable(target) && !surface->AnyStale()) return "marking a depth write";
+    if (depthWritten && mirrorable(target) && !surface->StaleOver(surface->DrawnUnits(surface->MirrorBytes(), depthArea))) return "marking a depth write";
     if (target.htileAddress != 0u) {
         const auto& cleared = clearedHtiles();
         if (std::ranges::any_of(cleared, [&](const auto& entry) { return HtileFillCovers(target.htileAddress, target.extent, entry.first, entry.second); })) return "an HTILE clear to take";
@@ -5075,7 +5129,7 @@ VkImageView DepthSurfaceView(const Context& context, const DepthTarget& target, 
     return DepthSurfaceViewWithStencilWriteIntent(context, target, depthWritten, stencilTested, true);
 }
 
-VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilTested, bool stencilWritten, std::optional<std::uint8_t> overwrittenStencil) {
+VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilTested, bool stencilWritten, std::optional<std::uint8_t> overwrittenStencil, const std::optional<VkRect2D>& depthArea) {
     const auto planeBytes = [&](std::uint32_t bytesPerTexel) { return target.samples == 1u ? DepthSliceBytes(target.extent, bytesPerTexel) : multisampledPlaneBytes(target, bytesPerTexel); };
     if (target.depthPartiallyResident) Require(resident(target.address, planeBytes(target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u)) && (target.htileAddress == 0u || resident(target.htileAddress, HtileMetadataBytes(target.extent))), "partially resident depth (DB_Z_INFO) with pages that are not mapped is unsupported");
     if (target.stencilPartiallyResident) Require(resident(target.stencilAddress, planeBytes(1u)), "partially resident stencil (DB_STENCIL_INFO) with pages that are not mapped is unsupported");
@@ -5196,9 +5250,10 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         const auto plane = target.address;
         const auto planeBytes = surface->MirrorBytes();
         surface->NoteDepthWork();
-        surface->MarkAllStale(planeBytes);
-        surface->NoteDrawn(NextRecordOrder());
-        noteStalePlane(plane, plane + planeBytes);
+        const bool partial = depthWritten && !cleared && depthArea && std::ranges::none_of(surfaces(), [&](const auto& other) {
+            return other.get() != surface && !other->retired && other->context.device == context.device && other->Overlaps(plane, planeBytes);
+        });
+        if (surface->MarkDrawn(planeBytes, partial ? depthArea : std::nullopt, NextRecordOrder())) noteStalePlane(plane, plane + planeBytes);
     }
     if (stencilWritten || created || stencilRebound) surface->MarkStencilStale(stencilWritten);
     drawnDepth = surface;
@@ -5488,7 +5543,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                 auto units = scope == DepthPlaneScope::Whole ? surface->staleUnits : surface->StaleUnitsIn(planeBytes, address, end);
                 if (anyUnit(units)) {
                     auto mirror = surface->StoreDepthPlane(resource, units);
-                    surface->ClearStale(units);
+                    surface->ClearStale(units, true);
                     const auto hull = surface->UnitHull(units, planeBytes);
                     ranges.emplace_back(hull.first, hull.second - hull.first);
                     stored.push_back({surface.get(), std::move(mirror), std::move(units), hull.first, hull.second, false});
@@ -5515,7 +5570,11 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         entry.surface->NoteStencilStored(GuestMemory::TrackerGeneration());
     }
     for (const auto& entry : stored) {
-        if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
+        if (std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
+        if (!entry.flushed) {
+            entry.surface->unitsTracked = false;
+            continue;
+        }
         entry.surface->NoteStored(entry.units, generation);
         entry.surface->NoteMemory();
     }

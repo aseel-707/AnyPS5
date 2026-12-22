@@ -467,6 +467,19 @@ bool writesStencilTarget(const State& state) {
     return state.stencilTest && (!keeps(state.stencilFront) || !keeps(state.stencilBack));
 }
 
+std::optional<VkRect2D> writtenDepthArea(const State& state) {
+    if (ViewportCount(state) != 1u || !state.viewportScissors.empty() || state.renderLayers != 1u || state.samples != 1u || state.depthAnchorSamples != 0u || state.conservativeRasterization != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT) return std::nullopt;
+    return state.scissor;
+}
+
+bool withinDepthArea(const std::optional<VkRect2D>& outer, const std::optional<VkRect2D>& inner) {
+    if (!outer) return true;
+    if (!inner) return false;
+    return inner->offset.x >= outer->offset.x && inner->offset.y >= outer->offset.y &&
+        std::int64_t{inner->offset.x} + inner->extent.width <= std::int64_t{outer->offset.x} + outer->extent.width &&
+        std::int64_t{inner->offset.y} + inner->extent.height <= std::int64_t{outer->offset.y} + outer->extent.height;
+}
+
 bool writesDepthTarget(const State& state) {
     return state.depthWrite || writesStencilTarget(state);
 }
@@ -4419,6 +4432,7 @@ struct AttachmentMemo {
     std::vector<VkImageView> views;
     std::optional<DepthTarget> depth;
     bool depthWrite = false;
+    std::optional<VkRect2D> depthArea;
     bool stencilTest = false;
     bool stencilWritten = false;
     VkImageView depthView = VK_NULL_HANDLE;
@@ -4467,6 +4481,7 @@ bool matchAttachmentMemo(const Context& context, const State& state, InlineList<
     }
     if (state.depth.has_value() != memo.depth.has_value()) return miss(AttachmentEvent::Depth);
     if (state.depth && overwrittenStencil(state)) return miss(AttachmentEvent::Depth);
+    if (state.depth && state.depthWrite && !withinDepthArea(memo.depthArea, writtenDepthArea(state))) return miss(AttachmentEvent::Depth);
     if (state.depth) {
         if (!sameDepthTarget(*state.depth, *memo.depth) || state.depthWrite != memo.depthWrite || state.stencilTest != memo.stencilTest || writesStencilTarget(state) != memo.stencilWritten || DepthSurfacesSerial() != memo.depthSerial || DepthSurfacesReleased() != memo.depthReleased) return miss(AttachmentEvent::Depth);
     }
@@ -4540,6 +4555,7 @@ void storeAttachmentMemoHeader(AttachmentMemo& memo, const Context& context, con
     memo.views.clear();
     memo.depth = state.depth;
     memo.depthWrite = state.depthWrite;
+    memo.depthArea = writtenDepthArea(state);
     memo.stencilTest = state.stencilTest;
     memo.stencilWritten = state.depth ? writesStencilTarget(state) : false;
     memo.depthView = state.depth ? views.back() : VK_NULL_HANDLE;
@@ -4856,7 +4872,7 @@ VkImageView repeatDepth(const Context& context, const State& state, const Target
     const auto& memo = ThreadTargetMemo().depth;
     if (!state.depth || !memo.valid || !TargetMemoEnabled() || targetMemoOwner.load(std::memory_order_relaxed) != &ThreadTargetMemo() || memo.proof != (proof != nullptr ? *proof : currentTargetProof(context)) || !memo.descriptor) return VK_NULL_HANDLE;
     if (*memo.descriptor != *state.depth) return VK_NULL_HANDLE;
-    return RepeatDepthSurfaceView(context, *state.depth, state.depthWrite, writesStencilTarget(state));
+    return RepeatDepthSurfaceView(context, *state.depth, state.depthWrite, writesStencilTarget(state), writtenDepthArea(state));
 }
 
 const char* targetObligation(const Context& context, const State& state, std::span<const TargetBinding> targets, bool repeatedDepth) {
@@ -4869,7 +4885,7 @@ const char* targetObligation(const Context& context, const State& state, std::sp
         std::vector<std::uint32_t> cleared;
         if (readCmask(color, CmaskLayout(color.extent.width, color.extent.height), cleared) != CmaskState::Expanded) return "a CMASK clear";
     }
-    return repeatedDepth ? DepthTargetObligation(context, *state.depth, state.depthWrite) : nullptr;
+    return repeatedDepth ? DepthTargetObligation(context, *state.depth, state.depthWrite, writtenDepthArea(state)) : nullptr;
 }
 
 bool prepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, DrawWork& prepared, const std::function<bool()>& deviceCurrent) {
@@ -5087,7 +5103,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (!repeatedColors && !prepared.attachmentsFromMemo) prepareColors();
     const auto prepareDepth = [&] {
         noteTargetMemo(TargetMemoEvent::DepthFallback);
-        return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
+        return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state), writtenDepthArea(state));
     };
     auto depthView = memoServes ? repeatDepth(context, state, repeatedColors ? &targetProof : nullptr) : VkImageView{VK_NULL_HANDLE};
     bool repeatedDepth = state.depth && depthView != VK_NULL_HANDLE;
@@ -6207,7 +6223,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         }
         if (recipe.hasDepth) {
             timer.phase(PhaseSetup);
-            const auto depthView = DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
+            const auto depthView = DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state), writtenDepthArea(state));
             timer.phase(PhaseReadTarget);
             if (recipe.targetViews.back() != depthView) return miss(DrawRecipeMiss::TargetGone);
         }
