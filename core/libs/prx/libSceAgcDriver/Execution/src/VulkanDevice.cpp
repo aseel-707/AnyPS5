@@ -4260,14 +4260,9 @@ ColdIndirectStats& ColdIndirect() {
     return stats;
 }
 
-std::uint32_t ColdProfileFrames() {
-    static const auto frames = ColdTiming::Interval(std::getenv("APS5_PROFILE_COLD_INDIRECT"));
-    return frames;
-}
-
 struct ColdReports {
     AgcDriver::Mutex mutex;
-    ColdTiming::Windows windows{ColdProfileFrames()};
+    ColdTiming::Windows windows{ColdTiming::Frames()};
 };
 
 ColdReports& ColdProfileReports() {
@@ -4309,8 +4304,9 @@ struct ColdIndirectProbe {
         Mark(ColdTiming::Probe);
     }
 
-    void EndHook() {
+    void EndHook(const ColdTiming::HookWindow& hooks) {
         Mark(ColdTiming::Hook);
+        sample.hookSites = hooks.Read();
         sample.hookWaits = Graphics::Recorder::ThreadHookWaits() - beforeWaits;
         static const bool fenceTiming = std::getenv("APS5_PROFILE_DRAW") != nullptr;
         if (fenceTiming) sample.hookFenceNs = static_cast<std::int64_t>(std::max(0.0, Graphics::Recorder::ThreadWaitedMs() - beforeFenceMs) * 1e6);
@@ -4408,9 +4404,15 @@ VulkanDevice::ColdIndirectResult VulkanDevice::checkColdIndirectArguments(std::u
             probe->sample.beforeHook = ColdIndirectProbe::Writer(*state->recorder, arguments, bytes);
         }
     }
-    if constexpr (Profile) probe->BeginHook();
-    GuestMemory::FlushGpuWrites(arguments, bytes);
-    if constexpr (Profile) probe->EndHook();
+    if constexpr (Profile) {
+        const ColdTiming::HookWindow hooks;
+        probe->BeginHook();
+        GuestMemory::FlushGpuWrites(arguments, bytes);
+        probe->EndHook(hooks);
+    } else {
+        GuestMemory::FlushGpuWrites(arguments, bytes);
+    }
+    if constexpr (Profile) probe->Mark(ColdTiming::Probe);
     {
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
@@ -4446,7 +4448,7 @@ VulkanDevice::ColdIndirectResult VulkanDevice::checkColdIndirectArguments(std::u
 }
 
 VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts, const ShaderRecompiler::RecompileResult& shader) {
-    if (!ColdProfileFrames()) return checkColdIndirectArguments<void>(arguments, counts, nullptr);
+    if (!ColdTiming::Frames()) return checkColdIndirectArguments<void>(arguments, counts, nullptr);
     ColdIndirectProbe probe;
     const auto result = checkColdIndirectArguments(arguments, counts, &probe);
     probe.Record(result, shader, arguments);
@@ -5595,7 +5597,7 @@ void VulkanDevice::QueuePresent() {
     state->queueGuestFrame = false;
     timing.Mark("queue_present");
     APS5_LOG_OUT_DEBUG("vkQueuePresentKHR queued imageIndex=%u", index);
-    if (guestPresent && ColdProfileFrames()) {
+    if (guestPresent && ColdTiming::Frames()) {
         if (presentQueueLock.owns_lock()) presentQueueLock.unlock();
         ReportColdPresent();
     }

@@ -1,8 +1,8 @@
 #pragma once
 
+#include "prx/libSceAgcDriver/Execution/include/ColdIndirectHooks.hpp"
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
@@ -10,18 +10,8 @@
 #include <optional>
 #include <sstream>
 #include <string>
-#include <string_view>
 
 namespace AgcDriver::ColdTiming {
-
-inline std::uint32_t Interval(const char* text) {
-    if (!text) return 0;
-    const std::string_view value{text};
-    std::uint32_t frames = 0;
-    const auto end = value.data() + value.size();
-    const auto [ptr, ec] = std::from_chars(value.data(), end, frames);
-    return ptr == end && ec == std::errc{} && frames <= 10000 ? frames : 0;
-}
 
 enum Phase : std::size_t { Validate, Depth, Lock1, Work1, Hook, Lock2, Work2, Direct, Tail, Probe, PhaseCount };
 enum Result : std::size_t { Empty, Nonempty, Unreadable, ResultCount };
@@ -45,6 +35,7 @@ struct Identity {
 struct Sample {
     std::array<std::int64_t, PhaseCount> ns{};
     Target beforeHook, beforeDirect;
+    HookTimes hookSites;
     std::optional<std::int64_t> hookFenceNs;
     std::uint64_t hookWaits = 0;
     Result result = Unreadable;
@@ -66,6 +57,7 @@ struct Report {
     std::array<std::uint64_t, ResultCount> results{};
     std::array<std::uint64_t, StateCount> hookStates{}, directStates{};
     std::array<std::int64_t, PhaseCount> ns{};
+    HookTimes hookSites;
     std::int64_t hookFenceNs = 0;
     std::array<Sample, 4> slowest{};
     std::size_t used = 0;
@@ -76,6 +68,7 @@ struct Report {
         ++hookStates[sample.beforeHook.state];
         ++directStates[sample.beforeDirect.state];
         for (std::size_t i = 0; i < PhaseCount; ++i) ns[i] += sample.ns[i];
+        hookSites.Add(sample.hookSites);
         hookWaits += sample.hookWaits;
         if (sample.hookFenceNs) {
             ++fenceSamples;
@@ -97,6 +90,10 @@ struct Report {
         const auto phases = [&](const auto& ticks) {
             for (std::size_t i = 0; i < PhaseCount; ++i) out << ' ' << PhaseNames[i] << '=' << ms(ticks[i]);
         };
+        const auto nestedSites = [&](const HookTimes& times) {
+            out << " hookPendingMs=" << ms(times.ns[PendingWrite]) << " hookPendingCalls=" << times.calls[PendingWrite]
+                << " hookStoreMs=" << ms(times.ns[RecordedStore]) << " hookStoreCalls=" << times.calls[RecordedStore];
+        };
         const auto buckets = [&](const char* key, const auto& names, const auto& numbers) {
             out << ' ' << key << '=';
             for (std::size_t i = 0; i < names.size(); ++i) out << (i ? "," : "") << names[i] << ':' << numbers[i];
@@ -105,6 +102,7 @@ struct Report {
         out << "[cold-stall] frames=" << first << '-' << last << " over5ms=" << count;
         buckets("results", ResultNames, results);
         phases(ns);
+        nestedSites(hookSites);
         out << " nestedFenceMs=";
         if (fenceSamples && fenceSamples == count) out << ms(hookFenceNs); else out << "n/a";
         out << " nestedRealWaits=" << hookWaits;
@@ -115,6 +113,7 @@ struct Report {
             out << " [q=" << s.queue << " shader=" << s.shader << " words=" << s.words << " args=" << s.args
                 << " result=" << ResultNames[s.result] << " total=" << ms(s.Total()) << " work=" << ms(s.Work());
             phases(s.ns);
+            nestedSites(s.hookSites);
             out << " nestedFenceMs=";
             if (s.hookFenceNs) out << ms(*s.hookFenceNs); else out << "n/a";
             out << " nestedRealWaits=" << s.hookWaits << " beforeHook=";
