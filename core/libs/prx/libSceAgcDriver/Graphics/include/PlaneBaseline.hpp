@@ -12,10 +12,11 @@
 
 namespace AgcDriver::Graphics {
 
-class PlaneBaseline {
+template <HeapOwner Owner>
+class OwnedBaseline {
 public:
-    PlaneBaseline() = default;
-    PlaneBaseline(std::size_t size, bool digested) : size(size), digested(digested) {
+    OwnedBaseline() = default;
+    OwnedBaseline(std::size_t size, bool digested) : size(size), digested(digested) {
         if (!digested) {
             bytes.resize(size);
             return;
@@ -28,6 +29,22 @@ public:
     bool Empty() const { return size == 0; }
     bool Digested() const { return digested; }
     std::size_t HeldBytes() const { return bytes.capacity() + digests.capacity() * sizeof(std::uint64_t); }
+
+    std::span<std::byte> Bytes() {
+        if (digested) throw std::runtime_error("a digested plane baseline holds no bytes");
+        return bytes;
+    }
+
+    std::span<const std::byte> Bytes() const {
+        if (digested) throw std::runtime_error("a digested plane baseline holds no bytes");
+        return bytes;
+    }
+
+    std::span<const std::uint64_t> Digests(std::size_t offset, std::size_t length) const {
+        if (!digested) throw std::runtime_error("a plane baseline of bytes holds no digests");
+        require(offset, length);
+        return std::span(digests).subspan(offset / GuestMemory::DigestPageBytes, length / GuestMemory::DigestPageBytes);
+    }
 
     void Store(std::size_t offset, std::span<const std::byte> data) {
         require(offset, data.size());
@@ -49,7 +66,7 @@ public:
         return true;
     }
 
-    void Take(const PlaneBaseline& source, std::size_t offset, std::size_t length) {
+    void Take(const OwnedBaseline& source, std::size_t offset, std::size_t length) {
         if (source.size != size || source.digested != digested) throw std::runtime_error("plane baselines of different shapes cannot be combined");
         require(offset, length);
         if (length == 0) return;
@@ -68,9 +85,11 @@ private:
 
     std::size_t size = 0;
     bool digested = false;
-    OwnedBytes<HeapOwner::DepthPlaneCopies> bytes;
+    OwnedBytes<Owner> bytes;
     std::vector<std::uint64_t> digests;
 };
+
+using PlaneBaseline = OwnedBaseline<HeapOwner::DepthPlaneCopies>;
 
 }
 
