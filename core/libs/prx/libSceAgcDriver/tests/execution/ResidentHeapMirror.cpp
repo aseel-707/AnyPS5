@@ -299,6 +299,11 @@ void CheckHeld(std::uint64_t before, std::uint64_t written, const std::string& s
     Require(held == written, "resident heap mirror: " + step + ": the heap mirrors of two " + std::to_string(HeapBytes >> 10u) + " KiB heaps hold " + std::to_string(held >> 10u) + " KiB of device memory; the guest and the GPU wrote " + std::to_string(written >> 10u) + " KiB of them");
 }
 
+void CheckUploaded(const std::string& step) {
+    const auto pending = AgcDriver::Graphics::HeapMirrorPendingBytes();
+    Require(pending == 0, "resident heap mirror: " + step + ": " + std::to_string(pending >> 10u) + " KiB of guest bytes are still held in host memory after their upload");
+}
+
 void ResidentTests(AgcDriver::VulkanDevice& device) {
     GuestHeap read(false);
     GuestHeap written(true);
@@ -311,6 +316,7 @@ void ResidentTests(AgcDriver::VulkanDevice& device) {
     const auto made = AgcDriver::Graphics::MirrorCounters();
     Require(made.heapMirrors == before.heapMirrors + 2, "resident heap mirror: the two heaps were not heap mirrored (" + std::to_string(made.heapMirrors - before.heapMirrors) + " mirrors made)");
     CheckHeld(before.heapBytes, 3 * Block, "first dispatch");
+    CheckUploaded("first dispatch");
     CheckReads(output, "first dispatch", false);
     CheckStores(written, "first dispatch");
     Require(written.Load(16) == 0x77u, "resident heap mirror: the written heap's guest bytes changed");
@@ -331,6 +337,35 @@ void ResidentTests(AgcDriver::VulkanDevice& device) {
     Require(AgcDriver::Graphics::MirrorCounters().blocksCopied == settled.blocksCopied, "resident heap mirror: a block stamped without a byte change was copied into its mirror again");
     CheckReads(output, "a stamped block that did not change", true);
     CheckStores(written, "a stamped block that did not change");
+    CheckUploaded("a stamped block that did not change");
+}
+
+void ReturningBytesTests(AgcDriver::VulkanDevice& device) {
+    GuestHeap read(false);
+    GuestHeap written(true);
+    const OutputBlock output;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const auto expect = [&](std::uint32_t value, const std::string& step) {
+        Dispatch(device, read, written, output);
+        Require(output.Data()[0] == value, "resident heap mirror: " + step + ": read " + Hex(output.Data()[0]) + ", expected " + Hex(value));
+        CheckUploaded(step);
+    };
+    read.Store(0, 0x1111u);
+    read.Store(Block - sizeof(std::uint32_t), 0x7777u);
+    expect(0x1111u, "the first bytes");
+    read.Store(0, 0x2222u);
+    expect(0x2222u, "changed bytes");
+    read.Store(0, 0x1111u);
+    expect(0x1111u, "the first bytes written again");
+    std::memset(read.Data(), 0, Block);
+    expect(0u, "zeroed bytes in a bound block");
+    read.Store(0, 0x1111u);
+    expect(0x1111u, "bytes after zeros");
+    const auto settled = AgcDriver::Graphics::MirrorCounters();
+    read.Store(0, 0x3333u);
+    read.Store(0, 0x1111u);
+    expect(0x1111u, "bytes restored before their compare");
+    Require(AgcDriver::Graphics::MirrorCounters().blocksCopied == settled.blocksCopied, "resident heap mirror: a block whose bytes were restored before the compare was copied again");
 }
 
 void StagingChunkTests(AgcDriver::VulkanDevice& device) {
@@ -1180,6 +1215,7 @@ int main() {
         }
         if (sparse) {
             ResidentTests(*device);
+            ReturningBytesTests(*device);
             StagingChunkTests(*device);
             StagingWaveTests(*device, 0);
             StagingWaveTests(*device, 96u << 20u);

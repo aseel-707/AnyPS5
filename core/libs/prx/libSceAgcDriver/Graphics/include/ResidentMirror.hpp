@@ -2,6 +2,8 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_RESIDENTMIRROR_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,6 +25,7 @@ void SetResidentAddressSpaceLimit(std::uint64_t bytes);
 void SetHeapMirrorBudget(std::uint64_t bytes);
 void SetHeapMirrorStagingWaveForTests(std::uint64_t bytes);
 std::uint64_t HeapMirrorStagingPeak();
+std::uint64_t HeapMirrorPendingBytes();
 void HoldHeapMirrorStagingForTests(std::uint64_t bytes);
 std::shared_ptr<void> HoldHeapMirror(std::uint64_t address);
 
@@ -41,23 +44,38 @@ public:
     std::uint64_t Origin() const { return origin; }
     std::uint64_t BoundBytes() const { return bound * BlockBytes; }
     std::uint32_t MemoryType() const { return type; }
-    std::byte* Block(std::uint64_t guest) const;
+    bool Bound(std::uint64_t guest) const;
+    bool Holds(std::uint64_t guest, std::span<const std::byte> bytes) const;
+    [[nodiscard]] std::span<std::byte> Stage(std::uint64_t guest, std::size_t bytes) noexcept;
+    void Digest(std::uint64_t guest, std::size_t bytes) noexcept;
     std::uint64_t UnboundBytes(const GuestRuns& runs) const;
     void Bind(const GuestRuns& runs);
     void MarkChanged(std::uint64_t begin, std::uint64_t end);
-    void Read(std::uint64_t guest, std::span<std::byte> out) const;
-    void Store(std::uint64_t guest, std::span<const std::byte> bytes);
     std::shared_ptr<Buffer> RecordReadback(VkCommandBuffer commands, std::uint64_t guest, std::uint64_t bytes) const;
     void ReadDevice(std::uint64_t guest, std::span<std::byte> out);
     std::uint64_t UploadSerial(std::uint64_t begin, std::uint64_t end) const;
     static void FlushChanged(const Context& context);
 
 private:
+    static constexpr std::size_t BlockPages = static_cast<std::size_t>(BlockBytes) / GuestMemory::DigestPageBytes;
+    struct Content {
+        Content() = default;
+        ~Content() { Drop(); }
+        Content(const Content&) = delete;
+        Content& operator=(const Content&) = delete;
+        std::byte* Pending() noexcept;
+        void Drop() noexcept;
+        std::array<std::uint64_t, BlockPages> digests{};
+        std::uint16_t known = 0;
+        std::unique_ptr<std::byte[]> pending;
+    };
+    static_assert(BlockPages == 16);
     struct Slot {
         void* slab = nullptr;
         std::uint32_t index = 0;
-        std::byte* host = nullptr;
+        std::unique_ptr<Content> content;
     };
+    static std::unique_ptr<Content> zeroContent();
     ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed);
     std::size_t blockIndex(std::uint64_t guest) const;
     void submit(const std::vector<VkSparseMemoryBind>& binds);

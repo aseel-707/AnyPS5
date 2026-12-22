@@ -20,6 +20,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,7 @@ constexpr VkDeviceSize StagingWaveBytes = VkDeviceSize{256} << 20u;
 std::atomic<std::uint64_t> stagingWaveForTests{0};
 std::atomic<std::uint64_t> stagingLive{0};
 std::atomic<std::uint64_t> stagingPeak{0};
+std::atomic<std::uint64_t> pendingLive{0};
 
 struct StagingChunk {
     std::shared_ptr<Buffer> buffer;
@@ -95,7 +97,6 @@ class ResidentMemory {
 public:
     struct Slab {
         VkDeviceMemory memory = VK_NULL_HANDLE;
-        std::unique_ptr<std::byte[]> host;
         std::vector<std::uint32_t> free;
     };
 
@@ -142,7 +143,6 @@ public:
         }
         auto slab = std::make_unique<Slab>();
         slab->memory = allocate(SlabBytes, "vkAllocateMemory of a heap mirror slab");
-        slab->host = std::unique_ptr<std::byte[]>(new std::byte[SlabBytes]);
         for (std::uint32_t index = SlabBlocks; index-- > 1;) slab->free.push_back(index);
         slabs.push_back(std::move(slab));
         return {slabs.back().get(), 0u};
@@ -371,6 +371,10 @@ std::uint64_t HeapMirrorStagingPeak() {
     return stagingPeak.load(std::memory_order_relaxed);
 }
 
+std::uint64_t HeapMirrorPendingBytes() {
+    return pendingLive.load(std::memory_order_relaxed);
+}
+
 void HoldHeapMirrorStagingForTests(std::uint64_t bytes) {
     static std::uint64_t held = 0;
     stagingLive.fetch_add(bytes - held, std::memory_order_relaxed);
@@ -397,6 +401,32 @@ std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, s
         used += size;
     }
     return std::shared_ptr<ResidentBuffer>(new ResidentBuffer(context, base, bytes, backed));
+}
+
+std::byte* ResidentBuffer::Content::Pending() noexcept {
+    if (pending == nullptr) {
+        pending.reset(new (std::nothrow) std::byte[static_cast<std::size_t>(BlockBytes)]);
+        if (pending != nullptr) pendingLive.fetch_add(BlockBytes, std::memory_order_relaxed);
+    }
+    return pending.get();
+}
+
+void ResidentBuffer::Content::Drop() noexcept {
+    if (pending == nullptr) return;
+    pending.reset();
+    pendingLive.fetch_sub(BlockBytes, std::memory_order_relaxed);
+}
+
+std::unique_ptr<ResidentBuffer::Content> ResidentBuffer::zeroContent() {
+    static constexpr std::array<std::byte, GuestMemory::DigestPageBytes> page{};
+    static const auto digest = GuestMemory::PageDigest(page.data(), page.size());
+    auto content = std::make_unique<Content>();
+    auto* const bytes = content->Pending();
+    if (bytes == nullptr) throw std::bad_alloc();
+    std::memset(bytes, 0, static_cast<std::size_t>(BlockBytes));
+    content->digests.fill(digest);
+    content->known = 0xffffu;
+    return content;
 }
 
 ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed) : context(context) {
@@ -434,9 +464,9 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
         std::vector<VkSparseMemoryBind> binds;
         for (std::size_t index = 0; index < slots.size();) {
             if (wanted[index]) {
+                auto content = zeroContent();
                 auto [slab, at] = memory->Take();
-                slots[index] = {slab, at, slab->host.get() + at * BlockSize};
-                std::memset(slots[index].host, 0, static_cast<std::size_t>(BlockSize));
+                slots[index] = {slab, at, std::move(content)};
                 binds.push_back({index * BlockSize, BlockSize, slab->memory, at * BlockSize, 0});
                 ++bound;
                 ++index;
@@ -465,7 +495,7 @@ void ResidentBuffer::release() noexcept {
     if (buffer != VK_NULL_HANDLE) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
     buffer = VK_NULL_HANDLE;
     for (auto& slot : slots) {
-        if (slot.host != nullptr) memory->Put(static_cast<ResidentMemory::Slab*>(slot.slab), slot.index);
+        if (slot.content != nullptr) memory->Put(static_cast<ResidentMemory::Slab*>(slot.slab), slot.index);
         slot = {};
     }
     auto& devices = Devices();
@@ -479,9 +509,43 @@ std::size_t ResidentBuffer::blockIndex(std::uint64_t guest) const {
     return static_cast<std::size_t>((guest - origin) / BlockSize);
 }
 
-std::byte* ResidentBuffer::Block(std::uint64_t guest) const {
-    const auto& slot = slots[blockIndex(guest)];
-    return slot.host == nullptr ? nullptr : slot.host + (guest - origin) % BlockSize;
+bool ResidentBuffer::Bound(std::uint64_t guest) const {
+    return slots[blockIndex(guest)].content != nullptr;
+}
+
+bool ResidentBuffer::Holds(std::uint64_t guest, std::span<const std::byte> bytes) const {
+    const auto* const content = slots[blockIndex(guest)].content.get();
+    const auto within = static_cast<std::size_t>((guest - origin) % BlockSize);
+    Require(bytes.size() <= BlockSize - within, "a heap mirror compare crosses its 64 KiB block");
+    if (content == nullptr || within % GuestMemory::DigestPageBytes != 0 || bytes.size() % GuestMemory::DigestPageBytes != 0) return false;
+    for (std::size_t at = 0; at < bytes.size(); at += GuestMemory::DigestPageBytes) {
+        const auto page = (within + at) / GuestMemory::DigestPageBytes;
+        if ((content->known >> page & 1u) == 0 || content->digests[page] != GuestMemory::PageDigest(bytes.data() + at, GuestMemory::DigestPageBytes)) return false;
+    }
+    return true;
+}
+
+std::span<std::byte> ResidentBuffer::Stage(std::uint64_t guest, std::size_t bytes) noexcept {
+    auto* const content = slots[static_cast<std::size_t>((guest - origin) / BlockSize)].content.get();
+    auto* const pending = content == nullptr ? nullptr : content->Pending();
+    if (pending == nullptr) return {};
+    return {pending + (guest - origin) % BlockSize, bytes};
+}
+
+void ResidentBuffer::Digest(std::uint64_t guest, std::size_t bytes) noexcept {
+    auto& content = *slots[static_cast<std::size_t>((guest - origin) / BlockSize)].content;
+    const auto begin = static_cast<std::size_t>((guest - origin) % BlockSize);
+    const auto end = begin + bytes;
+    for (auto page = begin / GuestMemory::DigestPageBytes; page * GuestMemory::DigestPageBytes < end; ++page) {
+        const auto first = page * GuestMemory::DigestPageBytes;
+        const auto bit = static_cast<std::uint16_t>(1u << page);
+        if (first < begin || first + GuestMemory::DigestPageBytes > end) {
+            content.known = static_cast<std::uint16_t>(content.known & ~bit);
+            continue;
+        }
+        content.digests[page] = GuestMemory::PageDigest(content.pending.get() + first, GuestMemory::DigestPageBytes);
+        content.known = static_cast<std::uint16_t>(content.known | bit);
+    }
 }
 
 std::uint64_t ResidentBuffer::UnboundBytes(const GuestRuns& runs) const {
@@ -489,7 +553,7 @@ std::uint64_t ResidentBuffer::UnboundBytes(const GuestRuns& runs) const {
     for (const auto& [first, last] : runs) {
         if (first >= last) continue;
         for (auto index = blockIndex(first); index <= blockIndex(last - 1); ++index) {
-            if (slots[index].host == nullptr) seen.push_back(index);
+            if (slots[index].content == nullptr) seen.push_back(index);
         }
     }
     std::sort(seen.begin(), seen.end());
@@ -497,22 +561,30 @@ std::uint64_t ResidentBuffer::UnboundBytes(const GuestRuns& runs) const {
 }
 
 void ResidentBuffer::Bind(const GuestRuns& runs) {
-    std::vector<VkSparseMemoryBind> binds;
-    std::vector<std::size_t> made;
+    std::vector<std::size_t> wanted;
     for (const auto& [first, last] : runs) {
         if (first >= last) continue;
         for (auto index = blockIndex(first); index <= blockIndex(last - 1); ++index) {
-            if (slots[index].host != nullptr) continue;
-            auto [slab, at] = memory->Take();
-            slots[index] = {slab, at, slab->host.get() + at * BlockSize};
-            std::memset(slots[index].host, 0, static_cast<std::size_t>(BlockSize));
-            binds.push_back({index * BlockSize, BlockSize, slab->memory, at * BlockSize, 0});
-            made.push_back(index);
+            if (slots[index].content != nullptr) continue;
+            wanted.push_back(index);
         }
     }
-    if (binds.empty()) return;
-    if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Sync();
+    std::sort(wanted.begin(), wanted.end());
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+    if (wanted.empty()) return;
+    std::vector<VkSparseMemoryBind> binds;
+    std::vector<std::size_t> made;
+    binds.reserve(wanted.size());
+    made.reserve(wanted.size());
     try {
+        for (const auto index : wanted) {
+            auto content = zeroContent();
+            auto [slab, at] = memory->Take();
+            slots[index] = {slab, at, std::move(content)};
+            made.push_back(index);
+            binds.push_back({index * BlockSize, BlockSize, slab->memory, at * BlockSize, 0});
+        }
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Sync();
         submit(binds);
     } catch (...) {
         for (const auto index : made) {
@@ -540,35 +612,11 @@ void ResidentBuffer::MarkChanged(std::uint64_t begin, std::uint64_t end) {
     devices.pending.push_back(weak_from_this());
 }
 
-void ResidentBuffer::Read(std::uint64_t guest, std::span<std::byte> out) const {
-    std::size_t done = 0;
-    while (done < out.size()) {
-        const auto at = guest + done;
-        const auto within = static_cast<std::size_t>((at - origin) % BlockSize);
-        const auto length = std::min<std::size_t>(out.size() - done, static_cast<std::size_t>(BlockSize) - within);
-        if (const auto* source = Block(at); source != nullptr) std::memcpy(out.data() + done, source, length);
-        else std::memset(out.data() + done, 0, length);
-        done += length;
-    }
-}
-
 std::uint64_t ResidentBuffer::UploadSerial(std::uint64_t begin, std::uint64_t end) const {
     std::uint64_t serial = 0;
     if (begin >= end) return serial;
     for (auto index = blockIndex(begin); index <= blockIndex(end - 1); ++index) serial = std::max(serial, uploads[index]);
     return serial;
-}
-
-void ResidentBuffer::Store(std::uint64_t guest, std::span<const std::byte> bytes) {
-    std::size_t done = 0;
-    while (done < bytes.size()) {
-        const auto at = guest + done;
-        const auto within = static_cast<std::size_t>((at - origin) % BlockSize);
-        const auto length = std::min<std::size_t>(bytes.size() - done, static_cast<std::size_t>(BlockSize) - within);
-        if (auto* target = Block(at); target != nullptr) std::memcpy(target, bytes.data() + done, length);
-        else Require(GuestBytesZero(reinterpret_cast<std::uintptr_t>(bytes.data() + done), reinterpret_cast<std::uintptr_t>(bytes.data() + done + length)), "the GPU wrote a heap mirror block that holds no memory");
-        done += length;
-    }
 }
 
 std::shared_ptr<Buffer> ResidentBuffer::RecordReadback(VkCommandBuffer commands, std::uint64_t guest, std::uint64_t bytes) const {
@@ -609,7 +657,7 @@ void ResidentBuffer::flush() {
         for (const auto& [first, last] : runs) {
             for (auto at = std::max(first, cursor); at < last;) {
                 const auto next = std::min(last, (at / BlockSize + 1) * BlockSize);
-                if (slots[blockIndex(at)].host != nullptr) {
+                if (slots[blockIndex(at)].content != nullptr) {
                     uploads[blockIndex(at)] = ++uploadCounter;
                     if (!regions.empty() && regions.back().dstOffset + regions.back().size == at - origin) regions.back().size += next - at;
                     else regions.push_back({total, at - origin, next - at});
@@ -656,7 +704,9 @@ void ResidentBuffer::flush() {
                 auto& chunk = chunks.back();
                 const auto at = origin + region.dstOffset + done;
                 const auto length = std::min({region.size - done, BlockSize - (at - origin) % BlockSize, StagingChunkBytes - filled});
-                std::memcpy(chunk.staging->buffer->Bytes().data() + filled, Block(at), static_cast<std::size_t>(length));
+                const auto* const pending = slots[blockIndex(at)].content->pending.get();
+                Require(pending != nullptr, "a changed heap mirror block holds no bytes to upload");
+                std::memcpy(chunk.staging->buffer->Bytes().data() + filled, pending + (at - origin) % BlockSize, static_cast<std::size_t>(length));
                 if (!chunk.copies.empty() && chunk.copies.back().srcOffset + chunk.copies.back().size == filled && chunk.copies.back().dstOffset + chunk.copies.back().size == region.dstOffset + done) chunk.copies.back().size += length;
                 else chunk.copies.push_back({filled, region.dstOffset + done, length});
                 filled += length;
@@ -664,6 +714,14 @@ void ResidentBuffer::flush() {
             }
         }
         record();
+        std::lock_guard lock(changedMutex);
+        for (const auto& region : regions) {
+            for (auto index = region.dstOffset / BlockSize; index <= (region.dstOffset + region.size - 1) / BlockSize; ++index) {
+                const auto first = origin + index * BlockSize;
+                const bool staged = std::any_of(changed.begin(), changed.end(), [&](const auto& run) { return run.first < first + BlockSize && first < run.second; });
+                if (!staged) slots[static_cast<std::size_t>(index)].content->Drop();
+            }
+        }
     } catch (...) {
         {
             std::lock_guard lock(changedMutex);

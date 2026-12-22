@@ -79,6 +79,7 @@ constexpr unsigned long UDMABUF_CREATE_LIST = 0;
 #include <list>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <unordered_set>
@@ -3899,6 +3900,7 @@ struct RefreshBlock {
     std::uint64_t generation = 0;
     std::uint8_t fill = 0;
     mutable bool unchanged = false;
+    mutable bool unstaged = false;
 };
 
 constexpr std::uint8_t SparseCopy = 1;
@@ -3909,20 +3911,29 @@ bool compareBlock(const RefreshBlock& block) {
     const auto offset = static_cast<std::size_t>(block.address - block.mirror->base);
     const auto* guest = reinterpret_cast<const std::byte*>(block.address);
     if (block.mirror->resident != nullptr) {
-        auto* target = block.mirror->resident->Block(block.address);
-        if (block.fill == SparseZero) {
-            if (target != nullptr) std::memset(target, 0, block.length);
-            return true;
-        }
+        auto& resident = *block.mirror->resident;
+        const bool bound = resident.Bound(block.address);
         const auto index = static_cast<std::size_t>(block.address / 65536 - block.mirror->base / 65536);
-        if (target != nullptr && block.fill == 0 && block.generation != 0 && std::memcmp(target, guest, block.length) == 0) {
+        if (bound && block.fill == 0 && block.generation != 0 && resident.Holds(block.address, {guest, block.length})) {
             block.mirror->generations[index] = block.generation;
             block.unchanged = true;
             return false;
         }
-        if (target != nullptr) std::memcpy(target, guest, block.length);
+        if (bound) {
+            const auto target = resident.Stage(block.address, block.length);
+            if (target.empty()) {
+                block.mirror->generations[index] = 0;
+                block.unchanged = true;
+                block.unstaged = true;
+                return false;
+            }
+            if (block.fill == SparseZero) std::memset(target.data(), 0, block.length);
+            else std::memcpy(target.data(), guest, block.length);
+            resident.Digest(block.address, block.length);
+        }
+        if (block.fill == SparseZero) return true;
         if (block.fill == 0) block.mirror->generations[index] = block.generation;
-        return target != nullptr;
+        return bound;
     }
     if (block.fill != 0) {
         auto* target = block.mirror->buffer->Bytes().data() + offset;
@@ -4109,7 +4120,7 @@ void bindHeapBlocks(std::span<const RefreshBlock> blocks) {
     std::vector<std::pair<ImageMirror*, GuestRuns>> wanted;
     for (const auto& block : blocks) {
         if (block.mirror->resident == nullptr || block.fill == SparseZero) continue;
-        if (block.mirror->resident->Block(block.address) == nullptr && GuestBytesZero(block.address, block.address + block.length)) continue;
+        if (!block.mirror->resident->Bound(block.address) && GuestBytesZero(block.address, block.address + block.length)) continue;
         if (wanted.empty() || wanted.back().first != block.mirror) {
             const auto found = std::find_if(wanted.begin(), wanted.end(), [&](const auto& entry) { return entry.first == block.mirror; });
             if (found == wanted.end()) wanted.emplace_back(block.mirror, GuestRuns{});
@@ -4127,11 +4138,13 @@ void bindHeapBlocks(std::span<const RefreshBlock> blocks) {
 
 void compareBlocks(std::span<const RefreshBlock> blocks) {
     if (blocks.empty()) return;
+    GuestMemory::AssertGpuLockHeld("heap mirror compare");
     bindHeapBlocks(blocks);
     const auto copied = RefreshPool::Get().Run(blocks);
     for (const auto& block : blocks) {
-        if (!block.unchanged && block.mirror->resident != nullptr && block.mirror->resident->Block(block.address) != nullptr) block.mirror->resident->MarkChanged(block.address, block.address + block.length);
+        if (!block.unchanged && block.mirror->resident != nullptr && block.mirror->resident->Bound(block.address)) block.mirror->resident->MarkChanged(block.address, block.address + block.length);
     }
+    if (std::any_of(blocks.begin(), blocks.end(), [](const RefreshBlock& block) { return block.unstaged; })) throw std::bad_alloc();
     auto& state = Mirrors();
     state.blocksCompared += blocks.size();
     state.blocksCopied += copied;
@@ -4515,7 +4528,10 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
             for (const auto& [first, last] : backed) {
                 for (auto at = first; at < last;) {
                     const auto next = std::min(last, (at / ResidentBuffer::BlockBytes + 1) * ResidentBuffer::BlockBytes);
-                    GuestMemory::Read(at, std::span<std::byte>(mirror->resident->Block(at), static_cast<std::size_t>(next - at)));
+                    const auto target = mirror->resident->Stage(at, static_cast<std::size_t>(next - at));
+                    if (target.empty()) throw std::bad_alloc();
+                    GuestMemory::Read(at, target);
+                    mirror->resident->Digest(at, target.size());
                     at = next;
                 }
                 mirror->resident->MarkChanged(first / ResidentBuffer::BlockBytes * ResidentBuffer::BlockBytes, (last + ResidentBuffer::BlockBytes - 1) / ResidentBuffer::BlockBytes * ResidentBuffer::BlockBytes);
