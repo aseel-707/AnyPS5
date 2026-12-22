@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
@@ -7594,18 +7595,26 @@ bool deviceLocalHasRoom(const Context& context, std::size_t bytes) {
 }
 
 std::shared_ptr<Buffer> stagingBuffer(const Context& context, std::size_t bytes, VkBufferUsageFlags usage) {
+    AgcDriver::PerformanceTimer timing("GuestBuffer.StagingAlloc");
     const bool room = deviceLocalHasRoom(context, bytes);
     if ((!room && (deviceLocalFullForTests.load(std::memory_order_relaxed) || RuntimeSwitches::Set(RuntimeSwitch::NoStagePoolReuse))) || liveShadowBytes.load(std::memory_order_relaxed) + bytes > liveShadowLimit.load(std::memory_order_relaxed)) {
         Copies().stagingRefused.fetch_add(1, std::memory_order_relaxed);
+        timing.Mark("refused", bytes);
+        timing.Finish(0);
         return nullptr;
     }
     try {
         if (auto buffer = Buffer::WithinDeviceLocalHeadroom(context, bytes, usage)) {
             liveShadowBytes.fetch_add(bytes, std::memory_order_relaxed);
             AgcDriver::PerformanceTrace::Allocated(AgcDriver::AllocationPool::StagingShadow, bytes);
+            timing.Finish(bytes);
             auto* shadow = buffer.get();
             return std::shared_ptr<Buffer>(shadow, [owner = std::move(buffer), bytes](Buffer*) mutable {
-                owner.reset();
+                {
+                    AgcDriver::PerformanceTimer freeTiming("GuestBuffer.StagingFree");
+                    owner.reset();
+                    freeTiming.Finish(bytes);
+                }
                 liveShadowBytes.fetch_sub(bytes, std::memory_order_relaxed);
                 AgcDriver::PerformanceTrace::Freed(AgcDriver::AllocationPool::StagingShadow, bytes);
             });
@@ -7613,11 +7622,15 @@ std::shared_ptr<Buffer> stagingBuffer(const Context& context, std::size_t bytes,
         static std::atomic<int> reported{0};
         if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[buffers] staging shadow of %zu bytes refused: its device-local heap is within an eighth of its budget\n", bytes);
         Copies().stagingRefused.fetch_add(1, std::memory_order_relaxed);
+        timing.Mark("refused", bytes);
+        timing.Finish(0);
         return nullptr;
     } catch (const std::exception& error) {
         static std::atomic<int> reported{0};
         if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[buffers] staging shadow of %zu bytes refused: %s\n", bytes, error.what());
         Copies().stagingRefused.fetch_add(1, std::memory_order_relaxed);
+        timing.Mark("refused", bytes);
+        timing.Finish(0);
         return nullptr;
     }
 }
@@ -8315,26 +8328,43 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     Require(prepared && !uploaded, "guest memory upload was not prepared");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto started = std::chrono::steady_clock::now();
-    if (addressable) StoreDepthExpandWrites(context);
-    for (const auto& region : regions) CompletePendingCpuWrites(context, region.begin, static_cast<std::size_t>(region.end - region.begin));
-    if (space != nullptr) completeSpaceWrites();
-    uploaded = true;
     {
-        auto& state = Mirrors();
-        std::lock_guard lock(state.mutex);
-        const auto stamp = ++state.dispatchCounter;
+        AgcDriver::PerformanceTimer waitTiming("GuestBuffer.UploadGpuWait");
+        std::uint64_t waitBytes = 0;
+        if (addressable) StoreDepthExpandWrites(context);
         for (const auto& region : regions) {
-            if (region.mirror != nullptr) region.mirror->lastDispatch = stamp;
+            const auto regionBytes = static_cast<std::size_t>(region.end - region.begin);
+            waitBytes += regionBytes;
+            CompletePendingCpuWrites(context, region.begin, regionBytes);
         }
-        if (space != nullptr) {
-            for (auto* mirror : space->mirrors) mirror->lastDispatch = stamp;
+        if (space != nullptr) completeSpaceWrites();
+        uploaded = true;
+        {
+            auto& state = Mirrors();
+            std::lock_guard lock(state.mutex);
+            const auto stamp = ++state.dispatchCounter;
+            for (const auto& region : regions) {
+                if (region.mirror != nullptr) region.mirror->lastDispatch = stamp;
+            }
+            if (space != nullptr) {
+                for (auto* mirror : space->mirrors) mirror->lastDispatch = stamp;
+            }
         }
-    }
-    for (const auto& region : regions) static_cast<void>(FlushDepthPlanes(region.begin, static_cast<std::size_t>(region.end - region.begin)));
-    for (const auto& [begin, end] : writes) RequireNoResidentDepthRead_nid_no_patch(begin, static_cast<std::size_t>(end - begin), htileClear);
-    for (const auto& [begin, end] : writes) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "written buffer range");
-    if (addressable) {
-        for (const auto& [begin, end] : reads) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "imported buffer region");
+        for (const auto& region : regions) static_cast<void>(FlushDepthPlanes(region.begin, static_cast<std::size_t>(region.end - region.begin)));
+        for (const auto& [begin, end] : writes) {
+            const auto writeBytes = static_cast<std::size_t>(end - begin);
+            waitBytes += writeBytes;
+            RequireNoResidentDepthRead_nid_no_patch(begin, writeBytes, htileClear);
+        }
+        for (const auto& [begin, end] : writes) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "written buffer range");
+        if (addressable) {
+            for (const auto& [begin, end] : reads) {
+                const auto readBytes = static_cast<std::size_t>(end - begin);
+                waitBytes += readBytes;
+                StorageTexture::FlushPending(begin, readBytes, nullptr, "imported buffer region");
+            }
+        }
+        waitTiming.Finish(waitBytes);
     }
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
@@ -8637,6 +8667,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
 }
 
 void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
+    AgcDriver::PerformanceTimer cpuCopyTiming("GuestBuffer.CpuCopy");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto bytes = region.end - region.begin;
     const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (addressable ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
@@ -8781,6 +8812,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
             AgcDriver::ProfilePrint_nid_no_patch("\n");
         }
     }
+    cpuCopyTiming.Finish(readBytes);
 }
 
 namespace {
@@ -9385,12 +9417,15 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<c
 }
 
 void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool addressable) {
+    AgcDriver::PerformanceTimer copyTiming("GuestBuffer.StagingCopy");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static const bool capture = std::getenv("APS5_CAPTURE_GPU_COPIES") != nullptr;
     Require(!capture || CaptureTrace::Enabled(), "GPU copy capture requires APS5_CAPTURE_TRACE");
     auto* recorder = Recorder::Active();
     Require(recorder != nullptr, "GPU buffer copies need an active recorder");
+    std::uint64_t waitBytes = 0;
     for (const auto* region : copies) {
+        waitBytes += region->end - region->begin;
         const auto topology = guestTopology(region->begin, region->end);
         if (topology.listing == ViewListing::Listed) {
             for (const auto& [from, to] : topology.views) {
@@ -9405,7 +9440,11 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
             if (recorder->HasQueuedStores()) recorder->FlushStores();
         }
     }
-    if (!capture && joinPassShadows(*recorder, copies)) return;
+    copyTiming.Mark("gpu_wait", waitBytes);
+    if (!capture && joinPassShadows(*recorder, copies)) {
+        copyTiming.Finish(0);
+        return;
+    }
     VkAccessFlags covered = 0;
     bool inRun = false;
     std::vector<Recorder::RunAccess> runAccesses;
@@ -9553,6 +9592,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     Recorder::CountBarriers(Recorder::CommandClass::StagingIn);
     recorder->MarkCovered(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     recorder->EndGpuTiming(timing, copiedBytes);
+    copyTiming.Finish(copiedBytes);
 }
 
 namespace {
@@ -9579,6 +9619,7 @@ AddressStoreTally& AddressStoreTallies() {
 
 void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
     if (!uploaded || committed) return;
+    AgcDriver::PerformanceTimer copyBackTiming("GuestBuffer.StagingCopyBack");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     // The written ranges, merged: a V# bound twice would otherwise copy the same bytes twice.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
@@ -9669,6 +9710,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
     Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
     recorder.MarkCovered(copiedAccess);
     recorder.EndGpuTiming(timing, copiedBytes);
+    copyBackTiming.Finish(copiedBytes);
 }
 
 VkDescriptorBufferInfo GuestBufferMemory::Descriptor(std::uint64_t address, std::size_t bytes, std::uint32_t& adjustment) const {
@@ -10341,7 +10383,10 @@ void GuestBufferMemory::WriteBack() {
         return run != coarseStoredPages.end() && run->first < address + ShaderRecompiler::BdaAbi::StorePageBytes;
     };
     Require(uploaded && !committed, "guest memory cannot be committed twice or before upload");
+    AgcDriver::PerformanceTimer writeBackTiming("GuestBuffer.WriteBack");
     const auto merged = mergeWrites(writes);
+    std::uint64_t writtenBytes = 0;
+    for (const auto& [begin, end] : merged) writtenBytes += end - begin;
     const auto declared = addressStores ? mergeWrites(Pieces(writes.begin(), writes.begin() + static_cast<std::ptrdiff_t>(declaredWrites))) : Pieces{};
     // The CPU keeps running while the GPU works, so storing whole ranges would roll back its writes to
     // bytes the shader never touched. Only runs that differ from the uploaded copy are stored, and a
@@ -10521,6 +10566,7 @@ void GuestBufferMemory::WriteBack() {
     storePageEntries.clear();
     for (auto& ov : shadowOverlays) ov.pin.reset();
     shadowOverlays.clear();
+    writeBackTiming.Finish(writtenBytes);
 }
 
 std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> GuestBufferMemory::DirectRegions() const {
