@@ -28,6 +28,22 @@ public:
     bool Digested() const { return digested; }
     std::size_t HeldBytes() const { return bytes.capacity() + digests.capacity() * sizeof(std::uint64_t); }
 
+    std::span<std::byte> Bytes() {
+        if (digested) throw std::runtime_error("a digested plane baseline holds no bytes");
+        return bytes;
+    }
+
+    std::span<const std::byte> Bytes() const {
+        if (digested) throw std::runtime_error("a digested plane baseline holds no bytes");
+        return bytes;
+    }
+
+    std::span<const std::uint64_t> Digests(std::size_t offset, std::size_t length) const {
+        if (!digested) throw std::runtime_error("a plane baseline of bytes holds no digests");
+        require(offset, length);
+        return std::span(digests).subspan(offset / GuestMemory::DigestPageBytes, length / GuestMemory::DigestPageBytes);
+    }
+
     void Store(std::size_t offset, std::span<const std::byte> data) {
         require(offset, data.size());
         if (!digested) {
