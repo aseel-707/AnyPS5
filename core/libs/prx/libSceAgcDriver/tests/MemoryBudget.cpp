@@ -338,6 +338,51 @@ void unifiedMemory() {
     std::puts("unified-memory device-local budget cap tests passed");
 }
 
+VkPhysicalDeviceMemoryBudgetPropertiesEXT Bound(const VkPhysicalDeviceMemoryProperties& memory, VkPhysicalDeviceMemoryBudgetPropertiesEXT reported, std::uint64_t available, std::uint64_t reserve) {
+    const auto before = reported;
+    const bool bound = BoundDeviceLocalBudgetByCommit(memory, reported, available, reserve);
+    Require(bound != SameReport(before, reported), "the commit bound did not say whether it changed the report");
+    return reported;
+}
+
+void commitBound() {
+    const auto card = DiscreteCard(6 * GiB);
+    SetDriver({{4608 * MiB, 3927 * MiB}, {8 * GiB, 6482 * MiB}, {0, 0}});
+    const auto raw = RawReport();
+    Require(SameReport(Bound(card, raw, 16 * GiB, 2 * GiB), raw), "a host with commit to spare lowered the budget");
+    Require(SameReport(Bound(card, raw, 2 * GiB + 681 * MiB, 2 * GiB), raw), "commit that covers the whole budget lowered it");
+    const auto some = Bound(card, raw, 2 * GiB + 200 * MiB, 2 * GiB);
+    Require(some.heapBudget[0] == 4127 * MiB, "the budget is not the usage plus the commit above the reserve");
+    Require(some.heapBudget[1] == raw.heapBudget[1] && some.heapBudget[2] == 0 && some.heapBudget[5] == raw.heapBudget[5], "the commit bound changed a host heap, a heap without a budget or one past memoryHeapCount");
+    Require(std::memcmp(some.heapUsage, raw.heapUsage, sizeof(raw.heapUsage)) == 0, "the commit bound changed a heap usage");
+    const auto tight = Bound(card, raw, 1408 * MiB, 2 * GiB);
+    Require(tight.heapBudget[0] == 3287 * MiB, "commit short of the reserve did not lower the budget below the usage by the shortfall");
+    Require(Bound(card, raw, 0, 8 * GiB).heapBudget[0] == 1, "a shortfall above the usage left a budget that reads as unreported");
+    Require(SameReport(Bound(card, raw, 0, 0), raw), "a zero reserve did not turn the commit bound off");
+    Require(SameReport(Bound(card, raw, Largest, 1), raw), "the largest available commit overflowed the budget");
+    for (std::uint64_t freed = 0; freed <= 1024 * MiB; freed += 128 * MiB) {
+        auto later = raw;
+        later.heapUsage[0] -= freed;
+        Require(Bound(card, later, 1408 * MiB + freed, 2 * GiB).heapBudget[0] == 3287 * MiB, "freeing device memory moved the commit bound");
+    }
+    constexpr auto sampled = 118 * MiB;
+    constexpr auto storage = 1833 * MiB;
+    const auto free = StorageTextureBudget(card, &raw, sampled, storage, true);
+    const auto held = StorageTextureBudget(card, &tight, sampled, storage, true);
+    Require(free >= storage && held < storage && held >= 512 * MiB, "commit short of the reserve does not make the storage image cache release images above its 512 MiB floor");
+    const auto starved = Bound(card, raw, 0, 8 * GiB);
+    Require(StorageTextureBudget(card, &starved, sampled, storage, true) == 512 * MiB && SampledTextureBudget(card, &starved, sampled + storage, storage, true) == 2 * GiB, "a host out of commit took the texture caches below their floors");
+    Require(HostCommitReserve(nullptr, 16 * GiB) == 2 * GiB && HostCommitReserve("", 16 * GiB) == 2 * GiB && HostCommitReserve("2GiB", 16 * GiB) == 2 * GiB, "the default reserve is not an eighth of the physical memory");
+    Require(HostCommitReserve("0", 16 * GiB) == 0 && HostCommitReserve("3072", 16 * GiB) == 3 * GiB, "APS5_COMMIT_RESERVE_MIB does not set the reserve");
+    const auto host = ReadHostCommit();
+#ifdef _WIN32
+    Require(host && host->physical != 0 && host->available != 0, "Windows reported no commit limit");
+#else
+    Require(!host, "a host that does not charge device memory reported a commit limit");
+#endif
+    std::puts("commit bound tests passed");
+}
+
 std::uint64_t ExpectedCap(std::string_view text) {
     if (text == "off") return 0;
     if (text == "max") return Largest;
@@ -406,23 +451,45 @@ void environment(std::string_view expectedText) {
     std::printf("device-local budget cap environment tests passed for %s\n", std::string(expectedText).c_str());
 }
 
+void commitEnvironment(std::string_view expectedText) {
+    const auto reserve = ExpectedCap(expectedText);
+    const auto card = ResizableBarCard();
+    SetDriver({{12 * GiB, 6 * GiB}, {60 * GiB, 2 * GiB}});
+    const auto raw = RawReport();
+    const HostCommitReport commit{GiB, 16 * GiB};
+    OverrideHostCommitForTest(&commit);
+    const auto want = Bound(card, raw, commit.available, reserve);
+    Require(SameReport(want, raw) == (reserve == 0), "the reserve under test does not bind the budget as intended");
+    const auto context = CardContext(card, 0x2001, true);
+    Require(SameReport(context.CacheBudget(), want), "Context::CacheBudget is not the driver's report bound by the commit");
+    Require(SameReport(context.ReportedBudget(), raw), "the commit bound changed the budget that places allocations");
+    Require(context.DeviceMemoryType((1u << 0u) | (1u << 2u), GiB, "commit bound test") == 0u, "the commit bound moved a new allocation to host memory");
+    Require(StorageTextureCacheBudget(context) == StorageTextureBudget(card, &want, 0, 0, true), "the storage image cache does not read the commit bound");
+    Require(SampledTextureCacheBudget(context) == SampledTextureBudget(card, &want, 0, 0, true), "the sampled texture cache does not read the commit bound");
+    OverrideHostCommitForTest(nullptr);
+    std::printf("commit reserve environment tests passed for %s\n", std::string(expectedText).c_str());
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string_view(argv[1]) == "--environment") {
             environment(argv[2]);
+        } else if (argc == 3 && std::string_view(argv[1]) == "--commit") {
+            commitEnvironment(argv[2]);
         } else if (argc == 1) {
             parse();
             budgetCap();
             heapCap();
             heapCapTie();
             readBudget();
+            commitBound();
             sameWall();
             bounds();
             unifiedMemory();
         } else {
-            throw std::invalid_argument("usage: agc_memory_budget_tests [--environment off|max|<MiB>]");
+            throw std::invalid_argument("usage: agc_memory_budget_tests [--environment off|max|<MiB>] [--commit off|<MiB>]");
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAILED: %s\n", error.what());

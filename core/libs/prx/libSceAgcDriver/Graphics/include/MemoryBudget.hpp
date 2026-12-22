@@ -6,6 +6,7 @@
 #endif
 #include <vulkan/vulkan.h>
 #include <cstdint>
+#include <optional>
 
 namespace AgcDriver::Graphics {
 
@@ -19,6 +20,17 @@ std::uint64_t DeviceLocalBudgetCapBytes();
 void CapDeviceLocalBudget(const VkPhysicalDeviceMemoryProperties& memory, VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported, std::uint64_t cap);
 VkPhysicalDeviceMemoryProperties CappedDeviceLocalHeaps(const VkPhysicalDeviceMemoryProperties& memory, std::uint64_t cap = DeviceLocalBudgetCapBytes());
 VkPhysicalDeviceMemoryBudgetPropertiesEXT ReadMemoryBudget(PFN_vkGetPhysicalDeviceMemoryProperties2 query, VkPhysicalDevice physical, const VkPhysicalDeviceMemoryProperties& memory, std::uint64_t cap = DeviceLocalBudgetCapBytes());
+
+struct HostCommitReport {
+    std::uint64_t available = 0;
+    std::uint64_t physical = 0;
+};
+
+std::optional<HostCommitReport> ReadHostCommit();
+std::uint64_t HostCommitReserve(const char* text, std::uint64_t physical);
+bool BoundDeviceLocalBudgetByCommit(const VkPhysicalDeviceMemoryProperties& memory, VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported, std::uint64_t available, std::uint64_t reserve);
+VkPhysicalDeviceMemoryBudgetPropertiesEXT ReadCacheMemoryBudget(PFN_vkGetPhysicalDeviceMemoryProperties2 query, VkPhysicalDevice physical, const VkPhysicalDeviceMemoryProperties& memory);
+void OverrideHostCommitForTest(const HostCommitReport* report);
 
 }
 

@@ -912,7 +912,7 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
     {
         std::lock_guard lock(cached.mutex);
         const auto read = [&] {
-            reported.emplace(context.ReportedBudget());
+            reported.emplace(context.CacheBudget());
             cached.device = context.physical;
             cached.read = now;
             const auto sampled = SampledTextureMemory();
@@ -960,7 +960,7 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     const auto now = std::chrono::steady_clock::now();
     if (cache.budgetDevice == context.physical && now - cache.budgetRead < std::chrono::seconds(1)) return cache.budget;
     const auto budgetMemory = context.BudgetMemory();
-    const auto reported = context.ReportedBudget();
+    const auto reported = context.CacheBudget();
     const auto sampled = SampledTextureMemory();
     const auto storage = storageCacheBytes();
     const auto owned = UsageWithoutHostImports(context.memory, reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);

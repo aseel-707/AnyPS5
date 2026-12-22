@@ -505,6 +505,10 @@ struct Context {
         return ReadMemoryBudget(memoryProperties2, physical, memory);
     }
 
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT CacheBudget() const {
+        return ReadCacheMemoryBudget(memoryProperties2, physical, memory);
+    }
+
     VkPhysicalDeviceMemoryProperties BudgetMemory() const {
         return CappedDeviceLocalHeaps(memory);
     }
