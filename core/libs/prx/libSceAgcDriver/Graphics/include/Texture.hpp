@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ImageMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PlaneBaseline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
@@ -596,7 +597,8 @@ public:
     static const char* CopyRefusal(const Context& context, const StorageTexture* destination, const StorageTexture& source, std::uint64_t address);
     VkImage Image() const { return image; }
     const GuestTextureResource& Descriptor() const { return descriptor; }
-    std::size_t GuestCopyCapacity() const { return original.capacity(); }
+    std::size_t GuestCopyCapacity() const { return original.Size(); }
+    std::size_t GuestCopyHeldBytes() const { return original.HeldBytes(); }
     std::uint32_t ImageLayers() const { return geometry.imageLayers; }
     std::uint32_t ImageDepth() const { return geometry.imageDepth; }
     VkFormat ImageFormat() const { return imageFormat; }
@@ -649,7 +651,7 @@ public:
     static std::uint64_t OccasionalLabelStores();
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
-    std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
+    std::size_t OriginalSnapshotBytes() const { return original.Size(); }
     std::size_t HeldBaselineBytes() const {
         std::size_t bytes = 0;
         for (const auto& digests : baselineDigests) bytes += digests.capacity() * sizeof(std::uint64_t);
@@ -671,7 +673,10 @@ private:
     void upload(const std::vector<bool>* layers = nullptr);
     void clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range);
     std::vector<bool> cpuUploadLayers(const std::vector<bool>& units) const;
-    void captureGuestBytes(const std::vector<bool>* layers, bool keepWritten = false);
+    void captureGuestBytes(const std::vector<bool>* layers, bool keepWritten = false, std::vector<std::byte>* taken = nullptr);
+    void shapeOriginal();
+    void readOriginal(std::uint64_t address, std::size_t bytes);
+    bool originalEquals(std::uint64_t address, std::size_t bytes) const;
     bool keepWrittenSince(std::uint32_t unit);
     enum class BaselineMiss : std::uint8_t {
         None,
@@ -946,7 +951,7 @@ private:
     std::uint64_t guestBytes = 0;
     std::uint64_t sliceLinearBytes = 0;
     SurfaceGeometry geometry;
-    std::vector<std::byte> original;
+    PlaneBaseline original;
     struct ComparedRange {
         std::uint64_t address = 0;
         std::size_t bytes = 0;
