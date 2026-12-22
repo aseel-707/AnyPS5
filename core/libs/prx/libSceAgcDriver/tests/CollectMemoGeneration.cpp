@@ -300,9 +300,17 @@ Pause& PauseState() {
 
 thread_local bool PauseThisThread = false;
 
+#ifdef _WIN32
+thread_local std::uint8_t* retryWrite = nullptr;
+thread_local unsigned walksUntilWrite = 0;
+#endif
+
 void Hook(int point) {
     auto& pause = PauseState();
     if (point == 1) pause.walks.fetch_add(1);
+#ifdef _WIN32
+    if (point == 1 && walksUntilWrite && --walksUntilWrite == 0) *retryWrite = 18;
+#endif
     if (!PauseThisThread || point != pause.point) return;
     std::unique_lock lock(pause.mutex);
     pause.reached = true;
@@ -335,8 +343,6 @@ void CheckWindowsEpochMargins() {
         if (layout == Layout::Protected) {
             cleanup.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, Block, nullptr);
             Require(cleanup.section != nullptr, "cannot create a section for the margin test");
-            GuestArena::GuestArenaMap_nid_postfix(memory, Block, cleanup.section, 0, PAGE_READWRITE);
-            GuestArena::GuestArenaSetProtection_nid_postfix(base + 4 * Page, 4 * Page, PAGE_NOACCESS);
         } else {
             GuestArena::GuestArenaCommit_nid_postfix(memory, layout == Layout::Full ? Block : 4 * Page, PAGE_READWRITE, 4 * Page);
         }
@@ -352,6 +358,11 @@ void CheckWindowsEpochMargins() {
             return state;
         };
         const auto gather = [&](bool reference) {
+            if (layout == Layout::Protected) {
+                if (!reference) GuestArena::GuestArenaReset_nid_postfix(memory, Block);
+                GuestArena::GuestArenaMap_nid_postfix(memory, Block, cleanup.section, 0, PAGE_READWRITE);
+                GuestArena::GuestArenaSetProtection_nid_postfix(base + 4 * Page, 4 * Page, PAGE_NOACCESS);
+            }
             const auto extent = layout == Layout::Full ? Block : 4 * Page;
             std::memset(memory, 0x12, extent);
             Require(CollectWritesUncached(base, extent) != 0, "cannot clear initial margin writes");
@@ -391,6 +402,7 @@ void CheckWindowsEpochMargins() {
             for (bool reference : {true, false}) {
                 BumpCollectEpoch();
                 const auto before = TrackerGeneration();
+                if (std::getenv("APS5_NO_SINGLE_PASS_COLLECT")) memory[0] = static_cast<std::uint8_t>(reference);
                 if (reference) {
                     Require(!CollectWritesUncached(base, Block), "protected margin unexpectedly collected");
                     Require(CollectWritesUncached(base, Page) != 0, "protected retry failed");
@@ -467,6 +479,10 @@ void CheckWindowsEpochMargins() {
             const auto before = TrackerGeneration();
             const auto calls = OsWalks();
             memory[0] = 17;
+            if (failRetry && std::getenv("APS5_NO_SINGLE_PASS_COLLECT")) {
+                retryWrite = memory;
+                walksUntilWrite = 2;
+            }
             std::uint64_t result = 0;
             if (reference) {
                 result = CollectWritesUncached(first, 2 * Block);
@@ -474,6 +490,8 @@ void CheckWindowsEpochMargins() {
             } else if (batched) result = CollectWidenedForTest(requested, length, 2);
             else result = CollectWrites(requested, length);
             const auto steps = layout == Layout::Full ? 1u : 2u;
+            walksUntilWrite = 0;
+            retryWrite = nullptr;
             Require(result == (failRetry ? 0 : before + steps), "unexpected owned collect result");
             Require(TrackerGeneration() == before + steps, "owned generation mismatch");
             Require(OsWalks() == calls + (reference || std::getenv("APS5_NO_SINGLE_PASS_COLLECT") ? steps : 1), "owned walk count mismatch");
