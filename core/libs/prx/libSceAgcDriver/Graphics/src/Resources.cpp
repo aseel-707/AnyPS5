@@ -140,31 +140,39 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
         allocationBytes = allocation.allocationSize;
         // The CPU reads most of these buffers back (write-back, diffs), which is very slow from
         // write-combined memory, so the default host properties prefer cached host memory.
-        const bool useSlab = (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 && BufferPool::SlabEligible(capacity, requirements.alignment, requirements.size, context.limits.nonCoherentAtomSize);
+        const bool hostVisible = (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        const bool deviceLocalSlab = headroom && !hostVisible && BufferPool::DeviceTierEnabled();
+        const bool useSlab = (hostVisible || deviceLocalSlab) && BufferPool::SlabEligible(capacity, requirements.alignment, requirements.size, context.limits.nonCoherentAtomSize);
         if (deviceFallback) {
             memory = AllocateDeviceBufferMemory(*cache, context, allocation, requirements, properties, "buffer", "vkAllocateMemory buffer", hostPlaced);
             memoryType = allocation.memoryTypeIndex;
         } else {
             allocation.memoryTypeIndex = context.BufferMemoryType(requirements.memoryTypeBits, properties, useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize);
             memoryType = allocation.memoryTypeIndex;
-            if (headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize)) {
+            if (useSlab) {
+                std::optional<SlabSlot> reused;
+                if (headroom) reused = cache->TryTakeSlot(allocation.memoryTypeIndex, capacity, addressable);
+                if (reused || !headroom || context.DeviceLocalHeadroom(allocation.memoryTypeIndex, BufferPool::SlabBlockBytes(capacity))) {
+                    const auto slot = reused ? *reused : cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable, requirements.memoryTypeBits);
+                    memory = slot.memory;
+                    offset = slot.offset;
+                    slab = true;
+                    allocationBytes = capacity;
+                    Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, offset), "vkBindBufferMemory slab");
+                    initializeAddress(usage);
+                    mapping = slot.mapping;
+#ifdef __APPLE__
+                    ClearPooledTail(mapping, size, capacity, properties);
+#endif
+                    ready = true;
+                    return;
+                }
+                allocation.memoryTypeIndex = context.BufferMemoryType(requirements.memoryTypeBits, properties, allocation.allocationSize);
+                memoryType = allocation.memoryTypeIndex;
+            }
+            if (headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, allocation.allocationSize)) {
                 context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
                 buffer = VK_NULL_HANDLE;
-                return;
-            }
-            if (useSlab) {
-                const auto slot = cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable, requirements.memoryTypeBits);
-                memory = slot.memory;
-                offset = slot.offset;
-                slab = true;
-                allocationBytes = capacity;
-                Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, offset), "vkBindBufferMemory slab");
-                initializeAddress(usage);
-                mapping = slot.mapping;
-#ifdef __APPLE__
-                ClearPooledTail(mapping, size, capacity, properties);
-#endif
-                ready = true;
                 return;
             }
             memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer", std::nullopt, nullptr, false, requirements.memoryTypeBits);
@@ -225,7 +233,12 @@ void Buffer::Invalidate() {
 DeviceBuffer::DeviceBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage) : context(context), size(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
     Require(size != 0, "zero-sized device buffer");
     cache = GetBufferPool(context);
-    if (const auto pooled = TakeDeviceBuffer(*cache, context, size, capacity, this->usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "vkAllocateMemory device buffer", true)) {
+    auto pooled = TakeDeviceBuffer(*cache, context, size, capacity, this->usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "vkAllocateMemory device buffer", true);
+    if (pooled && pooled->slab) {
+        cache->Put(*pooled);
+        pooled.reset();
+    }
+    if (pooled) {
         hostPlaced = pooled->hostPlaced;
         memoryType = pooled->memoryType;
         buffer = pooled->buffer;

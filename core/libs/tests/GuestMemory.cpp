@@ -5932,6 +5932,38 @@ static void CheckPosixFixedFileReleasesFlexibleAccounting() {
     Require(sceKernelClose(fd) == 0);
     std::filesystem::remove(path);
 }
+
+static void CheckSharedMappingsAreTracked() {
+    constexpr std::size_t page = 0x4000;
+    const auto path = std::filesystem::path("anyps5-shared-tracking-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+    {
+        std::ofstream stream(path, std::ios::binary);
+        std::vector<char> data(page * 4, 0x35);
+        stream.write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+    const int fd = sceKernelOpen(path.string().c_str(), SCE_KERNEL_O_RDONLY, 0);
+    Require(fd >= 0);
+    auto* base = static_cast<unsigned char*>(mmap_nid_postfix(nullptr, page * 4, 1, 1, fd, 0));
+    Require(base != reinterpret_cast<void*>(-1) && base[page] == 0x35);
+    const auto shared = [&](std::size_t first, std::size_t last) {
+        const auto start = reinterpret_cast<std::uintptr_t>(base);
+        return QuerySharedMapping(start + page * first, start + page * last);
+    };
+    Require(shared(0, 1) && shared(1, 2) && shared(2, 3) && shared(3, 4));
+    Require(!shared(4, 5) && !shared(1, 1));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page) == 0);
+    Require(shared(0, 1) && !shared(1, 2) && shared(2, 3) && shared(3, 4) && shared(0, 4));
+    void* flexible = base + page * 2;
+    Require(sceKernelMapFlexibleMemory(&flexible, page, 3, 0x10) == 0 && flexible == base + page * 2);
+    Require(shared(0, 1) && !shared(1, 3) && shared(3, 4));
+    Require(sceKernelMprotect(base, page, 0) == 0);
+    Require(shared(0, 1));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 4) == 0);
+    Require(!shared(0, 4));
+    Require(sceKernelClose(fd) == 0);
+    std::filesystem::remove(path);
+}
 #endif
 
 static void CheckSceKernelMmap() {
@@ -6461,6 +6493,7 @@ int main(int argc, char** argv) {
         CheckPosixFixedAnonymousReleasesFlexibleAccounting();
 #if defined(__linux__) || defined(_WIN32)
         CheckPosixFixedFileReleasesFlexibleAccounting();
+        CheckSharedMappingsAreTracked();
 #endif
         return 0;
     }
@@ -6607,7 +6640,19 @@ int main(int argc, char** argv) {
     CheckMtypeprotectLeavesAReplacementAllocation();
     CheckReleaseOfManyViewsScalesLinearly();
     CheckPinnedRangeIsLeftOutOfNewLeases();
-    // The sync kept our DirectMemory remap path, so upstream's alias-wait lease checks above are not run here.
+    CheckFixedRemapKeepsTheTargetRunOutOfLeasesDuringTheAliasWait();
+    CheckFailedFixedRemapKeepsTheLeasedNeighbourVisible();
+    CheckFixedMapWhoseAliasWaitFailsKeepsTheOverlap();
+    CheckNoOverwriteConflictRefusesWithoutWaitingForAliases();
+    CheckMunmapFinishesWhileWorkersLeaseAcrossTheRunEdge();
+    CheckFixedReservationFinishesWhileWorkersLeaseAcrossTheRunEdge();
+    CheckMprotectFinishesWhileWorkersLeaseEverySpan();
+    CheckMprotectWhosePinWaitFailsChangesNoSpan();
+    CheckMprotectRebuildsItsSpansAfterTheWait();
+    CheckReleaseFinishesWhileWorkersLeaseEveryView();
+    CheckFixedSystemFlexibleMapOverAnAllocationShrunkDuringTheWait();
+    CheckDirectMapHintLeavesAMappingMadeDuringTheAliasWait();
+    CheckDirectMapStopsWaitingForAnAliasUnmappedDuringTheWait();
     CheckBreakingAResidentRunKeepsConcurrentAccesses();
     CheckRemappedDirectMemoryIsChargedOnce();
     CheckFixedRemapReprotectsHost();

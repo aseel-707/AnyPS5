@@ -903,6 +903,33 @@ void digestTests(const Context& context) {
     ClearCachedTextures(context.device);
 }
 
+void digestMemoTests(const Context& context) {
+    Require(AgcDriver::GuestMemory::DigestEpochMemo() == AgcDriver::GuestMemory::DigestMemoMode::On, "the digest memo fixture runs with the memo off");
+    Block block(context);
+    ClearCachedTextures(context.device);
+    const auto address = block.Surface(0);
+    auto* guest = reinterpret_cast<std::uint8_t*>(address);
+    std::memset(guest, 0xa1, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto first = Sampled(context, address);
+    Require(!first->ViewsStorageImage() && TextureCacheUsage().digestEntries == 1, "the digest memo fixture does not keep page digests");
+    Require(Sampled(context, address) == first, "an unchanged surface did not serve its snapshot");
+    const auto before = AgcDriver::GuestMemory::DigestMemoCounted();
+    Require(Sampled(context, address) == first, "a repeat lookup did not serve its snapshot");
+    const auto after = AgcDriver::GuestMemory::DigestMemoCounted();
+#ifdef _WIN32
+    Require(after.hits == before.hits + 1u, "a repeat lookup inside one collect epoch was not answered from the snapshot's digest memo");
+#else
+    Require(after.unlisted > before.unlisted, "a repeat lookup did not go through the snapshot's digest memo");
+#endif
+    guest[SurfaceBytes / 2u] ^= 0x40u;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto changed = Sampled(context, address);
+    Require(changed != first, "a surface changed before a new collect epoch still served the old snapshot");
+    Require(Sampled(context, address) == changed && Sampled(context, address) == changed, "the remade snapshot was not served again");
+    ClearCachedTextures(context.device);
+}
+
 std::array<std::uint32_t, 8> LinearDescriptor(std::uint64_t address, std::uint32_t side) {
     auto words = Descriptor(address, side);
     words[3] = 0xfacu | (Type2D << 28u);
@@ -2287,6 +2314,12 @@ int main(int argc, char** argv) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             if (!resourceCacheTests(context, mode)) return VulkanTestSkipped;
             std::puts("resource cache tests passed");
+            return 0;
+        }
+        if (mode == "digest-memo") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            digestMemoTests(context);
+            std::puts("sampled digest memo tests passed");
             return 0;
         }
         if (mode == "resource-replaced") {
