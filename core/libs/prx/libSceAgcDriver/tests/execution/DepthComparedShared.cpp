@@ -449,6 +449,7 @@ void WriteBackRecorder(const Context& context, DirectMemory& memory, std::string
     const auto observed = std::make_shared<Observation>();
     mirror->SetWriteBackObserver([observed, base = memory.Address()](std::uint64_t address, std::span<const std::byte> bytes) {
         Require(address >= base && address - base <= Bytes && bytes.size() <= Bytes - (address - base), "unexpected write-back snapshot range");
+        Require((address - base) % Page == 0 && bytes.size() % Page == 0, "a write-back snapshot range does not cover whole pages");
         std::ranges::copy(bytes, observed->bytes.begin() + static_cast<std::ptrdiff_t>(address - base));
     });
     const auto store = [&] {
