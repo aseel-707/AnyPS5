@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include <algorithm>
 #include <atomic>
@@ -598,9 +599,37 @@ void InlineAttachmentLists() {
     Check(emptyInline.Span().size() == 1 && emptyInline.Span()[0] == 9, "an attachment list without inline slots lost its fallback");
 }
 
+#ifdef _WIN32
+void HeldBytesFollowTheHeap(bool traced) {
+    const auto before = AgcDriver::HostAllocatorHeld();
+    Check(before.has_value() == traced, "the allocator counts its bytes only while host memory is traced");
+    if (!before || !traced) return;
+    constexpr std::size_t large = 3 * 1024 * 1024, medium = 64 * 1024;
+    void* volatile largeBlock = ::operator new(large);
+    void* volatile mediumBlock = ::operator new(medium);
+    const auto held = AgcDriver::HostAllocatorHeld();
+    Check(held->large >= before->large + large && held->large < before->large + large + medium, "a large block is counted at its size");
+    Check(held->medium >= before->medium + medium && held->medium < before->medium + 2 * medium, "a medium block is counted at its size");
+    ::operator delete(largeBlock);
+    ::operator delete(mediumBlock, medium);
+    const auto after = AgcDriver::HostAllocatorHeld();
+    Check(after->large == before->large && after->medium == before->medium, "freed blocks leave the count");
+    constexpr std::size_t blocks = 4096, small = 512;
+    static void* kept[blocks];
+    for (auto& block : kept) block = ::operator new(small);
+    Check(AgcDriver::HostAllocatorHeld()->small >= after->small + blocks / 2 * small, "small blocks are counted");
+    const auto full = AgcDriver::HostAllocatorHeld()->small;
+    for (auto* block : kept) ::operator delete(block, small);
+    Check(AgcDriver::HostAllocatorHeld()->small < full, "small blocks returned to the heap leave the count");
+}
+#endif
+
 }
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifdef _WIN32
+    HeldBytesFollowTheHeap(argc == 2 && std::strcmp(argv[1], "traced") == 0);
+#endif
     InlineAttachmentLists();
     OnFreshThread(EverySizeRoundTrips);
     OnFreshThread(SizedDeletesKeepTheirClass);

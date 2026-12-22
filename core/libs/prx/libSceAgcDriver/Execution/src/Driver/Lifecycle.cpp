@@ -173,6 +173,7 @@ Driver::~Driver() {
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix(nullptr);
     stop();
     HeapOwnerBytes(HeapOwner::DispatchCache).fetch_sub(dispatchCacheVariantBytes, std::memory_order_relaxed);
+    HeapOwnerBytes(HeapOwner::DrawCache).fetch_sub(drawCacheVariantBytes, std::memory_order_relaxed);
 }
 
 void Driver::Shutdown() {

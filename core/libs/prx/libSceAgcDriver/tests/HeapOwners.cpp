@@ -38,7 +38,7 @@ void counting() {
         OwnedBytes<HeapOwner::DepthPlaneCopies> depth(2 * MiB);
         Require(held() == moved.capacity() && HeapOwnerBytes(HeapOwner::DepthPlaneCopies).load() == depth.capacity(), "one owner's buffer was counted for another");
         const auto report = ReadHeapOwners();
-        Require(report.storageImageCopies == held() && report.depthPlaneCopies == depth.capacity() && report.stencilPlaneCopies == 0 && report.dispatchCache == 0, "the report does not hold each owner's count");
+        Require(report.storageImageCopies == held() && report.depthPlaneCopies == depth.capacity() && report.stencilPlaneCopies == 0 && report.dispatchCache == 0 && report.drawCache == 0, "the report does not hold each owner's count");
     }
     Require(held() == 0 && HeapOwnerBytes(HeapOwner::DepthPlaneCopies).load() == 0, "destroyed buffers are still counted");
 }
@@ -55,10 +55,13 @@ void threads() {
 }
 
 void format() {
-    const HeapOwnerReport report{1024 * MiB, 592 * MiB, 596 * MiB, 3 * MiB / 2, 208 * MiB, MiB, 41 * MiB};
-    const std::string owners = "[heap-owners] dispatch cache 1024.0 MiB, storage image copies 592.0, depth plane copies 596.0, stencil plane copies 1.5, shader results 208.0, shader result tables 1.0, resource plans 41.0; ";
-    Require(FormatHeapOwners(report, 4116 * MiB) == owners + "listed 2463.5 of 4116.0 MiB committed by the process heap", "the report line differs: " + FormatHeapOwners(report, 4116 * MiB));
-    Require(FormatHeapOwners(report, std::nullopt) == owners + "listed 2463.5 MiB, process heap size unavailable", "the report line without a heap size differs: " + FormatHeapOwners(report, std::nullopt));
+    const HeapOwnerReport report{1024 * MiB, 250 * MiB, 592 * MiB, 596 * MiB, 3 * MiB / 2, 208 * MiB, MiB, 41 * MiB, std::nullopt};
+    const std::string owners = "[heap-owners] dispatch cache 1024.0 MiB, draw cache 250.0, storage image copies 592.0, depth plane copies 596.0, stencil plane copies 1.5, shader results 208.0, shader result tables 1.0, resource plans 41.0; ";
+    Require(FormatHeapOwners(report, 4116 * MiB) == owners + "listed 2713.5 of 4116.0 MiB committed by the process heap", "the report line differs: " + FormatHeapOwners(report, 4116 * MiB));
+    Require(FormatHeapOwners(report, std::nullopt) == owners + "listed 2713.5 MiB, process heap size unavailable", "the report line without a heap size differs: " + FormatHeapOwners(report, std::nullopt));
+    auto traced = report;
+    traced.operatorNew = HostAllocatorHeldBytes{700 * MiB, 900 * MiB, 1400 * MiB + MiB / 2};
+    Require(FormatHeapOwners(traced, 4116 * MiB) == owners + "listed 2713.5 of 4116.0 MiB committed by the process heap; operator new of the driver library holds 3000.5 MiB: 700.0 in blocks up to 4 KiB, 900.0 up to 1 MiB, 1400.5 larger", "the report line with the allocator's bytes differs: " + FormatHeapOwners(traced, 4116 * MiB));
 }
 
 }

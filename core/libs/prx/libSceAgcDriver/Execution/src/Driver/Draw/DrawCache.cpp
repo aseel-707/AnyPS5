@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include <algorithm>
@@ -141,12 +142,14 @@ void Driver::chargeDrawEntry(DrawEntry& entry) {
     dischargeDrawEntry(entry);
     entry.chargedRecipeBytes = drawRecipeBytes(entry);
     drawCacheVariantBytes += *entry.chargedRecipeBytes;
+    HeapOwnerBytes(HeapOwner::DrawCache).fetch_add(*entry.chargedRecipeBytes, std::memory_order_relaxed);
 }
 
 void Driver::dischargeDrawEntry(DrawEntry& entry) {
     const auto bytes = entry.chargedRecipeBytes.value_or(0);
     assert(drawCacheVariantBytes >= bytes);
     drawCacheVariantBytes -= bytes;
+    HeapOwnerBytes(HeapOwner::DrawCache).fetch_sub(bytes, std::memory_order_relaxed);
     entry.chargedRecipeBytes.reset();
 }
 
@@ -190,9 +193,11 @@ void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
     if (added) {
         ++drawCacheVariants;
         drawCacheVariantBytes += bytes;
+        HeapOwnerBytes(HeapOwner::DrawCache).fetch_add(bytes, std::memory_order_relaxed);
     } else {
         --drawCacheVariants;
         drawCacheVariantBytes -= bytes;
+        HeapOwnerBytes(HeapOwner::DrawCache).fetch_sub(bytes, std::memory_order_relaxed);
     }
 }
 
@@ -311,6 +316,7 @@ bool Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
             driver.drawShapes.clear();
             driver.drawOrder.clear();
             driver.drawCacheVariants = 0;
+            HeapOwnerBytes(HeapOwner::DrawCache).fetch_sub(driver.drawCacheVariantBytes, std::memory_order_relaxed);
             driver.drawCacheVariantBytes = 0;
         }
     } update{*this};

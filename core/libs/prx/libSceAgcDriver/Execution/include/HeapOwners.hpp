@@ -12,7 +12,7 @@
 
 namespace AgcDriver {
 
-enum class HeapOwner : std::uint8_t { DispatchCache, StorageImageCopies, DepthPlaneCopies, StencilPlaneCopies, Count };
+enum class HeapOwner : std::uint8_t { DispatchCache, DrawCache, StorageImageCopies, DepthPlaneCopies, StencilPlaneCopies, Count };
 
 std::atomic<std::uint64_t>& HeapOwnerBytes(HeapOwner owner);
 
@@ -47,14 +47,26 @@ struct HeapOwnerAllocator {
 template<HeapOwner Owner>
 using OwnedBytes = std::vector<std::byte, HeapOwnerAllocator<std::byte, Owner>>;
 
+struct HostAllocatorHeldBytes {
+    std::uint64_t small = 0;
+    std::uint64_t medium = 0;
+    std::uint64_t large = 0;
+};
+
+#ifdef _WIN32
+std::optional<HostAllocatorHeldBytes> HostAllocatorHeld() noexcept;
+#endif
+
 struct HeapOwnerReport {
     std::uint64_t dispatchCache = 0;
+    std::uint64_t drawCache = 0;
     std::uint64_t storageImageCopies = 0;
     std::uint64_t depthPlaneCopies = 0;
     std::uint64_t stencilPlaneCopies = 0;
     std::uint64_t shaderResults = 0;
     std::uint64_t shaderResultTables = 0;
     std::uint64_t resourcePlans = 0;
+    std::optional<HostAllocatorHeldBytes> operatorNew;
 };
 
 HeapOwnerReport ReadHeapOwners();

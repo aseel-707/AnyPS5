@@ -1,5 +1,6 @@
 #ifdef _WIN32
 
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -23,6 +24,45 @@ constexpr std::uintptr_t HeldBits = Granule - 1;
 constexpr std::size_t LargeThreadBytes = 4 * 1024 * 1024;
 constexpr std::size_t LargeClassBytes = 256 * 1024;
 constexpr std::uint32_t TrimInterval = 1u << 16;
+
+constexpr std::size_t LargestMedium = 1024 * 1024;
+
+std::atomic<std::int64_t> heldBytes[3];
+
+bool ReadTracing() noexcept {
+    const DWORD error = GetLastError();
+    SetLastError(ERROR_SUCCESS);
+    const bool set = GetEnvironmentVariableW(L"APS5_TRACE_HOST_MEMORY", nullptr, 0) != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+    SetLastError(error);
+    return set;
+}
+
+bool Tracing() noexcept {
+    enum : int { Unknown, Off, On };
+    static constinit std::atomic<int> state{Unknown};
+    auto current = state.load(std::memory_order_relaxed);
+    if (current == Unknown) {
+        const int read = ReadTracing() ? On : Off;
+        current = state.compare_exchange_strong(current, read, std::memory_order_relaxed) ? read : current;
+    }
+    return current == On;
+}
+
+void Count(void* block, std::int64_t sign) noexcept {
+    const auto bytes = _msize(block);
+    heldBytes[bytes <= LargestCached ? 0 : bytes <= LargestMedium ? 1 : 2].fetch_add(sign * static_cast<std::int64_t>(bytes), std::memory_order_relaxed);
+}
+
+void* HeapAllocate(std::size_t bytes) noexcept {
+    void* block = std::malloc(bytes);
+    if (block != nullptr && Tracing()) Count(block, 1);
+    return block;
+}
+
+void HeapFree(void* block) noexcept {
+    if (Tracing()) Count(block, -1);
+    std::free(block);
+}
 
 constexpr std::uint16_t Depth(std::size_t sizeClass) {
     if (sizeClass >= SharedClasses) return static_cast<std::uint16_t>(std::max<std::size_t>(2, LargeClassBytes / ((sizeClass + 1) * Granule)));
@@ -102,7 +142,7 @@ void Drain(Cache* cache) noexcept {
     for (std::size_t sizeClass = 0; sizeClass < Classes; ++sizeClass) {
         while (FreeBlock* block = cache->heads[sizeClass]) {
             cache->heads[sizeClass] = Next(block);
-            std::free(block);
+            HeapFree(block);
         }
         cache->counts[sizeClass] = 0;
     }
@@ -182,7 +222,7 @@ void TrimLarge(Cache* cache) noexcept {
         while (FreeBlock* block = cache->heads[sizeClass]) {
             cache->heads[sizeClass] = Next(block);
             cache->largeBytes -= Held(block, sizeClass);
-            std::free(block);
+            HeapFree(block);
         }
         cache->counts[sizeClass] = 0;
     }
@@ -228,12 +268,12 @@ void* TryAllocate(std::size_t bytes) noexcept {
                 }
                 if (next != nullptr) _mm_prefetch(reinterpret_cast<const char*>(next), _MM_HINT_T0);
                 if (Held(block, sizeClass) >= bytes || _msize(block) >= bytes) return block;
-                if (sizeClass == 0 || !Keep(cache, block, sizeClass * Granule)) std::free(block);
+                if (sizeClass == 0 || !Keep(cache, block, sizeClass * Granule)) HeapFree(block);
             }
         }
-        return std::malloc((sizeClass + 1) * Granule);
+        return HeapAllocate((sizeClass + 1) * Granule);
     }
-    return std::malloc(bytes);
+    return HeapAllocate(bytes);
 }
 
 void* Allocate(std::size_t bytes) {
@@ -255,9 +295,15 @@ void Release(void* block, std::size_t bytes = 0) noexcept {
                 return;
         }
     }
-    std::free(block);
+    HeapFree(block);
 }
 
+}
+
+std::optional<AgcDriver::HostAllocatorHeldBytes> AgcDriver::HostAllocatorHeld() noexcept {
+    if (!Tracing()) return std::nullopt;
+    const auto held = [](int kind) { return static_cast<std::uint64_t>(std::max<std::int64_t>(0, heldBytes[kind].load(std::memory_order_relaxed))); };
+    return HostAllocatorHeldBytes{held(0), held(1), held(2)};
 }
 
 std::size_t HostAllocatorLargeBytes() noexcept {
