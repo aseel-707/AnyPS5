@@ -1672,6 +1672,24 @@ void verifyFullQueuePersist() {
     }
 }
 
+void verifyPreparedShaderMapped() {
+    ShaderDiskCache::Flush();
+    ComputeRequest fresh(true);
+    fresh.code = {0xbf800009u, 0xbf810000u};
+    fresh.request.shader.code = fresh.code;
+    fresh.request.shader.codeAddress = 0x79000u;
+    const auto before = ShaderDiskCache::Totals();
+    const auto handle = PrepareShader(fresh.request);
+    require(handle != nullptr && handle->artifact != nullptr && !handle->artifact->artifact.spirv.empty(), "prepared shader: cold prepare returned no SPIR-V");
+    require(ShaderDiskCache::Totals().misses == before.misses + 1, "prepared shader: the prepare did not miss the disk cache");
+    require(handle->artifact->artifact.spirv.Mapped(), "prepared shader: a cold prepared shader holds heap SPIR-V instead of its mapped cache entry");
+    require(ShaderDiskCache::Totals().writes == before.writes + 1, "prepared shader: the variant was not written before the prepare returned");
+    ShaderDiskCache::Flush();
+    require(ShaderDiskCache::Totals().writes == before.writes + 1, "prepared shader: the variant was written twice");
+    const auto again = PrepareShader(fresh.request);
+    require(again != nullptr && again->artifact == handle->artifact, "prepared shader: a second prepare did not reuse the mapped variant");
+}
+
 void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
     setEnvironment("APS5_KEEP_SPECIALIZED_MIB", "64");
     const auto status = RunSelf(self, "--load");
@@ -3538,6 +3556,7 @@ int main(int argc, char** argv) {
         verifyPersist();
         verifyAsyncPersistSwap();
         verifyFullQueuePersist();
+        verifyPreparedShaderMapped();
         verifyReleaseMapped();
         verifyMappedBytes();
         verifyAcrossProcesses(ArgumentPath(argv, 0));
