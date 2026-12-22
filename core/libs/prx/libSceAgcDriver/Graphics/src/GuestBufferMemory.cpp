@@ -3425,6 +3425,18 @@ const EvictingRefusal* rememberedEvictingRefusal(const Context& context, HostImp
     const bool stepDown = refusal.ranges.size() > 1 && refusal.window != 0;
     const auto room = refusal.room - std::min(refusal.room, refusal.budget - budget);
     if (stepDown && room >= refusal.minRangeBytes) return nullptr;
+    if (refusal.ranges.size() == 1 && refusal.rangeWindow != 0) {
+        const auto range = refusal.ranges.front().lock();
+        if (!range) {
+            state.evictingRefusals.erase(it);
+            return nullptr;
+        }
+        if (range->bytes > refusal.rangeWindow) {
+            if (refusal.bytes > refusal.rangeWindow) return nullptr;
+            const auto bounds = importWindowBounds(*range, begin, end, context.hostImportAlignment, refusal.rangeWindow);
+            if (!bounds || bounds->first > refusal.base || bounds->second < refusal.base + refusal.bytes) return nullptr;
+        }
+    }
     if (budget < refusal.budget) {
         if (const auto grown = state.growth.find(refusal.base); grown != state.growth.end() && grown->second.end == refusal.base + refusal.bytes && grown->second.blocked == GrowthBlock::Budget) {
             grown->second.budget = budget;
@@ -3435,6 +3447,7 @@ const EvictingRefusal* rememberedEvictingRefusal(const Context& context, HostImp
 }
 
 const HostImport* importAccess(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, ImportRequester requester) {
+    if (const auto* entry = findImport(state, begin, end)) return entry;
     auto* const trace = activeTraceThread();
     const auto traceStart = trace != nullptr ? TraceClock::now() : TraceClock::time_point{};
     if (const auto* refused = rememberedEvictingRefusal(context, state, begin, end, requester)) {
@@ -3446,7 +3459,7 @@ const HostImport* importAccess(const Context& context, HostImports& state, std::
         traceBudgetReject(trace, traceStart, refused->bytes, true);
         return nullptr;
     }
-    if (!runCovers(lease, begin, end)) return findImport(state, begin, end);
+    if (!runCovers(lease, begin, end)) return nullptr;
     const auto* entry = importAllocation(context, state, begin, lease, requester, end);
     return entry != nullptr && findImport(state, begin, end) == entry ? entry : nullptr;
 }

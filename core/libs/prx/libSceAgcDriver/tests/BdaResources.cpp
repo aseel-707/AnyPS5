@@ -2783,6 +2783,63 @@ void hostImportBudgetRejectRecoveryTests(const Context& context) {
     Require(HostImportFor(importing, addrLarge, 16) != nullptr, "large windowed range remained negatively cached after budget increased");
 }
 
+void hostImportStraddlingRefusalWindowTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t cellBytes = std::size_t{64} << 20u;
+    constexpr std::size_t largeBytes = 2 * cellBytes;
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    auto* large = static_cast<std::uint8_t*>(::operator new(largeBytes, std::align_val_t{piece}));
+    std::memset(large, 0x4d, piece);
+    std::memset(large + cellBytes - piece, 0x5e, 2 * piece);
+    struct Cleanup {
+        VkDevice device;
+        std::uint8_t* large;
+        ~Cleanup() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(large);
+            }
+            ClearHostImports(device);
+            SetHostImportBudget(0);
+            ::operator delete(large, std::align_val_t{piece});
+        }
+    } cleanup{importing.device, large};
+    ClearHostImports(importing.device);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(large, largeBytes, true, true, true);
+    }
+    SetHostImportBudget(cellBytes + (std::uint64_t{32} << 20u));
+    const auto base = reinterpret_cast<std::uintptr_t>(large);
+    Require(HostImportFor(importing, base + cellBytes - 16, 32) == nullptr, "straddling 128 MiB access over 96 MiB budget was unexpectedly imported");
+    const auto* cellImport = HostImportFor(importing, base + 4096, 16);
+    Require(cellImport != nullptr && cellImport->base == base && cellImport->bytes == cellBytes, "single-cell access inside 128 MiB range was falsely rejected after a larger straddling refusal");
+}
+
+void hostImportStalePathLiveImportTests(const Context& context) {
+    PieceWindow window(context);
+    constexpr auto piece = PieceWindow::Piece;
+    SetHostImportBudget(2 * piece);
+    window.Add(0, 2 * piece);
+    const auto* live = HostImportFor(window.importing, window.Address(0), 16);
+    Require(live != nullptr && live->base == window.Address(0) && live->bytes == 2 * piece, "initial two-piece import did not succeed");
+    {
+        GuestBufferMemory upload(window.importing);
+        upload.Upload(false);
+        upload.WriteBack();
+    }
+    window.Add(2 * piece, 2 * piece);
+    SetHostImportBudget(piece);
+    Require(HostImportFor(window.importing, window.Address(2 * piece), 16) == nullptr, "four-piece run over one-piece budget was unexpectedly imported");
+    window.Add(8 * piece, piece);
+    const auto* afterStale = HostImportFor(window.importing, window.Address(0), 16);
+    Require(afterStale == live, "stale-registry HostImportFor hid a live import behind an overlapping larger refusal");
+    window.Remove(8 * piece);
+    const auto* afterStaleJoined = HostImportJoinedFor(window.importing, window.Address(0), 16);
+    Require(afterStaleJoined == live, "stale-registry HostImportJoinedFor hid a live import behind an overlapping larger refusal");
+}
+
 void importDeviceBudgetTests() {
     constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
     constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
@@ -6060,6 +6117,8 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
     importValidityCachedBudgetTests(context);
     hostImportBudgetRejectAttributionTests(context);
     hostImportBudgetRejectRecoveryTests(context);
+    hostImportStraddlingRefusalWindowTests(context);
+    hostImportStalePathLiveImportTests(context);
     std::cout << "host imports stay while their ranges are unchanged and retire when their backing changes\n";
 }
 
@@ -6346,6 +6405,8 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     evictingRefusalStepDownTests(context);
     hostImportBudgetRejectAttributionTests(context);
     hostImportBudgetRejectRecoveryTests(context);
+    hostImportStraddlingRefusalWindowTests(context);
+    hostImportStalePathLiveImportTests(context);
     importDeviceBudgetTests();
     importMixedAllocationErrorTests(context);
     importCeilingTests(context, access, false);
