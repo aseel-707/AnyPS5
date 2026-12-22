@@ -857,8 +857,10 @@ ShaderRecompiler::RecompileRequest LayoutPairRequest(std::span<const std::uint32
 }
 
 void verifyLayoutPairVariant(const ShaderRecompiler::SourceHandle& paired, const ShaderRecompiler::SourceHandle& isolated) {
-    const auto& left = *paired.artifact;
-    const auto& right = *isolated.artifact;
+    const auto leftVariant = paired.artifact.Load();
+    const auto rightVariant = isolated.artifact.Load();
+    const auto& left = *leftVariant;
+    const auto& right = *rightVariant;
     require(left.artifact.spirv == right.artifact.spirv, "layout pair: the SPIR-V differs from an isolated compile");
     require(left.bindings.layout == right.bindings.layout && left.bindings.layout.UsesPushData() == right.bindings.layout.UsesPushData() && left.bindings.pushConstantOffsetBytes == right.bindings.pushConstantOffsetBytes && left.bindings.pushConstantSizeBytes == right.bindings.pushConstantSizeBytes, "layout pair: the binding layout or push range differs from an isolated compile");
     const auto& a = left.artifact;

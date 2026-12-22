@@ -1995,6 +1995,7 @@ private:
         std::shared_ptr<const std::vector<std::uint32_t>> words;
         std::function<void(std::shared_ptr<const CompiledVariant>)> onMapped;
         std::size_t variantBytes = 0;
+        std::weak_ptr<const CompiledVariant> overflowed{};
     };
 
     static std::size_t queuedSpirvBytes(const std::shared_ptr<const CompiledVariant>& variant) {
@@ -2130,7 +2131,11 @@ private:
                 write(job);
                 return;
             }
-            if (job.variantBytes != 0 && queuedVariantBytes != 0 && queuedVariantBytes + job.variantBytes > MaxQueuedVariantBytes) return;
+            if (job.variantBytes != 0 && queuedVariantBytes != 0 && queuedVariantBytes + job.variantBytes > MaxQueuedVariantBytes) {
+                job.overflowed = job.variant;
+                job.variant.reset();
+                job.variantBytes = 0;
+            }
             if (job.words == nullptr) {
                 const auto variantBytes = job.variantBytes;
                 jobs.push_back(std::move(job));
@@ -2172,8 +2177,9 @@ private:
                 queuedVariantBytes -= job.variantBytes;
                 writing = true;
                 lock.unlock();
+                if (job.variant == nullptr) job.variant = job.overflowed.lock();
                 try {
-                    write(job);
+                    if (job.variant != nullptr || job.plan != nullptr || job.words != nullptr) write(job);
                 } catch (const std::exception&) {
                     writeFailures.fetch_add(1, std::memory_order_relaxed);
                 }

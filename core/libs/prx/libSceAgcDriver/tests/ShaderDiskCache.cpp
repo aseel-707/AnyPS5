@@ -1607,6 +1607,70 @@ void verifyAsyncPersistSwap() {
     require(ShaderDiskCache::Totals().hits == afterFlush.hits, "async persist: post-flush lookups hit disk instead of swapped in-memory entries");
 }
 
+struct HeldWriter {
+    HeldWriter() {
+        ShaderDiskCache::Flush();
+        ShaderDiskCache::HoldWrites(true);
+    }
+    ~HeldWriter() { Release(); }
+    HeldWriter(const HeldWriter&) = delete;
+    HeldWriter& operator=(const HeldWriter&) = delete;
+    void Release() { ShaderDiskCache::HoldWrites(false); }
+};
+
+void verifyPreparedHandleSwap() {
+    ComputeRequest prepared(true);
+    prepared.code = {0xbf800009u, 0xbf810000u};
+    prepared.request.shader.code = prepared.code;
+    prepared.request.shader.codeAddress = 0x79000u;
+    HeldWriter writer;
+    const auto handle = PrepareShader(prepared.request);
+    const auto again = PrepareShader(prepared.request);
+    require(!GetPreparedArtifact(*handle).spirv.Mapped(), "prepared handle swap: the cold preparation returned mapped SPIR-V");
+    require(handle->artifact == again->artifact, "prepared handle swap: two preparations of one shader hold different variants");
+    const auto words = GetPreparedArtifact(*handle).spirv.Copy();
+    const auto variantId = GetPreparedArtifact(*handle).variantId;
+    const auto heap = GetPreparedArtifact(*handle).spirv.Weaken();
+    writer.Release();
+    ShaderDiskCache::Flush();
+    require(heap.Expired(), "prepared handle swap: a registered shader still holds its heap SPIR-V after the write");
+    const auto swapped = GetPreparedArtifact(*handle);
+    require(swapped.spirv.Mapped() && swapped.variantId == variantId, "prepared handle swap: the handle does not hold the mapped variant");
+    require(std::ranges::equal(swapped.spirv.Words(), words), "prepared handle swap: the mapped SPIR-V differs from the compiled SPIR-V");
+    const auto later = PrepareShader(prepared.request);
+    require(later->artifact == handle->artifact, "prepared handle swap: a preparation after the swap holds another variant");
+}
+
+void verifyQueueOverflowIsWritten() {
+    constexpr std::size_t words = (40u << 20u) / sizeof(std::uint32_t);
+    const auto makeVariant = [](std::uint32_t fill) {
+        auto variant = sampleVariant();
+        variant.artifact.spirv = InternSpirv(std::vector<std::uint32_t>(words, fill));
+        return std::make_shared<const CompiledVariant>(std::move(variant));
+    };
+    std::array<SampleRequest, 3> samples;
+    for (std::size_t index = 0; index < samples.size(); ++index) samples[index].request.shader.codeAddress = 0xa0000u + index * 0x1000u;
+    std::array<std::shared_ptr<const CompiledVariant>, 3> variants{makeVariant(1u), makeVariant(2u), makeVariant(3u)};
+    std::array<std::shared_ptr<const CompiledVariant>, 3> mapped;
+    HeldWriter writer;
+    const auto before = ShaderDiskCache::Totals();
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        ShaderDiskCache::PersistAsync(samples[index].Key(), variants[index], [&, index](std::shared_ptr<const CompiledVariant> variant) { mapped[index] = std::move(variant); });
+    }
+    const std::weak_ptr<const CompiledVariant> released = variants[2];
+    variants[2].reset();
+    require(released.expired(), "queue overflow: a variant past the queue's limit is kept alive by the queue");
+    writer.Release();
+    ShaderDiskCache::Flush();
+    const auto after = ShaderDiskCache::Totals();
+    require(after.writes == before.writes + 2u && after.writeFailures == before.writeFailures, "queue overflow: the live variants were not both written");
+    for (std::size_t index = 0; index < 2u; ++index) {
+        require(mapped[index] != nullptr && mapped[index]->artifact.spirv.Mapped(), "queue overflow: a live variant was not mapped after its write");
+        require(std::ranges::equal(mapped[index]->artifact.spirv.Words(), variants[index]->artifact.spirv.Words()), "queue overflow: a mapped variant differs from its source");
+    }
+    require(mapped[2] == nullptr, "queue overflow: a released variant was mapped");
+}
+
 void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
     setEnvironment("APS5_KEEP_SPECIALIZED_MIB", "64");
     const auto status = RunSelf(self, "--load");
@@ -3472,6 +3536,8 @@ int main(int argc, char** argv) {
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
         verifyAsyncPersistSwap();
+        verifyPreparedHandleSwap();
+        verifyQueueOverflowIsWritten();
         verifyReleaseMapped();
         verifyMappedBytes();
         verifyAcrossProcesses(ArgumentPath(argv, 0));

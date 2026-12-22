@@ -565,7 +565,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     // title issues every frame (0x1048947300 at the intro video). APS5_NO_FAILURE_MEMO=1 rebuilds.
     std::exception_ptr planFailure;
     std::unique_ptr<IrProgram> program;
-    std::vector<std::shared_ptr<const CompiledVariant>> variants;
+    std::vector<SharedVariant> variants;
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
     std::unique_ptr<ResultMemoTable> maskedMemo;
@@ -2101,11 +2101,13 @@ void swapMappedVariant(const std::weak_ptr<SourceEntry>& weakSource, std::uint64
     std::lock_guard lock(source->mutex);
     const std::uint32_t* previousSpirvData = nullptr;
     std::size_t previousSpirvSize = 0;
-    for (auto& candidate : source->variants) {
-        if (candidate != nullptr && candidate->artifact.variantId == variantId) {
-            previousSpirvData = candidate->artifact.spirv.data();
-            previousSpirvSize = candidate->artifact.spirv.size();
-            candidate = mapped;
+    std::shared_ptr<const CompiledVariant> previousVariant;
+    for (const auto& candidate : source->variants) {
+        previousVariant = candidate.Load();
+        if (previousVariant != nullptr && previousVariant->artifact.variantId == variantId) {
+            previousSpirvData = previousVariant->artifact.spirv.data();
+            previousSpirvSize = previousVariant->artifact.spirv.size();
+            candidate.Replace(mapped);
             break;
         }
     }
@@ -2135,7 +2137,7 @@ void swapMappedVariant(const std::weak_ptr<SourceEntry>& weakSource, std::uint64
     }
 }
 
-std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
+SharedVariant findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
     for (const auto& candidate : source.variants) {
         if (sameLayout(candidate->layout, request.layout)) {
@@ -2187,7 +2189,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         persistCompiled = disk;
     }
     source.program.reset();
-    source.variants.push_back(variant);
+    const auto& shared = source.variants.emplace_back(variant);
     if (persistCompiled) {
         const auto weakSource = source.weak_from_this();
         const auto variantId = variant->artifact.variantId;
@@ -2195,7 +2197,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
             swapMappedVariant(weakSource, variantId, std::move(mapped));
         });
     }
-    return variant;
+    return shared;
 }
 
 RecompileResult materializeVariant(SourceEntry& source, const RecompileRequest& request, const ResourceSnapshot& snapshot) {
@@ -2203,7 +2205,7 @@ RecompileResult materializeVariant(SourceEntry& source, const RecompileRequest& 
     bool cacheHit = false;
     {
         std::lock_guard lock(source.mutex);
-        variant = findOrCompileVariant(source, request, cacheHit);
+        variant = findOrCompileVariant(source, request, cacheHit).Load();
     }
     auto result = materializeResult(*variant, request, snapshot);
     result.cacheHit = cacheHit;
@@ -2887,7 +2889,7 @@ std::shared_ptr<const RecompileResult> materializeMemoized(SourceEntry& source, 
     bool cacheHit = false;
     {
         std::lock_guard lock(source.mutex);
-        variant = findOrCompileVariant(source, request, cacheHit);
+        variant = findOrCompileVariant(source, request, cacheHit).Load();
     }
     return materializePreparedMemoized(source, variant, request, snapshot, cacheHit, memoHit);
 }
@@ -3087,15 +3089,16 @@ void BuildPreparedShaderKey(const RecompileRequest& request, std::vector<std::ui
 bool MatchesPreparedShader(const RecompileRequest& request, const SourceHandle& handle, std::span<const std::uint64_t> key) {
     if (handle.source == nullptr || handle.artifact == nullptr) return false;
     const auto& layout = request.layout;
-    const auto& prepared = handle.artifact->bindings.layout;
-    if (layout.descriptorSet != handle.artifact->layout.descriptorSet || layout.firstBinding != handle.artifact->layout.firstBinding) return false;
+    const auto variant = handle.artifact.Load();
+    const auto& prepared = variant->bindings.layout;
+    if (layout.descriptorSet != variant->layout.descriptorSet || layout.firstBinding != variant->layout.firstBinding) return false;
     if (layout.pushConstantOffsetBytes % 4u != 0u || layout.pushConstantSizeBytes % 4u != 0u || layout.pushConstantOffsetBytes > NativePushConstantSize || layout.pushConstantSizeBytes > NativePushConstantSize - layout.pushConstantOffsetBytes) return false;
     const auto words = prepared.ShaderDataDwords();
     const auto pushSize = layout.pushConstantSizeBytes / 4u;
-    const auto dataSize = !handle.artifact->artifact.stencilReferences.empty() && pushSize != 0u ? pushSize - 1u : pushSize;
+    const auto dataSize = !variant->artifact.stencilReferences.empty() && pushSize != 0u ? pushSize - 1u : pushSize;
     const bool usesPush = words != 0u && words <= dataSize;
     if (prepared.UsesPushData() != usesPush) return false;
-    if (!handle.artifact->artifact.stencilReferences.empty() && (prepared.stencilReferenceDword >= layout.pushConstantSizeBytes / 4u || prepared.stencilReferenceDword != (usesPush ? words : 0u))) return false;
+    if (!variant->artifact.stencilReferences.empty() && (prepared.stencilReferenceDword >= layout.pushConstantSizeBytes / 4u || prepared.stencilReferenceDword != (usesPush ? words : 0u))) return false;
     if (!std::ranges::equal(key, handle.staticKey) || handle.source->code.size() != request.shader.code.size()) return false;
     return handle.source->code.data() == request.shader.code.data() || std::ranges::equal(handle.source->code, request.shader.code);
 }
@@ -3139,8 +3142,8 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     requireCaptureLowering(request, capture);
-    if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);
-    auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot));
+    if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact.Load(), request, capture.snapshot, true, nullptr);
+    auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact.Load(), request, capture.snapshot));
     result->cacheHit = true;
     return result;
 }
@@ -3149,7 +3152,7 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::MaterializeIfMe
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     requireCaptureLowering(request, capture);
     if (!request.useCache || !ResultMemo()) return nullptr;
-    return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr, true, contended);
+    return materializePreparedMemoized(*handle->source, handle->artifact.Load(), request, capture.snapshot, true, nullptr, true, contended);
 }
 
 PreparedShaderInvocation PreparedShaderInvocation::Rebound(const RecompileRequest& request) const {
@@ -3166,7 +3169,7 @@ std::uint64_t PreparedShaderInvocation::SnapshotKey(const ResourceCapture& captu
     return key;
 }
 
-const CompiledShaderArtifact& GetPreparedArtifact(const SourceHandle& handle) {
+CompiledShaderArtifact GetPreparedArtifact(const SourceHandle& handle) {
     if (handle.artifact == nullptr) throw std::runtime_error("ShaderRecompiler: prepared artifact is missing");
     return handle.artifact->artifact;
 }
@@ -3174,7 +3177,8 @@ const CompiledShaderArtifact& GetPreparedArtifact(const SourceHandle& handle) {
 std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest& request, const SourceHandle& handle) {
     if (handle.artifact == nullptr || !MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (!request.target.registrationModules || !handle.artifact->artifact.registrationModule) return nullptr;
-    const auto& info = handle.artifact->info.info;
+    const auto variant = handle.artifact.Load();
+    const auto& info = variant->info.info;
     if (std::ranges::any_of(info.buffers, [](const BufferResource& buffer) { return buffer.descriptorFormatted; }) || std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return FoldsTexelOffsets(sampler) || (sampler.uses & SamplerUseGatherLod) != 0u; })) return nullptr;
     ResourceSnapshot snapshot;
     snapshot.buffers.assign(info.buffers.size(), {{}, 4u});
@@ -3183,15 +3187,15 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
     snapshot.userData.assign(RuntimeAbi::UserDataCapacity, 0u);
     snapshot.flattenedSrt.assign(1u, 0u);
     snapshot.tables.tables.resize(ResourceMaterializer::ImageTableCount(info));
-    return std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, snapshot, true));
+    return std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, true));
 }
 
 std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle) {
     if (!MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (capture.source != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     requireCaptureLowering(request, capture);
-    if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle.source, handle.artifact, request, capture.snapshot, true, nullptr);
-    auto result = std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, capture.snapshot));
+    if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle.source, handle.artifact.Load(), request, capture.snapshot, true, nullptr);
+    auto result = std::make_shared<RecompileResult>(materializeResult(*handle.artifact.Load(), request, capture.snapshot));
     result->cacheHit = true;
     return result;
 }

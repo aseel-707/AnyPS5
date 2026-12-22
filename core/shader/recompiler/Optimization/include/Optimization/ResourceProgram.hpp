@@ -4,8 +4,11 @@
 #include "Recompiler.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <utility>
 
 namespace ShaderRecompiler {
 
@@ -54,9 +57,34 @@ struct ResourceCapture {
 // the target); the vertex stages' input validation is repeated per capture because it reads V#
 // fields the key does not cover. Null for a request that bypasses the cache (useCache false).
 struct CompiledVariant;
+class SharedVariant {
+public:
+    SharedVariant() = default;
+    explicit SharedVariant(std::shared_ptr<const CompiledVariant> variant) : cell(variant == nullptr ? nullptr : std::make_shared<Cell>(std::move(variant))) {}
+    [[nodiscard]] std::shared_ptr<const CompiledVariant> Load() const {
+        if (cell == nullptr) return nullptr;
+        std::lock_guard lock(cell->mutex);
+        return cell->variant;
+    }
+    void Replace(std::shared_ptr<const CompiledVariant> variant) const {
+        std::lock_guard lock(cell->mutex);
+        cell->variant.swap(variant);
+    }
+    std::shared_ptr<const CompiledVariant> operator->() const { return Load(); }
+    bool operator==(const SharedVariant& other) const { return cell == other.cell; }
+    bool operator==(std::nullptr_t) const { return cell == nullptr; }
+
+private:
+    struct Cell {
+        explicit Cell(std::shared_ptr<const CompiledVariant> variant) : variant(std::move(variant)) {}
+        std::mutex mutex;
+        std::shared_ptr<const CompiledVariant> variant;
+    };
+    std::shared_ptr<Cell> cell;
+};
 struct SourceHandle {
     std::shared_ptr<SourceEntry> source;
-    std::shared_ptr<const CompiledVariant> artifact;
+    SharedVariant artifact;
     std::vector<std::uint64_t> staticKey;
 };
 class PreparedShaderInvocation {
@@ -81,7 +109,7 @@ private:
 [[nodiscard]] bool MatchesPreparedShader(const RecompileRequest& request, const SourceHandle& handle);
 void BuildPreparedShaderKey(const RecompileRequest& request, std::vector<std::uint64_t>& key);
 [[nodiscard]] bool MatchesPreparedShader(const RecompileRequest& request, const SourceHandle& handle, std::span<const std::uint64_t> key);
-[[nodiscard]] const CompiledShaderArtifact& GetPreparedArtifact(const SourceHandle& handle);
+[[nodiscard]] CompiledShaderArtifact GetPreparedArtifact(const SourceHandle& handle);
 [[nodiscard]] std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest& request, const SourceHandle& handle);
 [[nodiscard]] std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle);
 [[nodiscard]] std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& request);
