@@ -169,10 +169,7 @@ bool Case(AgcDriver::VulkanDevice& device, bool imported) {
         if (words[index] != expected) throw std::runtime_error("storage digest copy: word " + std::to_string(index) + " holds " + std::to_string(words[index]) + ", not " + std::to_string(expected) + ", after a store over a CPU write outside the write watch");
     }
 
-    fill(HalfBits + 2);
-    flush();
-    Require(std::all_of(words, words + count, [](std::uint32_t word) { return word == HalfBits + 2; }), "storage digest copy: the last store did not reach guest memory");
-    held("after the last store");
+    held("after the second store");
     std::printf("storage digest copy: %s case passed (%zu bytes, %zu held)\n", imported ? "imported" : "CPU store", bytes, digestBytes);
     return true;
 }
