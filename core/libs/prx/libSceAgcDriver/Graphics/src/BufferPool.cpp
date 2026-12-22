@@ -267,7 +267,7 @@ bool BufferPool::heapOverBudget(std::uint32_t memoryType) {
     const auto heapBit = 1u << memoryProperties.memoryTypes[memoryType].heapIndex;
     const auto now = std::chrono::steady_clock::now();
     if (heapRead != std::chrono::steady_clock::time_point{} && now - heapRead < std::chrono::milliseconds(100)) return (heapOver & heapBit) != 0;
-    const auto reported = ReadMemoryBudget(memoryProperties2, physical, memoryProperties);
+    const auto reported = ReadCacheMemoryBudget(memoryProperties2, physical, memoryProperties);
     heapRead = now;
     heapOver = 0;
     for (std::uint32_t heap = 0; heap < memoryProperties.memoryHeapCount && heap < VK_MAX_MEMORY_HEAPS; ++heap) {

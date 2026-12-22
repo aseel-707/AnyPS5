@@ -1,9 +1,20 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryBudget.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace AgcDriver::Graphics {
 
@@ -73,6 +84,84 @@ VkPhysicalDeviceMemoryBudgetPropertiesEXT ReadMemoryBudget(PFN_vkGetPhysicalDevi
     VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
     query(physical, &properties);
     CapDeviceLocalBudget(memory, reported, cap);
+    return reported;
+}
+
+namespace {
+
+std::atomic<const HostCommitReport*> hostCommitForTest{nullptr};
+
+void reportCommitBound(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& before, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& after, std::uint64_t available, std::uint64_t reserve) {
+    static std::atomic<std::int64_t> next{0};
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto due = next.load(std::memory_order_relaxed);
+    if (now < due || !next.compare_exchange_strong(due, now + 10000, std::memory_order_relaxed)) return;
+    for (std::uint32_t heap = 0; heap < std::min<std::uint32_t>(memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS); ++heap) {
+        if (after.heapBudget[heap] == before.heapBudget[heap]) continue;
+        std::fprintf(stderr, "[gpu] texture cache budget of device-local heap %u bound to %llu of %llu MiB (%llu MiB in use): Windows can commit %llu MiB more and %llu MiB stay reserved (APS5_COMMIT_RESERVE_MIB)\n", heap,
+            static_cast<unsigned long long>(after.heapBudget[heap] >> 20u), static_cast<unsigned long long>(before.heapBudget[heap] >> 20u), static_cast<unsigned long long>(before.heapUsage[heap] >> 20u),
+            static_cast<unsigned long long>(available >> 20u), static_cast<unsigned long long>(reserve >> 20u));
+    }
+}
+
+}
+
+void OverrideHostCommitForTest(const HostCommitReport* report) {
+    hostCommitForTest.store(report, std::memory_order_release);
+}
+
+std::optional<HostCommitReport> ReadHostCommit() {
+    if (const auto* report = hostCommitForTest.load(std::memory_order_acquire); report != nullptr) return *report;
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) == 0) return std::nullopt;
+    return HostCommitReport{status.ullAvailPageFile, status.ullTotalPhys};
+#else
+    return std::nullopt;
+#endif
+}
+
+std::uint64_t HostCommitReserve(const char* text, std::uint64_t physical) {
+    const auto parsed = ParseDeviceLocalBudgetCap(text);
+    if (text == nullptr || *text == '\0' || parsed.invalid) return physical / 8u;
+    return parsed.bytes;
+}
+
+bool BoundDeviceLocalBudgetByCommit(const VkPhysicalDeviceMemoryProperties& memory, VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported, std::uint64_t available, std::uint64_t reserve) {
+    if (reserve == 0) return false;
+    bool bound = false;
+    for (std::uint32_t heap = 0; heap < std::min<std::uint32_t>(memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS); ++heap) {
+        auto& budget = reported.heapBudget[heap];
+        const auto usage = reported.heapUsage[heap];
+        if ((memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0 || budget == 0) continue;
+        std::uint64_t affordable = 0;
+        if (available >= reserve) {
+            const auto room = available - reserve;
+            affordable = usage <= std::numeric_limits<std::uint64_t>::max() - room ? usage + room : std::numeric_limits<std::uint64_t>::max();
+        } else {
+            affordable = usage - std::min<std::uint64_t>(usage, reserve - available);
+        }
+        affordable = std::max<std::uint64_t>(affordable, 1u);
+        if (affordable >= budget) continue;
+        budget = affordable;
+        bound = true;
+    }
+    return bound;
+}
+
+VkPhysicalDeviceMemoryBudgetPropertiesEXT ReadCacheMemoryBudget(PFN_vkGetPhysicalDeviceMemoryProperties2 query, VkPhysicalDevice physical, const VkPhysicalDeviceMemoryProperties& memory) {
+    auto reported = ReadMemoryBudget(query, physical, memory);
+    const auto commit = ReadHostCommit();
+    if (!commit) return reported;
+    static const char* const text = [] {
+        const char* value = std::getenv("APS5_COMMIT_RESERVE_MIB");
+        if (ParseDeviceLocalBudgetCap(value).invalid) std::fprintf(stderr, "[gpu] APS5_COMMIT_RESERVE_MIB=%s is not a whole number of MiB; an eighth of the physical memory stays reserved\n", value);
+        return value;
+    }();
+    const auto reserve = HostCommitReserve(text, commit->physical);
+    const auto before = reported;
+    if (BoundDeviceLocalBudgetByCommit(memory, reported, commit->available, reserve)) reportCommitBound(memory, before, reported, commit->available, reserve);
     return reported;
 }
 

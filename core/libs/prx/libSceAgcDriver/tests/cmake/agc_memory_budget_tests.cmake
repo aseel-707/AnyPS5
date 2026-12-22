@@ -36,3 +36,14 @@ foreach(agcBudgetCase IN ITEMS "unset|unset:|off" "zero|set:0|off" "7110|set:711
         set_tests_properties(agc_memory_budget_${agcBudgetName} PROPERTIES FAIL_REGULAR_EXPRESSION "FAILED:;not a whole number")
     endif()
 endforeach()
+
+foreach(agcCommitCase IN ITEMS "default|unset:|2048" "off|set:0|off" "3072|set:3072|3072")
+    string(REPLACE "|" ";" agcCommitFields "${agcCommitCase}")
+    list(GET agcCommitFields 0 agcCommitName)
+    list(GET agcCommitFields 1 agcCommitValue)
+    list(GET agcCommitFields 2 agcCommitExpected)
+    add_test(NAME agc_memory_budget_commit_${agcCommitName} COMMAND agc_memory_budget_tests --commit ${agcCommitExpected})
+    set_tests_properties(agc_memory_budget_commit_${agcCommitName} PROPERTIES TIMEOUT 30
+            FAIL_REGULAR_EXPRESSION "FAILED:"
+            ENVIRONMENT_MODIFICATION "${agcMemoryBudgetEnvironment};APS5_DEVICE_LOCAL_BUDGET_MIB=unset:;APS5_TEXTURE_BUDGET_DEMAND=unset:;APS5_COMMIT_RESERVE_MIB=${agcCommitValue}")
+endforeach()
