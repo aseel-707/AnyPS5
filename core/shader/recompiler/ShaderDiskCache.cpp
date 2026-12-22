@@ -29,6 +29,7 @@
 #include "ShaderCacheSourceVersion.hpp"
 #include "prx/libc/include/RemoveTree.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1882,7 +1883,7 @@ public:
         if (!WriteFileAtomically(path, file)) return nullptr;
         writes.fetch_add(1, std::memory_order_relaxed);
         bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
-        return mapPersistedVariant(key, variant, file, path);
+        return mapPersistedVariant(key, variant, std::span(file).first(std::min(file.size(), sizeof(FileHeader))), file.size(), path);
     }
 
     void PersistAsync(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant, std::function<void(std::shared_ptr<const CompiledVariant>)> onMapped) {
@@ -1995,6 +1996,9 @@ private:
         std::shared_ptr<const std::vector<std::uint32_t>> words;
         std::function<void(std::shared_ptr<const CompiledVariant>)> onMapped;
         std::size_t variantBytes = 0;
+        bool written = false;
+        std::array<std::byte, sizeof(FileHeader)> header{};
+        std::size_t fileBytes = 0;
     };
 
     static std::size_t queuedSpirvBytes(const std::shared_ptr<const CompiledVariant>& variant) {
@@ -2002,11 +2006,12 @@ private:
         return variant->artifact.spirv.Words().size_bytes();
     }
 
-    static std::shared_ptr<const CompiledVariant> mapPersistedVariant(std::span<const std::byte> key, const CompiledVariant& variant, std::span<const std::byte> file, const std::filesystem::path& path) {
+    static std::shared_ptr<const CompiledVariant> mapPersistedVariant(std::span<const std::byte> key, const CompiledVariant& variant, std::span<const std::byte> header, std::size_t fileBytes, const std::filesystem::path& path) {
+        if (header.size() != sizeof(FileHeader)) return nullptr;
         auto mapped = MapFile(path);
         if (mapped == nullptr) return nullptr;
         const auto bytes = mapped->Bytes();
-        if (bytes.size() != file.size() || bytes.size() < sizeof(FileHeader) || std::memcmp(bytes.data(), file.data(), sizeof(FileHeader)) != 0) return nullptr;
+        if (bytes.size() != fileBytes || bytes.size() < sizeof(FileHeader) || std::memcmp(bytes.data(), header.data(), sizeof(FileHeader)) != 0) return nullptr;
         const auto expectedWords = variant.artifact.spirv.Words();
         const auto countOffset = PayloadOffset(key.size()) + sizeof(std::uint32_t);
         const auto spirvOffset = countOffset + sizeof(std::uint64_t);
@@ -2130,7 +2135,23 @@ private:
                 write(job);
                 return;
             }
-            if (job.variantBytes != 0 && queuedVariantBytes != 0 && queuedVariantBytes + job.variantBytes > MaxQueuedVariantBytes) return;
+            if (job.variantBytes != 0 && queuedVariantBytes != 0 && queuedVariantBytes + job.variantBytes > MaxQueuedVariantBytes) {
+                lock.unlock();
+                bool published = false;
+                try {
+                    published = publish(job);
+                } catch (const std::exception&) {
+                    writeFailures.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!published || job.onMapped == nullptr) return;
+                job.variantBytes = 0;
+                lock.lock();
+                if (stopping) return;
+                jobs.push_back(std::move(job));
+                lock.unlock();
+                wake.notify_one();
+                return;
+            }
             if (job.words == nullptr) {
                 const auto variantBytes = job.variantBytes;
                 jobs.push_back(std::move(job));
@@ -2195,19 +2216,26 @@ private:
         runningWriters.fetch_sub(1, std::memory_order_acq_rel);
     }
 
-    void write(const Job& job) {
+    bool publish(Job& job) {
         const auto path = directory / EntryName(job.key);
         const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : job.words != nullptr ? wrapEntry(job.key, std::as_bytes(std::span(*job.words))) : EncodeEntry(job.key, *job.variant);
-        if (!file.empty() && WriteFileAtomically(path, file)) {
-            (job.plan != nullptr ? planWrites : job.words != nullptr ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
-            bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
-            if (job.variant != nullptr && job.onMapped != nullptr) {
-                if (auto swapped = mapPersistedVariant(job.key, *job.variant, file, path)) job.onMapped(std::move(swapped));
-            }
-        } else {
+        if (file.size() < sizeof(FileHeader) || !WriteFileAtomically(path, file)) {
             const auto failures = writeFailures.fetch_add(1, std::memory_order_relaxed);
             if (failures < 4) std::fprintf(stderr, "[shader-disk-cache] cannot write %s\n", path.string().c_str());
+            return false;
         }
+        (job.plan != nullptr ? planWrites : job.words != nullptr ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
+        bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
+        std::memcpy(job.header.data(), file.data(), sizeof(FileHeader));
+        job.fileBytes = file.size();
+        job.written = true;
+        return true;
+    }
+
+    void write(Job& job) {
+        if (!job.written && !publish(job)) return;
+        if (job.variant == nullptr || job.onMapped == nullptr) return;
+        if (auto swapped = mapPersistedVariant(job.key, *job.variant, job.header, job.fileBytes, directory / EntryName(job.key))) job.onMapped(std::move(swapped));
     }
 
     static std::optional<std::chrono::system_clock::time_point> lastWriteTime(const std::filesystem::path& path) {
