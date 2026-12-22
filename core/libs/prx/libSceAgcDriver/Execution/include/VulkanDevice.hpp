@@ -93,7 +93,7 @@ public:
     bool HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
     bool HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
     enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
-    ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);
+    ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts, const ShaderRecompiler::RecompileResult& shader);
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
     enum class PipelineAhead { Built, Building, Start, Unavailable };
@@ -477,6 +477,8 @@ public:
     static constexpr std::uint32_t SplitSelectMaxTargets = 64u;
 
 private:
+    template<class Probe>
+    ColdIndirectResult checkColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts, Probe* probe);
     static constexpr std::uint32_t SplitSelectTargetWords = 4u;
     static constexpr std::uint32_t SplitSelectCountWords = SplitSelectTargetWords + 2u * SplitSelectMaxTargets;
     static constexpr std::uint32_t SplitSelectArgumentWords = SplitSelectCountWords + SplitSelectMaxTargets + 4u;

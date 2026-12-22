@@ -917,7 +917,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         recordQueuedLabelsBeforeRead(submission.queue);
         std::array<std::uint32_t, 3> counts{};
-        if (localDevice->CheckColdIndirectArguments(indirectArguments, counts) == VulkanDevice::ColdIndirectResult::Empty) {
+        if (localDevice->CheckColdIndirectArguments(indirectArguments, counts, *compiledResult) == VulkanDevice::ColdIndirectResult::Empty) {
             noteColdIndirectSkip(address, compiledResult->spirv.size(), indirectArguments, counts);
             auto& resolved = resolvedAhead();
             resolved.erase(currentPacketOffset());

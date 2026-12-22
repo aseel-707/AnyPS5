@@ -1,5 +1,6 @@
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ColdIndirectHooks.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -959,7 +960,10 @@ void ReportHookSyncs(HookSyncStats& stats) {
 class HookSyncScope {
 public:
     HookSyncScope(const Recorder& recorder, std::uint64_t address, std::size_t bytes) : enabled(HookSyncProfiled()), address(address), bytes(bytes) {
-        if (!enabled) return;
+        if (!enabled) {
+            if (coldSite) coldSite.Begin(ColdTiming::PendingWrite, std::chrono::steady_clock::now());
+            return;
+        }
         info = recorder.DescribePendingWrite(address, bytes, true);
         const auto packet = GuestMemory::CurrentPacket();
         key = HookSyncKey{packet.queue, packet.opcode, GuestMemory::CurrentReadSite(), {}};
@@ -974,10 +978,13 @@ public:
             std::memcpy(before.data(), reinterpret_cast<const void*>(address), bytes);
         }
         start = std::chrono::steady_clock::now();
+        coldSite.Begin(ColdTiming::PendingWrite, start);
     }
     ~HookSyncScope() {
-        if (!enabled) return;
+        if (!enabled && !coldSite) return;
         const auto now = std::chrono::steady_clock::now();
+        coldSite.End(now);
+        if (!enabled) return;
         const auto ms = std::chrono::duration<double, std::milli>(now - start).count();
         auto& stats = HookSyncs();
         auto& totals = stats.byKey[key];
@@ -1028,6 +1035,7 @@ public:
 
 private:
     static constexpr std::size_t CompareLimit = 65536;
+    ColdTiming::HookWindow::Site coldSite;
     bool enabled;
     std::uint64_t address;
     std::size_t bytes;
@@ -1117,17 +1125,23 @@ void CountRecordedStoreSkip(const HookSyncKey& key, std::size_t evicted) {
 class RecordedStoreSyncScope {
 public:
     RecordedStoreSyncScope(const Recorder& recorder, std::uint64_t address, std::size_t bytes, const StorageTexture::AccessClassification& classification, bool stored, const HookSyncKey& key) : enabled(HookSyncProfiled()), address(address), bytes(bytes), classification(classification), stored(stored), key(key) {
-        if (!enabled) return;
+        if (!enabled) {
+            if (coldSite) coldSite.Begin(ColdTiming::RecordedStore, std::chrono::steady_clock::now());
+            return;
+        }
         batchesInFlight = recorder.InFlightBatches();
         if (!GuestMemory::WritesGuestMemory(key.site) && bytes <= CompareLimit && GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) {
             before.resize(bytes);
             std::memcpy(before.data(), reinterpret_cast<const void*>(address), bytes);
         }
         start = std::chrono::steady_clock::now();
+        coldSite.Begin(ColdTiming::RecordedStore, start);
     }
     ~RecordedStoreSyncScope() {
-        if (!enabled) return;
+        if (!enabled && !coldSite) return;
         const auto now = std::chrono::steady_clock::now();
+        coldSite.End(now);
+        if (!enabled) return;
         const auto ms = std::chrono::duration<double, std::milli>(now - start).count();
         auto& stats = RecordedStoreSyncs();
         std::lock_guard lock(stats.mutex);
@@ -1157,6 +1171,7 @@ public:
 
 private:
     static constexpr std::size_t CompareLimit = 65536;
+    ColdTiming::HookWindow::Site coldSite;
     bool enabled;
     std::uint64_t address;
     std::size_t bytes;
