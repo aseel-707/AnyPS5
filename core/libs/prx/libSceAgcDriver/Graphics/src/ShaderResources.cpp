@@ -195,7 +195,23 @@ struct CommittedSlabs {
 struct CachedSnapshot {
     std::vector<std::byte> bytes;
     std::optional<CommittedSlabs> slabs;
-    std::vector<std::uint64_t> digests;
+    GuestMemory::DigestMemo digestMemo;
+    std::atomic<bool> memoClaimed{false};
+};
+
+class DigestMemoClaim {
+public:
+    explicit DigestMemoClaim(CachedSnapshot& snapshot) : snapshot(snapshot), owned(!snapshot.memoClaimed.exchange(true, std::memory_order_acquire)) {}
+    ~DigestMemoClaim() {
+        if (owned) snapshot.memoClaimed.store(false, std::memory_order_release);
+    }
+    DigestMemoClaim(const DigestMemoClaim&) = delete;
+    DigestMemoClaim& operator=(const DigestMemoClaim&) = delete;
+    bool Owned() const { return owned; }
+
+private:
+    CachedSnapshot& snapshot;
+    bool owned;
 };
 
 struct CachedTexture {
@@ -485,8 +501,8 @@ SnapshotsHeld snapshotsHeld(const TextureCache& cache) {
         if (entry.snapshot == nullptr) continue;
         held.copyEntries += entry.snapshot->bytes.capacity() != 0 ? 1u : 0u;
         held.copyBytes += entry.snapshot->bytes.capacity();
-        held.digestEntries += entry.snapshot->digests.capacity() != 0 ? 1u : 0u;
-        held.digestBytes += entry.snapshot->digests.capacity() * sizeof(std::uint64_t);
+        held.digestEntries += entry.snapshot->digestMemo.Digests().capacity() != 0 ? 1u : 0u;
+        held.digestBytes += entry.snapshot->digestMemo.Digests().capacity() * sizeof(std::uint64_t);
     }
     return held;
 }
@@ -1463,14 +1479,17 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     if (needsCompare) {
         const auto equalsCommitted = [&] {
             if (candidateSnapshot == nullptr) return false;
-            const bool digested = !candidateSnapshot->slabs.has_value() && candidateSnapshot->digests.size() == GuestMemory::DigestPages(address, bytes) && !candidateSnapshot->digests.empty();
+            const bool digested = !candidateSnapshot->slabs.has_value() && candidateSnapshot->digestMemo.Digests().size() == GuestMemory::DigestPages(address, bytes) && !candidateSnapshot->digestMemo.Digests().empty();
             if (!digested && (candidateSnapshot->slabs.has_value() ? candidateSnapshot->bytes.size() != snapshotBytes(candidateSnapshot->slabs, bytes) : candidateSnapshot->bytes.empty())) return false;
-            if (Recorder::SnapshotWriteOverlaps(address, bytes)) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
+            const bool gpuWritePending = Recorder::SnapshotWriteOverlaps(address, bytes);
+            if (gpuWritePending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
             const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
             if (candidateSnapshot->slabs.has_value()) return equalsCommittedSlabs(address, *candidateSnapshot->slabs, candidateSnapshot->bytes);
             if (!digested) return GuestMemory::EqualsCommitted(address, candidateSnapshot->bytes);
             counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
-            return GuestMemory::EqualsCommittedDigests(address, bytes, candidateSnapshot->digests);
+            const DigestMemoClaim claim(*candidateSnapshot);
+            if (!claim.Owned()) return GuestMemory::EqualsCommittedDigests(address, bytes, candidateSnapshot->digestMemo.Digests());
+            return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, candidateSnapshot->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps);
         };
         if (equalsCommitted()) {
             LookupRecord record{hitTexture.get(), resource, guestBytes, *keys, generation, nullptr};
@@ -1587,7 +1606,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         entry.accounted = entry.texture->AllocationBytes();
         if (snapshot->bytes.size() > SnapshotCompareBytes && (entry.generation != 0 || entry.untracked[0] != 0)) toPark = std::move(snapshot->bytes);
         if (!snapshot->bytes.empty() && snapshotDigested(*keys, entry.generation, snapshot->slabs.has_value(), address, snapshot->bytes.size())) {
-            GuestMemory::PageDigests(address, snapshot->bytes, snapshot->digests);
+            snapshot->digestMemo.Reset(address, snapshot->bytes);
             if (snapshot->bytes.size() > SnapshotCompareBytes) toPark = std::move(snapshot->bytes);
             else snapshot->bytes = std::vector<std::byte>{};
             digestedSnapshot = true;
