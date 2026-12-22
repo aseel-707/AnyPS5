@@ -12,6 +12,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -497,7 +498,7 @@ FileStream* APS5_VABI fdopen_nid_postfix(int descriptor, const char* mode) {
         std::erase(nativeMode, 'x');
         const auto release = [](void* pointer) { ::operator delete(pointer); };
         std::unique_ptr<void, decltype(release)> storage(::operator new(sizeof(FileStream)), release);
-        auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+        auto preallocatedGate = std::make_shared<FileStreamGate>();
 #ifdef _WIN32
         const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
         if (handle == INVALID_HANDLE_VALUE) { errno = 9; return nullptr; }
@@ -609,7 +610,7 @@ static std::FILE* OpenDirectoryHandle(const std::filesystem::path& path) {
 static FileStream* OpenDirectoryStream(const std::filesystem::path& path) {
     const auto release = [](void* pointer) { ::operator delete(pointer); };
     std::unique_ptr<void, decltype(release)> storage(::operator new(sizeof(FileStream)), release);
-    auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+    auto preallocatedGate = std::make_shared<FileStreamGate>();
     auto* native = OpenDirectoryHandle(path);
     if (!native) return nullptr;
     auto* stream = new (storage.get()) FileStream(native, true, FileStream::Registration::Deferred);
@@ -729,7 +730,7 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
         if (requireSeekableRegular) { errno = 21; return nullptr; }
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
         if (!device) return nullptr;
-        auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+        auto preallocatedGate = std::make_shared<FileStreamGate>();
         auto stream = std::make_unique<FileStream>(device.get(), true, FileStream::Registration::Deferred);
         stream->MarkDirectory();
         stream->Register_nid_no_patch(std::move(preallocatedGate), identityOut);
@@ -759,7 +760,7 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     const int attached = ::fileno(native);
 #endif
     AppArchiveAttachMaterialized_nid_no_patch(attached, node);
-    auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+    auto preallocatedGate = std::make_shared<FileStreamGate>();
     auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
     stream->Register_nid_no_patch(std::move(preallocatedGate), identityOut);
     handle.release();
@@ -794,7 +795,7 @@ static FileStream* OpenStreamInternal(const char* filename, const char* mode, st
         if (parsed->writes) throw std::runtime_error(std::string("fopen_nid_postfix: writing to ") + filename + " is not implemented");
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
         if (!device) return nullptr;
-        auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+        auto preallocatedGate = std::make_shared<FileStreamGate>();
         auto stream = std::make_unique<FileStream>(device.get(), true, FileStream::Registration::Deferred);
         stream->MarkRandomDevice();
         stream->Register_nid_no_patch(std::move(preallocatedGate), identityOut);
@@ -831,7 +832,7 @@ static FileStream* OpenStreamInternal(const char* filename, const char* mode, st
     }
     if (parsed->append) static_cast<void>(std::fseek(handle.get(), 0, SEEK_END));
     if (parsed->writes) RecordWrittenPath_nid_no_patch(fpath);
-    auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+    auto preallocatedGate = std::make_shared<FileStreamGate>();
     auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
     stream->Register_nid_no_patch(std::move(preallocatedGate), identityOut);
     handle.release();
@@ -925,20 +926,20 @@ std::uint64_t& ReservedRegistryIdsRef_nid_no_patch() {
 
 }
 
-void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate,
+void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<FileStreamGate> preallocatedGate,
     std::uint64_t* identityOut) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
     if (stream->_registered_nid_no_patch) {
         if (identityOut) *identityOut = stream->_registryId_nid_no_patch;
         return;
     }
-    std::shared_ptr<std::recursive_mutex> gate;
+    std::shared_ptr<FileStreamGate> gate;
     std::FILE* const native = stream->RawHandle_nid_no_patch();
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr && !gate; cur = cur->_nextStream_nid_no_patch) {
         if (cur == stream) continue;
         if (cur->_gate_nid_no_patch && cur->RawHandle_nid_no_patch() == native) gate = cur->_gate_nid_no_patch;
     }
-    if (!gate) gate = preallocatedGate ? std::move(preallocatedGate) : std::make_shared<std::recursive_mutex>();
+    if (!gate) gate = preallocatedGate ? std::move(preallocatedGate) : std::make_shared<FileStreamGate>();
     auto& nextId = NextRegistryIdRef_nid_no_patch();
     if (nextId == 0 || ReservedRegistryIdsRef_nid_no_patch() > std::numeric_limits<std::uint64_t>::max() - nextId)
         throw std::runtime_error("FileStream: registry id overflow");
@@ -975,7 +976,7 @@ std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStre
             if (stream->_pinCount_nid_no_patch == std::numeric_limits<std::uint32_t>::max())
                 throw std::runtime_error("FileStream: pin count overflow");
             ++stream->_pinCount_nid_no_patch;
-            return stream->_gate_nid_no_patch;
+            return stream->GatePtr_nid_no_patch();
         }
     }
     return nullptr;
@@ -1057,7 +1058,7 @@ PinNextFileStream_nid_no_patch(std::uint64_t& cursor) {
         throw std::runtime_error("FileStream: pin count overflow");
     ++best->_pinCount_nid_no_patch;
     cursor = best->_registryId_nid_no_patch > 0 ? best->_registryId_nid_no_patch - 1 : 0;
-    return {best, best->_gate_nid_no_patch};
+    return {best, best->GatePtr_nid_no_patch()};
 }
 
 void DetachFileStreamAliasesForNative_nid_no_patch(FileStream* source, std::FILE* native) {
@@ -1088,7 +1089,7 @@ std::uint64_t FileStreamRegistrySnapshot_nid_no_patch() {
 
 void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* members, std::uint64_t snapshot) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-    source->ClearPushback();
+    source->ClearPushbackFor(members);
     if (!members) return;
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr; cur = cur->_nextStream_nid_no_patch) {
         if (cur == source || cur->_retired_nid_no_patch || cur->_registryId_nid_no_patch > snapshot
@@ -1104,7 +1105,6 @@ void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* me
 #endif
         cur->lowSurrogate = source->lowSurrogate;
         cur->pushedBack = source->pushedBack;
-        cur->ClearPushback();
         cur->seekableCache = source->seekableCache;
     }
 }
@@ -1353,6 +1353,27 @@ FileStream* APS5_VABI _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(const char* filen
     return _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(filename, legacyMode, protection);
 }
 
+#ifdef _WIN32
+extern "C++" {
+template <typename TTransfer>
+static std::size_t TransferStream(FileStream* stream, std::FILE* native, std::size_t bytes, TTransfer transfer) {
+    constexpr long UcrtError = 0x0010;
+    const NativeStreamLock lock(native);
+    const bool hadError = std::ferror(native) != 0;
+    std::size_t done = 0;
+    bool refused = false;
+    GuestArena::RetryWhileReplaced([&] {
+        if (refused && !hadError) std::atomic_ref<long>(reinterpret_cast<UcrtStreamState*>(native)->flags).fetch_and(~UcrtError);
+        _doserrno = 0;
+        done += transfer(done);
+        refused = done < bytes && GuestArena::HostRefusedBuffer(_doserrno) && stream->IsRegularFile();
+        return refused;
+    });
+    return done;
+}
+}
+#endif
+
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
@@ -1373,7 +1394,13 @@ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, File
     const int previousError = errno;
     errno = 0;
     if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
+#ifdef _WIN32
+    const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
+        return std::fread(static_cast<char*>(buffer) + done, 1, bytes - done, handle);
+    }) / size;
+#else
     const auto result = std::fread(buffer, size, count, handle);
+#endif
     const int nativeError = errno;
     stream->SyncStatus();
     if (nativeError != 0) errno = GuestErrnoFromHost_nid_no_patch(nativeError);
@@ -1396,7 +1423,13 @@ size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t coun
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buffer, bytes);
     const int previousError = errno;
     errno = 0;
+#ifdef _WIN32
+    const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
+        return std::fwrite(static_cast<const char*>(buffer) + done, 1, bytes - done, handle);
+    }) / size;
+#else
     const auto result = std::fwrite(buffer, size, count, handle);
+#endif
     const int nativeError = errno;
     if (result < count) stream->DropFailedUnbufferedWrite();
     stream->SyncStatus();
@@ -1574,16 +1607,72 @@ void APS5_VABI rewind_nid_postfix(FileStream* stream) {
     stream->ClearError();
 }
 
+static std::size_t FputsHostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long queried = sysconf(_SC_PAGESIZE);
+    return queried > 0 ? static_cast<std::size_t>(queried) : 4096;
+#endif
+}
+
+static void CopyFputsGuestChunk(void* destination, const char* source, std::size_t bytes) {
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes)) GuestFault_nid_no_patch("fputs_nid_postfix");
+}
+
+static std::size_t NextFputsGuestChunk(const char* str, std::size_t offset, char* chunk, std::size_t capacity, std::size_t page) {
+    const auto start = reinterpret_cast<std::uintptr_t>(str);
+    if (start > std::numeric_limits<std::uintptr_t>::max() - offset) GuestFault_nid_no_patch("fputs_nid_postfix");
+    const auto current = start + offset;
+    const auto remaining = page - current % page;
+    const auto count = remaining < capacity ? remaining : capacity;
+    CopyFputsGuestChunk(chunk, reinterpret_cast<const char*>(current), count);
+    return count;
+}
+
+static std::string CopyFputsGuestText(const char* str, char first) {
+    std::string text;
+    if (first == '\0') return text;
+    text.push_back(first);
+    const std::size_t page = FputsHostPageSize();
+    char chunk[256];
+    for (std::size_t offset = 1;;) {
+        const auto count = NextFputsGuestChunk(str, offset, chunk, sizeof(chunk), page);
+        if (const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count))) {
+            text.append(chunk, static_cast<std::size_t>(end - chunk));
+            return text;
+        }
+        text.append(chunk, count);
+        offset += count;
+    }
+}
+
 int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
     if (!str) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
     auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
-    if (*str != '\0' && !stream->SwitchToWriting()) return -1;
+    char first = 0;
+    CopyFputsGuestChunk(&first, str, 1);
+    if (first != '\0' && !stream->SwitchToWriting()) return -1;
+    std::string text;
+    try {
+        text = CopyFputsGuestText(str, first);
+    } catch (const std::bad_alloc&) {
+        stream->SyncStatus();
+        errno = 12;
+        return EOF;
+    } catch (const std::length_error&) {
+        stream->SyncStatus();
+        errno = 12;
+        return EOF;
+    }
     const int previousError = errno;
     errno = 0;
-    const int result = std::fputs(str, native);
+    const int result = std::fputs(text.c_str(), native);
     const int nativeError = errno;
     if (result == EOF) stream->DropFailedUnbufferedWrite();
     stream->SyncStatus();

@@ -55,6 +55,8 @@ void post(const NpUniversalDataSystemEvent& event, int context) {
 
 namespace Uds {
 
+bool PublicObjectIsLive(const void* target);
+
 Owned<NpUniversalDataSystemEvent>& PublicEvents() {
     return events();
 }
@@ -101,6 +103,8 @@ int APS5_VABI sceNpUniversalDataSystemCreateEvent(
     if (prop_ptr != nullptr) {
         auto* properties = &created->properties;
         if (!Uds::GuestCopyOutPreservingErrno(prop_ptr, &properties, sizeof(properties))) {
+            NpUniversalDataSystemEvent* cleared = nullptr;
+            static_cast<void>(Uds::GuestCopyOutPreservingErrno(new_event, &cleared, sizeof(cleared)));
             return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
         }
     }

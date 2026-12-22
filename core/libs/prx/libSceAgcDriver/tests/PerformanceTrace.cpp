@@ -304,8 +304,13 @@ void BatchIds() {
     thread.Add("Driver.Packet", nullptr, origin, origin + microseconds(30));
     AgcDriver::TraceBatchTag = 0;
     thread.Add("Driver.Packet", nullptr, origin + milliseconds(1), origin + milliseconds(1) + microseconds(30));
+    thread.AddBatchDetail("Recorder.Batch.open", nullptr, origin, origin, 42);
+    thread.AddBatchDetail("Recorder.Batch.wait", "unlocked", origin, origin + microseconds(1), 42);
+    thread.AddBatchDetail("Recorder.Batch.open", nullptr, origin, origin, 0);
     const auto snapshot = thread.Collect();
-    Check(snapshot.slices.size() == 2 && snapshot.slices[0].batch == 9 && snapshot.slices[1].batch == 0, "a slice did not take its thread's batch id");
+    Check(snapshot.slices.size() == 4 && snapshot.slices[0].batch == 9 && snapshot.slices[1].batch == 0, "a slice did not take its thread's batch id");
+    Check(snapshot.slices[2].batch == 42 && snapshot.slices[2].length == Clock::duration{}, "an explicit zero-duration batch event was lost");
+    Check(snapshot.slices[3].batch == 42 && snapshot.slices[3].length == microseconds(1), "a short batch wait was lost or inherited the thread batch id");
     const AgcDriver::TraceClockSample first{1000.0, origin + microseconds(10)};
     const AgcDriver::TraceClockSample last{41000.0, origin + microseconds(30)};
     const std::vector<AgcDriver::TraceGpuRange> ranges{{"batch", 5000.0, 9000.0, 3}};
@@ -348,7 +353,11 @@ void SummaryAllPhaseTotals() {
     for (const auto* scope : {"A", "B", "C", "D", "E", "F", "G", "H", "I"}) totals.push_back({scope, nullptr, milliseconds(1), 1});
     totals.push_back({"Small", nullptr, microseconds(5), 2});
     totals.push_back({"Driver.WorkerWait", nullptr, milliseconds(3), 4});
-    const std::vector<TraceThread::Snapshot> threads{{"a", {}, totals, false}, {"b", {}, {{"Small", nullptr, microseconds(7), 3}, {"Driver.WorkerWait", nullptr, milliseconds(2), 1}}, false}};
+    totals.push_back({"GuestBuffer.StagingCopy", nullptr, milliseconds(2), 3, 4096});
+    const std::vector<TraceThread::Snapshot> threads{
+        {"a", {}, totals, false},
+        {"b", {}, {{"Small", nullptr, microseconds(7), 3}, {"Driver.WorkerWait", nullptr, milliseconds(2), 1}, {"GuestBuffer.StagingCopy", nullptr, milliseconds(1), 2, 2048}}, false},
+    };
     const auto compact = TraceFormat::Summary(summary, threads, presents);
     Check(compact.find("\"phase_totals\":{") == std::string::npos, "compact summary exported the gated phase totals");
     Check(compact.find("\"Small\":{") == std::string::npos, "compact summary carried per-phase count objects");
@@ -356,6 +365,7 @@ void SummaryAllPhaseTotals() {
     const auto full = TraceFormat::Summary(summary, threads, presents);
     Check(full.find("\"phase_totals\":{") != std::string::npos, "full phase totals were not exported");
     Check(full.find("\"Small\":{\"count\":5,\"sum_ms\":0.012,\"ms_per_present\":0.006}") != std::string::npos, "short phase totals or counts did not merge across threads");
+    Check(full.find("\"GuestBuffer.StagingCopy\":{\"count\":5,\"sum_ms\":3.000,\"ms_per_present\":1.500,\"bytes\":6144}") != std::string::npos, "phase totals did not merge bytes alongside count and timing");
     Check(full.find("\"Driver.WorkerWait\":{\"count\":5,\"sum_ms\":5.000,\"ms_per_present\":2.500}") != std::string::npos, "the wait scope is missing from the phase totals");
     const auto topBegin = full.find("\"top_phases_ms_per_frame\":{");
     Check(topBegin != std::string::npos, "the top phases section is missing");
@@ -583,6 +593,11 @@ void TotalsSince() {
     Check(delta[0].length == milliseconds(6) && delta[0].count == 3, "a total was not reduced by the previous interval");
     Check(std::string_view(delta[1].scope) == "Driver.Completion" && delta[1].length == milliseconds(3) && delta[1].count == 2, "a total without a previous value changed");
     Check(TraceFormat::Since(now, {}).size() == 3, "the first interval dropped a total");
+    const std::vector<TraceThread::Total> bytesBefore{{"Graphics.Staging", nullptr, milliseconds(2), 1, 4096}};
+    const std::vector<TraceThread::Total> bytesNow{{"Graphics.Staging", nullptr, milliseconds(5), 2, 6144}, {"Graphics.Upload", nullptr, milliseconds(1), 1, 512}};
+    const auto bytesDelta = TraceFormat::Since(bytesNow, bytesBefore);
+    Check(bytesDelta.size() == 2 && bytesDelta[0].bytes == 2048, "an interval kept the bytes of the intervals before it");
+    Check(bytesDelta[1].bytes == 512, "a total without a previous value lost its bytes");
 }
 
 void IntervalSummaryFields() {

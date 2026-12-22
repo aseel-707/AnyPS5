@@ -265,6 +265,7 @@ public:
         const char* stage;
         Clock::duration length;
         std::uint64_t count;
+        std::uint64_t bytes = 0;
     };
 
     struct Snapshot {
@@ -286,9 +287,9 @@ public:
     TraceThread(const TraceThread&) = delete;
     TraceThread& operator=(const TraceThread&) = delete;
 
-    void Add(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end) {
+    void Add(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end, std::uint64_t bytes = 0) {
         const auto length = end - begin;
-        account(scope, stage, length);
+        account(scope, stage, length, 1, bytes);
         if (!buffering.load(std::memory_order_relaxed)) return;
         const auto present = presents.load(std::memory_order_relaxed);
         if (!sampled || present != sampledPresent) {
@@ -302,6 +303,10 @@ public:
         else append({scope, stage, begin, length, TraceBatchTag});
     }
 
+    void AddBatchDetail(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end, std::uint64_t batch) {
+        if (batch != 0 && buffering.load(std::memory_order_relaxed)) append({scope, stage, begin, end - begin, batch});
+    }
+
     void Count(const char* scope, std::uint64_t amount = 1) {
         if (amount != 0) account(scope, nullptr, {}, amount);
     }
@@ -311,7 +316,7 @@ public:
         for (const auto& entry : entries) {
             const auto* scope = entry.scope.load(std::memory_order_acquire);
             if (scope == nullptr) continue;
-            snapshot.totals.push_back({scope, entry.stage.load(std::memory_order_relaxed), Clock::duration(entry.length.load(std::memory_order_relaxed)), entry.count.load(std::memory_order_relaxed)});
+            snapshot.totals.push_back({scope, entry.stage.load(std::memory_order_relaxed), Clock::duration(entry.length.load(std::memory_order_relaxed)), entry.count.load(std::memory_order_relaxed), entry.bytes.load(std::memory_order_relaxed)});
         }
         snapshot.eventsLost = lost.load(std::memory_order_acquire);
         if (snapshot.eventsLost != 0) snapshot.eventsFullAt = Clock::time_point(Clock::duration(firstLost.load(std::memory_order_relaxed)));
@@ -326,6 +331,7 @@ private:
         std::atomic<const char*> stage{nullptr};
         std::atomic<Clock::rep> length{0};
         std::atomic<std::uint64_t> count{0};
+        std::atomic<std::uint64_t> bytes{0};
     };
 
     void append(const Slice& slice) {
@@ -340,7 +346,7 @@ private:
         used.store(index + 1, std::memory_order_release);
     }
 
-    void account(const char* scope, const char* stage, Clock::duration length, std::uint64_t amount = 1) {
+    void account(const char* scope, const char* stage, Clock::duration length, std::uint64_t amount = 1, std::uint64_t bytes = 0) {
         const auto key = reinterpret_cast<std::uintptr_t>(scope) ^ (reinterpret_cast<std::uintptr_t>(stage) >> 3);
         const auto hash = static_cast<std::size_t>((static_cast<std::uint64_t>(key) * 0x9e3779b97f4a7c15ull) >> 55);
         for (std::size_t probe = 0; probe < entries.size(); ++probe) {
@@ -354,6 +360,7 @@ private:
             }
             entry.length.store(entry.length.load(std::memory_order_relaxed) + length.count(), std::memory_order_relaxed);
             entry.count.store(entry.count.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+            if (bytes != 0) entry.bytes.store(entry.bytes.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
             return;
         }
         totalsFull.store(true, std::memory_order_relaxed);
@@ -537,7 +544,7 @@ private:
 };
 
 struct TraceGpuRange {
-    const char* name;
+    std::string name;
     double beginNs;
     double endNs;
     std::uint64_t batch = 0;
@@ -690,7 +697,7 @@ public:
             const auto begin = map(range.beginNs);
             const auto end = map(range.endNs);
             if (end <= begin || begin < origin) continue;
-            slices.push_back({range.name, nullptr, begin, end - begin, range.batch});
+            slices.push_back({range.name.c_str(), nullptr, begin, end - begin, range.batch});
         }
         return slices;
     }
@@ -703,6 +710,7 @@ public:
                 if (old.scope != total.scope || old.stage != total.stage) continue;
                 delta.length -= old.length;
                 delta.count -= old.count;
+                delta.bytes -= old.bytes;
                 break;
             }
             if (delta.count != 0) result.push_back(delta);
@@ -775,6 +783,7 @@ public:
         std::map<std::string, Clock::duration> phases;
         const bool allPhases = std::any_of(summary.environment.begin(), summary.environment.end(), [](const auto& entry) { return entry.first == "APS5_TRACE_ALL_PHASES" && entry.second == "1"; });
         std::map<std::string, std::uint64_t> phaseCounts;
+        std::map<std::string, std::uint64_t> phaseBytes;
         std::map<std::string, Clock::duration> waitedPhases;
         std::map<std::string, std::uint64_t> ownedCounts;
         std::map<std::string, std::uint64_t> graphicsCounts;
@@ -805,11 +814,15 @@ public:
                 else if (scope != WorkerWaitScope) {
                     const auto name = Name(total.scope, total.stage);
                     phases[name] += total.length;
-                    if (allPhases) phaseCounts[name] += total.count;
+                    if (allPhases) {
+                        phaseCounts[name] += total.count;
+                        if (total.bytes != 0) phaseBytes[name] += total.bytes;
+                    }
                 } else if (allPhases) {
                     const auto name = Name(total.scope, total.stage);
                     waitedPhases[name] += total.length;
                     phaseCounts[name] += total.count;
+                    if (total.bytes != 0) phaseBytes[name] += total.bytes;
                 }
             }
             if (!thread.name.starts_with(WorkerPrefix)) continue;
@@ -843,7 +856,11 @@ public:
                     if (!first) output += ',';
                     first = false;
                     AppendString(output, name);
-                    output += ":{\"count\":" + std::to_string(phaseCounts.at(name)) + ",\"sum_ms\":" + number(milliseconds(length)) + ",\"ms_per_present\":" + number(milliseconds(length) * perPresent) + "}";
+                    output += ":{\"count\":" + std::to_string(phaseCounts.at(name)) + ",\"sum_ms\":" + number(milliseconds(length)) + ",\"ms_per_present\":" + number(milliseconds(length) * perPresent);
+                    if (const auto bytesIt = phaseBytes.find(name); bytesIt != phaseBytes.end() && bytesIt->second != 0) {
+                        output += ",\"bytes\":" + std::to_string(bytesIt->second);
+                    }
+                    output += "}";
                 }
             };
             emitPhases(phases);
@@ -1051,7 +1068,11 @@ public:
     static void BindThread(const char* name, std::size_t capacity = TraceThread::DefaultCapacity);
     static void Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
-    static void GpuRange(const char* name, double beginNs, double endNs, std::uint64_t batch = 0);
+    static void GpuRange(std::string_view name, double beginNs, double endNs, std::uint64_t batch = 0);
+
+    static bool CapturingEvents() {
+        return buffering.load(std::memory_order_relaxed);
+    }
 
     static bool Recording() {
         return AgcDriverTraceRecording_nid_postfix();

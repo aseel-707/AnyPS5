@@ -323,6 +323,7 @@ void TestInt32Settings(const GuardedPage& guard) {
 } // namespace
 
 int main() {
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
     GuardedPage guard;
     TestForegroundUser(guard);
     TestUserName(guard);

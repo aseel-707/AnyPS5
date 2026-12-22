@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 
 #include <ft2build.h>
+#include FT_DRIVER_H
 #include FT_MODULE_H
 #include FT_RENDER_H
 
@@ -109,9 +110,32 @@ FT_DebugHook_Func RegisterDebugHookTrampoline(FreeType::GuestLibrary* library, F
 }
 #endif
 
+void SelectClassicInterpreter(FreeType::GuestLibrary* library, const char* caller) {
+    FT_Library host = nullptr;
+    if (!CopyIn(&host, &library->host, sizeof(host))) GuestFault_nid_no_patch(caller);
+    const FT_UInt version = TT_INTERPRETER_VERSION_35;
+    static_cast<void>(FT_Property_Set(host, "truetype", "interpreter-version", &version));
+}
+
 }
 
 extern "C" {
+
+int APS5_VABI sceFreeTypeOtInitFreeType_nid_no_patch(FreeType::GuestLibrary** alibrary) {
+    const int error = FreeTypeInitFreeType_nid_no_patch(alibrary);
+    if (error != 0) return error;
+    FreeType::GuestLibrary* library = nullptr;
+    if (!CopyIn(&library, alibrary, sizeof(library))) GuestFault_nid_no_patch(__func__);
+    SelectClassicInterpreter(library, __func__);
+    return 0;
+}
+APS5_EXPORT("GNsiLzm4SH8", sceFreeTypeOtInitFreeType_nid_no_patch);
+
+void APS5_VABI sceFreeTypeOtAddDefaultModules_nid_no_patch(FreeType::GuestLibrary* library) {
+    FreeTypeAddDefaultModules_nid_no_patch(library);
+    if (library) SelectClassicInterpreter(library, __func__);
+}
+APS5_EXPORT("pSgOzwkzx4Y", sceFreeTypeOtAddDefaultModules_nid_no_patch);
 
 int APS5_VABI FT_Reference_Library_nid_postfix(FreeType::GuestLibrary* library) {
     return FreeTypeReferenceLibrary_nid_no_patch(library);

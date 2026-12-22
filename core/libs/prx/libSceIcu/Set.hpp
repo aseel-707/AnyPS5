@@ -28,6 +28,7 @@ private:
 const USet* NativeSet(const USet* set);
 MutableSetPairLease AcquireMutableNativeSets(USet* first, USet* second, const char* caller);
 USet* WrapOwnedSet(USet* nativeSet);
+bool ReleaseNativeSet(USet* set);
 }
 
 extern "C" {

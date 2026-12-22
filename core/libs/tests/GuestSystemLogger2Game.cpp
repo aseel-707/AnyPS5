@@ -9,6 +9,8 @@
 #include <cstring>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -79,6 +81,16 @@ void FillName(char* name, std::size_t length) {
     name[length] = '\0';
 }
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void CheckTimestamp() {
     SceSystemLogger2Timestamp timestamp{};
     std::memset(&timestamp, 0xaa, sizeof(timestamp));
@@ -96,9 +108,7 @@ void CheckTimestampAcrossGuardPage() {
     auto* const boundary = MapGuardedPage(pageSize);
     auto* const output = boundary - 40;
     std::fill(output, boundary, 0xa5);
-    errno = EDOM;
-    Require(sceSystemLogger2GameGetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(output)) == invalidArgument);
-    Require(errno == EDOM);
+    Require(Faults([output] { sceSystemLogger2GameGetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(output)); }));
     Require(std::all_of(output, boundary, [](unsigned char byte) { return byte == 0xa5; }));
     UnmapGuardedPage(boundary, pageSize);
 }
@@ -186,9 +196,7 @@ int main() {
     static_assert(sizeof(SceSystemLogger2Timestamp) == 0x30);
     Require(sceSystemLogger2GameGetTimestamp(nullptr) == invalidArgument);
     CheckTimestamp();
-    errno = 71;
-    Require(sceSystemLogger2GameGetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(0x10)) == invalidArgument);
-    Require(errno == 71);
+    Require(Faults([] { sceSystemLogger2GameGetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(0x10)); }));
     CheckTimestamp();
     CheckTimestampAcrossGuardPage();
     CheckEventValidation();

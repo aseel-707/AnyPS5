@@ -125,8 +125,8 @@ int APS5_VABI sceGnmDrawIndexIndirectMulti_nid_disambig1(std::uint32_t* cmdbuf, 
 }
 
 int APS5_VABI sceGnmDrawIndexMultiInstanced_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t indexCount, std::uint32_t instanceCount, std::uint64_t indexAddress, std::uint64_t objectIdAddress, std::uint32_t flags) {
+    if (sceKernelIsNeoMode() == 0) NotImplemented_nid_no_patch("sceGnmDrawIndexMultiInstanced outside Neo mode");
     if (!cmdbuf || size != 13 || indexAddress == 0 || (indexAddress & 1) != 0 || objectIdAddress == 0 || (objectIdAddress & 0xff) != 0) return CommandFailed;
-    const std::uint32_t initiator = sceKernelIsNeoMode() != 0 ? flags & NeoDrawFlags : 0u;
     std::array<std::uint32_t, 13> packet{};
     packet[0] = Header(0x3a, 8, false, flags & 1);
     packet[1] = instanceCount;
@@ -136,7 +136,7 @@ int APS5_VABI sceGnmDrawIndexMultiInstanced_nid_disambig1(std::uint32_t* cmdbuf,
     packet[5] = static_cast<std::uint32_t>(indexAddress);
     packet[6] = static_cast<std::uint32_t>(indexAddress >> 32);
     packet[7] = indexCount;
-    packet[8] = initiator | DmaIndex;
+    packet[8] = (flags & NeoDrawFlags) | DmaIndex;
     Nop(packet.data() + 9, 3);
     return Emit(cmdbuf, packet, 0u, 11u) ? 0 : CommandFailed;
 }
@@ -202,12 +202,12 @@ int APS5_VABI sceGnmDrawIndirectMulti_nid_disambig1(std::uint32_t* cmdbuf, std::
 }
 
 int APS5_VABI sceGnmDrawOpaqueAuto_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t flags) {
+    if (sceKernelIsNeoMode() == 0) NotImplemented_nid_no_patch("sceGnmDrawOpaqueAuto outside Neo mode");
     if (!cmdbuf || size != 7 || (flags & 0x1ffffffeu) != 0) return CommandFailed;
-    const std::uint32_t initiator = sceKernelIsNeoMode() != 0 ? flags & NeoDrawFlags : 0u;
     std::array<std::uint32_t, 7> packet{};
     packet[0] = Header(0x2d, 2, false, flags & 1);
     packet[1] = 0x10;
-    packet[2] = initiator | AutoIndex | UseOpaque;
+    packet[2] = (flags & NeoDrawFlags) | AutoIndex | UseOpaque;
     Nop(packet.data() + 3, 3);
     return Emit(cmdbuf, packet, 0u, 5u) ? 0 : CommandFailed;
 }

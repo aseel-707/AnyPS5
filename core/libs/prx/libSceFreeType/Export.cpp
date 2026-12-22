@@ -11,8 +11,10 @@
 #include FT_MODULE_H
 #include FT_PARAMETER_TAGS_H
 #include <freetype/ftgxval.h>
+#include <freetype/ftotval.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
@@ -22,6 +24,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -80,12 +83,15 @@ void FinalizeFace(void* object) {
     }
 }
 
-void PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_Face host, GuestFaceRec** aface) {
+static bool CopyGuestOut(void* dst, const void* src, std::size_t size);
+
+FT_Error PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_Face host, GuestFaceRec** aface, const char* exportName) {
     std::unique_ptr<FT_FaceRec, decltype(&FT_Done_Face)> hostOwner(host, &FT_Done_Face);
     face->library = library;
     face->host = host;
     SyncFace(*face);
     auto* owner = face.get();
+    if (!GuestWritable_nid_no_patch(aface, sizeof(*aface))) GuestFault_nid_no_patch(exportName);
     {
         std::lock_guard lock(library->facesMutex);
         library->faces.push_back(std::move(face));
@@ -93,8 +99,21 @@ void PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_Face
     host->generic = {owner, FinalizeFace};
     if (host->glyph) host->glyph->generic = {owner, FinalizeSlot};
     if (host->size) host->size->generic = {&owner->size, FinalizeSize};
-    *aface = &owner->rec;
+    GuestFaceRec* published = &owner->rec;
+    if (!CopyGuestOut(aface, &published, sizeof(published))) {
+        host->generic = {};
+        if (host->glyph) host->glyph->generic = {};
+        if (host->size) host->size->generic = {};
+        auto& faces = library->faces;
+        const auto entry = std::find_if(faces.begin(), faces.end(), [owner](const auto& candidate) { return candidate.get() == owner; });
+        if (entry != faces.end()) {
+            face = std::move(*entry);
+            faces.erase(entry);
+        }
+        GuestFault_nid_no_patch(exportName);
+    }
     hostOwner.release();
+    return 0;
 }
 
 bool ReadFontFile(const char* path, std::vector<unsigned char>& bytes) {
@@ -183,7 +202,7 @@ bool BindGuestStream(GuestStreamBridge& bridge, GuestStreamRec* guest) {
 
 extern "C" {
 
-int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
+int APS5_VABI FreeTypeInitFreeType_nid_no_patch(GuestLibrary** alibrary) {
     if (!alibrary) return FT_Err_Invalid_Argument;
     auto library = std::make_unique<GuestLibrary>();
     const FT_Error error = FT_Init_FreeType(&library->host);
@@ -198,6 +217,10 @@ int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
     native.release();
     library.release();
     return 0;
+}
+
+int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
+    return FreeTypeInitFreeType_nid_no_patch(alibrary);
 }
 
 int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibrary** alibrary) {
@@ -242,13 +265,19 @@ int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
 
 extern const FT_Module_Class gxv_module_class;
 
+#ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
+static void AddValidatorModule(FT_Library library, const char* name, const FT_Module_Class* moduleClass) {
+    static std::mutex registration;
+    std::lock_guard lock(registration);
+    if (FT_Get_Module(library, name) == nullptr) static_cast<void>(FT_Add_Module(library, moduleClass));
+}
+#endif
+
 int APS5_VABI FreeTypeClassicKernValidate_nid_no_patch(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
     const GuestFace* owner = FaceOf(face);
     if (!owner || !ckernTable) return FT_ClassicKern_Validate(owner ? owner->host : nullptr, validationFlags, nullptr);
 #ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
-    if (owner->library && owner->library->host && FT_Get_Module(owner->library->host, "gxvalid") == nullptr) {
-        static_cast<void>(FT_Add_Module(owner->library->host, &gxv_module_class));
-    }
+    if (owner->library && owner->library->host) AddValidatorModule(owner->library->host, "gxvalid", &gxv_module_class);
 #endif
     FT_Bytes table = nullptr;
     const FT_Error error = FT_ClassicKern_Validate(owner->host, validationFlags, &table);
@@ -279,7 +308,7 @@ int APS5_VABI FT_Select_Size_nid_postfix(GuestFaceRec* face, std::int32_t strike
     return error;
 }
 
-int APS5_VABI FT_New_Face_nid_postfix(GuestLibrary* library, const char* filepathname, std::int64_t face_index, GuestFaceRec** aface) {
+int APS5_VABI FreeTypeNewFace_nid_no_patch(GuestLibrary* library, const char* filepathname, std::int64_t face_index, GuestFaceRec** aface) {
     if (!filepathname) return FT_Err_Invalid_Argument;
     const std::int64_t faceIndex = OpenFaceIndex(face_index);
     if (!library) return FT_Err_Invalid_Library_Handle;
@@ -291,11 +320,10 @@ int APS5_VABI FT_New_Face_nid_postfix(GuestLibrary* library, const char* filepat
     FT_Face host = nullptr;
     const FT_Error error = FT_New_Memory_Face(library->host, face->bytes.data(), static_cast<FT_Long>(face->bytes.size()), static_cast<FT_Long>(faceIndex), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
-    PublishFace(library, std::move(face), host, aface);
-    return 0;
+    return PublishFace(library, std::move(face), host, aface, "FT_New_Face");
 }
 
-int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsigned char* fileBase, std::int64_t fileSize, std::int64_t faceIndex, GuestFaceRec** aface) {
+int APS5_VABI FreeTypeNewMemoryFace_nid_no_patch(GuestLibrary* library, const unsigned char* fileBase, std::int64_t fileSize, std::int64_t faceIndex, GuestFaceRec** aface) {
     if (!fileBase) return FT_Err_Invalid_Argument;
     if (!library) return FT_Err_Invalid_Library_Handle;
     if (fileSize < std::numeric_limits<FT_Long>::min() || fileSize > std::numeric_limits<FT_Long>::max()) {
@@ -305,11 +333,10 @@ int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsign
     FT_Face host = nullptr;
     const FT_Error error = FT_New_Memory_Face(library->host, fileBase, static_cast<FT_Long>(fileSize), static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
-    PublishFace(library, std::move(face), host, aface);
-    return 0;
+    return PublishFace(library, std::move(face), host, aface, "FT_New_Memory_Face");
 }
 
-int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
+int APS5_VABI FreeTypeOpenFace_nid_no_patch(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
     if (!args) return FT_Err_Invalid_Argument;
     if (!library) return FT_Err_Invalid_Library_Handle;
     GuestOpenArgs guestArgs{};
@@ -317,7 +344,7 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
     args = &guestArgs;
     if ((args->flags & FT_OPEN_MEMORY) && (args->flags & FT_OPEN_PATHNAME)) return FT_Err_Invalid_Argument;
     if (args->flags & FT_OPEN_DRIVER) {
-        NotImplemented_nid_no_patch(__func__);
+        NotImplemented_nid_no_patch("FT_Open_Face_nid_postfix");
     }
     std::vector<FT_Parameter> parameters;
     if (args->flags & FT_OPEN_PARAMS) {
@@ -330,7 +357,7 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
             const auto* entry = reinterpret_cast<const void*>(address + i * sizeof(GuestParameter));
             if (!CopyGuestIn(&parameter, entry, sizeof(parameter))) return FT_Err_Invalid_Argument;
             if (parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_FAMILY && parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_SUBFAMILY) {
-                NotImplemented_nid_no_patch(__func__);
+                NotImplemented_nid_no_patch("FT_Open_Face_nid_postfix");
             }
             parameters.push_back({static_cast<FT_ULong>(parameter.tag), nullptr});
         }
@@ -376,8 +403,19 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
     FT_Face host = nullptr;
     const FT_Error error = FT_Open_Face(library->host, &native, static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
-    PublishFace(library, std::move(face), host, aface);
-    return 0;
+    return PublishFace(library, std::move(face), host, aface, "FT_Open_Face");
+}
+
+int APS5_VABI FT_New_Face_nid_postfix(GuestLibrary* library, const char* filepathname, std::int64_t face_index, GuestFaceRec** aface) {
+    return FreeTypeNewFace_nid_no_patch(library, filepathname, face_index, aface);
+}
+
+int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsigned char* fileBase, std::int64_t fileSize, std::int64_t faceIndex, GuestFaceRec** aface) {
+    return FreeTypeNewMemoryFace_nid_no_patch(library, fileBase, fileSize, faceIndex, aface);
+}
+
+int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
+    return FreeTypeOpenFace_nid_no_patch(library, args, faceIndex, aface);
 }
 
 int APS5_VABI FT_Attach_File_nid_postfix(GuestFaceRec* face, const char* filepathname) {
@@ -571,11 +609,15 @@ int APS5_VABI FT_Get_Kerning_nid_postfix(GuestFaceRec* face, std::uint32_t leftG
     return error;
 }
 
-int APS5_VABI FT_Load_Glyph_nid_postfix(GuestFaceRec* face, std::uint32_t glyph_index, std::int32_t load_flags) {
+int APS5_VABI FreeTypeLoadGlyph_nid_no_patch(GuestFaceRec* face, std::uint32_t glyph_index, std::int32_t load_flags) {
     GuestFace* owner = FaceOf(face);
     const FT_Error error = FT_Load_Glyph(owner ? owner->host : nullptr, glyph_index, load_flags);
     if (owner) SyncSlot(*owner);
     return error;
+}
+
+int APS5_VABI FT_Load_Glyph_nid_postfix(GuestFaceRec* face, std::uint32_t glyph_index, std::int32_t load_flags) {
+    return FreeTypeLoadGlyph_nid_no_patch(face, glyph_index, load_flags);
 }
 
 int APS5_VABI FT_Get_CID_Registry_Ordering_Supplement_nid_postfix(GuestFaceRec* face, const char** registry,
@@ -599,11 +641,15 @@ int APS5_VABI FT_Get_Gasp_nid_postfix(GuestFaceRec* face, std::uint32_t ppem) {
     return FT_Get_Gasp(owner ? owner->host : nullptr, ppem);
 }
 
-int APS5_VABI FT_Load_Char_nid_postfix(GuestFaceRec* face, std::uint64_t charCode, std::int32_t loadFlags) {
+int APS5_VABI FreeTypeLoadChar_nid_no_patch(GuestFaceRec* face, std::uint64_t charCode, std::int32_t loadFlags) {
     GuestFace* owner = FaceOf(face);
     const FT_Error error = FT_Load_Char(owner ? owner->host : nullptr, static_cast<FT_ULong>(static_cast<std::uint32_t>(charCode)), loadFlags);
     if (owner) SyncSlot(*owner);
     return error;
+}
+
+int APS5_VABI FT_Load_Char_nid_postfix(GuestFaceRec* face, std::uint64_t charCode, std::int32_t loadFlags) {
+    return FreeTypeLoadChar_nid_no_patch(face, charCode, loadFlags);
 }
 
 int APS5_VABI FT_Render_Glyph_nid_postfix(GuestGlyphSlotRec* slot, std::int32_t render_mode) {
