@@ -21429,9 +21429,11 @@ void Run(Context context) {
         Require(AgcDriver::GuestMemory::Watched(address, SurfaceBytes) == watched, "snapshot fixture has the wrong write tracking");
         Require(HostImportFor(context, address, SurfaceBytes) != nullptr, "snapshot fixture requires a host import");
         Require(AgcDriver::GuestMemory::Watched(address, SurfaceBytes) == watched, "host import changed the fixture's write tracking");
+        const auto copiesBefore = AgcDriver::HeapOwnerBytes(AgcDriver::HeapOwner::StorageImageCopies).load();
         auto image = StorageTexture::Create(context, *context.detiler, Resource(address), 0);
         const auto expectedBytes = watched ? 0u : SurfaceBytes;
         Require(image->OriginalSnapshotBytes() == expectedBytes, "watched GPU-direct upload retained an unnecessary CPU surface snapshot");
+        Require(AgcDriver::HeapOwnerBytes(AgcDriver::HeapOwner::StorageImageCopies).load() - copiesBefore == expectedBytes, "the heap owner report does not count the image's CPU surface snapshot");
         const auto readPixel = [&] {
             Buffer result(context, 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             CommandBatch batch(context);

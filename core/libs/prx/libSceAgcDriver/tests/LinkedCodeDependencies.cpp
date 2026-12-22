@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -304,6 +305,7 @@ void Run(const std::string& mode, std::string_view watch) {
         const auto metadata = DriverTestAccess::ResultBytes(*original);
         const auto chargedMessage = "the first dispatch variant charged " + std::to_string(charged.variantBytes) + " bytes, not its " + std::to_string(payload) + " variant bytes and " + std::to_string(metadata) + " result metadata bytes";
         Require(charged.variantBytes == payload + metadata, chargedMessage.c_str());
+        Require(HeapOwnerBytes(HeapOwner::DispatchCache).load() == charged.variantBytes, "the heap owner report does not count the first dispatch variant as the cache does");
         auto evictions = DriverTestAccess::Evictions();
         auto live = payload;
         auto evicted = false;
@@ -323,6 +325,7 @@ void Run(const std::string& mode, std::string_view watch) {
         Require(evicted, "retained shader metadata did not trigger a dispatch-cache byte eviction");
         const auto metadataMessage = "the dispatch cache charged " + std::to_string(footprint.variantBytes) + " bytes for " + std::to_string(retained) + " bytes of variants, so no result metadata reached its budget";
         Require(footprint.variantBytes > retained, metadataMessage.c_str());
+        Require(HeapOwnerBytes(HeapOwner::DispatchCache).load() == footprint.variantBytes, "the heap owner report does not follow the dispatch cache through byte evictions");
         const auto payloadMessage = "the " + std::to_string(live) + " bytes of inserted variant payload exceeded the " + std::to_string(budget) + " byte budget, so the metadata charge did not cause the eviction";
         Require(live <= budget, payloadMessage.c_str());
         const auto budgetMessage = "the dispatch cache holds " + std::to_string(footprint.variantBytes) + " accounted bytes over its budget of " + std::to_string(budget);
@@ -428,6 +431,7 @@ void Run(const std::string& mode, std::string_view watch) {
         original.reset();
         const auto evicted = Driver::Get().DispatchCacheSize();
         Require(evicted.entries == 0u && evicted.variantBytes == 0u, "eviction did not remove dispatch-cache accounting");
+        Require(HeapOwnerBytes(HeapOwner::DispatchCache).load() == 0u, "the heap owner report still counts evicted dispatches");
         for (const auto& dependency : dependencies) Require(dependency.expired(), "evicted dependency snapshot survived outside the dispatch-cache budget");
         std::shared_ptr<const PreparedShaderState::UserDataLink> reused;
         InvocationFor(*shader, 0, request, false, &reused);
