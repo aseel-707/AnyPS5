@@ -19,6 +19,8 @@
 
 using namespace AgcDriver::Graphics;
 
+void TestWideOwnLabels(Recorder& recorder, bool expectVeto);
+
 namespace {
 
 int failures = 0;
@@ -429,8 +431,20 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && (std::string_view(argv[1]) == "--wide-own-on" || std::string_view(argv[1]) == "--wide-own-off")) {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Recorder recorder(mockContext());
+#ifdef _WIN32
+            const bool expectVeto = std::string_view(argv[1]) == "--wide-own-on";
+#else
+            constexpr bool expectVeto = false;
+#endif
+            TestWideOwnLabels(recorder, expectVeto);
+            std::puts("AGC wide own-label tests passed");
+            return 0;
+        }
         {
             mock = MockDevice{};
             Recorder recorder(mockContext());
