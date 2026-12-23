@@ -1130,7 +1130,9 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
     lookup.source = StorageTexture::FindPending(resource.baseAddress, guestBytes);
     if (layerRows) lookup.source.reset();
     auto& source = lookup.source;
-    lookup.blockCopy = source != nullptr && !depthCompare && !lookup.srgbExpand && Texture::CanBlockCopyFrom(*source, resource);
+    const auto sampledFormat = resource.dimension == TextureDimension::k3D ? SampledTextureFormat(context, resource.format) : VK_FORMAT_UNDEFINED;
+    const bool depthVolume = sampledFormat == VK_FORMAT_D24_UNORM_S8_UINT || sampledFormat == VK_FORMAT_D32_SFLOAT_S8_UINT || (resource.format == 141u && sampledFormat == VK_FORMAT_R32_SFLOAT);
+    lookup.blockCopy = source != nullptr && !depthCompare && !lookup.srgbExpand && !depthVolume && Texture::CanBlockCopyFrom(*source, resource);
     lookup.repackCopy = source != nullptr && !depthCompare && Texture::CanRepackCopyFrom(*source, resource);
     if (source != nullptr && !lookup.blockCopy && !lookup.repackCopy && (depthCompare ? !lookup.depthCopy || !Texture::CanDepthCopyFrom(*source, resource) : lookup.srgbExpand ? !Texture::CanSrgbExpandFrom(context, *source, resource) : !Texture::CanCopyFrom(*source, resource))) source.reset();
     if (source != nullptr && !StorageImageServesMetadata(*source, resource)) source.reset();
@@ -1339,7 +1341,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             texture->RefreshDepthCopy();
             return texture;
         }
-        if (source != nullptr && blockCopy) {
+        if (source != nullptr && blockCopy && Texture::CanBlockCopyFrom(*source, resource)) {
             auto texture = std::make_shared<Texture>(context, source, resource, components, Texture::BlockCopyTag{});
             texture->RefreshDepthCopy();
             return texture;
@@ -1546,7 +1548,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (depthCompare) {
             entry.texture = createTexture(source, resource, components, Texture::DepthCopyTag{});
             entry.texture->RefreshDepthCopy();
-        } else if (blockCopy) {
+        } else if (blockCopy && Texture::CanBlockCopyFrom(*source, resource)) {
             entry.texture = createTexture(source, resource, components, Texture::BlockCopyTag{});
             entry.texture->RefreshDepthCopy();
         } else if (IsRepackedTextureFormat(resource.format)) {
@@ -9481,17 +9483,23 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         }
         if (buffer == nullptr) {
             const bool uploaded = bytes != 0 && bytes <= uploadLimit;
+            const auto whole = (bytes + 3) & ~std::size_t{3};
+            const auto readable = whole == bytes || GuestMemory::Accessible(reinterpret_cast<const void*>(begin), whole) ? whole : bytes;
+            const auto fill = [&](std::byte* target) {
+                std::memcpy(target, reinterpret_cast<const void*>(begin), readable);
+                std::memset(target + readable, 0, whole - readable);
+            };
             if (uploaded) {
-                auto slice = recorder.DrawUpload(bytes);
-                std::memcpy(slice.bytes, reinterpret_cast<const void*>(begin), bytes);
+                auto slice = recorder.DrawUpload(whole);
+                fill(slice.bytes);
                 buffer = std::move(slice.buffer);
                 offset = slice.offset;
             } else {
                 const auto generation = GuestMemory::CollectWrites(begin, bytes);
                 buffer = recorder.ReusableDrawSnapshot(begin, bytes, Recorder::SnapshotUse::Storage, nullptr, generation, &offset);
                 if (buffer == nullptr) {
-                    buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-                    std::memcpy(buffer->Bytes().data(), reinterpret_cast<const void*>(begin), bytes);
+                    buffer = std::make_shared<Buffer>(context, whole, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+                    fill(buffer->Bytes().data());
                     recorder.KeepDrawSnapshot(begin, bytes, generation, registryGeneration, buffer);
                 }
             }
