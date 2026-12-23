@@ -334,9 +334,12 @@ std::size_t IrProgram::ReclaimUnusedValues() {
     return values.EraseIf([&](const IrValue& value) { return !isLive(value); });
 }
 
-void IrProgram::ReleaseUseArena() {
-    for (const auto& value : values) value->MoveUsesToHeap();
-    useArena = IrUseArena{};
+void IrProgram::PackUseArena() {
+    std::size_t uses = 0;
+    for (const auto& value : values) uses += value->UseCount();
+    IrUseArena packed(uses * sizeof(IrUse));
+    for (const auto& value : values) value->MoveUses(packed);
+    useArena = std::move(packed);
 }
 
 std::vector<std::unique_ptr<IrBlock>>& IrProgram::Blocks() {
