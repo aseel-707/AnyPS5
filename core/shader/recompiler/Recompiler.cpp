@@ -69,6 +69,7 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <ControlFlow/RequestSerializer.hpp>
 
 namespace ShaderRecompiler {
@@ -947,6 +948,13 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.fragmentDescriptorSet = request.target.registrationModules;
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
     targetOptions.spannedWaves = request.target.spannedWaves;
+#ifdef _WIN32
+    static const bool flatWaveLdsScope = [] {
+        const char* value = std::getenv("APS5_FLAT_WAVE_LDS_SCOPE");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    targetOptions.flatWaveLdsScope = flatWaveLdsScope;
+#endif
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;

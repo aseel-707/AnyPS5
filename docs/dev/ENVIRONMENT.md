@@ -123,6 +123,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_VERIFY_SRT_TAPE` | presence | `core/shader/recompiler/Optimization/src/SrtWalker/SrtTape.cpp` |  | walks a plan's runtime sources a second time through the evaluator, adopts its answers where the two differ and prints the first twenty differences |
 | `APS5_VERIFY_TABLE_RESOLUTION_REUSE` | presence | `core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp` |  | resolves the image tables again on every hit of the shared image table resolution memo and throws when the fresh resolution differs from the shared one |
 | `APS5_WAIT_PENDING_BRANCHES` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/ShaderMemory.cpp` |  | a resource capture that evaluates a scalar branch condition over a word with a pending GPU write waits for the write to prune the branch, instead of leaving the branch unpruned (both successors' resources captured) |
+| `APS5_FLAT_WAVE_LDS_SCOPE` | `1` | `core/shader/recompiler/Recompiler.cpp` | Windows, off by default | counts potentially shared-aperture FLAT stores and atomics when ordering LDS accesses in a single spanned wave64 compute workgroup; extra rendezvous can affect performance. Restart for A/B; unset or `0` leaves the previous code path. |
 | `APS5_WAVE_LDS_SUBGROUP` | presence | `core/shader/recompiler/SpirvBackend/src/SpirvEmitter.cpp` |  | restores subgroup-scope LDS barriers for single-wave workgroups instead of workgroup scope |
 
 ### libSceAgc
