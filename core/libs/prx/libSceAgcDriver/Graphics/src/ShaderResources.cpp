@@ -6329,18 +6329,30 @@ bool chargeShaderKey(ChurnCounts& profile, const ResourceCache::Key& key, std::s
 
 }
 
+namespace {
+bool drawResourceKeyProbeEnabled() {
+#ifdef _WIN32
+    static const bool enabled = [] { const auto* s = std::getenv("APS5_DRAW_RESOURCE_KEY_PROBE"); return s != nullptr && s[0] == '1' && s[1] == '\0'; }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+}
+
 std::shared_ptr<ShaderResources> ResourceCache::Find(const Key& key) {
     resourceCacheFinds.fetch_add(1, std::memory_order_relaxed);
+    const DrawResourceKeyProbe probe(key, drawResourceKeyProbeEnabled());
     std::lock_guard lock(mutex);
-    const auto found = index.find(key);
+    const auto found = probe.Find(index);
     if (found == index.end()) {
-        noteReturn(key);
+        noteReturn(key, probe.Digest());
         noteMiss(key);
         return nullptr;
     }
     entries.splice(entries.begin(), entries, found->second);
     if (found->second->inBindless) bindlessEntries.splice(bindlessEntries.begin(), bindlessEntries, found->second->bindlessIt);
-    noteUse(key);
+    noteUse(key, probe.Digest());
     return found->second->resources;
 }
 
@@ -6368,9 +6380,9 @@ void ResourceCache::noteEvicted(const Key& key) {
     std::fprintf(stderr, "[rescache] capacity %zu -> %zu entries: keys it evicted keep coming back\n", previous, capacity);
 }
 
-void ResourceCache::noteUse(const Key& key) {
+void ResourceCache::noteUse(const Key& key, std::optional<std::size_t> digest) {
     if (fixedCapacity || capacity <= baseEntries) return;
-    usedKeys.insert(KeyHash{}(key));
+    usedKeys.insert(digest ? *digest : KeyHash{}(key));
     if (++usesSinceCheck < capacity * shrinkWindow) return;
     const auto used = usedKeys.size();
     const auto uses = usesSinceCheck;
@@ -6385,9 +6397,9 @@ void ResourceCache::noteUse(const Key& key) {
     std::fprintf(stderr, "[rescache] capacity %zu -> %zu entries: %zu keys served the last %zu uses\n", previous, capacity, used, uses);
 }
 
-void ResourceCache::noteReturn(const Key& key) {
+void ResourceCache::noteReturn(const Key& key, std::optional<std::size_t> digest) {
     if (fixedCapacity) return;
-    const auto found = evictedKeys.find(KeyHash{}(key));
+    const auto found = evictedKeys.find(digest ? *digest : KeyHash{}(key));
     if (found == evictedKeys.end()) return;
     evictedOrder.erase(found->second);
     evictedKeys.erase(found);
@@ -6885,12 +6897,13 @@ void ResourceCache::RebindTextures(const ShaderResources* object, std::span<cons
 
 bool ResourceCache::Touch(const Key& key) {
     resourceCacheTouches.fetch_add(1, std::memory_order_relaxed);
+    const DrawResourceKeyProbe probe(key, drawResourceKeyProbeEnabled());
     std::lock_guard lock(mutex);
-    const auto found = index.find(key);
+    const auto found = probe.Find(index);
     if (found == index.end()) return false;
     entries.splice(entries.begin(), entries, found->second);
     if (found->second->inBindless) bindlessEntries.splice(bindlessEntries.begin(), bindlessEntries, found->second->bindlessIt);
-    noteUse(key);
+    noteUse(key, probe.Digest());
     return true;
 }
 
