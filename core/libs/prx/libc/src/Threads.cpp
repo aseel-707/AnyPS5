@@ -128,6 +128,11 @@ constexpr int kernelBusy = static_cast<int>(0x80020010);
 constexpr int kernelTimedout = static_cast<int>(0x8002003c);
 
 const PthreadSyncForwards_nid_no_patch* KernelWaits() {
+    static const bool legacyTable = [] {
+        const char* value = std::getenv("APS5_PTHREAD_LEGACY_FORWARDS");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    if (legacyTable) return nullptr;
     const auto* forwards = registeredPthreadSyncForwards.load(std::memory_order_acquire);
     return forwards != nullptr && forwards->mutexTimedlock != nullptr && forwards->condTimedwait != nullptr && forwards->cleanupPush != nullptr && forwards->cleanupPop != nullptr ? forwards : nullptr;
 }
