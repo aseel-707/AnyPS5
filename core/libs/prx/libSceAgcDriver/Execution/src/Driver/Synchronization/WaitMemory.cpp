@@ -433,7 +433,8 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     if (unlocked) {
         if (labelTable) {
             Graphics::Recorder::LabelRefusal refusal{};
-            if (takeLabel(Graphics::Recorder::LookupLabel(awaited, awaitedBytes, received, &refusal), refusal, false, true)) return;
+            const auto hit = Graphics::Recorder::LookupLabel(awaited, awaitedBytes, received, &refusal);
+            if (takeLabel(hit, refusal, false, true)) return;
         }
     }
     const bool lockedEntry = !unlocked || Graphics::Recorder::SnapshotWriteOverlaps(awaited, awaitedBytes);
@@ -456,7 +457,8 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
 
             if (labelTable) {
                 Graphics::Recorder::LabelRefusal refusal{};
-                if (takeLabel(localDevice->PendingLabel(awaited, awaitedBytes, received, &refusal), refusal, false, false)) return;
+                const auto hit = localDevice->PendingLabel(awaited, awaitedBytes, received, &refusal);
+                if (takeLabel(hit, refusal, false, false)) return;
             }
 
             if (!overlapSubmit || localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) {
@@ -490,7 +492,8 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         if (changed && unlocked && labelTable) {
 
             Graphics::Recorder::LabelRefusal refusal{};
-            if (takeLabel(Graphics::Recorder::LookupLabel(awaited, awaitedBytes, received, &refusal), refusal, true, true)) {
+            const auto hit = Graphics::Recorder::LookupLabel(awaited, awaitedBytes, received, &refusal);
+            if (takeLabel(hit, refusal, true, true)) {
                 if (pollProfile) ++poll.tableHits;
                 return true;
             }
@@ -527,7 +530,8 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             recheck = false;
             if (labelTable) {
                 Graphics::Recorder::LabelRefusal refusal{};
-                if (takeLabel(localDevice->PendingLabel(awaited, awaitedBytes, received, &refusal), refusal, true, false)) {
+                const auto hit = localDevice->PendingLabel(awaited, awaitedBytes, received, &refusal);
+                if (takeLabel(hit, refusal, true, false)) {
                     if (pollProfile) ++poll.tableHits;
                     return true;
                 }
