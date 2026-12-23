@@ -478,6 +478,18 @@ function(add_shader_recompiler target runtimeTarget)
         endif()
     endif()
 
+    if(BUILD_TESTING AND NOT TARGET flat_wave_lds_scope_tests)
+        add_test_executable(flat_wave_lds_scope_tests "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/FlatWaveLdsScope.cpp")
+        target_link_libraries(flat_wave_lds_scope_tests PRIVATE ${target} ${runtimeTarget})
+        configure_windows_unwind(flat_wave_lds_scope_tests)
+        add_test(NAME flat_wave_lds_scope COMMAND flat_wave_lds_scope_tests)
+        set_tests_properties(flat_wave_lds_scope PROPERTIES TIMEOUT 30)
+        if(MINGW)
+            target_link_libraries(flat_wave_lds_scope_tests PRIVATE libc)
+            set_tests_properties(flat_wave_lds_scope PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
     if(BUILD_TESTING AND NOT TARGET shader_memory_decoder_tolerance_tests)
         add_test_executable(shader_memory_decoder_tolerance_tests
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/ShaderMemoryDecoderToleranceTests.cpp")

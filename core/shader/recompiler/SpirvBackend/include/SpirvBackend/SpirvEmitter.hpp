@@ -63,7 +63,11 @@ struct SpirvTargetOptions {
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
     bool allowBdaLookupUnroll = false;
+    bool flatWaveLdsScope = false;
+    bool traceFlatLdsWriters = false;
 };
+
+enum class FlatLdsWrite : std::uint8_t { None, Possible, Shared };
 
 struct SpirvEmitInfo {
     bool fullSubgroups = false;
@@ -76,6 +80,7 @@ struct SpirvEmitInfo {
     std::uint32_t scratchPoolSlotDwords = 0;
     bool anySubgroupSize = false;
     std::string keptPastUnreachable;
+    FlatLdsWrite flatOnlyLdsWrite = FlatLdsWrite::None;
 };
 
 struct SpannedWaveUnsupported : std::runtime_error {

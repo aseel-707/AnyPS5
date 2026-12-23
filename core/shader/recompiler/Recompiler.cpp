@@ -13,6 +13,9 @@
 #include <cstdlib>
 #include <cstdio>
 #include "CacheKey.hpp"
+#ifdef _WIN32
+#include "FlatLdsWriterTrace.hpp"
+#endif
 #include "CompiledVariant.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "FragmentOutputSpecialization.hpp"
@@ -69,6 +72,7 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <ControlFlow/RequestSerializer.hpp>
 
 namespace ShaderRecompiler {
@@ -947,6 +951,15 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.fragmentDescriptorSet = request.target.registrationModules;
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
     targetOptions.spannedWaves = request.target.spannedWaves;
+#ifdef _WIN32
+    static const bool flatWaveLdsScope = [] {
+        const char* value = std::getenv("APS5_FLAT_WAVE_LDS_SCOPE");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    targetOptions.flatWaveLdsScope = flatWaveLdsScope;
+    static const bool traceFlatLdsWriters = FlatLdsWriterTrace::Enabled(std::getenv("APS5_TRACE_FLAT_LDS_WRITERS"));
+    targetOptions.traceFlatLdsWriters = traceFlatLdsWriters;
+#endif
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;
@@ -1115,6 +1128,12 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     }
 #endif
 
+#ifdef _WIN32
+    if (emitted.flatOnlyLdsWrite != FlatLdsWrite::None) {
+        static FlatLdsWriterTrace trace;
+        trace.Report(RecompileCacheKey::HashCode(request.shader.code), request.shader.code.size(), emitted.flatOnlyLdsWrite, [](const char* line) { std::fputs(line, stderr); });
+    }
+#endif
     return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result)};
 }
 

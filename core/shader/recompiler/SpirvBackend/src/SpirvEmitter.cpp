@@ -7,6 +7,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvModuleSetup.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
@@ -68,20 +69,38 @@ std::uint32_t SplitWaveCount(const SpirvEmitterState& state, const ShaderWorkgro
     return threads / 64u;
 }
 
+FlatLdsWrite FlatLdsWriteOf(const SpirvEmitterState& state, const IrValue& inst) {
+    const auto access = AddressOpcodeInfoOf(inst.Opcode()).access;
+    if (access != AddressAccess::Write && access != AddressAccess::Atomic) return FlatLdsWrite::None;
+    const auto index = inst.Flags<MemoryFlags>().index;
+    const auto& memory = state.program.Resources().memoryInfo;
+    if (index >= memory.size() || !RoutesApertures(state, memory[index])) return FlatLdsWrite::None;
+    if (memory[index].addressIsFull && memory[index].offset == 0u) {
+        const auto* high = inst.Argument(2)->Resolve();
+        if (high->HasImmediate() && high->Type() == IrType::U32) return high->ImmediateU32() == SharedApertureHigh ? FlatLdsWrite::Shared : FlatLdsWrite::None;
+    }
+    return FlatLdsWrite::Possible;
+}
+
 // Lanes of one guest wave run in lockstep, so a lane reads LDS another lane of its wave wrote without a
 // barrier. Host invocations need one; it can be issued wherever the guest wave's control flow is
 // uniform across the barrier's scope: the host subgroup when it holds exactly one guest wave, or the
 // workgroup when the workgroup is a single wave.
-std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputInfo* workgroup, std::uint32_t laneCount) {
+std::uint32_t WaveLdsScope(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo* workgroup, bool flatWaveLdsScope, FlatLdsWrite* trace) {
+    const auto& program = state.program;
     if (program.Resources().stage != IrShaderStage::Compute || workgroup == nullptr) return 0;
-    bool writes = false;
+    bool direct = false;
+    FlatLdsWrite flat = FlatLdsWrite::None;
+    const bool checkFlat = state.spannedWave && state.splitWaves == 1u && (flatWaveLdsScope || trace != nullptr);
     for (const auto* block : program.BlockOrder()) {
         for (const auto* instruction : block->Instructions()) {
             const auto access = SharedAccessOf(instruction->Opcode());
-            writes |= access != SharedAccess::None && access != SharedAccess::Read;
+            direct |= access != SharedAccess::None && access != SharedAccess::Read;
+            if (checkFlat && !direct && flat != FlatLdsWrite::Shared) flat = std::max(flat, FlatLdsWriteOf(state, *instruction));
         }
     }
-    if (!writes) return 0;
+    if (trace != nullptr) *trace = direct ? FlatLdsWrite::None : flat;
+    if (!direct && (!flatWaveLdsScope || flat == FlatLdsWrite::None)) return 0;
     const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
     // A single-wave workgroup gets workgroup-scope barriers: on NVIDIA a subgroup-scope
     // OpControlBarrier did not make one lane's LDS writes visible to the others (Bink's decode
@@ -92,7 +111,7 @@ std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputI
     // A wave64 program kept at one lane per invocation (APS5_SINGLE_LANE reports a 64-wide host) spans
     // two real subgroups, so only the workgroup scope covers it; hosts wider than 32 lanes are not
     // distinguished from that case and get the same, still correct, scope.
-    if (laneCount == 2u || (program.WaveSize() == workgroup->hostSubgroupSize && workgroup->hostSubgroupSize <= 32u)) return spv::ScopeSubgroup;
+    if (state.laneCount == 2u || (program.WaveSize() == workgroup->hostSubgroupSize && workgroup->hostSubgroupSize <= 32u)) return spv::ScopeSubgroup;
     return threads <= program.WaveSize() ? spv::ScopeWorkgroup : 0u;
 }
 
@@ -385,7 +404,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         const bool oneSubgroup = state.laneCount == 2u || state.spannedWave || (program.WaveSize() == workgroup->hostSubgroupSize && workgroup->hostSubgroupSize <= 32u);
         state.tableIndexNonUniform = threads > program.WaveSize() || !oneSubgroup;
     }
-    state.waveLdsScope = WaveLdsScope(program, workgroup, state.laneCount);
+    FlatLdsWrite flatOnlyLdsWrite = FlatLdsWrite::None;
+    state.waveLdsScope = WaveLdsScope(state, workgroup, target.flatWaveLdsScope, target.traceFlatLdsWriters && !state.spannedAnySubgroup && info != nullptr ? &flatOnlyLdsWrite : nullptr);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     // Stopped invocations would leave the wave LDS barriers incomplete.
     state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.narrowReadFirstLaneExchange && !state.narrowWaveExchange && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
@@ -434,6 +454,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     }
     if (state.splitWaves > 1u && state.numWorkgroupsVariable != 0u) throw SpannedWaveUnsupported(std::string("a workgroup split into its waves reads the number of workgroups, which the split changes"));
     if (info != nullptr) {
+        info->flatOnlyLdsWrite = flatOnlyLdsWrite;
         info->fullSubgroups = state.spannedWave;
         info->groupMultiplier = state.splitWaves;
         info->orderedTurnWaves = state.requirements.orderedTurnWaves;
