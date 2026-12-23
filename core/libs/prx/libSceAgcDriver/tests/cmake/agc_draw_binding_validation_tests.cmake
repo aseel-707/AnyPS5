@@ -1,0 +1,5 @@
+add_test_executable(agc_draw_binding_validation_tests EXCLUDE_FROM_ALL tests/DrawBindingValidation.cpp tests/AllocationFailure.cpp)
+target_include_directories(agc_draw_binding_validation_tests PRIVATE ${LIBS_INCLUDE_DIR} ${LIBS_INCLUDE_DIR}/../shader/recompiler)
+configure_host_test_executable(agc_draw_binding_validation_tests)
+agc_add_default_test(agc_draw_binding_validation_tests)
+set_tests_properties(agc_draw_binding_validation PROPERTIES TIMEOUT 20)
