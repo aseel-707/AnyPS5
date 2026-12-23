@@ -284,6 +284,29 @@ void CheckGroupJobs(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queu
     }
 }
 
+void CheckOrderedBase(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue, const Workgroup& workgroup, std::uint32_t operation) {
+    OrderedCode[OrderedWaveMaskLiteral] = workgroup.waveSize - 1u;
+    OrderedCode[OrderedFirstLaneLiteral] = 0;
+    for (std::uint32_t target = 0; target < Counters; ++target) {
+        for (const std::uint32_t offset : {0u, 4u}) {
+            const auto base = CounterOffset + target * 4u - offset;
+            const auto what = workgroup.Name() + " ds_ordered_count" + (operation == OrderedSwap ? " swap" : "") + " with GDS base " + std::to_string(base) + " and offset " + std::to_string(offset);
+            SetCounters(queue);
+            OrderedCode[OrderedM0Literal] = base << 16u | 7u;
+            OrderedCode[OrderedOperationLiteral] = (operation & ~0xffu) | offset;
+            Run(device, workgroup, OrderedCode);
+            const auto counters = ReadCounters(queue);
+            for (std::uint32_t counter = 0; counter < Counters; ++counter) {
+                Require((counters[counter] != Starts[counter]) == (counter == target), what + ": GDS counter " + std::to_string(counter) + " is " + std::to_string(counters[counter]) + " after starting at " + std::to_string(Starts[counter]) + ", but the program counts in counter " + std::to_string(target));
+            }
+            bool returned = false;
+            for (std::uint32_t lane = 0; lane < workgroup.threads; ++lane) returned |= Output[lane * Results] == Starts[target];
+            Require(returned, what + ": no wave got the counter's start value");
+        }
+    }
+    OrderedCode[OrderedM0Literal] = 0x0000ffffu;
+}
+
 void CheckWaves(const Workgroup& workgroup, std::uint32_t result, std::uint32_t start, bool append, bool masked) {
     const auto waves = workgroup.threads / workgroup.waveSize;
     std::vector<std::uint32_t> values(waves);
@@ -413,6 +436,7 @@ int main() {
                 Run(*device, workgroup, OrderedCode);
                 CheckOrderedSwap(workgroup, run.m0, firstLane, ReadCounters(queue));
             }
+            for (const auto operation : {OrderedAdd, OrderedSwap}) CheckOrderedBase(*device, queue, workgroup, operation);
         }
         for (const std::uint32_t threads : {32u, 64u}) {
             for (const auto operation : {OrderedAdd, OrderedSwap}) {

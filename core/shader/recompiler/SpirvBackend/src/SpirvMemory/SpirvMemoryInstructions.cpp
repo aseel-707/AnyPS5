@@ -1422,6 +1422,9 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
         const auto address = Binary(state, spv::OpIAdd, TypeU32(state), base, ConstantU32(state, mem.offset));
         rawIndex = Binary(state, spv::OpShiftRightLogical, TypeU32(state), address, ConstantU32(state, 2u));
         m0Bounds = Binary(state, spv::OpINotEqual, TypeBool(state), size, ConstantU32(state, 0u));
+    } else if (gds) {
+        const auto base = Binary(state, spv::OpShiftRightLogical, TypeU32(state), ctx.Arg(inst, 0), ConstantU32(state, 18u));
+        rawIndex = Binary(state, spv::OpIAdd, TypeU32(state), base, rawIndex);
     }
     const auto access = PrepareMemoryResourceAccess(state, mem);
     const auto index = EmitMemoryElementIndex(state, access, rawIndex);
