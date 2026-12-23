@@ -341,7 +341,6 @@ FusedProgram BuildFusedProgram(const char* fn, const Shader* front, const Shader
 
 int FuseGeometryHalves(Shader* fused_result, const Shader* front, const Shader* back, void* scratch_mem) {
     constexpr auto fn = "sceAgcFuseShaderHalves_0200";
-    if (scratch_mem == nullptr) Fail(fn, "geometry halves need fused shader memory");
     auto layout = ComputeGeometryLayout(fn, front, back);
     auto key = FusionKey(front, back, layout);
     std::lock_guard lock(FusedProgramsMutex);
@@ -376,8 +375,10 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
     if (((frontSpecials.vgt_shader_stages_en.value ^ backSpecials.vgt_shader_stages_en.value) & stageBit) != 0) {
         return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     }
+    if (scratch_mem == nullptr) Fail("sceAgcFuseShaderHalves_0200", isGs ? "geometry halves need fused shader memory" : "hull halves need fused shader memory");
+    const auto registerBytes = std::size_t{backHeader.num_sh_registers} * sizeof(ShaderRegister);
+    if (!GuestWritable_nid_no_patch(fused_result, sizeof(*fused_result)) || !GuestWritable_nid_no_patch(scratch_mem, registerBytes)) APS5_INVALID_ARG_EX;
     if (isGs) return FuseGeometryHalves(fused_result, &frontHeader, &backHeader, scratch_mem);
-    if (scratch_mem == nullptr) Fail("sceAgcFuseShaderHalves_0200", "hull halves need fused shader memory");
     const std::uint32_t fusedCount = backHeader.num_sh_registers;
     const std::uint32_t frontCount = frontHeader.num_sh_registers;
     std::vector<ShaderRegister> fusedRegs(fusedCount);

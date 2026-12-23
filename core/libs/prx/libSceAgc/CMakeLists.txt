@@ -391,9 +391,10 @@ configure_windows_unwind(agc_shader_fusion_tests)
 if(BUILD_TESTING)
     set_target_properties(agc_shader_fusion_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_shader_fusion COMMAND agc_shader_fusion_tests)
+    add_test(NAME agc_shader_fusion_outputs COMMAND agc_shader_fusion_tests --check-outputs)
     set_tests_properties(agc_shader_fusion PROPERTIES SKIP_RETURN_CODE 77)
     if(WIN32)
-        set_tests_properties(agc_shader_fusion PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_shader_fusion agc_shader_fusion_outputs PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
