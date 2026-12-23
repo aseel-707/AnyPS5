@@ -210,7 +210,43 @@ void descriptorDiagnostics(const Context& ctx) {
     }
 }
 
+void instanceOnlyIndices() {
+    auto instance = attribute();
+    instance.fetchIndex = 1u;
+    auto constant = attribute(1u);
+    constant.fetchIndex = 1u;
+    constant.resource.fields[1] = 0;
+    constant.resource.fields[3] |= 1u << 28u;
+    auto absent = attribute(2u);
+    absent.resource.fields = {};
+    std::array input{instance, constant, absent};
+    const std::array<std::uint32_t, 3> raw{2u, 5u, 65536u};
+    const auto submit = [&](bool preserve) {
+        auto indices = raw;
+        if (const auto from = ZeroFetchVertex(input, preserve); from && indices.back() >= *from && indices.back() - *from >= 0x10000u) {
+            ClampDrawIndices(std::as_writable_bytes(std::span(indices)), 4u, false, *from);
+        }
+        return indices;
+    };
+    Require(submit(false) == std::array<std::uint32_t, 3>{0u, 0u, 0u}, "legacy outlier control did not exercise clamping");
+    Require(submit(true) == raw, "indices collapsed even though no vertex attribute advances with the vertex index");
+    for (const auto& a : input) {
+        Require(VertexBufferReadSize(a, raw.back(), 1) == VertexBufferReadSize(a, 0u, 1), "a supposed instance-only input depends on the raw vertex index");
+    }
+    input[1].fetchIndex = 0u;
+    Require(ZeroFetchVertex(input, true) == 0u, "a zero-stride per-vertex descriptor lost its legacy bound");
+    fails([&] { (void)VertexBufferReadSize(input[1], raw.back(), 1); });
+    input[1].fetchIndex = 1u;
+    input[0].fetchIndex = 0;
+    Require(ZeroFetchVertex(input, true) == 128u, "a stepping per-vertex buffer lost its existing bound");
+    input[0].resource.fields[2] = 0;
+    Require(ZeroFetchVertex(input, true) == 0u, "a zero-record per-vertex buffer lost its existing bound");
+    input[0].resource.fields[3] |= 2u << 28u;
+    Require(!ZeroFetchVertex(input, true), "an unsupported OOB policy became clampable");
+}
+
 void run() {
+    instanceOnlyIndices();
     auto ctx = context();
     descriptorDiagnostics(ctx);
     rememberedFormats(ctx);
