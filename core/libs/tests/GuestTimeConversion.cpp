@@ -374,8 +374,9 @@ static void CheckRegionZones() {
             GuestTm normalized = local;
             normalized.tm_wday = -1;
             normalized.tm_yday = -1;
-            if (mktime_nid_postfix(&normalized) != timer || !Equal(normalized, local)) {
-                std::fprintf(stderr, "mktime did not invert localtime in %s at %lld (offset %ld): got %lld\n", zone, static_cast<long long>(timer), static_cast<long>(local.tm_gmtoff), static_cast<long long>(mktime_nid_postfix(&local)));
+            const auto converted = mktime_nid_postfix(&normalized);
+            if (converted != timer || !Equal(normalized, local)) {
+                std::fprintf(stderr, "mktime did not invert localtime in %s at %lld (offset %ld): got %lld\n", zone, static_cast<long long>(timer), static_cast<long>(local.tm_gmtoff), static_cast<long long>(converted));
                 std::abort();
             }
             GuestTm unknown = local;
