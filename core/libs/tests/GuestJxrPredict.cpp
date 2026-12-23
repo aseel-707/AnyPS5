@@ -243,7 +243,8 @@ void TestUpdates() {
             if (used > 16) continue;
             for (std::size_t column = 0; column < Width; column += 3) {
                 Pair pair(++seed, format == Yuv420 || format == Yuv422 ? 3 : channels, format, 1);
-                JxrPredictFillMacroblock_nid_no_patch(macroblock, ++seed, static_cast<std::uint8_t>(seed & 3));
+                ++seed;
+                JxrPredictFillMacroblock_nid_no_patch(macroblock, seed, static_cast<std::uint8_t>(seed & 3));
                 updatePredInfo_nid_postfix(pair.guest, macroblock, column, format);
                 JxrPredictReferenceUpdate_nid_no_patch(pair.native, macroblock, column, format);
                 Require(pair.Same(), "updatePredInfo differs from jxrlib");
