@@ -4305,6 +4305,10 @@ bool ShaderResources::NeverReusable(std::span<const CompiledShader> shaders) {
     });
 }
 
+DrawStageReuse ShaderResources::ClassifyDrawReuse(std::span<const CompiledShader> shaders) {
+    return ClassifyDrawStages(shaders, SpaceReuseDisabled(), LoopGuardEnabled(), ShaderRecompiler::DescriptorRole::BdaPagetable, ShaderRecompiler::DescriptorRole::FaultBuffer, [](const auto& program) { return ShaderStoresThroughAddresses(program.spirv); });
+}
+
 bool ShaderResources::SpaceReuseDisabled() {
     static const bool disabled = std::getenv("APS5_NO_ADDRESS_DRAW_REUSE") != nullptr;
     return disabled;
