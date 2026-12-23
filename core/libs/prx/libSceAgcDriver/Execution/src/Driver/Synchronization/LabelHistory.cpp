@@ -141,6 +141,10 @@ std::uint64_t Driver::storeOrderingSince(std::span<const std::uint32_t> packet, 
 }
 
 bool Driver::storedSince(std::span<const std::uint32_t> packet, std::uint64_t address, std::size_t bytes, std::uint64_t received, std::uint32_t queue, std::uint32_t* writer) {
+    static const bool vetoOwnOverwritten = [] {
+        const char* value = std::getenv("APS5_VETO_OWN_OVERWRITTEN_LABELS");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
     std::lock_guard lock(labelStoresMutex);
     const auto low = labelStores.find(address);
     if (low == labelStores.end()) return false;
@@ -157,7 +161,7 @@ bool Driver::storedSince(std::span<const std::uint32_t> packet, std::uint64_t ad
             value |= static_cast<std::uint64_t>(upper->value) << 32u;
         }
         if (Pm4::WaitComparesValue(packet, value)) {
-            if (store.queue == queue) {
+            if (vetoOwnOverwritten && store.queue == queue) {
                 const auto latestOwnWord = [&](const auto& history, std::uint32_t word) {
                     auto stamp = store.stamp;
                     for (const auto& next : history) {
