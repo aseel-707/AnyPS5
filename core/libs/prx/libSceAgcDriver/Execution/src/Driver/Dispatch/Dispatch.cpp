@@ -540,6 +540,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         {0, 0, 0, threadGroup != std::array<std::uint32_t, 3>{} ? 0u : 128u}
     };
     if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::WindowSelects)) request.target.windowSelects = true;
+    if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::OrderedTurns)) request.target.orderedTurnReads = 1000000u;
     if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::SplitWaveGroups) && SplitWaveCandidate(request, indirectArguments)) request.target.splitWaveGroups = true;
     if (const auto rsrc1 = queue.shader.find(0x212); !fromAhead && rsrc1 != queue.shader.end()) {
         const auto vectorGranule = request.context.waveSize == 32u ? 8u : 4u;
@@ -612,6 +613,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     for (const auto word : userData) mix(word);
     if (request.target.windowSelects) mix(0x57534c43u);
     if (request.target.splitWaveGroups) mix(0x53504c49u);
+    if (request.target.orderedTurnReads != 0u) mix(0x4f525455u);
 
     static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
     if (keyHygiene) {

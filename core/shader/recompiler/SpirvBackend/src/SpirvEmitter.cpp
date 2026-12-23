@@ -363,6 +363,11 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
     state.narrowWave = program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !state.requirements.computeDerivatives && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
     if (state.narrowWave) state.requirements.subgroupLocalInvocationId = true;
+    if (target.orderedTurnReads != 0u && program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !program.Metadata().splitState && state.splitWaves == 1u && !state.narrowWave && !state.splitSubgroup && !state.requirements.computeDerivatives && !HostSubgroupSingleLane(state) && TakesOneOrderedTurn(program)) {
+        const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
+        state.requirements.orderedTurnWaves = (threads + program.WaveSize() - 1u) / program.WaveSize();
+        state.requirements.orderedTurnReads = target.orderedTurnReads;
+    }
     state.narrowWaveExchange = state.narrowWave && target.narrowWaveExchange && !faults && workgroupThreads > state.hostSubgroupSize && workgroupThreads <= program.WaveSize();
     state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
     state.allowBdaLookupUnroll = target.allowBdaLookupUnroll;
@@ -431,6 +436,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (info != nullptr) {
         info->fullSubgroups = state.spannedWave;
         info->groupMultiplier = state.splitWaves;
+        info->orderedTurnWaves = state.requirements.orderedTurnWaves;
         info->windowSelects = state.vectorWindowSelects;
         info->functionLdsBuffer = state.pixelFunctionLdsBuffer;
         info->meshWindowBuffer = state.meshWindowBuffer;

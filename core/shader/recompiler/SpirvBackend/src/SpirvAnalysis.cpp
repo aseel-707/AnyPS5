@@ -422,6 +422,41 @@ bool IsSplittableBufferAtomic64(const IrValue* inst) {
     }
 }
 
+bool TakesOneOrderedTurn(const IrProgram& program) {
+    constexpr std::uint32_t releasesWave = 1u;
+    std::unordered_map<const IrBlock*, std::uint32_t> turns;
+    for (const auto& block : program.Blocks()) {
+        auto& count = turns[block.get()];
+        for (const IrValue* inst : block->Instructions()) {
+            if (inst->Opcode() != IrOpcode::DataOrderedCount && inst->Opcode() != IrOpcode::DataOrderedSwap) continue;
+            const auto index = inst->Flags<MemoryFlags>().index;
+            if (index >= program.Resources().memoryInfo.size()) throw std::runtime_error("ordered count has invalid memory metadata");
+            if ((program.Resources().memoryInfo.at(index).secondaryOffset & releasesWave) == 0u) return false;
+            ++count;
+        }
+    }
+    if (program.Blocks().empty()) return false;
+    std::unordered_map<const IrBlock*, std::uint32_t> taken;
+    std::vector<const IrBlock*> pending;
+    const auto enter = [&](const IrBlock* block, std::uint32_t before) {
+        const auto after = before + turns.at(block);
+        const auto [found, inserted] = taken.emplace(block, after);
+        if (inserted) pending.push_back(block);
+        return after <= 1u && found->second == after;
+    };
+    if (!enter(program.Blocks().front().get(), 0u)) return false;
+    while (!pending.empty()) {
+        const auto* block = pending.back();
+        pending.pop_back();
+        const auto after = taken.at(block);
+        if (block->Successors().empty() && after != 1u) return false;
+        for (const IrBlock* successor : block->Successors()) {
+            if (!enter(successor, after)) return false;
+        }
+    }
+    return true;
+}
+
 SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
     bool storageWrites = false;
     SpirvRequirements requirements {};

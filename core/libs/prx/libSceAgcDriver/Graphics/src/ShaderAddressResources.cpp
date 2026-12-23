@@ -212,6 +212,8 @@ std::unordered_set<std::uint32_t> atomicLockPointers(std::span<const std::uint32
         return std::nullopt;
     };
     const auto insideTable = [&](std::uint32_t id) {
+        const auto widened = definition(id, spv::OpUConvert, 1u);
+        if (const auto word = constants.find(widened.empty() ? id : widened[3]); word != constants.end() && (word->second == std::uint64_t{ShaderRecompiler::RuntimeAbi::OrderedTurnWord} * sizeof(std::uint32_t) || word->second == std::uint64_t{ShaderRecompiler::RuntimeAbi::OrderedTurnLostWord} * sizeof(std::uint32_t))) return true;
         const auto offset = bound(bound, id, 8);
         return offset && *offset <= (ShaderRecompiler::RuntimeAbi::AtomicLockCount - 1u) * sizeof(std::uint32_t);
     };

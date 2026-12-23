@@ -38,6 +38,8 @@ struct SpirvRequirements {
     bool gdsInt64Atomics = false;
     bool gdsAtomics = false;
     bool gdsAtomicLocks = false;
+    std::uint32_t orderedTurnWaves = 0;
+    std::uint32_t orderedTurnReads = 0;
     bool imageAtomicLocks = false;
     bool narrowImageAtomicLocks = false;
     bool sharedInt64Atomics = false;
@@ -56,6 +58,7 @@ struct SpirvRequirements {
 [[nodiscard]] bool IsSplittableBufferAtomic64(const IrValue* inst);
 [[nodiscard]] SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program);
 [[nodiscard]] bool IsIntegerFloat64Opcode(IrOpcode opcode);
+[[nodiscard]] bool TakesOneOrderedTurn(const IrProgram& program);
 inline constexpr std::uint32_t FunctionLdsDwordLimit = 8192u;
 inline constexpr std::uint32_t PixelFunctionStorageDwords = 4096u;
 inline constexpr std::uint32_t PixelFunctionLdsDescriptorSet = 2u;

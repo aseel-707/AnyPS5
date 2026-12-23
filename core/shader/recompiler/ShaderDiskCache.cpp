@@ -605,6 +605,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.fullSubgroups);
     writer.Value(result.windowSelects);
     writer.Value(result.orderedWaves);
+    writer.Value(result.orderedTurnWaves);
     writer.Value(result.groupMultiplier);
     writer.Value(result.functionLdsBuffer);
     writer.Value(result.meshWindowBuffer);
@@ -678,6 +679,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.fullSubgroups);
     reader.Value(result.windowSelects);
     reader.Value(result.orderedWaves);
+    reader.Value(result.orderedTurnWaves);
     reader.Value(result.groupMultiplier);
     reader.Value(result.functionLdsBuffer);
     reader.Value(result.meshWindowBuffer);

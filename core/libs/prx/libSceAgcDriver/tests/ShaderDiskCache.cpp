@@ -181,6 +181,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     require(left.hostSubgroupSize == right.hostSubgroupSize && left.fullSubgroups == right.fullSubgroups, prefix + "host subgroup size differs");
     require(left.windowSelects == right.windowSelects, prefix + "window-select form flag differs");
     require(left.orderedWaves == right.orderedWaves, prefix + "ordered wave flag differs");
+    require(left.orderedTurnWaves == right.orderedTurnWaves, prefix + "ordered turn wave count differs");
     require(left.groupMultiplier == right.groupMultiplier, prefix + "workgroup multiplier differs");
     require(left.vertexInputs == right.vertexInputs, prefix + "vertex inputs differ");
     require(left.vertexInputPatches == right.vertexInputPatches, prefix + "vertex type patches differ");
@@ -298,6 +299,7 @@ RecompileResult sampleResult() {
     result.fullSubgroups = true;
     result.windowSelects = true;
     result.orderedWaves = true;
+    result.orderedTurnWaves = 2;
     result.groupMultiplier = 3u;
     result.workgroupMemoryDwords = 32769u;
     result.vertexInputs = {{1, 4, 2}, {5, 2, 0}};
