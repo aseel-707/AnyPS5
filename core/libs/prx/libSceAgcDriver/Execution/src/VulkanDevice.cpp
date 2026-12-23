@@ -6867,6 +6867,8 @@ void VulkanDevice::decideIndirect(RecordedDispatch& record, IndirectOutcome& out
         recorder.Sync();
     } else if (record.shader->program->workgroupMemoryDwords != 0) {
         outcome.cpuReason = 8;
+    } else if (record.shader->program->orderedWaves) {
+        outcome.cpuReason = 9;
     } else if (labelPending() || state->CopiedWriterOverlaps(arguments, 12)) {
         outcome.cpuReason = 2;
     } else if ((record.argumentImport = Graphics::HostImportFor(context, arguments, 12)) == nullptr || (threadDimensions && record.argumentImport->address == 0)) {
@@ -7264,16 +7266,34 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     const std::uint32_t groupMultiplier = record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->groupMultiplier : 1u;
     if (groupMultiplier != 1u && argumentImport != nullptr) throw std::runtime_error("Vulkan dispatch: a pipeline that multiplies the workgroups in x cannot run a dispatch whose counts the GPU reads");
     if (groupMultiplier != 1u) splitWaveDispatches.fetch_add(1, std::memory_order_relaxed);
+    const bool orderedWaves = record.shader != nullptr && record.shader->program != nullptr && record.shader->program->orderedWaves;
+    bool firstOrderedGroup = true;
+    const auto dispatchInOrder = [&](std::uint32_t baseX, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+        const auto dispatchBase = context.Function<PFN_vkCmdDispatchBase>("vkCmdDispatchBase");
+        for (std::uint32_t groupZ = 0; groupZ < z; ++groupZ) {
+            for (std::uint32_t groupY = 0; groupY < y; ++groupY) {
+                for (std::uint32_t groupX = 0; groupX < x; ++groupX) {
+                    if (!firstOrderedGroup) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                    firstOrderedGroup = false;
+                    dispatchBase(commands, baseX + groupX, groupY, groupZ, 1, 1, 1);
+                }
+            }
+        }
+    };
+    if (orderedWaves && argumentImport != nullptr) throw std::runtime_error("Vulkan dispatch: a program that counts in wave order cannot run a dispatch whose counts the GPU reads");
     if (split) {
+        if (orderedWaves && splitSlice->listed >= 0) throw std::runtime_error("Vulkan dispatch: a split table call part that counts in wave order cannot run workgroups the GPU lists");
         if (splitSlice->listed >= 0) {
             context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect")(commands, state->splitSelectMemory->buffer->Handle(), (SplitSelectArgumentWords + 4ull * static_cast<std::uint64_t>(splitSlice->listed)) * sizeof(std::uint32_t));
         } else if (splitSlice->runs.empty()) {
-            if (splitGroups != 0) context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, splitGroups, 1, 1);
+            if (orderedWaves) dispatchInOrder(0, splitGroups, 1, 1);
+            else if (splitGroups != 0) context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, splitGroups, 1, 1);
         } else {
             const auto dispatchBase = context.Function<PFN_vkCmdDispatchBase>("vkCmdDispatchBase");
             for (const auto& [first, count] : splitSlice->runs) {
                 if (first >= splitGroups) break;
-                dispatchBase(commands, first, 0, 0, std::min(count, splitGroups - first), 1, 1);
+                if (orderedWaves) dispatchInOrder(first, std::min(count, splitGroups - first), 1, 1);
+                else dispatchBase(commands, first, 0, 0, std::min(count, splitGroups - first), 1, 1);
             }
         }
         if (splitSlice->readTargets) {
@@ -7292,7 +7312,8 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     } else {
         const auto hostX = static_cast<std::uint64_t>(record.x) * groupMultiplier;
         if (hostX <= limit[0] && record.y <= limit[1] && record.z <= limit[2]) {
-            context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, static_cast<std::uint32_t>(hostX), record.y, record.z);
+            if (orderedWaves) dispatchInOrder(0, static_cast<std::uint32_t>(hostX), record.y, record.z);
+            else context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, static_cast<std::uint32_t>(hostX), record.y, record.z);
         } else {
             char counted[128] = "";
             if (record.cpuArguments != 0) std::snprintf(counted, sizeof(counted), " (read on the CPU from the indirect arguments at 0x%llx, cpuReason %d)", static_cast<unsigned long long>(record.cpuArguments), record.cpuReason);
@@ -7314,7 +7335,11 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
                             context.BindComputePipeline(commands, specializedComputePipeline(context, *record.shader->program, *record.objects, {static_cast<std::uint32_t>(xBase), yBase, zBase}, storePages, record.programAddress));
                         }
                         firstChunk = false;
-                        dispatchChunk(commands, static_cast<std::uint32_t>(std::min<std::uint64_t>(stepX, record.x - xBase)) * groupMultiplier, std::min(limit[1], record.y - yBase), std::min(limit[2], record.z - zBase));
+                        const auto chunkX = static_cast<std::uint32_t>(std::min<std::uint64_t>(stepX, record.x - xBase)) * groupMultiplier;
+                        const auto chunkY = std::min(limit[1], record.y - yBase);
+                        const auto chunkZ = std::min(limit[2], record.z - zBase);
+                        if (orderedWaves) dispatchInOrder(0, chunkX, chunkY, chunkZ);
+                        else dispatchChunk(commands, chunkX, chunkY, chunkZ);
                     }
                 }
             }

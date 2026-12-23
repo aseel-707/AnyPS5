@@ -65,6 +65,35 @@ alignas(256) auto OrderedCode = std::to_array<std::uint32_t>({
     0xbf810000,
 });
 
+constexpr std::uint32_t OrderedGroups = 64;
+constexpr std::size_t OrderedGroupsOperationLiteral = 16;
+alignas(256) std::array<std::uint32_t, OrderedGroups * MaxThreads * 2u> GroupOutput{};
+alignas(16) std::array<std::uint32_t, 3> GroupArguments{OrderedGroups, 1, 1};
+
+alignas(256) auto OrderedGroupsCode = std::to_array<std::uint32_t>({
+    0x34060081,
+    0x8f058704,
+    0x4a060605,
+    0x80068104,
+    0x7e020206,
+    0xbe880304,
+    0x808704c0,
+    0x8f078a07,
+    0x93080708,
+    0x80080708,
+    0x80878107,
+    0xbf078007,
+    0xbf85fffb,
+    0x7e0c0208,
+    0xbefc0380,
+    0xbf8cc07f,
+    OrderedAdd, 0x05000001,
+    0xbf8cc07f,
+    0xe0702000, 0x80000503,
+    0xe0702004, 0x80000603,
+    0xbf810000,
+});
+
 struct OrderedRun {
     std::uint32_t m0;
     std::uint32_t firstLaneEighths;
@@ -128,6 +157,43 @@ void Run(AgcDriver::VulkanDevice& device, const Workgroup& workgroup, std::span<
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+}
+
+int RunGroups(AgcDriver::VulkanDevice& device, std::uint32_t threads, bool indirect) {
+    GroupOutput.fill(0xdeadbeefu);
+    std::vector<std::uint32_t> userData(4, 0u);
+    const auto output = BufferDescriptor(GroupOutput.data(), static_cast<std::uint32_t>(GroupOutput.size()));
+    std::copy(output.begin(), output.end(), userData.begin());
+    const std::span<const std::uint32_t> code(OrderedGroupsCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, 0, {true, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {threads, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    Require(result.orderedWaves, "a program with ds_ordered_count is not marked as counting in wave order");
+    int reason = 0;
+    if (indirect) reason = device.DispatchIndirect(result, reinterpret_cast<std::uintptr_t>(GroupArguments.data()), {}, reinterpret_cast<std::uintptr_t>(code.data())).cpuReason;
+    else device.Dispatch(result, OrderedGroups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+    return reason;
+}
+
+void CheckGroups(std::uint32_t threads, bool swap, bool indirect, const std::array<std::uint32_t, Counters>& counters) {
+    const auto what = "wave" + std::to_string(threads) + (indirect ? " indirect" : "") + " ds_ordered_count" + (swap ? " swap" : "") + " over " + std::to_string(OrderedGroups) + " workgroups";
+    auto expected = Starts[0];
+    for (std::uint32_t group = 0; group < OrderedGroups; ++group) {
+        for (std::uint32_t lane = 0; lane < threads; ++lane) {
+            const auto actual = GroupOutput[group * 128u + lane * 2u];
+            Require(actual == expected, what + ": lane " + std::to_string(lane) + " of workgroup " + std::to_string(group) + " returned " + std::to_string(actual) + ", expected " + std::to_string(expected));
+        }
+        expected = swap ? group + 1u : expected + group + 1u;
+    }
+    Require(counters[0] == expected, what + ": GDS counter 0 is " + std::to_string(counters[0]) + ", expected " + std::to_string(expected));
 }
 
 void CheckWaves(const Workgroup& workgroup, std::uint32_t result, std::uint32_t start, bool append, bool masked) {
@@ -258,6 +324,17 @@ int main() {
                 OrderedCode[OrderedOperationLiteral] = OrderedSwap;
                 Run(*device, workgroup, OrderedCode);
                 CheckOrderedSwap(workgroup, run.m0, firstLane, ReadCounters(queue));
+            }
+        }
+        for (const std::uint32_t threads : {32u, 64u}) {
+            for (const auto operation : {OrderedAdd, OrderedSwap}) {
+                for (const bool indirect : {false, true}) {
+                    SetCounters(queue);
+                    OrderedGroupsCode[OrderedGroupsOperationLiteral] = operation;
+                    const auto reason = RunGroups(*device, threads, indirect);
+                    CheckGroups(threads, operation == OrderedSwap, indirect, ReadCounters(queue));
+                    Require(!indirect || reason != 0, "an indirect dispatch that counts in wave order left its workgroup count to the GPU");
+                }
             }
         }
         std::puts("gds append consume tests passed");

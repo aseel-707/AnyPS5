@@ -375,7 +375,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             const bool selectable = base.listTargets != 0u && !targets.empty() && targets.size() <= base.listTargets && std::ranges::all_of(targets, [&](const auto target) {
                 const auto part = SplitTableCallPartOf(split, target);
                 return part && parts[*part].result != nullptr;
-            });
+            }) && std::ranges::none_of(parts, [](const auto& part) { return part.result != nullptr && part.result->orderedWaves; });
             if (!selectable || round + 1u >= continuationRounds) continue;
             const auto rounds = std::min(gpuBatch, continuationRounds - round - 1u);
             const auto selected = targets;
