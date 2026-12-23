@@ -2101,13 +2101,31 @@ std::uint32_t EmitPermuteU32(SpirvValueEmitContext& ctx, const IrValue& inst) {
     const auto lane = EmitSubgroupLocalInvocationId(state);
     const auto base = Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, ~31u));
     const auto own = Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, 31u));
+    std::uint32_t senders = 0u;
+    if (ctx.otherHalf == nullptr && !state.spannedWave && !state.narrowWave && !state.narrowWaveExchange && !state.splitSubgroup && state.hostSubgroupSize > 1u) {
+        const auto ballot = ctx.Ballot(inst.Argument(2));
+        senders = state.module.AllocateId();
+        if (state.program.WaveSize() == 32u || state.hostSubgroupSize <= 32u) {
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), senders, ballot, 0u);
+        } else {
+            const auto half = Binary(state, spv::OpShiftRightLogical, TypeU32(state), base, ConstantU32(state, 5u));
+            state.module.AddFunction(spv::OpVectorExtractDynamic, TypeU32(state), senders, ballot, half);
+        }
+    }
     auto result = ConstantU32(state, 0u);
     for (std::uint32_t source = 0; source < 32u; ++source) {
         const auto from = Binary(state, spv::OpBitwiseOr, TypeU32(state), base, ConstantU32(state, source));
         const auto value = ctx.ShuffleInHalf(inst, 0, from);
         const auto address = ctx.ShuffleInHalf(inst, 1, from);
-        const auto active = ctx.ShuffleInHalf(inst, 2, from);
+        const auto active = senders == 0u ? ctx.ShuffleInHalf(inst, 2, from) : 0u;
         const auto target = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), address, ConstantU32(state, 2u)), ConstantU32(state, 31u));
+        if (senders != 0u) {
+            const auto enabled = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), senders, ConstantU32(state, 1u << source)), ConstantU32(state, 0u));
+            const auto matches = Binary(state, spv::OpIEqual, TypeBool(state), target, own);
+            const auto hit = Select(state, TypeBool(state), enabled, matches, ConstantBool(state, false));
+            result = Select(state, TypeU32(state), hit, value, result);
+            continue;
+        }
         const auto activeMask = Select(state, TypeU32(state), active, ConstantU32(state, ~0u), ConstantU32(state, 0u));
         const auto targetMask = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), target, own), ConstantU32(state, ~0u), ConstantU32(state, 0u));
         const auto hit = Binary(state, spv::OpBitwiseAnd, TypeU32(state), activeMask, targetMask);
