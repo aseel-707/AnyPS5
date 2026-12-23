@@ -2117,6 +2117,7 @@ struct DrawPlan {
     std::shared_ptr<const VertexInputLayout> retainedVertexInput;
     bool candidate = false;
     bool keyed = false;
+    DrawAddressStages addresses = DrawAddressStages::Unknown;
     const ResourceCache::Key* contentKey = nullptr;
     RenderOverride renderOverride;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
@@ -2258,7 +2259,17 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
     static const bool noTextureCache = std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     static const bool trimKey = std::getenv("APS5_NO_DRAW_KEY_TRIM") == nullptr;
     plan.candidate = recipe == nullptr && !noDrawResourceCache && !noTextureCache && std::all_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->PipelineVariantId() != 0; });
-    plan.keyed = plan.candidate && !ShaderResources::NeverReusable(shaders);
+#ifdef _WIN32
+    static const bool classify = [] { const auto* s = std::getenv("APS5_DRAW_STAGE_CLASS"); return s != nullptr && s[0] == '1' && s[1] == '\0'; }();
+    if (classify && plan.candidate) {
+        const auto reuse = ShaderResources::ClassifyDrawReuse(shaders);
+        plan.addresses = reuse.addresses;
+        plan.keyed = !reuse.neverReusable;
+    } else
+#endif
+    {
+        plan.keyed = plan.candidate && !ShaderResources::NeverReusable(shaders);
+    }
     if (plan.keyed && !deferKey) {
         const auto keyStart = timer.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (earlyKey != nullptr && KeyForDevice(*earlyKey, context.device)) {
@@ -2459,7 +2470,7 @@ void requireDrawPlanRepeats(const Context& context, const State& state, const Pm
     const auto& layout = plan.VertexLayout();
     const auto& repeated = again.VertexLayout();
     const bool sameContentKey = (plan.keyed && plan.contentKey == nullptr) || (again.contentKey == nullptr && plan.contentKey == nullptr) || (again.contentKey != nullptr && plan.contentKey != nullptr && *again.contentKey == *plan.contentKey);
-    Require(again.nothing == plan.nothing && again.indexBytes == plan.indexBytes && again.fragmentOutputs == plan.fragmentOutputs && again.shaderStages == plan.shaderStages && again.meshGroups == plan.meshGroups && again.meshLayers == plan.meshLayers && again.meshLayerStride == plan.meshLayerStride && again.candidate == plan.candidate && again.keyed == plan.keyed && sameContentKey && std::ranges::equal(repeated.bindings, layout.bindings, sameBinding) && std::ranges::equal(repeated.attributes, layout.attributes, sameAttribute), std::string("APS5_VERIFY_DRAW_PLAN: ") + differs);
+    Require(again.nothing == plan.nothing && again.indexBytes == plan.indexBytes && again.fragmentOutputs == plan.fragmentOutputs && again.shaderStages == plan.shaderStages && again.meshGroups == plan.meshGroups && again.meshLayers == plan.meshLayers && again.meshLayerStride == plan.meshLayerStride && again.candidate == plan.candidate && again.keyed == plan.keyed && again.addresses == plan.addresses && sameContentKey && std::ranges::equal(repeated.bindings, layout.bindings, sameBinding) && std::ranges::equal(repeated.attributes, layout.attributes, sameAttribute), std::string("APS5_VERIFY_DRAW_PLAN: ") + differs);
 }
 
 void requireDrawPlanTaken(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawPlan& plan, PlanSource source) {
@@ -2955,7 +2966,7 @@ struct ResolvedResources {
     const ShaderResources::BuildTiming* built = nullptr;
 };
 
-enum class AddressStages { None, ReadOnly, Storing };
+using AddressStages = DrawAddressStages;
 
 AddressStages addressStages(std::span<const CompiledShader> shaders) {
     auto stages = AddressStages::None;
@@ -3025,7 +3036,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
     static const bool trimKey = std::getenv("APS5_NO_DRAW_KEY_TRIM") == nullptr;
     const bool candidate = recordable && plan.candidate;
     resolved.cacheable = recordable && plan.keyed;
-    const auto address = candidate && !ShaderResources::SpaceReuseDisabled() ? addressStages(shaders) : AddressStages::None;
+    const auto address = candidate && !ShaderResources::SpaceReuseDisabled() ? (plan.addresses == AddressStages::Unknown ? addressStages(shaders) : plan.addresses) : AddressStages::None;
     std::optional<AddressDrawReuse> reuse;
     if (address == AddressStages::Storing) reuse = AddressDrawReuse::NotReadOnly;
     else if (address == AddressStages::ReadOnly && !resolved.cacheable) reuse = AddressDrawReuse::NotSpaceOnly;
