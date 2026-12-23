@@ -66,7 +66,7 @@ std::array<std::uint32_t, 4> OutputDescriptor() {
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(Output)), 0x31016facu};
 }
 
-void Draw(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Case& value) {
+void Draw(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Case& value, std::span<const std::uint32_t> indices = {}) {
     Pixels.fill(std::byte{0x40});
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(12, 0u);
@@ -134,6 +134,12 @@ void Draw(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Case& va
     state.blends = {state.blend};
     state.blendConstants = {};
     AgcDriver::Pm4::DrawParameters draw{0, Vertices, 0, 1, 0, false, value.firstVertex, value.fetchIndex == 0 ? 0u : 17u};
+    if (!indices.empty()) {
+        draw.indexAddress = reinterpret_cast<std::uintptr_t>(indices.data());
+        draw.indexCount = static_cast<std::uint32_t>(indices.size());
+        draw.indexSize = sizeof(std::uint32_t);
+        draw.indexed = true;
+    }
     if (value.indirect) {
         Arguments[0] = Vertices;
         Arguments[1] = 1;
@@ -147,6 +153,25 @@ void Draw(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Case& va
     }
     device->Draw(state, draw, shaders);
     device->WaitIdle();
+}
+
+void CheckIndexedModeOne(const std::shared_ptr<AgcDriver::VulkanDevice>& device, bool enabled) {
+    alignas(256) static constexpr std::array<std::uint32_t, 3> indices{2, 3, 0};
+    for (std::size_t row = 0; row < StridedElements.size(); ++row)
+        for (std::size_t component = 0; component < 4; ++component)
+            StridedElements[row][component] = static_cast<float>(row * 8 + component + 1);
+    for (const auto records : {4u, 3u}) {
+        Case value{1u, records, true, "indexed mode 1 fetch"};
+        value.stride = sizeof(StridedElements.front());
+        Draw(device, value, indices);
+        for (std::size_t row = 0; row < 4; ++row) {
+            for (std::size_t component = 0; component < 4; ++component) {
+                const auto expected = row == 1 ? 0xdeadbeefu : enabled && row >= records ? 0u : std::bit_cast<std::uint32_t>(StridedElements[row][component]);
+                const auto received = Output[row * 4 + component];
+                Require(received == expected, "mode 1 indexed draw: descriptor records=" + std::to_string(records) + ", vertex=" + std::to_string(row) + ", component=" + std::to_string(component) + ", expected=" + std::to_string(expected) + ", got=" + std::to_string(received));
+            }
+        }
+    }
 }
 
 void DescriptorDiagnostics(const std::shared_ptr<AgcDriver::VulkanDevice>& device) {
@@ -189,6 +214,11 @@ int main(int argc, char** argv) {
     try {
         const std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && (std::string(argv[1]) == "--indexed-mode-one" || std::string(argv[1]) == "--indexed-mode-one-legacy")) {
+            CheckIndexedModeOne(device, std::string(argv[1]) == "--indexed-mode-one");
+            std::puts("indexed mode 1 driver draw passed");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--ranges") {
             {
                 GuestAllocations::Mutation mutation;
