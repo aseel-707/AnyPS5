@@ -1,4 +1,5 @@
 #include "BdaAbi.hpp"
+#include "FlatLdsWriterTrace.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "SpirvBackend/SpirvEmitter.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -8,6 +9,7 @@
 #include <initializer_list>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -23,9 +25,9 @@ void Require(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
 }
 
-enum class Source { Flat, Atomic, Direct, Explicit, PrivateFlat, Global, ReadOnly, DynamicFlat, GlobalFlat };
+enum class Source { Flat, Atomic, Direct, Explicit, PrivateFlat, Global, ReadOnly, DynamicFlat, GlobalFlat, Mixed, MixedDirectFirst };
 
-Module Emit(Source source, bool enable, bool spanned = true) {
+Module Emit(Source source, bool enable, bool spanned = true, FlatLdsWrite* traced = nullptr, bool anyWidth = false) {
     IrProgram program;
     program.SetWaveSize(64);
     auto& block = program.CreateBlock();
@@ -62,6 +64,9 @@ Module Emit(Source source, bool enable, bool spanned = true) {
     auto* value = emit(IrOpcode::IAdd32, IrType::U32, {lane, number(0x1000)});
     auto& active = program.CreateValue(IrOpcode::Void, IrType::Bool);
     active.SetImmediateBool(true);
+    if (source == Source::MixedDirectFirst) {
+        emit(IrOpcode::WriteSharedU32, IrType::Void, {ownOffset, value, &active})->SetFlags(MemoryFlags{1, 0x0f8});
+    }
     if (source == Source::Direct) {
         emit(IrOpcode::WriteSharedU32, IrType::Void, {ownOffset, value, &active})->SetFlags(MemoryFlags{1, 0x100});
     } else {
@@ -81,6 +86,9 @@ Module Emit(Source source, bool enable, bool spanned = true) {
                  {resource, ownOffset, high, value, &active})->SetFlags(MemoryFlags{0, 0x100});
         }
     }
+    if (source == Source::Mixed) {
+        emit(IrOpcode::WriteSharedU32, IrType::Void, {ownOffset, value, &active})->SetFlags(MemoryFlags{1, 0x104});
+    }
     emit(IrOpcode::Waitcnt, IrType::Void, {});
     if (source == Source::Explicit) emit(IrOpcode::Barrier, IrType::Void, {});
     emit(IrOpcode::LoadSharedU32, IrType::U32, {peerOffset, &active})->SetFlags(MemoryFlags{1, 0x108});
@@ -98,11 +106,50 @@ Module Emit(Source source, bool enable, bool spanned = true) {
     constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     SpirvTargetOptions target{0x00403000u, 0x00010600u, 32, BdaAbi::Version, caps, extensions};
     target.spannedWaves = spanned;
+    target.spannedAnySubgroup = anyWidth;
     target.flatWaveLdsScope = enable;
+    target.traceFlatLdsWriters = traced != nullptr;
     SpirvEmitInfo emitted{};
     auto module = SpirvEmitter{}.Emit(program, {nullptr, nullptr, &compute}, BindingAllocator{}.Allocate(program, {0, 0, 0, 128}), target, &emitted);
     Require(emitted.fullSubgroups == spanned && emitted.groupMultiplier == 1u, "wrong guest wave64 execution mode");
+    if (traced != nullptr) *traced = emitted.flatOnlyLdsWrite;
+    else Require(emitted.flatOnlyLdsWrite == FlatLdsWrite::None, "disabled trace classified a shader");
     return module;
+}
+
+void CheckTrace() {
+    for (const bool fix : {false, true}) {
+        for (const bool spanned : {false, true}) {
+            for (const auto source : {Source::Flat, Source::Atomic, Source::Explicit, Source::DynamicFlat, Source::ReadOnly,
+                                      Source::Global, Source::GlobalFlat, Source::PrivateFlat, Source::Direct, Source::Mixed, Source::MixedDirectFirst}) {
+                const auto reference = Emit(source, fix, spanned);
+                FlatLdsWrite route = FlatLdsWrite::None;
+                Require(Emit(source, fix, spanned, &route) == reference, "trace changed generated SPIR-V");
+                const bool constant = source == Source::Flat || source == Source::Atomic || source == Source::Explicit;
+                const auto expected = !spanned ? FlatLdsWrite::None : constant ? FlatLdsWrite::Shared :
+                                      source == Source::DynamicFlat ? FlatLdsWrite::Possible : FlatLdsWrite::None;
+                Require(route == expected, "wrong FLAT-only source or execution mode");
+            }
+        }
+    }
+    FlatLdsWrite variable = FlatLdsWrite::Shared;
+    const auto any = Emit(Source::Flat, false, true, nullptr, true);
+    Require(Emit(Source::Flat, false, true, &variable, true) == any && variable == FlatLdsWrite::None,
+            "an unconstrained host subgroup size is not proof of two halves");
+    Require(!FlatLdsWriterTrace::Enabled(nullptr) && !FlatLdsWriterTrace::Enabled("") && !FlatLdsWriterTrace::Enabled("0") &&
+            !FlatLdsWriterTrace::Enabled("10") && FlatLdsWriterTrace::Enabled("1"), "trace not explicitly opt-in");
+    FlatLdsWriterTrace trace;
+    std::vector<std::string> lines;
+    const auto save = [&](const char* line) { lines.emplace_back(line); };
+    trace.Report(42, 12, FlatLdsWrite::None, save);
+    trace.Report(42, 12, FlatLdsWrite::Shared, save);
+    trace.Report(42, 12, FlatLdsWrite::Possible, save);
+    trace.Report(42, 13, FlatLdsWrite::Possible, save);
+    Require(lines.size() == 2 && lines[0] == "[flat-lds-writer] code=000000000000002a words=12 guest_wave=64 host_subgroup=32 direct_ds_writes=0 aperture=constant-shared\n" &&
+            lines[1].ends_with("aperture=runtime-dependent\n"), "wrong identity, deduplication, or line fields");
+    for (std::size_t i = 2; i < FlatLdsWriterTrace::Capacity + 5; ++i) trace.Report(i, 25, FlatLdsWrite::Shared, save);
+    Require(lines.size() == FlatLdsWriterTrace::Capacity + 1 && lines.back().find("additional programs omitted") != std::string::npos,
+            "trace overflow was silent or emitted more than one notice");
 }
 
 struct Shader {
@@ -273,6 +320,7 @@ Word Run(const Shader& shader, Word first) {
 
 int main() {
     try {
+        CheckTrace();
         bool allMatch = true;
         for (const auto source : {Source::Flat, Source::Atomic, Source::Direct, Source::Explicit, Source::DynamicFlat}) {
             for (const bool enabled : {false, true}) {
