@@ -402,6 +402,7 @@ private:
         append(key, value.meshZeroPositionClip);
         append(key, value.hostInterpolationFirst);
         append(key, value.shaderImageMinLod);
+        append(key, value.nullDescriptor);
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
         append(key, value.float16HostNans);
