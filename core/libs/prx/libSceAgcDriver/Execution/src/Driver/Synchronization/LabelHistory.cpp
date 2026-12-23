@@ -157,6 +157,21 @@ bool Driver::storedSince(std::span<const std::uint32_t> packet, std::uint64_t ad
             value |= static_cast<std::uint64_t>(upper->value) << 32u;
         }
         if (Pm4::WaitComparesValue(packet, value)) {
+            if (store.queue == queue) {
+                const auto latestOwnWord = [&](const auto& history, std::uint32_t word) {
+                    auto stamp = store.stamp;
+                    for (const auto& next : history) {
+                        if (next.queue == queue && next.stamp > stamp) {
+                            word = next.value;
+                            stamp = next.stamp;
+                        }
+                    }
+                    return word;
+                };
+                std::uint64_t latest = latestOwnWord(low->second, store.value);
+                if (bytes == 8) latest |= static_cast<std::uint64_t>(latestOwnWord(high->second, static_cast<std::uint32_t>(value >> 32u))) << 32u;
+                if (latest != value && ((latest ^ value) & Pm4::DecodeWait(packet).mask) != 0) continue;
+            }
             if (writer != nullptr) *writer = store.queue;
             return true;
         }
