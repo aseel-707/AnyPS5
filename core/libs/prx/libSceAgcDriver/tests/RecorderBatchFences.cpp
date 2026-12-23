@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -15,10 +17,27 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
+
+namespace AgcDriver::DriverDetail {
+struct DriverTestAccess {
+    static std::pair<std::uint64_t, std::uint64_t> WaitForCpuLabel(std::uint64_t address) {
+        auto& driver = Driver::Get();
+        if (!driver.workers.empty() || driver.device.Load() || queue0Dormant.load()) throw std::runtime_error("wait fixture has an independent reaper");
+        const std::array<std::uint32_t, 7> packet{0xc0053c00, 0x13, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32), 1, 0xffffffffu, 0x19};
+        const auto before = driver.pollStats();
+        driver.waitMemory(packet, 0x20, {}, 11, false);
+        const auto after = driver.pollStats();
+        return {after.ticks - before.ticks, after.tries - before.tries};
+    }
+};
+}
 
 using namespace AgcDriver::Graphics;
 
@@ -380,6 +399,48 @@ std::unique_ptr<Recorder> Make(Mode mode, VkDriverId driver = VK_DRIVER_ID_MOLTE
     SetBatchFences(false);
     Expect(mode, recorder->HasTimeline() == (mode != Mode::NoTimeline), "the recorder's timeline does not match its configuration");
     return recorder;
+}
+
+alignas(8) std::uint32_t waitedWord;
+std::uint64_t flushes;
+
+void PublishOnPollFlush(std::uint64_t address, std::size_t bytes) {
+    if (address == reinterpret_cast<std::uint64_t>(&waitedWord) && bytes == sizeof(waitedWord)) {
+        ++flushes;
+        std::atomic_ref(waitedWord).store(1, std::memory_order_release);
+    }
+}
+
+void WaitRefusalOrder(bool cpu) {
+    constexpr auto mode = Mode::NoTimeline;
+    Begin(mode);
+    const auto address = reinterpret_cast<std::uint64_t>(&waitedWord);
+    const std::uint32_t value = 1;
+    waitedWord = 0;
+    flushes = 0;
+    const auto recorder = Make(mode);
+    recorder->Activate();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->OpenBatch();
+        recorder->AfterCompletions(address, std::as_bytes(std::span(&value, 1)), 10, 0x21, !cpu);
+        recorder->Submit();
+    }
+    Recorder::LabelRefusal refusal{};
+    Expect(mode, !Recorder::LookupLabel(address, 4, 11, &refusal) && refusal == (cpu ? Recorder::LabelRefusal::BehindCompletion : Recorder::LabelRefusal::TrustOff), "label fixture produced the wrong refusal");
+    Expect(mode, Recorder::SnapshotWriteOverlaps(address, 4) && !Recorder::PendingLabelSince().has_value(), "fixture can schedule a poll for another reason");
+    const auto original = AgcDriver::GuestMemory::CurrentFlushHook();
+    struct RestoreFlush { decltype(original) hook; ~RestoreFlush() { AgcDriver::GuestMemory::SetFlushHook(hook); } } restore{original};
+    AgcDriver::GuestMemory::SetFlushHook(&PublishOnPollFlush);
+    const auto [ticks, tries] = AgcDriver::DriverDetail::DriverTestAccess::WaitForCpuLabel(address);
+    std::fprintf(stderr, "[wait-refusal] %s: %llu poll ticks, %llu poll lock attempts, %llu flushes\n",
+                 cpu ? "CPU-completion label" : "non-completion control", static_cast<unsigned long long>(ticks),
+                 static_cast<unsigned long long>(tries), static_cast<unsigned long long>(flushes));
+    Expect(mode, waitedWord == 1 && flushes == 1 && ticks != 0, "wait did not finish on its first scheduled poll flush");
+    Expect(mode, tries == (cpu ? ticks : 0), cpu ? "the waiter did not attempt targeted completion reaping" : "the waiter attempted reaping for a non-completion refusal");
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    CompleteAll();
+    recorder->Reap();
 }
 
 void ExpectNoLeaks(Mode mode) {
@@ -852,8 +913,13 @@ void QueryBatchesNeedNoFenceOffMoltenVk() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--wait-refusal-order") {
+            WaitRefusalOrder(false);
+            WaitRefusalOrder(true);
+            return failures == 0 ? 0 : 1;
+        }
         for (const auto mode : Modes) {
             Configuration(mode);
             ReapCost(mode);
