@@ -950,6 +950,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;
+    targetOptions.orderedTurnReads = request.target.orderedTurnReads;
     targetOptions.robustBufferAccess2 = request.target.robustBufferAccess2;
     targetOptions.exactRobustLoads = request.target.exactRobustLoads;
     targetOptions.float32FlushToZero = HardwareFloat32Flush(request);
@@ -1062,6 +1063,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.fullSubgroups = emitted.fullSubgroups;
     result.windowSelects = emitted.windowSelects;
     result.orderedWaves = std::ranges::any_of(program.Blocks(), [](const auto& block) { return std::ranges::any_of(block->Instructions(), [](const IrValue* value) { return value->Opcode() == IrOpcode::DataOrderedCount || value->Opcode() == IrOpcode::DataOrderedSwap; }); });
+    result.orderedTurnWaves = emitted.orderedTurnWaves;
     result.groupMultiplier = emitted.groupMultiplier;
     result.functionLdsBuffer = emitted.functionLdsBuffer;
     result.meshWindowBuffer = emitted.meshWindowBuffer;
@@ -1772,6 +1774,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .fullSubgroups = artifact.fullSubgroups,
         .windowSelects = artifact.windowSelects,
         .orderedWaves = artifact.orderedWaves,
+        .orderedTurnWaves = artifact.orderedTurnWaves,
         .groupMultiplier = artifact.groupMultiplier,
         .functionLdsBuffer = artifact.functionLdsBuffer,
         .meshWindowBuffer = artifact.meshWindowBuffer,

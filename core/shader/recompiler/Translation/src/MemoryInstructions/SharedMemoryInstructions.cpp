@@ -313,6 +313,7 @@ bool TranslationContext::dsOrderedCount(const RdnaInstruction& inst) {
     if (((flags >> 6u) & 3u) != 0u) throw std::runtime_error(location + ": counting more than one dword is not modeled");
     MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
     memory.offset = inst.memoryOffset & 0xffu;
+    memory.secondaryOffset = flags;
     const IrU32 address = readU32(makeM0Operand());
     const IrU32 amount = readU32(inst.source0);
     IrValue& active = ir.GetExec();

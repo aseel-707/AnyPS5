@@ -166,18 +166,37 @@ std::uint32_t EmitLdsBufferU64Pointer(SpirvEmitterState& state, std::uint32_t in
     return pointer;
 }
 
-std::uint32_t EmitAtomicLockPointer(SpirvEmitterState& state, std::uint32_t index) {
+namespace {
+
+std::uint32_t EmitAtomicLockTableBase(SpirvEmitterState& state) {
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
     const auto widen = [&](std::uint32_t value) { return Unary(state, spv::OpUConvert, u64, value); };
     const auto low = state.module.SpecializationConstant(u32, PipelineSpecialization::AtomicLockTableBase, 0u);
     const auto high = state.module.SpecializationConstant(u32, PipelineSpecialization::AtomicLockTableBase + 1u, 0u);
-    const auto base = Binary(state, spv::OpBitwiseOr, u64, widen(low), Binary(state, spv::OpShiftLeftLogical, u64, widen(high), ConstantU32(state, 32u)));
-    const auto slot = Binary(state, spv::OpBitwiseAnd, u32, index, ConstantU32(state, RuntimeAbi::AtomicLockCount - 1u));
-    const auto address = Binary(state, spv::OpIAdd, u64, base, Binary(state, spv::OpShiftLeftLogical, u64, widen(slot), ConstantU32(state, 2u)));
+    return Binary(state, spv::OpBitwiseOr, u64, widen(low), Binary(state, spv::OpShiftLeftLogical, u64, widen(high), ConstantU32(state, 32u)));
+}
+
+std::uint32_t EmitAtomicLockTablePointer(SpirvEmitterState& state, std::uint32_t base, std::uint32_t offset) {
+    const auto address = Binary(state, spv::OpIAdd, TypeScalarU64(state), base, offset);
     const auto pointer = state.module.AllocateId();
     state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, address);
     return pointer;
+}
+
+}
+
+std::uint32_t EmitAtomicLockTableWordPointer(SpirvEmitterState& state, std::uint32_t word) {
+    const auto base = EmitAtomicLockTableBase(state);
+    return EmitAtomicLockTablePointer(state, base, Unary(state, spv::OpUConvert, TypeScalarU64(state), ConstantU32(state, word * 4u)));
+}
+
+std::uint32_t EmitAtomicLockPointer(SpirvEmitterState& state, std::uint32_t index) {
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto base = EmitAtomicLockTableBase(state);
+    const auto slot = Binary(state, spv::OpBitwiseAnd, u32, index, ConstantU32(state, RuntimeAbi::AtomicLockCount - 1u));
+    return EmitAtomicLockTablePointer(state, base, Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, slot), ConstantU32(state, 2u)));
 }
 
 std::uint32_t EmitGdsAtomicLockPointer(SpirvEmitterState& state) {

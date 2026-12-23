@@ -1023,6 +1023,18 @@ struct VulkanDevice::State {
     std::unique_ptr<Graphics::Buffer> emptyBuffer;
     std::unique_ptr<Graphics::Buffer> oversizedBuffer;
     std::unique_ptr<Graphics::Buffer> atomicLockTable;
+
+    void RequireOrderedTurns() {
+        if (atomicLockTable == nullptr) return;
+        auto* word = atomicLockTable->Bytes().data() + std::size_t{ShaderRecompiler::RuntimeAbi::OrderedTurnLostWord} * sizeof(std::uint32_t);
+        std::uint32_t lost = 0;
+        std::memcpy(&lost, word, sizeof(lost));
+        if (lost == 0) return;
+        lost = 0;
+        std::memcpy(word, &lost, sizeof(lost));
+        throw std::runtime_error("Vulkan dispatch: a wave waited too long for its turn to count in wave order (APS5_ORDERED_TURNS), so an earlier dispatch is incomplete");
+    }
+
     std::unique_ptr<Graphics::PlaceholderImages> placeholderImages;
     std::unique_ptr<Graphics::TextureCache> textureCache;
     std::unique_ptr<Graphics::PipelineCache> pipelineCache;
@@ -2999,7 +3011,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     if (compileOnly) {
         state->bufferPool = std::make_shared<Graphics::BufferPool>(graphicsContext());
         state->descriptorCache = std::make_unique<Graphics::DescriptorCache>(graphicsContext());
-        state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockCount * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockTableDwords * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         return;
     }
     if (checkpoints) state->deviceProc = Graphics::CheckpointCommandKinds(state->device, state->deviceProc);
@@ -3165,8 +3177,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     state->oversizedBuffer = std::make_unique<Graphics::Buffer>(graphicsContext(), Graphics::EmptyBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     std::ranges::fill(state->oversizedBuffer->Bytes(), std::byte{0});
     if (!compileOnly && Pm4::GdsImportable() && Graphics::HostImportFor(graphicsContext(), Pm4::GdsAddress(), Pm4::GdsBytes, Graphics::ImportRequester::Map) == nullptr) Pm4::RejectGdsImport();
-    if (!state->imageInt64Atomics || !state->bufferInt64Atomics || state->storageImageWithoutFormat) {
-        state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockCount * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    {
+        state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockTableDwords * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         const auto words = state->atomicLockTable->Bytes();
         std::memset(words.data(), 0, words.size());
     }
@@ -3619,6 +3631,7 @@ void VulkanDevice::WaitIdle() {
     if (state->sparseQueue != VK_NULL_HANDLE) sparseQueueLock.lock();
     check(state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device), "vkDeviceWaitIdle");
     Graphics::CheckPixelFunctionLds(graphicsContext());
+    state->RequireOrderedTurns();
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle complete");
 }
 
@@ -7267,21 +7280,28 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (groupMultiplier != 1u && argumentImport != nullptr) throw std::runtime_error("Vulkan dispatch: a pipeline that multiplies the workgroups in x cannot run a dispatch whose counts the GPU reads");
     if (groupMultiplier != 1u) splitWaveDispatches.fetch_add(1, std::memory_order_relaxed);
     const bool orderedWaves = record.shader != nullptr && record.shader->program != nullptr && record.shader->program->orderedWaves;
-    bool firstOrderedGroup = true;
+    const auto orderedTurnWaves = orderedWaves ? record.shader->program->orderedTurnWaves : 0u;
+    const bool orderedTurns = orderedTurnWaves != 0u;
+    constexpr std::uint32_t orderedTurnBatch = 16;
+    const auto orderedTurnGroups = orderedTurns ? std::max(orderedTurnBatch / orderedTurnWaves, 1u) : 1u;
+    if (orderedTurns) state->RequireOrderedTurns();
+    bool firstOrderedGroup = !orderedTurns;
     const auto dispatchInOrder = [&](std::uint32_t baseX, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
         const auto dispatchBase = context.Function<PFN_vkCmdDispatchBase>("vkCmdDispatchBase");
         for (std::uint32_t groupZ = 0; groupZ < z; ++groupZ) {
             for (std::uint32_t groupY = 0; groupY < y; ++groupY) {
-                for (std::uint32_t groupX = 0; groupX < x; ++groupX) {
+                for (std::uint32_t groupX = 0, groups = 1; groupX < x; groupX += groups) {
+                    groups = orderedTurns && groupX != 0 ? std::min(orderedTurnGroups, x - groupX) : 1u;
                     if (!firstOrderedGroup) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
                     firstOrderedGroup = false;
-                    dispatchBase(commands, baseX + groupX, groupY, groupZ, 1, 1, 1);
+                    dispatchBase(commands, baseX + groupX, groupY, groupZ, groups, 1, 1);
                 }
             }
         }
     };
     if (orderedWaves && argumentImport != nullptr) throw std::runtime_error("Vulkan dispatch: a program that counts in wave order cannot run a dispatch whose counts the GPU reads");
     if (split) {
+        if (orderedTurns) throw std::runtime_error("Vulkan dispatch: a split table call part cannot take turns to count in wave order");
         if (orderedWaves && splitSlice->listed >= 0) throw std::runtime_error("Vulkan dispatch: a split table call part that counts in wave order cannot run workgroups the GPU lists");
         if (splitSlice->listed >= 0) {
             context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect")(commands, state->splitSelectMemory->buffer->Handle(), (SplitSelectArgumentWords + 4ull * static_cast<std::uint64_t>(splitSlice->listed)) * sizeof(std::uint32_t));

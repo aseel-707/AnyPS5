@@ -245,6 +245,8 @@ void DefineInputs(SpirvEmitterState& state) {
     })) {
         state.inputs.push_back(SpirvInputBinding {{StageInputKind::LocalInvocationIndex, 0u, 1u, "gl_LocalInvocationIndex", false}});
     }
+    if (state.requirements.orderedTurnWaves != 0u) addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
+    if (state.requirements.orderedTurnWaves > 1u) addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
     if (LdsInDeviceMemory(state) || ScratchPoolActive(state)) {
         if (std::none_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) {
             return input.kind == StageInputKind::WorkgroupId;
