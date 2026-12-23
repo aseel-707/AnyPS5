@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <span>
@@ -436,14 +437,30 @@ inline VertexCopyPlan PlanVertexCopies(std::span<const VertexFetch> fetches) {
     return plan;
 }
 
-inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecompiler::VertexAttribute> attributes) {
+inline bool PreserveInstanceOnlyIndices() {
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_PRESERVE_INSTANCE_ONLY_INDICES");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecompiler::VertexAttribute> attributes, bool preserve = PreserveInstanceOnlyIndices()) {
     std::uint32_t zeroFrom = 0;
+    bool perVertex = false;
     for (const auto& attribute : attributes) {
         const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
-        if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0 || stride == 0) continue;
+        if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0) continue;
+        perVertex = true;
+        if (stride == 0) continue;
         if (VertexBufferOutOfBoundsSelect(attribute) > 1u) return std::nullopt;
         zeroFrom = std::max(zeroFrom, attribute.resource.fields[2]);
     }
+    if (preserve && !perVertex) return std::nullopt;
     return zeroFrom;
 }
 
