@@ -1061,6 +1061,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.hostSubgroupSize = emitted.anySubgroupSize ? 0u : HostSubgroupSize(request);
     result.fullSubgroups = emitted.fullSubgroups;
     result.windowSelects = emitted.windowSelects;
+    result.orderedWaves = std::ranges::any_of(program.Blocks(), [](const auto& block) { return std::ranges::any_of(block->Instructions(), [](const IrValue* value) { return value->Opcode() == IrOpcode::DataOrderedCount || value->Opcode() == IrOpcode::DataOrderedSwap; }); });
     result.groupMultiplier = emitted.groupMultiplier;
     result.functionLdsBuffer = emitted.functionLdsBuffer;
     result.meshWindowBuffer = emitted.meshWindowBuffer;
@@ -1770,6 +1771,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .hostSubgroupSize = artifact.hostSubgroupSize,
         .fullSubgroups = artifact.fullSubgroups,
         .windowSelects = artifact.windowSelects,
+        .orderedWaves = artifact.orderedWaves,
         .groupMultiplier = artifact.groupMultiplier,
         .functionLdsBuffer = artifact.functionLdsBuffer,
         .meshWindowBuffer = artifact.meshWindowBuffer,

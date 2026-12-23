@@ -27,6 +27,7 @@ const char* IndirectPathName(int path) {
     case IndirectMisaligned: return "misaligned";
     case IndirectDisabled: return "disabled";
     case IndirectWorkgroupMemory: return "device memory LDS";
+    case IndirectOrderedWaves: return "ordered waves";
     default: return "unknown";
     }
 }
@@ -49,7 +50,7 @@ void Driver::countIndirect(int path, double readMs) {
     std::uint64_t cpu = 0;
     for (int i = 1; i < IndirectPaths; ++i) cpu += counts[i];
     const auto cold = VulkanDevice::ColdIndirectCounts();
-    AgcDriver::ProfilePrint_nid_no_patch("[indirect] (cumulative): gpu-side %llu, cpu-side %llu (thread dimensions %llu, fill kernel %llu, pending image results %llu, pending label or copied write %llu, not imported %llu, misaligned %llu, disabled %llu, device memory LDS %llu); CPU argument reads took %.1f s; cold-gpu-checked %llu, cold-gpu-empty-skipped %llu, cold-gpu-nonempty %llu, cold-gpu-unreadable %llu (%.1f ms)\n", static_cast<unsigned long long>(counts[IndirectGpu]), static_cast<unsigned long long>(cpu), static_cast<unsigned long long>(counts[IndirectThreadDimensions]), static_cast<unsigned long long>(counts[IndirectFillKernel]), static_cast<unsigned long long>(counts[IndirectPendingImage]), static_cast<unsigned long long>(counts[IndirectCopiedWrite]), static_cast<unsigned long long>(counts[IndirectNotImported]), static_cast<unsigned long long>(counts[IndirectMisaligned]), static_cast<unsigned long long>(counts[IndirectDisabled]), static_cast<unsigned long long>(counts[IndirectWorkgroupMemory]), readWaitedMs / 1000, static_cast<unsigned long long>(cold.checked), static_cast<unsigned long long>(cold.emptySkipped), static_cast<unsigned long long>(cold.nonEmpty), static_cast<unsigned long long>(cold.unreadable), cold.checkMs);
+    AgcDriver::ProfilePrint_nid_no_patch("[indirect] (cumulative): gpu-side %llu, cpu-side %llu (thread dimensions %llu, fill kernel %llu, pending image results %llu, pending label or copied write %llu, not imported %llu, misaligned %llu, disabled %llu, device memory LDS %llu, ordered waves %llu); CPU argument reads took %.1f s; cold-gpu-checked %llu, cold-gpu-empty-skipped %llu, cold-gpu-nonempty %llu, cold-gpu-unreadable %llu (%.1f ms)\n", static_cast<unsigned long long>(counts[IndirectGpu]), static_cast<unsigned long long>(cpu), static_cast<unsigned long long>(counts[IndirectThreadDimensions]), static_cast<unsigned long long>(counts[IndirectFillKernel]), static_cast<unsigned long long>(counts[IndirectPendingImage]), static_cast<unsigned long long>(counts[IndirectCopiedWrite]), static_cast<unsigned long long>(counts[IndirectNotImported]), static_cast<unsigned long long>(counts[IndirectMisaligned]), static_cast<unsigned long long>(counts[IndirectDisabled]), static_cast<unsigned long long>(counts[IndirectWorkgroupMemory]), static_cast<unsigned long long>(counts[IndirectOrderedWaves]), readWaitedMs / 1000, static_cast<unsigned long long>(cold.checked), static_cast<unsigned long long>(cold.emptySkipped), static_cast<unsigned long long>(cold.nonEmpty), static_cast<unsigned long long>(cold.unreadable), cold.checkMs);
 }
 
 void Driver::noteColdIndirectSkip(std::uint64_t address, std::size_t words, std::uint64_t arguments, const std::array<std::uint32_t, 3>& counts) {
