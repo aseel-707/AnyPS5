@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/VertexFetchBounds.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexPlanScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
@@ -2730,6 +2731,14 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     timing.Mark("index_upload");
     const auto& attributes = vertexAttributes;
     const bool wholeRange = args != nullptr || inputs.indexInputBehindGpuWrite;
+#ifdef _WIN32
+    static const bool modeOneBounds = [] {
+        const auto* value = std::getenv("APS5_VERTEX_MODE1_BOUNDS");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+#else
+    constexpr bool modeOneBounds = false;
+#endif
     if (wholeRange && needsResolvedVertexIndex) {
         inputs.result = DrawResult::NeedsIndividualRecords;
         return inputs;
@@ -2787,9 +2796,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         Require(bindingBytes <= std::numeric_limits<std::uint64_t>::max() - address, "vertex binding range overflow");
         fetchOf[i] = fetches.size();
         fetches.push_back({address, address + bytes, stride, attribute.fetchIndex, DecodeVertexFormat(attribute).alignment});
-        const auto recordBytes = static_cast<std::uint64_t>(fields[2]) * stride;
-        const auto validBytes = stride != 0 && VertexBufferOutOfBoundsSelect(attribute) != 1u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
-        fetchValid.push_back(static_cast<std::size_t>(validBytes));
+        fetchValid.push_back(VertexFetchValidBytes(VertexBufferOutOfBoundsSelect(attribute), fields[2], stride, bytes, narrow.bytes + widened, modeOneBounds && !wholeRange));
         fetchLimit.push_back(args == nullptr ? std::max<std::uint64_t>(VertexDescriptorEnd(attribute, widened), address + bytes) : address + bytes);
         fetchBindingEnd.push_back(address + bindingBytes);
     }
