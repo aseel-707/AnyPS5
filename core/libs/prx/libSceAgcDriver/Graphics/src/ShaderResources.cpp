@@ -1489,7 +1489,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
             const DigestMemoClaim claim(*candidateSnapshot);
             if (!claim.Owned()) return GuestMemory::EqualsCommittedDigests(address, bytes, candidateSnapshot->digestMemo.Digests());
-            return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, candidateSnapshot->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps);
+            return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, candidateSnapshot->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps, !RuntimeSwitches::Set(RuntimeSwitch::NoDigestAliasMemo));
         };
         if (equalsCommitted()) {
             LookupRecord record{hitTexture.get(), resource, guestBytes, *keys, generation, nullptr};
